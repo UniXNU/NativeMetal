@@ -310,6 +310,12 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
 NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState &state) {
     // Complete A740 compute pipeline state via Mesa A7XX/A6XX generated pack builders,
     // cross-checked against golden silicon capture 07_api_boundary__pid2909__sub11.txt.
+    // Enforce exact hardware bitfield limits so Mesa pack helpers never overflow/assert (#179.5).
+    if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
+        state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
+        state.half_regs > 63u || state.branchstack > 63u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
     const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
     enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
     if (state.constlen_vec4s > 256) {

@@ -528,14 +528,20 @@ impl GpuBackendPrimitives for LinuxMsmBackend {
             let aligned = ((request.size_bytes.max(1) + u64::from(ADRENO740_PAGE_BYTES) - 1)
                 / u64::from(ADRENO740_PAGE_BYTES))
                 * u64::from(ADRENO740_PAGE_BYTES);
-            let bo_flags = if request.visibility.coherency_mode == CoherencyMode::OwnedCoherent as u32 {
-                MSM_BO_CACHED_COHERENT
-            } else {
-                MSM_BO_WC
-            };
-            let (gem_handle, iova, ptr) = self
-                .alloc_raw_gem(aligned, bo_flags)
-                .or_else(|_| self.alloc_raw_gem(aligned, MSM_BO_WC))?;
+            let requested_flags =
+                if request.visibility.coherency_mode == CoherencyMode::OwnedCoherent as u32 {
+                    MSM_BO_CACHED_COHERENT
+                } else {
+                    MSM_BO_WC
+                };
+            let (actual_flags, (gem_handle, iova, ptr)) =
+                match self.alloc_raw_gem(aligned, requested_flags) {
+                    Ok(res) => (requested_flags, res),
+                    Err(_) if requested_flags != MSM_BO_WC => {
+                        (MSM_BO_WC, self.alloc_raw_gem(aligned, MSM_BO_WC)?)
+                    }
+                    Err(e) => return Err(e),
+                };
 
             let id = self.next_token_id;
             self.next_token_id += 1;
@@ -550,15 +556,12 @@ impl GpuBackendPrimitives for LinuxMsmBackend {
                 flags: 0,
             };
 
+            let (actual_coherency, extra_cap_flags) = coherency_for_bo_flags(actual_flags);
             let mut vis = NmVisibilityContract {
-                coherency_mode: if bo_flags == MSM_BO_CACHED_COHERENT {
-                    CoherencyMode::OwnedCoherent as u32
-                } else {
-                    CoherencyMode::NonCoherent as u32
-                },
+                coherency_mode: actual_coherency as u32,
                 cpu_access_mask: 3,
                 gpu_access_mask: 3,
-                capability_flags: request.visibility.capability_flags,
+                capability_flags: request.visibility.capability_flags | extra_cap_flags,
             };
             if self.hw.gmem_bytes >= 3 * 1024 * 1024 {
                 vis.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
@@ -754,13 +757,132 @@ impl GpuBackendPrimitives for LinuxMsmBackend {
     }
 }
 
+/// Maps the actual kernel-admitted `MSM_BO_*` flag back to an honest Contract 1
+/// `CoherencyMode` and visibility capability bitmask (#179.1).
+pub const fn coherency_for_bo_flags(actual_flags: u32) -> (CoherencyMode, u32) {
+    if actual_flags == MSM_BO_CACHED_COHERENT {
+        (CoherencyMode::OwnedCoherent, 0)
+    } else {
+        (
+            CoherencyMode::NonCoherent,
+            visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU,
+        )
+    }
+}
+
+/// Probes a Linux DRM render node via `DRM_IOCTL_VERSION` and `DRM_IOCTL_MSM_GET_PARAM`
+/// (using `MSM_PIPE_3D0 = 0x10`) and returns the JSON object expected by BusyBox
+/// `/usr/libexec/selftest.sh` (`--probe-only`, #179.1 + #179.2).
+pub fn probe_drm_msm_json(dev_path: &str) -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dev_path)
+            .map_err(|e| format!("open {} failed: {}", dev_path, e))?;
+        let fd = file.as_raw_fd();
+
+        let mut name_buf = [0u8; 64];
+        let mut date_buf = [0u8; 64];
+        let mut desc_buf = [0u8; 128];
+        let mut ver = DrmVersion {
+            version_major: 0,
+            version_minor: 0,
+            version_patchlevel: 0,
+            name_len: name_buf.len(),
+            name: name_buf.as_mut_ptr(),
+            date_len: date_buf.len(),
+            date: date_buf.as_mut_ptr(),
+            desc_len: desc_buf.len(),
+            desc: desc_buf.as_mut_ptr(),
+        };
+        unsafe { ioctl::raw::ioctl_ptr(fd, DRM_IOCTL_VERSION, &mut ver) }
+            .map_err(|e| format!("DRM_IOCTL_VERSION failed: {}", e))?;
+        let name_len = ver.name_len.min(name_buf.len());
+        let driver = String::from_utf8_lossy(&name_buf[..name_len])
+            .trim_end_matches('\0')
+            .to_string();
+
+        let get_opt = |param: u32| -> Option<u64> { LinuxMsmBackend::get_param_fd(fd, param).ok() };
+        let chip_id = get_opt(MSM_PARAM_CHIP_ID);
+        let gpu_id = get_opt(MSM_PARAM_GPU_ID);
+        let gmem_size = get_opt(MSM_PARAM_GMEM_SIZE);
+        let gmem_base = get_opt(MSM_PARAM_GMEM_BASE);
+        let max_freq = get_opt(MSM_PARAM_MAX_FREQ);
+        let timestamp = get_opt(MSM_PARAM_TIMESTAMP);
+        let priorities = get_opt(MSM_PARAM_PRIORITIES);
+        let faults = get_opt(MSM_PARAM_FAULTS);
+        let suspends = get_opt(MSM_PARAM_SUSPENDS);
+        let va_start = get_opt(MSM_PARAM_VA_START);
+        let va_size = get_opt(MSM_PARAM_VA_SIZE);
+        let hbb = get_opt(MSM_PARAM_HIGHEST_BANK_BIT);
+        let ubwc_swizzle = get_opt(MSM_PARAM_UBWC_SWIZZLE);
+        let macrotile = get_opt(MSM_PARAM_MACROTILE_MODE);
+        let uche_trap = get_opt(MSM_PARAM_UCHE_TRAP_BASE);
+
+        let chip_ok = chip_id
+            .map(|v| v == u64::from(ADRENO740_CHIP_ID))
+            .unwrap_or(false);
+        let fmt_u64 = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+        let fmt_hex32 = |v: Option<u64>| {
+            v.map(|x| format!("\"0x{:08x}\"", x))
+                .unwrap_or_else(|| "null".into())
+        };
+        let fmt_hex64 = |v: Option<u64>| {
+            v.map(|x| format!("\"0x{:x}\"", x))
+                .unwrap_or_else(|| "null".into())
+        };
+
+        Ok(format!(
+            "{{\"device\":\"{}\",\"drm_driver\":\"{}\",\"drm_version\":\"{}.{}.{}\",\
+\"chip_id\":{},\"chip_id_hex\":{},\"chip_id_matches_a740\":{},\
+\"gpu_id\":{},\"gmem_size\":{},\"gmem_base_hex\":{},\"max_freq_hz\":{},\
+\"timestamp\":{},\"priorities\":{},\"faults\":{},\"suspends\":{},\
+\"va_start_hex\":{},\"va_size_hex\":{},\"highest_bank_bit\":{},\
+\"ubwc_swizzle\":{},\"macrotile_mode\":{},\"uche_trap_base_hex\":{}}}",
+            dev_path,
+            driver,
+            ver.version_major,
+            ver.version_minor,
+            ver.version_patchlevel,
+            fmt_u64(chip_id),
+            fmt_hex32(chip_id),
+            chip_ok,
+            fmt_u64(gpu_id),
+            fmt_u64(gmem_size),
+            fmt_hex64(gmem_base),
+            fmt_u64(max_freq),
+            fmt_u64(timestamp),
+            fmt_u64(priorities),
+            fmt_u64(faults),
+            fmt_u64(suspends),
+            fmt_hex64(va_start),
+            fmt_hex64(va_size),
+            fmt_u64(hbb),
+            fmt_u64(ubwc_swizzle),
+            fmt_u64(macrotile),
+            fmt_hex64(uche_trap),
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dev_path;
+        Err("unsupported platform".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn ioctl_numbers_match_linux_msm_drm_h() {
-        // Verify exact _IOC encodings match Linux kernel uapi/drm/msm_drm.h:
+        // Verify exact Linux kernel uapi/drm/drm.h & uapi/drm/msm_drm.h values (#179.1):
+        assert_eq!(MSM_PIPE_3D0, 0x10);
+        // _IOWR('d', 0x00, 64) = 0xC0406400
+        assert_eq!(DRM_IOCTL_VERSION, 0xC040_6400);
         // _IOWR('d', 0x40, 24) = (3<<30) | (24<<16) | (0x64<<8) | 0x40 = 0xC0186440
         assert_eq!(DRM_IOCTL_MSM_GET_PARAM, 0xC018_6440);
         // _IOWR('d', 0x42, 16) = 0xC0106442
@@ -775,5 +897,17 @@ mod tests {
         assert_eq!(DRM_IOCTL_MSM_SUBMITQUEUE_NEW, 0xC00C_644A);
         // _IOW('d', 0x4B, 4) = 0x4004644B
         assert_eq!(DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE, 0x4004_644B);
+    }
+
+    #[test]
+    fn wc_fallback_reports_non_coherent_honestly() {
+        let (mode_coh, flags_coh) = coherency_for_bo_flags(MSM_BO_CACHED_COHERENT);
+        assert_eq!(mode_coh, CoherencyMode::OwnedCoherent);
+        assert_eq!(flags_coh, 0);
+
+        let (mode_wc, flags_wc) = coherency_for_bo_flags(MSM_BO_WC);
+        assert_eq!(mode_wc, CoherencyMode::NonCoherent);
+        assert_ne!(flags_wc & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU, 0);
+        assert_ne!(flags_wc & visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU, 0);
     }
 }

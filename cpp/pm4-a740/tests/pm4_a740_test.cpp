@@ -109,12 +109,13 @@ void test_compute_and_blit_full_rd(const char *rd_out_path) {
         make_res(5, NM_RES_TEXTURE_2D, 0x0000000100500000ULL, 262144, as_gen, NM_FMT_BGRA8_UNORM, 256, 256, 1024),
         make_res(6, NM_RES_TEXTURE_2D, 0x0000000100600000ULL, 262144, as_gen, NM_FMT_BGRA8_UNORM, 256, 256, 1024),
         make_res(7, NM_RES_BUFFER, 0x0000000100700000ULL, 4096, as_gen),
+        make_res(8, NM_RES_TEXTURE_2D, 0x0000000100800000ULL, 524288, as_gen, NM_FMT_RGBA16_FLOAT, 256, 256, 2048),
     };
 
     // Payload layout: [0..72) = NmComputePipelineReflection, [72..104) = 32B push constants
     nm::pm4::NmComputePipelineReflection refl{};
     refl.instrlen = 16;
-    refl.shared_size_bytes = 4096; // 4 KiB -> SHARED_SIZE = 4
+    refl.shared_size_bytes = 4096; // 4 KiB -> encoded SHARED_SIZE = 3 ((3+1)*1 KiB)
     refl.threadsize_mode = 0;      // THREAD64
     refl.flags = nm::pm4::NM_CS_REFLECT_EARLY_PREAMBLE | nm::pm4::NM_CS_REFLECT_BINDLESS_UAV |
                  nm::pm4::NM_CS_REFLECT_WG_Z_FIRST | nm::pm4::NM_CS_REFLECT_WI_TILED |
@@ -236,7 +237,22 @@ void test_compute_and_blit_full_rd(const char *rd_out_path) {
         rels.push_back(NmRelocEntry{6, 4, 0, ress[4].gpu_addr.va, 1, 0});
         rels.push_back(NmRelocEntry{6, 5, 0, ress[5].gpu_addr.va, 2, 0});
     }
-    // 7: WriteTimestamp
+    // 7: BlitCopyTexture (256x256 BGRA8 -> 256x256 RGBA16F; verifies HALF_PRECISION on SP_A2D_OUTPUT_INFO, #179.5)
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        c.inline_args[0] = ress[4].gpu_addr.va;
+        c.inline_args[1] = ress[7].gpu_addr.va;
+        c.inline_args[2] = 256ULL | (256ULL << 32);
+        c.inline_args[3] = 1024ULL | (2048ULL << 32);
+        c.inline_args[4] = static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) |
+                           (static_cast<uint64_t>(NM_FMT_RGBA16_FLOAT) << 16);
+        cmds.push_back(c);
+        rels.push_back(NmRelocEntry{7, 4, 0, ress[4].gpu_addr.va, 1, 0});
+        rels.push_back(NmRelocEntry{7, 7, 0, ress[7].gpu_addr.va, 2, 0});
+    }
+    // 8: WriteTimestamp
     {
         NmCommandRecord c{};
         c.opcode = NM_CMD_WRITE_TIMESTAMP;
@@ -245,7 +261,7 @@ void test_compute_and_blit_full_rd(const char *rd_out_path) {
         c.resource_count = 1;
         c.inline_args[0] = ress[6].gpu_addr.va;
         cmds.push_back(c);
-        rels.push_back(NmRelocEntry{7, 6, 0, ress[6].gpu_addr.va, 2, 0});
+        rels.push_back(NmRelocEntry{8, 6, 0, ress[6].gpu_addr.va, 2, 0});
     }
 
     NmFenceDependency sig{};
@@ -262,8 +278,8 @@ void test_compute_and_blit_full_rd(const char *rd_out_path) {
     assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
     assert(res.segment_count == 1);
     assert(res.word_count > 60);
-    assert(res.bo_ref_count == 7);
-    assert(res.reloc_count == 9);
+    assert(res.bo_ref_count == 8);
+    assert(res.reloc_count == 11);
     assert(res.fence_count == 1);
 
     if (rd_out_path) {
@@ -524,6 +540,100 @@ void test_164_hardware_and_split_regressions() {
     }
 }
 
+void test_179_shared_size_and_cs_config_bounds() {
+    const uint64_t as_gen = 6;
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(50, NM_RES_SHADER_BINARY, 0x0000000105000000ULL, 4096, as_gen),
+    };
+
+    // 1. 32 KiB shared memory (32768 B) must encode cleanly as 5-bit SHARED_SIZE = 31 (no assert/overflow
+    //    into CONSTANTRAMMODE bit 5!) and keep CONSTLEN_128 intact (#179.5).
+    {
+        nm::pm4::NmComputePipelineReflection refl{};
+        refl.instrlen = 8;
+        refl.shared_size_bytes = 32768; // Max legal 32 KiB -> encoded 31
+        refl.ntex_nsamp_nuav = (255u) | (31u << 8) | (127u << 16); // Exact max legal ntex/nsamp/nuav
+        std::vector<uint8_t> pl(sizeof(refl));
+        std::memcpy(pl.data(), &refl, sizeof(refl));
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+        bind.resource_start = 0;
+        bind.resource_count = 1;
+        bind.payload_bytes = static_cast<uint32_t>(pl.size());
+        bind.inline_args[0] = ress[0].gpu_addr.va;
+        bind.inline_args[1] = 4; // constlen_vec4s -> CONSTLEN_128 (bits [6:5] == 0)
+        bind.inline_args[2] = 8;
+        auto b = build_batch(as_gen, {bind}, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+        // Locate REG_A6XX_SP_CS_CNTL_1 (0xa9b1) in CP_CONTEXT_REG_BUNCH and verify exact value == 31!
+        bool found_cntl1 = false;
+        for (uint32_t i = 0; i + 1 < res.word_count; ++i) {
+            if (res.words[i] == 0x0000a9b1u) {
+                assert(res.words[i + 1] == 31u);
+                found_cntl1 = true;
+                break;
+            }
+        }
+        assert(found_cntl1);
+        nm_pm4_a740_result_free(&res);
+    }
+
+    // 2. >32 KiB shared memory rejected cleanly
+    {
+        nm::pm4::NmComputePipelineReflection refl{};
+        refl.shared_size_bytes = 32769;
+        std::vector<uint8_t> pl(sizeof(refl));
+        std::memcpy(pl.data(), &refl, sizeof(refl));
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+        bind.resource_start = 0;
+        bind.resource_count = 1;
+        bind.payload_bytes = static_cast<uint32_t>(pl.size());
+        bind.inline_args[0] = ress[0].gpu_addr.va;
+        auto b = build_batch(as_gen, {bind}, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+
+    // 3. nsamp > 31 rejected cleanly
+    {
+        nm::pm4::NmComputePipelineReflection refl{};
+        refl.ntex_nsamp_nuav = (32u << 8);
+        std::vector<uint8_t> pl(sizeof(refl));
+        std::memcpy(pl.data(), &refl, sizeof(refl));
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+        bind.resource_start = 0;
+        bind.resource_count = 1;
+        bind.payload_bytes = static_cast<uint32_t>(pl.size());
+        bind.inline_args[0] = ress[0].gpu_addr.va;
+        auto b = build_batch(as_gen, {bind}, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+
+    // 4. nuav > 127 rejected cleanly
+    {
+        nm::pm4::NmComputePipelineReflection refl{};
+        refl.ntex_nsamp_nuav = (128u << 16);
+        std::vector<uint8_t> pl(sizeof(refl));
+        std::memcpy(pl.data(), &refl, sizeof(refl));
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+        bind.resource_start = 0;
+        bind.resource_count = 1;
+        bind.payload_bytes = static_cast<uint32_t>(pl.size());
+        bind.inline_args[0] = ress[0].gpu_addr.va;
+        auto b = build_batch(as_gen, {bind}, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -534,6 +644,7 @@ int main(int argc, char **argv) {
     test_unsplittable_pass_strict_error();
     test_negative_alignment_and_segment_limit();
     test_164_hardware_and_split_regressions();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/AutoSegment/UnsplittablePass/#164 regressions, ASan/UBSan clean)\n");
+    test_179_shared_size_and_cs_config_bounds();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/AutoSegment/UnsplittablePass/#164+#179 regressions, ASan/UBSan clean)\n");
     return 0;
 }

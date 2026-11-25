@@ -62,7 +62,7 @@ struct PersistentComputeState {
     uint32_t half_regs = 0;
     uint32_t branchstack = 0;
     uint32_t instrlen = 1;
-    uint32_t shared_size_blocks = 0;
+    uint32_t shared_size_blocks = 1; // 5-bit encoded SP_CS_CNTL_1.SHARED_SIZE: (N+1)*1 KiB (1 = 2 KiB, 31 = 32 KiB)
     bool thread128 = true;
     bool early_preamble = false;
     bool bindless_tex = false;

@@ -22,7 +22,8 @@ const fn drm_iowr<T>(nr: u32) -> u64 {
     ioc(IOC_READ | IOC_WRITE, DRM_IOCTL_BASE, nr, size_of::<T>())
 }
 
-pub const MSM_PIPE_3D0: u32 = 0x0003_0000;
+/// Linux `uapi/drm/msm_drm.h`: `#define MSM_PIPE_3D0 0x10` (#179.1).
+pub const MSM_PIPE_3D0: u32 = 0x10;
 
 pub const MSM_PARAM_GPU_ID: u32 = 0x01;
 pub const MSM_PARAM_GMEM_SIZE: u32 = 0x02;
@@ -68,6 +69,36 @@ pub const MSM_SUBMIT_BO_NO_IMPLICIT: u32 = 0x0008;
 pub const MSM_SUBMIT_NO_IMPLICIT: u32 = 0x8000_0000;
 
 pub const MSM_SUBMITQUEUE_ALLOW_PREEMPT: u32 = 0x0000_0001;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrmVersion {
+    pub version_major: i32,
+    pub version_minor: i32,
+    pub version_patchlevel: i32,
+    pub name_len: usize,
+    pub name: *mut u8,
+    pub date_len: usize,
+    pub date: *mut u8,
+    pub desc_len: usize,
+    pub desc: *mut u8,
+}
+
+impl Default for DrmVersion {
+    fn default() -> Self {
+        Self {
+            version_major: 0,
+            version_minor: 0,
+            version_patchlevel: 0,
+            name_len: 0,
+            name: core::ptr::null_mut(),
+            date_len: 0,
+            date: core::ptr::null_mut(),
+            desc_len: 0,
+            desc: core::ptr::null_mut(),
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -182,6 +213,7 @@ pub struct DrmMsmSubmitqueue {
     pub id: u32,
 }
 
+pub const DRM_IOCTL_VERSION: u64 = drm_iowr::<DrmVersion>(0x00);
 pub const DRM_IOCTL_GEM_CLOSE: u64 = drm_iow::<DrmGemClose>(0x09);
 pub const DRM_IOCTL_MSM_GET_PARAM: u64 = drm_iowr::<DrmMsmParam>(DRM_COMMAND_BASE + 0x00);
 pub const DRM_IOCTL_MSM_GEM_NEW: u64 = drm_iowr::<DrmMsmGemNew>(DRM_COMMAND_BASE + 0x02);
@@ -195,6 +227,8 @@ pub const DRM_IOCTL_MSM_SUBMITQUEUE_NEW: u64 =
 pub const DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE: u64 = drm_iow::<u32>(DRM_COMMAND_BASE + 0x0B);
 
 const _: () = {
+    assert!(MSM_PIPE_3D0 == 0x10);
+    assert!(size_of::<DrmVersion>() == 64);
     assert!(size_of::<DrmGemClose>() == 8);
     assert!(size_of::<DrmMsmTimespec>() == 16);
     assert!(size_of::<DrmMsmParam>() == 24);

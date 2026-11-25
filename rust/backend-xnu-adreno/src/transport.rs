@@ -22,9 +22,29 @@ use crate::abi::{
 };
 use crate::XnuAdrenoError;
 
+pub const NATIVE_ADRENO_PROBE_METHOD: u32 = 0xFFFF_FFFF;
+pub const NATIVE_ADRENO_MAX_PROBE_SELECTOR: u32 = 256;
+pub const NATIVE_ADRENO_MAILBOX_MEMORY_TYPE: u32 = 0xC0DE;
+pub const NATIVE_ADRENO_MAILBOX_MAGIC: u32 = 0x4D41_494C; // "MAIL"
+pub const NATIVE_ADRENO_MAILBOX_MAX_BYTES: usize = 0x700;
+
+/// Probes selectors `0..256` to find the first selector admitted by the macOS sandbox
+/// profile for `AGXAccelerator` (`NativeAdrenoPublish.cpp:1145-1159`, #179.3).
+pub fn discover_tunnel_selector<F>(mut probe_fn: F) -> Option<u32>
+where
+    F: FnMut(u32) -> i32,
+{
+    for selector in 0..NATIVE_ADRENO_MAX_PROBE_SELECTOR {
+        if probe_fn(selector) == 0 {
+            return Some(selector);
+        }
+    }
+    None
+}
+
 pub trait XnuAdrenoTransport: Send {
     /// Executes a tunneled `NativeAdrenoABI` v2 method (`magic = 'NTNL', method, input`)
-    /// through selector 0 of the admitted `AGXAccelerator` `0x4147` user client.
+    /// through an admitted `AGXAccelerator` `0x4147` selector (or `0xC0DE` mailbox fallback).
     fn call_tunnel(
         &mut self,
         abi_method: u32,
@@ -44,8 +64,15 @@ pub trait XnuAdrenoTransport: Send {
 // ============================================================================
 #[cfg(target_os = "macos")]
 pub mod iokit {
+    use core::ptr::{read_volatile, write_volatile};
+    use core::sync::atomic::{fence, Ordering};
+    use std::time::Duration;
+
     use super::*;
-    use crate::abi::{NATIVE_ADRENO_PLUGIN_OPEN_TYPE, NATIVE_ADRENO_TUNNEL_MAGIC};
+    use crate::abi::{
+        as_bytes, NativeAdrenoAbiWaitFence, NATIVE_ADRENO_PLUGIN_OPEN_TYPE,
+        NATIVE_ADRENO_TUNNEL_MAGIC,
+    };
 
     pub type KernReturn = i32;
     pub type IoReturn = i32;
@@ -92,14 +119,60 @@ pub mod iokit {
         ) -> KernReturn;
     }
 
+    enum TransportChannel {
+        Tunnel { selector: u32 },
+        Mailbox { base: *mut u32, seq: u32 },
+    }
+
     pub struct IoKitAdrenoTransport {
         connect: IoConnect,
-        tunnel_selector: u32,
+        channel: TransportChannel,
+    }
+
+    // SAFETY: Exclusively owned behind `&mut self` (and `Mutex` in `NmV2Device`).
+    unsafe impl Send for IoKitAdrenoTransport {}
+
+    /// Executes `NativeAdrenoMethodWaitFence` directly on a `Tunnel`-mode IOKit connection
+    /// without requiring mutable access to the owning transport, matching `NativeAdrenoPublish.cpp:847`
+    /// where `WAIT_FENCE` sleeps outside the kernel lock so other threads are never starved.
+    pub fn wait_fence_tunnel_raw(
+        connect: IoConnect,
+        selector: u32,
+        fence_value: u64,
+        timeout_ns: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        let req = NativeAdrenoAbiWaitFence {
+            fence: fence_value,
+            timeout_ns,
+        };
+        let req_bytes = as_bytes(&req);
+        let mut buf = [0u8; 8 + core::mem::size_of::<NativeAdrenoAbiWaitFence>()];
+        buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&method::WAIT_FENCE.to_le_bytes());
+        buf[8..8 + req_bytes.len()].copy_from_slice(req_bytes);
+        let kr: IoReturn = unsafe {
+            IOConnectCallStructMethod(
+                connect,
+                selector,
+                buf.as_ptr(),
+                buf.len(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        if kr != KERN_SUCCESS {
+            return Err(XnuAdrenoError::IoKitError {
+                method: method::WAIT_FENCE,
+                status: kr,
+            });
+        }
+        Ok(())
     }
 
     impl IoKitAdrenoTransport {
-        /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`) and
-        /// probes selector 0 with the `0x4e544e4c` (`'NTNL'`) tunnel magic.
+        /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`),
+        /// probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,
+        /// and falls back to the `0xC0DE` shared mailbox page if no selector is admitted (#179.3).
         pub fn open(accelerator_service: IoService) -> Result<Self, XnuAdrenoError> {
             if accelerator_service == 0 {
                 return Err(XnuAdrenoError::InvalidArgument("null accelerator io_service_t"));
@@ -116,23 +189,166 @@ pub mod iokit {
             if kr != KERN_SUCCESS || connect == 0 {
                 return Err(XnuAdrenoError::IoKitError { method: 0, status: kr });
             }
-            let mut transport = Self {
-                connect,
-                tunnel_selector: 0,
+
+            let mut probe_hdr = [0u8; 8];
+            probe_hdr[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+            probe_hdr[4..8].copy_from_slice(&NATIVE_ADRENO_PROBE_METHOD.to_le_bytes());
+
+            let mut last_kr: IoReturn = -1;
+            if let Some(selector) = discover_tunnel_selector(|s| {
+                let st = unsafe {
+                    IOConnectCallStructMethod(
+                        connect,
+                        s,
+                        probe_hdr.as_ptr(),
+                        probe_hdr.len(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                };
+                last_kr = st;
+                st
+            }) {
+                return Ok(Self {
+                    connect,
+                    channel: TransportChannel::Tunnel { selector },
+                });
+            }
+
+            // No selector in 0..256 admitted by sandbox: try `0xC0DE` mailbox fallback
+            // (`NativeAdrenoUserTest.h:83-88`).
+            let mut addr: MachVmAddress = 0;
+            let mut length: MachVmSize = 0;
+            let mkr = unsafe {
+                IOConnectMapMemory64(
+                    connect,
+                    NATIVE_ADRENO_MAILBOX_MEMORY_TYPE,
+                    mach_task_self(),
+                    &mut addr,
+                    &mut length,
+                    K_IO_MAP_ANYWHERE,
+                )
             };
-            // Probe selector 0 (method 0xFFFFFFFF proves tunnel admission).
-            let _ = transport.call_tunnel(0xFFFF_FFFF, &[], &mut []);
-            Ok(transport)
+            if mkr == KERN_SUCCESS && addr != 0 && length >= 4096 {
+                let base = addr as *mut u32;
+                let magic = unsafe { read_volatile(base) };
+                if magic == NATIVE_ADRENO_MAILBOX_MAGIC {
+                    return Ok(Self {
+                        connect,
+                        channel: TransportChannel::Mailbox { base, seq: 0 },
+                    });
+                }
+                unsafe {
+                    let _ = IOConnectUnmapMemory64(
+                        connect,
+                        NATIVE_ADRENO_MAILBOX_MEMORY_TYPE,
+                        mach_task_self(),
+                        addr,
+                    );
+                }
+            }
+
+            unsafe {
+                let _ = IOServiceClose(connect);
+            }
+            Err(XnuAdrenoError::IoKitError {
+                method: NATIVE_ADRENO_PROBE_METHOD,
+                status: if mkr != KERN_SUCCESS { mkr } else { last_kr },
+            })
         }
 
         pub const fn raw_connect(&self) -> IoConnect {
             self.connect
+        }
+
+        /// Returns `(connect, selector)` if running over direct sandbox-admitted tunnel
+        /// (allowing lock-free `WAIT_FENCE`), or `None` if using the single-page `0xC0DE` mailbox.
+        pub const fn wait_fence_handle(&self) -> Option<(IoConnect, u32)> {
+            match self.channel {
+                TransportChannel::Tunnel { selector } => Some((self.connect, selector)),
+                TransportChannel::Mailbox { .. } => None,
+            }
+        }
+
+        pub const fn is_mailbox(&self) -> bool {
+            matches!(self.channel, TransportChannel::Mailbox { .. })
+        }
+
+        fn call_mailbox(
+            base: *mut u32,
+            seq_slot: &mut u32,
+            abi_method: u32,
+            input: &[u8],
+            output: &mut [u8],
+        ) -> Result<usize, XnuAdrenoError> {
+            if input.len() > NATIVE_ADRENO_MAILBOX_MAX_BYTES
+                || output.len() > NATIVE_ADRENO_MAILBOX_MAX_BYTES
+            {
+                return Err(XnuAdrenoError::InvalidArgument(
+                    "mailbox payload exceeds 0x700 bytes",
+                ));
+            }
+            unsafe {
+                if !input.is_empty() {
+                    let in_dst = base.add(0x10).cast::<u8>();
+                    core::ptr::copy_nonoverlapping(input.as_ptr(), in_dst, input.len());
+                }
+                write_volatile(base.add(3), abi_method);
+                write_volatile(base.add(5), input.len() as u32);
+                write_volatile(base.add(6), output.len() as u32);
+                fence(Ordering::SeqCst);
+                let next_seq = seq_slot.wrapping_add(1);
+                *seq_slot = if next_seq == 0 { 1 } else { next_seq };
+                let seq = *seq_slot;
+                write_volatile(base.add(1), seq);
+                fence(Ordering::SeqCst);
+
+                let mut done = false;
+                for _ in 0..6000 {
+                    if read_volatile(base.add(2)) == seq {
+                        done = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+                if !done {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: -2,
+                    });
+                }
+                fence(Ordering::SeqCst);
+                let status = read_volatile(base.add(4)) as i32;
+                if status != 0 {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status,
+                    });
+                }
+                if !output.is_empty() {
+                    let out_src = base.add(0x200).cast::<u8>();
+                    core::ptr::copy_nonoverlapping(out_src, output.as_mut_ptr(), output.len());
+                }
+            }
+            Ok(output.len())
         }
     }
 
     impl Drop for IoKitAdrenoTransport {
         fn drop(&mut self) {
             if self.connect != 0 {
+                if let TransportChannel::Mailbox { base, .. } = self.channel {
+                    if !base.is_null() {
+                        unsafe {
+                            let _ = IOConnectUnmapMemory64(
+                                self.connect,
+                                NATIVE_ADRENO_MAILBOX_MEMORY_TYPE,
+                                mach_task_self(),
+                                base as MachVmAddress,
+                            );
+                        }
+                    }
+                }
                 unsafe {
                     let _ = IOServiceClose(self.connect);
                 }
@@ -148,34 +364,41 @@ pub mod iokit {
             input: &[u8],
             output: &mut [u8],
         ) -> Result<usize, XnuAdrenoError> {
-            let mut buf = Vec::with_capacity(8 + input.len());
-            buf.extend_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
-            buf.extend_from_slice(&abi_method.to_le_bytes());
-            buf.extend_from_slice(input);
+            match &mut self.channel {
+                TransportChannel::Mailbox { base, seq, .. } => {
+                    Self::call_mailbox(*base, seq, abi_method, input, output)
+                }
+                TransportChannel::Tunnel { selector } => {
+                    let mut buf = Vec::with_capacity(8 + input.len());
+                    buf.extend_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+                    buf.extend_from_slice(&abi_method.to_le_bytes());
+                    buf.extend_from_slice(input);
 
-            let mut out_len = output.len();
-            let out_ptr = if out_len == 0 {
-                core::ptr::null_mut()
-            } else {
-                output.as_mut_ptr()
-            };
-            let kr: IoReturn = unsafe {
-                IOConnectCallStructMethod(
-                    self.connect,
-                    self.tunnel_selector,
-                    buf.as_ptr(),
-                    buf.len(),
-                    out_ptr,
-                    &mut out_len,
-                )
-            };
-            if kr != KERN_SUCCESS {
-                return Err(XnuAdrenoError::IoKitError {
-                    method: abi_method,
-                    status: kr,
-                });
+                    let mut out_len = output.len();
+                    let (out_ptr, out_len_ptr) = if out_len == 0 {
+                        (core::ptr::null_mut(), core::ptr::null_mut())
+                    } else {
+                        (output.as_mut_ptr(), &mut out_len as *mut usize)
+                    };
+                    let kr: IoReturn = unsafe {
+                        IOConnectCallStructMethod(
+                            self.connect,
+                            *selector,
+                            buf.as_ptr(),
+                            buf.len(),
+                            out_ptr,
+                            out_len_ptr,
+                        )
+                    };
+                    if kr != KERN_SUCCESS {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: kr,
+                        });
+                    }
+                    Ok(out_len)
+                }
             }
-            Ok(out_len)
         }
 
         fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
@@ -232,6 +455,9 @@ unsafe impl Send for MockKernelBo {}
 
 pub struct MockXnuTransport {
     pub params_flags: u32,
+    pub va_size_override: Option<u64>,
+    pub fail_method: Option<u32>,
+    pub fail_map_cpu_view: bool,
     pub faults: u64,
     pub suspends: u64,
     next_handle: u64,
@@ -250,6 +476,9 @@ impl Default for MockXnuTransport {
     fn default() -> Self {
         Self {
             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
+            va_size_override: None,
+            fail_method: None,
+            fail_map_cpu_view: false,
             faults: 0,
             suspends: 0,
             next_handle: 1,
@@ -270,6 +499,10 @@ impl MockXnuTransport {
     pub fn live_bo_count(&self) -> usize {
         self.bos.len()
     }
+
+    pub fn live_cpu_token_count(&self) -> usize {
+        self.tokens.len()
+    }
 }
 
 impl XnuAdrenoTransport for MockXnuTransport {
@@ -279,6 +512,12 @@ impl XnuAdrenoTransport for MockXnuTransport {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<usize, XnuAdrenoError> {
+        if self.fail_method == Some(abi_method) {
+            return Err(XnuAdrenoError::IoKitError {
+                method: abi_method,
+                status: -536_870_212, // kIOReturnError
+            });
+        }
         match abi_method {
             method::QUERY => {
                 let p = NativeAdrenoAbiParams {
@@ -299,7 +538,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     gmem_base: ADRENO740_GMEM_BASE,
                     uche_trap_base: ADRENO740_UCHE_TRAP_BASE,
                     va_start: ADRENO740_VA_START,
-                    va_size: ADRENO740_VA_SIZE,
+                    va_size: self.va_size_override.unwrap_or(ADRENO740_VA_SIZE),
                     highest_bank_bit: ADRENO740_HIGHEST_BANK_BIT,
                     ubwc_swizzle: ADRENO740_UBWC_SWIZZLE,
                     macrotile_mode: ADRENO740_MACROTILE_MODE,
@@ -501,6 +740,12 @@ impl XnuAdrenoTransport for MockXnuTransport {
     }
 
     fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
+        if self.fail_map_cpu_view {
+            return Err(XnuAdrenoError::IoKitError {
+                method: method::BO_CPU_MAP,
+                status: -536_870_212,
+            });
+        }
         let &handle = self.tokens.get(&token).ok_or(XnuAdrenoError::InvalidBoHandle)?;
         let bo = self.bos.get_mut(&handle).ok_or(XnuAdrenoError::InvalidBoHandle)?;
         Ok((bo.backing.as_mut_ptr(), bo.bytes))

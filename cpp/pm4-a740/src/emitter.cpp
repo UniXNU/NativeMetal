@@ -189,6 +189,10 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 cs.full_regs = static_cast<uint32_t>(cmd.inline_args[2]);
                 cs.half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
                 cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
+                if (cs.constlen_vec4s > 512u || cs.full_regs > 63u ||
+                    cs.half_regs > 63u || cs.branchstack > 63u) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
                 cs.shader_token = shader_desc.token;
                 // Default instrlen from shader resource backing size (128B = 16-instr blocks).
                 const uint64_t default_blocks = (shader_desc.gpu_addr.size_bytes + 127u) / 128u;
@@ -202,10 +206,16 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     NmComputePipelineReflection refl{};
                     std::memcpy(&refl, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(refl));
                     if (refl.instrlen > 0) cs.instrlen = refl.instrlen;
-                    // SP_CS_CNTL_1.SHARED_SIZE is in 1 KiB units (0..32).
-                    const uint32_t shared_kb = (refl.shared_size_bytes + 1023u) / 1024u;
-                    if (shared_kb > 32u) return NM_EMIT_ERR_INVALID_ARGUMENT;
-                    cs.shared_size_blocks = shared_kb;
+                    // Per pinned a6xx.xml, SP_CS_CNTL_1.SHARED_SIZE is 5 bits (0..31):
+                    // 0 = 32 KiB, N > 0 = (N + 1) * 1 KiB. Match Mesa Turnip/Freedreno:
+                    //   0..2048 B -> 1 (2 KiB), ..., 31745..32768 B -> 31 (32 KiB).
+                    // Never exceeds 31, preventing bit-5 CONSTANTRAMMODE corruption (#179.5).
+                    if (refl.shared_size_bytes > 32768u) {
+                        return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    }
+                    cs.shared_size_blocks = (refl.shared_size_bytes <= 2048u)
+                        ? 1u
+                        : ((refl.shared_size_bytes - 1u) / 1024u);
                     cs.thread128 = (refl.threadsize_mode != 0);
                     cs.early_preamble = (refl.flags & NM_CS_REFLECT_EARLY_PREAMBLE) != 0;
                     cs.bindless_tex = (refl.flags & NM_CS_REFLECT_BINDLESS_TEX) != 0;
@@ -225,6 +235,10 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     cs.ntex = refl.ntex_nsamp_nuav & 0xFFu;
                     cs.nsamp = (refl.ntex_nsamp_nuav >> 8) & 0xFFu;
                     cs.nuav = (refl.ntex_nsamp_nuav >> 16) & 0xFFu;
+                    // SP_CS_CONFIG bitfields: ntex [16:9] (0..255), nsamp [21:17] (0..31), nuav [28:22] (0..127).
+                    if (cs.nsamp > 31u || cs.nuav > 127u) {
+                        return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    }
                     cs.pvtmem_va = refl.pvtmem_va;
                     cs.pvtmem_size_per_item = refl.pvtmem_size_per_item;
                     cs.pvtmem_hw_stack_size = refl.pvtmem_hw_stack_size;
@@ -621,6 +635,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
 
                 const auto sp_out = SP_A2D_OUTPUT_INFO(
                     A7XX,
+                    .half_precision = (dst_ifmt == R2D_FLOAT16),
                     .ifmt_type = OUTPUT_IFMT_2D_FLOAT,
                     .color_format = hw_dst_fmt,
                     .srgb = dst_srgb,

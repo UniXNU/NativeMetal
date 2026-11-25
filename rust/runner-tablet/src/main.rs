@@ -13,14 +13,18 @@ use std::env;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use backend_linux_msm::sysfs::{pin_devfreq_opp, read_devfreq_and_thermal};
 use backend_linux_msm::{
-    LinuxMsmBackend, LinuxMsmConfig, LinuxMsmError, MsmBoRef, MsmIbSubmitSlice,
-    DEFAULT_DRM_RENDER_NODE,
+    probe_drm_msm_json, LinuxMsmBackend, LinuxMsmConfig, LinuxMsmError, MsmBoRef,
+    MsmIbSubmitSlice, DEFAULT_DRM_RENDER_NODE,
 };
+
+pub const DEFAULT_COREDUMP_SCRIPT: &str = "/usr/libexec/capture-devcoredump.sh";
+pub const DEFAULT_TURNIP_LAUNCHER: &str = "/opt/turnip/run-turnip.sh";
+pub const DEFAULT_TURNIP_RUNNER: &str = "/opt/turnip/bin/turnip-runner";
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
 use native_metal_schema::{
     decode_rpc_frame, encode_rpc_frame, rpc_flags, BackendKind, CoherencyMode, ImageLayout,
@@ -103,6 +107,7 @@ struct ServerState {
     drm_node: String,
     mock_gpu: bool,
     coredump_script: String,
+    turnip_launcher: String,
     turnip_runner: String,
     as_generation: u64,
     next_session_id: u32,
@@ -111,7 +116,13 @@ struct ServerState {
 }
 
 impl ServerState {
-    fn new(drm_node: String, mock_gpu: bool, coredump_script: String, turnip_runner: String) -> Self {
+    fn new(
+        drm_node: String,
+        mock_gpu: bool,
+        coredump_script: String,
+        turnip_launcher: String,
+        turnip_runner: String,
+    ) -> Self {
         let gpu = if mock_gpu {
             GpuExecutor::new_mock(1)
         } else {
@@ -121,6 +132,7 @@ impl ServerState {
             drm_node,
             mock_gpu,
             coredump_script,
+            turnip_launcher,
             turnip_runner,
             as_generation: 1,
             next_session_id: 1,
@@ -145,11 +157,13 @@ impl ServerState {
         }
     }
 
-    fn capture_coredump_json(&self, reason: &str) -> Vec<u8> {
+    fn capture_coredump_json(&self, reason: &str, clear_devcd: bool) -> Vec<u8> {
+        // BusyBox `/usr/libexec/capture-devcoredump.sh` takes positional `CLEAR_DEVCD` (0 or 1),
+        // not `--reason` (#179.2). Pass reason via environment for diagnostic traceability.
         if Path::new(&self.coredump_script).is_file() {
             if let Ok(out) = Command::new(&self.coredump_script)
-                .arg("--reason")
-                .arg(reason)
+                .arg(if clear_devcd { "1" } else { "0" })
+                .env("NM_COREDUMP_REASON", reason)
                 .output()
             {
                 if out.status.success() && !out.stdout.is_empty() {
@@ -465,8 +479,10 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
                     match entry {
                         None => send_err(&mut stream, req_id, sid, RpcErrorCode::InternalError, TestResultClass::Fault, false, "unknown BO id"),
                         Some((tok, _)) => {
-                            let wres = match &mut state.gpu {
-                                GpuExecutor::Real(b) => b.write_bo(tok, offset, data).map_err(|e| format!("{e:?}")),
+                            let wres: Result<(), (RpcErrorCode, TestResultClass, String)> = match &mut state.gpu {
+                                GpuExecutor::Real(b) => b.write_bo(tok, offset, data).map_err(|e| {
+                                    (RpcErrorCode::InternalError, TestResultClass::Fault, format!("{e:?}"))
+                                }),
                                 GpuExecutor::Mock { bos, .. } => {
                                     if let Some(mbo) = bos.get_mut(&tok.id) {
                                         let range_ok = usize::try_from(offset)
@@ -476,17 +492,21 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
                                             mbo.data[start..end].copy_from_slice(data);
                                             Ok(())
                                         } else {
-                                            Err("out of bounds".into())
+                                            Err((RpcErrorCode::InternalError, TestResultClass::Fault, "out of bounds".into()))
                                         }
                                     } else {
-                                        Err("missing mock BO".into())
+                                        Err((RpcErrorCode::InternalError, TestResultClass::Fault, "missing mock BO".into()))
                                     }
                                 }
-                                GpuExecutor::Unavailable(r) => Err(format!("drm/msm unavailable: {r}")),
+                                GpuExecutor::Unavailable(r) => Err((
+                                    RpcErrorCode::UnsupportedOp,
+                                    TestResultClass::Unsupported,
+                                    format!("drm/msm unavailable: {r}"),
+                                )),
                             };
                             match wres {
                                 Ok(()) => send_reply(&mut stream, RpcMessageType::BoWrite, req_id, sid, 0, &[]),
-                                Err(msg) => send_err(&mut stream, req_id, sid, RpcErrorCode::UnsupportedOp, TestResultClass::Unsupported, false, &msg),
+                                Err((code, cls, msg)) => send_err(&mut stream, req_id, sid, code, cls, false, &msg),
                             }
                         }
                     }
@@ -509,8 +529,10 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
                         match state.sessions[&sid].bo_tokens.get(&bo_id).copied() {
                             None => send_err(&mut stream, req_id, sid, RpcErrorCode::InternalError, TestResultClass::Fault, false, "unknown BO id"),
                             Some((tok, _)) => {
-                                let rres = match &mut state.gpu {
-                                    GpuExecutor::Real(b) => b.read_bo(tok, offset, len).map_err(|e| format!("{e:?}")),
+                                let rres: Result<Vec<u8>, (RpcErrorCode, TestResultClass, String)> = match &mut state.gpu {
+                                    GpuExecutor::Real(b) => b.read_bo(tok, offset, len).map_err(|e| {
+                                        (RpcErrorCode::InternalError, TestResultClass::Fault, format!("{e:?}"))
+                                    }),
                                     GpuExecutor::Mock { bos, .. } => {
                                         if let Some(mbo) = bos.get(&tok.id) {
                                             let range_ok = usize::try_from(offset)
@@ -519,17 +541,21 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
                                             if let Some((start, end)) = range_ok.filter(|&(_, e)| e <= mbo.data.len()) {
                                                 Ok(mbo.data[start..end].to_vec())
                                             } else {
-                                                Err("out of bounds".into())
+                                                Err((RpcErrorCode::InternalError, TestResultClass::Fault, "out of bounds".into()))
                                             }
                                         } else {
-                                            Err("missing mock BO".into())
+                                            Err((RpcErrorCode::InternalError, TestResultClass::Fault, "missing mock BO".into()))
                                         }
                                     }
-                                    GpuExecutor::Unavailable(r) => Err(format!("drm/msm unavailable: {r}")),
+                                    GpuExecutor::Unavailable(r) => Err((
+                                        RpcErrorCode::UnsupportedOp,
+                                        TestResultClass::Unsupported,
+                                        format!("drm/msm unavailable: {r}"),
+                                    )),
                                 };
                                 match rres {
                                     Ok(bytes) => send_reply(&mut stream, RpcMessageType::BoRead, req_id, sid, 0, &bytes),
-                                    Err(msg) => send_err(&mut stream, req_id, sid, RpcErrorCode::UnsupportedOp, TestResultClass::Unsupported, false, &msg),
+                                    Err((code, cls, msg)) => send_err(&mut stream, req_id, sid, code, cls, false, &msg),
                                 }
                             }
                         }
@@ -656,7 +682,7 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
                                             if let Some(s) = state.sessions.get_mut(&sid) {
                                                 s.poisoned = true;
                                             }
-                                            let _ = state.capture_coredump_json(&msg);
+                                            let _ = state.capture_coredump_json(&msg, false);
                                             if let Some(s) = state.sessions.get_mut(&sid) {
                                                 s.coredump_persisted = true;
                                             }
@@ -705,8 +731,10 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
             }
 
             x if x == RpcMessageType::CaptureDevCoredump as u16 => {
-                let reason = std::str::from_utf8(payload).unwrap_or("manual_capture");
-                let dump_json = state.capture_coredump_json(reason);
+                let raw = std::str::from_utf8(payload).unwrap_or("manual_capture").trim();
+                let clear_devcd = raw == "1" || raw == "clear" || raw.contains("clear=1");
+                let reason = if raw.is_empty() { "manual_capture" } else { raw };
+                let dump_json = state.capture_coredump_json(reason, clear_devcd);
                 if let Some(s) = state.sessions.get_mut(&sid) {
                     s.coredump_persisted = true;
                 }
@@ -721,7 +749,7 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
                     if let Some(s) = state.sessions.get_mut(&sid) {
                         s.poisoned = true;
                     }
-                    let dump = state.capture_coredump_json("injected_hang_test");
+                    let dump = state.capture_coredump_json("injected_hang_test", false);
                     if let Some(s) = state.sessions.get_mut(&sid) {
                         s.coredump_persisted = true;
                     }
@@ -743,7 +771,7 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
                     .values()
                     .any(|s| s.poisoned && !s.coredump_persisted);
                 if needs_dump {
-                    let _ = state.capture_coredump_json("pre_reset_auto_capture");
+                    let _ = state.capture_coredump_json("pre_reset_auto_capture", false);
                 }
                 state.reset_gpu_context();
                 conn_sessions.clear();
@@ -759,7 +787,8 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
 
             x if x == RpcMessageType::RunTurnipCompare as u16 => {
                 // Isolated subprocess ONLY — zero in-process Turnip linkage!
-                // Strict allowlist matching linux-busybox /opt/turnip/turnip-runner (#165/#166).
+                // Invoked via `/opt/turnip/run-turnip.sh /opt/turnip/bin/turnip-runner <args>`
+                // so Turnip/Vulkan .so libraries remain strictly isolated under `/opt/turnip/lib` (#179.2).
                 const ALLOWED: &[&str] = &["--self-check", "--probe", "--bench-0a", "--bench-0b"];
                 let raw_arg = match std::str::from_utf8(payload) {
                     Ok(s) => s.trim(),
@@ -772,10 +801,20 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
                 };
                 if args.iter().any(|a| !ALLOWED.contains(a)) {
                     send_err(&mut stream, req_id, sid, RpcErrorCode::UnsupportedOp, TestResultClass::Unsupported, false, "disallowed turnip-runner argument")
-                } else if !Path::new(&state.turnip_runner).is_file() {
-                    send_err(&mut stream, req_id, sid, RpcErrorCode::UnsupportedOp, TestResultClass::Missing, false, "isolated /opt/turnip/turnip-runner not present")
+                } else if !Path::new(&state.turnip_runner).is_file()
+                    || (!state.turnip_launcher.is_empty() && !Path::new(&state.turnip_launcher).is_file())
+                {
+                    send_err(&mut stream, req_id, sid, RpcErrorCode::UnsupportedOp, TestResultClass::Missing, false, "isolated /opt/turnip/run-turnip.sh or /opt/turnip/bin/turnip-runner not present")
                 } else {
-                    match Command::new(&state.turnip_runner).args(&args).output() {
+                    let out_res = if !state.turnip_launcher.is_empty() {
+                        Command::new(&state.turnip_launcher)
+                            .arg(&state.turnip_runner)
+                            .args(&args)
+                            .output()
+                    } else {
+                        Command::new(&state.turnip_runner).args(&args).output()
+                    };
+                    match out_res {
                         Ok(out) if out.status.success() => {
                             send_reply(&mut stream, RpcMessageType::RunTurnipCompare, req_id, sid, 0, &out.stdout)
                         }
@@ -810,14 +849,17 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let mut bind_addr = format!("0.0.0.0:{NM_RPC_DEFAULT_TCP_PORT}");
     let mut drm_node = DEFAULT_DRM_RENDER_NODE.to_string();
     let mut mock_gpu = false;
-    let mut coredump_script = "/sbin/capture-devcoredump.sh".to_string();
-    let mut turnip_runner = "/opt/turnip/turnip-runner".to_string();
+    let mut coredump_script = DEFAULT_COREDUMP_SCRIPT.to_string();
+    let mut turnip_launcher = DEFAULT_TURNIP_LAUNCHER.to_string();
+    let mut turnip_runner = DEFAULT_TURNIP_RUNNER.to_string();
     let mut self_check = false;
+    let mut probe_only = false;
+    let mut reboot_bootloader = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -838,6 +880,10 @@ fn main() {
                 coredump_script = args[i + 1].clone();
                 i += 2;
             }
+            "--turnip-launcher" if i + 1 < args.len() => {
+                turnip_launcher = args[i + 1].clone();
+                i += 2;
+            }
             "--turnip-runner" if i + 1 < args.len() => {
                 turnip_runner = args[i + 1].clone();
                 i += 2;
@@ -846,22 +892,103 @@ fn main() {
                 self_check = true;
                 i += 1;
             }
+            "--reboot-bootloader" => {
+                reboot_bootloader = true;
+                i += 1;
+            }
+            "--probe-only" => {
+                probe_only = true;
+                // BusyBox `/usr/libexec/selftest.sh` invokes:
+                //   `/bin/pm4-runner --probe-only /dev/dri/renderD128` (#179.2)
+                if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    drm_node = args[i + 1].clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
             _ => i += 1,
         }
     }
 
+    if reboot_bootloader {
+        #[cfg(target_os = "linux")]
+        {
+            unsafe extern "C" {
+                fn sync();
+                fn syscall(num: core::ffi::c_long, ...) -> core::ffi::c_long;
+            }
+            #[cfg(target_arch = "aarch64")]
+            const SYS_REBOOT: core::ffi::c_long = 142;
+            #[cfg(target_arch = "x86_64")]
+            const SYS_REBOOT: core::ffi::c_long = 169;
+            const LINUX_REBOOT_MAGIC1: usize = 0xfee1_dead;
+            const LINUX_REBOOT_MAGIC2: usize = 0x2812_1969;
+            const LINUX_REBOOT_CMD_RESTART2: usize = 0xa1b2_c3d4;
+            let reason = b"bootloader\0";
+            unsafe {
+                sync();
+                let rc = syscall(
+                    SYS_REBOOT,
+                    LINUX_REBOOT_MAGIC1,
+                    LINUX_REBOOT_MAGIC2,
+                    LINUX_REBOOT_CMD_RESTART2,
+                    reason.as_ptr(),
+                );
+                eprintln!("reboot(RESTART2, bootloader) returned rc={}", rc);
+            }
+            return ExitCode::FAILURE;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("--reboot-bootloader only supported on Linux");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if probe_only {
+        return match probe_drm_msm_json(&drm_node) {
+            Ok(json) => {
+                println!("{}", json);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{{\"ok\":false,\"error\":\"{}\"}}", e);
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if self_check {
-        let st = ServerState::new(drm_node, mock_gpu, coredump_script, turnip_runner);
+        let st = ServerState::new(
+            drm_node,
+            mock_gpu,
+            coredump_script,
+            turnip_launcher,
+            turnip_runner,
+        );
         println!(
             "pm4-runner v1 ready (mock_gpu={}, as_gen={})",
             st.mock_gpu,
             st.gpu.as_generation()
         );
-        return;
+        return ExitCode::SUCCESS;
     }
 
-    let mut state = ServerState::new(drm_node, mock_gpu, coredump_script, turnip_runner);
-    let listener = TcpListener::bind(&bind_addr).expect("bind NMRP TCP listener");
+    let mut state = ServerState::new(
+        drm_node,
+        mock_gpu,
+        coredump_script,
+        turnip_launcher,
+        turnip_runner,
+    );
+    let listener = match TcpListener::bind(&bind_addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("bind {} failed: {}", bind_addr, e);
+            return ExitCode::FAILURE;
+        }
+    };
     eprintln!(
         "pm4-runner listening on {} (mock_gpu={}, as_gen={})",
         bind_addr,
@@ -872,6 +999,7 @@ fn main() {
     for stream in listener.incoming().flatten() {
         handle_client(stream, &mut state);
     }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -920,6 +1048,7 @@ mod tests {
                 "/dev/dri/nonexistent-renderD999".to_string(),
                 false,
                 "/bin/false".to_string(),
+                "/opt/turnip/run-turnip.sh".to_string(),
                 "/opt/turnip/nonexistent".to_string(),
             );
             let (stream, _) = listener.accept().unwrap();
@@ -955,6 +1084,7 @@ mod tests {
                 "/dev/dri/nonexistent".to_string(),
                 true,
                 "/bin/true".to_string(),
+                "/opt/turnip/run-turnip.sh".to_string(),
                 "/opt/turnip/nonexistent".to_string(),
             );
             let (stream, _) = listener.accept().unwrap();
@@ -993,6 +1123,30 @@ mod tests {
         let (h, p) = send_and_recv(&mut client, RpcMessageType::BoRead, 4, sid, &rd);
         assert_eq!(h.flags & rpc_flags::IS_ERROR, 0);
         assert_eq!(&p, b"ADRENO740_OK");
+
+        // OOB BoWrite & BoRead MUST return InternalError + Fault, NOT UnsupportedOp (#179.2)!
+        let mut wr_oob = Vec::new();
+        wr_oob.extend_from_slice(&bo_id.to_le_bytes());
+        wr_oob.extend_from_slice(&4092u64.to_le_bytes());
+        wr_oob.extend_from_slice(&[0u8; 16]);
+        let (h, p) = send_and_recv(&mut client, RpcMessageType::BoWrite, 41, sid, &wr_oob);
+        assert_ne!(h.flags & rpc_flags::IS_ERROR, 0);
+        assert_eq!(u32::from_le_bytes(p[0..4].try_into().unwrap()), RpcErrorCode::InternalError as u32);
+        assert_eq!(u32::from_le_bytes(p[4..8].try_into().unwrap()), TestResultClass::Fault as u32);
+
+        let mut rd_oob = Vec::new();
+        rd_oob.extend_from_slice(&bo_id.to_le_bytes());
+        rd_oob.extend_from_slice(&4092u64.to_le_bytes());
+        rd_oob.extend_from_slice(&16u32.to_le_bytes());
+        let (h, p) = send_and_recv(&mut client, RpcMessageType::BoRead, 42, sid, &rd_oob);
+        assert_ne!(h.flags & rpc_flags::IS_ERROR, 0);
+        assert_eq!(u32::from_le_bytes(p[0..4].try_into().unwrap()), RpcErrorCode::InternalError as u32);
+        assert_eq!(u32::from_le_bytes(p[4..8].try_into().unwrap()), TestResultClass::Fault as u32);
+
+        // Verify default BusyBox helper paths match #179.2 exactly
+        assert_eq!(DEFAULT_COREDUMP_SCRIPT, "/usr/libexec/capture-devcoredump.sh");
+        assert_eq!(DEFAULT_TURNIP_LAUNCHER, "/opt/turnip/run-turnip.sh");
+        assert_eq!(DEFAULT_TURNIP_RUNNER, "/opt/turnip/bin/turnip-runner");
 
         // Inject hang -> session poisoned + coredump JSON returned
         let (h, p) = send_and_recv(&mut client, RpcMessageType::InjectHangTest, 5, sid, &[]);

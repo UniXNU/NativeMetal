@@ -66,11 +66,113 @@ unsafe impl Send for XnuBo {}
 struct PendingIbBo {
     fence: NmFenceToken,
     handle: u64,
+    iova: u64,
+    size_bytes: u64,
     cpu_token: Option<u32>,
     cpu_ptr: Option<*mut u8>,
 }
 
 unsafe impl Send for PendingIbBo {}
+
+/// Coalescing free-list IOVA allocator preventing VA exhaustion across 1000x/desktop loops (#179.3).
+#[derive(Debug, Clone)]
+struct IovaAllocator {
+    /// Non-overlapping, non-adjacent free intervals: `start_va -> length_bytes`.
+    free_ranges: BTreeMap<u64, u64>,
+}
+
+impl IovaAllocator {
+    fn new(va_start: u64, va_size: u64) -> Result<Self, XnuAdrenoError> {
+        if va_size == 0 || va_start.checked_add(va_size).is_none() {
+            return Err(XnuAdrenoError::VaSpaceExhausted);
+        }
+        let mut free_ranges = BTreeMap::new();
+        free_ranges.insert(va_start, va_size);
+        Ok(Self { free_ranges })
+    }
+
+    fn alloc(&mut self, size: u64, align: u64) -> Result<u64, XnuAdrenoError> {
+        let page = u64::from(ADRENO740_PAGE_BYTES);
+        let a = align.max(page);
+        if size == 0 || !a.is_power_of_two() {
+            return Err(XnuAdrenoError::InvalidArgument("invalid IOVA alloc size/align"));
+        }
+        let aligned_size = size
+            .checked_add(page - 1)
+            .map(|v| (v / page) * page)
+            .ok_or(XnuAdrenoError::VaSpaceExhausted)?;
+
+        let mut chosen: Option<(u64, u64, u64)> = None;
+        for (&start, &len) in &self.free_ranges {
+            let end = start.saturating_add(len);
+            let Some(aligned_start) = start.checked_add(a - 1).map(|v| v & !(a - 1)) else {
+                continue;
+            };
+            let Some(alloc_end) = aligned_start.checked_add(aligned_size) else {
+                continue;
+            };
+            if alloc_end <= end {
+                chosen = Some((start, len, aligned_start));
+                break;
+            }
+        }
+        let (orig_start, orig_len, aligned_start) =
+            chosen.ok_or(XnuAdrenoError::VaSpaceExhausted)?;
+        self.free_ranges.remove(&orig_start);
+        if aligned_start > orig_start {
+            self.free_ranges.insert(orig_start, aligned_start - orig_start);
+        }
+        let alloc_end = aligned_start + aligned_size;
+        let orig_end = orig_start + orig_len;
+        if alloc_end < orig_end {
+            self.free_ranges.insert(alloc_end, orig_end - alloc_end);
+        }
+        Ok(aligned_start)
+    }
+
+    fn free(&mut self, addr: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let mut new_start = addr;
+        let mut new_end = addr.saturating_add(size);
+
+        // Coalesce with immediately preceding free interval if contiguous.
+        if let Some((&prev_start, &prev_len)) = self.free_ranges.range(..=new_start).next_back() {
+            let prev_end = prev_start.saturating_add(prev_len);
+            if prev_end >= new_start {
+                self.free_ranges.remove(&prev_start);
+                new_start = prev_start.min(new_start);
+                new_end = prev_end.max(new_end);
+            }
+        }
+
+        // Coalesce with any immediately following contiguous/overlapping free intervals.
+        loop {
+            let next = self
+                .free_ranges
+                .range(new_start..=new_end)
+                .next()
+                .map(|(&s, &l)| (s, l));
+            let Some((next_start, next_len)) = next else {
+                break;
+            };
+            self.free_ranges.remove(&next_start);
+            new_end = new_end.max(next_start.saturating_add(next_len));
+        }
+
+        self.free_ranges.insert(new_start, new_end - new_start);
+    }
+
+    fn free_bytes(&self) -> u64 {
+        self.free_ranges.values().copied().sum()
+    }
+
+    #[cfg(test)]
+    fn free_interval_count(&self) -> usize {
+        self.free_ranges.len()
+    }
+}
 
 /// Explicit ARM64 cache-line maintenance (64B CTR_EL0.DminLine safe stride).
 #[inline]
@@ -126,8 +228,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     queue_id: u64,
     address_space_generation: u64,
     next_token_id: u64,
-    va_cursor: u64,
-    va_end: u64,
+    iova_alloc: IovaAllocator,
     last_faults: u64,
     last_suspends: u64,
     bos: BTreeMap<u64, XnuBo>,
@@ -150,17 +251,18 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             return Err(XnuAdrenoError::UnsupportedChip(dev_info.chip_id));
         }
 
+        let iova_alloc = IovaAllocator::new(dev_info.va_start, dev_info.va_size)?;
+
         let q_req = NativeAdrenoAbiQueue { queue: 0 };
         let mut q_rep = NativeAdrenoAbiQueueReply::default();
         transport.call_tunnel(method::CREATE_QUEUE, as_bytes(&q_req), as_bytes_mut(&mut q_rep))?;
 
         let mut st = NativeAdrenoAbiStatus::default();
-        transport.call_tunnel(method::GET_STATUS, &[], as_bytes_mut(&mut st))?;
-
-        let va_end = dev_info
-            .va_start
-            .checked_add(dev_info.va_size)
-            .ok_or(XnuAdrenoError::VaSpaceExhausted)?;
+        if let Err(e) = transport.call_tunnel(method::GET_STATUS, &[], as_bytes_mut(&mut st)) {
+            let close_q = NativeAdrenoAbiQueue { queue: q_rep.queue };
+            let _ = transport.call_tunnel(method::CLOSE_QUEUE, as_bytes(&close_q), &mut []);
+            return Err(e);
+        }
 
         Ok(Self {
             transport,
@@ -169,8 +271,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             queue_id: q_rep.queue,
             address_space_generation,
             next_token_id: 1,
-            va_cursor: dev_info.va_start,
-            va_end,
+            iova_alloc,
             last_faults: st.faults,
             last_suspends: st.suspends,
             bos: BTreeMap::new(),
@@ -212,16 +313,41 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     fn alloc_iova(&mut self, size: u64, align: u64) -> Result<u64, XnuAdrenoError> {
-        let a = align.max(u64::from(ADRENO740_PAGE_BYTES));
-        let aligned_cur = (self.va_cursor + (a - 1)) & !(a - 1);
-        let next = aligned_cur
-            .checked_add(size)
-            .ok_or(XnuAdrenoError::VaSpaceExhausted)?;
-        if next > self.va_end {
-            return Err(XnuAdrenoError::VaSpaceExhausted);
+        self.iova_alloc.alloc(size, align)
+    }
+
+    pub fn free_iova_bytes(&self) -> u64 {
+        self.iova_alloc.free_bytes()
+    }
+
+    /// Leak-free rollback helper for mid-call error paths and retirement (#179.3).
+    fn cleanup_raw_bo(
+        &mut self,
+        handle: u64,
+        cpu_token: Option<u32>,
+        cpu_ptr: Option<*mut u8>,
+        iova_range: Option<(u64, u64)>,
+    ) {
+        if let Some(tok) = cpu_token {
+            if let Some(ptr) = cpu_ptr {
+                let _ = self.transport.unmap_cpu_view(tok, ptr);
+            }
+            let unmap_req = NativeAdrenoAbiBoCpuUnmap {
+                handle,
+                token: tok,
+                reserved: 0,
+            };
+            let _ = self
+                .transport
+                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
         }
-        self.va_cursor = next;
-        Ok(aligned_cur)
+        let free_req = NativeAdrenoAbiBoFree { handle };
+        let _ = self
+            .transport
+            .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut []);
+        if let Some((va, sz)) = iova_range {
+            self.iova_alloc.free(va, sz);
+        }
     }
 
     pub fn poll_status(&mut self) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
@@ -330,8 +456,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .bos
             .remove(&token.id)
             .ok_or(XnuAdrenoError::InvalidBoHandle)?;
-        if let (Some(tok), Some(ptr)) = (bo.cpu_token, bo.cpu_ptr) {
-            let _ = self.transport.unmap_cpu_view(tok, ptr);
+        if let Some(tok) = bo.cpu_token {
+            if let Some(ptr) = bo.cpu_ptr {
+                let _ = self.transport.unmap_cpu_view(tok, ptr);
+            }
             let unmap_req = NativeAdrenoAbiBoCpuUnmap {
                 handle: bo.handle,
                 token: tok,
@@ -342,13 +470,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
         }
         let free_req = NativeAdrenoAbiBoFree { handle: bo.handle };
-        self.transport
-            .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut [])?;
+        let free_res = self
+            .transport
+            .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut []);
+        self.iova_alloc.free(bo.iova, bo.size_bytes);
+        free_res?;
         Ok(())
     }
 
     /// Uploads one or more PM4 IB word slices into kernel BOs and submits them via
     /// `NativeAdrenoMethodSubmit` (up to `NativeAdrenoAbiMaxBuffers = 128` IBs/submit).
+    /// On any mid-call error, unwinds all temporary IB BOs, CPU maps, and IOVA ranges (#179.3).
     pub fn submit_ibs(
         &mut self,
         ibs: &[&[u32]],
@@ -371,11 +503,16 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             ..NativeAdrenoAbiSubmit::default()
         };
 
-        let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>)> = Vec::with_capacity(ibs.len());
+        // (handle, cpu_token, cpu_ptr, iova, aligned_sz)
+        let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
+            Vec::with_capacity(ibs.len());
         let coherent = self.owned_is_coherent();
         for (idx, words) in ibs.iter().enumerate() {
             let byte_len = words.len() * 4;
             if byte_len == 0 {
+                for (h, tok, ptr, va, sz) in uploaded {
+                    self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                }
                 return Err(XnuAdrenoError::EmptySubmission);
             }
             let page_sz = u64::from(ADRENO740_PAGE_BYTES);
@@ -386,14 +523,31 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 contiguous: 0,
             };
             let mut alloc_rep = NativeAdrenoAbiBoAllocReply::default();
-            self.transport.call_tunnel(
+            if let Err(e) = self.transport.call_tunnel(
                 method::BO_ALLOC,
                 as_bytes(&alloc_req),
                 as_bytes_mut(&mut alloc_rep),
-            )?;
-            let iova = self.alloc_iova(aligned_sz, page_sz)?;
+            ) {
+                for (h, tok, ptr, va, sz) in uploaded {
+                    self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                }
+                return Err(e);
+            }
+            let handle = alloc_rep.handle;
+
+            let iova = match self.alloc_iova(aligned_sz, page_sz) {
+                Ok(va) => va,
+                Err(e) => {
+                    self.cleanup_raw_bo(handle, None, None, None);
+                    for (h, tok, ptr, va, sz) in uploaded {
+                        self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                    }
+                    return Err(e);
+                }
+            };
+
             let map_req = NativeAdrenoAbiBoMap {
-                handle: alloc_rep.handle,
+                handle,
                 iova,
                 permissions: map_perm::READ,
                 writeback: u32::from(coherent),
@@ -401,22 +555,42 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 reserved: 0,
             };
             let mut map_rep = NativeAdrenoAbiBoMapReply::default();
-            self.transport.call_tunnel(
+            if let Err(e) = self.transport.call_tunnel(
                 method::BO_MAP,
                 as_bytes(&map_req),
                 as_bytes_mut(&mut map_rep),
-            )?;
+            ) {
+                self.cleanup_raw_bo(handle, None, None, Some((iova, aligned_sz)));
+                for (h, tok, ptr, va, sz) in uploaded {
+                    self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                }
+                return Err(e);
+            }
 
-            let cmap_req = NativeAdrenoAbiBoCpuMap {
-                handle: alloc_rep.handle,
-            };
+            let cmap_req = NativeAdrenoAbiBoCpuMap { handle };
             let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
-            self.transport.call_tunnel(
+            if let Err(e) = self.transport.call_tunnel(
                 method::BO_CPU_MAP,
                 as_bytes(&cmap_req),
                 as_bytes_mut(&mut cmap_rep),
-            )?;
-            let (ptr, _) = self.transport.map_cpu_view(cmap_rep.token)?;
+            ) {
+                self.cleanup_raw_bo(handle, None, None, Some((iova, aligned_sz)));
+                for (h, tok, ptr, va, sz) in uploaded {
+                    self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                }
+                return Err(e);
+            }
+
+            let (ptr, _) = match self.transport.map_cpu_view(cmap_rep.token) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.cleanup_raw_bo(handle, Some(cmap_rep.token), None, Some((iova, aligned_sz)));
+                    for (h, tok, ptr, va, sz) in uploaded {
+                        self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                    }
+                    return Err(e);
+                }
+            };
             unsafe {
                 core::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr, byte_len);
             }
@@ -425,16 +599,23 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 self.cpu_clean_count += 1;
             }
             sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
-                handle: alloc_rep.handle,
+                handle,
                 iova: map_rep.iova,
                 bytes: byte_len as u64,
             };
-            uploaded.push((alloc_rep.handle, Some(cmap_rep.token), Some(ptr)));
+            uploaded.push((handle, Some(cmap_rep.token), Some(ptr), iova, aligned_sz));
         }
 
         let mut rep = NativeAdrenoAbiSubmitReply::default();
-        self.transport
-            .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))?;
+        if let Err(e) = self
+            .transport
+            .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+        {
+            for (h, tok, ptr, va, sz) in uploaded {
+                self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+            }
+            return Err(e);
+        }
 
         let fence = NmFenceToken::new(
             BackendKind::XnuAdreno as u32,
@@ -442,10 +623,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.address_space_generation,
             rep.fence,
         );
-        for (handle, cpu_token, cpu_ptr) in uploaded {
+        for (handle, cpu_token, cpu_ptr, iova, size_bytes) in uploaded {
             self.pending_ibs.push_back(PendingIbBo {
                 fence,
                 handle,
+                iova,
+                size_bytes,
                 cpu_token,
                 cpu_ptr,
             });
@@ -495,21 +678,7 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
             let _ = self.free_bo(t);
         }
         while let Some(ib) = self.pending_ibs.pop_front() {
-            if let (Some(tok), Some(ptr)) = (ib.cpu_token, ib.cpu_ptr) {
-                let _ = self.transport.unmap_cpu_view(tok, ptr);
-                let unmap_req = NativeAdrenoAbiBoCpuUnmap {
-                    handle: ib.handle,
-                    token: tok,
-                    reserved: 0,
-                };
-                let _ = self
-                    .transport
-                    .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
-            }
-            let free_req = NativeAdrenoAbiBoFree { handle: ib.handle };
-            let _ = self
-                .transport
-                .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut []);
+            self.cleanup_raw_bo(ib.handle, ib.cpu_token, ib.cpu_ptr, Some((ib.iova, ib.size_bytes)));
         }
         if self.queue_id != 0 {
             let q = NativeAdrenoAbiQueue {
@@ -588,12 +757,21 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     handle: alloc_rep.handle,
                 };
                 let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
-                self.transport.call_tunnel(
+                if let Err(e) = self.transport.call_tunnel(
                     method::BO_CPU_MAP,
                     as_bytes(&cmap_req),
                     as_bytes_mut(&mut cmap_rep),
-                )?;
-                let (ptr, _) = self.transport.map_cpu_view(cmap_rep.token)?;
+                ) {
+                    self.cleanup_raw_bo(alloc_rep.handle, None, None, None);
+                    return Err(e);
+                }
+                let (ptr, _) = match self.transport.map_cpu_view(cmap_rep.token) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.cleanup_raw_bo(alloc_rep.handle, Some(cmap_rep.token), None, None);
+                        return Err(e);
+                    }
+                };
                 let coherent = self.owned_is_coherent();
                 let mode = if coherent {
                     CoherencyMode::OwnedCoherent
@@ -609,7 +787,13 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 (alloc_rep.handle, Some(ptr), Some(cmap_rep.token), false, mode, flags)
             };
 
-        let iova = self.alloc_iova(aligned_sz, align)?;
+        let iova = match self.alloc_iova(aligned_sz, align) {
+            Ok(va) => va,
+            Err(e) => {
+                self.cleanup_raw_bo(handle, cpu_token, cpu_ptr, None);
+                return Err(e);
+            }
+        };
         let writeback = u32::from(!is_imported && self.owned_is_coherent());
         let shareability = if writeback != 0 {
             map_perm::SHARE_INNER
@@ -625,8 +809,13 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             reserved: 0,
         };
         let mut map_rep = NativeAdrenoAbiBoMapReply::default();
-        self.transport
-            .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep))?;
+        if let Err(e) = self
+            .transport
+            .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep))
+        {
+            self.cleanup_raw_bo(handle, cpu_token, cpu_ptr, Some((iova, aligned_sz)));
+            return Err(e);
+        }
 
         let id = self.next_token_id;
         self.next_token_id += 1;
@@ -743,21 +932,12 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         let mut remaining = VecDeque::with_capacity(self.pending_ibs.len());
         while let Some(ib) = self.pending_ibs.pop_front() {
             if ib.fence.is_reached_by(&completed_fence) {
-                if let (Some(tok), Some(ptr)) = (ib.cpu_token, ib.cpu_ptr) {
-                    let _ = self.transport.unmap_cpu_view(tok, ptr);
-                    let unmap_req = NativeAdrenoAbiBoCpuUnmap {
-                        handle: ib.handle,
-                        token: tok,
-                        reserved: 0,
-                    };
-                    let _ = self
-                        .transport
-                        .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
-                }
-                let free_req = NativeAdrenoAbiBoFree { handle: ib.handle };
-                let _ = self
-                    .transport
-                    .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut []);
+                self.cleanup_raw_bo(
+                    ib.handle,
+                    ib.cpu_token,
+                    ib.cpu_ptr,
+                    Some((ib.iova, ib.size_bytes)),
+                );
             } else {
                 remaining.push_back(ib);
             }
@@ -852,5 +1032,125 @@ mod tests {
         backend.free_bo(owned.token).unwrap();
         backend.free_bo(imp.token).unwrap();
         assert_eq!(backend.transport().live_bo_count(), 0);
+        assert_eq!(backend.iova_alloc.free_interval_count(), 1);
+    }
+
+    #[test]
+    fn tunnel_selector_discovery_probes_0_to_256() {
+        use crate::transport::discover_tunnel_selector;
+        // Simulate sandbox admitting only selector 47
+        let mut probed = Vec::new();
+        let found = discover_tunnel_selector(|s| {
+            probed.push(s);
+            if s == 47 { 0 } else { -536_870_201 }
+        });
+        assert_eq!(found, Some(47));
+        assert_eq!(probed.len(), 48);
+
+        // Simulate sandbox denying all 0..256 (triggers 0xC0DE mailbox fallback)
+        let mut count = 0u32;
+        let none = discover_tunnel_selector(|_| {
+            count += 1;
+            -536_870_201
+        });
+        assert_eq!(none, None);
+        assert_eq!(count, 256);
+    }
+
+    #[test]
+    fn iova_reclamation_and_coalescing_survive_1000x_loops_in_tiny_va_window() {
+        // Tiny 64 KiB VA window: bump allocator would fail at iteration 16,
+        // coalescing free-list must survive 1000x BO alloc/free + 1000x IB submit/retire (#179.3).
+        let mut transport = MockXnuTransport::default();
+        transport.va_size_override = Some(64 * 1024);
+        let mut backend = XnuAdrenoBackend::new(transport, 1).unwrap();
+        assert_eq!(backend.free_iova_bytes(), 64 * 1024);
+
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 8192,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 8192,
+            height: 1,
+            stride_bytes: 8192,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let nop = [0x7010_0001u32, 0u32];
+        for _ in 0..1000 {
+            let a = backend.allocate_or_import(&req).unwrap();
+            let b = backend.allocate_or_import(&req).unwrap();
+            let f = backend.submit_ibs(&[&nop], None, 1_000_000).unwrap();
+            assert!(backend.wait(f, 1_000_000).unwrap());
+            let _ = backend.retire(f).unwrap();
+            backend.free_bo(a.token).unwrap();
+            backend.free_bo(b.token).unwrap();
+        }
+        assert_eq!(backend.transport().live_bo_count(), 0);
+        assert_eq!(backend.free_iova_bytes(), 64 * 1024);
+        assert_eq!(backend.iova_alloc.free_interval_count(), 1, "free intervals must fully coalesce");
+    }
+
+    #[test]
+    fn mid_call_error_cleanup_leaks_zero_bos_tokens_or_iova() {
+        let mut transport = MockXnuTransport::default();
+        transport.va_size_override = Some(64 * 1024);
+        let mut backend = XnuAdrenoBackend::new(transport, 1).unwrap();
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 4096,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+
+        // Fail BO_CPU_MAP inside allocate_or_import
+        backend.transport_mut().fail_method = Some(method::BO_CPU_MAP);
+        assert!(backend.allocate_or_import(&req).is_err());
+        assert_eq!(backend.transport().live_bo_count(), 0);
+        assert_eq!(backend.transport().live_cpu_token_count(), 0);
+        assert_eq!(backend.free_iova_bytes(), 64 * 1024);
+
+        // Fail map_cpu_view inside allocate_or_import
+        backend.transport_mut().fail_method = None;
+        backend.transport_mut().fail_map_cpu_view = true;
+        assert!(backend.allocate_or_import(&req).is_err());
+        assert_eq!(backend.transport().live_bo_count(), 0);
+        assert_eq!(backend.transport().live_cpu_token_count(), 0);
+        assert_eq!(backend.free_iova_bytes(), 64 * 1024);
+
+        // Fail BO_MAP inside allocate_or_import
+        backend.transport_mut().fail_map_cpu_view = false;
+        backend.transport_mut().fail_method = Some(method::BO_MAP);
+        assert!(backend.allocate_or_import(&req).is_err());
+        assert_eq!(backend.transport().live_bo_count(), 0);
+        assert_eq!(backend.transport().live_cpu_token_count(), 0);
+        assert_eq!(backend.free_iova_bytes(), 64 * 1024);
+
+        // Fail SUBMIT inside multi-IB submit_ibs -> ALL temporary IB BOs + IOVA must unwind!
+        backend.transport_mut().fail_method = Some(method::SUBMIT);
+        let ib = [0x7010_0001u32, 0u32];
+        assert!(backend.submit_ibs(&[&ib, &ib, &ib], None, 1_000_000).is_err());
+        assert_eq!(backend.transport().live_bo_count(), 0);
+        assert_eq!(backend.transport().live_cpu_token_count(), 0);
+        assert_eq!(backend.free_iova_bytes(), 64 * 1024);
+        assert_eq!(backend.iova_alloc.free_interval_count(), 1);
     }
 }

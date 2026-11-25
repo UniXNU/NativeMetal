@@ -67,6 +67,13 @@ int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes
                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
                              uint32_t height, uint32_t stride_bytes, uint64_t host_import_addr,
                              NmV2ResourceInfo *out_res);
+int32_t nm_v2_resource_create_view(NmV2Device *dev,
+                                   uint64_t parent_id, uint32_t parent_gen,
+                                   uint16_t parent_kind, uint16_t parent_flags,
+                                   uint16_t view_kind, uint64_t byte_offset,
+                                   uint64_t view_size_bytes, uint16_t pixel_format,
+                                   uint32_t width, uint32_t height, uint32_t stride_bytes,
+                                   NmV2ResourceInfo *out_res);
 int32_t nm_v2_resource_destroy(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
                                uint16_t token_kind, uint16_t token_flags);
 int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
@@ -100,6 +107,8 @@ int32_t nm_v2_batch_dispatch_compute(NmV2CommandBatch *batch, uint32_t gx, uint3
                                      const uint64_t *bound_token_ids,
                                      const uint32_t *bound_token_gens,
                                      const uint16_t *bound_token_kinds,
+                                     const uint64_t *bound_offsets,
+                                     const uint32_t *bound_slots,
                                      uint32_t bound_count,
                                      const uint8_t *push_consts,
                                      uint32_t push_const_bytes);
@@ -108,6 +117,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
 
 uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width);
+uint32_t nm_v2_bytes_per_pixel(uint16_t pixel_format);
 uint16_t nm_v2_map_mtl_pixel_format(uint64_t mtl_fmt);
 
 #ifdef __cplusplus

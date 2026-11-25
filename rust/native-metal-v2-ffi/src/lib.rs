@@ -5,6 +5,7 @@
 //! - EVERY `extern "C"` entry point wraps its body in `std::panic::catch_unwind` (never unwinds across C/ObjC).
 //! - ZERO `metal2vulkan`, Vulkan, or Turnip runtime references.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
@@ -15,8 +16,9 @@ use metal_plan::{
     MemoryLimits, ResourceAllocRequest, ResourceRegistry, ACCESS_READ, ACCESS_WRITE,
 };
 use native_metal_schema::{
-    BackendKind, CoherencyMode, ImageLayout, NmFenceToken, NmResourceToken, NmVisibilityContract,
-    PixelFormat, ResourceKind, ADRENO740_CHIP_ID, ADRENO740_GMEM_BYTES,
+    BackendKind, CoherencyMode, ImageLayout, NmFenceToken, NmGpuAddress, NmResourceDescriptor,
+    NmResourceToken, NmVisibilityContract, PixelFormat, ResourceKind, ADRENO740_CHIP_ID,
+    ADRENO740_GMEM_BYTES,
 };
 
 #[cfg(target_os = "macos")]
@@ -115,12 +117,27 @@ pub struct NmV2MemoryStats {
     pub inflight_batches: u32,
 }
 
+const VIEW_TOKEN_TAG: u64 = 1u64 << 62;
+
 struct DeviceInner {
     backend: XnuAdrenoBackend<ActiveTransport>,
     registry: ResourceRegistry,
     lifecycle: BatchLifecycleManager,
     cache: CacheOwnershipTracker,
     next_batch_id: u64,
+    next_view_seq: u64,
+    /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
+    view_to_root: BTreeMap<u64, NmResourceToken>,
+}
+
+impl DeviceInner {
+    fn root_bo_token(&self, tok: NmResourceToken) -> NmResourceToken {
+        self.view_to_root.get(&tok.id).copied().unwrap_or(tok)
+    }
+
+    fn is_view_token(&self, id: u64) -> bool {
+        (id & VIEW_TOKEN_TAG) != 0 || self.view_to_root.contains_key(&id)
+    }
 }
 
 pub struct NmV2Device {
@@ -188,6 +205,8 @@ pub extern "C" fn nm_v2_device_create(
                 lifecycle: BatchLifecycleManager::new(64),
                 cache: CacheOwnershipTracker::default(),
                 next_batch_id: 1,
+                next_view_seq: 1,
+                view_to_root: BTreeMap::new(),
             }),
         });
         unsafe {
@@ -366,6 +385,118 @@ pub extern "C" fn nm_v2_resource_alloc(
     })
 }
 
+/// Creates a zero-copy aliased resource view (e.g. buffer-backed texture or multi-plane
+/// IOSurface plane view) sharing the parent BO's GPU VA + CPU pointer + `metal-plan` leases (#179.4).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_create_view(
+    dev: *mut NmV2Device,
+    parent_id: u64,
+    parent_gen: u32,
+    parent_kind: u16,
+    parent_flags: u16,
+    view_kind: u16,
+    byte_offset: u64,
+    view_size_bytes: u64,
+    pixel_format: u16,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    out_res: *mut NmV2ResourceInfo,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_res.is_null() || parent_id == 0 || view_size_bytes == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let parent_tok = token_from_raw(parent_id, parent_gen, parent_kind, parent_flags);
+        let parent_desc = match g.registry.get_live(parent_tok) {
+            Ok(r) => r.descriptor,
+            Err(_) => return NM_V2_ERR_PLAN,
+        };
+        let Some(end_off) = byte_offset.checked_add(view_size_bytes) else {
+            return NM_V2_ERR_INVALID_ARG;
+        };
+        if end_off > parent_desc.gpu_addr.size_bytes {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let Some(view_va) = parent_desc.gpu_addr.va.checked_add(byte_offset) else {
+            return NM_V2_ERR_INVALID_ARG;
+        };
+        let root_tok = g.root_bo_token(parent_tok);
+        let root_cpu_ptr = g
+            .backend
+            .bo_cpu_ptr(root_tok)
+            .map(|(p, sz)| {
+                let root_va = g
+                    .backend
+                    .bo_descriptor(root_tok)
+                    .map(|d| d.gpu_addr.va)
+                    .unwrap_or(view_va);
+                let total_off = view_va.saturating_sub(root_va) as usize;
+                if total_off.saturating_add(view_size_bytes as usize) <= sz {
+                    unsafe { p.add(total_off).cast::<c_void>() }
+                } else {
+                    core::ptr::null_mut()
+                }
+            })
+            .unwrap_or(core::ptr::null_mut());
+
+        let seq = g.next_view_seq;
+        g.next_view_seq += 1;
+        let view_tok = NmResourceToken {
+            id: VIEW_TOKEN_TAG | seq,
+            generation: parent_desc.token.generation,
+            kind: if view_kind == 0 {
+                ResourceKind::Texture2D as u16
+            } else {
+                view_kind
+            },
+            flags: 0,
+        };
+        let view_align = 1u32 << view_va.trailing_zeros().min(12);
+        let view_desc = NmResourceDescriptor {
+            token: view_tok,
+            gpu_addr: NmGpuAddress {
+                va: view_va,
+                address_space_generation: parent_desc.gpu_addr.address_space_generation,
+                size_bytes: view_size_bytes,
+                align_bytes: view_align,
+                flags: 0,
+            },
+            visibility: parent_desc.visibility,
+            layout: ImageLayout::Linear as u16,
+            pixel_format,
+            width,
+            height,
+            stride_bytes,
+        };
+        if g.registry
+            .register_resource(view_desc, Some(parent_tok), None)
+            .is_err()
+        {
+            return NM_V2_ERR_PLAN;
+        }
+        g.view_to_root.insert(view_tok.id, root_tok);
+        unsafe {
+            *out_res = NmV2ResourceInfo {
+                token_id: view_tok.id,
+                token_generation: view_tok.generation,
+                token_kind: view_tok.kind,
+                token_flags: view_tok.flags,
+                gpu_va: view_desc.gpu_addr.va,
+                size_bytes: view_desc.gpu_addr.size_bytes,
+                cpu_ptr: root_cpu_ptr,
+                coherency_mode: view_desc.visibility.coherency_mode,
+                stride_bytes: view_desc.stride_bytes,
+            };
+        }
+        NM_V2_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_resource_destroy(
     dev: *mut NmV2Device,
@@ -383,10 +514,16 @@ pub extern "C" fn nm_v2_resource_destroy(
             return NM_V2_ERR_FAULT;
         };
         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+        let is_view = g.is_view_token(token_id);
         match g.registry.request_destroy(tok) {
             Ok(true) => {
-                // Zero active GPU leases -> immediately safe to free backing BO!
-                let _ = g.backend.free_bo(tok);
+                // Zero active GPU leases -> immediately safe to retire!
+                // Views never free the parent's kernel BO.
+                if is_view {
+                    g.view_to_root.remove(&token_id);
+                } else {
+                    let _ = g.backend.free_bo(tok);
+                }
                 NM_V2_OK
             }
             Ok(false) => NM_V2_OK, // Deferred until GPU completion retires its fence!
@@ -412,7 +549,11 @@ pub extern "C" fn nm_v2_resource_mark_cpu_written(
             return NM_V2_ERR_FAULT;
         };
         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+        let root_tok = g.root_bo_token(tok);
         g.cache.mark_cpu_written(tok);
+        if root_tok != tok {
+            g.cache.mark_cpu_written(root_tok);
+        }
         NM_V2_OK
     })
 }
@@ -439,7 +580,8 @@ pub extern "C" fn nm_v2_resource_prepare_cpu_read(
             Err(_) => return NM_V2_ERR_PLAN,
         };
         if g.cache.prepare_for_cpu_read(&desc) == CacheAction::MakeCpuVisible(tok) {
-            if g.backend.make_cpu_visible(tok).is_err() {
+            let root_tok = g.root_bo_token(tok);
+            if g.backend.make_cpu_visible(root_tok).is_err() {
                 return NM_V2_ERR_BACKEND;
             }
         }
@@ -628,6 +770,8 @@ pub extern "C" fn nm_v2_batch_dispatch_compute(
     bound_token_ids: *const u64,
     bound_token_gens: *const u32,
     bound_token_kinds: *const u16,
+    bound_offsets: *const u64,
+    bound_slots: *const u32,
     bound_count: u32,
     push_consts: *const u8,
     push_const_bytes: u32,
@@ -640,17 +784,36 @@ pub extern "C" fn nm_v2_batch_dispatch_compute(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let mut bound = Vec::new();
-        if bound_count > 0 && !bound_token_ids.is_null() && !bound_token_gens.is_null() && !bound_token_kinds.is_null() {
+        let mut ordered: Vec<(u32, NmResourceToken, u64)> = Vec::new();
+        if bound_count > 0
+            && !bound_token_ids.is_null()
+            && !bound_token_gens.is_null()
+            && !bound_token_kinds.is_null()
+        {
             for i in 0..bound_count as usize {
                 let id = unsafe { *bound_token_ids.add(i) };
                 let generation = unsafe { *bound_token_gens.add(i) };
                 let kind = unsafe { *bound_token_kinds.add(i) };
+                let offset = if !bound_offsets.is_null() {
+                    unsafe { *bound_offsets.add(i) }
+                } else {
+                    0
+                };
+                let slot = if !bound_slots.is_null() {
+                    unsafe { *bound_slots.add(i) }
+                } else {
+                    i as u32
+                };
                 if id != 0 {
-                    bound.push((token_from_raw(id, generation, kind, 0), ACCESS_READ | ACCESS_WRITE));
+                    ordered.push((slot, token_from_raw(id, generation, kind, 0), offset));
                 }
             }
         }
+        ordered.sort_by_key(|&(slot, _, _)| slot);
+        let bound: Vec<(NmResourceToken, u32)> = ordered
+            .iter()
+            .map(|&(_, tok, _)| (tok, ACCESS_READ | ACCESS_WRITE))
+            .collect();
         let pc = if push_const_bytes > 0 && !push_consts.is_null() {
             unsafe { core::slice::from_raw_parts(push_consts, push_const_bytes as usize).to_vec() }
         } else {
@@ -704,7 +867,8 @@ pub extern "C" fn nm_v2_batch_commit(
         // Perform explicit cache cleans BEFORE submit ONLY for resources whose contract requires it.
         for action in &frozen.required_cache_actions {
             if let CacheAction::MakeGpuVisible(tok) = *action {
-                if g.backend.make_gpu_visible(tok).is_err() {
+                let root_tok = g.root_bo_token(tok);
+                if g.backend.make_gpu_visible(root_tok).is_err() {
                     return NM_V2_ERR_BACKEND;
                 }
             }
@@ -825,31 +989,141 @@ pub extern "C" fn nm_v2_wait_fence(
             return NM_V2_OK;
         }
         let d = unsafe { &*dev };
-        let Ok(mut g) = d.inner.lock() else {
-            return NM_V2_ERR_FAULT;
-        };
-        let fence = NmFenceToken::new(
-            BackendKind::XnuAdreno as u32,
-            g.backend.queue_id() as u32,
-            g.backend.address_space_generation(),
-            fence_value,
-        );
-        if g.backend.wait(fence, timeout_ns).is_err() {
-            return NM_V2_ERR_FAULT;
+
+        // On macOS Tunnel mode, sleep inside kernel WAIT_FENCE WITHOUT holding `d.inner`
+        // so background completion threads never starve main-thread alloc/commit calls (#179.4).
+        #[cfg(target_os = "macos")]
+        {
+            let wait_info = {
+                let Ok(g) = d.inner.lock() else {
+                    return NM_V2_ERR_FAULT;
+                };
+                (
+                    g.backend.transport().wait_fence_handle(),
+                    g.backend.queue_id() as u32,
+                    g.backend.address_space_generation(),
+                )
+            };
+            let (tunnel_handle, queue_id, as_gen) = wait_info;
+            if let Some((connect, selector)) = tunnel_handle {
+                if backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
+                    connect,
+                    selector,
+                    fence_value,
+                    timeout_ns,
+                )
+                .is_err()
+                {
+                    return NM_V2_ERR_FAULT;
+                }
+                let Ok(mut g) = d.inner.lock() else {
+                    return NM_V2_ERR_FAULT;
+                };
+                if g.backend.poll_status().is_err() {
+                    return NM_V2_ERR_FAULT;
+                }
+                let fence = NmFenceToken::new(
+                    BackendKind::XnuAdreno as u32,
+                    queue_id,
+                    as_gen,
+                    fence_value,
+                );
+                let _ = g.backend.retire(fence);
+                let retired_tokens = {
+                    let DeviceInner {
+                        ref mut registry,
+                        ref mut lifecycle,
+                        ..
+                    } = *g;
+                    lifecycle.on_gpu_completion(registry, fence)
+                };
+                for tok in retired_tokens {
+                    if g.is_view_token(tok.id) {
+                        g.view_to_root.remove(&tok.id);
+                    } else {
+                        let _ = g.backend.free_bo(tok);
+                    }
+                }
+                return NM_V2_OK;
+            }
+            // Mailbox fallback: poll in short 2ms slices releasing `d.inner` between slices.
+            let start = std::time::Instant::now();
+            let deadline = std::time::Duration::from_nanos(timeout_ns);
+            loop {
+                let Ok(mut g) = d.inner.lock() else {
+                    return NM_V2_ERR_FAULT;
+                };
+                let fence = NmFenceToken::new(
+                    BackendKind::XnuAdreno as u32,
+                    g.backend.queue_id() as u32,
+                    g.backend.address_space_generation(),
+                    fence_value,
+                );
+                let slice_ns = timeout_ns.min(2_000_000);
+                match g.backend.wait(fence, slice_ns) {
+                    Ok(_) => {
+                        let _ = g.backend.retire(fence);
+                        let retired_tokens = {
+                            let DeviceInner {
+                                ref mut registry,
+                                ref mut lifecycle,
+                                ..
+                            } = *g;
+                            lifecycle.on_gpu_completion(registry, fence)
+                        };
+                        for tok in retired_tokens {
+                            if g.is_view_token(tok.id) {
+                                g.view_to_root.remove(&tok.id);
+                            } else {
+                                let _ = g.backend.free_bo(tok);
+                            }
+                        }
+                        return NM_V2_OK;
+                    }
+                    Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
+                        if status == -536_870_186 && start.elapsed() < deadline =>
+                    {
+                        // kIOReturnTimeout: drop lock and yield briefly so main thread proceeds.
+                        drop(g);
+                        std::thread::sleep(std::time::Duration::from_micros(500));
+                    }
+                    Err(_) => return NM_V2_ERR_FAULT,
+                }
+            }
         }
-        let _ = g.backend.retire(fence);
-        let retired_tokens = {
-            let DeviceInner {
-                ref mut registry,
-                ref mut lifecycle,
-                ..
-            } = *g;
-            lifecycle.on_gpu_completion(registry, fence)
-        };
-        for tok in retired_tokens {
-            let _ = g.backend.free_bo(tok);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let Ok(mut g) = d.inner.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            let fence = NmFenceToken::new(
+                BackendKind::XnuAdreno as u32,
+                g.backend.queue_id() as u32,
+                g.backend.address_space_generation(),
+                fence_value,
+            );
+            if g.backend.wait(fence, timeout_ns).is_err() {
+                return NM_V2_ERR_FAULT;
+            }
+            let _ = g.backend.retire(fence);
+            let retired_tokens = {
+                let DeviceInner {
+                    ref mut registry,
+                    ref mut lifecycle,
+                    ..
+                } = *g;
+                lifecycle.on_gpu_completion(registry, fence)
+            };
+            for tok in retired_tokens {
+                if g.is_view_token(tok.id) {
+                    g.view_to_root.remove(&tok.id);
+                } else {
+                    let _ = g.backend.free_bo(tok);
+                }
+            }
+            NM_V2_OK
         }
-        NM_V2_OK
     })
 }
 
@@ -864,6 +1138,12 @@ pub extern "C" fn nm_v2_required_linear_bytes_per_row(
     let raw = width.max(1).saturating_mul(bpp);
     let rem = raw % align;
     if rem == 0 { raw } else { raw.saturating_add(align - rem) }
+}
+
+/// Exact bytes per pixel for a schema `PixelFormat` code (`0` if unsupported/unknown).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_bytes_per_pixel(pixel_format: u16) -> u32 {
+    metal_plan::bytes_per_pixel(pixel_format)
 }
 
 /// Maps Apple `MTLPixelFormat` numeric code -> `PixelFormat` schema code.
@@ -960,11 +1240,94 @@ mod tests {
         assert_eq!(stats.active_resources, 0);
         assert_eq!(stats.retired_count, 1);
 
-        // Linear row alignment SPI checks:
-        // BGRA8 (80): 256B align; RGBA16F (115): 512B align; RG8 (30) w=128: 256B!
+        // Linear row alignment SPI & bytes-per-pixel checks:
+        // BGRA8 (80): 4 bpp, 256B align; RGBA16F (115): 8 bpp, 512B align; RG8 (30): 2 bpp, w=128 -> 256B!
+        assert_eq!(nm_v2_bytes_per_pixel(nm_v2_map_mtl_pixel_format(80)), 4);
+        assert_eq!(nm_v2_bytes_per_pixel(nm_v2_map_mtl_pixel_format(115)), 8);
+        assert_eq!(nm_v2_bytes_per_pixel(nm_v2_map_mtl_pixel_format(30)), 2);
         assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(80), 64), 256);
         assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(115), 64), 512);
         assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(30), 128), 256);
+
+        // Aliased buffer-backed texture view (#179.4): exact VA + CPU ptr offset, zero extra BO!
+        let mut parent_buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                65536,
+                4096,
+                PixelFormat::None as u16,
+                65536,
+                1,
+                65536,
+                0,
+                &mut parent_buf,
+            ),
+            NM_V2_OK
+        );
+        let mut view_tex = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                parent_buf.token_id,
+                parent_buf.token_generation,
+                parent_buf.token_kind,
+                parent_buf.token_flags,
+                ResourceKind::Texture2D as u16,
+                256,
+                16384,
+                PixelFormat::Bgra8Unorm as u16,
+                64,
+                64,
+                256,
+                &mut view_tex,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(view_tex.gpu_va, parent_buf.gpu_va + 256);
+        assert_eq!(view_tex.cpu_ptr as usize, (parent_buf.cpu_ptr as usize) + 256);
+        // OOB view must fail cleanly
+        let mut bad_view = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                parent_buf.token_id,
+                parent_buf.token_generation,
+                parent_buf.token_kind,
+                parent_buf.token_flags,
+                ResourceKind::Texture2D as u16,
+                60000,
+                16384,
+                PixelFormat::Bgra8Unorm as u16,
+                64,
+                64,
+                256,
+                &mut bad_view,
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+        // Destroy view first (parent must remain alive and accessible), then destroy parent!
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                view_tex.token_id,
+                view_tex.token_generation,
+                view_tex.token_kind,
+                view_tex.token_flags,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                parent_buf.token_id,
+                parent_buf.token_generation,
+                parent_buf.token_kind,
+                parent_buf.token_flags,
+            ),
+            NM_V2_OK
+        );
 
         nm_v2_device_destroy(dev);
     }
