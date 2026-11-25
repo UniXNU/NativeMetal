@@ -1,0 +1,14 @@
+[package]
+name = "native-metal-v2-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Coarse-grained C FFI staticlib bridging ObjC++ NativeAdrenoMetalV2 to Rust metal-plan + backend-xnu-adreno + C++ pm4-a740/compiler-shim"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+native-metal-schema = { path = "../../schema/rust" }
+metal-plan = { path = "../metal-plan" }
+backend-xnu-adreno = { path = "../backend-xnu-adreno" }

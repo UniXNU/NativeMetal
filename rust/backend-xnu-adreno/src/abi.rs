@@ -1,0 +1,350 @@
+//! Exact `#[repr(C)]` Rust bindings for UniXNU `NativeAdrenoABI.h` v2 and `NativeGOPWire.h` v1.
+//! Every struct size is checked at compile time against the kernel headers' `static_assert`s.
+
+use core::mem::size_of;
+
+pub const NATIVE_ADRENO_ABI_VERSION: u32 = 2;
+pub const NATIVE_ADRENO_ABI_MAX_BUFFERS: usize = 128;
+pub const NATIVE_ADRENO_ABI_METADATA_BYTES: usize = 64;
+pub const NATIVE_ADRENO_NOTE_WORDS: usize = 30;
+
+pub const NATIVE_ADRENO_PLUGIN_OPEN_TYPE: u32 = 0x4147; // 'AG'
+pub const NATIVE_ADRENO_HANDOFF_OPEN_TYPE: u32 = 0x4148; // 'AH'
+pub const NATIVE_ADRENO_TUNNEL_MAGIC: u32 = 0x4E54_4E4C; // 'NTNL'
+pub const NATIVE_ADRENO_HANDOFF_BASE: u32 = 0x7000;
+pub const NATIVE_ADRENO_SCANOUT_TYPE: u32 = 0x5343; // 'SC'
+
+pub mod method {
+    pub const QUERY: u32 = 1;
+    pub const BO_ALLOC: u32 = 2;
+    pub const BO_MAP: u32 = 3;
+    pub const BO_FREE: u32 = 4;
+    pub const SUBMIT: u32 = 5;
+    pub const WAIT_FENCE: u32 = 6;
+    pub const GET_TIMESTAMP: u32 = 7;
+    pub const GET_STATUS: u32 = 8;
+    pub const SET_METADATA: u32 = 9;
+    pub const GET_METADATA: u32 = 10;
+    pub const CREATE_QUEUE: u32 = 11;
+    pub const CLOSE_QUEUE: u32 = 12;
+    pub const BO_CPU_MAP: u32 = 13;
+    pub const BO_CPU_UNMAP: u32 = 14;
+    pub const GET_DEVICE_INFO: u32 = 15;
+    pub const BO_IMPORT: u32 = 16;
+    pub const SET_PRIORITY: u32 = 17;
+    pub const NOTE: u32 = 18;
+}
+
+pub mod params_flags {
+    pub const HOST_IMPORT: u32 = 1;
+    pub const OWNED_COHERENT: u32 = 2;
+    pub const MEMORY_PRESSURE: u32 = 4;
+}
+
+pub mod device_flags {
+    pub const CLIENT_IOVA: u32 = 1;
+    pub const CACHED_COHERENT: u32 = 2;
+}
+
+pub mod map_perm {
+    pub const READ: u32 = 1 << 0;
+    pub const WRITE: u32 = 1 << 1;
+    pub const SHARE_OUTER: u32 = 2;
+    pub const SHARE_INNER: u32 = 3;
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiParams {
+    pub abi_version: u32,
+    pub input_bits: u32,
+    pub output_bits: u32,
+    pub flags: u32,
+    pub max_bo_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiBoAlloc {
+    pub bytes: u64,
+    pub align_log2: u32,
+    pub contiguous: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiBoAllocReply {
+    pub handle: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiBoImport {
+    pub address: u64,
+    pub bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiBoMap {
+    pub handle: u64,
+    pub iova: u64,
+    pub permissions: u32,
+    pub writeback: u32,
+    pub shareability: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiBoMapReply {
+    pub iova: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiBoFree {
+    pub handle: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiSubmitBuffer {
+    pub handle: u64,
+    pub iova: u64,
+    pub bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiSubmit {
+    pub buffer_count: u32,
+    pub reserved: u32,
+    pub queue: u64,
+    pub wait_fence: u64,
+    pub wait_timeout_ns: u64,
+    pub buffers: [NativeAdrenoAbiSubmitBuffer; NATIVE_ADRENO_ABI_MAX_BUFFERS],
+}
+
+impl Default for NativeAdrenoAbiSubmit {
+    fn default() -> Self {
+        Self {
+            buffer_count: 0,
+            reserved: 0,
+            queue: 0,
+            wait_fence: 0,
+            wait_timeout_ns: 0,
+            buffers: [NativeAdrenoAbiSubmitBuffer::default(); NATIVE_ADRENO_ABI_MAX_BUFFERS],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiMetadata {
+    pub handle: u64,
+    pub bytes: u32,
+    pub reserved: u32,
+    pub text: [u8; NATIVE_ADRENO_ABI_METADATA_BYTES],
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiSubmitReply {
+    pub fence: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiWaitFence {
+    pub fence: u64,
+    pub timeout_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiTimestamp {
+    pub ticks: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiBoCpuMap {
+    pub handle: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiBoCpuMapReply {
+    pub token: u32,
+    pub reserved: u32,
+    pub bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiBoCpuUnmap {
+    pub handle: u64,
+    pub token: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiPriority {
+    pub foreground: u32,
+    pub background: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiNote {
+    pub kind: u32,
+    pub count: u32,
+    pub words: [u32; NATIVE_ADRENO_NOTE_WORDS],
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiQueue {
+    pub queue: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiQueueReply {
+    pub queue: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiStatus {
+    pub faults: u64,
+    pub suspends: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiDeviceInfo {
+    pub chip_id: u32,
+    pub gmem_bytes: u32,
+    pub gmem_base: u64,
+    pub uche_trap_base: u64,
+    pub va_start: u64,
+    pub va_size: u64,
+    pub highest_bank_bit: u32,
+    pub ubwc_swizzle: u32,
+    pub macrotile_mode: u32,
+    pub ubwc_version: u32,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+// ---- NativeGOPWire.h v1 ----
+pub const NGP_VERSION: u32 = 1;
+pub const NGP_BGRX8888: u32 = 1;
+pub const NGP_RGBA16F_LINEAR: u32 = 2;
+pub const NGP_RGBA16F_ENCODED: u32 = 3;
+
+pub const NGP_METHOD_MODE: u32 = 0;
+pub const NGP_METHOD_PRESENT: u32 = 1;
+pub const NGP_METHOD_WAIT_SWAP: u32 = 2;
+pub const NGP_METHOD_COMPLETE_SWAP: u32 = 3;
+pub const NGP_MEMORY_SCANOUT_RW: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NgpMode {
+    pub version: u32,
+    pub format: u32,
+    pub width: u64,
+    pub height: u64,
+    pub stride: u64,
+    pub bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NgpPresent {
+    pub address: u64,
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NgpTransfer {
+    pub sequence: u64,
+    pub bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NgpWait {
+    pub timeout_ms: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NgpSwap {
+    pub sequence: u64,
+    pub address: u64,
+    pub bytes: u64,
+    pub stride: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NgpComplete {
+    pub sequence: u64,
+    pub status: u32,
+    pub reserved: u32,
+}
+
+// Compile-time size proofs matching NativeAdrenoABI.h:166-181 and NativeGOPWire.h:18-19!
+const _: () = {
+    assert!(size_of::<NativeAdrenoAbiDeviceInfo>() == 64);
+    assert!(size_of::<NativeAdrenoAbiParams>() == 24);
+    assert!(size_of::<NativeAdrenoAbiBoAlloc>() == 16);
+    assert!(size_of::<NativeAdrenoAbiBoAllocReply>() == 8);
+    assert!(size_of::<NativeAdrenoAbiBoMap>() == 32);
+    assert!(size_of::<NativeAdrenoAbiBoMapReply>() == 8);
+    assert!(size_of::<NativeAdrenoAbiBoFree>() == 8);
+    assert!(size_of::<NativeAdrenoAbiBoImport>() == 16);
+    assert!(size_of::<NativeAdrenoAbiSubmitBuffer>() == 24);
+    assert!(size_of::<NativeAdrenoAbiSubmit>() == 32 + 24 * NATIVE_ADRENO_ABI_MAX_BUFFERS);
+    assert!(size_of::<NativeAdrenoAbiBoCpuMap>() == 8);
+    assert!(size_of::<NativeAdrenoAbiBoCpuMapReply>() == 16);
+    assert!(size_of::<NativeAdrenoAbiBoCpuUnmap>() == 16);
+    assert!(size_of::<NativeAdrenoAbiQueue>() == 8);
+    assert!(size_of::<NativeAdrenoAbiQueueReply>() == 8);
+    assert!(size_of::<NativeAdrenoAbiMetadata>() == 80);
+    assert!(size_of::<NativeAdrenoAbiWaitFence>() == 16);
+    assert!(size_of::<NativeAdrenoAbiTimestamp>() == 8);
+    assert!(size_of::<NativeAdrenoAbiStatus>() == 16);
+    assert!(size_of::<NativeAdrenoAbiPriority>() == 8);
+    assert!(size_of::<NativeAdrenoAbiNote>() == 128);
+    assert!(size_of::<NgpWait>() == 8);
+    assert!(size_of::<NgpSwap>() == 48);
+    assert!(size_of::<NgpComplete>() == 16);
+    assert!(size_of::<NgpMode>() == 40);
+    assert!(size_of::<NgpPresent>() == 32);
+    assert!(size_of::<NgpTransfer>() == 16);
+};
+
+#[inline]
+pub fn as_bytes<T>(val: &T) -> &[u8] {
+    unsafe { core::slice::from_raw_parts((val as *const T).cast::<u8>(), size_of::<T>()) }
+}
+
+#[inline]
+pub fn as_bytes_mut<T>(val: &mut T) -> &mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut((val as *mut T).cast::<u8>(), size_of::<T>()) }
+}

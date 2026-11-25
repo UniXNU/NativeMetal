@@ -11,4 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 native-metal-schema = { path = "../../schema/rust" }
+metal-plan = { path = "../metal-plan" }
 backend-linux-msm = { path = "../backend-linux-msm" }

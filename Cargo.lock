@@ -38,9 +38,19 @@ name = "native-metal-schema"
 version = "0.1.0"
 
 [[package]]
+name = "native-metal-v2-ffi"
+version = "0.1.0"
+dependencies = [
+ "backend-xnu-adreno",
+ "metal-plan",
+ "native-metal-schema",
+]
+
+[[package]]
 name = "runner-tablet"
 version = "0.1.0"
 dependencies = [
  "backend-linux-msm",
+ "metal-plan",
  "native-metal-schema",
 ]
