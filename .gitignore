@@ -1,0 +1,15 @@
+# Build artifacts
+/target/
+/rust/target/
+/build/
+/cpp/build/
+/cpp/*/build/
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+__pycache__/
+*.pyc
+.DS_Store
+*.tmp
