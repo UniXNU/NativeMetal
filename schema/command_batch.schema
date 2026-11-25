@@ -1,0 +1,174 @@
+{
+  "schema": "nativemetal-contract/v1",
+  "name": "command_batch",
+  "abi_major": 1,
+  "abi_minor": 0,
+  "endianness": "little",
+  "contract_ref": "Contract 2 (Versioned Zero-Raw-Pointer CommandBatch ABI) & Contract 3 (IbWriter SegmentedBatch)",
+  "constants": {
+    "NM_COMMAND_BATCH_MAGIC": "0x4e4d4342",
+    "NM_COMMAND_BATCH_ABI_MAJOR": 1,
+    "NM_COMMAND_BATCH_ABI_MINOR": 0,
+    "NM_COMMAND_BATCH_MAX_BYTES": 67108864,
+    "NM_COMMAND_BATCH_MAX_COMMANDS": 65536,
+    "NM_COMMAND_BATCH_MAX_RESOURCES": 16384,
+    "NM_COMMAND_BATCH_MAX_RELOCS": 65536,
+    "NM_COMMAND_BATCH_MAX_FENCES": 4096,
+    "NM_MAX_IB_SEGMENTS_PER_SUBMIT": 128
+  },
+  "invariants": [
+    "All internal tables (commands, resources, relocs, fences, payload) use u32 byte offsets relative to byte 0 of the batch; ZERO raw pointers cross the Rust -> C++ boundary.",
+    "Every table offset/length and count*elem_size is validated with overflow-safe arithmetic against total_bytes.",
+    "All resource descriptors in a batch MUST carry address_space_generation == header.address_space_generation.",
+    "C++ PM4 emitter consumes CommandBatch strictly read-only and owns zero GPU resources.",
+    "Checksum is IEEE CRC32 over [0..total_bytes) with the 4-byte checksum field zeroed.",
+    "IbWriter splits only at legal pass boundaries (pass_id == 0); an over-budget pass with pass_id != 0 returns NM_EMIT_ERR_UNSPLITTABLE_PASS rather than silently degrading."
+  ],
+  "enums": {
+    "NmCommandOpcode": {
+      "repr": "u16",
+      "values": {
+        "NOP": 0,
+        "BEGIN_PASS": 1,
+        "END_PASS": 2,
+        "BIND_COMPUTE_PIPELINE": 10,
+        "DISPATCH_COMPUTE": 11,
+        "DISPATCH_COMPUTE_INDIRECT": 12,
+        "BLIT_FILL_BUFFER": 20,
+        "BLIT_COPY_BUFFER": 21,
+        "BLIT_COPY_BUFFER_TO_TEXTURE": 22,
+        "BLIT_COPY_TEXTURE_TO_BUFFER": 23,
+        "BLIT_COPY_TEXTURE": 24,
+        "BLIT_CLEAR_TEXTURE": 25,
+        "BARRIER": 30,
+        "WRITE_TIMESTAMP": 31,
+        "WAIT_FENCE": 32,
+        "SIGNAL_FENCE": 33,
+        "DRAW_PRIMITIVES": 40,
+        "DRAW_INDEXED_PRIMITIVES": 41,
+        "PRESENT_SCANOUT": 50
+      }
+    },
+    "NmCommandFlags": {
+      "repr": "u16",
+      "bitflags": {
+        "IN_UNSPLITTABLE_PASS": 1,
+        "SAFE_SPLIT_POINT": 2,
+        "REQUIRES_CACHE_FLUSH": 4,
+        "REQUIRES_CACHE_INVALIDATE": 8
+      }
+    },
+    "NmBatchFlags": {
+      "repr": "u32",
+      "bitflags": {
+        "RELEASE_NO_SAMPLING": 1,
+        "DIAG_TRACE_ENABLED": 2,
+        "ALLOW_GMEM_BINNING": 4,
+        "ALLOW_UBWC": 8
+      }
+    },
+    "NmIbSegmentFlags": {
+      "repr": "u32",
+      "bitflags": {
+        "REQUIRES_STATE_RESTORE": 1,
+        "HAS_PRE_BARRIER": 2,
+        "HAS_POST_BARRIER": 4,
+        "CONTAINS_COMPUTE": 8,
+        "CONTAINS_BLIT": 16,
+        "CONTAINS_RENDER_PASS": 32
+      }
+    },
+    "NmEmitStatus": {
+      "repr": "i32",
+      "values": {
+        "OK": 0,
+        "INVALID_ARGUMENT": -1,
+        "INVALID_MAGIC": -2,
+        "UNSUPPORTED_ABI_VERSION": -3,
+        "BOUNDS_OVERFLOW": -4,
+        "CHECKSUM_MISMATCH": -5,
+        "ADDRESS_SPACE_GENERATION_MISMATCH": -6,
+        "UNSPLITTABLE_PASS": -7,
+        "SEGMENT_LIMIT_EXCEEDED": -8,
+        "INVALID_COMMAND_OPCODE": -9,
+        "INVALID_ALIGNMENT": -10,
+        "OUT_OF_CAPACITY": -11,
+        "UNSUPPORTED_FEATURE": -12
+      }
+    }
+  },
+  "structs": {
+    "NmCommandBatchHeader": {
+      "size": 112,
+      "align": 8,
+      "fields": [
+        {"name": "magic", "type": "u32", "offset": 0},
+        {"name": "abi_major", "type": "u16", "offset": 4},
+        {"name": "abi_minor", "type": "u16", "offset": 6},
+        {"name": "total_bytes", "type": "u32", "offset": 8},
+        {"name": "header_bytes", "type": "u32", "offset": 12},
+        {"name": "feature_bits", "type": "u64", "offset": 16},
+        {"name": "backend_kind", "type": "u32", "offset": 24},
+        {"name": "flags", "type": "u32", "offset": 28},
+        {"name": "address_space_generation", "type": "u64", "offset": 32},
+        {"name": "batch_id", "type": "u64", "offset": 40},
+        {"name": "command_count", "type": "u32", "offset": 48},
+        {"name": "resource_count", "type": "u32", "offset": 52},
+        {"name": "reloc_count", "type": "u32", "offset": 56},
+        {"name": "fence_count", "type": "u32", "offset": 60},
+        {"name": "commands_offset", "type": "u32", "offset": 64},
+        {"name": "commands_bytes", "type": "u32", "offset": 68},
+        {"name": "resources_offset", "type": "u32", "offset": 72},
+        {"name": "resources_bytes", "type": "u32", "offset": 76},
+        {"name": "relocs_offset", "type": "u32", "offset": 80},
+        {"name": "relocs_bytes", "type": "u32", "offset": 84},
+        {"name": "fences_offset", "type": "u32", "offset": 88},
+        {"name": "fences_bytes", "type": "u32", "offset": 92},
+        {"name": "payload_offset", "type": "u32", "offset": 96},
+        {"name": "payload_bytes", "type": "u32", "offset": 100},
+        {"name": "checksum", "type": "u32", "offset": 104},
+        {"name": "reserved", "type": "u32", "offset": 108}
+      ]
+    },
+    "NmCommandRecord": {
+      "size": 64,
+      "align": 8,
+      "fields": [
+        {"name": "opcode", "type": "u16", "offset": 0},
+        {"name": "flags", "type": "u16", "offset": 2},
+        {"name": "pass_id", "type": "u32", "offset": 4},
+        {"name": "resource_start", "type": "u32", "offset": 8},
+        {"name": "resource_count", "type": "u32", "offset": 12},
+        {"name": "payload_offset", "type": "u32", "offset": 16},
+        {"name": "payload_bytes", "type": "u32", "offset": 20},
+        {"name": "inline_args", "type": "[u64; 5]", "offset": 24}
+      ]
+    },
+    "NmRelocEntry": {
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {"name": "command_index", "type": "u32", "offset": 0},
+        {"name": "resource_index", "type": "u32", "offset": 4},
+        {"name": "offset_in_resource", "type": "u64", "offset": 8},
+        {"name": "expected_va", "type": "u64", "offset": 16},
+        {"name": "access_flags", "type": "u32", "offset": 24},
+        {"name": "reserved", "type": "u32", "offset": 28}
+      ]
+    },
+    "NmIbSegmentDesc": {
+      "size": 32,
+      "align": 4,
+      "fields": [
+        {"name": "ib_index", "type": "u32", "offset": 0},
+        {"name": "word_offset", "type": "u32", "offset": 4},
+        {"name": "word_count", "type": "u32", "offset": 8},
+        {"name": "bo_ref_start", "type": "u32", "offset": 12},
+        {"name": "bo_ref_count", "type": "u32", "offset": 16},
+        {"name": "reloc_start", "type": "u32", "offset": 20},
+        {"name": "reloc_count", "type": "u32", "offset": 24},
+        {"name": "flags", "type": "u32", "offset": 28}
+      ]
+    }
+  }
+}

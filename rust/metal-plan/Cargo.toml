@@ -1,0 +1,9 @@
+[package]
+name = "metal-plan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure platform-agnostic Metal execution planner for Adreno 740 (zero OS/Mesa/ObjC/C++ deps)"
+
+[dependencies]
+native-metal-schema = { path = "../../schema/rust" }

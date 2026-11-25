@@ -1,0 +1,10 @@
+[package]
+name = "backend-linux-msm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Linux /dev/dri/renderD128 drm/msm backend for NativeMetal (Adreno 740)"
+
+[dependencies]
+native-metal-schema = { path = "../../schema/rust" }
+metal-plan = { path = "../metal-plan" }

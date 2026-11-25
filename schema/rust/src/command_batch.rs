@@ -1,0 +1,613 @@
+use core::mem::{align_of, offset_of, size_of};
+
+use crate::crc32_update;
+use crate::fence::NmFenceDependency;
+use crate::resource::{BackendKind, NmResourceDescriptor};
+
+pub const NM_COMMAND_BATCH_MAGIC: u32 = 0x4E4D_4342; // "NMCB"
+pub const NM_COMMAND_BATCH_ABI_MAJOR: u16 = 1;
+pub const NM_COMMAND_BATCH_ABI_MINOR: u16 = 0;
+pub const NM_COMMAND_BATCH_MAX_BYTES: u32 = 64 * 1024 * 1024;
+pub const NM_COMMAND_BATCH_MAX_COMMANDS: u32 = 65_536;
+pub const NM_COMMAND_BATCH_MAX_RESOURCES: u32 = 16_384;
+pub const NM_COMMAND_BATCH_MAX_RELOCS: u32 = 65_536;
+pub const NM_COMMAND_BATCH_MAX_FENCES: u32 = 4_096;
+pub const NM_MAX_IB_SEGMENTS_PER_SUBMIT: u32 = 128;
+
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CommandOpcode {
+    Nop = 0,
+    BeginPass = 1,
+    EndPass = 2,
+    BindComputePipeline = 10,
+    DispatchCompute = 11,
+    DispatchComputeIndirect = 12,
+    BlitFillBuffer = 20,
+    BlitCopyBuffer = 21,
+    BlitCopyBufferToTexture = 22,
+    BlitCopyTextureToBuffer = 23,
+    BlitCopyTexture = 24,
+    BlitClearTexture = 25,
+    Barrier = 30,
+    WriteTimestamp = 31,
+    WaitFence = 32,
+    SignalFence = 33,
+    DrawPrimitives = 40,
+    DrawIndexedPrimitives = 41,
+    PresentScanout = 50,
+}
+
+pub mod command_flags {
+    pub const IN_UNSPLITTABLE_PASS: u16 = 1 << 0;
+    pub const SAFE_SPLIT_POINT: u16 = 1 << 1;
+    pub const REQUIRES_CACHE_FLUSH: u16 = 1 << 2;
+    pub const REQUIRES_CACHE_INVALIDATE: u16 = 1 << 3;
+}
+
+pub mod batch_flags {
+    pub const RELEASE_NO_SAMPLING: u32 = 1 << 0;
+    pub const DIAG_TRACE_ENABLED: u32 = 1 << 1;
+    pub const ALLOW_GMEM_BINNING: u32 = 1 << 2;
+    pub const ALLOW_UBWC: u32 = 1 << 3;
+}
+
+pub mod ib_segment_flags {
+    pub const REQUIRES_STATE_RESTORE: u32 = 1 << 0;
+    pub const HAS_PRE_BARRIER: u32 = 1 << 1;
+    pub const HAS_POST_BARRIER: u32 = 1 << 2;
+    pub const CONTAINS_COMPUTE: u32 = 1 << 3;
+    pub const CONTAINS_BLIT: u32 = 1 << 4;
+    pub const CONTAINS_RENDER_PASS: u32 = 1 << 5;
+}
+
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EmitStatus {
+    Ok = 0,
+    InvalidArgument = -1,
+    InvalidMagic = -2,
+    UnsupportedAbiVersion = -3,
+    BoundsOverflow = -4,
+    ChecksumMismatch = -5,
+    AddressSpaceGenMismatch = -6,
+    UnsplittablePass = -7,
+    SegmentLimitExceeded = -8,
+    InvalidCommandOpcode = -9,
+    InvalidAlignment = -10,
+    OutOfCapacity = -11,
+    UnsupportedFeature = -12,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NmCommandBatchHeader {
+    pub magic: u32,
+    pub abi_major: u16,
+    pub abi_minor: u16,
+    pub total_bytes: u32,
+    pub header_bytes: u32,
+    pub feature_bits: u64,
+    pub backend_kind: u32,
+    pub flags: u32,
+    pub address_space_generation: u64,
+    pub batch_id: u64,
+    pub command_count: u32,
+    pub resource_count: u32,
+    pub reloc_count: u32,
+    pub fence_count: u32,
+    pub commands_offset: u32,
+    pub commands_bytes: u32,
+    pub resources_offset: u32,
+    pub resources_bytes: u32,
+    pub relocs_offset: u32,
+    pub relocs_bytes: u32,
+    pub fences_offset: u32,
+    pub fences_bytes: u32,
+    pub payload_offset: u32,
+    pub payload_bytes: u32,
+    pub checksum: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NmCommandRecord {
+    pub opcode: u16,
+    pub flags: u16,
+    pub pass_id: u32,
+    pub resource_start: u32,
+    pub resource_count: u32,
+    pub payload_offset: u32,
+    pub payload_bytes: u32,
+    pub inline_args: [u64; 5],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NmRelocEntry {
+    pub command_index: u32,
+    pub resource_index: u32,
+    pub offset_in_resource: u64,
+    pub expected_va: u64,
+    pub access_flags: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NmIbSegmentDesc {
+    pub ib_index: u32,
+    pub word_offset: u32,
+    pub word_count: u32,
+    pub bo_ref_start: u32,
+    pub bo_ref_count: u32,
+    pub reloc_start: u32,
+    pub reloc_count: u32,
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(size_of::<NmCommandBatchHeader>() == 112);
+    assert!(align_of::<NmCommandBatchHeader>() == 8);
+    assert!(offset_of!(NmCommandBatchHeader, magic) == 0);
+    assert!(offset_of!(NmCommandBatchHeader, abi_major) == 4);
+    assert!(offset_of!(NmCommandBatchHeader, abi_minor) == 6);
+    assert!(offset_of!(NmCommandBatchHeader, total_bytes) == 8);
+    assert!(offset_of!(NmCommandBatchHeader, header_bytes) == 12);
+    assert!(offset_of!(NmCommandBatchHeader, feature_bits) == 16);
+    assert!(offset_of!(NmCommandBatchHeader, backend_kind) == 24);
+    assert!(offset_of!(NmCommandBatchHeader, flags) == 28);
+    assert!(offset_of!(NmCommandBatchHeader, address_space_generation) == 32);
+    assert!(offset_of!(NmCommandBatchHeader, batch_id) == 40);
+    assert!(offset_of!(NmCommandBatchHeader, command_count) == 48);
+    assert!(offset_of!(NmCommandBatchHeader, resource_count) == 52);
+    assert!(offset_of!(NmCommandBatchHeader, reloc_count) == 56);
+    assert!(offset_of!(NmCommandBatchHeader, fence_count) == 60);
+    assert!(offset_of!(NmCommandBatchHeader, commands_offset) == 64);
+    assert!(offset_of!(NmCommandBatchHeader, commands_bytes) == 68);
+    assert!(offset_of!(NmCommandBatchHeader, resources_offset) == 72);
+    assert!(offset_of!(NmCommandBatchHeader, resources_bytes) == 76);
+    assert!(offset_of!(NmCommandBatchHeader, relocs_offset) == 80);
+    assert!(offset_of!(NmCommandBatchHeader, relocs_bytes) == 84);
+    assert!(offset_of!(NmCommandBatchHeader, fences_offset) == 88);
+    assert!(offset_of!(NmCommandBatchHeader, fences_bytes) == 92);
+    assert!(offset_of!(NmCommandBatchHeader, payload_offset) == 96);
+    assert!(offset_of!(NmCommandBatchHeader, payload_bytes) == 100);
+    assert!(offset_of!(NmCommandBatchHeader, checksum) == 104);
+    assert!(offset_of!(NmCommandBatchHeader, reserved) == 108);
+
+    assert!(size_of::<NmCommandRecord>() == 64);
+    assert!(align_of::<NmCommandRecord>() == 8);
+    assert!(offset_of!(NmCommandRecord, opcode) == 0);
+    assert!(offset_of!(NmCommandRecord, flags) == 2);
+    assert!(offset_of!(NmCommandRecord, pass_id) == 4);
+    assert!(offset_of!(NmCommandRecord, resource_start) == 8);
+    assert!(offset_of!(NmCommandRecord, resource_count) == 12);
+    assert!(offset_of!(NmCommandRecord, payload_offset) == 16);
+    assert!(offset_of!(NmCommandRecord, payload_bytes) == 20);
+    assert!(offset_of!(NmCommandRecord, inline_args) == 24);
+
+    assert!(size_of::<NmRelocEntry>() == 32);
+    assert!(align_of::<NmRelocEntry>() == 8);
+    assert!(offset_of!(NmRelocEntry, command_index) == 0);
+    assert!(offset_of!(NmRelocEntry, resource_index) == 4);
+    assert!(offset_of!(NmRelocEntry, offset_in_resource) == 8);
+    assert!(offset_of!(NmRelocEntry, expected_va) == 16);
+    assert!(offset_of!(NmRelocEntry, access_flags) == 24);
+    assert!(offset_of!(NmRelocEntry, reserved) == 28);
+
+    assert!(size_of::<NmIbSegmentDesc>() == 32);
+    assert!(align_of::<NmIbSegmentDesc>() == 4);
+    assert!(offset_of!(NmIbSegmentDesc, ib_index) == 0);
+    assert!(offset_of!(NmIbSegmentDesc, word_offset) == 4);
+    assert!(offset_of!(NmIbSegmentDesc, word_count) == 8);
+    assert!(offset_of!(NmIbSegmentDesc, bo_ref_start) == 12);
+    assert!(offset_of!(NmIbSegmentDesc, bo_ref_count) == 16);
+    assert!(offset_of!(NmIbSegmentDesc, reloc_start) == 20);
+    assert!(offset_of!(NmIbSegmentDesc, reloc_count) == 24);
+    assert!(offset_of!(NmIbSegmentDesc, flags) == 28);
+};
+
+fn align_up(v: usize, align: usize) -> Result<usize, EmitStatus> {
+    let rem = v % align;
+    if rem == 0 {
+        Ok(v)
+    } else {
+        v.checked_add(align - rem).ok_or(EmitStatus::BoundsOverflow)
+    }
+}
+
+fn compute_batch_checksum(bytes: &[u8]) -> u32 {
+    let csum_off = offset_of!(NmCommandBatchHeader, checksum);
+    let zeros = [0u8; 4];
+    let crc = crc32_update(0, &bytes[..csum_off]);
+    let crc = crc32_update(crc, &zeros);
+    crc32_update(crc, &bytes[csum_off + 4..])
+}
+
+fn push_struct_bytes<T: Copy>(out: &mut Vec<u8>, value: &T) {
+    // SAFETY: All schema types are #[repr(C)] with zero implicit padding verified by const asserts.
+    let raw = unsafe { core::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) };
+    out.extend_from_slice(raw);
+}
+
+fn read_struct_copy<T: Copy>(bytes: &[u8], offset: usize) -> Result<T, EmitStatus> {
+    let end = offset.checked_add(size_of::<T>()).ok_or(EmitStatus::BoundsOverflow)?;
+    if end > bytes.len() {
+        return Err(EmitStatus::BoundsOverflow);
+    }
+    let mut uninit = core::mem::MaybeUninit::<T>::uninit();
+    // SAFETY: Checked bounds, copy_nonoverlapping handles arbitrary alignment cleanly.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            bytes.as_ptr().add(offset),
+            uninit.as_mut_ptr().cast::<u8>(),
+            size_of::<T>(),
+        );
+        Ok(uninit.assume_init())
+    }
+}
+
+/// Serialize a flat, zero-raw-pointer, checksummed `CommandBatch` binary blob.
+pub fn serialize_command_batch(
+    backend_kind: BackendKind,
+    feature_bits: u64,
+    flags: u32,
+    address_space_generation: u64,
+    batch_id: u64,
+    commands: &[NmCommandRecord],
+    resources: &[NmResourceDescriptor],
+    relocs: &[NmRelocEntry],
+    fences: &[NmFenceDependency],
+    payload: &[u8],
+) -> Result<Vec<u8>, EmitStatus> {
+    if backend_kind == BackendKind::Invalid {
+        return Err(EmitStatus::InvalidArgument);
+    }
+    if commands.len() > NM_COMMAND_BATCH_MAX_COMMANDS as usize
+        || resources.len() > NM_COMMAND_BATCH_MAX_RESOURCES as usize
+        || relocs.len() > NM_COMMAND_BATCH_MAX_RELOCS as usize
+        || fences.len() > NM_COMMAND_BATCH_MAX_FENCES as usize
+    {
+        return Err(EmitStatus::BoundsOverflow);
+    }
+
+    let header_bytes = size_of::<NmCommandBatchHeader>();
+    let commands_offset = align_up(header_bytes, 8)?;
+    let commands_bytes = commands
+        .len()
+        .checked_mul(size_of::<NmCommandRecord>())
+        .ok_or(EmitStatus::BoundsOverflow)?;
+
+    let resources_offset = align_up(
+        commands_offset.checked_add(commands_bytes).ok_or(EmitStatus::BoundsOverflow)?,
+        8,
+    )?;
+    let resources_bytes = resources
+        .len()
+        .checked_mul(size_of::<NmResourceDescriptor>())
+        .ok_or(EmitStatus::BoundsOverflow)?;
+
+    let relocs_offset = align_up(
+        resources_offset.checked_add(resources_bytes).ok_or(EmitStatus::BoundsOverflow)?,
+        8,
+    )?;
+    let relocs_bytes = relocs
+        .len()
+        .checked_mul(size_of::<NmRelocEntry>())
+        .ok_or(EmitStatus::BoundsOverflow)?;
+
+    let fences_offset = align_up(
+        relocs_offset.checked_add(relocs_bytes).ok_or(EmitStatus::BoundsOverflow)?,
+        8,
+    )?;
+    let fences_bytes = fences
+        .len()
+        .checked_mul(size_of::<NmFenceDependency>())
+        .ok_or(EmitStatus::BoundsOverflow)?;
+
+    let payload_offset = align_up(
+        fences_offset.checked_add(fences_bytes).ok_or(EmitStatus::BoundsOverflow)?,
+        4,
+    )?;
+    let payload_bytes = payload.len();
+
+    let total_bytes = payload_offset
+        .checked_add(payload_bytes)
+        .ok_or(EmitStatus::BoundsOverflow)?;
+    if total_bytes > NM_COMMAND_BATCH_MAX_BYTES as usize {
+        return Err(EmitStatus::BoundsOverflow);
+    }
+
+    let hdr = NmCommandBatchHeader {
+        magic: NM_COMMAND_BATCH_MAGIC,
+        abi_major: NM_COMMAND_BATCH_ABI_MAJOR,
+        abi_minor: NM_COMMAND_BATCH_ABI_MINOR,
+        total_bytes: u32::try_from(total_bytes).map_err(|_| EmitStatus::BoundsOverflow)?,
+        header_bytes: u32::try_from(header_bytes).map_err(|_| EmitStatus::BoundsOverflow)?,
+        feature_bits,
+        backend_kind: backend_kind as u32,
+        flags,
+        address_space_generation,
+        batch_id,
+        command_count: u32::try_from(commands.len()).map_err(|_| EmitStatus::BoundsOverflow)?,
+        resource_count: u32::try_from(resources.len()).map_err(|_| EmitStatus::BoundsOverflow)?,
+        reloc_count: u32::try_from(relocs.len()).map_err(|_| EmitStatus::BoundsOverflow)?,
+        fence_count: u32::try_from(fences.len()).map_err(|_| EmitStatus::BoundsOverflow)?,
+        commands_offset: u32::try_from(commands_offset).map_err(|_| EmitStatus::BoundsOverflow)?,
+        commands_bytes: u32::try_from(commands_bytes).map_err(|_| EmitStatus::BoundsOverflow)?,
+        resources_offset: u32::try_from(resources_offset).map_err(|_| EmitStatus::BoundsOverflow)?,
+        resources_bytes: u32::try_from(resources_bytes).map_err(|_| EmitStatus::BoundsOverflow)?,
+        relocs_offset: u32::try_from(relocs_offset).map_err(|_| EmitStatus::BoundsOverflow)?,
+        relocs_bytes: u32::try_from(relocs_bytes).map_err(|_| EmitStatus::BoundsOverflow)?,
+        fences_offset: u32::try_from(fences_offset).map_err(|_| EmitStatus::BoundsOverflow)?,
+        fences_bytes: u32::try_from(fences_bytes).map_err(|_| EmitStatus::BoundsOverflow)?,
+        payload_offset: u32::try_from(payload_offset).map_err(|_| EmitStatus::BoundsOverflow)?,
+        payload_bytes: u32::try_from(payload_bytes).map_err(|_| EmitStatus::BoundsOverflow)?,
+        checksum: 0,
+        reserved: 0,
+    };
+
+    let mut out = Vec::with_capacity(total_bytes);
+    push_struct_bytes(&mut out, &hdr);
+    out.resize(commands_offset, 0);
+    for c in commands {
+        push_struct_bytes(&mut out, c);
+    }
+    out.resize(resources_offset, 0);
+    for r in resources {
+        push_struct_bytes(&mut out, r);
+    }
+    out.resize(relocs_offset, 0);
+    for rel in relocs {
+        push_struct_bytes(&mut out, rel);
+    }
+    out.resize(fences_offset, 0);
+    for f in fences {
+        push_struct_bytes(&mut out, f);
+    }
+    out.resize(payload_offset, 0);
+    out.extend_from_slice(payload);
+
+    let crc = compute_batch_checksum(&out);
+    let csum_off = offset_of!(NmCommandBatchHeader, checksum);
+    out[csum_off..csum_off + 4].copy_from_slice(&crc.to_le_bytes());
+
+    validate_command_batch(&out, address_space_generation)?;
+    Ok(out)
+}
+
+fn range_valid(offset: u32, bytes: u32, header_bytes: u32, total_bytes: u32, align: u32) -> bool {
+    if bytes == 0 {
+        return offset <= total_bytes;
+    }
+    if offset < header_bytes {
+        return false;
+    }
+    if align > 1 && (offset % align) != 0 {
+        return false;
+    }
+    u64::from(offset)
+        .checked_add(u64::from(bytes))
+        .is_some_and(|end| end <= u64::from(total_bytes))
+}
+
+/// Overflow-safe validation matching `nm_command_batch_validate` in C byte-for-byte.
+pub fn validate_command_batch(
+    bytes: &[u8],
+    expected_as_generation: u64,
+) -> Result<NmCommandBatchHeader, EmitStatus> {
+    if bytes.len() < size_of::<NmCommandBatchHeader>() {
+        return Err(EmitStatus::BoundsOverflow);
+    }
+    let hdr: NmCommandBatchHeader = read_struct_copy(bytes, 0)?;
+    if hdr.magic != NM_COMMAND_BATCH_MAGIC {
+        return Err(EmitStatus::InvalidMagic);
+    }
+    if hdr.abi_major != NM_COMMAND_BATCH_ABI_MAJOR {
+        return Err(EmitStatus::UnsupportedAbiVersion);
+    }
+    if hdr.header_bytes as usize != size_of::<NmCommandBatchHeader>()
+        || hdr.total_bytes < hdr.header_bytes
+        || hdr.total_bytes > NM_COMMAND_BATCH_MAX_BYTES
+        || hdr.total_bytes as usize != bytes.len()
+    {
+        return Err(EmitStatus::BoundsOverflow);
+    }
+    if hdr.reserved != 0 || BackendKind::from_u32(hdr.backend_kind).is_none() {
+        return Err(EmitStatus::InvalidArgument);
+    }
+    if expected_as_generation != 0 && hdr.address_space_generation != expected_as_generation {
+        return Err(EmitStatus::AddressSpaceGenMismatch);
+    }
+    if hdr.command_count > NM_COMMAND_BATCH_MAX_COMMANDS
+        || hdr.resource_count > NM_COMMAND_BATCH_MAX_RESOURCES
+        || hdr.reloc_count > NM_COMMAND_BATCH_MAX_RELOCS
+        || hdr.fence_count > NM_COMMAND_BATCH_MAX_FENCES
+    {
+        return Err(EmitStatus::BoundsOverflow);
+    }
+
+    if u64::from(hdr.command_count) * (size_of::<NmCommandRecord>() as u64) != u64::from(hdr.commands_bytes)
+        || u64::from(hdr.resource_count) * (size_of::<NmResourceDescriptor>() as u64) != u64::from(hdr.resources_bytes)
+        || u64::from(hdr.reloc_count) * (size_of::<NmRelocEntry>() as u64) != u64::from(hdr.relocs_bytes)
+        || u64::from(hdr.fence_count) * (size_of::<NmFenceDependency>() as u64) != u64::from(hdr.fences_bytes)
+    {
+        return Err(EmitStatus::BoundsOverflow);
+    }
+
+    if !range_valid(hdr.commands_offset, hdr.commands_bytes, hdr.header_bytes, hdr.total_bytes, 8)
+        || !range_valid(hdr.resources_offset, hdr.resources_bytes, hdr.header_bytes, hdr.total_bytes, 8)
+        || !range_valid(hdr.relocs_offset, hdr.relocs_bytes, hdr.header_bytes, hdr.total_bytes, 8)
+        || !range_valid(hdr.fences_offset, hdr.fences_bytes, hdr.header_bytes, hdr.total_bytes, 8)
+        || !range_valid(hdr.payload_offset, hdr.payload_bytes, hdr.header_bytes, hdr.total_bytes, 4)
+    {
+        return Err(EmitStatus::BoundsOverflow);
+    }
+
+    if compute_batch_checksum(bytes) != hdr.checksum {
+        return Err(EmitStatus::ChecksumMismatch);
+    }
+
+    for i in 0..hdr.resource_count as usize {
+        let off = hdr.resources_offset as usize + i * size_of::<NmResourceDescriptor>();
+        let desc: NmResourceDescriptor = read_struct_copy(bytes, off)?;
+        if desc.token.id == 0 {
+            return Err(EmitStatus::InvalidArgument);
+        }
+        if desc.gpu_addr.address_space_generation != hdr.address_space_generation {
+            return Err(EmitStatus::AddressSpaceGenMismatch);
+        }
+    }
+
+    for i in 0..hdr.command_count as usize {
+        let off = hdr.commands_offset as usize + i * size_of::<NmCommandRecord>();
+        let cmd: NmCommandRecord = read_struct_copy(bytes, off)?;
+        let res_end = u64::from(cmd.resource_start) + u64::from(cmd.resource_count);
+        if res_end > u64::from(hdr.resource_count) {
+            return Err(EmitStatus::BoundsOverflow);
+        }
+        let pay_end = u64::from(cmd.payload_offset) + u64::from(cmd.payload_bytes);
+        if pay_end > u64::from(hdr.payload_bytes) {
+            return Err(EmitStatus::BoundsOverflow);
+        }
+    }
+
+    for i in 0..hdr.reloc_count as usize {
+        let off = hdr.relocs_offset as usize + i * size_of::<NmRelocEntry>();
+        let reloc: NmRelocEntry = read_struct_copy(bytes, off)?;
+        if reloc.command_index >= hdr.command_count || reloc.resource_index >= hdr.resource_count {
+            return Err(EmitStatus::BoundsOverflow);
+        }
+        let desc_off = hdr.resources_offset as usize
+            + (reloc.resource_index as usize) * size_of::<NmResourceDescriptor>();
+        let desc: NmResourceDescriptor = read_struct_copy(bytes, desc_off)?;
+        if reloc.offset_in_resource > desc.gpu_addr.size_bytes {
+            return Err(EmitStatus::BoundsOverflow);
+        }
+        let va = desc
+            .gpu_addr
+            .va
+            .checked_add(reloc.offset_in_resource)
+            .ok_or(EmitStatus::BoundsOverflow)?;
+        if va != reloc.expected_va {
+            return Err(EmitStatus::InvalidArgument);
+        }
+    }
+
+    Ok(hdr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fence::{stage_mask, FenceOpKind, NmFenceToken};
+    use crate::resource::{
+        CoherencyMode, ImageLayout, NmGpuAddress, NmResourceToken, NmVisibilityContract,
+        PixelFormat, ResourceKind, ADRENO740_VA_START,
+    };
+
+    fn sample_resource(as_gen: u64) -> NmResourceDescriptor {
+        NmResourceDescriptor {
+            token: NmResourceToken {
+                id: 42,
+                generation: 1,
+                kind: ResourceKind::Buffer as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va: ADRENO740_VA_START,
+                address_space_generation: as_gen,
+                size_bytes: 4096,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+        }
+    }
+
+    #[test]
+    fn roundtrip_and_corruption_detection() {
+        let res = [sample_resource(7)];
+        let cmd = [NmCommandRecord {
+            opcode: CommandOpcode::BlitFillBuffer as u16,
+            flags: command_flags::SAFE_SPLIT_POINT,
+            pass_id: 0,
+            resource_start: 0,
+            resource_count: 1,
+            payload_offset: 0,
+            payload_bytes: 4,
+            inline_args: [0, 4096, 0xDEAD_BEEF, 0, 0],
+        }];
+        let rel = [NmRelocEntry {
+            command_index: 0,
+            resource_index: 0,
+            offset_in_resource: 0,
+            expected_va: ADRENO740_VA_START,
+            access_flags: 2,
+            reserved: 0,
+        }];
+        let fence = [NmFenceDependency {
+            token: NmFenceToken::new(BackendKind::LinuxMsm as u32, 1, 7, 100),
+            op_kind: FenceOpKind::Signal as u32,
+            stage_mask: stage_mask::BLIT,
+        }];
+
+        let mut blob = serialize_command_batch(
+            BackendKind::LinuxMsm,
+            0x1,
+            batch_flags::RELEASE_NO_SAMPLING,
+            7,
+            1,
+            &cmd,
+            &res,
+            &rel,
+            &fence,
+            &[1, 2, 3, 4],
+        )
+        .expect("valid batch");
+
+        assert_eq!(validate_command_batch(&blob, 7).unwrap().batch_id, 1);
+        assert_eq!(
+            validate_command_batch(&blob, 8),
+            Err(EmitStatus::AddressSpaceGenMismatch)
+        );
+
+        // Corrupt a payload byte -> CRC mismatch
+        let last = blob.len() - 1;
+        blob[last] ^= 0xFF;
+        assert_eq!(
+            validate_command_batch(&blob, 7),
+            Err(EmitStatus::ChecksumMismatch)
+        );
+    }
+
+    #[test]
+    fn rejects_stale_resource_generation() {
+        let bad_res = [sample_resource(6)]; // mismatches batch generation 7
+        let err = serialize_command_batch(
+            BackendKind::XnuAdreno,
+            0,
+            0,
+            7,
+            2,
+            &[],
+            &bad_res,
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(err, Err(EmitStatus::AddressSpaceGenMismatch));
+    }
+}

@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "schema/rust",
+    "rust/metal-plan",
+    "rust/backend-linux-msm",
+    "rust/backend-xnu-adreno",
+    "rust/runner-tablet",
+    "rust/harness-host",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"

@@ -1,0 +1,158 @@
+{
+  "schema": "nativemetal-contract/v1",
+  "name": "resource_contract",
+  "abi_major": 1,
+  "abi_minor": 0,
+  "endianness": "little",
+  "contract_ref": "Contract 1 (Linux/XNU Backend Isolation) & Contract 4 (Lease Lifecycle)",
+  "invariants": [
+    "No raw CPU pointers cross Rust/C++/Backend boundaries; all resources are identified by non-zero ResourceToken(id, generation).",
+    "Every GPU virtual address is paired with address_space_generation; stale generations are rejected after VM/SMMU reset or remap.",
+    "Platform-agnostic metal-plan never assumes cache maintenance rules; backend sets NmVisibilityContract and approves GMEM/UBWC eligibility.",
+    "Zero implicit struct padding across C11/C++20 and Rust #[repr(C)] bindings."
+  ],
+  "hardware_constants": {
+    "ADRENO740_CHIP_ID": "0x43050a01",
+    "ADRENO740_GMEM_BASE": "0x0000000001000000",
+    "ADRENO740_GMEM_BYTES": 3145728,
+    "ADRENO740_VA_START": "0x0000000100000000",
+    "ADRENO740_VA_SIZE": "0x0000ffff00000000",
+    "ADRENO740_VA_INPUT_BITS": 48,
+    "ADRENO740_PA_OUTPUT_BITS": 40,
+    "ADRENO740_UCHE_TRAP_BASE": "0x0001fffffffff000",
+    "ADRENO740_UBWC_VERSION": 4,
+    "ADRENO740_HIGHEST_BANK_BIT": 16,
+    "ADRENO740_UBWC_SWIZZLE": 6,
+    "ADRENO740_MACROTILE_MODE": 1,
+    "ADRENO740_LINEAR_ALIGN_BGRA8": 256,
+    "ADRENO740_LINEAR_ALIGN_RGBA16F": 512,
+    "ADRENO740_PAGE_BYTES": 4096,
+    "GOP_SCANOUT_WIDTH": 3048,
+    "GOP_SCANOUT_HEIGHT": 2032,
+    "GOP_SCANOUT_REFRESH_HZ": 120,
+    "GOP_SCANOUT_STRIDE_BYTES": 12192,
+    "GOP_SCANOUT_TOTAL_BYTES": 24774144
+  },
+  "enums": {
+    "NmBackendKind": {
+      "repr": "u32",
+      "values": {
+        "INVALID": 0,
+        "LINUX_MSM": 1,
+        "XNU_ADRENO": 2
+      }
+    },
+    "NmResourceKind": {
+      "repr": "u16",
+      "values": {
+        "INVALID": 0,
+        "BUFFER": 1,
+        "TEXTURE_2D": 2,
+        "TEXTURE_VIEW": 3,
+        "HEAP": 4,
+        "EXTERNAL_IOSURFACE": 5,
+        "EXTERNAL_DMABUF": 6,
+        "DESCRIPTOR_POOL": 7,
+        "COMMAND_BUFFER_IB": 8,
+        "SHADER_BINARY": 9
+      }
+    },
+    "NmImageLayout": {
+      "repr": "u16",
+      "values": {
+        "LINEAR": 0,
+        "UBWC_4": 1,
+        "GMEM": 2,
+        "TILED_6_3": 3,
+        "SCANOUT_LINEAR": 4
+      }
+    },
+    "NmCoherencyMode": {
+      "repr": "u32",
+      "values": {
+        "INVALID": 0,
+        "NON_COHERENT": 1,
+        "OWNED_COHERENT": 2,
+        "HOST_IMPORT_EXPLICIT_MAINT": 3
+      }
+    },
+    "NmVisibilityFlags": {
+      "repr": "u32",
+      "bitflags": {
+        "REQUIRES_CPU_CLEAN_BEFORE_GPU": 1,
+        "REQUIRES_CPU_INVALIDATE_AFTER_GPU": 2,
+        "GMEM_APPROVED_BY_BACKEND": 4,
+        "UBWC_APPROVED_BY_BACKEND": 8,
+        "SCANOUT_COMPATIBLE": 16,
+        "EXTERNAL_SHARED": 32,
+        "ALIASED_IN_HEAP": 64
+      }
+    },
+    "NmPixelFormat": {
+      "repr": "u16",
+      "values": {
+        "NONE": 0,
+        "R8_UNORM": 10,
+        "RG8_UNORM": 30,
+        "RGBA8_UNORM": 70,
+        "RGBA8_UNORM_SRGB": 71,
+        "BGRA8_UNORM": 80,
+        "BGRA8_UNORM_SRGB": 81,
+        "RGB10A2_UNORM": 90,
+        "RGBA16_FLOAT": 115,
+        "DEPTH32_FLOAT": 252,
+        "DEPTH32_FLOAT_STENCIL8": 260,
+        "YCBCR_420V": 500,
+        "YCBCR_420F": 501,
+        "YCBCR_P010": 502
+      }
+    }
+  },
+  "structs": {
+    "NmResourceToken": {
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {"name": "id", "type": "u64", "offset": 0},
+        {"name": "generation", "type": "u32", "offset": 8},
+        {"name": "kind", "type": "u16", "offset": 12},
+        {"name": "flags", "type": "u16", "offset": 14}
+      ]
+    },
+    "NmGpuAddress": {
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {"name": "va", "type": "u64", "offset": 0},
+        {"name": "address_space_generation", "type": "u64", "offset": 8},
+        {"name": "size_bytes", "type": "u64", "offset": 16},
+        {"name": "align_bytes", "type": "u32", "offset": 24},
+        {"name": "flags", "type": "u32", "offset": 28}
+      ]
+    },
+    "NmVisibilityContract": {
+      "size": 16,
+      "align": 4,
+      "fields": [
+        {"name": "coherency_mode", "type": "u32", "offset": 0},
+        {"name": "cpu_access_mask", "type": "u32", "offset": 4},
+        {"name": "gpu_access_mask", "type": "u32", "offset": 8},
+        {"name": "capability_flags", "type": "u32", "offset": 12}
+      ]
+    },
+    "NmResourceDescriptor": {
+      "size": 80,
+      "align": 8,
+      "fields": [
+        {"name": "token", "type": "NmResourceToken", "offset": 0},
+        {"name": "gpu_addr", "type": "NmGpuAddress", "offset": 16},
+        {"name": "visibility", "type": "NmVisibilityContract", "offset": 48},
+        {"name": "layout", "type": "u16", "offset": 64},
+        {"name": "pixel_format", "type": "u16", "offset": 66},
+        {"name": "width", "type": "u32", "offset": 68},
+        {"name": "height", "type": "u32", "offset": 72},
+        {"name": "stride_bytes", "type": "u32", "offset": 76}
+      ]
+    }
+  }
+}

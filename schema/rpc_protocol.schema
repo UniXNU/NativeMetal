@@ -1,0 +1,195 @@
+{
+  "schema": "nativemetal-contract/v1",
+  "name": "rpc_protocol",
+  "abi_major": 1,
+  "abi_minor": 0,
+  "endianness": "little",
+  "contract_ref": "Contract 5 (BusyBox RPC, Quotas & Fault Isolation), Contract 6 (Devcoredump), Contract 7 (7 Result Classes)",
+  "transport_defaults": {
+    "primary": "usb_gadget_cdc_ecm_ncm",
+    "fallback": "usb_gadget_rndis",
+    "rescue": "usb_gadget_cdc_acm_serial_and_uart",
+    "tablet_static_ip": "10.42.74.2",
+    "host_static_ip": "10.42.74.1",
+    "cidr_prefix": 24,
+    "tcp_port": 7400,
+    "mtu": 1500
+  },
+  "constants": {
+    "NM_RPC_MAGIC": "0x4e4d5250",
+    "NM_RPC_PROTOCOL_VERSION": 1,
+    "NM_RPC_HEADER_BYTES": 32,
+    "NM_RPC_MAX_FRAME_BYTES": 16777216,
+    "NM_RPC_MAX_BOS_PER_SESSION": 1024,
+    "NM_RPC_MAX_BO_BYTES_PER_SESSION": 536870912,
+    "NM_RPC_MAX_IBS_PER_SUBMIT": 128,
+    "NM_RPC_MAX_RELOCS_PER_SUBMIT": 4096,
+    "NM_RPC_MAX_BO_REFS_PER_SUBMIT": 1024,
+    "NM_RPC_MAX_READBACK_BYTES": 33554432,
+    "NM_RPC_MAX_INFLIGHT_REQUESTS": 16,
+    "NM_RPC_DEFAULT_SUBMIT_TIMEOUT_MS": 5000,
+    "NM_RPC_DEFAULT_READBACK_TIMEOUT_MS": 5000
+  },
+  "invariants": [
+    "Every RPC message uses the fixed 32-byte NmRpcFrameHeader followed by payload_length bytes.",
+    "crc32 is IEEE CRC32 computed over header[0..28] concatenated with payload[0..payload_length].",
+    "Disconnect immediately triggers full session BO cleanup and in-flight cancellation.",
+    "On any GPU fault or hang: mark session poisoned immediately, reject all subsequent SUBMIT_IB on that session, persist CAPTURE_DEV_COREDUMP snapshot BEFORE GPU reset, then rebuild a fresh GPU context with incremented generation before accepting a new session.",
+    "RUN_TURNIP_COMPARE executes isolated /opt/turnip/turnip-runner as a separate subprocess; never linked in-process with pm4-runner."
+  ],
+  "enums": {
+    "NmRpcMessageType": {
+      "repr": "u16",
+      "values": {
+        "HELLO": 1,
+        "PING": 2,
+        "SESSION_OPEN": 3,
+        "SESSION_CLOSE": 4,
+        "BO_ALLOC": 16,
+        "BO_FREE": 17,
+        "BO_WRITE": 18,
+        "BO_READ": 19,
+        "SUBMIT_IB": 32,
+        "WAIT_FENCE": 33,
+        "CANCEL_REQUEST": 34,
+        "QUERY_COUNTERS": 48,
+        "SET_DEVFREQ_OPP": 49,
+        "CAPTURE_DEV_COREDUMP": 64,
+        "RESET_GPU_CONTEXT": 65,
+        "INJECT_HANG_TEST": 66,
+        "RUN_TURNIP_COMPARE": 80,
+        "ERROR_REPLY": 255
+      }
+    },
+    "NmRpcFlags": {
+      "repr": "u32",
+      "bitflags": {
+        "IS_RESPONSE": 1,
+        "IS_ERROR": 2,
+        "SESSION_POISONED": 4,
+        "REQUEST_CANCELLED": 8
+      }
+    },
+    "NmTestResultClass": {
+      "repr": "u32",
+      "values": {
+        "PASS": 0,
+        "PIXEL_MISMATCH": 1,
+        "SYNC_MISMATCH": 2,
+        "MISSING": 3,
+        "UNSUPPORTED": 4,
+        "FAULT": 5,
+        "HANG": 6,
+        "REQUIRES_FIXTURE": 7
+      }
+    },
+    "NmRpcErrorCode": {
+      "repr": "u32",
+      "values": {
+        "OK": 0,
+        "BAD_MAGIC": 1,
+        "UNSUPPORTED_VERSION": 2,
+        "CRC_MISMATCH": 3,
+        "FRAME_TOO_LARGE": 4,
+        "QUOTA_EXCEEDED": 5,
+        "INVALID_SESSION": 6,
+        "SESSION_POISONED": 7,
+        "TIMEOUT": 8,
+        "CANCELLED": 9,
+        "GPU_FAULT": 10,
+        "GPU_HANG": 11,
+        "FIRMWARE_MISMATCH": 12,
+        "PERMISSION_DENIED": 13,
+        "UNSUPPORTED_OP": 14,
+        "INTERNAL_ERROR": 15
+      }
+    }
+  },
+  "structs": {
+    "NmRpcFrameHeader": {
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {"name": "magic", "type": "u32", "offset": 0},
+        {"name": "protocol_version", "type": "u16", "offset": 4},
+        {"name": "message_type", "type": "u16", "offset": 6},
+        {"name": "request_id", "type": "u64", "offset": 8},
+        {"name": "session_id", "type": "u32", "offset": 16},
+        {"name": "payload_length", "type": "u32", "offset": 20},
+        {"name": "flags", "type": "u32", "offset": 24},
+        {"name": "crc32", "type": "u32", "offset": 28}
+      ]
+    },
+    "NmRpcHelloReply": {
+      "size": 64,
+      "align": 8,
+      "fields": [
+        {"name": "chip_id", "type": "u32", "offset": 0},
+        {"name": "gmem_bytes", "type": "u32", "offset": 4},
+        {"name": "gmem_base", "type": "u64", "offset": 8},
+        {"name": "address_space_generation", "type": "u64", "offset": 16},
+        {"name": "max_frame_bytes", "type": "u32", "offset": 24},
+        {"name": "max_bos_per_session", "type": "u32", "offset": 28},
+        {"name": "max_bo_bytes_per_session", "type": "u64", "offset": 32},
+        {"name": "max_ibs_per_submit", "type": "u32", "offset": 40},
+        {"name": "max_inflight_requests", "type": "u32", "offset": 44},
+        {"name": "firmware_status_flags", "type": "u32", "offset": 48},
+        {"name": "gmu_status_flags", "type": "u32", "offset": 52},
+        {"name": "devfreq_cur_hz", "type": "u64", "offset": 56}
+      ]
+    },
+    "NmRpcBoAllocReq": {
+      "size": 24,
+      "align": 8,
+      "fields": [
+        {"name": "size_bytes", "type": "u64", "offset": 0},
+        {"name": "align_bytes", "type": "u32", "offset": 8},
+        {"name": "usage_flags", "type": "u32", "offset": 12},
+        {"name": "coherency_mode", "type": "u32", "offset": 16},
+        {"name": "reserved", "type": "u32", "offset": 20}
+      ]
+    },
+    "NmRpcBoAllocReply": {
+      "size": 48,
+      "align": 8,
+      "fields": [
+        {"name": "token", "type": "NmResourceToken", "offset": 0},
+        {"name": "gpu_addr", "type": "NmGpuAddress", "offset": 16}
+      ]
+    },
+    "NmRpcSubmitIbHeader": {
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {"name": "address_space_generation", "type": "u64", "offset": 0},
+        {"name": "ib_count", "type": "u32", "offset": 8},
+        {"name": "bo_ref_count", "type": "u32", "offset": 12},
+        {"name": "reloc_count", "type": "u32", "offset": 16},
+        {"name": "timeout_ms", "type": "u32", "offset": 20},
+        {"name": "flags", "type": "u32", "offset": 24},
+        {"name": "reserved", "type": "u32", "offset": 28}
+      ]
+    },
+    "NmRpcSubmitIbReply": {
+      "size": 40,
+      "align": 8,
+      "fields": [
+        {"name": "fence", "type": "NmFenceToken", "offset": 0},
+        {"name": "result_class", "type": "u32", "offset": 24},
+        {"name": "gpu_time_us", "type": "u32", "offset": 28},
+        {"name": "submit_seq", "type": "u64", "offset": 32}
+      ]
+    },
+    "NmRpcErrorReply": {
+      "size": 24,
+      "align": 8,
+      "fields": [
+        {"name": "error_code", "type": "u32", "offset": 0},
+        {"name": "result_class", "type": "u32", "offset": 4},
+        {"name": "session_poisoned", "type": "u32", "offset": 8},
+        {"name": "detail_bytes", "type": "u32", "offset": 12},
+        {"name": "fault_iova", "type": "u64", "offset": 16}
+      ]
+    }
+  }
+}

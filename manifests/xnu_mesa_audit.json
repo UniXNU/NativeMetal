@@ -1,0 +1,152 @@
+{
+  "schema": "nativemetal-xnu-mesa-audit/v1",
+  "audit_mode": "read_only_ssh_and_golden_capture",
+  "unixnu_repo": {
+    "path_on_vm": "~/Developer/UniXNU-build/src/UniXNU",
+    "head_branch": "local/debug-package",
+    "head_commit": "6c68ad228eecab43733f164f2836bd280b9f6c0e",
+    "preserved_tags_observed": [
+      "baseline-r7-zerocopy-pass",
+      "test_27-apfs-smoke-1",
+      "test_27-apfs-xart-1"
+    ],
+    "main_and_bot_debug_modified": false
+  },
+  "adreno740_kernel_abi": {
+    "header": "drivers/Adreno740/NativeAdrenoABI.h",
+    "abi_version": 2,
+    "chip_id": "0x43050a01",
+    "connection_mode": "tunnel:AGXAccelerator(0x4147)",
+    "tunnel_selector": 0,
+    "tunnel_magic": "0x4e544e4c",
+    "max_submit_buffers": 128,
+    "external_method_count": 18,
+    "methods": {
+      "1": "NativeAdrenoMethodQuery",
+      "2": "NativeAdrenoMethodBoAlloc",
+      "3": "NativeAdrenoMethodBoMap",
+      "4": "NativeAdrenoMethodBoFree",
+      "5": "NativeAdrenoMethodSubmit",
+      "6": "NativeAdrenoMethodWaitFence",
+      "7": "NativeAdrenoMethodGetTimestamp",
+      "8": "NativeAdrenoMethodGetStatus",
+      "9": "NativeAdrenoMethodSetMetadata",
+      "10": "NativeAdrenoMethodGetMetadata",
+      "11": "NativeAdrenoMethodCreateQueue",
+      "12": "NativeAdrenoMethodCloseQueue",
+      "13": "NativeAdrenoMethodBoCpuMap",
+      "14": "NativeAdrenoMethodBoCpuUnmap",
+      "15": "NativeAdrenoMethodGetDeviceInfo",
+      "16": "NativeAdrenoMethodBoImport",
+      "17": "NativeAdrenoMethodSetPriority",
+      "18": "NativeAdrenoMethodNote"
+    },
+    "live_device_info": {
+      "gmem_base": "0x0000000001000000",
+      "gmem_bytes": 3145728,
+      "va_start": "0x0000000100000000",
+      "va_size": "0x0000ffff00000000",
+      "input_bits": 48,
+      "output_bits": 40,
+      "uche_trap_base": "0x0001fffffffff000",
+      "ubwc_version": 4,
+      "highest_bank_bit": 16,
+      "ubwc_swizzle": 6,
+      "macrotile_mode": 1,
+      "flags": 3,
+      "flag_host_import": true,
+      "flag_owned_coherent": true
+    },
+    "coherency_rules": {
+      "owned_bo": "NativeAdrenoParamsOwnedCoherent: CPU cacheable + GPU write-back inner-shareable (IO coherent)",
+      "host_import_bo": "NativeAdrenoMethodBoImport pins caller pages (IOSurface) as GPU non-cacheable; caller must clean CPU cache before GPU read and invalidate after GPU write"
+    }
+  },
+  "gop_framebuffer_abi": {
+    "header": "drivers/GopFramebuffer/NativeGOPWire.h",
+    "version": 1,
+    "scanout_mode": {
+      "width": 3048,
+      "height": 2032,
+      "refresh_hz": 120,
+      "format": "NGP_BGRX8888 (1)",
+      "stride_bytes": 12192,
+      "total_bytes": 24774144
+    },
+    "methods": {
+      "0": "NGP_METHOD_MODE",
+      "1": "NGP_METHOD_PRESENT",
+      "2": "NGP_METHOD_WAIT_SWAP",
+      "3": "NGP_METHOD_COMPLETE_SWAP"
+    },
+    "memory_type_scanout_rw": 1
+  },
+  "adreno_pm4_kit": {
+    "path": "kits/AdrenoPM4",
+    "files": [
+      "AdrenoPM4.h",
+      "AdrenoPM4.c",
+      "AdrenoConstants.h",
+      "AdrenoRaster.h",
+      "AdrenoShader.h",
+      "AdrenoVPC.h"
+    ],
+    "notes": "Structural Type4/Type7 encoder/planner profile (18-bit reg 1..127 values; 7-bit opcode 0..16383 values); NativeMetal replaces this with pinned Mesa XML headers + auto-segmenting IbWriter in cpp/pm4-a740."
+  },
+  "macos_arm64e_pac_and_bundle": {
+    "plugin_source": "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm",
+    "pac_boundary": "drivers/AdrenoMetal/bridge/RustPacBoundary.c",
+    "pac_rewriter": "scripts/rust-pac-rewrite.py",
+    "build_script": "scripts/build-adreno-metal-plugin.py",
+    "bundle_requirements": {
+      "principal_class_superclass": "IOGPUMetalDevice (macOS +[IOGPUMetalDevice registerAcceleratorService:])",
+      "codesign_page_size": 4096,
+      "pac_trampolines": "nmb_pac_call_x0..nmb_pac_call_x29 (xpaci xN; br xN) rewritten in-place on Rust archive objects",
+      "v2_decoupling": "NativeAdrenoMetalV2 retains general pthread/atexit/dyld/unwind PAC wrappers and removes all Vulkan/dlsym/m2v hooks."
+    }
+  },
+  "mesa_pin": {
+    "source_pin_file": "scripts/data/adreno-compiler-inputs.json",
+    "repository": "https://gitlab.freedesktop.org/mesa/mesa",
+    "commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+    "tree": "b72ff1eb2138026ed6aba524770899faabf7d7c8",
+    "vm_source_dirs": [
+      "~/Developer/UniXNU-build/src/UniXNU/.cache/mesa-work",
+      "~/Developer/UniXNU-build/experiments/gpu-golden-capture/work/mesa-work"
+    ],
+    "vm_generated_headers_dir": "~/Developer/UniXNU-build/experiments/gpu-golden-capture/work/mesa-tu-macos27/src/freedreno/registers/adreno",
+    "vm_static_compiler_libs": [
+      "libfreedreno_ir3.a",
+      "libir3encode.a",
+      "libir3decode.a",
+      "libnir.a",
+      "libvtn.a",
+      "libcompiler.a",
+      "libmesa_util.a",
+      "libfreedreno_common.a",
+      "libfreedreno_layout.a"
+    ],
+    "xml_headers_clean_upstream": true,
+    "vendored_path": "cpp/pm4-a740/third_party/mesa-registers",
+    "pin_manifest": "manifests/mesa_pin.json"
+  },
+  "toolchains_observed": {
+    "linux_host": {
+      "rustc": "1.99.1",
+      "cargo": "1.99.1",
+      "g++": "15.2.0 (ASan + UBSan verified)",
+      "aarch64_cross_gcc": "15.2.0",
+      "android_llvm": "/home/rinnrei/Project/23-Temp/toolchains/clang-r614150 (clang 23)",
+      "meson": "1.10.1",
+      "ninja": "1.13.2",
+      "python3": "3.14.4"
+    },
+    "macos_vm": {
+      "os": "Darwin 25.6.0 x86_64",
+      "xcode": "26.6 (17F113)",
+      "apple_clang": "21.0.0",
+      "rustc": "1.98.0 (via build-env.sh)",
+      "meson": "1.9.1 (via build-env.sh)"
+    }
+  }
+}

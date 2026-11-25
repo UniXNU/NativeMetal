@@ -1,0 +1,10 @@
+[package]
+name = "harness-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host automated regression harness for Tier 1/2/3 and 3-way baselines"
+
+[dependencies]
+native-metal-schema = { path = "../../schema/rust" }
+metal-plan = { path = "../metal-plan" }

@@ -1,0 +1,70 @@
+{
+  "schema": "nativemetal-contract/v1",
+  "name": "fence_contract",
+  "abi_major": 1,
+  "abi_minor": 0,
+  "endianness": "little",
+  "contract_ref": "Contract 1 (Typed FenceToken) & Contract 4 (Completion-Driven Retirement)",
+  "invariants": [
+    "FenceToken is NEVER a bare u64; it carries (backend_kind, ctx_id, generation, value).",
+    "A GPU context reset or WindowServer restart increments generation, invalidating pre-reset fences.",
+    "Resource retirement is driven by GPU completion events keyed on FenceToken; waitUntilCompleted is only a sync point, never the sole reclamation trigger.",
+    "Zero implicit struct padding across C11/C++20 and Rust #[repr(C)] bindings."
+  ],
+  "enums": {
+    "NmFenceOpKind": {
+      "repr": "u32",
+      "values": {
+        "INVALID": 0,
+        "WAIT": 1,
+        "SIGNAL": 2,
+        "MEMORY_BARRIER": 3,
+        "EVENT_SIGNAL": 4,
+        "EVENT_WAIT": 5
+      }
+    },
+    "NmStageMask": {
+      "repr": "u32",
+      "bitflags": {
+        "TOP_OF_PIPE": 1,
+        "VERTEX": 2,
+        "FRAGMENT": 4,
+        "COMPUTE": 8,
+        "BLIT": 16,
+        "COLOR_OUTPUT": 32,
+        "DEPTH_STENCIL": 64,
+        "HOST": 128,
+        "ALL_COMMANDS": 255
+      }
+    }
+  },
+  "structs": {
+    "NmFenceToken": {
+      "size": 24,
+      "align": 8,
+      "fields": [
+        {"name": "backend_kind", "type": "u32", "offset": 0},
+        {"name": "ctx_id", "type": "u32", "offset": 4},
+        {"name": "generation", "type": "u64", "offset": 8},
+        {"name": "value", "type": "u64", "offset": 16}
+      ]
+    },
+    "NmFenceDependency": {
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {"name": "token", "type": "NmFenceToken", "offset": 0},
+        {"name": "op_kind", "type": "u32", "offset": 24},
+        {"name": "stage_mask", "type": "u32", "offset": 28}
+      ]
+    },
+    "NmRetireRecord": {
+      "size": 40,
+      "align": 8,
+      "fields": [
+        {"name": "fence", "type": "NmFenceToken", "offset": 0},
+        {"name": "resource_token", "type": "NmResourceToken", "offset": 24}
+      ]
+    }
+  }
+}

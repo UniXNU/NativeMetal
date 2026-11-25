@@ -1,0 +1,171 @@
+/* SPDX-License-Identifier: MIT */
+/* Generated/frozen from schema/resource_contract.schema (ABI v1.0). */
+#ifndef NATIVE_METAL_RESOURCE_CONTRACT_H
+#define NATIVE_METAL_RESOURCE_CONTRACT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Locked Adreno 740 / sheng hardware constants (live_hw_probe_boot1_baseline.json) */
+#define NM_ADRENO740_CHIP_ID              UINT32_C(0x43050a01)
+#define NM_ADRENO740_GMEM_BASE            UINT64_C(0x0000000001000000)
+#define NM_ADRENO740_GMEM_BYTES           UINT32_C(3145728)
+#define NM_ADRENO740_VA_START             UINT64_C(0x0000000100000000)
+#define NM_ADRENO740_VA_SIZE              UINT64_C(0x0000ffff00000000)
+#define NM_ADRENO740_VA_INPUT_BITS        UINT32_C(48)
+#define NM_ADRENO740_PA_OUTPUT_BITS       UINT32_C(40)
+#define NM_ADRENO740_UCHE_TRAP_BASE       UINT64_C(0x0001fffffffff000)
+#define NM_ADRENO740_UBWC_VERSION         UINT32_C(4)
+#define NM_ADRENO740_HIGHEST_BANK_BIT     UINT32_C(16)
+#define NM_ADRENO740_UBWC_SWIZZLE         UINT32_C(6)
+#define NM_ADRENO740_MACROTILE_MODE       UINT32_C(1)
+#define NM_ADRENO740_LINEAR_ALIGN_BGRA8   UINT32_C(256)
+#define NM_ADRENO740_LINEAR_ALIGN_RGBA16F UINT32_C(512)
+#define NM_ADRENO740_PAGE_BYTES           UINT32_C(4096)
+
+#define NM_GOP_SCANOUT_WIDTH              UINT32_C(3048)
+#define NM_GOP_SCANOUT_HEIGHT             UINT32_C(2032)
+#define NM_GOP_SCANOUT_REFRESH_HZ         UINT32_C(120)
+#define NM_GOP_SCANOUT_STRIDE_BYTES       UINT32_C(12192)
+#define NM_GOP_SCANOUT_TOTAL_BYTES        UINT32_C(24774144)
+
+enum NmBackendKind {
+    NM_BACKEND_INVALID    = 0,
+    NM_BACKEND_LINUX_MSM  = 1,
+    NM_BACKEND_XNU_ADRENO = 2,
+};
+
+enum NmResourceKind {
+    NM_RES_INVALID            = 0,
+    NM_RES_BUFFER             = 1,
+    NM_RES_TEXTURE_2D         = 2,
+    NM_RES_TEXTURE_VIEW       = 3,
+    NM_RES_HEAP               = 4,
+    NM_RES_EXTERNAL_IOSURFACE = 5,
+    NM_RES_EXTERNAL_DMABUF    = 6,
+    NM_RES_DESCRIPTOR_POOL    = 7,
+    NM_RES_COMMAND_BUFFER_IB  = 8,
+    NM_RES_SHADER_BINARY      = 9,
+};
+
+enum NmImageLayout {
+    NM_LAYOUT_LINEAR         = 0,
+    NM_LAYOUT_UBWC_4         = 1,
+    NM_LAYOUT_GMEM           = 2,
+    NM_LAYOUT_TILED_6_3      = 3,
+    NM_LAYOUT_SCANOUT_LINEAR = 4,
+};
+
+enum NmCoherencyMode {
+    NM_COHERENCY_INVALID                  = 0,
+    NM_COHERENCY_NON_COHERENT             = 1,
+    NM_COHERENCY_OWNED_COHERENT           = 2,
+    NM_COHERENCY_HOST_IMPORT_EXPLICIT_MAINT = 3,
+};
+
+enum NmVisibilityFlags {
+    NM_VIS_REQUIRES_CPU_CLEAN_BEFORE_GPU      = 1u << 0,
+    NM_VIS_REQUIRES_CPU_INVALIDATE_AFTER_GPU  = 1u << 1,
+    NM_VIS_GMEM_APPROVED_BY_BACKEND           = 1u << 2,
+    NM_VIS_UBWC_APPROVED_BY_BACKEND           = 1u << 3,
+    NM_VIS_SCANOUT_COMPATIBLE                 = 1u << 4,
+    NM_VIS_EXTERNAL_SHARED                    = 1u << 5,
+    NM_VIS_ALIASED_IN_HEAP                    = 1u << 6,
+};
+
+enum NmPixelFormat {
+    NM_FMT_NONE                  = 0,
+    NM_FMT_R8_UNORM              = 10,
+    NM_FMT_RG8_UNORM             = 30,
+    NM_FMT_RGBA8_UNORM           = 70,
+    NM_FMT_RGBA8_UNORM_SRGB      = 71,
+    NM_FMT_BGRA8_UNORM           = 80,
+    NM_FMT_BGRA8_UNORM_SRGB      = 81,
+    NM_FMT_RGB10A2_UNORM         = 90,
+    NM_FMT_RGBA16_FLOAT          = 115,
+    NM_FMT_DEPTH32_FLOAT         = 252,
+    NM_FMT_DEPTH32_FLOAT_STENCIL8 = 260,
+    NM_FMT_YCBCR_420V            = 500,
+    NM_FMT_YCBCR_420F            = 501,
+    NM_FMT_YCBCR_P010            = 502,
+};
+
+typedef struct NmResourceToken {
+    uint64_t id;
+    uint32_t generation;
+    uint16_t kind;
+    uint16_t flags;
+} NmResourceToken;
+
+typedef struct NmGpuAddress {
+    uint64_t va;
+    uint64_t address_space_generation;
+    uint64_t size_bytes;
+    uint32_t align_bytes;
+    uint32_t flags;
+} NmGpuAddress;
+
+typedef struct NmVisibilityContract {
+    uint32_t coherency_mode;
+    uint32_t cpu_access_mask;
+    uint32_t gpu_access_mask;
+    uint32_t capability_flags;
+} NmVisibilityContract;
+
+typedef struct NmResourceDescriptor {
+    NmResourceToken token;
+    NmGpuAddress gpu_addr;
+    NmVisibilityContract visibility;
+    uint16_t layout;
+    uint16_t pixel_format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride_bytes;
+} NmResourceDescriptor;
+
+#if defined(__cplusplus)
+#define NM_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define NM_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#else
+#define NM_STATIC_ASSERT(cond, msg)
+#endif
+
+NM_STATIC_ASSERT(sizeof(NmResourceToken) == 16, "NmResourceToken must be 16 bytes");
+NM_STATIC_ASSERT(offsetof(NmResourceToken, id) == 0, "NmResourceToken.id offset");
+NM_STATIC_ASSERT(offsetof(NmResourceToken, generation) == 8, "NmResourceToken.generation offset");
+NM_STATIC_ASSERT(offsetof(NmResourceToken, kind) == 12, "NmResourceToken.kind offset");
+NM_STATIC_ASSERT(offsetof(NmResourceToken, flags) == 14, "NmResourceToken.flags offset");
+
+NM_STATIC_ASSERT(sizeof(NmGpuAddress) == 32, "NmGpuAddress must be 32 bytes");
+NM_STATIC_ASSERT(offsetof(NmGpuAddress, va) == 0, "NmGpuAddress.va offset");
+NM_STATIC_ASSERT(offsetof(NmGpuAddress, address_space_generation) == 8, "NmGpuAddress.as_gen offset");
+NM_STATIC_ASSERT(offsetof(NmGpuAddress, size_bytes) == 16, "NmGpuAddress.size_bytes offset");
+NM_STATIC_ASSERT(offsetof(NmGpuAddress, align_bytes) == 24, "NmGpuAddress.align_bytes offset");
+NM_STATIC_ASSERT(offsetof(NmGpuAddress, flags) == 28, "NmGpuAddress.flags offset");
+
+NM_STATIC_ASSERT(sizeof(NmVisibilityContract) == 16, "NmVisibilityContract must be 16 bytes");
+NM_STATIC_ASSERT(offsetof(NmVisibilityContract, coherency_mode) == 0, "NmVisibilityContract.coherency_mode");
+NM_STATIC_ASSERT(offsetof(NmVisibilityContract, cpu_access_mask) == 4, "NmVisibilityContract.cpu_access_mask");
+NM_STATIC_ASSERT(offsetof(NmVisibilityContract, gpu_access_mask) == 8, "NmVisibilityContract.gpu_access_mask");
+NM_STATIC_ASSERT(offsetof(NmVisibilityContract, capability_flags) == 12, "NmVisibilityContract.capability_flags");
+
+NM_STATIC_ASSERT(sizeof(NmResourceDescriptor) == 80, "NmResourceDescriptor must be 80 bytes");
+NM_STATIC_ASSERT(offsetof(NmResourceDescriptor, token) == 0, "NmResourceDescriptor.token");
+NM_STATIC_ASSERT(offsetof(NmResourceDescriptor, gpu_addr) == 16, "NmResourceDescriptor.gpu_addr");
+NM_STATIC_ASSERT(offsetof(NmResourceDescriptor, visibility) == 48, "NmResourceDescriptor.visibility");
+NM_STATIC_ASSERT(offsetof(NmResourceDescriptor, layout) == 64, "NmResourceDescriptor.layout");
+NM_STATIC_ASSERT(offsetof(NmResourceDescriptor, pixel_format) == 66, "NmResourceDescriptor.pixel_format");
+NM_STATIC_ASSERT(offsetof(NmResourceDescriptor, width) == 68, "NmResourceDescriptor.width");
+NM_STATIC_ASSERT(offsetof(NmResourceDescriptor, height) == 72, "NmResourceDescriptor.height");
+NM_STATIC_ASSERT(offsetof(NmResourceDescriptor, stride_bytes) == 76, "NmResourceDescriptor.stride_bytes");
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NATIVE_METAL_RESOURCE_CONTRACT_H */

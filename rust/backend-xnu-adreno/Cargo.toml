@@ -1,0 +1,10 @@
+[package]
+name = "backend-xnu-adreno"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "macOS/XNU NativeAdrenoABI v2 (AGXAccelerator 0x4147 tunnel) backend for NativeMetal"
+
+[dependencies]
+native-metal-schema = { path = "../../schema/rust" }
+metal-plan = { path = "../metal-plan" }
