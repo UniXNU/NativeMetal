@@ -2,13 +2,13 @@
   "schema": "nativemetal-contract/v1",
   "name": "command_batch",
   "abi_major": 1,
-  "abi_minor": 0,
+  "abi_minor": 1,
   "endianness": "little",
-  "contract_ref": "Contract 2 (Versioned Zero-Raw-Pointer CommandBatch ABI) & Contract 3 (IbWriter SegmentedBatch)",
+  "contract_ref": "Contract 2 (Versioned Zero-Raw-Pointer CommandBatch ABI v1.1 incl. Phase 3 Sysmem 3D) & Contract 3 (IbWriter SegmentedBatch)",
   "constants": {
     "NM_COMMAND_BATCH_MAGIC": "0x4e4d4342",
     "NM_COMMAND_BATCH_ABI_MAJOR": 1,
-    "NM_COMMAND_BATCH_ABI_MINOR": 0,
+    "NM_COMMAND_BATCH_ABI_MINOR": 1,
     "NM_COMMAND_BATCH_MAX_BYTES": 67108864,
     "NM_COMMAND_BATCH_MAX_COMMANDS": 65536,
     "NM_COMMAND_BATCH_MAX_RESOURCES": 16384,
@@ -22,7 +22,8 @@
     "All resource descriptors in a batch MUST carry address_space_generation == header.address_space_generation.",
     "C++ PM4 emitter consumes CommandBatch strictly read-only and owns zero GPU resources.",
     "Checksum is IEEE CRC32 over [0..total_bytes) with the 4-byte checksum field zeroed.",
-    "IbWriter splits only at legal pass boundaries (pass_id == 0); an over-budget pass with pass_id != 0 returns NM_EMIT_ERR_UNSPLITTABLE_PASS rather than silently degrading."
+    "IbWriter splits only at legal pass boundaries (pass_id == 0); an over-budget pass with pass_id != 0 returns NM_EMIT_ERR_UNSPLITTABLE_PASS rather than silently degrading.",
+    "ABI v1.1 extends v1.0 backwards-compatibly with Phase 3 Layer 1 Sysmem 3D opcodes (42..48) and fixed-size zero-padding 3D payload structs."
   ],
   "enums": {
     "NmCommandOpcode": {
@@ -46,6 +47,13 @@
         "SIGNAL_FENCE": 33,
         "DRAW_PRIMITIVES": 40,
         "DRAW_INDEXED_PRIMITIVES": 41,
+        "BIND_RENDER_PIPELINE": 42,
+        "SET_VIEWPORT_SCISSOR": 43,
+        "SET_VERTEX_BUFFERS": 44,
+        "SET_DEPTH_STENCIL_STATE": 45,
+        "SET_BLEND_COLOR": 46,
+        "SET_GRAPHICS_CONSTANTS": 47,
+        "SET_GRAPHICS_BINDLESS": 48,
         "PRESENT_SCANOUT": 50
       }
     },
@@ -168,6 +176,155 @@
         {"name": "reloc_start", "type": "u32", "offset": 20},
         {"name": "reloc_count", "type": "u32", "offset": 24},
         {"name": "flags", "type": "u32", "offset": 28}
+      ]
+    },
+    "NmRenderPassAttachmentDesc": {
+      "size": 64,
+      "align": 8,
+      "fields": [
+        {"name": "va", "type": "u64", "offset": 0},
+        {"name": "size_bytes", "type": "u64", "offset": 8},
+        {"name": "width", "type": "u32", "offset": 16},
+        {"name": "height", "type": "u32", "offset": 20},
+        {"name": "stride_bytes", "type": "u32", "offset": 24},
+        {"name": "array_pitch_bytes", "type": "u32", "offset": 28},
+        {"name": "pixel_format", "type": "u16", "offset": 32},
+        {"name": "layout", "type": "u16", "offset": 34},
+        {"name": "load_action", "type": "u16", "offset": 36},
+        {"name": "store_action", "type": "u16", "offset": 38},
+        {"name": "clear_value", "type": "[u32; 4]", "offset": 40},
+        {"name": "sample_count", "type": "u32", "offset": 56},
+        {"name": "flags", "type": "u32", "offset": 60}
+      ]
+    },
+    "NmRenderPassBeginPayload": {
+      "size": 608,
+      "align": 8,
+      "fields": [
+        {"name": "color_count", "type": "u32", "offset": 0},
+        {"name": "has_depth_stencil", "type": "u32", "offset": 4},
+        {"name": "render_width", "type": "u32", "offset": 8},
+        {"name": "render_height", "type": "u32", "offset": 12},
+        {"name": "sample_count", "type": "u32", "offset": 16},
+        {"name": "render_mode", "type": "u32", "offset": 20},
+        {"name": "stencil_clear_value", "type": "u32", "offset": 24},
+        {"name": "reserved", "type": "u32", "offset": 28},
+        {"name": "colors", "type": "[NmRenderPassAttachmentDesc; 8]", "offset": 32},
+        {"name": "depth_stencil", "type": "NmRenderPassAttachmentDesc", "offset": 544}
+      ]
+    },
+    "NmRenderPipelinePayload": {
+      "size": 192,
+      "align": 8,
+      "fields": [
+        {"name": "vs_va", "type": "u64", "offset": 0},
+        {"name": "vs_constlen_vec4s", "type": "u32", "offset": 8},
+        {"name": "vs_instrlen", "type": "u32", "offset": 12},
+        {"name": "vs_full_regs", "type": "u32", "offset": 16},
+        {"name": "vs_half_regs", "type": "u32", "offset": 20},
+        {"name": "vs_branchstack", "type": "u32", "offset": 24},
+        {"name": "vs_flags", "type": "u32", "offset": 28},
+        {"name": "fs_va", "type": "u64", "offset": 32},
+        {"name": "fs_constlen_vec4s", "type": "u32", "offset": 40},
+        {"name": "fs_instrlen", "type": "u32", "offset": 44},
+        {"name": "fs_full_regs", "type": "u32", "offset": 48},
+        {"name": "fs_half_regs", "type": "u32", "offset": 52},
+        {"name": "fs_branchstack", "type": "u32", "offset": 56},
+        {"name": "fs_flags", "type": "u32", "offset": 60},
+        {"name": "vpc_stride", "type": "u32", "offset": 64},
+        {"name": "pos_loc", "type": "u32", "offset": 68},
+        {"name": "psize_loc", "type": "u32", "offset": 72},
+        {"name": "num_nonpos_var", "type": "u32", "offset": 76},
+        {"name": "vs_out_count", "type": "u32", "offset": 80},
+        {"name": "vfd_vertex_regid", "type": "u32", "offset": 84},
+        {"name": "vfd_instance_regid", "type": "u32", "offset": 88},
+        {"name": "ps_ij_persp_pixel_regid", "type": "u32", "offset": 92},
+        {"name": "vs_out_reg", "type": "[u32; 4]", "offset": 96},
+        {"name": "vs_vpc_dst", "type": "[u32; 4]", "offset": 112},
+        {"name": "cull_mode", "type": "u32", "offset": 128},
+        {"name": "front_facing_cw", "type": "u32", "offset": 132},
+        {"name": "fill_mode", "type": "u32", "offset": 136},
+        {"name": "sample_count", "type": "u32", "offset": 140},
+        {"name": "color_write_mask", "type": "u32", "offset": 144},
+        {"name": "blend_enable", "type": "u32", "offset": 148},
+        {"name": "src_rgb_factor", "type": "u32", "offset": 152},
+        {"name": "dst_rgb_factor", "type": "u32", "offset": 156},
+        {"name": "rgb_blend_op", "type": "u32", "offset": 160},
+        {"name": "src_alpha_factor", "type": "u32", "offset": 164},
+        {"name": "dst_alpha_factor", "type": "u32", "offset": 168},
+        {"name": "alpha_blend_op", "type": "u32", "offset": 172},
+        {"name": "mrt0_format", "type": "u32", "offset": 176},
+        {"name": "ps_output_regid", "type": "u32", "offset": 180},
+        {"name": "ps_sysval_regs", "type": "u32", "offset": 184},
+        {"name": "reserved", "type": "u32", "offset": 188}
+      ]
+    },
+    "NmViewportScissorPayload": {
+      "size": 64,
+      "align": 4,
+      "fields": [
+        {"name": "origin_x", "type": "f32", "offset": 0},
+        {"name": "origin_y", "type": "f32", "offset": 4},
+        {"name": "width", "type": "f32", "offset": 8},
+        {"name": "height", "type": "f32", "offset": 12},
+        {"name": "znear", "type": "f32", "offset": 16},
+        {"name": "zfar", "type": "f32", "offset": 20},
+        {"name": "scissor_x", "type": "u32", "offset": 24},
+        {"name": "scissor_y", "type": "u32", "offset": 28},
+        {"name": "scissor_w", "type": "u32", "offset": 32},
+        {"name": "scissor_h", "type": "u32", "offset": 36},
+        {"name": "viewport_index", "type": "u32", "offset": 40},
+        {"name": "viewport_count", "type": "u32", "offset": 44},
+        {"name": "guardband_horz", "type": "u32", "offset": 48},
+        {"name": "guardband_vert", "type": "u32", "offset": 52},
+        {"name": "flags", "type": "u32", "offset": 56},
+        {"name": "reserved", "type": "u32", "offset": 60}
+      ]
+    },
+    "NmVertexBufferBinding": {
+      "size": 24,
+      "align": 8,
+      "fields": [
+        {"name": "va", "type": "u64", "offset": 0},
+        {"name": "size_bytes", "type": "u64", "offset": 8},
+        {"name": "stride", "type": "u32", "offset": 16},
+        {"name": "step_function", "type": "u32", "offset": 20}
+      ]
+    },
+    "NmVertexAttributeDesc": {
+      "size": 16,
+      "align": 4,
+      "fields": [
+        {"name": "buffer_index", "type": "u32", "offset": 0},
+        {"name": "offset", "type": "u32", "offset": 4},
+        {"name": "vertex_format", "type": "u32", "offset": 8},
+        {"name": "dst_regid", "type": "u32", "offset": 12}
+      ]
+    },
+    "NmVertexInputPayload": {
+      "size": 336,
+      "align": 8,
+      "fields": [
+        {"name": "binding_count", "type": "u32", "offset": 0},
+        {"name": "attr_count", "type": "u32", "offset": 4},
+        {"name": "reserved0", "type": "u32", "offset": 8},
+        {"name": "reserved1", "type": "u32", "offset": 12},
+        {"name": "bindings", "type": "[NmVertexBufferBinding; 8]", "offset": 16},
+        {"name": "attrs", "type": "[NmVertexAttributeDesc; 8]", "offset": 208}
+      ]
+    },
+    "NmDepthStencilPayload": {
+      "size": 32,
+      "align": 4,
+      "fields": [
+        {"name": "depth_test_enable", "type": "u32", "offset": 0},
+        {"name": "depth_write_enable", "type": "u32", "offset": 4},
+        {"name": "depth_compare_func", "type": "u32", "offset": 8},
+        {"name": "stencil_enable", "type": "u32", "offset": 12},
+        {"name": "stencil_front_word", "type": "u32", "offset": 16},
+        {"name": "stencil_back_word", "type": "u32", "offset": 20},
+        {"name": "stencil_read_write_mask", "type": "u32", "offset": 24},
+        {"name": "stencil_ref", "type": "u32", "offset": 28}
       ]
     }
   }

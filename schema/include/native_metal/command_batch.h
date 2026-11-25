@@ -16,7 +16,7 @@ extern "C" {
 
 #define NM_COMMAND_BATCH_MAGIC         UINT32_C(0x4e4d4342) /* "NMCB" */
 #define NM_COMMAND_BATCH_ABI_MAJOR     UINT16_C(1)
-#define NM_COMMAND_BATCH_ABI_MINOR     UINT16_C(0)
+#define NM_COMMAND_BATCH_ABI_MINOR     UINT16_C(1)
 #define NM_COMMAND_BATCH_MAX_BYTES     UINT32_C(67108864)   /* 64 MiB */
 #define NM_COMMAND_BATCH_MAX_COMMANDS  UINT32_C(65536)
 #define NM_COMMAND_BATCH_MAX_RESOURCES UINT32_C(16384)
@@ -43,7 +43,95 @@ enum NmCommandOpcode {
     NM_CMD_SIGNAL_FENCE               = 33,
     NM_CMD_DRAW_PRIMITIVES            = 40,
     NM_CMD_DRAW_INDEXED_PRIMITIVES    = 41,
+    NM_CMD_BIND_RENDER_PIPELINE       = 42,
+    NM_CMD_SET_VIEWPORT_SCISSOR       = 43,
+    NM_CMD_SET_VERTEX_BUFFERS         = 44,
+    NM_CMD_SET_DEPTH_STENCIL_STATE    = 45,
+    NM_CMD_SET_BLEND_COLOR            = 46,
+    NM_CMD_SET_GRAPHICS_CONSTANTS     = 47,
+    NM_CMD_SET_GRAPHICS_BINDLESS      = 48,
     NM_CMD_PRESENT_SCANOUT            = 50,
+};
+
+/* Phase 3 3D Graphics enums (ABI v1.1) */
+enum NmLoadAction {
+    NM_LOAD_ACTION_DONT_CARE = 0,
+    NM_LOAD_ACTION_LOAD      = 1,
+    NM_LOAD_ACTION_CLEAR     = 2,
+};
+
+enum NmStoreAction {
+    NM_STORE_ACTION_DONT_CARE = 0,
+    NM_STORE_ACTION_STORE     = 1,
+};
+
+enum NmRenderMode {
+    NM_RENDER_MODE_SYSMEM = 0,
+    NM_RENDER_MODE_GMEM   = 1,
+};
+
+enum NmPrimitiveType {
+    NM_PRIM_POINT_LIST     = 0,
+    NM_PRIM_LINE_LIST      = 1,
+    NM_PRIM_LINE_STRIP     = 2,
+    NM_PRIM_TRIANGLE_LIST  = 3,
+    NM_PRIM_TRIANGLE_STRIP = 4,
+};
+
+enum NmCullMode {
+    NM_CULL_NONE  = 0,
+    NM_CULL_FRONT = 1,
+    NM_CULL_BACK  = 2,
+};
+
+enum NmCompareFunc {
+    NM_COMPARE_NEVER         = 0,
+    NM_COMPARE_LESS          = 1,
+    NM_COMPARE_EQUAL         = 2,
+    NM_COMPARE_LESS_EQUAL    = 3,
+    NM_COMPARE_GREATER       = 4,
+    NM_COMPARE_NOT_EQUAL     = 5,
+    NM_COMPARE_GREATER_EQUAL = 6,
+    NM_COMPARE_ALWAYS        = 7,
+};
+
+enum NmIndexType {
+    NM_INDEX_TYPE_UINT16 = 0,
+    NM_INDEX_TYPE_UINT32 = 1,
+};
+
+enum NmVertexFormat {
+    NM_VTX_FMT_NONE        = 0,
+    NM_VTX_FMT_FLOAT       = 1,
+    NM_VTX_FMT_FLOAT2      = 2,
+    NM_VTX_FMT_FLOAT3      = 3,
+    NM_VTX_FMT_FLOAT4      = 4,
+    NM_VTX_FMT_UCHAR4_NORM = 5,
+    NM_VTX_FMT_HALF2       = 6,
+    NM_VTX_FMT_HALF4       = 7,
+    NM_VTX_FMT_UINT        = 8,
+    NM_VTX_FMT_UINT4       = 9,
+};
+
+enum NmBlendFactor {
+    NM_BLEND_ZERO                = 0,
+    NM_BLEND_ONE                 = 1,
+    NM_BLEND_SRC_COLOR           = 2,
+    NM_BLEND_ONE_MINUS_SRC_COLOR = 3,
+    NM_BLEND_SRC_ALPHA           = 4,
+    NM_BLEND_ONE_MINUS_SRC_ALPHA = 5,
+    NM_BLEND_DST_COLOR           = 6,
+    NM_BLEND_ONE_MINUS_DST_COLOR = 7,
+    NM_BLEND_DST_ALPHA           = 8,
+    NM_BLEND_ONE_MINUS_DST_ALPHA = 9,
+};
+
+enum NmBlendOp {
+    NM_BLEND_OP_ADD              = 0,
+    NM_BLEND_OP_SUBTRACT         = 1,
+    NM_BLEND_OP_REVERSE_SUBTRACT = 2,
+    NM_BLEND_OP_MIN              = 3,
+    NM_BLEND_OP_MAX              = 4,
 };
 
 enum NmCommandFlags {
@@ -144,6 +232,141 @@ typedef struct NmIbSegmentDesc {
     uint32_t reloc_count;
     uint32_t flags;
 } NmIbSegmentDesc;
+
+/* Phase 3 Layer 1 zero-padding 3D command payload structs (ABI v1.1). */
+typedef struct NmRenderPassAttachmentDesc {
+    uint64_t va;
+    uint64_t size_bytes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride_bytes;
+    uint32_t array_pitch_bytes;
+    uint16_t pixel_format;
+    uint16_t layout;
+    uint16_t load_action;
+    uint16_t store_action;
+    uint32_t clear_value[4];
+    uint32_t sample_count;
+    uint32_t flags;
+} NmRenderPassAttachmentDesc;
+
+typedef struct NmRenderPassBeginPayload {
+    uint32_t color_count;
+    uint32_t has_depth_stencil;
+    uint32_t render_width;
+    uint32_t render_height;
+    uint32_t sample_count;
+    uint32_t render_mode;
+    uint32_t stencil_clear_value;
+    uint32_t reserved;
+    NmRenderPassAttachmentDesc colors[8];
+    NmRenderPassAttachmentDesc depth_stencil;
+} NmRenderPassBeginPayload;
+
+typedef struct NmRenderPipelinePayload {
+    uint64_t vs_va;
+    uint32_t vs_constlen_vec4s;
+    uint32_t vs_instrlen;
+    uint32_t vs_full_regs;
+    uint32_t vs_half_regs;
+    uint32_t vs_branchstack;
+    uint32_t vs_flags;
+    uint64_t fs_va;
+    uint32_t fs_constlen_vec4s;
+    uint32_t fs_instrlen;
+    uint32_t fs_full_regs;
+    uint32_t fs_half_regs;
+    uint32_t fs_branchstack;
+    uint32_t fs_flags;
+    uint32_t vpc_stride;
+    uint32_t pos_loc;
+    uint32_t psize_loc;
+    uint32_t num_nonpos_var;
+    uint32_t vs_out_count;
+    uint32_t vfd_vertex_regid;
+    uint32_t vfd_instance_regid;
+    uint32_t ps_ij_persp_pixel_regid;
+    uint32_t vs_out_reg[4];
+    uint32_t vs_vpc_dst[4];
+    uint32_t cull_mode;
+    uint32_t front_facing_cw;
+    uint32_t fill_mode;
+    uint32_t sample_count;
+    uint32_t color_write_mask;
+    uint32_t blend_enable;
+    uint32_t src_rgb_factor;
+    uint32_t dst_rgb_factor;
+    uint32_t rgb_blend_op;
+    uint32_t src_alpha_factor;
+    uint32_t dst_alpha_factor;
+    uint32_t alpha_blend_op;
+    uint32_t mrt0_format;
+    uint32_t ps_output_regid;
+    uint32_t ps_sysval_regs;
+    uint32_t reserved;
+} NmRenderPipelinePayload;
+
+typedef struct NmViewportScissorPayload {
+    float origin_x;
+    float origin_y;
+    float width;
+    float height;
+    float znear;
+    float zfar;
+    uint32_t scissor_x;
+    uint32_t scissor_y;
+    uint32_t scissor_w;
+    uint32_t scissor_h;
+    uint32_t viewport_index;
+    uint32_t viewport_count;
+    uint32_t guardband_horz;
+    uint32_t guardband_vert;
+    uint32_t flags;
+    uint32_t reserved;
+} NmViewportScissorPayload;
+
+typedef struct NmVertexBufferBinding {
+    uint64_t va;
+    uint64_t size_bytes;
+    uint32_t stride;
+    uint32_t step_function;
+} NmVertexBufferBinding;
+
+typedef struct NmVertexAttributeDesc {
+    uint32_t buffer_index;
+    uint32_t offset;
+    uint32_t vertex_format;
+    uint32_t dst_regid;
+} NmVertexAttributeDesc;
+
+typedef struct NmVertexInputPayload {
+    uint32_t binding_count;
+    uint32_t attr_count;
+    uint32_t reserved0;
+    uint32_t reserved1;
+    NmVertexBufferBinding bindings[8];
+    NmVertexAttributeDesc attrs[8];
+} NmVertexInputPayload;
+
+typedef struct NmDepthStencilPayload {
+    uint32_t depth_test_enable;
+    uint32_t depth_write_enable;
+    uint32_t depth_compare_func;
+    uint32_t stencil_enable;
+    uint32_t stencil_front_word;
+    uint32_t stencil_back_word;
+    uint32_t stencil_read_write_mask;
+    uint32_t stencil_ref;
+} NmDepthStencilPayload;
+
+NM_STATIC_ASSERT(sizeof(NmRenderPassAttachmentDesc) == 64, "NmRenderPassAttachmentDesc must be 64 bytes");
+NM_STATIC_ASSERT(sizeof(NmRenderPassBeginPayload) == 608, "NmRenderPassBeginPayload must be 608 bytes");
+NM_STATIC_ASSERT(sizeof(NmRenderPipelinePayload) == 192, "NmRenderPipelinePayload must be 192 bytes");
+NM_STATIC_ASSERT(sizeof(NmViewportScissorPayload) == 64, "NmViewportScissorPayload must be 64 bytes");
+NM_STATIC_ASSERT(sizeof(NmVertexBufferBinding) == 24, "NmVertexBufferBinding must be 24 bytes");
+NM_STATIC_ASSERT(sizeof(NmVertexAttributeDesc) == 16, "NmVertexAttributeDesc must be 16 bytes");
+NM_STATIC_ASSERT(sizeof(NmVertexInputPayload) == 336, "NmVertexInputPayload must be 336 bytes");
+NM_STATIC_ASSERT(sizeof(NmDepthStencilPayload) == 32, "NmDepthStencilPayload must be 32 bytes");
 
 NM_STATIC_ASSERT(sizeof(NmCommandBatchHeader) == 112, "NmCommandBatchHeader must be 112 bytes");
 NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, magic) == 0, "hdr.magic");
@@ -254,7 +477,7 @@ static inline NmEmitStatus nm_command_batch_validate(const uint8_t *batch_bytes,
     if (hdr.magic != NM_COMMAND_BATCH_MAGIC) {
         return NM_EMIT_ERR_INVALID_MAGIC;
     }
-    if (hdr.abi_major != NM_COMMAND_BATCH_ABI_MAJOR) {
+    if (hdr.abi_major != NM_COMMAND_BATCH_ABI_MAJOR || hdr.abi_minor > NM_COMMAND_BATCH_ABI_MINOR) {
         return NM_EMIT_ERR_UNSUPPORTED_ABI_VERSION;
     }
     if (hdr.header_bytes != sizeof(NmCommandBatchHeader) ||

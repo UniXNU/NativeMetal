@@ -113,6 +113,124 @@ int32_t nm_v2_batch_dispatch_compute(NmV2CommandBatch *batch, uint32_t gx, uint3
                                      const uint8_t *push_consts,
                                      uint32_t push_const_bytes);
 
+typedef struct NmV2RenderAttachmentDesc {
+    uint64_t token_id;
+    uint32_t token_generation;
+    uint16_t token_kind;
+    uint16_t token_flags;
+    uint32_t load_action;
+    uint32_t store_action;
+    uint32_t clear_value[4];
+} NmV2RenderAttachmentDesc;
+
+typedef struct NmV2RenderPassDesc {
+    NmV2RenderAttachmentDesc colors[8];
+    NmV2RenderAttachmentDesc depth_stencil;
+    uint32_t color_count;
+    uint32_t has_depth_stencil;
+    uint32_t render_width;
+    uint32_t render_height;
+    uint32_t sample_count;
+    uint32_t render_mode;
+    uint32_t stencil_clear_value;
+    uint32_t reserved;
+} NmV2RenderPassDesc;
+
+typedef struct NmV2RenderPipelineDesc {
+    uint64_t vs_token_id;
+    uint32_t vs_token_generation;
+    uint16_t vs_token_kind;
+    uint16_t vs_token_flags;
+    uint64_t vs_offset;
+    uint32_t vs_constlen_vec4s;
+    uint32_t vs_instrlen;
+    uint32_t vs_full_regs;
+    uint32_t vs_half_regs;
+    uint32_t vs_branchstack;
+    uint32_t vs_flags;
+    uint64_t fs_token_id;
+    uint32_t fs_token_generation;
+    uint16_t fs_token_kind;
+    uint16_t fs_token_flags;
+    uint64_t fs_offset;
+    uint32_t fs_constlen_vec4s;
+    uint32_t fs_instrlen;
+    uint32_t fs_full_regs;
+    uint32_t fs_half_regs;
+    uint32_t fs_branchstack;
+    uint32_t fs_flags;
+    uint32_t vpc_stride;
+    uint32_t pos_loc;
+    uint32_t psize_loc;
+    uint32_t num_nonpos_var;
+    uint32_t vs_out_count;
+    uint32_t vfd_vertex_regid;
+    uint32_t vfd_instance_regid;
+    uint32_t ps_ij_persp_pixel_regid;
+    uint32_t vs_out_reg[4];
+    uint32_t vs_vpc_dst[4];
+    uint32_t cull_mode;
+    uint32_t front_facing_cw;
+    uint32_t sample_count;
+    uint32_t color_write_mask;
+    uint32_t blend_enable;
+    uint32_t src_rgb_factor;
+    uint32_t dst_rgb_factor;
+    uint32_t rgb_blend_op;
+    uint32_t src_alpha_factor;
+    uint32_t dst_alpha_factor;
+    uint32_t alpha_blend_op;
+    uint32_t mrt0_format;
+    uint32_t ps_output_regid;
+    uint32_t ps_sysval_regs;
+} NmV2RenderPipelineDesc;
+
+typedef struct NmV2VertexBindingDesc {
+    uint64_t token_id;
+    uint32_t token_generation;
+    uint16_t token_kind;
+    uint16_t token_flags;
+    uint64_t offset;
+    uint32_t stride;
+    uint32_t per_instance;
+} NmV2VertexBindingDesc;
+
+typedef struct NmV2VertexAttrDesc {
+    uint32_t buffer_index;
+    uint32_t offset;
+    uint32_t vertex_format;
+    uint32_t dst_regid;
+} NmV2VertexAttrDesc;
+
+int32_t nm_v2_batch_begin_render_pass(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc);
+int32_t nm_v2_batch_end_render_pass(NmV2CommandBatch *batch);
+int32_t nm_v2_batch_bind_render_pipeline(NmV2CommandBatch *batch, const NmV2RenderPipelineDesc *desc);
+int32_t nm_v2_batch_set_viewport_scissor(NmV2CommandBatch *batch, float origin_x, float origin_y,
+                                         float width, float height, float znear, float zfar,
+                                         uint32_t scissor_x, uint32_t scissor_y,
+                                         uint32_t scissor_w, uint32_t scissor_h,
+                                         uint32_t viewport_index);
+int32_t nm_v2_batch_set_vertex_buffers(NmV2CommandBatch *batch,
+                                       const NmV2VertexBindingDesc *bindings, uint32_t binding_count,
+                                       const NmV2VertexAttrDesc *attrs, uint32_t attr_count);
+int32_t nm_v2_batch_set_depth_stencil(NmV2CommandBatch *batch, uint32_t depth_test_enable,
+                                      uint32_t depth_write_enable, uint32_t depth_compare_func,
+                                      uint32_t stencil_enable, uint8_t stencil_read_mask,
+                                      uint8_t stencil_write_mask, uint8_t stencil_ref);
+int32_t nm_v2_batch_set_blend_color(NmV2CommandBatch *batch, float r, float g, float b, float a);
+int32_t nm_v2_batch_set_graphics_constants(NmV2CommandBatch *batch, uint32_t stage,
+                                           uint32_t dst_off_vec4s, const uint8_t *data,
+                                           uint32_t byte_len);
+int32_t nm_v2_batch_draw_primitives(NmV2CommandBatch *batch, uint32_t prim_type,
+                                    uint32_t vertex_start, uint32_t vertex_count,
+                                    uint32_t instance_count, uint32_t base_instance);
+int32_t nm_v2_batch_draw_indexed_primitives(NmV2CommandBatch *batch, uint32_t prim_type,
+                                            uint64_t idx_id, uint32_t idx_gen, uint16_t idx_kind,
+                                            uint16_t idx_flags, uint64_t idx_offset,
+                                            uint32_t index_type, uint32_t index_count,
+                                            uint32_t instance_count, int32_t vertex_offset,
+                                            uint32_t base_instance);
+
 int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *out_fence_value);
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
 

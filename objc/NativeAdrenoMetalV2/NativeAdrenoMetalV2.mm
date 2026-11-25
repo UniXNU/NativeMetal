@@ -16,7 +16,109 @@
 #include <unistd.h>
 
 #include "NativeMetalV2FFI.h"
+#include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
+
+static inline uint32_t nm_v2_f32_bits(double v) {
+    const float f = (float)v;
+    uint32_t bits = 0;
+    memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+static inline uint32_t nm_v2_map_load_action(MTLLoadAction action) {
+    switch (action) {
+        case MTLLoadActionLoad:  return NM_LOAD_ACTION_LOAD;
+        case MTLLoadActionClear: return NM_LOAD_ACTION_CLEAR;
+        default:                 return NM_LOAD_ACTION_DONT_CARE;
+    }
+}
+
+static inline uint32_t nm_v2_map_store_action(MTLStoreAction action) {
+    return (action == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE : NM_STORE_ACTION_STORE;
+}
+
+static inline BOOL nm_v2_map_prim_type(MTLPrimitiveType pt, uint32_t *out) {
+    switch (pt) {
+        case MTLPrimitiveTypePoint:         *out = NM_PRIM_POINT_LIST; return YES;
+        case MTLPrimitiveTypeLine:          *out = NM_PRIM_LINE_LIST; return YES;
+        case MTLPrimitiveTypeLineStrip:     *out = NM_PRIM_LINE_STRIP; return YES;
+        case MTLPrimitiveTypeTriangle:      *out = NM_PRIM_TRIANGLE_LIST; return YES;
+        case MTLPrimitiveTypeTriangleStrip: *out = NM_PRIM_TRIANGLE_STRIP; return YES;
+        default:                            return NO;
+    }
+}
+
+static inline uint32_t nm_v2_map_cull_mode(MTLCullMode mode) {
+    switch (mode) {
+        case MTLCullModeFront: return NM_CULL_FRONT;
+        case MTLCullModeBack:  return NM_CULL_BACK;
+        default:               return NM_CULL_NONE;
+    }
+}
+
+static inline uint32_t nm_v2_map_compare_func(MTLCompareFunction fn) {
+    switch (fn) {
+        case MTLCompareFunctionNever:        return NM_COMPARE_NEVER;
+        case MTLCompareFunctionLess:         return NM_COMPARE_LESS;
+        case MTLCompareFunctionEqual:        return NM_COMPARE_EQUAL;
+        case MTLCompareFunctionLessEqual:    return NM_COMPARE_LESS_EQUAL;
+        case MTLCompareFunctionGreater:      return NM_COMPARE_GREATER;
+        case MTLCompareFunctionNotEqual:     return NM_COMPARE_NOT_EQUAL;
+        case MTLCompareFunctionGreaterEqual: return NM_COMPARE_GREATER_EQUAL;
+        default:                             return NM_COMPARE_ALWAYS;
+    }
+}
+
+static inline uint32_t nm_v2_map_blend_factor(MTLBlendFactor f) {
+    switch (f) {
+        case MTLBlendFactorZero:                     return NM_BLEND_ZERO;
+        case MTLBlendFactorOne:                      return NM_BLEND_ONE;
+        case MTLBlendFactorSourceColor:              return NM_BLEND_SRC_COLOR;
+        case MTLBlendFactorOneMinusSourceColor:      return NM_BLEND_ONE_MINUS_SRC_COLOR;
+        case MTLBlendFactorSourceAlpha:              return NM_BLEND_SRC_ALPHA;
+        case MTLBlendFactorOneMinusSourceAlpha:      return NM_BLEND_ONE_MINUS_SRC_ALPHA;
+        case MTLBlendFactorDestinationColor:         return NM_BLEND_DST_COLOR;
+        case MTLBlendFactorOneMinusDestinationColor: return NM_BLEND_ONE_MINUS_DST_COLOR;
+        case MTLBlendFactorDestinationAlpha:         return NM_BLEND_DST_ALPHA;
+        case MTLBlendFactorOneMinusDestinationAlpha: return NM_BLEND_ONE_MINUS_DST_ALPHA;
+        default:                                     return NM_BLEND_ONE;
+    }
+}
+
+static inline uint32_t nm_v2_map_blend_op(MTLBlendOperation op) {
+    switch (op) {
+        case MTLBlendOperationSubtract:        return NM_BLEND_OP_SUBTRACT;
+        case MTLBlendOperationReverseSubtract: return NM_BLEND_OP_REVERSE_SUBTRACT;
+        case MTLBlendOperationMin:             return NM_BLEND_OP_MIN;
+        case MTLBlendOperationMax:             return NM_BLEND_OP_MAX;
+        default:                               return NM_BLEND_OP_ADD;
+    }
+}
+
+static inline uint32_t nm_v2_map_vertex_format(MTLVertexFormat fmt) {
+    switch (fmt) {
+        case MTLVertexFormatFloat:            return NM_VTX_FMT_FLOAT;
+        case MTLVertexFormatFloat2:           return NM_VTX_FMT_FLOAT2;
+        case MTLVertexFormatFloat3:           return NM_VTX_FMT_FLOAT3;
+        case MTLVertexFormatFloat4:           return NM_VTX_FMT_FLOAT4;
+        case MTLVertexFormatUChar4Normalized: return NM_VTX_FMT_UCHAR4_NORM;
+        case MTLVertexFormatHalf2:            return NM_VTX_FMT_HALF2;
+        case MTLVertexFormatHalf4:            return NM_VTX_FMT_HALF4;
+        case MTLVertexFormatUInt:             return NM_VTX_FMT_UINT;
+        case MTLVertexFormatUInt4:            return NM_VTX_FMT_UINT4;
+        default:                              return NM_VTX_FMT_NONE;
+    }
+}
+
+static inline uint32_t nm_v2_map_color_write_mask(MTLColorWriteMask mask) {
+    uint32_t out = 0;
+    if (mask & MTLColorWriteMaskRed)   out |= 1u << 0;
+    if (mask & MTLColorWriteMaskGreen) out |= 1u << 1;
+    if (mask & MTLColorWriteMaskBlue)  out |= 1u << 2;
+    if (mask & MTLColorWriteMaskAlpha) out |= 1u << 3;
+    return out;
+}
 
 // Private IOGPU discovery base class resolved from IOGPU.framework at link time.
 // macOS +[IOGPUMetalDevice registerAcceleratorService:] requires MetalPluginClassName to
@@ -160,9 +262,24 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
     MTLFunctionType _functionType;
     NSData *_ir3Bytecode; // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
     uint32_t _constlenVec4s;
+    uint32_t _instrlenBlocks;
     uint32_t _fullRegs;
     uint32_t _halfRegs;
     uint32_t _branchstack;
+    uint32_t _shaderFlags;
+    // Graphics VS/FS linkage metadata (populated by compiler-shim / air-to-nir reflection).
+    uint32_t _vpcStride;
+    uint32_t _posLoc;
+    uint32_t _psizeLoc;
+    uint32_t _numNonposVar;
+    uint32_t _vsOutCount;
+    uint32_t _vfdVertexRegid;
+    uint32_t _vfdInstanceRegid;
+    uint32_t _psIjPerspPixelRegid;
+    uint32_t _psOutputRegid;
+    uint32_t _psSysvalRegs;
+    uint32_t _vsOutReg[4];
+    uint32_t _vsVpcDst[4];
     uint8_t _bitCodeHash[32];
 }
 @property(copy, nullable) NSString *label;
@@ -191,9 +308,23 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
 @property(readonly, nullable) NSString *label;
 @end
 
+static constexpr uint32_t kNMV2MaxVertexBindings = 8;
+static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
+
 @interface NMV2RenderPipelineState : NSObject <MTLRenderPipelineState> {
 @public
     __weak id<MTLDevice> _device;
+    NMV2Function *_vertexFunction;
+    NMV2Function *_fragmentFunction;
+    NmV2ResourceInfo _vsRes;
+    NmV2ResourceInfo _fsRes;
+    NmV2RenderPipelineDesc _descTemplate;
+    uint32_t _vertexBindingSlotMap[kNMV2MaxVertexBindings];
+    uint32_t _vertexBindingStrides[kNMV2MaxVertexBindings];
+    uint32_t _vertexBindingPerInstance[kNMV2MaxVertexBindings];
+    uint32_t _vertexBindingCount;
+    NmV2VertexAttrDesc _vertexAttrs[kNMV2MaxVertexAttrs];
+    uint32_t _vertexAttrCount;
     NSString *_label;
 }
 @property(readonly, nullable) NSString *label;
@@ -210,6 +341,12 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
 @interface NMV2DepthStencilState : NSObject <MTLDepthStencilState> {
 @public
     __weak id<MTLDevice> _device;
+    uint32_t _depthTestEnable;
+    uint32_t _depthWriteEnable;
+    uint32_t _depthCompareFunc;
+    uint32_t _stencilEnable;
+    uint8_t _stencilReadMask;
+    uint8_t _stencilWriteMask;
     NSString *_label;
 }
 @property(readonly, nullable) NSString *label;
@@ -311,6 +448,21 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 32;
 @interface NMV2RenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
 @public
     NMV2CommandBuffer *_cmdBuf;
+    NMV2RenderPipelineState *_pipeline;
+    NMV2DepthStencilState *_depthStencil;
+    MTLViewport _viewport;
+    MTLScissorRect _scissor;
+    uint32_t _renderWidth;
+    uint32_t _renderHeight;
+    uint32_t _cullMode;
+    uint32_t _frontFacingCw;
+    uint8_t _stencilRef;
+    BOOL _pipelineStateDirty;
+    BOOL _depthStencilDirty;
+    BOOL _vertexBuffersDirty;
+    BOOL _ended;
+    NMV2Buffer *_vertexBuffers[kNMV2MaxComputeBufferSlots];
+    uint64_t _vertexOffsets[kNMV2MaxComputeBufferSlots];
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -588,6 +740,19 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 32;
 
 @implementation NMV2RenderPipelineState
 - (id<MTLDevice>)device { return _device; }
+- (void)dealloc {
+    NMV2DeviceState *st = nm_v2_state(_device);
+    if (st && st->_dev) {
+        if (_vsRes.token_id != 0) {
+            nm_v2_resource_destroy(st->_dev, _vsRes.token_id, _vsRes.token_generation,
+                                   _vsRes.token_kind, _vsRes.token_flags);
+        }
+        if (_fsRes.token_id != 0) {
+            nm_v2_resource_destroy(st->_dev, _fsRes.token_id, _fsRes.token_generation,
+                                   _fsRes.token_kind, _fsRes.token_flags);
+        }
+    }
+}
 @end
 
 @implementation NMV2SamplerState
@@ -858,13 +1023,139 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 32;
     return enc;
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
-    (void)desc;
-    // Phase 3 deliverable: explicitly fail rather than fabricating pass (Contract 7).
-    @synchronized(self) {
-        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                               @"NativeAdrenoMetalV2 Phase 2: renderCommandEncoder scheduled for Phase 3");
+    if (!desc || !_batch) {
+        @synchronized(self) {
+            _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"renderCommandEncoderWithDescriptor: invalid descriptor or batch");
+        }
+        return nil;
     }
-    return nil;
+
+    NmV2RenderPassDesc rp{};
+    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    rp.sample_count = 1;
+    NSMutableArray *passTextures = [[NSMutableArray alloc] init];
+
+    uint32_t derivedWidth = (uint32_t)desc.renderTargetWidth;
+    uint32_t derivedHeight = (uint32_t)desc.renderTargetHeight;
+    BOOL sawColorGap = NO;
+
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *att = desc.colorAttachments[i];
+        id<MTLTexture> texObj = att ? att.texture : nil;
+        if (!texObj) {
+            sawColorGap = YES;
+            continue;
+        }
+        if (sawColorGap) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"Layer 1 Sysmem 3D requires contiguous colorAttachments[0..N-1]");
+            }
+            return nil;
+        }
+        if (![texObj isKindOfClass:[NMV2Texture class]]) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"color attachment is not a NativeAdrenoMetalV2 texture");
+            }
+            return nil;
+        }
+        NMV2Texture *tex = (NMV2Texture *)texObj;
+        if (tex->_res.token_id == 0) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"color attachment texture lacks backing BO");
+            }
+            return nil;
+        }
+        if (derivedWidth == 0) derivedWidth = (uint32_t)tex->_desc.width;
+        if (derivedHeight == 0) derivedHeight = (uint32_t)tex->_desc.height;
+
+        NmV2RenderAttachmentDesc &dst = rp.colors[rp.color_count];
+        dst.token_id = tex->_res.token_id;
+        dst.token_generation = tex->_res.token_generation;
+        dst.token_kind = tex->_res.token_kind;
+        dst.token_flags = tex->_res.token_flags;
+        dst.load_action = nm_v2_map_load_action(att.loadAction);
+        dst.store_action = nm_v2_map_store_action(att.storeAction);
+        const MTLClearColor cc = att.clearColor;
+        dst.clear_value[0] = nm_v2_f32_bits(cc.red);
+        dst.clear_value[1] = nm_v2_f32_bits(cc.green);
+        dst.clear_value[2] = nm_v2_f32_bits(cc.blue);
+        dst.clear_value[3] = nm_v2_f32_bits(cc.alpha);
+        rp.color_count += 1;
+        [passTextures addObject:tex];
+    }
+
+    MTLRenderPassDepthAttachmentDescriptor *depthAtt = desc.depthAttachment;
+    if (depthAtt && depthAtt.texture) {
+        if (![depthAtt.texture isKindOfClass:[NMV2Texture class]]) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"depth attachment is not a NativeAdrenoMetalV2 texture");
+            }
+            return nil;
+        }
+        NMV2Texture *dtex = (NMV2Texture *)depthAtt.texture;
+        if (dtex->_res.token_id == 0) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"depth attachment texture lacks backing BO");
+            }
+            return nil;
+        }
+        if (derivedWidth == 0) derivedWidth = (uint32_t)dtex->_desc.width;
+        if (derivedHeight == 0) derivedHeight = (uint32_t)dtex->_desc.height;
+        rp.has_depth_stencil = 1;
+        rp.depth_stencil.token_id = dtex->_res.token_id;
+        rp.depth_stencil.token_generation = dtex->_res.token_generation;
+        rp.depth_stencil.token_kind = dtex->_res.token_kind;
+        rp.depth_stencil.token_flags = dtex->_res.token_flags;
+        rp.depth_stencil.load_action = nm_v2_map_load_action(depthAtt.loadAction);
+        rp.depth_stencil.store_action = nm_v2_map_store_action(depthAtt.storeAction);
+        rp.depth_stencil.clear_value[0] = nm_v2_f32_bits(depthAtt.clearDepth);
+        [passTextures addObject:dtex];
+    }
+
+    if (desc.stencilAttachment) {
+        rp.stencil_clear_value = (uint32_t)(desc.stencilAttachment.clearStencil & 0xFFu);
+    }
+
+    if ((rp.color_count == 0 && rp.has_depth_stencil == 0) || derivedWidth == 0 || derivedHeight == 0) {
+        @synchronized(self) {
+            _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                   @"render pass requires at least one color or depth attachment with non-zero size");
+        }
+        return nil;
+    }
+    rp.render_width = derivedWidth;
+    rp.render_height = derivedHeight;
+
+    const int32_t rc = nm_v2_batch_begin_render_pass(_batch, &rp);
+    if (rc != NM_V2_OK) {
+        @synchronized(self) {
+            _error = nm_make_error(rc, @"nm_v2_batch_begin_render_pass failed");
+        }
+        return nil;
+    }
+
+    [_retainedObjects addObjectsFromArray:passTextures];
+    _hasGpuCommands = YES;
+
+    NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
+    enc->_cmdBuf = self;
+    enc->_renderWidth = derivedWidth;
+    enc->_renderHeight = derivedHeight;
+    enc->_viewport = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
+    enc->_scissor = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
+    enc->_cullMode = NM_CULL_NONE;
+    enc->_frontFacingCw = 0;
+    enc->_stencilRef = 0;
+    enc->_pipelineStateDirty = NO;
+    enc->_depthStencilDirty = NO;
+    enc->_vertexBuffersDirty = NO;
+    enc->_ended = NO;
+
+    // Emit Metal spec default viewport & scissor matching attachment dimensions.
+    nm_v2_batch_set_viewport_scissor(_batch, 0.0f, 0.0f, (float)derivedWidth, (float)derivedHeight,
+                                     0.0f, 1.0f, 0u, 0u, derivedWidth, derivedHeight, 0u);
+    return enc;
 }
 - (void)dealloc {
     if (_batch) {
@@ -1079,7 +1370,374 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 32;
 
 @implementation NMV2RenderCommandEncoder
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
-- (void)endEncoding {}
+
+- (void)_recordError:(int32_t)code message:(NSString *)msg {
+    if (_cmdBuf) {
+        @synchronized(_cmdBuf) {
+            if (!_cmdBuf->_error) {
+                _cmdBuf->_error = nm_make_error(code, msg);
+            }
+        }
+    }
+}
+
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (![pipelineState isKindOfClass:[NMV2RenderPipelineState class]]) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid render pipeline state"];
+        return;
+    }
+    NMV2RenderPipelineState *pso = (NMV2RenderPipelineState *)pipelineState;
+    if (pso->_vsRes.token_id == 0 || pso->_fsRes.token_id == 0) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"render pipeline lacks compiled VS/FS IR3 shader BOs"];
+        return;
+    }
+    _pipeline = pso;
+    [_cmdBuf->_retainedObjects addObject:pso];
+    _pipelineStateDirty = YES;
+    if (pso->_vertexAttrCount > 0) {
+        _vertexBuffersDirty = YES;
+    }
+}
+
+- (void)setViewport:(MTLViewport)viewport {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    _viewport = viewport;
+    const int32_t rc = nm_v2_batch_set_viewport_scissor(
+        _cmdBuf->_batch,
+        (float)_viewport.originX, (float)_viewport.originY,
+        (float)_viewport.width, (float)_viewport.height,
+        (float)_viewport.znear, (float)_viewport.zfar,
+        (uint32_t)_scissor.x, (uint32_t)_scissor.y,
+        (uint32_t)_scissor.width, (uint32_t)_scissor.height,
+        0u);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"setViewport failed"];
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+}
+
+- (void)setScissorRect:(MTLScissorRect)rect {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    _scissor = rect;
+    const int32_t rc = nm_v2_batch_set_viewport_scissor(
+        _cmdBuf->_batch,
+        (float)_viewport.originX, (float)_viewport.originY,
+        (float)_viewport.width, (float)_viewport.height,
+        (float)_viewport.znear, (float)_viewport.zfar,
+        (uint32_t)_scissor.x, (uint32_t)_scissor.y,
+        (uint32_t)_scissor.width, (uint32_t)_scissor.height,
+        0u);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"setScissorRect failed"];
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+}
+
+- (void)setCullMode:(MTLCullMode)cullMode {
+    if (_ended) return;
+    const uint32_t mapped = nm_v2_map_cull_mode(cullMode);
+    if (_cullMode != mapped) {
+        _cullMode = mapped;
+        if (_pipeline) _pipelineStateDirty = YES;
+    }
+}
+
+- (void)setFrontFacingWinding:(MTLWinding)frontFacingWinding {
+    if (_ended) return;
+    const uint32_t cw = (frontFacingWinding == MTLWindingClockwise) ? 1u : 0u;
+    if (_frontFacingCw != cw) {
+        _frontFacingCw = cw;
+        if (_pipeline) _pipelineStateDirty = YES;
+    }
+}
+
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {
+    if (_ended) return;
+    if (!depthStencilState) {
+        _depthStencil = nil;
+        _depthStencilDirty = YES;
+        return;
+    }
+    if (![depthStencilState isKindOfClass:[NMV2DepthStencilState class]]) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid depth-stencil state"];
+        return;
+    }
+    _depthStencil = (NMV2DepthStencilState *)depthStencilState;
+    if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:_depthStencil];
+    _depthStencilDirty = YES;
+}
+
+- (void)setStencilReferenceValue:(uint32_t)referenceValue {
+    if (_ended) return;
+    _stencilRef = (uint8_t)(referenceValue & 0xFFu);
+    _depthStencilDirty = YES;
+}
+
+- (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    const int32_t rc = nm_v2_batch_set_blend_color(_cmdBuf->_batch, red, green, blue, alpha);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"setBlendColor failed"];
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+}
+
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (_ended || index >= kNMV2MaxComputeBufferSlots) return;
+    if (!buffer) {
+        _vertexBuffers[index] = nil;
+        _vertexOffsets[index] = 0;
+        _vertexBuffersDirty = YES;
+        return;
+    }
+    if (![buffer isKindOfClass:[NMV2Buffer class]]) return;
+    NMV2Buffer *b = (NMV2Buffer *)buffer;
+    if (offset > b->_length) return;
+    _vertexBuffers[index] = b;
+    _vertexOffsets[index] = (uint64_t)offset;
+    if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:b];
+    _vertexBuffersDirty = YES;
+}
+
+- (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (_ended || index >= kNMV2MaxComputeBufferSlots) return;
+    NMV2Buffer *b = _vertexBuffers[index];
+    if (b && offset <= b->_length) {
+        _vertexOffsets[index] = (uint64_t)offset;
+        _vertexBuffersDirty = YES;
+    }
+}
+
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    (void)index;
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch || !bytes || length == 0) return;
+    if (length > 4096) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setVertexBytes exceeds 4096-byte Metal limit"];
+        return;
+    }
+    // Stage 0 = SB6_VS_SHADER in pm4-a740 emit_graphics_constants.
+    const int32_t rc = nm_v2_batch_set_graphics_constants(
+        _cmdBuf->_batch, 0u, 0u, (const uint8_t *)bytes, (uint32_t)length);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"setVertexBytes failed"];
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+}
+
+- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    (void)index;
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch || !bytes || length == 0) return;
+    if (length > 4096) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setFragmentBytes exceeds 4096-byte Metal limit"];
+        return;
+    }
+    // Stage 4 = SB6_FS_SHADER in pm4-a740 emit_graphics_constants.
+    const int32_t rc = nm_v2_batch_set_graphics_constants(
+        _cmdBuf->_batch, 4u, 0u, (const uint8_t *)bytes, (uint32_t)length);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"setFragmentBytes failed"];
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+}
+
+- (BOOL)_flushDrawState {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return NO;
+    if (!_pipeline || _pipeline->_vsRes.token_id == 0 || _pipeline->_fsRes.token_id == 0) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED
+                   message:@"draw issued without valid compiled render pipeline state"];
+        return NO;
+    }
+
+    if (_pipelineStateDirty) {
+        NmV2RenderPipelineDesc d = _pipeline->_descTemplate;
+        d.cull_mode = _cullMode;
+        d.front_facing_cw = _frontFacingCw;
+        const int32_t rc = nm_v2_batch_bind_render_pipeline(_cmdBuf->_batch, &d);
+        if (rc != NM_V2_OK) {
+            [self _recordError:rc message:@"nm_v2_batch_bind_render_pipeline failed"];
+            return NO;
+        }
+        _pipelineStateDirty = NO;
+    }
+
+    if (_depthStencilDirty) {
+        const uint32_t dt = _depthStencil ? _depthStencil->_depthTestEnable : 0u;
+        const uint32_t dw = _depthStencil ? _depthStencil->_depthWriteEnable : 0u;
+        const uint32_t df = _depthStencil ? _depthStencil->_depthCompareFunc : NM_COMPARE_ALWAYS;
+        const uint32_t se = _depthStencil ? _depthStencil->_stencilEnable : 0u;
+        const uint8_t srm = _depthStencil ? _depthStencil->_stencilReadMask : 0xFFu;
+        const uint8_t swm = _depthStencil ? _depthStencil->_stencilWriteMask : 0xFFu;
+        const int32_t rc = nm_v2_batch_set_depth_stencil(
+            _cmdBuf->_batch, dt, dw, df, se, srm, swm, _stencilRef);
+        if (rc != NM_V2_OK) {
+            [self _recordError:rc message:@"nm_v2_batch_set_depth_stencil failed"];
+            return NO;
+        }
+        _depthStencilDirty = NO;
+    }
+
+    if (_vertexBuffersDirty && _pipeline->_vertexAttrCount > 0 && _pipeline->_vertexBindingCount > 0) {
+        NmV2VertexBindingDesc bindings[kNMV2MaxVertexBindings]{};
+        for (uint32_t i = 0; i < _pipeline->_vertexBindingCount; ++i) {
+            const uint32_t slot = _pipeline->_vertexBindingSlotMap[i];
+            NMV2Buffer *buf = (slot < kNMV2MaxComputeBufferSlots) ? _vertexBuffers[slot] : nil;
+            if (!buf || buf->_res.token_id == 0) {
+                [self _recordError:NM_V2_ERR_INVALID_ARG
+                           message:@"required vertex buffer slot is unbound before draw"];
+                return NO;
+            }
+            bindings[i].token_id = buf->_res.token_id;
+            bindings[i].token_generation = buf->_res.token_generation;
+            bindings[i].token_kind = buf->_res.token_kind;
+            bindings[i].token_flags = buf->_res.token_flags;
+            bindings[i].offset = _vertexOffsets[slot];
+            bindings[i].stride = _pipeline->_vertexBindingStrides[i];
+            bindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
+        }
+        const int32_t rc = nm_v2_batch_set_vertex_buffers(
+            _cmdBuf->_batch, bindings, _pipeline->_vertexBindingCount,
+            _pipeline->_vertexAttrs, _pipeline->_vertexAttrCount);
+        if (rc != NM_V2_OK) {
+            [self _recordError:rc message:@"nm_v2_batch_set_vertex_buffers failed"];
+            return NO;
+        }
+        _vertexBuffersDirty = NO;
+    }
+    return YES;
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart
+           vertexCount:(NSUInteger)vertexCount
+         instanceCount:(NSUInteger)instanceCount
+          baseInstance:(NSUInteger)baseInstance {
+    if (vertexCount == 0 || instanceCount == 0) return;
+    if (![self _flushDrawState]) return;
+    uint32_t pt = NM_PRIM_TRIANGLE_LIST;
+    if (!nm_v2_map_prim_type(primitiveType, &pt)) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+        return;
+    }
+    const int32_t rc = nm_v2_batch_draw_primitives(
+        _cmdBuf->_batch, pt,
+        (uint32_t)vertexStart, (uint32_t)vertexCount,
+        (uint32_t)instanceCount, (uint32_t)baseInstance);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"nm_v2_batch_draw_primitives failed"];
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart
+           vertexCount:(NSUInteger)vertexCount
+         instanceCount:(NSUInteger)instanceCount {
+    [self drawPrimitives:primitiveType
+             vertexStart:vertexStart
+             vertexCount:vertexCount
+           instanceCount:instanceCount
+            baseInstance:0];
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart
+           vertexCount:(NSUInteger)vertexCount {
+    [self drawPrimitives:primitiveType
+             vertexStart:vertexStart
+             vertexCount:vertexCount
+           instanceCount:1
+            baseInstance:0];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                   indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+                instanceCount:(NSUInteger)instanceCount
+                   baseVertex:(NSInteger)baseVertex
+                 baseInstance:(NSUInteger)baseInstance {
+    if (indexCount == 0 || instanceCount == 0) return;
+    if (![self _flushDrawState]) return;
+    if (![indexBuffer isKindOfClass:[NMV2Buffer class]]) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indexBuffer is not a NativeAdrenoMetalV2 buffer"];
+        return;
+    }
+    NMV2Buffer *ib = (NMV2Buffer *)indexBuffer;
+    const uint32_t it = (indexType == MTLIndexTypeUInt32) ? NM_INDEX_TYPE_UINT32 : NM_INDEX_TYPE_UINT16;
+    const uint64_t elemBytes = (it == NM_INDEX_TYPE_UINT32) ? 4ULL : 2ULL;
+    const uint64_t reqBytes = (uint64_t)indexCount * elemBytes;
+    if (ib->_res.token_id == 0 || indexBufferOffset > ib->_length ||
+        reqBytes > (uint64_t)(ib->_length - indexBufferOffset)) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indexBuffer range out of bounds"];
+        return;
+    }
+    uint32_t pt = NM_PRIM_TRIANGLE_LIST;
+    if (!nm_v2_map_prim_type(primitiveType, &pt)) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+        return;
+    }
+    [_cmdBuf->_retainedObjects addObject:ib];
+    const int32_t rc = nm_v2_batch_draw_indexed_primitives(
+        _cmdBuf->_batch, pt,
+        ib->_res.token_id, ib->_res.token_generation, ib->_res.token_kind, ib->_res.token_flags,
+        (uint64_t)indexBufferOffset, it,
+        (uint32_t)indexCount, (uint32_t)instanceCount,
+        (int32_t)baseVertex, (uint32_t)baseInstance);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"nm_v2_batch_draw_indexed_primitives failed"];
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                   indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+                instanceCount:(NSUInteger)instanceCount {
+    [self drawIndexedPrimitives:primitiveType
+                     indexCount:indexCount
+                      indexType:indexType
+                    indexBuffer:indexBuffer
+              indexBufferOffset:indexBufferOffset
+                  instanceCount:instanceCount
+                     baseVertex:0
+                   baseInstance:0];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                   indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset {
+    [self drawIndexedPrimitives:primitiveType
+                     indexCount:indexCount
+                      indexType:indexType
+                    indexBuffer:indexBuffer
+              indexBufferOffset:indexBufferOffset
+                  instanceCount:1
+                     baseVertex:0
+                   baseInstance:0];
+}
+
+- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    if (_cmdBuf && _cmdBuf->_batch) {
+        const int32_t rc = nm_v2_batch_end_render_pass(_cmdBuf->_batch);
+        if (rc != NM_V2_OK) {
+            [self _recordError:rc message:@"nm_v2_batch_end_render_pass failed"];
+        }
+    }
+}
+
+- (void)dealloc {
+    if (!_ended) {
+        [self endEncoding];
+    }
+}
 @end
 
 // ============================================================================
@@ -1428,12 +2086,195 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                                              error:(NSError **)error {
-    (void)descriptor;
-    if (error) {
-        *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                               @"NativeAdrenoMetalV2 Phase 2: render pipelines scheduled for Phase 3");
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st || !st->_dev) {
+        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"device unavailable");
+        return nil;
     }
-    return nil;
+    if (!descriptor) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"render pipeline descriptor is nil");
+        return nil;
+    }
+    if (![descriptor.vertexFunction isKindOfClass:[NMV2Function class]] ||
+        ![descriptor.fragmentFunction isKindOfClass:[NMV2Function class]]) {
+        if (error) {
+            *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                   @"render pipeline requires valid NativeAdrenoMetalV2 vertex and fragment functions");
+        }
+        return nil;
+    }
+
+    NMV2Function *vsFn = (NMV2Function *)descriptor.vertexFunction;
+    NMV2Function *fsFn = (NMV2Function *)descriptor.fragmentFunction;
+    // Contract 7 strict honesty: NEVER succeed without compiled A740 IR3 bytecode for BOTH stages.
+    if (!vsFn->_ir3Bytecode || vsFn->_ir3Bytecode.length == 0 ||
+        !fsFn->_ir3Bytecode || fsFn->_ir3Bytecode.length == 0) {
+        if (error) {
+            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                   @"render pipeline vertex or fragment function lacks compiled A740 IR3 bytecode");
+        }
+        return nil;
+    }
+
+    // Parse optional MTLVertexDescriptor before allocating shader BOs so errors fail cleanly.
+    uint32_t bindingSlotMap[kNMV2MaxVertexBindings]{};
+    uint32_t bindingStrides[kNMV2MaxVertexBindings]{};
+    uint32_t bindingPerInstance[kNMV2MaxVertexBindings]{};
+    uint32_t bindingCount = 0;
+    NmV2VertexAttrDesc parsedAttrs[kNMV2MaxVertexAttrs]{};
+    uint32_t attrCount = 0;
+
+    MTLVertexDescriptor *vdesc = descriptor.vertexDescriptor;
+    if (vdesc) {
+        int32_t slotToBinding[kNMV2MaxComputeBufferSlots];
+        for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) slotToBinding[i] = -1;
+
+        for (NSUInteger a = 0; a < 31; ++a) {
+            MTLVertexAttributeDescriptor *ad = vdesc.attributes[a];
+            if (!ad || ad.format == MTLVertexFormatInvalid) continue;
+            if (attrCount >= kNMV2MaxVertexAttrs) {
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 1 supports at most 8 vertex attributes");
+                return nil;
+            }
+            const uint32_t vfmt = nm_v2_map_vertex_format(ad.format);
+            if (vfmt == NM_VTX_FMT_NONE) {
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported MTLVertexFormat in Layer 1");
+                return nil;
+            }
+            const NSUInteger bufIdx = ad.bufferIndex;
+            if (bufIdx >= kNMV2MaxComputeBufferSlots) {
+                if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"vertex attribute bufferIndex out of range");
+                return nil;
+            }
+            int32_t packedBinding = slotToBinding[bufIdx];
+            if (packedBinding < 0) {
+                if (bindingCount >= kNMV2MaxVertexBindings) {
+                    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 1 supports at most 8 vertex buffer bindings");
+                    return nil;
+                }
+                MTLVertexBufferLayoutDescriptor *ld = vdesc.layouts[bufIdx];
+                packedBinding = (int32_t)bindingCount;
+                slotToBinding[bufIdx] = packedBinding;
+                bindingSlotMap[bindingCount] = (uint32_t)bufIdx;
+                bindingStrides[bindingCount] = ld ? (uint32_t)ld.stride : 0u;
+                bindingPerInstance[bindingCount] =
+                    (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? 1u : 0u;
+                bindingCount += 1;
+            }
+            parsedAttrs[attrCount].buffer_index = (uint32_t)packedBinding;
+            parsedAttrs[attrCount].offset = (uint32_t)ad.offset;
+            parsedAttrs[attrCount].vertex_format = vfmt;
+            parsedAttrs[attrCount].dst_regid = (uint32_t)(a * 4u);
+            attrCount += 1;
+        }
+    }
+
+    const uint64_t vsBytes = (uint64_t)vsFn->_ir3Bytecode.length;
+    NmV2ResourceInfo vsInfo{};
+    if (nm_v2_resource_alloc(st->_dev, NM_RES_SHADER_BINARY, vsBytes, 4096, NM_FMT_NONE,
+                             (uint32_t)vsBytes, 1, (uint32_t)vsBytes, 0,
+                             &vsInfo) != NM_V2_OK ||
+        vsInfo.token_id == 0 || !vsInfo.cpu_ptr) {
+        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate vertex shader BO");
+        return nil;
+    }
+    memcpy(vsInfo.cpu_ptr, vsFn->_ir3Bytecode.bytes, (size_t)vsBytes);
+    nm_v2_resource_mark_cpu_written(st->_dev, vsInfo.token_id, vsInfo.token_generation,
+                                    vsInfo.token_kind, vsInfo.token_flags);
+
+    const uint64_t fsBytes = (uint64_t)fsFn->_ir3Bytecode.length;
+    NmV2ResourceInfo fsInfo{};
+    if (nm_v2_resource_alloc(st->_dev, NM_RES_SHADER_BINARY, fsBytes, 4096, NM_FMT_NONE,
+                             (uint32_t)fsBytes, 1, (uint32_t)fsBytes, 0,
+                             &fsInfo) != NM_V2_OK ||
+        fsInfo.token_id == 0 || !fsInfo.cpu_ptr) {
+        nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation,
+                               vsInfo.token_kind, vsInfo.token_flags);
+        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate fragment shader BO");
+        return nil;
+    }
+    memcpy(fsInfo.cpu_ptr, fsFn->_ir3Bytecode.bytes, (size_t)fsBytes);
+    nm_v2_resource_mark_cpu_written(st->_dev, fsInfo.token_id, fsInfo.token_generation,
+                                    fsInfo.token_kind, fsInfo.token_flags);
+
+    NmV2RenderPipelineDesc tpl{};
+    tpl.vs_token_id = vsInfo.token_id;
+    tpl.vs_token_generation = vsInfo.token_generation;
+    tpl.vs_token_kind = vsInfo.token_kind;
+    tpl.vs_token_flags = vsInfo.token_flags;
+    tpl.vs_constlen_vec4s = vsFn->_constlenVec4s;
+    tpl.vs_instrlen = vsFn->_instrlenBlocks ? vsFn->_instrlenBlocks : (uint32_t)((vsBytes + 127u) / 128u);
+    tpl.vs_full_regs = vsFn->_fullRegs;
+    tpl.vs_half_regs = vsFn->_halfRegs;
+    tpl.vs_branchstack = vsFn->_branchstack;
+    tpl.vs_flags = vsFn->_shaderFlags;
+
+    tpl.fs_token_id = fsInfo.token_id;
+    tpl.fs_token_generation = fsInfo.token_generation;
+    tpl.fs_token_kind = fsInfo.token_kind;
+    tpl.fs_token_flags = fsInfo.token_flags;
+    tpl.fs_constlen_vec4s = fsFn->_constlenVec4s;
+    tpl.fs_instrlen = fsFn->_instrlenBlocks ? fsFn->_instrlenBlocks : (uint32_t)((fsBytes + 127u) / 128u);
+    tpl.fs_full_regs = fsFn->_fullRegs;
+    tpl.fs_half_regs = fsFn->_halfRegs;
+    tpl.fs_branchstack = fsFn->_branchstack;
+    tpl.fs_flags = fsFn->_shaderFlags;
+
+    tpl.vpc_stride = vsFn->_vpcStride ? vsFn->_vpcStride : 4u;
+    tpl.pos_loc = vsFn->_posLoc;
+    tpl.psize_loc = vsFn->_psizeLoc ? vsFn->_psizeLoc : 255u;
+    tpl.num_nonpos_var = vsFn->_numNonposVar;
+    tpl.vs_out_count = vsFn->_vsOutCount ? vsFn->_vsOutCount : 1u;
+    tpl.vfd_vertex_regid = vsFn->_vfdVertexRegid ? vsFn->_vfdVertexRegid : 0xFCu;
+    tpl.vfd_instance_regid = vsFn->_vfdInstanceRegid ? vsFn->_vfdInstanceRegid : 0xFCu;
+    tpl.ps_ij_persp_pixel_regid = fsFn->_psIjPerspPixelRegid ? fsFn->_psIjPerspPixelRegid : 0xFCu;
+    for (int i = 0; i < 4; ++i) {
+        tpl.vs_out_reg[i] = vsFn->_vsOutReg[i];
+        tpl.vs_vpc_dst[i] = vsFn->_vsVpcDst[i];
+    }
+    tpl.ps_output_regid = fsFn->_psOutputRegid;
+    tpl.ps_sysval_regs = fsFn->_psSysvalRegs;
+    tpl.cull_mode = NM_CULL_NONE;
+    tpl.front_facing_cw = 0;
+    tpl.sample_count = descriptor.rasterSampleCount ? (uint32_t)descriptor.rasterSampleCount : 1u;
+    tpl.color_write_mask = 0xFu;
+    tpl.mrt0_format = NM_FMT_BGRA8_UNORM;
+
+    MTLRenderPipelineColorAttachmentDescriptor *ca0 = descriptor.colorAttachments[0];
+    if (ca0) {
+        if (ca0.pixelFormat != MTLPixelFormatInvalid) {
+            const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca0.pixelFormat);
+            if (mapped != NM_FMT_NONE) tpl.mrt0_format = mapped;
+        }
+        tpl.color_write_mask = nm_v2_map_color_write_mask(ca0.writeMask);
+        tpl.blend_enable = ca0.isBlendingEnabled ? 1u : 0u;
+        tpl.src_rgb_factor = nm_v2_map_blend_factor(ca0.sourceRGBBlendFactor);
+        tpl.dst_rgb_factor = nm_v2_map_blend_factor(ca0.destinationRGBBlendFactor);
+        tpl.rgb_blend_op = nm_v2_map_blend_op(ca0.rgbBlendOperation);
+        tpl.src_alpha_factor = nm_v2_map_blend_factor(ca0.sourceAlphaBlendFactor);
+        tpl.dst_alpha_factor = nm_v2_map_blend_factor(ca0.destinationAlphaBlendFactor);
+        tpl.alpha_blend_op = nm_v2_map_blend_op(ca0.alphaBlendOperation);
+    }
+
+    NMV2RenderPipelineState *pso = [[NMV2RenderPipelineState alloc] init];
+    pso->_device = (id<MTLDevice>)self;
+    pso->_vertexFunction = vsFn;
+    pso->_fragmentFunction = fsFn;
+    pso->_vsRes = vsInfo;
+    pso->_fsRes = fsInfo;
+    pso->_descTemplate = tpl;
+    pso->_vertexBindingCount = bindingCount;
+    for (uint32_t i = 0; i < bindingCount; ++i) {
+        pso->_vertexBindingSlotMap[i] = bindingSlotMap[i];
+        pso->_vertexBindingStrides[i] = bindingStrides[i];
+        pso->_vertexBindingPerInstance[i] = bindingPerInstance[i];
+    }
+    pso->_vertexAttrCount = attrCount;
+    for (uint32_t i = 0; i < attrCount; ++i) {
+        pso->_vertexAttrs[i] = parsedAttrs[i];
+    }
+    pso->_label = [descriptor.label copy];
+    return pso;
 }
 
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {
@@ -1444,9 +2285,24 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 }
 
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor {
-    (void)descriptor;
     NMV2DepthStencilState *ds = [[NMV2DepthStencilState alloc] init];
     ds->_device = (id<MTLDevice>)self;
+    if (descriptor) {
+        ds->_depthCompareFunc = nm_v2_map_compare_func(descriptor.depthCompareFunction);
+        ds->_depthWriteEnable = descriptor.isDepthWriteEnabled ? 1u : 0u;
+        ds->_depthTestEnable =
+            (descriptor.depthCompareFunction != MTLCompareFunctionAlways || descriptor.isDepthWriteEnabled)
+                ? 1u
+                : 0u;
+        ds->_stencilEnable = (descriptor.frontFaceStencil != nil || descriptor.backFaceStencil != nil) ? 1u : 0u;
+        ds->_stencilReadMask = (uint8_t)(descriptor.frontFaceStencil ? (descriptor.frontFaceStencil.readMask & 0xFFu) : 0xFFu);
+        ds->_stencilWriteMask = (uint8_t)(descriptor.frontFaceStencil ? (descriptor.frontFaceStencil.writeMask & 0xFFu) : 0xFFu);
+        ds->_label = [descriptor.label copy];
+    } else {
+        ds->_depthCompareFunc = NM_COMPARE_ALWAYS;
+        ds->_stencilReadMask = 0xFFu;
+        ds->_stencilWriteMask = 0xFFu;
+    }
     return ds;
 }
 

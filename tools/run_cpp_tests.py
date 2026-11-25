@@ -69,6 +69,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         bin_path = td_path / "pm4_a740_test"
         full_rd = td_path / "full_compute_blit.rd"
         split_rd = td_path / "auto_segment_split.rd"
+        rd_3d = td_path / "sysmem_3d.rd"
 
         cmd = [
             "g++",
@@ -84,12 +85,13 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
             str(pm4_dir / "src/ib_writer.cpp"),
             str(pm4_dir / "src/emitter.cpp"),
+            str(pm4_dir / "src/sysmem_3d.cpp"),
             str(pm4_dir / "tests/pm4_a740_test.cpp"),
             "-o",
             str(bin_path),
         ]
         subprocess.run(cmd, check=True)
-        subprocess.run([str(bin_path), str(full_rd), str(split_rd)], check=True)
+        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d)], check=True)
 
         if not GOLDEN_CFFDUMP.is_file():
             raise SystemExit(f"Missing cffdump binary at {GOLDEN_CFFDUMP}")
@@ -169,10 +171,68 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             f"Expected SP_CS_BASE restored in continuation IB:\n{out_split}"
         )
         assert "CACHE_INVALIDATE7" in out_split, "Expected pre-barrier CACHE_INVALIDATE7 on continuation IB"
+
+        # Cross-check Phase 3 Layer 1 Sysmem 3D .rd packet-by-packet with cffdump!
+        p_3d = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(rd_3d)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_3d = p_3d.stdout + p_3d.stderr
+        assert "could not find" not in out_3d.lower(), f"cffdump missing BO in sysmem_3d.rd:\n{out_3d}"
+        required_3d = [
+            "0x43050a01",
+            "RM6_BLIT2DSCALE",
+            "CP_BLIT",
+            "RM6_DIRECT_RENDER",
+            "RB_CCU_CNTL",
+            "RB_CCU_CACHE_CNTL",
+            "RB_BUFFER_CNTL",
+            "RT0_SYSMEM",
+            "RB_RENDER_CNTL",
+            "GRAS_SC_WINDOW_SCISSOR_BR",
+            "RB_MRT[0].BUF_INFO",
+            "RB_MRT[0].BASE",
+            "RB_DEPTH_BUFFER_INFO",
+            "DEPTH6_32",
+            "SP_VS_BASE",
+            "SP_VS_CONFIG",
+            "SP_PS_BASE",
+            "SP_PS_CONFIG",
+            "SP_PS_CNTL_1",
+            "VPC_VS_CNTL",
+            "VPC_PS_CNTL",
+            "PC_VS_CNTL",
+            "VFD_VERTEX_BUFFER[0].BASE",
+            "VFD_FETCH_INSTR[0].INSTR",
+            "GRAS_CL_VIEWPORT[0].YSCALE: -256.000000",
+            "GRAS_CL_GUARDBAND_CLIP_ADJ",
+            "GRAS_SC_SCREEN_SCISSOR[0].BR",
+            "RB_DEPTH_CNTL",
+            "RB_STENCIL_CNTL",
+            "RB_BLEND_CONSTANT_RED_FP32",
+            "CP_LOAD_STATE6_GEOM",
+            "CP_LOAD_STATE6_FRAG",
+            "SP_GFX_BINDLESS_BASE[0]",
+            "CP_DRAW_INDX_OFFSET",
+            "DI_PT_TRILIST",
+            "DI_SRC_SEL_AUTO_INDEX",
+            "DI_SRC_SEL_DMA",
+            "INDEX4_SIZE_16_BIT",
+            "CCU_CLEAN_COLOR",
+            "CCU_CLEAN_DEPTH",
+            "RM6_BIN_END_OF_DRAWS",
+        ]
+        for token in required_3d:
+            if token not in out_3d:
+                raise SystemExit(f"cffdump sysmem_3d.rd missing expected A740 3D token '{token}':\n{out_3d}")
+
         print(
             f"PASS: cffdump packet verification green "
             f"(full_rd: {len(required_full)}/{len(required_full)} A740 tokens; "
-            f"split_rd: {out_split.count('cmdstream[')} IBs with SP_CS_BASE state restore)"
+            f"split_rd: {out_split.count('cmdstream[')} IBs with SP_CS_BASE state restore; "
+            f"sysmem_3d.rd: {len(required_3d)}/{len(required_3d)} A740 3D tokens)"
         )
 
 

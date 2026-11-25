@@ -15,10 +15,24 @@ PRIMITIVE_LAYOUT = {
     "i16": (2, 2),
     "u32": (4, 4),
     "i32": (4, 4),
+    "f32": (4, 4),
     "u64": (8, 8),
     "i64": (8, 8),
-    "[u64; 5]": (40, 8),
+    "f64": (8, 8),
 }
+
+
+def resolve_type_layout(ftype: str, known_structs: dict[str, tuple[int, int]]) -> tuple[int, int]:
+    if ftype in PRIMITIVE_LAYOUT:
+        return PRIMITIVE_LAYOUT[ftype]
+    if ftype in known_structs:
+        return known_structs[ftype]
+    if ftype.startswith("[") and ftype.endswith("]") and ";" in ftype:
+        inner, cnt_str = ftype[1:-1].rsplit(";", 1)
+        elem_size, elem_align = resolve_type_layout(inner.strip(), known_structs)
+        cnt = int(cnt_str.strip())
+        return (elem_size * cnt, elem_align)
+    raise SystemExit(f"Unknown field type {ftype}")
 
 SCHEMA_FILES = [
     "resource_contract.schema",
@@ -42,12 +56,7 @@ def verify_json_schemas(schema_dir: Path) -> None:
             max_align = 1
             for field in sdef["fields"]:
                 ftype = field["type"]
-                if ftype in PRIMITIVE_LAYOUT:
-                    fsize, falign = PRIMITIVE_LAYOUT[ftype]
-                elif ftype in known_structs:
-                    fsize, falign = known_structs[ftype]
-                else:
-                    raise SystemExit(f"Unknown field type {ftype} in {sname}")
+                fsize, falign = resolve_type_layout(ftype, known_structs)
                 assert field["offset"] == cur_off, (
                     f"{sname}.{field['name']}: expected offset {cur_off} (zero padding), got {field['offset']}"
                 )

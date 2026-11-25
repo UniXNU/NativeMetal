@@ -12,7 +12,12 @@
 #ifndef HAVE_FUNC_ATTRIBUTE_UNUSED
 #define HAVE_FUNC_ATTRIBUTE_UNUSED 1
 #endif
-#ifdef __APPLE__
+#ifndef HAVE_FUNC_ATTRIBUTE_PACKED
+/* Mesa's prebuilt libnir.a (Linux & macOS) is compiled with -DHAVE_FUNC_ATTRIBUTE_PACKED,
+ * making ENUM_PACKED enums (e.g. nir_instr_type) 1-byte wide. Must match on ALL targets (#192). */
+#define HAVE_FUNC_ATTRIBUTE_PACKED 1
+#endif
+#if defined(__APPLE__) || defined(__linux__)
 #ifndef HAVE_PTHREAD
 #define HAVE_PTHREAD 1
 #endif
@@ -22,8 +27,11 @@
 #ifndef HAVE_STRUCT_TIMESPEC
 #define HAVE_STRUCT_TIMESPEC 1
 #endif
-#ifndef HAVE_FUNC_ATTRIBUTE_PACKED
-#define HAVE_FUNC_ATTRIBUTE_PACKED 1
+#endif
+#if !defined(UTIL_ARCH_LITTLE_ENDIAN) && !defined(UTIL_ARCH_BIG_ENDIAN)
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define UTIL_ARCH_LITTLE_ENDIAN 1
+#define UTIL_ARCH_BIG_ENDIAN 0
 #endif
 #endif
 #if defined(__clang__)
@@ -43,6 +51,8 @@
 #endif
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
+static_assert(sizeof(nir_instr_type) == 1,
+              "Mesa libnir.a ENUM_PACKED ABI mismatch: define HAVE_FUNC_ATTRIBUTE_PACKED=1");
 #include "compiler/nir/nir_builder.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "compiler/spirv/spirv_info.h"

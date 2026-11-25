@@ -12,13 +12,16 @@ use std::sync::Mutex;
 
 use backend_xnu_adreno::XnuAdrenoBackend;
 use metal_plan::{
-    BatchLifecycleManager, CacheAction, CacheOwnershipTracker, CommandPlan, GpuBackendPrimitives,
-    MemoryLimits, ResourceAllocRequest, ResourceRegistry, ACCESS_READ, ACCESS_WRITE,
+    BatchLifecycleManager, CacheAction, CacheOwnershipTracker, CommandPlan, DepthStencilState,
+    GpuBackendPrimitives, MemoryLimits, RenderPassAttachment, RenderPassDescriptor,
+    RenderPipelineState, ResourceAllocRequest, ResourceRegistry, ScissorRect, VertexAttributeSpec,
+    VertexBufferBindingSpec, ViewportRect, ACCESS_READ, ACCESS_WRITE,
 };
 use native_metal_schema::{
-    BackendKind, CoherencyMode, ImageLayout, NmFenceToken, NmGpuAddress, NmResourceDescriptor,
-    NmResourceToken, NmVisibilityContract, PixelFormat, ResourceKind, ADRENO740_CHIP_ID,
-    ADRENO740_GMEM_BYTES,
+    BackendKind, BlendFactor, BlendOp, CoherencyMode, CompareFunc, CullMode, ImageLayout,
+    IndexType, LoadAction, NmFenceToken, NmGpuAddress, NmResourceDescriptor, NmResourceToken,
+    NmVisibilityContract, PixelFormat, PrimitiveType, RenderMode, ResourceKind, StoreAction,
+    VertexFormat, ADRENO740_CHIP_ID, ADRENO740_GMEM_BYTES,
 };
 
 #[cfg(target_os = "macos")]
@@ -824,6 +827,595 @@ pub extern "C" fn nm_v2_batch_dispatch_compute(
     })
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NmV2RenderAttachmentDesc {
+    pub token_id: u64,
+    pub token_generation: u32,
+    pub token_kind: u16,
+    pub token_flags: u16,
+    pub load_action: u32,
+    pub store_action: u32,
+    pub clear_value: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NmV2RenderPassDesc {
+    pub colors: [NmV2RenderAttachmentDesc; 8],
+    pub depth_stencil: NmV2RenderAttachmentDesc,
+    pub color_count: u32,
+    pub has_depth_stencil: u32,
+    pub render_width: u32,
+    pub render_height: u32,
+    pub sample_count: u32,
+    pub render_mode: u32,
+    pub stencil_clear_value: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NmV2RenderPipelineDesc {
+    pub vs_token_id: u64,
+    pub vs_token_generation: u32,
+    pub vs_token_kind: u16,
+    pub vs_token_flags: u16,
+    pub vs_offset: u64,
+    pub vs_constlen_vec4s: u32,
+    pub vs_instrlen: u32,
+    pub vs_full_regs: u32,
+    pub vs_half_regs: u32,
+    pub vs_branchstack: u32,
+    pub vs_flags: u32,
+    pub fs_token_id: u64,
+    pub fs_token_generation: u32,
+    pub fs_token_kind: u16,
+    pub fs_token_flags: u16,
+    pub fs_offset: u64,
+    pub fs_constlen_vec4s: u32,
+    pub fs_instrlen: u32,
+    pub fs_full_regs: u32,
+    pub fs_half_regs: u32,
+    pub fs_branchstack: u32,
+    pub fs_flags: u32,
+    pub vpc_stride: u32,
+    pub pos_loc: u32,
+    pub psize_loc: u32,
+    pub num_nonpos_var: u32,
+    pub vs_out_count: u32,
+    pub vfd_vertex_regid: u32,
+    pub vfd_instance_regid: u32,
+    pub ps_ij_persp_pixel_regid: u32,
+    pub vs_out_reg: [u32; 4],
+    pub vs_vpc_dst: [u32; 4],
+    pub cull_mode: u32,
+    pub front_facing_cw: u32,
+    pub sample_count: u32,
+    pub color_write_mask: u32,
+    pub blend_enable: u32,
+    pub src_rgb_factor: u32,
+    pub dst_rgb_factor: u32,
+    pub rgb_blend_op: u32,
+    pub src_alpha_factor: u32,
+    pub dst_alpha_factor: u32,
+    pub alpha_blend_op: u32,
+    pub mrt0_format: u32,
+    pub ps_output_regid: u32,
+    pub ps_sysval_regs: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NmV2VertexBindingDesc {
+    pub token_id: u64,
+    pub token_generation: u32,
+    pub token_kind: u16,
+    pub token_flags: u16,
+    pub offset: u64,
+    pub stride: u32,
+    pub per_instance: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NmV2VertexAttrDesc {
+    pub buffer_index: u32,
+    pub offset: u32,
+    pub vertex_format: u32,
+    pub dst_regid: u32,
+}
+
+fn map_load_action(v: u32) -> LoadAction {
+    match v {
+        1 => LoadAction::Load,
+        2 => LoadAction::Clear,
+        _ => LoadAction::DontCare,
+    }
+}
+
+fn map_store_action(v: u32) -> StoreAction {
+    match v {
+        1 => StoreAction::Store,
+        _ => StoreAction::DontCare,
+    }
+}
+
+fn map_cull_mode(v: u32) -> CullMode {
+    match v {
+        1 => CullMode::Front,
+        2 => CullMode::Back,
+        _ => CullMode::None,
+    }
+}
+
+fn map_compare_func(v: u32) -> CompareFunc {
+    match v {
+        0 => CompareFunc::Never,
+        1 => CompareFunc::Less,
+        2 => CompareFunc::Equal,
+        3 => CompareFunc::LessEqual,
+        4 => CompareFunc::Greater,
+        5 => CompareFunc::NotEqual,
+        6 => CompareFunc::GreaterEqual,
+        _ => CompareFunc::Always,
+    }
+}
+
+fn map_blend_factor(v: u32) -> BlendFactor {
+    match v {
+        0 => BlendFactor::Zero,
+        1 => BlendFactor::One,
+        2 => BlendFactor::SrcColor,
+        3 => BlendFactor::OneMinusSrcColor,
+        4 => BlendFactor::SrcAlpha,
+        5 => BlendFactor::OneMinusSrcAlpha,
+        6 => BlendFactor::DstColor,
+        7 => BlendFactor::OneMinusDstColor,
+        8 => BlendFactor::DstAlpha,
+        9 => BlendFactor::OneMinusDstAlpha,
+        _ => BlendFactor::One,
+    }
+}
+
+fn map_blend_op(v: u32) -> BlendOp {
+    match v {
+        1 => BlendOp::Subtract,
+        2 => BlendOp::ReverseSubtract,
+        3 => BlendOp::Min,
+        4 => BlendOp::Max,
+        _ => BlendOp::Add,
+    }
+}
+
+fn map_prim_type(v: u32) -> Option<PrimitiveType> {
+    match v {
+        0 => Some(PrimitiveType::PointList),
+        1 => Some(PrimitiveType::LineList),
+        2 => Some(PrimitiveType::LineStrip),
+        3 => Some(PrimitiveType::TriangleList),
+        4 => Some(PrimitiveType::TriangleStrip),
+        _ => None,
+    }
+}
+
+fn map_vertex_format(v: u32) -> Option<VertexFormat> {
+    match v {
+        1 => Some(VertexFormat::Float),
+        2 => Some(VertexFormat::Float2),
+        3 => Some(VertexFormat::Float3),
+        4 => Some(VertexFormat::Float4),
+        5 => Some(VertexFormat::UChar4Norm),
+        6 => Some(VertexFormat::Half2),
+        7 => Some(VertexFormat::Half4),
+        8 => Some(VertexFormat::UInt),
+        9 => Some(VertexFormat::UInt4),
+        _ => None,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_begin_render_pass(
+    batch: *mut NmV2CommandBatch,
+    desc: *const NmV2RenderPassDesc,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || desc.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*desc };
+        if d.render_mode != RenderMode::Sysmem as u32 {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
+        if d.color_count > 8 || d.render_width == 0 || d.render_height == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let mut color_attachments = Vec::with_capacity(d.color_count as usize);
+        for i in 0..d.color_count as usize {
+            let a = d.colors[i];
+            if a.token_id == 0 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            color_attachments.push(RenderPassAttachment {
+                texture: token_from_raw(a.token_id, a.token_generation, a.token_kind, a.token_flags),
+                load_action: map_load_action(a.load_action),
+                store_action: map_store_action(a.store_action),
+                clear_value: a.clear_value,
+            });
+        }
+        let depth_stencil_attachment = if d.has_depth_stencil != 0 {
+            let ds = d.depth_stencil;
+            if ds.token_id == 0 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            Some(RenderPassAttachment {
+                texture: token_from_raw(ds.token_id, ds.token_generation, ds.token_kind, ds.token_flags),
+                load_action: map_load_action(ds.load_action),
+                store_action: map_store_action(ds.store_action),
+                clear_value: ds.clear_value,
+            })
+        } else {
+            None
+        };
+        let rp = RenderPassDescriptor {
+            color_attachments,
+            depth_stencil_attachment,
+            render_width: d.render_width,
+            render_height: d.render_height,
+            sample_count: d.sample_count.max(1),
+            render_mode: RenderMode::Sysmem,
+            stencil_clear_value: d.stencil_clear_value,
+        };
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.begin_render_pass_with_desc(rp, true) {
+            Ok(_) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_end_render_pass(batch: *mut NmV2CommandBatch) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.end_render_pass() {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_bind_render_pipeline(
+    batch: *mut NmV2CommandBatch,
+    desc: *const NmV2RenderPipelineDesc,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || desc.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*desc };
+        if d.vs_token_id == 0 || d.fs_token_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let pso = RenderPipelineState {
+            vs_shader: token_from_raw(d.vs_token_id, d.vs_token_generation, d.vs_token_kind, d.vs_token_flags),
+            vs_offset: d.vs_offset,
+            vs_constlen_vec4s: d.vs_constlen_vec4s,
+            vs_instrlen: d.vs_instrlen.max(1),
+            vs_full_regs: d.vs_full_regs,
+            vs_half_regs: d.vs_half_regs,
+            vs_branchstack: d.vs_branchstack,
+            vs_flags: d.vs_flags,
+            fs_shader: token_from_raw(d.fs_token_id, d.fs_token_generation, d.fs_token_kind, d.fs_token_flags),
+            fs_offset: d.fs_offset,
+            fs_constlen_vec4s: d.fs_constlen_vec4s,
+            fs_instrlen: d.fs_instrlen.max(1),
+            fs_full_regs: d.fs_full_regs,
+            fs_half_regs: d.fs_half_regs,
+            fs_branchstack: d.fs_branchstack,
+            fs_flags: d.fs_flags,
+            vpc_stride: d.vpc_stride.max(4),
+            pos_loc: d.pos_loc,
+            psize_loc: d.psize_loc,
+            num_nonpos_var: d.num_nonpos_var,
+            vs_out_count: d.vs_out_count.max(1),
+            vfd_vertex_regid: d.vfd_vertex_regid,
+            vfd_instance_regid: d.vfd_instance_regid,
+            ps_ij_persp_pixel_regid: d.ps_ij_persp_pixel_regid,
+            vs_out_reg: d.vs_out_reg,
+            vs_vpc_dst: d.vs_vpc_dst,
+            cull_mode: map_cull_mode(d.cull_mode),
+            front_facing_cw: d.front_facing_cw != 0,
+            sample_count: d.sample_count.max(1),
+            color_write_mask: d.color_write_mask & 0xF,
+            blend_enable: d.blend_enable != 0,
+            src_rgb_factor: map_blend_factor(d.src_rgb_factor),
+            dst_rgb_factor: map_blend_factor(d.dst_rgb_factor),
+            rgb_blend_op: map_blend_op(d.rgb_blend_op),
+            src_alpha_factor: map_blend_factor(d.src_alpha_factor),
+            dst_alpha_factor: map_blend_factor(d.dst_alpha_factor),
+            alpha_blend_op: map_blend_op(d.alpha_blend_op),
+            mrt0_format: d.mrt0_format as u16,
+            ps_output_regid: d.ps_output_regid,
+            ps_sysval_regs: d.ps_sysval_regs,
+        };
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.bind_render_pipeline(pso) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_viewport_scissor(
+    batch: *mut NmV2CommandBatch,
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+    znear: f32,
+    zfar: f32,
+    scissor_x: u32,
+    scissor_y: u32,
+    scissor_w: u32,
+    scissor_h: u32,
+    viewport_index: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let vp = ViewportRect {
+            origin_x,
+            origin_y,
+            width,
+            height,
+            znear,
+            zfar,
+        };
+        let sc = ScissorRect {
+            x: scissor_x,
+            y: scissor_y,
+            width: scissor_w,
+            height: scissor_h,
+        };
+        match p.set_viewport_and_scissor(vp, sc, viewport_index) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_vertex_buffers(
+    batch: *mut NmV2CommandBatch,
+    bindings: *const NmV2VertexBindingDesc,
+    binding_count: u32,
+    attrs: *const NmV2VertexAttrDesc,
+    attr_count: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || binding_count > 8 || attr_count > 8 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if (binding_count > 0 && bindings.is_null()) || (attr_count > 0 && attrs.is_null()) {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let mut vb_specs = Vec::with_capacity(binding_count as usize);
+        for i in 0..binding_count as usize {
+            let v = unsafe { *bindings.add(i) };
+            if v.token_id == 0 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            vb_specs.push(VertexBufferBindingSpec {
+                buffer: token_from_raw(v.token_id, v.token_generation, v.token_kind, v.token_flags),
+                offset: v.offset,
+                stride: v.stride,
+                per_instance: v.per_instance != 0,
+            });
+        }
+        let mut va_specs = Vec::with_capacity(attr_count as usize);
+        for i in 0..attr_count as usize {
+            let a = unsafe { *attrs.add(i) };
+            let Some(fmt) = map_vertex_format(a.vertex_format) else {
+                return NM_V2_ERR_UNSUPPORTED;
+            };
+            va_specs.push(VertexAttributeSpec {
+                buffer_index: a.buffer_index,
+                offset: a.offset,
+                format: fmt,
+                dst_regid: a.dst_regid,
+            });
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_vertex_buffers(vb_specs, va_specs) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_depth_stencil(
+    batch: *mut NmV2CommandBatch,
+    depth_test_enable: u32,
+    depth_write_enable: u32,
+    depth_compare_func: u32,
+    stencil_enable: u32,
+    stencil_read_mask: u8,
+    stencil_write_mask: u8,
+    stencil_ref: u8,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let ds = DepthStencilState {
+            depth_test_enable: depth_test_enable != 0,
+            depth_write_enable: depth_write_enable != 0,
+            depth_compare_func: map_compare_func(depth_compare_func),
+            stencil_enable: stencil_enable != 0,
+            stencil_read_mask,
+            stencil_write_mask,
+            stencil_ref,
+        };
+        match p.set_depth_stencil_state(ds) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_blend_color(
+    batch: *mut NmV2CommandBatch,
+    r: f32,
+    g: f32,
+    b_col: f32,
+    a: f32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_blend_color([r, g, b_col, a]) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_graphics_constants(
+    batch: *mut NmV2CommandBatch,
+    stage: u32,
+    dst_off_vec4s: u32,
+    data: *const u8,
+    byte_len: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || (byte_len > 0 && data.is_null()) {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let bytes = if byte_len > 0 {
+            unsafe { core::slice::from_raw_parts(data, byte_len as usize).to_vec() }
+        } else {
+            Vec::new()
+        };
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_graphics_constants(stage, dst_off_vec4s, bytes) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_draw_primitives(
+    batch: *mut NmV2CommandBatch,
+    prim_type: u32,
+    vertex_start: u32,
+    vertex_count: u32,
+    instance_count: u32,
+    base_instance: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let Some(pt) = map_prim_type(prim_type) else {
+            return NM_V2_ERR_INVALID_ARG;
+        };
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.draw_primitives(pt, vertex_start, vertex_count, instance_count, base_instance) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_draw_indexed_primitives(
+    batch: *mut NmV2CommandBatch,
+    prim_type: u32,
+    idx_id: u64,
+    idx_gen: u32,
+    idx_kind: u16,
+    idx_flags: u16,
+    idx_offset: u64,
+    index_type: u32,
+    index_count: u32,
+    instance_count: u32,
+    vertex_offset: i32,
+    base_instance: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || idx_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let Some(pt) = map_prim_type(prim_type) else {
+            return NM_V2_ERR_INVALID_ARG;
+        };
+        let it = match index_type {
+            0 => IndexType::UInt16,
+            1 => IndexType::UInt32,
+            _ => return NM_V2_ERR_INVALID_ARG,
+        };
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.draw_indexed_primitives(
+            pt,
+            token_from_raw(idx_id, idx_gen, idx_kind, idx_flags),
+            idx_offset,
+            it,
+            index_count,
+            instance_count,
+            vertex_offset,
+            base_instance,
+        ) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
 /// Freezes the planned batch -> validates -> runs C++ `pm4-a740` emitter -> flushes required
 /// host-import caches -> submits segmented IBs to XNU `AGXAccelerator` -> returns fence value!
 #[unsafe(no_mangle)]
@@ -1329,6 +1921,114 @@ mod tests {
             NM_V2_OK
         );
 
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_phase3_layer1_sysmem_3d_render_pass_and_indexed_draw() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+
+        let mut rt = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 512 * 512 * 4, 4096,
+                PixelFormat::Bgra8Unorm as u16, 512, 512, 2048, 0, &mut rt
+            ),
+            NM_V2_OK
+        );
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        let mut vb = NmV2ResourceInfo::default();
+        let mut ib = NmV2ResourceInfo::default();
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vb), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut ib), NM_V2_OK);
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.render_width = 512;
+        rp.render_height = 512;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Sysmem as u32;
+        rp.colors[0] = NmV2RenderAttachmentDesc {
+            token_id: rt.token_id,
+            token_generation: rt.token_generation,
+            token_kind: rt.token_kind,
+            token_flags: rt.token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0x3F00_0000, 0, 0, 0x3F80_0000],
+        };
+        assert_eq!(nm_v2_batch_begin_render_pass(batch, &rp), NM_V2_OK);
+
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            vs_instrlen: 8,
+            vs_constlen_vec4s: 4,
+            vs_full_regs: 4,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            fs_instrlen: 6,
+            fs_constlen_vec4s: 2,
+            fs_full_regs: 4,
+            vpc_stride: 8,
+            psize_loc: 255,
+            vs_out_count: 1,
+            vfd_instance_regid: 0xFC,
+            sample_count: 1,
+            color_write_mask: 0xF,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            ..NmV2RenderPipelineDesc::default()
+        };
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_viewport_scissor(batch, 0.0, 0.0, 512.0, 512.0, 0.0, 1.0, 0, 0, 512, 512, 0), NM_V2_OK);
+        let vbs = [NmV2VertexBindingDesc {
+            token_id: vb.token_id,
+            token_generation: vb.token_generation,
+            token_kind: vb.token_kind,
+            token_flags: vb.token_flags,
+            offset: 0,
+            stride: 16,
+            per_instance: 0,
+        }];
+        let vas = [NmV2VertexAttrDesc {
+            buffer_index: 0,
+            offset: 0,
+            vertex_format: VertexFormat::Float4 as u32,
+            dst_regid: 0,
+        }];
+        assert_eq!(nm_v2_batch_set_vertex_buffers(batch, vbs.as_ptr(), 1, vas.as_ptr(), 1), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_depth_stencil(batch, 0, 0, CompareFunc::Always as u32, 0, 0xFF, 0xFF, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_blend_color(batch, 1.0, 0.0, 0.0, 1.0), NM_V2_OK);
+        let fc = [0u8; 16];
+        assert_eq!(nm_v2_batch_set_graphics_constants(batch, 4, 0, fc.as_ptr(), 16), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_draw_indexed_primitives(
+                batch, PrimitiveType::TriangleList as u32,
+                ib.token_id, ib.token_generation, ib.token_kind, ib.token_flags,
+                0, IndexType::UInt16 as u32, 6, 1, 0, 0
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+
+        nm_v2_batch_destroy(batch);
         nm_v2_device_destroy(dev);
     }
 }

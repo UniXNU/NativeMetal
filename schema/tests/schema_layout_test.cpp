@@ -231,10 +231,38 @@ static void test_rpc_frame_validation() {
     assert(nm_rpc_validate_frame(bad_len.data(), bad_len.size()) == NM_RPC_ERR_FRAME_TOO_LARGE);
 }
 
+static void test_abi_v1_1_3d_layouts() {
+    static_assert(sizeof(NmRenderPassAttachmentDesc) == 64, "NmRenderPassAttachmentDesc == 64B");
+    static_assert(sizeof(NmRenderPassBeginPayload) == 608, "NmRenderPassBeginPayload == 608B");
+    static_assert(sizeof(NmRenderPipelinePayload) == 192, "NmRenderPipelinePayload == 192B");
+    static_assert(sizeof(NmViewportScissorPayload) == 64, "NmViewportScissorPayload == 64B");
+    static_assert(sizeof(NmVertexBufferBinding) == 24, "NmVertexBufferBinding == 24B");
+    static_assert(sizeof(NmVertexAttributeDesc) == 16, "NmVertexAttributeDesc == 16B");
+    static_assert(sizeof(NmVertexInputPayload) == 336, "NmVertexInputPayload == 336B");
+    static_assert(sizeof(NmDepthStencilPayload) == 32, "NmDepthStencilPayload == 32B");
+
+    // Verify backward compatibility with ABI v1.0 batches (abi_minor = 0 <= 1)
+    auto v10 = build_valid_batch(7);
+    uint16_t minor0 = 0;
+    std::memcpy(v10.data() + offsetof(NmCommandBatchHeader, abi_minor), &minor0, sizeof(minor0));
+    uint32_t crc = nm_command_batch_compute_checksum(v10.data(), v10.size());
+    std::memcpy(v10.data() + offsetof(NmCommandBatchHeader, checksum), &crc, sizeof(crc));
+    assert(nm_command_batch_validate(v10.data(), v10.size(), 7) == NM_EMIT_OK);
+
+    // Reject future unknown ABI minor (abi_minor = 99 > 1)
+    auto vfuture = build_valid_batch(7);
+    uint16_t minor99 = 99;
+    std::memcpy(vfuture.data() + offsetof(NmCommandBatchHeader, abi_minor), &minor99, sizeof(minor99));
+    crc = nm_command_batch_compute_checksum(vfuture.data(), vfuture.size());
+    std::memcpy(vfuture.data() + offsetof(NmCommandBatchHeader, checksum), &crc, sizeof(crc));
+    assert(nm_command_batch_validate(vfuture.data(), vfuture.size(), 7) == NM_EMIT_ERR_UNSUPPORTED_ABI_VERSION);
+}
+
 int main() {
     test_crc32_vector();
     test_command_batch_validation();
+    test_abi_v1_1_3d_layouts();
     test_rpc_frame_validation();
-    std::printf("PASS: C++ schema_layout_test (Contracts 1-5, ASan/UBSan clean)\n");
+    std::printf("PASS: C++ schema_layout_test (Contracts 1-5 + ABI v1.1 3D, ASan/UBSan clean)\n");
     return 0;
 }

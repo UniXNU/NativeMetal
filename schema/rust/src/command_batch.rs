@@ -6,7 +6,7 @@ use crate::resource::{BackendKind, NmResourceDescriptor};
 
 pub const NM_COMMAND_BATCH_MAGIC: u32 = 0x4E4D_4342; // "NMCB"
 pub const NM_COMMAND_BATCH_ABI_MAJOR: u16 = 1;
-pub const NM_COMMAND_BATCH_ABI_MINOR: u16 = 0;
+pub const NM_COMMAND_BATCH_ABI_MINOR: u16 = 1;
 pub const NM_COMMAND_BATCH_MAX_BYTES: u32 = 64 * 1024 * 1024;
 pub const NM_COMMAND_BATCH_MAX_COMMANDS: u32 = 65_536;
 pub const NM_COMMAND_BATCH_MAX_RESOURCES: u32 = 16_384;
@@ -35,7 +35,114 @@ pub enum CommandOpcode {
     SignalFence = 33,
     DrawPrimitives = 40,
     DrawIndexedPrimitives = 41,
+    BindRenderPipeline = 42,
+    SetViewportScissor = 43,
+    SetVertexBuffers = 44,
+    SetDepthStencilState = 45,
+    SetBlendColor = 46,
+    SetGraphicsConstants = 47,
+    SetGraphicsBindless = 48,
     PresentScanout = 50,
+}
+
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoadAction {
+    DontCare = 0,
+    Load = 1,
+    Clear = 2,
+}
+
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StoreAction {
+    DontCare = 0,
+    Store = 1,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RenderMode {
+    Sysmem = 0,
+    Gmem = 1,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrimitiveType {
+    PointList = 0,
+    LineList = 1,
+    LineStrip = 2,
+    TriangleList = 3,
+    TriangleStrip = 4,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CullMode {
+    None = 0,
+    Front = 1,
+    Back = 2,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompareFunc {
+    Never = 0,
+    Less = 1,
+    Equal = 2,
+    LessEqual = 3,
+    Greater = 4,
+    NotEqual = 5,
+    GreaterEqual = 6,
+    Always = 7,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IndexType {
+    UInt16 = 0,
+    UInt32 = 1,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VertexFormat {
+    None = 0,
+    Float = 1,
+    Float2 = 2,
+    Float3 = 3,
+    Float4 = 4,
+    UChar4Norm = 5,
+    Half2 = 6,
+    Half4 = 7,
+    UInt = 8,
+    UInt4 = 9,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlendFactor {
+    Zero = 0,
+    One = 1,
+    SrcColor = 2,
+    OneMinusSrcColor = 3,
+    SrcAlpha = 4,
+    OneMinusSrcAlpha = 5,
+    DstColor = 6,
+    OneMinusDstColor = 7,
+    DstAlpha = 8,
+    OneMinusDstAlpha = 9,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlendOp {
+    Add = 0,
+    Subtract = 1,
+    ReverseSubtract = 2,
+    Min = 3,
+    Max = 4,
 }
 
 pub mod command_flags {
@@ -147,6 +254,147 @@ pub struct NmIbSegmentDesc {
     pub flags: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmRenderPassAttachmentDesc {
+    pub va: u64,
+    pub size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride_bytes: u32,
+    pub array_pitch_bytes: u32,
+    pub pixel_format: u16,
+    pub layout: u16,
+    pub load_action: u16,
+    pub store_action: u16,
+    pub clear_value: [u32; 4],
+    pub sample_count: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmRenderPassBeginPayload {
+    pub color_count: u32,
+    pub has_depth_stencil: u32,
+    pub render_width: u32,
+    pub render_height: u32,
+    pub sample_count: u32,
+    pub render_mode: u32,
+    pub stencil_clear_value: u32,
+    pub reserved: u32,
+    pub colors: [NmRenderPassAttachmentDesc; 8],
+    pub depth_stencil: NmRenderPassAttachmentDesc,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmRenderPipelinePayload {
+    pub vs_va: u64,
+    pub vs_constlen_vec4s: u32,
+    pub vs_instrlen: u32,
+    pub vs_full_regs: u32,
+    pub vs_half_regs: u32,
+    pub vs_branchstack: u32,
+    pub vs_flags: u32,
+    pub fs_va: u64,
+    pub fs_constlen_vec4s: u32,
+    pub fs_instrlen: u32,
+    pub fs_full_regs: u32,
+    pub fs_half_regs: u32,
+    pub fs_branchstack: u32,
+    pub fs_flags: u32,
+    pub vpc_stride: u32,
+    pub pos_loc: u32,
+    pub psize_loc: u32,
+    pub num_nonpos_var: u32,
+    pub vs_out_count: u32,
+    pub vfd_vertex_regid: u32,
+    pub vfd_instance_regid: u32,
+    pub ps_ij_persp_pixel_regid: u32,
+    pub vs_out_reg: [u32; 4],
+    pub vs_vpc_dst: [u32; 4],
+    pub cull_mode: u32,
+    pub front_facing_cw: u32,
+    pub fill_mode: u32,
+    pub sample_count: u32,
+    pub color_write_mask: u32,
+    pub blend_enable: u32,
+    pub src_rgb_factor: u32,
+    pub dst_rgb_factor: u32,
+    pub rgb_blend_op: u32,
+    pub src_alpha_factor: u32,
+    pub dst_alpha_factor: u32,
+    pub alpha_blend_op: u32,
+    pub mrt0_format: u32,
+    pub ps_output_regid: u32,
+    pub ps_sysval_regs: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct NmViewportScissorPayload {
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub znear: f32,
+    pub zfar: f32,
+    pub scissor_x: u32,
+    pub scissor_y: u32,
+    pub scissor_w: u32,
+    pub scissor_h: u32,
+    pub viewport_index: u32,
+    pub viewport_count: u32,
+    pub guardband_horz: u32,
+    pub guardband_vert: u32,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmVertexBufferBinding {
+    pub va: u64,
+    pub size_bytes: u64,
+    pub stride: u32,
+    pub step_function: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmVertexAttributeDesc {
+    pub buffer_index: u32,
+    pub offset: u32,
+    pub vertex_format: u32,
+    pub dst_regid: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmVertexInputPayload {
+    pub binding_count: u32,
+    pub attr_count: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+    pub bindings: [NmVertexBufferBinding; 8],
+    pub attrs: [NmVertexAttributeDesc; 8],
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmDepthStencilPayload {
+    pub depth_test_enable: u32,
+    pub depth_write_enable: u32,
+    pub depth_compare_func: u32,
+    pub stencil_enable: u32,
+    pub stencil_front_word: u32,
+    pub stencil_back_word: u32,
+    pub stencil_read_write_mask: u32,
+    pub stencil_ref: u32,
+}
+
 const _: () = {
     assert!(size_of::<NmCommandBatchHeader>() == 112);
     assert!(align_of::<NmCommandBatchHeader>() == 8);
@@ -207,6 +455,15 @@ const _: () = {
     assert!(offset_of!(NmIbSegmentDesc, reloc_start) == 20);
     assert!(offset_of!(NmIbSegmentDesc, reloc_count) == 24);
     assert!(offset_of!(NmIbSegmentDesc, flags) == 28);
+
+    assert!(size_of::<NmRenderPassAttachmentDesc>() == 64 && align_of::<NmRenderPassAttachmentDesc>() == 8);
+    assert!(size_of::<NmRenderPassBeginPayload>() == 608 && align_of::<NmRenderPassBeginPayload>() == 8);
+    assert!(size_of::<NmRenderPipelinePayload>() == 192 && align_of::<NmRenderPipelinePayload>() == 8);
+    assert!(size_of::<NmViewportScissorPayload>() == 64 && align_of::<NmViewportScissorPayload>() == 4);
+    assert!(size_of::<NmVertexBufferBinding>() == 24 && align_of::<NmVertexBufferBinding>() == 8);
+    assert!(size_of::<NmVertexAttributeDesc>() == 16 && align_of::<NmVertexAttributeDesc>() == 4);
+    assert!(size_of::<NmVertexInputPayload>() == 336 && align_of::<NmVertexInputPayload>() == 8);
+    assert!(size_of::<NmDepthStencilPayload>() == 32 && align_of::<NmDepthStencilPayload>() == 4);
 };
 
 fn align_up(v: usize, align: usize) -> Result<usize, EmitStatus> {
@@ -405,7 +662,7 @@ pub fn validate_command_batch(
     if hdr.magic != NM_COMMAND_BATCH_MAGIC {
         return Err(EmitStatus::InvalidMagic);
     }
-    if hdr.abi_major != NM_COMMAND_BATCH_ABI_MAJOR {
+    if hdr.abi_major != NM_COMMAND_BATCH_ABI_MAJOR || hdr.abi_minor > NM_COMMAND_BATCH_ABI_MINOR {
         return Err(EmitStatus::UnsupportedAbiVersion);
     }
     if hdr.header_bytes as usize != size_of::<NmCommandBatchHeader>()

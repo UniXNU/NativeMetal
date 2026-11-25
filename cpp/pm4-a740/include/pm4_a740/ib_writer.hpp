@@ -164,6 +164,26 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                 uint64_t expected_as_generation, const IbLimits &limits,
                                 SegmentedBatch &out);
 
+// Phase 3 Layer 1: Sysmem 3D graphics emission helpers (sysmem_3d.cpp),
+// register-for-register cross-checked against golden A740 capture 07_api_boundary__pid2909__sub1.
+NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl);
+NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer);
+NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl);
+NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
+NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
+NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
+NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);
+NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
+                                     const uint8_t *data, uint32_t byte_len);
+NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va);
+NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t vertex_start,
+                                  uint32_t vertex_count, uint32_t instance_count,
+                                  uint32_t base_instance);
+NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, uint64_t idx_va,
+                                          uint32_t index_type, uint32_t index_count,
+                                          uint32_t instance_count, int32_t vertex_offset,
+                                          uint32_t base_instance, uint64_t idx_bytes);
+
 // Serialize a SegmentedBatch to a standard Mesa .rd file (chip_id = 0x43050a01)
 // so every unit test can cross-check emitted PM4 with cffdump.
 NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,

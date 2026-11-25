@@ -634,17 +634,388 @@ void test_179_shared_size_and_cs_config_bounds() {
     }
 }
 
+void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
+    const uint64_t as_gen = 7;
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(60, NM_RES_TEXTURE_2D, 0x0000000108000000ULL, 1048576, as_gen, NM_FMT_BGRA8_UNORM, 512, 512, 2048),
+        make_res(61, NM_RES_TEXTURE_2D, 0x0000000108200000ULL, 1048576, as_gen, NM_FMT_DEPTH32_FLOAT, 512, 512, 2048),
+        make_res(62, NM_RES_SHADER_BINARY, 0x0000000108400000ULL, 4096, as_gen),
+        make_res(63, NM_RES_SHADER_BINARY, 0x0000000108404000ULL, 4096, as_gen),
+        make_res(64, NM_RES_BUFFER, 0x0000000108500000ULL, 4096, as_gen),
+        make_res(65, NM_RES_BUFFER, 0x0000000108504000ULL, 4096, as_gen),
+        make_res(66, NM_RES_DESCRIPTOR_POOL, 0x0000000108600000ULL, 65536, as_gen),
+    };
+
+    std::vector<uint8_t> payload;
+    auto push_pod = [&](const auto &v) -> std::pair<uint32_t, uint32_t> {
+        const uint32_t off = static_cast<uint32_t>(payload.size());
+        const uint32_t sz = static_cast<uint32_t>(sizeof(v));
+        payload.resize(off + sz);
+        std::memcpy(payload.data() + off, &v, sz);
+        return {off, sz};
+    };
+
+    NmRenderPassBeginPayload rp{};
+    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    rp.color_count = 1;
+    rp.has_depth_stencil = 1;
+    rp.sample_count = 1;
+    rp.render_width = 512;
+    rp.render_height = 512;
+    rp.colors[0].va = ress[0].gpu_addr.va;
+    rp.colors[0].width = 512;
+    rp.colors[0].height = 512;
+    rp.colors[0].stride_bytes = 2048;
+    rp.colors[0].array_pitch_bytes = 1048576;
+    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    rp.colors[0].layout = NM_LAYOUT_LINEAR;
+    rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+    rp.colors[0].clear_value[0] = 0x3F000000u;
+    rp.colors[0].clear_value[3] = 0x3F800000u;
+    rp.depth_stencil.va = ress[1].gpu_addr.va;
+    rp.depth_stencil.width = 512;
+    rp.depth_stencil.height = 512;
+    rp.depth_stencil.stride_bytes = 2048;
+    rp.depth_stencil.array_pitch_bytes = 1048576;
+    rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+    rp.depth_stencil.layout = NM_LAYOUT_LINEAR;
+    rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+    rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+    rp.depth_stencil.clear_value[0] = 0x3F800000u; // 1.0f depth
+    auto [rp_off, rp_sz] = push_pod(rp);
+
+    NmRenderPipelinePayload pso{};
+    pso.vs_va = ress[2].gpu_addr.va;
+    pso.fs_va = ress[3].gpu_addr.va;
+    pso.vs_instrlen = 8;
+    pso.vs_constlen_vec4s = 4;
+    pso.vs_full_regs = 4;
+    pso.vs_half_regs = 2;
+    pso.vs_branchstack = 1;
+    pso.fs_instrlen = 6;
+    pso.fs_constlen_vec4s = 2;
+    pso.fs_full_regs = 4;
+    pso.fs_half_regs = 2;
+    pso.fs_branchstack = 1;
+    pso.vpc_stride = 8;
+    pso.pos_loc = 0;
+    pso.psize_loc = 255;
+    pso.num_nonpos_var = 4;
+    pso.vs_out_count = 2;
+    pso.vfd_vertex_regid = 0;
+    pso.vfd_instance_regid = 0xFC;
+    pso.ps_output_regid = 0;
+    pso.ps_ij_persp_pixel_regid = 0;
+    pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+    pso.cull_mode = NM_CULL_BACK;
+    pso.front_facing_cw = 0;
+    pso.blend_enable = 1;
+    pso.color_write_mask = 0xF;
+    pso.src_rgb_factor = NM_BLEND_SRC_ALPHA;
+    pso.dst_rgb_factor = NM_BLEND_ONE_MINUS_SRC_ALPHA;
+    pso.rgb_blend_op = NM_BLEND_OP_ADD;
+    pso.src_alpha_factor = NM_BLEND_ONE;
+    pso.dst_alpha_factor = NM_BLEND_ONE_MINUS_SRC_ALPHA;
+    pso.alpha_blend_op = NM_BLEND_OP_ADD;
+    pso.vs_out_reg[0] = 0x00000F00u;
+    pso.vs_vpc_dst[0] = 0x00000004u;
+    auto [pso_off, pso_sz] = push_pod(pso);
+
+    NmViewportScissorPayload vp{};
+    vp.origin_x = 0.0f;
+    vp.origin_y = 0.0f;
+    vp.width = 512.0f;
+    vp.height = 512.0f;
+    vp.znear = 0.0f;
+    vp.zfar = 1.0f;
+    vp.scissor_x = 0;
+    vp.scissor_y = 0;
+    vp.scissor_w = 512;
+    vp.scissor_h = 512;
+    vp.viewport_index = 0;
+    vp.guardband_horz = 446;
+    vp.guardband_vert = 446;
+    auto [vp_off, vp_sz] = push_pod(vp);
+
+    NmVertexInputPayload vi{};
+    vi.binding_count = 1;
+    vi.attr_count = 2;
+    vi.bindings[0].va = ress[4].gpu_addr.va;
+    vi.bindings[0].size_bytes = 4096;
+    vi.bindings[0].stride = 28;
+    vi.attrs[0].buffer_index = 0;
+    vi.attrs[0].offset = 0;
+    vi.attrs[0].vertex_format = NM_VTX_FMT_FLOAT3;
+    vi.attrs[0].dst_regid = 0;
+    vi.attrs[1].buffer_index = 0;
+    vi.attrs[1].offset = 12;
+    vi.attrs[1].vertex_format = NM_VTX_FMT_FLOAT4;
+    vi.attrs[1].dst_regid = 4;
+    auto [vi_off, vi_sz] = push_pod(vi);
+
+    NmDepthStencilPayload ds{};
+    ds.depth_test_enable = 1;
+    ds.depth_write_enable = 1;
+    ds.depth_compare_func = NM_COMPARE_LESS;
+    ds.stencil_enable = 1;
+    ds.stencil_read_write_mask = 0xFFFFFFFFu;
+    ds.stencil_ref = 0x0101u;
+    auto [ds_off, ds_sz] = push_pod(ds);
+
+    const float vs_consts[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    const uint32_t vsc_off = static_cast<uint32_t>(payload.size());
+    payload.resize(vsc_off + sizeof(vs_consts));
+    std::memcpy(payload.data() + vsc_off, vs_consts, sizeof(vs_consts));
+
+    const float fs_consts[4] = {1.0f, 0.25f, 0.5f, 1.0f};
+    const uint32_t fsc_off = static_cast<uint32_t>(payload.size());
+    payload.resize(fsc_off + sizeof(fs_consts));
+    std::memcpy(payload.data() + fsc_off, fs_consts, sizeof(fs_consts));
+
+    std::vector<NmCommandRecord> cmds;
+    std::vector<NmRelocEntry> rels;
+
+    // 0: BEGIN_PASS (Sysmem 3D)
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BEGIN_PASS;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        c.resource_start = 0;
+        c.resource_count = 2;
+        c.payload_offset = rp_off;
+        c.payload_bytes = rp_sz;
+        c.inline_args[0] = 1;
+        c.inline_args[1] = 1;
+        cmds.push_back(c);
+        rels.push_back(NmRelocEntry{0, 0, 0, ress[0].gpu_addr.va, 2, 0});
+        rels.push_back(NmRelocEntry{0, 1, 0, ress[1].gpu_addr.va, 2, 0});
+    }
+    // 1: BIND_RENDER_PIPELINE
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        c.resource_start = 2;
+        c.resource_count = 2;
+        c.payload_offset = pso_off;
+        c.payload_bytes = pso_sz;
+        cmds.push_back(c);
+        rels.push_back(NmRelocEntry{1, 2, 0, ress[2].gpu_addr.va, 4, 0});
+        rels.push_back(NmRelocEntry{1, 3, 0, ress[3].gpu_addr.va, 4, 0});
+    }
+    // 2: SET_VIEWPORT_SCISSOR
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        c.payload_offset = vp_off;
+        c.payload_bytes = vp_sz;
+        cmds.push_back(c);
+    }
+    // 3: SET_VERTEX_BUFFERS
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_SET_VERTEX_BUFFERS;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        c.resource_start = 4;
+        c.resource_count = 1;
+        c.payload_offset = vi_off;
+        c.payload_bytes = vi_sz;
+        cmds.push_back(c);
+        rels.push_back(NmRelocEntry{3, 4, 0, ress[4].gpu_addr.va, 1, 0});
+    }
+    // 4: SET_DEPTH_STENCIL_STATE
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_SET_DEPTH_STENCIL_STATE;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        c.payload_offset = ds_off;
+        c.payload_bytes = ds_sz;
+        cmds.push_back(c);
+    }
+    // 5: SET_BLEND_COLOR
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_SET_BLEND_COLOR;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        uint32_t r = 0x3E800000u, g = 0x3F000000u, b = 0x3F400000u, a = 0x3F800000u;
+        c.inline_args[0] = static_cast<uint64_t>(r) | (static_cast<uint64_t>(g) << 32);
+        c.inline_args[1] = static_cast<uint64_t>(b) | (static_cast<uint64_t>(a) << 32);
+        cmds.push_back(c);
+    }
+    // 6: SET_GRAPHICS_CONSTANTS (VS)
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_SET_GRAPHICS_CONSTANTS;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        c.payload_offset = vsc_off;
+        c.payload_bytes = sizeof(vs_consts);
+        c.inline_args[0] = 0; // VS
+        c.inline_args[1] = 0; // dst_off
+        cmds.push_back(c);
+    }
+    // 7: SET_GRAPHICS_CONSTANTS (FS)
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_SET_GRAPHICS_CONSTANTS;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        c.payload_offset = fsc_off;
+        c.payload_bytes = sizeof(fs_consts);
+        c.inline_args[0] = 4; // FS
+        c.inline_args[1] = 0;
+        cmds.push_back(c);
+    }
+    // 8: SET_GRAPHICS_BINDLESS
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_SET_GRAPHICS_BINDLESS;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        c.resource_start = 6;
+        c.resource_count = 1;
+        c.inline_args[0] = 0;
+        c.inline_args[1] = ress[6].gpu_addr.va;
+        cmds.push_back(c);
+        rels.push_back(NmRelocEntry{8, 6, 0, ress[6].gpu_addr.va, 1, 0});
+    }
+    // 9: DRAW_PRIMITIVES (solid triangle)
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_DRAW_PRIMITIVES;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        c.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        c.inline_args[1] = 0ULL | (3ULL << 32);
+        c.inline_args[2] = 1ULL | (0ULL << 32);
+        cmds.push_back(c);
+    }
+    // 10: DRAW_INDEXED_PRIMITIVES (u16 indexed quad)
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_DRAW_INDEXED_PRIMITIVES;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        c.resource_start = 5;
+        c.resource_count = 1;
+        c.inline_args[0] = ress[5].gpu_addr.va;
+        c.inline_args[1] = static_cast<uint64_t>(NM_PRIM_TRIANGLE_LIST) |
+                           (static_cast<uint64_t>(NM_INDEX_TYPE_UINT16) << 32);
+        c.inline_args[2] = 6ULL | (2ULL << 32);
+        c.inline_args[3] = 0ULL;
+        c.inline_args[4] = 12ULL;
+        cmds.push_back(c);
+        rels.push_back(NmRelocEntry{10, 5, 0, ress[5].gpu_addr.va, 1, 0});
+    }
+    // 11: END_PASS
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_END_PASS;
+        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        c.pass_id = 1;
+        c.inline_args[0] = 1;
+        cmds.push_back(c);
+    }
+
+    auto batch = build_batch(as_gen, cmds, ress, rels, {}, payload);
+    NmPm4SegmentedResult res{};
+    NmPm4EmitConfig cfg{4096, 256, 1024, 128};
+    assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+    assert(res.segment_count == 1);
+    assert((res.segments[0].flags & NM_IB_SEG_CONTAINS_RENDER_PASS) != 0);
+    assert(res.bo_ref_count == 7);
+    assert(res.reloc_count == 7);
+    if (rd_3d_path) {
+        assert(nm_pm4_a740_write_rd(&res, 0x0000000109000000ULL, rd_3d_path) == NM_EMIT_OK);
+    }
+    nm_pm4_a740_result_free(&res);
+
+    // Negative 1: GMEM mode rejected in Layer 1 (UNSUPPORTED_FEATURE)
+    {
+        NmRenderPassBeginPayload bad_rp = rp;
+        bad_rp.render_mode = NM_RENDER_MODE_GMEM;
+        std::vector<uint8_t> pl(sizeof(bad_rp));
+        std::memcpy(pl.data(), &bad_rp, sizeof(bad_rp));
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1;
+        bp.payload_bytes = static_cast<uint32_t>(pl.size());
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        auto b = build_batch(as_gen, {bp}, ress, {}, {}, pl);
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+
+    // Negative 2: UBWC attachment rejected in Layer 1
+    {
+        NmRenderPassBeginPayload bad_rp = rp;
+        bad_rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        std::vector<uint8_t> pl(sizeof(bad_rp));
+        std::memcpy(pl.data(), &bad_rp, sizeof(bad_rp));
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1;
+        bp.payload_bytes = static_cast<uint32_t>(pl.size());
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        auto b = build_batch(as_gen, {bp}, ress, {}, {}, pl);
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+
+    // Negative 3: Draw outside pass rejected
+    {
+        NmCommandRecord d{};
+        d.opcode = NM_CMD_DRAW_PRIMITIVES;
+        d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        d.inline_args[1] = 3ULL << 32;
+        d.inline_args[2] = 1ULL;
+        auto b = build_batch(as_gen, {d}, ress, {}, {}, {});
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+
+    // Negative 4: Draw inside pass WITHOUT render pipeline bound rejected
+    {
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1;
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        NmCommandRecord d{};
+        d.opcode = NM_CMD_DRAW_PRIMITIVES;
+        d.pass_id = 1;
+        d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        d.inline_args[1] = 3ULL << 32;
+        d.inline_args[2] = 1ULL;
+        auto b = build_batch(as_gen, {bp, d}, ress, {}, {}, {});
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
+    const char *rd_3d = (argc >= 4) ? argv[3] : nullptr;
     test_compute_and_blit_full_rd(full_rd);
     test_auto_segmentation_and_state_restore(split_rd);
     test_unsplittable_pass_strict_error();
     test_negative_alignment_and_segment_limit();
     test_164_hardware_and_split_regressions();
     test_179_shared_size_and_cs_config_bounds();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/AutoSegment/UnsplittablePass/#164+#179 regressions, ASan/UBSan clean)\n");
+    test_phase3_layer1_sysmem_3d_and_negatives(rd_3d);
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/AutoSegment/UnsplittablePass/#164+#179, ASan/UBSan clean)\n");
     return 0;
 }

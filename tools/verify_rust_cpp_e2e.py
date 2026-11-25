@@ -54,6 +54,7 @@ def main() -> int:
                 f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
                 str(pm4_dir / "src/ib_writer.cpp"),
                 str(pm4_dir / "src/emitter.cpp"),
+                str(pm4_dir / "src/sysmem_3d.cpp"),
                 str(pm4_dir / "tests/pm4_batch_to_rd.cpp"),
                 "-o",
                 str(cli_bin),
@@ -91,7 +92,59 @@ def main() -> int:
             if expected not in decoded:
                 raise SystemExit(f"Missing expected token '{expected}' in cffdump output:\n{decoded}")
 
-        print("PASS: End-to-end Rust(metal-plan) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
+        # 4. Phase 3 Layer 1 E2E: Rust metal-plan Sysmem 3D -> C++ pm4-a740 -> Mesa cffdump!
+        batch_3d = td_path / "rust_sysmem_3d.batch"
+        out_3d_rd = td_path / "rust_to_cpp_sysmem_3d.rd"
+        subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--manifest-path",
+                str(repo_root / "Cargo.toml"),
+                "-p",
+                "metal-plan",
+                "--example",
+                "emit_sysmem_3d_batch",
+                "--",
+                str(batch_3d),
+            ],
+            check=True,
+        )
+        subprocess.run([str(cli_bin), str(batch_3d), "7", str(out_3d_rd)], check=True)
+        proc_3d = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(out_3d_rd)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        decoded_3d = proc_3d.stdout + proc_3d.stderr
+        assert "could not find" not in decoded_3d.lower(), decoded_3d
+        for expected in (
+            "0x43050a01",
+            "RM6_BLIT2DSCALE",
+            "RM6_DIRECT_RENDER",
+            "RB_CCU_CNTL",
+            "RT0_SYSMEM",
+            "RB_MRT[0].BASE",
+            "DEPTH6_32",
+            "SP_VS_BASE",
+            "SP_PS_BASE",
+            "GRAS_CL_VIEWPORT[0].YSCALE: -256.000000",
+            "VFD_VERTEX_BUFFER[0].BASE",
+            "RB_DEPTH_CNTL",
+            "CP_LOAD_STATE6_GEOM",
+            "CP_LOAD_STATE6_FRAG",
+            "SP_GFX_BINDLESS_BASE[0]",
+            "CP_DRAW_INDX_OFFSET",
+            "DI_SRC_SEL_AUTO_INDEX",
+            "DI_SRC_SEL_DMA",
+            "RM6_BIN_END_OF_DRAWS",
+        ):
+            if expected not in decoded_3d:
+                raise SystemExit(f"Missing expected 3D token '{expected}' in cffdump output:\n{decoded_3d}")
+
+        print("PASS: End-to-end Rust(metal-plan Compute/Blit + Sysmem 3D) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
     return 0
 
 
