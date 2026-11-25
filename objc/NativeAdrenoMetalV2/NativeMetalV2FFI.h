@@ -114,6 +114,12 @@ int32_t nm_v2_batch_bind_compute_pipeline_ex(NmV2CommandBatch *batch, uint64_t s
 int32_t nm_v2_batch_set_compute_bindless(NmV2CommandBatch *batch, uint32_t slot,
                                          uint64_t pool_id, uint32_t pool_gen,
                                          uint16_t pool_kind, uint16_t pool_flags);
+int32_t nm_v2_batch_set_compute_bindless_ex(NmV2CommandBatch *batch, uint32_t slot,
+                                            uint64_t pool_id, uint32_t pool_gen,
+                                            uint16_t pool_kind, uint16_t pool_flags,
+                                            const uint64_t *ref_ids, const uint32_t *ref_gens,
+                                            const uint16_t *ref_kinds, const uint16_t *ref_flags,
+                                            const uint8_t *ref_is_write, uint32_t ref_count);
 int32_t nm_v2_batch_dispatch_compute(NmV2CommandBatch *batch, uint32_t gx, uint32_t gy, uint32_t gz,
                                      uint32_t lx, uint32_t ly, uint32_t lz,
                                      const uint64_t *bound_token_ids,
@@ -243,6 +249,12 @@ int32_t nm_v2_batch_set_graphics_constants(NmV2CommandBatch *batch, uint32_t sta
 int32_t nm_v2_batch_set_graphics_bindless(NmV2CommandBatch *batch, uint32_t slot,
                                           uint64_t pool_id, uint32_t pool_gen,
                                           uint16_t pool_kind, uint16_t pool_flags);
+int32_t nm_v2_batch_set_graphics_bindless_ex(NmV2CommandBatch *batch, uint32_t slot,
+                                             uint64_t pool_id, uint32_t pool_gen,
+                                             uint16_t pool_kind, uint16_t pool_flags,
+                                             const uint64_t *ref_ids, const uint32_t *ref_gens,
+                                             const uint16_t *ref_kinds, const uint16_t *ref_flags,
+                                             const uint8_t *ref_is_write, uint32_t ref_count);
 int32_t nm_v2_batch_set_shader_ubo(NmV2CommandBatch *batch, uint32_t stage, uint32_t ubo_idx,
                                    uint64_t buf_id, uint32_t buf_gen, uint16_t buf_kind,
                                    uint16_t buf_flags, uint64_t offset, uint64_t size_bytes);

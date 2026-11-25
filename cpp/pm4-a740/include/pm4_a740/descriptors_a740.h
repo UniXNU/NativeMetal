@@ -107,9 +107,15 @@ typedef struct NmA740SamplerDescParams {
     float    lod_bias;
 } NmA740SamplerDescParams;
 
-/* Pack a 64B A740 SSBO/UBO buffer descriptor (with A7XX SSBO emulation fields for ldib/stib/ldc). */
+/* Pack a 64B A740 SSBO buffer descriptor (FMT6_16_UINT + A7XX SSBO emulation words 7/8/11/12
+ * for ldib/stib/64b atomics per Mesa tu_descriptor_set.cc:1140-1151 & fd6_view.cc:601-630). */
 NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
                                             uint32_t out_dwords[16]);
+
+/* Pack a 64B A740 UBO descriptor (2-dword A6XX_UBO_0/1 for constant buffers / ldc.u / ldc.k
+ * per Mesa tu_descriptor_set.cc:1170-1186, words 2..15 zeroed). */
+NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                         uint32_t out_dwords[16]);
 
 /* Pack a 64B A740 texture/image/YCbCr descriptor. */
 NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *params,

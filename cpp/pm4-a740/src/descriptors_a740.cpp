@@ -40,7 +40,8 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
             srgb = true;
             return true;
         case NM_FMT_RGB10A2_UNORM:
-            hw_fmt = FMT6_10_10_10_2_UNORM_DEST;
+            // TPL1 texture format is FMT6_10_10_10_2_UNORM (NOT _DEST which is RB-only, #203.5).
+            hw_fmt = FMT6_10_10_10_2_UNORM;
             return true;
         case NM_FMT_RGBA16_FLOAT:
             hw_fmt = FMT6_16_16_16_16_FLOAT;
@@ -104,28 +105,30 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
     if (!out_dwords || gpu_va == 0 || size_bytes == 0 || size_bytes > UINT32_MAX) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    if ((gpu_va & 0x3ULL) != 0) {
+    if ((gpu_va & 0x1ULL) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
 
     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
 
-    // Match Mesa 85fda3b36405 fdl6_buffer_view_init (CHIP <= A7XX, FDL_SSBO_EMULATION_ENABLED):
-    // 32-bit element stride for ldib/stib/ldc bindless SSBO/UBO access on A740.
-    constexpr uint32_t kElemSize = 4u;
+    // Match Mesa 85fda3b36405 tu_descriptor_set.cc:1140-1151 & fd6_view.cc:601-630:
+    // On A740 (storage_16bit=true, has_isam_v=true), primary SSBO descriptor uses FMT6_16_UINT
+    // (elem_size=2) so 16-bit (ldib.u16/stib.u16), 32-bit (ldib.u32), and 64-bit atomics all
+    // bounds-check the full buffer without clipping half4 SSBOs (#203.1).
+    constexpr uint32_t kElemSize = 2u;
     const uint64_t base_iova = gpu_va & ~0x3FULL;
     const uint32_t texel_offset = static_cast<uint32_t>((gpu_va & 0x3FULL) / kElemSize);
-    const uint32_t elements = std::max<uint32_t>(1u, static_cast<uint32_t>((size_bytes + 3ULL) / kElemSize));
+    const uint32_t elements = std::max<uint32_t>(1u, static_cast<uint32_t>((size_bytes + 1ULL) / kElemSize));
 
     out_dwords[0] =
         A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
         A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
-        A6XX_TEX_MEMOBJ_0_FMT(FMT6_32_UINT) |
+        A6XX_TEX_MEMOBJ_0_FMT(FMT6_16_UINT) |
         A6XX_TEX_MEMOBJ_0_MIPLVLS(0) |
         A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_X) |
-        A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_Y) |
-        A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_Z) |
-        A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_W);
+        A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ONE);
     out_dwords[1] =
         A6XX_TEX_MEMOBJ_1_WIDTH(elements & 0x7FFFu) |
         A6XX_TEX_MEMOBJ_1_HEIGHT(elements >> 15u);
@@ -145,6 +148,27 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
     out_dwords[8] = static_cast<uint32_t>((encoded_size >> 26u) & 0xFFFFFFFFULL);
     out_dwords[11] = static_cast<uint32_t>(gpu_va & 0xFFFFFFFFULL);
     out_dwords[12] = static_cast<uint32_t>((gpu_va >> 32u) & 0xFFFFFFFFULL);
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                         uint32_t out_dwords[16]) {
+    if (!out_dwords || gpu_va == 0 || size_bytes == 0) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if ((gpu_va & 0xFULL) != 0) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+    // Match Mesa tu_descriptor_set.cc:1170-1186: A6XX_UBO_0/1 for bindless ldc.u/ldc.k (#203.1).
+    uint64_t vec4s = (size_bytes + 15ULL) / 16ULL;
+    if (vec4s > 0x7FFFULL) {
+        vec4s = 0x7FFFULL;
+    }
+    out_dwords[0] = A6XX_UBO_0_BASE_LO(static_cast<uint32_t>(gpu_va & 0xFFFFFFFFULL));
+    out_dwords[1] =
+        A6XX_UBO_1_BASE_HI(static_cast<uint32_t>((gpu_va >> 32u) & 0x1FFFFULL)) |
+        A6XX_UBO_1_SIZE(static_cast<uint32_t>(vec4s));
     return NM_EMIT_OK;
 }
 

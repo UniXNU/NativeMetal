@@ -943,8 +943,17 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         {rb_mrt0_blend.reg, static_cast<uint32_t>(rb_mrt0_blend.value)},
     };
 
+    // Match golden 07_api_boundary__pid2909__sub1.txt:3154-3157 & tu_shader.cc:2491-2505 (#203.3):
+    // disable LM transfer for all varying components >= pl.num_nonpos_var (never 0 across all 128!).
     for (uint32_t i = 0; i < 4; ++i) {
-        const auto lm_dis = VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(A7XX, i, .dword = 0);
+        const uint32_t base_comp = i * 32u;
+        uint32_t enable_mask = 0u;
+        if (pl.num_nonpos_var > base_comp) {
+            const uint32_t rem = pl.num_nonpos_var - base_comp;
+            enable_mask = (rem >= 32u) ? 0xFFFFFFFFu : ((1u << rem) - 1u);
+        }
+        const uint32_t disable_mask = ~enable_mask;
+        const auto lm_dis = VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(A7XX, i, .dword = disable_mask);
         bunch.push_back({lm_dis.reg, static_cast<uint32_t>(lm_dis.value)});
         if (pl.vs_out_reg[i] != 0 || i == 0) {
             const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = pl.vs_out_reg[i]);
@@ -1169,9 +1178,19 @@ NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t 
     if (byte_len == 0 || !data) {
         return NM_EMIT_OK;
     }
-    const bool is_vs = (stage == 0);
-    const bool is_fs = (stage == 4);
-    if (!is_vs && !is_fs) {
+    enum a6xx_state_block blk = SB6_VS_SHADER;
+    enum adreno_pm4_type3_packets pkt_op = CP_LOAD_STATE6_GEOM;
+    if (stage == 0) {
+        blk = SB6_VS_SHADER;
+        pkt_op = CP_LOAD_STATE6_GEOM;
+    } else if (stage == 4) {
+        blk = SB6_FS_SHADER;
+        pkt_op = CP_LOAD_STATE6_FRAG;
+    } else if (stage == 5) {
+        // Compute stage immediate constants (SB6_CS_SHADER, #203.2).
+        blk = SB6_CS_SHADER;
+        pkt_op = CP_LOAD_STATE6_FRAG;
+    } else {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     const uint32_t num_vec4s = (byte_len + 15u) / 16u;
@@ -1183,7 +1202,7 @@ NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t 
         .dst_off = dst_off_vec4s,
         .state_type = ST6_CONSTANTS,
         .state_src = SS6_DIRECT,
-        .state_block = is_vs ? SB6_VS_SHADER : SB6_FS_SHADER,
+        .state_block = blk,
         .num_unit = num_vec4s,
     );
     std::vector<uint32_t> pkt(3 + dwords, 0);
@@ -1191,8 +1210,7 @@ NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t 
     pkt[1] = 0;
     pkt[2] = 0;
     std::memcpy(pkt.data() + 3, data, byte_len);
-    return writer.emit_pkt7(is_vs ? CP_LOAD_STATE6_GEOM : CP_LOAD_STATE6_FRAG,
-                            pkt.data(), static_cast<uint32_t>(pkt.size()));
+    return writer.emit_pkt7(pkt_op, pkt.data(), static_cast<uint32_t>(pkt.size()));
 }
 
 NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va) {
@@ -1275,7 +1293,8 @@ NmEmitStatus emit_fs_prefetch_state(IbWriter &writer, const NmFsPrefetchPayload 
     uint32_t load_words[5] = {static_cast<uint32_t>(cntl.value), 0, 0, 0, 0};
     for (uint32_t i = 0; i < pl.count; ++i) {
         const auto &c = pl.cmds[i];
-        if (c.src > 0x7Fu || c.samp_id > 0xFu || c.tex_id > 0x1Fu || c.dst > 0x3Fu ||
+        // Tighten samp_id/tex_id to exact 3-bit A7XX fields (a6xx.xml:4088-4089, #203.6).
+        if (c.src > 0x7Fu || c.samp_id > 7u || c.tex_id > 7u || c.dst > 0x3Fu ||
             c.wrmask > 0xFu || c.cmd > 7u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }

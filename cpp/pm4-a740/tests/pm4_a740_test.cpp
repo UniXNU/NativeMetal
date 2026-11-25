@@ -1103,6 +1103,48 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
                NM_EMIT_ERR_INVALID_ALIGNMENT);
     }
+
+    // Negative 8 (#203.6): FS prefetch samp_id > 7 rejected (3-bit A7XX field)
+    {
+        NmFsPrefetchPayload bad_pf{};
+        bad_pf.count = 1;
+        bad_pf.cmds[0].samp_id = 8;
+        bad_pf.cmds[0].cmd = 1;
+        std::vector<uint8_t> pl(sizeof(rp) + sizeof(bad_pf));
+        std::memcpy(pl.data(), &rp, sizeof(rp));
+        std::memcpy(pl.data() + sizeof(rp), &bad_pf, sizeof(bad_pf));
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1;
+        bp.payload_bytes = sizeof(rp);
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        NmCommandRecord pf{};
+        pf.opcode = NM_CMD_SET_FS_PREFETCH;
+        pf.pass_id = 1;
+        pf.payload_offset = sizeof(rp);
+        pf.payload_bytes = sizeof(bad_pf);
+        auto b = build_batch(as_gen, {bp, pf}, ress, {}, {}, pl);
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+
+    // Positive (#203.2): compute stage=5 immediate constants allowed outside render pass
+    {
+        uint32_t cs_imm[4] = {0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u};
+        std::vector<uint8_t> pl(sizeof(cs_imm));
+        std::memcpy(pl.data(), cs_imm, sizeof(cs_imm));
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_SET_GRAPHICS_CONSTANTS;
+        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        c.payload_bytes = sizeof(cs_imm);
+        c.inline_args[0] = 5; // SB6_CS_SHADER
+        c.inline_args[1] = 4; // dst_off = c4
+        auto b = build_batch(as_gen, {c}, {}, {}, {}, pl);
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+        assert((res.segments[0].flags & NM_IB_SEG_CONTAINS_COMPUTE) != 0);
+        nm_pm4_a740_result_free(&res);
+    }
 }
 
 void test_layer15_a740_bindless_descriptors() {
@@ -1132,6 +1174,12 @@ void test_layer15_a740_bindless_descriptors() {
         assert(desc[4] == 0x04f5f000u);
         assert(desc[5] == 0x00020001u);
         for (int i = 6; i < 16; ++i) assert(desc[i] == 0u);
+
+        // #203.5: RGB10A2_UNORM must use TPL1 FMT6_10_10_10_2_UNORM (0x36), NOT _DEST (0x37).
+        p.pixel_format = NM_FMT_RGB10A2_UNORM;
+        assert(nm_a740_pack_texture_descriptor(&p, desc) == NM_EMIT_OK);
+        const uint32_t hw_fmt_field = (desc[0] >> 22u) & 0xFFu;
+        assert(hw_fmt_field == static_cast<uint32_t>(FMT6_10_10_10_2_UNORM));
     }
 
     // 2. Multi-plane YCbCr 420v & P010 descriptors + UBWC rejection
@@ -1165,15 +1213,30 @@ void test_layer15_a740_bindless_descriptors() {
         assert(nm_a740_pack_texture_descriptor(&yuv, desc) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
 
-    // 3. 64B A740 SSBO buffer descriptor (with A7XX SSBO emulation words 7,8,11,12)
+    // 3. 64B A740 SSBO buffer descriptor (FMT6_16_UINT + A7XX SSBO emulation words 7,8,11,12, #203.1)
     {
         uint32_t desc[16]{};
         assert(nm_a740_pack_buffer_descriptor(0x0000000102000010ULL, 4096, desc) == NM_EMIT_OK);
+        const uint32_t fmt_field = (desc[0] >> 22u) & 0xFFu;
+        assert(fmt_field == static_cast<uint32_t>(FMT6_16_UINT));
+        assert((desc[1] & 0x7FFFu) == 2048u); // 4096 / 2 = 2048 16-bit elements
         assert(desc[4] == 0x02000000u); // 64B-aligned base_iova
         assert(desc[5] == 0x1u);
         assert(desc[11] == 0x02000010u); // exact unrounded gpu_va for A7XX SSBO emulation
         assert(desc[12] == 0x1u);
         assert(nm_a740_pack_buffer_descriptor(0x0000000102000001ULL, 64, desc) ==
+               NM_EMIT_ERR_INVALID_ALIGNMENT);
+    }
+
+    // 3b. 64B A740 UBO descriptor (2-dword A6XX_UBO_0/1 for ldc.u/ldc.k, #203.1)
+    {
+        uint32_t ubo[16]{};
+        assert(nm_a740_pack_ubo_descriptor(0x0000000103456010ULL, 100, ubo) == NM_EMIT_OK);
+        assert(ubo[0] == 0x03456010u);
+        assert((ubo[1] & 0x1FFFFu) == 0x1u);       // BASE_HI = 1
+        assert((ubo[1] >> 17u) == 7u);             // DIV_ROUND_UP(100, 16) = 7 vec4s
+        for (int i = 2; i < 16; ++i) assert(ubo[i] == 0u);
+        assert(nm_a740_pack_ubo_descriptor(0x0000000103456004ULL, 64, ubo) ==
                NM_EMIT_ERR_INVALID_ALIGNMENT);
     }
 

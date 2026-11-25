@@ -128,10 +128,12 @@ enum PlannedOp {
     SetGraphicsBindless {
         slot: u32,
         pool: NmResourceToken,
+        referenced_resources: Vec<(NmResourceToken, u32)>,
     },
     SetComputeBindless {
         slot: u32,
         pool: NmResourceToken,
+        referenced_resources: Vec<(NmResourceToken, u32)>,
     },
     SetShaderUbo {
         stage: u32,
@@ -353,7 +355,8 @@ impl CommandPlan {
         dst_off_vec4s: u32,
         bytes: Vec<u8>,
     ) -> Result<(), PlanError> {
-        if self.active_pass_id == 0 {
+        // stage == 5 (SB6_CS_SHADER) is valid outside a render pass for CS imm_words (#203.2).
+        if stage != 5 && self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
         self.ops.push(PlannedOp::SetGraphicsConstants {
@@ -369,6 +372,17 @@ impl CommandPlan {
         slot: u32,
         pool: NmResourceToken,
     ) -> Result<(), PlanError> {
+        self.set_graphics_bindless_with_refs(slot, pool, Vec::new())
+    }
+
+    /// Contract 4 Rules 3 & 5 (#203.4): register all buffers/textures reachable through the
+    /// bindless descriptor table for lease retention, hazards, cache maintenance, and BO submit list.
+    pub fn set_graphics_bindless_with_refs(
+        &mut self,
+        slot: u32,
+        pool: NmResourceToken,
+        referenced_resources: Vec<(NmResourceToken, u32)>,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
@@ -376,7 +390,14 @@ impl CommandPlan {
             return Err(EmitStatus::InvalidArgument.into());
         }
         self.explicit_leases.add(pool, ACCESS_READ);
-        self.ops.push(PlannedOp::SetGraphicsBindless { slot, pool });
+        for &(tok, access) in &referenced_resources {
+            self.explicit_leases.add(tok, access);
+        }
+        self.ops.push(PlannedOp::SetGraphicsBindless {
+            slot,
+            pool,
+            referenced_resources,
+        });
         Ok(())
     }
 
@@ -385,11 +406,29 @@ impl CommandPlan {
         slot: u32,
         pool: NmResourceToken,
     ) -> Result<(), PlanError> {
+        self.set_compute_bindless_with_refs(slot, pool, Vec::new())
+    }
+
+    /// Contract 4 Rules 3 & 5 (#203.4): register all compute bindless buffers & storage textures
+    /// for lease retention, hazards, cache maintenance, and BO submit list.
+    pub fn set_compute_bindless_with_refs(
+        &mut self,
+        slot: u32,
+        pool: NmResourceToken,
+        referenced_resources: Vec<(NmResourceToken, u32)>,
+    ) -> Result<(), PlanError> {
         if slot >= 8 {
             return Err(EmitStatus::InvalidArgument.into());
         }
         self.explicit_leases.add(pool, ACCESS_READ);
-        self.ops.push(PlannedOp::SetComputeBindless { slot, pool });
+        for &(tok, access) in &referenced_resources {
+            self.explicit_leases.add(tok, access);
+        }
+        self.ops.push(PlannedOp::SetComputeBindless {
+            slot,
+            pool,
+            referenced_resources,
+        });
         Ok(())
     }
 
@@ -1068,9 +1107,36 @@ impl CommandPlan {
                         inline_args: [u64::from(stage), u64::from(dst_off_vec4s), 0, 0, 0],
                     });
                 }
-                PlannedOp::SetGraphicsBindless { slot, pool } => {
+                PlannedOp::SetGraphicsBindless {
+                    slot,
+                    pool,
+                    referenced_resources,
+                } => {
                     let ridx = ensure_res(pool, &mut resources, &mut res_index_by_id)?;
                     let va = resources[ridx as usize].gpu_addr.va;
+                    emit_barrier_if_needed(
+                        &mut hazards,
+                        &mut commands,
+                        cur_pass_id,
+                        cur_pass_unsplittable,
+                        pool,
+                        stage_mask::VERTEX | stage_mask::FRAGMENT,
+                        ACCESS_READ,
+                    );
+                    let mut ref_indices: Vec<(u32, u32)> = Vec::with_capacity(referenced_resources.len());
+                    for &(tok, access) in &referenced_resources {
+                        let idx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+                        ref_indices.push((idx, access));
+                        emit_barrier_if_needed(
+                            &mut hazards,
+                            &mut commands,
+                            cur_pass_id,
+                            cur_pass_unsplittable,
+                            tok,
+                            stage_mask::VERTEX | stage_mask::FRAGMENT,
+                            access,
+                        );
+                    }
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::SetGraphicsBindless as u16,
@@ -1090,10 +1156,47 @@ impl CommandPlan {
                         access_flags: ACCESS_READ,
                         reserved: 0,
                     });
+                    for (idx, access) in ref_indices {
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: idx,
+                            offset_in_resource: 0,
+                            expected_va: resources[idx as usize].gpu_addr.va,
+                            access_flags: access,
+                            reserved: 0,
+                        });
+                    }
                 }
-                PlannedOp::SetComputeBindless { slot, pool } => {
+                PlannedOp::SetComputeBindless {
+                    slot,
+                    pool,
+                    referenced_resources,
+                } => {
                     let ridx = ensure_res(pool, &mut resources, &mut res_index_by_id)?;
                     let va = resources[ridx as usize].gpu_addr.va;
+                    emit_barrier_if_needed(
+                        &mut hazards,
+                        &mut commands,
+                        cur_pass_id,
+                        cur_pass_unsplittable,
+                        pool,
+                        stage_mask::COMPUTE,
+                        ACCESS_READ,
+                    );
+                    let mut ref_indices: Vec<(u32, u32)> = Vec::with_capacity(referenced_resources.len());
+                    for &(tok, access) in &referenced_resources {
+                        let idx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+                        ref_indices.push((idx, access));
+                        emit_barrier_if_needed(
+                            &mut hazards,
+                            &mut commands,
+                            cur_pass_id,
+                            cur_pass_unsplittable,
+                            tok,
+                            stage_mask::COMPUTE,
+                            access,
+                        );
+                    }
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::SetComputeBindless as u16,
@@ -1113,6 +1216,16 @@ impl CommandPlan {
                         access_flags: ACCESS_READ,
                         reserved: 0,
                     });
+                    for (idx, access) in ref_indices {
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: idx,
+                            offset_in_resource: 0,
+                            expected_va: resources[idx as usize].gpu_addr.va,
+                            access_flags: access,
+                            reserved: 0,
+                        });
+                    }
                 }
                 PlannedOp::SetShaderUbo {
                     stage,

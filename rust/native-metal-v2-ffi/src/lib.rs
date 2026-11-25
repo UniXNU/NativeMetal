@@ -1319,17 +1319,76 @@ pub extern "C" fn nm_v2_batch_set_compute_bindless(
     pool_kind: u16,
     pool_flags: u16,
 ) -> i32 {
+    nm_v2_batch_set_compute_bindless_ex(
+        batch,
+        slot,
+        pool_id,
+        pool_gen,
+        pool_kind,
+        pool_flags,
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        0,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_set_compute_bindless_ex(
+    batch: *mut NmV2CommandBatch,
+    slot: u32,
+    pool_id: u64,
+    pool_gen: u32,
+    pool_kind: u16,
+    pool_flags: u16,
+    ref_ids: *const u64,
+    ref_gens: *const u32,
+    ref_kinds: *const u16,
+    ref_flags: *const u16,
+    ref_is_write: *const u8,
+    ref_count: u32,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || pool_id == 0 {
             return NM_V2_ERR_INVALID_ARG;
+        }
+        let mut refs = Vec::with_capacity(ref_count as usize);
+        if ref_count > 0 {
+            if ref_ids.is_null() || ref_gens.is_null() || ref_kinds.is_null() || ref_flags.is_null() {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let ids = unsafe { std::slice::from_raw_parts(ref_ids, ref_count as usize) };
+            let gens = unsafe { std::slice::from_raw_parts(ref_gens, ref_count as usize) };
+            let kinds = unsafe { std::slice::from_raw_parts(ref_kinds, ref_count as usize) };
+            let flags = unsafe { std::slice::from_raw_parts(ref_flags, ref_count as usize) };
+            let writes = if ref_is_write.is_null() {
+                None
+            } else {
+                Some(unsafe { std::slice::from_raw_parts(ref_is_write, ref_count as usize) })
+            };
+            for i in 0..(ref_count as usize) {
+                if ids[i] == 0 {
+                    continue;
+                }
+                let access = if writes.map(|w| w[i] != 0).unwrap_or(false) {
+                    ACCESS_READ | ACCESS_WRITE
+                } else {
+                    ACCESS_READ
+                };
+                refs.push((token_from_raw(ids[i], gens[i], kinds[i], flags[i]), access));
+            }
         }
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.set_compute_bindless(
+        match p.set_compute_bindless_with_refs(
             slot,
             token_from_raw(pool_id, pool_gen, pool_kind, pool_flags),
+            refs,
         ) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
@@ -1419,17 +1478,76 @@ pub extern "C" fn nm_v2_batch_set_graphics_bindless(
     pool_kind: u16,
     pool_flags: u16,
 ) -> i32 {
+    nm_v2_batch_set_graphics_bindless_ex(
+        batch,
+        slot,
+        pool_id,
+        pool_gen,
+        pool_kind,
+        pool_flags,
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        0,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_set_graphics_bindless_ex(
+    batch: *mut NmV2CommandBatch,
+    slot: u32,
+    pool_id: u64,
+    pool_gen: u32,
+    pool_kind: u16,
+    pool_flags: u16,
+    ref_ids: *const u64,
+    ref_gens: *const u32,
+    ref_kinds: *const u16,
+    ref_flags: *const u16,
+    ref_is_write: *const u8,
+    ref_count: u32,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || pool_id == 0 {
             return NM_V2_ERR_INVALID_ARG;
+        }
+        let mut refs = Vec::with_capacity(ref_count as usize);
+        if ref_count > 0 {
+            if ref_ids.is_null() || ref_gens.is_null() || ref_kinds.is_null() || ref_flags.is_null() {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let ids = unsafe { std::slice::from_raw_parts(ref_ids, ref_count as usize) };
+            let gens = unsafe { std::slice::from_raw_parts(ref_gens, ref_count as usize) };
+            let kinds = unsafe { std::slice::from_raw_parts(ref_kinds, ref_count as usize) };
+            let flags = unsafe { std::slice::from_raw_parts(ref_flags, ref_count as usize) };
+            let writes = if ref_is_write.is_null() {
+                None
+            } else {
+                Some(unsafe { std::slice::from_raw_parts(ref_is_write, ref_count as usize) })
+            };
+            for i in 0..(ref_count as usize) {
+                if ids[i] == 0 {
+                    continue;
+                }
+                let access = if writes.map(|w| w[i] != 0).unwrap_or(false) {
+                    ACCESS_READ | ACCESS_WRITE
+                } else {
+                    ACCESS_READ
+                };
+                refs.push((token_from_raw(ids[i], gens[i], kinds[i], flags[i]), access));
+            }
         }
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.set_graphics_bindless(
+        match p.set_graphics_bindless_with_refs(
             slot,
             token_from_raw(pool_id, pool_gen, pool_kind, pool_flags),
+            refs,
         ) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
@@ -2399,7 +2517,7 @@ mod tests {
         let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
         assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
 
-        // Compute bindless + reflection + shader UBO
+        // Compute bindless_ex (#203.4) + reflection + CS imm_words (#203.2) + shader UBO
         assert_eq!(
             nm_v2_batch_bind_compute_pipeline_ex(
                 batch, cs.token_id, cs.token_generation, cs.token_kind, cs.token_flags,
@@ -2407,10 +2525,22 @@ mod tests {
             ),
             NM_V2_OK
         );
+        let cs_imm = [0x11u8; 32];
         assert_eq!(
-            nm_v2_batch_set_compute_bindless(
+            nm_v2_batch_set_graphics_constants(batch, 5, 4, cs_imm.as_ptr(), cs_imm.len() as u32),
+            NM_V2_OK
+        );
+        let cs_ref_ids = [rt.token_id];
+        let cs_ref_gens = [rt.token_generation];
+        let cs_ref_kinds = [rt.token_kind];
+        let cs_ref_flags = [rt.token_flags];
+        let cs_ref_writes = [1u8];
+        assert_eq!(
+            nm_v2_batch_set_compute_bindless_ex(
                 batch, 0, desc_pool.token_id, desc_pool.token_generation,
-                desc_pool.token_kind, desc_pool.token_flags
+                desc_pool.token_kind, desc_pool.token_flags,
+                cs_ref_ids.as_ptr(), cs_ref_gens.as_ptr(), cs_ref_kinds.as_ptr(),
+                cs_ref_flags.as_ptr(), cs_ref_writes.as_ptr(), 1
             ),
             NM_V2_OK
         );
@@ -2450,10 +2580,17 @@ mod tests {
             ..NmV2RenderPipelineDesc::default()
         };
         assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        let gr_ref_ids = [rt.token_id];
+        let gr_ref_gens = [rt.token_generation];
+        let gr_ref_kinds = [rt.token_kind];
+        let gr_ref_flags = [rt.token_flags];
+        let gr_ref_writes = [0u8];
         assert_eq!(
-            nm_v2_batch_set_graphics_bindless(
+            nm_v2_batch_set_graphics_bindless_ex(
                 batch, 0, desc_pool.token_id, desc_pool.token_generation,
-                desc_pool.token_kind, desc_pool.token_flags
+                desc_pool.token_kind, desc_pool.token_flags,
+                gr_ref_ids.as_ptr(), gr_ref_gens.as_ptr(), gr_ref_kinds.as_ptr(),
+                gr_ref_flags.as_ptr(), gr_ref_writes.as_ptr(), 1
             ),
             NM_V2_OK
         );

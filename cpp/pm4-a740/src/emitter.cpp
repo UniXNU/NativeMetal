@@ -275,13 +275,16 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
             }
 
             case NM_CMD_SET_GRAPHICS_CONSTANTS: {
-                if (!writer.in_pass()) {
-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
-                }
                 const uint32_t stage = static_cast<uint32_t>(cmd.inline_args[0]);
                 const uint32_t dst_off = static_cast<uint32_t>(cmd.inline_args[1]);
+                if (stage != 5u && !writer.in_pass()) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
                 const uint32_t vec4s = (cmd.payload_bytes + 15u) / 16u;
-                st = writer.ensure_budget(8u + vec4s * 4u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                const uint32_t seg_flag = (stage == 5u)
+                    ? NM_IB_SEG_CONTAINS_COMPUTE
+                    : NM_IB_SEG_CONTAINS_RENDER_PASS;
+                st = writer.ensure_budget(8u + vec4s * 4u, 0, 0, seg_flag);
                 if (st != NM_EMIT_OK) return st;
                 st = emit_graphics_constants(writer, stage, dst_off,
                                              batch_bytes + hdr.payload_offset + cmd.payload_offset,

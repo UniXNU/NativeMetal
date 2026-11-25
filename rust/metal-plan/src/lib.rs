@@ -659,4 +659,111 @@ mod tests {
         assert!(has_lease(vb));
         assert!(has_lease(ib));
     }
+
+    #[test]
+    fn regression_203_bindless_refs_leases_hazards_cache_and_cs_imm_words() {
+        use crate::render_pass::{RenderPassAttachment, RenderPassDescriptor};
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let pool = reg
+            .register_resource(
+                make_buffer_desc(100, ADRENO740_VA_START + 0x0900_0000, 16384, 1, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let iosurf_tex = reg
+            .register_resource(
+                make_buffer_desc(101, ADRENO740_VA_START + 0x0910_0000, 65536, 1, CoherencyMode::HostImportExplicitMaint),
+                None,
+                None,
+            )
+            .unwrap();
+        let rw_tex = reg
+            .register_resource(
+                make_buffer_desc(102, ADRENO740_VA_START + 0x0920_0000, 65536, 1, CoherencyMode::HostImportExplicitMaint),
+                None,
+                None,
+            )
+            .unwrap();
+        let frag_ubo = reg
+            .register_resource(
+                make_buffer_desc(103, ADRENO740_VA_START + 0x0930_0000, 4096, 1, CoherencyMode::HostImportExplicitMaint),
+                None,
+                None,
+            )
+            .unwrap();
+        let rt = reg
+            .register_resource(
+                make_buffer_desc(104, ADRENO740_VA_START + 0x0940_0000, 65536, 1, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let cs = reg
+            .register_resource(
+                make_buffer_desc(105, ADRENO740_VA_START + 0x0950_0000, 4096, 1, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Mark IOSurface texture & fragment UBO CPU-written so CacheOwnershipTracker MUST emit MakeGpuVisible.
+        cache.mark_cpu_written(iosurf_tex);
+        cache.mark_cpu_written(frag_ubo);
+
+        let mut plan = CommandPlan::new(203, BackendKind::XnuAdreno, 0, 1);
+        plan.bind_compute_pipeline(cs, 0, 4, 8, 2, 2);
+        // #203.2: stage=5 (SB6_CS_SHADER) immediate constants outside render pass
+        plan.set_graphics_constants(5, 4, vec![0xAAu8; 32]).unwrap();
+        // #203.4: compute bindless references RW storage texture & IOSurface texture
+        plan.set_compute_bindless_with_refs(
+            0,
+            pool,
+            vec![(iosurf_tex, ACCESS_READ), (rw_tex, ACCESS_READ | ACCESS_WRITE)],
+        )
+        .unwrap();
+        plan.dispatch_compute([1, 1, 1], [8, 8, 1], None, vec![], vec![]);
+
+        // Render pass reading rw_tex & frag_ubo via graphics bindless MUST trigger auto-barrier after CS write!
+        let rp = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: rt,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::Store,
+                clear_value: [0; 4],
+            }],
+            depth_stencil_attachment: None,
+            render_width: 64,
+            render_height: 64,
+            sample_count: 1,
+            render_mode: RenderMode::Sysmem,
+            stencil_clear_value: 0,
+        };
+        let _pid = plan.begin_render_pass_with_desc(rp, true).unwrap();
+        plan.set_graphics_bindless_with_refs(
+            0,
+            pool,
+            vec![(rw_tex, ACCESS_READ), (frag_ubo, ACCESS_READ)],
+        )
+        .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.end_render_pass().unwrap();
+
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        let hdr = native_metal_schema::validate_command_batch(&frozen.batch_bytes, 1).unwrap();
+        // All 6 resources (pool, iosurf_tex, rw_tex, frag_ubo, rt, cs) leased & in batch relocs
+        assert_eq!(hdr.resource_count, 6);
+        assert!(hdr.reloc_count >= 7);
+        for tok in [pool, iosurf_tex, rw_tex, frag_ubo, rt, cs] {
+            assert!(frozen.leases.iter().any(|(t, _)| t == tok));
+        }
+        // Cache maintenance emitted MakeGpuVisible for both CPU-written IOSurface & frag_ubo
+        assert!(frozen.required_cache_actions.iter().any(|a| matches!(a, CacheAction::MakeGpuVisible(t) if *t == iosurf_tex)));
+        assert!(frozen.required_cache_actions.iter().any(|a| matches!(a, CacheAction::MakeGpuVisible(t) if *t == frag_ubo)));
+        // rw_tex written by CS bindless requires MakeCpuVisible on CPU readback
+        let rw_desc = reg.get_live(rw_tex).unwrap().descriptor;
+        assert!(matches!(cache.prepare_for_cpu_read(&rw_desc), CacheAction::MakeCpuVisible(t) if t == rw_tex));
+    }
 }
