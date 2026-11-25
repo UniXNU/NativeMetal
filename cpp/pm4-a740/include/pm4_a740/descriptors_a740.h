@@ -1,0 +1,126 @@
+/* SPDX-License-Identifier: MIT */
+/* Adreno 740 (0x43050a01) 64-byte Bindless Descriptor Packer (C11/C++20/ObjC++ ABI).
+ * Uses Mesa 85fda3b36405 generated a6xx_descriptors.xml.h builders exclusively — zero hand-rolled bitfields.
+ * Matches @air-compiler deterministic desc_set=0 slot map (#192):
+ *   0..30   : [[buffer(0..30)]]
+ *   32..159 : [[texture(0..127)]]
+ *   160..175: [[sampler(0..15)]]
+ *   176..191: inline constexpr samplers
+ *   192..199: framebuffer fetch [[color(0..7)]]
+ */
+#ifndef NATIVE_METAL_DESCRIPTORS_A740_H
+#define NATIVE_METAL_DESCRIPTORS_A740_H
+
+#include <stdint.h>
+
+#include "native_metal/command_batch.h"
+#include "native_metal/resource_contract.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NM_A740_BINDLESS_DESC_DWORDS     UINT32_C(16)
+#define NM_A740_BINDLESS_DESC_BYTES      UINT32_C(64)
+#define NM_A740_BINDLESS_SLOT_COUNT      UINT32_C(200)
+#define NM_A740_BINDLESS_TABLE_BYTES     UINT32_C(16384) /* 4 pages >= 200 * 64B (12,800B) */
+
+#define NM_A740_SLOT_BUFFER_BASE         UINT32_C(0)
+#define NM_A740_SLOT_BUFFER_MAX          UINT32_C(31)
+#define NM_A740_SLOT_TEXTURE_BASE        UINT32_C(32)
+#define NM_A740_SLOT_TEXTURE_MAX         UINT32_C(128)
+#define NM_A740_SLOT_SAMPLER_BASE        UINT32_C(160)
+#define NM_A740_SLOT_SAMPLER_MAX         UINT32_C(16)
+#define NM_A740_SLOT_INLINE_SAMP_BASE    UINT32_C(176)
+#define NM_A740_SLOT_INLINE_SAMP_MAX     UINT32_C(16)
+#define NM_A740_SLOT_FB_FETCH_BASE       UINT32_C(192)
+#define NM_A740_SLOT_FB_FETCH_MAX        UINT32_C(8)
+
+enum NmA740TexType {
+    NM_A740_TEX_1D       = 0,
+    NM_A740_TEX_2D       = 1,
+    NM_A740_TEX_CUBE     = 2,
+    NM_A740_TEX_3D       = 3,
+    NM_A740_TEX_BUFFER   = 4,
+    NM_A740_TEX_2D_ARRAY = 5,
+    NM_A740_TEX_2D_MS    = 6,
+};
+
+enum NmA740TexFilter {
+    NM_A740_FILTER_NEAREST = 0,
+    NM_A740_FILTER_LINEAR  = 1,
+};
+
+enum NmA740MipFilter {
+    NM_A740_MIP_NONE    = 0,
+    NM_A740_MIP_NEAREST = 1,
+    NM_A740_MIP_LINEAR  = 2,
+};
+
+enum NmA740AddressMode {
+    NM_A740_ADDR_CLAMP_TO_EDGE   = 0,
+    NM_A740_ADDR_REPEAT          = 1,
+    NM_A740_ADDR_MIRROR_REPEAT   = 2,
+    NM_A740_ADDR_CLAMP_TO_BORDER = 3,
+    NM_A740_ADDR_MIRROR_CLAMP    = 4,
+};
+
+enum NmA740BorderColor {
+    NM_A740_BORDER_TRANSPARENT_BLACK = 0,
+    NM_A740_BORDER_OPAQUE_BLACK      = 1,
+    NM_A740_BORDER_OPAQUE_WHITE      = 2,
+};
+
+typedef struct NmA740TextureDescParams {
+    uint64_t gpu_va;
+    uint64_t plane1_gpu_va;      /* Non-zero only for multi-plane YCbCr (420v/420f/P010) */
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth_or_layers;    /* >= 1 (for CUBE, array layer count divisible by 6) */
+    uint32_t stride_bytes;       /* Plane 0 row pitch (must be 64B aligned for 2D/3D/Cube) */
+    uint32_t plane1_stride_bytes;/* Plane 1 UV row pitch for bi-planar YCbCr */
+    uint32_t array_pitch_bytes;  /* Layer/slice stride in bytes (0 => height * stride_bytes) */
+    uint32_t mip_levels;         /* >= 1 */
+    uint32_t sample_count;       /* 1, 2, 4, or 8 */
+    uint16_t pixel_format;       /* NmPixelFormat */
+    uint16_t layout;             /* NmImageLayout (LINEAR or TILED_6_3; UBWC rejected in Layer 1.5) */
+    uint32_t tex_type;           /* NmA740TexType */
+    uint32_t chroma_midpoint_x;  /* 1 for YCbCr midpoint X */
+    uint32_t chroma_midpoint_y;  /* 1 for YCbCr midpoint Y */
+} NmA740TextureDescParams;
+
+typedef struct NmA740SamplerDescParams {
+    uint32_t min_filter;           /* NmA740TexFilter */
+    uint32_t mag_filter;           /* NmA740TexFilter */
+    uint32_t mip_filter;           /* NmA740MipFilter */
+    uint32_t max_anisotropy;       /* 1..16 */
+    uint32_t addr_s;               /* NmA740AddressMode */
+    uint32_t addr_t;               /* NmA740AddressMode */
+    uint32_t addr_r;               /* NmA740AddressMode */
+    uint32_t compare_enable;       /* 0 or 1 */
+    uint32_t compare_func;         /* NmCompareFunc */
+    uint32_t unnormalized_coords;  /* 0 or 1 */
+    uint32_t border_color;         /* NmA740BorderColor */
+    uint32_t chroma_linear;        /* 0 or 1 */
+    float    lod_min_clamp;
+    float    lod_max_clamp;
+    float    lod_bias;
+} NmA740SamplerDescParams;
+
+/* Pack a 64B A740 SSBO/UBO buffer descriptor (with A7XX SSBO emulation fields for ldib/stib/ldc). */
+NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                            uint32_t out_dwords[16]);
+
+/* Pack a 64B A740 texture/image/YCbCr descriptor. */
+NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *params,
+                                             uint32_t out_dwords[16]);
+
+/* Pack a 16B A740 sampler descriptor into a 64B bindless slot (words 4..15 zeroed). */
+NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
+                                             uint32_t out_dwords[16]);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NATIVE_METAL_DESCRIPTORS_A740_H */

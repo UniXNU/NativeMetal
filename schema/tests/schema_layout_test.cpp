@@ -240,6 +240,8 @@ static void test_abi_v1_1_3d_layouts() {
     static_assert(sizeof(NmVertexAttributeDesc) == 16, "NmVertexAttributeDesc == 16B");
     static_assert(sizeof(NmVertexInputPayload) == 336, "NmVertexInputPayload == 336B");
     static_assert(sizeof(NmDepthStencilPayload) == 32, "NmDepthStencilPayload == 32B");
+    static_assert(sizeof(NmFsPrefetchCmd) == 16, "NmFsPrefetchCmd == 16B");
+    static_assert(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload == 80B");
 
     // Verify backward compatibility with ABI v1.0 batches (abi_minor = 0 <= 1)
     auto v10 = build_valid_batch(7);

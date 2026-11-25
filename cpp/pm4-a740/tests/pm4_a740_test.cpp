@@ -16,6 +16,7 @@
 
 #include "native_metal/command_batch.h"
 #include "pm4_a740/ib_writer.hpp"
+#include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/pm4_a740_cabi.h"
 
 namespace {
@@ -887,7 +888,49 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         cmds.push_back(c);
         rels.push_back(NmRelocEntry{8, 6, 0, ress[6].gpu_addr.va, 1, 0});
     }
-    // 9: DRAW_PRIMITIVES (solid triangle)
+    // 9: SET_SHADER_UBO (VS embedded constant data at vs_va + 512, 128 bytes)
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_SET_SHADER_UBO;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        c.resource_start = 2;
+        c.resource_count = 1;
+        c.inline_args[0] = 0; // VS
+        c.inline_args[1] = 1; // ubo_idx = 1
+        c.inline_args[2] = ress[2].gpu_addr.va + 512ULL;
+        c.inline_args[3] = 128ULL;
+        cmds.push_back(c);
+        rels.push_back(NmRelocEntry{9, 2, 512, ress[2].gpu_addr.va + 512ULL, 1, 0});
+    }
+    // 10: SET_FS_PREFETCH (1 bindless FS sample prefetch matching #198.2)
+    {
+        NmFsPrefetchPayload pf{};
+        pf.count = 1;
+        pf.ij_write_disable = 0;
+        pf.end_of_quad = 1;
+        pf.cmds[0].samp_bindless_id = 160;
+        pf.cmds[0].tex_bindless_id = 32;
+        pf.cmds[0].src = 0;
+        pf.cmds[0].samp_id = 0;
+        pf.cmds[0].tex_id = 0;
+        pf.cmds[0].dst = 1;
+        pf.cmds[0].wrmask = 0xF;
+        pf.cmds[0].half_precision = 0;
+        pf.cmds[0].bindless = 1;
+        pf.cmds[0].cmd = 1; // TEX_PREFETCH_SAM
+        const uint32_t pf_off = static_cast<uint32_t>(payload.size());
+        payload.resize(pf_off + sizeof(pf));
+        std::memcpy(payload.data() + pf_off, &pf, sizeof(pf));
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_SET_FS_PREFETCH;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        c.payload_offset = pf_off;
+        c.payload_bytes = sizeof(pf);
+        cmds.push_back(c);
+    }
+    // 11: DRAW_PRIMITIVES (solid triangle)
     {
         NmCommandRecord c{};
         c.opcode = NM_CMD_DRAW_PRIMITIVES;
@@ -898,7 +941,7 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         c.inline_args[2] = 1ULL | (0ULL << 32);
         cmds.push_back(c);
     }
-    // 10: DRAW_INDEXED_PRIMITIVES (u16 indexed quad)
+    // 12: DRAW_INDEXED_PRIMITIVES (u16 indexed quad)
     {
         NmCommandRecord c{};
         c.opcode = NM_CMD_DRAW_INDEXED_PRIMITIVES;
@@ -913,9 +956,9 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         c.inline_args[3] = 0ULL;
         c.inline_args[4] = 12ULL;
         cmds.push_back(c);
-        rels.push_back(NmRelocEntry{10, 5, 0, ress[5].gpu_addr.va, 1, 0});
+        rels.push_back(NmRelocEntry{12, 5, 0, ress[5].gpu_addr.va, 1, 0});
     }
-    // 11: END_PASS
+    // 13: END_PASS
     {
         NmCommandRecord c{};
         c.opcode = NM_CMD_END_PASS;
@@ -932,7 +975,7 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     assert(res.segment_count == 1);
     assert((res.segments[0].flags & NM_IB_SEG_CONTAINS_RENDER_PASS) != 0);
     assert(res.bo_ref_count == 7);
-    assert(res.reloc_count == 7);
+    assert(res.reloc_count == 8);
     if (rd_3d_path) {
         assert(nm_pm4_a740_write_rd(&res, 0x0000000109000000ULL, rd_3d_path) == NM_EMIT_OK);
     }
@@ -1001,6 +1044,160 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
                NM_EMIT_ERR_INVALID_ARGUMENT);
     }
+
+    // Negative 5 (#199.3): color_count > 1 rejected honestly until multi-MRT payloads land
+    {
+        NmRenderPassBeginPayload bad_rp = rp;
+        bad_rp.color_count = 2;
+        bad_rp.colors[1] = rp.colors[0];
+        std::vector<uint8_t> pl(sizeof(bad_rp));
+        std::memcpy(pl.data(), &bad_rp, sizeof(bad_rp));
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1;
+        bp.payload_bytes = static_cast<uint32_t>(pl.size());
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        auto b = build_batch(as_gen, {bp}, ress, {}, {}, pl);
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+
+    // Negative 6 (#199.4): depth attachment with width==0 rejected
+    {
+        NmRenderPassBeginPayload bad_rp = rp;
+        bad_rp.depth_stencil.width = 0;
+        std::vector<uint8_t> pl(sizeof(bad_rp));
+        std::memcpy(pl.data(), &bad_rp, sizeof(bad_rp));
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1;
+        bp.payload_bytes = static_cast<uint32_t>(pl.size());
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        auto b = build_batch(as_gen, {bp}, ress, {}, {}, pl);
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+
+    // Negative 7 (#199.4): 64-byte aligned shader VA rejected (A740 requires 128B icache alignment)
+    {
+        NmRenderPipelinePayload bad_pso{};
+        bad_pso.vs_va = ress[2].gpu_addr.va + 64ULL;
+        bad_pso.fs_va = ress[3].gpu_addr.va;
+        bad_pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+        std::vector<uint8_t> pl(sizeof(bad_pso));
+        std::memcpy(pl.data(), &bad_pso, sizeof(bad_pso));
+        const uint32_t pso_off = 0;
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1;
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        bind.pass_id = 1;
+        bind.payload_offset = pso_off;
+        bind.payload_bytes = sizeof(bad_pso);
+        auto b = build_batch(as_gen, {bp, bind}, ress, {}, {}, pl);
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_INVALID_ALIGNMENT);
+    }
+}
+
+void test_layer15_a740_bindless_descriptors() {
+    // 1. BIT-EXACT match against golden `05_ycbcr_video__pid661__sub1.txt:2645`!
+    //    1024x640 linear BGRA8_UNORM, stride=4096, VA=0x104f5f000, depth=1:
+    //    0000: 4c006880 01400400 20080000 00000280 04f5f000 00020001
+    {
+        NmA740TextureDescParams p{};
+        p.gpu_va = 0x0000000104f5f000ULL;
+        p.width = 1024;
+        p.height = 640;
+        p.depth_or_layers = 1;
+        p.stride_bytes = 4096;
+        p.array_pitch_bytes = 4096u * 640u;
+        p.mip_levels = 1;
+        p.sample_count = 1;
+        p.pixel_format = NM_FMT_BGRA8_UNORM;
+        p.layout = NM_LAYOUT_LINEAR;
+        p.tex_type = NM_A740_TEX_2D;
+
+        uint32_t desc[16]{};
+        assert(nm_a740_pack_texture_descriptor(&p, desc) == NM_EMIT_OK);
+        assert(desc[0] == 0x4c006880u);
+        assert(desc[1] == 0x01400400u);
+        assert(desc[2] == 0x20080000u);
+        assert(desc[3] == 0x00000280u);
+        assert(desc[4] == 0x04f5f000u);
+        assert(desc[5] == 0x00020001u);
+        for (int i = 6; i < 16; ++i) assert(desc[i] == 0u);
+    }
+
+    // 2. Multi-plane YCbCr 420v & P010 descriptors + UBWC rejection
+    {
+        NmA740TextureDescParams yuv{};
+        yuv.gpu_va = 0x0000000108000000ULL;
+        yuv.plane1_gpu_va = 0x0000000108100000ULL;
+        yuv.width = 1920;
+        yuv.height = 1080;
+        yuv.depth_or_layers = 1;
+        yuv.stride_bytes = 1920;
+        yuv.plane1_stride_bytes = 1920;
+        yuv.mip_levels = 1;
+        yuv.sample_count = 1;
+        yuv.pixel_format = NM_FMT_YCBCR_420V;
+        yuv.layout = NM_LAYOUT_LINEAR;
+        yuv.tex_type = NM_A740_TEX_2D;
+        yuv.chroma_midpoint_x = 1;
+        yuv.chroma_midpoint_y = 1;
+        uint32_t desc[16]{};
+        assert(nm_a740_pack_texture_descriptor(&yuv, desc) == NM_EMIT_OK);
+        assert(desc[7] == 0x08100000u);
+        assert(desc[8] == 0x1u);
+
+        yuv.pixel_format = NM_FMT_YCBCR_P010;
+        yuv.stride_bytes = 3840;
+        yuv.plane1_stride_bytes = 3840;
+        assert(nm_a740_pack_texture_descriptor(&yuv, desc) == NM_EMIT_OK);
+
+        yuv.layout = NM_LAYOUT_UBWC_4;
+        assert(nm_a740_pack_texture_descriptor(&yuv, desc) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+
+    // 3. 64B A740 SSBO buffer descriptor (with A7XX SSBO emulation words 7,8,11,12)
+    {
+        uint32_t desc[16]{};
+        assert(nm_a740_pack_buffer_descriptor(0x0000000102000010ULL, 4096, desc) == NM_EMIT_OK);
+        assert(desc[4] == 0x02000000u); // 64B-aligned base_iova
+        assert(desc[5] == 0x1u);
+        assert(desc[11] == 0x02000010u); // exact unrounded gpu_va for A7XX SSBO emulation
+        assert(desc[12] == 0x1u);
+        assert(nm_a740_pack_buffer_descriptor(0x0000000102000001ULL, 64, desc) ==
+               NM_EMIT_ERR_INVALID_ALIGNMENT);
+    }
+
+    // 4. 16B A740 sampler descriptor (64B padded bindless slot)
+    {
+        NmA740SamplerDescParams sp{};
+        sp.min_filter = NM_A740_FILTER_LINEAR;
+        sp.mag_filter = NM_A740_FILTER_LINEAR;
+        sp.mip_filter = NM_A740_MIP_LINEAR;
+        sp.max_anisotropy = 8;
+        sp.addr_s = NM_A740_ADDR_CLAMP_TO_EDGE;
+        sp.addr_t = NM_A740_ADDR_REPEAT;
+        sp.addr_r = NM_A740_ADDR_CLAMP_TO_BORDER;
+        sp.compare_enable = 1;
+        sp.compare_func = NM_COMPARE_LESS;
+        sp.border_color = NM_A740_BORDER_OPAQUE_WHITE;
+        sp.chroma_linear = 1;
+        sp.lod_min_clamp = 0.0f;
+        sp.lod_max_clamp = 12.0f;
+        uint32_t desc[16]{};
+        assert(nm_a740_pack_sampler_descriptor(&sp, desc) == NM_EMIT_OK);
+        assert(desc[0] != 0u && desc[1] != 0u && desc[2] != 0u && desc[3] == 0u);
+        for (int i = 4; i < 16; ++i) assert(desc[i] == 0u);
+    }
 }
 
 } // namespace
@@ -1016,6 +1213,7 @@ int main(int argc, char **argv) {
     test_164_hardware_and_split_regressions();
     test_179_shared_size_and_cs_config_bounds();
     test_phase3_layer1_sysmem_3d_and_negatives(rd_3d);
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/AutoSegment/UnsplittablePass/#164+#179, ASan/UBSan clean)\n");
+    test_layer15_a740_bindless_descriptors();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/AutoSegment/#164+#179+#199, ASan/UBSan clean)\n");
     return 0;
 }

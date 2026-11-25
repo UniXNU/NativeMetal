@@ -102,6 +102,18 @@ int32_t nm_v2_batch_bind_compute_pipeline(NmV2CommandBatch *batch, uint64_t shad
                                           uint16_t shader_flags, uint64_t shader_offset,
                                           uint32_t constlen_vec4s, uint32_t full_regs,
                                           uint32_t half_regs, uint32_t branchstack);
+int32_t nm_v2_batch_bind_compute_pipeline_ex(NmV2CommandBatch *batch, uint64_t shader_id,
+                                             uint32_t shader_gen, uint16_t shader_kind,
+                                             uint16_t shader_flags, uint64_t shader_offset,
+                                             uint32_t constlen_vec4s, uint32_t full_regs,
+                                             uint32_t half_regs, uint32_t branchstack,
+                                             uint32_t instrlen, uint32_t shared_size_bytes,
+                                             uint32_t threadsize_mode, uint32_t reflect_flags,
+                                             uint32_t local_id_regid, uint32_t wgid_constid,
+                                             uint32_t wgsize_constid, uint32_t wgoffset_constid);
+int32_t nm_v2_batch_set_compute_bindless(NmV2CommandBatch *batch, uint32_t slot,
+                                         uint64_t pool_id, uint32_t pool_gen,
+                                         uint16_t pool_kind, uint16_t pool_flags);
 int32_t nm_v2_batch_dispatch_compute(NmV2CommandBatch *batch, uint32_t gx, uint32_t gy, uint32_t gz,
                                      uint32_t lx, uint32_t ly, uint32_t lz,
                                      const uint64_t *bound_token_ids,
@@ -217,10 +229,58 @@ int32_t nm_v2_batch_set_depth_stencil(NmV2CommandBatch *batch, uint32_t depth_te
                                       uint32_t depth_write_enable, uint32_t depth_compare_func,
                                       uint32_t stencil_enable, uint8_t stencil_read_mask,
                                       uint8_t stencil_write_mask, uint8_t stencil_ref);
+int32_t nm_v2_batch_set_depth_stencil_ex(NmV2CommandBatch *batch, uint32_t depth_test_enable,
+                                         uint32_t depth_write_enable, uint32_t depth_compare_func,
+                                         uint32_t stencil_enable, uint32_t stencil_front_word,
+                                         uint32_t stencil_back_word, uint8_t front_read_mask,
+                                         uint8_t back_read_mask, uint8_t front_write_mask,
+                                         uint8_t back_write_mask, uint8_t front_ref,
+                                         uint8_t back_ref);
 int32_t nm_v2_batch_set_blend_color(NmV2CommandBatch *batch, float r, float g, float b, float a);
 int32_t nm_v2_batch_set_graphics_constants(NmV2CommandBatch *batch, uint32_t stage,
                                            uint32_t dst_off_vec4s, const uint8_t *data,
                                            uint32_t byte_len);
+int32_t nm_v2_batch_set_graphics_bindless(NmV2CommandBatch *batch, uint32_t slot,
+                                          uint64_t pool_id, uint32_t pool_gen,
+                                          uint16_t pool_kind, uint16_t pool_flags);
+int32_t nm_v2_batch_set_shader_ubo(NmV2CommandBatch *batch, uint32_t stage, uint32_t ubo_idx,
+                                   uint64_t buf_id, uint32_t buf_gen, uint16_t buf_kind,
+                                   uint16_t buf_flags, uint64_t offset, uint64_t size_bytes);
+
+typedef struct NmV2FsPrefetchCmdDesc {
+    uint16_t samp_bindless_id;
+    uint16_t tex_bindless_id;
+    uint8_t src;
+    uint8_t samp_id;
+    uint8_t tex_id;
+    uint8_t dst;
+    uint8_t wrmask;
+    uint8_t half_precision;
+    uint8_t bindless;
+    uint8_t cmd;
+    uint32_t reserved;
+} NmV2FsPrefetchCmdDesc;
+
+typedef struct NmV2FsPrefetchDesc {
+    uint32_t count;
+    uint32_t ij_write_disable;
+    uint32_t end_of_quad;
+    uint32_t reserved;
+    NmV2FsPrefetchCmdDesc cmds[4];
+} NmV2FsPrefetchDesc;
+
+int32_t nm_v2_batch_set_fs_prefetch(NmV2CommandBatch *batch, const NmV2FsPrefetchDesc *desc);
+int32_t nm_v2_pipeline_cache_key_digest(const char *compiler_rev, uint32_t shader_abi,
+                                        const uint8_t shader_hash[32],
+                                        const uint8_t fc_hash[32],
+                                        const uint16_t *attachment_formats,
+                                        uint32_t attachment_format_count,
+                                        uint32_t sample_count,
+                                        const uint8_t resource_layout_hash[32],
+                                        const uint8_t specialization_hash[32],
+                                        uint64_t driver_feature_bits,
+                                        uint32_t missing_linked_function_count,
+                                        uint8_t out_digest[16]);
 int32_t nm_v2_batch_draw_primitives(NmV2CommandBatch *batch, uint32_t prim_type,
                                     uint32_t vertex_start, uint32_t vertex_count,
                                     uint32_t instance_count, uint32_t base_instance);

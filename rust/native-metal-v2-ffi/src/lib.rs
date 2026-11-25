@@ -12,16 +12,17 @@ use std::sync::Mutex;
 
 use backend_xnu_adreno::XnuAdrenoBackend;
 use metal_plan::{
-    BatchLifecycleManager, CacheAction, CacheOwnershipTracker, CommandPlan, DepthStencilState,
-    GpuBackendPrimitives, MemoryLimits, RenderPassAttachment, RenderPassDescriptor,
-    RenderPipelineState, ResourceAllocRequest, ResourceRegistry, ScissorRect, VertexAttributeSpec,
+    BatchLifecycleManager, CacheAction, CacheOwnershipTracker, CommandPlan,
+    ComputePipelineReflectionPayload, DepthStencilState, GpuBackendPrimitives, MemoryLimits,
+    PipelineCacheKeyInput, RenderPassAttachment, RenderPassDescriptor, RenderPipelineState,
+    ResourceAllocRequest, ResourceRegistry, ScissorRect, VertexAttributeSpec,
     VertexBufferBindingSpec, ViewportRect, ACCESS_READ, ACCESS_WRITE,
 };
 use native_metal_schema::{
     BackendKind, BlendFactor, BlendOp, CoherencyMode, CompareFunc, CullMode, ImageLayout,
-    IndexType, LoadAction, NmFenceToken, NmGpuAddress, NmResourceDescriptor, NmResourceToken,
-    NmVisibilityContract, PixelFormat, PrimitiveType, RenderMode, ResourceKind, StoreAction,
-    VertexFormat, ADRENO740_CHIP_ID, ADRENO740_GMEM_BYTES,
+    IndexType, LoadAction, NmFenceToken, NmFsPrefetchCmd, NmFsPrefetchPayload, NmGpuAddress,
+    NmResourceDescriptor, NmResourceToken, NmVisibilityContract, PixelFormat, PrimitiveType,
+    RenderMode, ResourceKind, StoreAction, VertexFormat, ADRENO740_CHIP_ID, ADRENO740_GMEM_BYTES,
 };
 
 #[cfg(target_os = "macos")]
@@ -1257,6 +1258,86 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_bind_compute_pipeline_ex(
+    batch: *mut NmV2CommandBatch,
+    shader_id: u64,
+    shader_gen: u32,
+    shader_kind: u16,
+    shader_flags: u16,
+    shader_offset: u64,
+    constlen_vec4s: u32,
+    full_regs: u32,
+    half_regs: u32,
+    branchstack: u32,
+    instrlen: u32,
+    shared_size_bytes: u32,
+    threadsize_mode: u32,
+    reflect_flags: u32,
+    local_id_regid: u32,
+    wgid_constid: u32,
+    wgsize_constid: u32,
+    wgoffset_constid: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || shader_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let refl = ComputePipelineReflectionPayload {
+            instrlen: instrlen.max(1),
+            shared_size_bytes,
+            threadsize_mode,
+            flags: reflect_flags,
+            local_id_regid,
+            wgid_constid,
+            wgsize_constid,
+            wgoffset_constid,
+            ..ComputePipelineReflectionPayload::default()
+        };
+        p.bind_compute_pipeline_with_reflection(
+            token_from_raw(shader_id, shader_gen, shader_kind, shader_flags),
+            shader_offset,
+            constlen_vec4s,
+            full_regs,
+            half_regs,
+            branchstack,
+            Some(refl),
+        );
+        NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_compute_bindless(
+    batch: *mut NmV2CommandBatch,
+    slot: u32,
+    pool_id: u64,
+    pool_gen: u32,
+    pool_kind: u16,
+    pool_flags: u16,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || pool_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_compute_bindless(
+            slot,
+            token_from_raw(pool_id, pool_gen, pool_kind, pool_flags),
+        ) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_set_depth_stencil(
     batch: *mut NmV2CommandBatch,
     depth_test_enable: u32,
@@ -1266,6 +1347,39 @@ pub extern "C" fn nm_v2_batch_set_depth_stencil(
     stencil_read_mask: u8,
     stencil_write_mask: u8,
     stencil_ref: u8,
+) -> i32 {
+    nm_v2_batch_set_depth_stencil_ex(
+        batch,
+        depth_test_enable,
+        depth_write_enable,
+        depth_compare_func,
+        stencil_enable,
+        0,
+        0,
+        stencil_read_mask,
+        stencil_read_mask,
+        stencil_write_mask,
+        stencil_write_mask,
+        stencil_ref,
+        stencil_ref,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_depth_stencil_ex(
+    batch: *mut NmV2CommandBatch,
+    depth_test_enable: u32,
+    depth_write_enable: u32,
+    depth_compare_func: u32,
+    stencil_enable: u32,
+    stencil_front_word: u32,
+    stencil_back_word: u32,
+    front_read_mask: u8,
+    back_read_mask: u8,
+    front_write_mask: u8,
+    back_write_mask: u8,
+    front_ref: u8,
+    back_ref: u8,
 ) -> i32 {
     guard_ffi(|| {
         if batch.is_null() {
@@ -1280,13 +1394,229 @@ pub extern "C" fn nm_v2_batch_set_depth_stencil(
             depth_write_enable: depth_write_enable != 0,
             depth_compare_func: map_compare_func(depth_compare_func),
             stencil_enable: stencil_enable != 0,
-            stencil_read_mask,
-            stencil_write_mask,
-            stencil_ref,
+            stencil_front_word,
+            stencil_back_word,
+            stencil_read_mask: front_read_mask,
+            stencil_back_read_mask: back_read_mask,
+            stencil_write_mask: front_write_mask,
+            stencil_back_write_mask: back_write_mask,
+            stencil_ref: front_ref,
+            stencil_back_ref: back_ref,
         };
         match p.set_depth_stencil_state(ds) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_graphics_bindless(
+    batch: *mut NmV2CommandBatch,
+    slot: u32,
+    pool_id: u64,
+    pool_gen: u32,
+    pool_kind: u16,
+    pool_flags: u16,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || pool_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_graphics_bindless(
+            slot,
+            token_from_raw(pool_id, pool_gen, pool_kind, pool_flags),
+        ) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_shader_ubo(
+    batch: *mut NmV2CommandBatch,
+    stage: u32,
+    ubo_idx: u32,
+    buf_id: u64,
+    buf_gen: u32,
+    buf_kind: u16,
+    buf_flags: u16,
+    offset: u64,
+    size_bytes: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || buf_id == 0 || size_bytes == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_shader_ubo(
+            stage,
+            ubo_idx,
+            token_from_raw(buf_id, buf_gen, buf_kind, buf_flags),
+            offset,
+            size_bytes,
+        ) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NmV2FsPrefetchCmdDesc {
+    pub samp_bindless_id: u16,
+    pub tex_bindless_id: u16,
+    pub src: u8,
+    pub samp_id: u8,
+    pub tex_id: u8,
+    pub dst: u8,
+    pub wrmask: u8,
+    pub half_precision: u8,
+    pub bindless: u8,
+    pub cmd: u8,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NmV2FsPrefetchDesc {
+    pub count: u32,
+    pub ij_write_disable: u32,
+    pub end_of_quad: u32,
+    pub reserved: u32,
+    pub cmds: [NmV2FsPrefetchCmdDesc; 4],
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_fs_prefetch(
+    batch: *mut NmV2CommandBatch,
+    desc: *const NmV2FsPrefetchDesc,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || desc.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*desc };
+        if d.count > 4 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let mut pl = NmFsPrefetchPayload {
+            count: d.count,
+            ij_write_disable: d.ij_write_disable,
+            end_of_quad: d.end_of_quad,
+            reserved: 0,
+            cmds: [NmFsPrefetchCmd::default(); 4],
+        };
+        for i in 0..d.count as usize {
+            let c = d.cmds[i];
+            pl.cmds[i] = NmFsPrefetchCmd {
+                samp_bindless_id: c.samp_bindless_id,
+                tex_bindless_id: c.tex_bindless_id,
+                src: c.src,
+                samp_id: c.samp_id,
+                tex_id: c.tex_id,
+                dst: c.dst,
+                wrmask: c.wrmask,
+                half_precision: c.half_precision,
+                bindless: c.bindless,
+                cmd: c.cmd,
+                reserved: 0,
+            };
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_fs_prefetch(pl) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_pipeline_cache_key_digest(
+    compiler_rev: *const core::ffi::c_char,
+    shader_abi: u32,
+    shader_hash: *const u8,
+    fc_hash: *const u8,
+    attachment_formats: *const u16,
+    attachment_format_count: u32,
+    sample_count: u32,
+    resource_layout_hash: *const u8,
+    specialization_hash: *const u8,
+    driver_feature_bits: u64,
+    missing_linked_function_count: u32,
+    out_digest: *mut u8,
+) -> i32 {
+    guard_ffi(|| {
+        if compiler_rev.is_null()
+            || shader_hash.is_null()
+            || fc_hash.is_null()
+            || resource_layout_hash.is_null()
+            || specialization_hash.is_null()
+            || out_digest.is_null()
+            || (attachment_format_count > 0 && attachment_formats.is_null())
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let Ok(rev_str) = unsafe { core::ffi::CStr::from_ptr(compiler_rev) }.to_str() else {
+            return NM_V2_ERR_INVALID_ARG;
+        };
+        let mut sh = [0u8; 32];
+        let mut fc = [0u8; 32];
+        let mut rl = [0u8; 32];
+        let mut sp = [0u8; 32];
+        unsafe {
+            core::ptr::copy_nonoverlapping(shader_hash, sh.as_mut_ptr(), 32);
+            core::ptr::copy_nonoverlapping(fc_hash, fc.as_mut_ptr(), 32);
+            core::ptr::copy_nonoverlapping(resource_layout_hash, rl.as_mut_ptr(), 32);
+            core::ptr::copy_nonoverlapping(specialization_hash, sp.as_mut_ptr(), 32);
+        }
+        let fmts = if attachment_format_count > 0 {
+            unsafe {
+                core::slice::from_raw_parts(attachment_formats, attachment_format_count as usize)
+                    .to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        let missing = if missing_linked_function_count > 0 {
+            vec!["unresolved_linked_function".to_string()]
+        } else {
+            Vec::new()
+        };
+        let key = PipelineCacheKeyInput {
+            chip_id: ADRENO740_CHIP_ID,
+            compiler_rev: rev_str.to_string(),
+            shader_abi,
+            shader_content_hash: sh,
+            function_constants_hash: fc,
+            attachment_formats: fmts,
+            sample_count: sample_count.max(1),
+            linked_function_hashes: Vec::new(),
+            missing_linked_functions: missing,
+            resource_layout_hash: rl,
+            specialization_hash: sp,
+            driver_feature_bits,
+        };
+        match key.compute_digest() {
+            Ok(d) => {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(d.0.as_ptr(), out_digest, 16);
+                }
+                NM_V2_OK
+            }
+            Err(_) => NM_V2_ERR_UNSUPPORTED,
         }
     })
 }
@@ -2027,6 +2357,177 @@ mod tests {
         assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
         assert!(fence > 0);
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_layer15_bindless_ubo_prefetch_stencil_and_pipeline_cache_key() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(1, &mut dev), NM_V2_OK);
+
+        let mut rt = NmV2ResourceInfo::default();
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        let mut cs = NmV2ResourceInfo::default();
+        let mut desc_pool = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 256 * 256 * 4, 4096,
+                PixelFormat::Bgra8Unorm as u16, 256, 256, 1024, 0, &mut rt
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut cs),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::DescriptorPool as u16, 16384, 4096, 0, 16384, 1, 16384, 0, &mut desc_pool),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+
+        // Compute bindless + reflection + shader UBO
+        assert_eq!(
+            nm_v2_batch_bind_compute_pipeline_ex(
+                batch, cs.token_id, cs.token_generation, cs.token_kind, cs.token_flags,
+                0, 4, 8, 2, 2, 4, 2048, 1, 0x1F, 0x00, 0xC0, 0xFC, 0xFC
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_set_compute_bindless(
+                batch, 0, desc_pool.token_id, desc_pool.token_generation,
+                desc_pool.token_kind, desc_pool.token_flags
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_set_shader_ubo(
+                batch, 5, 0, cs.token_id, cs.token_generation, cs.token_kind, cs.token_flags, 512, 128
+            ),
+            NM_V2_OK
+        );
+
+        // Render pass with graphics bindless, VS UBO, FS prefetch, and explicit front/back stencil ops
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.render_width = 256;
+        rp.render_height = 256;
+        rp.sample_count = 1;
+        rp.colors[0].token_id = rt.token_id;
+        rp.colors[0].token_generation = rt.token_generation;
+        rp.colors[0].token_kind = rt.token_kind;
+        rp.colors[0].token_flags = rt.token_flags;
+        rp.colors[0].load_action = LoadAction::Clear as u32;
+        rp.colors[0].store_action = StoreAction::Store as u32;
+        assert_eq!(nm_v2_batch_begin_render_pass(batch, &rp), NM_V2_OK);
+
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            color_write_mask: 0xF,
+            psize_loc: 255,
+            ..NmV2RenderPipelineDesc::default()
+        };
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_set_graphics_bindless(
+                batch, 0, desc_pool.token_id, desc_pool.token_generation,
+                desc_pool.token_kind, desc_pool.token_flags
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_set_shader_ubo(
+                batch, 0, 1, vs.token_id, vs.token_generation, vs.token_kind, vs.token_flags, 512, 128
+            ),
+            NM_V2_OK
+        );
+        let mut pf = NmV2FsPrefetchDesc::default();
+        pf.count = 1;
+        pf.end_of_quad = 1;
+        pf.cmds[0] = NmV2FsPrefetchCmdDesc {
+            samp_bindless_id: 160,
+            tex_bindless_id: 32,
+            src: 0,
+            samp_id: 0,
+            tex_id: 0,
+            dst: 1,
+            wrmask: 0xF,
+            half_precision: 0,
+            bindless: 1,
+            cmd: 1,
+            reserved: 0,
+        };
+        assert_eq!(nm_v2_batch_set_fs_prefetch(batch, &pf), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_set_depth_stencil_ex(
+                batch, 1, 1, CompareFunc::Less as u32, 1,
+                (1 << 16) | 2 | (2 << 8), (1 << 16) | 7,
+                0xFF, 0xFF, 0xFF, 0x00, 1, 2
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+
+        // 10-dimension PipelineCacheKey FFI + Contract 7 missing linked function rejection
+        let rev = b"air-to-nir-mesa-85fda3b3\0";
+        let sh = [0x11u8; 32];
+        let fc = [0x22u8; 32];
+        let rl = [0x33u8; 32];
+        let sp = [0x44u8; 32];
+        let fmts = [PixelFormat::Bgra8Unorm as u16];
+        let mut d1 = [0u8; 16];
+        let mut d2 = [0u8; 16];
+        assert_eq!(
+            nm_v2_pipeline_cache_key_digest(
+                rev.as_ptr().cast(), 1, sh.as_ptr(), fc.as_ptr(), fmts.as_ptr(), 1, 1,
+                rl.as_ptr(), sp.as_ptr(), 0x3, 0, d1.as_mut_ptr()
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_pipeline_cache_key_digest(
+                rev.as_ptr().cast(), 1, sh.as_ptr(), fc.as_ptr(), fmts.as_ptr(), 1, 2,
+                rl.as_ptr(), sp.as_ptr(), 0x3, 0, d2.as_mut_ptr()
+            ),
+            NM_V2_OK
+        );
+        assert_ne!(d1, d2);
+        // Contract 7: missing_linked_function_count > 0 MUST fail!
+        assert_eq!(
+            nm_v2_pipeline_cache_key_digest(
+                rev.as_ptr().cast(), 1, sh.as_ptr(), fc.as_ptr(), fmts.as_ptr(), 1, 1,
+                rl.as_ptr(), sp.as_ptr(), 0x3, 1, d2.as_mut_ptr()
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
 
         nm_v2_batch_destroy(batch);
         nm_v2_device_destroy(dev);

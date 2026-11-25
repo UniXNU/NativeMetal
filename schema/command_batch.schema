@@ -2,13 +2,13 @@
   "schema": "nativemetal-contract/v1",
   "name": "command_batch",
   "abi_major": 1,
-  "abi_minor": 1,
+  "abi_minor": 2,
   "endianness": "little",
-  "contract_ref": "Contract 2 (Versioned Zero-Raw-Pointer CommandBatch ABI v1.1 incl. Phase 3 Sysmem 3D) & Contract 3 (IbWriter SegmentedBatch)",
+  "contract_ref": "Contract 2 (Versioned Zero-Raw-Pointer CommandBatch ABI v1.2 incl. Phase 3 Sysmem 3D, Bindless, Shader UBO, FS Prefetch) & Contract 3 (IbWriter SegmentedBatch)",
   "constants": {
     "NM_COMMAND_BATCH_MAGIC": "0x4e4d4342",
     "NM_COMMAND_BATCH_ABI_MAJOR": 1,
-    "NM_COMMAND_BATCH_ABI_MINOR": 1,
+    "NM_COMMAND_BATCH_ABI_MINOR": 2,
     "NM_COMMAND_BATCH_MAX_BYTES": 67108864,
     "NM_COMMAND_BATCH_MAX_COMMANDS": 65536,
     "NM_COMMAND_BATCH_MAX_RESOURCES": 16384,
@@ -35,6 +35,7 @@
         "BIND_COMPUTE_PIPELINE": 10,
         "DISPATCH_COMPUTE": 11,
         "DISPATCH_COMPUTE_INDIRECT": 12,
+        "SET_COMPUTE_BINDLESS": 13,
         "BLIT_FILL_BUFFER": 20,
         "BLIT_COPY_BUFFER": 21,
         "BLIT_COPY_BUFFER_TO_TEXTURE": 22,
@@ -54,7 +55,9 @@
         "SET_BLEND_COLOR": 46,
         "SET_GRAPHICS_CONSTANTS": 47,
         "SET_GRAPHICS_BINDLESS": 48,
-        "PRESENT_SCANOUT": 50
+        "SET_SHADER_UBO": 49,
+        "PRESENT_SCANOUT": 50,
+        "SET_FS_PREFETCH": 51
       }
     },
     "NmCommandFlags": {
@@ -325,6 +328,34 @@
         {"name": "stencil_back_word", "type": "u32", "offset": 20},
         {"name": "stencil_read_write_mask", "type": "u32", "offset": 24},
         {"name": "stencil_ref", "type": "u32", "offset": 28}
+      ]
+    },
+    "NmFsPrefetchCmd": {
+      "size": 16,
+      "align": 4,
+      "fields": [
+        {"name": "samp_bindless_id", "type": "u16", "offset": 0},
+        {"name": "tex_bindless_id", "type": "u16", "offset": 2},
+        {"name": "src", "type": "u8", "offset": 4},
+        {"name": "samp_id", "type": "u8", "offset": 5},
+        {"name": "tex_id", "type": "u8", "offset": 6},
+        {"name": "dst", "type": "u8", "offset": 7},
+        {"name": "wrmask", "type": "u8", "offset": 8},
+        {"name": "half_precision", "type": "u8", "offset": 9},
+        {"name": "bindless", "type": "u8", "offset": 10},
+        {"name": "cmd", "type": "u8", "offset": 11},
+        {"name": "reserved", "type": "u32", "offset": 12}
+      ]
+    },
+    "NmFsPrefetchPayload": {
+      "size": 80,
+      "align": 4,
+      "fields": [
+        {"name": "count", "type": "u32", "offset": 0},
+        {"name": "ij_write_disable", "type": "u32", "offset": 4},
+        {"name": "end_of_quad", "type": "u32", "offset": 8},
+        {"name": "reserved", "type": "u32", "offset": 12},
+        {"name": "cmds", "type": "[NmFsPrefetchCmd; 4]", "offset": 16}
       ]
     }
   }

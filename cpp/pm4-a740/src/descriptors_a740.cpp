@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: MIT
+// Adreno 740 (0x43050a01) 64-byte Bindless Descriptor Packer.
+// Cross-checked word-for-word against golden `05_ycbcr_video__pid661__sub1.txt:2610-2645`
+// and Mesa 85fda3b36405 `fd6_view.cc` + `tu_sampler.cc`.
+
+#include "pm4_a740/descriptors_a740.h"
+#include "pm4_a740/mesa_a740_regs.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace {
+
+bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap &swap,
+                    bool &srgb, bool &is_ycbcr_2plane) {
+    swap = WZYX;
+    srgb = false;
+    is_ycbcr_2plane = false;
+    switch (fmt) {
+        case NM_FMT_R8_UNORM:
+            hw_fmt = FMT6_8_UNORM;
+            return true;
+        case NM_FMT_RG8_UNORM:
+            hw_fmt = FMT6_8_8_UNORM;
+            return true;
+        case NM_FMT_RGBA8_UNORM:
+            hw_fmt = FMT6_8_8_8_8_UNORM;
+            return true;
+        case NM_FMT_RGBA8_UNORM_SRGB:
+            hw_fmt = FMT6_8_8_8_8_UNORM;
+            srgb = true;
+            return true;
+        case NM_FMT_BGRA8_UNORM:
+            hw_fmt = FMT6_8_8_8_8_UNORM;
+            swap = WXYZ;
+            return true;
+        case NM_FMT_BGRA8_UNORM_SRGB:
+            hw_fmt = FMT6_8_8_8_8_UNORM;
+            swap = WXYZ;
+            srgb = true;
+            return true;
+        case NM_FMT_RGB10A2_UNORM:
+            hw_fmt = FMT6_10_10_10_2_UNORM_DEST;
+            return true;
+        case NM_FMT_RGBA16_FLOAT:
+            hw_fmt = FMT6_16_16_16_16_FLOAT;
+            return true;
+        case NM_FMT_DEPTH32_FLOAT:
+        case NM_FMT_DEPTH32_FLOAT_STENCIL8:
+            hw_fmt = FMT6_32_FLOAT;
+            return true;
+        case NM_FMT_YCBCR_420V:
+        case NM_FMT_YCBCR_420F:
+            hw_fmt = FMT6_R8_G8B8_2PLANE_420_UNORM;
+            is_ycbcr_2plane = true;
+            return true;
+        case NM_FMT_YCBCR_P010:
+            hw_fmt = FMT6_P010;
+            is_ycbcr_2plane = true;
+            return true;
+        default:
+            hw_fmt = FMT6_NONE;
+            return false;
+    }
+}
+
+enum a6xx_tex_clamp map_addr_mode(uint32_t m) {
+    switch (m) {
+        case NM_A740_ADDR_REPEAT:          return A6XX_TEX_REPEAT;
+        case NM_A740_ADDR_MIRROR_REPEAT:   return A6XX_TEX_MIRROR_REPEAT;
+        case NM_A740_ADDR_CLAMP_TO_BORDER: return A6XX_TEX_CLAMP_TO_BORDER;
+        case NM_A740_ADDR_MIRROR_CLAMP:    return A6XX_TEX_MIRROR_CLAMP;
+        default:                           return A6XX_TEX_CLAMP_TO_EDGE;
+    }
+}
+
+enum a6xx_tex_aniso map_aniso(uint32_t max_aniso) {
+    if (max_aniso >= 16u) return A6XX_TEX_ANISO_16;
+    if (max_aniso >= 8u)  return A6XX_TEX_ANISO_8;
+    if (max_aniso >= 4u)  return A6XX_TEX_ANISO_4;
+    if (max_aniso >= 2u)  return A6XX_TEX_ANISO_2;
+    return A6XX_TEX_ANISO_1;
+}
+
+enum adreno_compare_func map_sampler_compare(uint32_t fn) {
+    switch (fn) {
+        case NM_COMPARE_NEVER:         return FUNC_NEVER;
+        case NM_COMPARE_LESS:          return FUNC_LESS;
+        case NM_COMPARE_EQUAL:         return FUNC_EQUAL;
+        case NM_COMPARE_LESS_EQUAL:    return FUNC_LEQUAL;
+        case NM_COMPARE_GREATER:       return FUNC_GREATER;
+        case NM_COMPARE_NOT_EQUAL:     return FUNC_NOTEQUAL;
+        case NM_COMPARE_GREATER_EQUAL: return FUNC_GEQUAL;
+        default:                       return FUNC_ALWAYS;
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                            uint32_t out_dwords[16]) {
+    if (!out_dwords || gpu_va == 0 || size_bytes == 0 || size_bytes > UINT32_MAX) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if ((gpu_va & 0x3ULL) != 0) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+
+    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+
+    // Match Mesa 85fda3b36405 fdl6_buffer_view_init (CHIP <= A7XX, FDL_SSBO_EMULATION_ENABLED):
+    // 32-bit element stride for ldib/stib/ldc bindless SSBO/UBO access on A740.
+    constexpr uint32_t kElemSize = 4u;
+    const uint64_t base_iova = gpu_va & ~0x3FULL;
+    const uint32_t texel_offset = static_cast<uint32_t>((gpu_va & 0x3FULL) / kElemSize);
+    const uint32_t elements = std::max<uint32_t>(1u, static_cast<uint32_t>((size_bytes + 3ULL) / kElemSize));
+
+    out_dwords[0] =
+        A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
+        A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
+        A6XX_TEX_MEMOBJ_0_FMT(FMT6_32_UINT) |
+        A6XX_TEX_MEMOBJ_0_MIPLVLS(0) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_X) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_Y) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_Z) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_W);
+    out_dwords[1] =
+        A6XX_TEX_MEMOBJ_1_WIDTH(elements & 0x7FFFu) |
+        A6XX_TEX_MEMOBJ_1_HEIGHT(elements >> 15u);
+    if (out_dwords[1] == 0) {
+        out_dwords[1] = A6XX_TEX_MEMOBJ_1_WIDTH(1);
+    }
+    out_dwords[2] =
+        A6XX_TEX_MEMOBJ_2_STRUCTSIZETEXELS(1) |
+        A6XX_TEX_MEMOBJ_2_STARTOFFSETTEXELS(texel_offset) |
+        A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
+    out_dwords[4] = static_cast<uint32_t>(base_iova & 0xFFFFFFFFULL);
+    out_dwords[5] = static_cast<uint32_t>((base_iova >> 32u) & 0x1FFFFULL);
+
+    // A7XX SSBO emulation metadata (resinfo / bounds-checked 64-bit pointer fallback):
+    const uint64_t encoded_size = size_bytes << 6u;
+    out_dwords[7] = static_cast<uint32_t>(encoded_size & 0x07FFFFFFULL);
+    out_dwords[8] = static_cast<uint32_t>((encoded_size >> 26u) & 0xFFFFFFFFULL);
+    out_dwords[11] = static_cast<uint32_t>(gpu_va & 0xFFFFFFFFULL);
+    out_dwords[12] = static_cast<uint32_t>((gpu_va >> 32u) & 0xFFFFFFFFULL);
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *params,
+                                             uint32_t out_dwords[16]) {
+    if (!params || !out_dwords || params->gpu_va == 0 || params->width == 0 || params->height == 0) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (params->layout == NM_LAYOUT_UBWC_4) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    if ((params->gpu_va & 0x3FULL) != 0) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    if (params->width > 16384u || params->height > 16384u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    enum a6xx_format hw_fmt = FMT6_NONE;
+    enum a3xx_color_swap swap = WZYX;
+    bool srgb = false;
+    bool is_ycbcr_2plane = false;
+    if (!map_tex_format(params->pixel_format, hw_fmt, swap, srgb, is_ycbcr_2plane)) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+
+    if (params->stride_bytes == 0 || (params->stride_bytes & 0x3Fu) != 0) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    if (is_ycbcr_2plane) {
+        if (params->plane1_gpu_va == 0 || (params->plane1_gpu_va & 0x3FULL) != 0 ||
+            params->plane1_stride_bytes == 0 || (params->plane1_stride_bytes & 0x3Fu) != 0) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        if (params->tex_type == NM_A740_TEX_3D) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+    }
+
+    enum a6xx_tex_type hw_type = A6XX_TEX_2D;
+    switch (params->tex_type) {
+        case NM_A740_TEX_1D:       hw_type = A6XX_TEX_1D; break;
+        case NM_A740_TEX_2D:
+        case NM_A740_TEX_2D_ARRAY:
+        case NM_A740_TEX_2D_MS:    hw_type = A6XX_TEX_2D; break;
+        case NM_A740_TEX_CUBE:     hw_type = A6XX_TEX_CUBE; break;
+        case NM_A740_TEX_3D:       hw_type = A6XX_TEX_3D; break;
+        case NM_A740_TEX_BUFFER:   hw_type = A6XX_TEX_BUFFER; break;
+        default:                   return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    enum a3xx_msaa_samples msaa = MSAA_ONE;
+    switch (params->sample_count ? params->sample_count : 1u) {
+        case 1: msaa = MSAA_ONE; break;
+        case 2: msaa = MSAA_TWO; break;
+        case 4: msaa = MSAA_FOUR; break;
+        case 8: msaa = MSAA_EIGHT; break;
+        default: return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+
+    const enum a6xx_tile_mode tile =
+        (params->layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+    const uint32_t mips = params->mip_levels ? params->mip_levels : 1u;
+    if (mips > 15u || (is_ycbcr_2plane && mips > 1u)) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    uint32_t depth = params->depth_or_layers ? params->depth_or_layers : 1u;
+    if (params->tex_type == NM_A740_TEX_CUBE) {
+        if ((depth % 6u) != 0) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        depth /= 6u;
+    }
+    if (depth == 0 || depth > 2048u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    // A6XX_TEX_MEMOBJ_3_ARRAY_PITCH is encoded in 4096-byte units (`!(val & 0xfff)`).
+    if (params->array_pitch_bytes != 0 && (params->array_pitch_bytes & 0xFFFu) != 0) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    const uint64_t default_array_pitch =
+        ((static_cast<uint64_t>(params->stride_bytes) * static_cast<uint64_t>(params->height)) + 4095ULL) &
+        ~4095ULL;
+    const uint32_t array_pitch = params->array_pitch_bytes
+        ? params->array_pitch_bytes
+        : static_cast<uint32_t>(std::min<uint64_t>(default_array_pitch, 0xFFFFF000ULL));
+
+    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+
+    // Match golden `05_ycbcr_video__pid661__sub1.txt:2610-2645` and Mesa `fd6_view.cc:252-315`.
+    uint32_t w0 =
+        A6XX_TEX_MEMOBJ_0_TILE_MODE(tile) |
+        (srgb ? A6XX_TEX_MEMOBJ_0_SRGB : 0u) |
+        A6XX_TEX_MEMOBJ_0_FMT(hw_fmt) |
+        A6XX_TEX_MEMOBJ_0_SAMPLES(msaa) |
+        A6XX_TEX_MEMOBJ_0_SWAP(swap) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_X) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_Y) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_Z) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_W);
+    if (is_ycbcr_2plane) {
+        // Chroma midpoint bits share MIPLVLS bitfield on A6xx/A7xx (`fd6_view.cc:282-286`).
+        if (params->chroma_midpoint_x) w0 |= A6XX_TEX_MEMOBJ_0_CHROMA_MIDPOINT_X;
+        if (params->chroma_midpoint_y) w0 |= A6XX_TEX_MEMOBJ_0_CHROMA_MIDPOINT_Y;
+    } else {
+        w0 |= A6XX_TEX_MEMOBJ_0_MIPLVLS(mips - 1u);
+    }
+
+    out_dwords[0] = w0;
+    out_dwords[1] =
+        A6XX_TEX_MEMOBJ_1_WIDTH(params->width) |
+        A6XX_TEX_MEMOBJ_1_HEIGHT(params->height);
+    out_dwords[2] =
+        A6XX_TEX_MEMOBJ_2_PITCHALIGN(0) |
+        A6XX_TEX_MEMOBJ_2_PITCH(params->stride_bytes) |
+        A6XX_TEX_MEMOBJ_2_TYPE(hw_type);
+    out_dwords[3] = A6XX_TEX_MEMOBJ_3_ARRAY_PITCH(array_pitch);
+    out_dwords[4] = static_cast<uint32_t>(params->gpu_va & 0xFFFFFFFFULL);
+    out_dwords[5] =
+        static_cast<uint32_t>((params->gpu_va >> 32u) & 0x1FFFFULL) |
+        A6XX_TEX_MEMOBJ_5_DEPTH(depth);
+
+    if (is_ycbcr_2plane) {
+        out_dwords[6] = A6XX_TEX_MEMOBJ_6_PLANE_PITCH(params->plane1_stride_bytes);
+        out_dwords[7] = static_cast<uint32_t>(params->plane1_gpu_va & 0xFFFFFFFFULL);
+        out_dwords[8] = static_cast<uint32_t>((params->plane1_gpu_va >> 32u) & 0x1FFFFULL);
+    } else {
+        out_dwords[6] = A6XX_TEX_MEMOBJ_6_MIN_LOD_CLAMP(0.0f);
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
+                                             uint32_t out_dwords[16]) {
+    if (!params || !out_dwords) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+
+    const enum a6xx_tex_aniso aniso = map_aniso(params->max_anisotropy);
+    const bool use_aniso = (aniso != A6XX_TEX_ANISO_1);
+    const enum a6xx_tex_filter mag =
+        (params->mag_filter == NM_A740_FILTER_LINEAR)
+            ? (use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR)
+            : A6XX_TEX_NEAREST;
+    const enum a6xx_tex_filter min =
+        (params->min_filter == NM_A740_FILTER_LINEAR)
+            ? (use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR)
+            : A6XX_TEX_NEAREST;
+    const bool mip_linear = (params->mip_filter == NM_A740_MIP_LINEAR);
+    const bool mip_none = (params->mip_filter == NM_A740_MIP_NONE);
+
+    const float min_lod = std::clamp(params->lod_min_clamp, 0.0f, 15.996f);
+    const float max_lod = mip_none ? 0.0f : std::clamp(params->lod_max_clamp, min_lod, 15.996f);
+    const float lod_bias = std::clamp(params->lod_bias, -16.0f, 15.996f);
+
+    enum a6xx_fast_border_color fast_bc = A6XX_BORDER_COLOR_0_0_0_0;
+    switch (params->border_color) {
+        case NM_A740_BORDER_OPAQUE_BLACK: fast_bc = A6XX_BORDER_COLOR_0_0_0_1; break;
+        case NM_A740_BORDER_OPAQUE_WHITE: fast_bc = A6XX_BORDER_COLOR_1_1_1_1; break;
+        default:                          fast_bc = A6XX_BORDER_COLOR_0_0_0_0; break;
+    }
+
+    // Match Mesa 85fda3b36405 `tu_sampler.cc:126-163` for A6xx/A7xx.
+    out_dwords[0] =
+        (mip_linear ? A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR : 0u) |
+        A6XX_TEX_SAMP_0_XY_MAG(mag) |
+        A6XX_TEX_SAMP_0_XY_MIN(min) |
+        A6XX_TEX_SAMP_0_ANISO(aniso) |
+        A6XX_TEX_SAMP_0_WRAP_S(map_addr_mode(params->addr_s)) |
+        A6XX_TEX_SAMP_0_WRAP_T(map_addr_mode(params->addr_t)) |
+        A6XX_TEX_SAMP_0_WRAP_R(map_addr_mode(params->addr_r)) |
+        A6XX_TEX_SAMP_0_LOD_BIAS(lod_bias);
+
+    out_dwords[1] =
+        (params->unnormalized_coords ? A6XX_TEX_SAMP_1_UNNORM_COORDS : 0u) |
+        (mip_none ? A6XX_TEX_SAMP_1_MIPFILTER_LINEAR_FAR : 0u) |
+        A6XX_TEX_SAMP_1_MIN_LOD(min_lod) |
+        A6XX_TEX_SAMP_1_MAX_LOD(max_lod) |
+        (params->compare_enable
+             ? A6XX_TEX_SAMP_1_COMPARE_FUNC(map_sampler_compare(params->compare_func))
+             : 0u);
+
+    out_dwords[2] =
+        A6XX_TEX_SAMP_2_FASTBORDERCOLOR(fast_bc) |
+        A6XX_TEX_SAMP_2_FASTBORDERCOLOREN |
+        (params->chroma_linear ? A6XX_TEX_SAMP_2_CHROMA_LINEAR : 0u);
+    out_dwords[3] = 0u;
+    return NM_EMIT_OK;
+}
+
+} // extern "C"

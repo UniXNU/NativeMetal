@@ -6,7 +6,7 @@ use crate::resource::{BackendKind, NmResourceDescriptor};
 
 pub const NM_COMMAND_BATCH_MAGIC: u32 = 0x4E4D_4342; // "NMCB"
 pub const NM_COMMAND_BATCH_ABI_MAJOR: u16 = 1;
-pub const NM_COMMAND_BATCH_ABI_MINOR: u16 = 1;
+pub const NM_COMMAND_BATCH_ABI_MINOR: u16 = 2;
 pub const NM_COMMAND_BATCH_MAX_BYTES: u32 = 64 * 1024 * 1024;
 pub const NM_COMMAND_BATCH_MAX_COMMANDS: u32 = 65_536;
 pub const NM_COMMAND_BATCH_MAX_RESOURCES: u32 = 16_384;
@@ -23,6 +23,7 @@ pub enum CommandOpcode {
     BindComputePipeline = 10,
     DispatchCompute = 11,
     DispatchComputeIndirect = 12,
+    SetComputeBindless = 13,
     BlitFillBuffer = 20,
     BlitCopyBuffer = 21,
     BlitCopyBufferToTexture = 22,
@@ -42,7 +43,9 @@ pub enum CommandOpcode {
     SetBlendColor = 46,
     SetGraphicsConstants = 47,
     SetGraphicsBindless = 48,
+    SetShaderUbo = 49,
     PresentScanout = 50,
+    SetFsPrefetch = 51,
 }
 
 #[repr(u16)]
@@ -395,6 +398,32 @@ pub struct NmDepthStencilPayload {
     pub stencil_ref: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmFsPrefetchCmd {
+    pub samp_bindless_id: u16,
+    pub tex_bindless_id: u16,
+    pub src: u8,
+    pub samp_id: u8,
+    pub tex_id: u8,
+    pub dst: u8,
+    pub wrmask: u8,
+    pub half_precision: u8,
+    pub bindless: u8,
+    pub cmd: u8,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmFsPrefetchPayload {
+    pub count: u32,
+    pub ij_write_disable: u32,
+    pub end_of_quad: u32,
+    pub reserved: u32,
+    pub cmds: [NmFsPrefetchCmd; 4],
+}
+
 const _: () = {
     assert!(size_of::<NmCommandBatchHeader>() == 112);
     assert!(align_of::<NmCommandBatchHeader>() == 8);
@@ -464,6 +493,8 @@ const _: () = {
     assert!(size_of::<NmVertexAttributeDesc>() == 16 && align_of::<NmVertexAttributeDesc>() == 4);
     assert!(size_of::<NmVertexInputPayload>() == 336 && align_of::<NmVertexInputPayload>() == 8);
     assert!(size_of::<NmDepthStencilPayload>() == 32 && align_of::<NmDepthStencilPayload>() == 4);
+    assert!(size_of::<NmFsPrefetchCmd>() == 16 && align_of::<NmFsPrefetchCmd>() == 4);
+    assert!(size_of::<NmFsPrefetchPayload>() == 80 && align_of::<NmFsPrefetchPayload>() == 4);
 };
 
 fn align_up(v: usize, align: usize) -> Result<usize, EmitStatus> {

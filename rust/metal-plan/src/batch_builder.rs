@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use native_metal_schema::{
     command_flags, serialize_command_batch, stage_mask, BackendKind, CommandOpcode, EmitStatus,
-    IndexType, NmCommandRecord, NmFenceDependency, NmFenceToken, NmRelocEntry,
+    IndexType, NmCommandRecord, NmFenceDependency, NmFenceToken, NmFsPrefetchPayload, NmRelocEntry,
     NmRenderPassAttachmentDesc, NmRenderPassBeginPayload, NmResourceDescriptor, NmResourceToken,
     NmVertexAttributeDesc, NmVertexBufferBinding, NmVertexInputPayload, PrimitiveType,
 };
@@ -40,6 +40,55 @@ impl From<ResourceError> for PlanError {
 impl From<EmitStatus> for PlanError {
     fn from(e: EmitStatus) -> Self {
         Self::Emit(e)
+    }
+}
+
+/// 72-byte POD compute shader reflection matching `nm::pm4::NmComputePipelineReflection`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComputePipelineReflectionPayload {
+    pub instrlen: u32,
+    pub shared_size_bytes: u32,
+    pub threadsize_mode: u32,
+    pub flags: u32,
+    pub local_id_regid: u32,
+    pub linear_local_id_regid: u32,
+    pub wgid_constid: u32,
+    pub wgsize_constid: u32,
+    pub wgoffset_constid: u32,
+    pub wg_tile_width: u32,
+    pub wg_tile_height: u32,
+    pub ntex_nsamp_nuav: u32,
+    pub pvtmem_va: u64,
+    pub pvtmem_size_per_item: u32,
+    pub pvtmem_hw_stack_size: u32,
+    pub pvtmem_total_size: u32,
+    pub pvtmem_stack_offset: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<ComputePipelineReflectionPayload>() == 72);
+
+impl Default for ComputePipelineReflectionPayload {
+    fn default() -> Self {
+        Self {
+            instrlen: 1,
+            shared_size_bytes: 0,
+            threadsize_mode: 1,
+            flags: 0x1E, // bindless tex/samp/uav/ubo enabled
+            local_id_regid: 0xFC,
+            linear_local_id_regid: 0xFC,
+            wgid_constid: 0xFC,
+            wgsize_constid: 0xFC,
+            wgoffset_constid: 0xFC,
+            wg_tile_width: 4,
+            wg_tile_height: 4,
+            ntex_nsamp_nuav: 0,
+            pvtmem_va: 0,
+            pvtmem_size_per_item: 0,
+            pvtmem_hw_stack_size: 0,
+            pvtmem_total_size: 0,
+            pvtmem_stack_offset: 0,
+        }
     }
 }
 
@@ -80,6 +129,20 @@ enum PlannedOp {
         slot: u32,
         pool: NmResourceToken,
     },
+    SetComputeBindless {
+        slot: u32,
+        pool: NmResourceToken,
+    },
+    SetShaderUbo {
+        stage: u32,
+        ubo_idx: u32,
+        buffer: NmResourceToken,
+        offset: u64,
+        size_bytes: u64,
+    },
+    SetFsPrefetch {
+        payload: NmFsPrefetchPayload,
+    },
     DrawPrimitives {
         prim_type: PrimitiveType,
         vertex_start: u32,
@@ -104,6 +167,7 @@ enum PlannedOp {
         full_regs: u32,
         half_regs: u32,
         branchstack: u32,
+        reflection: Option<ComputePipelineReflectionPayload>,
     },
     DispatchCompute {
         groups: [u32; 3],
@@ -316,6 +380,55 @@ impl CommandPlan {
         Ok(())
     }
 
+    pub fn set_compute_bindless(
+        &mut self,
+        slot: u32,
+        pool: NmResourceToken,
+    ) -> Result<(), PlanError> {
+        if slot >= 8 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        self.explicit_leases.add(pool, ACCESS_READ);
+        self.ops.push(PlannedOp::SetComputeBindless { slot, pool });
+        Ok(())
+    }
+
+    pub fn set_shader_ubo(
+        &mut self,
+        stage: u32,
+        ubo_idx: u32,
+        buffer: NmResourceToken,
+        offset: u64,
+        size_bytes: u64,
+    ) -> Result<(), PlanError> {
+        if stage != 5 && self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if ubo_idx >= 16 || size_bytes == 0 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        self.explicit_leases.add(buffer, ACCESS_READ);
+        self.ops.push(PlannedOp::SetShaderUbo {
+            stage,
+            ubo_idx,
+            buffer,
+            offset,
+            size_bytes,
+        });
+        Ok(())
+    }
+
+    pub fn set_fs_prefetch(&mut self, payload: NmFsPrefetchPayload) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if payload.count > 4 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        self.ops.push(PlannedOp::SetFsPrefetch { payload });
+        Ok(())
+    }
+
     pub fn draw_primitives(
         &mut self,
         prim_type: PrimitiveType,
@@ -384,6 +497,28 @@ impl CommandPlan {
         half_regs: u32,
         branchstack: u32,
     ) {
+        self.bind_compute_pipeline_with_reflection(
+            shader_token,
+            shader_offset,
+            constlen_vec4s,
+            full_regs,
+            half_regs,
+            branchstack,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_compute_pipeline_with_reflection(
+        &mut self,
+        shader_token: NmResourceToken,
+        shader_offset: u64,
+        constlen_vec4s: u32,
+        full_regs: u32,
+        half_regs: u32,
+        branchstack: u32,
+        reflection: Option<ComputePipelineReflectionPayload>,
+    ) {
         self.explicit_leases.add(shader_token, ACCESS_EXEC);
         self.ops.push(PlannedOp::BindComputePipeline {
             shader_token,
@@ -392,6 +527,7 @@ impl CommandPlan {
             full_regs,
             half_regs,
             branchstack,
+            reflection,
         });
     }
 
@@ -955,6 +1091,86 @@ impl CommandPlan {
                         reserved: 0,
                     });
                 }
+                PlannedOp::SetComputeBindless { slot, pool } => {
+                    let ridx = ensure_res(pool, &mut resources, &mut res_index_by_id)?;
+                    let va = resources[ridx as usize].gpu_addr.va;
+                    let cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::SetComputeBindless as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: ridx,
+                        resource_count: 1,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [u64::from(slot), va, 0, 0, 0],
+                    });
+                    relocs.push(NmRelocEntry {
+                        command_index: cmd_idx,
+                        resource_index: ridx,
+                        offset_in_resource: 0,
+                        expected_va: va,
+                        access_flags: ACCESS_READ,
+                        reserved: 0,
+                    });
+                }
+                PlannedOp::SetShaderUbo {
+                    stage,
+                    ubo_idx,
+                    buffer,
+                    offset,
+                    size_bytes,
+                } => {
+                    let ridx = ensure_res(buffer, &mut resources, &mut res_index_by_id)?;
+                    let rdesc = resources[ridx as usize];
+                    let end = offset.checked_add(size_bytes).ok_or(EmitStatus::BoundsOverflow)?;
+                    if end > rdesc.gpu_addr.size_bytes {
+                        return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    let va = rdesc.gpu_addr.va.checked_add(offset).ok_or(EmitStatus::BoundsOverflow)?;
+                    let cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::SetShaderUbo as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: ridx,
+                        resource_count: 1,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [u64::from(stage), u64::from(ubo_idx), va, size_bytes, 0],
+                    });
+                    relocs.push(NmRelocEntry {
+                        command_index: cmd_idx,
+                        resource_index: ridx,
+                        offset_in_resource: offset,
+                        expected_va: va,
+                        access_flags: ACCESS_READ,
+                        reserved: 0,
+                    });
+                }
+                PlannedOp::SetFsPrefetch { payload: pf } => {
+                    while payload.len() % 4 != 0 {
+                        payload.push(0);
+                    }
+                    let pay_off = payload.len() as u32;
+                    let raw = unsafe {
+                        core::slice::from_raw_parts(
+                            (&pf as *const NmFsPrefetchPayload).cast::<u8>(),
+                            core::mem::size_of::<NmFsPrefetchPayload>(),
+                        )
+                    };
+                    payload.extend_from_slice(raw);
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::SetFsPrefetch as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: 0,
+                        resource_count: 0,
+                        payload_offset: pay_off,
+                        payload_bytes: raw.len() as u32,
+                        inline_args: [u64::from(pf.count), 0, 0, 0, 0],
+                    });
+                }
                 PlannedOp::DrawPrimitives {
                     prim_type,
                     vertex_start,
@@ -1042,6 +1258,7 @@ impl CommandPlan {
                     full_regs,
                     half_regs,
                     branchstack,
+                    reflection,
                 } => {
                     let r_idx = ensure_res(shader_token, &mut resources, &mut res_index_by_id)?;
                     let desc = resources[r_idx as usize];
@@ -1062,6 +1279,22 @@ impl CommandPlan {
                         stage_mask::COMPUTE,
                         ACCESS_EXEC,
                     );
+                    let (pay_off, pay_len) = if let Some(refl) = reflection {
+                        while payload.len() % 8 != 0 {
+                            payload.push(0);
+                        }
+                        let off = payload.len() as u32;
+                        let raw = unsafe {
+                            core::slice::from_raw_parts(
+                                (&refl as *const ComputePipelineReflectionPayload).cast::<u8>(),
+                                core::mem::size_of::<ComputePipelineReflectionPayload>(),
+                            )
+                        };
+                        payload.extend_from_slice(raw);
+                        (off, raw.len() as u32)
+                    } else {
+                        (0u32, 0u32)
+                    };
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BindComputePipeline as u16,
@@ -1069,8 +1302,8 @@ impl CommandPlan {
                         pass_id: cur_pass_id,
                         resource_start: r_idx,
                         resource_count: 1,
-                        payload_offset: 0,
-                        payload_bytes: 0,
+                        payload_offset: pay_off,
+                        payload_bytes: pay_len,
                         inline_args: [
                             va,
                             u64::from(constlen_vec4s),

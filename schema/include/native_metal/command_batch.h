@@ -16,7 +16,7 @@ extern "C" {
 
 #define NM_COMMAND_BATCH_MAGIC         UINT32_C(0x4e4d4342) /* "NMCB" */
 #define NM_COMMAND_BATCH_ABI_MAJOR     UINT16_C(1)
-#define NM_COMMAND_BATCH_ABI_MINOR     UINT16_C(1)
+#define NM_COMMAND_BATCH_ABI_MINOR     UINT16_C(2)
 #define NM_COMMAND_BATCH_MAX_BYTES     UINT32_C(67108864)   /* 64 MiB */
 #define NM_COMMAND_BATCH_MAX_COMMANDS  UINT32_C(65536)
 #define NM_COMMAND_BATCH_MAX_RESOURCES UINT32_C(16384)
@@ -31,6 +31,7 @@ enum NmCommandOpcode {
     NM_CMD_BIND_COMPUTE_PIPELINE      = 10,
     NM_CMD_DISPATCH_COMPUTE           = 11,
     NM_CMD_DISPATCH_COMPUTE_INDIRECT  = 12,
+    NM_CMD_SET_COMPUTE_BINDLESS       = 13,
     NM_CMD_BLIT_FILL_BUFFER           = 20,
     NM_CMD_BLIT_COPY_BUFFER           = 21,
     NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE = 22,
@@ -50,7 +51,9 @@ enum NmCommandOpcode {
     NM_CMD_SET_BLEND_COLOR            = 46,
     NM_CMD_SET_GRAPHICS_CONSTANTS     = 47,
     NM_CMD_SET_GRAPHICS_BINDLESS      = 48,
+    NM_CMD_SET_SHADER_UBO             = 49,
     NM_CMD_PRESENT_SCANOUT            = 50,
+    NM_CMD_SET_FS_PREFETCH            = 51,
 };
 
 /* Phase 3 3D Graphics enums (ABI v1.1) */
@@ -359,6 +362,28 @@ typedef struct NmDepthStencilPayload {
     uint32_t stencil_ref;
 } NmDepthStencilPayload;
 
+typedef struct NmFsPrefetchCmd {
+    uint16_t samp_bindless_id;
+    uint16_t tex_bindless_id;
+    uint8_t src;
+    uint8_t samp_id;
+    uint8_t tex_id;
+    uint8_t dst;
+    uint8_t wrmask;
+    uint8_t half_precision;
+    uint8_t bindless;
+    uint8_t cmd;
+    uint32_t reserved;
+} NmFsPrefetchCmd;
+
+typedef struct NmFsPrefetchPayload {
+    uint32_t count;
+    uint32_t ij_write_disable;
+    uint32_t end_of_quad;
+    uint32_t reserved;
+    NmFsPrefetchCmd cmds[4];
+} NmFsPrefetchPayload;
+
 NM_STATIC_ASSERT(sizeof(NmRenderPassAttachmentDesc) == 64, "NmRenderPassAttachmentDesc must be 64 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPassBeginPayload) == 608, "NmRenderPassBeginPayload must be 608 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPipelinePayload) == 192, "NmRenderPipelinePayload must be 192 bytes");
@@ -367,6 +392,8 @@ NM_STATIC_ASSERT(sizeof(NmVertexBufferBinding) == 24, "NmVertexBufferBinding mus
 NM_STATIC_ASSERT(sizeof(NmVertexAttributeDesc) == 16, "NmVertexAttributeDesc must be 16 bytes");
 NM_STATIC_ASSERT(sizeof(NmVertexInputPayload) == 336, "NmVertexInputPayload must be 336 bytes");
 NM_STATIC_ASSERT(sizeof(NmDepthStencilPayload) == 32, "NmDepthStencilPayload must be 32 bytes");
+NM_STATIC_ASSERT(sizeof(NmFsPrefetchCmd) == 16, "NmFsPrefetchCmd must be 16 bytes");
+NM_STATIC_ASSERT(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload must be 80 bytes");
 
 NM_STATIC_ASSERT(sizeof(NmCommandBatchHeader) == 112, "NmCommandBatchHeader must be 112 bytes");
 NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, magic) == 0, "hdr.magic");

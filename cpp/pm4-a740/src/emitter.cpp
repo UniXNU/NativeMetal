@@ -203,7 +203,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 }
                 NmRenderPipelinePayload rp{};
                 std::memcpy(&rp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(rp));
-                st = writer.ensure_budget(160, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                st = writer.ensure_budget(260, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_RENDER_PASS);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
@@ -305,6 +305,50 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 break;
             }
 
+            case NM_CMD_SET_COMPUTE_BINDLESS: {
+                const uint32_t slot = static_cast<uint32_t>(cmd.inline_args[0]);
+                const uint64_t bl_va = cmd.inline_args[1];
+                st = writer.ensure_budget(8, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_COMPUTE);
+                if (st != NM_EMIT_OK) return st;
+                st = attach_cmd_refs();
+                if (st != NM_EMIT_OK) return st;
+                st = emit_compute_bindless(writer, slot, bl_va);
+                if (st != NM_EMIT_OK) return st;
+                break;
+            }
+
+            case NM_CMD_SET_SHADER_UBO: {
+                const uint32_t stage = static_cast<uint32_t>(cmd.inline_args[0]);
+                const uint32_t ubo_idx = static_cast<uint32_t>(cmd.inline_args[1]);
+                const uint64_t ubo_va = cmd.inline_args[2];
+                const uint64_t ubo_bytes = cmd.inline_args[3];
+                const uint32_t seg_flag =
+                    (stage == 5) ? NM_IB_SEG_CONTAINS_COMPUTE : NM_IB_SEG_CONTAINS_RENDER_PASS;
+                if (stage != 5 && !writer.in_pass()) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                st = writer.ensure_budget(8, n_bos + 1, n_relocs, seg_flag);
+                if (st != NM_EMIT_OK) return st;
+                st = attach_cmd_refs();
+                if (st != NM_EMIT_OK) return st;
+                st = emit_shader_ubo_state(writer, stage, ubo_idx, ubo_va, ubo_bytes);
+                if (st != NM_EMIT_OK) return st;
+                break;
+            }
+
+            case NM_CMD_SET_FS_PREFETCH: {
+                if (!writer.in_pass() || cmd.payload_bytes < sizeof(NmFsPrefetchPayload)) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                NmFsPrefetchPayload pf{};
+                std::memcpy(&pf, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(pf));
+                st = writer.ensure_budget(16, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                if (st != NM_EMIT_OK) return st;
+                st = emit_fs_prefetch_state(writer, pf);
+                if (st != NM_EMIT_OK) return st;
+                break;
+            }
+
             case NM_CMD_DRAW_PRIMITIVES: {
                 if (!writer.in_pass() || !render_pipeline_bound) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -367,6 +411,11 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 // Default instrlen from shader resource backing size (128B = 16-instr blocks).
                 const uint64_t default_blocks = (shader_desc.gpu_addr.size_bytes + 127u) / 128u;
                 cs.instrlen = default_blocks > 0 ? static_cast<uint32_t>(std::min<uint64_t>(default_blocks, 0xFFFFu)) : 1u;
+                // Default bindless flags enabled on A740 so @air-compiler bindless desc_set=0 works seamlessly.
+                cs.bindless_tex = true;
+                cs.bindless_samp = true;
+                cs.bindless_uav = true;
+                cs.bindless_ubo = true;
                 cs.thread128 = (cs.full_regs <= 24u);
 
                 if (cmd.payload_bytes > 0) {

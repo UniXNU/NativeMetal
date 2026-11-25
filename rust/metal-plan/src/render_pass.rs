@@ -205,9 +205,14 @@ pub struct DepthStencilState {
     pub depth_write_enable: bool,
     pub depth_compare_func: CompareFunc,
     pub stencil_enable: bool,
+    pub stencil_front_word: u32,
+    pub stencil_back_word: u32,
     pub stencil_read_mask: u8,
+    pub stencil_back_read_mask: u8,
     pub stencil_write_mask: u8,
+    pub stencil_back_write_mask: u8,
     pub stencil_ref: u8,
+    pub stencil_back_ref: u8,
 }
 
 impl Default for DepthStencilState {
@@ -217,9 +222,14 @@ impl Default for DepthStencilState {
             depth_write_enable: false,
             depth_compare_func: CompareFunc::Always,
             stencil_enable: false,
+            stencil_front_word: 0,
+            stencil_back_word: 0,
             stencil_read_mask: 0xFF,
+            stencil_back_read_mask: 0xFF,
             stencil_write_mask: 0xFF,
+            stencil_back_write_mask: 0xFF,
             stencil_ref: 0,
+            stencil_back_ref: 0,
         }
     }
 }
@@ -227,17 +237,20 @@ impl Default for DepthStencilState {
 impl DepthStencilState {
     pub fn to_payload(self) -> NmDepthStencilPayload {
         let rm = u32::from(self.stencil_read_mask);
+        let brm = u32::from(self.stencil_back_read_mask);
         let wm = u32::from(self.stencil_write_mask);
+        let bwm = u32::from(self.stencil_back_write_mask);
         let rf = u32::from(self.stencil_ref);
+        let brf = u32::from(self.stencil_back_ref);
         NmDepthStencilPayload {
             depth_test_enable: u32::from(self.depth_test_enable),
             depth_write_enable: u32::from(self.depth_write_enable),
             depth_compare_func: self.depth_compare_func as u32,
             stencil_enable: u32::from(self.stencil_enable),
-            stencil_front_word: 0,
-            stencil_back_word: 0,
-            stencil_read_write_mask: rm | (rm << 8) | (wm << 16) | (wm << 24),
-            stencil_ref: rf | (rf << 8),
+            stencil_front_word: self.stencil_front_word,
+            stencil_back_word: self.stencil_back_word,
+            stencil_read_write_mask: rm | (brm << 8) | (wm << 16) | (bwm << 24),
+            stencil_ref: rf | (brf << 8),
         }
     }
 }

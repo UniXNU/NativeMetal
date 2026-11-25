@@ -41,6 +41,7 @@ def run_compiler_shim_tests(repo_root: Path) -> None:
         c_check.write_text(
             '#include "compiler_shim/compiler_shim_cabi.h"\n'
             '#include "pm4_a740/pm4_a740_cabi.h"\n'
+            '#include "pm4_a740/descriptors_a740.h"\n'
             "int main(void) { return 0; }\n"
         )
         subprocess.run(
@@ -86,6 +87,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/ib_writer.cpp"),
             str(pm4_dir / "src/emitter.cpp"),
             str(pm4_dir / "src/sysmem_3d.cpp"),
+            str(pm4_dir / "src/descriptors_a740.cpp"),
             str(pm4_dir / "tests/pm4_a740_test.cpp"),
             "-o",
             str(bin_path),
@@ -198,12 +200,32 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             "DEPTH6_32",
             "SP_VS_BASE",
             "SP_VS_CONFIG",
+            "BINDLESS_TEX",
+            "SP_VS_PVT_MEM_PARAM",
             "SP_PS_BASE",
             "SP_PS_CONFIG",
             "SP_PS_CNTL_1",
+            "SP_PS_MRT_CNTL",
+            "SP_PS_OUTPUT_MASK",
+            "SP_PS_OUTPUT_CNTL",
+            "SP_BLEND_CNTL",
+            "SP_SRGB_CNTL",
+            "RB_SRGB_CNTL",
+            "SP_LB_PARAM_LIMIT",
+            "SP_PS_INITIAL_TEX_LOAD_CNTL",
+            "SP_PS_INITIAL_TEX_LOAD[0].CMD",
+            "SP_PS_INITIAL_TEX_INDEX[0].CMD",
             "VPC_VS_CNTL",
             "VPC_PS_CNTL",
+            "VPC_VARYING_LM_TRANSFER_CNTL[0].DISABLE",
+            "VPC_VARYING_INTERP_MODE[0].MODE",
+            "VPC_VARYING_REPLACE_MODE[0].MODE",
             "PC_VS_CNTL",
+            "VFD_STEREO_RENDERING_CNTL",
+            "GRAS_SU_POINT_MINMAX",
+            "GRAS_SU_POINT_SIZE",
+            "GRAS_LRZ_CNTL",
+            "RB_LRZ_CNTL",
             "VFD_VERTEX_BUFFER[0].BASE",
             "VFD_FETCH_INSTR[0].INSTR",
             "GRAS_CL_VIEWPORT[0].YSCALE: -256.000000",
@@ -213,6 +235,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             "RB_STENCIL_CNTL",
             "RB_BLEND_CONSTANT_RED_FP32",
             "CP_LOAD_STATE6_GEOM",
+            "ST6_UBO",
             "CP_LOAD_STATE6_FRAG",
             "SP_GFX_BINDLESS_BASE[0]",
             "CP_DRAW_INDX_OFFSET",
