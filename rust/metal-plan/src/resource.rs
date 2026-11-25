@@ -78,7 +78,9 @@ pub struct ManagedResource {
     pub descriptor: NmResourceDescriptor,
     pub state: ResourceLifecycleState,
     pub active_leases: u32,
-    pub last_use_fence: Option<NmFenceToken>,
+    /// Per-domain max in-flight fence (`(domain_kind << 32) | domain_id -> NmFenceToken`),
+    /// preventing cross-queue fence ordering confusion during out-of-order retirement.
+    pub last_use_fences: BTreeMap<u64, NmFenceToken>,
     pub parent_token: Option<NmResourceToken>,
     pub heap_range: Option<HeapSubRange>,
     pub aliasable: bool,
@@ -87,6 +89,7 @@ pub struct ManagedResource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceError {
     InvalidToken,
+    DuplicateToken(NmResourceToken),
     StaleGeneration { expected: u64, got: u64 },
     ResourceNotLive(NmResourceToken),
     ParentNotLive(NmResourceToken),
@@ -247,6 +250,9 @@ impl ResourceRegistry {
         if descriptor.token.id == 0 {
             return Err(ResourceError::InvalidToken);
         }
+        if self.resources.contains_key(&descriptor.token.id) {
+            return Err(ResourceError::DuplicateToken(descriptor.token));
+        }
         if descriptor.gpu_addr.address_space_generation != self.address_space_generation {
             return Err(ResourceError::StaleGeneration {
                 expected: self.address_space_generation,
@@ -309,7 +315,7 @@ impl ResourceRegistry {
                 descriptor,
                 state: ResourceLifecycleState::Live,
                 active_leases: 0,
-                last_use_fence: None,
+                last_use_fences: BTreeMap::new(),
                 parent_token,
                 heap_range,
                 aliasable,
@@ -405,7 +411,37 @@ impl ResourceRegistry {
             .filter(|r| r.descriptor.token == token)
     }
 
-    /// Acquire leases for a batch, automatically retaining parent heaps/textures (Rule 3).
+    fn fence_domain_key(f: &NmFenceToken) -> u64 {
+        (u64::from(f.backend_kind) << 32) | u64::from(f.ctx_id)
+    }
+
+    /// Walk up the `parent_token` chain (`View -> Texture -> Heap`, bounded depth) returning
+    /// `[token, parent, grandparent, ...]`.
+    fn ancestor_chain(&self, token: NmResourceToken) -> Vec<NmResourceToken> {
+        let mut chain = Vec::new();
+        let mut cur = Some(token);
+        for _ in 0..16 {
+            let Some(tok) = cur else { break };
+            if chain.contains(&tok) {
+                break;
+            }
+            chain.push(tok);
+            cur = self.get_any(tok).and_then(|r| r.parent_token);
+        }
+        chain
+    }
+
+    fn effective_heap_range(&self, token: NmResourceToken) -> Option<HeapSubRange> {
+        for anc in self.ancestor_chain(token) {
+            if let Some(hr) = self.get_any(anc).and_then(|r| r.heap_range) {
+                return Some(hr);
+            }
+        }
+        None
+    }
+
+    /// Acquire leases for a batch, automatically retaining the full ancestor chain
+    /// (`View -> Texture -> Heap`) (Rule 3).
     pub fn acquire_leases(
         &mut self,
         requested: &ResourceLeaseSet,
@@ -413,14 +449,14 @@ impl ResourceRegistry {
     ) -> Result<ResourceLeaseSet, ResourceError> {
         let mut expanded = ResourceLeaseSet::default();
         for (token, access) in requested.iter() {
-            let res = self.get_live(token)?;
-            let parent = res.parent_token;
-            expanded.add(token, access);
-            if let Some(p_tok) = parent {
-                self.get_live(p_tok)?;
-                expanded.add(p_tok, access);
+            self.get_live(token)?;
+            let chain = self.ancestor_chain(token);
+            for anc in chain {
+                self.get_live(anc)?;
+                expanded.add(anc, access);
             }
         }
+        let dkey = Self::fence_domain_key(&submit_fence);
         for (token, _) in expanded.iter() {
             let entry = self
                 .resources
@@ -430,7 +466,15 @@ impl ResourceRegistry {
                 .active_leases
                 .checked_add(1)
                 .ok_or(ResourceError::QuotaExceeded("active_leases overflow"))?;
-            entry.last_use_fence = Some(submit_fence);
+            entry
+                .last_use_fences
+                .entry(dkey)
+                .and_modify(|existing| {
+                    if submit_fence.value > existing.value {
+                        *existing = submit_fence;
+                    }
+                })
+                .or_insert(submit_fence);
         }
         Ok(expanded)
     }
@@ -458,7 +502,7 @@ impl ResourceRegistry {
             Ok(true) // Immediately freed because zero GPU leases exist
         } else {
             entry.state = ResourceLifecycleState::PendingDestroy;
-            if let Some(fence) = entry.last_use_fence {
+            for &fence in entry.last_use_fences.values() {
                 self.pending_retire_records.push_back(NmRetireRecord {
                     fence,
                     resource_token: token,
@@ -469,6 +513,8 @@ impl ResourceRegistry {
     }
 
     /// Release batch leases upon GPU completion (Rule 4). Returns tokens physically retired.
+    /// Correctly handles multi-queue out-of-order completion by tracking per-domain fences
+    /// AND retiring once `active_leases == 0` with all domain fences reached.
     pub fn release_leases_on_completion(
         &mut self,
         leases: &ResourceLeaseSet,
@@ -480,16 +526,15 @@ impl ResourceRegistry {
             if let Some(entry) = self.resources.get_mut(&token.id) {
                 if entry.descriptor.token == token {
                     entry.active_leases = entry.active_leases.saturating_sub(1);
+                    entry
+                        .last_use_fences
+                        .retain(|_, f| !f.is_reached_by(&completed_fence));
                     if entry.state == ResourceLifecycleState::PendingDestroy
                         && entry.active_leases == 0
+                        && entry.last_use_fences.is_empty()
                     {
-                        let fence_ok = entry
-                            .last_use_fence
-                            .is_none_or(|f| f.is_reached_by(&completed_fence));
-                        if fence_ok {
-                            entry.state = ResourceLifecycleState::Destroyed;
-                            should_remove = true;
-                        }
+                        entry.state = ResourceLifecycleState::Destroyed;
+                        should_remove = true;
                     }
                 }
             }
@@ -526,7 +571,7 @@ impl ResourceRegistry {
         let mut to_remove = Vec::new();
         for (&id, entry) in &mut self.resources {
             entry.active_leases = 0;
-            entry.last_use_fence = None;
+            entry.last_use_fences.clear();
             if entry.state == ResourceLifecycleState::PendingDestroy {
                 entry.state = ResourceLifecycleState::Destroyed;
                 to_remove.push(id);
@@ -540,18 +585,34 @@ impl ResourceRegistry {
         freed
     }
 
-    /// Check if two resources overlap inside the same `MTLHeap` (Rule 1 aliasing).
+    /// Check if two resources alias physically (Rule 1 aliasing):
+    /// - Identical token
+    /// - Ancestor/descendant relationship (`View -> Texture -> Heap`)
+    /// - Views sharing the same non-heap backing resource
+    /// - Overlapping `HeapSubRange` anywhere along their ancestor chains
     pub fn resources_alias(&self, a: NmResourceToken, b: NmResourceToken) -> bool {
         if a == b {
             return true;
         }
-        let (Some(ra), Some(rb)) = (self.get_any(a), self.get_any(b)) else {
-            return false;
-        };
-        match (ra.heap_range, rb.heap_range) {
-            (Some(ha), Some(hb)) => ha.overlaps(&hb),
-            _ => false,
+        let chain_a = self.ancestor_chain(a);
+        let chain_b = self.ancestor_chain(b);
+        if chain_a.contains(&b) || chain_b.contains(&a) {
+            return true;
         }
+        if let (Some(ha), Some(hb)) = (self.effective_heap_range(a), self.effective_heap_range(b)) {
+            return ha.overlaps(&hb);
+        }
+        // Two views of the same standalone (non-heap) texture share backing memory!
+        if let (Some(&root_a), Some(&root_b)) = (chain_a.last(), chain_b.last()) {
+            if root_a == root_b {
+                if let Some(root_res) = self.get_any(root_a) {
+                    if root_res.descriptor.token.kind != ResourceKind::Heap as u16 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub fn accounting(&self) -> MemoryAccounting {

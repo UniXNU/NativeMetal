@@ -22,6 +22,38 @@ struct IbLimits {
     uint32_t max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
 };
 
+// Optional 64-byte POD compute shader reflection payload passed via
+// NM_CMD_BIND_COMPUTE_PIPELINE payload_offset/payload_bytes.
+struct NmComputePipelineReflection {
+    uint32_t instrlen;             // Instruction length in 128B (16-instr) blocks
+    uint32_t shared_size_bytes;    // Shared memory bytes (converted to 1 KiB blocks)
+    uint32_t threadsize_mode;      // 0 = THREAD64, 1 = THREAD128
+    uint32_t flags;                // bit0=early_preamble, bit1..4=bindless(tex/samp/uav/ubo), bit5=wg_z_first, bit6=wi_tiled, bit7=pvt_per_wave
+    uint32_t local_id_regid;       // regid (0xFC = disabled)
+    uint32_t linear_local_id_regid;// regid (0xFC = disabled)
+    uint32_t wgid_constid;         // const regid (0xFC = disabled)
+    uint32_t wgsize_constid;       // const regid (0xFC = disabled)
+    uint32_t wgoffset_constid;     // const regid (0xFC = disabled)
+    uint32_t wg_tile_width;        // WGTILEWIDTH (default 4)
+    uint32_t wg_tile_height;       // WGTILEHEIGHT (default 4)
+    uint32_t ntex_nsamp_nuav;      // ntex | (nsamp << 8) | (nuav << 16)
+    uint64_t pvtmem_va;            // Private scratch VA (0 if unused)
+    uint32_t pvtmem_size_per_item; // Bytes per item (512B aligned)
+    uint32_t pvtmem_hw_stack_size; // HW stack size per thread
+    uint32_t pvtmem_total_size;    // Total private mem bytes (4KiB aligned)
+    uint32_t pvtmem_stack_offset;  // Stack offset bytes (2KiB aligned)
+};
+static_assert(sizeof(NmComputePipelineReflection) == 72, "NmComputePipelineReflection layout");
+
+constexpr uint32_t NM_CS_REFLECT_EARLY_PREAMBLE = 1u << 0;
+constexpr uint32_t NM_CS_REFLECT_BINDLESS_TEX   = 1u << 1;
+constexpr uint32_t NM_CS_REFLECT_BINDLESS_SAMP  = 1u << 2;
+constexpr uint32_t NM_CS_REFLECT_BINDLESS_UAV   = 1u << 3;
+constexpr uint32_t NM_CS_REFLECT_BINDLESS_UBO   = 1u << 4;
+constexpr uint32_t NM_CS_REFLECT_WG_Z_FIRST     = 1u << 5;
+constexpr uint32_t NM_CS_REFLECT_WI_TILED       = 1u << 6;
+constexpr uint32_t NM_CS_REFLECT_PVT_PER_WAVE   = 1u << 7;
+
 struct PersistentComputeState {
     bool valid = false;
     uint64_t shader_va = 0;
@@ -29,6 +61,32 @@ struct PersistentComputeState {
     uint32_t full_regs = 0;
     uint32_t half_regs = 0;
     uint32_t branchstack = 0;
+    uint32_t instrlen = 1;
+    uint32_t shared_size_blocks = 0;
+    bool thread128 = true;
+    bool early_preamble = false;
+    bool bindless_tex = false;
+    bool bindless_samp = false;
+    bool bindless_uav = true;
+    bool bindless_ubo = false;
+    bool wg_rast_z_first = false;
+    bool workitem_rast_tiled = false;
+    bool pvtmem_per_wave = true;
+    uint32_t local_id_regid = 0xFC;
+    uint32_t linear_local_id_regid = 0xFC;
+    uint32_t wgid_constid = 0xFC;
+    uint32_t wgsize_constid = 0xFC;
+    uint32_t wgoffset_constid = 0xFC;
+    uint32_t wg_tile_width = 4;
+    uint32_t wg_tile_height = 4;
+    uint32_t ntex = 0;
+    uint32_t nsamp = 0;
+    uint32_t nuav = 0;
+    uint64_t pvtmem_va = 0;
+    uint32_t pvtmem_size_per_item = 0;
+    uint32_t pvtmem_hw_stack_size = 0;
+    uint32_t pvtmem_total_size = 0;
+    uint32_t pvtmem_stack_offset = 0;
     NmResourceToken shader_token{};
 };
 
@@ -64,6 +122,7 @@ public:
     // Update cached persistent compute pipeline state (re-emitted automatically across IB splits).
     void set_compute_state(const PersistentComputeState &state);
     [[nodiscard]] const PersistentComputeState &compute_state() const { return compute_state_; }
+    [[nodiscard]] uint32_t segment_count() const { return static_cast<uint32_t>(batch_.segments.size()); }
 
     // Safe packet emission helpers (all bounds-checked against current segment budget).
     NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count);
@@ -83,7 +142,7 @@ public:
 
 private:
     static constexpr uint32_t kPostBarrierReserveDwords = 6;
-    static constexpr uint32_t kStateRestoreReserveDwords = 48;
+    static constexpr uint32_t kStateRestoreReserveDwords = 64;
 
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier);

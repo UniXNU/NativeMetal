@@ -212,7 +212,8 @@ void IbWriter::set_compute_state(const PersistentComputeState &state) {
 }
 
 NmEmitStatus IbWriter::emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
-    if (reg == 0 || reg > 0x3FFFFu || count == 0 || count >= 0x7Fu || !values) {
+    // pm4_pkt4_hdr takes uint16_t reg offset; reject reg > 0xFFFFu instead of silently truncating.
+    if (reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     const uint32_t hdr = pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count));
@@ -307,7 +308,18 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
 }
 
 NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState &state) {
-    // Use Mesa's generated A7XX / A6XX pack builders directly — zero hand-rolled bitfields!
+    // Complete A740 compute pipeline state via Mesa A7XX/A6XX generated pack builders,
+    // cross-checked against golden silicon capture 07_api_boundary__pid2909__sub11.txt.
+    const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
+    enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
+    if (state.constlen_vec4s > 256) {
+        ram_mode = CONSTLEN_512;
+    } else if (state.constlen_vec4s > 192) {
+        ram_mode = CONSTLEN_256;
+    } else if (state.constlen_vec4s > 128) {
+        ram_mode = CONSTLEN_192;
+    }
+
     const auto sp_mode = A6XX_SP_MODE_CNTL(
         .constant_demotion_enable = true,
         .isammode = ISAMMODE_GL,
@@ -321,35 +333,94 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         A7XX,
         .constlen = state.constlen_vec4s,
         .enabled = true,
+        .read_imm_shared_consts = true,
+    );
+    const auto cs_config = A6XX_SP_CS_CONFIG(
+        .bindless_tex = state.bindless_tex,
+        .bindless_samp = state.bindless_samp,
+        .bindless_uav = state.bindless_uav,
+        .bindless_ubo = state.bindless_ubo,
+        .enabled = true,
+        .ntex = state.ntex,
+        .nsamp = state.nsamp,
+        .nuav = state.nuav,
     );
     const auto cs_cntl_0 = A6XX_SP_CS_CNTL_0(
         .threadmode = MULTI,
         .halfregfootprint = state.half_regs,
         .fullregfootprint = state.full_regs,
         .branchstack = state.branchstack,
-        .threadsize = THREAD128,
+        .threadsize = ts,
+        .earlypreamble = state.early_preamble,
         .mergedregs = true,
     );
+    const auto cs_instr_size = A6XX_SP_CS_INSTR_SIZE(
+        .sp_cs_instr_size = state.instrlen > 0 ? state.instrlen : 1u,
+    );
+    const auto cs_pc_offset = A6XX_SP_CS_PROGRAM_COUNTER_OFFSET(
+        .sp_cs_program_counter_offset = 0,
+    );
+    const auto cs_base = pack_A6XX_SP_CS_BASE({.qword = state.shader_va});
+    const auto cs_pvt_param = A6XX_SP_CS_PVT_MEM_PARAM(
+        .memsizeperitem = state.pvtmem_size_per_item,
+        .hwstacksizeperthread = state.pvtmem_hw_stack_size,
+    );
+    const auto cs_pvt_base = pack_A6XX_SP_CS_PVT_MEM_BASE({.qword = state.pvtmem_va});
+    const auto cs_pvt_size = A6XX_SP_CS_PVT_MEM_SIZE(
+        .totalpvtmemsize = state.pvtmem_total_size,
+        .perwavememlayout = state.pvtmem_per_wave,
+    );
+    const auto cs_pvt_stack = A6XX_SP_CS_PVT_MEM_STACK_OFFSET(
+        .offset = state.pvtmem_stack_offset,
+    );
+    const auto cs_vgs = SP_CS_VGS_CNTL(A7XX, .dword = 0);
     const auto cs_cntl_1 = A6XX_SP_CS_CNTL_1(
-        .shared_size = 0,
-        .constantrammode = CONSTLEN_256,
+        .shared_size = state.shared_size_blocks,
+        .constantrammode = ram_mode,
     );
     const auto cs_wge = SP_CS_WGE_CNTL(
         A7XX,
-        .linearlocalidregid = 0xFC, // regid(63, 0) disabled
-        .threadsize = THREAD128,
+        .linearlocalidregid = state.linear_local_id_regid,
+        .threadsize = ts,
+        .workgrouprastorderzfirsten = state.wg_rast_z_first,
+        .wgtilewidth = state.wg_tile_width > 0 ? state.wg_tile_width : 4u,
+        .wgtileheight = state.wg_tile_height > 0 ? state.wg_tile_height : 4u,
     );
-    const auto cs_base = pack_A6XX_SP_CS_BASE({.qword = state.shader_va});
+    const auto cs_wie_0 = A6XX_SP_CS_WIE_CNTL_0(
+        .wgidconstid = state.wgid_constid,
+        .wgsizeconstid = state.wgsize_constid,
+        .wgoffsetconstid = state.wgoffset_constid,
+        .localidregid = state.local_id_regid,
+    );
+    const auto cs_wie_1 = SP_CS_WIE_CNTL_1(
+        A7XX,
+        .linearlocalidregid = state.linear_local_id_regid,
+        .threadsize = ts,
+        .workitemrastorder = state.workitem_rast_tiled
+            ? WORKITEMRASTORDER_TILED
+            : WORKITEMRASTORDER_LINEAR,
+    );
 
     std::vector<std::pair<uint32_t, uint32_t>> bunch = {
         {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
         {sp_update.reg, static_cast<uint32_t>(sp_update.value)},
         {cs_const_cfg.reg, static_cast<uint32_t>(cs_const_cfg.value)},
+        {cs_config.reg, static_cast<uint32_t>(cs_config.value)},
         {cs_cntl_0.reg, static_cast<uint32_t>(cs_cntl_0.value)},
-        {cs_cntl_1.reg, static_cast<uint32_t>(cs_cntl_1.value)},
-        {cs_wge.reg, static_cast<uint32_t>(cs_wge.value)},
+        {cs_instr_size.reg, static_cast<uint32_t>(cs_instr_size.value)},
+        {cs_pc_offset.reg, static_cast<uint32_t>(cs_pc_offset.value)},
         {cs_base.reg, static_cast<uint32_t>(cs_base.value & 0xFFFFFFFFu)},
         {cs_base.reg + 1, static_cast<uint32_t>((cs_base.value >> 32) & 0xFFFFFFFFu)},
+        {cs_pvt_param.reg, static_cast<uint32_t>(cs_pvt_param.value)},
+        {cs_pvt_base.reg, static_cast<uint32_t>(cs_pvt_base.value & 0xFFFFFFFFu)},
+        {cs_pvt_base.reg + 1, static_cast<uint32_t>((cs_pvt_base.value >> 32) & 0xFFFFFFFFu)},
+        {cs_pvt_size.reg, static_cast<uint32_t>(cs_pvt_size.value)},
+        {cs_pvt_stack.reg, static_cast<uint32_t>(cs_pvt_stack.value)},
+        {cs_vgs.reg, static_cast<uint32_t>(cs_vgs.value)},
+        {cs_cntl_1.reg, static_cast<uint32_t>(cs_cntl_1.value)},
+        {cs_wge.reg, static_cast<uint32_t>(cs_wge.value)},
+        {cs_wie_0.reg, static_cast<uint32_t>(cs_wie_0.value)},
+        {cs_wie_1.reg, static_cast<uint32_t>(cs_wie_1.value)},
     };
     return emit_context_reg_bunch(bunch);
 }

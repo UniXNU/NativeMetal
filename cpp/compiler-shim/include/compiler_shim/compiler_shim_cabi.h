@@ -99,6 +99,14 @@ NmCompilerStatus nm_compiler_compile_spirv_to_ir3(NmCompilerContext *ctx,
                                                   const NmSpirvCompileRequest *req,
                                                   NmCompiledShader *out_shader);
 
+/* Direct NIR -> IR3 compilation entry point for zero-m2v AIR -> NIR frontends (`cpp/air-to-nir`).
+ * Takes ownership of `opaque_nir_shader` (a Mesa `nir_shader*`) when returning OK or IR3 failure. */
+NmCompilerStatus nm_compiler_compile_nir_to_ir3(NmCompilerContext *ctx,
+                                                void *opaque_nir_shader,
+                                                uint32_t stage,
+                                                uint32_t flags,
+                                                NmCompiledShader *out_shader);
+
 /* Validates an existing A740 IR3 machine-code blob (8-byte instruction framing) and hashes it. */
 NmCompilerStatus nm_compiler_validate_precompiled_ir3(const uint8_t *ir3_bytes, size_t len,
                                                       uint32_t stage,

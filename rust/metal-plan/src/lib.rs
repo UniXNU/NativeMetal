@@ -355,5 +355,144 @@ mod tests {
         key.driver_feature_bits = 0x2;
         let d2 = key.compute_digest().unwrap();
         assert_ne!(d1, d2);
+
+        // Slice length mixing: different attachment_formats lengths must never collide
+        let mut key_a = key.clone();
+        key_a.attachment_formats = vec![PixelFormat::Bgra8Unorm as u16];
+        let mut key_b = key.clone();
+        key_b.attachment_formats = vec![];
+        assert_ne!(key_a.compute_digest().unwrap(), key_b.compute_digest().unwrap());
+    }
+
+    #[test]
+    fn regression_164_multi_queue_out_of_order_retirement_and_duplicate_token() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut mgr = BatchLifecycleManager::new(16);
+        let mut cache = CacheOwnershipTracker::default();
+
+        let desc = make_buffer_desc(500, ADRENO740_VA_START, 4096, 1, CoherencyMode::OwnedCoherent);
+        let tok = reg.register_resource(desc, None, None).unwrap();
+        // Duplicate token.id must be rejected!
+        assert_eq!(reg.register_resource(desc, None, None), Err(ResourceError::DuplicateToken(tok)));
+
+        // Submit batch 1 on Queue 1 (domain_id=1), then batch 2 on Queue 2 (domain_id=2)
+        let mut p1 = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+        p1.blit_fill_buffer(tok, 0, 4096, 1);
+        let b1 = p1.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        let f_q1 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 1, 1, 1);
+        mgr.track_submitted(&mut reg, &b1, f_q1).unwrap();
+
+        let mut p2 = CommandPlan::new(2, BackendKind::XnuAdreno, 0, 0);
+        p2.blit_fill_buffer(tok, 0, 4096, 2);
+        let b2 = p2.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        let f_q2 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 2, 1, 5);
+        mgr.track_submitted(&mut reg, &b2, f_q2).unwrap();
+
+        // Request destroy while both queues hold leases
+        assert_eq!(reg.request_destroy(tok).unwrap(), false);
+
+        // Queue 2 (submitted SECOND) completes FIRST!
+        let freed_first = mgr.on_gpu_completion(&mut reg, f_q2);
+        assert!(freed_first.is_empty(), "must still stay live while Q1 holds lease");
+        assert_eq!(reg.accounting().active_resource_count, 1);
+
+        // Queue 1 (submitted FIRST) completes SECOND -> must retire immediately, NO zombie leak!
+        let freed_second = mgr.on_gpu_completion(&mut reg, f_q1);
+        assert_eq!(freed_second, vec![tok]);
+        assert_eq!(reg.accounting().active_resource_count, 0);
+        assert_eq!(reg.accounting().resident_bytes, 0);
+    }
+
+    #[test]
+    fn regression_164_view_texture_heap_ancestor_chain_and_dispatch_relocs() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut mgr = BatchLifecycleManager::new(16);
+        let mut cache = CacheOwnershipTracker::default();
+
+        let heap_desc = NmResourceDescriptor {
+            token: NmResourceToken { id: 700, generation: 1, kind: ResourceKind::Heap as u16, flags: 0 },
+            ..make_buffer_desc(700, ADRENO740_VA_START, 65536, 1, CoherencyMode::OwnedCoherent)
+        };
+        let heap = reg.register_resource(heap_desc, None, None).unwrap();
+
+        let tex = reg
+            .create_heap_subresource(
+                heap,
+                NmResourceToken { id: 701, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 },
+                0,
+                16384,
+                4096,
+                ImageLayout::Linear,
+                PixelFormat::Bgra8Unorm as u16,
+                64,
+                64,
+                256,
+            )
+            .unwrap();
+
+        // View whose parent is `tex` (3-level chain: view -> tex -> heap)
+        let mut view_desc = reg.get_live(tex).unwrap().descriptor;
+        view_desc.token = NmResourceToken { id: 702, generation: 1, kind: ResourceKind::TextureView as u16, flags: 0 };
+        let view = reg.register_resource(view_desc, Some(tex), None).unwrap();
+
+        // Another overlapping heap subresource `tex2`
+        let tex2 = reg
+            .create_heap_subresource(
+                heap,
+                NmResourceToken { id: 703, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 },
+                4096,
+                16384,
+                4096,
+                ImageLayout::Linear,
+                PixelFormat::Bgra8Unorm as u16,
+                64,
+                64,
+                256,
+            )
+            .unwrap();
+
+        // Ancestor/descendant & transitive heap overlap aliasing must ALL be detected!
+        assert!(reg.resources_alias(view, tex));
+        assert!(reg.resources_alias(view, heap));
+        assert!(reg.resources_alias(view, tex2));
+
+        // DispatchCompute using `view` must:
+        // 1) Emit reloc for `view` (bound_resources reloc fix #164.3)
+        // 2) Retain leases on view -> tex -> heap (full ancestor chain fix #164.5)
+        let shader = reg
+            .register_resource(
+                make_buffer_desc(704, ADRENO740_VA_START + 0x100000, 4096, 1, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let mut plan = CommandPlan::new(10, BackendKind::LinuxMsm, 0, 0);
+        plan.bind_compute_pipeline(shader, 0, 4, 8, 2, 1);
+        plan.dispatch_compute([1, 1, 1], [64, 1, 1], None, vec![(view, ACCESS_WRITE)], vec![]);
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        let hdr = native_metal_schema::validate_command_batch(&frozen.batch_bytes, 1).unwrap();
+        assert!(hdr.reloc_count >= 2, "expected relocs for shader + DispatchCompute bound_resources");
+        // Verify `view`'s VA appears in reloc table with ACCESS_WRITE!
+        let view_va = reg.get_live(view).unwrap().descriptor.gpu_addr.va;
+        let reloc_base = hdr.relocs_offset as usize;
+        let mut found_view_reloc = false;
+        for i in 0..hdr.reloc_count as usize {
+            let off = reloc_base + i * core::mem::size_of::<native_metal_schema::NmRelocEntry>();
+            let expected_va = u64::from_le_bytes(frozen.batch_bytes[off + 16..off + 24].try_into().unwrap());
+            let access = u32::from_le_bytes(frozen.batch_bytes[off + 24..off + 28].try_into().unwrap());
+            if expected_va == view_va && (access & ACCESS_WRITE) != 0 {
+                found_view_reloc = true;
+            }
+        }
+        assert!(found_view_reloc, "DispatchCompute bound_resources must appear in relocs[]");
+
+        let f1 = NmFenceToken::new(BackendKind::LinuxMsm as u32, 1, 1, 1);
+        mgr.track_submitted(&mut reg, &frozen, f1).unwrap();
+        // Destroying grandparent `heap` while `view` is leased must defer!
+        assert_eq!(reg.request_destroy(heap).unwrap(), false);
+        assert_eq!(reg.request_destroy(tex).unwrap(), false);
+        let freed = mgr.on_gpu_completion(&mut reg, f1);
+        assert!(freed.contains(&heap));
+        assert!(freed.contains(&tex));
     }
 }

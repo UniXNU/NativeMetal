@@ -111,22 +111,41 @@ void test_compute_and_blit_full_rd(const char *rd_out_path) {
         make_res(7, NM_RES_BUFFER, 0x0000000100700000ULL, 4096, as_gen),
     };
 
-    std::vector<uint8_t> push_consts(32, 0);
+    // Payload layout: [0..72) = NmComputePipelineReflection, [72..104) = 32B push constants
+    nm::pm4::NmComputePipelineReflection refl{};
+    refl.instrlen = 16;
+    refl.shared_size_bytes = 4096; // 4 KiB -> SHARED_SIZE = 4
+    refl.threadsize_mode = 0;      // THREAD64
+    refl.flags = nm::pm4::NM_CS_REFLECT_EARLY_PREAMBLE | nm::pm4::NM_CS_REFLECT_BINDLESS_UAV |
+                 nm::pm4::NM_CS_REFLECT_WG_Z_FIRST | nm::pm4::NM_CS_REFLECT_WI_TILED |
+                 nm::pm4::NM_CS_REFLECT_PVT_PER_WAVE;
+    refl.local_id_regid = 0;       // r0.x
+    refl.linear_local_id_regid = 0xFC;
+    refl.wgid_constid = 0xC0;      // r48.x
+    refl.wgsize_constid = 0xFC;
+    refl.wgoffset_constid = 0xFC;
+    refl.wg_tile_width = 4;
+    refl.wg_tile_height = 8;
+
+    std::vector<uint8_t> payload(sizeof(refl) + 32, 0);
+    std::memcpy(payload.data(), &refl, sizeof(refl));
     uint32_t c0 = 0x3F800000u; // 1.0f
     uint32_t c1 = 256u;
-    std::memcpy(push_consts.data() + 0, &c0, 4);
-    std::memcpy(push_consts.data() + 4, &c1, 4);
+    std::memcpy(payload.data() + sizeof(refl) + 0, &c0, 4);
+    std::memcpy(payload.data() + sizeof(refl) + 4, &c1, 4);
 
     std::vector<NmCommandRecord> cmds;
     std::vector<NmRelocEntry> rels;
 
-    // 0: BindComputePipeline
+    // 0: BindComputePipeline (with parameterized reflection payload)
     {
         NmCommandRecord c{};
         c.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
         c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
         c.resource_start = 0;
         c.resource_count = 1;
+        c.payload_offset = 0;
+        c.payload_bytes = static_cast<uint32_t>(sizeof(refl));
         c.inline_args[0] = ress[0].gpu_addr.va + 0x80;
         c.inline_args[1] = 4;  // constlen_vec4s
         c.inline_args[2] = 8;  // full_regs
@@ -142,7 +161,7 @@ void test_compute_and_blit_full_rd(const char *rd_out_path) {
         c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
         c.resource_start = 1;
         c.resource_count = 1;
-        c.payload_offset = 0;
+        c.payload_offset = static_cast<uint32_t>(sizeof(refl));
         c.payload_bytes = 32;
         c.inline_args[0] = 8ULL | (8ULL << 32); // groups (8,8,1)
         c.inline_args[1] = 1ULL;
@@ -237,7 +256,7 @@ void test_compute_and_blit_full_rd(const char *rd_out_path) {
     sig.op_kind = NM_FENCE_OP_SIGNAL;
     sig.stage_mask = NM_STAGE_ALL_COMMANDS;
 
-    auto batch = build_batch(as_gen, cmds, ress, rels, {sig}, push_consts);
+    auto batch = build_batch(as_gen, cmds, ress, rels, {sig}, payload);
     NmPm4SegmentedResult res{};
     NmPm4EmitConfig cfg{4096, 256, 1024, 128};
     assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
@@ -287,7 +306,7 @@ void test_auto_segmentation_and_state_restore(const char *rd_split_path) {
     }
 
     auto batch = build_batch(as_gen, cmds, ress, rels, {}, {});
-    NmPm4EmitConfig tight{96, 64, 64, 16};
+    NmPm4EmitConfig tight{128, 64, 64, 16};
     NmPm4SegmentedResult res{};
     assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &tight, &res) == NM_EMIT_OK);
     assert(res.segment_count >= 2);
@@ -385,6 +404,126 @@ void test_negative_alignment_and_segment_limit() {
            NM_EMIT_ERR_SEGMENT_LIMIT_EXCEEDED);
 }
 
+void test_164_hardware_and_split_regressions() {
+    const uint64_t as_gen = 5;
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(40, NM_RES_SHADER_BINARY, 0x0000000104000000ULL, 4096, as_gen),
+        make_res(41, NM_RES_TEXTURE_2D, 0x0000000104100000ULL, 262144, as_gen, NM_FMT_BGRA8_UNORM, 256, 256, 1024, NM_LAYOUT_UBWC_4),
+        make_res(42, NM_RES_TEXTURE_2D, 0x0000000104200000ULL, 262144, as_gen, NM_FMT_BGRA8_UNORM, 256, 256, 1024, NM_LAYOUT_LINEAR),
+        make_res(43, NM_RES_BUFFER, 0x0000000104300000ULL, 4096, as_gen),
+    };
+
+    // 1. UBWC 4.0 rejected in BlitClearTexture & BlitCopyTexture until flag-buffer VA wired (#164.2)
+    {
+        NmCommandRecord clr{};
+        clr.opcode = NM_CMD_BLIT_CLEAR_TEXTURE;
+        clr.resource_start = 1;
+        clr.resource_count = 1;
+        clr.inline_args[0] = ress[1].gpu_addr.va;
+        clr.inline_args[1] = 256ULL | (256ULL << 32);
+        clr.inline_args[2] = 1024ULL | (static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) << 32) |
+                             (static_cast<uint64_t>(NM_LAYOUT_UBWC_4) << 48);
+        auto b = build_batch(as_gen, {clr}, ress, {}, {}, {});
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    {
+        NmCommandRecord cpy{};
+        cpy.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+        cpy.inline_args[0] = ress[1].gpu_addr.va;
+        cpy.inline_args[1] = ress[2].gpu_addr.va;
+        cpy.inline_args[2] = 256ULL | (256ULL << 32);
+        cpy.inline_args[3] = 1024ULL | (1024ULL << 32);
+        cpy.inline_args[4] = static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) |
+                             (static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) << 16) |
+                             (static_cast<uint64_t>(NM_LAYOUT_UBWC_4) << 32);
+        auto b = build_batch(as_gen, {cpy}, ress, {}, {}, {});
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+
+    // 2. Zero stride rejected in BlitCopyTexture (#164.2)
+    {
+        NmCommandRecord cpy{};
+        cpy.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+        cpy.inline_args[0] = ress[2].gpu_addr.va;
+        cpy.inline_args[1] = ress[2].gpu_addr.va;
+        cpy.inline_args[2] = 64ULL | (64ULL << 32);
+        cpy.inline_args[3] = 0ULL | (1024ULL << 32); // src_stride == 0!
+        cpy.inline_args[4] = static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) |
+                             (static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) << 16);
+        auto b = build_batch(as_gen, {cpy}, ress, {}, {}, {});
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_INVALID_ALIGNMENT);
+    }
+
+    // 3. DispatchCompute lx*ly*lz > 1024 AND gx*lx u32 overflow rejected (#164.3)
+    {
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+        bind.resource_start = 0;
+        bind.resource_count = 1;
+        bind.inline_args[0] = ress[0].gpu_addr.va;
+        bind.inline_args[1] = 2;
+        bind.inline_args[2] = 4;
+
+        NmCommandRecord disp_inv{};
+        disp_inv.opcode = NM_CMD_DISPATCH_COMPUTE;
+        disp_inv.inline_args[0] = 1ULL | (1ULL << 32);
+        disp_inv.inline_args[1] = 1ULL;
+        disp_inv.inline_args[2] = 32ULL | (32ULL << 32);
+        disp_inv.inline_args[3] = 2ULL; // 32*32*2 = 2048 > 1024!
+        auto b1 = build_batch(as_gen, {bind, disp_inv}, ress, {}, {}, {});
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(b1.data(), b1.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+
+        NmCommandRecord disp_ovf{};
+        disp_ovf.opcode = NM_CMD_DISPATCH_COMPUTE;
+        disp_ovf.inline_args[0] = 0x10000000ULL | (1ULL << 32); // 0x10000000 * 64 = 0x400000000 > u32!
+        disp_ovf.inline_args[1] = 1ULL;
+        disp_ovf.inline_args[2] = 64ULL | (1ULL << 32);
+        disp_ovf.inline_args[3] = 1ULL;
+        auto b2 = build_batch(as_gen, {bind, disp_ovf}, ress, {}, {}, {});
+        assert(nm_pm4_a740_emit_batch(b2.data(), b2.size(), as_gen, nullptr, &res) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+
+    // 4. IbWriter::emit_pkt4 rejects reg > 0xFFFFu (#164.3)
+    {
+        nm::pm4::IbWriter w;
+        assert(w.ensure_budget(4, 0, 0, 0) == NM_EMIT_OK);
+        const uint32_t v = 1;
+        assert(w.emit_pkt4(0x10000u, &v, 1) == NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+
+    // 5. Mid-loop chunked BlitFillBuffer IB split preserves BOTH BO refs and relocs on continuation segments (#164.3)
+    {
+        NmCommandRecord fill{};
+        fill.opcode = NM_CMD_BLIT_FILL_BUFFER;
+        fill.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        fill.resource_start = 3;
+        fill.resource_count = 1;
+        fill.inline_args[0] = ress[3].gpu_addr.va;
+        fill.inline_args[1] = 1024; // 256 dwords -> 4 chunks of 64 dwords
+        fill.inline_args[2] = 0xDEADBEEFULL;
+        std::vector<NmRelocEntry> rels = {NmRelocEntry{0, 3, 0, ress[3].gpu_addr.va, 2, 0}};
+        auto b = build_batch(as_gen, {fill}, ress, rels, {}, {});
+        NmPm4EmitConfig split_cfg{96, 64, 64, 16}; // Forces split between chunks!
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &split_cfg, &res) == NM_EMIT_OK);
+        assert(res.segment_count >= 2);
+        for (uint32_t s = 0; s < res.segment_count; ++s) {
+            assert(res.segments[s].bo_ref_count >= 1);
+            assert(res.segments[s].reloc_count >= 1);
+        }
+        nm_pm4_a740_result_free(&res);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -394,6 +533,7 @@ int main(int argc, char **argv) {
     test_auto_segmentation_and_state_restore(split_rd);
     test_unsplittable_pass_strict_error();
     test_negative_alignment_and_segment_limit();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/AutoSegment/UnsplittablePass, ASan/UBSan clean)\n");
+    test_164_hardware_and_split_regressions();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/AutoSegment/UnsplittablePass/#164 regressions, ASan/UBSan clean)\n");
     return 0;
 }

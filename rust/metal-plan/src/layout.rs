@@ -206,20 +206,25 @@ impl PipelineCacheKeyInput {
                 *b ^= u64::from(byte).wrapping_add(0x9e);
                 *b = b.wrapping_mul(0x0000_0100_0000_01b3);
             }
-            // Domain separator
+            // Domain separator on BOTH lanes
             *a ^= 0xFF;
             *a = a.wrapping_mul(0x0000_0100_0000_01b3);
+            *b ^= 0xA5;
+            *b = b.wrapping_mul(0x0000_0100_0000_01b3);
         };
 
         mix(&mut h0, &mut h1, &self.chip_id.to_le_bytes());
+        mix(&mut h0, &mut h1, &(self.compiler_rev.len() as u64).to_le_bytes());
         mix(&mut h0, &mut h1, self.compiler_rev.as_bytes());
         mix(&mut h0, &mut h1, &self.shader_abi.to_le_bytes());
         mix(&mut h0, &mut h1, &self.shader_content_hash);
         mix(&mut h0, &mut h1, &self.function_constants_hash);
+        mix(&mut h0, &mut h1, &(self.attachment_formats.len() as u64).to_le_bytes());
         for fmt in &self.attachment_formats {
             mix(&mut h0, &mut h1, &fmt.to_le_bytes());
         }
         mix(&mut h0, &mut h1, &self.sample_count.to_le_bytes());
+        mix(&mut h0, &mut h1, &(self.linked_function_hashes.len() as u64).to_le_bytes());
         for lf in &self.linked_function_hashes {
             mix(&mut h0, &mut h1, lf);
         }

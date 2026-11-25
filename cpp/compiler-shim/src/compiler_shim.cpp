@@ -5,14 +5,57 @@
 #include <cstring>
 
 #ifdef NM_COMPILER_HAS_MESA
+#ifndef NDEBUG
+/* Mesa's prebuilt libnir.a is compiled with NDEBUG; NIR_PASS must match its ABI. */
+#define NDEBUG 1
+#endif
+#ifndef HAVE_FUNC_ATTRIBUTE_UNUSED
+#define HAVE_FUNC_ATTRIBUTE_UNUSED 1
+#endif
+#ifdef __APPLE__
+#ifndef HAVE_PTHREAD
+#define HAVE_PTHREAD 1
+#endif
+#ifndef HAVE_TIMESPEC_GET
+#define HAVE_TIMESPEC_GET 1
+#endif
+#ifndef HAVE_STRUCT_TIMESPEC
+#define HAVE_STRUCT_TIMESPEC 1
+#endif
+#ifndef HAVE_FUNC_ATTRIBUTE_PACKED
+#define HAVE_FUNC_ATTRIBUTE_PACKED 1
+#endif
+#endif
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-parameter"
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wmissing-field-initializers"
+#pragma clang diagnostic ignored "-Wsign-compare"
+#pragma clang diagnostic ignored "-Wgnu-anonymous-struct"
+#pragma clang diagnostic ignored "-Wnested-anon-types"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#endif
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "compiler/spirv/spirv_info.h"
 #include "freedreno/common/freedreno_dev_info.h"
 #include "freedreno/ir3/ir3_compiler.h"
+#include "freedreno/ir3/ir3_nir.h"
 #include "freedreno/ir3/ir3_shader.h"
 #include "util/ralloc.h"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 #endif
 
 namespace {
@@ -110,6 +153,147 @@ struct NmCompilerContext {
     struct ir3_compiler *ir3 = nullptr;
 #endif
 };
+
+#ifdef NM_COMPILER_HAS_MESA
+namespace {
+
+static bool lower_push_constant_intr(nir_builder *b, nir_intrinsic_instr *intr, void * /*data*/) {
+    if (intr->intrinsic != nir_intrinsic_load_push_constant) {
+        return false;
+    }
+    b->cursor = nir_before_instr(&intr->instr);
+    const int base_dwords = static_cast<int>(nir_intrinsic_base(intr) / 4u);
+    nir_def *dword_off = nir_ushr_imm(b, intr->src[0].ssa, 2);
+    _nir_load_const_ir3_indices idx{};
+    idx.base = base_dwords;
+    nir_def *load = _nir_build_load_const_ir3(b, intr->num_components, intr->def.bit_size,
+                                              dword_off, idx);
+    nir_def_replace(&intr->def, load);
+    return true;
+}
+
+// Full Mesa SPIR-V/AIR -> NIR lowering pipeline required before ir3_shader_from_nir
+// (derived from Mesa 85fda3b36405 freedreno/vulkan/tu_shader.cc:73-345 & :3300-3445).
+void run_mesa_nir_lowering_for_ir3(struct ir3_compiler *compiler, nir_shader *nir) {
+    // 1. Lower local constant initializers & inline functions before SSA conversion.
+    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
+    NIR_PASS(_, nir, nir_lower_returns);
+    NIR_PASS(_, nir, nir_inline_functions);
+    nir_remove_non_entrypoints(nir);
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+    NIR_PASS(_, nir, nir_opt_deref);
+
+    // 2. Eliminate constant data & remaining variable initializers.
+    nir_lower_constant_to_temp(nir);
+    NIR_PASS(_, nir, nir_lower_variable_initializers, static_cast<nir_variable_mode>(~0u));
+    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+
+    // 3. Lower variable copies & preserve native 16-bit FP16 ALU ops (Milestone 0B!).
+    NIR_PASS(_, nir, nir_opt_find_array_copies);
+    NIR_PASS(_, nir, nir_opt_copy_prop_vars);
+    NIR_PASS(_, nir, nir_opt_dce);
+    NIR_PASS(_, nir, nir_split_var_copies);
+    NIR_PASS(_, nir, nir_lower_var_copies);
+    NIR_PASS(_, nir, nir_lower_mediump_vars,
+             static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp | nir_var_mem_shared));
+    NIR_PASS(_, nir, nir_opt_copy_prop_vars);
+    NIR_PASS(_, nir, nir_opt_combine_stores, nir_var_all);
+
+    // 4. Convert variables to SSA & lower system values + explicit I/O.
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, nullptr);
+    NIR_PASS(_, nir, nir_lower_system_values);
+    if (nir->info.stage == MESA_SHADER_COMPUTE) {
+        NIR_PASS(_, nir, nir_lower_compute_system_values, nullptr);
+        NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
+                 glsl_get_natural_size_align_bytes);
+        NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
+                 nir_address_format_32bit_offset);
+    }
+    NIR_PASS(_, nir, nir_lower_explicit_io,
+             static_cast<nir_variable_mode>(nir_var_mem_ssbo | nir_var_mem_ubo),
+             nir_address_format_32bit_index_offset);
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
+             nir_address_format_32bit_offset);
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_push_constant_intr,
+             nir_metadata_control_flow, nullptr);
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+             nir_address_format_64bit_global);
+
+    // 5. Gather final shader info and run ir3 optimization + finalization passes.
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    struct ir3_optimize_options opt_opts{};
+    ir3_optimize_loop(compiler, &opt_opts, nir);
+
+    struct ir3_shader_nir_options ir3_nir_opts{};
+    ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
+}
+
+NmCompilerStatus compile_lowered_nir_to_ir3(NmCompilerContext *ctx, nir_shader *nir,
+                                            uint32_t stage, uint32_t flags,
+                                            NmCompiledShader *out_shader) {
+    run_mesa_nir_lowering_for_ir3(ctx->ir3, nir);
+
+    struct ir3_shader_options sh_opts{};
+    sh_opts.api_wavesize = IR3_SINGLE_OR_DOUBLE;
+    sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+    struct ir3_shader *shader = ir3_shader_from_nir(ctx->ir3, nir, &sh_opts);
+    if (!shader) {
+        ralloc_free(nir);
+        return NM_COMPILER_ERR_IR3_COMPILE_FAILED;
+    }
+
+    struct ir3_shader_key key{};
+    const bool keep_disasm = (flags & NM_COMPILE_FLAG_CAPTURE_DISASM) != 0;
+    struct ir3_shader_variant *v =
+        ir3_shader_get_variant(shader, &key, false, keep_disasm, nullptr, nullptr);
+    if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
+        ir3_shader_destroy(shader);
+        return NM_COMPILER_ERR_IR3_COMPILE_FAILED;
+    }
+
+    out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(v->info.size));
+    if (!out_shader->ir3_bytes) {
+        ir3_shader_destroy(shader);
+        return NM_COMPILER_ERR_OUT_OF_MEMORY;
+    }
+    std::memcpy(out_shader->ir3_bytes, v->bin, v->info.size);
+    out_shader->ir3_byte_count = v->info.size;
+
+    if (keep_disasm && v->disasm_info.disasm) {
+        const size_t dlen = std::strlen(v->disasm_info.disasm);
+        out_shader->disasm_utf8 = static_cast<char *>(std::malloc(dlen + 1));
+        if (out_shader->disasm_utf8) {
+            std::memcpy(out_shader->disasm_utf8, v->disasm_info.disasm, dlen + 1);
+            out_shader->disasm_bytes = dlen;
+        }
+    }
+
+    NmIr3Reflection &refl = out_shader->reflection;
+    refl.chip_id = ctx->chip_id;
+    refl.stage = stage;
+    refl.sizedwords = v->info.sizedwords;
+    refl.binary_bytes = v->info.size;
+    refl.constlen_vec4s = v->constlen;
+    refl.instrlen_blocks = v->instrlen;
+    refl.max_full_reg = v->info.max_reg;
+    refl.max_half_reg = v->info.max_half_reg;
+    refl.branchstack = v->branchstack;
+    refl.shared_size_bytes = v->shared_size;
+    refl.local_size[0] = v->local_size[0];
+    refl.local_size[1] = v->local_size[1];
+    refl.local_size[2] = v->local_size[2];
+    refl.flags = 0;
+    if (v->info.max_half_reg >= 0) refl.flags |= NM_IR3_REFL_USES_FP16;
+    if (v->info.double_threadsize) refl.flags |= NM_IR3_REFL_DOUBLE_THREADSIZE;
+    sha256_compute(out_shader->ir3_bytes, out_shader->ir3_byte_count, refl.binary_sha256);
+
+    ir3_shader_destroy(shader);
+    return NM_COMPILER_OK;
+}
+
+} // namespace
+#endif
 
 extern "C" {
 
@@ -216,91 +400,55 @@ NmCompilerStatus nm_compiler_compile_spirv_to_ir3(NmCompilerContext *ctx,
     spirv_opts.capabilities = &spirv_caps;
 
     struct nir_spirv_specialization *spec = nullptr;
-    uint32_t *spec_vals = nullptr;
     if (req->specialization_count > 0 && req->specializations) {
         spec = vtn_alloc_specialization(req->specialization_count);
-        spec_vals = static_cast<uint32_t *>(std::calloc(req->specialization_count, sizeof(uint32_t)));
-        if (!spec || !spec_vals) {
-            std::free(spec);
-            std::free(spec_vals);
+        if (!spec) {
             return NM_COMPILER_ERR_OUT_OF_MEMORY;
         }
         for (uint32_t i = 0; i < req->specialization_count; ++i) {
-            spec_vals[i] = req->specializations[i].value_u32;
-            spec->entries[i].id = req->specializations[i].id;
-            spec->entries[i].size = sizeof(uint32_t);
-            spec->entries[i].data = reinterpret_cast<uint8_t *>(&spec_vals[i]);
-            spec->entries[i].defined_on_module = true;
+            const uint32_t val = req->specializations[i].value_u32;
+            if (!vtn_add_specialization_entry(spec, i, req->specializations[i].id,
+                                              sizeof(uint32_t), &val, true)) {
+                vtn_free_specialization(spec);
+                return NM_COMPILER_ERR_OUT_OF_MEMORY;
+            }
         }
     }
 
     nir_shader *nir = spirv_to_nir(req->spirv_words, req->spirv_word_count,
                                    spec, mesa_stage, req->entry_point,
                                    &spirv_opts, ir3_get_compiler_options(ctx->ir3));
-    std::free(spec);
-    std::free(spec_vals);
+    if (spec) {
+        vtn_free_specialization(spec);
+    }
     if (!nir) {
         return NM_COMPILER_ERR_SPIRV_TO_NIR_FAILED;
     }
 
-    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-
-    struct ir3_shader_options sh_opts{};
-    sh_opts.api_wavesize = IR3_SINGLE_OR_DOUBLE;
-    sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
-    struct ir3_shader *shader = ir3_shader_from_nir(ctx->ir3, nir, &sh_opts);
-    if (!shader) {
-        return NM_COMPILER_ERR_IR3_COMPILE_FAILED;
-    }
-
-    struct ir3_shader_key key{};
-    const bool keep_disasm = (req->flags & NM_COMPILE_FLAG_CAPTURE_DISASM) != 0;
-    struct ir3_shader_variant *v = ir3_shader_get_variant(shader, &key, false, keep_disasm, nullptr, nullptr);
-    if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
-        ir3_shader_destroy(shader);
-        return NM_COMPILER_ERR_IR3_COMPILE_FAILED;
-    }
-
-    out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(v->info.size));
-    if (!out_shader->ir3_bytes) {
-        ir3_shader_destroy(shader);
-        return NM_COMPILER_ERR_OUT_OF_MEMORY;
-    }
-    std::memcpy(out_shader->ir3_bytes, v->bin, v->info.size);
-    out_shader->ir3_byte_count = v->info.size;
-
-    if (keep_disasm && v->disasm_info.disasm) {
-        const size_t dlen = std::strlen(v->disasm_info.disasm);
-        out_shader->disasm_utf8 = static_cast<char *>(std::malloc(dlen + 1));
-        if (out_shader->disasm_utf8) {
-            std::memcpy(out_shader->disasm_utf8, v->disasm_info.disasm, dlen + 1);
-            out_shader->disasm_bytes = dlen;
-        }
-    }
-
-    NmIr3Reflection &refl = out_shader->reflection;
-    refl.chip_id = ctx->chip_id;
-    refl.stage = req->stage;
-    refl.sizedwords = v->info.sizedwords;
-    refl.binary_bytes = v->info.size;
-    refl.constlen_vec4s = v->constlen;
-    refl.instrlen_blocks = v->instrlen;
-    refl.max_full_reg = v->info.max_reg;
-    refl.max_half_reg = v->info.max_half_reg;
-    refl.branchstack = v->branchstack;
-    refl.shared_size_bytes = v->shared_size;
-    refl.local_size[0] = v->local_size[0];
-    refl.local_size[1] = v->local_size[1];
-    refl.local_size[2] = v->local_size[2];
-    refl.flags = 0;
-    if (v->info.max_half_reg >= 0) refl.flags |= NM_IR3_REFL_USES_FP16;
-    if (v->info.double_threadsize) refl.flags |= NM_IR3_REFL_DOUBLE_THREADSIZE;
-    sha256_compute(out_shader->ir3_bytes, out_shader->ir3_byte_count, refl.binary_sha256);
-
-    ir3_shader_destroy(shader);
-    return NM_COMPILER_OK;
+    return compile_lowered_nir_to_ir3(ctx, nir, req->stage, req->flags, out_shader);
 #else
     // Contract 7 strict honesty: never synthesize fake IR3 when Mesa compiler libs are unlinked.
+    return NM_COMPILER_ERR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+NmCompilerStatus nm_compiler_compile_nir_to_ir3(NmCompilerContext *ctx,
+                                                void *opaque_nir_shader,
+                                                uint32_t stage,
+                                                uint32_t flags,
+                                                NmCompiledShader *out_shader) {
+    if (!ctx || !opaque_nir_shader || !out_shader || !valid_stage(stage)) {
+        return NM_COMPILER_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(out_shader, 0, sizeof(*out_shader));
+#ifdef NM_COMPILER_HAS_MESA
+    if (!ctx->ir3) {
+        return NM_COMPILER_ERR_BACKEND_UNAVAILABLE;
+    }
+    return compile_lowered_nir_to_ir3(ctx, static_cast<nir_shader *>(opaque_nir_shader),
+                                      stage, flags, out_shader);
+#else
+    (void)flags;
     return NM_COMPILER_ERR_BACKEND_UNAVAILABLE;
 #endif
 }

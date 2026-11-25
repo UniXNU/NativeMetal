@@ -477,8 +477,10 @@ impl CommandPlan {
                             ACCESS_READ,
                         );
                     }
+                    let mut bound_indices: Vec<(u32, u32)> = Vec::with_capacity(bound_resources.len());
                     for &(tok, mask) in &bound_resources {
-                        ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+                        let ridx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+                        bound_indices.push((ridx, mask));
                         emit_barrier_if_needed(
                             &mut hazards,
                             &mut commands,
@@ -521,6 +523,17 @@ impl CommandPlan {
                             offset_in_resource: 0,
                             expected_va: bindless_va,
                             access_flags: ACCESS_READ,
+                            reserved: 0,
+                        });
+                    }
+                    for (ridx, mask) in bound_indices {
+                        let va = resources[ridx as usize].gpu_addr.va;
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: ridx,
+                            offset_in_resource: 0,
+                            expected_va: va,
+                            access_flags: mask,
                             reserved: 0,
                         });
                     }
