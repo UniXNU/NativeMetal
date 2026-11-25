@@ -294,17 +294,38 @@ static inline NmEmitStatus nm_command_batch_validate(const uint8_t *batch_bytes,
         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
     }
 
+    /* Reject overlapping non-empty table ranges. */
+    const uint64_t spans[5][2] = {
+        { (uint64_t)hdr.commands_offset,  (uint64_t)hdr.commands_offset  + (uint64_t)hdr.commands_bytes },
+        { (uint64_t)hdr.resources_offset, (uint64_t)hdr.resources_offset + (uint64_t)hdr.resources_bytes },
+        { (uint64_t)hdr.relocs_offset,    (uint64_t)hdr.relocs_offset    + (uint64_t)hdr.relocs_bytes },
+        { (uint64_t)hdr.fences_offset,    (uint64_t)hdr.fences_offset    + (uint64_t)hdr.fences_bytes },
+        { (uint64_t)hdr.payload_offset,   (uint64_t)hdr.payload_offset   + (uint64_t)hdr.payload_bytes },
+    };
+    for (int i = 0; i < 5; ++i) {
+        if (spans[i][0] == spans[i][1]) continue;
+        for (int j = i + 1; j < 5; ++j) {
+            if (spans[j][0] == spans[j][1]) continue;
+            if (spans[i][0] < spans[j][1] && spans[j][0] < spans[i][1]) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+        }
+    }
+
     uint32_t expected_crc = nm_command_batch_compute_checksum(batch_bytes, len);
     if (expected_crc != hdr.checksum) {
         return NM_EMIT_ERR_CHECKSUM_MISMATCH;
     }
 
-    /* Validate every resource's address_space_generation matches header. */
+    /* Validate every resource's address_space_generation and VA bounds. */
     for (uint32_t i = 0; i < hdr.resource_count; ++i) {
         NmResourceDescriptor desc;
         memcpy(&desc, batch_bytes + hdr.resources_offset + (size_t)i * sizeof(desc), sizeof(desc));
         if (desc.token.id == 0) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        if (desc.gpu_addr.va > UINT64_MAX - desc.gpu_addr.size_bytes) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
         }
         if (desc.gpu_addr.address_space_generation != hdr.address_space_generation) {
             return NM_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH;
@@ -325,7 +346,7 @@ static inline NmEmitStatus nm_command_batch_validate(const uint8_t *batch_bytes,
         }
     }
 
-    /* Validate reloc indices and offsets. */
+    /* Validate reloc indices, overflow-safe VA arithmetic, and offsets. */
     for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
         NmRelocEntry reloc;
         memcpy(&reloc, batch_bytes + hdr.relocs_offset + (size_t)i * sizeof(reloc), sizeof(reloc));
@@ -337,7 +358,22 @@ static inline NmEmitStatus nm_command_batch_validate(const uint8_t *batch_bytes,
         if (reloc.offset_in_resource > desc.gpu_addr.size_bytes) {
             return NM_EMIT_ERR_BOUNDS_OVERFLOW;
         }
+        if (reloc.offset_in_resource > UINT64_MAX - desc.gpu_addr.va) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
         if (desc.gpu_addr.va + reloc.offset_in_resource != reloc.expected_va) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+    }
+
+    /* Validate fence entries belong to the batch backend domain and valid op_kind. */
+    for (uint32_t i = 0; i < hdr.fence_count; ++i) {
+        NmFenceDependency fence;
+        memcpy(&fence, batch_bytes + hdr.fences_offset + (size_t)i * sizeof(fence), sizeof(fence));
+        if (fence.token.backend_kind != hdr.backend_kind) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        if (fence.op_kind < NM_FENCE_OP_WAIT || fence.op_kind > NM_FENCE_OP_EVENT_WAIT) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
     }

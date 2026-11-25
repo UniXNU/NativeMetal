@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Compile and run NativeMetal C++ unit tests under ASan/UBSan and verify emitted PM4 with cffdump."""
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+GOLDEN_CFFDUMP = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump")
+GOLDEN_IR3_DIR = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/04_turnip_pm4_ir3/ir3")
+
+
+def run_compiler_shim_tests(repo_root: Path) -> None:
+    shim_dir = repo_root / "cpp/compiler-shim"
+    with tempfile.TemporaryDirectory() as td:
+        bin_path = Path(td) / "compiler_shim_test"
+        cmd = [
+            "g++",
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{repo_root / 'schema/include'}",
+            f"-I{shim_dir / 'include'}",
+            str(shim_dir / "src/compiler_shim.cpp"),
+            str(shim_dir / "tests/compiler_shim_test.cpp"),
+            "-o",
+            str(bin_path),
+        ]
+        subprocess.run(cmd, check=True)
+        run_args = [str(bin_path)]
+        if GOLDEN_IR3_DIR.is_dir():
+            run_args.append(str(GOLDEN_IR3_DIR))
+        subprocess.run(run_args, check=True)
+
+        # Also verify pure C11 inclusion of compiler_shim_cabi.h and pm4_a740_cabi.h
+        c_check = Path(td) / "c11_cabi_check.c"
+        c_check.write_text(
+            '#include "compiler_shim/compiler_shim_cabi.h"\n'
+            '#include "pm4_a740/pm4_a740_cabi.h"\n'
+            "int main(void) { return 0; }\n"
+        )
+        subprocess.run(
+            [
+                "gcc",
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{repo_root / 'schema/include'}",
+                f"-I{shim_dir / 'include'}",
+                f"-I{repo_root / 'cpp/pm4-a740/include'}",
+                str(c_check),
+                "-o",
+                str(Path(td) / "c11_cabi_check"),
+            ],
+            check=True,
+        )
+        subprocess.run([str(Path(td) / "c11_cabi_check")], check=True)
+
+
+def run_pm4_a740_tests(repo_root: Path) -> None:
+    pm4_dir = repo_root / "cpp/pm4-a740"
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        bin_path = td_path / "pm4_a740_test"
+        full_rd = td_path / "full_compute_blit.rd"
+        split_rd = td_path / "auto_segment_split.rd"
+
+        cmd = [
+            "g++",
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Wno-missing-field-initializers",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{repo_root / 'schema/include'}",
+            f"-I{pm4_dir / 'include'}",
+            f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
+            str(pm4_dir / "src/ib_writer.cpp"),
+            str(pm4_dir / "src/emitter.cpp"),
+            str(pm4_dir / "tests/pm4_a740_test.cpp"),
+            "-o",
+            str(bin_path),
+        ]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(bin_path), str(full_rd), str(split_rd)], check=True)
+
+        if not GOLDEN_CFFDUMP.is_file():
+            raise SystemExit(f"Missing cffdump binary at {GOLDEN_CFFDUMP}")
+
+        # Cross-check full Compute + Blit .rd packet-by-packet with cffdump!
+        p_full = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(full_rd)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_full = p_full.stdout + p_full.stderr
+        assert "could not find" not in out_full.lower(), f"cffdump missing BO in full_rd:\n{out_full}"
+        required_full = [
+            "0x43050a01",
+            "CP_CONTEXT_REG_BUNCH",
+            "SP_CS_BASE",
+            "SP_CS_CNTL_0",
+            "CP_LOAD_STATE6_FRAG",
+            "SP_CS_BINDLESS_BASE",
+            "CP_SET_MARKER",
+            "RM6_COMPUTE",
+            "SP_CS_NDRANGE_0",
+            "SP_CS_NDRANGE_7",
+            "CP_EXEC_CS",
+            "CP_EVENT_WRITE7",
+            "CACHE_FLUSH7",
+            "CACHE_INVALIDATE7",
+            "CP_MEM_WRITE",
+            "CP_MEM_TO_MEM",
+            "RB_A2D_BLT_CNTL",
+            "TPL1_A2D_SRC_TEXTURE_INFO",
+            "CP_BLIT",
+            "CP_REG_TO_MEM",
+            "CP_ALWAYS_ON_COUNTER",
+        ]
+        for token in required_full:
+            if token not in out_full:
+                raise SystemExit(f"cffdump full_rd missing expected A740 token '{token}':\n{out_full}")
+
+        # Cross-check auto-segmented .rd: must have >= 2 cmdstreams AND state restore in continuation IB!
+        p_split = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(split_rd)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_split = p_split.stdout + p_split.stderr
+        assert "could not find" not in out_split.lower(), f"cffdump missing BO in split_rd:\n{out_split}"
+        assert out_split.count("cmdstream[") >= 2, f"Expected >=2 cmdstreams in split_rd:\n{out_split}"
+        # SP_CS_BASE must appear at least twice (initial bind + state restore on continuation segment!)
+        assert out_split.count("SP_CS_BASE:") >= 2, (
+            f"Expected SP_CS_BASE restored in continuation IB:\n{out_split}"
+        )
+        assert "CACHE_INVALIDATE7" in out_split, "Expected pre-barrier CACHE_INVALIDATE7 on continuation IB"
+        print(
+            f"PASS: cffdump packet verification green "
+            f"(full_rd: {len(required_full)}/{len(required_full)} A740 tokens; "
+            f"split_rd: {out_split.count('cmdstream[')} IBs with SP_CS_BASE state restore)"
+        )
+
+
+def main() -> int:
+    repo_root = Path(__file__).resolve().parents[1]
+    run_pm4_a740_tests(repo_root)
+    run_compiler_shim_tests(repo_root)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

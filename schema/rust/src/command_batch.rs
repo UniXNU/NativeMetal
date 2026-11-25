@@ -446,6 +446,28 @@ pub fn validate_command_batch(
         return Err(EmitStatus::BoundsOverflow);
     }
 
+    // Reject overlapping non-empty table ranges.
+    let spans: [(u64, u64); 5] = [
+        (u64::from(hdr.commands_offset), u64::from(hdr.commands_offset) + u64::from(hdr.commands_bytes)),
+        (u64::from(hdr.resources_offset), u64::from(hdr.resources_offset) + u64::from(hdr.resources_bytes)),
+        (u64::from(hdr.relocs_offset), u64::from(hdr.relocs_offset) + u64::from(hdr.relocs_bytes)),
+        (u64::from(hdr.fences_offset), u64::from(hdr.fences_offset) + u64::from(hdr.fences_bytes)),
+        (u64::from(hdr.payload_offset), u64::from(hdr.payload_offset) + u64::from(hdr.payload_bytes)),
+    ];
+    for i in 0..5 {
+        if spans[i].0 == spans[i].1 {
+            continue;
+        }
+        for j in (i + 1)..5 {
+            if spans[j].0 == spans[j].1 {
+                continue;
+            }
+            if spans[i].0 < spans[j].1 && spans[j].0 < spans[i].1 {
+                return Err(EmitStatus::BoundsOverflow);
+            }
+        }
+    }
+
     if compute_batch_checksum(bytes) != hdr.checksum {
         return Err(EmitStatus::ChecksumMismatch);
     }
@@ -455,6 +477,9 @@ pub fn validate_command_batch(
         let desc: NmResourceDescriptor = read_struct_copy(bytes, off)?;
         if desc.token.id == 0 {
             return Err(EmitStatus::InvalidArgument);
+        }
+        if desc.gpu_addr.va.checked_add(desc.gpu_addr.size_bytes).is_none() {
+            return Err(EmitStatus::BoundsOverflow);
         }
         if desc.gpu_addr.address_space_generation != hdr.address_space_generation {
             return Err(EmitStatus::AddressSpaceGenMismatch);
@@ -492,6 +517,19 @@ pub fn validate_command_batch(
             .checked_add(reloc.offset_in_resource)
             .ok_or(EmitStatus::BoundsOverflow)?;
         if va != reloc.expected_va {
+            return Err(EmitStatus::InvalidArgument);
+        }
+    }
+
+    for i in 0..hdr.fence_count as usize {
+        let off = hdr.fences_offset as usize + i * size_of::<NmFenceDependency>();
+        let fence: NmFenceDependency = read_struct_copy(bytes, off)?;
+        if fence.token.backend_kind != hdr.backend_kind {
+            return Err(EmitStatus::InvalidArgument);
+        }
+        if fence.op_kind < crate::fence::FenceOpKind::Wait as u32
+            || fence.op_kind > crate::fence::FenceOpKind::EventWait as u32
+        {
             return Err(EmitStatus::InvalidArgument);
         }
     }

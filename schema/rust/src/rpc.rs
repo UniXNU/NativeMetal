@@ -61,6 +61,7 @@ pub enum TestResultClass {
     Fault = 5,
     Hang = 6,
     RequiresFixture = 7,
+    NotTested = 8,
 }
 
 impl TestResultClass {
@@ -74,6 +75,7 @@ impl TestResultClass {
             Self::Fault => "fault",
             Self::Hang => "hang",
             Self::RequiresFixture => "requires_fixture",
+            Self::NotTested => "not_tested",
         }
     }
 

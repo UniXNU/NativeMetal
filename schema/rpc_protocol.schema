@@ -35,7 +35,8 @@
     "crc32 is IEEE CRC32 computed over header[0..28] concatenated with payload[0..payload_length].",
     "Disconnect immediately triggers full session BO cleanup and in-flight cancellation.",
     "On any GPU fault or hang: mark session poisoned immediately, reject all subsequent SUBMIT_IB on that session, persist CAPTURE_DEV_COREDUMP snapshot BEFORE GPU reset, then rebuild a fresh GPU context with incremented generation before accepting a new session.",
-    "RUN_TURNIP_COMPARE executes isolated /opt/turnip/turnip-runner as a separate subprocess; never linked in-process with pm4-runner."
+    "RUN_TURNIP_COMPARE executes isolated /opt/turnip/turnip-runner as a separate subprocess; never linked in-process with pm4-runner.",
+    "Readbacks larger than NM_RPC_MAX_FRAME_BYTES (16 MiB) up to NM_RPC_MAX_READBACK_BYTES (32 MiB) MUST be chunked across sequential BO_READ frames."
   ],
   "enums": {
     "NmRpcMessageType": {
@@ -80,7 +81,8 @@
         "UNSUPPORTED": 4,
         "FAULT": 5,
         "HANG": 6,
-        "REQUIRES_FIXTURE": 7
+        "REQUIRES_FIXTURE": 7,
+        "NOT_TESTED": 8
       }
     },
     "NmRpcErrorCode": {

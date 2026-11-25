@@ -67,6 +67,7 @@ enum NmTestResultClass {
     NM_RESULT_FAULT            = 5,
     NM_RESULT_HANG             = 6,
     NM_RESULT_REQUIRES_FIXTURE = 7,
+    NM_RESULT_NOT_TESTED       = 8,
 };
 
 enum NmRpcErrorCode {

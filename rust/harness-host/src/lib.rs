@@ -12,6 +12,7 @@ pub struct TierSummary {
     pub fault: u32,
     pub hang: u32,
     pub requires_fixture: u32,
+    pub not_tested: u32,
 }
 
 impl TierSummary {
@@ -25,6 +26,7 @@ impl TierSummary {
             TestResultClass::Fault => self.fault += 1,
             TestResultClass::Hang => self.hang += 1,
             TestResultClass::RequiresFixture => self.requires_fixture += 1,
+            TestResultClass::NotTested => self.not_tested += 1,
         }
     }
 
@@ -37,6 +39,7 @@ impl TierSummary {
             + self.fault
             + self.hang
             + self.requires_fixture
+            + self.not_tested
     }
 
     pub const fn all_passed(&self) -> bool {

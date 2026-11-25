@@ -160,6 +160,45 @@ static void test_command_batch_validation() {
     uint32_t new_crc = nm_command_batch_compute_checksum(stale_res.data(), stale_res.size());
     std::memcpy(stale_res.data() + offsetof(NmCommandBatchHeader, checksum), &new_crc, sizeof(new_crc));
     assert(nm_command_batch_validate(stale_res.data(), stale_res.size(), 7) == NM_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH);
+
+    // Regression (#151): u64 VA + offset wraparound must be rejected with NM_EMIT_ERR_BOUNDS_OVERFLOW
+    auto va_wrap = valid;
+    uint64_t wrap_va = UINT64_MAX - 15;
+    uint64_t wrap_size = 64;
+    uint64_t wrap_off = 32;
+    uint64_t wrap_exp = 16;
+    std::memcpy(va_wrap.data() + hdr.resources_offset + offsetof(NmResourceDescriptor, gpu_addr) +
+                    offsetof(NmGpuAddress, va),
+                &wrap_va, sizeof(wrap_va));
+    std::memcpy(va_wrap.data() + hdr.resources_offset + offsetof(NmResourceDescriptor, gpu_addr) +
+                    offsetof(NmGpuAddress, size_bytes),
+                &wrap_size, sizeof(wrap_size));
+    std::memcpy(va_wrap.data() + hdr.relocs_offset + offsetof(NmRelocEntry, offset_in_resource),
+                &wrap_off, sizeof(wrap_off));
+    std::memcpy(va_wrap.data() + hdr.relocs_offset + offsetof(NmRelocEntry, expected_va),
+                &wrap_exp, sizeof(wrap_exp));
+    new_crc = nm_command_batch_compute_checksum(va_wrap.data(), va_wrap.size());
+    std::memcpy(va_wrap.data() + offsetof(NmCommandBatchHeader, checksum), &new_crc, sizeof(new_crc));
+    assert(nm_command_batch_validate(va_wrap.data(), va_wrap.size(), 7) == NM_EMIT_ERR_BOUNDS_OVERFLOW);
+
+    // Regression (#151): overlapping table byte ranges must be rejected
+    auto overlap = valid;
+    uint32_t bad_reloc_off = hdr.resources_offset;
+    std::memcpy(overlap.data() + offsetof(NmCommandBatchHeader, relocs_offset),
+                &bad_reloc_off, sizeof(bad_reloc_off));
+    new_crc = nm_command_batch_compute_checksum(overlap.data(), overlap.size());
+    std::memcpy(overlap.data() + offsetof(NmCommandBatchHeader, checksum), &new_crc, sizeof(new_crc));
+    assert(nm_command_batch_validate(overlap.data(), overlap.size(), 7) == NM_EMIT_ERR_BOUNDS_OVERFLOW);
+
+    // Regression (#151): fence backend_kind mismatch must be rejected
+    auto bad_fence = valid;
+    uint32_t wrong_backend = NM_BACKEND_XNU_ADRENO;
+    std::memcpy(bad_fence.data() + hdr.fences_offset + offsetof(NmFenceDependency, token) +
+                    offsetof(NmFenceToken, backend_kind),
+                &wrong_backend, sizeof(wrong_backend));
+    new_crc = nm_command_batch_compute_checksum(bad_fence.data(), bad_fence.size());
+    std::memcpy(bad_fence.data() + offsetof(NmCommandBatchHeader, checksum), &new_crc, sizeof(new_crc));
+    assert(nm_command_batch_validate(bad_fence.data(), bad_fence.size(), 7) == NM_EMIT_ERR_INVALID_ARGUMENT);
 }
 
 static void test_rpc_frame_validation() {
