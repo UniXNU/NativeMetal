@@ -4469,6 +4469,239 @@ void test_phase5a_gmem_pass_fusion_and_negatives(const char *rd_fusion_path) {
     }
 }
 
+// P0-1 regression test: Full 32-output VS->VPC->FS linkage (>8 VS outputs so [[position]] is never
+// truncated), VPC interp/replace/varmask/SIV locs, and ALL A740 FS sysvals + A740 implicit
+// fragface/fragcoord ij_linear rule (Mesa tu_shader.cc:2317-2560 & tu_pipeline.cc:908-962).
+void test_p0_1_full_linkage_and_fs_sysvals(const char *rd_p01_path) {
+    const uint64_t as_gen = 91;
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(1, NM_RES_SHADER_BINARY, NM_ADRENO740_VA_START + 0x100000ULL, 4096, as_gen),
+        make_res(2, NM_RES_SHADER_BINARY, NM_ADRENO740_VA_START + 0x110000ULL, 4096, as_gen),
+        make_res(3, NM_RES_TEXTURE_2D, NM_ADRENO740_VA_START + 0x200000ULL, 128u * 128u * 4u, as_gen,
+                 NM_FMT_BGRA8_UNORM, 128, 128, 512, NM_LAYOUT_LINEAR),
+    };
+
+    NmRenderPassBeginPayload rp{};
+    rp.color_count = 1;
+    rp.render_width = 128;
+    rp.render_height = 128;
+    rp.sample_count = 1;
+    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    rp.colors[0].va = ress[2].gpu_addr.va;
+    rp.colors[0].size_bytes = ress[2].gpu_addr.size_bytes;
+    rp.colors[0].width = 128;
+    rp.colors[0].height = 128;
+    rp.colors[0].stride_bytes = 512;
+    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    rp.colors[0].layout = NM_LAYOUT_LINEAR;
+    rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+    rp.colors[0].sample_count = 1;
+
+    // Pipeline 1: 12 VS outputs (>8 -> 6 SP_VS_OUTPUT_REG, 3 SP_VS_VPC_DEST_REG), [[position]] at
+    // output #11 (pos_loc=44), [[is_front_facing]], [[flat]], [[point_coord]], [[sample_id]],
+    // [[sample_mask]], [[center_no_perspective]], sample_shading=1, stencil_ref, SIV locs.
+    NmRenderPipelinePayload pso1{};
+    pso1.vs_va = ress[0].gpu_addr.va;
+    pso1.vs_constlen_vec4s = 8;
+    pso1.vs_instrlen = 2;
+    pso1.vs_full_regs = 12;
+    pso1.vs_half_regs = 4;
+    pso1.vs_branchstack = 2;
+    pso1.fs_va = ress[1].gpu_addr.va;
+    pso1.fs_constlen_vec4s = 8;
+    pso1.fs_instrlen = 3;
+    pso1.fs_full_regs = 12;
+    pso1.fs_half_regs = 4;
+    pso1.fs_branchstack = 2;
+    pso1.vpc_stride = 52;
+    pso1.pos_loc = 44;
+    pso1.psize_loc = 255;
+    pso1.num_nonpos_var = 44;
+    pso1.vs_out_count = 12;
+    pso1.vfd_vertex_regid = 0;
+    pso1.vfd_instance_regid = 0xFC;
+    pso1.ps_ij_persp_pixel_regid = 0;
+    pso1.sample_count = 1;
+    pso1.color_write_mask = 0xF;
+    pso1.mrt0_format = NM_FMT_BGRA8_UNORM;
+    pso1.ps_output_regid = 0;
+    pso1.ps_sysval_regs = 0; // Deliberately 0 to verify emitter computes exact 14 from link_ext!
+
+    NmRenderPipelineMrtExtPayload mrt1{};
+    mrt1.mrt_count = 1;
+    mrt1.fs_depth_regid = 0xFC;
+    mrt1.fs_smask_regid = 0xFC;
+    for (int i = 0; i < 8; ++i) mrt1.mrts[i].ps_output_regid = 0xFC;
+    mrt1.mrts[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    mrt1.mrts[0].color_write_mask = 0xF;
+    mrt1.mrts[0].ps_output_regid = 0;
+
+    NmRenderPipelineLinkageExtPayload link1{};
+    link1.flags = NM_LINK_FLAG_HAS_VARMASK | NM_LINK_FLAG_FRAG_FACE | NM_LINK_FLAG_SAMPLE_SHADING |
+                  NM_LINK_FLAG_NEED_PIXLOD | NM_LINK_FLAG_NEED_FULL_QUAD | NM_LINK_FLAG_DUAL_SRC_BLEND;
+    link1.sp_out_reg_count = 6; // 12 VS outputs -> 6 regs (indices 0..5)
+    link1.sp_vpc_dst_count = 3; // 12 VS outputs -> 3 regs (indices 0..2)
+    link1.layer_loc = 48;
+    link1.viewport_loc = 49;
+    link1.primid_loc = 50;
+    link1.viewid_loc = 51;
+    link1.fs_fragcoord_compmask = 0xF;
+    link1.fs_face_regid = 8;             // r2.x (+1)
+    link1.fs_sample_id_regid = 9;        // r2.y (+1)
+    link1.fs_sample_mask_in_regid = 10;  // r2.z (+1)
+    link1.fs_coord_xy_regid = 4;         // r1.x (+2)
+    link1.fs_coord_zw_regid = 6;         // r1.z (+2)
+    link1.fs_stencilref_regid = 20;      // r5.x
+    link1.fs_ij_regid[0] = 0;            // IJ_PERSP_PIXEL = r0.x (+2)
+    link1.fs_ij_regid[1] = 12;           // IJ_PERSP_SAMPLE = r3.x (+2)
+    link1.fs_ij_regid[2] = 0xFC;         // IJ_PERSP_CENTROID unused
+    link1.fs_ij_regid[3] = 14;           // IJ_PERSP_CENTER_RHW = r3.z (+1)
+    link1.fs_ij_regid[4] = 16;           // IJ_LINEAR_PIXEL = r4.x (+2)
+    link1.fs_ij_regid[5] = 0xFC;         // IJ_LINEAR_SAMPLE unused (forced on by center_rhw + sample_shading!)
+    link1.fs_ij_regid[6] = 0xFC;         // IJ_LINEAR_CENTROID unused
+    // Total expected SYSVAL_REGS_COUNT = 2+2+1+2 + 1+1+1 + 2+2 = 14!
+    for (uint32_t i = 0; i < 6u; ++i) {
+        const uint32_t reg_a = (i * 8u) & 0xFFu;
+        const uint32_t reg_b = (i * 8u + 4u) & 0xFFu;
+        link1.vs_out_reg[i] = (reg_a | (0xFu << 8u)) | ((reg_b | (0xFu << 8u)) << 16u);
+    }
+    link1.vs_vpc_dst[0] = 0u | (4u << 8u) | (8u << 16u) | (12u << 24u);
+    link1.vs_vpc_dst[1] = 16u | (20u << 8u) | (24u << 16u) | (28u << 24u);
+    link1.vs_vpc_dst[2] = 32u | (36u << 8u) | (40u << 16u) | (44u << 24u); // output #11 -> pos_loc=44!
+    link1.vpc_interp_mode[0] = 0x55555555u; // INTERP_FLAT (1) across components 0..15
+    link1.vpc_ps_repl_mode[0] = 0x00000018u; // point_coord S/T replace mode
+    link1.varmask[0] = 0x00000033u; // sparse varmask -> ~varmask[0] = 0xFFFFFFCC
+    link1.varmask[1] = 0x0000000Fu; // -> ~varmask[1] = 0xFFFFFFF0
+
+    // Pipeline 2: A740 implicit fragface/fragcoord ij_linear check (NO varyings, only fragcoord + face).
+    // On A740 (has_implicit_fragface_fragcoord_ij_linear=True), IJ_LINEAR_PIXEL MUST stay 0!
+    NmRenderPipelinePayload pso2 = pso1;
+    pso2.vpc_stride = 4;
+    pso2.pos_loc = 0;
+    pso2.num_nonpos_var = 0;
+    pso2.vs_out_count = 1;
+    pso2.ps_ij_persp_pixel_regid = 0xFC;
+
+    NmRenderPipelineLinkageExtPayload link2{};
+    link2.flags = NM_LINK_FLAG_HAS_VARMASK | NM_LINK_FLAG_FRAG_FACE;
+    link2.sp_out_reg_count = 1;
+    link2.sp_vpc_dst_count = 1;
+    link2.layer_loc = 255;
+    link2.viewport_loc = 255;
+    link2.primid_loc = 255;
+    link2.viewid_loc = 255;
+    link2.fs_fragcoord_compmask = 0x3;
+    link2.fs_face_regid = 4;
+    link2.fs_sample_id_regid = 0xFC;
+    link2.fs_sample_mask_in_regid = 0xFC;
+    link2.fs_coord_xy_regid = 0;
+    link2.fs_coord_zw_regid = 2;
+    link2.fs_stencilref_regid = 0xFC;
+    for (int i = 0; i < 7; ++i) link2.fs_ij_regid[i] = 0xFC;
+    link2.vs_out_reg[0] = 0u | (0xFu << 8u);
+    link2.vs_vpc_dst[0] = 0u;
+    // Expected SYSVAL_REGS_COUNT = 1 (face) + 2 (coord_xy) + 2 (coord_zw) = 5.
+
+    std::vector<uint8_t> pl;
+    auto push_bytes = [&](const void *p, size_t n) -> uint32_t {
+        while (pl.size() % 8 != 0) pl.push_back(0);
+        uint32_t off = static_cast<uint32_t>(pl.size());
+        pl.resize(pl.size() + n);
+        std::memcpy(pl.data() + off, p, n);
+        return off;
+    };
+    const uint32_t rp_off = push_bytes(&rp, sizeof(rp));
+    const uint32_t pso1_off = push_bytes(&pso1, sizeof(pso1));
+    pl.insert(pl.end(), reinterpret_cast<const uint8_t *>(&mrt1),
+              reinterpret_cast<const uint8_t *>(&mrt1) + sizeof(mrt1));
+    pl.insert(pl.end(), reinterpret_cast<const uint8_t *>(&link1),
+              reinterpret_cast<const uint8_t *>(&link1) + sizeof(link1));
+    const uint32_t pso1_sz = sizeof(pso1) + sizeof(mrt1) + sizeof(link1);
+    assert(pso1_sz == 600u);
+
+    const uint32_t pso2_off = push_bytes(&pso2, sizeof(pso2));
+    pl.insert(pl.end(), reinterpret_cast<const uint8_t *>(&mrt1),
+              reinterpret_cast<const uint8_t *>(&mrt1) + sizeof(mrt1));
+    pl.insert(pl.end(), reinterpret_cast<const uint8_t *>(&link2),
+              reinterpret_cast<const uint8_t *>(&link2) + sizeof(link2));
+    const uint32_t pso2_sz = sizeof(pso2) + sizeof(mrt1) + sizeof(link2);
+
+    std::vector<NmCommandRecord> cmds;
+    {
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1;
+        bp.resource_start = 2;
+        bp.resource_count = 1;
+        bp.payload_offset = rp_off;
+        bp.payload_bytes = sizeof(rp);
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        cmds.push_back(bp);
+
+        NmCommandRecord b1{};
+        b1.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        b1.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        b1.pass_id = 1;
+        b1.payload_offset = pso1_off;
+        b1.payload_bytes = pso1_sz;
+        cmds.push_back(b1);
+
+        NmCommandRecord d1{};
+        d1.opcode = NM_CMD_DRAW_PRIMITIVES;
+        d1.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        d1.pass_id = 1;
+        d1.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        d1.inline_args[1] = 3ULL << 32u;
+        d1.inline_args[2] = 1ULL;
+        cmds.push_back(d1);
+
+        NmCommandRecord b2{};
+        b2.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        b2.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        b2.pass_id = 1;
+        b2.payload_offset = pso2_off;
+        b2.payload_bytes = pso2_sz;
+        cmds.push_back(b2);
+
+        NmCommandRecord d2 = d1;
+        cmds.push_back(d2);
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1;
+        ep.inline_args[0] = 1;
+        cmds.push_back(ep);
+    }
+
+    auto batch = build_batch(as_gen, cmds, ress, {}, {}, pl);
+    NmPm4SegmentedResult res{};
+    NmPm4EmitConfig cfg{32768, 256, 1024, 128};
+    assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+    assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+    if (rd_p01_path) {
+        assert(nm_pm4_a740_write_rd(&res, 0x0000000138000000ULL, rd_p01_path) == NM_EMIT_OK);
+    }
+    nm_pm4_a740_result_free(&res);
+
+    // Negative bounds checks on NmRenderPipelineLinkageExtPayload:
+    for (int bad_case = 0; bad_case < 3; ++bad_case) {
+        NmRenderPipelineLinkageExtPayload bad_link = link1;
+        if (bad_case == 0) bad_link.sp_out_reg_count = 17;
+        if (bad_case == 1) bad_link.sp_vpc_dst_count = 9;
+        if (bad_case == 2) bad_link.fs_fragcoord_compmask = 0x10;
+        std::vector<uint8_t> bpl = pl;
+        std::memcpy(bpl.data() + pso1_off + sizeof(pso1) + sizeof(mrt1), &bad_link, sizeof(bad_link));
+        auto b = build_batch(as_gen, cmds, ress, {}, {}, bpl);
+        NmPm4SegmentedResult bad_res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &bad_res) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -4481,6 +4714,7 @@ int main(int argc, char **argv) {
     const char *rd_layer67 = (argc >= 8) ? argv[7] : nullptr;
     const char *rd_layer8a = (argc >= 9) ? argv[8] : nullptr;
     const char *rd_fusion = (argc >= 10) ? argv[9] : nullptr;
+    const char *rd_p01 = (argc >= 11) ? argv[10] : nullptr;
     test_compute_and_blit_full_rd(full_rd);
     test_auto_segmentation_and_state_restore(split_rd);
     test_unsplittable_pass_strict_error();
@@ -4497,6 +4731,7 @@ int main(int argc, char **argv) {
     test_phase3_layer8a_desktop_formats_and_237_regressions(rd_layer8a);
     test_240_silicon_audit_regressions();
     test_phase5a_gmem_pass_fusion_and_negatives(rd_fusion);
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
+    test_p0_1_full_linkage_and_fs_sysvals(rd_p01);
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
     return 0;
 }

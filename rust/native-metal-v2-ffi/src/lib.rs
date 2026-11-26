@@ -22,9 +22,14 @@ use metal_plan::{
 use native_metal_schema::{
     BackendKind, BlendFactor, BlendOp, CoherencyMode, CompareFunc, CullMode, ImageLayout,
     IndexType, LoadAction, NmFenceToken, NmFsPrefetchCmd, NmFsPrefetchPayload, NmGpuAddress,
-    NmResourceDescriptor, NmResourceToken, NmVisibilityContract, PixelFormat, PrimitiveType,
-    RenderMode, ResourceKind, StoreAction, VertexFormat, ADRENO740_CHIP_ID, ADRENO740_GMEM_BYTES,
+    NmIbSegmentDesc, NmRenderPipelineLinkageExtPayload, NmResourceDescriptor, NmResourceToken,
+    NmVisibilityContract, PixelFormat, PrimitiveType, RenderMode, ResourceKind, StoreAction,
+    VertexFormat, ADRENO740_CHIP_ID, ADRENO740_GMEM_BYTES,
 };
+
+const MAX_BINDLESS_REFS: u32 = 4096;
+const MAX_CACHE_ATTACHMENT_FORMATS: u32 = 64;
+const MAX_CACHE_LINKED_HASHES: u32 = 4096;
 
 #[cfg(target_os = "macos")]
 type ActiveTransport = backend_xnu_adreno::transport::iokit::IoKitAdrenoTransport;
@@ -2035,7 +2040,7 @@ pub extern "C" fn nm_v2_batch_set_compute_bindless_ex(
     ref_count: u32,
 ) -> i32 {
     guard_ffi(|| {
-        if batch.is_null() || pool_id == 0 {
+        if batch.is_null() || pool_id == 0 || ref_count > MAX_BINDLESS_REFS {
             return NM_V2_ERR_INVALID_ARG;
         }
         let mut refs = Vec::with_capacity(ref_count as usize);
@@ -2194,7 +2199,7 @@ pub extern "C" fn nm_v2_batch_set_graphics_bindless_ex(
     ref_count: u32,
 ) -> i32 {
     guard_ffi(|| {
-        if batch.is_null() || pool_id == 0 {
+        if batch.is_null() || pool_id == 0 || ref_count > MAX_BINDLESS_REFS {
             return NM_V2_ERR_INVALID_ARG;
         }
         let mut refs = Vec::with_capacity(ref_count as usize);
@@ -2420,6 +2425,11 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
             core::ptr::copy_nonoverlapping(resource_layout_hash, rl.as_mut_ptr(), 32);
             core::ptr::copy_nonoverlapping(specialization_hash, sp.as_mut_ptr(), 32);
         }
+        if attachment_format_count > MAX_CACHE_ATTACHMENT_FORMATS
+            || linked_hash_count > MAX_CACHE_LINKED_HASHES
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
         let fmts = if attachment_format_count > 0 {
             unsafe {
                 core::slice::from_raw_parts(attachment_formats, attachment_format_count as usize)
@@ -2635,6 +2645,65 @@ pub struct NmV2RenderPipelineMrtExt {
     pub fs_smask_regid: u32,
     pub flags: u32,
     pub mrts: [NmV2RenderPipelineMrtState; 8],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NmV2RenderPipelineLinkageExt {
+    pub flags: u32,
+    pub sp_out_reg_count: u32,
+    pub sp_vpc_dst_count: u32,
+    pub layer_loc: u32,
+    pub viewport_loc: u32,
+    pub primid_loc: u32,
+    pub viewid_loc: u32,
+    pub fs_fragcoord_compmask: u32,
+    pub fs_face_regid: u32,
+    pub fs_sample_id_regid: u32,
+    pub fs_sample_mask_in_regid: u32,
+    pub fs_coord_xy_regid: u32,
+    pub fs_coord_zw_regid: u32,
+    pub fs_stencilref_regid: u32,
+    pub fs_ij_regid: [u32; 7],
+    pub reserved: u32,
+    pub vs_out_reg: [u32; 16],
+    pub vs_vpc_dst: [u32; 8],
+    pub vpc_interp_mode: [u32; 8],
+    pub vpc_ps_repl_mode: [u32; 8],
+    pub varmask: [u32; 4],
+}
+
+const _: () = assert!(
+    core::mem::size_of::<NmV2RenderPipelineLinkageExt>()
+        == core::mem::size_of::<NmRenderPipelineLinkageExtPayload>()
+);
+
+impl NmV2RenderPipelineLinkageExt {
+    fn to_schema(self) -> NmRenderPipelineLinkageExtPayload {
+        NmRenderPipelineLinkageExtPayload {
+            flags: self.flags,
+            sp_out_reg_count: self.sp_out_reg_count,
+            sp_vpc_dst_count: self.sp_vpc_dst_count,
+            layer_loc: self.layer_loc,
+            viewport_loc: self.viewport_loc,
+            primid_loc: self.primid_loc,
+            viewid_loc: self.viewid_loc,
+            fs_fragcoord_compmask: self.fs_fragcoord_compmask,
+            fs_face_regid: self.fs_face_regid,
+            fs_sample_id_regid: self.fs_sample_id_regid,
+            fs_sample_mask_in_regid: self.fs_sample_mask_in_regid,
+            fs_coord_xy_regid: self.fs_coord_xy_regid,
+            fs_coord_zw_regid: self.fs_coord_zw_regid,
+            fs_stencilref_regid: self.fs_stencilref_regid,
+            fs_ij_regid: self.fs_ij_regid,
+            reserved: self.reserved,
+            vs_out_reg: self.vs_out_reg,
+            vs_vpc_dst: self.vs_vpc_dst,
+            vpc_interp_mode: self.vpc_interp_mode,
+            vpc_ps_repl_mode: self.vpc_ps_repl_mode,
+            varmask: self.varmask,
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2984,6 +3053,16 @@ pub extern "C" fn nm_v2_batch_bind_render_pipeline_mrt(
     desc: *const NmV2RenderPipelineDesc,
     mrt_ext: *const NmV2RenderPipelineMrtExt,
 ) -> i32 {
+    nm_v2_batch_bind_render_pipeline_full(batch, desc, mrt_ext, core::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_bind_render_pipeline_full(
+    batch: *mut NmV2CommandBatch,
+    desc: *const NmV2RenderPipelineDesc,
+    mrt_ext: *const NmV2RenderPipelineMrtExt,
+    linkage_ext: *const NmV2RenderPipelineLinkageExt,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || desc.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -3065,11 +3144,20 @@ pub extern "C" fn nm_v2_batch_bind_render_pipeline_mrt(
         } else {
             None
         };
+        let link = if !linkage_ext.is_null() {
+            let l = unsafe { *linkage_ext };
+            if l.sp_out_reg_count > 16 || l.sp_vpc_dst_count > 8 || l.fs_fragcoord_compmask > 0xF {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            Some(l.to_schema())
+        } else {
+            None
+        };
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.bind_render_pipeline_mrt(pso, ext) {
+        match p.bind_render_pipeline_full(pso, ext, link) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
@@ -3202,6 +3290,30 @@ pub extern "C" fn nm_v2_batch_blit_copy_texture_to_buffer(
     })
 }
 
+/// Overflow- and bounds-checked slicing of `NmPm4SegmentedResult` IB segments (P1-2).
+#[allow(dead_code)]
+fn validate_and_slice_segments<'a>(
+    all_words: &'a [u32],
+    segs: &[NmIbSegmentDesc],
+) -> Result<Vec<&'a [u32]>, i32> {
+    let mut slices = Vec::with_capacity(segs.len());
+    for s in segs {
+        if s.word_count == 0 {
+            continue;
+        }
+        let start = s.word_offset as usize;
+        let len = s.word_count as usize;
+        let Some(end) = start.checked_add(len) else {
+            return Err(NM_V2_ERR_EMIT);
+        };
+        if end > all_words.len() {
+            return Err(NM_V2_ERR_EMIT);
+        }
+        slices.push(&all_words[start..end]);
+    }
+    Ok(slices)
+}
+
 /// Freezes the planned batch -> validates -> runs C++ `pm4-a740` emitter -> flushes required
 /// host-import caches -> submits segmented IBs to XNU `AGXAccelerator` -> returns fence value!
 #[unsafe(no_mangle)]
@@ -3302,21 +3414,29 @@ pub extern "C" fn nm_v2_batch_commit(
                 let nop = [0x7010_0001u32, 0u32];
                 g.backend.submit_ibs(&[&nop], None, 5_000_000_000)
             } else {
-                let all_words = unsafe {
-                    core::slice::from_raw_parts(seg_res.words, seg_res.word_count as usize)
+                // P1-2: Validate C++ emitter pointers and every segment [start..end] range before
+                // constructing Rust slices so malformed/corrupt FFI output can never UB or panic.
+                if seg_res.segments.is_null() || (seg_res.word_count > 0 && seg_res.words.is_null())
+                {
+                    unsafe {
+                        nm_pm4_a740_result_free(&mut seg_res);
+                    }
+                    return NM_V2_ERR_EMIT;
+                }
+                let all_words = if seg_res.word_count == 0 {
+                    &[]
+                } else {
+                    unsafe { core::slice::from_raw_parts(seg_res.words, seg_res.word_count as usize) }
                 };
                 let segs = unsafe {
                     core::slice::from_raw_parts(seg_res.segments, seg_res.segment_count as usize)
                 };
-                let slices: Vec<&[u32]> = segs
-                    .iter()
-                    .filter(|s| s.word_count > 0)
-                    .map(|s| {
-                        let start = s.word_offset as usize;
-                        let end = start + s.word_count as usize;
-                        &all_words[start..end]
-                    })
-                    .collect();
+                let Ok(slices) = validate_and_slice_segments(all_words, segs) else {
+                    unsafe {
+                        nm_pm4_a740_result_free(&mut seg_res);
+                    }
+                    return NM_V2_ERR_EMIT;
+                };
                 if slices.is_empty() {
                     let nop = [0x7010_0001u32, 0u32];
                     g.backend.submit_ibs(&[&nop], None, 5_000_000_000)
@@ -5129,6 +5249,127 @@ mod tests {
         assert_eq!(nm_v2_device_reset_telemetry(dev), NM_V2_OK);
         assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
         assert_eq!(snap.gmem_fused_pass_count, 0);
+
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn p0_1_full_linkage_bind_and_p1_2_ffi_bounds_hardening() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+
+        let mut rt = NmV2ResourceInfo::default();
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 128 * 128 * 4, 4096,
+                PixelFormat::Bgra8Unorm as u16, 128, 128, 512, 0, &mut rt
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs), NM_V2_OK);
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+
+        // P1-2: oversized ref_count (> 4096) rejected cleanly without OOM / panic!
+        assert_eq!(
+            nm_v2_batch_set_compute_bindless_ex(
+                batch, 0, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags,
+                core::ptr::null(), core::ptr::null(), core::ptr::null(), core::ptr::null(),
+                core::ptr::null(), MAX_BINDLESS_REFS + 1
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            nm_v2_batch_set_graphics_bindless_ex(
+                batch, 0, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags,
+                core::ptr::null(), core::ptr::null(), core::ptr::null(), core::ptr::null(),
+                core::ptr::null(), MAX_BINDLESS_REFS + 1
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+
+        // P1-2: segment range validation rejects OOB and u32 overflow safely.
+        let words = [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+        let good_seg = NmIbSegmentDesc {
+            ib_index: 0, word_offset: 1, word_count: 2,
+            bo_ref_start: 0, bo_ref_count: 0, reloc_start: 0, reloc_count: 0, flags: 0,
+        };
+        assert_eq!(validate_and_slice_segments(&words, &[good_seg]).unwrap(), vec![&words[1..3]]);
+        let oob_seg = NmIbSegmentDesc { word_offset: 3, word_count: 2, ..good_seg };
+        assert_eq!(validate_and_slice_segments(&words, &[oob_seg]), Err(NM_V2_ERR_EMIT));
+        let ovf_seg = NmIbSegmentDesc { word_offset: u32::MAX, word_count: 2, ..good_seg };
+        assert_eq!(validate_and_slice_segments(&words, &[ovf_seg]), Err(NM_V2_ERR_EMIT));
+
+        // P0-1: bind_render_pipeline_full accepts valid 12-output linkage ext and rejects bad counts.
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.render_width = 128;
+        rp.render_height = 128;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Sysmem as u32;
+        rp.colors[0] = NmV2RenderAttachmentDesc {
+            token_id: rt.token_id,
+            token_generation: rt.token_generation,
+            token_kind: rt.token_kind,
+            token_flags: rt.token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0, 0, 0, 0x3F80_0000],
+        };
+        assert_eq!(nm_v2_batch_begin_render_pass(batch, &rp), NM_V2_OK);
+
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            color_write_mask: 0xF,
+            psize_loc: 255,
+            vs_out_count: 12,
+            ..NmV2RenderPipelineDesc::default()
+        };
+        let mut link = NmV2RenderPipelineLinkageExt {
+            flags: native_metal_schema::linkage_flags::HAS_VARMASK
+                | native_metal_schema::linkage_flags::FRAG_FACE,
+            sp_out_reg_count: 6,
+            sp_vpc_dst_count: 3,
+            layer_loc: 48,
+            viewport_loc: 49,
+            primid_loc: 50,
+            viewid_loc: 51,
+            fs_fragcoord_compmask: 0xF,
+            fs_face_regid: 8,
+            fs_sample_id_regid: 0xFC,
+            fs_sample_mask_in_regid: 0xFC,
+            fs_coord_xy_regid: 4,
+            fs_coord_zw_regid: 6,
+            fs_stencilref_regid: 0xFC,
+            fs_ij_regid: [0, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC],
+            reserved: 0,
+            vs_out_reg: [0x0F00_0F00; 16],
+            vs_vpc_dst: [0x0C08_0400; 8],
+            vpc_interp_mode: [0x5555_5555; 8],
+            vpc_ps_repl_mode: [0; 8],
+            varmask: [0xFF, 0, 0, 0],
+        };
+        assert_eq!(nm_v2_batch_bind_render_pipeline_full(batch, &pso, core::ptr::null(), &link), NM_V2_OK);
+        link.sp_out_reg_count = 17;
+        assert_eq!(nm_v2_batch_bind_render_pipeline_full(batch, &pso, core::ptr::null(), &link), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
 
         nm_v2_batch_destroy(batch);
         nm_v2_device_destroy(dev);

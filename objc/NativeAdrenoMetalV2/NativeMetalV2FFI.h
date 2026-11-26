@@ -436,6 +436,31 @@ typedef struct NmV2RenderPipelineMrtExt {
     NmV2RenderPipelineMrtState mrts[8];
 } NmV2RenderPipelineMrtExt;
 
+/* P0-1: Full 32-output VS->VPC->FS linkage + A740 FS sysval extension (264 bytes, 0 padding). */
+typedef struct NmV2RenderPipelineLinkageExt {
+    uint32_t flags;
+    uint32_t sp_out_reg_count;
+    uint32_t sp_vpc_dst_count;
+    uint32_t layer_loc;
+    uint32_t viewport_loc;
+    uint32_t primid_loc;
+    uint32_t viewid_loc;
+    uint32_t fs_fragcoord_compmask;
+    uint32_t fs_face_regid;
+    uint32_t fs_sample_id_regid;
+    uint32_t fs_sample_mask_in_regid;
+    uint32_t fs_coord_xy_regid;
+    uint32_t fs_coord_zw_regid;
+    uint32_t fs_stencilref_regid;
+    uint32_t fs_ij_regid[7];
+    uint32_t reserved;
+    uint32_t vs_out_reg[16];
+    uint32_t vs_vpc_dst[8];
+    uint32_t vpc_interp_mode[8];
+    uint32_t vpc_ps_repl_mode[8];
+    uint32_t varmask[4];
+} NmV2RenderPipelineLinkageExt;
+
 int32_t nm_v2_compute_linear_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format,
                                         uint32_t mip_levels, uint32_t array_layers,
                                         NmV2LinearMipLayout *out_layout);
@@ -484,6 +509,10 @@ int32_t nm_v2_batch_begin_render_pass_mrt(NmV2CommandBatch *batch, const NmV2Ren
 int32_t nm_v2_batch_bind_render_pipeline_mrt(NmV2CommandBatch *batch,
                                              const NmV2RenderPipelineDesc *desc,
                                              const NmV2RenderPipelineMrtExt *mrt_ext);
+int32_t nm_v2_batch_bind_render_pipeline_full(NmV2CommandBatch *batch,
+                                              const NmV2RenderPipelineDesc *desc,
+                                              const NmV2RenderPipelineMrtExt *mrt_ext,
+                                              const NmV2RenderPipelineLinkageExt *linkage_ext);
 
 /* Phase 3 Layer 8A: Depth Bias / Depth Clip Mode + Buffer <-> Texture Blit Copies. */
 int32_t nm_v2_batch_set_depth_bias(NmV2CommandBatch *batch, float depth_bias, float slope_scale,

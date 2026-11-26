@@ -1267,7 +1267,8 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
 }
 
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
-                                        const NmRenderPipelineMrtExtPayload *mrt_ext) {
+                                        const NmRenderPipelineMrtExtPayload *mrt_ext,
+                                        const NmRenderPipelineLinkageExtPayload *link_ext) {
     // A740 SP_{VS,PS}_BASE requires 128-byte (icache block) alignment (`tu_shader.cc:1892`, #199.4).
     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -1278,6 +1279,12 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         pl.ps_sysval_regs > 255u || pl.num_nonpos_var > 127u ||
         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (link_ext) {
+        if (link_ext->sp_out_reg_count > 16u || link_ext->sp_vpc_dst_count > 8u ||
+            link_ext->fs_fragcoord_compmask > 0xFu) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
     }
 
     // Build effective Multi-MRT (0..8) state table from mrt_ext (Layer 7) or legacy single-MRT fields.
@@ -1340,8 +1347,83 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         }
     }
 
-    const bool has_varyings = pl.num_nonpos_var > 0;
-    const bool uses_ij_persp = (pl.ps_ij_persp_pixel_regid != 0xFCu);
+    auto sanitize_regid = [](uint32_t r) -> uint32_t {
+        return (r <= 0xFFu) ? r : 0xFCu;
+    };
+    auto sanitize_out_regid = [](uint32_t r) -> uint32_t {
+        return (r <= 0x1FFu && (r & 0xFFu) != 0xFCu) ? (r & 0xFFu) : 0xFCu;
+    };
+    auto valid_regid = [](uint32_t r) -> bool {
+        return r != 0xFCu && r <= 0xFFu;
+    };
+    auto sanitize_loc = [](uint32_t loc) -> uint32_t {
+        return (loc <= 0xFFu) ? loc : 255u;
+    };
+
+    // Full A740 FS sysval & barycentric register map (Mesa tu_shader.cc:2317-2514, P0-1).
+    uint32_t ij_regid[7] = {
+        sanitize_regid(pl.ps_ij_persp_pixel_regid),
+        0xFCu, 0xFCu, 0xFCu, 0xFCu, 0xFCu, 0xFCu,
+    };
+    uint32_t face_regid = 0xFCu;
+    uint32_t samp_id_regid = 0xFCu;
+    uint32_t smask_in_regid = 0xFCu;
+    uint32_t coord_xy_regid = 0xFCu;
+    uint32_t coord_zw_regid = 0xFCu;
+    uint32_t stencilref_regid = 0xFCu;
+    uint32_t fragcoord_compmask = 0u;
+    bool frag_face = false;
+    bool sample_shading = false;
+    bool post_depth_cov = false;
+    bool need_pixlod = false;
+    bool need_full_quad = false;
+    bool dual_src_blend = false;
+    uint32_t layer_loc = 255u;
+    uint32_t viewport_loc = 255u;
+    uint32_t primid_loc = 255u;
+    uint32_t viewid_loc = 255u;
+    uint32_t eff_sysval_regs = pl.ps_sysval_regs;
+
+    if (link_ext) {
+        for (uint32_t i = 0; i < 7u; ++i) {
+            ij_regid[i] = sanitize_regid(link_ext->fs_ij_regid[i]);
+        }
+        face_regid = sanitize_regid(link_ext->fs_face_regid);
+        samp_id_regid = sanitize_regid(link_ext->fs_sample_id_regid);
+        smask_in_regid = sanitize_regid(link_ext->fs_sample_mask_in_regid);
+        coord_xy_regid = sanitize_regid(link_ext->fs_coord_xy_regid);
+        coord_zw_regid = sanitize_regid(link_ext->fs_coord_zw_regid);
+        stencilref_regid = sanitize_out_regid(link_ext->fs_stencilref_regid);
+        fragcoord_compmask = link_ext->fs_fragcoord_compmask & 0xFu;
+        frag_face = ((link_ext->flags & NM_LINK_FLAG_FRAG_FACE) != 0u) || valid_regid(face_regid);
+        sample_shading = ((link_ext->flags & NM_LINK_FLAG_SAMPLE_SHADING) != 0u);
+        post_depth_cov = ((link_ext->flags & NM_LINK_FLAG_POST_DEPTH_COVERAGE) != 0u);
+        need_pixlod = ((link_ext->flags & NM_LINK_FLAG_NEED_PIXLOD) != 0u);
+        need_full_quad = ((link_ext->flags & NM_LINK_FLAG_NEED_FULL_QUAD) != 0u);
+        dual_src_blend = ((link_ext->flags & NM_LINK_FLAG_DUAL_SRC_BLEND) != 0u);
+        layer_loc = sanitize_loc(link_ext->layer_loc);
+        viewport_loc = sanitize_loc(link_ext->viewport_loc);
+        primid_loc = sanitize_loc(link_ext->primid_loc);
+        viewid_loc = sanitize_loc(link_ext->viewid_loc);
+
+        // Exact A7XX SP_PS_CNTL_1.SYSVAL_REGS_COUNT formula (Mesa tu_shader.cc:2395-2414):
+        uint32_t sv = 0u;
+        for (uint32_t i = 0; i < 7u; ++i) {
+            if (valid_regid(ij_regid[i])) {
+                sv += (i == 3u /* IJ_PERSP_CENTER_RHW */) ? 1u : 2u;
+            }
+        }
+        if (valid_regid(face_regid)) sv += 1u;
+        if (valid_regid(samp_id_regid)) sv += 1u;
+        if (valid_regid(smask_in_regid)) sv += 1u;
+        if (valid_regid(coord_xy_regid)) sv += 2u;
+        if (valid_regid(coord_zw_regid)) sv += 2u;
+        eff_sysval_regs = sv;
+    }
+
+    const bool has_varyings = pl.num_nonpos_var > 0u;
+    const bool uses_ij_persp = valid_regid(ij_regid[0]);
+    const bool enable_varyings = link_ext ? has_varyings : (has_varyings || uses_ij_persp);
     const enum a6xx_threadsize ps_ts =
         ((pl.fs_flags & (1u << 1)) != 0 || pl.fs_full_regs <= 24u) ? THREAD128 : THREAD64;
 
@@ -1391,19 +1473,21 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .fullregfootprint = pl.fs_full_regs,
         .branchstack = pl.fs_branchstack,
         .threadsize = ps_ts,
-        .varying = has_varyings || uses_ij_persp,
+        .varying = enable_varyings,
+        .lodpixmask = need_full_quad,
         .inoutregoverlap = true,
+        .pixlodenable = need_pixlod,
         .earlypreamble = (pl.fs_flags & 1u) != 0,
         .mergedregs = true,
     );
     const auto ps_cntl1 = SP_PS_CNTL_1(
         A7XX,
-        .sysval_regs_count = pl.ps_sysval_regs,
+        .sysval_regs_count = eff_sysval_regs,
         .defer_wave_alloc_dis = true,
         .evict_buf_mode = 1,
     );
     const auto ps_wave = SP_PS_WAVE_CNTL(
-        A7XX, .threadsize = ps_ts, .varyings = has_varyings || uses_ij_persp);
+        A7XX, .threadsize = ps_ts, .varyings = enable_varyings);
     const auto ps_cfg = A6XX_SP_PS_CONFIG(
         .bindless_tex = true,
         .bindless_samp = true,
@@ -1451,9 +1535,10 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .rt6 = sp_rt_mask(6), .rt7 = sp_rt_mask(7),
     );
     const auto sp_ps_out_cntl = A6XX_SP_PS_OUTPUT_CNTL(
+        .dual_color_in_enable = dual_src_blend,
         .depth_regid = fs_depth_regid,
         .sampmask_regid = fs_smask_regid,
-        .stencilref_regid = 0xFCu,
+        .stencilref_regid = stencilref_regid,
     );
     const auto sp_init_tex = A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(
         .count = 0u,
@@ -1463,15 +1548,27 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     );
     const auto sp_lb_limit = SP_LB_PARAM_LIMIT(A7XX, .primallocthreshold = 7u);
 
-    const auto prog0 = SP_REG_PROG_ID_0(A7XX, .faceregid = 0xFC, .sampleid = 0xFC, .samplemask = 0xFC, .centerrhw = 0xFC);
+    const auto prog0 = SP_REG_PROG_ID_0(
+        A7XX,
+        .faceregid = face_regid,
+        .sampleid = samp_id_regid,
+        .samplemask = smask_in_regid,
+        .centerrhw = ij_regid[3],
+    );
     const auto prog1 = SP_REG_PROG_ID_1(
         A7XX,
-        .ij_persp_pixel = pl.ps_ij_persp_pixel_regid,
-        .ij_linear_pixel = 0xFC,
-        .ij_persp_centroid = 0xFC,
-        .ij_linear_centroid = 0xFC,
+        .ij_persp_pixel = ij_regid[0],
+        .ij_linear_pixel = ij_regid[4],
+        .ij_persp_centroid = ij_regid[2],
+        .ij_linear_centroid = ij_regid[6],
     );
-    const auto prog2 = SP_REG_PROG_ID_2(A7XX, .ij_persp_sample = 0xFC, .ij_linear_sample = 0xFC, .xycoordregid = 0xFC, .zwcoordregid = 0xFC);
+    const auto prog2 = SP_REG_PROG_ID_2(
+        A7XX,
+        .ij_persp_sample = ij_regid[1],
+        .ij_linear_sample = ij_regid[5],
+        .xycoordregid = coord_xy_regid,
+        .zwcoordregid = coord_zw_regid,
+    );
     const auto prog3 = SP_REG_PROG_ID_3(A7XX, .linelengthregid = 0xFC, .foveationqualityregid = 0xFC);
 
     // ---- VPC & PC Linkage ----
@@ -1486,14 +1583,14 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     const auto vpc_ps = VPC_PS_CNTL(
         A7XX,
         .numnonposvar = pl.num_nonpos_var,
-        .primidloc = 255,
-        .varying = has_varyings || uses_ij_persp,
-        .viewidloc = 255,
+        .primidloc = primid_loc,
+        .varying = enable_varyings,
+        .viewidloc = viewid_loc,
     );
     const auto vpc_clip = VPC_VS_CLIP_CULL_CNTL(A7XX, .clip_mask = 0, .clip_dist_03_loc = 255, .clip_dist_47_loc = 255);
     const auto vpc_clip2 = VPC_VS_CLIP_CULL_CNTL_V2(A7XX, .clip_mask = 0, .clip_dist_03_loc = 255, .clip_dist_47_loc = 255);
-    const auto vpc_siv = VPC_VS_SIV_CNTL(A7XX, .layerloc = 255, .viewloc = 255, .shadingrateloc = 255);
-    const auto vpc_siv2 = VPC_VS_SIV_CNTL_V2(A7XX, .layerloc = 255, .viewloc = 255, .shadingrateloc = 255);
+    const auto vpc_siv = VPC_VS_SIV_CNTL(A7XX, .layerloc = layer_loc, .viewloc = viewport_loc, .shadingrateloc = 255);
+    const auto vpc_siv2 = VPC_VS_SIV_CNTL_V2(A7XX, .layerloc = layer_loc, .viewloc = viewport_loc, .shadingrateloc = 255);
     const auto vpc_rast = VPC_RAST_CNTL(A7XX, .mode = POLYMODE6_TRIANGLES);
     const auto vpc_ps_rast = VPC_PS_RAST_CNTL(A7XX, .mode = POLYMODE6_TRIANGLES);
     const auto vpc_stereo = VPC_STEREO_RENDERING_CNTL(A7XX, .disablemultipos = true, .views = 1);
@@ -1542,11 +1639,52 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .zero_gb_scale_z = true,
         .vp_clip_code_ignore = true,
     );
-    const auto gras_interp = GRAS_CL_INTERP_CNTL(A7XX, .ij_persp_pixel = uses_ij_persp || has_varyings);
-    const auto rb_interp = A6XX_RB_INTERP_CNTL(
-        .ij_persp_pixel = uses_ij_persp || has_varyings,
-        .interp_en = uses_ij_persp || has_varyings,
+
+    // A740 (a7xx_gen2) has `has_implicit_fragface_fragcoord_ij_linear = True` (freedreno_devices.py:820,
+    // tu_shader.cc:2426-2485): only IJ_PERSP_CENTER_RHW forces ij_linear_{pixel,sample}, NOT frag_face/fragcoord!
+    const bool need_size = valid_regid(ij_regid[3]) && !sample_shading;
+    const bool need_size_persamp = valid_regid(ij_regid[3]) && sample_shading;
+    const bool interp_ij_persp_pixel = link_ext ? valid_regid(ij_regid[0]) : (uses_ij_persp || has_varyings);
+    const auto gras_interp = GRAS_CL_INTERP_CNTL(
+        A7XX,
+        .ij_persp_pixel = interp_ij_persp_pixel,
+        .ij_persp_centroid = valid_regid(ij_regid[2]),
+        .ij_persp_sample = valid_regid(ij_regid[1]),
+        .ij_linear_pixel = valid_regid(ij_regid[4]) || need_size,
+        .ij_linear_centroid = valid_regid(ij_regid[6]),
+        .ij_linear_sample = valid_regid(ij_regid[5]) || need_size_persamp,
+        .coord_mask = fragcoord_compmask,
+        .faceness = frag_face,
+        .centerrhw = valid_regid(ij_regid[3]),
     );
+    const auto rb_interp = A6XX_RB_INTERP_CNTL(
+        .ij_persp_pixel = interp_ij_persp_pixel,
+        .ij_persp_centroid = valid_regid(ij_regid[2]),
+        .ij_persp_sample = valid_regid(ij_regid[1]),
+        .ij_linear_pixel = valid_regid(ij_regid[4]) || need_size,
+        .ij_linear_centroid = valid_regid(ij_regid[6]),
+        .ij_linear_sample = valid_regid(ij_regid[5]) || need_size_persamp,
+        .coord_mask = fragcoord_compmask,
+        .interp_en = enable_varyings,
+    );
+    const enum a6xx_fragcoord_sample_mode fc_mode =
+        sample_shading ? FRAGCOORD_SAMPLE : FRAGCOORD_CENTER;
+    const auto rb_ps_in = A6XX_RB_PS_INPUT_CNTL(
+        .samplemask = valid_regid(smask_in_regid),
+        .postdepthcoverage = post_depth_cov,
+        .faceness = frag_face,
+        .sampleid = valid_regid(samp_id_regid),
+        .fragcoordsamplemode = fc_mode,
+        .centerrhw = valid_regid(ij_regid[3]),
+        .foveation = false,
+    );
+    const auto rb_ps_sf = A6XX_RB_PS_SAMPLEFREQ_CNTL(.per_samp_mode = sample_shading);
+    const auto gras_lrz_ps_in = GRAS_LRZ_PS_INPUT_CNTL(
+        A7XX,
+        .sampleid = valid_regid(samp_id_regid),
+        .fragcoordsamplemode = fc_mode,
+    );
+    const auto gras_lrz_ps_sf = A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL(.per_samp_mode = sample_shading);
 
     const auto rb_blend = A6XX_RB_BLEND_CNTL(
         .blend_reads_dest = blend_mask,
@@ -1628,6 +1766,10 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         {gras_cl.reg, static_cast<uint32_t>(gras_cl.value)},
         {gras_interp.reg, static_cast<uint32_t>(gras_interp.value)},
         {rb_interp.reg, static_cast<uint32_t>(rb_interp.value)},
+        {rb_ps_in.reg, static_cast<uint32_t>(rb_ps_in.value)},
+        {rb_ps_sf.reg, static_cast<uint32_t>(rb_ps_sf.value)},
+        {gras_lrz_ps_in.reg, static_cast<uint32_t>(gras_lrz_ps_in.value)},
+        {gras_lrz_ps_sf.reg, static_cast<uint32_t>(gras_lrz_ps_sf.value)},
         {rb_blend.reg, static_cast<uint32_t>(rb_blend.value)},
     };
 
@@ -1673,30 +1815,61 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         }
     }
 
-    // Match golden 07_api_boundary__pid2909__sub1.txt:3154-3157 & tu_shader.cc:2491-2505 (#203.3):
-    // disable LM transfer for all varying components >= pl.num_nonpos_var (never 0 across all 128!).
-    for (uint32_t i = 0; i < 4; ++i) {
-        const uint32_t base_comp = i * 32u;
-        uint32_t enable_mask = 0u;
-        if (pl.num_nonpos_var > base_comp) {
-            const uint32_t rem = pl.num_nonpos_var - base_comp;
-            enable_mask = (rem >= 32u) ? 0xFFFFFFFFu : ((1u << rem) - 1u);
+    // Match golden 07_api_boundary__pid2909__sub1.txt:3154-3157 & tu_shader.cc:2491-2505 (#203.3, P0-1):
+    // Use exact inverted FS varmask when supplied in link_ext; otherwise disable >= pl.num_nonpos_var.
+    for (uint32_t i = 0; i < 4u; ++i) {
+        uint32_t disable_mask = 0xFFFFFFFFu;
+        if (link_ext && (link_ext->flags & NM_LINK_FLAG_HAS_VARMASK) != 0u) {
+            disable_mask = ~link_ext->varmask[i];
+        } else {
+            const uint32_t base_comp = i * 32u;
+            uint32_t enable_mask = 0u;
+            if (pl.num_nonpos_var > base_comp) {
+                const uint32_t rem = pl.num_nonpos_var - base_comp;
+                enable_mask = (rem >= 32u) ? 0xFFFFFFFFu : ((1u << rem) - 1u);
+            }
+            disable_mask = ~enable_mask;
         }
-        const uint32_t disable_mask = ~enable_mask;
         const auto lm_dis = VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(A7XX, i, .dword = disable_mask);
         bunch.push_back({lm_dis.reg, static_cast<uint32_t>(lm_dis.value)});
-        if (pl.vs_out_reg[i] != 0 || i == 0) {
-            const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = pl.vs_out_reg[i]);
+    }
+
+    // Full VS -> VPC linkage (tu_pipeline.cc:910-935, P0-1): emit up to 16 SP_VS_OUTPUT_REG & 8 SP_VS_VPC_DEST_REG
+    // so pipelines with >8 VS outputs never truncate trailing outputs (such as [[position]]).
+    if (link_ext) {
+        const uint32_t eff_vs_out_cnt = pl.vs_out_count ? pl.vs_out_count : 1u;
+        const uint32_t sp_out_cnt = link_ext->sp_out_reg_count
+            ? link_ext->sp_out_reg_count
+            : ((eff_vs_out_cnt + 1u) / 2u);
+        const uint32_t sp_vpc_cnt = link_ext->sp_vpc_dst_count
+            ? link_ext->sp_vpc_dst_count
+            : ((eff_vs_out_cnt + 3u) / 4u);
+        for (uint32_t i = 0; i < sp_out_cnt; ++i) {
+            const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = link_ext->vs_out_reg[i]);
             bunch.push_back({out_r.reg, static_cast<uint32_t>(out_r.value)});
         }
-        if (pl.vs_vpc_dst[i] != 0 || i == 0) {
-            const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = pl.vs_vpc_dst[i]);
+        for (uint32_t i = 0; i < sp_vpc_cnt; ++i) {
+            const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = link_ext->vs_vpc_dst[i]);
             bunch.push_back({dst_r.reg, static_cast<uint32_t>(dst_r.value)});
         }
+    } else {
+        for (uint32_t i = 0; i < 4u; ++i) {
+            if (pl.vs_out_reg[i] != 0 || i == 0) {
+                const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = pl.vs_out_reg[i]);
+                bunch.push_back({out_r.reg, static_cast<uint32_t>(out_r.value)});
+            }
+            if (pl.vs_vpc_dst[i] != 0 || i == 0) {
+                const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = pl.vs_vpc_dst[i]);
+                bunch.push_back({dst_r.reg, static_cast<uint32_t>(dst_r.value)});
+            }
+        }
     }
-    for (uint32_t i = 0; i < 8; ++i) {
-        const auto interp = VPC_VARYING_INTERP_MODE_MODE(A7XX, i, .dword = 0);
-        const auto repl = VPC_VARYING_REPLACE_MODE_MODE(A7XX, i, .dword = 0);
+
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const auto interp = VPC_VARYING_INTERP_MODE_MODE(
+            A7XX, i, .dword = link_ext ? link_ext->vpc_interp_mode[i] : 0u);
+        const auto repl = VPC_VARYING_REPLACE_MODE_MODE(
+            A7XX, i, .dword = link_ext ? link_ext->vpc_ps_repl_mode[i] : 0u);
         bunch.push_back({interp.reg, static_cast<uint32_t>(interp.value)});
         bunch.push_back({repl.reg, static_cast<uint32_t>(repl.value)});
     }

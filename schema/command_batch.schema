@@ -391,6 +391,33 @@
         {"name": "mrts", "type": "[NmRenderPipelineMrtState; 8]", "offset": 16}
       ]
     },
+    "NmRenderPipelineLinkageExtPayload": {
+      "size": 264,
+      "align": 4,
+      "fields": [
+        {"name": "flags", "type": "u32", "offset": 0},
+        {"name": "sp_out_reg_count", "type": "u32", "offset": 4},
+        {"name": "sp_vpc_dst_count", "type": "u32", "offset": 8},
+        {"name": "layer_loc", "type": "u32", "offset": 12},
+        {"name": "viewport_loc", "type": "u32", "offset": 16},
+        {"name": "primid_loc", "type": "u32", "offset": 20},
+        {"name": "viewid_loc", "type": "u32", "offset": 24},
+        {"name": "fs_fragcoord_compmask", "type": "u32", "offset": 28},
+        {"name": "fs_face_regid", "type": "u32", "offset": 32},
+        {"name": "fs_sample_id_regid", "type": "u32", "offset": 36},
+        {"name": "fs_sample_mask_in_regid", "type": "u32", "offset": 40},
+        {"name": "fs_coord_xy_regid", "type": "u32", "offset": 44},
+        {"name": "fs_coord_zw_regid", "type": "u32", "offset": 48},
+        {"name": "fs_stencilref_regid", "type": "u32", "offset": 52},
+        {"name": "fs_ij_regid", "type": "[u32; 7]", "offset": 56},
+        {"name": "reserved", "type": "u32", "offset": 84},
+        {"name": "vs_out_reg", "type": "[u32; 16]", "offset": 88},
+        {"name": "vs_vpc_dst", "type": "[u32; 8]", "offset": 152},
+        {"name": "vpc_interp_mode", "type": "[u32; 8]", "offset": 184},
+        {"name": "vpc_ps_repl_mode", "type": "[u32; 8]", "offset": 216},
+        {"name": "varmask", "type": "[u32; 4]", "offset": 248}
+      ]
+    },
     "NmMipmapGenPayload": {
       "size": 48,
       "align": 8,

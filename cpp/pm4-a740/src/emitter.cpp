@@ -357,19 +357,29 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 std::memcpy(&rp_pl, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(rp_pl));
                 NmRenderPipelineMrtExtPayload mrt_ext{};
                 const NmRenderPipelineMrtExtPayload *mrt_ext_ptr = nullptr;
+                NmRenderPipelineLinkageExtPayload link_ext{};
+                const NmRenderPipelineLinkageExtPayload *link_ext_ptr = nullptr;
                 if (c.payload_bytes >= sizeof(NmRenderPipelinePayload) + sizeof(NmRenderPipelineMrtExtPayload)) {
                     std::memcpy(&mrt_ext,
                                 batch_bytes + hdr.payload_offset + c.payload_offset + sizeof(NmRenderPipelinePayload),
                                 sizeof(mrt_ext));
                     mrt_ext_ptr = &mrt_ext;
                 }
+                if (c.payload_bytes >= sizeof(NmRenderPipelinePayload) + sizeof(NmRenderPipelineMrtExtPayload) +
+                                           sizeof(NmRenderPipelineLinkageExtPayload)) {
+                    std::memcpy(&link_ext,
+                                batch_bytes + hdr.payload_offset + c.payload_offset + sizeof(NmRenderPipelinePayload) +
+                                    sizeof(NmRenderPipelineMrtExtPayload),
+                                sizeof(link_ext));
+                    link_ext_ptr = &link_ext;
+                }
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(296, n_bo + 2, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(360, n_bo + 2, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                rs = emit_render_pipeline_state(dst_writer, rp_pl, mrt_ext_ptr);
+                rs = emit_render_pipeline_state(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr);
                 if (rs != NM_EMIT_OK) return rs;
                 pipe_bound = true;
                 cull_mode_state = rp_pl.cull_mode;

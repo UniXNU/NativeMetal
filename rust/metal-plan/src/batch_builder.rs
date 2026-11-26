@@ -7,9 +7,10 @@ use native_metal_schema::{
     batch_flags, command_flags, serialize_command_batch, stage_mask, BackendKind, CommandOpcode,
     EmitStatus, ImageLayout, IndexType, LoadAction, NmBufferTextureCopyPayload, NmCommandRecord,
     NmFenceDependency, NmFenceToken, NmFsPrefetchPayload, NmMipmapGenPayload, NmRelocEntry,
-    NmRenderPassAttachmentDesc, NmRenderPassBeginPayload, NmRenderPipelineMrtExtPayload,
-    NmResourceDescriptor, NmResourceToken, NmVertexAttributeDesc, NmVertexBufferBinding,
-    NmVertexInputPayload, PixelFormat, PrimitiveType, RenderMode, StoreAction,
+    NmRenderPassAttachmentDesc, NmRenderPassBeginPayload, NmRenderPipelineLinkageExtPayload,
+    NmRenderPipelineMrtExtPayload, NmResourceDescriptor, NmResourceToken, NmVertexAttributeDesc,
+    NmVertexBufferBinding, NmVertexInputPayload, PixelFormat, PrimitiveType, RenderMode,
+    StoreAction,
 };
 
 use crate::layout::{
@@ -110,6 +111,7 @@ enum PlannedOp {
     BindRenderPipeline {
         pso: RenderPipelineState,
         mrt_ext: Option<RenderPipelineMrtExt>,
+        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
     },
     SetViewportScissor {
         viewport: ViewportRect,
@@ -413,7 +415,7 @@ impl CommandPlan {
     }
 
     pub fn bind_render_pipeline(&mut self, pso: RenderPipelineState) -> Result<(), PlanError> {
-        self.bind_render_pipeline_mrt(pso, None)
+        self.bind_render_pipeline_full(pso, None, None)
     }
 
     /// Phase 3 Layer 7: Bind render pipeline with optional Multi-MRT (`1..8`) attachment/blend state.
@@ -422,12 +424,27 @@ impl CommandPlan {
         pso: RenderPipelineState,
         mrt_ext: Option<RenderPipelineMrtExt>,
     ) -> Result<(), PlanError> {
+        self.bind_render_pipeline_full(pso, mrt_ext, None)
+    }
+
+    /// P0-1 Full 3D Linkage & FS Sysvals: Bind render pipeline with optional Multi-MRT (`1..8`)
+    /// and full 32-output VS->VPC->FS linkage + A740 FS sysval register state.
+    pub fn bind_render_pipeline_full(
+        &mut self,
+        pso: RenderPipelineState,
+        mrt_ext: Option<RenderPipelineMrtExt>,
+        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
         self.explicit_leases.add(pso.vs_shader, ACCESS_EXEC);
         self.explicit_leases.add(pso.fs_shader, ACCESS_EXEC);
-        self.ops.push(PlannedOp::BindRenderPipeline { pso, mrt_ext });
+        self.ops.push(PlannedOp::BindRenderPipeline {
+            pso,
+            mrt_ext,
+            linkage_ext,
+        });
         Ok(())
     }
 
@@ -1669,7 +1686,7 @@ impl CommandPlan {
                     cur_pass_id = 0;
                     cur_pass_unsplittable = false;
                 }
-                PlannedOp::BindRenderPipeline { pso, mrt_ext } => {
+                PlannedOp::BindRenderPipeline { pso, mrt_ext, linkage_ext } => {
                     let vs_idx = ensure_res(pso.vs_shader, &mut resources, &mut res_index_by_id)?;
                     let fs_idx = ensure_res(pso.fs_shader, &mut resources, &mut res_index_by_id)?;
                     let vs_desc = resources[vs_idx as usize];
@@ -1692,8 +1709,37 @@ impl CommandPlan {
                     };
                     payload.extend_from_slice(raw);
                     let mut pay_len = raw.len() as u32;
-                    if let Some(ext) = mrt_ext {
-                        let ext_pl = ext.to_payload();
+                    if mrt_ext.is_some() || linkage_ext.is_some() {
+                        let ext_pl = if let Some(ext) = mrt_ext {
+                            ext.to_payload()
+                        } else {
+                            let mut mrts = [native_metal_schema::NmRenderPipelineMrtState::default(); 8];
+                            for m in &mut mrts {
+                                m.ps_output_regid = 0xFC;
+                            }
+                            let mrt_count = if pso.mrt0_format != 0 { 1 } else { 0 };
+                            mrts[0] = native_metal_schema::NmRenderPipelineMrtState {
+                                pixel_format: pso.mrt0_format,
+                                color_write_mask: (pso.color_write_mask & 0xF) as u8,
+                                blend_enable: u8::from(pso.blend_enable),
+                                src_rgb_factor: pso.src_rgb_factor as u8,
+                                dst_rgb_factor: pso.dst_rgb_factor as u8,
+                                rgb_blend_op: pso.rgb_blend_op as u8,
+                                src_alpha_factor: pso.src_alpha_factor as u8,
+                                dst_alpha_factor: pso.dst_alpha_factor as u8,
+                                alpha_blend_op: pso.alpha_blend_op as u8,
+                                ps_output_regid: (pso.ps_output_regid & 0xFF) as u8,
+                                ps_output_half: u8::from((pso.fs_flags & (1 << 2)) != 0),
+                                reserved: 0,
+                            };
+                            NmRenderPipelineMrtExtPayload {
+                                mrt_count,
+                                fs_depth_regid: 0xFC,
+                                fs_smask_regid: 0xFC,
+                                flags: 0,
+                                mrts,
+                            }
+                        };
                         let ext_raw = unsafe {
                             core::slice::from_raw_parts(
                                 (&ext_pl as *const NmRenderPipelineMrtExtPayload).cast::<u8>(),
@@ -1702,6 +1748,16 @@ impl CommandPlan {
                         };
                         payload.extend_from_slice(ext_raw);
                         pay_len += ext_raw.len() as u32;
+                    }
+                    if let Some(link_pl) = linkage_ext {
+                        let link_raw = unsafe {
+                            core::slice::from_raw_parts(
+                                (&link_pl as *const NmRenderPipelineLinkageExtPayload).cast::<u8>(),
+                                core::mem::size_of::<NmRenderPipelineLinkageExtPayload>(),
+                            )
+                        };
+                        payload.extend_from_slice(link_raw);
+                        pay_len += link_raw.len() as u32;
                     }
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
@@ -3964,7 +4020,7 @@ fn estimate_fused_gmem_ib_budget(
     let mut account_op = |op: &PlannedOp| {
         match op {
             PlannedOp::BindRenderPipeline { pso, .. } => {
-                body_words = body_words.saturating_add(296);
+                body_words = body_words.saturating_add(360);
                 bos.insert(pso.vs_shader.id);
                 bos.insert(pso.fs_shader.id);
                 relocs = relocs.saturating_add(2);

@@ -202,7 +202,8 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     uint32_t resolve_mask);
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
-                                        const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr);
+                                        const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+                                        const NmRenderPipelineLinkageExtPayload *link_ext = nullptr);
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                            uint32_t count);

@@ -189,6 +189,17 @@ pub mod depth_bias_flags {
     pub const FRONT_CW: u32 = 1 << 5;
 }
 
+/// Flag bits for `NmRenderPipelineLinkageExtPayload.flags` (P0-1 full 3D linkage & FS sysvals).
+pub mod linkage_flags {
+    pub const HAS_VARMASK: u32 = 1 << 0;
+    pub const FRAG_FACE: u32 = 1 << 1;
+    pub const SAMPLE_SHADING: u32 = 1 << 2;
+    pub const POST_DEPTH_COVERAGE: u32 = 1 << 3;
+    pub const NEED_PIXLOD: u32 = 1 << 4;
+    pub const NEED_FULL_QUAD: u32 = 1 << 5;
+    pub const DUAL_SRC_BLEND: u32 = 1 << 6;
+}
+
 pub mod ib_segment_flags {
     pub const REQUIRES_STATE_RESTORE: u32 = 1 << 0;
     pub const HAS_PRE_BARRIER: u32 = 1 << 1;
@@ -479,6 +490,60 @@ pub struct NmRenderPipelineMrtExtPayload {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NmRenderPipelineLinkageExtPayload {
+    pub flags: u32,
+    pub sp_out_reg_count: u32,
+    pub sp_vpc_dst_count: u32,
+    pub layer_loc: u32,
+    pub viewport_loc: u32,
+    pub primid_loc: u32,
+    pub viewid_loc: u32,
+    pub fs_fragcoord_compmask: u32,
+    pub fs_face_regid: u32,
+    pub fs_sample_id_regid: u32,
+    pub fs_sample_mask_in_regid: u32,
+    pub fs_coord_xy_regid: u32,
+    pub fs_coord_zw_regid: u32,
+    pub fs_stencilref_regid: u32,
+    pub fs_ij_regid: [u32; 7],
+    pub reserved: u32,
+    pub vs_out_reg: [u32; 16],
+    pub vs_vpc_dst: [u32; 8],
+    pub vpc_interp_mode: [u32; 8],
+    pub vpc_ps_repl_mode: [u32; 8],
+    pub varmask: [u32; 4],
+}
+
+impl Default for NmRenderPipelineLinkageExtPayload {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            sp_out_reg_count: 0,
+            sp_vpc_dst_count: 0,
+            layer_loc: 0xFF,
+            viewport_loc: 0xFF,
+            primid_loc: 0xFF,
+            viewid_loc: 0xFF,
+            fs_fragcoord_compmask: 0,
+            fs_face_regid: 0xFC,
+            fs_sample_id_regid: 0xFC,
+            fs_sample_mask_in_regid: 0xFC,
+            fs_coord_xy_regid: 0xFC,
+            fs_coord_zw_regid: 0xFC,
+            fs_stencilref_regid: 0xFC,
+            fs_ij_regid: [0xFC; 7],
+            reserved: 0,
+            vs_out_reg: [0; 16],
+            vs_vpc_dst: [0; 8],
+            vpc_interp_mode: [0; 8],
+            vpc_ps_repl_mode: [0; 8],
+            varmask: [0; 4],
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NmMipmapGenPayload {
     pub base_va: u64,
@@ -587,6 +652,16 @@ const _: () = {
     assert!(size_of::<NmFsPrefetchPayload>() == 80 && align_of::<NmFsPrefetchPayload>() == 4);
     assert!(size_of::<NmRenderPipelineMrtState>() == 16 && align_of::<NmRenderPipelineMrtState>() == 4);
     assert!(size_of::<NmRenderPipelineMrtExtPayload>() == 144 && align_of::<NmRenderPipelineMrtExtPayload>() == 4);
+    assert!(
+        size_of::<NmRenderPipelineLinkageExtPayload>() == 264
+            && align_of::<NmRenderPipelineLinkageExtPayload>() == 4
+    );
+    assert!(offset_of!(NmRenderPipelineLinkageExtPayload, fs_ij_regid) == 56);
+    assert!(offset_of!(NmRenderPipelineLinkageExtPayload, vs_out_reg) == 88);
+    assert!(offset_of!(NmRenderPipelineLinkageExtPayload, vs_vpc_dst) == 152);
+    assert!(offset_of!(NmRenderPipelineLinkageExtPayload, vpc_interp_mode) == 184);
+    assert!(offset_of!(NmRenderPipelineLinkageExtPayload, vpc_ps_repl_mode) == 216);
+    assert!(offset_of!(NmRenderPipelineLinkageExtPayload, varmask) == 248);
     assert!(size_of::<NmMipmapGenPayload>() == 48 && align_of::<NmMipmapGenPayload>() == 8);
     assert!(size_of::<NmBufferTextureCopyPayload>() == 64 && align_of::<NmBufferTextureCopyPayload>() == 8);
 };

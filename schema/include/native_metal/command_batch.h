@@ -424,6 +424,15 @@ typedef struct NmRenderPipelineMrtState {
     uint32_t reserved;
 } NmRenderPipelineMrtState;
 
+/* NmRenderPipelineLinkageExtPayload.flags bits (P0-1 full 3D linkage & FS sysvals). */
+#define NM_LINK_FLAG_HAS_VARMASK         (1u << 0)
+#define NM_LINK_FLAG_FRAG_FACE           (1u << 1)
+#define NM_LINK_FLAG_SAMPLE_SHADING      (1u << 2)
+#define NM_LINK_FLAG_POST_DEPTH_COVERAGE (1u << 3)
+#define NM_LINK_FLAG_NEED_PIXLOD         (1u << 4)
+#define NM_LINK_FLAG_NEED_FULL_QUAD      (1u << 5)
+#define NM_LINK_FLAG_DUAL_SRC_BLEND      (1u << 6)
+
 typedef struct NmRenderPipelineMrtExtPayload {
     uint32_t mrt_count;
     uint32_t fs_depth_regid;
@@ -431,6 +440,34 @@ typedef struct NmRenderPipelineMrtExtPayload {
     uint32_t flags;
     NmRenderPipelineMrtState mrts[8];
 } NmRenderPipelineMrtExtPayload;
+
+/* Optional trailing Full 3D Linkage & FS Sysval extension payload appended after
+ * NmRenderPipelineMrtExtPayload in NM_CMD_BIND_RENDER_PIPELINE (192 + 144 + 264 = 600B).
+ * Covers all 16 SP_VS_OUTPUT_REG / 8 SP_VS_VPC_DEST_REG (up to 32 VS outputs), VPC interp/replace
+ * modes, exact varmask, SIV locs, and all A740 FS sysval / barycentric registers. */
+typedef struct NmRenderPipelineLinkageExtPayload {
+    uint32_t flags;
+    uint32_t sp_out_reg_count;
+    uint32_t sp_vpc_dst_count;
+    uint32_t layer_loc;
+    uint32_t viewport_loc;
+    uint32_t primid_loc;
+    uint32_t viewid_loc;
+    uint32_t fs_fragcoord_compmask;
+    uint32_t fs_face_regid;
+    uint32_t fs_sample_id_regid;
+    uint32_t fs_sample_mask_in_regid;
+    uint32_t fs_coord_xy_regid;
+    uint32_t fs_coord_zw_regid;
+    uint32_t fs_stencilref_regid;
+    uint32_t fs_ij_regid[7];
+    uint32_t reserved;
+    uint32_t vs_out_reg[16];
+    uint32_t vs_vpc_dst[8];
+    uint32_t vpc_interp_mode[8];
+    uint32_t vpc_ps_repl_mode[8];
+    uint32_t varmask[4];
+} NmRenderPipelineLinkageExtPayload;
 
 /* Phase 3 Layer 6: Hardware A2D linear mipmap generation payload for NM_CMD_BLIT_GENERATE_MIPMAPS. */
 typedef struct NmMipmapGenPayload {
@@ -479,6 +516,13 @@ NM_STATIC_ASSERT(sizeof(NmFsPrefetchCmd) == 16, "NmFsPrefetchCmd must be 16 byte
 NM_STATIC_ASSERT(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload must be 80 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPipelineMrtState) == 16, "NmRenderPipelineMrtState must be 16 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPipelineMrtExtPayload) == 144, "NmRenderPipelineMrtExtPayload must be 144 bytes");
+NM_STATIC_ASSERT(sizeof(NmRenderPipelineLinkageExtPayload) == 264, "NmRenderPipelineLinkageExtPayload must be 264 bytes");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, fs_ij_regid) == 56, "link.fs_ij_regid");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, vs_out_reg) == 88, "link.vs_out_reg");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, vs_vpc_dst) == 152, "link.vs_vpc_dst");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, vpc_interp_mode) == 184, "link.vpc_interp_mode");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, vpc_ps_repl_mode) == 216, "link.vpc_ps_repl_mode");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, varmask) == 248, "link.varmask");
 NM_STATIC_ASSERT(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload must be 48 bytes");
 NM_STATIC_ASSERT(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload must be 64 bytes");
 

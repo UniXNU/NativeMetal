@@ -79,6 +79,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         rd_layer67 = td_path / "layer6_7.rd"
         rd_layer8a = td_path / "layer8a.rd"
         rd_fusion = td_path / "phase5a_fusion.rd"
+        rd_p01 = td_path / "p0_1_linkage_sysvals.rd"
 
         cmd = [
             "g++",
@@ -104,7 +105,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         ]
         subprocess.run(cmd, check=True)
         subprocess.run(
-            [str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc), str(rd_msaa_vp16), str(rd_layer67), str(rd_layer8a), str(rd_fusion)],
+            [str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc), str(rd_msaa_vp16), str(rd_layer67), str(rd_layer8a), str(rd_fusion), str(rd_p01)],
             check=True,
         )
 
@@ -549,7 +550,68 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         assert out_fus.count("TYPE = BLIT_EVENT_STORE") >= 2, f"Expected color+depth stores in fused GMEM pass:\n{out_fus}"
         assert out_fus.count("opcode: CP_DRAW_INDX_OFFSET") == 2, f"Expected both P1 & P2 draws in fused tile body:\n{out_fus}"
 
-        # Global A740 hardware invariants across ALL 9 .rd files (#225.1, #228.1, #228.2, #240.3, #240.4):
+        # Cross-check P0-1 Full 32-output VS->VPC->FS Linkage + A740 FS Sysvals .rd with cffdump!
+        p_p01 = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(rd_p01)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_p01 = p_p01.stdout + p_p01.stderr
+        assert "could not find" not in out_p01.lower(), f"cffdump missing BO in p0_1_linkage_sysvals.rd:\n{out_p01}"
+        required_p01 = [
+            "SP_VS_OUTPUT[0x5].REG",       # Output #10 & #11 (>8 VS outputs never truncated!)
+            "SP_VS_VPC_DEST[0x2].REG",     # VPC destinations #8..#11 (pos_loc=44!)
+            "OUTLOC3 = 44",
+            "VPC_VARYING_INTERP_MODE[0].MODE: 0x55555555",
+            "VPC_VARYING_REPLACE_MODE[0].MODE: 0x18",
+            "VPC_VARYING_LM_TRANSFER_CNTL[0].DISABLE: 0xffffffcc",
+            "VPC_VARYING_LM_TRANSFER_CNTL[0x1].DISABLE: 0xfffffff0",
+            "LAYERLOC = 48",
+            "VIEWLOC = 49",
+            "PRIMIDLOC = 50",
+            "VIEWIDLOC = 51",
+            "SYSVAL_REGS_COUNT = 14",
+            "SYSVAL_REGS_COUNT = 5",
+            "SP_REG_PROG_ID_0",
+            "FACEREGID = r2.x",
+            "SAMPLEID = r2.y",
+            "SAMPLEMASK = r2.z",
+            "CENTERRHW = r3.z",
+            "SP_REG_PROG_ID_1",
+            "IJ_PERSP_PIXEL = r0.x",
+            "IJ_LINEAR_PIXEL = r4.x",
+            "SP_REG_PROG_ID_2",
+            "IJ_PERSP_SAMPLE = r3.x",
+            "XYCOORDREGID = r1.x",
+            "ZWCOORDREGID = r1.z",
+            "COORD_MASK = 0xf",
+            "FACENESS",
+            "CENTERRHW",
+            "RB_PS_INPUT_CNTL",
+            "FRAGCOORD_SAMPLE",
+            "RB_PS_SAMPLEFREQ_CNTL: { PER_SAMP_MODE }",
+            "GRAS_LRZ_PS_INPUT_CNTL",
+            "GRAS_LRZ_PS_SAMPLEFREQ_CNTL: { PER_SAMP_MODE }",
+            "PIXLODENABLE",
+            "LODPIXMASK",
+            "DUAL_COLOR_IN_ENABLE",
+            "STENCILREF_REGID = r5.x",
+            "COORD_MASK = 0x3",
+        ]
+        for token in required_p01:
+            if token not in out_p01:
+                raise SystemExit(
+                    f"cffdump p0_1_linkage_sysvals.rd missing expected A740 P0-1 token '{token}':\n{out_p01}"
+                )
+        # Verify Pipeline 2 (A740 has_implicit_fragface_fragcoord_ij_linear=True):
+        # GRAS_CL_INTERP_CNTL & RB_INTERP_CNTL with COORD_MASK = 0x3 MUST NOT force IJ_LINEAR_PIXEL!
+        p2_interp_lines = [l for l in out_p01.splitlines() if "COORD_MASK = 0x3" in l]
+        assert len(p2_interp_lines) >= 2, f"Expected >=2 COORD_MASK=0x3 interp lines, got:\n{p2_interp_lines}"
+        for line in p2_interp_lines:
+            assert "IJ_LINEAR_PIXEL" not in line, f"A740 implicit ij_linear violated: {line}"
+
+        # Global A740 hardware invariants across ALL 10 .rd files (#225.1, #228.1, #228.2, #240.3, #240.4):
         for rd_name, rd_out in [
             ("full.rd", out_full),
             ("split.rd", out_split),
@@ -560,6 +622,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             ("layer6_7.rd", out_l67),
             ("layer8a.rd", out_l8a),
             ("phase5a_fusion.rd", out_fus),
+            ("p0_1_linkage_sysvals.rd", out_p01),
         ]:
             for line in rd_out.splitlines():
                 if "TILE6_3" in line and "COLOR_SWAP = WXYZ" in line:
@@ -587,7 +650,8 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             f"msaa4x_vp16.rd: {len(required_msaa)}/{len(required_msaa)} A740 MSAA4x+Resolve+16VP tokens; "
             f"layer6_7.rd: {len(required_l67)}/{len(required_l67)} A740 Layer6+7 tokens; "
             f"layer8a.rd: {len(required_l8a)}/{len(required_l8a)} A740 Layer8A+#237+#240 tokens; "
-            f"phase5a_fusion.rd: 1 fused GMEM pass, 0 BLIT_EVENT_LOAD, 2 draws)"
+            f"phase5a_fusion.rd: 1 fused GMEM pass, 0 BLIT_EVENT_LOAD, 2 draws; "
+            f"p0_1_linkage_sysvals.rd: {len(required_p01)}/{len(required_p01)} A740 P0-1 tokens)"
         )
 
 

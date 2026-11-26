@@ -121,7 +121,7 @@ pub mod iokit {
 
     enum TransportChannel {
         Tunnel { selector: u32 },
-        Mailbox { base: *mut u32, seq: u32 },
+        Mailbox { base: *mut u32, seq: u32, poisoned: bool },
     }
 
     pub struct IoKitAdrenoTransport {
@@ -235,7 +235,11 @@ pub mod iokit {
                 if magic == NATIVE_ADRENO_MAILBOX_MAGIC {
                     return Ok(Self {
                         connect,
-                        channel: TransportChannel::Mailbox { base, seq: 0 },
+                        channel: TransportChannel::Mailbox {
+                            base,
+                            seq: 0,
+                            poisoned: false,
+                        },
                     });
                 }
                 unsafe {
@@ -277,10 +281,20 @@ pub mod iokit {
         fn call_mailbox(
             base: *mut u32,
             seq_slot: &mut u32,
+            poisoned: &mut bool,
             abi_method: u32,
             input: &[u8],
             output: &mut [u8],
         ) -> Result<usize, XnuAdrenoError> {
+            // P1-2: Once a mailbox RPC times out, nativeAdrenoMailboxPoller may still complete
+            // the stale request asynchronously and overwrite the shared page. Poison the channel
+            // permanently so subsequent RPCs never read torn or mismatched replies.
+            if *poisoned {
+                return Err(XnuAdrenoError::IoKitError {
+                    method: abi_method,
+                    status: -2,
+                });
+            }
             if input.len() > NATIVE_ADRENO_MAILBOX_MAX_BYTES
                 || output.len() > NATIVE_ADRENO_MAILBOX_MAX_BYTES
             {
@@ -312,6 +326,7 @@ pub mod iokit {
                     std::thread::sleep(Duration::from_micros(500));
                 }
                 if !done {
+                    *poisoned = true;
                     return Err(XnuAdrenoError::IoKitError {
                         method: abi_method,
                         status: -2,
@@ -365,8 +380,8 @@ pub mod iokit {
             output: &mut [u8],
         ) -> Result<usize, XnuAdrenoError> {
             match &mut self.channel {
-                TransportChannel::Mailbox { base, seq, .. } => {
-                    Self::call_mailbox(*base, seq, abi_method, input, output)
+                TransportChannel::Mailbox { base, seq, poisoned } => {
+                    Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
                 }
                 TransportChannel::Tunnel { selector } => {
                     let mut buf = Vec::with_capacity(8 + input.len());

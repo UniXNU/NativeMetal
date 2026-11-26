@@ -342,11 +342,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
         }
         let free_req = NativeAdrenoAbiBoFree { handle };
-        let _ = self
+        let free_res = self
             .transport
             .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut []);
-        if let Some((va, sz)) = iova_range {
-            self.iova_alloc.free(va, sz);
+        // P1-2: Only recycle IOVA after kernel BO_FREE succeeds; otherwise quarantine IOVA so the
+        // SMMU mapping can never alias a newly allocated BO.
+        if free_res.is_ok() {
+            if let Some((va, sz)) = iova_range {
+                self.iova_alloc.free(va, sz);
+            }
         }
     }
 
@@ -473,8 +477,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let free_res = self
             .transport
             .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut []);
-        self.iova_alloc.free(bo.iova, bo.size_bytes);
+        // P1-2: Check BO_FREE result BEFORE recycling IOVA so a failed kernel free quarantines the
+        // VA range instead of aliasing a live SMMU page-table entry.
         free_res?;
+        self.iova_alloc.free(bo.iova, bo.size_bytes);
         Ok(())
     }
 
@@ -1244,5 +1250,45 @@ mod tests {
         assert_eq!(backend.transport().live_cpu_token_count(), 0);
         assert_eq!(backend.free_iova_bytes(), 64 * 1024);
         assert_eq!(backend.iova_alloc.free_interval_count(), 1);
+    }
+
+    #[test]
+    fn p1_2_quarantines_iova_when_bo_free_fails() {
+        let mut transport = MockXnuTransport::default();
+        transport.va_size_override = Some(64 * 1024);
+        let mut backend = XnuAdrenoBackend::new(transport, 1).unwrap();
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 4096,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let a = backend.allocate_or_import(&req).unwrap();
+        let free_after_alloc = backend.free_iova_bytes();
+        assert_eq!(free_after_alloc, 60 * 1024);
+
+        // Simulate kernel BO_FREE failure: IOVA MUST remain quarantined (never recycled)!
+        backend.transport_mut().fail_method = Some(method::BO_FREE);
+        assert!(backend.free_bo(a.token).is_err());
+        assert_eq!(backend.free_iova_bytes(), free_after_alloc);
+
+        // Next allocation MUST receive a non-overlapping IOVA, never aliasing `a.gpu_addr.va`!
+        backend.transport_mut().fail_method = None;
+        let b = backend.allocate_or_import(&req).unwrap();
+        assert_ne!(b.gpu_addr.va, a.gpu_addr.va);
+        assert_eq!(backend.free_iova_bytes(), 56 * 1024);
+        backend.free_bo(b.token).unwrap();
+        assert_eq!(backend.free_iova_bytes(), 60 * 1024);
     }
 }
