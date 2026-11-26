@@ -3714,4 +3714,513 @@ mod tests {
         bad_vbo.end_render_pass().unwrap();
         assert!(bad_vbo.freeze_to_batch(&reg, &mut cache, 4).is_err());
     }
+
+    #[test]
+    fn phase5_o1_hazard_tracker_oracle_equivalence_and_10k_stress() {
+        use std::time::Instant;
+
+        // Reference brute-force oracle matching the original linear-scan HazardTracker semantics.
+        struct OracleHazardTracker {
+            history: Vec<(NmResourceToken, u32, u32)>,
+        }
+        impl OracleHazardTracker {
+            fn new() -> Self {
+                Self { history: Vec::new() }
+            }
+            fn clear(&mut self) {
+                self.history.clear();
+            }
+            fn record_access(
+                &mut self,
+                reg: &ResourceRegistry,
+                token: NmResourceToken,
+                stage_mask: u32,
+                access_mask: u32,
+            ) -> Option<BarrierRequirement> {
+                let mut src_stages = 0u32;
+                let mut flush_gpu_writes = false;
+                let mut invalidate_gpu_reads = false;
+                let cur_writes = (access_mask & ACCESS_WRITE) != 0;
+                let cur_reads = (access_mask & (ACCESS_READ | ACCESS_EXEC)) != 0;
+                for &(prev_tok, prev_stg, prev_acc) in &self.history {
+                    if !reg.resources_alias(prev_tok, token) {
+                        continue;
+                    }
+                    let prev_writes = (prev_acc & ACCESS_WRITE) != 0;
+                    let prev_reads = (prev_acc & (ACCESS_READ | ACCESS_EXEC)) != 0;
+                    if (prev_writes && (cur_reads || cur_writes)) || (prev_reads && cur_writes) {
+                        src_stages |= prev_stg;
+                        if prev_writes {
+                            flush_gpu_writes = true;
+                        }
+                        if cur_reads || (prev_writes && cur_writes) {
+                            invalidate_gpu_reads = true;
+                        }
+                    }
+                }
+                let barrier = if src_stages != 0 {
+                    // Only retire prior accesses that were actually synchronized by this barrier
+                    // (pure reads on cur_reads-only RAW barriers remain unsynchronized!).
+                    self.history.retain_mut(|&mut (pt, _, ref mut pa)| {
+                        if !reg.resources_alias(pt, token) {
+                            return true;
+                        }
+                        if cur_writes {
+                            false
+                        } else {
+                            *pa &= !ACCESS_WRITE;
+                            (*pa & (ACCESS_READ | ACCESS_EXEC)) != 0
+                        }
+                    });
+                    Some(BarrierRequirement {
+                        src_stages,
+                        dst_stages: stage_mask,
+                        flush_gpu_writes,
+                        invalidate_gpu_reads,
+                    })
+                } else {
+                    None
+                };
+                self.history.push((token, stage_mask, access_mask));
+                barrier
+            }
+        }
+
+        let mut reg = ResourceRegistry::new(88, MemoryLimits::default());
+        // 1. Standalone texture + 3-level view-of-view chain + sibling view.
+        let standalone = reg
+            .register_resource(
+                make_buffer_desc(100, ADRENO740_VA_START + 0x1000_0000, 65536, 88, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let view1 = reg
+            .register_resource(
+                make_buffer_desc(101, ADRENO740_VA_START + 0x1000_0000, 32768, 88, CoherencyMode::OwnedCoherent),
+                Some(standalone),
+                None,
+            )
+            .unwrap();
+        let view2 = reg
+            .register_resource(
+                make_buffer_desc(102, ADRENO740_VA_START + 0x1000_0000, 16384, 88, CoherencyMode::OwnedCoherent),
+                Some(view1),
+                None,
+            )
+            .unwrap();
+        let sibling_view = reg
+            .register_resource(
+                make_buffer_desc(103, ADRENO740_VA_START + 0x1000_4000, 16384, 88, CoherencyMode::OwnedCoherent),
+                Some(standalone),
+                None,
+            )
+            .unwrap();
+        let unrelated = reg
+            .register_resource(
+                make_buffer_desc(104, ADRENO740_VA_START + 0x1010_0000, 65536, 88, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // 2. Heap + overlapping/partial/disjoint sub-resources + view of heap sub-resource.
+        let mut heap_desc = make_buffer_desc(
+            200,
+            ADRENO740_VA_START + 0x2000_0000,
+            256 * 1024,
+            88,
+            CoherencyMode::OwnedCoherent,
+        );
+        heap_desc.token.kind = ResourceKind::Heap as u16;
+        let heap = reg.register_resource(heap_desc, None, None).unwrap();
+
+        let h_a = reg
+            .create_heap_subresource(
+                heap,
+                NmResourceToken { id: 201, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                0,
+                8192,
+                4096,
+                ImageLayout::Linear,
+                0,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+        let h_overlap = reg
+            .create_heap_subresource(
+                heap,
+                NmResourceToken { id: 202, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                4096,
+                8192,
+                4096,
+                ImageLayout::Linear,
+                0,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+        let h_disjoint = reg
+            .create_heap_subresource(
+                heap,
+                NmResourceToken { id: 203, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                16384,
+                8192,
+                4096,
+                ImageLayout::Linear,
+                0,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+        let h_view = reg
+            .register_resource(
+                make_buffer_desc(204, ADRENO740_VA_START + 0x2000_0000, 4096, 88, CoherencyMode::OwnedCoherent),
+                Some(h_a),
+                None,
+            )
+            .unwrap();
+
+        // Verify alias matrix.
+        assert!(reg.resources_alias(standalone, view2));
+        assert!(reg.resources_alias(view2, sibling_view));
+        assert!(!reg.resources_alias(view2, unrelated));
+        assert!(reg.resources_alias(heap, h_view));
+        assert!(reg.resources_alias(h_view, h_overlap));
+        assert!(!reg.resources_alias(h_view, h_disjoint));
+        assert!(reg.resources_alias(heap, h_disjoint));
+
+        // 2b. Edge-case regressions: unranged heap view, foreign heap, nested sub-allocation,
+        // zero-size sibling ranges at same offset, and >16-deep view ancestor lease retention.
+        let unranged_heap_view = reg
+            .register_resource(
+                make_buffer_desc(205, ADRENO740_VA_START + 0x2000_0000, 4096, 88, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                None,
+            )
+            .unwrap();
+        let nested_sub = reg
+            .create_heap_subresource(
+                h_a,
+                NmResourceToken { id: 206, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                0,
+                4096,
+                4096,
+                ImageLayout::Linear,
+                0,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+        let z1 = reg
+            .create_heap_subresource(
+                heap,
+                NmResourceToken { id: 207, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                4096,
+                0,
+                4096,
+                ImageLayout::Linear,
+                0,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+        let z2 = reg
+            .create_heap_subresource(
+                heap,
+                NmResourceToken { id: 208, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                4096,
+                0,
+                4096,
+                ImageLayout::Linear,
+                0,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+        let mut heap2_desc = make_buffer_desc(
+            209,
+            ADRENO740_VA_START + 0x2100_0000,
+            65536,
+            88,
+            CoherencyMode::OwnedCoherent,
+        );
+        heap2_desc.token.kind = ResourceKind::Heap as u16;
+        let heap2 = reg.register_resource(heap2_desc, None, None).unwrap();
+        let foreign_sub = reg
+            .create_heap_subresource(
+                heap2,
+                NmResourceToken { id: 210, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                0,
+                4096,
+                4096,
+                ImageLayout::Linear,
+                0,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+
+        assert!(!reg.resources_alias(unranged_heap_view, h_a));
+        assert!(!reg.resources_alias(unranged_heap_view, foreign_sub));
+        assert!(reg.resources_alias(unranged_heap_view, heap));
+        assert!(reg.resources_alias(h_a, nested_sub));
+        assert!(!reg.resources_alias(z1, z2));
+        assert!(reg.resources_alias(h_a, z1));
+
+        // Exact hazard sequences for unranged heap view, nested sub-alloc, and zero-size siblings:
+        {
+            let mut tr = HazardTracker::default();
+            assert!(tr.record_access(&reg, h_a, 1, ACCESS_WRITE).is_none());
+            assert!(tr.record_access(&reg, unranged_heap_view, 2, ACCESS_READ).is_none());
+            assert_eq!(tr.record_access(&reg, h_a, 4, ACCESS_READ).unwrap().src_stages, 1);
+
+            tr.clear();
+            assert!(tr.record_access(&reg, h_a, 1, ACCESS_WRITE).is_none());
+            assert_eq!(tr.record_access(&reg, nested_sub, 2, ACCESS_READ).unwrap().src_stages, 1);
+
+            tr.clear();
+            assert!(tr.record_access(&reg, z1, 1, ACCESS_READ).is_none());
+            assert!(tr.record_access(&reg, z2, 2, ACCESS_READ).is_none());
+            assert_eq!(tr.record_access(&reg, z1, 4, ACCESS_WRITE).unwrap().src_stages, 1);
+            assert_eq!(tr.record_access(&reg, h_a, 8, ACCESS_WRITE).unwrap().src_stages, 6);
+
+            // Partial-overlap RAW barrier must NOT clear unsynchronized prior reads:
+            // R[0,8192)@1 -> W[8192,16384)@2 -> R[4096,12288)@4 -> W[0,4096)@8 => WAR(1)!
+            let h_mid_r = reg
+                .create_heap_subresource(
+                    heap,
+                    NmResourceToken { id: 211, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                    8192,
+                    8192,
+                    4096,
+                    ImageLayout::Linear,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                .unwrap();
+            let h_first = reg
+                .create_heap_subresource(
+                    heap,
+                    NmResourceToken { id: 212, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                    0,
+                    4096,
+                    4096,
+                    ImageLayout::Linear,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                .unwrap();
+            tr.clear();
+            assert!(tr.record_access(&reg, h_a, 1, ACCESS_READ).is_none());
+            assert!(tr.record_access(&reg, h_mid_r, 2, ACCESS_WRITE).is_none());
+            assert_eq!(tr.record_access(&reg, h_overlap, 4, ACCESS_READ).unwrap().src_stages, 2);
+            assert_eq!(tr.record_access(&reg, h_first, 8, ACCESS_WRITE).unwrap().src_stages, 1);
+
+            // Offset view -> nested sub-allocation normalizes to true heap offset [4096, 8192):
+            let offset_view = reg
+                .register_resource(
+                    make_buffer_desc(213, ADRENO740_VA_START + 0x2000_1000, 4096, 88, CoherencyMode::OwnedCoherent),
+                    Some(h_a),
+                    None,
+                )
+                .unwrap();
+            let nested_from_offset_view = reg
+                .create_heap_subresource(
+                    offset_view,
+                    NmResourceToken { id: 214, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                    0,
+                    4096,
+                    4096,
+                    ImageLayout::Linear,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                .unwrap();
+            assert!(reg.resources_alias(h_overlap, nested_from_offset_view));
+            tr.clear();
+            assert!(tr.record_access(&reg, h_overlap, 1, ACCESS_WRITE).is_none());
+            assert_eq!(
+                tr.record_access(&reg, nested_from_offset_view, 2, ACCESS_READ)
+                    .unwrap()
+                    .src_stages,
+                1
+            );
+
+            // Zero-length child on non-empty parent boundary (offset 0 of [0, 8192)):
+            let z_boundary = reg
+                .create_heap_subresource(
+                    h_a,
+                    NmResourceToken { id: 215, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                    0,
+                    0,
+                    4096,
+                    ImageLayout::Linear,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                .unwrap();
+            assert!(reg.resources_alias(h_a, z_boundary));
+            tr.clear();
+            assert!(tr.record_access(&reg, h_a, 1, ACCESS_WRITE).is_none());
+            assert_eq!(tr.record_access(&reg, z_boundary, 2, ACCESS_READ).unwrap().src_stages, 1);
+        }
+
+        // 2-node token-reuse cycle terminates cleanly in prepare_leases & resources_alias!
+        {
+            let mut cyc_reg = ResourceRegistry::new(99, MemoryLimits::default());
+            let d_a = make_buffer_desc(500, ADRENO740_VA_START + 0x4000_0000, 4096, 99, CoherencyMode::OwnedCoherent);
+            let a = cyc_reg.register_resource(d_a, None, None).unwrap();
+            let b = cyc_reg
+                .register_resource(
+                    make_buffer_desc(501, ADRENO740_VA_START + 0x4000_0000, 4096, 99, CoherencyMode::OwnedCoherent),
+                    Some(a),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(cyc_reg.request_destroy(a).unwrap(), true);
+            let a2 = cyc_reg.register_resource(d_a, Some(b), None).unwrap();
+            let mut leases = ResourceLeaseSet::default();
+            leases.add(b, ACCESS_READ);
+            let expanded = cyc_reg.prepare_leases(&leases).unwrap();
+            assert!(expanded.iter().any(|(t, _)| t == a2));
+            assert!(expanded.iter().any(|(t, _)| t == b));
+            assert!(cyc_reg.resources_alias(a2, b));
+        }
+
+        // >16-deep view chain retains root backing resource in prepare_leases!
+        {
+            let mut cur_parent = standalone;
+            for depth in 0..18u64 {
+                cur_parent = reg
+                    .register_resource(
+                        make_buffer_desc(
+                            300 + depth,
+                            ADRENO740_VA_START + 0x1000_0000,
+                            4096,
+                            88,
+                            CoherencyMode::OwnedCoherent,
+                        ),
+                        Some(cur_parent),
+                        None,
+                    )
+                    .unwrap();
+            }
+            let mut leases = ResourceLeaseSet::default();
+            leases.add(cur_parent, ACCESS_READ);
+            let expanded = reg.prepare_leases(&leases).unwrap();
+            assert!(expanded.iter().any(|(t, _)| t == standalone));
+        }
+
+        // Deterministic differential test against OracleHazardTracker across 600 mixed ops.
+        let tokens = [
+            standalone,
+            view1,
+            view2,
+            sibling_view,
+            unrelated,
+            heap,
+            h_a,
+            h_overlap,
+            h_disjoint,
+            h_view,
+            unranged_heap_view,
+            nested_sub,
+            z1,
+            z2,
+            foreign_sub,
+        ];
+        let stages = [0x01u32, 0x02, 0x04, 0x08, 0x03];
+        let accesses = [
+            ACCESS_READ,
+            ACCESS_WRITE,
+            ACCESS_READ | ACCESS_WRITE,
+            ACCESS_EXEC,
+        ];
+        let mut fast = HazardTracker::default();
+        let mut oracle = OracleHazardTracker::new();
+        let mut seed = 0x5eed_cafe_1234_5678u64;
+        for step in 0..600u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            if step % 150 == 149 {
+                fast.clear();
+                oracle.clear();
+                continue;
+            }
+            let tok = tokens[((seed >> 32) as usize) % tokens.len()];
+            let stg = stages[((seed >> 24) as usize) % stages.len()];
+            let acc = accesses[((seed >> 16) as usize) % accesses.len()];
+            let got = fast.record_access(&reg, tok, stg, acc);
+            let exp = oracle.record_access(&reg, tok, stg, acc);
+            assert_eq!(got, exp, "mismatch at step {step} tok={} stg={stg} acc={acc}", tok.id);
+        }
+
+        // 3. 10,000-access / 500-resource stress & latency test (WindowServer desktop frame scale).
+        let mut stress_tokens = Vec::with_capacity(500);
+        for i in 0..500u64 {
+            let tok = reg
+                .register_resource(
+                    make_buffer_desc(
+                        10_000 + i,
+                        ADRENO740_VA_START + 0x3000_0000 + i * 4096,
+                        4096,
+                        88,
+                        CoherencyMode::OwnedCoherent,
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap();
+            stress_tokens.push(tok);
+        }
+        fast.clear();
+        let t0 = Instant::now();
+        let mut barriers = 0usize;
+        // 10,000 accesses across 500 resources + view-of-view + overlapping heap sub-ranges.
+        for i in 0..10_000usize {
+            let (tok, acc) = if i % 50 == 0 {
+                (h_a, ACCESS_WRITE)
+            } else if i % 50 == 1 {
+                (h_view, ACCESS_READ)
+            } else if i % 50 == 2 {
+                (h_overlap, ACCESS_WRITE)
+            } else if i % 50 == 3 {
+                (h_disjoint, ACCESS_READ)
+            } else if i % 25 == 4 {
+                (view2, ACCESS_WRITE)
+            } else if i % 25 == 5 {
+                (sibling_view, ACCESS_READ)
+            } else {
+                // High-frequency repeated reads across 500 resources (the exact O(N^2) killer!).
+                (stress_tokens[i % stress_tokens.len()], ACCESS_READ)
+            };
+            if fast.record_access(&reg, tok, 0x04, acc).is_some() {
+                barriers += 1;
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // Every 50 steps: h_a(W)->h_view(R)->h_overlap(W) plus wrap-around h_overlap(W)->h_a(W) = 3/cycle (2 on cycle 0)
+        // Plus view2(W)->sibling_view(R) + wrap-around sibling_view(R)->view2(W) (200 cycles -> 399 barriers).
+        assert!(barriers > 900, "expected exact RAW/WAR/WAW barriers on aliased heap/views, got {barriers}");
+        assert!(
+            elapsed_ms < 250.0,
+            "10,000-access O(1) HazardTracker stress took {elapsed_ms:.2}ms (expected O(1) fast path!)"
+        );
+    }
 }

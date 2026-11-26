@@ -1,14 +1,14 @@
 //! Rule 5: Queue ordering, Event/Fence dependencies, RAW/WAR/WAW + Heap-Aliasing hazard tracking,
 //! and backend-contract-driven CPU/GPU cache ownership (planner NEVER guesses cache flush rules).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use native_metal_schema::{
     visibility_flags, CoherencyMode, FenceOpKind, NmFenceDependency, NmResourceDescriptor,
     NmResourceToken,
 };
 
-use crate::resource::ResourceRegistry;
+use crate::resource::{AliasDomain, ResourceRegistry};
 
 pub const ACCESS_READ: u32 = 1 << 0;
 pub const ACCESS_WRITE: u32 = 1 << 1;
@@ -99,20 +99,108 @@ pub struct BarrierRequirement {
     pub invalidate_gpu_reads: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct LastGpuAccess {
-    token: NmResourceToken,
-    stage_mask: u32,
-    access_mask: u32,
+#[derive(Debug, Clone, Copy, Default)]
+struct AccessSummary {
+    read_stages: u32,
+    write_stages: u32,
+    has_read: bool,
+    has_write: bool,
+}
+
+impl AccessSummary {
+    #[inline]
+    fn check_hazard(
+        &self,
+        cur_reads: bool,
+        cur_writes: bool,
+        src_stages: &mut u32,
+        flush_gpu_writes: &mut bool,
+        invalidate_gpu_reads: &mut bool,
+    ) {
+        // RAW (prev write -> cur read), WAW (prev write -> cur write)
+        if self.has_write && (cur_reads || cur_writes) {
+            *src_stages |= self.write_stages;
+            *flush_gpu_writes = true;
+            *invalidate_gpu_reads = true;
+        }
+        // WAR (prev read -> cur write)
+        if self.has_read && cur_writes {
+            *src_stages |= self.read_stages;
+            if cur_reads {
+                *invalidate_gpu_reads = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn clear_synced(&mut self, cur_writes: bool) -> bool {
+        if cur_writes {
+            *self = Self::default();
+            false
+        } else {
+            self.write_stages = 0;
+            self.has_write = false;
+            self.has_read
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, stage_mask: u32, cur_reads: bool, cur_writes: bool) {
+        if cur_reads {
+            self.read_stages |= stage_mask;
+            self.has_read = true;
+        }
+        if cur_writes {
+            self.write_stages |= stage_mask;
+            self.has_write = true;
+        }
+    }
+}
+
+#[inline]
+fn heap_ranges_overlap(a_off: u64, a_sz: u64, b_off: u64, b_sz: u64) -> bool {
+    let Some(a_end) = a_off.checked_add(a_sz) else {
+        return true;
+    };
+    let Some(b_end) = b_off.checked_add(b_sz) else {
+        return true;
+    };
+    a_off < b_end && b_off < a_end
+}
+
+#[derive(Debug, Default)]
+struct HeapHazardState {
+    whole: AccessSummary,
+    /// Deduplicated per-`(offset, size)` summaries for non-zero sub-ranges (`size > 0`) within a single `MTLHeap`.
+    ranges: HashMap<(u64, u64), AccessSummary>,
+    /// Rare zero-size sub-ranges keyed by `(token, offset)` so distinct siblings at the same offset never collide.
+    zero_ranges: HashMap<((u64, u32, u16, u16), u64), (NmResourceToken, AccessSummary)>,
+    /// Rare unranged children/views of a heap keyed by token so sibling unranged views never alias sub-ranges.
+    unranged_children: HashMap<(u64, u32, u16, u16), (NmResourceToken, AccessSummary)>,
 }
 
 /// Tracks RAW, WAR, WAW, and aliased-heap hazards inside a command buffer and emits minimal barriers.
+///
+/// Uses O(1) root-token hash maps for standalone resources and views (eliminating O(N^2) linear
+/// history scans and heap allocations on high-draw WindowServer/desktop frames) and per-heap
+/// deduplicated sub-range maps for `MTLHeap`-aliased sub-resources.
 #[derive(Debug, Default)]
 pub struct HazardTracker {
-    history: Vec<LastGpuAccess>,
+    root_states: HashMap<(u64, u32, u16, u16), AccessSummary>,
+    heap_states: HashMap<(u64, u32), HeapHazardState>,
 }
 
 impl HazardTracker {
+    #[inline]
+    fn root_key(tok: NmResourceToken) -> (u64, u32, u16, u16) {
+        (tok.id, tok.generation, tok.kind, tok.flags)
+    }
+
+    #[inline]
+    fn heap_key(tok: NmResourceToken) -> (u64, u32) {
+        (tok.id, tok.generation)
+    }
+
     pub fn record_access(
         &mut self,
         registry: &ResourceRegistry,
@@ -127,29 +215,231 @@ impl HazardTracker {
         let cur_writes = (access_mask & ACCESS_WRITE) != 0;
         let cur_reads = (access_mask & (ACCESS_READ | ACCESS_EXEC)) != 0;
 
-        for prev in &self.history {
-            if !registry.resources_alias(prev.token, token) {
-                continue;
-            }
-            let prev_writes = (prev.access_mask & ACCESS_WRITE) != 0;
-            let prev_reads = (prev.access_mask & (ACCESS_READ | ACCESS_EXEC)) != 0;
-
-            // RAW (prev write -> cur read), WAW (prev write -> cur write), WAR (prev read -> cur write)
-            if (prev_writes && (cur_reads || cur_writes)) || (prev_reads && cur_writes) {
-                src_stages |= prev.stage_mask;
-                if prev_writes {
-                    flush_gpu_writes = true;
+        match registry.alias_domain(token) {
+            AliasDomain::WholeRoot(root) => {
+                let entry = self.root_states.entry(Self::root_key(root)).or_default();
+                entry.check_hazard(
+                    cur_reads,
+                    cur_writes,
+                    &mut src_stages,
+                    &mut flush_gpu_writes,
+                    &mut invalidate_gpu_reads,
+                );
+                if src_stages != 0 {
+                    entry.clear_synced(cur_writes);
                 }
-                if cur_reads || (prev_writes && cur_writes) {
-                    invalidate_gpu_reads = true;
+                entry.record(stage_mask, cur_reads, cur_writes);
+            }
+            AliasDomain::WholeHeap(heap_tok) => {
+                let state = self.heap_states.entry(Self::heap_key(heap_tok)).or_default();
+                state.whole.check_hazard(
+                    cur_reads,
+                    cur_writes,
+                    &mut src_stages,
+                    &mut flush_gpu_writes,
+                    &mut invalidate_gpu_reads,
+                );
+                for summary in state.ranges.values() {
+                    summary.check_hazard(
+                        cur_reads,
+                        cur_writes,
+                        &mut src_stages,
+                        &mut flush_gpu_writes,
+                        &mut invalidate_gpu_reads,
+                    );
+                }
+                for (_, summary) in state.zero_ranges.values() {
+                    summary.check_hazard(
+                        cur_reads,
+                        cur_writes,
+                        &mut src_stages,
+                        &mut flush_gpu_writes,
+                        &mut invalidate_gpu_reads,
+                    );
+                }
+                for (_, summary) in state.unranged_children.values() {
+                    summary.check_hazard(
+                        cur_reads,
+                        cur_writes,
+                        &mut src_stages,
+                        &mut flush_gpu_writes,
+                        &mut invalidate_gpu_reads,
+                    );
+                }
+                if src_stages != 0 {
+                    state.whole.clear_synced(cur_writes);
+                    state.ranges.retain(|_, s| s.clear_synced(cur_writes));
+                    state.zero_ranges.retain(|_, (_, s)| s.clear_synced(cur_writes));
+                    state
+                        .unranged_children
+                        .retain(|_, (_, s)| s.clear_synced(cur_writes));
+                }
+                state.whole.record(stage_mask, cur_reads, cur_writes);
+            }
+            AliasDomain::HeapUnrangedChild { heap_token, .. } => {
+                let state = self
+                    .heap_states
+                    .entry(Self::heap_key(heap_token))
+                    .or_default();
+                state.whole.check_hazard(
+                    cur_reads,
+                    cur_writes,
+                    &mut src_stages,
+                    &mut flush_gpu_writes,
+                    &mut invalidate_gpu_reads,
+                );
+                for &(prev_tok, summary) in state.unranged_children.values() {
+                    if prev_tok == token || registry.resources_alias(prev_tok, token) {
+                        summary.check_hazard(
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
+                    }
+                }
+                if src_stages != 0 {
+                    state.whole.clear_synced(cur_writes);
+                    state.unranged_children.retain(|_, &mut (pt, ref mut s)| {
+                        if pt == token || registry.resources_alias(pt, token) {
+                            s.clear_synced(cur_writes)
+                        } else {
+                            true
+                        }
+                    });
+                }
+                state
+                    .unranged_children
+                    .entry(Self::root_key(token))
+                    .or_insert((token, AccessSummary::default()))
+                    .1
+                    .record(stage_mask, cur_reads, cur_writes);
+            }
+            AliasDomain::HeapRange(hr) => {
+                let state = self
+                    .heap_states
+                    .entry(Self::heap_key(hr.heap_token))
+                    .or_default();
+                state.whole.check_hazard(
+                    cur_reads,
+                    cur_writes,
+                    &mut src_stages,
+                    &mut flush_gpu_writes,
+                    &mut invalidate_gpu_reads,
+                );
+                for (&(off, sz), summary) in &state.ranges {
+                    let overlaps = if hr.size > 0 {
+                        heap_ranges_overlap(off, sz, hr.offset, hr.size)
+                    } else {
+                        heap_ranges_overlap(off, sz, hr.offset, 0)
+                            || registry.has_ancestor_with_heap_range(token, hr.heap_token, off, sz)
+                    };
+                    if overlaps {
+                        summary.check_hazard(
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
+                    }
+                }
+                if !state.zero_ranges.is_empty() {
+                    for (&(_, z_off), &(prev_tok, summary)) in &state.zero_ranges {
+                        let aliases = if hr.size > 0 {
+                            heap_ranges_overlap(hr.offset, hr.size, z_off, 0)
+                                || registry.resources_alias(prev_tok, token)
+                        } else {
+                            prev_tok == token || registry.resources_alias(prev_tok, token)
+                        };
+                        if aliases {
+                            summary.check_hazard(
+                                cur_reads,
+                                cur_writes,
+                                &mut src_stages,
+                                &mut flush_gpu_writes,
+                                &mut invalidate_gpu_reads,
+                            );
+                        }
+                    }
+                }
+                if !state.unranged_children.is_empty() {
+                    for &(prev_tok, summary) in state.unranged_children.values() {
+                        if registry.resources_alias(prev_tok, token) {
+                            summary.check_hazard(
+                                cur_reads,
+                                cur_writes,
+                                &mut src_stages,
+                                &mut flush_gpu_writes,
+                                &mut invalidate_gpu_reads,
+                            );
+                        }
+                    }
+                }
+                if src_stages != 0 {
+                    state.whole.clear_synced(cur_writes);
+                    if !state.unranged_children.is_empty() {
+                        state.unranged_children.retain(|_, &mut (prev_tok, ref mut s)| {
+                            if registry.resources_alias(prev_tok, token) {
+                                s.clear_synced(cur_writes)
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    state.ranges.retain(|&(off, sz), s| {
+                        let overlaps = if hr.size > 0 {
+                            heap_ranges_overlap(off, sz, hr.offset, hr.size)
+                        } else {
+                            heap_ranges_overlap(off, sz, hr.offset, 0)
+                                || registry.has_ancestor_with_heap_range(
+                                    token,
+                                    hr.heap_token,
+                                    off,
+                                    sz,
+                                )
+                        };
+                        if overlaps {
+                            s.clear_synced(cur_writes)
+                        } else {
+                            true
+                        }
+                    });
+                    if !state.zero_ranges.is_empty() {
+                        state.zero_ranges.retain(|&(_, z_off), &mut (prev_tok, ref mut s)| {
+                            let aliases = if hr.size > 0 {
+                                heap_ranges_overlap(hr.offset, hr.size, z_off, 0)
+                                    || registry.resources_alias(prev_tok, token)
+                            } else {
+                                prev_tok == token || registry.resources_alias(prev_tok, token)
+                            };
+                            if aliases {
+                                s.clear_synced(cur_writes)
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                }
+                if hr.size > 0 {
+                    state
+                        .ranges
+                        .entry((hr.offset, hr.size))
+                        .or_default()
+                        .record(stage_mask, cur_reads, cur_writes);
+                } else {
+                    state
+                        .zero_ranges
+                        .entry((Self::root_key(token), hr.offset))
+                        .or_insert((token, AccessSummary::default()))
+                        .1
+                        .record(stage_mask, cur_reads, cur_writes);
                 }
             }
         }
 
-        let barrier = if src_stages != 0 {
-            // Once synchronized across this barrier, clear prior conflicting entries for aliased tokens.
-            self.history
-                .retain(|prev| !registry.resources_alias(prev.token, token));
+        if src_stages != 0 {
             Some(BarrierRequirement {
                 src_stages,
                 dst_stages: stage_mask,
@@ -158,18 +448,12 @@ impl HazardTracker {
             })
         } else {
             None
-        };
-
-        self.history.push(LastGpuAccess {
-            token,
-            stage_mask,
-            access_mask,
-        });
-        barrier
+        }
     }
 
     pub fn clear(&mut self) {
-        self.history.clear();
+        self.root_states.clear();
+        self.heap_states.clear();
     }
 }
 

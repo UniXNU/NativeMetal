@@ -73,6 +73,21 @@ impl HeapSubRange {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AliasDomain {
+    /// Standalone resource or view tree rooted at a non-heap backing resource.
+    WholeRoot(NmResourceToken),
+    /// An `MTLHeap` itself (aliases every sub-resource and direct view rooted at this heap).
+    WholeHeap(NmResourceToken),
+    /// A non-range child/view rooted at a heap (aliases only `WholeHeap(heap_token)` and its own subtree).
+    HeapUnrangedChild {
+        heap_token: NmResourceToken,
+        subtree_root: NmResourceToken,
+    },
+    /// Specific sub-range (or view thereof) within `range.heap_token`.
+    HeapRange(HeapSubRange),
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagedResource {
     pub descriptor: NmResourceDescriptor,
@@ -83,6 +98,14 @@ pub struct ManagedResource {
     pub last_use_fences: BTreeMap<u64, NmFenceToken>,
     pub parent_token: Option<NmResourceToken>,
     pub heap_range: Option<HeapSubRange>,
+    /// Precomputed root ancestor along the immutable `parent_token` chain (zero hot-path walk).
+    pub root_token: NmResourceToken,
+    /// Precomputed `root_token.kind == ResourceKind::Heap`.
+    pub root_is_heap: bool,
+    /// Precomputed innermost `HeapSubRange` normalized to the root heap (zero hot-path walk).
+    pub effective_heap_range: Option<HeapSubRange>,
+    /// Precomputed alias domain for O(1) hazard and aliasing queries.
+    pub alias_domain: AliasDomain,
     pub aliasable: bool,
 }
 
@@ -276,25 +299,92 @@ impl ResourceRegistry {
             return Err(ResourceError::RangeOutOfBounds);
         }
 
-        // Validate parent liveness for views and heap sub-allocations.
-        if let Some(parent) = parent_token {
-            let p = self
-                .resources
-                .get(&parent.id)
-                .ok_or(ResourceError::ParentNotLive(parent))?;
-            if p.descriptor.token != parent || p.state != ResourceLifecycleState::Live {
-                return Err(ResourceError::ParentNotLive(parent));
-            }
-            if let Some(range) = heap_range {
-                let end = range
-                    .offset
-                    .checked_add(range.size)
-                    .ok_or(ResourceError::RangeOutOfBounds)?;
-                if end > p.descriptor.gpu_addr.size_bytes {
-                    return Err(ResourceError::RangeOutOfBounds);
+        // Validate parent liveness for views and heap sub-allocations, and precompute
+        // immutable alias-domain metadata once at registration time (zero hot-path walks).
+        let (root_token, root_is_heap, effective_heap_range, alias_domain) =
+            if let Some(parent) = parent_token {
+                let p = self
+                    .resources
+                    .get(&parent.id)
+                    .ok_or(ResourceError::ParentNotLive(parent))?;
+                if p.descriptor.token != parent || p.state != ResourceLifecycleState::Live {
+                    return Err(ResourceError::ParentNotLive(parent));
                 }
-            }
-        }
+                if let Some(range) = heap_range {
+                    let end = range
+                        .offset
+                        .checked_add(range.size)
+                        .ok_or(ResourceError::RangeOutOfBounds)?;
+                    if end > p.descriptor.gpu_addr.size_bytes {
+                        return Err(ResourceError::RangeOutOfBounds);
+                    }
+                }
+                let eff_hr = match (p.effective_heap_range, heap_range) {
+                    // Nested sub-allocation (`Heap -> SubA [-> offset View] -> SubB`): normalize
+                    // offset into the root heap using the parent's live VA offset when available.
+                    (Some(parent_hr), Some(child_hr)) => {
+                        let base_off = self
+                            .get_any(parent_hr.heap_token)
+                            .and_then(|h| p.descriptor.gpu_addr.va.checked_sub(h.descriptor.gpu_addr.va))
+                            .unwrap_or(parent_hr.offset);
+                        let abs_off = base_off
+                            .checked_add(child_hr.offset)
+                            .ok_or(ResourceError::RangeOutOfBounds)?;
+                        Some(HeapSubRange {
+                            heap_token: parent_hr.heap_token,
+                            offset: abs_off,
+                            size: child_hr.size,
+                        })
+                    }
+                    (Some(parent_hr), None) => Some(parent_hr),
+                    (None, Some(child_hr)) if p.root_is_heap => {
+                        let base_off = self
+                            .get_any(p.root_token)
+                            .and_then(|h| p.descriptor.gpu_addr.va.checked_sub(h.descriptor.gpu_addr.va))
+                            .unwrap_or(0);
+                        let abs_off = base_off
+                            .checked_add(child_hr.offset)
+                            .ok_or(ResourceError::RangeOutOfBounds)?;
+                        Some(HeapSubRange {
+                            heap_token: p.root_token,
+                            offset: abs_off,
+                            size: child_hr.size,
+                        })
+                    }
+                    (None, Some(child_hr)) => Some(child_hr),
+                    (None, None) => None,
+                };
+                let domain = if let Some(hr) = eff_hr {
+                    AliasDomain::HeapRange(hr)
+                } else if p.root_is_heap {
+                    match p.alias_domain {
+                        AliasDomain::HeapUnrangedChild {
+                            heap_token,
+                            subtree_root,
+                        } => AliasDomain::HeapUnrangedChild {
+                            heap_token,
+                            subtree_root,
+                        },
+                        _ => AliasDomain::HeapUnrangedChild {
+                            heap_token: p.root_token,
+                            subtree_root: descriptor.token,
+                        },
+                    }
+                } else {
+                    AliasDomain::WholeRoot(p.root_token)
+                };
+                (p.root_token, p.root_is_heap, eff_hr, domain)
+            } else {
+                let is_heap = descriptor.token.kind == ResourceKind::Heap as u16;
+                let domain = if let Some(hr) = heap_range {
+                    AliasDomain::HeapRange(hr)
+                } else if is_heap {
+                    AliasDomain::WholeHeap(descriptor.token)
+                } else {
+                    AliasDomain::WholeRoot(descriptor.token)
+                };
+                (descriptor.token, is_heap, heap_range, domain)
+            };
 
         // Enforce bounded resident memory quota for owned (non-suballocated) allocations.
         if heap_range.is_none() && parent_token.is_none() {
@@ -317,6 +407,10 @@ impl ResourceRegistry {
                 last_use_fences: BTreeMap::new(),
                 parent_token,
                 heap_range,
+                root_token,
+                root_is_heap,
+                effective_heap_range,
+                alias_domain,
                 aliasable: false,
             },
         );
@@ -435,44 +529,99 @@ impl ResourceRegistry {
         (u64::from(f.backend_kind) << 32) | u64::from(f.ctx_id)
     }
 
-    /// Walk up the `parent_token` chain (`View -> Texture -> Heap`, bounded depth) returning
-    /// `[token, parent, grandparent, ...]`.
-    fn ancestor_chain(&self, token: NmResourceToken) -> Vec<NmResourceToken> {
-        let mut chain = Vec::new();
-        let mut cur = Some(token);
-        for _ in 0..16 {
-            let Some(tok) = cur else { break };
-            if chain.contains(&tok) {
-                break;
-            }
-            chain.push(tok);
-            cur = self.get_any(tok).and_then(|r| r.parent_token);
-        }
-        chain
+    /// Return the precomputed physical aliasing domain for `token` in O(1) with zero heap allocation.
+    #[inline]
+    pub fn alias_domain(&self, token: NmResourceToken) -> AliasDomain {
+        self.get_any(token)
+            .map(|res| res.alias_domain)
+            .unwrap_or(AliasDomain::WholeRoot(token))
     }
 
-    fn effective_heap_range(&self, token: NmResourceToken) -> Option<HeapSubRange> {
-        for anc in self.ancestor_chain(token) {
-            if let Some(hr) = self.get_any(anc).and_then(|r| r.heap_range) {
-                return Some(hr);
+    /// True if any strict ancestor of `token` has effective heap sub-range `(offset, size)` on `heap_token`.
+    pub fn has_ancestor_with_heap_range(
+        &self,
+        token: NmResourceToken,
+        heap_token: NmResourceToken,
+        offset: u64,
+        size: u64,
+    ) -> bool {
+        let mut slow = self.get_any(token).and_then(|r| r.parent_token);
+        let mut fast = slow.and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+        let matches = |tok: NmResourceToken| -> bool {
+            self.get_any(tok)
+                .and_then(|r| r.effective_heap_range)
+                .is_some_and(|hr| {
+                    hr.heap_token.id == heap_token.id
+                        && hr.heap_token.generation == heap_token.generation
+                        && hr.offset == offset
+                        && hr.size == size
+                })
+        };
+        while let Some(tok) = slow {
+            if matches(tok) {
+                return true;
             }
+            if fast.is_some_and(matches) {
+                return true;
+            }
+            if fast == Some(tok) {
+                break;
+            }
+            slow = self.get_any(tok).and_then(|r| r.parent_token);
+            fast = fast
+                .and_then(|t| self.get_any(t).and_then(|r| r.parent_token))
+                .and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
         }
-        None
+        false
+    }
+
+    fn is_ancestor_of(&self, potential_ancestor: NmResourceToken, token: NmResourceToken) -> bool {
+        let mut slow = self.get_any(token).and_then(|r| r.parent_token);
+        let mut fast = slow.and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+        while let Some(tok) = slow {
+            if tok == potential_ancestor {
+                return true;
+            }
+            if fast == Some(potential_ancestor) {
+                return true;
+            }
+            if fast == Some(tok) {
+                break;
+            }
+            slow = self.get_any(tok).and_then(|r| r.parent_token);
+            fast = fast
+                .and_then(|t| self.get_any(t).and_then(|r| r.parent_token))
+                .and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+        }
+        false
     }
 
     /// Acquire leases for a batch, automatically retaining the full ancestor chain
-    /// (`View -> Texture -> Heap`) (Rule 3).
+    /// (`View -> Texture -> Heap`) (Rule 3) without temporary heap allocations, while
+    /// guarding against token-reuse cycles via Floyd's tortoise-and-hare detection.
     pub fn prepare_leases(
         &self,
         requested: &ResourceLeaseSet,
     ) -> Result<ResourceLeaseSet, ResourceError> {
         let mut expanded = ResourceLeaseSet::default();
         for (token, access) in requested.iter() {
-            self.get_live(token)?;
-            let chain = self.ancestor_chain(token);
-            for anc in chain {
-                self.get_live(anc)?;
+            let first = self.get_live(token)?;
+            expanded.add(token, access);
+            let mut slow = first.parent_token;
+            let mut fast = slow.and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+            while let Some(anc) = slow {
+                if anc == token {
+                    break;
+                }
+                let anc_res = self.get_live(anc)?;
                 expanded.add(anc, access);
+                if fast == Some(anc) {
+                    break;
+                }
+                slow = anc_res.parent_token;
+                fast = fast
+                    .and_then(|t| self.get_any(t).and_then(|r| r.parent_token))
+                    .and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
             }
         }
         for (token, _) in expanded.iter() {
@@ -626,7 +775,7 @@ impl ResourceRegistry {
         freed
     }
 
-    /// Check if two resources alias physically (Rule 1 aliasing):
+    /// Check if two resources alias physically (Rule 1 aliasing) in O(1) with zero heap allocations:
     /// - Identical token
     /// - Ancestor/descendant relationship (`View -> Texture -> Heap`)
     /// - Views sharing the same non-heap backing resource
@@ -635,25 +784,48 @@ impl ResourceRegistry {
         if a == b {
             return true;
         }
-        let chain_a = self.ancestor_chain(a);
-        let chain_b = self.ancestor_chain(b);
-        if chain_a.contains(&b) || chain_b.contains(&a) {
-            return true;
-        }
-        if let (Some(ha), Some(hb)) = (self.effective_heap_range(a), self.effective_heap_range(b)) {
-            return ha.overlaps(&hb);
-        }
-        // Two views of the same standalone (non-heap) texture share backing memory!
-        if let (Some(&root_a), Some(&root_b)) = (chain_a.last(), chain_b.last()) {
-            if root_a == root_b {
-                if let Some(root_res) = self.get_any(root_a) {
-                    if root_res.descriptor.token.kind != ResourceKind::Heap as u16 {
-                        return true;
-                    }
+        match (self.alias_domain(a), self.alias_domain(b)) {
+            (AliasDomain::WholeRoot(ra), AliasDomain::WholeRoot(rb)) => ra == rb,
+            (AliasDomain::WholeHeap(ha), AliasDomain::WholeHeap(hb)) => ha == hb,
+            (AliasDomain::WholeHeap(h), AliasDomain::HeapRange(r))
+            | (AliasDomain::HeapRange(r), AliasDomain::WholeHeap(h)) => h == r.heap_token,
+            (
+                AliasDomain::WholeHeap(h),
+                AliasDomain::HeapUnrangedChild { heap_token, .. },
+            )
+            | (
+                AliasDomain::HeapUnrangedChild { heap_token, .. },
+                AliasDomain::WholeHeap(h),
+            ) => h == heap_token,
+            (
+                AliasDomain::HeapUnrangedChild {
+                    heap_token: ha,
+                    subtree_root: sa,
+                },
+                AliasDomain::HeapUnrangedChild {
+                    heap_token: hb,
+                    subtree_root: sb,
+                },
+            ) => ha == hb && sa == sb && (self.is_ancestor_of(a, b) || self.is_ancestor_of(b, a)),
+            (
+                AliasDomain::HeapUnrangedChild { .. },
+                AliasDomain::HeapRange(_),
+            )
+            | (
+                AliasDomain::HeapRange(_),
+                AliasDomain::HeapUnrangedChild { .. },
+            ) => self.is_ancestor_of(a, b) || self.is_ancestor_of(b, a),
+            (AliasDomain::HeapRange(ra), AliasDomain::HeapRange(rb)) => {
+                if ra.overlaps(&rb) {
+                    true
+                } else if ra.size == 0 || rb.size == 0 {
+                    self.is_ancestor_of(a, b) || self.is_ancestor_of(b, a)
+                } else {
+                    false
                 }
             }
+            _ => false,
         }
-        false
     }
 
     pub fn has_pending_destroy(&self) -> bool {
