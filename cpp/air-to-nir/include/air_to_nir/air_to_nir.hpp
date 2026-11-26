@@ -21,6 +21,26 @@ struct FuncConstBinding {
 struct LinkedFunctionTarget {
     std::shared_ptr<AirModule> module;
     std::string entry_name;
+    std::unordered_map<uint32_t, FuncConstBinding> func_constants;
+    std::string stitched_symbol; // Non-empty when referencing a StitchGraphDef in LoweringOptions::stitched_functions
+    bool is_empty_slot = false;  // True for sparse nil VFT slots
+};
+
+struct StitchArgDef {
+    bool is_input = false;
+    uint32_t index = 0;
+};
+
+struct StitchNodeDef {
+    std::string callee_name;
+    std::vector<StitchArgDef> args;
+};
+
+struct StitchGraphDef {
+    std::string symbol_name;
+    std::vector<StitchNodeDef> nodes;
+    uint32_t output_node_index = 0;
+    std::unordered_map<std::string, LinkedFunctionTarget> functions;
 };
 
 struct LoweringOptions {
@@ -33,6 +53,8 @@ struct LoweringOptions {
     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
+    std::unordered_map<std::string, StitchGraphDef> stitched_functions;
+    std::string standalone_stitch_symbol;
 };
 
 struct LoweredReflectionMeta {

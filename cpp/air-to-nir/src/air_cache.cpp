@@ -131,15 +131,40 @@ struct Reader {
     }
 };
 
+std::string strip_vis_suffix(std::string s) {
+    static constexpr char kVis[] = ".MTL_VISIBLE_FN_REF";
+    static constexpr size_t kVisLen = sizeof(kVis) - 1u;
+    if (s.size() > kVisLen && s.compare(s.size() - kVisLen, kVisLen, kVis) == 0) {
+        s.resize(s.size() - kVisLen);
+    }
+    return s;
+}
+
+bool append_canon_fcs(std::vector<uint8_t> &buf,
+                      const NmAirFuncConstValue *fcs,
+                      uint32_t count) {
+    if (count > 0 && !fcs) return false;
+    std::map<uint32_t, NmAirFuncConstValue> fc_map;
+    for (uint32_t i = 0; i < count; ++i) {
+        fc_map[fcs[i].index] = fcs[i];
+    }
+    put_u32(buf, static_cast<uint32_t>(fc_map.size()));
+    for (const auto &[fc_idx, fc] : fc_map) {
+        (void)fc_idx;
+        const uint32_t valid = (fc.size > 0u && fc.size <= 16u) ? fc.size : 16u;
+        uint8_t canon[16]{};
+        std::memcpy(canon, fc.data, valid);
+        put_u32(buf, fc.index);
+        put_u32(buf, fc.type);
+        put_bytes(buf, canon, 16u);
+    }
+    return true;
+}
+
 void hash_linked_func(const NmAirLinkedFunction &lf, uint8_t out_hash[32], std::string &out_entry) {
     std::memset(out_hash, 0, 32);
     std::string sym = lf.symbol_name ? lf.symbol_name : "";
-    out_entry = (lf.entry_name && lf.entry_name[0]) ? lf.entry_name : sym;
-    const std::string kVis = ".MTL_VISIBLE_FN_REF";
-    if (out_entry.size() > kVis.size() &&
-        out_entry.compare(out_entry.size() - kVis.size(), kVis.size(), kVis) == 0) {
-        out_entry.resize(out_entry.size() - kVis.size());
-    }
+    out_entry = strip_vis_suffix((lf.entry_name && lf.entry_name[0]) ? std::string(lf.entry_name) : sym);
     if (lf.metallib_bytes && lf.metallib_size > 0) {
         nm::air::MtlbArchive arc;
         std::string err;
@@ -381,12 +406,14 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     std::memset(out_key, 0, sizeof(*out_key));
     if ((req->func_constant_count > 0 && !req->func_constants) ||
         (req->linked_function_count > 0 && !req->linked_functions) ||
-        (req->visible_function_table_count > 0 && !req->visible_function_tables)) {
+        (req->visible_function_table_count > 0 && !req->visible_function_tables) ||
+        (req->stitched_function_count > 0 && !req->stitched_functions)) {
         return NM_AIR_ERR_INVALID_ARGUMENT;
     }
 
     std::string target_fn = req->function_name ? req->function_name : "";
     uint8_t payload_hash[32]{};
+    bool is_standalone_stitch = false;
     if (req->metallib_bytes && req->metallib_size > 0) {
         nm::air::MtlbArchive arc;
         std::string err;
@@ -413,6 +440,27 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, payload_hash);
     } else if (req->bitcode_bytes && req->bitcode_size > 0) {
         nm::air::sha256_bytes(req->bitcode_bytes, req->bitcode_size, payload_hash);
+    } else if (req->stitched_functions && req->stitched_function_count > 0) {
+        is_standalone_stitch = true;
+        std::string root_sym = strip_vis_suffix(target_fn);
+        if (root_sym.empty() && req->stitched_function_count == 1u) {
+            if (!req->stitched_functions[0].symbol_name || !req->stitched_functions[0].symbol_name[0]) {
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            }
+            root_sym = strip_vis_suffix(req->stitched_functions[0].symbol_name);
+        }
+        bool found = false;
+        for (uint32_t si = 0; si < req->stitched_function_count; ++si) {
+            if (req->stitched_functions[si].symbol_name &&
+                strip_vis_suffix(req->stitched_functions[si].symbol_name) == root_sym) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+        target_fn = root_sym;
+        static constexpr char kStitchTag[] = "NM-STITCHED-ENTRY-V1";
+        nm::air::sha256_bytes(reinterpret_cast<const uint8_t *>(kStitchTag), sizeof(kStitchTag) - 1u, payload_hash);
     } else {
         return NM_AIR_ERR_INVALID_ARGUMENT;
     }
@@ -429,50 +477,35 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
+    put_u8(buf, is_standalone_stitch ? 1u : 0u);
     put_lstr(buf, target_fn);
     put_bytes(buf, payload_hash, 32);
 
-    // Canonicalize function constants (sorted by index; last value wins if index duplicated).
-    std::map<uint32_t, NmAirFuncConstValue> fc_map;
-    if (req->func_constants && req->func_constant_count > 0) {
-        for (uint32_t i = 0; i < req->func_constant_count; ++i) {
-            fc_map[req->func_constants[i].index] = req->func_constants[i];
-        }
-    }
-    put_u32(buf, static_cast<uint32_t>(fc_map.size()));
-    for (const auto &[fc_idx, fc] : fc_map) {
-        (void)fc_idx;
-        // Match load_func_constant's exact read window: valid_bytes = (size > 0 && size <= 16) ? size : 16,
-        // zero-padded to 16 bytes so {size=0, data={1,0..}} matches {size=1, data={1,0..}} while never
-        // leaving any byte readable by load_func_constant unhashed (B2-P0.3).
-        const uint32_t valid = (fc.size > 0u && fc.size <= 16u) ? fc.size : 16u;
-        uint8_t canon[16]{};
-        std::memcpy(canon, fc.data, valid);
-        put_u32(buf, fc.index);
-        put_u32(buf, fc.type);
-        put_bytes(buf, canon, 16u);
+    // Canonicalize top-level function constants (sorted by index; last value wins if duplicated).
+    if (!append_canon_fcs(buf, req->func_constants, req->func_constant_count)) {
+        return NM_AIR_ERR_INVALID_ARGUMENT;
     }
 
-    // Canonicalize linked functions by stripped base symbol name (matching nm_air_compile's
-    // last-wins unordered_map semantics for both `foo` and `foo.MTL_VISIBLE_FN_REF`).
+    // Canonicalize linked functions by stripped base symbol name (including per-linked-function FCs!).
     struct LinkedCanon {
         std::string entry;
         uint8_t hash[32]{};
+        const NmAirFuncConstValue *fcs = nullptr;
+        uint32_t fc_count = 0;
     };
     std::map<std::string, LinkedCanon> lf_map;
     if (req->linked_functions && req->linked_function_count > 0) {
-        static constexpr char kVisSuffix[] = ".MTL_VISIBLE_FN_REF";
-        static constexpr size_t kVisSuffixLen = sizeof(kVisSuffix) - 1u;
         for (uint32_t i = 0; i < req->linked_function_count; ++i) {
-            LinkedCanon lc;
-            hash_linked_func(req->linked_functions[i], lc.hash, lc.entry);
-            std::string sym = (req->linked_functions[i].symbol_name && req->linked_functions[i].symbol_name[0])
-                                  ? std::string(req->linked_functions[i].symbol_name)
-                                  : lc.entry;
-            if (sym.size() > kVisSuffixLen &&
-                sym.compare(sym.size() - kVisSuffixLen, kVisSuffixLen, kVisSuffix) == 0) {
-                sym.resize(sym.size() - kVisSuffixLen);
+            const auto &lf = req->linked_functions[i];
+            if (lf.func_constant_count > 0 && !lf.func_constants) {
+                return NM_AIR_ERR_INVALID_ARGUMENT;
             }
+            LinkedCanon lc;
+            hash_linked_func(lf, lc.hash, lc.entry);
+            lc.fcs = lf.func_constants;
+            lc.fc_count = lf.func_constant_count;
+            std::string sym = strip_vis_suffix(
+                (lf.symbol_name && lf.symbol_name[0]) ? std::string(lf.symbol_name) : lc.entry);
             lf_map[sym] = std::move(lc);
         }
     }
@@ -481,9 +514,12 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         put_lstr(buf, sym);
         put_lstr(buf, lc.entry);
         put_bytes(buf, lc.hash, 32);
+        if (!append_canon_fcs(buf, lc.fcs, lc.fc_count)) {
+            return NM_AIR_ERR_INVALID_ARGUMENT;
+        }
     }
 
-    // Canonicalize visible function tables (sorted by location_index; slot order preserved!)
+    // Canonicalize visible function tables (sorted by location_index; slot order & per-entry FCs preserved!)
     std::vector<uint32_t> vft_order;
     if (req->visible_function_tables && req->visible_function_table_count > 0) {
         vft_order.resize(req->visible_function_table_count);
@@ -505,9 +541,80 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         for (uint32_t ei = 0; ei < vft.entry_count; ++ei) {
             uint8_t eh[32]{};
             std::string en;
-            if (vft.entries) hash_linked_func(vft.entries[ei], eh, en);
+            const NmAirFuncConstValue *efcs = nullptr;
+            uint32_t efcc = 0;
+            if (vft.entries) {
+                if (vft.entries[ei].func_constant_count > 0 && !vft.entries[ei].func_constants) {
+                    return NM_AIR_ERR_INVALID_ARGUMENT;
+                }
+                hash_linked_func(vft.entries[ei], eh, en);
+                efcs = vft.entries[ei].func_constants;
+                efcc = vft.entries[ei].func_constant_count;
+            }
             put_lstr(buf, en);
             put_bytes(buf, eh, 32);
+            if (!append_canon_fcs(buf, efcs, efcc)) {
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            }
+        }
+    }
+
+    // Canonicalize stitched function graphs (sorted by stripped symbol_name; last-wins matching nm_air_compile).
+    std::map<std::string, const NmAirStitchGraph *> sg_map;
+    if (req->stitched_functions && req->stitched_function_count > 0) {
+        for (uint32_t si = 0; si < req->stitched_function_count; ++si) {
+            const auto &sg = req->stitched_functions[si];
+            if (!sg.symbol_name || !sg.symbol_name[0] || sg.node_count == 0 || !sg.nodes ||
+                sg.output_node_index >= sg.node_count || (sg.function_count > 0 && !sg.functions)) {
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            }
+            sg_map[strip_vis_suffix(sg.symbol_name)] = &sg;
+        }
+    }
+    put_u32(buf, static_cast<uint32_t>(sg_map.size()));
+    for (const auto &[sym, sg_ptr] : sg_map) {
+        const NmAirStitchGraph &sg = *sg_ptr;
+        put_lstr(buf, sym);
+        put_u32(buf, sg.output_node_index);
+        put_u32(buf, sg.node_count);
+        for (uint32_t ni = 0; ni < sg.node_count; ++ni) {
+            const auto &sn = sg.nodes[ni];
+            if (!sn.callee_name || !sn.callee_name[0] || (sn.arg_count > 0 && !sn.args)) {
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            }
+            put_lstr(buf, strip_vis_suffix(sn.callee_name));
+            put_u32(buf, sn.arg_count);
+            for (uint32_t ai = 0; ai < sn.arg_count; ++ai) {
+                const auto &sa = sn.args[ai];
+                if (sa.is_input == 0 && sa.index >= sg.node_count) {
+                    return NM_AIR_ERR_INVALID_ARGUMENT;
+                }
+                put_u32(buf, sa.is_input ? 1u : 0u);
+                put_u32(buf, sa.index);
+            }
+        }
+        std::map<std::string, LinkedCanon> gf_map;
+        for (uint32_t fi = 0; fi < sg.function_count; ++fi) {
+            const auto &lf = sg.functions[fi];
+            if (lf.func_constant_count > 0 && !lf.func_constants) {
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            }
+            LinkedCanon lc;
+            hash_linked_func(lf, lc.hash, lc.entry);
+            lc.fcs = lf.func_constants;
+            lc.fc_count = lf.func_constant_count;
+            std::string fsym = strip_vis_suffix(
+                (lf.symbol_name && lf.symbol_name[0]) ? std::string(lf.symbol_name) : lc.entry);
+            gf_map[fsym] = std::move(lc);
+        }
+        put_u32(buf, static_cast<uint32_t>(gf_map.size()));
+        for (const auto &[fsym, lc] : gf_map) {
+            put_lstr(buf, fsym);
+            put_lstr(buf, lc.entry);
+            put_bytes(buf, lc.hash, 32);
+            if (!append_canon_fcs(buf, lc.fcs, lc.fc_count)) {
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            }
         }
     }
 

@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
-#define NM_AIR_CABI_VERSION         UINT32_C(2)
+#define NM_AIR_CABI_VERSION         UINT32_C(3) /* v3: per-linked-function FCs + NmAirStitchGraph */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
 
@@ -128,13 +128,17 @@ typedef struct NmAirFuncConstValue {
 typedef struct NmAirLinkedFunction {
     /* Symbol referenced by caller (e.g. "custom_blend" or "custom_blend.MTL_VISIBLE_FN_REF"). */
     const char    *symbol_name;
-    /* Provide EITHER metallib_bytes (+ entry_name) OR bitcode_bytes directly. */
+    /* Provide EITHER metallib_bytes (+ entry_name) OR bitcode_bytes directly
+     * (or both NULL when a VFT entry references a NmAirStitchGraph by symbol_name). */
     const uint8_t *metallib_bytes;
     size_t         metallib_size;
     const uint8_t *bitcode_bytes;
     size_t         bitcode_size;
     /* Optional function name inside metallib/bitcode (defaults to symbol_name if NULL/empty). */
     const char    *entry_name;
+    /* Optional per-linked-function Metal function constants (zero-init safe). */
+    const NmAirFuncConstValue *func_constants;
+    uint32_t                   func_constant_count;
 } NmAirLinkedFunction;
 
 typedef struct NmAirVisibleFunctionTable {
@@ -143,13 +147,35 @@ typedef struct NmAirVisibleFunctionTable {
     uint32_t                   entry_count;
 } NmAirVisibleFunctionTable;
 
+/* Flat POD representation of Apple Metal MTLFunctionStitchingGraph (in-process lowering). */
+typedef struct NmAirStitchArg {
+    uint32_t is_input; /* 1 = stitched graph input param `index`; 0 = output of nodes[index] */
+    uint32_t index;
+} NmAirStitchArg;
+
+typedef struct NmAirStitchNode {
+    const char           *callee_name;
+    const NmAirStitchArg *args;
+    uint32_t              arg_count;
+} NmAirStitchNode;
+
+typedef struct NmAirStitchGraph {
+    const char                *symbol_name;
+    const NmAirStitchNode     *nodes;
+    uint32_t                   node_count;
+    uint32_t                   output_node_index;
+    const NmAirLinkedFunction *functions;
+    uint32_t                   function_count;
+} NmAirStitchGraph;
+
 typedef struct NmAirCompileRequest {
-    /* Provide EITHER metallib_bytes (+ function_name) OR bitcode_bytes directly. */
+    /* Provide EITHER metallib_bytes (+ function_name) OR bitcode_bytes directly
+     * (or both NULL with stitched_functions for a standalone stitched entry function). */
     const uint8_t *metallib_bytes;
     size_t         metallib_size;
     const uint8_t *bitcode_bytes;
     size_t         bitcode_size;
-    const char    *function_name;  /* Optional if bitcode has a single entry point */
+    const char    *function_name;  /* Optional if bitcode/stitched_functions has a single entry point */
     uint32_t       flags;          /* NmAirCompileFlags */
     uint32_t       local_size_override[3]; /* Optional CS workgroup size if non-zero */
 
@@ -166,6 +192,11 @@ typedef struct NmAirCompileRequest {
     /* Optional MTLVisibleFunctionTable bindings (zero-init safe). */
     const NmAirVisibleFunctionTable *visible_function_tables;
     uint32_t                         visible_function_table_count;
+
+    /* Optional MTLFunctionStitchingGraph stitched functions (zero-init safe).
+     * Supports linked stitched callees (direct or VFT) and standalone stitched entry functions. */
+    const NmAirStitchGraph          *stitched_functions;
+    uint32_t                         stitched_function_count;
 } NmAirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0):

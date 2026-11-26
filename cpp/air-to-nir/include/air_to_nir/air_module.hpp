@@ -259,6 +259,10 @@ struct AirArgMeta {
     uint32_t location_index = 0;
     bool has_location_index = false;
     uint32_t array_length = 1;
+    // Dynamic FC-computed attributes & predicates (UINT32_MAX = none; val_id == 0 is valid!)
+    uint32_t location_index_global_val_id = UINT32_MAX;
+    uint32_t array_length_global_val_id = UINT32_MAX;
+    uint32_t fc_pred_global_val_id = UINT32_MAX;
     uint32_t address_space = 0;
     uint32_t access = 0;         // 1=read, 2=write, 3=read_write
     uint32_t type_size = 0;
@@ -298,6 +302,10 @@ struct AirOutputMeta {
     AirOutputKind kind = AirOutputKind::Unknown;
     uint32_t rt_index = 0;       // render_target color index
     uint32_t rt_color_idx = 0;   // dual-source blend index
+    // Dynamic FC-computed render target indices & predicates (UINT32_MAX = none; val_id == 0 is valid!)
+    uint32_t rt_index_global_val_id = UINT32_MAX;
+    uint32_t rt_color_idx_global_val_id = UINT32_MAX;
+    uint32_t fc_pred_global_val_id = UINT32_MAX;
     std::string stage_io_tag;
     std::string type_name;
     std::string arg_name;

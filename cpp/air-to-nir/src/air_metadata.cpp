@@ -29,6 +29,23 @@ bool md_is_uint(const AirModule &mod, uint32_t id, uint64_t &out) {
     return false;
 }
 
+bool md_is_global(const AirModule &mod, uint32_t id, uint32_t &out_val_id) {
+    const AirMetadata *m = get_md(mod, id);
+    if (!m || m->kind != MdKind::Value) return false;
+    if (!mod.lookup_global(m->val_id)) return false;
+    out_val_id = m->val_id;
+    return true;
+}
+
+bool md_is_fc_pred_global(const AirModule &mod, uint32_t id, uint32_t &out_val_id) {
+    const AirMetadata *m = get_md(mod, id);
+    if (!m) return false;
+    if (m->kind == MdKind::Node && !m->operands.empty()) {
+        return md_is_global(mod, m->operands[0], out_val_id);
+    }
+    return md_is_global(mod, id, out_val_id);
+}
+
 void parse_texture_type_name(const std::string &tn, AirArgMeta &arg) {
     arg.tex_depth = (tn.find("depth") != std::string::npos);
     arg.tex_array = (tn.find("_array") != std::string::npos);
@@ -156,19 +173,29 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::Position;
         } else if (key == "air.vertex_input") {
             arg.kind = AirArgKind::VertexInput;
+            uint32_t gvid = UINT32_MAX;
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
                 arg.location_index = static_cast<uint32_t>(v);
+                arg.has_location_index = true;
+                ++i;
+            } else if (i < node.operands.size() && md_is_global(mod, node.operands[i], gvid)) {
+                arg.location_index_global_val_id = gvid;
                 arg.has_location_index = true;
                 ++i;
             }
         } else if (key == "air.fragment_input") {
             arg.kind = AirArgKind::FragmentInput;
             std::string tag;
+            uint32_t gvid = UINT32_MAX;
             if (i < node.operands.size() && md_is_string(mod, node.operands[i], tag)) {
                 arg.stage_io_tag = tag;
                 ++i;
             } else if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
                 arg.location_index = static_cast<uint32_t>(v);
+                arg.has_location_index = true;
+                ++i;
+            } else if (i < node.operands.size() && md_is_global(mod, node.operands[i], gvid)) {
+                arg.location_index_global_val_id = gvid;
                 arg.has_location_index = true;
                 ++i;
             }
@@ -210,19 +237,42 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::PrimitiveId;
         } else if (key == "air.render_target") {
             arg.kind = AirArgKind::RenderTargetInput;
+            uint32_t gvid = UINT32_MAX;
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
                 arg.location_index = static_cast<uint32_t>(v);
                 ++i;
+            } else if (i < node.operands.size() && md_is_global(mod, node.operands[i], gvid)) {
+                arg.location_index_global_val_id = gvid;
+                ++i;
             }
         } else if (key == "air.location_index") {
+            uint32_t gvid = UINT32_MAX;
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
                 arg.location_index = static_cast<uint32_t>(v);
+                arg.has_location_index = true;
+                ++i;
+            } else if (i < node.operands.size() && md_is_global(mod, node.operands[i], gvid)) {
+                arg.location_index_global_val_id = gvid;
                 arg.has_location_index = true;
                 ++i;
             }
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
                 arg.array_length = static_cast<uint32_t>(v);
                 ++i;
+            } else if (i < node.operands.size() && md_is_global(mod, node.operands[i], gvid)) {
+                arg.array_length_global_val_id = gvid;
+                ++i;
+            }
+        } else if (key == "air.function_constant") {
+            if (i < node.operands.size()) {
+                uint32_t gvid = UINT32_MAX;
+                if (md_is_fc_pred_global(mod, node.operands[i], gvid)) {
+                    arg.fc_pred_global_val_id = gvid;
+                    ++i;
+                } else {
+                    const AirMetadata *fcmd = get_md(mod, node.operands[i]);
+                    if (fcmd && fcmd->kind == MdKind::Node) ++i;
+                }
             }
         } else if (key == "air.address_space") {
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
@@ -313,13 +363,31 @@ AirOutputMeta parse_output_node(const AirModule &mod, const AirMetadata &node, u
             }
         } else if (key == "air.render_target") {
             out.kind = AirOutputKind::RenderTarget;
+            uint32_t gvid = UINT32_MAX;
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
                 out.rt_index = static_cast<uint32_t>(v);
+                ++i;
+            } else if (i < node.operands.size() && md_is_global(mod, node.operands[i], gvid)) {
+                out.rt_index_global_val_id = gvid;
                 ++i;
             }
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
                 out.rt_color_idx = static_cast<uint32_t>(v);
                 ++i;
+            } else if (i < node.operands.size() && md_is_global(mod, node.operands[i], gvid)) {
+                out.rt_color_idx_global_val_id = gvid;
+                ++i;
+            }
+        } else if (key == "air.function_constant") {
+            if (i < node.operands.size()) {
+                uint32_t gvid = UINT32_MAX;
+                if (md_is_fc_pred_global(mod, node.operands[i], gvid)) {
+                    out.fc_pred_global_val_id = gvid;
+                    ++i;
+                } else {
+                    const AirMetadata *fcmd = get_md(mod, node.operands[i]);
+                    if (fcmd && fcmd->kind == MdKind::Node) ++i;
+                }
             }
         } else if (key == "air.depth") {
             out.kind = AirOutputKind::Depth;

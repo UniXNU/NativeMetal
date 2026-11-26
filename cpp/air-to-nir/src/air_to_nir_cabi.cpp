@@ -11,7 +11,7 @@
 
 namespace {
 
-constexpr const char *kRevision = "air-to-nir-v6+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevision = "air-to-nir-v7+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -240,7 +240,8 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
 
     if ((req->func_constant_count > 0 && !req->func_constants) ||
         (req->linked_function_count > 0 && !req->linked_functions) ||
-        (req->visible_function_table_count > 0 && !req->visible_function_tables)) {
+        (req->visible_function_table_count > 0 && !req->visible_function_tables) ||
+        (req->stitched_function_count > 0 && !req->stitched_functions)) {
         out_shader->error_detail_utf8 = dup_string("non-zero count with NULL array pointer in NmAirCompileRequest");
         return NM_AIR_ERR_INVALID_ARGUMENT;
     }
@@ -258,83 +259,14 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return NM_AIR_ERR_MISSING_LINKED_FUNCTION;
     }
 
-    const uint8_t *bc_ptr = nullptr;
-    size_t bc_size = 0;
-    std::string target_fn = req->function_name ? req->function_name : "";
-    nm::air::MtlbArchive arc;
-    std::string err;
-
-    if (req->metallib_bytes && req->metallib_size > 0) {
-        // Parse index without hashing all unrelated modules, then verify target function's exact SHA-256!
-        const bool verify = (req->flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) != 0;
-        if (!nm::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, arc, err)) {
-            out_shader->error_detail_utf8 = dup_string(err.empty() ? "invalid MTLB container" : err);
-            return NM_AIR_ERR_INVALID_MTLB;
+    auto strip_vis_suffix = [](std::string s) -> std::string {
+        static constexpr char kVisSuffix[] = ".MTL_VISIBLE_FN_REF";
+        static constexpr size_t kVisLen = sizeof(kVisSuffix) - 1u;
+        if (s.size() > kVisLen && s.compare(s.size() - kVisLen, kVisLen, kVisSuffix) == 0) {
+            s.resize(s.size() - kVisLen);
         }
-        const nm::air::MtlbFunctionEntry *fe = nullptr;
-        if (!target_fn.empty()) {
-            fe = arc.find_function(target_fn);
-        } else if (arc.functions.size() == 1) {
-            fe = &arc.functions[0];
-            target_fn = fe->name;
-        }
-        if (!fe) {
-            out_shader->error_detail_utf8 = dup_string("function not found in metallib: " + target_fn);
-            return NM_AIR_ERR_FUNCTION_NOT_FOUND;
-        }
-        if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
-            out_shader->error_detail_utf8 = dup_string("metallib function has no AIR bitcode payload: " + fe->name);
-            return NM_AIR_ERR_INVALID_BITCODE;
-        }
-        if (verify && fe->wrapper_ptr && fe->wrapper_size > 0) {
-            uint8_t digest[32];
-            nm::air::sha256_bytes(fe->wrapper_ptr, fe->wrapper_size, digest);
-            if (std::memcmp(digest, fe->sha256, 32) != 0) {
-                out_shader->error_detail_utf8 =
-                    dup_string("MTLB module SHA-256 verification failed for " + fe->name);
-                return NM_AIR_ERR_INVALID_MTLB;
-            }
-        }
-        bc_ptr = fe->bitcode_ptr;
-        bc_size = fe->bitcode_size;
-    } else if (req->bitcode_bytes && req->bitcode_size > 0) {
-        bc_ptr = req->bitcode_bytes;
-        bc_size = req->bitcode_size;
-    } else {
-        out_shader->error_detail_utf8 = dup_string("neither metallib_bytes nor bitcode_bytes provided");
-        return NM_AIR_ERR_INVALID_ARGUMENT;
-    }
-
-    nm::air::AirModule mod;
-    if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {
-        out_shader->error_detail_utf8 = dup_string(err);
-        return NM_AIR_ERR_INVALID_BITCODE;
-    }
-    if (!nm::air::parse_air_metadata(mod, err)) {
-        out_shader->error_detail_utf8 = dup_string(err);
-        return NM_AIR_ERR_INVALID_BITCODE;
-    }
-
-    const nm::air::AirEntryPointMeta *entry = nullptr;
-    for (const auto &ep : mod.entries) {
-        if (target_fn.empty() || ep.func_name == target_fn) {
-            entry = &ep;
-            break;
-        }
-    }
-    if (!entry && target_fn.empty() && mod.entries.size() == 1) {
-        entry = &mod.entries[0];
-    }
-    if (!entry) {
-        out_shader->error_detail_utf8 = dup_string("AIR entry metadata (!air.vertex/fragment/kernel) not found for: " + target_fn);
-        return NM_AIR_ERR_FUNCTION_NOT_FOUND;
-    }
-    if (entry->stage != nm::air::AirStage::Vertex &&
-        entry->stage != nm::air::AirStage::Fragment &&
-        entry->stage != nm::air::AirStage::Compute) {
-        out_shader->error_detail_utf8 = dup_string("unsupported AIR shader stage for direct pipeline compilation: " + entry->func_name);
-        return NM_AIR_ERR_UNSUPPORTED_STAGE;
-    }
+        return s;
+    };
 
     nm::air::LoweringOptions lopts;
     lopts.allow_fp16 = (req->flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
@@ -354,19 +286,42 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         }
     }
 
-    // Parse optional MTLLinkedFunctions and MTLVisibleFunctionTable bindings!
+    // Parse optional MTLFunctionStitchingGraph, MTLLinkedFunctions, and MTLVisibleFunctionTable bindings!
     const bool verify_linked_sha = (req->flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) != 0;
     auto parse_linked_target = [&](const NmAirLinkedFunction &lf,
+                                   bool allow_stitch_ref,
+                                   bool allow_empty_slot,
                                    nm::air::LinkedFunctionTarget &out_t,
                                    NmAirStatus &fail_st,
                                    std::string &fail_msg) -> bool {
-        const std::string sym = lf.symbol_name ? lf.symbol_name : "";
-        std::string entry_n = (lf.entry_name && lf.entry_name[0]) ? lf.entry_name : sym;
-        const std::string kVisSuffix = ".MTL_VISIBLE_FN_REF";
-        if (entry_n.size() > kVisSuffix.size() &&
-            entry_n.compare(entry_n.size() - kVisSuffix.size(), kVisSuffix.size(), kVisSuffix) == 0) {
-            entry_n.resize(entry_n.size() - kVisSuffix.size());
+        if (lf.func_constant_count > 0 && !lf.func_constants) {
+            fail_st = NM_AIR_ERR_INVALID_ARGUMENT;
+            fail_msg = "linked function has non-zero func_constant_count with NULL func_constants";
+            return false;
         }
+        const std::string sym = lf.symbol_name ? lf.symbol_name : "";
+        std::string entry_n = strip_vis_suffix((lf.entry_name && lf.entry_name[0]) ? std::string(lf.entry_name) : sym);
+
+        out_t.func_constants.clear();
+        out_t.is_empty_slot = false;
+        out_t.stitched_symbol.clear();
+        if (allow_empty_slot && sym.empty() && entry_n.empty() &&
+            !lf.metallib_bytes && !lf.bitcode_bytes && lf.func_constant_count == 0) {
+            out_t.module.reset();
+            out_t.is_empty_slot = true;
+            return true;
+        }
+        if (lf.func_constants && lf.func_constant_count > 0) {
+            for (uint32_t fi = 0; fi < lf.func_constant_count; ++fi) {
+                nm::air::FuncConstBinding fb;
+                fb.index = lf.func_constants[fi].index;
+                fb.type = lf.func_constants[fi].type;
+                fb.size = lf.func_constants[fi].size;
+                std::memcpy(fb.data, lf.func_constants[fi].data, 16);
+                out_t.func_constants[fb.index] = fb;
+            }
+        }
+
         const uint8_t *lbc_ptr = nullptr;
         size_t lbc_size = 0;
         nm::air::MtlbArchive larc;
@@ -404,6 +359,12 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             lbc_ptr = lf.bitcode_bytes;
             lbc_size = lf.bitcode_size;
         } else {
+            if (allow_stitch_ref && !entry_n.empty() && lopts.stitched_functions.count(entry_n)) {
+                out_t.module.reset();
+                out_t.entry_name = entry_n;
+                out_t.stitched_symbol = entry_n;
+                return true;
+            }
             fail_st = NM_AIR_ERR_INVALID_ARGUMENT;
             fail_msg = "linked function '" + entry_n + "' missing metallib_bytes/bitcode_bytes";
             return false;
@@ -435,8 +396,61 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         }
         out_t.module = std::move(lmod);
         out_t.entry_name = entry_n;
+        out_t.stitched_symbol.clear();
         return true;
     };
+
+    // Parse stitched functions FIRST so linked_functions / VFT entries can reference them by symbol_name!
+    if (req->stitched_functions && req->stitched_function_count > 0) {
+        for (uint32_t si = 0; si < req->stitched_function_count; ++si) {
+            const NmAirStitchGraph &sg = req->stitched_functions[si];
+            if (!sg.symbol_name || !sg.symbol_name[0] || sg.node_count == 0 || !sg.nodes ||
+                sg.output_node_index >= sg.node_count ||
+                (sg.function_count > 0 && !sg.functions)) {
+                out_shader->error_detail_utf8 = dup_string("invalid NmAirStitchGraph descriptor");
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            }
+            nm::air::StitchGraphDef gd;
+            gd.symbol_name = strip_vis_suffix(sg.symbol_name);
+            gd.output_node_index = sg.output_node_index;
+            gd.nodes.reserve(sg.node_count);
+            for (uint32_t ni = 0; ni < sg.node_count; ++ni) {
+                const NmAirStitchNode &sn = sg.nodes[ni];
+                if (!sn.callee_name || !sn.callee_name[0] || (sn.arg_count > 0 && !sn.args)) {
+                    out_shader->error_detail_utf8 =
+                        dup_string("invalid NmAirStitchNode in stitched function: " + gd.symbol_name);
+                    return NM_AIR_ERR_INVALID_ARGUMENT;
+                }
+                nm::air::StitchNodeDef nd;
+                nd.callee_name = strip_vis_suffix(sn.callee_name);
+                nd.args.reserve(sn.arg_count);
+                for (uint32_t ai = 0; ai < sn.arg_count; ++ai) {
+                    const NmAirStitchArg &sa = sn.args[ai];
+                    if (sa.is_input == 0 && sa.index >= sg.node_count) {
+                        out_shader->error_detail_utf8 =
+                            dup_string("out-of-range stitch node reference in: " + gd.symbol_name);
+                        return NM_AIR_ERR_INVALID_ARGUMENT;
+                    }
+                    nd.args.push_back(nm::air::StitchArgDef{sa.is_input != 0, sa.index});
+                }
+                gd.nodes.push_back(std::move(nd));
+            }
+            for (uint32_t fi = 0; fi < sg.function_count; ++fi) {
+                const NmAirLinkedFunction &lf = sg.functions[fi];
+                nm::air::LinkedFunctionTarget target;
+                NmAirStatus fst = NM_AIR_OK;
+                std::string fmsg;
+                if (!parse_linked_target(lf, false, false, target, fst, fmsg)) {
+                    out_shader->error_detail_utf8 = dup_string(fmsg);
+                    return fst;
+                }
+                const std::string sym = strip_vis_suffix(
+                    (lf.symbol_name && lf.symbol_name[0]) ? std::string(lf.symbol_name) : target.entry_name);
+                gd.functions[sym] = std::move(target);
+            }
+            lopts.stitched_functions[gd.symbol_name] = std::move(gd);
+        }
+    }
 
     if (req->linked_functions && req->linked_function_count > 0) {
         for (uint32_t i = 0; i < req->linked_function_count; ++i) {
@@ -444,19 +458,15 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             nm::air::LinkedFunctionTarget target;
             NmAirStatus fst = NM_AIR_OK;
             std::string fmsg;
-            if (!parse_linked_target(lf, target, fst, fmsg)) {
+            if (!parse_linked_target(lf, true, false, target, fst, fmsg)) {
                 out_shader->error_detail_utf8 = dup_string(fmsg);
                 return fst;
             }
             const std::string sym = (lf.symbol_name && lf.symbol_name[0]) ? lf.symbol_name : target.entry_name;
             lopts.linked_functions[sym] = target;
-            const std::string kVisSuffix = ".MTL_VISIBLE_FN_REF";
-            if (sym.size() > kVisSuffix.size() &&
-                sym.compare(sym.size() - kVisSuffix.size(), kVisSuffix.size(), kVisSuffix) == 0) {
-                lopts.linked_functions[sym.substr(0, sym.size() - kVisSuffix.size())] = target;
-            } else {
-                lopts.linked_functions[sym + kVisSuffix] = target;
-            }
+            const std::string base = strip_vis_suffix(sym);
+            lopts.linked_functions[base] = target;
+            lopts.linked_functions[base + ".MTL_VISIBLE_FN_REF"] = target;
         }
     }
     if (req->visible_function_tables && req->visible_function_table_count > 0) {
@@ -474,13 +484,152 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                     nm::air::LinkedFunctionTarget target;
                     NmAirStatus fst = NM_AIR_OK;
                     std::string fmsg;
-                    if (!parse_linked_target(vft.entries[ei], target, fst, fmsg)) {
+                    if (!parse_linked_target(vft.entries[ei], true, true, target, fst, fmsg)) {
                         out_shader->error_detail_utf8 = dup_string(fmsg);
                         return fst;
                     }
                     vec.push_back(std::move(target));
                 }
             }
+        }
+    }
+
+    const uint8_t *bc_ptr = nullptr;
+    size_t bc_size = 0;
+    std::string target_fn = req->function_name ? req->function_name : "";
+    nm::air::MtlbArchive arc;
+    std::string err;
+    nm::air::AirModule mod;
+    nm::air::AirEntryPointMeta synthetic_entry;
+    const nm::air::AirEntryPointMeta *entry = nullptr;
+
+    if (req->metallib_bytes && req->metallib_size > 0) {
+        // Parse index without hashing all unrelated modules, then verify target function's exact SHA-256!
+        const bool verify = (req->flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) != 0;
+        if (!nm::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, arc, err)) {
+            out_shader->error_detail_utf8 = dup_string(err.empty() ? "invalid MTLB container" : err);
+            return NM_AIR_ERR_INVALID_MTLB;
+        }
+        const nm::air::MtlbFunctionEntry *fe = nullptr;
+        if (!target_fn.empty()) {
+            fe = arc.find_function(target_fn);
+        } else if (arc.functions.size() == 1) {
+            fe = &arc.functions[0];
+            target_fn = fe->name;
+        }
+        if (!fe) {
+            out_shader->error_detail_utf8 = dup_string("function not found in metallib: " + target_fn);
+            return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+        }
+        if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
+            out_shader->error_detail_utf8 = dup_string("metallib function has no AIR bitcode payload: " + fe->name);
+            return NM_AIR_ERR_INVALID_BITCODE;
+        }
+        if (verify && fe->wrapper_ptr && fe->wrapper_size > 0) {
+            uint8_t digest[32];
+            nm::air::sha256_bytes(fe->wrapper_ptr, fe->wrapper_size, digest);
+            if (std::memcmp(digest, fe->sha256, 32) != 0) {
+                out_shader->error_detail_utf8 =
+                    dup_string("MTLB module SHA-256 verification failed for " + fe->name);
+                return NM_AIR_ERR_INVALID_MTLB;
+            }
+        }
+        bc_ptr = fe->bitcode_ptr;
+        bc_size = fe->bitcode_size;
+    } else if (req->bitcode_bytes && req->bitcode_size > 0) {
+        bc_ptr = req->bitcode_bytes;
+        bc_size = req->bitcode_size;
+    } else if (!lopts.stitched_functions.empty()) {
+        // Standalone stitched entry function compilation!
+        std::string root_sym = strip_vis_suffix(target_fn);
+        if (root_sym.empty() && req->stitched_function_count == 1u) {
+            root_sym = strip_vis_suffix(req->stitched_functions[0].symbol_name);
+        }
+        auto sit = lopts.stitched_functions.find(root_sym);
+        if (sit == lopts.stitched_functions.end()) {
+            out_shader->error_detail_utf8 = dup_string("stitched entry function not found: " + target_fn);
+            return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+        }
+        // Infer stage from output node callee (recursing if output node calls another stitched graph).
+        nm::air::AirStage inferred_stage = nm::air::AirStage::Fragment;
+        const nm::air::StitchGraphDef *cur_g = &sit->second;
+        for (int depth = 0; depth < 16 && cur_g; ++depth) {
+            const std::string &cname = cur_g->nodes[cur_g->output_node_index].callee_name;
+            const nm::air::LinkedFunctionTarget *lt = nullptr;
+            if (auto it = cur_g->functions.find(cname); it != cur_g->functions.end()) lt = &it->second;
+            else if (auto it2 = lopts.linked_functions.find(cname); it2 != lopts.linked_functions.end()) lt = &it2->second;
+            if (lt && lt->module) {
+                const nm::air::AirFunction *cfn = lt->module->find_function_by_name(lt->entry_name);
+                bool matched_ep = false;
+                for (const auto &ep : lt->module->entries) {
+                    if (ep.func_name == lt->entry_name &&
+                        (ep.stage == nm::air::AirStage::Vertex ||
+                         ep.stage == nm::air::AirStage::Fragment ||
+                         ep.stage == nm::air::AirStage::Compute)) {
+                        inferred_stage = ep.stage;
+                        matched_ep = true;
+                        break;
+                    }
+                }
+                if (!matched_ep && cfn && cfn->func_type_id < lt->module->types.size()) {
+                    const uint32_t ret_tid = lt->module->types[cfn->func_type_id].elem_type;
+                    if (ret_tid < lt->module->types.size() &&
+                        lt->module->types[ret_tid].kind == nm::air::TypeKind::Void) {
+                        inferred_stage = nm::air::AirStage::Compute;
+                    } else {
+                        inferred_stage = nm::air::AirStage::Fragment;
+                    }
+                }
+                break;
+            }
+            if (lt && !lt->stitched_symbol.empty()) {
+                auto git = lopts.stitched_functions.find(lt->stitched_symbol);
+                cur_g = (git != lopts.stitched_functions.end()) ? &git->second : nullptr;
+                continue;
+            }
+            if (auto git = lopts.stitched_functions.find(cname); git != lopts.stitched_functions.end()) {
+                cur_g = &git->second;
+                continue;
+            }
+            break;
+        }
+        lopts.standalone_stitch_symbol = root_sym;
+        synthetic_entry.stage = inferred_stage;
+        synthetic_entry.func_name = sit->second.symbol_name;
+        entry = &synthetic_entry;
+    } else {
+        out_shader->error_detail_utf8 = dup_string("neither metallib_bytes, bitcode_bytes, nor stitched_functions provided");
+        return NM_AIR_ERR_INVALID_ARGUMENT;
+    }
+
+    if (!entry) {
+        if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {
+            out_shader->error_detail_utf8 = dup_string(err);
+            return NM_AIR_ERR_INVALID_BITCODE;
+        }
+        if (!nm::air::parse_air_metadata(mod, err)) {
+            out_shader->error_detail_utf8 = dup_string(err);
+            return NM_AIR_ERR_INVALID_BITCODE;
+        }
+
+        for (const auto &ep : mod.entries) {
+            if (target_fn.empty() || ep.func_name == target_fn) {
+                entry = &ep;
+                break;
+            }
+        }
+        if (!entry && target_fn.empty() && mod.entries.size() == 1) {
+            entry = &mod.entries[0];
+        }
+        if (!entry) {
+            out_shader->error_detail_utf8 = dup_string("AIR entry metadata (!air.vertex/fragment/kernel) not found for: " + target_fn);
+            return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+        }
+        if (entry->stage != nm::air::AirStage::Vertex &&
+            entry->stage != nm::air::AirStage::Fragment &&
+            entry->stage != nm::air::AirStage::Compute) {
+            out_shader->error_detail_utf8 = dup_string("unsupported AIR shader stage for direct pipeline compilation: " + entry->func_name);
+            return NM_AIR_ERR_UNSUPPORTED_STAGE;
         }
     }
 

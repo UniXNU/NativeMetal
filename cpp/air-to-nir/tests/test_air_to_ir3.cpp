@@ -859,22 +859,228 @@ int main(int argc, char **argv) {
                         } else if (fi == 0 && mode == 0 && vst == NM_AIR_OK) {
                             NmAirVsFsLinkage qlk{};
                             const NmAirStatus qst_lk = nm_air_link_vs_fs(&vsh.reflection, &fsh.reflection, &qlk);
-                            if (qst_lk != NM_AIR_OK || qlk.vpc_ps_repl_mode[2] != 0x00090000u) {
+                            // v7 predicates off unused varyings/dest_0..2/color1..2 -> total_in=22,
+                            // VARYING_SLOT_PNTC at inloc=20 -> vpc_ps_repl_mode[1]==0x00000900,
+                            // fb_fetch_mask==0, fs_mrt_written_mask==0x1!
+                            if (qst_lk != NM_AIR_OK || qlk.vpc_ps_repl_mode[1] != 0x00000900u ||
+                                fsh.reflection.fb_fetch_mask != 0u || fsh.reflection.fs_mrt_written_mask != 0x1u) {
                                 std::fprintf(stderr,
-                                             "[FAIL] B1-P0.1 link(fixed_vert_lph_gen -> fixed_frag_lph_cph): st=%d repl[2]=0x%08x\n",
-                                             qst_lk, qlk.vpc_ps_repl_mode[2]);
+                                             "[FAIL] B1-P0.1+v7 link(fixed_vert_lph_gen -> fixed_frag_lph_cph): "
+                                             "st=%d repl[1]=0x%08x fb_mask=0x%x mrt_mask=0x%x\n",
+                                             qst_lk, qlk.vpc_ps_repl_mode[1],
+                                             fsh.reflection.fb_fetch_mask, fsh.reflection.fs_mrt_written_mask);
                                 ++failures;
                             } else {
-                                std::printf("[PASS] B1-P0.1 QuartzCore %s(fc_generic=1): ij0=0x%x sysval_regs=%u total_in=%u "
-                                            "repl[2]=0x%08x psiz_outs=%u (Stage B Run #5 IJ clobber FIXED!)\n",
+                                std::printf("[PASS] B1-P0.1+v7 QuartzCore %s(fc_generic=1): ij0=0x%x sysval_regs=%u total_in=%u "
+                                            "repl[1]=0x%08x mrt=0x%x fb=0x%x psiz_outs=%u\n",
                                             fname, fsh.reflection.fs_ij_regid[0], fsh.reflection.fs_sysval_regs_count,
-                                            fsh.reflection.total_in, qlk.vpc_ps_repl_mode[2], psiz_outs);
+                                            fsh.reflection.total_in, qlk.vpc_ps_repl_mode[1],
+                                            fsh.reflection.fs_mrt_written_mask, fsh.reflection.fb_fetch_mask, psiz_outs);
                             }
                         }
                         nm_air_shader_free(&fsh);
                     }
                 }
                 nm_air_shader_free(&vsh);
+            }
+        }
+
+        // v7 RenderBox regression suite (dynamic [[color(expr)]]/[[texture(expr)]], FC predicates,
+        // per-linked-function FCs on glassBackground_v1/displacementMap_v1, and MTLFunctionStitchingGraph!)
+        if (fname == "accumulator_color_fragment") {
+            auto run_rb_fc = [&](const char *fn, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
+                                 NmAirCompiledShader &out_s) -> NmAirStatus {
+                NmAirFuncConstValue fc{};
+                fc.index = 0;
+                fc.type = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT32, 4);
+                fc.size = 16;
+                const uint32_t vals[4] = {s0, s1, s2, s3};
+                std::memcpy(fc.data, vals, 16);
+                NmAirCompileRequest r{};
+                r.metallib_bytes = mblob.data(); r.metallib_size = mblob.size();
+                r.function_name = fn;
+                r.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+                r.func_constants = &fc; r.func_constant_count = 1;
+                return nm_air_compile(compiler, &r, &out_s);
+            };
+
+            // 1. Dynamic [[color(expr)]] MRT 2 + [[texture(expr)]] dest_tex=6 (slot 38) + FB-fetch color(2) (slot 194)
+            {
+                NmAirCompiledShader s_mrt2{}, s_dtex{}, s_fb2{}, s_d0{}, s_d1{};
+                const NmAirStatus st1 = run_rb_fc("accumulator_color_fragment", 0, 0x8000u, 0, 0, s_mrt2);
+                const NmAirStatus st2 = run_rb_fc("accumulator_color_fragment", 0, 0x8000u, 0, 0x20u, s_dtex);
+                const NmAirStatus st3 = run_rb_fc("accumulator_color_fragment", 0, 0x8000u, 0x8000u, 0x20u, s_fb2);
+                const NmAirStatus st4 = run_rb_fc("accumulator_color_fragment_depth", 0, 0, 0, 0, s_d0);
+                const NmAirStatus st5 = run_rb_fc("accumulator_color_fragment_depth", 0, 0, 0, 0x80u, s_d1);
+
+                bool found_dest_tex6 = false;
+                for (uint32_t bi = 0; bi < s_dtex.reflection.binding_count; ++bi) {
+                    const auto &b = s_dtex.reflection.bindings[bi];
+                    if (b.kind == NM_AIR_BIND_TEXTURE && b.metal_index == 6u && b.desc_slot == 38u) found_dest_tex6 = true;
+                }
+                bool found_fb2 = false;
+                for (uint32_t bi = 0; bi < s_fb2.reflection.binding_count; ++bi) {
+                    const auto &b = s_fb2.reflection.bindings[bi];
+                    if (b.kind == NM_AIR_BIND_FRAMEBUFFER_FETCH && b.metal_index == 2u && b.desc_slot == 194u) found_fb2 = true;
+                }
+                if (st1 != NM_AIR_OK || s_mrt2.reflection.fs_mrt_written_mask != 0x6u || s_mrt2.reflection.fb_fetch_mask != 0u ||
+                    st2 != NM_AIR_OK || !found_dest_tex6 || s_dtex.reflection.fb_fetch_mask != 0u ||
+                    st3 != NM_AIR_OK || !found_fb2 || s_fb2.reflection.fb_fetch_mask != 0x4u ||
+                    st4 != NM_AIR_OK || (s_d0.reflection.flags & NM_AIR_REFL_WRITES_DEPTH) != 0u ||
+                    st5 != NM_AIR_OK || (s_d1.reflection.flags & NM_AIR_REFL_WRITES_DEPTH) == 0u) {
+                    std::fprintf(stderr,
+                                 "[FAIL] v7 RenderBox dynamic attrs/preds: st=(%d,%d,%d,%d,%d) mrt2=0x%x dtex6=%d fb2=%d(0x%x) d0=0x%x d1=0x%x\n",
+                                 st1, st2, st3, st4, st5, s_mrt2.reflection.fs_mrt_written_mask,
+                                 found_dest_tex6 ? 1 : 0, found_fb2 ? 1 : 0, s_fb2.reflection.fb_fetch_mask,
+                                 s_d0.reflection.flags, s_d1.reflection.flags);
+                    ++failures;
+                } else {
+                    std::printf("[PASS] v7 RenderBox dynamic attrs+preds: MRT2(0x%x) dest_tex@6(slot=38) fb2@2(slot=194) depth_off=%d depth_on=%d\n",
+                                s_mrt2.reflection.fs_mrt_written_mask,
+                                (s_d0.reflection.flags & NM_AIR_REFL_WRITES_DEPTH) ? 1 : 0,
+                                (s_d1.reflection.flags & NM_AIR_REFL_WRITES_DEPTH) ? 1 : 0);
+                }
+                nm_air_shader_free(&s_mrt2);
+                nm_air_shader_free(&s_dtex);
+                nm_air_shader_free(&s_fb2);
+                nm_air_shader_free(&s_d0);
+                nm_air_shader_free(&s_d1);
+            }
+
+            // 2. Per-linked-function FCs on uber_fragment + VFT(glassBackground_v1, displacementMap_v1)
+            {
+                NmAirFuncConstValue ufc{};
+                ufc.index = 0; ufc.type = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT32, 4); ufc.size = 16;
+                const uint32_t uvals[4] = {0, 0, 0x10000u, 0}; // has_function_table=1
+                std::memcpy(ufc.data, uvals, 16);
+
+                NmAirFuncConstValue vfc0{}, vfc1{};
+                vfc0.index = 1; vfc0.type = NM_AIR_FC_UINT32; vfc0.size = 4;
+                vfc1.index = 1; vfc1.type = NM_AIR_FC_UINT32; vfc1.size = 4;
+                const uint32_t z0 = 0u, z1 = 1u;
+                std::memcpy(vfc0.data, &z0, 4);
+                std::memcpy(vfc1.data, &z1, 4);
+
+                // 2a. Missing required RB::shaderVariant on linked visible fn MUST fail under Contract 7!
+                NmAirLinkedFunction bad_ent[1]{};
+                bad_ent[0].symbol_name = "glassBackground_v1";
+                bad_ent[0].metallib_bytes = mblob.data(); bad_ent[0].metallib_size = mblob.size();
+                NmAirVisibleFunctionTable bad_vft{8u, bad_ent, 1u};
+                NmAirCompileRequest breq{};
+                breq.metallib_bytes = mblob.data(); breq.metallib_size = mblob.size();
+                breq.function_name = "uber_fragment";
+                breq.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+                breq.func_constants = &ufc; breq.func_constant_count = 1u;
+                breq.visible_function_tables = &bad_vft; breq.visible_function_table_count = 1u;
+                NmAirCompiledShader bsh{};
+                const NmAirStatus bst = nm_air_compile(compiler, &breq, &bsh);
+                if (bst != NM_AIR_ERR_MISSING_REQUIRED_FC) {
+                    std::fprintf(stderr, "[FAIL] v7 missing linked required FC not rejected (st=%d)\n", bst);
+                    ++failures;
+                }
+                nm_air_shader_free(&bsh);
+
+                // 2b. Supplying per-linked-function FCs compiles uber_fragment + both visible functions!
+                NmAirLinkedFunction ok_ent[2]{};
+                ok_ent[0].symbol_name = "glassBackground_v1";
+                ok_ent[0].metallib_bytes = mblob.data(); ok_ent[0].metallib_size = mblob.size();
+                ok_ent[0].func_constants = &vfc0; ok_ent[0].func_constant_count = 1u;
+                ok_ent[1].symbol_name = "displacementMap_v1";
+                ok_ent[1].metallib_bytes = mblob.data(); ok_ent[1].metallib_size = mblob.size();
+                ok_ent[1].func_constants = &vfc1; ok_ent[1].func_constant_count = 1u;
+                NmAirVisibleFunctionTable ok_vft{8u, ok_ent, 2u};
+                breq.visible_function_tables = &ok_vft;
+                NmAirCompiledShader osh{};
+                const NmAirStatus ost = nm_air_compile(compiler, &breq, &osh);
+                if (ost != NM_AIR_OK || osh.ir3_byte_count == 0) {
+                    std::fprintf(stderr, "[FAIL] v7 uber_fragment + per-linked-FC VFT: st=%d err=%s\n",
+                                 ost, osh.error_detail_utf8 ? osh.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] v7 per-linked-function FCs: uber_fragment + VFT[glassBackground_v1(0), displacementMap_v1(1)] ir3=%zuB\n",
+                                osh.ir3_byte_count);
+                }
+                nm_air_shader_free(&osh);
+
+                // 3. In-process MTLFunctionStitchingGraph: linked VFT (C0->Llayer->Slayer + sparse nil slot), cycle check, & standalone FS!
+                NmAirLinkedFunction sfns[3]{};
+                sfns[0].symbol_name = "RB::stitch::C0"; sfns[0].metallib_bytes = mblob.data(); sfns[0].metallib_size = mblob.size();
+                sfns[1].symbol_name = "RB::stitch::Llayer"; sfns[1].metallib_bytes = mblob.data(); sfns[1].metallib_size = mblob.size();
+                sfns[2].symbol_name = "RB::stitch::Slayer"; sfns[2].metallib_bytes = mblob.data(); sfns[2].metallib_size = mblob.size();
+                NmAirStitchArg a_ll[3] = {{1u, 2u}, {0u, 0u}, {1u, 4u}};
+                NmAirStitchArg a_sl[2] = {{0u, 1u}, {1u, 0u}};
+                NmAirStitchNode snodes[3] = {
+                    {"RB::stitch::C0", nullptr, 0u},
+                    {"RB::stitch::Llayer", a_ll, 3u},
+                    {"RB::stitch::Slayer", a_sl, 2u},
+                };
+                NmAirStitchGraph sg{"rb_stitched_layer", snodes, 3u, 2u, sfns, 3u};
+                NmAirLinkedFunction svft_ent[2]{};
+                svft_ent[0].symbol_name = "rb_stitched_layer";
+                // svft_ent[1] intentionally all-zero sparse nil slot!
+                NmAirVisibleFunctionTable svft{8u, svft_ent, 2u};
+                NmAirCompileRequest sreq{};
+                sreq.metallib_bytes = mblob.data(); sreq.metallib_size = mblob.size();
+                sreq.function_name = "uber_fragment";
+                sreq.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+                sreq.func_constants = &ufc; sreq.func_constant_count = 1u;
+                sreq.visible_function_tables = &svft; sreq.visible_function_table_count = 1u;
+                sreq.stitched_functions = &sg; sreq.stitched_function_count = 1u;
+                NmAirCompiledShader ssh{};
+                const NmAirStatus sst = nm_air_compile(compiler, &sreq, &ssh);
+                if (sst != NM_AIR_OK || ssh.ir3_byte_count == 0) {
+                    std::fprintf(stderr, "[FAIL] v7 stitched VFT (C0->Llayer->Slayer): st=%d err=%s\n",
+                                 sst, ssh.error_detail_utf8 ? ssh.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] v7 MTLFunctionStitchingGraph VFT: uber_fragment + stitched(C0->Llayer->Slayer) + nil slot ir3=%zuB\n",
+                                ssh.ir3_byte_count);
+                }
+                nm_air_shader_free(&ssh);
+
+                // 3b. Cycle detection in stitch graph
+                NmAirStitchArg cyc_a[1] = {{0u, 0u}};
+                NmAirStitchNode cyc_n[1] = {{"RB::stitch::C0", cyc_a, 1u}};
+                NmAirStitchGraph cyc_g{"rb_cycle", cyc_n, 1u, 0u, sfns, 1u};
+                NmAirCompileRequest cyc_req{};
+                cyc_req.function_name = "rb_cycle";
+                cyc_req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+                cyc_req.stitched_functions = &cyc_g; cyc_req.stitched_function_count = 1u;
+                NmAirCompiledShader cyc_sh{};
+                const NmAirStatus cyc_st = nm_air_compile(compiler, &cyc_req, &cyc_sh);
+                if (cyc_st != NM_AIR_ERR_INVALID_ARGUMENT) {
+                    std::fprintf(stderr, "[FAIL] v7 stitch graph cycle not rejected (st=%d)\n", cyc_st);
+                    ++failures;
+                }
+                nm_air_shader_free(&cyc_sh);
+
+                // 3c. Standalone stitched entry FS (metallib_bytes=NULL, bitcode_bytes=NULL)
+                NmAirLinkedFunction efns[2]{};
+                efns[0].symbol_name = "RB::stitch::C0"; efns[0].metallib_bytes = mblob.data(); efns[0].metallib_size = mblob.size();
+                efns[1].symbol_name = "RB::stitch::Lhalf4"; efns[1].metallib_bytes = mblob.data(); efns[1].metallib_size = mblob.size();
+                NmAirStitchArg elh_a[2] = {{1u, 0u}, {0u, 0u}};
+                NmAirStitchNode enodes[2] = {
+                    {"RB::stitch::C0", nullptr, 0u},
+                    {"RB::stitch::Lhalf4", elh_a, 2u},
+                };
+                NmAirStitchGraph eg{"rb_standalone_lhalf4_fs", enodes, 2u, 1u, efns, 2u};
+                NmAirCompileRequest ereq{};
+                ereq.function_name = "rb_standalone_lhalf4_fs";
+                ereq.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+                ereq.stitched_functions = &eg; ereq.stitched_function_count = 1u;
+                NmAirCompiledShader esh{};
+                const NmAirStatus est = nm_air_compile(compiler, &ereq, &esh);
+                if (est != NM_AIR_OK || esh.reflection.stage != NM_AIR_STAGE_FRAGMENT ||
+                    esh.reflection.binding_count != 1u || esh.reflection.fs_mrt_written_mask != 0x1u) {
+                    std::fprintf(stderr, "[FAIL] v7 standalone stitched FS: st=%d stage=%u binds=%u mrt=0x%x err=%s\n",
+                                 est, esh.reflection.stage, esh.reflection.binding_count,
+                                 esh.reflection.fs_mrt_written_mask, esh.error_detail_utf8 ? esh.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] v7 standalone stitched entry FS (C0->Lhalf4): ir3=%zuB binds=%u mrt=0x%x\n",
+                                esh.ir3_byte_count, esh.reflection.binding_count, esh.reflection.fs_mrt_written_mask);
+                }
+                nm_air_shader_free(&esh);
             }
         }
     }

@@ -289,7 +289,60 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "FAIL: null func_constants with count=1 not rejected!\n");
             return 1;
         }
-        std::printf("[PASS] P1 #6 + B2-P0.3 cache key (fc.size==0 full window, IR3_SHADER_DEBUG, linked alias last-wins, null guards)\n");
+
+        // v7: Per-linked-function FCs MUST affect cache key & reject NULL fc array with count>0!
+        NmAirFuncConstValue lfc0{}, lfc1{};
+        lfc0.index = 1; lfc0.type = NM_AIR_FC_UINT32; lfc0.size = 4; lfc0.data[0] = 0u;
+        lfc1.index = 1; lfc1.type = NM_AIR_FC_UINT32; lfc1.size = 4; lfc1.data[0] = 1u;
+        NmAirLinkedFunction lf_fc0 = lf_b, lf_fc1 = lf_b, lf_fc_null = lf_b;
+        lf_fc0.func_constants = &lfc0; lf_fc0.func_constant_count = 1;
+        lf_fc1.func_constants = &lfc1; lf_fc1.func_constant_count = 1;
+        lf_fc_null.func_constants = nullptr; lf_fc_null.func_constant_count = 1;
+        NmAirCompileRequest rl_fc0 = r1, rl_fc1 = r1, rl_fcn = r1;
+        rl_fc0.linked_functions = &lf_fc0; rl_fc0.linked_function_count = 1;
+        rl_fc1.linked_functions = &lf_fc1; rl_fc1.linked_function_count = 1;
+        rl_fcn.linked_functions = &lf_fc_null; rl_fcn.linked_function_count = 1;
+        NmAirCacheKey klf0{}, klf1{}, klfn{};
+        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rl_fc0, &klf0) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rl_fc1, &klf1) != NM_AIR_OK ||
+            std::strcmp(klf0.hex, klf1.hex) == 0 ||
+            std::strcmp(klf0.hex, klb.hex) == 0 ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rl_fcn, &klfn) != NM_AIR_ERR_INVALID_ARGUMENT) {
+            std::fprintf(stderr, "FAIL: v7 per-linked-function FC cache key isolation/validation failed!\n");
+            return 1;
+        }
+
+        // v7: NmAirStitchGraph cache key hashing (linked + standalone + invalid graph guards)
+        NmAirStitchArg sa0[1] = {{1u, 0u}};
+        NmAirStitchArg sa1[1] = {{1u, 1u}};
+        NmAirStitchNode sn0[1] = {{"tri_vs", sa0, 1u}};
+        NmAirStitchNode sn1[1] = {{"tri_vs", sa1, 1u}};
+        NmAirStitchGraph sg0{"stitched_a", sn0, 1u, 0u, &lf_fc0, 1u};
+        NmAirStitchGraph sg1{"stitched_a", sn1, 1u, 0u, &lf_fc0, 1u};
+        NmAirStitchGraph sg_fc{"stitched_a", sn0, 1u, 0u, &lf_fc1, 1u};
+        NmAirStitchGraph sg_bad{"stitched_a", sn0, 1u, 1u, &lf_fc0, 1u}; // output_node_index OOB
+        NmAirCompileRequest rsg0 = r1, rsg1 = r1, rsgf = r1, rsgb = r1, rsg_standalone{};
+        rsg0.stitched_functions = &sg0; rsg0.stitched_function_count = 1;
+        rsg1.stitched_functions = &sg1; rsg1.stitched_function_count = 1;
+        rsgf.stitched_functions = &sg_fc; rsgf.stitched_function_count = 1;
+        rsgb.stitched_functions = &sg_bad; rsgb.stitched_function_count = 1;
+        rsg_standalone.function_name = "stitched_a";
+        rsg_standalone.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        rsg_standalone.stitched_functions = &sg0; rsg_standalone.stitched_function_count = 1;
+        NmAirCacheKey ksg0{}, ksg1{}, ksgf{}, ksgb{}, ksgs{};
+        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rsg0, &ksg0) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rsg1, &ksg1) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rsgf, &ksgf) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rsg_standalone, &ksgs) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rsgb, &ksgb) != NM_AIR_ERR_INVALID_ARGUMENT ||
+            std::strcmp(ksg0.hex, ksg1.hex) == 0 ||
+            std::strcmp(ksg0.hex, ksgf.hex) == 0 ||
+            std::strcmp(ksg0.hex, ksgs.hex) == 0 ||
+            std::strcmp(ksg0.hex, k1.hex) == 0) {
+            std::fprintf(stderr, "FAIL: v7 stitched_functions cache key isolation/validation failed!\n");
+            return 1;
+        }
+        std::printf("[PASS] P1 #6 + B2-P0.3 + v7 cache key (fc.size==0, IR3_SHADER_DEBUG, per-linked-FC, stitched graphs, null guards)\n");
     }
 
     // 2. Round-trip cached compile across VS (constubo), FS (prefetch), CS (FP16 mad.f16 + imm_words)
