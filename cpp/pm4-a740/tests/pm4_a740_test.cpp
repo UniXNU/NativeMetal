@@ -3950,6 +3950,359 @@ void test_240_silicon_audit_regressions() {
     }
 }
 
+// Count occurrences of CP_SET_MARKER(mode) and RB_RESOLVE_OPERATION(op_type) in raw PM4 words.
+void count_gmem_markers_and_resolves(const uint32_t *words, uint32_t count,
+                                     uint32_t &bin_starts, uint32_t &bin_ends,
+                                     uint32_t &res_clears, uint32_t &res_loads, uint32_t &res_stores) {
+    bin_starts = bin_ends = res_clears = res_loads = res_stores = 0u;
+    uint32_t i = 0u;
+    while (i < count) {
+        const uint32_t w = words[i];
+        const uint32_t pkt_type = (w >> 28u) & 0xFu;
+        if (pkt_type == 4u) {
+            const uint32_t reg = (w >> 8u) & 0x3FFFFu;
+            const uint32_t cnt = w & 0x7Fu;
+            assert(i + 1u + cnt <= count);
+            for (uint32_t k = 0; k < cnt; ++k) {
+                if (reg + k == REG_A6XX_RB_RESOLVE_OPERATION) {
+                    const uint32_t op =
+                        (words[i + 1u + k] & A6XX_RB_RESOLVE_OPERATION_TYPE__MASK) >>
+                        A6XX_RB_RESOLVE_OPERATION_TYPE__SHIFT;
+                    if (op == BLIT_EVENT_CLEAR) ++res_clears;
+                    else if (op == BLIT_EVENT_LOAD) ++res_loads;
+                    else if (op == BLIT_EVENT_STORE) ++res_stores;
+                }
+            }
+            i += 1u + cnt;
+        } else if (pkt_type == 7u) {
+            const uint32_t op = (w >> 16u) & 0x7Fu;
+            const uint32_t cnt = w & 0x7FFFu;
+            assert(i + 1u + cnt <= count);
+            if (op == CP_SET_MARKER && cnt >= 1u) {
+                const uint32_t mode = words[i + 1u] & 0xFu;
+                if (mode == RM6_BIN_RENDER_START) ++bin_starts;
+                else if (mode == RM6_BIN_RENDER_END) ++bin_ends;
+            }
+            i += 1u + cnt;
+        } else {
+            assert(false);
+        }
+    }
+}
+
+// Phase 5A (#241): Emitter-level Legal Intra-CB GMEM Pass Fusion + Strict Non-Fusion Negatives.
+void test_phase5a_gmem_pass_fusion_and_negatives(const char *rd_fusion_path) {
+    const uint64_t as_gen = 105;
+    NmA740Tiled63Layout ds_t63{};
+    assert(nm_a740_compute_tiled63_layout(256, 256, NM_FMT_DEPTH32_FLOAT, 1, 1, &ds_t63) == NM_EMIT_OK);
+
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(1, NM_RES_SHADER_BINARY, 0x0000000150000000ULL, 4096, as_gen),
+        make_res(2, NM_RES_SHADER_BINARY, 0x0000000150010000ULL, 4096, as_gen),
+        make_res(3, NM_RES_TEXTURE_2D, 0x0000000150100000ULL, 256ULL * 256ULL * 4ULL, as_gen,
+                 NM_FMT_BGRA8_UNORM, 256, 256, 1024, NM_LAYOUT_LINEAR),
+        make_res(4, NM_RES_TEXTURE_2D, 0x0000000150200000ULL, ds_t63.total_bo_bytes, as_gen,
+                 NM_FMT_DEPTH32_FLOAT, 256, 256, ds_t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
+        make_res(5, NM_RES_TEXTURE_2D, 0x0000000150300000ULL, 256ULL * 256ULL * 4ULL, as_gen,
+                 NM_FMT_BGRA8_UNORM, 256, 256, 1024, NM_LAYOUT_LINEAR), // copy dst
+        make_res(6, NM_RES_BUFFER, 0x0000000150400000ULL, 4096, as_gen), // event / UAV BO
+    };
+
+    NmRenderPassBeginPayload rp1{};
+    rp1.render_mode = NM_RENDER_MODE_GMEM;
+    rp1.color_count = 1;
+    rp1.has_depth_stencil = 1;
+    rp1.sample_count = 1;
+    rp1.render_width = 256;
+    rp1.render_height = 256;
+    rp1.colors[0].va = ress[2].gpu_addr.va;
+    rp1.colors[0].size_bytes = ress[2].gpu_addr.size_bytes;
+    rp1.colors[0].width = 256;
+    rp1.colors[0].height = 256;
+    rp1.colors[0].stride_bytes = 1024;
+    rp1.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    rp1.colors[0].layout = NM_LAYOUT_LINEAR;
+    rp1.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+    rp1.colors[0].store_action = NM_STORE_ACTION_STORE;
+    rp1.colors[0].clear_value[3] = 0x3F800000u;
+    rp1.depth_stencil.va = ress[3].gpu_addr.va;
+    rp1.depth_stencil.size_bytes = ds_t63.total_bo_bytes;
+    rp1.depth_stencil.width = 256;
+    rp1.depth_stencil.height = 256;
+    rp1.depth_stencil.stride_bytes = ds_t63.pixel_pitch;
+    rp1.depth_stencil.array_pitch_bytes = ds_t63.layer_size;
+    rp1.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+    rp1.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+    rp1.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+    rp1.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+    rp1.depth_stencil.clear_value[0] = 0x3F800000u;
+
+    NmRenderPassBeginPayload rp2 = rp1;
+    rp2.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+    rp2.depth_stencil.load_action = NM_LOAD_ACTION_LOAD;
+
+    NmRenderPipelinePayload pso{};
+    pso.vs_va = ress[0].gpu_addr.va;
+    pso.fs_va = ress[1].gpu_addr.va;
+    pso.vs_constlen_vec4s = 8;
+    pso.fs_constlen_vec4s = 4;
+    pso.vs_instrlen = 2;
+    pso.fs_instrlen = 2;
+    pso.vs_full_regs = 2;
+    pso.fs_full_regs = 2;
+    pso.vpc_stride = 4;
+    pso.pos_loc = 0;
+    pso.psize_loc = 255;
+    pso.vs_out_count = 1;
+    pso.ps_ij_persp_pixel_regid = 0xFC;
+    pso.sample_count = 1;
+    pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+    pso.color_write_mask = 0xFu;
+
+    NmDepthStencilPayload ds_dirty{};
+    ds_dirty.depth_test_enable = 1;
+    ds_dirty.depth_write_enable = 1;
+    ds_dirty.depth_compare_func = NM_COMPARE_LESS;
+    ds_dirty.stencil_read_write_mask = 0xFFFFu;
+
+    auto make_two_pass_batch = [&](const NmRenderPassBeginPayload &p2_desc,
+                                   const NmCommandRecord *between_cmd,
+                                   bool p2_self_feedback,
+                                   bool p1_uav_write,
+                                   bool p2_uav_write) -> std::vector<uint8_t> {
+        std::vector<uint8_t> pl;
+        auto push_b = [&](const void *p, size_t n) -> uint32_t {
+            while (pl.size() % 8 != 0) pl.push_back(0);
+            uint32_t o = static_cast<uint32_t>(pl.size());
+            pl.resize(o + n);
+            std::memcpy(pl.data() + o, p, n);
+            return o;
+        };
+        uint32_t rp1_off = push_b(&rp1, sizeof(rp1));
+        uint32_t rp2_off = push_b(&p2_desc, sizeof(p2_desc));
+        uint32_t pso_off = push_b(&pso, sizeof(pso));
+        uint32_t dsd_off = push_b(&ds_dirty, sizeof(ds_dirty));
+
+        std::vector<NmCommandRecord> cmds;
+        std::vector<NmRelocEntry> rels;
+
+        auto push_pass = [&](uint32_t pid, uint32_t rp_off, bool dirty_p1, bool add_feedback, bool add_uav_w) {
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = pid;
+            bp.resource_start = 2;
+            bp.resource_count = 2;
+            bp.payload_offset = rp_off;
+            bp.payload_bytes = sizeof(NmRenderPassBeginPayload);
+            bp.inline_args[0] = pid;
+            bp.inline_args[1] = 1;
+            cmds.push_back(bp);
+
+            NmCommandRecord bind{};
+            bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bind.pass_id = pid;
+            bind.resource_start = 0;
+            bind.resource_count = 2;
+            bind.payload_offset = pso_off;
+            bind.payload_bytes = sizeof(pso);
+            cmds.push_back(bind);
+
+            if (dirty_p1) {
+                NmCommandRecord ds_c{};
+                ds_c.opcode = NM_CMD_SET_DEPTH_STENCIL_STATE;
+                ds_c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                ds_c.pass_id = pid;
+                ds_c.payload_offset = dsd_off;
+                ds_c.payload_bytes = sizeof(ds_dirty);
+                cmds.push_back(ds_c);
+
+                NmCommandRecord bc{};
+                bc.opcode = NM_CMD_SET_BLEND_COLOR;
+                bc.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                bc.pass_id = pid;
+                const uint32_t half = std::bit_cast<uint32_t>(0.5f);
+                bc.inline_args[0] = static_cast<uint64_t>(half) | (static_cast<uint64_t>(half) << 32u);
+                bc.inline_args[1] = static_cast<uint64_t>(half) | (static_cast<uint64_t>(0x3F800000u) << 32u);
+                cmds.push_back(bc);
+            }
+            if (add_feedback) {
+                NmCommandRecord ubo{};
+                ubo.opcode = NM_CMD_SET_SHADER_UBO;
+                ubo.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                ubo.pass_id = pid;
+                ubo.inline_args[0] = 4; // FS
+                ubo.inline_args[1] = 0;
+                ubo.inline_args[2] = ress[2].gpu_addr.va; // Aliases color RT!
+                ubo.inline_args[3] = 256;
+                cmds.push_back(ubo);
+            }
+            if (add_uav_w) {
+                const uint32_t cmd_idx = static_cast<uint32_t>(cmds.size());
+                NmCommandRecord bl{};
+                bl.opcode = NM_CMD_SET_GRAPHICS_BINDLESS;
+                bl.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                bl.pass_id = pid;
+                bl.inline_args[0] = 1;
+                bl.inline_args[1] = ress[5].gpu_addr.va;
+                cmds.push_back(bl);
+                NmRelocEntry r{};
+                r.command_index = cmd_idx;
+                r.resource_index = 5;
+                r.expected_va = ress[5].gpu_addr.va;
+                r.access_flags = 2u; // ACCESS_WRITE (UAV write hazard!)
+                rels.push_back(r);
+            }
+
+            NmCommandRecord dr{};
+            dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+            dr.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            dr.pass_id = pid;
+            dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            dr.inline_args[1] = 3ULL << 32u;
+            dr.inline_args[2] = 1ULL;
+            cmds.push_back(dr);
+
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = pid;
+            ep.inline_args[0] = pid;
+            cmds.push_back(ep);
+        };
+
+        push_pass(1, rp1_off, true, false, p1_uav_write);
+        if (between_cmd) {
+            cmds.push_back(*between_cmd);
+        }
+        push_pass(2, rp2_off, false, p2_self_feedback, p2_uav_write);
+        return build_batch(as_gen, cmds, ress, rels, {}, pl);
+    };
+
+    // 1. Positive: legal P1(Clear,Store) -> P2(Load,Store) fuses into ONE GMEM pass with ZERO BLIT_EVENT_LOAD!
+    uint32_t fused_words = 0u;
+    {
+        auto batch = make_two_pass_batch(rp2, nullptr, false, false, false);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+        assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+        uint32_t starts = 0, ends = 0, clears = 0, loads = 0, stores = 0;
+        count_gmem_markers_and_resolves(res.words, res.word_count, starts, ends, clears, loads, stores);
+        assert(starts == 1u && ends == 1u);
+        assert(loads == 0u);          // P2's GMEM reload completely eliminated!
+        assert(clears == 2u);         // 1 tile * (color clear + depth clear)
+        assert(stores == 2u);         // 1 tile * (color store + depth store) instead of 4!
+        // Verify seam reset cleared dirty RB_DEPTH_CNTL back to Z_ENABLE=0 / Z_WRITE_ENABLE=0!
+        auto writes = extract_reg_writes(res.words, res.word_count);
+        uint32_t depth_cntl_hits = 0u;
+        bool saw_dirty_depth = false, saw_reset_depth = false;
+        for (const auto &[reg, val] : writes) {
+            if (reg == REG_A6XX_RB_DEPTH_CNTL) {
+                ++depth_cntl_hits;
+                if ((val & A6XX_RB_DEPTH_CNTL_Z_TEST_ENABLE) != 0u) saw_dirty_depth = true;
+                else if (saw_dirty_depth) saw_reset_depth = true;
+            }
+        }
+        assert(depth_cntl_hits >= 2u && saw_dirty_depth && saw_reset_depth);
+        fused_words = res.word_count;
+        if (rd_fusion_path) {
+            assert(nm_pm4_a740_write_rd(&res, 0x0000000154000000ULL, rd_fusion_path) == NM_EMIT_OK);
+        }
+        nm_pm4_a740_result_free(&res);
+    }
+
+    // 2. Negative 1: Intervening BLIT_COPY_TEXTURE reading RT MUST stay 2 separate GMEM passes!
+    {
+        NmCommandRecord blit{};
+        blit.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+        blit.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        blit.resource_start = 2;
+        blit.resource_count = 1;
+        blit.inline_args[0] = ress[2].gpu_addr.va;
+        blit.inline_args[1] = ress[4].gpu_addr.va;
+        blit.inline_args[2] = 256ULL | (256ULL << 32u);
+        blit.inline_args[3] = 1024ULL | (1024ULL << 32u);
+        blit.inline_args[4] = static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) |
+                              (static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) << 16u);
+        auto batch = make_two_pass_batch(rp2, &blit, false, false, false);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+        uint32_t starts = 0, ends = 0, clears = 0, loads = 0, stores = 0;
+        count_gmem_markers_and_resolves(res.words, res.word_count, starts, ends, clears, loads, stores);
+        assert(starts == 2u && ends == 2u && loads == 2u && stores == 4u);
+        nm_pm4_a740_result_free(&res);
+    }
+
+    // 3. Negative 2: Intervening SIGNAL_FENCE event MUST stay 2 separate GMEM passes!
+    {
+        NmCommandRecord ev{};
+        ev.opcode = NM_CMD_SIGNAL_FENCE;
+        ev.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ev.resource_start = 5;
+        ev.resource_count = 1;
+        ev.inline_args[0] = ress[5].gpu_addr.va;
+        ev.inline_args[1] = 7ULL;
+        auto batch = make_two_pass_batch(rp2, &ev, false, false, false);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+        uint32_t starts = 0, ends = 0, clears = 0, loads = 0, stores = 0;
+        count_gmem_markers_and_resolves(res.words, res.word_count, starts, ends, clears, loads, stores);
+        assert(starts == 2u && ends == 2u && loads == 2u);
+        nm_pm4_a740_result_free(&res);
+    }
+
+    // 4. Negative 3: P2 has LoadAction::Clear MUST NOT fuse!
+    {
+        NmRenderPassBeginPayload rp2_clr = rp2;
+        rp2_clr.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        auto batch = make_two_pass_batch(rp2_clr, nullptr, false, false, false);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+        uint32_t starts = 0, ends = 0, clears = 0, loads = 0, stores = 0;
+        count_gmem_markers_and_resolves(res.words, res.word_count, starts, ends, clears, loads, stores);
+        assert(starts == 2u && ends == 2u && clears == 3u && loads == 1u);
+        nm_pm4_a740_result_free(&res);
+    }
+
+    // 5. Negative 4: P1 OR P2 shader UAV write reloc (ACCESS_WRITE) MUST NOT fuse!
+    for (bool in_p2 : {false, true}) {
+        auto batch = make_two_pass_batch(rp2, nullptr, false, !in_p2, in_p2);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+        uint32_t starts = 0, ends = 0, clears = 0, loads = 0, stores = 0;
+        count_gmem_markers_and_resolves(res.words, res.word_count, starts, ends, clears, loads, stores);
+        assert(starts == 2u && ends == 2u && loads == 2u);
+        nm_pm4_a740_result_free(&res);
+    }
+
+    // 6. Negative 5: P2 self-feedback (UBO aliases color RT VA) MUST NOT fuse!
+    {
+        auto batch = make_two_pass_batch(rp2, nullptr, true, false, false);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+        uint32_t starts = 0, ends = 0, clears = 0, loads = 0, stores = 0;
+        count_gmem_markers_and_resolves(res.words, res.word_count, starts, ends, clears, loads, stores);
+        assert(starts == 2u && ends == 2u && loads == 2u);
+        nm_pm4_a740_result_free(&res);
+    }
+
+    // 7. Negative 6: Tight max_dwords_per_ib budget declines fusion gracefully & keeps BOTH passes in GMEM!
+    {
+        auto batch = make_two_pass_batch(rp2, nullptr, false, false, false);
+        // Set IB limit strictly below fused_words so each individual pass fits in its own GMEM
+        // segment while fusion is declined (and NEVER causes a GMEM -> Sysmem downgrade)!
+        assert(fused_words > 40u);
+        NmPm4EmitConfig tight_cfg{fused_words - 40u, 256, 1024, 128};
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &tight_cfg, &res) == NM_EMIT_OK);
+        uint32_t starts = 0, ends = 0, clears = 0, loads = 0, stores = 0;
+        count_gmem_markers_and_resolves(res.words, res.word_count, starts, ends, clears, loads, stores);
+        assert(starts == 2u && ends == 2u && res.segment_count >= 2u);
+        nm_pm4_a740_result_free(&res);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -3961,6 +4314,7 @@ int main(int argc, char **argv) {
     const char *rd_msaa_vp16 = (argc >= 7) ? argv[6] : nullptr;
     const char *rd_layer67 = (argc >= 8) ? argv[7] : nullptr;
     const char *rd_layer8a = (argc >= 9) ? argv[8] : nullptr;
+    const char *rd_fusion = (argc >= 10) ? argv[9] : nullptr;
     test_compute_and_blit_full_rd(full_rd);
     test_auto_segmentation_and_state_restore(split_rd);
     test_unsplittable_pass_strict_error();
@@ -3976,6 +4330,7 @@ int main(int argc, char **argv) {
     test_phase3_layer6_and_layer7_indirect_swizzle_mipgen_events_mrt4(rd_layer67);
     test_phase3_layer8a_desktop_formats_and_237_regressions(rd_layer8a);
     test_240_silicon_audit_regressions();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
+    test_phase5a_gmem_pass_fusion_and_negatives(rd_fusion);
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
     return 0;
 }

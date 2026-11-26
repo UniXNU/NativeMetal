@@ -2209,4 +2209,461 @@ mod tests {
             Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
         ));
     }
+
+    #[test]
+    fn phase5a_legal_gmem_pass_fusion_and_strict_hazard_negatives() {
+        use native_metal_schema::{
+            BlendFactor, BlendOp, CommandOpcode, CompareFunc, CullMode, LoadAction,
+            NmCommandBatchHeader, NmCommandRecord, PrimitiveType, RenderMode, StoreAction,
+        };
+        let mut reg = ResourceRegistry::new(11, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let flags_all = batch_flags::RELEASE_NO_SAMPLING
+            | batch_flags::ALLOW_GMEM_BINNING
+            | batch_flags::ALLOW_UBWC;
+
+        let vs = reg
+            .register_resource(
+                make_buffer_desc(2001, ADRENO740_VA_START + 0x7000_0000, 4096, 11, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let fs = reg
+            .register_resource(
+                make_buffer_desc(2002, ADRENO740_VA_START + 0x7001_0000, 4096, 11, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let bl_pool = reg
+            .register_resource(
+                make_buffer_desc(2003, ADRENO740_VA_START + 0x7002_0000, 65536, 11, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let uav_buf = reg
+            .register_resource(
+                make_buffer_desc(2004, ADRENO740_VA_START + 0x7004_0000, 65536, 11, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let ev_buf = reg
+            .register_resource(
+                make_buffer_desc(2005, ADRENO740_VA_START + 0x7006_0000, 4096, 11, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let make_gmem_tex = |id: u64, va: u64, w: u32, h: u32, fmt: PixelFormat, layout: ImageLayout, stride: u32, sz: u64| {
+            NmResourceDescriptor {
+                token: NmResourceToken {
+                    id,
+                    generation: 1,
+                    kind: ResourceKind::Texture2D as u16,
+                    flags: 0,
+                },
+                gpu_addr: NmGpuAddress {
+                    va,
+                    address_space_generation: 11,
+                    size_bytes: sz,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 0,
+                    gpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                    capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND
+                        | visibility_flags::UBWC_APPROVED_BY_BACKEND,
+                },
+                layout: layout as u16,
+                pixel_format: fmt as u16,
+                width: w,
+                height: h,
+                stride_bytes: stride,
+            }
+        };
+
+        let rt_ubwc = compute_ubwc4_layout(1024, 768, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        let ds_t63 = compute_tiled63_layout(1024, 768, PixelFormat::Depth32Float as u16, 1, 1).unwrap();
+        let rt = reg
+            .register_resource(
+                make_gmem_tex(2010, ADRENO740_VA_START + 0x7100_0000, 1024, 768, PixelFormat::Bgra8Unorm, ImageLayout::Ubwc4, rt_ubwc.pixel_pitch, rt_ubwc.total_bo_bytes),
+                None,
+                None,
+            )
+            .unwrap();
+        let rt_copy = reg
+            .register_resource(
+                make_gmem_tex(2011, ADRENO740_VA_START + 0x7200_0000, 1024, 768, PixelFormat::Bgra8Unorm, ImageLayout::Ubwc4, rt_ubwc.pixel_pitch, rt_ubwc.total_bo_bytes),
+                None,
+                None,
+            )
+            .unwrap();
+        let ds = reg
+            .register_resource(
+                make_gmem_tex(2012, ADRENO740_VA_START + 0x7300_0000, 1024, 768, PixelFormat::Depth32Float, ImageLayout::Tiled6_3, ds_t63.pixel_pitch, ds_t63.total_bo_bytes),
+                None,
+                None,
+            )
+            .unwrap();
+        // MSAA 4x target + 1x resolve target
+        let msaa_rt = reg
+            .register_resource(
+                make_gmem_tex(2013, ADRENO740_VA_START + 0x7400_0000, 256, 256, PixelFormat::Bgra8Unorm, ImageLayout::Linear, 256 * 4 * 4, 256 * 256 * 4 * 4),
+                None,
+                None,
+            )
+            .unwrap();
+        let resolve_1x = reg
+            .register_resource(
+                make_gmem_tex(2014, ADRENO740_VA_START + 0x7500_0000, 256, 256, PixelFormat::Bgra8Unorm, ImageLayout::Linear, 256 * 4, 256 * 256 * 4),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let pso = RenderPipelineState {
+            vs_shader: vs,
+            vs_offset: 0,
+            vs_constlen_vec4s: 8,
+            vs_instrlen: 4,
+            vs_full_regs: 4,
+            vs_half_regs: 0,
+            vs_branchstack: 2,
+            vs_flags: 0,
+            fs_shader: fs,
+            fs_offset: 0,
+            fs_constlen_vec4s: 4,
+            fs_instrlen: 4,
+            fs_full_regs: 4,
+            fs_half_regs: 0,
+            fs_branchstack: 2,
+            fs_flags: 0,
+            vpc_stride: 4,
+            pos_loc: 0,
+            psize_loc: 255,
+            num_nonpos_var: 0,
+            vs_out_count: 1,
+            vfd_vertex_regid: 0xFC,
+            vfd_instance_regid: 0xFC,
+            ps_ij_persp_pixel_regid: 0xFC,
+            vs_out_reg: [0; 4],
+            vs_vpc_dst: [0; 4],
+            cull_mode: CullMode::Back,
+            front_facing_cw: false,
+            sample_count: 1,
+            color_write_mask: 0xF,
+            blend_enable: false,
+            src_rgb_factor: BlendFactor::One,
+            dst_rgb_factor: BlendFactor::Zero,
+            rgb_blend_op: BlendOp::Add,
+            src_alpha_factor: BlendFactor::One,
+            dst_alpha_factor: BlendFactor::Zero,
+            alpha_blend_op: BlendOp::Add,
+            mrt0_format: PixelFormat::Bgra8Unorm as u16,
+            ps_output_regid: 0,
+            ps_sysval_regs: 0,
+        };
+
+        let make_rp = |load: LoadAction, store: StoreAction, w: u32, h: u32| RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: rt,
+                load_action: load,
+                store_action: store,
+                clear_value: [0, 0, 0, 1.0f32.to_bits()],
+                resolve_texture: None,
+            }],
+            depth_stencil_attachment: Some(RenderPassAttachment {
+                texture: ds,
+                load_action: load,
+                store_action: store,
+                clear_value: [1.0f32.to_bits(), 0, 0, 0],
+                resolve_texture: None,
+            }),
+            render_width: w,
+            render_height: h,
+            sample_count: 1,
+            render_mode: RenderMode::Gmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+
+        let count_opcodes = |batch: &[u8], op: CommandOpcode| -> usize {
+            let hdr: NmCommandBatchHeader = unsafe {
+                core::ptr::read_unaligned(batch.as_ptr() as *const NmCommandBatchHeader)
+            };
+            let cmds_ptr = unsafe { batch.as_ptr().add(hdr.commands_offset as usize) as *const NmCommandRecord };
+            let mut n = 0usize;
+            for i in 0..(hdr.command_count as usize) {
+                let rec = unsafe { core::ptr::read_unaligned(cmds_ptr.add(i)) };
+                if rec.opcode == op as u16 {
+                    n += 1;
+                }
+            }
+            n
+        };
+
+        // 1. Positive: 3-pass WindowServer chain P1(Clear,Store) -> P2(Load,Store) -> P3(Load,Store)
+        //    fuses into ONE GMEM pass with 2 fusions and inserts Metal default seam resets!
+        {
+            let mut plan = CommandPlan::new(2000, BackendKind::XnuAdreno, 0, flags_all);
+            for (idx, load) in [LoadAction::Clear, LoadAction::Load, LoadAction::Load].into_iter().enumerate() {
+                plan.begin_render_pass_with_desc(make_rp(load, StoreAction::Store, 1024, 768), true).unwrap();
+                plan.bind_render_pipeline(pso).unwrap();
+                if idx == 0 {
+                    // Dirty non-default dynamic state in P1; fusion seam MUST reset before P2!
+                    plan.set_depth_stencil_state(DepthStencilState {
+                        depth_test_enable: true,
+                        depth_write_enable: true,
+                        depth_compare_func: CompareFunc::Less,
+                        ..DepthStencilState::default()
+                    }).unwrap();
+                    plan.set_blend_color([0.25, 0.5, 0.75, 1.0]).unwrap();
+                }
+                plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                plan.end_render_pass().unwrap();
+            }
+            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert!(validate_command_batch(&frozen.batch_bytes, 11).is_ok());
+            assert_eq!(frozen.telemetry.gmem_pass_count, 1);
+            assert_eq!(frozen.telemetry.sysmem_pass_count, 0);
+            assert_eq!(frozen.telemetry.gmem_fused_pass_count, 2);
+            assert_eq!(count_opcodes(&frozen.batch_bytes, CommandOpcode::BeginPass), 1);
+            assert_eq!(count_opcodes(&frozen.batch_bytes, CommandOpcode::EndPass), 1);
+            assert_eq!(count_opcodes(&frozen.batch_bytes, CommandOpcode::DrawPrimitives), 3);
+            // 2 fusion seams => 2 seam SetDepthBias + 2 seam SetFsPrefetch + >= 2 seam SetDepthStencilState!
+            assert_eq!(count_opcodes(&frozen.batch_bytes, CommandOpcode::SetDepthBias), 2);
+            assert_eq!(count_opcodes(&frozen.batch_bytes, CommandOpcode::SetFsPrefetch), 2);
+            assert!(count_opcodes(&frozen.batch_bytes, CommandOpcode::SetDepthStencilState) >= 3);
+        }
+
+        // 2. Positive: MSAA 4x P1(Clear,Store) -> P2(Load,MultisampleResolve) fuses & preserves resolve!
+        {
+            let mut pso4 = pso;
+            pso4.sample_count = 4;
+            let mut plan = CommandPlan::new(2001, BackendKind::XnuAdreno, 0, flags_all);
+            plan.begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: msaa_rt,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                        resolve_texture: None,
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 256,
+                    render_height: 256,
+                    sample_count: 4,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            ).unwrap();
+            plan.bind_render_pipeline(pso4).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+
+            plan.begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: msaa_rt,
+                        load_action: LoadAction::Load,
+                        store_action: StoreAction::MultisampleResolve,
+                        clear_value: [0; 4],
+                        resolve_texture: Some(resolve_1x),
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 256,
+                    render_height: 256,
+                    sample_count: 4,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            ).unwrap();
+            plan.bind_render_pipeline(pso4).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+
+            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert!(validate_command_batch(&frozen.batch_bytes, 11).is_ok());
+            assert_eq!(frozen.telemetry.gmem_pass_count, 1);
+            assert_eq!(frozen.telemetry.gmem_fused_pass_count, 1);
+        }
+
+        // 3. Negative 1: Intervening BlitCopyTexture read on target MUST NOT fuse!
+        {
+            let mut plan = CommandPlan::new(2002, BackendKind::XnuAdreno, 0, flags_all);
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            plan.blit_copy_texture(rt, rt_copy, 1024, 768);
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Load, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen.telemetry.gmem_pass_count, 2);
+            assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
+        }
+
+        // 4. Negative 2: Intervening cross-queue SignalEvent MUST NOT fuse!
+        {
+            let mut plan = CommandPlan::new(2003, BackendKind::XnuAdreno, 0, flags_all);
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            plan.signal_event(Some(ev_buf), 0, 1).unwrap();
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Load, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen.telemetry.gmem_pass_count, 2);
+            assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
+        }
+
+        // 5. Negative 3: P2 reads P1's color target as bindless texture (self-feedback) MUST NOT fuse!
+        {
+            let mut plan = CommandPlan::new(2004, BackendKind::XnuAdreno, 0, flags_all);
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Load, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            plan.set_graphics_bindless_with_refs(1, bl_pool, vec![(rt, ACCESS_READ)]).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
+            assert_eq!(frozen.telemetry.gmem_pass_count, 1);
+            assert_eq!(frozen.telemetry.sysmem_pass_count, 1);
+        }
+
+        // 6. Negative 4: P2 LoadAction::Clear MUST NOT fuse (never drop a clear)!
+        {
+            let mut plan = CommandPlan::new(2005, BackendKind::XnuAdreno, 0, flags_all);
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen.telemetry.gmem_pass_count, 2);
+            assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
+        }
+
+        // 7. Negative 5: P1 OR P2 shader UAV write (ACCESS_WRITE) MUST NOT fuse (RAW/WAW & WAR safety)!
+        for uav_in_p2 in [false, true] {
+            let mut plan = CommandPlan::new(2006 + u64::from(uav_in_p2), BackendKind::XnuAdreno, 0, flags_all);
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            if !uav_in_p2 {
+                plan.set_graphics_bindless_with_refs(1, bl_pool, vec![(uav_buf, ACCESS_WRITE)]).unwrap();
+            } else {
+                plan.set_graphics_bindless_with_refs(1, bl_pool, vec![(uav_buf, ACCESS_READ)]).unwrap();
+            }
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Load, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            if uav_in_p2 {
+                plan.set_graphics_bindless_with_refs(1, bl_pool, vec![(uav_buf, ACCESS_WRITE)]).unwrap();
+            }
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+
+            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen.telemetry.gmem_pass_count, 2);
+            assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
+        }
+
+        // 8. Negative 6: P1 reads P2's MSAA resolve target (cross-tile WAR) MUST NOT fuse!
+        {
+            let mut pso4 = pso;
+            pso4.sample_count = 4;
+            let mut plan = CommandPlan::new(2008, BackendKind::XnuAdreno, 0, flags_all);
+            plan.begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: msaa_rt,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                        resolve_texture: None,
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 256,
+                    render_height: 256,
+                    sample_count: 4,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            ).unwrap();
+            plan.bind_render_pipeline(pso4).unwrap();
+            plan.set_graphics_bindless_with_refs(1, bl_pool, vec![(resolve_1x, ACCESS_READ)]).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+
+            plan.begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: msaa_rt,
+                        load_action: LoadAction::Load,
+                        store_action: StoreAction::MultisampleResolve,
+                        clear_value: [0; 4],
+                        resolve_texture: Some(resolve_1x),
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 256,
+                    render_height: 256,
+                    sample_count: 4,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            ).unwrap();
+            plan.bind_render_pipeline(pso4).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+
+            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen.telemetry.gmem_pass_count, 2);
+            assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
+        }
+
+        // 9. Negative 7: Mismatched render dimensions MUST NOT fuse!
+        {
+            let mut plan = CommandPlan::new(2009, BackendKind::XnuAdreno, 0, flags_all);
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Load, StoreAction::Store, 512, 512), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen.telemetry.gmem_pass_count, 2);
+            assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
+        }
+    }
 }

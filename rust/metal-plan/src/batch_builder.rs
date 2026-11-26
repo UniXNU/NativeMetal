@@ -16,8 +16,8 @@ use crate::layout::{
     compute_linear_mip_layout, decide_render_mode_for_pass_mrt, RenderModeDecision,
 };
 use crate::render_pass::{
-    DepthStencilState, RenderPassDescriptor, RenderPipelineMrtExt, RenderPipelineState,
-    ScissorRect, VertexAttributeSpec, VertexBufferBindingSpec, ViewportRect,
+    DepthStencilState, RenderPassAttachment, RenderPassDescriptor, RenderPipelineMrtExt,
+    RenderPipelineState, ScissorRect, VertexAttributeSpec, VertexBufferBindingSpec, ViewportRect,
 };
 use crate::resource::{ResourceError, ResourceLeaseSet, ResourceRegistry};
 use crate::sync::{
@@ -1233,12 +1233,50 @@ impl CommandPlan {
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
                     }
+                    PlannedOp::DrawIndexedPrimitives { index_buffer, .. } if scan_pid != 0 => {
+                        if matches_target(*index_buffer, &scan_targets) {
+                            pass_has_self_feedback.insert(scan_pid, true);
+                        }
+                    }
+                    PlannedOp::DrawPrimitivesIndirect {
+                        indirect_buffer, ..
+                    } if scan_pid != 0 => {
+                        if matches_target(*indirect_buffer, &scan_targets) {
+                            pass_has_self_feedback.insert(scan_pid, true);
+                        }
+                    }
+                    PlannedOp::DrawIndexedPrimitivesIndirect {
+                        index_buffer,
+                        indirect_buffer,
+                        ..
+                    } if scan_pid != 0 => {
+                        if matches_target(*index_buffer, &scan_targets)
+                            || matches_target(*indirect_buffer, &scan_targets)
+                        {
+                            pass_has_self_feedback.insert(scan_pid, true);
+                        }
+                    }
                     _ => {}
                 }
             }
         }
         let allow_gmem_batch = (self.batch_flags & batch_flags::ALLOW_GMEM_BINNING) != 0;
         let allow_ubwc_batch = (self.batch_flags & batch_flags::ALLOW_UBWC) != 0;
+
+        // Phase 5A: Legal Intra-CB GMEM Pass Fusion!
+        // Fuse immediately consecutive GMEM render passes targeting the identical attachment set,
+        // dimensions, and sampleCount when P1 STOREs and P2 LOADs with zero intervening hazards,
+        // shader/blit/external reads, or cross-queue events. Inserts exact Metal default state
+        // resets at every fusion seam so zero dynamic state leaks from P1 into P2.
+        if allow_gmem_batch {
+            telemetry.gmem_fused_pass_count = fuse_legal_intra_cb_gmem_passes(
+                &mut self.ops,
+                registry,
+                allow_gmem_batch,
+                allow_ubwc_batch,
+                &pass_has_self_feedback,
+            );
+        }
         let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
             if desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                 if !crate::layout::ubwc_eligible(desc, allow_ubwc_batch)
@@ -3449,12 +3487,548 @@ impl CommandPlan {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BatchTelemetryStats {
     pub gmem_pass_count: u64,
+    pub gmem_fused_pass_count: u64,
     pub sysmem_pass_count: u64,
     pub ubwc_pass_count: u64,
     pub cache_clean_calls: u64,
     pub cache_clean_bytes: u64,
     pub cache_invalidate_calls: u64,
     pub cache_invalidate_bytes: u64,
+}
+
+fn is_draw_op(op: &PlannedOp) -> bool {
+    matches!(
+        op,
+        PlannedOp::DrawPrimitives { .. }
+            | PlannedOp::DrawIndexedPrimitives { .. }
+            | PlannedOp::DrawPrimitivesIndirect { .. }
+            | PlannedOp::DrawIndexedPrimitivesIndirect { .. }
+    )
+}
+
+fn eval_gmem_eligible_for_fusion(
+    rp: &RenderPassDescriptor,
+    registry: &ResourceRegistry,
+    allow_gmem_batch: bool,
+    allow_ubwc_batch: bool,
+    has_feedback: bool,
+) -> bool {
+    if !allow_gmem_batch || rp.render_mode != RenderMode::Gmem || has_feedback {
+        return false;
+    }
+    let samples = rp.sample_count.max(1);
+    if !matches!(samples, 1 | 2 | 4) {
+        return false;
+    }
+    let mut gmem_checks: Vec<(NmResourceDescriptor, bool)> = Vec::new();
+    let mut resolve_descs: Vec<NmResourceDescriptor> = Vec::new();
+    for att in &rp.color_attachments {
+        if att.texture.id == 0 {
+            continue;
+        }
+        let Ok(managed) = registry.get_live(att.texture) else {
+            return false;
+        };
+        let rdesc = managed.descriptor;
+        if rdesc.layout == ImageLayout::Ubwc4 as u16
+            && (!crate::layout::ubwc_eligible(&rdesc, allow_ubwc_batch)
+                || crate::layout::validate_ubwc4_surface(&rdesc, samples).is_none())
+        {
+            return false;
+        }
+        let wants_resolve = matches!(
+            att.store_action,
+            StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+        );
+        if wants_resolve {
+            if samples <= 1 {
+                return false;
+            }
+            let Some(res_tok) = att.resolve_texture else {
+                return false;
+            };
+            if res_tok == att.texture {
+                return false;
+            }
+            let Ok(rm) = registry.get_live(res_tok) else {
+                return false;
+            };
+            let rd = rm.descriptor;
+            if rd.layout == ImageLayout::Ubwc4 as u16
+                && (!crate::layout::ubwc_eligible(&rd, allow_ubwc_batch)
+                    || crate::layout::validate_ubwc4_surface(&rd, 1).is_none())
+            {
+                return false;
+            }
+            resolve_descs.push(rd);
+        }
+        let needs_io = matches!(att.load_action, LoadAction::Load)
+            || matches!(
+                att.store_action,
+                StoreAction::Store | StoreAction::StoreAndMultisampleResolve
+            );
+        gmem_checks.push((rdesc, needs_io));
+    }
+    if let Some(ds) = rp.depth_stencil_attachment {
+        if ds.resolve_texture.is_some()
+            || matches!(
+                ds.store_action,
+                StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+            )
+        {
+            return false;
+        }
+        let Ok(managed) = registry.get_live(ds.texture) else {
+            return false;
+        };
+        let rdesc = managed.descriptor;
+        if rdesc.layout == ImageLayout::Ubwc4 as u16
+            && (!crate::layout::ubwc_eligible(&rdesc, allow_ubwc_batch)
+                || crate::layout::validate_ubwc4_surface(&rdesc, samples).is_none())
+        {
+            return false;
+        }
+        let depth_needs_io =
+            matches!(ds.load_action, LoadAction::Load) || matches!(ds.store_action, StoreAction::Store);
+        let stencil_needs_io = if rdesc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+            use native_metal_schema::attachment_flags;
+            let (s_load, s_store) = if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0
+            {
+                (
+                    (rp.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+                        & attachment_flags::STENCIL_LOAD_MASK,
+                    (rp.stencil_flags >> attachment_flags::STENCIL_STORE_SHIFT)
+                        & attachment_flags::STENCIL_STORE_MASK,
+                )
+            } else {
+                (ds.load_action as u32, ds.store_action as u32)
+            };
+            s_load == LoadAction::Load as u32 || s_store == StoreAction::Store as u32
+        } else {
+            false
+        };
+        let needs_io = depth_needs_io || stencil_needs_io;
+        if rdesc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 && needs_io {
+            return false;
+        }
+        gmem_checks.push((rdesc, needs_io));
+    }
+    let check_refs: Vec<(&NmResourceDescriptor, bool)> =
+        gmem_checks.iter().map(|(d, io)| (d, *io)).collect();
+    let res_refs: Vec<&NmResourceDescriptor> = resolve_descs.iter().collect();
+    matches!(
+        decide_render_mode_for_pass_mrt(
+            &check_refs,
+            &res_refs,
+            rp.render_width,
+            rp.render_height,
+            samples,
+            allow_gmem_batch,
+            has_feedback,
+        ),
+        RenderModeDecision::Gmem { .. }
+    )
+}
+
+fn try_merge_gmem_pass_descs(
+    d1: &RenderPassDescriptor,
+    d2: &RenderPassDescriptor,
+    registry: &ResourceRegistry,
+    allow_gmem_batch: bool,
+    allow_ubwc_batch: bool,
+) -> Option<RenderPassDescriptor> {
+    if d1.render_width != d2.render_width
+        || d1.render_height != d2.render_height
+        || d1.sample_count.max(1) != d2.sample_count.max(1)
+        || d1.color_attachments.len() != d2.color_attachments.len()
+    {
+        return None;
+    }
+
+    let mut saw_store_to_load = false;
+    let mut merged_colors = Vec::with_capacity(d1.color_attachments.len());
+    for (a1, a2) in d1.color_attachments.iter().zip(d2.color_attachments.iter()) {
+        if a1.texture != a2.texture {
+            return None;
+        }
+        if a1.texture.id == 0 {
+            merged_colors.push(*a1);
+            continue;
+        }
+        // P1 must store (without an intermediate MSAA resolve that might be read externally)
+        // and P2 must load the same attachment cleanly (never drop a P2 Clear!).
+        if a1.resolve_texture.is_some()
+            || a1.store_action != StoreAction::Store
+            || a2.load_action != LoadAction::Load
+        {
+            return None;
+        }
+        saw_store_to_load = true;
+        merged_colors.push(RenderPassAttachment {
+            texture: a1.texture,
+            resolve_texture: a2.resolve_texture,
+            load_action: a1.load_action,
+            store_action: a2.store_action,
+            clear_value: a1.clear_value,
+        });
+    }
+
+    let mut merged_stencil_flags = 0u32;
+    let mut merged_stencil_clear = d1.stencil_clear_value;
+    let merged_ds = match (d1.depth_stencil_attachment, d2.depth_stencil_attachment) {
+        (None, None) => {
+            merged_stencil_clear = 0;
+            None
+        }
+        (Some(ds1), Some(ds2)) => {
+            if ds1.texture != ds2.texture
+                || ds1.resolve_texture.is_some()
+                || ds2.resolve_texture.is_some()
+            {
+                return None;
+            }
+            if ds1.store_action == StoreAction::Store && ds2.load_action == LoadAction::Load {
+                saw_store_to_load = true;
+            } else if !(ds1.store_action == StoreAction::DontCare
+                && ds2.load_action == LoadAction::DontCare)
+            {
+                return None;
+            }
+            let Ok(ds_managed) = registry.get_live(ds1.texture) else {
+                return None;
+            };
+            if ds_managed.descriptor.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+                use native_metal_schema::attachment_flags;
+                let (s_load1, s_store1) =
+                    if (d1.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+                        (
+                            (d1.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+                                & attachment_flags::STENCIL_LOAD_MASK,
+                            (d1.stencil_flags >> attachment_flags::STENCIL_STORE_SHIFT)
+                                & attachment_flags::STENCIL_STORE_MASK,
+                        )
+                    } else {
+                        (ds1.load_action as u32, ds1.store_action as u32)
+                    };
+                let (s_load2, s_store2) =
+                    if (d2.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+                        (
+                            (d2.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+                                & attachment_flags::STENCIL_LOAD_MASK,
+                            (d2.stencil_flags >> attachment_flags::STENCIL_STORE_SHIFT)
+                                & attachment_flags::STENCIL_STORE_MASK,
+                        )
+                    } else {
+                        (ds2.load_action as u32, ds2.store_action as u32)
+                    };
+                if s_store1 != StoreAction::DontCare as u32 || s_load2 != LoadAction::DontCare as u32
+                {
+                    return None;
+                }
+                merged_stencil_flags = attachment_flags::HAS_STENCIL_ACTIONS
+                    | ((s_load1 & attachment_flags::STENCIL_LOAD_MASK)
+                        << attachment_flags::STENCIL_LOAD_SHIFT)
+                    | ((s_store2 & attachment_flags::STENCIL_STORE_MASK)
+                        << attachment_flags::STENCIL_STORE_SHIFT);
+            }
+            Some(RenderPassAttachment {
+                texture: ds1.texture,
+                resolve_texture: None,
+                load_action: ds1.load_action,
+                store_action: ds2.store_action,
+                clear_value: ds1.clear_value,
+            })
+        }
+        _ => return None,
+    };
+
+    if !saw_store_to_load {
+        return None;
+    }
+
+    let merged = RenderPassDescriptor {
+        color_attachments: merged_colors,
+        depth_stencil_attachment: merged_ds,
+        render_width: d1.render_width,
+        render_height: d1.render_height,
+        sample_count: d1.sample_count.max(1),
+        render_mode: RenderMode::Gmem,
+        stencil_clear_value: merged_stencil_clear,
+        stencil_flags: merged_stencil_flags,
+    };
+    if !eval_gmem_eligible_for_fusion(
+        &merged,
+        registry,
+        allow_gmem_batch,
+        allow_ubwc_batch,
+        false,
+    ) {
+        return None;
+    }
+    Some(merged)
+}
+
+fn pass_has_uav_write(ops: &[PlannedOp]) -> bool {
+    ops.iter().any(|op| match op {
+        PlannedOp::SetGraphicsBindless {
+            referenced_resources,
+            ..
+        } => referenced_resources
+            .iter()
+            .any(|&(_, acc)| (acc & ACCESS_WRITE) != 0),
+        _ => false,
+    })
+}
+
+fn pass_has_sync_or_non_render_op(ops: &[PlannedOp]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            PlannedOp::FenceSync { .. }
+                | PlannedOp::SignalEvent { .. }
+                | PlannedOp::WaitEvent { .. }
+                | PlannedOp::WriteTimestamp { .. }
+                | PlannedOp::FenceDep(_)
+        )
+    })
+}
+
+fn pass_body_references_any_target(
+    ops: &[PlannedOp],
+    targets: &[(u64, u64, u64)],
+    registry: &ResourceRegistry,
+) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    let matches_target = |tok: NmResourceToken| -> bool {
+        let (va, end) = registry
+            .get_live(tok)
+            .map(|m| {
+                let v = m.descriptor.gpu_addr.va;
+                (v, v.saturating_add(m.descriptor.gpu_addr.size_bytes))
+            })
+            .unwrap_or((0, 0));
+        targets.iter().any(|&(tid, tva, tend)| {
+            tok.id == tid
+                || (va != 0 && end > va && tva != 0 && tend > tva && va < tend && tva < end)
+        })
+    };
+    ops.iter().any(|op| match op {
+        PlannedOp::SetGraphicsBindless {
+            referenced_resources,
+            ..
+        } => referenced_resources
+            .iter()
+            .any(|&(tok, _)| matches_target(tok)),
+        PlannedOp::SetShaderUbo { buffer, .. } => matches_target(*buffer),
+        PlannedOp::SetVertexBuffers { bindings, .. } => {
+            bindings.iter().any(|b| matches_target(b.buffer))
+        }
+        PlannedOp::DrawIndexedPrimitives { index_buffer, .. } => matches_target(*index_buffer),
+        PlannedOp::DrawPrimitivesIndirect {
+            indirect_buffer, ..
+        } => matches_target(*indirect_buffer),
+        PlannedOp::DrawIndexedPrimitivesIndirect {
+            index_buffer,
+            indirect_buffer,
+            ..
+        } => matches_target(*index_buffer) || matches_target(*indirect_buffer),
+        _ => false,
+    })
+}
+
+fn fuse_legal_intra_cb_gmem_passes(
+    ops: &mut Vec<PlannedOp>,
+    registry: &ResourceRegistry,
+    allow_gmem_batch: bool,
+    allow_ubwc_batch: bool,
+    pass_has_self_feedback: &BTreeMap<u32, bool>,
+) -> u64 {
+    // Keep fused GMEM tile-replay bodies strictly within safe IB dword budgets.
+    const MAX_FUSED_PASS_OPS: usize = 192;
+    const MAX_FUSED_PASS_DRAWS: usize = 48;
+
+    let orig = core::mem::take(ops);
+    let mut out: Vec<PlannedOp> = Vec::with_capacity(orig.len());
+    let mut fused_count = 0u64;
+    let mut idx = 0usize;
+
+    while idx < orig.len() {
+        let PlannedOp::BeginPass {
+            pass_id: pid1,
+            unsplittable: unspl1,
+            desc: Some(ref d1),
+        } = orig[idx]
+        else {
+            out.push(orig[idx].clone());
+            idx += 1;
+            continue;
+        };
+
+        // Locate matching EndPass for pass 1.
+        let mut end1 = idx + 1;
+        while end1 < orig.len() {
+            if matches!(orig[end1], PlannedOp::EndPass { .. }) {
+                break;
+            }
+            end1 += 1;
+        }
+        if end1 >= orig.len() {
+            out.extend_from_slice(&orig[idx..]);
+            break;
+        }
+
+        let fb1 = pass_has_self_feedback.get(&pid1).copied().unwrap_or(false);
+        let p1_body = &orig[(idx + 1)..end1];
+        let p1_has_sync = pass_has_sync_or_non_render_op(p1_body);
+        let p1_has_uav_write = pass_has_uav_write(p1_body);
+        if p1_has_sync
+            || p1_has_uav_write
+            || !eval_gmem_eligible_for_fusion(d1, registry, allow_gmem_batch, allow_ubwc_batch, fb1)
+        {
+            out.extend_from_slice(&orig[idx..=end1]);
+            idx = end1 + 1;
+            continue;
+        }
+
+        let mut merged_desc = d1.clone();
+        let mut merged_unspl = unspl1;
+        let mut merged_body: Vec<PlannedOp> = p1_body.to_vec();
+        let mut merged_draws = merged_body.iter().filter(|o| is_draw_op(o)).count();
+        let mut cur_end = end1;
+
+        // Greedily fuse immediately adjacent legal GMEM passes (P1 + P2 + P3 ...) with ZERO
+        // intervening operations between EndPass(a) and BeginPass(b).
+        while cur_end + 1 < orig.len() {
+            let next_begin = cur_end + 1;
+            let PlannedOp::BeginPass {
+                pass_id: pid2,
+                unsplittable: unspl2,
+                desc: Some(ref d2),
+            } = orig[next_begin]
+            else {
+                break;
+            };
+            let mut end2 = next_begin + 1;
+            while end2 < orig.len() {
+                if matches!(orig[end2], PlannedOp::EndPass { .. }) {
+                    break;
+                }
+                end2 += 1;
+            }
+            if end2 >= orig.len() {
+                break;
+            }
+            let p2_body = &orig[(next_begin + 1)..end2];
+            let p2_has_sync = pass_has_sync_or_non_render_op(p2_body);
+            // Block BOTH P1 and P2 UAV writes to prevent cross-tile RAW, WAW, AND WAR hazards!
+            let p2_has_uav_write = pass_has_uav_write(p2_body);
+            let p2_draws = p2_body.iter().filter(|o| is_draw_op(o)).count();
+            let fb2 = pass_has_self_feedback.get(&pid2).copied().unwrap_or(false);
+            if p2_has_sync
+                || p2_has_uav_write
+                || merged_body.len() + 5 + p2_body.len() > MAX_FUSED_PASS_OPS
+                || merged_draws + p2_draws > MAX_FUSED_PASS_DRAWS
+                || !eval_gmem_eligible_for_fusion(
+                    d2,
+                    registry,
+                    allow_gmem_batch,
+                    allow_ubwc_batch,
+                    fb2,
+                )
+            {
+                break;
+            }
+            // If P2 introduces MSAA resolve targets, verify earlier fused pass bodies do NOT read
+            // any of P2's resolve targets (prevents cross-tile WAR hazard on the resolve buffer!).
+            let p2_resolve_targets: Vec<(u64, u64, u64)> = d2
+                .color_attachments
+                .iter()
+                .filter_map(|a| a.resolve_texture)
+                .map(|rt| {
+                    let (va, end) = registry
+                        .get_live(rt)
+                        .map(|m| {
+                            let v = m.descriptor.gpu_addr.va;
+                            (v, v.saturating_add(m.descriptor.gpu_addr.size_bytes))
+                        })
+                        .unwrap_or((0, 0));
+                    (rt.id, va, end)
+                })
+                .collect();
+            if pass_body_references_any_target(&merged_body, &p2_resolve_targets, registry) {
+                break;
+            }
+            let Some(next_merged) = try_merge_gmem_pass_descs(
+                &merged_desc,
+                d2,
+                registry,
+                allow_gmem_batch,
+                allow_ubwc_batch,
+            ) else {
+                break;
+            };
+
+            // Seam state reset: restore exact Metal default render-encoder state before P2's body
+            // so zero DepthStencil / BlendColor / DepthBias / CullMode / ClipMode / Viewport /
+            // FsPrefetch state ever leaks from P1 into P2!
+            let w = next_merged.render_width;
+            let h = next_merged.render_height;
+            merged_body.push(PlannedOp::SetDepthStencilState {
+                ds: DepthStencilState::default(),
+            });
+            merged_body.push(PlannedOp::SetBlendColor {
+                rgba: [0.0, 0.0, 0.0, 0.0],
+            });
+            merged_body.push(PlannedOp::SetDepthBias {
+                depth_bias: 0.0,
+                slope_scale: 0.0,
+                clamp: 0.0,
+                depth_clip_clamp: false,
+                flags: native_metal_schema::depth_bias_flags::APPLY_CLIP_MODE
+                    | native_metal_schema::depth_bias_flags::HAS_CULL_STATE,
+            });
+            merged_body.push(PlannedOp::SetViewportScissor {
+                viewport: ViewportRect {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width: w as f32,
+                    height: h as f32,
+                    znear: 0.0,
+                    zfar: 1.0,
+                },
+                scissor: ScissorRect {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                },
+                viewport_index: 0,
+            });
+            merged_body.push(PlannedOp::SetFsPrefetch {
+                payload: NmFsPrefetchPayload::default(),
+            });
+            merged_body.extend_from_slice(p2_body);
+            merged_desc = next_merged;
+            merged_unspl = merged_unspl || unspl2;
+            merged_draws += p2_draws;
+            cur_end = end2;
+            fused_count += 1;
+        }
+
+        out.push(PlannedOp::BeginPass {
+            pass_id: pid1,
+            unsplittable: merged_unspl,
+            desc: Some(merged_desc),
+        });
+        out.extend(merged_body);
+        out.push(PlannedOp::EndPass { pass_id: pid1 });
+        idx = cur_end + 1;
+    }
+
+    *ops = out;
+    fused_count
 }
 
 #[derive(Debug, Clone)]

@@ -142,6 +142,7 @@ pub struct NmV2TelemetrySnapshot {
     pub allocated_bytes: u64,
     pub resident_bytes: u64,
     pub inflight_bytes: u64,
+    pub gmem_fused_pass_count: u64,
     pub active_resources: u32,
     pub inflight_batches: u32,
 }
@@ -149,6 +150,7 @@ pub struct NmV2TelemetrySnapshot {
 #[derive(Debug, Default, Clone, Copy)]
 struct DeviceTelemetry {
     gmem_pass_count: u64,
+    gmem_fused_pass_count: u64,
     sysmem_pass_count: u64,
     ubwc_alloc_count: u64,
     linear_alloc_count: u64,
@@ -375,6 +377,7 @@ pub extern "C" fn nm_v2_device_get_telemetry(
                 allocated_bytes: acc.allocated_bytes,
                 resident_bytes: acc.resident_bytes,
                 inflight_bytes: acc.inflight_bytes,
+                gmem_fused_pass_count: t.gmem_fused_pass_count,
                 active_resources: acc.active_resource_count as u32,
                 inflight_batches: g.lifecycle.inflight_count() as u32,
             };
@@ -3350,6 +3353,10 @@ pub extern "C" fn nm_v2_batch_commit(
             .telemetry
             .gmem_pass_count
             .saturating_add(frozen.telemetry.gmem_pass_count);
+        g.telemetry.gmem_fused_pass_count = g
+            .telemetry
+            .gmem_fused_pass_count
+            .saturating_add(frozen.telemetry.gmem_fused_pass_count);
         g.telemetry.sysmem_pass_count = g
             .telemetry
             .sysmem_pass_count
@@ -5041,6 +5048,82 @@ mod tests {
         assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
         assert_eq!(snap.submit_count, 0);
         assert_eq!(snap.gmem_pass_count, 0);
+
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_phase5a_gmem_pass_fusion_telemetry() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+
+        let mut rt = NmV2ResourceInfo::default();
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 256 * 256 * 4, 4096,
+                PixelFormat::Bgra8Unorm as u16, 256, 256, 1024, 0, &mut rt
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs), NM_V2_OK);
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            color_write_mask: 0xF,
+            psize_loc: 255,
+            ..NmV2RenderPipelineDesc::default()
+        };
+
+        for load in [LoadAction::Clear as u32, LoadAction::Load as u32, LoadAction::Load as u32] {
+            let mut rp = NmV2RenderPassDesc::default();
+            rp.color_count = 1;
+            rp.render_width = 256;
+            rp.render_height = 256;
+            rp.sample_count = 1;
+            rp.render_mode = RenderMode::Gmem as u32;
+            rp.colors[0] = NmV2RenderAttachmentDesc {
+                token_id: rt.token_id,
+                token_generation: rt.token_generation,
+                token_kind: rt.token_kind,
+                token_flags: rt.token_flags,
+                load_action: load,
+                store_action: StoreAction::Store as u32,
+                clear_value: [0, 0, 0, 0x3F80_0000],
+            };
+            assert_eq!(nm_v2_batch_begin_render_pass(batch, &rp), NM_V2_OK);
+            assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+            assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+            assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+        }
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+
+        let mut snap = NmV2TelemetrySnapshot::default();
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
+        assert_eq!(snap.gmem_pass_count, 1);
+        assert_eq!(snap.sysmem_pass_count, 0);
+        assert_eq!(snap.gmem_fused_pass_count, 2);
+
+        assert_eq!(nm_v2_device_reset_telemetry(dev), NM_V2_OK);
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
+        assert_eq!(snap.gmem_fused_pass_count, 0);
 
         nm_v2_batch_destroy(batch);
         nm_v2_device_destroy(dev);

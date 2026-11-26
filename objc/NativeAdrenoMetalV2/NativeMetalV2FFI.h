@@ -75,6 +75,7 @@ typedef struct NmV2TelemetrySnapshot {
     uint64_t allocated_bytes;
     uint64_t resident_bytes;
     uint64_t inflight_bytes;
+    uint64_t gmem_fused_pass_count;
     uint32_t active_resources;
     uint32_t inflight_batches;
 } NmV2TelemetrySnapshot;

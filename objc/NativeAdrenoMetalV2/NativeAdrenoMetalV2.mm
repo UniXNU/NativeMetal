@@ -4191,6 +4191,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 }
 - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                nonUniformThreads:(MTLSize)nonUniformThreads
                    indirectBuffer:(NMV2Buffer *)indirectBuf
                    indirectOffset:(NSUInteger)indirectOffset
             threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
@@ -4382,8 +4383,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return;
     }
 
-    // #206.3b: Populate IR3 CS driver params (num_work_groups, work_dim, subgroup_size @ dp+7,
-    // local_group_size @ dp+8..10, subgroup_id_shift @ dp+11) whenever shader allocates driver params.
+    // #206.3b + Phase 5A (#241): Populate IR3 CS driver params:
+    //   dp+0..2  = num_work_groups
+    //   dp+3     = work_dim (3)
+    //   dp+4..6  = non-uniform threads_per_grid (IR3_DP_CS(base_group_x..z), 0 for dispatchThreadgroups:)
+    //   dp+7     = subgroup_size
+    //   dp+8..10 = local_group_size (threadsPerThreadgroup)
+    //   dp+11    = subgroup_id_shift
     if (_pipeline->_wgoffsetConstid != 0xFCu) {
         const uint32_t dpVec4 = _pipeline->_wgoffsetConstid / 4u;
         const uint32_t sgSize = _pipeline->_subgroupSize
@@ -4395,7 +4401,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             (uint32_t)threadgroupsPerGrid.height,
             (uint32_t)threadgroupsPerGrid.depth,
             3u, // work_dim
-            0u, 0u, 0u, // base_group_x/y/z
+            (uint32_t)nonUniformThreads.width,  // IR3_DP_CS(base_group_x): exact threads_per_grid.x (0 => nwg*wgs)
+            (uint32_t)nonUniformThreads.height, // IR3_DP_CS(base_group_y): exact threads_per_grid.y (0 => nwg*wgs)
+            (uint32_t)nonUniformThreads.depth,  // IR3_DP_CS(base_group_z): exact threads_per_grid.z (0 => nwg*wgs)
             sgSize, // IR3_DP_CS(subgroup_size) = dp_base + 7
             (uint32_t)threadsPerThreadgroup.width,
             (uint32_t)threadsPerThreadgroup.height,
@@ -4454,6 +4462,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
        threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     [self _dispatchInternalWithGrid:threadgroupsPerGrid
+                  nonUniformThreads:MTLSizeMake(0, 0, 0)
                      indirectBuffer:nil
                      indirectOffset:0
               threadsPerThreadgroup:threadsPerThreadgroup];
@@ -4469,7 +4478,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         (threadsPerGrid.width + threadsPerThreadgroup.width - 1u) / threadsPerThreadgroup.width,
         (threadsPerGrid.height + threadsPerThreadgroup.height - 1u) / threadsPerThreadgroup.height,
         (threadsPerGrid.depth + threadsPerThreadgroup.depth - 1u) / threadsPerThreadgroup.depth);
-    [self dispatchThreadgroups:groups threadsPerThreadgroup:threadsPerThreadgroup];
+    [self _dispatchInternalWithGrid:groups
+                  nonUniformThreads:threadsPerGrid
+                     indirectBuffer:nil
+                     indirectOffset:0
+              threadsPerThreadgroup:threadsPerThreadgroup];
 }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
                           indirectBufferOffset:(NSUInteger)indirectBufferOffset
@@ -4484,6 +4497,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return;
     }
     [self _dispatchInternalWithGrid:MTLSizeMake(0, 0, 0)
+                  nonUniformThreads:MTLSizeMake(0, 0, 0)
                      indirectBuffer:(NMV2Buffer *)indirectBuffer
                      indirectOffset:indirectBufferOffset
               threadsPerThreadgroup:threadsPerThreadgroup];
@@ -5674,6 +5688,7 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
         @"allocated_bytes": @(snap.allocated_bytes),
         @"resident_bytes": @(snap.resident_bytes),
         @"inflight_bytes": @(snap.inflight_bytes),
+        @"gmem_fused_pass_count": @(snap.gmem_fused_pass_count),
         @"active_resources": @(snap.active_resources),
         @"inflight_batches": @(snap.inflight_batches),
     };
