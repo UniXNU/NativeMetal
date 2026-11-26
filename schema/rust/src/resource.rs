@@ -89,7 +89,9 @@ pub mod visibility_flags {
 pub enum PixelFormat {
     None = 0,
     R8Unorm = 10,
+    R16Unorm = 20,
     Rg8Unorm = 30,
+    Rg16Unorm = 60,
     Rgba8Unorm = 70,
     Rgba8UnormSrgb = 71,
     Bgra8Unorm = 80,

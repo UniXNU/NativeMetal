@@ -21,8 +21,14 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
         case NM_FMT_R8_UNORM:
             hw_fmt = FMT6_8_UNORM;
             return true;
+        case NM_FMT_R16_UNORM:
+            hw_fmt = FMT6_16_UNORM;
+            return true;
         case NM_FMT_RG8_UNORM:
             hw_fmt = FMT6_8_8_UNORM;
+            return true;
+        case NM_FMT_RG16_UNORM:
+            hw_fmt = FMT6_16_16_UNORM;
             return true;
         case NM_FMT_RGBA8_UNORM:
             hw_fmt = FMT6_8_8_8_8_UNORM;

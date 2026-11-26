@@ -238,12 +238,14 @@ fn main() {
         RenderPassDescriptor {
             color_attachments: vec![RenderPassAttachment {
                 texture: ubwc_color,
+                resolve_texture: None,
                 load_action: LoadAction::Load,
                 store_action: StoreAction::Store,
                 clear_value: [0; 4],
             }],
             depth_stencil_attachment: Some(RenderPassAttachment {
                 texture: ubwc_depth,
+                resolve_texture: None,
                 load_action: LoadAction::Clear,
                 store_action: StoreAction::Store,
                 clear_value: [0x3F80_0000, 0, 0, 0],

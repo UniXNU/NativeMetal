@@ -11,7 +11,7 @@ use native_metal_schema::{
     NmVertexInputPayload, PrimitiveType, RenderMode, StoreAction,
 };
 
-use crate::layout::{decide_render_mode_for_pass, RenderModeDecision};
+use crate::layout::{decide_render_mode_for_pass_with_resolve, RenderModeDecision};
 use crate::render_pass::{
     DepthStencilState, RenderPassDescriptor, RenderPipelineState, ScissorRect,
     VertexAttributeSpec, VertexBufferBindingSpec, ViewportRect,
@@ -112,6 +112,9 @@ enum PlannedOp {
         scissor: ScissorRect,
         viewport_index: u32,
     },
+    SetViewportsScissors {
+        entries: Vec<(ViewportRect, ScissorRect, u32)>,
+    },
     SetVertexBuffers {
         bindings: Vec<VertexBufferBindingSpec>,
         attrs: Vec<VertexAttributeSpec>,
@@ -211,6 +214,9 @@ enum PlannedOp {
     PresentScanout {
         target: NmResourceToken,
     },
+    PresentDrawable {
+        target: NmResourceToken,
+    },
 }
 
 /// Per-command-buffer arena plan built on the encoding thread with ZERO per-draw FFI (Contract 4).
@@ -275,6 +281,9 @@ impl CommandPlan {
         }
         for att in &desc.color_attachments {
             self.explicit_leases.add(att.texture, ACCESS_READ | ACCESS_WRITE);
+            if let Some(res_tex) = att.resolve_texture {
+                self.explicit_leases.add(res_tex, ACCESS_WRITE);
+            }
         }
         if let Some(ds) = desc.depth_stencil_attachment {
             self.explicit_leases.add(ds.texture, ACCESS_READ | ACCESS_WRITE);
@@ -314,6 +323,20 @@ impl CommandPlan {
             scissor,
             viewport_index,
         });
+        Ok(())
+    }
+
+    pub fn set_viewports_and_scissors(
+        &mut self,
+        entries: Vec<(ViewportRect, ScissorRect, u32)>,
+    ) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if entries.is_empty() || entries.len() > 16 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        self.ops.push(PlannedOp::SetViewportsScissors { entries });
         Ok(())
     }
 
@@ -669,6 +692,11 @@ impl CommandPlan {
         self.ops.push(PlannedOp::PresentScanout { target });
     }
 
+    pub fn present_drawable(&mut self, target: NmResourceToken) {
+        self.explicit_leases.add(target, ACCESS_READ);
+        self.ops.push(PlannedOp::PresentDrawable { target });
+    }
+
     /// Freeze plan, resolve resources/hazards/cache actions, and build a validated binary `CommandBatch`.
     pub fn freeze_to_batch(
         mut self,
@@ -791,6 +819,10 @@ impl CommandPlan {
                             for a in &rp.color_attachments {
                                 let (va, end) = token_va_range(a.texture);
                                 scan_targets.push((a.texture.id, va, end));
+                                if let Some(rt) = a.resolve_texture {
+                                    let (rva, rend) = token_va_range(rt);
+                                    scan_targets.push((rt.id, rva, rend));
+                                }
                             }
                             if let Some(ds) = rp.depth_stencil_attachment {
                                 let (va, end) = token_va_range(ds.texture);
@@ -874,10 +906,16 @@ impl CommandPlan {
                             ..NmRenderPassBeginPayload::default()
                         };
                         let mut gmem_checks: Vec<(NmResourceDescriptor, bool)> = Vec::new();
+                        let mut resolve_color0_desc: Option<NmResourceDescriptor> = None;
+                        let mut resolve_color0_att: Option<NmRenderPassAttachmentDesc> = None;
+                        let samples = rp.sample_count.max(1);
+                        if !matches!(samples, 1 | 2 | 4) {
+                            return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                        }
                         for (i, att) in rp.color_attachments.iter().enumerate() {
                             let ridx = ensure_res(att.texture, &mut resources, &mut res_index_by_id)?;
                             let rdesc = resources[ridx as usize];
-                            validate_ubwc_usage(&rdesc, rp.sample_count.max(1))?;
+                            validate_ubwc_usage(&rdesc, samples)?;
                             emit_barrier_if_needed(
                                 &mut hazards,
                                 &mut commands,
@@ -887,9 +925,62 @@ impl CommandPlan {
                                 stage_mask::COLOR_OUTPUT,
                                 ACCESS_READ | ACCESS_WRITE,
                             );
+                            let wants_resolve = matches!(
+                                att.store_action,
+                                StoreAction::MultisampleResolve
+                                    | StoreAction::StoreAndMultisampleResolve
+                            );
                             let needs_io = matches!(att.load_action, LoadAction::Load)
-                                || matches!(att.store_action, StoreAction::Store);
+                                || matches!(
+                                    att.store_action,
+                                    StoreAction::Store | StoreAction::StoreAndMultisampleResolve
+                                );
                             gmem_checks.push((rdesc, needs_io));
+                            let mut att_flags = 0u32;
+                            if wants_resolve {
+                                if i != 0 || samples <= 1 {
+                                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                }
+                                let Some(res_tok) = att.resolve_texture else {
+                                    return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                                };
+                                if res_tok == att.texture {
+                                    return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                                }
+                                let res_idx =
+                                    ensure_res(res_tok, &mut resources, &mut res_index_by_id)?;
+                                let res_desc = resources[res_idx as usize];
+                                validate_ubwc_usage(&res_desc, 1)?;
+                                emit_barrier_if_needed(
+                                    &mut hazards,
+                                    &mut commands,
+                                    0,
+                                    false,
+                                    res_tok,
+                                    stage_mask::COLOR_OUTPUT,
+                                    ACCESS_WRITE,
+                                );
+                                att_flags |= native_metal_schema::attachment_flags::HAS_RESOLVE_TARGET;
+                                resolve_color0_desc = Some(res_desc);
+                                resolve_color0_att = Some(NmRenderPassAttachmentDesc {
+                                    va: res_desc.gpu_addr.va,
+                                    size_bytes: res_desc.gpu_addr.size_bytes,
+                                    width: res_desc.width,
+                                    height: res_desc.height,
+                                    stride_bytes: res_desc.stride_bytes,
+                                    array_pitch_bytes: res_desc
+                                        .stride_bytes
+                                        .saturating_mul(res_desc.height),
+                                    pixel_format: res_desc.pixel_format,
+                                    layout: res_desc.layout,
+                                    load_action: LoadAction::DontCare as u16,
+                                    store_action: StoreAction::Store as u16,
+                                    clear_value: [0; 4],
+                                    sample_count: 1,
+                                    flags: 0,
+                                });
+                                att_relocs.push((res_idx, res_desc.gpu_addr.va));
+                            }
                             pl.colors[i] = NmRenderPassAttachmentDesc {
                                 va: rdesc.gpu_addr.va,
                                 size_bytes: rdesc.gpu_addr.size_bytes,
@@ -902,15 +993,24 @@ impl CommandPlan {
                                 load_action: att.load_action as u16,
                                 store_action: att.store_action as u16,
                                 clear_value: att.clear_value,
-                                sample_count: rp.sample_count.max(1),
-                                flags: 0,
+                                sample_count: samples,
+                                flags: att_flags,
                             };
                             att_relocs.push((ridx, rdesc.gpu_addr.va));
                         }
                         if let Some(ds) = rp.depth_stencil_attachment {
+                            if ds.resolve_texture.is_some()
+                                || matches!(
+                                    ds.store_action,
+                                    StoreAction::MultisampleResolve
+                                        | StoreAction::StoreAndMultisampleResolve
+                                )
+                            {
+                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                            }
                             let ridx = ensure_res(ds.texture, &mut resources, &mut res_index_by_id)?;
                             let rdesc = resources[ridx as usize];
-                            validate_ubwc_usage(&rdesc, rp.sample_count.max(1))?;
+                            validate_ubwc_usage(&rdesc, samples)?;
                             emit_barrier_if_needed(
                                 &mut hazards,
                                 &mut commands,
@@ -962,14 +1062,15 @@ impl CommandPlan {
                                 load_action: ds.load_action as u16,
                                 store_action: ds.store_action as u16,
                                 clear_value: ds.clear_value,
-                                sample_count: rp.sample_count.max(1),
+                                sample_count: samples,
                                 flags: rp.stencil_flags,
                             };
                             att_relocs.push((ridx, rdesc.gpu_addr.va));
                         }
-                        // Layer 2 GMEM policy: when pass requests GMEM, strictly validate backend
-                        // approval, 16x4 fast-resolve padding safety, single-MRT scope, and absence
-                        // of real self-feedback loop; cleanly auto-downgrade to SYSMEM otherwise.
+                        // Layer 2/5 GMEM policy: when pass requests GMEM, strictly validate backend
+                        // approval, 16x4 fast-resolve padding safety, optional MSAA resolve target
+                        // (blit_can_resolve), single-MRT scope, and absence of real self-feedback;
+                        // cleanly auto-downgrade to SYSMEM (+ A2D MSAA resolve) otherwise.
                         if rp.render_mode == RenderMode::Gmem {
                             let has_feedback =
                                 pass_has_self_feedback.get(&pass_id).copied().unwrap_or(false);
@@ -980,11 +1081,12 @@ impl CommandPlan {
                                     reason: "multi_mrt_not_yet_gmem",
                                 }
                             } else {
-                                decide_render_mode_for_pass(
+                                decide_render_mode_for_pass_with_resolve(
                                     &check_refs,
+                                    resolve_color0_desc.as_ref(),
                                     rp.render_width,
                                     rp.render_height,
-                                    rp.sample_count.max(1),
+                                    samples,
                                     allow_gmem_batch,
                                     has_feedback,
                                 )
@@ -1006,6 +1108,16 @@ impl CommandPlan {
                         };
                         payload.extend_from_slice(raw);
                         pay_len = raw.len() as u32;
+                        if let Some(res_att) = resolve_color0_att {
+                            let res_raw = unsafe {
+                                core::slice::from_raw_parts(
+                                    (&res_att as *const NmRenderPassAttachmentDesc).cast::<u8>(),
+                                    core::mem::size_of::<NmRenderPassAttachmentDesc>(),
+                                )
+                            };
+                            payload.extend_from_slice(res_raw);
+                            pay_len += res_raw.len() as u32;
+                        }
                     }
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
@@ -1122,7 +1234,39 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: pay_off,
                         payload_bytes: raw.len() as u32,
-                        inline_args: [u64::from(viewport_index), 0, 0, 0, 0],
+                        inline_args: [u64::from(viewport_index), 1, 0, 0, 0],
+                    });
+                }
+                PlannedOp::SetViewportsScissors { entries } => {
+                    if entries.is_empty() || entries.len() > 16 {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
+                    while payload.len() % 4 != 0 {
+                        payload.push(0);
+                    }
+                    let pay_off = payload.len() as u32;
+                    let count = entries.len() as u32;
+                    for (vp, sc, idx) in entries {
+                        let mut pl = vp.to_payload(sc, idx);
+                        pl.viewport_count = count;
+                        let raw = unsafe {
+                            core::slice::from_raw_parts(
+                                (&pl as *const native_metal_schema::NmViewportScissorPayload).cast::<u8>(),
+                                core::mem::size_of::<native_metal_schema::NmViewportScissorPayload>(),
+                            )
+                        };
+                        payload.extend_from_slice(raw);
+                    }
+                    let pay_len = (payload.len() as u32) - pay_off;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::SetViewportScissor as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: 0,
+                        resource_count: 0,
+                        payload_offset: pay_off,
+                        payload_bytes: pay_len,
+                        inline_args: [0, u64::from(count), 0, 0, 0],
                     });
                 }
                 PlannedOp::SetVertexBuffers { bindings, attrs } => {
@@ -1981,6 +2125,46 @@ impl CommandPlan {
                     let idx = ensure_res(target, &mut resources, &mut res_index_by_id)?;
                     let desc = resources[idx as usize];
                     crate::layout::validate_gop_scanout_target(&desc)
+                        .map_err(PlanError::InvalidFence)?;
+                    emit_barrier_if_needed(
+                        &mut hazards,
+                        &mut commands,
+                        cur_pass_id,
+                        cur_pass_unsplittable,
+                        target,
+                        stage_mask::ALL_COMMANDS,
+                        ACCESS_READ,
+                    );
+                    let cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::PresentScanout as u16,
+                        flags: command_flags::SAFE_SPLIT_POINT,
+                        pass_id: 0,
+                        resource_start: idx,
+                        resource_count: 1,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [
+                            desc.gpu_addr.va,
+                            u64::from(desc.width),
+                            u64::from(desc.height),
+                            u64::from(desc.stride_bytes),
+                            u64::from(desc.pixel_format),
+                        ],
+                    });
+                    relocs.push(NmRelocEntry {
+                        command_index: cmd_idx,
+                        resource_index: idx,
+                        offset_in_resource: 0,
+                        expected_va: desc.gpu_addr.va,
+                        access_flags: ACCESS_READ,
+                        reserved: 0,
+                    });
+                }
+                PlannedOp::PresentDrawable { target } => {
+                    let idx = ensure_res(target, &mut resources, &mut res_index_by_id)?;
+                    let desc = resources[idx as usize];
+                    crate::layout::validate_present_drawable_target(&desc)
                         .map_err(PlanError::InvalidFence)?;
                     emit_barrier_if_needed(
                         &mut hazards,

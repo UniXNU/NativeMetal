@@ -250,7 +250,58 @@ def main() -> int:
         ubwc_tiles = decoded_ubwc.count("MODE = RM6_BIN_RENDER_START")
         assert ubwc_tiles == 3, f"Expected 3 GMEM+UBWC4 tiles for 1024x768 8Bpp, got {ubwc_tiles}"
 
-        print("PASS: End-to-end Rust(metal-plan Compute/Blit + Sysmem 3D + GMEM L2 + UBWC4 L3) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
+        # 7. Phase 3 Layer 4+5 E2E: Rust metal-plan (GMEM 4x MSAA -> UBWC4 resolve + 16VP +
+        #    A2D UBWC4->Linear decompress + PresentDrawable + EDR RGBA16F 4x MSAA Sysmem A2D resolve)
+        #    -> C++ pm4-a740 (ASan/UBSan) -> Mesa cffdump!
+        batch_l5 = td_path / "rust_msaa4x_vp16.batch"
+        out_l5_rd = td_path / "rust_to_cpp_msaa4x_vp16.rd"
+        subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--manifest-path",
+                str(repo_root / "Cargo.toml"),
+                "-p",
+                "metal-plan",
+                "--example",
+                "emit_msaa4x_vp16_batch",
+                "--",
+                str(batch_l5),
+            ],
+            check=True,
+        )
+        subprocess.run([str(cli_bin), str(batch_l5), "7", str(out_l5_rd)], check=True)
+        proc_l5 = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(out_l5_rd)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        decoded_l5 = proc_l5.stdout + proc_l5.stderr
+        assert "could not find" not in decoded_l5.lower(), decoded_l5
+        for expected in (
+            "0x43050a01",
+            "MSAA_FOUR",
+            "GRAS_SC_MSAA_SAMPLE_POS_CNTL",
+            "RB_PS_SAMPLEFREQ_CNTL",
+            "GRAS_CL_VIEWPORT[0xf].XOFFSET",
+            "GRAS_SC_VIEWPORT_SCISSOR[0xf].BR",
+            "GRAS_SC_SCREEN_SCISSOR[0xf].BR",
+            "RB_RESOLVE_GMEM_BUFFER_INFO: { SAMPLES = MSAA_FOUR }",
+            "SAMPLES = MSAA_ONE",
+            "TYPE = BLIT_EVENT_STORE",
+            "TPL1_A2D_SRC_TEXTURE_FLAG_BASE",
+            "FMT6_16_16_16_16_FLOAT",
+            "SAMPLES_AVERAGE",
+            "CACHE_FLUSH7",
+        ):
+            if expected not in decoded_l5:
+                raise SystemExit(f"Missing expected Layer 4+5 token '{expected}' in cffdump output:\n{decoded_l5}")
+        bad_l5_swaps = [l.strip() for l in decoded_l5.splitlines() if "TILE6_3" in l and "COLOR_SWAP = WXYZ" in l]
+        assert not bad_l5_swaps, f"#225.1 regression in E2E Layer 4+5 stream: {bad_l5_swaps[:5]}"
+
+        print("PASS: End-to-end Rust(metal-plan Compute/Blit + Sysmem 3D + GMEM L2 + UBWC4 L3 + MSAA4x/16VP/Present L4+5) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
     return 0
 
 

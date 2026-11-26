@@ -252,14 +252,27 @@ pub const fn bytes_per_pixel_gmem(pixel_format: u16) -> u32 {
     }
 }
 
+/// Exact mirror of `nm_a740_gmem_blit_can_resolve` and Mesa `tu_clear_blit.cc:5690-5722`:
+/// `BLIT_EVENT_STORE` hardware MSAA resolve averages <=10-bit unsigned normalized color formats.
+/// Formats like `Rgba16Float` or `Rg8Unorm` route to A2D MSAA resolve (`SAMPLES_AVERAGE`).
+pub const fn blit_can_resolve(pixel_format: u16) -> bool {
+    pixel_format == PixelFormat::R8Unorm as u16
+        || pixel_format == PixelFormat::Rgba8Unorm as u16
+        || pixel_format == PixelFormat::Rgba8UnormSrgb as u16
+        || pixel_format == PixelFormat::Bgra8Unorm as u16
+        || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
+        || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+}
+
 /// Exact mirror of `cpp/pm4-a740/src/gmem_a740.cpp::attachment_safe_for_fast_gmem_resolve`
 /// and Mesa `tu_clear_blit.cc:5765` (`tu_attachment_unpadded`):
 /// `CCU_RESOLVE` moves whole `16x4` blocks, so attachments performing LOAD/STORE must either
 /// have `16x4`-aligned render dimensions or backing stride & size padded up to `16x4`.
-pub fn attachment_safe_for_fast_gmem_resolve(
+pub fn attachment_safe_for_fast_gmem_resolve_msaa(
     desc: &NmResourceDescriptor,
     render_w: u32,
     render_h: u32,
+    samples: u32,
     needs_mem_io: bool,
 ) -> bool {
     if desc.width < render_w || desc.height < render_h {
@@ -269,6 +282,7 @@ pub fn attachment_safe_for_fast_gmem_resolve(
     if cpp == 0 {
         return false;
     }
+    let eff_samples = samples.max(1);
     // Contract 7 (#214.3): Depth32FloatStencil8 has a separate 1B/px hardware stencil plane
     // with no separate DDR stencil VA in the ABI yet; only transient/memoryless linear GMEM is valid.
     if desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
@@ -289,7 +303,7 @@ pub fn attachment_safe_for_fast_gmem_resolve(
         if !needs_mem_io && desc.gpu_addr.va == 0 {
             return (desc.stride_bytes & 63) == 0;
         }
-        let Some(ubwc) = validate_ubwc4_surface(desc, 1) else {
+        let Some(ubwc) = validate_ubwc4_surface(desc, eff_samples) else {
             return false;
         };
         let aligned_w = align_up_u32(render_w, ADRENO740_GMEM_ALIGN_W);
@@ -298,7 +312,7 @@ pub fn attachment_safe_for_fast_gmem_resolve(
             && ubwc.pixel_height_aligned >= aligned_h;
     }
     if !needs_mem_io {
-        // Transient attachment (DONT_CARE/CLEAR load + DONT_CARE store) never touches DDR.
+        // Transient attachment (DONT_CARE/CLEAR load + DONT_CARE/MULTISAMPLE_RESOLVE) never touches DDR.
         return (desc.gpu_addr.va & 63) == 0 && (desc.stride_bytes & 63) == 0;
     }
     if desc.gpu_addr.va == 0 || (desc.gpu_addr.va & 63) != 0 {
@@ -307,26 +321,35 @@ pub fn attachment_safe_for_fast_gmem_resolve(
     if desc.stride_bytes == 0 || (desc.stride_bytes & 63) != 0 {
         return false;
     }
+    let eff_cpp = u64::from(cpp).saturating_mul(u64::from(eff_samples));
     let aligned_w = align_up_u32(render_w, ADRENO740_GMEM_ALIGN_W);
     let aligned_h = align_up_u32(render_h, ADRENO740_GMEM_ALIGN_H);
     if render_w % ADRENO740_GMEM_ALIGN_W == 0 && render_h % ADRENO740_GMEM_ALIGN_H == 0 {
-        let min_row = u64::from(render_w).saturating_mul(u64::from(cpp));
+        let min_row = u64::from(render_w).saturating_mul(eff_cpp);
         let min_bytes = u64::from(desc.stride_bytes).saturating_mul(u64::from(render_h));
         u64::from(desc.stride_bytes) >= min_row && desc.gpu_addr.size_bytes >= min_bytes
     } else {
-        let padded_row = u64::from(aligned_w).saturating_mul(u64::from(cpp));
+        let padded_row = u64::from(aligned_w).saturating_mul(eff_cpp);
         let padded_bytes = u64::from(desc.stride_bytes).saturating_mul(u64::from(aligned_h));
         u64::from(desc.stride_bytes) >= padded_row && desc.gpu_addr.size_bytes >= padded_bytes
     }
 }
 
-/// Full Phase 3 Layer 2 GMEM vs SYSMEM decision matching `nm_a740_plan_gmem_tiles` exactly:
-/// - Rejects self-feedback loops ONLY when an active attachment is genuinely read by a shader in the pass
-///   (breaking `m2v`'s 0% GMEM blanket-fallback wall).
-/// - Enforces backend `GMEM_APPROVED_BY_BACKEND`, `16x4` fast-resolve padding safety (preventing OOB DMA
-///   on tight unpadded external IOSurfaces like `3048x2032 stride=12192`), and A740 `0x2F4000` tile math.
-pub fn decide_render_mode_for_pass(
+pub fn attachment_safe_for_fast_gmem_resolve(
+    desc: &NmResourceDescriptor,
+    render_w: u32,
+    render_h: u32,
+    needs_mem_io: bool,
+) -> bool {
+    attachment_safe_for_fast_gmem_resolve_msaa(desc, render_w, render_h, 1, needs_mem_io)
+}
+
+/// Full Phase 3 Layer 2/5 GMEM vs SYSMEM decision matching `nm_a740_plan_gmem_tiles_ex` exactly:
+/// - Validates optional 1x MSAA resolve target (`blit_can_resolve` + backend GMEM approval + 16x4 safety).
+/// - Rejects self-feedback loops ONLY when an active attachment is genuinely read by a shader in the pass.
+pub fn decide_render_mode_for_pass_with_resolve(
     attachments: &[(&NmResourceDescriptor, bool)],
+    resolve_color0: Option<&NmResourceDescriptor>,
     render_w: u32,
     render_h: u32,
     sample_count: u32,
@@ -354,6 +377,20 @@ pub fn decide_render_mode_for_pass(
             reason: "unsupported_sample_count",
         };
     }
+    if let Some(res_desc) = resolve_color0 {
+        if samples <= 1 || !blit_can_resolve(res_desc.pixel_format) {
+            return RenderModeDecision::Sysmem {
+                reason: "resolve_requires_a2d_sysmem",
+            };
+        }
+        if (res_desc.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND) == 0
+            || !attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true)
+        {
+            return RenderModeDecision::Sysmem {
+                reason: "resolve_target_unsafe_for_gmem",
+            };
+        }
+    }
 
     let mut cpps = Vec::with_capacity(attachments.len());
     let mut min_cpp = u32::MAX;
@@ -364,7 +401,7 @@ pub fn decide_render_mode_for_pass(
                 reason: "attachment_not_gmem_approved_by_backend",
             };
         }
-        if !attachment_safe_for_fast_gmem_resolve(att, render_w, render_h, needs_mem_io) {
+        if !attachment_safe_for_fast_gmem_resolve_msaa(att, render_w, render_h, samples, needs_mem_io) {
             return RenderModeDecision::Sysmem {
                 reason: "attachment_unsafe_for_fast_gmem_resolve",
             };
@@ -453,6 +490,25 @@ pub fn decide_render_mode_for_pass(
     }
 }
 
+pub fn decide_render_mode_for_pass(
+    attachments: &[(&NmResourceDescriptor, bool)],
+    render_w: u32,
+    render_h: u32,
+    sample_count: u32,
+    allow_gmem_flag: bool,
+    has_self_feedback: bool,
+) -> RenderModeDecision {
+    decide_render_mode_for_pass_with_resolve(
+        attachments,
+        None,
+        render_w,
+        render_h,
+        sample_count,
+        allow_gmem_flag,
+        has_self_feedback,
+    )
+}
+
 /// Decides GMEM vs SYSMEM without guessing backend capabilities (Contract 1):
 /// GMEM is ONLY chosen when every attachment is explicitly backend-approved (`GMEM_APPROVED_BY_BACKEND`)
 /// and fits within Adreno 740's `0x2F4000` usable GMEM window.
@@ -498,7 +554,9 @@ pub fn ubwc_eligible(desc: &NmResourceDescriptor, allow_ubwc_flag: bool) -> bool
 pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
     if pixel_format == PixelFormat::R8Unorm as u16 {
         1
-    } else if pixel_format == PixelFormat::Rg8Unorm as u16 {
+    } else if pixel_format == PixelFormat::Rg8Unorm as u16
+        || pixel_format == PixelFormat::R16Unorm as u16
+    {
         2
     } else if pixel_format == PixelFormat::Rgba16Float as u16
         || pixel_format == PixelFormat::Depth32FloatStencil8 as u16
@@ -517,6 +575,53 @@ pub const fn required_linear_row_alignment(pixel_format: u16) -> u32 {
     } else {
         ADRENO740_LINEAR_ALIGN_BGRA8
     }
+}
+
+pub const fn required_linear_bytes_per_row_msaa(
+    pixel_format: u16,
+    width: u32,
+    sample_count: u32,
+) -> u32 {
+    let bpp = bytes_per_pixel(pixel_format);
+    let bpp_eff = if bpp == 0 { 1 } else { bpp };
+    let samples = if sample_count == 0 { 1 } else { sample_count };
+    let align = if samples > 1 {
+        let min_msaa_align = 16u32.saturating_mul(bpp_eff).saturating_mul(samples);
+        if min_msaa_align > 64 { min_msaa_align } else { 64 }
+    } else {
+        let base = required_linear_row_alignment(pixel_format);
+        if base > 64 { base } else { 64 }
+    };
+    let w = if width == 0 { 1 } else { width };
+    let raw = w.saturating_mul(bpp_eff).saturating_mul(samples);
+    let rem = raw % align;
+    if rem == 0 {
+        raw
+    } else {
+        raw.saturating_add(align - rem)
+    }
+}
+
+/// Phase 3 Layer 4: Validate arbitrary `CAMetalLayer` / `IOSurface` drawable target before
+/// presentation sync (`presentDrawable:`). Rejects direct UBWC scanout (must A2D decompress to
+/// Linear first) and validates valid Linear layout + non-zero backing.
+pub fn validate_present_drawable_target(desc: &NmResourceDescriptor) -> Result<(), &'static str> {
+    if desc.gpu_addr.va == 0 || desc.width == 0 || desc.height == 0 || desc.stride_bytes == 0 {
+        return Err("present drawable lacks valid linear backing");
+    }
+    if desc.layout != ImageLayout::Linear as u16 && desc.layout != ImageLayout::ScanoutLinear as u16 {
+        return Err("present drawable requires linear layout (UBWC must decompress via A2D first)");
+    }
+    let valid_fmt = desc.pixel_format == PixelFormat::Bgra8Unorm as u16
+        || desc.pixel_format == PixelFormat::Bgra8UnormSrgb as u16
+        || desc.pixel_format == PixelFormat::Rgba8Unorm as u16
+        || desc.pixel_format == PixelFormat::Rgba8UnormSrgb as u16
+        || desc.pixel_format == PixelFormat::Rgb10A2Unorm as u16
+        || desc.pixel_format == PixelFormat::Rgba16Float as u16;
+    if !valid_fmt {
+        return Err("unsupported present drawable pixel format");
+    }
+    Ok(())
 }
 
 /// Rule 9: Validate `GopFramebuffer` 3048x2032@120Hz scanout compatibility.

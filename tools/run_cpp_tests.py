@@ -75,6 +75,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         rd_3d = td_path / "sysmem_3d.rd"
         rd_gmem = td_path / "gmem_3d.rd"
         rd_ubwc = td_path / "ubwc4.rd"
+        rd_msaa_vp16 = td_path / "msaa4x_vp16.rd"
 
         cmd = [
             "g++",
@@ -99,7 +100,10 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             str(bin_path),
         ]
         subprocess.run(cmd, check=True)
-        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc)], check=True)
+        subprocess.run(
+            [str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc), str(rd_msaa_vp16)],
+            check=True,
+        )
 
         if not GOLDEN_CFFDUMP.is_file():
             raise SystemExit(f"Missing cffdump binary at {GOLDEN_CFFDUMP}")
@@ -386,13 +390,69 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             "#225.2 regression: Pass 2 (DEPTH6_NONE) failed to zero RB_DEPTH_FLAG_BUFFER_BASE/PITCH"
         )
 
+        # Cross-check Phase 3 Layer 5 MSAA 4x + Hardware Resolve (GMEM UBWC4 + Sysmem EDR RGBA16F A2D)
+        # + 16 Viewports & 16 Scissors packet-by-packet with cffdump!
+        p_msaa = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(rd_msaa_vp16)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_msaa = p_msaa.stdout + p_msaa.stderr
+        assert "could not find" not in out_msaa.lower(), f"cffdump missing BO in msaa4x_vp16.rd:\n{out_msaa}"
+        required_msaa = [
+            "0x43050a01",
+            # MSAA 4x rasterization + sample pos + samplefreq
+            "GRAS_SC_RAS_MSAA_CNTL",
+            "GRAS_SC_DEST_MSAA_CNTL",
+            "RB_RAS_MSAA_CNTL",
+            "RB_DEST_MSAA_CNTL",
+            "TPL1_RAS_MSAA_CNTL",
+            "TPL1_DEST_MSAA_CNTL",
+            "GRAS_SC_MSAA_SAMPLE_POS_CNTL",
+            "RB_MSAA_SAMPLE_POS_CNTL",
+            "TPL1_MSAA_SAMPLE_POS_CNTL",
+            "RB_PS_SAMPLEFREQ_CNTL",
+            "MSAA_FOUR",
+            # 16 Viewports + 16 Scissors (golden sub3 match)
+            "GRAS_CL_VIEWPORT[0xf].XOFFSET",
+            "GRAS_SC_VIEWPORT_SCISSOR[0xf].BR",
+            "GRAS_CL_VIEWPORT_ZCLAMP[0xf].MAX",
+            "GRAS_SC_SCREEN_SCISSOR[0xf].BR",
+            # Pass 1: GMEM 4x -> 1x UBWC 4.0 hardware resolve (BLIT_EVENT_STORE)
+            "RB_RESOLVE_GMEM_BUFFER_INFO: { SAMPLES = MSAA_FOUR }",
+            "RB_RESOLVE_SYSTEM_BUFFER_INFO",
+            "TILE6_3",
+            "FLAGS",
+            "SAMPLES = MSAA_ONE",
+            "TYPE = BLIT_EVENT_STORE",
+            # Pass 2: EDR RGBA16F 4x -> 1x Sysmem A2D MSAA resolve (SAMPLES_AVERAGE)
+            "RM6_DIRECT_RENDER",
+            "FMT6_16_16_16_16_FLOAT",
+            "SAMPLES_AVERAGE",
+            "CP_BLIT",
+        ]
+        for token in required_msaa:
+            if token not in out_msaa:
+                raise SystemExit(
+                    f"cffdump msaa4x_vp16.rd missing expected A740 Layer 5 token '{token}':\n{out_msaa}"
+                )
+        bad_msaa_swaps = [
+            l.strip()
+            for l in out_msaa.splitlines()
+            if "TILE6_3" in l and "COLOR_SWAP = WXYZ" in l
+        ]
+        if bad_msaa_swaps:
+            raise SystemExit(f"TILE6_3 WXYZ swap bug in msaa4x_vp16.rd:\n{bad_msaa_swaps[:5]}")
+
         print(
             f"PASS: cffdump packet verification green "
             f"(full_rd: {len(required_full)}/{len(required_full)} A740 tokens; "
             f"split_rd: {out_split.count('cmdstream[')} IBs with SP_CS_BASE state restore; "
             f"sysmem_3d.rd: {len(required_3d)}/{len(required_3d)} A740 3D tokens; "
             f"gmem_3d.rd: {len(required_gmem)}/{len(required_gmem)} A740 GMEM tokens across {tile_starts} tiles; "
-            f"ubwc4.rd: {len(required_ubwc)}/{len(required_ubwc)} A740 UBWC 4.0 tokens)"
+            f"ubwc4.rd: {len(required_ubwc)}/{len(required_ubwc)} A740 UBWC 4.0 tokens; "
+            f"msaa4x_vp16.rd: {len(required_msaa)}/{len(required_msaa)} A740 MSAA4x+Resolve+16VP tokens)"
         )
 
 

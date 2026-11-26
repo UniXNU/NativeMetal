@@ -166,12 +166,18 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                 uint64_t expected_as_generation, const IbLimits &limits,
                                 SegmentedBatch &out);
 
-// Phase 3 Layer 1: Sysmem 3D graphics emission helpers (sysmem_3d.cpp),
-// register-for-register cross-checked against golden A740 capture 07_api_boundary__pid2909__sub1.
-NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl);
+// Phase 3 Layer 1 + Layer 5: Sysmem 3D graphics emission helpers (sysmem_3d.cpp),
+// register-for-register cross-checked against golden A740 captures 07_api_boundary__pid2909__sub1/sub3.
+NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl,
+                                           const NmRenderPassAttachmentDesc *resolve_color0 = nullptr);
 NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer);
+NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
+                                      const NmRenderPassAttachmentDesc &src_msaa,
+                                      const NmRenderPassAttachmentDesc &dst_1x,
+                                      uint32_t render_w, uint32_t render_h,
+                                      uint32_t sample_count);
 
-// Phase 3 Layer 2: A740 GMEM Binning & Resolve emission helpers (gmem_a740.cpp),
+// Phase 3 Layer 2 + Layer 5: A740 GMEM Binning & Resolve emission helpers (gmem_a740.cpp),
 // cross-checked against Mesa 85fda3b36405 and golden capture 05_ycbcr_video__pid661__sub1.
 NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      const NmRenderPassBeginPayload &rp,
@@ -183,10 +189,13 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   uint32_t ty);
 NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
                                 const NmRenderPassBeginPayload &rp,
-                                const NmA740GmemTilePlan &plan);
+                                const NmA740GmemTilePlan &plan,
+                                const NmRenderPassAttachmentDesc *resolve_color0 = nullptr);
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl);
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
+NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
+                                           uint32_t count);
 NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
 NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
 NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);

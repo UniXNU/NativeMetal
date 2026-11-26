@@ -1024,8 +1024,27 @@ fn map_store_action_strict(v: u32) -> Option<StoreAction> {
     match v {
         0 => Some(StoreAction::DontCare),
         1 => Some(StoreAction::Store),
+        2 => Some(StoreAction::MultisampleResolve),
+        3 => Some(StoreAction::StoreAndMultisampleResolve),
         _ => None,
     }
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NmV2ViewportScissorEntry {
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub znear: f32,
+    pub zfar: f32,
+    pub scissor_x: u32,
+    pub scissor_y: u32,
+    pub scissor_w: u32,
+    pub scissor_h: u32,
+    pub viewport_index: u32,
+    pub reserved: u32,
 }
 
 fn map_cull_mode(v: u32) -> CullMode {
@@ -1106,6 +1125,15 @@ pub extern "C" fn nm_v2_batch_begin_render_pass(
     batch: *mut NmV2CommandBatch,
     desc: *const NmV2RenderPassDesc,
 ) -> i32 {
+    nm_v2_batch_begin_render_pass_ex(batch, desc, core::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_begin_render_pass_ex(
+    batch: *mut NmV2CommandBatch,
+    desc: *const NmV2RenderPassDesc,
+    resolve_color0: *const NmV2RenderAttachmentDesc,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || desc.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -1119,9 +1147,25 @@ pub extern "C" fn nm_v2_batch_begin_render_pass(
         if d.color_count > 8 || d.render_width == 0 || d.render_height == 0 {
             return NM_V2_ERR_INVALID_ARG;
         }
-        if d.sample_count > 1 {
+        let samples = d.sample_count.max(1);
+        if !matches!(samples, 1 | 2 | 4) {
             return NM_V2_ERR_UNSUPPORTED;
         }
+        let resolve_tok0 = if !resolve_color0.is_null() {
+            let r0 = unsafe { &*resolve_color0 };
+            if r0.token_id != 0 {
+                Some(token_from_raw(
+                    r0.token_id,
+                    r0.token_generation,
+                    r0.token_kind,
+                    r0.token_flags,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut color_attachments = Vec::with_capacity(d.color_count as usize);
         for i in 0..d.color_count as usize {
             let a = d.colors[i];
@@ -1131,8 +1175,23 @@ pub extern "C" fn nm_v2_batch_begin_render_pass(
             let Some(store_action) = map_store_action_strict(a.store_action) else {
                 return NM_V2_ERR_UNSUPPORTED;
             };
+            let wants_resolve = matches!(
+                store_action,
+                StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+            );
+            let res_tex = if i == 0 && wants_resolve {
+                if samples <= 1 || resolve_tok0.is_none() {
+                    return NM_V2_ERR_UNSUPPORTED;
+                }
+                resolve_tok0
+            } else if wants_resolve {
+                return NM_V2_ERR_UNSUPPORTED;
+            } else {
+                None
+            };
             color_attachments.push(RenderPassAttachment {
                 texture: token_from_raw(a.token_id, a.token_generation, a.token_kind, a.token_flags),
+                resolve_texture: res_tex,
                 load_action: map_load_action(a.load_action),
                 store_action,
                 clear_value: a.clear_value,
@@ -1146,8 +1205,15 @@ pub extern "C" fn nm_v2_batch_begin_render_pass(
             let Some(store_action) = map_store_action_strict(ds.store_action) else {
                 return NM_V2_ERR_UNSUPPORTED;
             };
+            if matches!(
+                store_action,
+                StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+            ) {
+                return NM_V2_ERR_UNSUPPORTED;
+            }
             Some(RenderPassAttachment {
                 texture: token_from_raw(ds.token_id, ds.token_generation, ds.token_kind, ds.token_flags),
+                resolve_texture: None,
                 load_action: map_load_action(ds.load_action),
                 store_action,
                 clear_value: ds.clear_value,
@@ -1160,7 +1226,7 @@ pub extern "C" fn nm_v2_batch_begin_render_pass(
             depth_stencil_attachment,
             render_width: d.render_width,
             render_height: d.render_height,
-            sample_count: d.sample_count.max(1),
+            sample_count: samples,
             render_mode,
             stencil_clear_value: d.stencil_clear_value,
             stencil_flags: d.stencil_flags,
@@ -1300,6 +1366,72 @@ pub extern "C" fn nm_v2_batch_set_viewport_scissor(
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_viewports_scissors(
+    batch: *mut NmV2CommandBatch,
+    entries: *const NmV2ViewportScissorEntry,
+    count: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || entries.is_null() || count == 0 || count > 16 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(entries, count as usize) };
+        let mut mapped = Vec::with_capacity(slice.len());
+        for e in slice {
+            if e.viewport_index >= 16 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            mapped.push((
+                ViewportRect {
+                    origin_x: e.origin_x,
+                    origin_y: e.origin_y,
+                    width: e.width,
+                    height: e.height,
+                    znear: e.znear,
+                    zfar: e.zfar,
+                },
+                ScissorRect {
+                    x: e.scissor_x,
+                    y: e.scissor_y,
+                    width: e.scissor_w,
+                    height: e.scissor_h,
+                },
+                e.viewport_index,
+            ));
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_viewports_and_scissors(mapped) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_present_drawable(
+    batch: *mut NmV2CommandBatch,
+    target_id: u64,
+    target_gen: u32,
+    target_kind: u16,
+    target_flags: u16,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || target_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.present_drawable(token_from_raw(target_id, target_gen, target_kind, target_flags));
+        NM_V2_OK
     })
 }
 
@@ -2278,11 +2410,16 @@ pub extern "C" fn nm_v2_required_linear_bytes_per_row(
     pixel_format: u16,
     width: u32,
 ) -> u32 {
-    let bpp = metal_plan::bytes_per_pixel(pixel_format).max(1);
-    let align = metal_plan::required_linear_row_alignment(pixel_format).max(64);
-    let raw = width.max(1).saturating_mul(bpp);
-    let rem = raw % align;
-    if rem == 0 { raw } else { raw.saturating_add(align - rem) }
+    metal_plan::required_linear_bytes_per_row_msaa(pixel_format, width, 1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_required_linear_bytes_per_row_msaa(
+    pixel_format: u16,
+    width: u32,
+    sample_count: u32,
+) -> u32 {
+    metal_plan::required_linear_bytes_per_row_msaa(pixel_format, width, sample_count)
 }
 
 /// Exact bytes per pixel for a schema `PixelFormat` code (`0` if unsupported/unknown).
@@ -2296,7 +2433,9 @@ pub extern "C" fn nm_v2_bytes_per_pixel(pixel_format: u16) -> u32 {
 pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
     match mtl_fmt {
         10 => PixelFormat::R8Unorm as u16,              // MTLPixelFormatR8Unorm
+        20 => PixelFormat::R16Unorm as u16,             // MTLPixelFormatR16Unorm (P010 Y plane)
         30 => PixelFormat::Rg8Unorm as u16,             // MTLPixelFormatRG8Unorm
+        60 => PixelFormat::Rg16Unorm as u16,            // MTLPixelFormatRG16Unorm (P010 UV plane)
         70 => PixelFormat::Rgba8Unorm as u16,           // MTLPixelFormatRGBA8Unorm
         71 => PixelFormat::Rgba8UnormSrgb as u16,       // MTLPixelFormatRGBA8Unorm_sRGB
         80 => PixelFormat::Bgra8Unorm as u16,           // MTLPixelFormatBGRA8Unorm
@@ -2849,16 +2988,16 @@ mod tests {
         assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
         assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
 
-        // Invalid render_mode=99, sample_count > 1, and unsupported store_action (MultisampleResolve=2)
-        // are all rejected strictly under Contract 7 (#214).
+        // Invalid render_mode=99, unsupported sample_count=8, and MultisampleResolve without a
+        // resolve target or on 1x attachment are all rejected strictly under Contract 7 (#214 + Layer 5).
         let mut bad_rp = rp;
         bad_rp.render_mode = 99;
         assert_eq!(nm_v2_batch_begin_render_pass(batch, &bad_rp), NM_V2_ERR_UNSUPPORTED);
         let mut bad_msaa = rp;
-        bad_msaa.sample_count = 4;
+        bad_msaa.sample_count = 8;
         assert_eq!(nm_v2_batch_begin_render_pass(batch, &bad_msaa), NM_V2_ERR_UNSUPPORTED);
         let mut bad_store = rp;
-        bad_store.colors[0].store_action = 2; // MTLStoreActionMultisampleResolve
+        bad_store.colors[0].store_action = 2; // MTLStoreActionMultisampleResolve without resolve target / 1x
         assert_eq!(nm_v2_batch_begin_render_pass(batch, &bad_store), NM_V2_ERR_UNSUPPORTED);
 
         let mut fence = 0u64;
@@ -3101,6 +3240,158 @@ mod tests {
         assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
         assert!(fence > 0);
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_phase3_layer4_and_layer5_msaa4x_resolve_vp16_present_edr_ycbcr() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        // 1. EDR RGBA16F linear row alignment + P010 R16/RG16 format mappings
+        assert_eq!(nm_v2_map_mtl_pixel_format(20), PixelFormat::R16Unorm as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(60), PixelFormat::Rg16Unorm as u16);
+        assert_eq!(nm_v2_bytes_per_pixel(PixelFormat::R16Unorm as u16), 2);
+        assert_eq!(nm_v2_bytes_per_pixel(PixelFormat::Rg16Unorm as u16), 4);
+        assert_eq!(nm_v2_bytes_per_pixel(PixelFormat::Rgba16Float as u16), 8);
+        assert_eq!(nm_v2_required_linear_bytes_per_row(PixelFormat::Rgba16Float as u16, 64), 512);
+        assert_eq!(
+            nm_v2_required_linear_bytes_per_row_msaa(PixelFormat::Bgra8Unorm as u16, 256, 4),
+            4096
+        );
+
+        // 2. Allocate 4x MSAA BGRA8 color, 4x Depth32F, 1x Linear IOSurface-style resolve target,
+        //    and 1x UBWC 4.0 resolve target + VS/FS shaders.
+        let mut msaa_c = NmV2ResourceInfo::default();
+        let mut msaa_d = NmV2ResourceInfo::default();
+        let mut res_lin = NmV2ResourceInfo::default();
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 4096 * 256, 4096,
+                PixelFormat::Bgra8Unorm as u16, 256, 256, 4096, 0, &mut msaa_c
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 4096 * 256, 4096,
+                PixelFormat::Depth32Float as u16, 256, 256, 4096, 0, &mut msaa_d
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 1024 * 256, 4096,
+                PixelFormat::Bgra8Unorm as u16, 256, 256, 1024, 0, &mut res_lin
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.has_depth_stencil = 1;
+        rp.render_width = 256;
+        rp.render_height = 256;
+        rp.sample_count = 4;
+        rp.render_mode = RenderMode::Gmem as u32;
+        rp.colors[0].token_id = msaa_c.token_id;
+        rp.colors[0].token_generation = msaa_c.token_generation;
+        rp.colors[0].token_kind = msaa_c.token_kind;
+        rp.colors[0].token_flags = msaa_c.token_flags;
+        rp.colors[0].load_action = LoadAction::Clear as u32;
+        rp.colors[0].store_action = StoreAction::MultisampleResolve as u32;
+        rp.depth_stencil.token_id = msaa_d.token_id;
+        rp.depth_stencil.token_generation = msaa_d.token_generation;
+        rp.depth_stencil.token_kind = msaa_d.token_kind;
+        rp.depth_stencil.token_flags = msaa_d.token_flags;
+        rp.depth_stencil.load_action = LoadAction::Clear as u32;
+        rp.depth_stencil.store_action = StoreAction::DontCare as u32;
+
+        let resolve_att = NmV2RenderAttachmentDesc {
+            token_id: res_lin.token_id,
+            token_generation: res_lin.token_generation,
+            token_kind: res_lin.token_kind,
+            token_flags: res_lin.token_flags,
+            load_action: LoadAction::DontCare as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0; 4],
+        };
+        assert_eq!(nm_v2_batch_begin_render_pass_ex(batch, &rp, &resolve_att), NM_V2_OK);
+
+        // Set all 16 viewports + 16 scissors in one FFI call!
+        let mut entries = [NmV2ViewportScissorEntry::default(); 16];
+        for (i, e) in entries.iter_mut().enumerate() {
+            e.origin_x = ((i % 4) * 64) as f32;
+            e.origin_y = ((i / 4) * 64) as f32;
+            e.width = 64.0;
+            e.height = 64.0;
+            e.znear = 0.0;
+            e.zfar = 1.0;
+            e.scissor_x = ((i % 4) * 64) as u32;
+            e.scissor_y = ((i / 4) * 64) as u32;
+            e.scissor_w = 64;
+            e.scissor_h = 64;
+            e.viewport_index = i as u32;
+        }
+        assert_eq!(nm_v2_batch_set_viewports_scissors(batch, entries.as_ptr(), 16), NM_V2_OK);
+
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            sample_count: 4,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            color_write_mask: 0xF,
+            psize_loc: 255,
+            ..NmV2RenderPipelineDesc::default()
+        };
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        // Layer 4: Present the 1x Linear drawable (flush CCU + UCHE + WFI)
+        assert_eq!(
+            nm_v2_batch_present_drawable(
+                batch,
+                res_lin.token_id, res_lin.token_generation, res_lin.token_kind, res_lin.token_flags
+            ),
+            NM_V2_OK
+        );
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+
+        // Zero redundant cache maintenance on OwnedCoherent drawable prepare_cpu_read!
+        assert_eq!(
+            nm_v2_resource_prepare_cpu_read(
+                dev,
+                res_lin.token_id, res_lin.token_generation, res_lin.token_kind, res_lin.token_flags
+            ),
+            NM_V2_OK
+        );
 
         nm_v2_batch_destroy(batch);
         nm_v2_device_destroy(dev);

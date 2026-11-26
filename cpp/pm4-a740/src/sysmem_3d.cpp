@@ -256,11 +256,26 @@ uint32_t pack_marker(enum a6xx_marker mode) {
     return A6XX_CP_SET_MARKER_0_MODE(mode);
 }
 
+uint32_t sysmem_color_bpp(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_R8_UNORM:          return 1u;
+        case NM_FMT_RG8_UNORM:         return 2u;
+        case NM_FMT_RGBA8_UNORM:
+        case NM_FMT_RGBA8_UNORM_SRGB:
+        case NM_FMT_BGRA8_UNORM:
+        case NM_FMT_BGRA8_UNORM_SRGB:
+        case NM_FMT_RGB10A2_UNORM:     return 4u;
+        case NM_FMT_RGBA16_FLOAT:      return 8u;
+        default:                       return 0u;
+    }
+}
+
 } // namespace
 
-NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl) {
-    // Phase 3 Layer 1/1.5: strictly Sysmem direct rendering, single-MRT until multi-MRT pipeline
-    // payloads land (Contract 7 strict honesty, #199.3).
+NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl,
+                                           const NmRenderPassAttachmentDesc *resolve_color0) {
+    // Phase 3 Layer 1/1.5/5: Sysmem direct rendering (incl. MSAA 2x/4x + post-pass A2D resolve),
+    // single-MRT until multi-MRT pipeline payloads land (Contract 7 strict honesty, #199.3).
     if (pl.render_mode != NM_RENDER_MODE_SYSMEM || pl.color_count > 1u) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
@@ -287,6 +302,12 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
             att.layout != NM_LAYOUT_UBWC_4) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
+        if (att.store_action != NM_STORE_ACTION_DONT_CARE &&
+            att.store_action != NM_STORE_ACTION_STORE &&
+            att.store_action != NM_STORE_ACTION_MULTISAMPLE_RESOLVE &&
+            att.store_action != NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
         enum a3xx_color_swap sw{};
         enum a6xx_2d_ifmt ifmt{};
         bool srgb = false;
@@ -303,9 +324,46 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
             }
             color_is_ubwc[i] = true;
         } else {
+            const uint64_t min_row = static_cast<uint64_t>(att.width) *
+                                     static_cast<uint64_t>(sysmem_color_bpp(att.pixel_format)) *
+                                     static_cast<uint64_t>(samples);
             if (att.va == 0 || (att.va & 0x3Fu) != 0 || att.width == 0 || att.height == 0 ||
-                att.stride_bytes == 0 || (att.stride_bytes & 0x3Fu) != 0) {
+                att.stride_bytes == 0 || (att.stride_bytes & 0x3Fu) != 0 ||
+                static_cast<uint64_t>(att.stride_bytes) < min_row) {
                 return NM_EMIT_ERR_INVALID_ALIGNMENT;
+            }
+        }
+        const bool wants_resolve =
+            (att.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+             att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+        if (wants_resolve) {
+            if (samples <= 1u || !resolve_color0) {
+                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            }
+            if ((resolve_color0->sample_count != 0u && resolve_color0->sample_count != 1u) ||
+                resolve_color0->pixel_format != att.pixel_format ||
+                resolve_color0->width < pl.render_width ||
+                resolve_color0->height < pl.render_height) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            if (resolve_color0->layout == NM_LAYOUT_UBWC_4) {
+                NmA740Ubwc4Layout res_ubwc{};
+                NmEmitStatus rst = nm_a740_validate_ubwc4_surface(
+                    resolve_color0->va, resolve_color0->size_bytes, 1u,
+                    resolve_color0->width, resolve_color0->height, resolve_color0->stride_bytes,
+                    resolve_color0->pixel_format, 1u, 1u, 1u, &res_ubwc);
+                if (rst != NM_EMIT_OK) return rst;
+            } else if (resolve_color0->layout == NM_LAYOUT_LINEAR ||
+                       resolve_color0->layout == NM_LAYOUT_TILED_6_3) {
+                const uint64_t res_min_row = static_cast<uint64_t>(resolve_color0->width) *
+                                             static_cast<uint64_t>(sysmem_color_bpp(resolve_color0->pixel_format));
+                if (resolve_color0->va == 0 || (resolve_color0->va & 0x3Fu) != 0 ||
+                    resolve_color0->stride_bytes == 0 || (resolve_color0->stride_bytes & 0x3Fu) != 0 ||
+                    static_cast<uint64_t>(resolve_color0->stride_bytes) < res_min_row) {
+                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                }
+            } else {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
             }
         }
     }
@@ -332,7 +390,9 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
             }
             ds_is_ubwc = true;
         } else {
-            if (ds.va == 0 || (ds.va & 0x3Fu) != 0 || ds.stride_bytes == 0 || (ds.stride_bytes & 0x3Fu) != 0) {
+            const uint64_t d_min_row = static_cast<uint64_t>(ds.width) * 4ULL * static_cast<uint64_t>(samples);
+            if (ds.va == 0 || (ds.va & 0x3Fu) != 0 || ds.stride_bytes == 0 || (ds.stride_bytes & 0x3Fu) != 0 ||
+                static_cast<uint64_t>(ds.stride_bytes) < d_min_row) {
                 return NM_EMIT_ERR_INVALID_ALIGNMENT;
             }
         }
@@ -579,6 +639,11 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
     const auto rb_dst_msaa = A6XX_RB_DEST_MSAA_CNTL(.samples = hw_samples, .msaa_disable = msaa_disable);
     const auto tpl_ras_msaa = A6XX_TPL1_RAS_MSAA_CNTL(.samples = hw_samples);
     const auto tpl_dst_msaa = A6XX_TPL1_DEST_MSAA_CNTL(.samples = hw_samples, .msaa_disable = msaa_disable);
+    const auto gras_spos = GRAS_SC_MSAA_SAMPLE_POS_CNTL(A7XX, .location_enable = false);
+    const auto rb_spos = A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = false);
+    const auto tpl_spos = TPL1_MSAA_SAMPLE_POS_CNTL(A7XX, .location_enable = false);
+    const auto rb_sfreq = A6XX_RB_PS_SAMPLEFREQ_CNTL(.per_samp_mode = false);
+    const auto gras_sfreq = A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL(.per_samp_mode = false);
 
     const auto rb_mrt_cntl = A6XX_RB_PS_MRT_CNTL(.mrt = pl.color_count);
     const auto rb_out_mask = A6XX_RB_PS_OUTPUT_MASK(
@@ -633,6 +698,11 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
         {rb_dst_msaa.reg, static_cast<uint32_t>(rb_dst_msaa.value)},
         {tpl_ras_msaa.reg, static_cast<uint32_t>(tpl_ras_msaa.value)},
         {tpl_dst_msaa.reg, static_cast<uint32_t>(tpl_dst_msaa.value)},
+        {gras_spos.reg, static_cast<uint32_t>(gras_spos.value)},
+        {rb_spos.reg, static_cast<uint32_t>(rb_spos.value)},
+        {tpl_spos.reg, static_cast<uint32_t>(tpl_spos.value)},
+        {rb_sfreq.reg, static_cast<uint32_t>(rb_sfreq.value)},
+        {gras_sfreq.reg, static_cast<uint32_t>(gras_sfreq.value)},
         {rb_mrt_cntl.reg, static_cast<uint32_t>(rb_mrt_cntl.value)},
         {rb_out_mask.reg, static_cast<uint32_t>(rb_out_mask.value)},
         {rb_z_plane.reg, static_cast<uint32_t>(rb_z_plane.value)},
@@ -750,6 +820,178 @@ NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {
 
     const uint32_t marker = pack_marker(RM6_BIN_END_OF_DRAWS);
     return writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
+}
+
+// Phase 3 Layer 5: Sysmem A2D hardware MSAA 2x/4x -> 1x resolve (Mesa tu_clear_blit.cc:4110
+// `resolve_sysmem` -> `r2d_ops` + `fd6_view.cc:433-448` SAMPLES_AVERAGE). Supports ALL color
+// formats including EDR RGBA16_FLOAT and Linear or UBWC 4.0 resolve targets.
+NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
+                                      const NmRenderPassAttachmentDesc &src_msaa,
+                                      const NmRenderPassAttachmentDesc &dst_1x,
+                                      uint32_t render_w, uint32_t render_h,
+                                      uint32_t sample_count) {
+    if ((sample_count != 2u && sample_count != 4u) ||
+        render_w == 0 || render_h == 0 ||
+        src_msaa.width < render_w || src_msaa.height < render_h ||
+        dst_1x.width < render_w || dst_1x.height < render_h ||
+        src_msaa.pixel_format != dst_1x.pixel_format) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    enum a3xx_color_swap sw{};
+    enum a6xx_2d_ifmt ifmt{};
+    bool srgb = false;
+    const auto hw_fmt = map_color_format(src_msaa.pixel_format, sw, ifmt, srgb);
+    if (hw_fmt == FMT6_NONE) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+
+    const bool src_ubwc = (src_msaa.layout == NM_LAYOUT_UBWC_4);
+    const bool dst_ubwc = (dst_1x.layout == NM_LAYOUT_UBWC_4);
+    NmA740Ubwc4Layout src_ubwc_layout{};
+    NmA740Ubwc4Layout dst_ubwc_layout{};
+    if (src_ubwc) {
+        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
+            src_msaa.va, src_msaa.size_bytes, 1u,
+            src_msaa.width, src_msaa.height, src_msaa.stride_bytes,
+            src_msaa.pixel_format, sample_count, 1u, 1u, &src_ubwc_layout);
+        if (ust != NM_EMIT_OK) return ust;
+    } else if (src_msaa.va == 0 || (src_msaa.va & 0x3Fu) != 0 ||
+               src_msaa.stride_bytes == 0 || (src_msaa.stride_bytes & 0x3Fu) != 0) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    if (dst_ubwc) {
+        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
+            dst_1x.va, dst_1x.size_bytes, 1u,
+            dst_1x.width, dst_1x.height, dst_1x.stride_bytes,
+            dst_1x.pixel_format, 1u, 1u, 1u, &dst_ubwc_layout);
+        if (ust != NM_EMIT_OK) return ust;
+    } else if (dst_1x.va == 0 || (dst_1x.va & 0x3Fu) != 0 ||
+               dst_1x.stride_bytes == 0 || (dst_1x.stride_bytes & 0x3Fu) != 0) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+
+    bool dummy_dis = false;
+    const auto hw_src_samples = map_samples(sample_count, dummy_dis);
+    const auto src_tile = (src_ubwc || src_msaa.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+    const auto dst_tile = (dst_ubwc || dst_1x.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+    // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX; linear preserves format swap.
+    const enum a3xx_color_swap eff_src_sw = (src_tile != TILE6_LINEAR) ? WZYX : sw;
+    const enum a3xx_color_swap eff_dst_sw = (dst_tile != TILE6_LINEAR) ? WZYX : sw;
+    const uint64_t src_pixel_va = src_ubwc ? (src_msaa.va + src_ubwc_layout.pixel_offset) : src_msaa.va;
+    const uint64_t dst_pixel_va = dst_ubwc ? (dst_1x.va + dst_ubwc_layout.pixel_offset) : dst_1x.va;
+
+    const uint32_t m_blit = pack_marker(RM6_BLIT2DSCALE);
+    NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_blit, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    st = writer.emit_reg32(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
+        .rotate = ROTATE_0, .color_format = hw_fmt, .mask = 0xFu,
+        .ifmt = ifmt, .raster_mode = TYPE_TILED));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
+        A7XX, .rotate = ROTATE_0, .color_format = hw_fmt, .mask = 0xFu,
+        .ifmt = ifmt, .raster_mode = TYPE_TILED));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(A7XX, .type = A6XX_TEX_2D, .start_offset_texels = 0));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
+        A7XX,
+        .half_precision = (ifmt == R2D_FLOAT16),
+        .ifmt_type = OUTPUT_IFMT_2D_FLOAT,
+        .color_format = hw_fmt,
+        .srgb = srgb,
+        .mask = 0xFu));
+    if (st != NM_EMIT_OK) return st;
+
+    const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
+        A7XX,
+        .color_format = hw_fmt,
+        .tile_mode = src_tile,
+        .color_swap = eff_src_sw,
+        .flags = src_ubwc,
+        .srgb = srgb,
+        .samples = hw_src_samples,
+        .samples_average = true,
+        .unk20 = true,
+        .unk22 = true,
+    );
+    const auto src_size = TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = src_msaa.width, .height = src_msaa.height);
+    const auto src_pitch = TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = src_msaa.stride_bytes);
+    const uint32_t src_regs[5] = {
+        static_cast<uint32_t>(src_info.value),
+        static_cast<uint32_t>(src_size.value),
+        static_cast<uint32_t>(src_pixel_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((src_pixel_va >> 32) & 0xFFFFFFFFu),
+        static_cast<uint32_t>(src_pitch.value),
+    };
+    st = writer.emit_pkt4(src_info.reg, src_regs, 5);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t src_flag_reg = __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A7XX>({}).reg;
+    const uint32_t src_flag_words[3] = {
+        src_ubwc ? static_cast<uint32_t>(src_msaa.va & 0xFFFFFFFFu) : 0u,
+        src_ubwc ? static_cast<uint32_t>((src_msaa.va >> 32) & 0xFFFFFFFFu) : 0u,
+        src_ubwc ? src_ubwc_layout.flag_pitch_reg_val : 0u,
+    };
+    st = writer.emit_pkt4(src_flag_reg, src_flag_words, 3);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+        .color_format = hw_fmt,
+        .tile_mode = dst_tile,
+        .color_swap = eff_dst_sw,
+        .flags = dst_ubwc,
+        .srgb = srgb,
+        .samples = MSAA_ONE,
+    );
+    const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_1x.stride_bytes);
+    const uint32_t dst_regs[4] = {
+        static_cast<uint32_t>(dst_info.value),
+        static_cast<uint32_t>(dst_pixel_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((dst_pixel_va >> 32) & 0xFFFFFFFFu),
+        static_cast<uint32_t>(dst_pitch.value),
+    };
+    st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t dst_flag_words[3] = {
+        dst_ubwc ? static_cast<uint32_t>(dst_1x.va & 0xFFFFFFFFu) : 0u,
+        dst_ubwc ? static_cast<uint32_t>((dst_1x.va >> 32) & 0xFFFFFFFFu) : 0u,
+        dst_ubwc ? dst_ubwc_layout.flag_pitch_reg_val : 0u,
+    };
+    st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_words, 3);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
+    const auto br = GRAS_A2D_DEST_BR(A7XX, .x = render_w - 1u, .y = render_h - 1u);
+    const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
+    st = writer.emit_pkt4(tl.reg, rect, 2);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto sx0 = GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = 0);
+    const uint32_t src_win[4] = {
+        0u,
+        static_cast<uint32_t>((render_w - 1u) << 8),
+        0u,
+        static_cast<uint32_t>((render_h - 1u) << 8),
+    };
+    st = writer.emit_pkt4(sx0.reg, src_win, 4);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+    const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = render_w - 1u, .y = render_h - 1u);
+    const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
+    st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+    st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    return writer.emit_a740_barrier(true, true, true);
 }
 
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl) {
@@ -1098,69 +1340,147 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     return writer.emit_context_reg_bunch(bunch);
 }
 
-NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl) {
-    if (pl.viewport_index >= 16 || pl.width <= 0.0f || pl.height <= 0.0f ||
-        pl.scissor_w == 0 || pl.scissor_h == 0) {
+// Phase 3 Layer 5: Multi-Viewport + Multi-Scissor (1..16) matching golden silicon capture
+// `07_api_boundary__pid2909__sub3.txt:3340-3545` and Mesa `tu6_emit_viewport` + `tu6_emit_scissor`:
+//   1. Single CP_CONTEXT_REG_BUNCH: GRAS_CL_VIEWPORT[idx] + GRAS_SC_VIEWPORT_SCISSOR[idx]
+//      + GRAS_CL_VIEWPORT_ZCLAMP[idx] + RB_VIEWPORT_ZCLAMP_{MIN,MAX} + GRAS_CL_GUARDBAND_CLIP_ADJ
+//   2. Contiguous PKT4 (or per-slot PKT4): GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR}
+NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
+                                           uint32_t count) {
+    if (!pls || count == 0u || count > 16u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const uint32_t idx = pl.viewport_index;
-    const float xscale = pl.width * 0.5f;
-    const float xoffset = pl.origin_x + xscale;
-    // Metal clip-space Y points up while screen Y points down -> negative YSCALE (golden sub1:2811).
-    const float yscale = -pl.height * 0.5f;
-    const float yoffset = pl.origin_y + pl.height * 0.5f;
-    const float zscale = pl.zfar - pl.znear;
-    const float zoffset = pl.znear;
 
-    const float zmin = std::min(pl.znear, pl.zfar);
-    const float zmax = std::max(pl.znear, pl.zfar);
+    uint32_t gbh = 511u;
+    uint32_t gbv = 511u;
+    bool has_zclamp = false;
+    float rb_zmin = 0.0f;
+    float rb_zmax = 1.0f;
+    bool contiguous_from_zero = true;
 
-    const auto vxoff = GRAS_CL_VIEWPORT_XOFFSET(A7XX, idx, .gras_cl_viewport_xoffset = xoffset);
-    const auto vxsc = GRAS_CL_VIEWPORT_XSCALE(A7XX, idx, .gras_cl_viewport_xscale = xscale);
-    const auto vyoff = GRAS_CL_VIEWPORT_YOFFSET(A7XX, idx, .gras_cl_viewport_yoffset = yoffset);
-    const auto vysc = GRAS_CL_VIEWPORT_YSCALE(A7XX, idx, .gras_cl_viewport_yscale = yscale);
-    const auto vzoff = GRAS_CL_VIEWPORT_ZOFFSET(A7XX, idx, .gras_cl_viewport_zoffset = zoffset);
-    const auto vzsc = GRAS_CL_VIEWPORT_ZSCALE(A7XX, idx, .gras_cl_viewport_zscale = zscale);
-
-    const auto vzmin = GRAS_CL_VIEWPORT_ZCLAMP_MIN(A7XX, idx, .gras_cl_viewport_zclamp_min = zmin);
-    const auto vzmax = GRAS_CL_VIEWPORT_ZCLAMP_MAX(A7XX, idx, .gras_cl_viewport_zclamp_max = zmax);
-    const auto rbzmin = RB_VIEWPORT_ZCLAMP_MIN(A7XX, .rb_viewport_zclamp_min = zmin);
-    const auto rbzmax = RB_VIEWPORT_ZCLAMP_MAX(A7XX, .rb_viewport_zclamp_max = zmax);
-
-    const uint64_t sx1_64 = static_cast<uint64_t>(pl.scissor_x) + pl.scissor_w - 1u;
-    const uint64_t sy1_64 = static_cast<uint64_t>(pl.scissor_y) + pl.scissor_h - 1u;
-    if (pl.scissor_x > 0x3FFFu || pl.scissor_y > 0x3FFFu || sx1_64 > 0x3FFFu || sy1_64 > 0x3FFFu) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &pl = pls[i];
+        if (pl.viewport_index >= 16u || pl.width <= 0.0f || pl.height <= 0.0f ||
+            pl.scissor_w == 0u || pl.scissor_h == 0u) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        const uint64_t sx1_64 = static_cast<uint64_t>(pl.scissor_x) + pl.scissor_w - 1u;
+        const uint64_t sy1_64 = static_cast<uint64_t>(pl.scissor_y) + pl.scissor_h - 1u;
+        if (pl.scissor_x > 0x3FFFu || pl.scissor_y > 0x3FFFu || sx1_64 > 0x3FFFu || sy1_64 > 0x3FFFu) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        if (pl.viewport_index != i) {
+            contiguous_from_zero = false;
+        }
+        const uint32_t cur_h = (pl.guardband_horz && pl.guardband_horz <= 511u) ? pl.guardband_horz : 446u;
+        const uint32_t cur_v = (pl.guardband_vert && pl.guardband_vert <= 511u) ? pl.guardband_vert : 446u;
+        gbh = std::min(gbh, cur_h);
+        gbv = std::min(gbv, cur_v);
+        const float zmin = std::min(pl.znear, pl.zfar);
+        const float zmax = std::max(pl.znear, pl.zfar);
+        if (!has_zclamp) {
+            rb_zmin = zmin;
+            rb_zmax = zmax;
+            has_zclamp = true;
+        } else {
+            rb_zmin = std::min(rb_zmin, zmin);
+            rb_zmax = std::max(rb_zmax, zmax);
+        }
     }
-    const uint32_t sx1 = static_cast<uint32_t>(sx1_64);
-    const uint32_t sy1 = static_cast<uint32_t>(sy1_64);
-    const auto vp_tl = GRAS_SC_VIEWPORT_SCISSOR_TL(A7XX, idx, .x = pl.scissor_x, .y = pl.scissor_y);
-    const auto vp_br = GRAS_SC_VIEWPORT_SCISSOR_BR(A7XX, idx, .x = sx1, .y = sy1);
-    const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, idx, .x = pl.scissor_x, .y = pl.scissor_y);
-    const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(A7XX, idx, .x = sx1, .y = sy1);
 
-    const uint32_t gbh = (pl.guardband_horz && pl.guardband_horz <= 511u) ? pl.guardband_horz : 446u;
-    const uint32_t gbv = (pl.guardband_vert && pl.guardband_vert <= 511u) ? pl.guardband_vert : 446u;
+    std::vector<std::pair<uint32_t, uint32_t>> bunch;
+    bunch.reserve(static_cast<size_t>(count) * 10u + 3u);
+
+    // 1. GRAS_CL_VIEWPORT[idx] (XOFFSET, XSCALE, YOFFSET, YSCALE, ZOFFSET, ZSCALE)
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &pl = pls[i];
+        const uint32_t idx = pl.viewport_index;
+        const float xscale = pl.width * 0.5f;
+        const float xoffset = pl.origin_x + xscale;
+        // Metal clip-space Y points up while screen Y points down -> negative YSCALE (golden sub1:2811).
+        const float yscale = -pl.height * 0.5f;
+        const float yoffset = pl.origin_y + pl.height * 0.5f;
+        const float zscale = pl.zfar - pl.znear;
+        const float zoffset = pl.znear;
+
+        const auto vxoff = GRAS_CL_VIEWPORT_XOFFSET(A7XX, idx, .gras_cl_viewport_xoffset = xoffset);
+        const auto vxsc = GRAS_CL_VIEWPORT_XSCALE(A7XX, idx, .gras_cl_viewport_xscale = xscale);
+        const auto vyoff = GRAS_CL_VIEWPORT_YOFFSET(A7XX, idx, .gras_cl_viewport_yoffset = yoffset);
+        const auto vysc = GRAS_CL_VIEWPORT_YSCALE(A7XX, idx, .gras_cl_viewport_yscale = yscale);
+        const auto vzoff = GRAS_CL_VIEWPORT_ZOFFSET(A7XX, idx, .gras_cl_viewport_zoffset = zoffset);
+        const auto vzsc = GRAS_CL_VIEWPORT_ZSCALE(A7XX, idx, .gras_cl_viewport_zscale = zscale);
+        bunch.push_back({vxoff.reg, static_cast<uint32_t>(vxoff.value)});
+        bunch.push_back({vxsc.reg, static_cast<uint32_t>(vxsc.value)});
+        bunch.push_back({vyoff.reg, static_cast<uint32_t>(vyoff.value)});
+        bunch.push_back({vysc.reg, static_cast<uint32_t>(vysc.value)});
+        bunch.push_back({vzoff.reg, static_cast<uint32_t>(vzoff.value)});
+        bunch.push_back({vzsc.reg, static_cast<uint32_t>(vzsc.value)});
+    }
+
+    // 2. GRAS_SC_VIEWPORT_SCISSOR[idx].{TL,BR}
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &pl = pls[i];
+        const uint32_t idx = pl.viewport_index;
+        const uint32_t sx1 = pl.scissor_x + pl.scissor_w - 1u;
+        const uint32_t sy1 = pl.scissor_y + pl.scissor_h - 1u;
+        const auto vp_tl = GRAS_SC_VIEWPORT_SCISSOR_TL(A7XX, idx, .x = pl.scissor_x, .y = pl.scissor_y);
+        const auto vp_br = GRAS_SC_VIEWPORT_SCISSOR_BR(A7XX, idx, .x = sx1, .y = sy1);
+        bunch.push_back({vp_tl.reg, static_cast<uint32_t>(vp_tl.value)});
+        bunch.push_back({vp_br.reg, static_cast<uint32_t>(vp_br.value)});
+    }
+
+    // 3. GRAS_CL_VIEWPORT_ZCLAMP[idx].{MIN,MAX} + RB_VIEWPORT_ZCLAMP_{MIN,MAX} + GUARDBAND
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &pl = pls[i];
+        const uint32_t idx = pl.viewport_index;
+        const float zmin = std::min(pl.znear, pl.zfar);
+        const float zmax = std::max(pl.znear, pl.zfar);
+        const auto vzmin = GRAS_CL_VIEWPORT_ZCLAMP_MIN(A7XX, idx, .gras_cl_viewport_zclamp_min = zmin);
+        const auto vzmax = GRAS_CL_VIEWPORT_ZCLAMP_MAX(A7XX, idx, .gras_cl_viewport_zclamp_max = zmax);
+        bunch.push_back({vzmin.reg, static_cast<uint32_t>(vzmin.value)});
+        bunch.push_back({vzmax.reg, static_cast<uint32_t>(vzmax.value)});
+    }
+    const auto rbzmin = RB_VIEWPORT_ZCLAMP_MIN(A7XX, .rb_viewport_zclamp_min = rb_zmin);
+    const auto rbzmax = RB_VIEWPORT_ZCLAMP_MAX(A7XX, .rb_viewport_zclamp_max = rb_zmax);
     const auto gb = GRAS_CL_GUARDBAND_CLIP_ADJ(A7XX, .horz = gbh, .vert = gbv);
+    bunch.push_back({rbzmin.reg, static_cast<uint32_t>(rbzmin.value)});
+    bunch.push_back({rbzmax.reg, static_cast<uint32_t>(rbzmax.value)});
+    bunch.push_back({gb.reg, static_cast<uint32_t>(gb.value)});
 
-    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
-        {vxoff.reg, static_cast<uint32_t>(vxoff.value)},
-        {vxsc.reg, static_cast<uint32_t>(vxsc.value)},
-        {vyoff.reg, static_cast<uint32_t>(vyoff.value)},
-        {vysc.reg, static_cast<uint32_t>(vysc.value)},
-        {vzoff.reg, static_cast<uint32_t>(vzoff.value)},
-        {vzsc.reg, static_cast<uint32_t>(vzsc.value)},
-        {vp_tl.reg, static_cast<uint32_t>(vp_tl.value)},
-        {vp_br.reg, static_cast<uint32_t>(vp_br.value)},
-        {sc_tl.reg, static_cast<uint32_t>(sc_tl.value)},
-        {sc_br.reg, static_cast<uint32_t>(sc_br.value)},
-        {vzmin.reg, static_cast<uint32_t>(vzmin.value)},
-        {vzmax.reg, static_cast<uint32_t>(vzmax.value)},
-        {rbzmin.reg, static_cast<uint32_t>(rbzmin.value)},
-        {rbzmax.reg, static_cast<uint32_t>(rbzmax.value)},
-        {gb.reg, static_cast<uint32_t>(gb.value)},
-    };
-    return writer.emit_context_reg_bunch(bunch);
+    NmEmitStatus st = writer.emit_context_reg_bunch(bunch);
+    if (st != NM_EMIT_OK) return st;
+
+    // 4. GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR} via PKT4 (matching golden sub3.txt:3511).
+    if (contiguous_from_zero) {
+        uint32_t sc_words[32]{};
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &pl = pls[i];
+            const uint32_t sx1 = pl.scissor_x + pl.scissor_w - 1u;
+            const uint32_t sy1 = pl.scissor_y + pl.scissor_h - 1u;
+            const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, i, .x = pl.scissor_x, .y = pl.scissor_y);
+            const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(A7XX, i, .x = sx1, .y = sy1);
+            sc_words[i * 2u] = static_cast<uint32_t>(sc_tl.value);
+            sc_words[i * 2u + 1u] = static_cast<uint32_t>(sc_br.value);
+        }
+        const auto sc0 = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 0, .x = 0, .y = 0);
+        return writer.emit_pkt4(sc0.reg, sc_words, count * 2u);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &pl = pls[i];
+        const uint32_t idx = pl.viewport_index;
+        const uint32_t sx1 = pl.scissor_x + pl.scissor_w - 1u;
+        const uint32_t sy1 = pl.scissor_y + pl.scissor_h - 1u;
+        const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, idx, .x = pl.scissor_x, .y = pl.scissor_y);
+        const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(A7XX, idx, .x = sx1, .y = sy1);
+        const uint32_t pair[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
+        st = writer.emit_pkt4(sc_tl.reg, pair, 2u);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl) {
+    return emit_viewports_scissors_state(writer, &pl, 1u);
 }
 
 NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl) {

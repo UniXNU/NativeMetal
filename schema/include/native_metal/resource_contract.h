@@ -80,7 +80,9 @@ enum NmVisibilityFlags {
 enum NmPixelFormat {
     NM_FMT_NONE                  = 0,
     NM_FMT_R8_UNORM              = 10,
+    NM_FMT_R16_UNORM             = 20,
     NM_FMT_RG8_UNORM             = 30,
+    NM_FMT_RG16_UNORM            = 60,
     NM_FMT_RGBA8_UNORM           = 70,
     NM_FMT_RGBA8_UNORM_SRGB      = 71,
     NM_FMT_BGRA8_UNORM           = 80,

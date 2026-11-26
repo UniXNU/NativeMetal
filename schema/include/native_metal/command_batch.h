@@ -64,8 +64,10 @@ enum NmLoadAction {
 };
 
 enum NmStoreAction {
-    NM_STORE_ACTION_DONT_CARE = 0,
-    NM_STORE_ACTION_STORE     = 1,
+    NM_STORE_ACTION_DONT_CARE                    = 0,
+    NM_STORE_ACTION_STORE                        = 1,
+    NM_STORE_ACTION_MULTISAMPLE_RESOLVE          = 2,
+    NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE = 3,
 };
 
 enum NmRenderMode {
@@ -160,12 +162,14 @@ enum NmIbSegmentFlags {
     NM_IB_SEG_CONTAINS_RENDER_PASS   = 1u << 5,
 };
 
-/* NmRenderPassAttachmentDesc.flags bits for combined DEPTH32_FLOAT_STENCIL8 stencil actions */
+/* NmRenderPassAttachmentDesc.flags bits for combined DEPTH32_FLOAT_STENCIL8 stencil actions
+ * and Phase 3 Layer 5 MSAA trailing resolve target attachment (zero ABI struct change). */
 #define NM_ATT_FLAG_STENCIL_LOAD_SHIFT   0u
 #define NM_ATT_FLAG_STENCIL_LOAD_MASK    0x3u
 #define NM_ATT_FLAG_STENCIL_STORE_SHIFT  2u
 #define NM_ATT_FLAG_STENCIL_STORE_MASK   0x3u
 #define NM_ATT_FLAG_HAS_STENCIL_ACTIONS  (1u << 4)
+#define NM_ATT_FLAG_HAS_RESOLVE_TARGET   (1u << 5)
 
 typedef enum NmEmitStatus {
     NM_EMIT_OK                                = 0,

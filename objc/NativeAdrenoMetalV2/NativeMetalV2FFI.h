@@ -231,7 +231,24 @@ typedef struct NmV2VertexAttrDesc {
     uint32_t dst_regid;
 } NmV2VertexAttrDesc;
 
+typedef struct NmV2ViewportScissorEntry {
+    float origin_x;
+    float origin_y;
+    float width;
+    float height;
+    float znear;
+    float zfar;
+    uint32_t scissor_x;
+    uint32_t scissor_y;
+    uint32_t scissor_w;
+    uint32_t scissor_h;
+    uint32_t viewport_index;
+    uint32_t reserved;
+} NmV2ViewportScissorEntry;
+
 int32_t nm_v2_batch_begin_render_pass(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc);
+int32_t nm_v2_batch_begin_render_pass_ex(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+                                         const NmV2RenderAttachmentDesc *resolve_color0);
 int32_t nm_v2_batch_end_render_pass(NmV2CommandBatch *batch);
 int32_t nm_v2_batch_bind_render_pipeline(NmV2CommandBatch *batch, const NmV2RenderPipelineDesc *desc);
 int32_t nm_v2_batch_set_viewport_scissor(NmV2CommandBatch *batch, float origin_x, float origin_y,
@@ -239,6 +256,12 @@ int32_t nm_v2_batch_set_viewport_scissor(NmV2CommandBatch *batch, float origin_x
                                          uint32_t scissor_x, uint32_t scissor_y,
                                          uint32_t scissor_w, uint32_t scissor_h,
                                          uint32_t viewport_index);
+int32_t nm_v2_batch_set_viewports_scissors(NmV2CommandBatch *batch,
+                                           const NmV2ViewportScissorEntry *entries,
+                                           uint32_t count);
+int32_t nm_v2_batch_present_drawable(NmV2CommandBatch *batch, uint64_t target_id,
+                                     uint32_t target_gen, uint16_t target_kind,
+                                     uint16_t target_flags);
 int32_t nm_v2_batch_set_vertex_buffers(NmV2CommandBatch *batch,
                                        const NmV2VertexBindingDesc *bindings, uint32_t binding_count,
                                        const NmV2VertexAttrDesc *attrs, uint32_t attr_count);
@@ -318,6 +341,8 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
 
 uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width);
+uint32_t nm_v2_required_linear_bytes_per_row_msaa(uint16_t pixel_format, uint32_t width,
+                                                  uint32_t sample_count);
 uint32_t nm_v2_bytes_per_pixel(uint16_t pixel_format);
 uint16_t nm_v2_map_mtl_pixel_format(uint64_t mtl_fmt);
 

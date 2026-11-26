@@ -576,12 +576,14 @@ mod tests {
         let rp = RenderPassDescriptor {
             color_attachments: vec![RenderPassAttachment {
                 texture: color,
+                resolve_texture: None,
                 load_action: LoadAction::Clear,
                 store_action: StoreAction::Store,
                 clear_value: [0x3F00_0000, 0, 0, 0x3F80_0000],
             }],
             depth_stencil_attachment: Some(RenderPassAttachment {
                 texture: depth,
+                resolve_texture: None,
                 load_action: LoadAction::Clear,
                 store_action: StoreAction::Store,
                 clear_value: [0x3F80_0000, 0, 0, 0],
@@ -748,6 +750,7 @@ mod tests {
         let rp = RenderPassDescriptor {
             color_attachments: vec![RenderPassAttachment {
                 texture: rt,
+                resolve_texture: None,
                 load_action: LoadAction::Clear,
                 store_action: StoreAction::Store,
                 clear_value: [0; 4],
@@ -872,12 +875,14 @@ mod tests {
             RenderPassDescriptor {
                 color_attachments: vec![RenderPassAttachment {
                     texture: rt_ok,
+                    resolve_texture: None,
                     load_action: LoadAction::Clear,
                     store_action: StoreAction::Store,
                     clear_value: [0; 4],
                 }],
                 depth_stencil_attachment: Some(RenderPassAttachment {
                     texture: depth_ok,
+                    resolve_texture: None,
                     load_action: LoadAction::Clear,
                     store_action: StoreAction::DontCare,
                     clear_value: [0x3F80_0000, 0, 0, 0],
@@ -904,6 +909,7 @@ mod tests {
             RenderPassDescriptor {
                 color_attachments: vec![RenderPassAttachment {
                     texture: rt_ok,
+                    resolve_texture: None,
                     load_action: LoadAction::Load,
                     store_action: StoreAction::Store,
                     clear_value: [0; 4],
@@ -931,6 +937,7 @@ mod tests {
             RenderPassDescriptor {
                 color_attachments: vec![RenderPassAttachment {
                     texture: rt_tight,
+                    resolve_texture: None,
                     load_action: LoadAction::Clear,
                     store_action: StoreAction::Store,
                     clear_value: [0; 4],
@@ -957,6 +964,7 @@ mod tests {
             RenderPassDescriptor {
                 color_attachments: vec![RenderPassAttachment {
                     texture: rt_padded,
+                    resolve_texture: None,
                     load_action: LoadAction::Clear,
                     store_action: StoreAction::Store,
                     clear_value: [0; 4],
@@ -991,6 +999,7 @@ mod tests {
             RenderPassDescriptor {
                 color_attachments: vec![RenderPassAttachment {
                     texture: rt_ok,
+                    resolve_texture: None,
                     load_action: LoadAction::Clear,
                     store_action: StoreAction::Store,
                     clear_value: [0; 4],
@@ -1028,12 +1037,14 @@ mod tests {
             RenderPassDescriptor {
                 color_attachments: vec![RenderPassAttachment {
                     texture: rt_ok,
+                    resolve_texture: None,
                     load_action: LoadAction::Clear,
                     store_action: StoreAction::Store,
                     clear_value: [0; 4],
                 }],
                 depth_stencil_attachment: Some(RenderPassAttachment {
                     texture: d32s8,
+                    resolve_texture: None,
                     load_action: LoadAction::Clear,
                     store_action: StoreAction::DontCare,
                     clear_value: [0x3F80_0000, 0, 0, 0],
@@ -1063,12 +1074,14 @@ mod tests {
             RenderPassDescriptor {
                 color_attachments: vec![RenderPassAttachment {
                     texture: rt_ok,
+                    resolve_texture: None,
                     load_action: LoadAction::Clear,
                     store_action: StoreAction::Store,
                     clear_value: [0; 4],
                 }],
                 depth_stencil_attachment: Some(RenderPassAttachment {
                     texture: d32s8,
+                    resolve_texture: None,
                     load_action: LoadAction::Clear,
                     store_action: StoreAction::DontCare,
                     clear_value: [0x3F80_0000, 0, 0, 0],
@@ -1211,6 +1224,7 @@ mod tests {
             RenderPassDescriptor {
                 color_attachments: vec![RenderPassAttachment {
                     texture: ubwc_ok,
+                    resolve_texture: None,
                     load_action: LoadAction::Load,
                     store_action: StoreAction::Store,
                     clear_value: [0; 4],
@@ -1265,5 +1279,266 @@ mod tests {
         let mut p_scan = CommandPlan::new(505, BackendKind::XnuAdreno, 0, flags_all);
         p_scan.present_scanout(ubwc_ok);
         assert!(p_scan.freeze_to_batch(&reg, &mut cache, 1).is_err());
+    }
+
+    #[test]
+    fn phase3_layer4_and_layer5_msaa4x_resolve_vp16_present_edr() {
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+
+        let mut reg = ResourceRegistry::new(7, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+
+        let mk_tex = |id: u64,
+                      va: u64,
+                      size: u64,
+                      w: u32,
+                      h: u32,
+                      stride: u32,
+                      fmt: PixelFormat,
+                      layout: ImageLayout,
+                      cap: u32| {
+            NmResourceDescriptor {
+                token: NmResourceToken {
+                    id,
+                    generation: 1,
+                    kind: ResourceKind::Texture2D as u16,
+                    flags: 0,
+                },
+                gpu_addr: NmGpuAddress {
+                    va,
+                    address_space_generation: 7,
+                    size_bytes: size,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 0,
+                    gpu_access_mask: 3,
+                    capability_flags: cap,
+                },
+                layout: layout as u16,
+                pixel_format: fmt as u16,
+                width: w,
+                height: h,
+                stride_bytes: stride,
+            }
+        };
+
+        let ubwc_res = compute_ubwc4_layout(512, 512, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        let msaa_c = reg
+            .register_resource(
+                mk_tex(
+                    601,
+                    ADRENO740_VA_START + 0x3000_0000,
+                    8192 * 512,
+                    512,
+                    512,
+                    8192,
+                    PixelFormat::Bgra8Unorm,
+                    ImageLayout::Linear,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let res_ubwc = reg
+            .register_resource(
+                mk_tex(
+                    602,
+                    ADRENO740_VA_START + 0x3080_0000,
+                    ubwc_res.total_bo_bytes,
+                    512,
+                    512,
+                    ubwc_res.pixel_pitch,
+                    PixelFormat::Bgra8Unorm,
+                    ImageLayout::Ubwc4,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND
+                        | visibility_flags::UBWC_APPROVED_BY_BACKEND,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let drawable_lin = reg
+            .register_resource(
+                mk_tex(
+                    603,
+                    ADRENO740_VA_START + 0x3100_0000,
+                    2048 * 512,
+                    512,
+                    512,
+                    2048,
+                    PixelFormat::Bgra8Unorm,
+                    ImageLayout::Linear,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND
+                        | visibility_flags::SCANOUT_COMPATIBLE,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let edr_msaa = reg
+            .register_resource(
+                mk_tex(
+                    604,
+                    ADRENO740_VA_START + 0x3140_0000,
+                    4096 * 128,
+                    128,
+                    128,
+                    4096,
+                    PixelFormat::Rgba16Float,
+                    ImageLayout::Linear,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let edr_lin = reg
+            .register_resource(
+                mk_tex(
+                    605,
+                    ADRENO740_VA_START + 0x3160_0000,
+                    1024 * 128,
+                    128,
+                    128,
+                    1024,
+                    PixelFormat::Rgba16Float,
+                    ImageLayout::Linear,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+
+        assert!(blit_can_resolve(PixelFormat::Bgra8Unorm as u16));
+        assert!(!blit_can_resolve(PixelFormat::Rgba16Float as u16));
+        assert_eq!(
+            required_linear_bytes_per_row_msaa(PixelFormat::Rgba16Float as u16, 128, 1),
+            1024
+        );
+        assert_eq!(
+            required_linear_bytes_per_row_msaa(PixelFormat::Rgba16Float as u16, 128, 4),
+            4096
+        );
+
+        let flags_all = batch_flags::RELEASE_NO_SAMPLING
+            | batch_flags::ALLOW_GMEM_BINNING
+            | batch_flags::ALLOW_UBWC;
+
+        // Positive: Pass 1 (GMEM 4x MSAA -> UBWC4 resolve + 16 viewports)
+        //         + A2D UBWC4 -> Linear decompress + Layer 4 PresentDrawable!
+        //         + Pass 2 (EDR RGBA16F 4x MSAA auto-routes to Sysmem A2D resolve!)
+        let mut p = CommandPlan::new(601, BackendKind::XnuAdreno, 0, flags_all);
+        p.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: msaa_c,
+                    resolve_texture: Some(res_ubwc),
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::MultisampleResolve,
+                    clear_value: [0, 0, 0, 0x3F80_0000],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 512,
+                render_height: 512,
+                sample_count: 4,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            },
+            true,
+        )
+        .unwrap();
+        let vp16: Vec<(ViewportRect, ScissorRect, u32)> = (0..16u32)
+            .map(|i| {
+                (
+                    ViewportRect {
+                        origin_x: ((i % 4) * 128) as f32,
+                        origin_y: ((i / 4) * 128) as f32,
+                        width: 128.0,
+                        height: 128.0,
+                        znear: 0.0,
+                        zfar: 1.0,
+                    },
+                    ScissorRect {
+                        x: (i % 4) * 128,
+                        y: (i / 4) * 128,
+                        width: 128,
+                        height: 128,
+                    },
+                    i,
+                )
+            })
+            .collect();
+        p.set_viewports_and_scissors(vp16).unwrap();
+        p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        p.end_render_pass().unwrap();
+
+        // Layer 4: UBWC4 -> Linear IOSurface decompress + PresentDrawable
+        p.blit_copy_texture(res_ubwc, drawable_lin, 512, 512);
+        p.present_drawable(drawable_lin);
+
+        // Pass 2: EDR RGBA16F 4x MSAA requests GMEM -> cleanly auto-downgrades to Sysmem A2D resolve
+        p.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: edr_msaa,
+                    resolve_texture: Some(edr_lin),
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::MultisampleResolve,
+                    clear_value: [0, 0, 0, 0x3F80_0000],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 128,
+                render_height: 128,
+                sample_count: 4,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            },
+            true,
+        )
+        .unwrap();
+        p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        p.end_render_pass().unwrap();
+        p.present_drawable(edr_lin);
+
+        let frozen = p.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert!(!frozen.batch_bytes.is_empty());
+
+        // Negative: PresentDrawable directly on UBWC4 texture rejected!
+        let mut p_bad_pres = CommandPlan::new(602, BackendKind::XnuAdreno, 0, flags_all);
+        p_bad_pres.present_drawable(res_ubwc);
+        assert!(p_bad_pres.freeze_to_batch(&reg, &mut cache, 1).is_err());
+
+        // Negative: MultisampleResolve without resolve_texture rejected!
+        let mut p_bad_res = CommandPlan::new(603, BackendKind::XnuAdreno, 0, flags_all);
+        p_bad_res
+            .begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: msaa_c,
+                        resolve_texture: None,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::MultisampleResolve,
+                        clear_value: [0; 4],
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 512,
+                    render_height: 512,
+                    sample_count: 4,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            )
+            .unwrap();
+        p_bad_res.end_render_pass().unwrap();
+        assert!(p_bad_res.freeze_to_batch(&reg, &mut cache, 1).is_err());
     }
 }

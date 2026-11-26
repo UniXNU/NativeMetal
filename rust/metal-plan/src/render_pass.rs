@@ -10,6 +10,7 @@ use native_metal_schema::{
 #[derive(Debug, Clone, Copy)]
 pub struct RenderPassAttachment {
     pub texture: NmResourceToken,
+    pub resolve_texture: Option<NmResourceToken>,
     pub load_action: LoadAction,
     pub store_action: StoreAction,
     pub clear_value: [u32; 4],
@@ -40,6 +41,7 @@ impl RenderPassDescriptor {
         Self {
             color_attachments: vec![RenderPassAttachment {
                 texture: color_tex,
+                resolve_texture: None,
                 load_action,
                 store_action: StoreAction::Store,
                 clear_value: clear_rgba_u32,

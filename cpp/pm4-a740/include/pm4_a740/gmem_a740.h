@@ -45,11 +45,22 @@ typedef struct NmA740GmemTilePlan {
     uint32_t resolve_h_aligned;
 } NmA740GmemTilePlan;
 
+/* Returns 1 if A740 GMEM BLIT_EVENT_STORE hardware supports MSAA box-filter resolve directly
+ * for pixel_format (Mesa 85fda3b36405 tu_clear_blit.cc:5690 blit_can_resolve), 0 otherwise
+ * (e.g. RGBA16_FLOAT / RG8_UNORM must use A2D MSAA resolve). */
+int nm_a740_gmem_blit_can_resolve(uint16_t pixel_format);
+
 /* Compute deterministic A740 GMEM tile dimensions and per-attachment GMEM offsets.
  * Strictly validates hardware alignment, 16x4 fast-resolve padding safety (zero OOB DMA risk on
  * unpadded external IOSurfaces), sample count, format support, and 0x2F4000 usable GMEM budget. */
 NmEmitStatus nm_a740_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
                                      NmA740GmemTilePlan *out_plan);
+
+/* Phase 3 Layer 5: Extended GMEM tile planner supporting optional 1x MSAA resolve target
+ * (for NM_STORE_ACTION_MULTISAMPLE_RESOLVE / NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE). */
+NmEmitStatus nm_a740_plan_gmem_tiles_ex(const NmRenderPassBeginPayload *rp,
+                                        const NmRenderPassAttachmentDesc *resolve_color0,
+                                        NmA740GmemTilePlan *out_plan);
 
 #ifdef __cplusplus
 }

@@ -124,6 +124,12 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         writer.add_fence(f);
     }
     bool render_pipeline_bound = false;
+    bool active_sysmem_resolve = false;
+    NmRenderPassAttachmentDesc active_sysmem_src{};
+    NmRenderPassAttachmentDesc active_sysmem_dst{};
+    uint32_t active_sysmem_w = 0u;
+    uint32_t active_sysmem_h = 0u;
+    uint32_t active_sysmem_samples = 1u;
 
     auto attach_refs_for = [&](uint32_t idx) -> NmEmitStatus {
         const auto &c = commands[idx];
@@ -178,16 +184,22 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 return NM_EMIT_OK;
             }
             case NM_CMD_SET_VIEWPORT_SCISSOR: {
-                if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmViewportScissorPayload)) {
+                if (!dst_writer.in_pass() ||
+                    c.payload_bytes < sizeof(NmViewportScissorPayload) ||
+                    (c.payload_bytes % sizeof(NmViewportScissorPayload)) != 0u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                NmViewportScissorPayload vp{};
-                std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vp));
+                const uint32_t count = c.payload_bytes / static_cast<uint32_t>(sizeof(NmViewportScissorPayload));
+                if (count == 0u || count > 16u) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                std::vector<NmViewportScissorPayload> vps(count);
+                std::memcpy(vps.data(), batch_bytes + hdr.payload_offset + c.payload_offset, c.payload_bytes);
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(40, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(28u * count + 16u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                return emit_viewport_scissor_state(dst_writer, vp);
+                return emit_viewports_scissors_state(dst_writer, vps.data(), count);
             }
             case NM_CMD_SET_VERTEX_BUFFERS: {
                 if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmVertexInputPayload)) {
@@ -366,6 +378,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const bool unsplittable = (cmd.inline_args[1] != 0) ||
                                           ((cmd.flags & NM_CMD_FLAG_IN_UNSPLITTABLE_PASS) != 0);
                 render_pipeline_bound = false;
+                active_sysmem_resolve = false;
                 if (cmd.payload_bytes > 0) {
                     if (cmd.payload_bytes < sizeof(NmRenderPassBeginPayload)) {
                         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -373,11 +386,58 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     NmRenderPassBeginPayload rp{};
                     std::memcpy(&rp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(rp));
 
+                    bool has_resolve = false;
+                    NmRenderPassAttachmentDesc resolve_color0{};
+                    if (rp.color_count == 1u &&
+                        (rp.colors[0].flags & NM_ATT_FLAG_HAS_RESOLVE_TARGET) != 0u) {
+                        if (cmd.payload_bytes < sizeof(NmRenderPassBeginPayload) + sizeof(NmRenderPassAttachmentDesc)) {
+                            return NM_EMIT_ERR_INVALID_ARGUMENT;
+                        }
+                        std::memcpy(&resolve_color0,
+                                    batch_bytes + hdr.payload_offset + cmd.payload_offset + sizeof(NmRenderPassBeginPayload),
+                                    sizeof(resolve_color0));
+                        has_resolve = true;
+                    }
+                    const NmRenderPassAttachmentDesc *resolve_ptr = has_resolve ? &resolve_color0 : nullptr;
+
+                    auto can_fallback_to_sysmem = [](const NmRenderPassBeginPayload &r) -> bool {
+                        for (uint32_t i = 0; i < r.color_count; ++i) {
+                            const auto &att = r.colors[i];
+                            if (att.va == 0 || (att.va & 0x3Fu) != 0 ||
+                                att.stride_bytes == 0 || (att.stride_bytes & 0x3Fu) != 0) {
+                                return false;
+                            }
+                        }
+                        if (r.has_depth_stencil) {
+                            const auto &ds = r.depth_stencil;
+                            if (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                                return false;
+                            }
+                            if (ds.va == 0 || (ds.va & 0x3Fu) != 0 ||
+                                ds.stride_bytes == 0 || (ds.stride_bytes & 0x3Fu) != 0) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
+
+                    NmA740GmemTilePlan plan{};
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
-                        // Phase 3 Layer 2: A740 GMEM Binning & Resolve multi-tile pass!
-                        NmA740GmemTilePlan plan{};
-                        st = nm_a740_plan_gmem_tiles(&rp, &plan);
-                        if (st != NM_EMIT_OK) return st;
+                        // Phase 3 Layer 2/5: A740 GMEM Binning & Resolve multi-tile pass (incl. MSAA 2x/4x)!
+                        st = nm_a740_plan_gmem_tiles_ex(&rp, resolve_ptr, &plan);
+                        if (st == NM_EMIT_ERR_UNSUPPORTED_FEATURE &&
+                            rp.color_count == 1u && has_resolve &&
+                            !nm_a740_gmem_blit_can_resolve(rp.colors[0].pixel_format) &&
+                            can_fallback_to_sysmem(rp)) {
+                            // Formats like RGBA16_FLOAT / RG8_UNORM cannot MSAA-resolve via GMEM
+                            // BLIT_EVENT_STORE (Mesa blit_can_resolve); cleanly use Sysmem + A2D resolve.
+                            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                        } else if (st != NM_EMIT_OK) {
+                            return st;
+                        }
+                    }
+
+                    if (rp.render_mode == NM_RENDER_MODE_GMEM) {
 
                         // Locate matching NM_CMD_END_PASS.
                         uint32_t end_ci = hdr.command_count;
@@ -402,7 +462,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         scratch_lim.max_segments = 1;
 
                         IbWriter preamble_scratch(scratch_lim);
-                        st = preamble_scratch.ensure_budget(384, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                        st = preamble_scratch.ensure_budget(416, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                         if (st != NM_EMIT_OK) return st;
                         st = emit_gmem_pass_preamble(preamble_scratch, rp, plan);
                         if (st != NM_EMIT_OK) return st;
@@ -449,33 +509,12 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         }
 
                         // Exact safe upper-bound word budget for the full GMEM pass:
-                        // preamble + tiles * (tile_begin <= 144 + draw_body + tile_end <= 72) + epilogue <= 64.
+                        // preamble + tiles * (tile_begin <= 144 + draw_body + tile_end <= 112) + epilogue <= 64.
                         const uint64_t per_tile_words =
-                            224ULL + static_cast<uint64_t>(body_batch.words.size());
+                            264ULL + static_cast<uint64_t>(body_batch.words.size());
                         const uint64_t total_gmem_words =
                             static_cast<uint64_t>(preamble_batch.words.size()) +
                             static_cast<uint64_t>(plan.total_tiles) * per_tile_words + 64ULL;
-
-                        auto can_fallback_to_sysmem = [](const NmRenderPassBeginPayload &r) -> bool {
-                            for (uint32_t i = 0; i < r.color_count; ++i) {
-                                const auto &att = r.colors[i];
-                                if (att.va == 0 || (att.va & 0x3Fu) != 0 ||
-                                    att.stride_bytes == 0 || (att.stride_bytes & 0x3Fu) != 0) {
-                                    return false;
-                                }
-                            }
-                            if (r.has_depth_stencil) {
-                                const auto &ds = r.depth_stencil;
-                                if (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
-                                    return false;
-                                }
-                                if (ds.va == 0 || (ds.va & 0x3Fu) != 0 ||
-                                    ds.stride_bytes == 0 || (ds.stride_bytes & 0x3Fu) != 0) {
-                                    return false;
-                                }
-                            }
-                            return true;
-                        };
 
                         bool fallback_sysmem = false;
                         if (total_gmem_words > UINT32_MAX || total_gmem_words > limits.max_dwords_per_ib) {
@@ -519,7 +558,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                                                    static_cast<uint32_t>(body_batch.words.size()));
                                         if (st != NM_EMIT_OK) return st;
                                     }
-                                    st = emit_gmem_tile_end(writer, rp, plan);
+                                    st = emit_gmem_tile_end(writer, rp, plan, resolve_ptr);
                                     if (st != NM_EMIT_OK) return st;
                                 }
                             }
@@ -537,15 +576,25 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         rp.render_mode = NM_RENDER_MODE_SYSMEM;
                     }
 
-                    st = writer.ensure_budget(720, n_bos + rp.color_count + 2, n_relocs,
+                    st = writer.ensure_budget(760, n_bos + rp.color_count + 3, n_relocs,
                                               NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (st != NM_EMIT_OK) return st;
                     st = writer.begin_pass(pass_id, unsplittable);
                     if (st != NM_EMIT_OK) return st;
                     st = attach_cmd_refs();
                     if (st != NM_EMIT_OK) return st;
-                    st = emit_sysmem_render_pass_begin(writer, rp);
+                    st = emit_sysmem_render_pass_begin(writer, rp, resolve_ptr);
                     if (st != NM_EMIT_OK) return st;
+                    if (rp.color_count == 1u && has_resolve &&
+                        (rp.colors[0].store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+                         rp.colors[0].store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE)) {
+                        active_sysmem_resolve = true;
+                        active_sysmem_src = rp.colors[0];
+                        active_sysmem_dst = resolve_color0;
+                        active_sysmem_w = rp.render_width;
+                        active_sysmem_h = rp.render_height;
+                        active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
+                    }
                 } else {
                     st = writer.ensure_budget(4, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (st != NM_EMIT_OK) return st;
@@ -563,10 +612,18 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 const uint32_t pass_id = static_cast<uint32_t>(cmd.inline_args[0]);
-                st = writer.ensure_budget(16, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                const uint32_t end_budget = active_sysmem_resolve ? 112u : 20u;
+                st = writer.ensure_budget(end_budget, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                 if (st != NM_EMIT_OK) return st;
                 st = emit_sysmem_render_pass_end(writer);
                 if (st != NM_EMIT_OK) return st;
+                if (active_sysmem_resolve) {
+                    st = emit_sysmem_msaa_resolve(writer, active_sysmem_src, active_sysmem_dst,
+                                                  active_sysmem_w, active_sysmem_h,
+                                                  active_sysmem_samples);
+                    if (st != NM_EMIT_OK) return st;
+                    active_sysmem_resolve = false;
+                }
                 st = writer.end_pass(pass_id);
                 if (st != NM_EMIT_OK) return st;
                 render_pipeline_bound = false;

@@ -61,6 +61,8 @@ pub enum LoadAction {
 pub enum StoreAction {
     DontCare = 0,
     Store = 1,
+    MultisampleResolve = 2,
+    StoreAndMultisampleResolve = 3,
 }
 
 #[repr(u32)]
@@ -162,13 +164,15 @@ pub mod batch_flags {
     pub const ALLOW_UBWC: u32 = 1 << 3;
 }
 
-/// Bit definitions for `NmRenderPassAttachmentDesc::flags` (combined `Depth32FloatStencil8` stencil actions).
+/// Bit definitions for `NmRenderPassAttachmentDesc::flags` (combined `Depth32FloatStencil8` stencil actions
+/// and Phase 3 Layer 5 trailing MSAA resolve target descriptor).
 pub mod attachment_flags {
     pub const STENCIL_LOAD_SHIFT: u32 = 0;
     pub const STENCIL_LOAD_MASK: u32 = 0x3;
     pub const STENCIL_STORE_SHIFT: u32 = 2;
     pub const STENCIL_STORE_MASK: u32 = 0x3;
     pub const HAS_STENCIL_ACTIONS: u32 = 1 << 4;
+    pub const HAS_RESOLVE_TARGET: u32 = 1 << 5;
 }
 
 pub mod ib_segment_flags {

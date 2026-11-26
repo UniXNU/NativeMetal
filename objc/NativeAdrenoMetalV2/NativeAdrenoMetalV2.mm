@@ -26,8 +26,58 @@
 #if !defined(NM_V2_NO_AIR_COMPILER) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
 #define NM_V2_HAS_AIR_COMPILER 1
 #include "../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
+#if __has_include("../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h")
+#define NM_V2_HAS_AIR_CACHE 1
+#include "../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h"
+#else
+#define NM_V2_HAS_AIR_CACHE 0
+#endif
 #else
 #define NM_V2_HAS_AIR_COMPILER 0
+#define NM_V2_HAS_AIR_CACHE 0
+#endif
+
+#if NM_V2_HAS_AIR_CACHE
+static const char *nm_v2_air_cache_dir(void) {
+    static char sCacheDir[1024] = {0};
+    static BOOL sCacheEnabled = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
+        if (disableEnv && disableEnv[0] == '1') {
+            return;
+        }
+        NSString *dir = nil;
+        const char *dirEnv = getenv("NATIVE_METAL_CACHE_DIR");
+        if (dirEnv && dirEnv[0] != '\0') {
+            dir = [NSString stringWithUTF8String:dirEnv];
+        } else {
+            NSString *tmp = NSTemporaryDirectory();
+            if (tmp && tmp.length > 0) {
+                dir = [tmp stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"];
+            } else {
+                dir = [NSString stringWithFormat:@"/var/tmp/NativeAdrenoMetalV2-air-cache-%u",
+                                                 (unsigned)getuid()];
+            }
+        }
+        if (!dir || dir.length == 0) return;
+        NSError *mkErr = nil;
+        if (![[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                       withIntermediateDirectories:YES
+                                                        attributes:@{NSFilePosixPermissions: @0700}
+                                                             error:&mkErr]) {
+            return;
+        }
+        const char *utf8 = dir.fileSystemRepresentation;
+        if (!utf8 || utf8[0] == '\0') return;
+        const size_t len = strlen(utf8);
+        if (len >= sizeof(sCacheDir)) return;
+        if (access(utf8, W_OK | X_OK) != 0) return;
+        memcpy(sCacheDir, utf8, len + 1u);
+        sCacheEnabled = YES;
+    });
+    return sCacheEnabled ? sCacheDir : nullptr;
+}
 #endif
 
 static inline uint32_t nm_v2_f32_bits(double v) {
@@ -53,9 +103,14 @@ static inline BOOL nm_v2_map_store_action(MTLStoreAction action, uint32_t *out) 
         case MTLStoreActionStore:
             *out = NM_STORE_ACTION_STORE;
             return YES;
+        case MTLStoreActionMultisampleResolve:
+            *out = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
+            return YES;
+        case MTLStoreActionStoreAndMultisampleResolve:
+            *out = NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
+            return YES;
         default:
-            // Contract 7 (#214): reject MTLStoreActionMultisampleResolve /
-            // StoreAndMultisampleResolve / unknown rather than silently mapping to STORE.
+            // Contract 7: reject unknown/unsupported store actions honestly.
             return NO;
     }
 }
@@ -614,6 +669,23 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
 - (void)setResponsibleProcess:(pid_t)pid;
 @end
 
+enum : uint32_t {
+    kNMV2PresentNow = 0,
+    kNMV2PresentAtTime = 1,
+    kNMV2PresentAfterMinDuration = 2,
+};
+
+@interface NMV2PendingPresent : NSObject {
+@public
+    id<MTLDrawable> _drawable;
+    NMV2Texture *_texture;
+    uint32_t _mode;
+    double _param;
+}
+@end
+@implementation NMV2PendingPresent
+@end
+
 @interface NMV2CommandBuffer : NSObject <MTLCommandBuffer> {
 @public
     __weak id<MTLDevice> _device;
@@ -625,8 +697,10 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
     NSMutableDictionary *_userDictionary;
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
     NSMutableArray<MTLCommandBufferHandler> *_completedHandlers;
+    NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
     NSMutableArray *_retainedObjects;
     dispatch_semaphore_t _doneSem;
+    BOOL _completing;
     BOOL _finished;
     BOOL _hasGpuCommands;
 }
@@ -646,6 +720,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
 static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
 static constexpr uint32_t kNMV2MaxTextureSlots = 128;
 static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
+static constexpr uint32_t kNMV2MaxViewports = 16;
 
 @interface NMV2ComputeCommandEncoder : NSObject <MTLComputeCommandEncoder> {
 @public
@@ -668,8 +743,10 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     NMV2RenderPipelineState *_pipeline;
     NMV2DepthStencilState *_depthStencil;
     NMV2Texture *_colorAttachment0;
-    MTLViewport _viewport;
-    MTLScissorRect _scissor;
+    MTLViewport _viewports[kNMV2MaxViewports];
+    MTLScissorRect _scissors[kNMV2MaxViewports];
+    uint32_t _viewportCount;
+    uint32_t _scissorCount;
     uint32_t _renderWidth;
     uint32_t _renderHeight;
     uint32_t _cullMode;
@@ -695,6 +772,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     NMV2SamplerState *_boundSamplers[kNMV2MaxSamplerSlots];
 }
 @property(copy, nullable) NSString *label;
+- (void)_flushViewportsAndScissors;
 @end
 
 // Method template class copied onto our dynamic `_MTLDevice` subclass `"NMV2MetalDevice"`.
@@ -747,6 +825,9 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) {
         return nil;
     }
+    if (desc.sampleCount > 1) {
+        return nil;
+    }
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     const NSUInteger bpr = bytesPerRow
         ? bytesPerRow
@@ -774,6 +855,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     tex->_bytesPerRow = bpr;
     tex->_bytesPerImage = (NSUInteger)viewBytes;
     tex->_bufferOffset = offset;
+    tex->_nmPixelFormat = fmt;
     return tex;
 }
 - (void)dealloc {
@@ -805,11 +887,17 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
 - (NSUInteger)allocatedSize { return (NSUInteger)_res.size_bytes; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
 - (MTLStorageMode)storageMode {
-    return (_layout == NM_LAYOUT_UBWC_4) ? MTLStorageModePrivate : MTLStorageModeShared;
+    if (_desc && _desc.storageMode == MTLStorageModeMemoryless) return MTLStorageModeMemoryless;
+    return (_layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1))
+        ? MTLStorageModePrivate
+        : MTLStorageModeShared;
 }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
 - (MTLResourceOptions)resourceOptions {
-    return (_layout == NM_LAYOUT_UBWC_4) ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
+    if (_desc && _desc.storageMode == MTLStorageModeMemoryless) return MTLResourceStorageModeMemoryless;
+    return (_layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1))
+        ? MTLResourceStorageModePrivate
+        : MTLResourceStorageModeShared;
 }
 - (id<MTLHeap>)heap { return nil; }
 - (NSUInteger)heapOffset { return 0; }
@@ -822,7 +910,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
             withBytes:(const void *)pixelBytes
           bytesPerRow:(NSUInteger)bytesPerRow {
     (void)level;
-    if (_layout == NM_LAYOUT_UBWC_4) {
+    if (_layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1)) {
         return;
     }
     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0) {
@@ -866,7 +954,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
       fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level {
     (void)level;
-    if (_layout == NM_LAYOUT_UBWC_4) {
+    if (_layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1)) {
         return;
     }
     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0) {
@@ -1110,8 +1198,20 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 
     NmAirCompiledShader compiled{};
     NmAirStatus ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+#if NM_V2_HAS_AIR_CACHE
+    const char *cacheDir = nm_v2_air_cache_dir();
+#endif
     @synchronized(st) {
+#if NM_V2_HAS_AIR_CACHE
+        if (cacheDir) {
+            int cacheHit = 0;
+            ast = nm_air_compile_cached(st->_airCompiler, cacheDir, &req, &compiled, &cacheHit);
+        } else {
+            ast = nm_air_compile(st->_airCompiler, &req, &compiled);
+        }
+#else
         ast = nm_air_compile(st->_airCompiler, &req, &compiled);
+#endif
     }
     if (ast != NM_AIR_OK || !compiled.ir3_bytes || compiled.ir3_byte_count == 0) {
         NSString *detail = compiled.error_detail_utf8
@@ -1468,6 +1568,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     cb->_userDictionary = [[NSMutableDictionary alloc] init];
     cb->_scheduledHandlers = [[NSMutableArray alloc] init];
     cb->_completedHandlers = [[NSMutableArray alloc] init];
+    cb->_presentedDrawables = [[NSMutableArray alloc] init];
     cb->_retainedObjects = [[NSMutableArray alloc] init];
     cb->_doneSem = dispatch_semaphore_create(0);
     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
@@ -1535,11 +1636,64 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         copied(self);
     }
 }
+- (void)_enqueuePresentDrawable:(id<MTLDrawable>)drawable mode:(uint32_t)mode param:(double)param {
+    if (!drawable) return;
+    @synchronized(self) {
+        if (_status >= MTLCommandBufferStatusCommitted) return;
+    }
+    NMV2Texture *nmTex = nil;
+    if ([drawable respondsToSelector:@selector(texture)]) {
+        id<MTLTexture> dtex = ((id<MTLTexture> (*)(id, SEL))objc_msgSend)(drawable, @selector(texture));
+        if ([dtex isKindOfClass:[NMV2Texture class]]) {
+            nmTex = (NMV2Texture *)dtex;
+        }
+    }
+    if (nmTex && _batch && nmTex->_res.token_id != 0) {
+        // Phase 3 Layer 4: emit A740 CCU clean + CACHE_FLUSH7 + WAIT_MEM_WRITES + WFI
+        // and reject direct UBWC compressed scanout (Contract 7) before display handoff.
+        const int32_t rc = nm_v2_batch_present_drawable(
+            _batch,
+            nmTex->_res.token_id,
+            nmTex->_res.token_generation,
+            nmTex->_res.token_kind,
+            nmTex->_res.token_flags);
+        if (rc != NM_V2_OK) {
+            @synchronized(self) {
+                if (!_error) {
+                    _error = nm_make_error(rc, @"presentDrawable rejected by scanout contract (e.g. UBWC or invalid target)");
+                }
+            }
+            return;
+        }
+        [_retainedObjects addObject:nmTex];
+        _hasGpuCommands = YES;
+    }
+    NMV2PendingPresent *pending = [[NMV2PendingPresent alloc] init];
+    pending->_drawable = drawable;
+    pending->_texture = nmTex;
+    pending->_mode = mode;
+    pending->_param = param;
+    @synchronized(self) {
+        [_presentedDrawables addObject:pending];
+        [_retainedObjects addObject:drawable];
+    }
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable {
+    [self _enqueuePresentDrawable:drawable mode:kNMV2PresentNow param:0.0];
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
+    [self _enqueuePresentDrawable:drawable mode:kNMV2PresentAtTime param:(double)presentationTime];
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
+    [self _enqueuePresentDrawable:drawable mode:kNMV2PresentAfterMinDuration param:(double)duration];
+}
 - (void)_completeWithWaitCode:(int32_t)wrc {
     NSArray<MTLCommandBufferHandler> *handlers = nil;
+    NSArray<NMV2PendingPresent *> *presents = nil;
+    BOOL shouldPresent = NO;
     @synchronized(self) {
-        if (_finished) return;
-        _finished = YES;
+        if (_completing || _finished) return;
+        _completing = YES;
         if (wrc != NM_V2_OK) {
             _status = MTLCommandBufferStatusError;
             if (!_error) {
@@ -1547,10 +1701,48 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             }
         } else if (_status != MTLCommandBufferStatusError) {
             _status = MTLCommandBufferStatusCompleted;
+            shouldPresent = YES;
         }
+        presents = [_presentedDrawables copy];
+        [_presentedDrawables removeAllObjects];
         handlers = [_completedHandlers copy];
         [_completedHandlers removeAllObjects];
+    }
+    if (shouldPresent && presents.count > 0) {
+        NMV2DeviceState *st = nm_v2_state(_device);
+        for (NMV2PendingPresent *p in presents) {
+            if (p->_texture && st && st->_dev && p->_texture->_res.token_id != 0) {
+                // Phase 3 Layer 4: make GPU writes visible to CPU / GopFramebuffer / WindowServer
+                // on non-coherent external IOSurfaces (zero-cost no-op for OwnedCoherent BOs).
+                nm_v2_resource_prepare_cpu_read(
+                    st->_dev,
+                    p->_texture->_res.token_id,
+                    p->_texture->_res.token_generation,
+                    p->_texture->_res.token_kind,
+                    p->_texture->_res.token_flags);
+            }
+            if (p->_drawable) {
+                if (p->_mode == kNMV2PresentAtTime &&
+                    [p->_drawable respondsToSelector:@selector(presentAtTime:)]) {
+                    [p->_drawable presentAtTime:p->_param];
+                } else if (p->_mode == kNMV2PresentAfterMinDuration &&
+                           [p->_drawable respondsToSelector:@selector(presentAfterMinimumDuration:)]) {
+                    [p->_drawable presentAfterMinimumDuration:p->_param];
+                } else {
+                    [p->_drawable present];
+                }
+            }
+        }
+    }
+    @synchronized(self) {
+        _finished = YES;
         [_retainedObjects removeAllObjects];
+        if (_completedHandlers.count > 0) {
+            NSMutableArray<MTLCommandBufferHandler> *merged = [NSMutableArray arrayWithArray:handlers];
+            [merged addObjectsFromArray:_completedHandlers];
+            [_completedHandlers removeAllObjects];
+            handlers = merged;
+        }
         dispatch_semaphore_signal(_doneSem);
     }
     for (MTLCommandBufferHandler h in handlers) {
@@ -1681,6 +1873,9 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     });
     rp.render_mode = sForceSysmem ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;
     rp.sample_count = 1;
+    uint32_t passSampleCount = 0;
+    BOOL hasResolveColor0 = NO;
+    NmV2RenderAttachmentDesc resolveColor0{};
     NSMutableArray *passTextures = [[NSMutableArray alloc] init];
 
     uint32_t derivedWidth = (uint32_t)desc.renderTargetWidth;
@@ -1688,7 +1883,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     NMV2Texture *color0Tex = nil;
     NMV2Texture *depth0Tex = nil;
 
-    // Contract 7 strict single-MRT check (#199.3): Layer 1/1.5/2 supports colorAttachments[0] only.
+    // Contract 7 strict single-MRT check (#199.3): Layer 1/1.5/2/5 supports colorAttachments[0] only.
     for (NSUInteger i = 1; i < 8; ++i) {
         MTLRenderPassColorAttachmentDescriptor *extraAtt = desc.colorAttachments[i];
         if (extraAtt && extraAtt.texture) {
@@ -1716,20 +1911,79 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             }
             return nil;
         }
-        if (tex->_desc.sampleCount > 1 || att.resolveTexture != nil) {
+        const uint32_t cSamples = tex->_desc.sampleCount ? (uint32_t)tex->_desc.sampleCount : 1u;
+        if (cSamples != 1u && cSamples != 2u && cSamples != 4u) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                       @"MSAA sampleCount > 1 and resolveTexture are not yet supported");
+                                       @"color attachment MSAA sampleCount only supports 1, 2, or 4 on Adreno 740");
             }
             return nil;
         }
+        passSampleCount = cSamples;
         uint32_t cStore = 0;
         if (!nm_v2_map_store_action(att.storeAction, &cStore)) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                       @"unsupported color attachment MTLStoreAction (e.g. MultisampleResolve)");
+                                       @"unsupported color attachment MTLStoreAction");
             }
             return nil;
+        }
+        const BOOL wantsResolve =
+            (cStore == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+             cStore == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+        if (wantsResolve) {
+            if (cSamples <= 1u) {
+                @synchronized(self) {
+                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                           @"MultisampleResolve storeAction requires MSAA sampleCount > 1");
+                }
+                return nil;
+            }
+            if (!att.resolveTexture || ![att.resolveTexture isKindOfClass:[NMV2Texture class]]) {
+                @synchronized(self) {
+                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                           @"MultisampleResolve requires a valid NativeAdrenoMetalV2 resolveTexture");
+                }
+                return nil;
+            }
+            NMV2Texture *rtex = (NMV2Texture *)att.resolveTexture;
+            const uint32_t rSamples = rtex->_desc.sampleCount ? (uint32_t)rtex->_desc.sampleCount : 1u;
+            if (rtex->_res.token_id == 0 || rSamples != 1u) {
+                @synchronized(self) {
+                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                           @"resolveTexture must be a 1x non-MSAA texture with backing BO");
+                }
+                return nil;
+            }
+            if (rtex == tex || rtex->_res.token_id == tex->_res.token_id) {
+                @synchronized(self) {
+                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                           @"resolveTexture must not alias multisample color attachment");
+                }
+                return nil;
+            }
+            if (rtex->_nmPixelFormat != tex->_nmPixelFormat) {
+                @synchronized(self) {
+                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                           @"resolveTexture pixelFormat must match color attachment pixelFormat");
+                }
+                return nil;
+            }
+            if (rtex->_desc.width < tex->_desc.width || rtex->_desc.height < tex->_desc.height) {
+                @synchronized(self) {
+                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                           @"resolveTexture dimensions must cover color attachment dimensions");
+                }
+                return nil;
+            }
+            resolveColor0.token_id = rtex->_res.token_id;
+            resolveColor0.token_generation = rtex->_res.token_generation;
+            resolveColor0.token_kind = rtex->_res.token_kind;
+            resolveColor0.token_flags = rtex->_res.token_flags;
+            resolveColor0.load_action = NM_LOAD_ACTION_DONT_CARE;
+            resolveColor0.store_action = NM_STORE_ACTION_STORE;
+            hasResolveColor0 = YES;
+            [passTextures addObject:rtex];
         }
         if (derivedWidth == 0) derivedWidth = (uint32_t)tex->_desc.width;
         if (derivedHeight == 0) derivedHeight = (uint32_t)tex->_desc.height;
@@ -1766,15 +2020,33 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             }
             return nil;
         }
-        if (dtex->_desc.sampleCount > 1 || depthAtt.resolveTexture != nil) {
+        const uint32_t dSamples = dtex->_desc.sampleCount ? (uint32_t)dtex->_desc.sampleCount : 1u;
+        if (dSamples != 1u && dSamples != 2u && dSamples != 4u) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                       @"MSAA depth sampleCount > 1 and resolveTexture are not yet supported");
+                                       @"depth attachment MSAA sampleCount only supports 1, 2, or 4 on Adreno 740");
+            }
+            return nil;
+        }
+        if (passSampleCount != 0u && dSamples != passSampleCount) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                       @"depth attachment sampleCount must match color attachment sampleCount");
+            }
+            return nil;
+        }
+        passSampleCount = dSamples;
+        if (depthAtt.resolveTexture != nil) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"MSAA depth resolveTexture is not yet supported");
             }
             return nil;
         }
         uint32_t dStore = 0;
-        if (!nm_v2_map_store_action(depthAtt.storeAction, &dStore)) {
+        if (!nm_v2_map_store_action(depthAtt.storeAction, &dStore) ||
+            dStore == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+            dStore == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                        @"unsupported depth attachment MTLStoreAction (e.g. MultisampleResolve)");
@@ -1813,15 +2085,32 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             }
             return nil;
         }
-        if (stex->_desc.sampleCount > 1 || stencilAtt.resolveTexture != nil) {
+        const uint32_t sSamples = stex->_desc.sampleCount ? (uint32_t)stex->_desc.sampleCount : 1u;
+        if (sSamples != 1u && sSamples != 2u && sSamples != 4u) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                       @"MSAA stencil sampleCount > 1 and resolveTexture are not yet supported");
+                                       @"stencil attachment MSAA sampleCount only supports 1, 2, or 4 on Adreno 740");
+            }
+            return nil;
+        }
+        if (passSampleCount != 0u && sSamples != passSampleCount) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                       @"stencil attachment sampleCount must match render pass sampleCount");
+            }
+            return nil;
+        }
+        if (stencilAtt.resolveTexture != nil) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"MSAA stencil resolveTexture is not yet supported");
             }
             return nil;
         }
         uint32_t sStore = 0;
-        if (!nm_v2_map_store_action(stencilAtt.storeAction, &sStore)) {
+        if (!nm_v2_map_store_action(stencilAtt.storeAction, &sStore) ||
+            sStore == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+            sStore == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                        @"unsupported stencil attachment MTLStoreAction");
@@ -1874,11 +2163,12 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
     rp.render_width = derivedWidth;
     rp.render_height = derivedHeight;
+    rp.sample_count = passSampleCount ? passSampleCount : 1u;
 
-    const int32_t rc = nm_v2_batch_begin_render_pass(_batch, &rp);
+    const int32_t rc = nm_v2_batch_begin_render_pass_ex(_batch, &rp, hasResolveColor0 ? &resolveColor0 : nullptr);
     if (rc != NM_V2_OK) {
         @synchronized(self) {
-            _error = nm_make_error(rc, @"nm_v2_batch_begin_render_pass failed");
+            _error = nm_make_error(rc, @"nm_v2_batch_begin_render_pass_ex failed");
         }
         return nil;
     }
@@ -1891,8 +2181,10 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     enc->_colorAttachment0 = color0Tex;
     enc->_renderWidth = derivedWidth;
     enc->_renderHeight = derivedHeight;
-    enc->_viewport = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
-    enc->_scissor = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
+    enc->_viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
+    enc->_scissors[0] = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
+    enc->_viewportCount = 1u;
+    enc->_scissorCount = 1u;
     enc->_cullMode = NM_CULL_NONE;
     enc->_frontFacingCw = 0;
     enc->_stencilFrontRef = 0;
@@ -1904,8 +2196,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     enc->_ended = NO;
 
     // Emit Metal spec default viewport & scissor matching attachment dimensions.
-    nm_v2_batch_set_viewport_scissor(_batch, 0.0f, 0.0f, (float)derivedWidth, (float)derivedHeight,
-                                     0.0f, 1.0f, 0u, 0u, derivedWidth, derivedHeight, 0u);
+    [enc _flushViewportsAndScissors];
     return enc;
 }
 - (void)dealloc {
@@ -2453,38 +2744,73 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
 }
 
-- (void)setViewport:(MTLViewport)viewport {
+- (void)_flushViewportsAndScissors {
     if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
-    _viewport = viewport;
-    const int32_t rc = nm_v2_batch_set_viewport_scissor(
-        _cmdBuf->_batch,
-        (float)_viewport.originX, (float)_viewport.originY,
-        (float)_viewport.width, (float)_viewport.height,
-        (float)_viewport.znear, (float)_viewport.zfar,
-        (uint32_t)_scissor.x, (uint32_t)_scissor.y,
-        (uint32_t)_scissor.width, (uint32_t)_scissor.height,
-        0u);
+    const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
+    const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
+    const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
+    NmV2ViewportScissorEntry entries[kNMV2MaxViewports]{};
+    for (uint32_t i = 0; i < count; ++i) {
+        const MTLViewport &vp = _viewports[(i < vpCount) ? i : (vpCount - 1u)];
+        const MTLScissorRect &sc = _scissors[(i < scCount) ? i : (scCount - 1u)];
+        entries[i].origin_x = (float)vp.originX;
+        entries[i].origin_y = (float)vp.originY;
+        entries[i].width = (float)vp.width;
+        entries[i].height = (float)vp.height;
+        entries[i].znear = (float)vp.znear;
+        entries[i].zfar = (float)vp.zfar;
+        entries[i].scissor_x = (uint32_t)sc.x;
+        entries[i].scissor_y = (uint32_t)sc.y;
+        entries[i].scissor_w = (uint32_t)sc.width;
+        entries[i].scissor_h = (uint32_t)sc.height;
+        entries[i].viewport_index = i;
+        entries[i].reserved = 0u;
+    }
+    const int32_t rc = nm_v2_batch_set_viewports_scissors(_cmdBuf->_batch, entries, count);
     if (rc != NM_V2_OK) {
-        [self _recordError:rc message:@"setViewport failed"];
+        [self _recordError:rc message:@"setViewports/setScissorRects failed"];
     }
     _cmdBuf->_hasGpuCommands = YES;
 }
 
+- (void)setViewport:(MTLViewport)viewport {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    _viewports[0] = viewport;
+    _viewportCount = 1u;
+    [self _flushViewportsAndScissors];
+}
+
+- (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (!viewports || count == 0 || count > kNMV2MaxViewports) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setViewports:count: requires count in 1..16"];
+        return;
+    }
+    for (NSUInteger i = 0; i < count; ++i) {
+        _viewports[i] = viewports[i];
+    }
+    _viewportCount = (uint32_t)count;
+    [self _flushViewportsAndScissors];
+}
+
 - (void)setScissorRect:(MTLScissorRect)rect {
     if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
-    _scissor = rect;
-    const int32_t rc = nm_v2_batch_set_viewport_scissor(
-        _cmdBuf->_batch,
-        (float)_viewport.originX, (float)_viewport.originY,
-        (float)_viewport.width, (float)_viewport.height,
-        (float)_viewport.znear, (float)_viewport.zfar,
-        (uint32_t)_scissor.x, (uint32_t)_scissor.y,
-        (uint32_t)_scissor.width, (uint32_t)_scissor.height,
-        0u);
-    if (rc != NM_V2_OK) {
-        [self _recordError:rc message:@"setScissorRect failed"];
+    _scissors[0] = rect;
+    _scissorCount = 1u;
+    [self _flushViewportsAndScissors];
+}
+
+- (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (!scissorRects || count == 0 || count > kNMV2MaxViewports) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setScissorRects:count: requires count in 1..16"];
+        return;
     }
-    _cmdBuf->_hasGpuCommands = YES;
+    for (NSUInteger i = 0; i < count; ++i) {
+        _scissors[i] = scissorRects[i];
+    }
+    _scissorCount = (uint32_t)count;
+    [self _flushViewportsAndScissors];
 }
 
 - (void)setCullMode:(MTLCullMode)cullMode {
@@ -3245,6 +3571,10 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     }
 }
 
+- (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount {
+    return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
+}
+
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)format);
     return (NSUInteger)nm_v2_required_linear_bytes_per_row(fmt, 1);
@@ -3255,7 +3585,8 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)desc {
     if (!desc) return 256;
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
-    return (NSUInteger)nm_v2_required_linear_bytes_per_row(fmt, (uint32_t)desc.width);
+    const uint32_t samples = desc.sampleCount ? (uint32_t)desc.sampleCount : 1u;
+    return (NSUInteger)nm_v2_required_linear_bytes_per_row_msaa(fmt, (uint32_t)desc.width, samples);
 }
 
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
@@ -3291,11 +3622,12 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) return nil;
-    if (desc.sampleCount > 1) return nil;
+    const NSUInteger sampleCount = desc.sampleCount ? desc.sampleCount : 1;
+    if (sampleCount != 1 && sampleCount != 2 && sampleCount != 4) return nil;
 
     // Phase 3 Layer 3: Automatically enable Adreno 740 UBWC 4.0 lossless bandwidth compression
-    // for owned GPU-only MTLStorageModePrivate single-mip 2D textures (width >= 16).
-    // CPU-accessible Shared/Managed, IOSurface, scanout, and buffer-aliased textures stay Linear.
+    // for owned GPU-only MTLStorageModePrivate single-mip 1x 2D textures (width >= 16).
+    // CPU-accessible Shared/Managed, MSAA, IOSurface, scanout, and buffer-aliased textures stay Linear.
     // Diagnostic override: NATIVE_METAL_DISABLE_UBWC=1.
     static BOOL sDisableUbwc = NO;
     static dispatch_once_t sDisableUbwcOnce;
@@ -3309,6 +3641,7 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     const NSUInteger layers = desc.arrayLength ? desc.arrayLength : 1;
     NmA740Ubwc4Layout ubwc{};
     if (!sDisableUbwc &&
+        sampleCount == 1 &&
         desc.storageMode == MTLStorageModePrivate &&
         desc.textureType == MTLTextureType2D &&
         mips == 1 && layers == 1 &&
@@ -3342,8 +3675,9 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
                                    bytesPerImage:(NSUInteger)bytesPerImage {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) return nil;
-    // Contract 7 (#214): reject MSAA sampleCount > 1 honestly rather than silently allocating 1x.
-    if (desc.sampleCount > 1) return nil;
+    // Phase 3 Layer 5: allow 1x/2x/4x MSAA; Contract 7 rejects unsupported sample counts (e.g. 3/8).
+    const NSUInteger sampleCount = desc.sampleCount ? desc.sampleCount : 1;
+    if (sampleCount != 1 && sampleCount != 2 && sampleCount != 4) return nil;
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     const NSUInteger bpr = bytesPerRow ? bytesPerRow : [self requiredLinearTextureBytesPerRowForDescriptor:desc];
     const uint64_t totalBytes = (bytesPerImage >= bpr * desc.height)
@@ -3371,6 +3705,7 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
                                      plane:(NSUInteger)plane {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0) return nil;
+    if (desc.sampleCount > 1) return nil;
 
     const size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
     if (planeCount == 0 && plane != 0) return nil;
@@ -3381,7 +3716,8 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     if (planeCount == 2 && plane == 0) {
         if (surfFourCC == 0x34323076u /* '420v' */) ycbcrFmt = NM_FMT_YCBCR_420V;
         else if (surfFourCC == 0x34323066u /* '420f' */) ycbcrFmt = NM_FMT_YCBCR_420F;
-        else if (surfFourCC == 0x78343230u /* 'x420' */) ycbcrFmt = NM_FMT_YCBCR_P010;
+        else if (surfFourCC == 0x78343230u /* 'x420' */ ||
+                 surfFourCC == 0x78663230u /* 'xf20' */) ycbcrFmt = NM_FMT_YCBCR_P010;
     }
     const uint64_t rawMtlFmt = (uint64_t)desc.pixelFormat;
     // Detect explicit bi-planar YCbCr request (invalid/Apple private YCbCr 500..505) vs explicit
@@ -3457,11 +3793,13 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
             const uint64_t p1Bytes = (p1Raw <= p1Rem) ? p1Raw : p1Rem;
             const uint32_t uvW = (uint32_t)((desc.width + 1u) / 2u);
             const uint32_t uvH = (uint32_t)plane1Height;
+            const uint16_t plane1Fmt =
+                (ycbcrFmt == NM_FMT_YCBCR_P010) ? NM_FMT_RG16_UNORM : NM_FMT_RG8_UNORM;
             if (p1Bytes > 0 &&
                 nm_v2_resource_create_view(st->_dev, rootInfo.token_id, rootInfo.token_generation,
                                            rootInfo.token_kind, rootInfo.token_flags,
                                            NM_RES_EXTERNAL_IOSURFACE, p1OffPage, p1Bytes,
-                                           NM_FMT_RG8_UNORM, uvW, uvH, (uint32_t)plane1Bpr,
+                                           plane1Fmt, uvW, uvH, (uint32_t)plane1Bpr,
                                            &plane1Info) != NM_V2_OK) {
                 if (activeInfo.token_id != rootInfo.token_id) {
                     nm_v2_resource_destroy(st->_dev, activeInfo.token_id, activeInfo.token_generation,
@@ -4032,10 +4370,10 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
         nm_v2_map_mtl_pixel_format((uint64_t)descriptor.stencilAttachmentPixelFormat),
     };
     const uint32_t sampleCount = descriptor.rasterSampleCount ? (uint32_t)descriptor.rasterSampleCount : 1u;
-    if (sampleCount > 1u) {
+    if (sampleCount != 1u && sampleCount != 2u && sampleCount != 4u) {
         if (error) {
             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                   @"MSAA rasterSampleCount > 1 is not yet supported");
+                                   @"MSAA rasterSampleCount only supports 1, 2, or 4 on Adreno 740");
         }
         return nil;
     }
