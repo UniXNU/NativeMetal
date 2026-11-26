@@ -356,6 +356,8 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
         const auto clear_ifmt = (ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : ifmt;
         const bool ubwc = color_is_ubwc[i];
         const auto tile = (ubwc || att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+        // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
+        const enum a3xx_color_swap eff_sw = (tile != TILE6_LINEAR) ? WZYX : sw;
         const uint64_t pixel_va = ubwc ? (att.va + color_ubwc[i].pixel_offset) : att.va;
 
         const uint32_t m_blit = pack_marker(RM6_BLIT2DSCALE);
@@ -390,7 +392,7 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
         if (st != NM_EMIT_OK) return st;
 
         const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
-            .color_format = hw_fmt, .tile_mode = tile, .color_swap = sw,
+            .color_format = hw_fmt, .tile_mode = tile, .color_swap = eff_sw,
             .flags = ubwc, .srgb = false, .samples = hw_samples);
         const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = att.stride_bytes);
         const uint32_t dst_regs[4] = {
@@ -646,10 +648,12 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
         const auto hw_fmt = map_color_format(att.pixel_format, sw, ifmt, srgb);
         const bool ubwc = color_is_ubwc[i];
         const auto tile = (ubwc || att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+        // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
+        const enum a3xx_color_swap eff_sw = (tile != TILE6_LINEAR) ? WZYX : sw;
         const uint64_t pixel_va = ubwc ? (att.va + color_ubwc[i].pixel_offset) : att.va;
         const auto info = RB_MRT_BUF_INFO(
             A7XX, i, .color_format = hw_fmt, .color_tile_mode = tile,
-            .color_swap = sw, .losslesscompen = ubwc);
+            .color_swap = eff_sw, .losslesscompen = ubwc);
         const auto pitch = A6XX_RB_MRT_PITCH(i, .rb_mrt_pitch = att.stride_bytes);
         const uint32_t arr_pitch = ubwc
             ? color_ubwc[i].pixel_layer_size
@@ -671,8 +675,20 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
         bunch.push_back({cflag_addr.reg + 1, static_cast<uint32_t>((cflag_addr.value >> 32) & 0xFFFFFFFFu)});
         bunch.push_back({cflag_pitch.reg, static_cast<uint32_t>(cflag_pitch.value)});
     }
+    // Explicitly zero unused MRTs & color UBWC flag regs (incl. i=0 on depth-only passes, #225.2).
+    for (uint32_t i = pl.color_count; i < 8u; ++i) {
+        const auto info = RB_MRT_BUF_INFO(A7XX, i, .dword = 0u);
+        const auto gmem = A6XX_RB_MRT_BASE_GMEM(i, .dword = 0u);
+        const auto cflag_addr = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, {.qword = 0u});
+        const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(i, .dword = 0u);
+        bunch.push_back({info.reg, static_cast<uint32_t>(info.value)});
+        bunch.push_back({gmem.reg, static_cast<uint32_t>(gmem.value)});
+        bunch.push_back({cflag_addr.reg, 0u});
+        bunch.push_back({cflag_addr.reg + 1, 0u});
+        bunch.push_back({cflag_pitch.reg, 0u});
+    }
 
-    // Program Depth/Stencil buffer (or explicitly disable DEPTH6_NONE).
+    // Program Depth/Stencil buffer (or explicitly disable DEPTH6_NONE & zero UBWC depth flags, #225.2).
     if (pl.has_depth_stencil) {
         const auto &ds = pl.depth_stencil;
         const auto dfmt = map_depth_format(ds.pixel_format);
@@ -703,8 +719,13 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
     } else {
         const auto dinfo = RB_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE, .tilemode = TILE6_LINEAR);
         const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE);
+        const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = 0u});
+        const auto dflag_pitch = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(.dword = 0u);
         bunch.push_back({dinfo.reg, static_cast<uint32_t>(dinfo.value)});
         bunch.push_back({gras_dinfo.reg, static_cast<uint32_t>(gras_dinfo.value)});
+        bunch.push_back({dflag_base.reg, 0u});
+        bunch.push_back({dflag_base.reg + 1, 0u});
+        bunch.push_back({dflag_pitch.reg, 0u});
     }
 
     return writer.emit_context_reg_bunch(bunch);

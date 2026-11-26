@@ -329,7 +329,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const bool flush = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
                 const bool inv = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(10, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                    rs = dst_writer.ensure_budget(12, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                     if (rs != NM_EMIT_OK) return rs;
                     return dst_writer.emit_a740_barrier(flush, inv, flush);
                 }
@@ -402,7 +402,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         scratch_lim.max_segments = 1;
 
                         IbWriter preamble_scratch(scratch_lim);
-                        st = preamble_scratch.ensure_budget(256, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                        st = preamble_scratch.ensure_budget(384, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                         if (st != NM_EMIT_OK) return st;
                         st = emit_gmem_pass_preamble(preamble_scratch, rp, plan);
                         if (st != NM_EMIT_OK) return st;
@@ -537,7 +537,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         rp.render_mode = NM_RENDER_MODE_SYSMEM;
                     }
 
-                    st = writer.ensure_budget(600, n_bos + rp.color_count + 2, n_relocs,
+                    st = writer.ensure_budget(720, n_bos + rp.color_count + 2, n_relocs,
                                               NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (st != NM_EMIT_OK) return st;
                     st = writer.begin_pass(pass_id, unsplittable);
@@ -963,10 +963,12 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 st = writer.emit_pkt4(clr0.reg, clear_dw, 4);
                 if (st != NM_EMIT_OK) return st;
 
+                // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
+                const enum a3xx_color_swap eff_swap = (tile_mode != TILE6_LINEAR) ? WZYX : swap;
                 const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
                     .color_format = hw_fmt,
                     .tile_mode = tile_mode,
-                    .color_swap = swap,
+                    .color_swap = eff_swap,
                     .flags = ubwc_flags,
                     .srgb = srgb,
                     .samples = MSAA_ONE,
@@ -1128,11 +1130,16 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 st = writer.emit_reg32(sp_out);
                 if (st != NM_EMIT_OK) return st;
 
+                // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree
+                // (e.g. BGRA8 UBWC_4 -> LINEAR decompress uses src=WZYX, dst=WXYZ).
+                const enum a3xx_color_swap eff_src_swap = (src_tile != TILE6_LINEAR) ? WZYX : src_swap;
+                const enum a3xx_color_swap eff_dst_swap = (dst_tile != TILE6_LINEAR) ? WZYX : dst_swap;
+
                 const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
                     A7XX,
                     .color_format = hw_src_fmt,
                     .tile_mode = src_tile,
-                    .color_swap = src_swap,
+                    .color_swap = eff_src_swap,
                     .flags = src_ubwc,
                     .srgb = src_srgb,
                     .samples = MSAA_ONE,
@@ -1165,7 +1172,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
                     .color_format = hw_dst_fmt,
                     .tile_mode = dst_tile,
-                    .color_swap = dst_swap,
+                    .color_swap = eff_dst_swap,
                     .flags = dst_ubwc,
                     .srgb = dst_srgb,
                     .samples = MSAA_ONE,
@@ -1226,7 +1233,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
             case NM_CMD_BARRIER: {
                 const bool flush = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
-                st = writer.ensure_budget(10, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                st = writer.ensure_budget(12, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                 if (st != NM_EMIT_OK) return st;
                 st = writer.emit_a740_barrier(flush, inv, flush);
                 if (st != NM_EMIT_OK) return st;
@@ -1268,7 +1275,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
             }
 
             case NM_CMD_PRESENT_SCANOUT: {
-                st = writer.ensure_budget(10, n_bos + 1, n_relocs, NM_IB_SEG_HAS_POST_BARRIER);
+                st = writer.ensure_budget(12, n_bos + 1, n_relocs, NM_IB_SEG_HAS_POST_BARRIER);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;

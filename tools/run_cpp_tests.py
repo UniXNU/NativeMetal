@@ -355,6 +355,37 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             if token not in out_ubwc:
                 raise SystemExit(f"cffdump ubwc4.rd missing expected A740 UBWC 4.0 token '{token}':\n{out_ubwc}")
 
+        # #225.1 regression: ZERO TILE6_3 surfaces may ever emit COLOR_SWAP = WXYZ!
+        # Mesa fd6_pipe2swap & all 170 A740 golden captures mandate WZYX for TILE6_3/UBWC4
+        # and WXYZ for TILE6_LINEAR BGRA8 (e.g. UBWC4 -> LINEAR decompress).
+        bad_tiled_swaps = [
+            l.strip()
+            for l in out_ubwc.splitlines()
+            if "TILE6_3" in l and "COLOR_SWAP = WXYZ" in l
+        ]
+        if bad_tiled_swaps:
+            raise SystemExit(
+                f"#225.1 regression: TILE6_3/UBWC4 emitted WXYZ instead of WZYX:\n"
+                + "\n".join(bad_tiled_swaps[:5])
+            )
+        assert any(
+            "TPL1_A2D_SRC_TEXTURE_INFO" in l and "TILE6_3" in l and "FLAGS" in l and "COLOR_SWAP = WZYX" in l
+            for l in out_ubwc.splitlines()
+        ), "Expected UBWC_4 -> LINEAR BGRA8 src with TILE6_3 | FLAGS | COLOR_SWAP = WZYX"
+        assert any(
+            "RB_A2D_DEST_BUFFER_INFO" in l and "TILE6_LINEAR" in l and "COLOR_SWAP = WXYZ" in l
+            for l in out_ubwc.splitlines()
+        ), "Expected UBWC_4 -> LINEAR BGRA8 dst with TILE6_LINEAR | COLOR_SWAP = WXYZ"
+
+        # #225.2 regression: Pass 2 (RM6_DIRECT_RENDER with DEPTH6_NONE) must explicitly zero
+        # RB_DEPTH_FLAG_BUFFER_BASE and RB_DEPTH_FLAG_BUFFER_PITCH instead of inheriting Pass 1 UBWC depth flags!
+        sysmem_idx = out_ubwc.find("MODE = RM6_DIRECT_RENDER")
+        assert sysmem_idx != -1, "Expected RM6_DIRECT_RENDER pass in ubwc4.rd"
+        sysmem_tail = out_ubwc[sysmem_idx:]
+        assert "RB_DEPTH_FLAG_BUFFER_BASE: 0" in sysmem_tail and "RB_DEPTH_FLAG_BUFFER_PITCH: { PITCH = 0 | ARRAY_PITCH = 0 }" in sysmem_tail, (
+            "#225.2 regression: Pass 2 (DEPTH6_NONE) failed to zero RB_DEPTH_FLAG_BUFFER_BASE/PITCH"
+        )
+
         print(
             f"PASS: cffdump packet verification green "
             f"(full_rd: {len(required_full)}/{len(required_full)} A740 tokens; "

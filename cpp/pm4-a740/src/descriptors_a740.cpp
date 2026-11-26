@@ -279,6 +279,9 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
 
     const enum a6xx_tile_mode tile =
         (is_ubwc || params->layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+    // Mesa fd6_format_table.c:392-397 (`fd6_pipe2swap`): CCU always uses WZYX when tiled,
+    // so TPL1 must also use WZYX on TILE6_3 / UBWC_4 surfaces so R<->B never swaps on silicon (#225.1).
+    const enum a3xx_color_swap eff_swap = (tile != TILE6_LINEAR) ? WZYX : swap;
 
     // A6XX_TEX_MEMOBJ_3_ARRAY_PITCH is encoded in 4096-byte units (`!(val & 0xfff)`).
     if (params->array_pitch_bytes != 0 && (params->array_pitch_bytes & 0xFFFu) != 0) {
@@ -301,7 +304,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
         (srgb ? A6XX_TEX_MEMOBJ_0_SRGB : 0u) |
         A6XX_TEX_MEMOBJ_0_FMT(hw_fmt) |
         A6XX_TEX_MEMOBJ_0_SAMPLES(msaa) |
-        A6XX_TEX_MEMOBJ_0_SWAP(swap) |
+        A6XX_TEX_MEMOBJ_0_SWAP(eff_swap) |
         A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_X) |
         A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_Y) |
         A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_Z) |

@@ -299,6 +299,16 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
         const uint32_t w0 = static_cast<uint32_t>(ev_color.value);
         NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
         if (st != NM_EMIT_OK) return st;
+
+        // Also flush depth CCU so UBWC/Sysmem Depth32F writes land before TPL1/A2D reads (#225).
+        const auto ev_depth = CP_EVENT_WRITE7_0(
+            .event = CCU_CLEAN_DEPTH,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t wd = static_cast<uint32_t>(ev_depth.value);
+        st = emit_pkt7(CP_EVENT_WRITE7, &wd, 1);
+        if (st != NM_EMIT_OK) return st;
     }
     if (flush_writes) {
         const auto ev_flush = CP_EVENT_WRITE7_0(

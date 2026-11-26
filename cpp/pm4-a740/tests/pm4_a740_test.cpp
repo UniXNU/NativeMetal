@@ -2043,6 +2043,8 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
         uint32_t desc[16]{};
         assert(nm_a740_pack_texture_descriptor(&p, desc) == NM_EMIT_OK);
         assert((desc[0] & A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK) == A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_3));
+        // #225.1: Mesa fd6_pipe2swap mandates SWAP=WZYX on TILE6_3/UBWC4 BGRA8 (CCU ignores swap when tiled).
+        assert((desc[0] & A6XX_TEX_MEMOBJ_0_SWAP__MASK) == A6XX_TEX_MEMOBJ_0_SWAP(WZYX));
         assert((desc[2] & A6XX_TEX_MEMOBJ_2_PITCHALIGN__MASK) == A6XX_TEX_MEMOBJ_2_PITCHALIGN(2));
         assert((desc[3] & A6XX_TEX_MEMOBJ_3_FLAG) != 0u);
         assert(desc[4] == 0x05337000u && (desc[5] & 0x1FFFFu) == 1u); // pixel_va = 0x105337000
@@ -2051,6 +2053,14 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
         assert(desc[10] == (A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_PITCH(64u) |
                             A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGW(3u) |
                             A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGH(5u)));
+
+        // Contrast: Linear BGRA8 MUST retain SWAP=WXYZ!
+        NmA740TextureDescParams plin = p;
+        plin.layout = NM_LAYOUT_LINEAR;
+        uint32_t lin_desc[16]{};
+        assert(nm_a740_pack_texture_descriptor(&plin, lin_desc) == NM_EMIT_OK);
+        assert((lin_desc[0] & A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK) == A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR));
+        assert((lin_desc[0] & A6XX_TEX_MEMOBJ_0_SWAP__MASK) == A6XX_TEX_MEMOBJ_0_SWAP(WXYZ));
 
         // Depth32F UBWC descriptor sets TILE_ALL
         NmA740TextureDescParams pd = p;
