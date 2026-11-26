@@ -492,6 +492,15 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
     }
 }
 
+static const char *nm_v2_fetch_dev_err(NmV2Device *dev, char *buf, size_t bufLen) {
+    if (!buf || bufLen == 0) return "";
+    buf[0] = '\0';
+    if (dev) {
+        (void)nm_v2_device_copy_last_error(dev, buf, (uint32_t)bufLen);
+    }
+    return buf;
+}
+
 // Mesa tu_shader.cc:2867-2898 / freedreno_devices.py:1078-1087 exact Adreno 740 (0x43050a01)
 // PVT_MEM sizing: 6 SP cores (num_ccu=6), 4096 fibers/SP (128 * 2 * 16).
 static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
@@ -2088,11 +2097,23 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
                                          slices:(NSRange)sliceRange
                                         swizzle:(MTLTextureSwizzleChannels)swizzle {
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
-    if (!dev || !_desc || _res.token_id == 0) return nil;
+    if (!dev || !_desc || _res.token_id == 0) {
+        nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
+        return nil;
+    }
     const uint16_t viewFmt = nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat);
     const uint16_t parentFmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
-    if (viewFmt == NM_FMT_NONE || parentFmt == NM_FMT_NONE) return nil;
-    if (nm_v2_bytes_per_pixel(viewFmt) != nm_v2_bytes_per_pixel(parentFmt)) return nil;
+    if (viewFmt == NM_FMT_NONE || parentFmt == NM_FMT_NONE) {
+        nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (unmapped_fmt view=%u parent=%u parentMtl=%lu)",
+                        (unsigned long)pixelFormat, (unsigned)viewFmt, (unsigned)parentFmt,
+                        (unsigned long)_desc.pixelFormat);
+        return nil;
+    }
+    if (nm_v2_bytes_per_pixel(viewFmt) != nm_v2_bytes_per_pixel(parentFmt)) {
+        nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (bpp_mismatch view=%u parent=%u)",
+                        (unsigned long)pixelFormat, (unsigned)viewFmt, (unsigned)parentFmt);
+        return nil;
+    }
 
     const NSUInteger parentMips = _desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1;
     const NSUInteger parentSlices = nm_v2_total_slices_for_desc(_desc);
@@ -2152,10 +2173,16 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     }
 
     NmV2ResourceInfo viewInfo{};
-    if (nm_v2_resource_create_view_with_layout(
+    const int32_t vrc = nm_v2_resource_create_view_with_layout(
             dev, _res.token_id, _res.token_generation, _res.token_kind, _res.token_flags,
             NM_RES_TEXTURE_VIEW, _layout, viewOffset, viewBytes,
-            viewFmt, (uint32_t)viewW, (uint32_t)viewH, hwStride, &viewInfo) != NM_V2_OK) {
+            viewFmt, (uint32_t)viewW, (uint32_t)viewH, hwStride, &viewInfo);
+    if (vrc != NM_V2_OK) {
+        char errBuf[384];
+        nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (ffi_view_err rc=%d layout=%u off=%llu bytes=%llu detail=%s)",
+                        (unsigned long)pixelFormat, vrc, (unsigned)_layout,
+                        (unsigned long long)viewOffset, (unsigned long long)viewBytes,
+                        nm_v2_fetch_dev_err(dev, errBuf, sizeof(errBuf)));
         return nil;
     }
 
@@ -4771,6 +4798,10 @@ static char kNMV2SubmitQueueKey = 0;
                     uint64_t segFence = 0;
                     const int32_t crc = nm_v2_batch_commit(st->_dev, seg->_batch, &segFence);
                     if (crc != NM_V2_OK) {
+                        char errBuf[512];
+                        nm_v2_diag_logf("split segment commit failed rc=%d draws=%u dispatches=%u detail=%s",
+                                        crc, _diagDrawCount, _diagDispatchCount,
+                                        nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf)));
                         commitRc = crc;
                         hasExistingError = YES;
                         @synchronized(self) {
@@ -4844,7 +4875,13 @@ static char kNMV2SubmitQueueKey = 0;
         @synchronized(st) {
             subNo = ++st->_diagSubmitCount;
         }
-        if (commitRc != NM_V2_OK || subNo <= 16ULL) {
+        if (commitRc != NM_V2_OK) {
+            char errBuf[512];
+            nm_v2_diag_logf("submit #%llu rc=%d fence=%llu draws=%u dispatches=%u segs=%lu detail=%s",
+                            (unsigned long long)subNo, commitRc, (unsigned long long)submittedFence,
+                            _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count,
+                            nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf)));
+        } else if (subNo <= 16ULL) {
             nm_v2_diag_logf("submit #%llu rc=%d fence=%llu draws=%u dispatches=%u segs=%lu",
                             (unsigned long long)subNo, commitRc, (unsigned long long)submittedFence,
                             _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count);
@@ -5357,6 +5394,9 @@ static char kNMV2SubmitQueueKey = 0;
             sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE ||
             rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
             rp.depth_stencil.store_action == NM_STORE_ACTION_STORE) {
+            nm_v2_diag_logf("renderCommandEncoder -> nil (D32S8 mode=%u dLoad=%u dStore=%u sLoad=%u sStore=%u)",
+                            rp.render_mode, rp.depth_stencil.load_action, rp.depth_stencil.store_action,
+                            sLoad, sStore);
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                        @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM mode is unsupported (only transient GMEM CLEAR/DONT_CARE stencil is supported)");
@@ -8553,7 +8593,12 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (BOOL)supportsImageBlocks { return NO; }
 - (BOOL)supportsProgrammableBlending { return NO; }
 - (BOOL)isFramebufferReadSupported { return YES; }
-- (BOOL)supportsMemorylessRenderTargets { return YES; }
+// Contract 7 honest reporting (Stage B Run #7): Adreno 740 Sysmem fallback requires DDR backing,
+// so we do not claim zero-DDR Apple-TBDR memoryless render targets (matches Mac2 GPUs &
+// isMemorylessRender == NO, prevents SkyLight MetalContext::StartComposite AddMemorylessTarget
+// from allocating 50 MiB RGBA16F MRT1 targets per composite and shrinking GMEM tile area 3x).
+// Explicit MTLStorageModeMemoryless textures remain fully supported if requested directly.
+- (BOOL)supportsMemorylessRenderTargets { return NO; }
 - (BOOL)supportsPlacementHeaps { return YES; }
 - (BOOL)isPlacementHeapSupported { return YES; }
 - (BOOL)supportsResourceHeaps { return YES; }
@@ -8867,20 +8912,24 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 }
 
 static void nm_v2_log_nil_tex(const char *method, const char *reason,
-                              MTLTextureDescriptor *desc, uint16_t nmFmt, int32_t rc) {
-    fprintf(stderr,
-            "[NativeAdrenoMetalV2] %s -> nil (%s rc=%d mtlFmt=%lu nmFmt=%u type=%lu %lux%lu mips=%lu arr=%lu samp=%lu storage=%lu usage=0x%lx)\n",
-            method, reason, rc,
-            (unsigned long)(desc ? desc.pixelFormat : 0),
-            (unsigned)nmFmt,
-            (unsigned long)(desc ? desc.textureType : 0),
-            (unsigned long)(desc ? desc.width : 0),
-            (unsigned long)(desc ? desc.height : 0),
-            (unsigned long)(desc ? desc.mipmapLevelCount : 0),
-            (unsigned long)(desc ? desc.arrayLength : 0),
-            (unsigned long)(desc ? desc.sampleCount : 0),
-            (unsigned long)(desc ? desc.storageMode : 0),
-            (unsigned long)(desc ? desc.usage : 0));
+                              MTLTextureDescriptor *desc, uint16_t nmFmt, int32_t rc,
+                              NmV2Device *dev = nullptr) {
+    char errBuf[384];
+    const char *detail = nm_v2_fetch_dev_err(dev, errBuf, sizeof(errBuf));
+    nm_v2_diag_logf("%s -> nil (%s rc=%d mtlFmt=%lu nmFmt=%u type=%lu %lux%lu mips=%lu arr=%lu samp=%lu storage=%lu usage=0x%lx%s%s)",
+                    method, reason, rc,
+                    (unsigned long)(desc ? desc.pixelFormat : 0),
+                    (unsigned)nmFmt,
+                    (unsigned long)(desc ? desc.textureType : 0),
+                    (unsigned long)(desc ? desc.width : 0),
+                    (unsigned long)(desc ? desc.height : 0),
+                    (unsigned long)(desc ? desc.mipmapLevelCount : 0),
+                    (unsigned long)(desc ? desc.arrayLength : 0),
+                    (unsigned long)(desc ? desc.sampleCount : 0),
+                    (unsigned long)(desc ? desc.storageMode : 0),
+                    (unsigned long)(desc ? desc.usage : 0),
+                    detail[0] ? " detail=" : "",
+                    detail);
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
@@ -8976,7 +9025,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                                                              (uint32_t)desc.width, (uint32_t)desc.height,
                                                              tiled.pixel_pitch, 0, &info);
         if (arc != NM_V2_OK) {
-            nm_v2_log_nil_tex("newTextureWithDescriptor:", "depth_alloc_err", desc, fmt, arc);
+            nm_v2_log_nil_tex("newTextureWithDescriptor:", "depth_alloc_err", desc, fmt, arc, st->_dev);
             return nil;
         }
         NMV2Texture *tex = [[NMV2Texture alloc] init];
@@ -9008,7 +9057,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                                                  (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
                                                  0, &info);
         if (arc != NM_V2_OK) {
-            nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_mip_alloc_err", desc, fmt, arc);
+            nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_mip_alloc_err", desc, fmt, arc, st->_dev);
             return nil;
         }
         NMV2Texture *tex = [[NMV2Texture alloc] init];
@@ -9050,14 +9099,20 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     if (sampleCount != 1 && sampleCount != 2 && sampleCount != 4) return nil;
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     const NSUInteger bpr = bytesPerRow ? bytesPerRow : [self requiredLinearTextureBytesPerRowForDescriptor:desc];
-    if (bpr == 0 || desc.height > (NSUInteger)(UINT64_MAX / bpr)) return nil;
+    if (bpr == 0 || desc.height > (NSUInteger)(UINT64_MAX / bpr)) {
+        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "zero_bpr_or_unmapped_fmt", desc, fmt, 0);
+        return nil;
+    }
     const BOOL is3D = (desc.textureType == MTLTextureType3D);
     const NSUInteger zOrLayers = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
     const uint64_t minSliceBytes = (uint64_t)bpr * (uint64_t)desc.height;
     const uint64_t sliceStride = (bytesPerImage >= minSliceBytes)
         ? (uint64_t)bytesPerImage
         : ((zOrLayers > 1) ? ((minSliceBytes + 4095ULL) & ~4095ULL) : minSliceBytes);
-    if (sliceStride == 0 || zOrLayers > (NSUInteger)(UINT64_MAX / sliceStride)) return nil;
+    if (sliceStride == 0 || zOrLayers > (NSUInteger)(UINT64_MAX / sliceStride)) {
+        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "slice_stride_overflow", desc, fmt, 0);
+        return nil;
+    }
     // D1-P0.3: Allocate ALL Z-slices for 3D textures and ALL layers for MSAA arrays!
     const uint64_t totalBytes = sliceStride * (uint64_t)zOrLayers;
     NmV2ResourceInfo info{};
@@ -9065,7 +9120,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                                              (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr,
                                              0, &info);
     if (arc != NM_V2_OK) {
-        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "resource_alloc_err", desc, fmt, arc);
+        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "resource_alloc_err", desc, fmt, arc, st->_dev);
         return nil;
     }
     NMV2Texture *tex = [[NMV2Texture alloc] init];
@@ -9137,12 +9192,21 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const size_t allocSize = IOSurfaceGetAllocSize(iosurface);
     IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
 
-    if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeHeight == 0) return nil;
+    if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeHeight == 0) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_empty_geom", desc, 0, 0);
+        return nil;
+    }
     const uintptr_t surfAddr = (uintptr_t)surfBase;
     const uintptr_t planeAddr = (uintptr_t)planeBase;
-    if (planeAddr < surfAddr) return nil;
+    if (planeAddr < surfAddr) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "plane_before_surf", desc, 0, 0);
+        return nil;
+    }
     const uint64_t planeRelToSurf = (uint64_t)(planeAddr - surfAddr);
-    if (planeRelToSurf >= (uint64_t)allocSize) return nil;
+    if (planeRelToSurf >= (uint64_t)allocSize) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "plane_past_alloc", desc, 0, 0);
+        return nil;
+    }
 
     const uint64_t pageAlignedBase = ((uint64_t)surfAddr) & ~4095ULL;
     const uint64_t headSlack = (uint64_t)surfAddr - pageAlignedBase;
@@ -9151,7 +9215,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const uint64_t remainingAlloc = (uint64_t)allocSize - planeRelToSurf;
     const uint64_t rawPlaneBytes = (uint64_t)bpr * (uint64_t)planeHeight;
     const uint64_t planeBytes = (rawPlaneBytes <= remainingAlloc) ? rawPlaneBytes : remainingAlloc;
-    if (planeBytes == 0) return nil;
+    if (planeBytes == 0) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "zero_plane_bytes", desc, 0, 0);
+        return nil;
+    }
 
     const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt);
     NmV2ResourceInfo rootInfo{};
@@ -9159,7 +9226,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                                                 (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr,
                                                 pageAlignedBase, &rootInfo);
     if (rootRc != NM_V2_OK) {
-        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_alloc_err", desc, fmt, rootRc);
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_alloc_err", desc, fmt, rootRc, st->_dev);
         return nil;
     }
 
@@ -9171,7 +9238,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                                                           fmt, (uint32_t)desc.width, (uint32_t)desc.height,
                                                           (uint32_t)bpr, &activeInfo);
         if (viewRc != NM_V2_OK) {
-            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_view_err", desc, fmt, viewRc);
+            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_view_err", desc, fmt, viewRc, st->_dev);
             nm_v2_resource_destroy(st->_dev, rootInfo.token_id, rootInfo.token_generation,
                                    rootInfo.token_kind, rootInfo.token_flags);
             return nil;
@@ -10191,6 +10258,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
         const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
         if (mapped == NM_FMT_NONE) {
+            nm_v2_diag_logf("newRenderPipelineState -> nil (unsupported colorAttachments[%lu] mtlFmt=%lu vs=%s fs=%s)",
+                            (unsigned long)i, (unsigned long)ca.pixelFormat,
+                            vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
             if (error) {
                 *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                        [NSString stringWithFormat:@"unsupported colorAttachments[%lu] pixelFormat %lu",
@@ -10294,6 +10364,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     attFmts[9] = nm_v2_map_mtl_pixel_format((uint64_t)descriptor.stencilAttachmentPixelFormat);
     const uint32_t sampleCount = descriptor.rasterSampleCount ? (uint32_t)descriptor.rasterSampleCount : 1u;
     if (sampleCount != 1u && sampleCount != 2u && sampleCount != 4u) {
+        nm_v2_diag_logf("newRenderPipelineState -> nil (unsupported sampleCount=%u vs=%s fs=%s)",
+                        sampleCount, vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
         if (error) {
             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                    @"MSAA rasterSampleCount only supports 1, 2, or 4 on Adreno 740");

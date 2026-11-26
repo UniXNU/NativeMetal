@@ -362,6 +362,60 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         return NM_EMIT_OK;
     };
 
+    // Exact count of unique BO tokens referenced by commands[idx] that are NOT yet
+    // tracked on `dst_writer`'s current open segment (prevents double-counting relocs
+    // and already-present BOs in ensure_budget inside high-draw render passes).
+    auto count_new_bos_for = [&](const IbWriter &dst_writer, uint32_t idx) -> uint32_t {
+        const auto &c = commands[idx];
+        const auto &c_relocs = relocs_by_cmd[idx];
+        std::vector<std::pair<uint64_t, uint32_t>> added;
+        added.reserve(c.resource_count + c_relocs.size());
+        auto note = [&](const NmResourceToken &tok) {
+            if (tok.id == 0 || dst_writer.has_bo_ref(tok)) return;
+            for (const auto &p : added) {
+                if (p.first == tok.id && p.second == tok.generation) return;
+            }
+            added.push_back({tok.id, tok.generation});
+        };
+        for (uint32_t r = 0; r < c.resource_count; ++r) {
+            note(resources[c.resource_start + r].token);
+        }
+        for (const auto &rel : c_relocs) {
+            note(resources[rel.resource_index].token);
+        }
+        return static_cast<uint32_t>(added.size());
+    };
+
+    auto estimate_inner_cmd_dwords = [&](uint32_t idx) -> uint32_t {
+        const auto &c = commands[idx];
+        switch (c.opcode) {
+            case NM_CMD_NOP: return 2u;
+            case NM_CMD_BIND_RENDER_PIPELINE: return 392u;
+            case NM_CMD_SET_VIEWPORT_SCISSOR: {
+                const uint32_t cnt = (c.payload_bytes >= sizeof(NmViewportScissorPayload))
+                    ? (c.payload_bytes / static_cast<uint32_t>(sizeof(NmViewportScissorPayload)))
+                    : 1u;
+                return 28u * cnt + 16u;
+            }
+            case NM_CMD_SET_VERTEX_BUFFERS: return 140u;
+            case NM_CMD_SET_DEPTH_STENCIL_STATE: return 24u;
+            case NM_CMD_SET_DEPTH_BIAS: return 16u;
+            case NM_CMD_SET_BLEND_COLOR: return 8u;
+            case NM_CMD_SET_GRAPHICS_CONSTANTS: return 8u + ((c.payload_bytes + 15u) / 16u) * 4u;
+            case NM_CMD_SET_GRAPHICS_BINDLESS: return 8u;
+            case NM_CMD_SET_SHADER_UBO: return 8u;
+            case NM_CMD_SET_FS_PREFETCH: return 16u;
+            case NM_CMD_DRAW_PRIMITIVES: return 20u;
+            case NM_CMD_DRAW_INDEXED_PRIMITIVES: return 24u;
+            case NM_CMD_DRAW_PRIMITIVES_INDIRECT: return 12u;
+            case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 16u;
+            case NM_CMD_WAIT_FENCE:
+            case NM_CMD_SIGNAL_FENCE:
+            case NM_CMD_BARRIER: return 12u;
+            default: return 16u;
+        }
+    };
+
     // Shared render-pass inner command emitter used for both direct Sysmem emission
     // and single-pass GMEM draw-body recording (replayed across tiles without duplication).
     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
@@ -369,7 +423,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         const auto &c = commands[idx];
         const auto &c_relocs = relocs_by_cmd[idx];
         const uint32_t n_rel = static_cast<uint32_t>(c_relocs.size());
-        const uint32_t n_bo = c.resource_count + n_rel;
+        const uint32_t n_new_bo = record_only ? 0u : count_new_bos_for(dst_writer, idx);
         NmEmitStatus rs = NM_EMIT_OK;
 
         switch (c.opcode) {
@@ -415,7 +469,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     ext2_ptr = &ext2;
                 }
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(392, n_bo + 4, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(392, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -454,7 +508,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 NmVertexInputPayload vi{};
                 std::memcpy(&vi, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vi));
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(140, n_bo + vi.binding_count, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(140, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -534,7 +588,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const uint32_t slot = static_cast<uint32_t>(c.inline_args[0]);
                 const uint64_t bl_va = c.inline_args[1];
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(8, n_bo + 1, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(8, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -552,7 +606,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     const uint32_t seg_flag = (stage == 5u)
                         ? NM_IB_SEG_CONTAINS_COMPUTE
                         : NM_IB_SEG_CONTAINS_RENDER_PASS;
-                    rs = dst_writer.ensure_budget(8, n_bo + 1, n_rel, seg_flag);
+                    rs = dst_writer.ensure_budget(8, n_new_bo, n_rel, seg_flag);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -579,7 +633,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const uint32_t icount = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[2] >> 32);
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(20, n_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(20, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -598,7 +652,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[3] >> 32);
                 const uint64_t idx_bytes = c.inline_args[4];
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(24, n_bo + 1, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(24, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -614,7 +668,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const uint32_t draw_count = static_cast<uint32_t>(c.inline_args[1] >> 32);
                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(12, n_bo + 1, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(12, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -632,7 +686,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const uint32_t draw_count = static_cast<uint32_t>(c.inline_args[3] >> 32);
                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[4] & 0xFFFFFFFFu);
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(16, n_bo + 2, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(16, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -1381,8 +1435,26 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                 return NM_EMIT_ERR_OUT_OF_CAPACITY;
                             }
                         } else {
+                            auto count_unseen_gmem_bos = [&]() -> uint32_t {
+                                uint32_t unseen = 0u;
+                                for (const auto &ub : unique_bos) {
+                                    NmResourceToken t{};
+                                    t.id = ub.first;
+                                    t.generation = ub.second;
+                                    if (!writer.has_bo_ref(t)) unseen += 1u;
+                                }
+                                return unseen;
+                            };
+                            st = writer.prepare_segment_for_pass(
+                                static_cast<uint32_t>(total_gmem_words),
+                                count_unseen_gmem_bos(),
+                                total_pass_relocs,
+                                NM_IB_SEG_CONTAINS_RENDER_PASS);
+                            if (st != NM_EMIT_OK) {
+                                return st;
+                            }
                             st = writer.ensure_budget(static_cast<uint32_t>(total_gmem_words),
-                                                      static_cast<uint32_t>(unique_bos.size()),
+                                                      count_unseen_gmem_bos(),
                                                       total_pass_relocs,
                                                       NM_IB_SEG_CONTAINS_RENDER_PASS);
                             if (st == NM_EMIT_ERR_OUT_OF_CAPACITY && can_fallback_to_sysmem(rp)) {
@@ -1438,7 +1510,56 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         rp.render_mode = NM_RENDER_MODE_SYSMEM;
                     }
 
-                    st = writer.ensure_budget(1680, n_bos + rp.color_count * 2u + 3u, n_relocs,
+                    // Before entering a Sysmem render pass (native or GMEM->Sysmem fallback),
+                    // look ahead to NM_CMD_END_PASS and legally split to a fresh IB segment if
+                    // prior commands already consumed too much of the current segment.
+                    {
+                        uint32_t sys_end = hdr.command_count;
+                        for (uint32_t j = ci + 1u; j < hdr.command_count; ++j) {
+                            if (commands[j].opcode == NM_CMD_BEGIN_PASS) break;
+                            if (commands[j].opcode == NM_CMD_END_PASS &&
+                                static_cast<uint32_t>(commands[j].inline_args[0]) == pass_id) {
+                                sys_end = j;
+                                break;
+                            }
+                        }
+                        if (sys_end < hdr.command_count) {
+                            uint64_t est_dw = 1680ULL + 20ULL +
+                                100ULL * static_cast<uint64_t>(std::popcount(resolve_mask));
+                            std::vector<std::pair<uint64_t, uint32_t>> unseen_bos;
+                            uint32_t pass_relocs = 0u;
+                            auto note_unseen = [&](const NmResourceToken &tok) {
+                                if (tok.id == 0 || writer.has_bo_ref(tok)) return;
+                                for (const auto &ub : unseen_bos) {
+                                    if (ub.first == tok.id && ub.second == tok.generation) return;
+                                }
+                                unseen_bos.push_back({tok.id, tok.generation});
+                            };
+                            for (uint32_t j = ci; j <= sys_end; ++j) {
+                                if (j > ci && j < sys_end) {
+                                    est_dw += estimate_inner_cmd_dwords(j);
+                                }
+                                const auto &c = commands[j];
+                                for (uint32_t r = 0; r < c.resource_count; ++r) {
+                                    note_unseen(resources[c.resource_start + r].token);
+                                }
+                                for (const auto &rel : relocs_by_cmd[j]) {
+                                    note_unseen(resources[rel.resource_index].token);
+                                    pass_relocs += 1u;
+                                }
+                            }
+                            const uint32_t est_dw32 =
+                                (est_dw > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(est_dw);
+                            st = writer.prepare_segment_for_pass(
+                                est_dw32,
+                                static_cast<uint32_t>(unseen_bos.size()),
+                                pass_relocs,
+                                NM_IB_SEG_CONTAINS_RENDER_PASS);
+                            if (st != NM_EMIT_OK) return st;
+                        }
+                    }
+
+                    st = writer.ensure_budget(1680, count_new_bos_for(writer, ci), n_relocs,
                                               NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (st != NM_EMIT_OK) return st;
                     st = writer.begin_pass(pass_id, unsplittable);

@@ -32,6 +32,21 @@ const MAX_BINDLESS_REFS: u32 = 4096;
 const MAX_CACHE_ATTACHMENT_FORMATS: u32 = 64;
 const MAX_CACHE_LINKED_HASHES: u32 = 4096;
 
+/// Desktop macOS IB emission limits matching Adreno 740 CP_INDIRECT_BUFFER (20-bit dword count)
+/// and XNU NativeAdrenoUserClient (direct GPU VAs, zero kernel reloc / 256-BO table cap).
+const DESKTOP_MAX_DWORDS_PER_IB: u32 = 262_144; // 1 MiB per IB segment (fits high-draw 3048x2032 passes)
+const DESKTOP_MAX_BO_REFS_PER_IB: u32 = 4096;
+const DESKTOP_MAX_RELOCS_PER_IB: u32 = 32_768;
+#[cfg(target_os = "macos")]
+const DESKTOP_MAX_SEGMENTS: u32 = 128;
+
+/// Desktop macOS resident memory quota for `ResourceRegistry` (`sheng` has 7.5 GiB unified RAM;
+/// `WindowServer` on 3048x2032 Retina routinely holds >512 MiB of live surfaces + IOSurfaces).
+const DESKTOP_MAX_RESIDENT_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+const DESKTOP_MAX_INFLIGHT_BATCHES: usize = 256;
+const DESKTOP_MAX_RECLAIMABLE_POOL_BYTES: u64 = 256 * 1024 * 1024;
+const DESKTOP_MAX_BINDLESS_DESCRIPTORS: u32 = 65_536;
+
 #[cfg(target_os = "macos")]
 type ActiveTransport = backend_xnu_adreno::transport::iokit::IoKitAdrenoTransport;
 #[cfg(not(target_os = "macos"))]
@@ -191,6 +206,8 @@ struct DeviceInner {
     telemetry: DeviceTelemetry,
     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
     view_to_root: BTreeMap<u64, NmResourceToken>,
+    /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
+    last_error: String,
 }
 
 impl DeviceInner {
@@ -261,13 +278,19 @@ pub extern "C" fn nm_v2_device_create(
             Ok(b) => b,
             Err(_) => return NM_V2_ERR_BACKEND,
         };
-        let registry = ResourceRegistry::new(backend.address_space_generation(), MemoryLimits::default());
+        let limits = MemoryLimits {
+            max_resident_bytes: DESKTOP_MAX_RESIDENT_BYTES,
+            max_inflight_batches: DESKTOP_MAX_INFLIGHT_BATCHES,
+            max_reclaimable_pool_bytes: DESKTOP_MAX_RECLAIMABLE_POOL_BYTES,
+            max_bindless_descriptors: DESKTOP_MAX_BINDLESS_DESCRIPTORS,
+        };
+        let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
         let dev = Box::new(NmV2Device {
             inner: Mutex::new(DeviceInner {
                 device_id: NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed),
                 backend,
                 registry,
-                lifecycle: BatchLifecycleManager::new(64),
+                lifecycle: BatchLifecycleManager::new(DESKTOP_MAX_INFLIGHT_BATCHES),
                 cache: CacheOwnershipTracker::default(),
                 next_batch_id: 1,
                 next_view_seq: 1,
@@ -275,6 +298,7 @@ pub extern "C" fn nm_v2_device_create(
                 start_time: std::time::Instant::now(),
                 telemetry: DeviceTelemetry::default(),
                 view_to_root: BTreeMap::new(),
+                last_error: String::new(),
             }),
         });
         unsafe {
@@ -294,6 +318,41 @@ pub extern "C" fn nm_v2_device_destroy(dev: *mut NmV2Device) {
         }
         NM_V2_OK
     });
+}
+
+/// Copies the most recent FFI diagnostic detail string for `dev` into `buf` (NUL-terminated).
+/// Returns the number of bytes copied excluding NUL (0 if empty or invalid args).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_copy_last_error(
+    dev: *mut NmV2Device,
+    buf: *mut core::ffi::c_char,
+    buf_len: u32,
+) -> u32 {
+    if dev.is_null() || buf.is_null() || buf_len == 0 {
+        return 0;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            unsafe {
+                *buf = 0;
+            }
+            return 0u32;
+        };
+        let bytes = g.last_error.as_bytes();
+        let max_copy = (buf_len as usize).saturating_sub(1);
+        let n = bytes.len().min(max_copy);
+        unsafe {
+            if n > 0 {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), n);
+            }
+            *buf.add(n) = 0;
+        }
+        n as u32
+    })) {
+        Ok(n) => n,
+        Err(_) => 0,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -484,6 +543,7 @@ fn resource_alloc_impl(
     let Ok(mut g) = d.inner.lock() else {
         return NM_V2_ERR_FAULT;
     };
+    g.last_error.clear();
     let req = ResourceAllocRequest {
         kind: if kind == 0 { ResourceKind::Buffer as u16 } else { kind },
         size_bytes,
@@ -511,9 +571,22 @@ fn resource_alloc_impl(
     };
     let desc = match g.backend.allocate_or_import(&req) {
         Ok(d) => d,
-        Err(_) => return NM_V2_ERR_BACKEND,
+        Err(e) => {
+            g.last_error = format!(
+                "allocate_or_import failed: {:?} (kind={} layout={} fmt={} {}x{} stride={} bytes={} ext={})",
+                e, req.kind, req.layout, req.pixel_format, req.width, req.height,
+                req.stride_bytes, req.size_bytes, host_import_addr != 0
+            );
+            return NM_V2_ERR_BACKEND;
+        }
     };
-    if g.registry.register_resource(desc, None, None).is_err() {
+    if let Err(e) = g.registry.register_resource(desc, None, None) {
+        let acct = g.registry.accounting();
+        g.last_error = format!(
+            "register_resource failed: {:?} (resident={} add={} active={} ext_ios={})",
+            e, acct.resident_bytes, desc.gpu_addr.size_bytes,
+            acct.active_resource_count, acct.external_iosurface_count
+        );
         let _ = g.backend.free_bo(desc.token);
         return NM_V2_ERR_PLAN;
     }
@@ -640,10 +713,14 @@ fn resource_create_view_impl(
     let Ok(mut g) = d.inner.lock() else {
         return NM_V2_ERR_FAULT;
     };
+    g.last_error.clear();
     let parent_tok = token_from_raw(parent_id, parent_gen, parent_kind, parent_flags);
     let parent_desc = match g.registry.get_live(parent_tok) {
         Ok(r) => r.descriptor,
-        Err(_) => return NM_V2_ERR_PLAN,
+        Err(e) => {
+            g.last_error = format!("view parent not live: {:?} (parent_id={})", e, parent_id);
+            return NM_V2_ERR_PLAN;
+        }
     };
     // Contract 7: UBWC_4 / TILE6_3 parents only allow full-surface same-layout views
     // (e.g. sRGB/linear reinterpret or swizzle view with identical bpp & geometry);
@@ -662,15 +739,27 @@ fn resource_create_view_impl(
             || parent_bpp == 0
             || view_bpp != parent_bpp
         {
+            g.last_error = format!(
+                "tiled/ubwc view mismatch parent_layout={} view_layout={} off={} sz={}/{} {}x{} vs {}x{} stride={}/{} bpp={}/{}",
+                parent_desc.layout, view_layout, byte_offset, view_size_bytes, parent_desc.gpu_addr.size_bytes,
+                width, height, parent_desc.width, parent_desc.height, stride_bytes, parent_desc.stride_bytes,
+                view_bpp, parent_bpp
+            );
             return NM_V2_ERR_UNSUPPORTED;
         }
     } else if view_layout != ImageLayout::Linear as u16 {
+        g.last_error = format!("linear parent cannot create non-linear view layout={}", view_layout);
         return NM_V2_ERR_UNSUPPORTED;
     }
     let Some(end_off) = byte_offset.checked_add(view_size_bytes) else {
+        g.last_error = format!("view offset overflow off={} sz={}", byte_offset, view_size_bytes);
         return NM_V2_ERR_INVALID_ARG;
     };
     if end_off > parent_desc.gpu_addr.size_bytes {
+        g.last_error = format!(
+            "view out of bounds off={} sz={} parent_sz={}",
+            byte_offset, view_size_bytes, parent_desc.gpu_addr.size_bytes
+        );
         return NM_V2_ERR_INVALID_ARG;
     }
     let Some(view_va) = parent_desc.gpu_addr.va.checked_add(byte_offset) else {
@@ -1134,10 +1223,13 @@ pub extern "C" fn nm_v2_batch_create(
                 | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
                 | native_metal_schema::batch_flags::ALLOW_UBWC,
         );
-        // #250.1: Match exact downstream NmPm4EmitConfig IB limits so planner GMEM fusion
-        // never exceeds the emitter segment capacity on high-tile 3048x2032 passes.
-        #[cfg(target_os = "macos")]
-        plan.set_ib_limits(65536, 256, 1024);
+        // #250.1 + Stage B Run #7: Match exact downstream NmPm4EmitConfig IB limits so planner
+        // GMEM fusion and high-draw WindowServer passes (41+ draws) never hit 256-BO / 1024-reloc caps.
+        plan.set_ib_limits(
+            DESKTOP_MAX_DWORDS_PER_IB,
+            DESKTOP_MAX_BO_REFS_PER_IB,
+            DESKTOP_MAX_RELOCS_PER_IB,
+        );
         let batch = Box::new(NmV2CommandBatch {
             owner_device_id: g.device_id,
             plan: Mutex::new(plan),
@@ -3685,10 +3777,10 @@ pub extern "C" fn nm_v2_batch_commit(
             return NM_V2_ERR_FAULT;
         };
 
+        g.last_error.clear();
         let as_gen = g.backend.address_space_generation();
         let next_id = g.next_batch_id;
         g.next_batch_id += 1;
-        #[allow(unused_mut)]
         let mut replacement = CommandPlan::new(
             next_id,
             BackendKind::XnuAdreno,
@@ -3697,18 +3789,25 @@ pub extern "C" fn nm_v2_batch_commit(
                 | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
                 | native_metal_schema::batch_flags::ALLOW_UBWC,
         );
-        #[cfg(target_os = "macos")]
-        replacement.set_ib_limits(65536, 256, 1024);
+        replacement.set_ib_limits(
+            DESKTOP_MAX_DWORDS_PER_IB,
+            DESKTOP_MAX_BO_REFS_PER_IB,
+            DESKTOP_MAX_RELOCS_PER_IB,
+        );
         let taken_plan = core::mem::replace(&mut *p, replacement);
         let frozen = {
             let DeviceInner {
                 ref registry,
                 ref mut cache,
+                ref mut last_error,
                 ..
             } = *g;
             match taken_plan.freeze_to_batch(registry, cache, as_gen) {
                 Ok(f) => f,
-                Err(_) => return NM_V2_ERR_PLAN,
+                Err(e) => {
+                    *last_error = format!("freeze_to_batch failed: {:?}", e);
+                    return NM_V2_ERR_PLAN;
+                }
             }
         };
 
@@ -3716,7 +3815,8 @@ pub extern "C" fn nm_v2_batch_commit(
         for action in &frozen.required_cache_actions {
             if let CacheAction::MakeGpuVisible(tok) = *action {
                 let root_tok = g.root_bo_token(tok);
-                if g.backend.make_gpu_visible(root_tok).is_err() {
+                if let Err(e) = g.backend.make_gpu_visible(root_tok) {
+                    g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
                     return NM_V2_ERR_BACKEND;
                 }
             }
@@ -3726,10 +3826,10 @@ pub extern "C" fn nm_v2_batch_commit(
         #[cfg(target_os = "macos")]
         let fence = {
             let cfg = NmPm4EmitConfig {
-                max_dwords_per_ib: 65536, // 256 KiB per IB segment (fits full 3048x2032 multi-tile GMEM passes)
-                max_bo_refs_per_ib: 256,
-                max_relocs_per_ib: 1024,
-                max_segments: 128,
+                max_dwords_per_ib: DESKTOP_MAX_DWORDS_PER_IB,
+                max_bo_refs_per_ib: DESKTOP_MAX_BO_REFS_PER_IB,
+                max_relocs_per_ib: DESKTOP_MAX_RELOCS_PER_IB,
+                max_segments: DESKTOP_MAX_SEGMENTS,
             };
             let mut seg_res = NmPm4SegmentedResult {
                 words: core::ptr::null_mut(),
@@ -3758,6 +3858,15 @@ pub extern "C" fn nm_v2_batch_commit(
                 )
             };
             if rc != 0 {
+                g.last_error = format!(
+                    "nm_pm4_a740_emit_batch status={} batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
+                    rc,
+                    frozen.batch_bytes.len(),
+                    frozen.command_count,
+                    frozen.leases.len(),
+                    frozen.telemetry.gmem_pass_count,
+                    frozen.telemetry.sysmem_pass_count
+                );
                 return NM_V2_ERR_EMIT;
             }
             let submit_res = if seg_res.segment_count == 0 {
@@ -3769,9 +3878,12 @@ pub extern "C" fn nm_v2_batch_commit(
                 // constructing Rust slices so malformed/corrupt FFI output can never UB or panic.
                 if seg_res.segments.is_null() || (seg_res.word_count > 0 && seg_res.words.is_null())
                 {
+                    let sc = seg_res.segment_count;
+                    let wc = seg_res.word_count;
                     unsafe {
                         nm_pm4_a740_result_free(&mut seg_res);
                     }
+                    g.last_error = format!("pm4 emitter returned null ptrs segs={} words={}", sc, wc);
                     return NM_V2_ERR_EMIT;
                 }
                 let all_words = if seg_res.word_count == 0 {
@@ -3783,9 +3895,12 @@ pub extern "C" fn nm_v2_batch_commit(
                     core::slice::from_raw_parts(seg_res.segments, seg_res.segment_count as usize)
                 };
                 let Ok(slices) = validate_and_slice_segments(all_words, segs) else {
+                    let sc = seg_res.segment_count;
+                    let wc = seg_res.word_count;
                     unsafe {
                         nm_pm4_a740_result_free(&mut seg_res);
                     }
+                    g.last_error = format!("pm4 emitter invalid segment slice segs={} words={}", sc, wc);
                     return NM_V2_ERR_EMIT;
                 };
                 if slices.is_empty() {
@@ -3800,7 +3915,10 @@ pub extern "C" fn nm_v2_batch_commit(
             }
             match submit_res {
                 Ok(f) => f,
-                Err(_) => return NM_V2_ERR_BACKEND,
+                Err(e) => {
+                    g.last_error = format!("submit_ibs failed: {:?}", e);
+                    return NM_V2_ERR_BACKEND;
+                }
             }
         };
 
@@ -3809,7 +3927,10 @@ pub extern "C" fn nm_v2_batch_commit(
             let nop = [0x7010_0001u32, 0u32];
             match g.backend.submit_ibs(&[&nop], None, 5_000_000_000) {
                 Ok(f) => f,
-                Err(_) => return NM_V2_ERR_BACKEND,
+                Err(e) => {
+                    g.last_error = format!("submit_ibs failed: {:?}", e);
+                    return NM_V2_ERR_BACKEND;
+                }
             }
         };
 
@@ -3821,7 +3942,8 @@ pub extern "C" fn nm_v2_batch_commit(
             } = *g;
             lifecycle.track_submitted(registry, &frozen, fence)
         };
-        if track_res.is_err() {
+        if let Err(e) = track_res {
+            g.last_error = format!("lifecycle.track_submitted failed: {:?}", e);
             return NM_V2_ERR_PLAN;
         }
         g.last_submitted_fence = g.last_submitted_fence.max(fence.value);
@@ -5880,5 +6002,211 @@ mod tests {
         nm_v2_batch_destroy(batch_a);
         nm_v2_device_destroy(dev_b);
         nm_v2_device_destroy(dev_a);
+    }
+
+    #[test]
+    fn stage_b_run7_desktop_quota_high_draw_and_last_error_regressions() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        // 1. Bug #2 regression: desktop resident memory quota must exceed the old 512 MiB cap
+        //    so 3048x2032 WindowServer surfaces + IOSurfaces (~608 MiB) never hit QuotaExceeded.
+        let mut owned_res = Vec::new();
+        for _ in 0..4 {
+            let mut r = NmV2ResourceInfo::default();
+            assert_eq!(
+                nm_v2_resource_alloc(
+                    dev,
+                    ResourceKind::Texture2D as u16,
+                    32 * 1024 * 1024,
+                    4096,
+                    PixelFormat::Bgra8Unorm as u16,
+                    3048,
+                    2032,
+                    12288,
+                    0,
+                    &mut r,
+                ),
+                NM_V2_OK
+            );
+            owned_res.push(r);
+        }
+        let mut ios_backing = vec![0u8; 48 * 1024 * 1024 + 4096];
+        let aligned_ptr = ((ios_backing.as_mut_ptr() as usize) + 4095) & !4095;
+        let mut imported_res = Vec::new();
+        for _ in 0..10 {
+            let mut r = NmV2ResourceInfo::default();
+            assert_eq!(
+                nm_v2_resource_alloc(
+                    dev,
+                    ResourceKind::ExternalIoSurface as u16,
+                    48 * 1024 * 1024,
+                    4096,
+                    PixelFormat::Bgra8Unorm as u16,
+                    3048,
+                    2032,
+                    12288,
+                    aligned_ptr as u64,
+                    &mut r,
+                ),
+                NM_V2_OK
+            );
+            imported_res.push(r);
+        }
+        let mut stats = NmV2MemoryStats::default();
+        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats), NM_V2_OK);
+        assert!(
+            stats.resident_bytes >= 600 * 1024 * 1024,
+            "expected >=600 MiB resident (old 512 MiB cap lifted), got {}",
+            stats.resident_bytes
+        );
+
+        // 2. Diagnostic detail API (`nm_v2_device_copy_last_error`) reports exact error strings.
+        let mut bad_view = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                owned_res[0].token_id,
+                owned_res[0].token_generation,
+                owned_res[0].token_kind,
+                owned_res[0].token_flags,
+                ResourceKind::TextureView as u16,
+                64 * 1024 * 1024, // out of bounds for 32 MiB parent!
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                32,
+                32,
+                128,
+                &mut bad_view,
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+        let mut err_buf = [0 as core::ffi::c_char; 256];
+        let n = nm_v2_device_copy_last_error(dev, err_buf.as_mut_ptr(), err_buf.len() as u32);
+        assert!(n > 0);
+        let detail = unsafe { std::ffi::CStr::from_ptr(err_buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            detail.contains("out of bounds"),
+            "unexpected last_error detail: {detail}"
+        );
+
+        // 3. Bug #1 regression: 48-draw WindowServer-scale render pass with per-draw VS/FS bindless
+        //    pools & UBOs (>200 BOs, >600 relocs) commits cleanly via nm_v2_batch_commit.
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs
+            ),
+            NM_V2_OK
+        );
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.render_width = 3048;
+        rp.render_height = 2032;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Gmem as u32;
+        rp.colors[0] = NmV2RenderAttachmentDesc {
+            token_id: owned_res[0].token_id,
+            token_generation: owned_res[0].token_generation,
+            token_kind: owned_res[0].token_kind,
+            token_flags: owned_res[0].token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0; 4],
+        };
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_ex(batch, &rp, core::ptr::null(), 0, 1),
+            NM_V2_OK
+        );
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            color_write_mask: 0xF,
+            psize_loc: 255,
+            vs_out_count: 1,
+            ..NmV2RenderPipelineDesc::default()
+        };
+        assert_eq!(
+            nm_v2_batch_bind_render_pipeline_full_ext2(
+                batch, &pso, core::ptr::null(), core::ptr::null(), core::ptr::null(),
+                0, 0, 0, 0, 0, 0, 0, 0, 0
+            ),
+            NM_V2_OK
+        );
+        let mut pools = Vec::new();
+        for _ in 0..48 {
+            let mut p0 = NmV2ResourceInfo::default();
+            let mut p1 = NmV2ResourceInfo::default();
+            assert_eq!(
+                nm_v2_resource_alloc(
+                    dev, ResourceKind::DescriptorPool as u16, 16384, 4096, 0, 16384, 1, 16384, 0, &mut p0
+                ),
+                NM_V2_OK
+            );
+            assert_eq!(
+                nm_v2_resource_alloc(
+                    dev, ResourceKind::DescriptorPool as u16, 16384, 4096, 0, 16384, 1, 16384, 0, &mut p1
+                ),
+                NM_V2_OK
+            );
+            let ref_ids = [owned_res[1].token_id, owned_res[2].token_id, owned_res[3].token_id];
+            let ref_gens = [owned_res[1].token_generation, owned_res[2].token_generation, owned_res[3].token_generation];
+            let ref_kinds = [owned_res[1].token_kind, owned_res[2].token_kind, owned_res[3].token_kind];
+            let ref_flags = [0u16; 3];
+            let ref_writes = [0u8; 3];
+            assert_eq!(
+                nm_v2_batch_set_graphics_bindless_ex(
+                    batch, 0, p0.token_id, p0.token_generation, p0.token_kind, p0.token_flags,
+                    ref_ids.as_ptr(), ref_gens.as_ptr(), ref_kinds.as_ptr(), ref_flags.as_ptr(), ref_writes.as_ptr(), 3
+                ),
+                NM_V2_OK
+            );
+            assert_eq!(
+                nm_v2_batch_set_graphics_bindless_ex(
+                    batch, 1, p1.token_id, p1.token_generation, p1.token_kind, p1.token_flags,
+                    ref_ids.as_ptr(), ref_gens.as_ptr(), ref_kinds.as_ptr(), ref_flags.as_ptr(), ref_writes.as_ptr(), 3
+                ),
+                NM_V2_OK
+            );
+            assert_eq!(
+                nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 6, 1, 0),
+                NM_V2_OK
+            );
+            pools.push(p0);
+            pools.push(p1);
+        }
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+
+        nm_v2_batch_destroy(batch);
+        for r in pools.into_iter().chain(imported_res).chain(owned_res).chain([vs, fs]) {
+            assert_eq!(
+                nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags),
+                NM_V2_OK
+            );
+        }
+        nm_v2_device_destroy(dev);
     }
 }

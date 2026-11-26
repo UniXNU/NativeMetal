@@ -215,6 +215,53 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
     return NM_EMIT_OK;
 }
 
+NmEmitStatus IbWriter::prepare_segment_for_pass(uint32_t est_dwords, uint32_t new_bo_refs,
+                                                uint32_t pass_relocs, uint32_t segment_kind_flag) {
+    if (in_pass() || !segment_open_ || batch_.segments.empty()) {
+        return NM_EMIT_OK;
+    }
+    const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? kIb1PreambleDwords : 0u;
+    const bool has_prior_work =
+        (current_segment_dwords() > preamble_ovh) ||
+        (current_segment_bo_refs() > 0u) ||
+        (current_segment_relocs() > 0u);
+    if (!has_prior_work) {
+        return NM_EMIT_OK;
+    }
+    const uint32_t effective_dw_limit =
+        (limits_.max_dwords_per_ib > kPostBarrierReserveDwords)
+            ? (limits_.max_dwords_per_ib - kPostBarrierReserveDwords)
+            : 0u;
+    const bool exceeds_cur =
+        (static_cast<uint64_t>(current_segment_dwords()) + est_dwords > effective_dw_limit) ||
+        (static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs > limits_.max_bo_refs_per_ib) ||
+        (static_cast<uint64_t>(current_segment_relocs()) + pass_relocs > limits_.max_relocs_per_ib);
+    if (!exceeds_cur || batch_.segments.size() >= limits_.max_segments) {
+        return NM_EMIT_OK;
+    }
+    NmEmitStatus st = close_current_segment(true);
+    if (st != NM_EMIT_OK) return st;
+    st = open_segment(true);
+    if (st != NM_EMIT_OK) return st;
+    batch_.segments.back().flags |= segment_kind_flag;
+    return NM_EMIT_OK;
+}
+
+bool IbWriter::has_bo_ref(const NmResourceToken &token) const {
+    if (!segment_open_ || batch_.segments.empty() || token.id == 0) {
+        return false;
+    }
+    const auto &seg = batch_.segments.back();
+    const uint32_t begin = seg.bo_ref_start;
+    const uint32_t end = seg.bo_ref_start + seg.bo_ref_count;
+    for (uint32_t i = begin; i < end; ++i) {
+        if (batch_.bo_refs[i].id == token.id && batch_.bo_refs[i].generation == token.generation) {
+            return true;
+        }
+    }
+    return false;
+}
+
 NmEmitStatus IbWriter::add_bo_ref(const NmResourceToken &token) {
     if (!segment_open_ || batch_.segments.empty() || token.id == 0) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;

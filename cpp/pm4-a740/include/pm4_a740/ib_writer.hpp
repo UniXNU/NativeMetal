@@ -118,6 +118,14 @@ public:
     NmEmitStatus ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo_refs,
                                uint32_t new_relocs, uint32_t segment_kind_flag);
 
+    // Legal pass-boundary pre-split: if the current open segment already holds earlier work
+    // and cannot fit an upcoming render pass, flush to a fresh segment BEFORE begin_pass().
+    NmEmitStatus prepare_segment_for_pass(uint32_t est_dwords, uint32_t new_bo_refs,
+                                          uint32_t pass_relocs, uint32_t segment_kind_flag);
+
+    // Query whether a BO token is already deduplicated on the current open segment.
+    [[nodiscard]] bool has_bo_ref(const NmResourceToken &token) const;
+
     // Record BO reference & reloc on current segment (deduplicating BO tokens per segment).
     NmEmitStatus add_bo_ref(const NmResourceToken &token);
     NmEmitStatus add_reloc(const NmRelocEntry &reloc);
