@@ -84,7 +84,11 @@ bool is_16bit_unorm_format(uint16_t fmt) {
            fmt == NM_FMT_RGBA16_UNORM || fmt == NM_FMT_DEPTH16_UNORM;
 }
 
-enum a6xx_sp_a2d_output_ifmt_type a2d_output_ifmt_type(uint16_t fmt) {
+bool is_snorm8_format(uint16_t fmt) {
+    return fmt == NM_FMT_R8_SNORM || fmt == NM_FMT_RG8_SNORM || fmt == NM_FMT_RGBA8_SNORM;
+}
+
+bool is_pure_uint_format(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_R8_UINT:
         case NM_FMT_R16_UINT:
@@ -95,7 +99,14 @@ enum a6xx_sp_a2d_output_ifmt_type a2d_output_ifmt_type(uint16_t fmt) {
         case NM_FMT_RG32_UINT:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA32_UINT:
-            return OUTPUT_IFMT_2D_UINT;
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_pure_sint_format(uint16_t fmt) {
+    switch (fmt) {
         case NM_FMT_R8_SINT:
         case NM_FMT_R16_SINT:
         case NM_FMT_RG8_SINT:
@@ -105,16 +116,27 @@ enum a6xx_sp_a2d_output_ifmt_type a2d_output_ifmt_type(uint16_t fmt) {
         case NM_FMT_RG32_SINT:
         case NM_FMT_RGBA16_SINT:
         case NM_FMT_RGBA32_SINT:
-            return OUTPUT_IFMT_2D_SINT;
+            return true;
         default:
-            return OUTPUT_IFMT_2D_FLOAT;
+            return false;
     }
 }
 
+bool is_pure_int_format(uint16_t fmt) {
+    return is_pure_uint_format(fmt) || is_pure_sint_format(fmt);
+}
+
+enum a6xx_sp_a2d_output_ifmt_type a2d_output_ifmt_type(uint16_t fmt) {
+    if (is_pure_uint_format(fmt)) return OUTPUT_IFMT_2D_UINT;
+    if (is_pure_sint_format(fmt)) return OUTPUT_IFMT_2D_SINT;
+    return OUTPUT_IFMT_2D_FLOAT;
+}
+
+// Mesa 85fda3b36405 tu_clear_blit.cc:798: half_precision is strictly for fp16 / r11g11b10f
+// (false for RGB10A2_UNORM, #240.4).
 bool a2d_is_half_precision(uint16_t fmt) {
     return fmt == NM_FMT_R16_FLOAT || fmt == NM_FMT_RG16_FLOAT ||
-           fmt == NM_FMT_RGBA16_FLOAT || fmt == NM_FMT_RG11B10_FLOAT ||
-           fmt == NM_FMT_RGB10A2_UNORM;
+           fmt == NM_FMT_RGBA16_FLOAT || fmt == NM_FMT_RG11B10_FLOAT;
 }
 
 enum a6xx_format a2d_src_fmt(enum a6xx_format hw_fmt) {
@@ -126,23 +148,25 @@ enum a6xx_format a2d_sp_fmt(enum a6xx_format hw_fmt) {
 }
 
 // Pack canonical IEEE-754 f32 bit patterns (or raw u32/i32 lanes for pure integer formats)
-// into A740 RB_A2D_CLEAR_COLOR_DW0..3 matching Mesa 85fda3b36405 tu_clear_blit.cc:426-445.
+// into A740 RB_A2D_CLEAR_COLOR_DW0..3 matching Mesa 85fda3b36405 tu_clear_blit.cc:421-445.
 void pack_a2d_clear_color(uint16_t fmt, const uint32_t clear_bits[4], enum a6xx_2d_ifmt clear_ifmt,
                           bool is_srgb, uint32_t out_dw[4]) {
     const bool is_unorm16 = is_16bit_unorm_format(fmt);
+    const bool is_snorm8 = is_snorm8_format(fmt);
     for (int i = 0; i < 4; ++i) {
         if (clear_ifmt == R2D_INT8 || clear_ifmt == R2D_INT16 || clear_ifmt == R2D_INT32) {
             out_dw[i] = clear_bits[i];
             continue;
         }
         float f = std::bit_cast<float>(clear_bits[i]);
-        if (clear_ifmt == R2D_UNORM8) {
+        if (is_snorm8) {
+            // Mesa tu_clear_blit.cc:421-429 (#240.4): SNORM8 uses R2D_UNORM8 ifmt with snorm8 packing.
+            out_dw[i] = f32_to_snorm8(f);
+        } else if (clear_ifmt == R2D_UNORM8) {
             if (is_srgb && i < 3) {
                 f = linear_to_srgb_f32(f);
             }
             out_dw[i] = f32_to_unorm8(f);
-        } else if (clear_ifmt == R2D_SNORM8) {
-            out_dw[i] = f32_to_snorm8(f);
         } else if (clear_ifmt == R2D_FLOAT16) {
             out_dw[i] = f32_to_f16_bits(f);
         } else if (clear_ifmt == R2D_FLOAT32 && is_unorm16) {
@@ -164,7 +188,7 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_R8_UNORM:
             return FMT6_8_UNORM;
         case NM_FMT_R8_SNORM:
-            ifmt_out = R2D_SNORM8;
+            // Mesa tu_clear_blit.cc:196-197 (#240.4): SNORM8 uses R2D_UNORM8 (never R2D_SNORM8).
             return FMT6_8_SNORM;
         case NM_FMT_R8_UINT:
             ifmt_out = R2D_INT8;
@@ -187,7 +211,6 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_RG8_UNORM:
             return FMT6_8_8_UNORM;
         case NM_FMT_RG8_SNORM:
-            ifmt_out = R2D_SNORM8;
             return FMT6_8_8_SNORM;
         case NM_FMT_RG8_UINT:
             ifmt_out = R2D_INT8;
@@ -223,7 +246,6 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
             srgb_out = true;
             return FMT6_8_8_8_8_UNORM;
         case NM_FMT_RGBA8_SNORM:
-            ifmt_out = R2D_SNORM8;
             return FMT6_8_8_8_8_SNORM;
         case NM_FMT_RGBA8_UINT:
             ifmt_out = R2D_INT8;
@@ -1154,6 +1176,7 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
         .mask = 0xFu));
     if (st != NM_EMIT_OK) return st;
 
+    const bool is_pure_int = is_pure_int_format(src_msaa.pixel_format);
     const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
         A7XX,
         .color_format = a2d_src_fmt(hw_fmt),
@@ -1162,7 +1185,8 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
         .flags = src_ubwc,
         .srgb = srgb,
         .samples = hw_src_samples,
-        .samples_average = true,
+        // Mesa tu_clear_blit.cc:6052-6053 (#240.2): pure integer MSAA resolves pick sample 0.
+        .samples_average = !is_pure_int,
         .unk20 = true,
         .unk22 = true,
     );
@@ -1341,7 +1365,11 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .bindless_ubo = true,
         .enabled = true,
     );
-    const auto vs_ccfg = SP_VS_CONST_CONFIG(A7XX, .constlen = pl.vs_constlen_vec4s, .enabled = true);
+    // Mesa freedreno_devices.py:822 (a7xx_gen2 A740 fs_must_have_non_zero_constlen_quirk) &
+    // ir3_compiler_nir.c:6229-6236 (#240.3): enforce 4-vec4 alignment and VS constlen >= 8, FS constlen >= 4.
+    const uint32_t aligned_vs_cl = (pl.vs_constlen_vec4s + 3u) & ~3u;
+    const uint32_t eff_vs_constlen = (aligned_vs_cl < 8u) ? 8u : aligned_vs_cl;
+    const auto vs_ccfg = SP_VS_CONST_CONFIG(A7XX, .constlen = eff_vs_constlen, .enabled = true);
     const auto vs_isz = A6XX_SP_VS_INSTR_SIZE(.sp_vs_instr_size = pl.vs_instrlen ? pl.vs_instrlen : 1u);
     const auto vs_pc = A6XX_SP_VS_PROGRAM_COUNTER_OFFSET(.sp_vs_program_counter_offset = 0);
     const auto vs_base = pack_A6XX_SP_VS_BASE({.qword = pl.vs_va});
@@ -1383,7 +1411,9 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .bindless_ubo = true,
         .enabled = true,
     );
-    const auto ps_ccfg = SP_PS_CONST_CONFIG(A7XX, .constlen = pl.fs_constlen_vec4s, .enabled = true);
+    const uint32_t aligned_fs_cl = (pl.fs_constlen_vec4s + 3u) & ~3u;
+    const uint32_t eff_fs_constlen = (aligned_fs_cl < 4u) ? 4u : aligned_fs_cl;
+    const auto ps_ccfg = SP_PS_CONST_CONFIG(A7XX, .constlen = eff_fs_constlen, .enabled = true);
     const auto ps_isz = A6XX_SP_PS_INSTR_SIZE(.sp_ps_instr_size = pl.fs_instrlen ? pl.fs_instrlen : 1u);
     const auto ps_pc = A6XX_SP_PS_PROGRAM_COUNTER_OFFSET(.sp_ps_program_counter_offset = 0);
     const auto ps_base = pack_A6XX_SP_PS_BASE({.qword = pl.fs_va});
@@ -1605,7 +1635,14 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     // Always emit all 8 MRT slots (even on depth-only or single-MRT PSOs) so switching from Multi-MRT
     // to a 1-MRT or depth-only PSO never leaks stale MRT1..7 state (#237.2).
     for (uint32_t i = 0; i < 8u; ++i) {
-        const auto sp_mrt = A6XX_SP_PS_MRT_REG(i, .color_format = mrt_active[i] ? mrt_hw_fmt[i] : FMT6_NONE);
+        // Mesa fd6_view.cc:555-558 & tu_clear_blit.cc:2063-2066 (#240.1):
+        // SP_PS_MRT_REG must set .color_sint / .color_uint on pure integer MRTs.
+        const auto sp_mrt = A6XX_SP_PS_MRT_REG(
+            i,
+            .color_format = mrt_active[i] ? mrt_hw_fmt[i] : FMT6_NONE,
+            .color_sint = mrt_active[i] && is_pure_sint_format(mrts[i].pixel_format),
+            .color_uint = mrt_active[i] && is_pure_uint_format(mrts[i].pixel_format),
+        );
         const auto sp_out = A6XX_SP_PS_OUTPUT_REG(
             i,
             .regid = mrt_active[i] ? mrts[i].ps_output_regid : 0xFCu,

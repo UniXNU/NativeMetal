@@ -576,9 +576,15 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     out_dwords[3] = A6XX_TEX_MEMOBJ_3_ARRAY_PITCH(array_pitch);
     if (is_ubwc) {
         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_FLAG;
-        if (params->pixel_format == NM_FMT_DEPTH32_FLOAT) {
-            out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
-        }
+    }
+    // Mesa fd6_layout.c:163-165 & fd6_view.cc:278-279 (#240.5):
+    // Set TILE_ALL on all tiled/UBWC depth/stencil surfaces (D16, D32F, D32FS8).
+    const bool is_depth_stencil_fmt =
+        (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
+         params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
+         params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+    if (is_depth_stencil_fmt && (is_ubwc || is_tiled63)) {
+        out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
     }
     out_dwords[4] = static_cast<uint32_t>(pixel_va & 0xFFFFFFFFULL);
     out_dwords[5] =

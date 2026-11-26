@@ -24,7 +24,7 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_R8_UNORM:
             return FMT6_8_UNORM;
         case NM_FMT_R8_SNORM:
-            ifmt_out = R2D_SNORM8;
+            // Mesa tu_clear_blit.cc:196-197 (#240.4): SNORM8 uses R2D_UNORM8 (never R2D_SNORM8).
             return FMT6_8_SNORM;
         case NM_FMT_R8_UINT:
             ifmt_out = R2D_INT8;
@@ -48,7 +48,6 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_RG8_UNORM:
             return FMT6_8_8_UNORM;
         case NM_FMT_RG8_SNORM:
-            ifmt_out = R2D_SNORM8;
             return FMT6_8_8_SNORM;
         case NM_FMT_RG8_UINT:
             ifmt_out = R2D_INT8;
@@ -85,7 +84,6 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
             srgb_out = true;
             return FMT6_8_8_8_8_UNORM;
         case NM_FMT_RGBA8_SNORM:
-            ifmt_out = R2D_SNORM8;
             return FMT6_8_8_8_8_SNORM;
         case NM_FMT_RGBA8_UINT:
             ifmt_out = R2D_INT8;
@@ -216,10 +214,22 @@ enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
     }
 }
 
+// Mesa 85fda3b36405 tu_clear_blit.cc:798 (#240.4): half_precision is strictly fp16 / rg11b10f
+// (false for RGB10A2_UNORM).
 bool map_a2d_is_half_precision(uint16_t fmt) {
     return fmt == NM_FMT_R16_FLOAT || fmt == NM_FMT_RG16_FLOAT ||
-           fmt == NM_FMT_RGBA16_FLOAT || fmt == NM_FMT_RG11B10_FLOAT ||
-           fmt == NM_FMT_RGB10A2_UNORM;
+           fmt == NM_FMT_RGBA16_FLOAT || fmt == NM_FMT_RG11B10_FLOAT;
+}
+
+// Mesa 85fda3b36405 tu_clear_blit.cc:2289-2294 (#240.4): raw A2D copies must reinterpret SNORM8
+// as UNORM8 so hardware does not clamp 0x80 (-128) -> 0x81 (-127).
+enum a6xx_format map_a2d_raw_copy_fmt(enum a6xx_format hw_fmt) {
+    switch (hw_fmt) {
+        case FMT6_8_SNORM:         return FMT6_8_UNORM;
+        case FMT6_8_8_SNORM:       return FMT6_8_8_UNORM;
+        case FMT6_8_8_8_8_SNORM:   return FMT6_8_8_8_8_UNORM;
+        default:                   return hw_fmt;
+    }
 }
 
 enum a6xx_format map_a2d_src_fmt(enum a6xx_format hw_fmt) {
@@ -1624,8 +1634,9 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     if (st != NM_EMIT_OK) return st;
                 }
                 const uint64_t tex_pixel_va = tex_ubwc ? (cp.tex_va + tex_ubwc_layout.pixel_offset) : cp.tex_va;
-                // Bit-preserving raw transfer: never apply sRGB EOTF/OETF during buffer <-> texture copies!
+                // Bit-preserving raw transfer: never apply sRGB EOTF/OETF or SNORM 0x80->0x81 clamping (#240.4)!
                 const enum a6xx_2d_ifmt raw_ifmt = (fmt_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : fmt_ifmt;
+                const enum a6xx_format copy_hw_fmt = map_a2d_raw_copy_fmt(hw_fmt);
                 const enum a3xx_color_swap tex_eff_swap = (tex_tile != TILE6_LINEAR) ? WZYX : fmt_swap;
 
                 const bool src_ubwc = (!b2t) && tex_ubwc;
@@ -1657,11 +1668,11 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 st = writer.emit_reg32(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
                 if (st != NM_EMIT_OK) return st;
                 st = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
-                    .rotate = ROTATE_0, .color_format = hw_fmt, .mask = 0xFu,
+                    .rotate = ROTATE_0, .color_format = copy_hw_fmt, .mask = 0xFu,
                     .ifmt = raw_ifmt, .raster_mode = TYPE_TILED));
                 if (st != NM_EMIT_OK) return st;
                 st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
-                    A7XX, .rotate = ROTATE_0, .color_format = hw_fmt, .mask = 0xFu,
+                    A7XX, .rotate = ROTATE_0, .color_format = copy_hw_fmt, .mask = 0xFu,
                     .ifmt = raw_ifmt, .raster_mode = TYPE_TILED));
                 if (st != NM_EMIT_OK) return st;
                 st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(A7XX, .type = A6XX_TEX_2D, .start_offset_texels = 0));
@@ -1670,14 +1681,14 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     A7XX,
                     .half_precision = map_a2d_is_half_precision(cp.pixel_format),
                     .ifmt_type = map_a2d_output_ifmt_type(cp.pixel_format),
-                    .color_format = map_a2d_sp_fmt(hw_fmt),
+                    .color_format = map_a2d_sp_fmt(copy_hw_fmt),
                     .srgb = false,
                     .mask = 0xFu));
                 if (st != NM_EMIT_OK) return st;
 
                 const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
                     A7XX,
-                    .color_format = map_a2d_src_fmt(hw_fmt),
+                    .color_format = map_a2d_src_fmt(copy_hw_fmt),
                     .tile_mode = src_tile,
                     .color_swap = src_swap,
                     .flags = src_ubwc,
@@ -1708,7 +1719,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 if (st != NM_EMIT_OK) return st;
 
                 const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
-                    .color_format = hw_fmt,
+                    .color_format = copy_hw_fmt,
                     .tile_mode = dst_tile,
                     .color_swap = dst_swap,
                     .flags = dst_ubwc,
@@ -1790,11 +1801,16 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 enum a3xx_color_swap src_swap{}, dst_swap{};
                 enum a6xx_2d_ifmt src_ifmt{}, dst_ifmt{};
                 bool src_srgb = false, dst_srgb = false;
-                const auto hw_src_fmt = map_pixel_format(src_fmt, src_swap, src_ifmt, src_srgb);
-                const auto hw_dst_fmt = map_pixel_format(dst_fmt, dst_swap, dst_ifmt, dst_srgb);
-                if (hw_src_fmt == FMT6_NONE || hw_dst_fmt == FMT6_NONE) {
+                const auto raw_src_fmt = map_pixel_format(src_fmt, src_swap, src_ifmt, src_srgb);
+                const auto raw_dst_fmt = map_pixel_format(dst_fmt, dst_swap, dst_ifmt, dst_srgb);
+                if (raw_src_fmt == FMT6_NONE || raw_dst_fmt == FMT6_NONE) {
                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                 }
+                // Mesa tu_clear_blit.cc:2289-2294 (#240.4): reinterpret same-format raw SNORM8
+                // texture copies as UNORM8 so hardware does not clamp 0x80 -> 0x81.
+                const bool raw_snorm_copy = (raw_src_fmt == raw_dst_fmt);
+                const auto hw_src_fmt = raw_snorm_copy ? map_a2d_raw_copy_fmt(raw_src_fmt) : raw_src_fmt;
+                const auto hw_dst_fmt = raw_snorm_copy ? map_a2d_raw_copy_fmt(raw_dst_fmt) : raw_dst_fmt;
                 bool src_ubwc = false, dst_ubwc = false;
                 const auto src_tile = map_tile_mode(src_layout, src_ubwc);
                 const auto dst_tile = map_tile_mode(dst_layout, dst_ubwc);

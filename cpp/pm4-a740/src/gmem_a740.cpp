@@ -69,6 +69,44 @@ uint32_t pixel_format_cpp(uint16_t fmt) {
     }
 }
 
+bool is_gmem_pure_uint_format(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_R8_UINT:
+        case NM_FMT_R16_UINT:
+        case NM_FMT_RG8_UINT:
+        case NM_FMT_R32_UINT:
+        case NM_FMT_RG16_UINT:
+        case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RG32_UINT:
+        case NM_FMT_RGBA16_UINT:
+        case NM_FMT_RGBA32_UINT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_gmem_pure_sint_format(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_R8_SINT:
+        case NM_FMT_R16_SINT:
+        case NM_FMT_RG8_SINT:
+        case NM_FMT_R32_SINT:
+        case NM_FMT_RG16_SINT:
+        case NM_FMT_RGBA8_SINT:
+        case NM_FMT_RG32_SINT:
+        case NM_FMT_RGBA16_SINT:
+        case NM_FMT_RGBA32_SINT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_gmem_pure_int_format(uint16_t fmt) {
+    return is_gmem_pure_uint_format(fmt) || is_gmem_pure_sint_format(fmt);
+}
+
 enum a6xx_format map_gmem_color_format(uint16_t fmt, enum a3xx_color_swap &swap, bool &srgb) {
     swap = WZYX;
     srgb = false;
@@ -654,9 +692,11 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(A6XX_RB_RESOLVE_CNTL_0(.yuv_plane_id = 0));
     if (st != NM_EMIT_OK) return st;
+    const bool is_pure_int = !is_depth && is_gmem_pure_int_format(att.pixel_format);
     st = writer.emit_reg32(A6XX_RB_RESOLVE_OPERATION(
         .type = op_type,
-        .sample_0 = is_depth,
+        // Mesa tu_clear_blit.cc:2416-2418 (#240.2): integer & depth/stencil resolves pick sample 0.
+        .sample_0 = is_depth || is_pure_int,
         .depth = is_depth,
         .clear_mask = 0u,
         .buffer_id = buffer_id,
@@ -703,7 +743,8 @@ enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
         case NM_FMT_R8_SNORM:
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RGBA8_SNORM:
-            return R2D_SNORM8;
+            // Mesa tu_clear_blit.cc:196-197 (#240.4): SNORM8 uses R2D_UNORM8 (never R2D_SNORM8).
+            return R2D_UNORM8;
         case NM_FMT_R8_UINT:
         case NM_FMT_R8_SINT:
         case NM_FMT_RG8_UINT:
@@ -864,9 +905,15 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(A7XX, .raw_copy = false, .type = A6XX_TEX_2D));
     if (st != NM_EMIT_OK) return st;
+    // Mesa tu_clear_blit.cc:798 (#240.4): half_precision is strictly fp16 / rg11b10f (false for RGB10A2_UNORM).
+    const bool dst_half_prec =
+        (dst_1x.pixel_format == NM_FMT_R16_FLOAT ||
+         dst_1x.pixel_format == NM_FMT_RG16_FLOAT ||
+         dst_1x.pixel_format == NM_FMT_RGBA16_FLOAT ||
+         dst_1x.pixel_format == NM_FMT_RG11B10_FLOAT);
     st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
         A7XX,
-        .half_precision = (dst_ifmt == R2D_FLOAT16),
+        .half_precision = dst_half_prec,
         .ifmt_type = map_gmem_a2d_output_ifmt_type(dst_1x.pixel_format),
         .color_format = sp_hw_fmt,
         .srgb = dst_srgb,
@@ -896,6 +943,7 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
 
     // 4. MSAA GMEM source (TILE6_2 @ NM_ADRENO740_GMEM_BASE + gmem_offset, pitch = bin_w * gmem_cpp).
+    const bool is_pure_int = is_gmem_pure_int_format(dst_1x.pixel_format);
     const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
         A7XX,
         .color_format = src_hw_fmt,
@@ -904,7 +952,8 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
         .flags = false,
         .srgb = dst_srgb,
         .samples = gmem_hw_samples,
-        .samples_average = true,
+        // Mesa tu_clear_blit.cc:6052-6053 (#240.2): pure integer resolves pick sample 0.
+        .samples_average = !is_pure_int,
         .unk20 = true,
         .unk22 = true,
     );
@@ -1326,7 +1375,14 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
             const auto apitch = A6XX_RB_MRT_ARRAY_PITCH(i, .rb_mrt_array_pitch = arr_pitch);
             const auto base = pack_A6XX_RB_MRT_BASE(i, {.qword = pixel_va});
             const auto gmem = A6XX_RB_MRT_BASE_GMEM(i, .dword = plan.color_gmem_offset[i]);
-            const auto sp_mrt = A6XX_SP_PS_MRT_REG(i, .color_format = hw_fmt);
+            // Mesa fd6_view.cc:555-558 & tu_clear_blit.cc:2063-2066 (#240.1):
+            // SP_PS_MRT_REG must set .color_sint / .color_uint on pure integer MRTs.
+            const auto sp_mrt = A6XX_SP_PS_MRT_REG(
+                i,
+                .color_format = hw_fmt,
+                .color_sint = is_gmem_pure_sint_format(att.pixel_format),
+                .color_uint = is_gmem_pure_uint_format(att.pixel_format),
+            );
             const auto cflag_addr = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, {.qword = is_ubwc ? att.va : 0u});
             const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(
                 i, .dword = is_ubwc ? ubwc.flag_pitch_reg_val : 0u);

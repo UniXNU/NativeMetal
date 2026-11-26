@@ -506,6 +506,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         required_l8a = [
             "0x43050a01",
             "FMT6_16_16_UINT",
+            "COLOR_UINT",
             "FMT6_16_16_FLOAT",
             "FMT6_16_FLOAT",
             "FMT6_A8_UNORM",
@@ -531,7 +532,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
                     f"cffdump layer8a.rd missing expected A740 Layer 8A token '{token}':\n{out_l8a}"
                 )
 
-        # Global A740 hardware invariants across ALL 8 .rd files (#225.1, #228.1, #228.2):
+        # Global A740 hardware invariants across ALL 8 .rd files (#225.1, #228.1, #228.2, #240.3, #240.4):
         for rd_name, rd_out in [
             ("full.rd", out_full),
             ("split.rd", out_split),
@@ -551,6 +552,12 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
                     raise SystemExit(f"#228.1 regression (A2D MSAA dst) in {rd_name}: {line.strip()}")
                 if "RB_DEPTH_BUFFER_INFO" in line and "TILE6_LINEAR" in line and "DEPTH6_NONE" not in line:
                     raise SystemExit(f"#228.2 regression (Linear D/S) in {rd_name}: {line.strip()}")
+                if "SP_PS_CONST_CONFIG" in line and "CONSTLEN = 0" in line:
+                    raise SystemExit(f"#240.3 regression (FS CONSTLEN=0 quirk) in {rd_name}: {line.strip()}")
+                if "SP_VS_CONST_CONFIG" in line and "CONSTLEN = 0" in line:
+                    raise SystemExit(f"#240.3 regression (VS CONSTLEN=0) in {rd_name}: {line.strip()}")
+                if "R2D_SNORM8" in line:
+                    raise SystemExit(f"#240.4 regression (unused R2D_SNORM8) in {rd_name}: {line.strip()}")
 
         print(
             f"PASS: cffdump packet verification green "

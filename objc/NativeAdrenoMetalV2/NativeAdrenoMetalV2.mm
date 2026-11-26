@@ -5760,35 +5760,36 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
                               deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !pointer || length == 0) return nil;
+    // Contract 7 / Metal spec (#240.6): zero-copy requires 4 KiB page-aligned pointer & length
+    // AND real kernel/backend host-page import; NEVER silently fall back to copying into a detached BO.
     const uintptr_t addr = (uintptr_t)pointer;
-    if ((addr & 4095u) == 0u && (length & 4095u) == 0u) {
-        NmV2ResourceInfo info{};
-        if (nm_v2_resource_alloc(st->_dev, NM_RES_BUFFER, (uint64_t)length, 4096, NM_FMT_NONE,
-                                 (uint32_t)length, 1, (uint32_t)length, (uint64_t)addr,
-                                 &info) == NM_V2_OK) {
-            if (!info.cpu_ptr) info.cpu_ptr = pointer;
-            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
-                                            info.token_kind, info.token_flags);
-            NMV2Buffer *buf = [[NMV2Buffer alloc] init];
-            buf->_device = (id<MTLDevice>)self;
-            buf->_res = info;
-            buf->_length = length;
-            buf->_options = options;
-            buf->_deallocator = [deallocator copy];
-            buf->_noCopyPtr = pointer;
-            buf->_noCopyLen = length;
-            buf->_isHostImport = YES;
-            return buf;
-        }
+    if ((addr & 4095u) != 0u || (length & 4095u) != 0u) {
+        return nil;
     }
-    // Unaligned pointer/length or kernel import fallback: allocate owned coherent BO,
-    // copy initial contents, and preserve caller's deallocator lifetime cleanly.
-    NMV2Buffer *buf = (NMV2Buffer *)[self newBufferWithBytes:pointer length:length options:options];
-    if (!buf) return nil;
+    NmV2ResourceInfo info{};
+    if (nm_v2_resource_alloc(st->_dev, NM_RES_BUFFER, (uint64_t)length, 4096, NM_FMT_NONE,
+                             (uint32_t)length, 1, (uint32_t)length, (uint64_t)addr,
+                             &info) != NM_V2_OK) {
+        return nil;
+    }
+    if (!info.cpu_ptr) {
+        info.cpu_ptr = pointer;
+    } else if (info.cpu_ptr != pointer) {
+        nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                               info.token_kind, info.token_flags);
+        return nil;
+    }
+    nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                    info.token_kind, info.token_flags);
+    NMV2Buffer *buf = [[NMV2Buffer alloc] init];
+    buf->_device = (id<MTLDevice>)self;
+    buf->_res = info;
+    buf->_length = length;
+    buf->_options = options;
     buf->_deallocator = [deallocator copy];
     buf->_noCopyPtr = pointer;
     buf->_noCopyLen = length;
-    buf->_isHostImport = NO;
+    buf->_isHostImport = YES;
     return buf;
 }
 
@@ -6327,7 +6328,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     stub[1] = 0x03000000u;
     fn->_ir3Bytecode = [NSData dataWithBytes:stub length:sizeof(stub)];
     fn->_instrlenBlocks = 1u;
-    fn->_constlenVec4s = 0u;
+    // Mesa freedreno_devices.py:822 (a7xx_gen2 A740 fs_must_have_non_zero_constlen_quirk, #240.3):
+    // FS CONSTLEN must be >= 4 vec4s on Adreno 740.
+    fn->_constlenVec4s = 4u;
     fn->_fullRegs = 0u;
     fn->_halfRegs = 0u;
     fn->_branchstack = 0u;
