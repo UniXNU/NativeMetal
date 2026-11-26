@@ -280,7 +280,8 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             "INDEX4_SIZE_16_BIT",
             "CCU_CLEAN_COLOR",
             "CCU_CLEAN_DEPTH",
-            "RM6_BIN_END_OF_DRAWS",
+            "CP_SET_DRAW_STATE",
+        "DISABLE_ALL_GROUPS",
         ]
         for token in required_3d:
             if token not in out_3d:

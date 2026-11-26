@@ -16,7 +16,8 @@ pub use rpc_client::{
     RpcClientError, RpcRemoteError, SubmitReply, NMRP_SAFE_CHUNK_BYTES,
 };
 pub use smoke_3d::{
-    run_rpc_bisect_gmem, run_rpc_smoke_3d, Smoke3dCaseOutcome, Smoke3dSuiteReport,
+    run_rpc_bisect_gmem, run_rpc_bisect_sysmem, run_rpc_smoke_3d, Smoke3dCaseOutcome,
+    Smoke3dSuiteReport,
 };
 pub use tiers::{
     audit_tier2_rd_manifest, builtin_tier1_specs, normalize_tier3_metal_trace,

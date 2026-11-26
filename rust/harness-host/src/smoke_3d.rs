@@ -1530,6 +1530,231 @@ pub fn run_rpc_bisect_gmem(addr: &str, timeout: Duration) -> Smoke3dSuiteReport 
     rep
 }
 
+/// Build a configurable Sysmem 3D bisection probe (`use_vs_tri`, `num_draws`).
+pub fn build_sysmem_probe_batch(
+    batch_id: u64,
+    as_gen: u64,
+    shader_tok: NmResourceToken,
+    shader_va: u64,
+    rt_tok: NmResourceToken,
+    rt_va: u64,
+    use_vs_tri: bool,
+    num_draws: u32,
+) -> Result<Vec<u8>, String> {
+    let width = 256u32;
+    let height = 256u32;
+    let reg = register_smoke_resources(
+        as_gen, shader_tok, shader_va, rt_tok, rt_va, width, height, false,
+    )?;
+    let mut cache = CacheOwnershipTracker::default();
+    let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, 0);
+    let clear_blue = [
+        0.0f32.to_bits(),
+        0.0f32.to_bits(),
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+    ];
+    let rp = RenderPassDescriptor::sysmem_single_color(
+        rt_tok,
+        width,
+        height,
+        LoadAction::Clear,
+        clear_blue,
+    );
+    plan.begin_render_pass_with_desc(rp, false)
+        .map_err(|e| format!("begin_render_pass_with_desc: {e:?}"))?;
+    let (vs_off, vs_out, imm) = if use_vs_tri {
+        (OFF_VS_TRI, 0x0000_0f03, words_to_le_bytes(&SMOKE_VS_TRI_IMM))
+    } else {
+        (OFF_VS_BOX_TRI, 0x0000_0f02, words_to_le_bytes(&SMOKE_VS_BOX_TRI_IMM))
+    };
+    let fs_offs = [OFF_FS_RED, OFF_FS_GREEN, OFF_FS_YELLOW];
+    for d in 0..num_draws {
+        let pso = make_smoke_pso(shader_tok, vs_off, vs_out, fs_offs[(d as usize) % 3]);
+        plan.bind_render_pipeline(pso)
+            .map_err(|e| format!("bind_render_pipeline: {e:?}"))?;
+        plan.set_viewport_and_scissor(
+            ViewportRect {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: width as f32,
+                height: height as f32,
+                znear: 0.0,
+                zfar: 1.0,
+            },
+            ScissorRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            0,
+        )
+        .map_err(|e| format!("set_viewport_and_scissor: {e:?}"))?;
+        plan.set_graphics_constants(0, 1, imm.clone())
+            .map_err(|e| format!("set_graphics_constants: {e:?}"))?;
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+            .map_err(|e| format!("draw_primitives: {e:?}"))?;
+    }
+    plan.end_render_pass()
+        .map_err(|e| format!("end_render_pass: {e:?}"))?;
+    let frozen = plan
+        .freeze_to_batch(&reg, &mut cache, 0)
+        .map_err(|e| format!("freeze_to_batch: {e:?}"))?;
+    Ok(frozen.batch_bytes)
+}
+
+/// Run 3 isolated Sysmem 3D probes to bisect 2nd-submit vs VS shader vs multi-draw in one shot.
+pub fn run_rpc_bisect_sysmem(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
+    let mut rep = Smoke3dSuiteReport {
+        chip_id: 0,
+        gmem_bytes: 0,
+        gmem_base: 0,
+        all_passed: false,
+        cases: Vec::new(),
+        counters_after: String::new(),
+        coredump_excerpt: String::new(),
+    };
+    let mut client = match NmrpClient::connect(addr, timeout) {
+        Ok(c) => c,
+        Err(e) => {
+            let (cls, detail) = classify_rpc_err(&e);
+            rep.cases.push(Smoke3dCaseOutcome {
+                name: "connect".into(),
+                class: cls,
+                ib_segments: 0,
+                ib_words: 0,
+                elapsed_us: 0,
+                fb_sha256: String::new(),
+                detail,
+            });
+            return rep;
+        }
+    };
+    if let Ok(hi) = client.hello() {
+        rep.chip_id = hi.chip_id;
+        rep.gmem_bytes = hi.gmem_bytes;
+        rep.gmem_base = hi.gmem_base;
+    }
+    let rt256_bytes: usize = 256 * 256 * 4;
+    let probes: [(&str, bool, u32, u32); 3] = [
+        ("probe_s1_box_tri_2x_same_session", false, 1, 2),
+        ("probe_s2_vs_tri_1draw_fresh", true, 1, 1),
+        ("probe_s3_box_tri_12draws_fresh", false, 12, 1),
+    ];
+    for (idx, (name, use_vs_tri, num_draws, submits)) in probes.into_iter().enumerate() {
+        let (_, as_gen) = match client.session_open() {
+            Ok(v) => v,
+            Err(e) => {
+                let (cls, detail) = classify_rpc_err(&e);
+                rep.cases.push(Smoke3dCaseOutcome {
+                    name: name.into(),
+                    class: cls,
+                    ib_segments: 0,
+                    ib_words: 0,
+                    elapsed_us: 0,
+                    fb_sha256: String::new(),
+                    detail,
+                });
+                let _ = client.reset_gpu_context();
+                continue;
+            }
+        };
+        let s_alloc = client.bo_alloc(SHADER_BO_BYTES, 4096, 0, CoherencyMode::NonCoherent as u32);
+        let r_alloc = client.bo_alloc(rt256_bytes as u64, 4096, 0, CoherencyMode::NonCoherent as u32);
+        let ((shader_tok, shader_addr), (rt_tok, rt_addr)) = match (s_alloc, r_alloc) {
+            (Ok(s), Ok(r)) => (s, r),
+            (Err(e), _) | (_, Err(e)) => {
+                let (cls, detail) = classify_rpc_err(&e);
+                rep.cases.push(Smoke3dCaseOutcome {
+                    name: name.into(),
+                    class: cls,
+                    ib_segments: 0,
+                    ib_words: 0,
+                    elapsed_us: 0,
+                    fb_sha256: String::new(),
+                    detail,
+                });
+                let _ = client.reset_gpu_context();
+                continue;
+            }
+        };
+        let _ = client.bo_write(shader_tok.id, 0, &pack_shader_bo_image());
+        let mut total_us = 0u32;
+        let mut last_words = 0usize;
+        let mut last_segs = 0usize;
+        let mut failed: Option<(TestResultClass, String)> = None;
+        for sub_i in 0..submits {
+            let batch = match build_sysmem_probe_batch(
+                ((idx as u64) * 10) + u64::from(sub_i) + 1,
+                as_gen,
+                shader_tok,
+                shader_addr.va,
+                rt_tok,
+                rt_addr.va,
+                use_vs_tri,
+                num_draws,
+            ) {
+                Ok(b) => b,
+                Err(d) => {
+                    failed = Some((TestResultClass::Fault, d));
+                    break;
+                }
+            };
+            let em = match emit_batch_to_ibs(&batch, as_gen, None) {
+                Ok(e) => e,
+                Err(d) => {
+                    failed = Some((TestResultClass::Fault, d));
+                    break;
+                }
+            };
+            last_words = em.total_words;
+            last_segs = em.segments.len();
+            let slices: Vec<&[u32]> = em.segments.iter().map(|v| v.as_slice()).collect();
+            let bo_refs = [shader_tok.id, rt_tok.id];
+            match client.submit_ibs(&slices, &bo_refs, 5000) {
+                Ok(r) => total_us = total_us.saturating_add(r.elapsed_us),
+                Err(e) => {
+                    failed = Some(classify_rpc_err(&e));
+                    break;
+                }
+            }
+        }
+        if let Some((cls, detail)) = failed {
+            rep.cases.push(Smoke3dCaseOutcome {
+                name: name.into(),
+                class: cls,
+                ib_segments: last_segs,
+                ib_words: last_words,
+                elapsed_us: total_us,
+                fb_sha256: String::new(),
+                detail,
+            });
+            let _ = client.reset_gpu_context();
+        } else {
+            let fb = client.bo_read(rt_tok.id, 0, rt256_bytes).unwrap_or_default();
+            let sha = sha256_hex(&fb);
+            rep.cases.push(Smoke3dCaseOutcome {
+                name: name.into(),
+                class: TestResultClass::Pass,
+                ib_segments: last_segs,
+                ib_words: last_words,
+                elapsed_us: total_us,
+                fb_sha256: sha,
+                detail: format!("{name} passed ({submits} submit(s) x {num_draws} draw(s), 0 hangs)"),
+            });
+            let _ = client.bo_free(rt_tok.id);
+            let _ = client.bo_free(shader_tok.id);
+            let _ = client.session_close();
+        }
+    }
+    if let Ok(ctrs) = client.query_counters() {
+        rep.counters_after = ctrs;
+    }
+    rep.all_passed = rep.cases.len() == 3 && rep.cases.iter().all(|c| c.class.is_pass());
+    rep
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1561,6 +1786,9 @@ mod tests {
         let bp1 = build_gmem_probe_batch(5, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::Clear, false, StoreAction::Store).unwrap();
         let bp2 = build_gmem_probe_batch(6, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::DontCare, true, StoreAction::Store).unwrap();
         let bp3 = build_gmem_probe_batch(7, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::Clear, true, StoreAction::DontCare).unwrap();
+        let bs1 = build_sysmem_probe_batch(8, 1, shader_tok, shader_va, rt_tok, rt_va, false, 1).unwrap();
+        let bs2 = build_sysmem_probe_batch(9, 1, shader_tok, shader_va, rt_tok, rt_va, true, 1).unwrap();
+        let bs3 = build_sysmem_probe_batch(10, 1, shader_tok, shader_va, rt_tok, rt_va, false, 12).unwrap();
 
         let td = std::env::temp_dir().join(format!("nm_smoke3d_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&td);
@@ -1574,6 +1802,9 @@ mod tests {
             ("probe1_clear_store", bp1, 100usize, Some("BLIT_EVENT_CLEAR")),
             ("probe2_draw_store", bp2, 100usize, Some("BLIT_EVENT_STORE")),
             ("probe3_clear_draw", bp3, 100usize, Some("RM6_BIN_RENDER_START")),
+            ("probe_s1_box_tri", bs1, 100usize, Some("RM6_DIRECT_RENDER")),
+            ("probe_s2_vs_tri_1", bs2, 100usize, Some("RM6_DIRECT_RENDER")),
+            ("probe_s3_box_tri_12", bs3, 2800usize, Some("RM6_DIRECT_RENDER")),
         ];
 
         for (name, bytes, min_words, req_tok) in cases {

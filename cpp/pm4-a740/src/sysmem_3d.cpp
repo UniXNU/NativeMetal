@@ -904,26 +904,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
     }
 
-    // 2. Enter RM6_DIRECT_RENDER (Sysmem 3D mode) + CCU + Buffer + Window Scissor + MSAA + MRT/DS setup.
-    const uint32_t m_direct = pack_marker(RM6_DIRECT_RENDER);
-    NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_direct, 1);
-    if (st != NM_EMIT_OK) return st;
-
-    const uint32_t skip_ib2_off = 0u;
-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
-    if (st != NM_EMIT_OK) return st;
-    const uint32_t vis_override_on = 1u;
-    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override_on, 1);
-    if (st != NM_EMIT_OK) return st;
-    const uint32_t mode0 = 0u;
-    st = writer.emit_pkt7(CP_SET_MODE, &mode0, 1);
-    if (st != NM_EMIT_OK) return st;
-    const auto ev_lrz_q = CP_EVENT_WRITE7_0(
-        .event = LRZ_Q_CACHE_INVALIDATE, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
-    const uint32_t w_lrz_q = static_cast<uint32_t>(ev_lrz_q.value);
-    st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_lrz_q, 1);
-    if (st != NM_EMIT_OK) return st;
-
+    // 2. Align Sysmem 3D pass begin 1:1 with Mesa Turnip tu6_sysmem_render_begin (tu_cmd_buffer.cc:3295-3326):
+    //    Emit WFI + RB_CCU_CNTL, window/A2D scissor (PKT4), 5 window offsets (CRB), bin size &
+    //    SYSMEM buffer/clear/CCU regs (PKT4) BEFORE CP_SET_MARKER(RM6_DIRECT_RENDER).
     const auto ccu_cntl = RB_CCU_CNTL(
         A7XX,
         .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
@@ -931,19 +914,21 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     );
     // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
     // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(ccu_cntl);
     if (st != NM_EMIT_OK) return st;
 
+    // Canonical A740 Sysmem CCU layout (0x180000 FULL, matching Mesa tu_cmd_buffer.cc:660-678,
+    // gmem_a740.cpp:1840, and 360/360 golden Sysmem captures — NEVER GMEM carveout 0x2f4000!).
     const auto ccu_cache = RB_CCU_CACHE_CNTL(
         A7XX,
         .depth_offset_hi = 0,
-        .color_offset_hi = 1,
+        .color_offset_hi = 0,
         .depth_cache_size = CCU_CACHE_SIZE_FULL,
         .depth_offset = 0,
-        .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
-        .color_offset = 0xf4000u,
+        .color_cache_size = CCU_CACHE_SIZE_FULL,
+        .color_offset = 0x180000u,
     );
     // All targets in SYSMEM (golden sub1:3077 RB_BUFFER_CNTL = 0x3ff).
     const auto buf_cntl = RB_BUFFER_CNTL(
@@ -974,6 +959,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     );
     const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = 0, .y = 0);
     const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(
+        A7XX, .x = pl.render_width - 1, .y = pl.render_height - 1);
+    const auto a2d_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+    const auto a2d_br = GRAS_A2D_SCISSOR_BR(
         A7XX, .x = pl.render_width - 1, .y = pl.render_height - 1);
 
     const auto gras_ras_msaa = GRAS_SC_RAS_MSAA_CNTL(A7XX, .samples = hw_samples);
@@ -1026,23 +1014,128 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     const auto sp_dither_sys = SP_DITHER_CNTL(A7XX, .dword = 0u);
     const auto cl_arr_sys = GRAS_CL_ARRAY_SIZE(A7XX, .dword = 0u);
 
-    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
-        {ccu_cache.reg, static_cast<uint32_t>(ccu_cache.value)},
-        {buf_cntl.reg, static_cast<uint32_t>(buf_cntl.value)},
-        {clear_tgt.reg, static_cast<uint32_t>(clear_tgt.value)},
-        {gras_bin_sys.reg, static_cast<uint32_t>(gras_bin_sys.value)},
-        {rb_cntl_sys.reg, static_cast<uint32_t>(rb_cntl_sys.value)},
-        {res_cntl3_sys.reg, static_cast<uint32_t>(res_cntl3_sys.value)},
-        {vfd_rm_sys.reg, static_cast<uint32_t>(vfd_rm_sys.value)},
+    // Emit window scissor, A2D scissor, window offsets, bin size, buffer/clear/CCU regs via PKT4
+    // BEFORE RM6_DIRECT_RENDER (exact Mesa Turnip tu6_sysmem_render_begin sequence).
+    const uint32_t win_sc[2] = {static_cast<uint32_t>(win_tl.value), static_cast<uint32_t>(win_br.value)};
+    st = writer.emit_pkt4(win_tl.reg, win_sc, 2);
+    if (st != NM_EMIT_OK) return st;
+    const uint32_t a2d_sc[2] = {static_cast<uint32_t>(a2d_tl.value), static_cast<uint32_t>(a2d_br.value)};
+    st = writer.emit_pkt4(a2d_tl.reg, a2d_sc, 2);
+    if (st != NM_EMIT_OK) return st;
+
+    const std::vector<std::pair<uint32_t, uint32_t>> wo_bunch = {
         {rb_wo_sys.reg, static_cast<uint32_t>(rb_wo_sys.value)},
         {rbr_wo_sys.reg, static_cast<uint32_t>(rbr_wo_sys.value)},
         {sp_wo_sys.reg, static_cast<uint32_t>(sp_wo_sys.value)},
         {tpl_wo_sys.reg, static_cast<uint32_t>(tpl_wo_sys.value)},
         {tpla_wo_sys.reg, static_cast<uint32_t>(tpla_wo_sys.value)},
-        {rb_render.reg, static_cast<uint32_t>(rb_render.value)},
-        {gras_sc.reg, static_cast<uint32_t>(gras_sc.value)},
-        {win_tl.reg, static_cast<uint32_t>(win_tl.value)},
-        {win_br.reg, static_cast<uint32_t>(win_br.value)},
+    };
+    st = writer.emit_context_reg_bunch(wo_bunch);
+    if (st != NM_EMIT_OK) return st;
+
+    st = writer.emit_reg32(gras_bin_sys);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(rb_cntl_sys);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(res_cntl3_sys);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(vfd_rm_sys);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(buf_cntl);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(clear_tgt);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(ccu_cache);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t m_direct = pack_marker(RM6_DIRECT_RENDER);
+    st = writer.emit_pkt7(CP_SET_MARKER, &m_direct, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t skip_ib2_off = 0u;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
+    if (st != NM_EMIT_OK) return st;
+    const uint32_t vis_override_on = 1u;
+    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override_on, 1);
+    if (st != NM_EMIT_OK) return st;
+    const uint32_t mode0 = 0u;
+    st = writer.emit_pkt7(CP_SET_MODE, &mode0, 1);
+    if (st != NM_EMIT_OK) return st;
+    const auto ev_lrz_q = CP_EVENT_WRITE7_0(
+        .event = LRZ_Q_CACHE_INVALIDATE, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+    const uint32_t w_lrz_q = static_cast<uint32_t>(ev_lrz_q.value);
+    st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_lrz_q, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    // Emit PKT4-only renderpass control registers via PKT4 (matching golden Turnip 100%).
+    const struct fd_reg_pair rp_pkt4[] = {
+        rb_render,
+        gras_sc,
+        rb_sfreq,
+        gras_sfreq,
+        rb_mrt_cntl,
+        rb_out_mask,
+        rb_z_plane,
+        gras_z_plane,
+    };
+    for (const auto &r : rp_pkt4) {
+        st = writer.emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // Program Depth/Stencil buffer via PKT4 (golden Turnip 280/280 PKT4, 0 CRB).
+    st = writer.emit_reg32(RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+    if (pl.has_depth_stencil) {
+        const auto &ds = pl.depth_stencil;
+        const auto dfmt = map_depth_format(ds.pixel_format);
+        const bool ubwc = ds_is_ubwc;
+        // A740 HW depth is always TILE6_3 (Mesa tu_cmd_buffer.cc:798, #228.2).
+        const auto dtile = TILE6_3;
+        const uint64_t pixel_va = ubwc ? (ds.va + ds_ubwc.pixel_offset) : ds.va;
+        const auto dinfo = RB_DEPTH_BUFFER_INFO(
+            A7XX, .depth_format = dfmt, .tilemode = dtile, .losslesscompen = ubwc);
+        const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = dfmt);
+        const auto dpitch = A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch = ds.stride_bytes);
+        const uint32_t darr = ubwc ? ds_ubwc.pixel_layer_size : ds_tiled.layer_size;
+        const auto dapitch = A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(.rb_depth_buffer_array_pitch = darr);
+        const auto dbase = pack_A6XX_RB_DEPTH_BUFFER_BASE({.qword = pixel_va});
+        const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = ubwc ? ds.va : 0u});
+        const auto dflag_pitch = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
+            .dword = ubwc ? ds_ubwc.flag_pitch_reg_val : 0u);
+        st = writer.emit_reg32(gras_dinfo);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t d_regs[5] = {
+            static_cast<uint32_t>(dinfo.value),
+            static_cast<uint32_t>(dpitch.value),
+            static_cast<uint32_t>(dapitch.value),
+            static_cast<uint32_t>(dbase.value & 0xFFFFFFFFu),
+            static_cast<uint32_t>((dbase.value >> 32) & 0xFFFFFFFFu),
+        };
+        st = writer.emit_pkt4(dinfo.reg, d_regs, 5);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t df_regs[3] = {
+            static_cast<uint32_t>(dflag_base.value & 0xFFFFFFFFu),
+            static_cast<uint32_t>((dflag_base.value >> 32) & 0xFFFFFFFFu),
+            static_cast<uint32_t>(dflag_pitch.value),
+        };
+        st = writer.emit_pkt4(dflag_base.reg, df_regs, 3);
+        if (st != NM_EMIT_OK) return st;
+    } else {
+        const auto dinfo = RB_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE, .tilemode = TILE6_LINEAR);
+        const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE);
+        const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = 0u});
+        st = writer.emit_reg32(dinfo);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(gras_dinfo);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t df_zero[3] = {0u, 0u, 0u};
+        st = writer.emit_pkt4(dflag_base.reg, df_zero, 3);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // Emit strictly CRB-proven renderpass MSAA/dither/MRT-buffer regs via CP_CONTEXT_REG_BUNCH.
+    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
         {gras_ras_msaa.reg, static_cast<uint32_t>(gras_ras_msaa.value)},
         {gras_dst_msaa.reg, static_cast<uint32_t>(gras_dst_msaa.value)},
         {rb_ras_msaa.reg, static_cast<uint32_t>(rb_ras_msaa.value)},
@@ -1052,12 +1145,6 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         {gras_spos.reg, static_cast<uint32_t>(gras_spos.value)},
         {rb_spos.reg, static_cast<uint32_t>(rb_spos.value)},
         {tpl_spos.reg, static_cast<uint32_t>(tpl_spos.value)},
-        {rb_sfreq.reg, static_cast<uint32_t>(rb_sfreq.value)},
-        {gras_sfreq.reg, static_cast<uint32_t>(gras_sfreq.value)},
-        {rb_mrt_cntl.reg, static_cast<uint32_t>(rb_mrt_cntl.value)},
-        {rb_out_mask.reg, static_cast<uint32_t>(rb_out_mask.value)},
-        {rb_z_plane.reg, static_cast<uint32_t>(rb_z_plane.value)},
-        {gras_z_plane.reg, static_cast<uint32_t>(gras_z_plane.value)},
         {rb_dither_sys.reg, static_cast<uint32_t>(rb_dither_sys.value)},
         {sp_dither_sys.reg, static_cast<uint32_t>(sp_dither_sys.value)},
         {cl_arr_sys.reg, static_cast<uint32_t>(cl_arr_sys.value)},
@@ -1124,52 +1211,13 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     const auto lrz_mrt0 = GRAS_LRZ_MRT_BUFFER_INFO_0(A7XX, .color_format = mrt0_hw_fmt);
     bunch.push_back({lrz_mrt0.reg, static_cast<uint32_t>(lrz_mrt0.value)});
 
-    // Program Depth/Stencil buffer (or explicitly disable DEPTH6_NONE & zero UBWC depth flags, #225.2).
-    const auto st_info_off = RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u);
-    bunch.push_back({st_info_off.reg, static_cast<uint32_t>(st_info_off.value)});
-    if (pl.has_depth_stencil) {
-        const auto &ds = pl.depth_stencil;
-        const auto dfmt = map_depth_format(ds.pixel_format);
-        const bool ubwc = ds_is_ubwc;
-        // A740 HW depth is always TILE6_3 (Mesa tu_cmd_buffer.cc:798, #228.2).
-        const auto dtile = TILE6_3;
-        const uint64_t pixel_va = ubwc ? (ds.va + ds_ubwc.pixel_offset) : ds.va;
-        const auto dinfo = RB_DEPTH_BUFFER_INFO(
-            A7XX, .depth_format = dfmt, .tilemode = dtile, .losslesscompen = ubwc);
-        const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = dfmt);
-        const auto dpitch = A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch = ds.stride_bytes);
-        const uint32_t darr = ubwc ? ds_ubwc.pixel_layer_size : ds_tiled.layer_size;
-        const auto dapitch = A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(.rb_depth_buffer_array_pitch = darr);
-        const auto dbase = pack_A6XX_RB_DEPTH_BUFFER_BASE({.qword = pixel_va});
-        const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = ubwc ? ds.va : 0u});
-        const auto dflag_pitch = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
-            .dword = ubwc ? ds_ubwc.flag_pitch_reg_val : 0u);
-        bunch.push_back({dinfo.reg, static_cast<uint32_t>(dinfo.value)});
-        bunch.push_back({gras_dinfo.reg, static_cast<uint32_t>(gras_dinfo.value)});
-        bunch.push_back({dpitch.reg, static_cast<uint32_t>(dpitch.value)});
-        bunch.push_back({dapitch.reg, static_cast<uint32_t>(dapitch.value)});
-        bunch.push_back({dbase.reg, static_cast<uint32_t>(dbase.value & 0xFFFFFFFFu)});
-        bunch.push_back({dbase.reg + 1, static_cast<uint32_t>((dbase.value >> 32) & 0xFFFFFFFFu)});
-        bunch.push_back({dflag_base.reg, static_cast<uint32_t>(dflag_base.value & 0xFFFFFFFFu)});
-        bunch.push_back({dflag_base.reg + 1, static_cast<uint32_t>((dflag_base.value >> 32) & 0xFFFFFFFFu)});
-        bunch.push_back({dflag_pitch.reg, static_cast<uint32_t>(dflag_pitch.value)});
-    } else {
-        const auto dinfo = RB_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE, .tilemode = TILE6_LINEAR);
-        const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE);
-        const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = 0u});
-        const auto dflag_pitch = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(.dword = 0u);
-        bunch.push_back({dinfo.reg, static_cast<uint32_t>(dinfo.value)});
-        bunch.push_back({gras_dinfo.reg, static_cast<uint32_t>(gras_dinfo.value)});
-        bunch.push_back({dflag_base.reg, 0u});
-        bunch.push_back({dflag_base.reg + 1, 0u});
-        bunch.push_back({dflag_pitch.reg, 0u});
-    }
-
     return writer.emit_context_reg_bunch(bunch);
 }
 
 NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {
-    // Clean color & depth CCU + invalidate caches + wait idle (golden sub1:3344-3353).
+    // Clean color & depth CCU + invalidate caches + wait idle (golden sub1:3344-3353,
+    // Mesa tu6_sysmem_render_end + tu_cmd_render_sysmem tu_cmd_buffer.cc:3351,4069).
+    // NEVER emit RM6_BIN_END_OF_DRAWS on Sysmem (HW-binning GMEM only)!
     const auto ev_ccu_c = CP_EVENT_WRITE7_0(
         .event = CCU_CLEAN_COLOR, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
     const uint32_t w_c = static_cast<uint32_t>(ev_ccu_c.value);
@@ -1185,8 +1233,16 @@ NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {
     st = writer.emit_a740_barrier(false, true, false);
     if (st != NM_EMIT_OK) return st;
 
-    const uint32_t marker = pack_marker(RM6_BIN_END_OF_DRAWS);
-    return writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
+    const uint32_t skip_ib2_off = 0u;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t dis_ds[3] = {
+        static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
+        0u,
+        0u,
+    };
+    return writer.emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3);
 }
 
 // Phase 3 Layer 5: Sysmem A2D hardware MSAA 2x/4x -> 1x resolve (Mesa tu_clear_blit.cc:4110
@@ -1530,8 +1586,13 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         ((pl.fs_flags & (1u << 1)) != 0 || pl.fs_full_regs <= 24u) ? THREAD128 : THREAD64;
 
     const auto sp_mode = A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL);
+    // Match Mesa Turnip tu_pipeline.cc:1370 (0x0000009f): NEVER set gfx_bindless=0xff inside
+    // pipeline CRB (bindless invalidation uses standalone PKT4 when SP_GFX_BINDLESS_BASE changes).
     const auto sp_upd = SP_UPDATE_CNTL(
-        A7XX, .vs_state = true, .fs_state = true, .gfx_uav = true, .gfx_bindless = 0xFFu);
+        A7XX,
+        .vs_state = true, .hs_state = true, .ds_state = true, .gs_state = true,
+        .fs_state = true, .gfx_uav = true,
+    );
 
     // ---- Vertex Shader (SP_VS_*) ----
     const auto vs_cntl0 = A6XX_SP_VS_CNTL_0(
@@ -1806,30 +1867,51 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .sample_mask = 0xFFFFu,
     );
 
-    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
+    const auto hs_ccfg = SP_HS_CONST_CONFIG(A7XX, .dword = 0u);
+    const auto ds_ccfg = SP_DS_CONST_CONFIG(A7XX, .dword = 0u);
+    const auto gs_ccfg = SP_GS_CONST_CONFIG(A7XX, .dword = 0u);
+    const auto vs_vgs = SP_VS_VGS_CNTL(A7XX, .dword = 0u);
+    const auto ps_vgs = SP_PS_VGS_CNTL(A7XX, .dword = 0u);
+
+    // 1. CRB #1: Exact Mesa Turnip tu6_emit_program_config (tu_pipeline.cc:1370-1383):
+    //    SP_MODE_CNTL -> SP_UPDATE_CNTL(0x9f, gfx_bindless=0) -> CONST_CONFIGs -> CONFIGs.
+    const std::vector<std::pair<uint32_t, uint32_t>> prog_cfg_crb = {
         {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
         {sp_upd.reg, static_cast<uint32_t>(sp_upd.value)},
-        {vs_cntl0.reg, static_cast<uint32_t>(vs_cntl0.value)},
-        {vs_cfg.reg, static_cast<uint32_t>(vs_cfg.value)},
         {vs_ccfg.reg, static_cast<uint32_t>(vs_ccfg.value)},
+        {hs_ccfg.reg, static_cast<uint32_t>(hs_ccfg.value)},
+        {ds_ccfg.reg, static_cast<uint32_t>(ds_ccfg.value)},
+        {gs_ccfg.reg, static_cast<uint32_t>(gs_ccfg.value)},
+        {ps_ccfg.reg, static_cast<uint32_t>(ps_ccfg.value)},
+        {vs_cfg.reg, static_cast<uint32_t>(vs_cfg.value)},
+        {hs_cfg.reg, static_cast<uint32_t>(hs_cfg.value)},
+        {ds_cfg.reg, static_cast<uint32_t>(ds_cfg.value)},
+        {gs_cfg.reg, static_cast<uint32_t>(gs_cfg.value)},
+        {ps_cfg.reg, static_cast<uint32_t>(ps_cfg.value)},
+    };
+    NmEmitStatus st = writer.emit_context_reg_bunch(prog_cfg_crb);
+    if (st != NM_EMIT_OK) return st;
+
+    // 2. CRB #2: Exact Mesa Turnip tu6_emit_xs (VS) (tu_shader.cc:1899-1916).
+    const std::vector<std::pair<uint32_t, uint32_t>> xs_vs_crb = {
+        {vs_cntl0.reg, static_cast<uint32_t>(vs_cntl0.value)},
         {vs_isz.reg, static_cast<uint32_t>(vs_isz.value)},
         {vs_pc.reg, static_cast<uint32_t>(vs_pc.value)},
         {vs_base.reg, static_cast<uint32_t>(vs_base.value & 0xFFFFFFFFu)},
         {vs_base.reg + 1, static_cast<uint32_t>((vs_base.value >> 32) & 0xFFFFFFFFu)},
-        {vs_out_cntl.reg, static_cast<uint32_t>(vs_out_cntl.value)},
         {vs_pvt_param.reg, static_cast<uint32_t>(vs_pvt_param.value)},
         {vs_pvt_base.reg, static_cast<uint32_t>(vs_pvt_base.value & 0xFFFFFFFFu)},
         {vs_pvt_base.reg + 1, static_cast<uint32_t>((vs_pvt_base.value >> 32) & 0xFFFFFFFFu)},
         {vs_pvt_size.reg, static_cast<uint32_t>(vs_pvt_size.value)},
         {vs_pvt_off.reg, static_cast<uint32_t>(vs_pvt_off.value)},
-        {hs_cfg.reg, static_cast<uint32_t>(hs_cfg.value)},
-        {ds_cfg.reg, static_cast<uint32_t>(ds_cfg.value)},
-        {gs_cfg.reg, static_cast<uint32_t>(gs_cfg.value)},
+        {vs_vgs.reg, static_cast<uint32_t>(vs_vgs.value)},
+    };
+    st = writer.emit_context_reg_bunch(xs_vs_crb);
+    if (st != NM_EMIT_OK) return st;
+
+    // 3. CRB #3: Exact Mesa Turnip tu6_emit_xs (FS) (tu_shader.cc:1899-1916).
+    const std::vector<std::pair<uint32_t, uint32_t>> xs_ps_crb = {
         {ps_cntl0.reg, static_cast<uint32_t>(ps_cntl0.value)},
-        {ps_cntl1.reg, static_cast<uint32_t>(ps_cntl1.value)},
-        {ps_wave.reg, static_cast<uint32_t>(ps_wave.value)},
-        {ps_cfg.reg, static_cast<uint32_t>(ps_cfg.value)},
-        {ps_ccfg.reg, static_cast<uint32_t>(ps_ccfg.value)},
         {ps_isz.reg, static_cast<uint32_t>(ps_isz.value)},
         {ps_pc.reg, static_cast<uint32_t>(ps_pc.value)},
         {ps_base.reg, static_cast<uint32_t>(ps_base.value & 0xFFFFFFFFu)},
@@ -1839,58 +1921,54 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         {ps_pvt_base.reg + 1, static_cast<uint32_t>((ps_pvt_base.value >> 32) & 0xFFFFFFFFu)},
         {ps_pvt_size.reg, static_cast<uint32_t>(ps_pvt_size.value)},
         {ps_pvt_off.reg, static_cast<uint32_t>(ps_pvt_off.value)},
-        {sp_blend.reg, static_cast<uint32_t>(sp_blend.value)},
-        {sp_srgb.reg, static_cast<uint32_t>(sp_srgb.value)},
-        {rb_srgb.reg, static_cast<uint32_t>(rb_srgb.value)},
-        {sp_ps_mrt_cntl.reg, static_cast<uint32_t>(sp_ps_mrt_cntl.value)},
-        {sp_ps_out_mask.reg, static_cast<uint32_t>(sp_ps_out_mask.value)},
-        {sp_ps_out_cntl.reg, static_cast<uint32_t>(sp_ps_out_cntl.value)},
-        {rb_ps_out_cntl.reg, static_cast<uint32_t>(rb_ps_out_cntl.value)},
-        {sp_init_tex.reg, static_cast<uint32_t>(sp_init_tex.value)},
-        {sp_lb_limit.reg, static_cast<uint32_t>(sp_lb_limit.value)},
-        {prog0.reg, static_cast<uint32_t>(prog0.value)},
-        {prog1.reg, static_cast<uint32_t>(prog1.value)},
-        {prog2.reg, static_cast<uint32_t>(prog2.value)},
-        {prog3.reg, static_cast<uint32_t>(prog3.value)},
+        {ps_vgs.reg, static_cast<uint32_t>(ps_vgs.value)},
+    };
+    st = writer.emit_context_reg_bunch(xs_ps_crb);
+    if (st != NM_EMIT_OK) return st;
+
+    // 4. CRB #4: Strictly CRB-proven VS/VPC linkage, sRGB twins, and SP_PS_MRT_REG[0..7]
+    //    (100% CRB in golden A740 Turnip captures).
+    std::vector<std::pair<uint32_t, uint32_t>> vpc_crb = {
+        {vs_out_cntl.reg, static_cast<uint32_t>(vs_out_cntl.value)},
         {vpc_vs.reg, static_cast<uint32_t>(vpc_vs.value)},
-        {vpc_ps.reg, static_cast<uint32_t>(vpc_ps.value)},
         {vpc_clip.reg, static_cast<uint32_t>(vpc_clip.value)},
         {vpc_clip2.reg, static_cast<uint32_t>(vpc_clip2.value)},
         {vpc_siv.reg, static_cast<uint32_t>(vpc_siv.value)},
         {vpc_siv2.reg, static_cast<uint32_t>(vpc_siv2.value)},
-        {vpc_rast.reg, static_cast<uint32_t>(vpc_rast.value)},
-        {vpc_ps_rast.reg, static_cast<uint32_t>(vpc_ps_rast.value)},
-        {vpc_stereo.reg, static_cast<uint32_t>(vpc_stereo.value)},
-        {vpc_so.reg, static_cast<uint32_t>(vpc_so.value)},
         {pc_vs.reg, static_cast<uint32_t>(pc_vs.value)},
-        {pc_rast.reg, static_cast<uint32_t>(pc_rast.value)},
-        {pc_stereo.reg, static_cast<uint32_t>(pc_stereo.value)},
-        {vfd0.reg, static_cast<uint32_t>(vfd0.value)},
-        {vfd1.reg, static_cast<uint32_t>(vfd1.value)},
-        {vfd2.reg, static_cast<uint32_t>(vfd2.value)},
-        {vfd3.reg, static_cast<uint32_t>(vfd3.value)},
-        {vfd4.reg, static_cast<uint32_t>(vfd4.value)},
-        {vfd5.reg, static_cast<uint32_t>(vfd5.value)},
-        {vfd6.reg, static_cast<uint32_t>(vfd6.value)},
-        {vfd_stereo.reg, static_cast<uint32_t>(vfd_stereo.value)},
-        {gras_su.reg, static_cast<uint32_t>(gras_su.value)},
-        {gras_pt_mm.reg, static_cast<uint32_t>(gras_pt_mm.value)},
-        {gras_pt_sz.reg, static_cast<uint32_t>(gras_pt_sz.value)},
-        {gras_lrz.reg, static_cast<uint32_t>(gras_lrz.value)},
-        {rb_lrz.reg, static_cast<uint32_t>(rb_lrz.value)},
-        {gras_cl.reg, static_cast<uint32_t>(gras_cl.value)},
-        {gras_interp.reg, static_cast<uint32_t>(gras_interp.value)},
-        {rb_interp.reg, static_cast<uint32_t>(rb_interp.value)},
-        {rb_ps_in.reg, static_cast<uint32_t>(rb_ps_in.value)},
-        {rb_ps_sf.reg, static_cast<uint32_t>(rb_ps_sf.value)},
-        {gras_lrz_ps_in.reg, static_cast<uint32_t>(gras_lrz_ps_in.value)},
-        {gras_lrz_ps_sf.reg, static_cast<uint32_t>(gras_lrz_ps_sf.value)},
-        {rb_blend.reg, static_cast<uint32_t>(rb_blend.value)},
+        {sp_srgb.reg, static_cast<uint32_t>(sp_srgb.value)},
+        {rb_srgb.reg, static_cast<uint32_t>(rb_srgb.value)},
     };
-
-    // Program SP_PS_MRT_REG(0..7), SP_PS_OUTPUT_REG(0..7), RB_MRT_CONTROL(0..7), RB_MRT_BLEND_CONTROL(0..7).
-    // Always emit all 8 MRT slots (even on depth-only or single-MRT PSOs) so switching from Multi-MRT
-    // to a 1-MRT or depth-only PSO never leaks stale MRT1..7 state (#237.2).
+    // Full VS -> VPC linkage (tu_pipeline.cc:910-935, P0-1): emit up to 16 SP_VS_OUTPUT_REG & 8 SP_VS_VPC_DEST_REG
+    // so pipelines with >8 VS outputs never truncate trailing outputs (such as [[position]]).
+    if (link_ext) {
+        const uint32_t eff_vs_out_cnt = pl.vs_out_count ? pl.vs_out_count : 1u;
+        const uint32_t sp_out_cnt = link_ext->sp_out_reg_count
+            ? link_ext->sp_out_reg_count
+            : ((eff_vs_out_cnt + 1u) / 2u);
+        const uint32_t sp_vpc_cnt = link_ext->sp_vpc_dst_count
+            ? link_ext->sp_vpc_dst_count
+            : ((eff_vs_out_cnt + 3u) / 4u);
+        for (uint32_t i = 0; i < sp_out_cnt; ++i) {
+            const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = link_ext->vs_out_reg[i]);
+            vpc_crb.push_back({out_r.reg, static_cast<uint32_t>(out_r.value)});
+        }
+        for (uint32_t i = 0; i < sp_vpc_cnt; ++i) {
+            const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = link_ext->vs_vpc_dst[i]);
+            vpc_crb.push_back({dst_r.reg, static_cast<uint32_t>(dst_r.value)});
+        }
+    } else {
+        for (uint32_t i = 0; i < 4u; ++i) {
+            if (pl.vs_out_reg[i] != 0 || i == 0) {
+                const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = pl.vs_out_reg[i]);
+                vpc_crb.push_back({out_r.reg, static_cast<uint32_t>(out_r.value)});
+            }
+            if (pl.vs_vpc_dst[i] != 0 || i == 0) {
+                const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = pl.vs_vpc_dst[i]);
+                vpc_crb.push_back({dst_r.reg, static_cast<uint32_t>(dst_r.value)});
+            }
+        }
+    }
     for (uint32_t i = 0; i < 8u; ++i) {
         // Mesa fd6_view.cc:555-558 & tu_clear_blit.cc:2063-2066 (#240.1):
         // SP_PS_MRT_REG must set .color_sint / .color_uint on pure integer MRTs.
@@ -1900,12 +1978,91 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
             .color_sint = mrt_active[i] && is_pure_sint_format(mrts[i].pixel_format),
             .color_uint = mrt_active[i] && is_pure_uint_format(mrts[i].pixel_format),
         );
+        vpc_crb.push_back({sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)});
+    }
+    st = writer.emit_context_reg_bunch(vpc_crb);
+    if (st != NM_EMIT_OK) return st;
+
+    // 5. PKT4: All remaining pipeline registers (100% PKT4 in golden A740 Turnip captures).
+    const struct fd_reg_pair pipe_pkt4[] = {
+        ps_cntl1,
+        ps_wave,
+        sp_blend,
+        sp_ps_mrt_cntl,
+        sp_ps_out_mask,
+        sp_ps_out_cntl,
+        rb_ps_out_cntl,
+        sp_init_tex,
+        sp_lb_limit,
+        vpc_ps,
+        vpc_rast,
+        vpc_ps_rast,
+        vpc_stereo,
+        vpc_so,
+        pc_rast,
+        pc_stereo,
+        vfd_stereo,
+        gras_su,
+        gras_pt_mm,
+        gras_pt_sz,
+        gras_lrz,
+        rb_lrz,
+        gras_cl,
+        gras_interp,
+        rb_interp,
+        rb_ps_in,
+        rb_ps_sf,
+        gras_lrz_ps_in,
+        gras_lrz_ps_sf,
+        rb_blend,
+    };
+    for (const auto &r : pipe_pkt4) {
+        st = writer.emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // Contiguous PKT4: SP_REG_PROG_ID_0..3 (0xa9c8..0xa9cb)
+    const uint32_t prog_ids[4] = {
+        static_cast<uint32_t>(prog0.value),
+        static_cast<uint32_t>(prog1.value),
+        static_cast<uint32_t>(prog2.value),
+        static_cast<uint32_t>(prog3.value),
+    };
+    st = writer.emit_pkt4(prog0.reg, prog_ids, 4);
+    if (st != NM_EMIT_OK) return st;
+
+    // Contiguous PKT4: VFD_CNTL_0..6 (0xa000..0xa006)
+    const uint32_t vfd_cntls[7] = {
+        static_cast<uint32_t>(vfd0.value),
+        static_cast<uint32_t>(vfd1.value),
+        static_cast<uint32_t>(vfd2.value),
+        static_cast<uint32_t>(vfd3.value),
+        static_cast<uint32_t>(vfd4.value),
+        static_cast<uint32_t>(vfd5.value),
+        static_cast<uint32_t>(vfd6.value),
+    };
+    st = writer.emit_pkt4(vfd0.reg, vfd_cntls, 7);
+    if (st != NM_EMIT_OK) return st;
+
+    // Contiguous PKT4: SP_PS_OUTPUT_REG(0..7) (0xa98e..0xa995) + per-MRT RB_MRT_CONTROL/BLEND_CONTROL.
+    // Always emit all 8 MRT slots (even on depth-only or single-MRT PSOs) so switching from Multi-MRT
+    // to a 1-MRT or depth-only PSO never leaks stale MRT1..7 state (#237.2).
+    uint32_t sp_out_vals[8]{};
+    uint32_t sp_out0_reg = 0u;
+    for (uint32_t i = 0; i < 8u; ++i) {
         const bool sp_out_active = sp_rt_active(i);
         const auto sp_out = A6XX_SP_PS_OUTPUT_REG(
             i,
             .regid = sp_out_active ? mrts[i].ps_output_regid : 0xFCu,
             .half_precision = sp_out_active && (mrts[i].ps_output_half != 0u),
         );
+        if (i == 0u) sp_out0_reg = sp_out.reg;
+        sp_out_vals[i] = static_cast<uint32_t>(sp_out.value);
+    }
+    st = writer.emit_pkt4(sp_out0_reg, sp_out_vals, 8);
+    if (st != NM_EMIT_OK) return st;
+
+    for (uint32_t i = 0; i < 8u; ++i) {
         const bool bl = mrt_active[i] && (mrts[i].blend_enable != 0u);
         const auto rb_cntl = A6XX_RB_MRT_CONTROL(
             i,
@@ -1914,25 +2071,31 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
             .rop_code = ROP_COPY,
             .component_enable = mrt_active[i] ? (mrts[i].color_write_mask & 0xFu) : 0u,
         );
-        const auto rb_bl = A6XX_RB_MRT_BLEND_CONTROL(
-            i,
-            .rgb_src_factor = map_blend_factor(mrts[i].src_rgb_factor),
-            .rgb_blend_opcode = map_blend_op(mrts[i].rgb_blend_op),
-            .rgb_dest_factor = map_blend_factor(mrts[i].dst_rgb_factor),
-            .alpha_src_factor = map_blend_factor(mrts[i].src_alpha_factor),
-            .alpha_blend_opcode = map_blend_op(mrts[i].alpha_blend_op),
-            .alpha_dest_factor = map_blend_factor(mrts[i].dst_alpha_factor),
-        );
-        bunch.push_back({sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)});
-        bunch.push_back({sp_out.reg, static_cast<uint32_t>(sp_out.value)});
-        bunch.push_back({rb_cntl.reg, static_cast<uint32_t>(rb_cntl.value)});
         if (bl) {
-            bunch.push_back({rb_bl.reg, static_cast<uint32_t>(rb_bl.value)});
+            const auto rb_bl = A6XX_RB_MRT_BLEND_CONTROL(
+                i,
+                .rgb_src_factor = map_blend_factor(mrts[i].src_rgb_factor),
+                .rgb_blend_opcode = map_blend_op(mrts[i].rgb_blend_op),
+                .rgb_dest_factor = map_blend_factor(mrts[i].dst_rgb_factor),
+                .alpha_src_factor = map_blend_factor(mrts[i].src_alpha_factor),
+                .alpha_blend_opcode = map_blend_op(mrts[i].alpha_blend_op),
+                .alpha_dest_factor = map_blend_factor(mrts[i].dst_alpha_factor),
+            );
+            const uint32_t pair[2] = {
+                static_cast<uint32_t>(rb_cntl.value),
+                static_cast<uint32_t>(rb_bl.value),
+            };
+            st = writer.emit_pkt4(rb_cntl.reg, pair, 2);
+        } else {
+            st = writer.emit_reg32(rb_cntl);
         }
+        if (st != NM_EMIT_OK) return st;
     }
 
-    // Match golden 07_api_boundary__pid2909__sub1.txt:3154-3157 & tu_shader.cc:2491-2505 (#203.3, P0-1):
-    // Use exact inverted FS varmask when supplied in link_ext; otherwise disable >= pl.num_nonpos_var.
+    // Contiguous PKT4: VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(0..3) (0x9212..0x9215).
+    // Match golden 07_api_boundary__pid2909__sub1.txt:3154-3157 & tu_shader.cc:2491-2505 (#203.3, P0-1).
+    uint32_t lm_vals[4]{};
+    uint32_t lm0_reg = 0u;
     for (uint32_t i = 0; i < 4u; ++i) {
         uint32_t disable_mask = 0xFFFFFFFFu;
         if (link_ext && (link_ext->flags & NM_LINK_FLAG_HAS_VARMASK) != 0u) {
@@ -1947,49 +2110,32 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
             disable_mask = ~enable_mask;
         }
         const auto lm_dis = VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(A7XX, i, .dword = disable_mask);
-        bunch.push_back({lm_dis.reg, static_cast<uint32_t>(lm_dis.value)});
+        if (i == 0u) lm0_reg = lm_dis.reg;
+        lm_vals[i] = static_cast<uint32_t>(lm_dis.value);
     }
+    st = writer.emit_pkt4(lm0_reg, lm_vals, 4);
+    if (st != NM_EMIT_OK) return st;
 
-    // Full VS -> VPC linkage (tu_pipeline.cc:910-935, P0-1): emit up to 16 SP_VS_OUTPUT_REG & 8 SP_VS_VPC_DEST_REG
-    // so pipelines with >8 VS outputs never truncate trailing outputs (such as [[position]]).
-    if (link_ext) {
-        const uint32_t eff_vs_out_cnt = pl.vs_out_count ? pl.vs_out_count : 1u;
-        const uint32_t sp_out_cnt = link_ext->sp_out_reg_count
-            ? link_ext->sp_out_reg_count
-            : ((eff_vs_out_cnt + 1u) / 2u);
-        const uint32_t sp_vpc_cnt = link_ext->sp_vpc_dst_count
-            ? link_ext->sp_vpc_dst_count
-            : ((eff_vs_out_cnt + 3u) / 4u);
-        for (uint32_t i = 0; i < sp_out_cnt; ++i) {
-            const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = link_ext->vs_out_reg[i]);
-            bunch.push_back({out_r.reg, static_cast<uint32_t>(out_r.value)});
-        }
-        for (uint32_t i = 0; i < sp_vpc_cnt; ++i) {
-            const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = link_ext->vs_vpc_dst[i]);
-            bunch.push_back({dst_r.reg, static_cast<uint32_t>(dst_r.value)});
-        }
-    } else {
-        for (uint32_t i = 0; i < 4u; ++i) {
-            if (pl.vs_out_reg[i] != 0 || i == 0) {
-                const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = pl.vs_out_reg[i]);
-                bunch.push_back({out_r.reg, static_cast<uint32_t>(out_r.value)});
-            }
-            if (pl.vs_vpc_dst[i] != 0 || i == 0) {
-                const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = pl.vs_vpc_dst[i]);
-                bunch.push_back({dst_r.reg, static_cast<uint32_t>(dst_r.value)});
-            }
-        }
-    }
-
+    // Contiguous PKT4: VPC_VARYING_INTERP_MODE[0..7] (0x9200..0x9207) & REPLACE_MODE[0..7] (0x9208..0x920f).
+    uint32_t interp_vals[8]{};
+    uint32_t repl_vals[8]{};
+    uint32_t interp0_reg = 0u;
+    uint32_t repl0_reg = 0u;
     for (uint32_t i = 0; i < 8u; ++i) {
         const auto interp = VPC_VARYING_INTERP_MODE_MODE(
             A7XX, i, .dword = link_ext ? link_ext->vpc_interp_mode[i] : 0u);
         const auto repl = VPC_VARYING_REPLACE_MODE_MODE(
             A7XX, i, .dword = link_ext ? link_ext->vpc_ps_repl_mode[i] : 0u);
-        bunch.push_back({interp.reg, static_cast<uint32_t>(interp.value)});
-        bunch.push_back({repl.reg, static_cast<uint32_t>(repl.value)});
+        if (i == 0u) {
+            interp0_reg = interp.reg;
+            repl0_reg = repl.reg;
+        }
+        interp_vals[i] = static_cast<uint32_t>(interp.value);
+        repl_vals[i] = static_cast<uint32_t>(repl.value);
     }
-    return writer.emit_context_reg_bunch(bunch);
+    st = writer.emit_pkt4(interp0_reg, interp_vals, 8);
+    if (st != NM_EMIT_OK) return st;
+    return writer.emit_pkt4(repl0_reg, repl_vals, 8);
 }
 
 // Phase 3 Layer 5: Multi-Viewport + Multi-Scissor (1..16) matching golden silicon capture

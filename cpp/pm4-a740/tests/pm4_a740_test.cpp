@@ -4860,9 +4860,16 @@ void test_stage_b_run3_blend_and_vertex_formats() {
     bool saw_rb_mrt0_blend = false;
     bool saw_bgra_wxyz_vfd = false;
     bool saw_stride0_vfd = false;
-    for (uint32_t i = 0; i + 1 < res.word_count; ++i) {
-        const uint32_t reg = res.words[i];
-        const uint32_t val = res.words[i + 1];
+    bool saw_sysmem_ccu_cache = false;
+    const uint32_t expected_sysmem_ccu = static_cast<uint32_t>(RB_CCU_CACHE_CNTL(
+        A7XX, .depth_offset_hi = 0, .color_offset_hi = 0,
+        .depth_cache_size = CCU_CACHE_SIZE_FULL, .depth_offset = 0,
+        .color_cache_size = CCU_CACHE_SIZE_FULL, .color_offset = 0x180000u).value);
+    for (const auto &[reg, val] : extract_reg_writes(res.words, res.word_count)) {
+        if (reg == REG_A7XX_RB_CCU_CACHE_CNTL) {
+            assert(val == expected_sysmem_ccu);
+            saw_sysmem_ccu_cache = true;
+        }
         if (reg == 0xA989u && (val & 0x200u)) saw_sp_blend_dual = true;            // SP_BLEND_CNTL.DUAL_COLOR_IN_ENABLE
         if (reg == 0x8865u && (val & 0x200u)) saw_rb_blend_dual = true;            // RB_BLEND_CNTL.DUAL_COLOR_IN_ENABLE
         if (reg == 0xA98Cu && (val & 0x1u)) saw_sp_out_cntl_dual = true;           // SP_PS_OUTPUT_CNTL.DUAL_COLOR_IN_ENABLE
@@ -4892,6 +4899,7 @@ void test_stage_b_run3_blend_and_vertex_formats() {
     assert(saw_rb_mrt0_blend);
     assert(saw_bgra_wxyz_vfd);
     assert(saw_stride0_vfd);
+    assert(saw_sysmem_ccu_cache);
     nm_pm4_a740_result_free(&res);
 }
 
@@ -5028,8 +5036,15 @@ void test_stage_b_run4_br_bv_init_and_bgr10a2() {
 
     uint32_t thread_ctrl_count = 0;
     bool saw_pc_mode_cntl = false;
-    bool saw_vfd_mode_cntl = false;
-    bool saw_rb_ps_out_cntl = false;
+    bool saw_vfd_cntl_0 = false;
+    bool saw_rb_depth_info = false;
+    bool saw_sp_upd_crb = false;
+    bool saw_gmem_ccu_cache = false;
+    bool saw_sysmem_ccu_restore = false;
+    const uint32_t expected_sysmem_ccu = static_cast<uint32_t>(RB_CCU_CACHE_CNTL(
+        A7XX, .depth_offset_hi = 0, .color_offset_hi = 0,
+        .depth_cache_size = CCU_CACHE_SIZE_FULL, .depth_offset = 0,
+        .color_cache_size = CCU_CACHE_SIZE_FULL, .color_offset = 0x180000u).value);
     for (uint32_t i = 0; i < res.word_count; ) {
         const uint32_t h = res.words[i];
         const uint32_t ty = h >> 28;
@@ -5040,8 +5055,13 @@ void test_stage_b_run4_br_bv_init_and_bgr10a2() {
             if (op == CP_CONTEXT_REG_BUNCH) {
                 for (uint32_t j = 0; j + 1 < cnt; j += 2) {
                     const uint32_t reg = res.words[i + 1 + j];
-                    if (reg == 0xA000u) saw_vfd_mode_cntl = true;
-                    if (reg == 0x8872u) saw_rb_ps_out_cntl = true;
+                    const uint32_t val = res.words[i + 2 + j];
+                    if (reg == 0x8872u) saw_rb_depth_info = true;
+                    if (reg == 0xAB1Fu) {
+                        // SP_UPDATE_CNTL inside pipeline CRB MUST equal Mesa 0x0000009f (gfx_bindless == 0)!
+                        assert(val == 0x0000009Fu);
+                        saw_sp_upd_crb = true;
+                    }
                 }
             }
             i += 1u + cnt;
@@ -5049,7 +5069,18 @@ void test_stage_b_run4_br_bv_init_and_bgr10a2() {
             const uint32_t cnt = h & 0x7Fu;
             const uint32_t base = (h >> 8) & 0x3FFFFu;
             for (uint32_t j = 0; j < cnt; ++j) {
-                if (base + j == 0x9E72u) saw_pc_mode_cntl = true;
+                const uint32_t reg = base + j;
+                const uint32_t val = res.words[i + 1u + j];
+                if (reg == 0x9E72u) saw_pc_mode_cntl = true;
+                if (reg == 0xA000u) saw_vfd_cntl_0 = true;
+                if (reg == 0x8872u) saw_rb_depth_info = true;
+                if (reg == REG_A7XX_RB_CCU_CACHE_CNTL) {
+                    if (val == expected_sysmem_ccu) {
+                        saw_sysmem_ccu_restore = true;
+                    } else {
+                        saw_gmem_ccu_cache = true;
+                    }
+                }
             }
             i += 1u + cnt;
         } else {
@@ -5058,8 +5089,11 @@ void test_stage_b_run4_br_bv_init_and_bgr10a2() {
     }
     assert(thread_ctrl_count == 1u);
     assert(saw_pc_mode_cntl);
-    assert(saw_vfd_mode_cntl);
-    assert(saw_rb_ps_out_cntl);
+    assert(saw_vfd_cntl_0);
+    assert(saw_rb_depth_info);
+    assert(saw_sp_upd_crb);
+    assert(saw_gmem_ccu_cache);
+    assert(saw_sysmem_ccu_restore);
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
     nm_pm4_a740_result_free(&res);
 

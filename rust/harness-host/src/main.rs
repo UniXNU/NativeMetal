@@ -5,21 +5,23 @@ use std::path::Path;
 use std::time::Duration;
 
 use harness_host::{
-    audit_tier2_rd_manifest, normalize_tier3_metal_trace, run_rpc_bisect_gmem, run_rpc_smoke_3d,
-    verify_fault_isolation_and_recovery, verify_tier1_golden_pixels, NmrpClient,
+    audit_tier2_rd_manifest, normalize_tier3_metal_trace, run_rpc_bisect_gmem,
+    run_rpc_bisect_sysmem, run_rpc_smoke_3d, verify_fault_isolation_and_recovery,
+    verify_tier1_golden_pixels, NmrpClient,
 };
 
 fn usage() {
     eprintln!(
         "Usage: nm-harness <command>\n\
          Commands:\n\
-         \x20 --tier1 <dir>                 Verify 7 Tier-1 ShengApiBoundary golden .raw SHA-256s\n\
-         \x20 --tier2 <manifest.json>       Audit Tier-2 170-.rd 4-flag manifest (Contract 7)\n\
-         \x20 --tier3 <trace.jsonl>         Stream-normalize Tier-3 metal_trace.jsonl\n\
-         \x20 --rpc-hello <host:port>       Query tablet pm4-runner HELLO + counters\n\
-         \x20 --rpc-recovery <host:port>    Run Contract 5 fault isolation & reset recovery check\n\
-         \x20 --rpc-smoke-3d <host:port>    Run live Adreno 740 3D Sysmem + GMEM + 3K-dw multi-draw proof\n\
-         \x20 --rpc-bisect-gmem <host:port> Run 3 isolated 256x256 GMEM probes (clear/draw/store)"
+         \x20 --tier1 <dir>                   Verify 7 Tier-1 ShengApiBoundary golden .raw SHA-256s\n\
+         \x20 --tier2 <manifest.json>         Audit Tier-2 170-.rd 4-flag manifest (Contract 7)\n\
+         \x20 --tier3 <trace.jsonl>           Stream-normalize Tier-3 metal_trace.jsonl\n\
+         \x20 --rpc-hello <host:port>         Query tablet pm4-runner HELLO + counters\n\
+         \x20 --rpc-recovery <host:port>      Run Contract 5 fault isolation & reset recovery check\n\
+         \x20 --rpc-smoke-3d <host:port>      Run live Adreno 740 3D Sysmem + GMEM + 3K-dw multi-draw proof\n\
+         \x20 --rpc-bisect-gmem <host:port>   Run 3 isolated 256x256 GMEM probes (clear/draw/store)\n\
+         \x20 --rpc-bisect-sysmem <host:port> Run 3 isolated Sysmem probes (2x-submit / vs_tri / 12-draws)"
     );
 }
 
@@ -99,6 +101,13 @@ fn main() {
         }
         "--rpc-bisect-gmem" => {
             let rep = run_rpc_bisect_gmem(&args[2], Duration::from_secs(10));
+            println!("{}", rep.to_json());
+            if !rep.all_passed {
+                std::process::exit(1);
+            }
+        }
+        "--rpc-bisect-sysmem" => {
+            let rep = run_rpc_bisect_sysmem(&args[2], Duration::from_secs(10));
             println!("{}", rep.to_json());
             if !rep.all_passed {
                 std::process::exit(1);

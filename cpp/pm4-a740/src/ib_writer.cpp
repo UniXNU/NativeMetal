@@ -473,9 +473,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     st = emit_pkt4(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0u).reg, bicubic_weights, 5);
     if (st != NM_EMIT_OK) return st;
 
-    // 4. Adreno 740 static context registers via CP_CONTEXT_REG_BUNCH
-    //    (all strictly context registers `(reg & 0x0600) != 0x0600`; matches Mesa
-    //    fd6_emit_static_context_regs + tu6_init_static_regs + golden sub9.txt:149-249).
+    // 4. Adreno 740 static registers via PKT4 (matching Mesa tu6_init_static_regs & golden
+    //    Turnip captures; avoids emitting PKT4-only mode/cntl regs inside CP_CONTEXT_REG_BUNCH).
     const struct fd_reg_pair static_ctx[] = {
         SP_HLSQ_MODE_CNTL(A7XX, .dword = 0u),
         SP_UNKNOWN_AB01(A7XX, .dword = 0u),
@@ -534,6 +533,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         SP_HS_CONST_CONFIG(A7XX, .dword = 0u),
         SP_DS_CONST_CONFIG(A7XX, .dword = 0u),
         SP_GS_CONST_CONFIG(A7XX, .dword = 0u),
+        SP_VS_VGS_CNTL(A7XX, .dword = 0u),
+        SP_PS_VGS_CNTL(A7XX, .dword = 0u),
         SP_PS_OUTPUT_CONST_CNTL(A7XX, .dword = 0u),
         SP_PS_OUTPUT_CONST_MASK(A7XX, .dword = 0u),
         A6XX_RB_PS_OUTPUT_CNTL(.dword = 0u),
@@ -545,22 +546,19 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         GRAS_SU_POLY_OFFSET_OFFSET(A7XX, .dword = 0u),
         GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(A7XX, .dword = 0u),
     };
-    std::vector<std::pair<uint32_t, uint32_t>> bunch;
-    bunch.reserve(sizeof(static_ctx) / sizeof(static_ctx[0]) + 34u);
     for (const auto &r : static_ctx) {
-        bunch.push_back({r.reg, static_cast<uint32_t>(r.value)});
+        st = emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
     }
     const auto qbuf_base = __GRAS_QUALITY_BUFFER_BASE<A7XX>({.qword = 0u});
-    bunch.push_back({qbuf_base.reg, 0u});
-    bunch.push_back({qbuf_base.reg + 1u, 0u});
+    const uint32_t qbuf_zero[2] = {0u, 0u};
+    st = emit_pkt4(qbuf_base.reg, qbuf_zero, 2);
+    if (st != NM_EMIT_OK) return st;
     // Zero VFD_VERTEX_BUFFER[0..31].SIZE to prevent fetching inherited stale VFD bases (fd6_emit.cc:1017).
     for (uint32_t i = 0; i < 32u; ++i) {
-        const auto vsz = A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u);
-        bunch.push_back({vsz.reg, static_cast<uint32_t>(vsz.value)});
+        st = emit_reg32(A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u));
+        if (st != NM_EMIT_OK) return st;
     }
-
-    st = emit_context_reg_bunch(bunch);
-    if (st != NM_EMIT_OK) return st;
 
     // 4. Disable stale CP draw state groups + reset IB2 skip + visibility override
     //    (Mesa tu_cmd_buffer.cc:2152-2157, 3317-3326, golden sub9.txt:253-256).

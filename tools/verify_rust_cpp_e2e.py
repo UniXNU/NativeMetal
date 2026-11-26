@@ -142,7 +142,8 @@ def main() -> int:
             "CP_DRAW_INDX_OFFSET",
             "DI_SRC_SEL_AUTO_INDEX",
             "DI_SRC_SEL_DMA",
-            "RM6_BIN_END_OF_DRAWS",
+            "CP_SET_DRAW_STATE",
+            "DISABLE_ALL_GROUPS",
         ):
             if expected not in decoded_3d:
                 raise SystemExit(f"Missing expected 3D token '{expected}' in cffdump output:\n{decoded_3d}")
