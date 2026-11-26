@@ -4217,6 +4217,9 @@ pub extern "C" fn nm_v2_batch_commit(
         if dev.is_null() || batch.is_null() || out_fence_value.is_null() {
             return NM_V2_ERR_INVALID_ARG;
         }
+        unsafe {
+            *out_fence_value = 0;
+        }
         let d = unsafe { &*dev };
         let b = unsafe { &*batch };
         let Ok(mut g) = d.inner.lock() else {
