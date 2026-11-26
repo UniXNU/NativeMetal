@@ -11,6 +11,7 @@
 #include "native_metal/command_batch.h"
 #include "native_metal/fence_contract.h"
 #include "native_metal/resource_contract.h"
+#include "pm4_a740/gmem_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 
 namespace nm::pm4 {
@@ -130,6 +131,7 @@ public:
     NmEmitStatus emit_reg64(struct fd_reg_pair reg_lo, uint64_t value);
     NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count);
     NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
+    NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count);
 
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
@@ -168,6 +170,21 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
 // register-for-register cross-checked against golden A740 capture 07_api_boundary__pid2909__sub1.
 NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl);
 NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer);
+
+// Phase 3 Layer 2: A740 GMEM Binning & Resolve emission helpers (gmem_a740.cpp),
+// cross-checked against Mesa 85fda3b36405 and golden capture 05_ycbcr_video__pid661__sub1.
+NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+                                     const NmRenderPassBeginPayload &rp,
+                                     const NmA740GmemTilePlan &plan);
+NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                  const NmRenderPassBeginPayload &rp,
+                                  const NmA740GmemTilePlan &plan,
+                                  uint32_t tx,
+                                  uint32_t ty);
+NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
+                                const NmRenderPassBeginPayload &rp,
+                                const NmA740GmemTilePlan &plan);
+NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl);
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);

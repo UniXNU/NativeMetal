@@ -415,11 +415,15 @@ struct NMV2InlineSamplerSlot {
     NmV2FsPrefetchDesc _fsPrefetch;
     NMV2InlineSamplerSlot _inlineSamplers[kNMV2MaxInlineSamplers];
     uint32_t _inlineSamplerCount;
-    // Binding reflection bitmasks (#203.1 UBO vs SSBO, #203.4 R/W hazard tracking).
+    // Binding reflection bitmasks (#203.1 UBO vs SSBO, #203.4 R/W hazard tracking,
+    // Layer 2 FB fetch mask, #206 subgroup_size & argbuf slot detection).
     uint32_t _uboSlotMask;
     uint32_t _rwBufSlotMask;
     uint64_t _rwTexSlotMaskLo;
     uint64_t _rwTexSlotMaskHi;
+    uint32_t _fbFetchMask;
+    uint32_t _subgroupSize;
+    BOOL _usesArgbufSlots;
     BOOL _hasBindingReflection;
     uint8_t _bitCodeHash[32];
     uint8_t _fcHash[32];
@@ -467,6 +471,8 @@ struct NMV2InlineSamplerSlot {
     uint32_t _rwBufSlotMask;
     uint64_t _rwTexSlotMaskLo;
     uint64_t _rwTexSlotMaskHi;
+    uint32_t _subgroupSize;
+    BOOL _usesArgbufSlots;
     BOOL _hasBindingReflection;
     NMV2InlineSamplerSlot _inlineSamplers[kNMV2MaxInlineSamplers];
     uint32_t _inlineSamplerCount;
@@ -501,6 +507,8 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
     uint32_t _rwBufSlotMask;
     uint64_t _rwTexSlotMaskLo;
     uint64_t _rwTexSlotMaskHi;
+    uint32_t _fsFbFetchMask;
+    BOOL _usesArgbufSlots;
     BOOL _hasBindingReflection;
     NMV2InlineSamplerSlot _inlineSamplers[kNMV2MaxInlineSamplers];
     uint32_t _inlineSamplerCount;
@@ -1142,15 +1150,21 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     fn->_psSysvalRegs = r.fs_sysval_regs_count;
     fn->_numNonposVar = r.total_in;
 
-    // Extract binding reflection masks for UBO vs SSBO descriptor packing (#203.1) and
-    // read/write hazard tracking (#203.4).
+    // Extract binding reflection masks for UBO vs SSBO descriptor packing (#203.1),
+    // read/write hazard tracking (#203.4), FB fetch mask (Layer 2), and #206 argbuf/subgroup metadata.
     fn->_uboSlotMask = 0;
     fn->_rwBufSlotMask = 0;
     fn->_rwTexSlotMaskLo = 0;
     fn->_rwTexSlotMaskHi = 0;
+    fn->_fbFetchMask = r.fb_fetch_mask;
+    fn->_subgroupSize = r.subgroup_size;
+    fn->_usesArgbufSlots = NO;
     fn->_hasBindingReflection = YES;
     for (uint32_t i = 0; i < r.binding_count && r.bindings != nullptr; ++i) {
         const NmAirBinding &b = r.bindings[i];
+        if (b.desc_slot >= NM_A740_SLOT_ARGBUF_BASE) {
+            fn->_usesArgbufSlots = YES;
+        }
         if (b.kind == NM_AIR_BIND_BUFFER_CONSTANT && b.metal_index < kNMV2MaxComputeBufferSlots) {
             fn->_uboSlotMask |= (1u << b.metal_index);
         } else if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index < kNMV2MaxComputeBufferSlots) {
@@ -1632,7 +1646,17 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
 
     NmV2RenderPassDesc rp{};
-    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    // Phase 3 Layer 2: default to GMEM Binning & Resolve (breaking m2v's 0% GMEM wall).
+    // Rust metal-plan safely auto-downgrades individual passes to SYSMEM ONLY when genuinely
+    // ineligible (real self-feedback loop, unpadded external IOSurface, or missing approval).
+    // Diagnostic override: NATIVE_METAL_FORCE_SYSMEM=1.
+    static BOOL sForceSysmem = NO;
+    static dispatch_once_t sForceSysmemOnce;
+    dispatch_once(&sForceSysmemOnce, ^{
+        const char *env = getenv("NATIVE_METAL_FORCE_SYSMEM");
+        sForceSysmem = (env != nullptr && env[0] == '1');
+    });
+    rp.render_mode = sForceSysmem ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;
     rp.sample_count = 1;
     NSMutableArray *passTextures = [[NSMutableArray alloc] init];
 
@@ -2048,9 +2072,12 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         }
         return;
     }
-    // Pack a fresh 16 KiB A740 bindless descriptor table for desc_set=0 matching @air-compiler (#192).
+    // Pack a fresh A740 bindless descriptor table for desc_set=0 matching @air-compiler (#192/#206).
+    const size_t csPoolBytes = _pipeline->_usesArgbufSlots
+        ? (size_t)NM_A740_BINDLESS_ARGBUF_TABLE_BYTES
+        : (size_t)NM_A740_BINDLESS_TABLE_BYTES;
     NMV2TransientBO *descPool = nm_v2_alloc_transient_bo(_cmdBuf->_device, NM_RES_DESCRIPTOR_POOL,
-                                                         nullptr, 0, NM_A740_BINDLESS_TABLE_BYTES);
+                                                         nullptr, 0, csPoolBytes);
     if (!descPool || !descPool->_res.cpu_ptr) {
         @synchronized(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate compute bindless pool");
@@ -2099,10 +2126,17 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             const uint64_t va = b->_res.gpu_va + _boundOffsets[slot];
             const uint64_t sz = _boundSizes[slot] ? _boundSizes[slot] : (b->_length - _boundOffsets[slot]);
             if (va != 0 && sz > 0) {
-                if (isUbo) {
-                    nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
-                } else {
-                    nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+                const NmEmitStatus pst = isUbo
+                    ? nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+                    : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+                if (pst != NM_EMIT_OK) {
+                    @synchronized(_cmdBuf) {
+                        _cmdBuf->_error = nm_make_error(
+                            NM_V2_ERR_INVALID_ARG,
+                            [NSString stringWithFormat:@"compute buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
+                                                       slot, (int)pst, (unsigned long long)va, (unsigned long long)sz]);
+                    }
+                    return;
                 }
             }
             pushRef(b->_res, isWrite);
@@ -2115,12 +2149,19 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         } else if (tb && tb->_res.token_id != 0) {
             const uint64_t sz = _boundSizes[slot] ? _boundSizes[slot] : tb->_res.size_bytes;
             if (tb->_res.gpu_va != 0 && sz > 0) {
-                if (isUbo) {
-                    nm_a740_pack_ubo_descriptor(tb->_res.gpu_va, sz,
-                                                slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
-                } else {
-                    nm_a740_pack_buffer_descriptor(tb->_res.gpu_va, sz,
-                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+                const NmEmitStatus pst = isUbo
+                    ? nm_a740_pack_ubo_descriptor(tb->_res.gpu_va, sz,
+                                                  slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+                    : nm_a740_pack_buffer_descriptor(tb->_res.gpu_va, sz,
+                                                     slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+                if (pst != NM_EMIT_OK) {
+                    @synchronized(_cmdBuf) {
+                        _cmdBuf->_error = nm_make_error(
+                            NM_V2_ERR_INVALID_ARG,
+                            [NSString stringWithFormat:@"compute transient buffer slot %u descriptor pack failed (status=%d)",
+                                                       slot, (int)pst]);
+                    }
+                    return;
                 }
             }
             pushRef(tb->_res, 0u);
@@ -2189,6 +2230,38 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             _cmdBuf->_error = nm_make_error(brc, @"nm_v2_batch_set_compute_bindless_ex failed");
         }
         return;
+    }
+
+    // #206.3b: Populate IR3 CS driver params (num_work_groups, work_dim, subgroup_size @ dp+7,
+    // local_group_size @ dp+8..10, subgroup_id_shift @ dp+11) whenever shader allocates driver params.
+    if (_pipeline->_wgoffsetConstid != 0xFCu) {
+        const uint32_t dpVec4 = _pipeline->_wgoffsetConstid / 4u;
+        const uint32_t sgSize = _pipeline->_subgroupSize
+            ? _pipeline->_subgroupSize
+            : (_pipeline->_threadsizeMode ? 128u : 64u);
+        const uint32_t sgShift = (sgSize >= 128u) ? 7u : 6u;
+        const uint32_t dpWords[16] = {
+            (uint32_t)threadgroupsPerGrid.width,
+            (uint32_t)threadgroupsPerGrid.height,
+            (uint32_t)threadgroupsPerGrid.depth,
+            3u, // work_dim
+            0u, 0u, 0u, // base_group_x/y/z
+            sgSize, // IR3_DP_CS(subgroup_size) = dp_base + 7
+            (uint32_t)threadsPerThreadgroup.width,
+            (uint32_t)threadsPerThreadgroup.height,
+            (uint32_t)threadsPerThreadgroup.depth,
+            sgShift, // IR3_DP_CS(subgroup_id_shift) = dp_base + 11
+            0u, 0u, 0u, 0u,
+        };
+        const uint32_t availVec4 = (_pipeline->_constlenVec4s > dpVec4)
+            ? (_pipeline->_constlenVec4s - dpVec4)
+            : 4u;
+        const uint32_t sendVec4 = (availVec4 < 4u) ? availVec4 : 4u;
+        if (sendVec4 > 0u) {
+            nm_v2_batch_set_graphics_constants(_cmdBuf->_batch, 5u /* SB6_CS_SHADER */,
+                                               dpVec4, reinterpret_cast<const uint8_t *>(dpWords),
+                                               sendVec4 * 16u);
+        }
     }
 
     nm_v2_batch_dispatch_compute(_cmdBuf->_batch,
@@ -2648,8 +2721,11 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
 
     if (_bindlessDirty) {
+        const size_t gfxPoolBytes = _pipeline->_usesArgbufSlots
+            ? (size_t)NM_A740_BINDLESS_ARGBUF_TABLE_BYTES
+            : (size_t)NM_A740_BINDLESS_TABLE_BYTES;
         NMV2TransientBO *descPool = nm_v2_alloc_transient_bo(_cmdBuf->_device, NM_RES_DESCRIPTOR_POOL,
-                                                             nullptr, 0, NM_A740_BINDLESS_TABLE_BYTES);
+                                                             nullptr, 0, gfxPoolBytes);
         if (!descPool || !descPool->_res.cpu_ptr) {
             [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
             return NO;
@@ -2704,10 +2780,14 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             }
             if (va != 0 && sz > 0) {
                 const BOOL isUbo = (_pipeline->_uboSlotMask & (1u << slot)) != 0u;
-                if (isUbo) {
-                    nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
-                } else {
-                    nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+                const NmEmitStatus pst = isUbo
+                    ? nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+                    : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+                if (pst != NM_EMIT_OK) {
+                    [self _recordError:NM_V2_ERR_INVALID_ARG
+                               message:[NSString stringWithFormat:@"graphics buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
+                                                                  slot, (int)pst, (unsigned long long)va, (unsigned long long)sz]];
+                    return NO;
                 }
                 if (chosenRes) {
                     const uint8_t isWrite = (isUbo || isTransient)
@@ -2743,7 +2823,10 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
                 memcpy(slotPtr(is.slot), is.dwords, NM_A740_BINDLESS_DESC_BYTES);
             }
         }
-        if (_colorAttachment0) {
+        // Layer 2 GMEM: ONLY bind/ref _colorAttachment0 into FB fetch slot 192 when the fragment
+        // shader genuinely declares [[color(0)]] framebuffer fetch (_fsFbFetchMask != 0).
+        // Otherwise normal render passes do NOT falsely appear as self-feedback loops!
+        if (_colorAttachment0 && (_pipeline->_fsFbFetchMask & 1u) != 0u) {
             [_colorAttachment0 _packA740Descriptor:slotPtr(NM_A740_SLOT_FB_FETCH_BASE)];
             pushRef(_colorAttachment0->_res, 0u);
         }
@@ -3517,6 +3600,8 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
     pso->_rwBufSlotMask = fn->_rwBufSlotMask;
     pso->_rwTexSlotMaskLo = fn->_rwTexSlotMaskLo;
     pso->_rwTexSlotMaskHi = fn->_rwTexSlotMaskHi;
+    pso->_subgroupSize = fn->_subgroupSize;
+    pso->_usesArgbufSlots = fn->_usesArgbufSlots;
     pso->_hasBindingReflection = fn->_hasBindingReflection;
     pso->_inlineSamplerCount =
         (fn->_inlineSamplerCount <= kNMV2MaxInlineSamplers) ? fn->_inlineSamplerCount : kNMV2MaxInlineSamplers;
@@ -3620,13 +3705,34 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
         for (NSUInteger a = 0; a < 31; ++a) {
             MTLVertexAttributeDescriptor *ad = vdesc.attributes[a];
             if (!ad || ad.format == MTLVertexFormatInvalid) continue;
+            // #203.6 / #206.1: resolve real IR3 VS input regid from reflection.inputs[] BEFORE
+            // allocating VFD binding slots. When air-to-nir compiled the VS and attribute `a`
+            // is absent from vr.inputs[] (dead/stripped by IR3), skip it completely instead of
+            // falling back to a*4 (which collides with VERTEX_ID in r0.x).
+            uint32_t attrDstRegid = (uint32_t)(a * 4u);
+#if NM_V2_HAS_AIR_COMPILER
+            if (vsFn->_hasAirCompiled) {
+                const NmAirReflection &vr = vsFn->_airCompiled.reflection;
+                BOOL foundAttr = NO;
+                for (uint32_t k = 0; k < vr.input_count && vr.inputs != nullptr; ++k) {
+                    if (!vr.inputs[k].sysval && vr.inputs[k].location == (uint32_t)a) {
+                        attrDstRegid = vr.inputs[k].regid & 0xFFu;
+                        foundAttr = YES;
+                        break;
+                    }
+                }
+                if (!foundAttr) {
+                    continue;
+                }
+            }
+#endif
             if (attrCount >= kNMV2MaxVertexAttrs) {
-                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 1.5 supports at most 8 vertex attributes");
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 8 active vertex attributes");
                 return nil;
             }
             const uint32_t vfmt = nm_v2_map_vertex_format(ad.format);
             if (vfmt == NM_VTX_FMT_NONE) {
-                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported MTLVertexFormat in Layer 1.5");
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported MTLVertexFormat");
                 return nil;
             }
             const NSUInteger bufIdx = ad.bufferIndex;
@@ -3637,7 +3743,7 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
             int32_t packedBinding = slotToBinding[bufIdx];
             if (packedBinding < 0) {
                 if (bindingCount >= kNMV2MaxVertexBindings) {
-                    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 1.5 supports at most 8 vertex buffer bindings");
+                    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 8 vertex buffer bindings");
                     return nil;
                 }
                 MTLVertexBufferLayoutDescriptor *ld = vdesc.layouts[bufIdx];
@@ -3665,20 +3771,6 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
             parsedAttrs[attrCount].buffer_index = (uint32_t)packedBinding;
             parsedAttrs[attrCount].offset = (uint32_t)ad.offset;
             parsedAttrs[attrCount].vertex_format = vfmt;
-            // #203.6: resolve real IR3 VS input regid from reflection.inputs[] (never blindly a*4
-            // which collides with VERTEX_ID in r0.x!).
-            uint32_t attrDstRegid = (uint32_t)(a * 4u);
-#if NM_V2_HAS_AIR_COMPILER
-            if (vsFn->_hasAirCompiled && vsFn->_airCompiled.reflection.inputs != nullptr) {
-                const NmAirReflection &vr = vsFn->_airCompiled.reflection;
-                for (uint32_t k = 0; k < vr.input_count; ++k) {
-                    if (!vr.inputs[k].sysval && vr.inputs[k].location == (uint32_t)a) {
-                        attrDstRegid = vr.inputs[k].regid & 0xFFu;
-                        break;
-                    }
-                }
-            }
-#endif
             parsedAttrs[attrCount].dst_regid = attrDstRegid;
             attrCount += 1;
         }
@@ -3892,6 +3984,8 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
     pso->_rwBufSlotMask = vsFn->_rwBufSlotMask | fsFn->_rwBufSlotMask;
     pso->_rwTexSlotMaskLo = vsFn->_rwTexSlotMaskLo | fsFn->_rwTexSlotMaskLo;
     pso->_rwTexSlotMaskHi = vsFn->_rwTexSlotMaskHi | fsFn->_rwTexSlotMaskHi;
+    pso->_fsFbFetchMask = fsFn->_fbFetchMask;
+    pso->_usesArgbufSlots = (vsFn->_usesArgbufSlots || fsFn->_usesArgbufSlots);
     pso->_hasBindingReflection = (vsFn->_hasBindingReflection && fsFn->_hasBindingReflection);
     pso->_inlineSamplerCount = 0;
     for (uint32_t i = 0; i < vsFn->_inlineSamplerCount && pso->_inlineSamplerCount < kNMV2MaxInlineSamplers; ++i) {

@@ -729,16 +729,36 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     as_bytes(&imp_req),
                     as_bytes_mut(&mut imp_rep),
                 )?;
+                // Phase 3 Layer 2: Approve GMEM on imported IOSurfaces ONLY when 64B-stride &
+                // 16x4 fast-resolve padding are strictly satisfied (Mesa tu_clear_blit.cc:5765),
+                // preventing OOB DMA on tight unpadded surfaces (e.g. 3048x2032 stride=12192)
+                // while preserving explicit ARM64 dc cvac / dc civac coherency flags!
+                let mut imp_flags = visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU
+                    | visibility_flags::EXTERNAL_SHARED
+                    | visibility_flags::SCANOUT_COMPATIBLE;
+                let bpp = metal_plan::bytes_per_pixel_gmem(req.pixel_format);
+                if req.width > 0
+                    && req.height > 0
+                    && bpp > 0
+                    && req.stride_bytes > 0
+                    && (req.stride_bytes & 63) == 0
+                {
+                    let aligned_w = ((req.width + 15) / 16) * 16;
+                    let aligned_h = ((req.height + 3) / 4) * 4;
+                    let req_row = u64::from(aligned_w).saturating_mul(u64::from(bpp));
+                    let req_bytes = u64::from(req.stride_bytes).saturating_mul(u64::from(aligned_h));
+                    if u64::from(req.stride_bytes) >= req_row && aligned_sz >= req_bytes {
+                        imp_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+                    }
+                }
                 (
                     imp_rep.handle,
                     Some(host_addr as *mut u8),
                     None,
                     true,
                     CoherencyMode::HostImportExplicitMaint,
-                    visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
-                        | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU
-                        | visibility_flags::EXTERNAL_SHARED
-                        | visibility_flags::SCANOUT_COMPATIBLE,
+                    imp_flags,
                 )
             } else {
                 let align_log2 = align.trailing_zeros().clamp(12, 24);

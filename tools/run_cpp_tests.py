@@ -36,12 +36,13 @@ def run_compiler_shim_tests(repo_root: Path) -> None:
             run_args.append(str(GOLDEN_IR3_DIR))
         subprocess.run(run_args, check=True)
 
-        # Also verify pure C11 inclusion of compiler_shim_cabi.h and pm4_a740_cabi.h
+        # Also verify pure C11 inclusion of compiler_shim_cabi.h, pm4_a740_cabi.h, descriptors_a740.h, and gmem_a740.h
         c_check = Path(td) / "c11_cabi_check.c"
         c_check.write_text(
             '#include "compiler_shim/compiler_shim_cabi.h"\n'
             '#include "pm4_a740/pm4_a740_cabi.h"\n'
             '#include "pm4_a740/descriptors_a740.h"\n'
+            '#include "pm4_a740/gmem_a740.h"\n'
             "int main(void) { return 0; }\n"
         )
         subprocess.run(
@@ -71,6 +72,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         full_rd = td_path / "full_compute_blit.rd"
         split_rd = td_path / "auto_segment_split.rd"
         rd_3d = td_path / "sysmem_3d.rd"
+        rd_gmem = td_path / "gmem_3d.rd"
 
         cmd = [
             "g++",
@@ -87,13 +89,14 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/ib_writer.cpp"),
             str(pm4_dir / "src/emitter.cpp"),
             str(pm4_dir / "src/sysmem_3d.cpp"),
+            str(pm4_dir / "src/gmem_a740.cpp"),
             str(pm4_dir / "src/descriptors_a740.cpp"),
             str(pm4_dir / "tests/pm4_a740_test.cpp"),
             "-o",
             str(bin_path),
         ]
         subprocess.run(cmd, check=True)
-        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d)], check=True)
+        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem)], check=True)
 
         if not GOLDEN_CFFDUMP.is_file():
             raise SystemExit(f"Missing cffdump binary at {GOLDEN_CFFDUMP}")
@@ -252,11 +255,70 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             if token not in out_3d:
                 raise SystemExit(f"cffdump sysmem_3d.rd missing expected A740 3D token '{token}':\n{out_3d}")
 
+        # Cross-check Phase 3 Layer 2 GMEM Binning & Resolve .rd packet-by-packet with cffdump!
+        p_gmem = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(rd_gmem)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_gmem = p_gmem.stdout + p_gmem.stderr
+        assert "could not find" not in out_gmem.lower(), f"cffdump missing BO in gmem_3d.rd:\n{out_gmem}"
+        required_gmem = [
+            "0x43050a01",
+            "CCU_CLEAN_COLOR",
+            "CCU_CLEAN_DEPTH",
+            "CCU_INVALIDATE_COLOR",
+            "CCU_INVALIDATE_DEPTH",
+            "CP_SKIP_IB2_ENABLE_GLOBAL",
+            "RB_CCU_CACHE_CNTL",
+            "COLOR_CACHE_SIZE = CCU_CACHE_SIZE_EIGHTH",
+            "COLOR_OFFSET = 0xf4000",
+            "RB_BUFFER_CNTL: { 0 }",
+            "RB_CLEAR_TARGET",
+            "CLEAR_MODE = CLEAR_MODE_GMEM",
+            "RM6_BIN_RENDER_START",
+            "USES_GMEM",
+            "GRAS_SC_BIN_CNTL",
+            "RB_CNTL",
+            "RB_RESOLVE_CNTL_3",
+            "VFD_RENDER_MODE",
+            "CP_SET_VISIBILITY_OVERRIDE",
+            "RB_WINDOW_OFFSET",
+            "RB_RESOLVE_WINDOW_OFFSET",
+            "SP_WINDOW_OFFSET",
+            "TPL1_WINDOW_OFFSET",
+            "RB_RESOLVE_OPERATION",
+            "TYPE = BLIT_EVENT_CLEAR",
+            "TYPE = BLIT_EVENT_LOAD",
+            "TYPE = BLIT_EVENT_STORE",
+            "CCU_RESOLVE",
+            "CCU_END_RESOLVE_GROUP",
+            "RM6_BIN_RESOLVE",
+            "RM6_BIN_RENDER_END",
+            "CCU_RESOLVE_CLEAN",
+            "CLEAR_MODE = CLEAR_MODE_SYSMEM",
+            "RT0_SYSMEM",
+            "COLOR_OFFSET = 0x180000",
+            "CP_DRAW_INDX_OFFSET",
+        ]
+        for token in required_gmem:
+            if token not in out_gmem:
+                raise SystemExit(f"cffdump gmem_3d.rd missing expected A740 GMEM token '{token}':\n{out_gmem}")
+        # Verify multi-tile replay: Pass 1 (1024x768 8Bpp -> 3 tiles) + Pass 2 (1024x768 4Bpp -> 2 tiles) = 5 tiles
+        tile_starts = out_gmem.count("MODE = RM6_BIN_RENDER_START")
+        draw_count = out_gmem.count("opcode: CP_DRAW_INDX_OFFSET")
+        assert tile_starts >= 4, f"Expected >=4 GMEM tiles across 2 passes, got {tile_starts}"
+        assert draw_count == tile_starts, (
+            f"Expected 1 draw replay per tile ({tile_starts}), got {draw_count}"
+        )
+
         print(
             f"PASS: cffdump packet verification green "
             f"(full_rd: {len(required_full)}/{len(required_full)} A740 tokens; "
             f"split_rd: {out_split.count('cmdstream[')} IBs with SP_CS_BASE state restore; "
-            f"sysmem_3d.rd: {len(required_3d)}/{len(required_3d)} A740 3D tokens)"
+            f"sysmem_3d.rd: {len(required_3d)}/{len(required_3d)} A740 3D tokens; "
+            f"gmem_3d.rd: {len(required_gmem)}/{len(required_gmem)} A740 GMEM tokens across {tile_starts} tiles)"
         )
 
 

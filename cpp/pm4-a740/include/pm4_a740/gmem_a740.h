@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: MIT */
+/* Adreno 740 (0x43050a01) GMEM Binning & Resolve Tile Planner (C11/C++20/ObjC++ ABI).
+ * Hardware parameters locked to Mesa 85fda3b36405 freedreno_devices.py (FD740):
+ *   - GMEM total = 3 MiB (0x300000), usable = 0x2F4000 (48 KiB color CCU carveout @ 0x2F4000)
+ *   - num_ccu = 6, tile_align_w = 96 (192 for 1bpp), tile_align_h = 32
+ *   - tile_max_w = 2016, tile_max_h = 2032
+ *   - gmem_align_w = 16, gmem_align_h = 4 (CCU_RESOLVE fast-path granularity)
+ */
+#ifndef NATIVE_METAL_GMEM_A740_H
+#define NATIVE_METAL_GMEM_A740_H
+
+#include <stdint.h>
+
+#include "native_metal/command_batch.h"
+#include "native_metal/resource_contract.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NM_A740_GMEM_TOTAL_BYTES        UINT32_C(0x00300000) /* 3 MiB */
+#define NM_A740_GMEM_COLOR_CCU_OFFSET   UINT32_C(0x002F4000) /* 3 MiB - 6 * 8 KiB */
+#define NM_A740_GMEM_USABLE_BYTES       UINT32_C(0x002F4000)
+#define NM_A740_TILE_ALIGN_W            UINT32_C(96)
+#define NM_A740_TILE_ALIGN_H            UINT32_C(32)
+#define NM_A740_TILE_MAX_W              UINT32_C(2016)
+#define NM_A740_TILE_MAX_H              UINT32_C(2032)
+#define NM_A740_GMEM_ALIGN_W            UINT32_C(16)
+#define NM_A740_GMEM_ALIGN_H            UINT32_C(4)
+#define NM_A740_GMEM_MAX_TILES          UINT32_C(256)
+
+typedef struct NmA740GmemTilePlan {
+    uint32_t bin_w;
+    uint32_t bin_h;
+    uint32_t tile_count_x;
+    uint32_t tile_count_y;
+    uint32_t total_tiles;
+    uint32_t color0_gmem_offset;
+    uint32_t depth_gmem_offset;
+    uint32_t stencil_gmem_offset;
+    uint32_t gmem_bytes_used;
+    uint32_t color0_cpp;
+    uint32_t depth_cpp;
+    uint32_t resolve_w_aligned;
+    uint32_t resolve_h_aligned;
+} NmA740GmemTilePlan;
+
+/* Compute deterministic A740 GMEM tile dimensions and per-attachment GMEM offsets.
+ * Strictly validates hardware alignment, 16x4 fast-resolve padding safety (zero OOB DMA risk on
+ * unpadded external IOSurfaces), sample count, format support, and 0x2F4000 usable GMEM budget. */
+NmEmitStatus nm_a740_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
+                                     NmA740GmemTilePlan *out_plan);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NATIVE_METAL_GMEM_A740_H */

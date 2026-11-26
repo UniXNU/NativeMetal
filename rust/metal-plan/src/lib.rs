@@ -309,11 +309,17 @@ mod tests {
 
     #[test]
     fn rule6_9_gmem_ubwc_backend_gate_scanout_and_pipeline_key() {
-        let mut tex = make_buffer_desc(20, ADRENO740_VA_START, u64::from(GOP_SCANOUT_TOTAL_BYTES), 1, CoherencyMode::OwnedCoherent);
+        let mut tex = make_buffer_desc(
+            20,
+            ADRENO740_VA_START,
+            12224u64 * u64::from(GOP_SCANOUT_HEIGHT),
+            1,
+            CoherencyMode::OwnedCoherent,
+        );
         tex.pixel_format = PixelFormat::Bgra8Unorm as u16;
         tex.width = GOP_SCANOUT_WIDTH;
         tex.height = GOP_SCANOUT_HEIGHT;
-        tex.stride_bytes = GOP_SCANOUT_STRIDE_BYTES;
+        tex.stride_bytes = 12224; // 64B-aligned stride for 3048px BGRA8 (>= GOP_SCANOUT_STRIDE_BYTES=12192)
 
         // Without backend approval -> MUST stay Sysmem and non-UBWC!
         assert!(matches!(
@@ -323,7 +329,7 @@ mod tests {
         assert!(!ubwc_eligible(&tex, true));
         assert!(validate_gop_scanout_target(&tex).is_err());
 
-        // With backend approval flags -> eligible!
+        // With backend approval flags -> eligible (64B-aligned 12224 stride)!
         tex.visibility.capability_flags |=
             visibility_flags::GMEM_APPROVED_BY_BACKEND | visibility_flags::UBWC_APPROVED_BY_BACKEND | visibility_flags::SCANOUT_COMPATIBLE;
         assert!(matches!(
@@ -332,6 +338,17 @@ mod tests {
         ));
         assert!(ubwc_eligible(&tex, true));
         assert!(validate_gop_scanout_target(&tex).is_ok());
+
+        // Tight non-64B-aligned GOP stride (12192 = 3048*4) stays valid for scanout check
+        // but MUST be rejected for GMEM fast resolve!
+        let mut tight_gop = tex;
+        tight_gop.stride_bytes = GOP_SCANOUT_STRIDE_BYTES;
+        tight_gop.gpu_addr.size_bytes = u64::from(GOP_SCANOUT_TOTAL_BYTES);
+        assert!(validate_gop_scanout_target(&tight_gop).is_ok());
+        assert!(matches!(
+            decide_render_mode(&[&tight_gop], 1, true),
+            RenderModeDecision::Sysmem { .. }
+        ));
 
         // PipelineCacheKey rejects missing linked functions (Contract 7)
         let mut key = PipelineCacheKeyInput {
@@ -765,5 +782,193 @@ mod tests {
         // rw_tex written by CS bindless requires MakeCpuVisible on CPU readback
         let rw_desc = reg.get_live(rw_tex).unwrap().descriptor;
         assert!(matches!(cache.prepare_for_cpu_read(&rw_desc), CacheAction::MakeCpuVisible(t) if t == rw_tex));
+    }
+
+    #[test]
+    fn phase3_layer2_gmem_selection_feedback_and_unpadded_fallback() {
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+
+        let mk_tex = |id: u64, va: u64, w: u32, h: u32, stride: u32, sz: u64, fmt: PixelFormat, approved: bool| {
+            let mut d = make_buffer_desc(id, va, sz, 1, CoherencyMode::OwnedCoherent);
+            d.token.kind = ResourceKind::Texture2D as u16;
+            d.width = w;
+            d.height = h;
+            d.stride_bytes = stride;
+            d.pixel_format = fmt as u16;
+            if approved {
+                d.visibility.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+            }
+            d
+        };
+
+        let rt_ok = reg
+            .register_resource(
+                mk_tex(301, ADRENO740_VA_START + 0x0A00_0000, 1024, 768, 4096, 4096 * 768, PixelFormat::Bgra8Unorm, true),
+                None,
+                None,
+            )
+            .unwrap();
+        let depth_ok = reg
+            .register_resource(
+                mk_tex(302, ADRENO740_VA_START + 0x0A40_0000, 1024, 768, 4096, 4096 * 768, PixelFormat::Depth32Float, true),
+                None,
+                None,
+            )
+            .unwrap();
+        // Tight unpadded 3048x2032 external IOSurface (stride = 3048*4 = 12192 < 3056*4) -> MUST fall back to SYSMEM!
+        let rt_tight = reg
+            .register_resource(
+                mk_tex(303, ADRENO740_VA_START + 0x0B00_0000, 3048, 2032, 3048 * 4, 3048 * 4 * 2032, PixelFormat::Bgra8Unorm, true),
+                None,
+                None,
+            )
+            .unwrap();
+        // Padded 3048x2032 Metal texture (stride = 3056*4 = 12224) -> GMEM safe!
+        let rt_padded = reg
+            .register_resource(
+                mk_tex(304, ADRENO740_VA_START + 0x0D00_0000, 3048, 2032, 3056 * 4, 3056 * 4 * 2032, PixelFormat::Bgra8Unorm, true),
+                None,
+                None,
+            )
+            .unwrap();
+        let pool = reg
+            .register_resource(
+                make_buffer_desc(305, ADRENO740_VA_START + 0x0F00_0000, 16384, 1, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let other_tex = reg
+            .register_resource(
+                mk_tex(306, ADRENO740_VA_START + 0x0F10_0000, 256, 256, 1024, 256 * 1024, PixelFormat::Bgra8Unorm, true),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let extract_render_mode = |batch_bytes: &[u8]| -> u32 {
+            let hdr = validate_command_batch(batch_bytes, 1).unwrap();
+            let cmds_off = hdr.commands_offset as usize;
+            let cmd0 = unsafe {
+                core::ptr::read_unaligned(batch_bytes[cmds_off..].as_ptr().cast::<native_metal_schema::NmCommandRecord>())
+            };
+            assert_eq!(cmd0.opcode, native_metal_schema::CommandOpcode::BeginPass as u16);
+            let pl_off = hdr.payload_offset as usize + cmd0.payload_offset as usize;
+            let pl = unsafe {
+                core::ptr::read_unaligned(batch_bytes[pl_off..].as_ptr().cast::<native_metal_schema::NmRenderPassBeginPayload>())
+            };
+            pl.render_mode
+        };
+
+        let flags_gmem = batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING;
+
+        // 1. Normal 1024x768 BGRA8 + transient Depth32F sampling a DIFFERENT texture -> GMEM!
+        let mut p1 = CommandPlan::new(401, BackendKind::XnuAdreno, 0, flags_gmem);
+        p1.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt_ok,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: Some(RenderPassAttachment {
+                    texture: depth_ok,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::DontCare,
+                    clear_value: [0x3F80_0000, 0, 0, 0],
+                }),
+                render_width: 1024,
+                render_height: 768,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+            },
+            true,
+        )
+        .unwrap();
+        p1.set_graphics_bindless_with_refs(0, pool, vec![(other_tex, ACCESS_READ)]).unwrap();
+        p1.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        p1.end_render_pass().unwrap();
+        let f1 = p1.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert_eq!(extract_render_mode(&f1.batch_bytes), RenderMode::Gmem as u32);
+
+        // 2. Real self-feedback loop (shader binds active color attachment rt_ok for read) -> SYSMEM!
+        let mut p2 = CommandPlan::new(402, BackendKind::XnuAdreno, 0, flags_gmem);
+        p2.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt_ok,
+                    load_action: LoadAction::Load,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 1024,
+                render_height: 768,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+            },
+            true,
+        )
+        .unwrap();
+        p2.set_graphics_bindless_with_refs(0, pool, vec![(rt_ok, ACCESS_READ)]).unwrap();
+        p2.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        p2.end_render_pass().unwrap();
+        let f2 = p2.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert_eq!(extract_render_mode(&f2.batch_bytes), RenderMode::Sysmem as u32);
+
+        // 3. Tight unpadded 3048x2032 IOSurface (stride=12192) -> auto-downgrade to SYSMEM!
+        let mut p3 = CommandPlan::new(403, BackendKind::XnuAdreno, 0, flags_gmem);
+        p3.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt_tight,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 3048,
+                render_height: 2032,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+            },
+            true,
+        )
+        .unwrap();
+        p3.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        p3.end_render_pass().unwrap();
+        let f3 = p3.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert_eq!(extract_render_mode(&f3.batch_bytes), RenderMode::Sysmem as u32);
+
+        // 4. Padded 3048x2032 Metal texture (stride=12224 = 3056*4) -> GMEM!
+        let mut p4 = CommandPlan::new(404, BackendKind::XnuAdreno, 0, flags_gmem);
+        p4.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt_padded,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 3048,
+                render_height: 2032,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+            },
+            true,
+        )
+        .unwrap();
+        p4.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        p4.end_render_pass().unwrap();
+        let f4 = p4.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert_eq!(extract_render_mode(&f4.batch_bytes), RenderMode::Gmem as u32);
     }
 }

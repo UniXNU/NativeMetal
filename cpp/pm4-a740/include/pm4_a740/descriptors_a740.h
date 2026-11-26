@@ -20,10 +20,15 @@
 extern "C" {
 #endif
 
-#define NM_A740_BINDLESS_DESC_DWORDS     UINT32_C(16)
-#define NM_A740_BINDLESS_DESC_BYTES      UINT32_C(64)
-#define NM_A740_BINDLESS_SLOT_COUNT      UINT32_C(200)
-#define NM_A740_BINDLESS_TABLE_BYTES     UINT32_C(16384) /* 4 pages >= 200 * 64B (12,800B) */
+#define NM_A740_BINDLESS_DESC_DWORDS         UINT32_C(16)
+#define NM_A740_BINDLESS_DESC_BYTES          UINT32_C(64)
+#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(200)
+#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages >= 200 * 64B (12,800B) */
+/* Stage 2 Wave B (#204/#206): Argument buffer fields map to desc_slot = 256 + B*32 + field_id. */
+#define NM_A740_SLOT_ARGBUF_BASE             UINT32_C(256)
+#define NM_A740_SLOT_ARGBUF_STRIDE           UINT32_C(32)
+#define NM_A740_BINDLESS_ARGBUF_SLOT_COUNT   UINT32_C(1280) /* 256 + 32*32 slots */
+#define NM_A740_BINDLESS_ARGBUF_TABLE_BYTES  UINT32_C(81920) /* 20 pages = 1280 * 64B */
 
 #define NM_A740_SLOT_BUFFER_BASE         UINT32_C(0)
 #define NM_A740_SLOT_BUFFER_MAX          UINT32_C(31)

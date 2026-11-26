@@ -3,9 +3,20 @@
 
 use native_metal_schema::{
     visibility_flags, ImageLayout, NmResourceDescriptor, PixelFormat, ADRENO740_CHIP_ID,
-    ADRENO740_GMEM_BYTES, ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F,
-    GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_TOTAL_BYTES, GOP_SCANOUT_WIDTH,
+    ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F, GOP_SCANOUT_HEIGHT,
+    GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_TOTAL_BYTES, GOP_SCANOUT_WIDTH,
 };
+
+/// Adreno 740 (`0x43050a01`, FD740) GMEM hardware constants locked to Mesa `85fda3b36405`
+/// (`freedreno_devices.py`, `tu_pass.cc:748-835`) and `cpp/pm4-a740/include/pm4_a740/gmem_a740.h`.
+pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
+pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
+pub const ADRENO740_TILE_ALIGN_H: u32 = 32;
+pub const ADRENO740_TILE_MAX_W: u32 = 2016;
+pub const ADRENO740_TILE_MAX_H: u32 = 2032;
+pub const ADRENO740_GMEM_ALIGN_W: u32 = 16;
+pub const ADRENO740_GMEM_ALIGN_H: u32 = 4;
+pub const ADRENO740_GMEM_MAX_TILES: u32 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderModeDecision {
@@ -19,9 +30,192 @@ pub enum RenderModeDecision {
     },
 }
 
+#[inline]
+const fn align_up_u32(v: u32, a: u32) -> u32 {
+    (v + a - 1) / a * a
+}
+
+/// Depth plane cpp for A740 GMEM (`Depth32FloatStencil8` depth plane is 4B; stencil plane is separate).
+pub const fn bytes_per_pixel_gmem(pixel_format: u16) -> u32 {
+    if pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+        4
+    } else {
+        bytes_per_pixel(pixel_format)
+    }
+}
+
+/// Exact mirror of `cpp/pm4-a740/src/gmem_a740.cpp::attachment_safe_for_fast_gmem_resolve`
+/// and Mesa `tu_clear_blit.cc:5765` (`tu_attachment_unpadded`):
+/// `CCU_RESOLVE` moves whole `16x4` blocks, so attachments performing LOAD/STORE must either
+/// have `16x4`-aligned render dimensions or backing stride & size padded up to `16x4`.
+pub fn attachment_safe_for_fast_gmem_resolve(
+    desc: &NmResourceDescriptor,
+    render_w: u32,
+    render_h: u32,
+    needs_mem_io: bool,
+) -> bool {
+    if desc.width < render_w || desc.height < render_h {
+        return false;
+    }
+    if desc.layout == ImageLayout::Ubwc4 as u16 {
+        return false;
+    }
+    let cpp = bytes_per_pixel_gmem(desc.pixel_format);
+    if cpp == 0 {
+        return false;
+    }
+    if !needs_mem_io {
+        // Transient attachment (DONT_CARE/CLEAR load + DONT_CARE store) never touches DDR.
+        return (desc.gpu_addr.va & 63) == 0 && (desc.stride_bytes & 63) == 0;
+    }
+    if desc.gpu_addr.va == 0 || (desc.gpu_addr.va & 63) != 0 {
+        return false;
+    }
+    if desc.stride_bytes == 0 || (desc.stride_bytes & 63) != 0 {
+        return false;
+    }
+    let aligned_w = align_up_u32(render_w, ADRENO740_GMEM_ALIGN_W);
+    let aligned_h = align_up_u32(render_h, ADRENO740_GMEM_ALIGN_H);
+    if render_w % ADRENO740_GMEM_ALIGN_W == 0 && render_h % ADRENO740_GMEM_ALIGN_H == 0 {
+        let min_row = u64::from(render_w).saturating_mul(u64::from(cpp));
+        let min_bytes = u64::from(desc.stride_bytes).saturating_mul(u64::from(render_h));
+        u64::from(desc.stride_bytes) >= min_row && desc.gpu_addr.size_bytes >= min_bytes
+    } else {
+        let padded_row = u64::from(aligned_w).saturating_mul(u64::from(cpp));
+        let padded_bytes = u64::from(desc.stride_bytes).saturating_mul(u64::from(aligned_h));
+        u64::from(desc.stride_bytes) >= padded_row && desc.gpu_addr.size_bytes >= padded_bytes
+    }
+}
+
+/// Full Phase 3 Layer 2 GMEM vs SYSMEM decision matching `nm_a740_plan_gmem_tiles` exactly:
+/// - Rejects self-feedback loops ONLY when an active attachment is genuinely read by a shader in the pass
+///   (breaking `m2v`'s 0% GMEM blanket-fallback wall).
+/// - Enforces backend `GMEM_APPROVED_BY_BACKEND`, `16x4` fast-resolve padding safety (preventing OOB DMA
+///   on tight unpadded external IOSurfaces like `3048x2032 stride=12192`), and A740 `0x2F4000` tile math.
+pub fn decide_render_mode_for_pass(
+    attachments: &[(&NmResourceDescriptor, bool)],
+    render_w: u32,
+    render_h: u32,
+    sample_count: u32,
+    allow_gmem_flag: bool,
+    has_self_feedback: bool,
+) -> RenderModeDecision {
+    if !allow_gmem_flag {
+        return RenderModeDecision::Sysmem {
+            reason: "gmem_disabled_by_batch_flag",
+        };
+    }
+    if has_self_feedback {
+        return RenderModeDecision::Sysmem {
+            reason: "real_self_feedback_loop",
+        };
+    }
+    if attachments.is_empty() || render_w == 0 || render_h == 0 || render_w > 16384 || render_h > 16384 {
+        return RenderModeDecision::Sysmem {
+            reason: "invalid_render_area_or_no_attachments",
+        };
+    }
+    let samples = sample_count.max(1);
+    if !matches!(samples, 1 | 2 | 4) {
+        return RenderModeDecision::Sysmem {
+            reason: "unsupported_sample_count",
+        };
+    }
+
+    let mut cpps = Vec::with_capacity(attachments.len());
+    let mut min_cpp = u32::MAX;
+    let mut cpp_total = 0u32;
+    for &(att, needs_mem_io) in attachments {
+        if (att.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND) == 0 {
+            return RenderModeDecision::Sysmem {
+                reason: "attachment_not_gmem_approved_by_backend",
+            };
+        }
+        if !attachment_safe_for_fast_gmem_resolve(att, render_w, render_h, needs_mem_io) {
+            return RenderModeDecision::Sysmem {
+                reason: "attachment_unsafe_for_fast_gmem_resolve",
+            };
+        }
+        let cpp = bytes_per_pixel_gmem(att.pixel_format).saturating_mul(samples);
+        if cpp == 0 {
+            return RenderModeDecision::Sysmem {
+                reason: "zero_bpp_attachment",
+            };
+        }
+        min_cpp = min_cpp.min(cpp);
+        cpp_total = cpp_total.saturating_add(cpp);
+        cpps.push(cpp);
+    }
+
+    // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM block layout math.
+    let mut tile_align_w = ADRENO740_TILE_ALIGN_W;
+    let mut block_align_shift = 3u32;
+    if min_cpp == 1 && (tile_align_w % 64) != 0 {
+        tile_align_w *= 2;
+        block_align_shift -= 1;
+    }
+    let tile_align_h = ADRENO740_TILE_ALIGN_H;
+    let gmem_align = (1u32 << block_align_shift) * tile_align_w * tile_align_h;
+    let mut gmem_blocks = ADRENO740_GMEM_USABLE_BYTES / gmem_align;
+    let mut rem_cpp = cpp_total;
+    let mut max_pixels = u32::MAX;
+
+    for cpp in cpps {
+        let align = (cpp >> block_align_shift).max(1);
+        let raw_blocks = (gmem_blocks * cpp) / rem_cpp;
+        let nblocks = (raw_blocks & !(align - 1)).max(align);
+        if nblocks > gmem_blocks {
+            return RenderModeDecision::Sysmem {
+                reason: "exceeds_a740_gmem_block_budget",
+            };
+        }
+        gmem_blocks -= nblocks;
+        rem_cpp -= cpp;
+        max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
+    }
+
+    let max_w = ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w));
+    let max_h = ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h));
+    let mut best_w = 0u32;
+    let mut best_h = 0u32;
+    let mut best_tiles = u32::MAX;
+    let mut best_aspect = u32::MAX;
+
+    let mut bw = tile_align_w;
+    while bw <= max_w {
+        let bh = max_h.min((max_pixels / bw) / tile_align_h * tile_align_h);
+        if bh >= tile_align_h {
+            let tx = (render_w + bw - 1) / bw;
+            let ty = (render_h + bh - 1) / bh;
+            let n_tiles = tx.saturating_mul(ty);
+            let aspect = bw.abs_diff(bh);
+            if n_tiles < best_tiles || (n_tiles == best_tiles && aspect < best_aspect) {
+                best_w = bw;
+                best_h = bh;
+                best_tiles = n_tiles;
+                best_aspect = aspect;
+            }
+        }
+        bw += tile_align_w;
+    }
+
+    if best_w == 0 || best_h == 0 || best_tiles == 0 || best_tiles > ADRENO740_GMEM_MAX_TILES {
+        return RenderModeDecision::Sysmem {
+            reason: "exceeds_a740_gmem_tile_limits",
+        };
+    }
+
+    let bytes = best_w.saturating_mul(best_h).saturating_mul(cpp_total);
+    RenderModeDecision::Gmem {
+        bin_width: best_w,
+        bin_height: best_h,
+        gmem_bytes_per_bin: bytes,
+    }
+}
+
 /// Decides GMEM vs SYSMEM without guessing backend capabilities (Contract 1):
 /// GMEM is ONLY chosen when every attachment is explicitly backend-approved (`GMEM_APPROVED_BY_BACKEND`)
-/// and fits within Adreno 740's 3 MiB GMEM window.
+/// and fits within Adreno 740's `0x2F4000` usable GMEM window.
 pub fn decide_render_mode(
     attachments: &[&NmResourceDescriptor],
     sample_count: u32,
@@ -37,47 +231,11 @@ pub fn decide_render_mode(
             reason: "no_attachments",
         };
     }
-    let samples = sample_count.max(1);
-    if !matches!(samples, 1 | 2 | 4) {
-        return RenderModeDecision::Sysmem {
-            reason: "unsupported_sample_count",
-        };
-    }
-
-    let mut bpp_sum = 0u32;
-    for att in attachments {
-        if (att.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND) == 0 {
-            return RenderModeDecision::Sysmem {
-                reason: "attachment_not_gmem_approved_by_backend",
-            };
-        }
-        bpp_sum = bpp_sum.saturating_add(bytes_per_pixel(att.pixel_format));
-    }
-    if bpp_sum == 0 {
-        return RenderModeDecision::Sysmem {
-            reason: "zero_bpp_attachment",
-        };
-    }
-
-    // Choose largest A740 tile (multiples of 32x16) fitting within 3 MiB GMEM.
-    let candidates = [(256u32, 256u32), (128, 256), (128, 128), (64, 128), (64, 64), (32, 32)];
-    for (bw, bh) in candidates {
-        let bytes = bw
-            .saturating_mul(bh)
-            .saturating_mul(bpp_sum)
-            .saturating_mul(samples);
-        if bytes <= ADRENO740_GMEM_BYTES {
-            return RenderModeDecision::Gmem {
-                bin_width: bw,
-                bin_height: bh,
-                gmem_bytes_per_bin: bytes,
-            };
-        }
-    }
-
-    RenderModeDecision::Sysmem {
-        reason: "exceeds_a740_3mib_gmem_budget",
-    }
+    let render_w = attachments[0].width.max(ADRENO740_TILE_ALIGN_W);
+    let render_h = attachments[0].height.max(ADRENO740_TILE_ALIGN_H);
+    let pairs: Vec<(&NmResourceDescriptor, bool)> =
+        attachments.iter().map(|&a| (a, false)).collect();
+    decide_render_mode_for_pass(&pairs, render_w, render_h, sample_count, allow_gmem_flag, false)
 }
 
 /// Checks whether UBWC 4.0 layout is valid AND approved by the platform backend.

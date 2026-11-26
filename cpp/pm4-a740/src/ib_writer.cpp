@@ -271,6 +271,22 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::vector<std::pair<uint32
     return emit_pkt7(CP_CONTEXT_REG_BUNCH, payload.data(), static_cast<uint32_t>(payload.size()));
 }
 
+NmEmitStatus IbWriter::emit_raw_words(const uint32_t *words, uint32_t count) {
+    if (count == 0) {
+        return NM_EMIT_OK;
+    }
+    if (!words) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        NmEmitStatus st = push_word(words[i]);
+        if (st != NM_EMIT_OK) {
+            return st;
+        }
+    }
+    return NM_EMIT_OK;
+}
+
 NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
     if (clean_ccu) {
         const auto ev_color = CP_EVENT_WRITE7_0(

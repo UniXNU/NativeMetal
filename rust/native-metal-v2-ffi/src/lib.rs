@@ -611,7 +611,13 @@ pub extern "C" fn nm_v2_batch_create(
         };
         let bid = g.next_batch_id;
         g.next_batch_id += 1;
-        let plan = CommandPlan::new(bid, BackendKind::XnuAdreno, 0, 1);
+        let plan = CommandPlan::new(
+            bid,
+            BackendKind::XnuAdreno,
+            0,
+            native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
+                | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING,
+        );
         let batch = Box::new(NmV2CommandBatch {
             plan: Mutex::new(plan),
         });
@@ -1025,9 +1031,11 @@ pub extern "C" fn nm_v2_batch_begin_render_pass(
             return NM_V2_ERR_INVALID_ARG;
         }
         let d = unsafe { &*desc };
-        if d.render_mode != RenderMode::Sysmem as u32 {
-            return NM_V2_ERR_UNSUPPORTED;
-        }
+        let render_mode = match d.render_mode {
+            x if x == RenderMode::Sysmem as u32 => RenderMode::Sysmem,
+            x if x == RenderMode::Gmem as u32 => RenderMode::Gmem,
+            _ => return NM_V2_ERR_UNSUPPORTED,
+        };
         if d.color_count > 8 || d.render_width == 0 || d.render_height == 0 {
             return NM_V2_ERR_INVALID_ARG;
         }
@@ -1064,7 +1072,7 @@ pub extern "C" fn nm_v2_batch_begin_render_pass(
             render_width: d.render_width,
             render_height: d.render_height,
             sample_count: d.sample_count.max(1),
-            render_mode: RenderMode::Sysmem,
+            render_mode,
             stencil_clear_value: d.stencil_clear_value,
         };
         let b = unsafe { &*batch };
@@ -1890,7 +1898,13 @@ pub extern "C" fn nm_v2_batch_commit(
         g.next_batch_id += 1;
         let taken_plan = core::mem::replace(
             &mut *p,
-            CommandPlan::new(next_id, BackendKind::XnuAdreno, 0, 1),
+            CommandPlan::new(
+                next_id,
+                BackendKind::XnuAdreno,
+                0,
+                native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
+                    | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING,
+            ),
         );
         let frozen = {
             let DeviceInner {
@@ -1918,7 +1932,7 @@ pub extern "C" fn nm_v2_batch_commit(
         #[cfg(target_os = "macos")]
         let fence = {
             let cfg = NmPm4EmitConfig {
-                max_dwords_per_ib: 16384,
+                max_dwords_per_ib: 65536, // 256 KiB per IB segment (fits full 3048x2032 multi-tile GMEM passes)
                 max_bo_refs_per_ib: 256,
                 max_relocs_per_ib: 1024,
                 max_segments: 128,
@@ -2665,6 +2679,151 @@ mod tests {
             ),
             NM_V2_ERR_UNSUPPORTED
         );
+
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_phase3_layer2_gmem_ffi_and_iosurface_gmem_gate() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(1, &mut dev), NM_V2_OK);
+
+        // 1. Owned 1024x768 BGRA8 + Depth32F -> RenderMode::Gmem accepted and committed cleanly.
+        let mut rt = NmV2ResourceInfo::default();
+        let mut depth = NmV2ResourceInfo::default();
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 4096 * 768, 4096,
+                PixelFormat::Bgra8Unorm as u16, 1024, 768, 4096, 0, &mut rt
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 4096 * 768, 4096,
+                PixelFormat::Depth32Float as u16, 1024, 768, 4096, 0, &mut depth
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 0, 0, 0, 0, &mut vs),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 0, 0, 0, 0, &mut fs),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.render_mode = RenderMode::Gmem as u32;
+        rp.color_count = 1;
+        rp.has_depth_stencil = 1;
+        rp.render_width = 1024;
+        rp.render_height = 768;
+        rp.sample_count = 1;
+        rp.colors[0].token_id = rt.token_id;
+        rp.colors[0].token_generation = rt.token_generation;
+        rp.colors[0].token_kind = rt.token_kind;
+        rp.colors[0].token_flags = rt.token_flags;
+        rp.colors[0].load_action = LoadAction::Clear as u32;
+        rp.colors[0].store_action = StoreAction::Store as u32;
+        rp.depth_stencil.token_id = depth.token_id;
+        rp.depth_stencil.token_generation = depth.token_generation;
+        rp.depth_stencil.token_kind = depth.token_kind;
+        rp.depth_stencil.token_flags = depth.token_flags;
+        rp.depth_stencil.load_action = LoadAction::Clear as u32;
+        rp.depth_stencil.store_action = StoreAction::DontCare as u32;
+        assert_eq!(nm_v2_batch_begin_render_pass(batch, &rp), NM_V2_OK);
+
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            color_write_mask: 0xF,
+            psize_loc: 255,
+            ..NmV2RenderPipelineDesc::default()
+        };
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        // Invalid render_mode=99 still rejected strictly!
+        let mut bad_rp = rp;
+        bad_rp.render_mode = 99;
+        assert_eq!(nm_v2_batch_begin_render_pass(batch, &bad_rp), NM_V2_ERR_UNSUPPORTED);
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+
+        // 2. Imported IOSurface GMEM gate: 16x4-aligned surface approves GMEM (with explicit cache flags);
+        //    tight unpadded 3048x2032 (stride=12192) does NOT set GMEM_APPROVED_BY_BACKEND.
+        let mut aligned_backing = vec![0u8; 4096 * 256 + 4096];
+        let mut tight_backing = vec![0u8; 3048 * 4 * 2032 + 4096];
+        let aligned_ptr = ((aligned_backing.as_mut_ptr() as usize + 4095) & !4095) as u64;
+        let tight_ptr = ((tight_backing.as_mut_ptr() as usize + 4095) & !4095) as u64;
+        let mut imp_aligned = NmV2ResourceInfo::default();
+        let mut imp_tight = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 4096 * 256, 4096,
+                PixelFormat::Bgra8Unorm as u16, 1024, 256, 4096,
+                aligned_ptr, &mut imp_aligned
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 3048 * 4 * 2032, 4096,
+                PixelFormat::Bgra8Unorm as u16, 3048, 2032, 3048 * 4,
+                tight_ptr, &mut imp_tight
+            ),
+            NM_V2_OK
+        );
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            let a_desc = g
+                .registry
+                .get_live(token_from_raw(
+                    imp_aligned.token_id, imp_aligned.token_generation,
+                    imp_aligned.token_kind, imp_aligned.token_flags,
+                ))
+                .unwrap()
+                .descriptor;
+            let t_desc = g
+                .registry
+                .get_live(token_from_raw(
+                    imp_tight.token_id, imp_tight.token_generation,
+                    imp_tight.token_kind, imp_tight.token_flags,
+                ))
+                .unwrap()
+                .descriptor;
+            assert_ne!(
+                a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                0
+            );
+            assert_ne!(
+                a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU,
+                0
+            );
+            assert_eq!(
+                t_desc.visibility.capability_flags & native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                0
+            );
+        }
 
         nm_v2_batch_destroy(batch);
         nm_v2_device_destroy(dev);

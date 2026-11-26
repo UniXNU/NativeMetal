@@ -4,12 +4,14 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use native_metal_schema::{
-    command_flags, serialize_command_batch, stage_mask, BackendKind, CommandOpcode, EmitStatus,
-    IndexType, NmCommandRecord, NmFenceDependency, NmFenceToken, NmFsPrefetchPayload, NmRelocEntry,
-    NmRenderPassAttachmentDesc, NmRenderPassBeginPayload, NmResourceDescriptor, NmResourceToken,
-    NmVertexAttributeDesc, NmVertexBufferBinding, NmVertexInputPayload, PrimitiveType,
+    batch_flags, command_flags, serialize_command_batch, stage_mask, BackendKind, CommandOpcode,
+    EmitStatus, IndexType, LoadAction, NmCommandRecord, NmFenceDependency, NmFenceToken,
+    NmFsPrefetchPayload, NmRelocEntry, NmRenderPassAttachmentDesc, NmRenderPassBeginPayload,
+    NmResourceDescriptor, NmResourceToken, NmVertexAttributeDesc, NmVertexBufferBinding,
+    NmVertexInputPayload, PrimitiveType, RenderMode, StoreAction,
 };
 
+use crate::layout::{decide_render_mode_for_pass, RenderModeDecision};
 use crate::render_pass::{
     DepthStencilState, RenderPassDescriptor, RenderPipelineState, ScissorRect,
     VertexAttributeSpec, VertexBufferBindingSpec, ViewportRect,
@@ -755,6 +757,57 @@ impl CommandPlan {
             }
         };
 
+        // Pre-scan passes for real self-feedback loops (same pass binds an active color/depth
+        // attachment for shader/UBO/vertex read). Never blanket-force SYSMEM like m2v!
+        let mut pass_has_self_feedback: BTreeMap<u32, bool> = BTreeMap::new();
+        {
+            let mut scan_pid: u32 = 0;
+            let mut scan_targets: Vec<u64> = Vec::new();
+            for op in &self.ops {
+                match op {
+                    PlannedOp::BeginPass { pass_id, desc, .. } => {
+                        scan_pid = *pass_id;
+                        scan_targets.clear();
+                        if let Some(rp) = desc {
+                            for a in &rp.color_attachments {
+                                scan_targets.push(a.texture.id);
+                            }
+                            if let Some(ds) = rp.depth_stencil_attachment {
+                                scan_targets.push(ds.texture.id);
+                            }
+                        }
+                    }
+                    PlannedOp::EndPass { .. } => {
+                        scan_pid = 0;
+                        scan_targets.clear();
+                    }
+                    PlannedOp::SetGraphicsBindless {
+                        referenced_resources,
+                        ..
+                    } if scan_pid != 0 => {
+                        if referenced_resources
+                            .iter()
+                            .any(|(tok, _)| scan_targets.contains(&tok.id))
+                        {
+                            pass_has_self_feedback.insert(scan_pid, true);
+                        }
+                    }
+                    PlannedOp::SetShaderUbo { buffer, .. } if scan_pid != 0 => {
+                        if scan_targets.contains(&buffer.id) {
+                            pass_has_self_feedback.insert(scan_pid, true);
+                        }
+                    }
+                    PlannedOp::SetVertexBuffers { bindings, .. } if scan_pid != 0 => {
+                        if bindings.iter().any(|b| scan_targets.contains(&b.buffer.id)) {
+                            pass_has_self_feedback.insert(scan_pid, true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let allow_gmem_batch = (self.batch_flags & batch_flags::ALLOW_GMEM_BINNING) != 0;
+
         for op in self.ops {
             let base_flags = if cur_pass_unsplittable {
                 command_flags::IN_UNSPLITTABLE_PASS
@@ -785,6 +838,7 @@ impl CommandPlan {
                             reserved: 0,
                             ..NmRenderPassBeginPayload::default()
                         };
+                        let mut gmem_checks: Vec<(NmResourceDescriptor, bool)> = Vec::new();
                         for (i, att) in rp.color_attachments.iter().enumerate() {
                             let ridx = ensure_res(att.texture, &mut resources, &mut res_index_by_id)?;
                             let rdesc = resources[ridx as usize];
@@ -797,6 +851,9 @@ impl CommandPlan {
                                 stage_mask::COLOR_OUTPUT,
                                 ACCESS_READ | ACCESS_WRITE,
                             );
+                            let needs_io = matches!(att.load_action, LoadAction::Load)
+                                || matches!(att.store_action, StoreAction::Store);
+                            gmem_checks.push((rdesc, needs_io));
                             pl.colors[i] = NmRenderPassAttachmentDesc {
                                 va: rdesc.gpu_addr.va,
                                 size_bytes: rdesc.gpu_addr.size_bytes,
@@ -826,6 +883,9 @@ impl CommandPlan {
                                 stage_mask::DEPTH_STENCIL,
                                 ACCESS_READ | ACCESS_WRITE,
                             );
+                            let needs_io = matches!(ds.load_action, LoadAction::Load)
+                                || matches!(ds.store_action, StoreAction::Store);
+                            gmem_checks.push((rdesc, needs_io));
                             pl.depth_stencil = NmRenderPassAttachmentDesc {
                                 va: rdesc.gpu_addr.va,
                                 size_bytes: rdesc.gpu_addr.size_bytes,
@@ -842,6 +902,33 @@ impl CommandPlan {
                                 flags: 0,
                             };
                             att_relocs.push((ridx, rdesc.gpu_addr.va));
+                        }
+                        // Layer 2 GMEM policy: when pass requests GMEM, strictly validate backend
+                        // approval, 16x4 fast-resolve padding safety, single-MRT scope, and absence
+                        // of real self-feedback loop; cleanly auto-downgrade to SYSMEM otherwise.
+                        if rp.render_mode == RenderMode::Gmem {
+                            let has_feedback =
+                                pass_has_self_feedback.get(&pass_id).copied().unwrap_or(false);
+                            let check_refs: Vec<(&NmResourceDescriptor, bool)> =
+                                gmem_checks.iter().map(|(d, io)| (d, *io)).collect();
+                            let decision = if rp.color_attachments.len() > 1 {
+                                RenderModeDecision::Sysmem {
+                                    reason: "multi_mrt_not_yet_gmem",
+                                }
+                            } else {
+                                decide_render_mode_for_pass(
+                                    &check_refs,
+                                    rp.render_width,
+                                    rp.render_height,
+                                    rp.sample_count.max(1),
+                                    allow_gmem_batch,
+                                    has_feedback,
+                                )
+                            };
+                            pl.render_mode = match decision {
+                                RenderModeDecision::Gmem { .. } => RenderMode::Gmem as u32,
+                                RenderModeDecision::Sysmem { .. } => RenderMode::Sysmem as u32,
+                            };
                         }
                         while payload.len() % 8 != 0 {
                             payload.push(0);

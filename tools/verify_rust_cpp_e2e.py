@@ -55,6 +55,7 @@ def main() -> int:
                 str(pm4_dir / "src/ib_writer.cpp"),
                 str(pm4_dir / "src/emitter.cpp"),
                 str(pm4_dir / "src/sysmem_3d.cpp"),
+                str(pm4_dir / "src/gmem_a740.cpp"),
                 str(pm4_dir / "tests/pm4_batch_to_rd.cpp"),
                 "-o",
                 str(cli_bin),
@@ -144,7 +145,61 @@ def main() -> int:
             if expected not in decoded_3d:
                 raise SystemExit(f"Missing expected 3D token '{expected}' in cffdump output:\n{decoded_3d}")
 
-        print("PASS: End-to-end Rust(metal-plan Compute/Blit + Sysmem 3D) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
+        # 5. Phase 3 Layer 2 E2E: Rust metal-plan GMEM 3D -> C++ pm4-a740 -> Mesa cffdump!
+        batch_gmem = td_path / "rust_gmem_3d.batch"
+        out_gmem_rd = td_path / "rust_to_cpp_gmem_3d.rd"
+        subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--manifest-path",
+                str(repo_root / "Cargo.toml"),
+                "-p",
+                "metal-plan",
+                "--example",
+                "emit_gmem_3d_batch",
+                "--",
+                str(batch_gmem),
+            ],
+            check=True,
+        )
+        subprocess.run([str(cli_bin), str(batch_gmem), "7", str(out_gmem_rd)], check=True)
+        proc_gmem = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(out_gmem_rd)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        decoded_gmem = proc_gmem.stdout + proc_gmem.stderr
+        assert "could not find" not in decoded_gmem.lower(), decoded_gmem
+        for expected in (
+            "0x43050a01",
+            "COLOR_CACHE_SIZE = CCU_CACHE_SIZE_EIGHTH",
+            "COLOR_OFFSET = 0xf4000",
+            "RB_BUFFER_CNTL: { 0 }",
+            "CLEAR_MODE = CLEAR_MODE_GMEM",
+            "MODE = RM6_BIN_RENDER_START",
+            "USES_GMEM",
+            "TYPE = BLIT_EVENT_CLEAR",
+            "TYPE = BLIT_EVENT_LOAD",
+            "TYPE = BLIT_EVENT_STORE",
+            "CCU_RESOLVE",
+            "CCU_END_RESOLVE_GROUP",
+            "RM6_BIN_RESOLVE",
+            "RM6_BIN_RENDER_END",
+            "CCU_RESOLVE_CLEAN",
+            "CLEAR_MODE = CLEAR_MODE_SYSMEM",
+            "COLOR_OFFSET = 0x180000",
+            "opcode: CP_DRAW_INDX_OFFSET",
+        ):
+            if expected not in decoded_gmem:
+                raise SystemExit(f"Missing expected GMEM token '{expected}' in cffdump output:\n{decoded_gmem}")
+        tiles = decoded_gmem.count("MODE = RM6_BIN_RENDER_START")
+        draws = decoded_gmem.count("opcode: CP_DRAW_INDX_OFFSET")
+        assert tiles == 5 and draws == 5, f"Expected 5 tiles & 5 draw replays, got tiles={tiles} draws={draws}"
+
+        print("PASS: End-to-end Rust(metal-plan Compute/Blit + Sysmem 3D + GMEM L2) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
     return 0
 
 

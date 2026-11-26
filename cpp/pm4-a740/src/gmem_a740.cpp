@@ -1,0 +1,939 @@
+// SPDX-License-Identifier: MIT
+// Phase 3 Layer 2: Adreno 740 (0x43050a01) GMEM Binning & Resolve PM4 Emitter.
+// Hardware sequences cross-checked word-for-word against pinned Mesa 85fda3b36405
+// (`tu_cmd_buffer.cc`, `tu_clear_blit.cc`, `tu_pass.cc`, `fd6_gmem_cache.h`, `freedreno_devices.py`)
+// and golden A740 captures (`05_ycbcr_video__pid661__sub1.txt:481`).
+
+#include "pm4_a740/gmem_a740.h"
+#include "pm4_a740/ib_writer.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr uint32_t align_up_u32(uint32_t v, uint32_t a) {
+    return (v + a - 1u) / a * a;
+}
+
+uint32_t pixel_format_cpp(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_R8_UNORM:              return 1u;
+        case NM_FMT_RG8_UNORM:             return 2u;
+        case NM_FMT_RGBA8_UNORM:
+        case NM_FMT_RGBA8_UNORM_SRGB:
+        case NM_FMT_BGRA8_UNORM:
+        case NM_FMT_BGRA8_UNORM_SRGB:
+        case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_DEPTH32_FLOAT:         return 4u;
+        case NM_FMT_RGBA16_FLOAT:          return 8u;
+        case NM_FMT_DEPTH32_FLOAT_STENCIL8:return 4u; // depth plane = 4B (separate stencil = 1B)
+        default:                           return 0u;
+    }
+}
+
+enum a6xx_format map_gmem_color_format(uint16_t fmt, enum a3xx_color_swap &swap, bool &srgb) {
+    swap = WZYX;
+    srgb = false;
+    switch (fmt) {
+        case NM_FMT_R8_UNORM:          return FMT6_8_UNORM;
+        case NM_FMT_RG8_UNORM:         return FMT6_8_8_UNORM;
+        case NM_FMT_RGBA8_UNORM:       return FMT6_8_8_8_8_UNORM;
+        case NM_FMT_RGBA8_UNORM_SRGB:  srgb = true; return FMT6_8_8_8_8_UNORM;
+        case NM_FMT_BGRA8_UNORM:       swap = WXYZ; return FMT6_8_8_8_8_UNORM;
+        case NM_FMT_BGRA8_UNORM_SRGB:  swap = WXYZ; srgb = true; return FMT6_8_8_8_8_UNORM;
+        case NM_FMT_RGB10A2_UNORM:     return FMT6_10_10_10_2_UNORM_DEST;
+        case NM_FMT_RGBA16_FLOAT:      return FMT6_16_16_16_16_FLOAT;
+        default:                       return FMT6_NONE;
+    }
+}
+
+enum a6xx_depth_format map_gmem_depth_format(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_DEPTH32_FLOAT:
+        case NM_FMT_DEPTH32_FLOAT_STENCIL8:
+            return DEPTH6_32;
+        default:
+            return DEPTH6_NONE;
+    }
+}
+
+enum a3xx_msaa_samples map_gmem_samples(uint32_t sample_count, bool &msaa_disable) {
+    switch (sample_count) {
+        case 2: msaa_disable = false; return MSAA_TWO;
+        case 4: msaa_disable = false; return MSAA_FOUR;
+        default: msaa_disable = true; return MSAA_ONE;
+    }
+}
+
+uint32_t pack_marker(enum a6xx_marker mode, bool uses_gmem) {
+    return A6XX_CP_SET_MARKER_0_MODE(mode) |
+           (uses_gmem ? A6XX_CP_SET_MARKER_0_USES_GMEM : 0u);
+}
+
+float linear_to_srgb(float c) {
+    if (c <= 0.0f) return 0.0f;
+    if (c >= 1.0f) return 1.0f;
+    if (c <= 0.0031308f) return c * 12.92f;
+    return 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+}
+
+uint16_t float32_to_fp16(float f) {
+    const uint32_t x = std::bit_cast<uint32_t>(f);
+    const uint32_t sign = (x >> 16u) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23u) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - exp);
+        return static_cast<uint16_t>(sign | (mant >> shift));
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 1u : 0u));
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u));
+}
+
+// Match Mesa 85fda3b36405 tu_clear_blit.cc:2313-2398 pack_blit_event_clear_value:
+// RB_RESOLVE_CLEAR_COLOR_DW0..3 takes format-encoded pixels in canonical RGBA order
+// (RB_RESOLVE_SYSTEM_BUFFER_INFO.COLOR_SWAP handles BGRA swizzle on store).
+void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_f32_bits[4], uint32_t out_dw[4]) {
+    out_dw[0] = out_dw[1] = out_dw[2] = out_dw[3] = 0u;
+    if (fmt == NM_FMT_DEPTH32_FLOAT || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        out_dw[0] = clear_f32_bits[0];
+        return;
+    }
+    float c[4] = {
+        std::bit_cast<float>(clear_f32_bits[0]),
+        std::bit_cast<float>(clear_f32_bits[1]),
+        std::bit_cast<float>(clear_f32_bits[2]),
+        std::bit_cast<float>(clear_f32_bits[3]),
+    };
+    const bool is_srgb = (fmt == NM_FMT_RGBA8_UNORM_SRGB || fmt == NM_FMT_BGRA8_UNORM_SRGB);
+    if (is_srgb) {
+        for (int i = 0; i < 3; ++i) c[i] = linear_to_srgb(c[i]);
+    }
+    auto u8_unorm = [](float v) -> uint32_t {
+        if (v <= 0.0f) return 0u;
+        if (v >= 1.0f) return 255u;
+        return static_cast<uint32_t>(v * 255.0f + 0.5f);
+    };
+    auto u10_unorm = [](float v) -> uint32_t {
+        if (v <= 0.0f) return 0u;
+        if (v >= 1.0f) return 1023u;
+        return static_cast<uint32_t>(v * 1023.0f + 0.5f);
+    };
+    auto u2_unorm = [](float v) -> uint32_t {
+        if (v <= 0.0f) return 0u;
+        if (v >= 1.0f) return 3u;
+        return static_cast<uint32_t>(v * 3.0f + 0.5f);
+    };
+
+    switch (fmt) {
+        case NM_FMT_R8_UNORM:
+            out_dw[0] = u8_unorm(c[0]);
+            break;
+        case NM_FMT_RG8_UNORM:
+            out_dw[0] = u8_unorm(c[0]) | (u8_unorm(c[1]) << 8u);
+            break;
+        case NM_FMT_RGBA8_UNORM:
+        case NM_FMT_RGBA8_UNORM_SRGB:
+        case NM_FMT_BGRA8_UNORM:
+        case NM_FMT_BGRA8_UNORM_SRGB:
+            out_dw[0] = u8_unorm(c[0]) | (u8_unorm(c[1]) << 8u) |
+                        (u8_unorm(c[2]) << 16u) | (u8_unorm(c[3]) << 24u);
+            break;
+        case NM_FMT_RGB10A2_UNORM:
+            out_dw[0] = u10_unorm(c[0]) | (u10_unorm(c[1]) << 10u) |
+                        (u10_unorm(c[2]) << 20u) | (u2_unorm(c[3]) << 30u);
+            break;
+        case NM_FMT_RGBA16_FLOAT:
+            out_dw[0] = static_cast<uint32_t>(float32_to_fp16(c[0])) |
+                        (static_cast<uint32_t>(float32_to_fp16(c[1])) << 16u);
+            out_dw[1] = static_cast<uint32_t>(float32_to_fp16(c[2])) |
+                        (static_cast<uint32_t>(float32_to_fp16(c[3])) << 16u);
+            break;
+        default:
+            break;
+    }
+}
+
+bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att,
+                                           uint32_t render_w, uint32_t render_h,
+                                           uint32_t cpp, uint32_t samples) {
+    if (att.width < render_w || att.height < render_h) return false;
+    if (att.layout == NM_LAYOUT_UBWC_4) return false;
+    if (cpp == 0) return false;
+    // Contract 7 strict honesty: ABI supports DONT_CARE (0) and STORE (1); reject unknown
+    // store actions (e.g. unimplemented multisample resolve without separate resolve VA).
+    if (att.store_action != NM_STORE_ACTION_DONT_CARE && att.store_action != NM_STORE_ACTION_STORE) {
+        return false;
+    }
+    if (att.load_action != NM_LOAD_ACTION_DONT_CARE &&
+        att.load_action != NM_LOAD_ACTION_LOAD &&
+        att.load_action != NM_LOAD_ACTION_CLEAR) {
+        return false;
+    }
+    (void)samples;
+
+    const bool needs_mem_io =
+        (att.load_action == NM_LOAD_ACTION_LOAD) ||
+        (att.store_action == NM_STORE_ACTION_STORE);
+    if (!needs_mem_io) {
+        // Transient / memoryless attachment (DONT_CARE/CLEAR load + DONT_CARE store):
+        // never touches DDR! Allow va==0 / stride==0, validate 64B alignment if non-zero.
+        if ((att.va & 0x3FULL) != 0 || (att.stride_bytes & 0x3Fu) != 0) return false;
+        return true;
+    }
+    if (att.va == 0 || (att.va & 0x3FULL) != 0) return false;
+    if (att.stride_bytes == 0 || (att.stride_bytes & 0x3Fu) != 0) return false;
+
+    // Per Mesa tu_clear_blit.cc:5765, CCU_RESOLVE moves whole 16x4 blocks.
+    // Safe iff render area is 16x4 aligned OR backing stride & size pad up to 16x4.
+    const uint32_t aligned_w = align_up_u32(render_w, NM_A740_GMEM_ALIGN_W);
+    const uint32_t aligned_h = align_up_u32(render_h, NM_A740_GMEM_ALIGN_H);
+    if ((render_w % NM_A740_GMEM_ALIGN_W == 0) && (render_h % NM_A740_GMEM_ALIGN_H == 0)) {
+        const uint64_t min_bytes = static_cast<uint64_t>(att.stride_bytes) * static_cast<uint64_t>(render_h);
+        return att.stride_bytes >= static_cast<uint64_t>(render_w) * cpp &&
+               att.size_bytes >= min_bytes;
+    }
+    const uint64_t padded_row = static_cast<uint64_t>(aligned_w) * static_cast<uint64_t>(cpp);
+    const uint64_t padded_bytes = static_cast<uint64_t>(att.stride_bytes) * static_cast<uint64_t>(aligned_h);
+    return att.stride_bytes >= padded_row && att.size_bytes >= padded_bytes;
+}
+
+NmEmitStatus emit_event_write7(nm::pm4::IbWriter &writer, enum vgt_event_type ev) {
+    const auto ew = CP_EVENT_WRITE7_0(
+        .event = ev, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+    const uint32_t w = static_cast<uint32_t>(ew.value);
+    return writer.emit_pkt7(CP_EVENT_WRITE7, &w, 1);
+}
+
+// Match Mesa 85fda3b36405 tu_clear_blit.cc:4858-4887 clear_gmem_attachment:
+// Clears GMEM in place (RB_CLEAR_TARGET = CLEAR_MODE_GMEM) with ZERO DDR accesses —
+// works cleanly even for transient/memoryless attachments with va == 0!
+NmEmitStatus emit_resolve_clear(nm::pm4::IbWriter &writer,
+                                const NmRenderPassAttachmentDesc &att,
+                                uint32_t gmem_offset,
+                                uint32_t sample_count,
+                                uint32_t buffer_id,
+                                bool is_depth,
+                                const uint32_t clear_vals[4],
+                                uint32_t render_w,
+                                uint32_t render_h) {
+    bool msaa_disable = true;
+    const auto hw_samples = map_gmem_samples(sample_count ? sample_count : 1u, msaa_disable);
+
+    enum a3xx_color_swap sw = WZYX;
+    bool srgb = false;
+    enum a6xx_format hw_fmt = FMT6_NONE;
+    if (is_depth) {
+        if (att.pixel_format == NM_FMT_DEPTH32_FLOAT ||
+            att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            hw_fmt = FMT6_32_FLOAT;
+        } else {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+    } else {
+        hw_fmt = map_gmem_color_format(att.pixel_format, sw, srgb);
+        if (hw_fmt == FMT6_NONE) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+
+    // 1. Exact render-area scissor (unaligned for GMEM clear).
+    const auto rc1 = A6XX_RB_RESOLVE_CNTL_1(.x = 0, .y = 0);
+    const auto rc2 = A6XX_RB_RESOLVE_CNTL_2(.x = render_w - 1u, .y = render_h - 1u);
+    const uint32_t rc12[2] = {static_cast<uint32_t>(rc1.value), static_cast<uint32_t>(rc2.value)};
+    NmEmitStatus st = writer.emit_pkt4(rc1.reg, rc12, 2);
+    if (st != NM_EMIT_OK) return st;
+
+    // 2. GMEM samples + color_format-only RB_RESOLVE_SYSTEM_BUFFER_INFO (no BASE/PITCH/SWAP).
+    st = writer.emit_reg32(A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(.samples = hw_samples));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO(.color_format = hw_fmt));
+    if (st != NM_EMIT_OK) return st;
+
+    // 3. BLIT_EVENT_CLEAR (clear_mask = 0xF for both color and Z32_FLOAT per tu_clear_blit.cc:4978).
+    st = writer.emit_reg32(A6XX_RB_RESOLVE_OPERATION(
+        .type = BLIT_EVENT_CLEAR,
+        .clear_mask = 0xFu,
+        .buffer_id = buffer_id,
+    ));
+    if (st != NM_EMIT_OK) return st;
+
+    st = writer.emit_reg32(A6XX_RB_RESOLVE_GMEM_BUFFER_BASE(.dword = gmem_offset));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_RB_RESOLVE_CNTL_0(.yuv_plane_id = 0));
+    if (st != NM_EMIT_OK) return st;
+
+    st = writer.emit_pkt4(REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0, clear_vals, 4);
+    if (st != NM_EMIT_OK) return st;
+
+    return emit_event_write7(writer, CCU_RESOLVE);
+}
+
+// Match Mesa 85fda3b36405 tu_clear_blit.cc:2401-2503 event_blit_setup + event_blit_run:
+// Moves 16x4 aligned blocks between GMEM and SYSMEM (BLIT_EVENT_LOAD / BLIT_EVENT_STORE).
+NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
+                                   const NmRenderPassAttachmentDesc &att,
+                                   uint32_t gmem_offset,
+                                   uint32_t sample_count,
+                                   uint32_t buffer_id,
+                                   bool is_depth,
+                                   enum a6xx_blit_event_type op_type,
+                                   uint32_t scissor_x2,
+                                   uint32_t scissor_y2) {
+    bool msaa_disable = true;
+    const auto hw_samples = map_gmem_samples(sample_count ? sample_count : 1u, msaa_disable);
+
+    enum a3xx_color_swap sw = WZYX;
+    bool srgb = false;
+    enum a6xx_format hw_fmt = FMT6_NONE;
+    if (is_depth) {
+        if (att.pixel_format == NM_FMT_DEPTH32_FLOAT ||
+            att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            hw_fmt = FMT6_32_FLOAT;
+            sw = WZYX;
+        } else {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+    } else {
+        hw_fmt = map_gmem_color_format(att.pixel_format, sw, srgb);
+        if (hw_fmt == FMT6_NONE) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    const auto tile_mode = (att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+
+    // 1. 16x4-aligned resolve scissor.
+    const auto rc1 = A6XX_RB_RESOLVE_CNTL_1(.x = 0, .y = 0);
+    const auto rc2 = A6XX_RB_RESOLVE_CNTL_2(.x = scissor_x2, .y = scissor_y2);
+    const uint32_t rc12[2] = {static_cast<uint32_t>(rc1.value), static_cast<uint32_t>(rc2.value)};
+    NmEmitStatus st = writer.emit_pkt4(rc1.reg, rc12, 2);
+    if (st != NM_EMIT_OK) return st;
+
+    // 2. event_blit_setup.
+    st = writer.emit_reg32(A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(.samples = hw_samples));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_RB_RESOLVE_CNTL_0(.yuv_plane_id = 0));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_RB_RESOLVE_OPERATION(
+        .type = op_type,
+        .sample_0 = is_depth,
+        .depth = is_depth,
+        .clear_mask = 0u,
+        .buffer_id = buffer_id,
+    ));
+    if (st != NM_EMIT_OK) return st;
+
+    // 3. event_blit_run: SYSTEM_BUFFER_{INFO,BASE,PITCH} + FLAG(0) + GMEM_BASE + CCU_RESOLVE.
+    const auto sys_info = A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO(
+        .tile_mode = tile_mode,
+        .flags = false,
+        .samples = hw_samples,
+        .color_swap = sw,
+        .color_format = hw_fmt,
+    );
+    const auto sys_base = pack_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE({.qword = att.va});
+    const auto sys_pitch = A6XX_RB_RESOLVE_SYSTEM_BUFFER_PITCH(
+        .rb_resolve_system_buffer_pitch = att.stride_bytes);
+    const uint32_t sys_words[4] = {
+        static_cast<uint32_t>(sys_info.value),
+        static_cast<uint32_t>(sys_base.value & 0xFFFFFFFFu),
+        static_cast<uint32_t>((sys_base.value >> 32u) & 0xFFFFFFFFu),
+        static_cast<uint32_t>(sys_pitch.value),
+    };
+    st = writer.emit_pkt4(REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO, sys_words, 4);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t zero_flag[3] = {0u, 0u, 0u};
+    st = writer.emit_pkt4(REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE, zero_flag, 3);
+    if (st != NM_EMIT_OK) return st;
+
+    st = writer.emit_reg32(A6XX_RB_RESOLVE_GMEM_BUFFER_BASE(.dword = gmem_offset));
+    if (st != NM_EMIT_OK) return st;
+
+    return emit_event_write7(writer, CCU_RESOLVE);
+}
+
+} // namespace
+
+extern "C" {
+
+NmEmitStatus nm_a740_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
+                                     NmA740GmemTilePlan *out_plan) {
+    if (!rp || !out_plan) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(out_plan, 0, sizeof(*out_plan));
+
+    if (rp->color_count > 1u) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    if (rp->color_count == 0 && rp->has_depth_stencil == 0) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (rp->render_width == 0 || rp->render_height == 0 ||
+        rp->render_width > 16384u || rp->render_height > 16384u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t samples = rp->sample_count ? rp->sample_count : 1u;
+    if (samples != 1u && samples != 2u && samples != 4u) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+
+    uint32_t c0_cpp = 0u;
+    uint32_t ds_cpp = 0u;
+    uint32_t min_cpp = 256u;
+
+    if (rp->color_count == 1u) {
+        const auto &c0 = rp->colors[0];
+        enum a3xx_color_swap sw{};
+        bool srgb = false;
+        if (map_gmem_color_format(c0.pixel_format, sw, srgb) == FMT6_NONE) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        c0_cpp = pixel_format_cpp(c0.pixel_format) * samples;
+        if (!attachment_safe_for_fast_gmem_resolve(c0, rp->render_width, rp->render_height,
+                                                   pixel_format_cpp(c0.pixel_format), samples)) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        min_cpp = std::min(min_cpp, c0_cpp);
+    }
+
+    if (rp->has_depth_stencil) {
+        const auto &ds = rp->depth_stencil;
+        if (map_gmem_depth_format(ds.pixel_format) == DEPTH6_NONE) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        ds_cpp = pixel_format_cpp(ds.pixel_format) * samples;
+        if (!attachment_safe_for_fast_gmem_resolve(ds, rp->render_width, rp->render_height,
+                                                   pixel_format_cpp(ds.pixel_format), samples)) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        min_cpp = std::min(min_cpp, ds_cpp);
+    }
+
+    const uint32_t cpp_total = c0_cpp + ds_cpp;
+    if (cpp_total == 0u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM layout math:
+    // tile_align_w = 96 (192 if 1bpp), tile_align_h = 32, gmem_align = 8 * 96 * 32 = 24576 B (0x6000).
+    uint32_t tile_align_w = NM_A740_TILE_ALIGN_W;
+    uint32_t block_align_shift = 3u;
+    if (min_cpp == 1u && (tile_align_w % 64u) != 0u) {
+        tile_align_w *= 2u;
+        block_align_shift -= 1u;
+    }
+    const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
+    const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
+    uint32_t gmem_blocks = NM_A740_GMEM_USABLE_BYTES / gmem_align;
+
+    uint32_t rem_cpp = cpp_total;
+    uint32_t offset = 0u;
+    uint32_t max_pixels = UINT32_MAX;
+    uint32_t c0_off = 0u;
+    uint32_t ds_off = 0u;
+
+    auto alloc_att = [&](uint32_t cpp, uint32_t &out_off) -> bool {
+        if (cpp == 0u) return true;
+        const uint32_t align = std::max<uint32_t>(1u, cpp >> block_align_shift);
+        const uint32_t raw_blocks = (gmem_blocks * cpp) / rem_cpp;
+        const uint32_t nblocks = std::max<uint32_t>(raw_blocks & ~(align - 1u), align);
+        if (nblocks > gmem_blocks) return false;
+        out_off = offset;
+        offset += nblocks * gmem_align;
+        gmem_blocks -= nblocks;
+        rem_cpp -= cpp;
+        max_pixels = std::min(max_pixels, (nblocks * gmem_align) / cpp);
+        return true;
+    };
+
+    if (!alloc_att(c0_cpp, c0_off) || !alloc_att(ds_cpp, ds_off) || max_pixels == UINT32_MAX) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+
+    // Choose largest square-ish (bin_w, bin_h) aligned to (tile_align_w, tile_align_h)
+    // fitting within max_pixels and clamped to A740 tile_max_w (2016) x tile_max_h (2032).
+    const uint32_t max_w = std::min(NM_A740_TILE_MAX_W, align_up_u32(rp->render_width, tile_align_w));
+    const uint32_t max_h = std::min(NM_A740_TILE_MAX_H, align_up_u32(rp->render_height, tile_align_h));
+
+    uint32_t best_w = 0u;
+    uint32_t best_h = 0u;
+    uint32_t best_tiles = UINT32_MAX;
+    uint32_t best_aspect = UINT32_MAX;
+
+    for (uint32_t bw = tile_align_w; bw <= max_w; bw += tile_align_w) {
+        const uint32_t bh_cap = std::min(max_h, (max_pixels / bw) / tile_align_h * tile_align_h);
+        if (bh_cap < tile_align_h) continue;
+        const uint32_t bh = bh_cap;
+        const uint32_t tx = (rp->render_width + bw - 1u) / bw;
+        const uint32_t ty = (rp->render_height + bh - 1u) / bh;
+        const uint32_t n_tiles = tx * ty;
+        const uint32_t aspect = (bw > bh) ? (bw - bh) : (bh - bw);
+        if (n_tiles < best_tiles || (n_tiles == best_tiles && aspect < best_aspect)) {
+            best_w = bw;
+            best_h = bh;
+            best_tiles = n_tiles;
+            best_aspect = aspect;
+        }
+    }
+
+    if (best_w == 0u || best_h == 0u || best_tiles == 0u || best_tiles > NM_A740_GMEM_MAX_TILES) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    // Verify RB_CNTL.BINW (multiple of 32) and BINH (multiple of 16) hardware constraints.
+    if ((best_w & 31u) != 0u || (best_h & 15u) != 0u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    out_plan->bin_w = best_w;
+    out_plan->bin_h = best_h;
+    out_plan->tile_count_x = (rp->render_width + best_w - 1u) / best_w;
+    out_plan->tile_count_y = (rp->render_height + best_h - 1u) / best_h;
+    out_plan->total_tiles = best_tiles;
+    out_plan->color0_gmem_offset = c0_off;
+    out_plan->depth_gmem_offset = ds_off;
+    out_plan->stencil_gmem_offset = 0u;
+    out_plan->gmem_bytes_used = offset;
+    out_plan->color0_cpp = c0_cpp;
+    out_plan->depth_cpp = ds_cpp;
+    out_plan->resolve_w_aligned = align_up_u32(rp->render_width, NM_A740_GMEM_ALIGN_W);
+    out_plan->resolve_h_aligned = align_up_u32(rp->render_height, NM_A740_GMEM_ALIGN_H);
+    return NM_EMIT_OK;
+}
+
+} // extern "C"
+
+namespace nm::pm4 {
+
+NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+                                     const NmRenderPassBeginPayload &rp,
+                                     const NmA740GmemTilePlan &plan) {
+    // 1. Clean & invalidate CCU before switching RB_CCU_CACHE_CNTL to GMEM layout (tu_cmd_buffer.cc:717-740).
+    NmEmitStatus st = emit_event_write7(writer, CCU_CLEAN_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_INVALIDATE_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t skip_ib2_off = 0u;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    bool msaa_disable = true;
+    const auto hw_samples = map_gmem_samples(rp.sample_count ? rp.sample_count : 1u, msaa_disable);
+
+    const auto ccu_cntl = RB_CCU_CNTL(
+        A7XX,
+        .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
+        .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
+    );
+    // Bit-exact A740 GMEM CCU carveout @ 0x2F4000 (golden 05_ycbcr_video__pid661__sub1.txt:481).
+    const auto ccu_cache = RB_CCU_CACHE_CNTL(
+        A7XX,
+        .depth_offset_hi = 0,
+        .color_offset_hi = 1,
+        .depth_cache_size = CCU_CACHE_SIZE_FULL,
+        .depth_offset = 0,
+        .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
+        .color_offset = 0xf4000u,
+    );
+    // tu7_emit_tile_render_begin_regs (tu_cmd_buffer.cc:1562-1566): ALL targets in GMEM!
+    const auto buf_cntl = RB_BUFFER_CNTL(A7XX, .dword = 0u);
+    const auto clear_tgt = RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_GMEM);
+    const auto gras_fov = GRAS_BIN_FOVEAT(A7XX, .dword = 0u);
+    const auto rb_fov = RB_BIN_FOVEAT(A7XX, .dword = 0u);
+    const auto rb_render = RB_RENDER_CNTL(
+        A7XX,
+        .raster_mode = TYPE_TILED,
+        .raster_direction = LR_TB,
+    );
+    const auto gras_sc = GRAS_SC_CNTL(
+        A7XX,
+        .single_prim_mode = NO_FLUSH,
+        .raster_mode = TYPE_TILED,
+        .raster_direction = LR_TB,
+        .sequenced_thread_distribution = DIST_SCREEN_COORD,
+        .ccusinglecachelinesize = 2,
+    );
+    const auto gras_ras_msaa = GRAS_SC_RAS_MSAA_CNTL(A7XX, .samples = hw_samples);
+    const auto gras_dst_msaa = GRAS_SC_DEST_MSAA_CNTL(A7XX, .samples = hw_samples, .msaa_disable = msaa_disable);
+    const auto rb_ras_msaa = A6XX_RB_RAS_MSAA_CNTL(.samples = hw_samples);
+    const auto rb_dst_msaa = A6XX_RB_DEST_MSAA_CNTL(.samples = hw_samples, .msaa_disable = msaa_disable);
+    const auto tpl_ras_msaa = A6XX_TPL1_RAS_MSAA_CNTL(.samples = hw_samples);
+    const auto tpl_dst_msaa = A6XX_TPL1_DEST_MSAA_CNTL(.samples = hw_samples, .msaa_disable = msaa_disable);
+    const auto rb_mrt_cntl = A6XX_RB_PS_MRT_CNTL(.mrt = rp.color_count);
+    const auto rb_out_mask = A6XX_RB_PS_OUTPUT_MASK(.rt0 = rp.color_count > 0 ? 0xFu : 0u);
+    const auto rb_z_plane = A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_EARLY_Z);
+    const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_EARLY_Z);
+    const auto rb_dither = A6XX_RB_DITHER_CNTL(.dword = 0u);
+    const auto sp_dither = SP_DITHER_CNTL(A7XX, .dword = 0u);
+    const auto array_sz = GRAS_CL_ARRAY_SIZE(A7XX, .dword = 0u);
+
+    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
+        {ccu_cntl.reg, static_cast<uint32_t>(ccu_cntl.value)},
+        {ccu_cache.reg, static_cast<uint32_t>(ccu_cache.value)},
+        {buf_cntl.reg, static_cast<uint32_t>(buf_cntl.value)},
+        {clear_tgt.reg, static_cast<uint32_t>(clear_tgt.value)},
+        {gras_fov.reg, static_cast<uint32_t>(gras_fov.value)},
+        {rb_fov.reg, static_cast<uint32_t>(rb_fov.value)},
+        {rb_render.reg, static_cast<uint32_t>(rb_render.value)},
+        {gras_sc.reg, static_cast<uint32_t>(gras_sc.value)},
+        {gras_ras_msaa.reg, static_cast<uint32_t>(gras_ras_msaa.value)},
+        {gras_dst_msaa.reg, static_cast<uint32_t>(gras_dst_msaa.value)},
+        {rb_ras_msaa.reg, static_cast<uint32_t>(rb_ras_msaa.value)},
+        {rb_dst_msaa.reg, static_cast<uint32_t>(rb_dst_msaa.value)},
+        {tpl_ras_msaa.reg, static_cast<uint32_t>(tpl_ras_msaa.value)},
+        {tpl_dst_msaa.reg, static_cast<uint32_t>(tpl_dst_msaa.value)},
+        {rb_mrt_cntl.reg, static_cast<uint32_t>(rb_mrt_cntl.value)},
+        {rb_out_mask.reg, static_cast<uint32_t>(rb_out_mask.value)},
+        {rb_z_plane.reg, static_cast<uint32_t>(rb_z_plane.value)},
+        {gras_z_plane.reg, static_cast<uint32_t>(gras_z_plane.value)},
+        {rb_dither.reg, static_cast<uint32_t>(rb_dither.value)},
+        {sp_dither.reg, static_cast<uint32_t>(sp_dither.value)},
+        {array_sz.reg, static_cast<uint32_t>(array_sz.value)},
+    };
+
+    enum a6xx_format mrt0_hw_fmt = FMT6_NONE;
+    if (rp.color_count == 1u) {
+        const auto &att = rp.colors[0];
+        enum a3xx_color_swap sw{};
+        bool srgb = false;
+        mrt0_hw_fmt = map_gmem_color_format(att.pixel_format, sw, srgb);
+        const auto tile = (att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+        const auto info = RB_MRT_BUF_INFO(
+            A7XX, 0, .color_format = mrt0_hw_fmt, .color_tile_mode = tile,
+            .color_swap = sw, .losslesscompen = false);
+        const auto pitch = A6XX_RB_MRT_PITCH(0, .rb_mrt_pitch = att.stride_bytes);
+        const uint32_t arr_pitch = att.array_pitch_bytes ? att.array_pitch_bytes : (att.stride_bytes * att.height);
+        const auto apitch = A6XX_RB_MRT_ARRAY_PITCH(0, .rb_mrt_array_pitch = arr_pitch);
+        const auto base = pack_A6XX_RB_MRT_BASE(0, {.qword = att.va});
+        const auto gmem = A6XX_RB_MRT_BASE_GMEM(0, .dword = plan.color0_gmem_offset);
+        const auto sp_mrt0 = A6XX_SP_PS_MRT_REG(0, .color_format = mrt0_hw_fmt);
+        const auto cflag_addr = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(0, {.qword = 0u});
+        const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(0, .dword = 0u);
+
+        bunch.push_back({info.reg, static_cast<uint32_t>(info.value)});
+        bunch.push_back({pitch.reg, static_cast<uint32_t>(pitch.value)});
+        bunch.push_back({apitch.reg, static_cast<uint32_t>(apitch.value)});
+        bunch.push_back({base.reg, static_cast<uint32_t>(base.value & 0xFFFFFFFFu)});
+        bunch.push_back({base.reg + 1, static_cast<uint32_t>((base.value >> 32u) & 0xFFFFFFFFu)});
+        bunch.push_back({gmem.reg, static_cast<uint32_t>(gmem.value)});
+        bunch.push_back({sp_mrt0.reg, static_cast<uint32_t>(sp_mrt0.value)});
+        bunch.push_back({cflag_addr.reg, 0u});
+        bunch.push_back({cflag_addr.reg + 1, 0u});
+        bunch.push_back({cflag_pitch.reg, static_cast<uint32_t>(cflag_pitch.value)});
+    }
+    // Explicitly clear unused MRTs (tu6_emit_mrt:892-918) so no stale state ever leaks.
+    for (uint32_t i = rp.color_count; i < 8u; ++i) {
+        const auto info = RB_MRT_BUF_INFO(A7XX, i, .dword = 0u);
+        const auto gmem = A6XX_RB_MRT_BASE_GMEM(i, .dword = 0u);
+        const auto sp_mrt = A6XX_SP_PS_MRT_REG(i, .dword = 0u);
+        bunch.push_back({info.reg, static_cast<uint32_t>(info.value)});
+        bunch.push_back({gmem.reg, static_cast<uint32_t>(gmem.value)});
+        bunch.push_back({sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)});
+    }
+    const auto lrz_mrt0 = GRAS_LRZ_MRT_BUFFER_INFO_0(A7XX, .color_format = mrt0_hw_fmt);
+    bunch.push_back({lrz_mrt0.reg, static_cast<uint32_t>(lrz_mrt0.value)});
+
+    if (rp.has_depth_stencil) {
+        const auto &ds = rp.depth_stencil;
+        const auto dfmt = map_gmem_depth_format(ds.pixel_format);
+        const auto dtile = (ds.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+        const auto dinfo = RB_DEPTH_BUFFER_INFO(
+            A7XX, .depth_format = dfmt, .tilemode = dtile, .losslesscompen = false);
+        const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = dfmt);
+        const auto dpitch = A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch = ds.stride_bytes);
+        const uint32_t darr = ds.array_pitch_bytes ? ds.array_pitch_bytes : (ds.stride_bytes * ds.height);
+        const auto dapitch = A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(.rb_depth_buffer_array_pitch = darr);
+        const auto dbase = pack_A6XX_RB_DEPTH_BUFFER_BASE({.qword = ds.va});
+        const auto dgmem = A6XX_RB_DEPTH_GMEM_BASE(.dword = plan.depth_gmem_offset);
+        const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = 0u});
+        const auto dflag_pitch = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(.dword = 0u);
+        bunch.push_back({dinfo.reg, static_cast<uint32_t>(dinfo.value)});
+        bunch.push_back({gras_dinfo.reg, static_cast<uint32_t>(gras_dinfo.value)});
+        bunch.push_back({dpitch.reg, static_cast<uint32_t>(dpitch.value)});
+        bunch.push_back({dapitch.reg, static_cast<uint32_t>(dapitch.value)});
+        bunch.push_back({dbase.reg, static_cast<uint32_t>(dbase.value & 0xFFFFFFFFu)});
+        bunch.push_back({dbase.reg + 1, static_cast<uint32_t>((dbase.value >> 32u) & 0xFFFFFFFFu)});
+        bunch.push_back({dgmem.reg, static_cast<uint32_t>(dgmem.value)});
+        bunch.push_back({dflag_base.reg, 0u});
+        bunch.push_back({dflag_base.reg + 1, 0u});
+        bunch.push_back({dflag_pitch.reg, static_cast<uint32_t>(dflag_pitch.value)});
+    } else {
+        const auto dinfo = RB_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE, .tilemode = TILE6_LINEAR);
+        const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE);
+        const auto dgmem = A6XX_RB_DEPTH_GMEM_BASE(.dword = 0u);
+        bunch.push_back({dinfo.reg, static_cast<uint32_t>(dinfo.value)});
+        bunch.push_back({gras_dinfo.reg, static_cast<uint32_t>(gras_dinfo.value)});
+        bunch.push_back({dgmem.reg, static_cast<uint32_t>(dgmem.value)});
+    }
+    const auto st_info = RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u);
+    bunch.push_back({st_info.reg, static_cast<uint32_t>(st_info.value)});
+
+    return writer.emit_context_reg_bunch(bunch);
+}
+
+NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                  const NmRenderPassBeginPayload &rp,
+                                  const NmA740GmemTilePlan &plan,
+                                  uint32_t tx,
+                                  uint32_t ty) {
+    // 1. RM6_BIN_RENDER_START | USES_GMEM (tu6_emit_tile_select:1601).
+    const uint32_t m_start = pack_marker(RM6_BIN_RENDER_START, true);
+    NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_start, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    // 2. Bin size + GMEM buffer location + VFD rendering pass (tu6_emit_bin_size:960-1005).
+    const uint32_t x1 = tx * plan.bin_w;
+    const uint32_t y1 = ty * plan.bin_h;
+    const uint32_t x2 = std::min(x1 + plan.bin_w, rp.render_width) - 1u;
+    const uint32_t y2 = std::min(y1 + plan.bin_h, rp.render_height) - 1u;
+
+    const auto gras_bin = GRAS_SC_BIN_CNTL(
+        A7XX,
+        .binw = plan.bin_w,
+        .binh = plan.bin_h,
+        .render_mode = RENDERING_PASS,
+        .buffers_location = BUFFERS_IN_GMEM,
+        .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_LATE_Z,
+    );
+    const auto rb_cntl = RB_CNTL(
+        A7XX,
+        .binw = plan.bin_w,
+        .binh = plan.bin_h,
+        .render_mode = RENDERING_PASS,
+        .buffers_location = BUFFERS_IN_GMEM,
+        .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_LATE_Z,
+    );
+    const auto res_cntl3 = RB_RESOLVE_CNTL_3(A7XX, .binw = plan.bin_w, .binh = plan.bin_h);
+    const auto vfd_mode = A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS);
+
+    const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = x1, .y = y1);
+    const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(A7XX, .x = x2, .y = y2);
+    const auto a2d_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = x1, .y = y1);
+    const auto a2d_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = x2, .y = y2);
+
+    const auto rb_wo = A6XX_RB_WINDOW_OFFSET(.x = x1, .y = y1);
+    const auto rbr_wo = A6XX_RB_RESOLVE_WINDOW_OFFSET(.x = x1, .y = y1);
+    const auto sp_wo = SP_WINDOW_OFFSET(A7XX, .x = x1, .y = y1);
+    const auto tpl_wo = A6XX_TPL1_WINDOW_OFFSET(.x = x1, .y = y1);
+    const auto tpla_wo = TPL1_A2D_WINDOW_OFFSET(A7XX, .x = x1, .y = y1);
+
+    const std::vector<std::pair<uint32_t, uint32_t>> tile_regs = {
+        {gras_bin.reg, static_cast<uint32_t>(gras_bin.value)},
+        {rb_cntl.reg, static_cast<uint32_t>(rb_cntl.value)},
+        {res_cntl3.reg, static_cast<uint32_t>(res_cntl3.value)},
+        {vfd_mode.reg, static_cast<uint32_t>(vfd_mode.value)},
+        {win_tl.reg, static_cast<uint32_t>(win_tl.value)},
+        {win_br.reg, static_cast<uint32_t>(win_br.value)},
+        {a2d_tl.reg, static_cast<uint32_t>(a2d_tl.value)},
+        {a2d_br.reg, static_cast<uint32_t>(a2d_br.value)},
+        {rb_wo.reg, static_cast<uint32_t>(rb_wo.value)},
+        {rbr_wo.reg, static_cast<uint32_t>(rbr_wo.value)},
+        {sp_wo.reg, static_cast<uint32_t>(sp_wo.value)},
+        {tpl_wo.reg, static_cast<uint32_t>(tpl_wo.value)},
+        {tpla_wo.reg, static_cast<uint32_t>(tpla_wo.value)},
+    };
+    st = writer.emit_context_reg_bunch(tile_regs);
+    if (st != NM_EMIT_OK) return st;
+
+    // 3. Software tiling visibility override + CP_SET_MODE(0) (tu6_emit_tile_select:1713-1717).
+    const uint32_t vis_override = 1u;
+    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override, 1);
+    if (st != NM_EMIT_OK) return st;
+    const uint32_t mode0 = 0u;
+    st = writer.emit_pkt7(CP_SET_MODE, &mode0, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    // 4. Per-tile GMEM Load or Clear via A7XX CCU_RESOLVE + CCU_END_RESOLVE_GROUP.
+    bool emitted_resolve = false;
+    if (rp.color_count == 1u) {
+        const auto &c0 = rp.colors[0];
+        if (c0.load_action == NM_LOAD_ACTION_CLEAR) {
+            uint32_t cvals[4]{};
+            pack_resolve_clear_color(c0.pixel_format, c0.clear_value, cvals);
+            st = emit_resolve_clear(writer, c0, plan.color0_gmem_offset, rp.sample_count,
+                                    0u /* color buffer_id 0 */, false, cvals,
+                                    rp.render_width, rp.render_height);
+            if (st != NM_EMIT_OK) return st;
+            emitted_resolve = true;
+        } else if (c0.load_action == NM_LOAD_ACTION_LOAD) {
+            st = emit_resolve_mem_blit(writer, c0, plan.color0_gmem_offset, rp.sample_count,
+                                       0u /* color buffer_id 0 */, false, BLIT_EVENT_LOAD,
+                                       plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+            if (st != NM_EMIT_OK) return st;
+            emitted_resolve = true;
+        }
+    }
+    if (rp.has_depth_stencil) {
+        const auto &ds = rp.depth_stencil;
+        if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
+            uint32_t dvals[4]{};
+            pack_resolve_clear_color(ds.pixel_format, ds.clear_value, dvals);
+            st = emit_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
+                                    0x8u /* depth buffer_id 0x8 */, true, dvals,
+                                    rp.render_width, rp.render_height);
+            if (st != NM_EMIT_OK) return st;
+            emitted_resolve = true;
+        } else if (ds.load_action == NM_LOAD_ACTION_LOAD) {
+            st = emit_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
+                                       0x8u /* depth buffer_id 0x8 */, true, BLIT_EVENT_LOAD,
+                                       plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+            if (st != NM_EMIT_OK) return st;
+            emitted_resolve = true;
+        }
+    }
+    if (emitted_resolve) {
+        st = emit_event_write7(writer, CCU_END_RESOLVE_GROUP);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
+                                const NmRenderPassBeginPayload &rp,
+                                const NmA740GmemTilePlan &plan) {
+    // 1. RM6_BIN_RESOLVE | USES_GMEM (tu6_emit_tile_store_cs:2136).
+    const uint32_t m_resolve = pack_marker(RM6_BIN_RESOLVE, true);
+    NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_resolve, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    // 2. Store eligible attachments (skip STORE_ACTION_DONT_CARE -> zero DDR write!).
+    bool emitted_store = false;
+    if (rp.color_count == 1u) {
+        const auto &c0 = rp.colors[0];
+        if (c0.store_action == NM_STORE_ACTION_STORE) {
+            st = emit_resolve_mem_blit(writer, c0, plan.color0_gmem_offset, rp.sample_count,
+                                       0u, false, BLIT_EVENT_STORE,
+                                       plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+            if (st != NM_EMIT_OK) return st;
+            emitted_store = true;
+        }
+    }
+    if (rp.has_depth_stencil) {
+        const auto &ds = rp.depth_stencil;
+        if (ds.store_action == NM_STORE_ACTION_STORE) {
+            st = emit_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
+                                       0x8u, true, BLIT_EVENT_STORE,
+                                       plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+            if (st != NM_EMIT_OK) return st;
+            emitted_store = true;
+        }
+    }
+    if (emitted_store) {
+        st = emit_event_write7(writer, CCU_END_RESOLVE_GROUP);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // 3. WFI + RM6_BIN_RENDER_END (tu6_render_tile:3769-3771).
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t m_end = pack_marker(RM6_BIN_RENDER_END, false);
+    return writer.emit_pkt7(CP_SET_MARKER, &m_end, 1);
+}
+
+NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
+    // 1. Clean A7XX blit/resolve cache so GMEM->SYSMEM stores are visible to UCHE/TPL1/CPU
+    //    (tu6_tile_render_end:3809 FD_CCU_CLEAN_BLIT_CACHE -> CCU_RESOLVE_CLEAN).
+    NmEmitStatus st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CACHE_INVALIDATE7);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    // 2. Clean & invalidate CCU BEFORE changing RB_CCU_CACHE_CNTL back to SYSMEM (0x180000)
+    //    so live CCU lines are never orphaned at the old 0x2F4000 GMEM offset.
+    st = emit_event_write7(writer, CCU_CLEAN_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_INVALIDATE_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    // Reset software visibility override to 0 before leaving GMEM pass.
+    const uint32_t vis_off = 0u;
+    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_off, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    // 3. Restore canonical SYSMEM bin/window/CCU state so any subsequent Sysmem pass or A2D blit
+    //    never inherits stale GMEM tile offsets or BINW/BINH.
+    const auto ccu_sys = RB_CCU_CACHE_CNTL(
+        A7XX,
+        .depth_offset_hi = 0,
+        .color_offset_hi = 0,
+        .depth_cache_size = CCU_CACHE_SIZE_FULL,
+        .depth_offset = 0,
+        .color_cache_size = CCU_CACHE_SIZE_FULL,
+        .color_offset = 0x180000u,
+    );
+    const auto buf_sys = RB_BUFFER_CNTL(
+        A7XX,
+        .z_sysmem = true,
+        .s_sysmem = true,
+        .rt0_sysmem = true,
+        .rt1_sysmem = true,
+        .rt2_sysmem = true,
+        .rt3_sysmem = true,
+        .rt4_sysmem = true,
+        .rt5_sysmem = true,
+        .rt6_sysmem = true,
+        .rt7_sysmem = true,
+    );
+    const auto clear_sys = RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_SYSMEM);
+    const auto gras_bin_sys = GRAS_SC_BIN_CNTL(
+        A7XX,
+        .binw = 0,
+        .binh = 0,
+        .render_mode = RENDERING_PASS,
+        .buffers_location = BUFFERS_IN_SYSMEM,
+        .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z,
+    );
+    const auto rb_cntl_sys = RB_CNTL(
+        A7XX,
+        .binw = 0,
+        .binh = 0,
+        .render_mode = RENDERING_PASS,
+        .buffers_location = BUFFERS_IN_SYSMEM,
+        .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z,
+    );
+    const auto res_cntl3_sys = RB_RESOLVE_CNTL_3(A7XX, .binw = 0, .binh = 0);
+    const auto rb_wo = A6XX_RB_WINDOW_OFFSET(.x = 0, .y = 0);
+    const auto rbr_wo = A6XX_RB_RESOLVE_WINDOW_OFFSET(.x = 0, .y = 0);
+    const auto sp_wo = SP_WINDOW_OFFSET(A7XX, .x = 0, .y = 0);
+    const auto tpl_wo = A6XX_TPL1_WINDOW_OFFSET(.x = 0, .y = 0);
+    const auto tpla_wo = TPL1_A2D_WINDOW_OFFSET(A7XX, .x = 0, .y = 0);
+
+    const std::vector<std::pair<uint32_t, uint32_t>> restore = {
+        {ccu_sys.reg, static_cast<uint32_t>(ccu_sys.value)},
+        {buf_sys.reg, static_cast<uint32_t>(buf_sys.value)},
+        {clear_sys.reg, static_cast<uint32_t>(clear_sys.value)},
+        {gras_bin_sys.reg, static_cast<uint32_t>(gras_bin_sys.value)},
+        {rb_cntl_sys.reg, static_cast<uint32_t>(rb_cntl_sys.value)},
+        {res_cntl3_sys.reg, static_cast<uint32_t>(res_cntl3_sys.value)},
+        {rb_wo.reg, static_cast<uint32_t>(rb_wo.value)},
+        {rbr_wo.reg, static_cast<uint32_t>(rbr_wo.value)},
+        {sp_wo.reg, static_cast<uint32_t>(sp_wo.value)},
+        {tpl_wo.reg, static_cast<uint32_t>(tpl_wo.value)},
+        {tpla_wo.reg, static_cast<uint32_t>(tpla_wo.value)},
+    };
+    return writer.emit_context_reg_bunch(restore);
+}
+
+} // namespace nm::pm4

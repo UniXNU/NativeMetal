@@ -664,6 +664,7 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     rp.render_width = 512;
     rp.render_height = 512;
     rp.colors[0].va = ress[0].gpu_addr.va;
+    rp.colors[0].size_bytes = 1048576;
     rp.colors[0].width = 512;
     rp.colors[0].height = 512;
     rp.colors[0].stride_bytes = 2048;
@@ -675,6 +676,7 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     rp.colors[0].clear_value[0] = 0x3F000000u;
     rp.colors[0].clear_value[3] = 0x3F800000u;
     rp.depth_stencil.va = ress[1].gpu_addr.va;
+    rp.depth_stencil.size_bytes = 1048576;
     rp.depth_stencil.width = 512;
     rp.depth_stencil.height = 512;
     rp.depth_stencil.stride_bytes = 2048;
@@ -981,7 +983,7 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     }
     nm_pm4_a740_result_free(&res);
 
-    // Negative 1: GMEM mode rejected in Layer 1 (UNSUPPORTED_FEATURE)
+    // Negative 1: Unmatched GMEM BEGIN_PASS (no END_PASS) rejected strictly (Contract 3)
     {
         NmRenderPassBeginPayload bad_rp = rp;
         bad_rp.render_mode = NM_RENDER_MODE_GMEM;
@@ -995,7 +997,7 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         bp.inline_args[1] = 1;
         auto b = build_batch(as_gen, {bp}, ress, {}, {}, pl);
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) ==
-               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+               NM_EMIT_ERR_UNSPLITTABLE_PASS);
     }
 
     // Negative 2: UBWC attachment rejected in Layer 1
@@ -1263,12 +1265,301 @@ void test_layer15_a740_bindless_descriptors() {
     }
 }
 
+void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
+    // 1. Tile planner verification across 512x512, 1024x768, 1bpp R8, and 3048x2032 sheng display.
+    {
+        // 1a. 512x512 BGRA8 + memoryless/transient Depth32F (va=0, CLEAR -> DONT_CARE): fits in 1 tile!
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.color_count = 1;
+        rp.has_depth_stencil = 1;
+        rp.sample_count = 1;
+        rp.render_width = 512;
+        rp.render_height = 512;
+        rp.colors[0].va = 0x000000010A000000ULL;
+        rp.colors[0].size_bytes = 512u * 4u * 512u;
+        rp.colors[0].width = 512;
+        rp.colors[0].height = 512;
+        rp.colors[0].stride_bytes = 2048;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.va = 0; // memoryless!
+        rp.depth_stencil.size_bytes = 0;
+        rp.depth_stencil.width = 512;
+        rp.depth_stencil.height = 512;
+        rp.depth_stencil.stride_bytes = 0;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+        rp.depth_stencil.layout = NM_LAYOUT_LINEAR;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+
+        NmA740GmemTilePlan plan{};
+        assert(nm_a740_plan_gmem_tiles(&rp, &plan) == NM_EMIT_OK);
+        assert(plan.total_tiles == 1u);
+        assert((plan.bin_w % NM_A740_TILE_ALIGN_W) == 0u);
+        assert((plan.bin_h % NM_A740_TILE_ALIGN_H) == 0u);
+        assert(plan.color0_gmem_offset == 0u);
+        assert(plan.depth_gmem_offset > 0u);
+        assert(plan.gmem_bytes_used <= NM_A740_GMEM_USABLE_BYTES);
+
+        // 1b. 1024x768 BGRA8 + Depth32F (8 Bpp): exceeds 0x2F4000 (3 MiB - 48 KiB) for 1 tile -> multi-tile!
+        rp.render_width = 1024;
+        rp.render_height = 768;
+        rp.colors[0].width = 1024;
+        rp.colors[0].height = 768;
+        rp.colors[0].stride_bytes = 4096;
+        rp.colors[0].size_bytes = 4096u * 768u;
+        rp.depth_stencil.width = 1024;
+        rp.depth_stencil.height = 768;
+        assert(nm_a740_plan_gmem_tiles(&rp, &plan) == NM_EMIT_OK);
+        assert(plan.total_tiles >= 2u);
+        assert(plan.tile_count_x * plan.tile_count_y == plan.total_tiles);
+        assert((plan.bin_w % NM_A740_TILE_ALIGN_W) == 0u);
+        assert((plan.bin_h % NM_A740_TILE_ALIGN_H) == 0u);
+        assert(plan.gmem_bytes_used <= NM_A740_GMEM_USABLE_BYTES);
+
+        // 1c. 3048x2032 sheng display: tight unpadded IOSurface (stride=12192) MUST be rejected!
+        NmRenderPassBeginPayload tight = rp;
+        tight.has_depth_stencil = 0;
+        tight.render_width = 3048;
+        tight.render_height = 2032;
+        tight.colors[0].width = 3048;
+        tight.colors[0].height = 2032;
+        tight.colors[0].stride_bytes = 3048u * 4u; // 12192: 64B aligned but < 3056*4!
+        tight.colors[0].size_bytes = 12192u * 2032u;
+        assert(nm_a740_plan_gmem_tiles(&tight, &plan) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+        // 1d. 3048x2032 padded Metal texture (stride=12224 = 3056*4): ACCEPTED with safe multi-tile grid!
+        NmRenderPassBeginPayload padded = tight;
+        padded.colors[0].stride_bytes = 3056u * 4u;
+        padded.colors[0].size_bytes = 12224u * 2032u;
+        assert(nm_a740_plan_gmem_tiles(&padded, &plan) == NM_EMIT_OK);
+        assert(plan.total_tiles >= 8u);
+        assert(plan.resolve_w_aligned == 3056u);
+        assert(plan.resolve_h_aligned == 2032u);
+        assert(plan.gmem_bytes_used <= NM_A740_GMEM_USABLE_BYTES);
+
+        // 1e. 1bpp R8_UNORM must double tile_align_w to 192 per Mesa tu_pass.cc:755.
+        NmRenderPassBeginPayload r8 = rp;
+        r8.has_depth_stencil = 0;
+        r8.colors[0].pixel_format = NM_FMT_R8_UNORM;
+        r8.colors[0].stride_bytes = 1024;
+        r8.colors[0].size_bytes = 1024u * 768u;
+        assert(nm_a740_plan_gmem_tiles(&r8, &plan) == NM_EMIT_OK);
+        assert((plan.bin_w % 192u) == 0u);
+
+        // 1f. Negative Contract 7 checks: UBWC and unknown store action rejected honestly.
+        NmRenderPassBeginPayload ubwc = rp;
+        ubwc.colors[0].layout = NM_LAYOUT_UBWC_4;
+        assert(nm_a740_plan_gmem_tiles(&ubwc, &plan) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+        NmRenderPassBeginPayload bad_store = rp;
+        bad_store.colors[0].store_action = 2; // unsupported store action
+        assert(nm_a740_plan_gmem_tiles(&bad_store, &plan) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+
+    // 2. Full Multi-Tile GMEM PM4 emission (Pass 1: CLEAR+draw+STORE with memoryless Depth32F;
+    //    Pass 2: LOAD+draw+STORE on color0) -> export gmem_3d.rd for Mesa cffdump verification!
+    const uint64_t as_gen = 0x55555555ULL;
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(200, NM_RES_TEXTURE_2D, 0x000000010B000000ULL, 4096u * 768u, as_gen,
+                 NM_FMT_BGRA8_UNORM, 1024, 768, 4096, NM_LAYOUT_LINEAR),
+        make_res(201, NM_RES_SHADER_BINARY, 0x000000010B400000ULL, 4096, as_gen),
+        make_res(202, NM_RES_SHADER_BINARY, 0x000000010B410000ULL, 4096, as_gen),
+        make_res(203, NM_RES_BUFFER, 0x000000010B420000ULL, 4096, as_gen),
+        make_res(204, NM_RES_BUFFER, 0x000000010B430000ULL, 4096, as_gen),
+    };
+
+    std::vector<uint8_t> payload;
+    auto push_pod = [&](const auto &pod) -> std::pair<uint32_t, uint32_t> {
+        const uint32_t off = static_cast<uint32_t>(payload.size());
+        payload.resize(off + sizeof(pod));
+        std::memcpy(payload.data() + off, &pod, sizeof(pod));
+        return {off, static_cast<uint32_t>(sizeof(pod))};
+    };
+
+    NmRenderPassBeginPayload rp1{};
+    rp1.render_mode = NM_RENDER_MODE_GMEM;
+    rp1.color_count = 1;
+    rp1.has_depth_stencil = 1;
+    rp1.sample_count = 1;
+    rp1.render_width = 1024;
+    rp1.render_height = 768;
+    rp1.colors[0].va = ress[0].gpu_addr.va;
+    rp1.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+    rp1.colors[0].width = 1024;
+    rp1.colors[0].height = 768;
+    rp1.colors[0].stride_bytes = 4096;
+    rp1.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    rp1.colors[0].layout = NM_LAYOUT_LINEAR;
+    rp1.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+    rp1.colors[0].store_action = NM_STORE_ACTION_STORE;
+    rp1.colors[0].clear_value[0] = 0x3E4CCCCDu; // 0.2f
+    rp1.colors[0].clear_value[1] = 0x3ECCCCCDu; // 0.4f
+    rp1.colors[0].clear_value[2] = 0x3F4CCCCDu; // 0.8f
+    rp1.colors[0].clear_value[3] = 0x3F800000u; // 1.0f
+    // Memoryless depth buffer (CLEAR -> DONT_CARE -> zero DDR traffic!)
+    rp1.depth_stencil.va = 0;
+    rp1.depth_stencil.size_bytes = 0;
+    rp1.depth_stencil.width = 1024;
+    rp1.depth_stencil.height = 768;
+    rp1.depth_stencil.stride_bytes = 0;
+    rp1.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+    rp1.depth_stencil.layout = NM_LAYOUT_LINEAR;
+    rp1.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+    rp1.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+    rp1.depth_stencil.clear_value[0] = 0x3F800000u; // 1.0f
+    auto [rp1_off, rp1_sz] = push_pod(rp1);
+
+    NmRenderPassBeginPayload rp2 = rp1;
+    rp2.has_depth_stencil = 0;
+    rp2.colors[0].load_action = NM_LOAD_ACTION_LOAD; // Exercise BLIT_EVENT_LOAD!
+    rp2.colors[0].store_action = NM_STORE_ACTION_STORE;
+    auto [rp2_off, rp2_sz] = push_pod(rp2);
+
+    NmRenderPipelinePayload pso{};
+    pso.vs_va = ress[1].gpu_addr.va;
+    pso.fs_va = ress[2].gpu_addr.va;
+    pso.vs_instrlen = 4;
+    pso.fs_instrlen = 4;
+    pso.vs_full_regs = 4;
+    pso.vs_half_regs = 2;
+    pso.vs_branchstack = 1;
+    pso.fs_full_regs = 4;
+    pso.fs_half_regs = 2;
+    pso.fs_branchstack = 1;
+    pso.vs_constlen_vec4s = 8;
+    pso.fs_constlen_vec4s = 4;
+    pso.vpc_stride = 8;
+    pso.pos_loc = 0;
+    pso.psize_loc = 255;
+    pso.num_nonpos_var = 4;
+    pso.vs_out_count = 2;
+    pso.vfd_vertex_regid = 0;
+    pso.vfd_instance_regid = 0xFC;
+    pso.ps_output_regid = 0;
+    pso.ps_ij_persp_pixel_regid = 0;
+    pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+    pso.cull_mode = NM_CULL_NONE;
+    pso.front_facing_cw = 0;
+    pso.color_write_mask = 0xFu;
+    pso.vs_out_reg[0] = 0x00000F00u;
+    pso.vs_vpc_dst[0] = 0x00000004u;
+    auto [pso_off, pso_sz] = push_pod(pso);
+
+    NmViewportScissorPayload vp{};
+    vp.width = 1024.0f;
+    vp.height = 768.0f;
+    vp.znear = 0.0f;
+    vp.zfar = 1.0f;
+    vp.scissor_w = 1024;
+    vp.scissor_h = 768;
+    vp.guardband_horz = 446;
+    vp.guardband_vert = 446;
+    auto [vp_off, vp_sz] = push_pod(vp);
+
+    NmVertexInputPayload vi{};
+    vi.binding_count = 1;
+    vi.attr_count = 1;
+    vi.bindings[0].va = ress[3].gpu_addr.va;
+    vi.bindings[0].size_bytes = 4096;
+    vi.bindings[0].stride = 16;
+    vi.attrs[0].buffer_index = 0;
+    vi.attrs[0].vertex_format = NM_VTX_FMT_FLOAT4;
+    vi.attrs[0].dst_regid = 0;
+    auto [vi_off, vi_sz] = push_pod(vi);
+
+    std::vector<NmCommandRecord> cmds;
+    std::vector<NmRelocEntry> rels;
+    auto append_gmem_pass = [&](uint32_t pass_id, uint32_t rp_off, uint32_t rp_sz) {
+        const uint32_t base_ci = static_cast<uint32_t>(cmds.size());
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = pass_id;
+        bp.resource_start = 0;
+        bp.resource_count = 1;
+        bp.payload_offset = rp_off;
+        bp.payload_bytes = rp_sz;
+        bp.inline_args[0] = pass_id;
+        bp.inline_args[1] = 1;
+        cmds.push_back(bp);
+        rels.push_back(NmRelocEntry{base_ci, 0, 0, ress[0].gpu_addr.va, 2, 0});
+
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bind.pass_id = pass_id;
+        bind.resource_start = 1;
+        bind.resource_count = 2;
+        bind.payload_offset = pso_off;
+        bind.payload_bytes = pso_sz;
+        cmds.push_back(bind);
+        rels.push_back(NmRelocEntry{base_ci + 1, 1, 0, ress[1].gpu_addr.va, 4, 0});
+        rels.push_back(NmRelocEntry{base_ci + 1, 2, 0, ress[2].gpu_addr.va, 4, 0});
+
+        NmCommandRecord vpc{};
+        vpc.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+        vpc.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        vpc.pass_id = pass_id;
+        vpc.payload_offset = vp_off;
+        vpc.payload_bytes = vp_sz;
+        cmds.push_back(vpc);
+
+        NmCommandRecord vic{};
+        vic.opcode = NM_CMD_SET_VERTEX_BUFFERS;
+        vic.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        vic.pass_id = pass_id;
+        vic.resource_start = 3;
+        vic.resource_count = 1;
+        vic.payload_offset = vi_off;
+        vic.payload_bytes = vi_sz;
+        cmds.push_back(vic);
+        rels.push_back(NmRelocEntry{base_ci + 3, 3, 0, ress[3].gpu_addr.va, 1, 0});
+
+        NmCommandRecord dr{};
+        dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+        dr.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        dr.pass_id = pass_id;
+        dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        dr.inline_args[1] = 0ULL | (3ULL << 32);
+        dr.inline_args[2] = 1ULL | (0ULL << 32);
+        cmds.push_back(dr);
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = pass_id;
+        ep.inline_args[0] = pass_id;
+        cmds.push_back(ep);
+    };
+
+    append_gmem_pass(1, rp1_off, rp1_sz);
+    append_gmem_pass(2, rp2_off, rp2_sz);
+
+    auto batch = build_batch(as_gen, cmds, ress, rels, {}, payload);
+    NmPm4SegmentedResult res{};
+    NmPm4EmitConfig cfg{16384, 256, 1024, 128};
+    assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+    assert(res.segment_count == 1);
+    assert((res.segments[0].flags & NM_IB_SEG_CONTAINS_RENDER_PASS) != 0);
+    assert(res.bo_ref_count == 4); // color0, vs, fs, vb (deduplicated across both passes)
+    assert(res.reloc_count == 8);  // 4 relocs per pass
+    if (rd_gmem_path) {
+        assert(nm_pm4_a740_write_rd(&res, 0x000000010C000000ULL, rd_gmem_path) == NM_EMIT_OK);
+    }
+    nm_pm4_a740_result_free(&res);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
     const char *rd_3d = (argc >= 4) ? argv[3] : nullptr;
+    const char *rd_gmem = (argc >= 5) ? argv[4] : nullptr;
     test_compute_and_blit_full_rd(full_rd);
     test_auto_segmentation_and_state_restore(split_rd);
     test_unsplittable_pass_strict_error();
@@ -1277,6 +1568,7 @@ int main(int argc, char **argv) {
     test_179_shared_size_and_cs_config_bounds();
     test_phase3_layer1_sysmem_3d_and_negatives(rd_3d);
     test_layer15_a740_bindless_descriptors();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/AutoSegment/#164+#179+#199, ASan/UBSan clean)\n");
+    test_phase3_layer2_gmem_binning_and_resolve(rd_gmem);
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/AutoSegment/#164+#179+#199, ASan/UBSan clean)\n");
     return 0;
 }

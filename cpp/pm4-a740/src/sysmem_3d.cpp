@@ -530,11 +530,37 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
     );
     const auto rb_z_plane = A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_EARLY_Z);
     const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_EARLY_Z);
+    // Explicitly reset bin/window/resolve/clear-mode state to SYSMEM so a Sysmem pass
+    // following a Layer 2 GMEM pass never inherits stale tile BINW/BINH or window offsets.
+    const auto clear_tgt = RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_SYSMEM);
+    const auto gras_bin_sys = GRAS_SC_BIN_CNTL(
+        A7XX, .binw = 0, .binh = 0, .render_mode = RENDERING_PASS,
+        .buffers_location = BUFFERS_IN_SYSMEM,
+        .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z);
+    const auto rb_cntl_sys = RB_CNTL(
+        A7XX, .binw = 0, .binh = 0, .render_mode = RENDERING_PASS,
+        .buffers_location = BUFFERS_IN_SYSMEM,
+        .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z);
+    const auto res_cntl3_sys = RB_RESOLVE_CNTL_3(A7XX, .binw = 0, .binh = 0);
+    const auto rb_wo_sys = A6XX_RB_WINDOW_OFFSET(.x = 0, .y = 0);
+    const auto rbr_wo_sys = A6XX_RB_RESOLVE_WINDOW_OFFSET(.x = 0, .y = 0);
+    const auto sp_wo_sys = SP_WINDOW_OFFSET(A7XX, .x = 0, .y = 0);
+    const auto tpl_wo_sys = A6XX_TPL1_WINDOW_OFFSET(.x = 0, .y = 0);
+    const auto tpla_wo_sys = TPL1_A2D_WINDOW_OFFSET(A7XX, .x = 0, .y = 0);
 
     std::vector<std::pair<uint32_t, uint32_t>> bunch = {
         {ccu_cntl.reg, static_cast<uint32_t>(ccu_cntl.value)},
         {ccu_cache.reg, static_cast<uint32_t>(ccu_cache.value)},
         {buf_cntl.reg, static_cast<uint32_t>(buf_cntl.value)},
+        {clear_tgt.reg, static_cast<uint32_t>(clear_tgt.value)},
+        {gras_bin_sys.reg, static_cast<uint32_t>(gras_bin_sys.value)},
+        {rb_cntl_sys.reg, static_cast<uint32_t>(rb_cntl_sys.value)},
+        {res_cntl3_sys.reg, static_cast<uint32_t>(res_cntl3_sys.value)},
+        {rb_wo_sys.reg, static_cast<uint32_t>(rb_wo_sys.value)},
+        {rbr_wo_sys.reg, static_cast<uint32_t>(rbr_wo_sys.value)},
+        {sp_wo_sys.reg, static_cast<uint32_t>(sp_wo_sys.value)},
+        {tpl_wo_sys.reg, static_cast<uint32_t>(tpl_wo_sys.value)},
+        {tpla_wo_sys.reg, static_cast<uint32_t>(tpla_wo_sys.value)},
         {rb_render.reg, static_cast<uint32_t>(rb_render.value)},
         {gras_sc.reg, static_cast<uint32_t>(gras_sc.value)},
         {win_tl.reg, static_cast<uint32_t>(win_tl.value)},
