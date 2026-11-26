@@ -76,6 +76,34 @@ enum NmA740BorderColor {
     NM_A740_BORDER_OPAQUE_WHITE      = 2,
 };
 
+/* Phase 3 Layer 6: Texture swizzle channel selector (maps to A6XX_TEX_MEMOBJ_0_SWIZ_{X,Y,Z,W}). */
+enum NmA740TexSwizzle {
+    NM_A740_SWIZ_DEFAULT = 0, /* Identity for the channel (R->X, G->Y, B->Z, A->W) */
+    NM_A740_SWIZ_ZERO    = 1,
+    NM_A740_SWIZ_ONE     = 2,
+    NM_A740_SWIZ_RED     = 3,
+    NM_A740_SWIZ_GREEN   = 4,
+    NM_A740_SWIZ_BLUE    = 5,
+    NM_A740_SWIZ_ALPHA   = 6,
+};
+
+#define NM_A740_MAX_MIP_LEVELS UINT32_C(15)
+
+/* Exact A740 linear mipmap + array-layer layout matching Mesa 85fda3b36405 fd6_layout.c & fdl_pitch. */
+typedef struct NmA740LinearMipLayout {
+    uint32_t width0;
+    uint32_t height0;
+    uint32_t mip_levels;
+    uint32_t array_layers;
+    uint32_t cpp;
+    uint32_t pitchalign_shift; /* 6 => 64-byte hardware alignment */
+    uint32_t level_offset[NM_A740_MAX_MIP_LEVELS];
+    uint32_t level_pitch[NM_A740_MAX_MIP_LEVELS];
+    uint32_t level_size[NM_A740_MAX_MIP_LEVELS];
+    uint32_t layer_size_bytes; /* 4096-byte aligned for TEX_MEMOBJ_3_ARRAY_PITCH */
+    uint64_t total_bo_bytes;
+} NmA740LinearMipLayout;
+
 typedef struct NmA740TextureDescParams {
     uint64_t gpu_va;
     uint64_t plane1_gpu_va;      /* Non-zero only for multi-plane YCbCr (420v/420f/P010) */
@@ -122,9 +150,22 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
 NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
                                          uint32_t out_dwords[16]);
 
-/* Pack a 64B A740 texture/image/YCbCr descriptor. */
+/* Compute exact A740 TILE6_LINEAR mipmap + array-layer layout (Mesa fd6_layout.c / fdl_pitch). */
+NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0,
+                                               uint16_t pixel_format, uint32_t mip_levels,
+                                               uint32_t array_layers,
+                                               NmA740LinearMipLayout *out_layout);
+
+/* Pack a 64B A740 texture/image/YCbCr descriptor (identity swizzle, min_lod=0). */
 NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *params,
                                              uint32_t out_dwords[16]);
+
+/* Phase 3 Layer 6: Pack a 64B A740 texture descriptor with explicit channel swizzle
+ * (swizzle_rgba[4] of NmA740TexSwizzle; NULL => identity) and min_lod_clamp. */
+NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *params,
+                                                const uint8_t swizzle_rgba[4],
+                                                float min_lod_clamp,
+                                                uint32_t out_dwords[16]);
 
 /* Pack a 16B A740 sampler descriptor into a 64B bindless slot (words 4..15 zeroed). */
 NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,

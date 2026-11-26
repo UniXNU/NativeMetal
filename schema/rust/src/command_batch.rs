@@ -30,6 +30,7 @@ pub enum CommandOpcode {
     BlitCopyTextureToBuffer = 23,
     BlitCopyTexture = 24,
     BlitClearTexture = 25,
+    BlitGenerateMipmaps = 26,
     Barrier = 30,
     WriteTimestamp = 31,
     WaitFence = 32,
@@ -46,6 +47,8 @@ pub enum CommandOpcode {
     SetShaderUbo = 49,
     PresentScanout = 50,
     SetFsPrefetch = 51,
+    DrawPrimitivesIndirect = 52,
+    DrawIndexedPrimitivesIndirect = 53,
 }
 
 #[repr(u16)]
@@ -437,6 +440,50 @@ pub struct NmFsPrefetchPayload {
     pub cmds: [NmFsPrefetchCmd; 4],
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmRenderPipelineMrtState {
+    pub pixel_format: u16,
+    pub color_write_mask: u8,
+    pub blend_enable: u8,
+    pub src_rgb_factor: u8,
+    pub dst_rgb_factor: u8,
+    pub rgb_blend_op: u8,
+    pub src_alpha_factor: u8,
+    pub dst_alpha_factor: u8,
+    pub alpha_blend_op: u8,
+    pub ps_output_regid: u8,
+    pub ps_output_half: u8,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmRenderPipelineMrtExtPayload {
+    pub mrt_count: u32,
+    pub fs_depth_regid: u32,
+    pub fs_smask_regid: u32,
+    pub flags: u32,
+    pub mrts: [NmRenderPipelineMrtState; 8],
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmMipmapGenPayload {
+    pub base_va: u64,
+    pub total_size_bytes: u64,
+    pub width0: u32,
+    pub height0: u32,
+    pub pitch0: u32,
+    pub layer_size_bytes: u32,
+    pub pixel_format: u16,
+    pub layout: u16,
+    pub mip_levels: u16,
+    pub array_layers: u16,
+    pub pitchalign_shift: u32,
+    pub flags: u32,
+}
+
 const _: () = {
     assert!(size_of::<NmCommandBatchHeader>() == 112);
     assert!(align_of::<NmCommandBatchHeader>() == 8);
@@ -508,6 +555,9 @@ const _: () = {
     assert!(size_of::<NmDepthStencilPayload>() == 32 && align_of::<NmDepthStencilPayload>() == 4);
     assert!(size_of::<NmFsPrefetchCmd>() == 16 && align_of::<NmFsPrefetchCmd>() == 4);
     assert!(size_of::<NmFsPrefetchPayload>() == 80 && align_of::<NmFsPrefetchPayload>() == 4);
+    assert!(size_of::<NmRenderPipelineMrtState>() == 16 && align_of::<NmRenderPipelineMrtState>() == 4);
+    assert!(size_of::<NmRenderPipelineMrtExtPayload>() == 144 && align_of::<NmRenderPipelineMrtExtPayload>() == 4);
+    assert!(size_of::<NmMipmapGenPayload>() == 48 && align_of::<NmMipmapGenPayload>() == 8);
 };
 
 fn align_up(v: usize, align: usize) -> Result<usize, EmitStatus> {

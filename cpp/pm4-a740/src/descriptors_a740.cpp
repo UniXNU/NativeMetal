@@ -103,9 +103,98 @@ enum adreno_compare_func map_sampler_compare(uint32_t fn) {
     }
 }
 
+uint32_t tex_format_cpp(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_R8_UNORM:              return 1u;
+        case NM_FMT_R16_UNORM:
+        case NM_FMT_RG8_UNORM:             return 2u;
+        case NM_FMT_RG16_UNORM:
+        case NM_FMT_RGBA8_UNORM:
+        case NM_FMT_RGBA8_UNORM_SRGB:
+        case NM_FMT_BGRA8_UNORM:
+        case NM_FMT_BGRA8_UNORM_SRGB:
+        case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_DEPTH32_FLOAT:         return 4u;
+        case NM_FMT_RGBA16_FLOAT:          return 8u;
+        default:                           return 0u;
+    }
+}
+
+bool map_swizzle_channel(uint8_t swiz, enum a6xx_tex_swiz default_ch, enum a6xx_tex_swiz &out) {
+    switch (swiz) {
+        case NM_A740_SWIZ_DEFAULT: out = default_ch; return true;
+        case NM_A740_SWIZ_ZERO:    out = A6XX_TEX_ZERO; return true;
+        case NM_A740_SWIZ_ONE:     out = A6XX_TEX_ONE; return true;
+        case NM_A740_SWIZ_RED:     out = A6XX_TEX_X; return true;
+        case NM_A740_SWIZ_GREEN:   out = A6XX_TEX_Y; return true;
+        case NM_A740_SWIZ_BLUE:    out = A6XX_TEX_Z; return true;
+        case NM_A740_SWIZ_ALPHA:   out = A6XX_TEX_W; return true;
+        default:                   return false;
+    }
+}
+
 } // namespace
 
 extern "C" {
+
+NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0,
+                                               uint16_t pixel_format, uint32_t mip_levels,
+                                               uint32_t array_layers,
+                                               NmA740LinearMipLayout *out_layout) {
+    if (!out_layout || width0 == 0 || height0 == 0 || width0 > 16384u || height0 > 16384u ||
+        mip_levels == 0 || mip_levels > NM_A740_MAX_MIP_LEVELS ||
+        array_layers == 0 || array_layers > 2048u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t cpp = tex_format_cpp(pixel_format);
+    if (cpp == 0) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    std::memset(out_layout, 0, sizeof(*out_layout));
+
+    // Exact Mesa 85fda3b36405 fd6_layout.c & freedreno_layout.h `fdl_pitch`:
+    // pitchalign_shift = 6 (64B), pitch0 = align(width0 * cpp, 64),
+    // pitch(L) = align(max(pitch0 >> L, 1), 64), last-level height aligned up to 4.
+    constexpr uint32_t kPitchAlignShift = 6u;
+    constexpr uint32_t kPitchAlign = 1u << kPitchAlignShift;
+    const uint64_t raw_pitch0 = static_cast<uint64_t>(width0) * static_cast<uint64_t>(cpp);
+    const uint64_t pitch0_64 = (raw_pitch0 + (kPitchAlign - 1u)) & ~static_cast<uint64_t>(kPitchAlign - 1u);
+    if (pitch0_64 == 0 || pitch0_64 > 0x0FFFFFC0ULL) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+    const uint32_t pitch0 = static_cast<uint32_t>(pitch0_64);
+
+    uint64_t offset = 0u;
+    for (uint32_t lvl = 0; lvl < mip_levels; ++lvl) {
+        const uint32_t h_raw = std::max<uint32_t>(1u, height0 >> lvl);
+        const uint32_t h_eff = (lvl == mip_levels - 1u) ? ((h_raw + 3u) & ~3u) : h_raw;
+        const uint32_t min_p = std::max<uint32_t>(1u, pitch0 >> lvl);
+        const uint32_t pitch_l = (min_p + (kPitchAlign - 1u)) & ~(kPitchAlign - 1u);
+        const uint64_t size_l = static_cast<uint64_t>(pitch_l) * static_cast<uint64_t>(h_eff);
+        if (offset > UINT32_MAX - size_l) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        out_layout->level_offset[lvl] = static_cast<uint32_t>(offset);
+        out_layout->level_pitch[lvl] = pitch_l;
+        out_layout->level_size[lvl] = static_cast<uint32_t>(size_l);
+        offset += size_l;
+    }
+    const uint64_t layer_sz = (offset + 4095ULL) & ~4095ULL;
+    if (layer_sz == 0 || layer_sz > 0xFFFFF000ULL) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+    const uint64_t total_bytes = layer_sz * static_cast<uint64_t>(array_layers);
+
+    out_layout->width0 = width0;
+    out_layout->height0 = height0;
+    out_layout->mip_levels = mip_levels;
+    out_layout->array_layers = array_layers;
+    out_layout->cpp = cpp;
+    out_layout->pitchalign_shift = kPitchAlignShift;
+    out_layout->layer_size_bytes = static_cast<uint32_t>(layer_sz);
+    out_layout->total_bo_bytes = total_bytes;
+    return NM_EMIT_OK;
+}
 
 NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
                                             uint32_t out_dwords[16]) {
@@ -181,8 +270,27 @@ NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
 
 NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *params,
                                              uint32_t out_dwords[16]) {
+    return nm_a740_pack_texture_descriptor_ex(params, nullptr, 0.0f, out_dwords);
+}
+
+NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *params,
+                                                const uint8_t swizzle_rgba[4],
+                                                float min_lod_clamp,
+                                                uint32_t out_dwords[16]) {
     if (!params || !out_dwords || params->gpu_va == 0 || params->width == 0 || params->height == 0) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    enum a6xx_tex_swiz swiz_x = A6XX_TEX_X;
+    enum a6xx_tex_swiz swiz_y = A6XX_TEX_Y;
+    enum a6xx_tex_swiz swiz_z = A6XX_TEX_Z;
+    enum a6xx_tex_swiz swiz_w = A6XX_TEX_W;
+    if (swizzle_rgba) {
+        if (!map_swizzle_channel(swizzle_rgba[0], A6XX_TEX_X, swiz_x) ||
+            !map_swizzle_channel(swizzle_rgba[1], A6XX_TEX_Y, swiz_y) ||
+            !map_swizzle_channel(swizzle_rgba[2], A6XX_TEX_Z, swiz_z) ||
+            !map_swizzle_channel(swizzle_rgba[3], A6XX_TEX_W, swiz_w)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
     }
     if (params->layout != NM_LAYOUT_LINEAR &&
         params->layout != NM_LAYOUT_TILED_6_3 &&
@@ -329,10 +437,10 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
         A6XX_TEX_MEMOBJ_0_FMT(hw_fmt) |
         A6XX_TEX_MEMOBJ_0_SAMPLES(msaa) |
         A6XX_TEX_MEMOBJ_0_SWAP(eff_swap) |
-        A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_X) |
-        A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_Y) |
-        A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_Z) |
-        A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_W);
+        A6XX_TEX_MEMOBJ_0_SWIZ_X(swiz_x) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Y(swiz_y) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Z(swiz_z) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_W(swiz_w);
     if (is_ycbcr_2plane) {
         // Chroma midpoint bits share MIPLVLS bitfield on A6xx/A7xx (`fd6_view.cc:282-286`).
         if (params->chroma_midpoint_x) w0 |= A6XX_TEX_MEMOBJ_0_CHROMA_MIDPOINT_X;
@@ -366,7 +474,8 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
         out_dwords[7] = static_cast<uint32_t>(params->plane1_gpu_va & 0xFFFFFFFFULL);
         out_dwords[8] = static_cast<uint32_t>((params->plane1_gpu_va >> 32u) & 0x1FFFFULL);
     } else {
-        out_dwords[6] = A6XX_TEX_MEMOBJ_6_MIN_LOD_CLAMP(0.0f);
+        const float clamped_lod = std::clamp(min_lod_clamp, 0.0f, 15.996f);
+        out_dwords[6] = A6XX_TEX_MEMOBJ_6_MIN_LOD_CLAMP(clamped_lod);
         if (is_ubwc) {
             const uint64_t flag_va = params->gpu_va;
             out_dwords[7] = static_cast<uint32_t>(flag_va & 0xFFFFFFFFULL);

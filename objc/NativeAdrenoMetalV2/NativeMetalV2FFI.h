@@ -79,6 +79,27 @@ int32_t nm_v2_resource_create_view(NmV2Device *dev,
                                    uint64_t view_size_bytes, uint16_t pixel_format,
                                    uint32_t width, uint32_t height, uint32_t stride_bytes,
                                    NmV2ResourceInfo *out_res);
+int32_t nm_v2_resource_create_view_with_layout(NmV2Device *dev,
+                                               uint64_t parent_id, uint32_t parent_gen,
+                                               uint16_t parent_kind, uint16_t parent_flags,
+                                               uint16_t view_kind, uint16_t view_layout,
+                                               uint64_t byte_offset, uint64_t view_size_bytes,
+                                               uint16_t pixel_format, uint32_t width,
+                                               uint32_t height, uint32_t stride_bytes,
+                                               NmV2ResourceInfo *out_res);
+int32_t nm_v2_resource_alloc_in_heap(NmV2Device *dev,
+                                     uint64_t heap_id, uint32_t heap_gen,
+                                     uint16_t heap_kind, uint16_t heap_flags,
+                                     uint16_t res_kind, uint64_t byte_offset,
+                                     uint64_t size_bytes, uint32_t align_bytes,
+                                     uint16_t pixel_format, uint16_t layout,
+                                     uint32_t width, uint32_t height, uint32_t stride_bytes,
+                                     NmV2ResourceInfo *out_res);
+int32_t nm_v2_resource_make_aliasable(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
+                                      uint16_t token_kind, uint16_t token_flags);
+int32_t nm_v2_resource_is_aliasable(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
+                                    uint16_t token_kind, uint16_t token_flags,
+                                    uint32_t *out_aliasable);
 int32_t nm_v2_resource_destroy(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
                                uint16_t token_kind, uint16_t token_flags);
 int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
@@ -336,6 +357,94 @@ int32_t nm_v2_batch_draw_indexed_primitives(NmV2CommandBatch *batch, uint32_t pr
                                             uint32_t index_type, uint32_t index_count,
                                             uint32_t instance_count, int32_t vertex_offset,
                                             uint32_t base_instance);
+
+/* Phase 3 Layer 6 + Layer 7: Indirect Draw/Compute, Linear Mipmap Layout/Gen,
+ * Heap Residency (`useResource`/`useHeap`), Events/Fences, and Multi-MRT (1..8). */
+typedef struct NmV2LinearMipLayout {
+    uint32_t width0;
+    uint32_t height0;
+    uint32_t mip_levels;
+    uint32_t array_layers;
+    uint32_t cpp;
+    uint32_t pitchalign_shift;
+    uint32_t level_offset[15];
+    uint32_t level_pitch[15];
+    uint32_t level_size[15];
+    uint32_t layer_size_bytes;
+    uint64_t total_bo_bytes;
+} NmV2LinearMipLayout;
+
+typedef struct NmV2RenderPipelineMrtState {
+    uint16_t pixel_format;
+    uint8_t color_write_mask;
+    uint8_t blend_enable;
+    uint8_t src_rgb_factor;
+    uint8_t dst_rgb_factor;
+    uint8_t rgb_blend_op;
+    uint8_t src_alpha_factor;
+    uint8_t dst_alpha_factor;
+    uint8_t alpha_blend_op;
+    uint8_t ps_output_regid;
+    uint8_t ps_output_half;
+    uint32_t reserved;
+} NmV2RenderPipelineMrtState;
+
+typedef struct NmV2RenderPipelineMrtExt {
+    uint32_t mrt_count;
+    uint32_t fs_depth_regid;
+    uint32_t fs_smask_regid;
+    uint32_t flags;
+    NmV2RenderPipelineMrtState mrts[8];
+} NmV2RenderPipelineMrtExt;
+
+int32_t nm_v2_compute_linear_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format,
+                                        uint32_t mip_levels, uint32_t array_layers,
+                                        NmV2LinearMipLayout *out_layout);
+int32_t nm_v2_batch_use_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
+                                 uint16_t res_kind, uint16_t res_flags, uint32_t is_write);
+int32_t nm_v2_batch_dispatch_compute_indirect(NmV2CommandBatch *batch,
+                                              uint64_t ind_id, uint32_t ind_gen,
+                                              uint16_t ind_kind, uint16_t ind_flags,
+                                              uint64_t ind_offset,
+                                              uint32_t lx, uint32_t ly, uint32_t lz,
+                                              uint32_t num_wg_constid,
+                                              const uint64_t *bound_token_ids,
+                                              const uint32_t *bound_token_gens,
+                                              const uint16_t *bound_token_kinds,
+                                              const uint64_t *bound_offsets,
+                                              const uint32_t *bound_slots,
+                                              uint32_t bound_count,
+                                              const uint8_t *push_consts,
+                                              uint32_t push_const_bytes);
+int32_t nm_v2_batch_draw_primitives_indirect(NmV2CommandBatch *batch, uint32_t prim_type,
+                                             uint64_t ind_id, uint32_t ind_gen,
+                                             uint16_t ind_kind, uint16_t ind_flags,
+                                             uint64_t ind_offset, uint32_t draw_count,
+                                             uint32_t stride);
+int32_t nm_v2_batch_draw_indexed_primitives_indirect(NmV2CommandBatch *batch, uint32_t prim_type,
+                                                     uint64_t idx_id, uint32_t idx_gen,
+                                                     uint16_t idx_kind, uint16_t idx_flags,
+                                                     uint64_t idx_offset, uint32_t index_type,
+                                                     uint64_t ind_id, uint32_t ind_gen,
+                                                     uint16_t ind_kind, uint16_t ind_flags,
+                                                     uint64_t ind_offset, uint32_t draw_count,
+                                                     uint32_t stride);
+int32_t nm_v2_batch_blit_generate_mipmaps(NmV2CommandBatch *batch, uint64_t tex_id,
+                                          uint32_t tex_gen, uint16_t tex_kind, uint16_t tex_flags,
+                                          uint32_t mip_levels, uint32_t array_layers);
+int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
+                                 uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
+                                 uint64_t value);
+int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
+                               uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
+                               uint64_t value, uint32_t gpu_poll);
+int32_t nm_v2_batch_fence_sync(NmV2CommandBatch *batch, uint32_t is_signal);
+int32_t nm_v2_batch_begin_render_pass_mrt(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+                                          const NmV2RenderAttachmentDesc *resolves_8,
+                                          uint32_t resolve_mask);
+int32_t nm_v2_batch_bind_render_pipeline_mrt(NmV2CommandBatch *batch,
+                                             const NmV2RenderPipelineDesc *desc,
+                                             const NmV2RenderPipelineMrtExt *mrt_ext);
 
 int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *out_fence_value);
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);

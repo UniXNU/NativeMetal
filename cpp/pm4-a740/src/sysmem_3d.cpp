@@ -274,9 +274,20 @@ uint32_t sysmem_color_bpp(uint16_t fmt) {
 
 NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl,
                                            const NmRenderPassAttachmentDesc *resolve_color0) {
-    // Phase 3 Layer 1/1.5/5: Sysmem direct rendering (incl. MSAA 2x/4x + post-pass A2D resolve),
-    // single-MRT until multi-MRT pipeline payloads land (Contract 7 strict honesty, #199.3).
-    if (pl.render_mode != NM_RENDER_MODE_SYSMEM || pl.color_count > 1u) {
+    NmRenderPassAttachmentDesc resolves[8]{};
+    uint32_t mask = 0u;
+    if (resolve_color0) {
+        resolves[0] = *resolve_color0;
+        mask = 1u;
+    }
+    return emit_sysmem_render_pass_begin_mrt(writer, pl, mask ? resolves : nullptr, mask);
+}
+
+NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderPassBeginPayload &pl,
+                                               const NmRenderPassAttachmentDesc *resolve_colors,
+                                               uint32_t resolve_mask) {
+    // Phase 3 Layer 1/5/7: Sysmem direct rendering (Multi-MRT 1..8, MSAA 2x/4x + post-pass A2D resolve).
+    if (pl.render_mode != NM_RENDER_MODE_SYSMEM || pl.color_count > 8u) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
     if (pl.render_width == 0 || pl.render_height == 0 ||
@@ -289,8 +300,8 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
     bool msaa_disable = true;
     const auto hw_samples = map_samples(samples, msaa_disable);
 
-    NmA740Ubwc4Layout color_ubwc[1]{};
-    bool color_is_ubwc[1] = {false};
+    NmA740Ubwc4Layout color_ubwc[8]{};
+    bool color_is_ubwc[8]{};
     NmA740Ubwc4Layout ds_ubwc{};
     NmA740Tiled63Layout ds_tiled{};
     bool ds_is_ubwc = false;
@@ -298,6 +309,9 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
     // Validate all attachments before emitting any packets (no partial UBWC/misaligned writes!).
     for (uint32_t i = 0; i < pl.color_count; ++i) {
         const auto &att = pl.colors[i];
+        if (att.pixel_format == NM_FMT_NONE) {
+            continue; // Sparse unused MRT slot
+        }
         if (att.layout != NM_LAYOUT_LINEAR &&
             att.layout != NM_LAYOUT_TILED_6_3 &&
             att.layout != NM_LAYOUT_UBWC_4) {
@@ -353,29 +367,31 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
             (att.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
              att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
         if (wants_resolve) {
-            if (samples <= 1u || !resolve_color0) {
+            const bool has_res = (resolve_colors != nullptr) && ((resolve_mask & (1u << i)) != 0u);
+            if (samples <= 1u || !has_res) {
                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
             }
-            if ((resolve_color0->sample_count != 0u && resolve_color0->sample_count != 1u) ||
-                resolve_color0->pixel_format != att.pixel_format ||
-                resolve_color0->width < pl.render_width ||
-                resolve_color0->height < pl.render_height) {
+            const auto &res = resolve_colors[i];
+            if ((res.sample_count != 0u && res.sample_count != 1u) ||
+                res.pixel_format != att.pixel_format ||
+                res.width < pl.render_width ||
+                res.height < pl.render_height) {
                 return NM_EMIT_ERR_INVALID_ARGUMENT;
             }
-            if (resolve_color0->layout == NM_LAYOUT_UBWC_4) {
+            if (res.layout == NM_LAYOUT_UBWC_4) {
                 NmA740Ubwc4Layout res_ubwc{};
                 NmEmitStatus rst = nm_a740_validate_ubwc4_surface(
-                    resolve_color0->va, resolve_color0->size_bytes, 1u,
-                    resolve_color0->width, resolve_color0->height, resolve_color0->stride_bytes,
-                    resolve_color0->pixel_format, 1u, 1u, 1u, &res_ubwc);
+                    res.va, res.size_bytes, 1u,
+                    res.width, res.height, res.stride_bytes,
+                    res.pixel_format, 1u, 1u, 1u, &res_ubwc);
                 if (rst != NM_EMIT_OK) return rst;
-            } else if (resolve_color0->layout == NM_LAYOUT_LINEAR ||
-                       resolve_color0->layout == NM_LAYOUT_TILED_6_3) {
-                const uint64_t res_min_row = static_cast<uint64_t>(resolve_color0->width) *
-                                             static_cast<uint64_t>(sysmem_color_bpp(resolve_color0->pixel_format));
-                if (resolve_color0->va == 0 || (resolve_color0->va & 0x3Fu) != 0 ||
-                    resolve_color0->stride_bytes == 0 || (resolve_color0->stride_bytes & 0x3Fu) != 0 ||
-                    static_cast<uint64_t>(resolve_color0->stride_bytes) < res_min_row) {
+            } else if (res.layout == NM_LAYOUT_LINEAR ||
+                       res.layout == NM_LAYOUT_TILED_6_3) {
+                const uint64_t res_min_row = static_cast<uint64_t>(res.width) *
+                                             static_cast<uint64_t>(sysmem_color_bpp(res.pixel_format));
+                if (res.va == 0 || (res.va & 0x3Fu) != 0 ||
+                    res.stride_bytes == 0 || (res.stride_bytes & 0x3Fu) != 0 ||
+                    static_cast<uint64_t>(res.stride_bytes) < res_min_row) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
             } else {
@@ -428,7 +444,7 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
     bool emitted_clear = false;
     for (uint32_t i = 0; i < pl.color_count; ++i) {
         const auto &att = pl.colors[i];
-        if (att.load_action != NM_LOAD_ACTION_CLEAR) {
+        if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR) {
             continue;
         }
         emitted_clear = true;
@@ -673,15 +689,18 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
     const auto gras_sfreq = A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL(.per_samp_mode = false);
 
     const auto rb_mrt_cntl = A6XX_RB_PS_MRT_CNTL(.mrt = pl.color_count);
+    auto rt_active = [&](uint32_t idx) -> uint32_t {
+        return (idx < pl.color_count && pl.colors[idx].pixel_format != NM_FMT_NONE) ? 0xFu : 0u;
+    };
     const auto rb_out_mask = A6XX_RB_PS_OUTPUT_MASK(
-        .rt0 = pl.color_count > 0 ? 0xFu : 0u,
-        .rt1 = pl.color_count > 1 ? 0xFu : 0u,
-        .rt2 = pl.color_count > 2 ? 0xFu : 0u,
-        .rt3 = pl.color_count > 3 ? 0xFu : 0u,
-        .rt4 = pl.color_count > 4 ? 0xFu : 0u,
-        .rt5 = pl.color_count > 5 ? 0xFu : 0u,
-        .rt6 = pl.color_count > 6 ? 0xFu : 0u,
-        .rt7 = pl.color_count > 7 ? 0xFu : 0u,
+        .rt0 = rt_active(0),
+        .rt1 = rt_active(1),
+        .rt2 = rt_active(2),
+        .rt3 = rt_active(3),
+        .rt4 = rt_active(4),
+        .rt5 = rt_active(5),
+        .rt6 = rt_active(6),
+        .rt7 = rt_active(7),
     );
     const auto rb_z_plane = A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_EARLY_Z);
     const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_EARLY_Z);
@@ -736,53 +755,54 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
         {gras_z_plane.reg, static_cast<uint32_t>(gras_z_plane.value)},
     };
 
-    // Program active RB_MRT[0..color_count-1] Sysmem buffers (with UBWC 4.0 flag plane when enabled).
-    for (uint32_t i = 0; i < pl.color_count; ++i) {
-        const auto &att = pl.colors[i];
-        enum a3xx_color_swap sw{};
-        enum a6xx_2d_ifmt ifmt{};
-        bool srgb = false;
-        const auto hw_fmt = map_color_format(att.pixel_format, sw, ifmt, srgb);
-        const bool ubwc = color_is_ubwc[i];
-        const auto tile = (ubwc || att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
-        // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
-        const enum a3xx_color_swap eff_sw = (tile != TILE6_LINEAR) ? WZYX : sw;
-        const uint64_t pixel_va = ubwc ? (att.va + color_ubwc[i].pixel_offset) : att.va;
-        const auto info = RB_MRT_BUF_INFO(
-            A7XX, i, .color_format = hw_fmt, .color_tile_mode = tile,
-            .color_swap = eff_sw, .losslesscompen = ubwc);
-        const auto pitch = A6XX_RB_MRT_PITCH(i, .rb_mrt_pitch = att.stride_bytes);
-        const uint32_t arr_pitch = ubwc
-            ? color_ubwc[i].pixel_layer_size
-            : (att.array_pitch_bytes ? att.array_pitch_bytes : (att.stride_bytes * att.height));
-        const auto apitch = A6XX_RB_MRT_ARRAY_PITCH(i, .rb_mrt_array_pitch = arr_pitch);
-        const auto base = pack_A6XX_RB_MRT_BASE(i, {.qword = pixel_va});
-        const auto gmem = A6XX_RB_MRT_BASE_GMEM(i, .dword = 0);
-        const auto cflag_addr = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, {.qword = ubwc ? att.va : 0u});
-        const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(
-            i, .dword = ubwc ? color_ubwc[i].flag_pitch_reg_val : 0u);
+    // Program active RB_MRT[0..7] Sysmem buffers and explicitly zero inactive/sparse MRTs (#225.2).
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const bool active = (i < pl.color_count && pl.colors[i].pixel_format != NM_FMT_NONE);
+        if (active) {
+            const auto &att = pl.colors[i];
+            enum a3xx_color_swap sw{};
+            enum a6xx_2d_ifmt ifmt{};
+            bool srgb = false;
+            const auto hw_fmt = map_color_format(att.pixel_format, sw, ifmt, srgb);
+            const bool ubwc = color_is_ubwc[i];
+            const auto tile = (ubwc || att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+            // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
+            const enum a3xx_color_swap eff_sw = (tile != TILE6_LINEAR) ? WZYX : sw;
+            const uint64_t pixel_va = ubwc ? (att.va + color_ubwc[i].pixel_offset) : att.va;
+            const auto info = RB_MRT_BUF_INFO(
+                A7XX, i, .color_format = hw_fmt, .color_tile_mode = tile,
+                .color_swap = eff_sw, .losslesscompen = ubwc);
+            const auto pitch = A6XX_RB_MRT_PITCH(i, .rb_mrt_pitch = att.stride_bytes);
+            const uint32_t arr_pitch = ubwc
+                ? color_ubwc[i].pixel_layer_size
+                : (att.array_pitch_bytes ? att.array_pitch_bytes : (att.stride_bytes * att.height));
+            const auto apitch = A6XX_RB_MRT_ARRAY_PITCH(i, .rb_mrt_array_pitch = arr_pitch);
+            const auto base = pack_A6XX_RB_MRT_BASE(i, {.qword = pixel_va});
+            const auto gmem = A6XX_RB_MRT_BASE_GMEM(i, .dword = 0);
+            const auto cflag_addr = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, {.qword = ubwc ? att.va : 0u});
+            const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(
+                i, .dword = ubwc ? color_ubwc[i].flag_pitch_reg_val : 0u);
 
-        bunch.push_back({info.reg, static_cast<uint32_t>(info.value)});
-        bunch.push_back({pitch.reg, static_cast<uint32_t>(pitch.value)});
-        bunch.push_back({apitch.reg, static_cast<uint32_t>(apitch.value)});
-        bunch.push_back({base.reg, static_cast<uint32_t>(base.value & 0xFFFFFFFFu)});
-        bunch.push_back({base.reg + 1, static_cast<uint32_t>((base.value >> 32) & 0xFFFFFFFFu)});
-        bunch.push_back({gmem.reg, static_cast<uint32_t>(gmem.value)});
-        bunch.push_back({cflag_addr.reg, static_cast<uint32_t>(cflag_addr.value & 0xFFFFFFFFu)});
-        bunch.push_back({cflag_addr.reg + 1, static_cast<uint32_t>((cflag_addr.value >> 32) & 0xFFFFFFFFu)});
-        bunch.push_back({cflag_pitch.reg, static_cast<uint32_t>(cflag_pitch.value)});
-    }
-    // Explicitly zero unused MRTs & color UBWC flag regs (incl. i=0 on depth-only passes, #225.2).
-    for (uint32_t i = pl.color_count; i < 8u; ++i) {
-        const auto info = RB_MRT_BUF_INFO(A7XX, i, .dword = 0u);
-        const auto gmem = A6XX_RB_MRT_BASE_GMEM(i, .dword = 0u);
-        const auto cflag_addr = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, {.qword = 0u});
-        const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(i, .dword = 0u);
-        bunch.push_back({info.reg, static_cast<uint32_t>(info.value)});
-        bunch.push_back({gmem.reg, static_cast<uint32_t>(gmem.value)});
-        bunch.push_back({cflag_addr.reg, 0u});
-        bunch.push_back({cflag_addr.reg + 1, 0u});
-        bunch.push_back({cflag_pitch.reg, 0u});
+            bunch.push_back({info.reg, static_cast<uint32_t>(info.value)});
+            bunch.push_back({pitch.reg, static_cast<uint32_t>(pitch.value)});
+            bunch.push_back({apitch.reg, static_cast<uint32_t>(apitch.value)});
+            bunch.push_back({base.reg, static_cast<uint32_t>(base.value & 0xFFFFFFFFu)});
+            bunch.push_back({base.reg + 1, static_cast<uint32_t>((base.value >> 32) & 0xFFFFFFFFu)});
+            bunch.push_back({gmem.reg, static_cast<uint32_t>(gmem.value)});
+            bunch.push_back({cflag_addr.reg, static_cast<uint32_t>(cflag_addr.value & 0xFFFFFFFFu)});
+            bunch.push_back({cflag_addr.reg + 1, static_cast<uint32_t>((cflag_addr.value >> 32) & 0xFFFFFFFFu)});
+            bunch.push_back({cflag_pitch.reg, static_cast<uint32_t>(cflag_pitch.value)});
+        } else {
+            const auto info = RB_MRT_BUF_INFO(A7XX, i, .dword = 0u);
+            const auto gmem = A6XX_RB_MRT_BASE_GMEM(i, .dword = 0u);
+            const auto cflag_addr = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, {.qword = 0u});
+            const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(i, .dword = 0u);
+            bunch.push_back({info.reg, static_cast<uint32_t>(info.value)});
+            bunch.push_back({gmem.reg, static_cast<uint32_t>(gmem.value)});
+            bunch.push_back({cflag_addr.reg, 0u});
+            bunch.push_back({cflag_addr.reg + 1, 0u});
+            bunch.push_back({cflag_pitch.reg, 0u});
+        }
     }
 
     // Program Depth/Stencil buffer (or explicitly disable DEPTH6_NONE & zero UBWC depth flags, #225.2).
@@ -1020,7 +1040,8 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
     return writer.emit_a740_barrier(true, true, true);
 }
 
-NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl) {
+NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
+                                        const NmRenderPipelineMrtExtPayload *mrt_ext) {
     // A740 SP_{VS,PS}_BASE requires 128-byte (icache block) alignment (`tu_shader.cc:1892`, #199.4).
     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -1033,15 +1054,64 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
-    enum a3xx_color_swap mrt0_sw{};
-    enum a6xx_2d_ifmt mrt0_ifmt{};
-    bool mrt0_srgb = false;
-    const bool has_mrt0 = (pl.mrt0_format != NM_FMT_NONE);
-    enum a6xx_format mrt0_fmt = has_mrt0
-        ? map_color_format(static_cast<uint16_t>(pl.mrt0_format), mrt0_sw, mrt0_ifmt, mrt0_srgb)
-        : FMT6_NONE;
-    if (has_mrt0 && mrt0_fmt == FMT6_NONE) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    // Build effective Multi-MRT (0..8) state table from mrt_ext (Layer 7) or legacy single-MRT fields.
+    uint32_t eff_mrt_count = 0u;
+    uint32_t fs_depth_regid = 0xFCu;
+    uint32_t fs_smask_regid = 0xFCu;
+    NmRenderPipelineMrtState mrts[8]{};
+    for (uint32_t i = 0; i < 8u; ++i) {
+        mrts[i].ps_output_regid = 0xFCu;
+    }
+    if (mrt_ext) {
+        if (mrt_ext->mrt_count > 8u) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        eff_mrt_count = mrt_ext->mrt_count;
+        fs_depth_regid = (mrt_ext->fs_depth_regid <= 0xFFu) ? mrt_ext->fs_depth_regid : 0xFCu;
+        fs_smask_regid = (mrt_ext->fs_smask_regid <= 0xFFu) ? mrt_ext->fs_smask_regid : 0xFCu;
+        for (uint32_t i = 0; i < 8u; ++i) {
+            mrts[i] = mrt_ext->mrts[i];
+        }
+    } else if (pl.mrt0_format != NM_FMT_NONE) {
+        eff_mrt_count = 1u;
+        mrts[0].pixel_format = static_cast<uint16_t>(pl.mrt0_format);
+        mrts[0].color_write_mask = static_cast<uint8_t>(pl.color_write_mask & 0xFu);
+        mrts[0].blend_enable = pl.blend_enable ? 1u : 0u;
+        mrts[0].src_rgb_factor = static_cast<uint8_t>(pl.src_rgb_factor);
+        mrts[0].dst_rgb_factor = static_cast<uint8_t>(pl.dst_rgb_factor);
+        mrts[0].rgb_blend_op = static_cast<uint8_t>(pl.rgb_blend_op);
+        mrts[0].src_alpha_factor = static_cast<uint8_t>(pl.src_alpha_factor);
+        mrts[0].dst_alpha_factor = static_cast<uint8_t>(pl.dst_alpha_factor);
+        mrts[0].alpha_blend_op = static_cast<uint8_t>(pl.alpha_blend_op);
+        mrts[0].ps_output_regid = static_cast<uint8_t>(pl.ps_output_regid & 0xFFu);
+        mrts[0].ps_output_half = ((pl.fs_flags & (1u << 2)) != 0u) ? 1u : 0u;
+    } else {
+        mrts[0].ps_output_regid = static_cast<uint8_t>(pl.ps_output_regid & 0xFFu);
+        mrts[0].ps_output_half = ((pl.fs_flags & (1u << 2)) != 0u) ? 1u : 0u;
+        mrts[0].color_write_mask = static_cast<uint8_t>(pl.color_write_mask & 0xFu);
+    }
+
+    enum a6xx_format mrt_hw_fmt[8]{};
+    bool mrt_srgb[8]{};
+    bool mrt_active[8]{};
+    uint32_t blend_mask = 0u;
+    for (uint32_t i = 0; i < 8u; ++i) {
+        mrt_hw_fmt[i] = FMT6_NONE;
+        if (i < eff_mrt_count && mrts[i].pixel_format != NM_FMT_NONE) {
+            enum a3xx_color_swap sw{};
+            enum a6xx_2d_ifmt ifmt{};
+            bool srgb = false;
+            const auto fmt = map_color_format(mrts[i].pixel_format, sw, ifmt, srgb);
+            if (fmt == FMT6_NONE) {
+                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            }
+            mrt_hw_fmt[i] = fmt;
+            mrt_srgb[i] = srgb;
+            mrt_active[i] = true;
+            if (mrts[i].blend_enable != 0u) {
+                blend_mask |= (1u << i);
+            }
+        }
     }
 
     const bool has_varyings = pl.num_nonpos_var > 0;
@@ -1120,25 +1190,39 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     const auto ps_pvt_size = A6XX_SP_PS_PVT_MEM_SIZE(.totalpvtmemsize = 0);
     const auto ps_pvt_off = A6XX_SP_PS_PVT_MEM_STACK_OFFSET(.offset = 0);
 
-    // Mandatory SP MRT / Output / Blend / sRGB / Initial-Tex / Param-Limit twins (#199.1).
-    const bool blend_en = pl.blend_enable != 0;
+    // Mandatory SP/RB Multi-MRT (1..8) Output / Blend / sRGB twins (golden 02_window_drag:4089-4112, 4481-4495).
     const auto sp_blend = SP_BLEND_CNTL(
         A7XX,
-        .enable_blend = (has_mrt0 && blend_en) ? 1u : 0u,
+        .enable_blend = blend_mask,
         .independent_blend_en = true,
     );
-    const auto sp_srgb = A6XX_SP_SRGB_CNTL(.srgb_mrt0 = mrt0_srgb);
-    const auto rb_srgb = A6XX_RB_SRGB_CNTL(.srgb_mrt0 = mrt0_srgb);
-    const auto sp_ps_mrt_cntl = A6XX_SP_PS_MRT_CNTL(.mrt = has_mrt0 ? 1u : 0u);
-    const auto sp_ps_out_mask = A6XX_SP_PS_OUTPUT_MASK(.rt0 = has_mrt0 ? 0xFu : 0u);
+    const auto sp_srgb = A6XX_SP_SRGB_CNTL(
+        .srgb_mrt0 = mrt_srgb[0], .srgb_mrt1 = mrt_srgb[1],
+        .srgb_mrt2 = mrt_srgb[2], .srgb_mrt3 = mrt_srgb[3],
+        .srgb_mrt4 = mrt_srgb[4], .srgb_mrt5 = mrt_srgb[5],
+        .srgb_mrt6 = mrt_srgb[6], .srgb_mrt7 = mrt_srgb[7],
+    );
+    const auto rb_srgb = A6XX_RB_SRGB_CNTL(
+        .srgb_mrt0 = mrt_srgb[0], .srgb_mrt1 = mrt_srgb[1],
+        .srgb_mrt2 = mrt_srgb[2], .srgb_mrt3 = mrt_srgb[3],
+        .srgb_mrt4 = mrt_srgb[4], .srgb_mrt5 = mrt_srgb[5],
+        .srgb_mrt6 = mrt_srgb[6], .srgb_mrt7 = mrt_srgb[7],
+    );
+    const auto sp_ps_mrt_cntl = A6XX_SP_PS_MRT_CNTL(.mrt = eff_mrt_count);
+    auto sp_rt_mask = [&](uint32_t idx) -> uint32_t {
+        return (mrt_active[idx] && mrts[idx].ps_output_regid != 0xFCu) ? 0xFu : 0u;
+    };
+    const auto sp_ps_out_mask = A6XX_SP_PS_OUTPUT_MASK(
+        .rt0 = sp_rt_mask(0), .rt1 = sp_rt_mask(1),
+        .rt2 = sp_rt_mask(2), .rt3 = sp_rt_mask(3),
+        .rt4 = sp_rt_mask(4), .rt5 = sp_rt_mask(5),
+        .rt6 = sp_rt_mask(6), .rt7 = sp_rt_mask(7),
+    );
     const auto sp_ps_out_cntl = A6XX_SP_PS_OUTPUT_CNTL(
-        .depth_regid = 0xFCu,
-        .sampmask_regid = 0xFCu,
+        .depth_regid = fs_depth_regid,
+        .sampmask_regid = fs_smask_regid,
         .stencilref_regid = 0xFCu,
     );
-    const auto ps_mrt0 = A6XX_SP_PS_MRT_REG(0, .color_format = has_mrt0 ? mrt0_fmt : FMT6_NONE);
-    const auto ps_out0 = A6XX_SP_PS_OUTPUT_REG(
-        0, .regid = pl.ps_output_regid, .half_precision = (pl.fs_flags & (1u << 2)) != 0);
     const auto sp_init_tex = A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(
         .count = 0u,
         .ij_write_disable = !uses_ij_persp,
@@ -1233,26 +1317,9 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     );
 
     const auto rb_blend = A6XX_RB_BLEND_CNTL(
-        .blend_reads_dest = (has_mrt0 && blend_en) ? 1u : 0u,
+        .blend_reads_dest = blend_mask,
         .independent_blend = true,
         .sample_mask = 0xFFFFu,
-    );
-    // Emit pl.color_write_mask directly so MTLColorWriteMaskNone (0) writes zero color channels (#199.3).
-    const auto rb_mrt0_cntl = A6XX_RB_MRT_CONTROL(
-        0,
-        .color_blend_en = blend_en,
-        .alpha_blend_en = blend_en,
-        .rop_code = ROP_COPY,
-        .component_enable = pl.color_write_mask & 0xFu,
-    );
-    const auto rb_mrt0_blend = A6XX_RB_MRT_BLEND_CONTROL(
-        0,
-        .rgb_src_factor = map_blend_factor(pl.src_rgb_factor),
-        .rgb_blend_opcode = map_blend_op(pl.rgb_blend_op),
-        .rgb_dest_factor = map_blend_factor(pl.dst_rgb_factor),
-        .alpha_src_factor = map_blend_factor(pl.src_alpha_factor),
-        .alpha_blend_opcode = map_blend_op(pl.alpha_blend_op),
-        .alpha_dest_factor = map_blend_factor(pl.dst_alpha_factor),
     );
 
     std::vector<std::pair<uint32_t, uint32_t>> bunch = {
@@ -1294,8 +1361,6 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         {sp_ps_mrt_cntl.reg, static_cast<uint32_t>(sp_ps_mrt_cntl.value)},
         {sp_ps_out_mask.reg, static_cast<uint32_t>(sp_ps_out_mask.value)},
         {sp_ps_out_cntl.reg, static_cast<uint32_t>(sp_ps_out_cntl.value)},
-        {ps_mrt0.reg, static_cast<uint32_t>(ps_mrt0.value)},
-        {ps_out0.reg, static_cast<uint32_t>(ps_out0.value)},
         {sp_init_tex.reg, static_cast<uint32_t>(sp_init_tex.value)},
         {sp_lb_limit.reg, static_cast<uint32_t>(sp_lb_limit.value)},
         {prog0.reg, static_cast<uint32_t>(prog0.value)},
@@ -1332,9 +1397,39 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         {gras_interp.reg, static_cast<uint32_t>(gras_interp.value)},
         {rb_interp.reg, static_cast<uint32_t>(rb_interp.value)},
         {rb_blend.reg, static_cast<uint32_t>(rb_blend.value)},
-        {rb_mrt0_cntl.reg, static_cast<uint32_t>(rb_mrt0_cntl.value)},
-        {rb_mrt0_blend.reg, static_cast<uint32_t>(rb_mrt0_blend.value)},
     };
+
+    // Program SP_PS_MRT_REG(0..7), SP_PS_OUTPUT_REG(0..7), RB_MRT_CONTROL(0..7), RB_MRT_BLEND_CONTROL(0..7).
+    const uint32_t emit_mrts = (mrt_ext != nullptr) ? 8u : 1u;
+    for (uint32_t i = 0; i < emit_mrts; ++i) {
+        const auto sp_mrt = A6XX_SP_PS_MRT_REG(i, .color_format = mrt_active[i] ? mrt_hw_fmt[i] : FMT6_NONE);
+        const auto sp_out = A6XX_SP_PS_OUTPUT_REG(
+            i,
+            .regid = mrt_active[i] ? mrts[i].ps_output_regid : (i == 0 ? mrts[0].ps_output_regid : 0xFCu),
+            .half_precision = (mrt_active[i] || i == 0) && (mrts[i].ps_output_half != 0u),
+        );
+        const bool bl = mrt_active[i] && (mrts[i].blend_enable != 0u);
+        const auto rb_cntl = A6XX_RB_MRT_CONTROL(
+            i,
+            .color_blend_en = bl,
+            .alpha_blend_en = bl,
+            .rop_code = ROP_COPY,
+            .component_enable = (mrt_active[i] || i == 0) ? (mrts[i].color_write_mask & 0xFu) : 0u,
+        );
+        const auto rb_bl = A6XX_RB_MRT_BLEND_CONTROL(
+            i,
+            .rgb_src_factor = map_blend_factor(mrts[i].src_rgb_factor),
+            .rgb_blend_opcode = map_blend_op(mrts[i].rgb_blend_op),
+            .rgb_dest_factor = map_blend_factor(mrts[i].dst_rgb_factor),
+            .alpha_src_factor = map_blend_factor(mrts[i].src_alpha_factor),
+            .alpha_blend_opcode = map_blend_op(mrts[i].alpha_blend_op),
+            .alpha_dest_factor = map_blend_factor(mrts[i].dst_alpha_factor),
+        );
+        bunch.push_back({sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)});
+        bunch.push_back({sp_out.reg, static_cast<uint32_t>(sp_out.value)});
+        bunch.push_back({rb_cntl.reg, static_cast<uint32_t>(rb_cntl.value)});
+        bunch.push_back({rb_bl.reg, static_cast<uint32_t>(rb_bl.value)});
+    }
 
     // Match golden 07_api_boundary__pid2909__sub1.txt:3154-3157 & tu_shader.cc:2491-2505 (#203.3):
     // disable LM transfer for all varying components >= pl.num_nonpos_var (never 0 across all 128!).
@@ -1898,6 +1993,94 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
         static_cast<uint32_t>(idx_bytes),
     };
     return writer.emit_pkt7(CP_DRAW_INDX_OFFSET, pkt, 7);
+}
+
+// Phase 3 Layer 6: Adreno 740 non-indexed indirect draw via CP_DRAW_INDIRECT_MULTI
+// (INDIRECT_OP_NORMAL), matching Mesa 85fda3b36405 tu_cmd_buffer.cc:9257-9264 & fd6_draw.cc:178.
+// Consumes standard 16B MTLDrawPrimitivesIndirectArguments {vertexCount, instanceCount, vertexStart, baseInstance}.
+NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                           uint64_t indirect_va, uint32_t draw_count,
+                                           uint32_t stride) {
+    if (indirect_va == 0 || draw_count == 0 || stride < 16u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if ((indirect_va & 3u) != 0u || (stride & 3u) != 0u) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    bool valid = false;
+    const auto pt = map_prim_type(prim_type, valid);
+    if (!valid) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    // Wait for ME writes so compute-generated indirect args are visible to CP PFP.
+    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t w0 =
+        A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(pt) |
+        A6XX_CP_DRAW_INDIRECT_MULTI_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
+        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(IGNORE_VISIBILITY);
+    const uint32_t w1 =
+        A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) |
+        A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(0u);
+    const uint32_t pkt[6] = {
+        w0,
+        w1,
+        draw_count,
+        static_cast<uint32_t>(indirect_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((indirect_va >> 32u) & 0xFFFFFFFFu),
+        stride,
+    };
+    return writer.emit_pkt7(CP_DRAW_INDIRECT_MULTI, pkt, 6);
+}
+
+// Phase 3 Layer 6: Adreno 740 indexed indirect draw via CP_DRAW_INDIRECT_MULTI
+// (INDIRECT_OP_INDEXED), matching Mesa 85fda3b36405 tu_cmd_buffer.cc:9288-9297 & fd6_draw.cc:137.
+// Consumes standard 20B MTLDrawIndexedPrimitivesIndirectArguments
+// {indexCount, instanceCount, indexStart, baseVertex, baseInstance}.
+NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                                   uint64_t idx_va, uint32_t index_type,
+                                                   uint32_t max_indices, uint64_t indirect_va,
+                                                   uint32_t draw_count, uint32_t stride) {
+    if (idx_va == 0 || max_indices == 0 || indirect_va == 0 || draw_count == 0 || stride < 20u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const bool is_u32 = (index_type == NM_INDEX_TYPE_UINT32);
+    if (index_type != NM_INDEX_TYPE_UINT16 && !is_u32) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if ((is_u32 && (idx_va & 3u) != 0u) || (!is_u32 && (idx_va & 1u) != 0u) ||
+        (indirect_va & 3u) != 0u || (stride & 3u) != 0u) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    bool valid = false;
+    const auto pt = map_prim_type(prim_type, valid);
+    if (!valid) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t w0 =
+        A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(pt) |
+        A6XX_CP_DRAW_INDIRECT_MULTI_0_SOURCE_SELECT(DI_SRC_SEL_DMA) |
+        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(IGNORE_VISIBILITY) |
+        A6XX_CP_DRAW_INDIRECT_MULTI_0_INDEX_SIZE(is_u32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT);
+    const uint32_t w1 =
+        A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDEXED) |
+        A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(0u);
+    const uint32_t pkt[9] = {
+        w0,
+        w1,
+        draw_count,
+        static_cast<uint32_t>(idx_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((idx_va >> 32u) & 0xFFFFFFFFu),
+        max_indices,
+        static_cast<uint32_t>(indirect_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((indirect_va >> 32u) & 0xFFFFFFFFu),
+        stride,
+    };
+    return writer.emit_pkt7(CP_DRAW_INDIRECT_MULTI, pkt, 9);
 }
 
 } // namespace nm::pm4

@@ -360,6 +360,99 @@ pub fn validate_tiled63_surface(
     Some(tiled)
 }
 
+pub const ADRENO740_MAX_MIP_LEVELS: usize = 15;
+
+/// Exact Adreno 740 linear mipmap + array-layer layout matching `nm_a740_compute_linear_mip_layout`
+/// (`cpp/pm4-a740/src/descriptors_a740.cpp`) and pinned Mesa `85fda3b36405` (`fd6_layout.c` / `fdl_pitch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinearMipLayout {
+    pub width0: u32,
+    pub height0: u32,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub cpp: u32,
+    pub pitchalign_shift: u32,
+    pub level_offset: [u32; ADRENO740_MAX_MIP_LEVELS],
+    pub level_pitch: [u32; ADRENO740_MAX_MIP_LEVELS],
+    pub level_size: [u32; ADRENO740_MAX_MIP_LEVELS],
+    pub layer_size_bytes: u32,
+    pub total_bo_bytes: u64,
+}
+
+/// Computes the exact Adreno 740 linear mipmap chain layout:
+/// - `pitch0 = align_up(width0 * cpp, 64)`
+/// - `level_pitch[L] = align_up(max(pitch0 >> L, 1), 64)` (matches hardware `fdl_pitch`)
+/// - last level height aligned up to 4 rows for 16x4 safety
+/// - `layer_size_bytes` aligned up to 4096 bytes for `TEX_MEMOBJ_3_ARRAY_PITCH`.
+pub fn compute_linear_mip_layout(
+    width0: u32,
+    height0: u32,
+    pixel_format: u16,
+    mip_levels: u32,
+    array_layers: u32,
+) -> Option<LinearMipLayout> {
+    if width0 == 0 || height0 == 0 || width0 > 16384 || height0 > 16384 {
+        return None;
+    }
+    let mips = mip_levels.max(1);
+    let layers = array_layers.max(1);
+    if mips as usize > ADRENO740_MAX_MIP_LEVELS || layers > 2048 {
+        return None;
+    }
+    let cpp = bytes_per_pixel(pixel_format);
+    if cpp == 0 {
+        return None;
+    }
+    let pitch0_64 = align_up_u64(u64::from(width0) * u64::from(cpp), 64);
+    if pitch0_64 > 0x3F_FFC0 {
+        return None;
+    }
+    let pitch0 = pitch0_64 as u32;
+    let mut level_offset = [0u32; ADRENO740_MAX_MIP_LEVELS];
+    let mut level_pitch = [0u32; ADRENO740_MAX_MIP_LEVELS];
+    let mut level_size = [0u32; ADRENO740_MAX_MIP_LEVELS];
+    let mut off = 0u64;
+
+    for lvl in 0..mips {
+        let li = lvl as usize;
+        let lh_raw = (height0 >> lvl).max(1);
+        let lh = if lvl + 1 == mips {
+            align_up_u32(lh_raw, 4)
+        } else {
+            lh_raw
+        };
+        let lp = align_up_u32((pitch0 >> lvl).max(1), 64);
+        let lsz = u64::from(lp).checked_mul(u64::from(lh))?;
+        if off > u64::from(u32::MAX) || lsz > u64::from(u32::MAX) {
+            return None;
+        }
+        level_offset[li] = off as u32;
+        level_pitch[li] = lp;
+        level_size[li] = lsz as u32;
+        off = off.checked_add(lsz)?;
+    }
+
+    let layer_size_64 = align_up_u64(off.max(4096), 4096);
+    if layer_size_64 > u64::from(u32::MAX) {
+        return None;
+    }
+    let layer_size_bytes = layer_size_64 as u32;
+    let total_bo_bytes = layer_size_64.checked_mul(u64::from(layers))?;
+    Some(LinearMipLayout {
+        width0,
+        height0,
+        mip_levels: mips,
+        array_layers: layers,
+        cpp,
+        pitchalign_shift: 6,
+        level_offset,
+        level_pitch,
+        level_size,
+        layer_size_bytes,
+        total_bo_bytes,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderModeDecision {
     Gmem {
@@ -497,12 +590,12 @@ pub fn attachment_safe_for_fast_gmem_resolve(
     attachment_safe_for_fast_gmem_resolve_msaa(desc, render_w, render_h, 1, needs_mem_io)
 }
 
-/// Full Phase 3 Layer 2/5 GMEM vs SYSMEM decision matching `nm_a740_plan_gmem_tiles_ex` exactly:
-/// - Validates optional 1x MSAA resolve target (`blit_can_resolve` + backend GMEM approval + 16x4 safety).
-/// - Rejects self-feedback loops ONLY when an active attachment is genuinely read by a shader in the pass.
-pub fn decide_render_mode_for_pass_with_resolve(
+/// Full Phase 3 Layer 2/5/7 GMEM vs SYSMEM decision supporting Multi-MRT `1..=8` and per-MRT
+/// optional 1x MSAA resolve targets (`BLIT_EVENT_STORE` or Mesa `store_cp_blit`), matching
+/// `nm_a740_plan_gmem_tiles_mrt` bit-for-bit.
+pub fn decide_render_mode_for_pass_mrt(
     attachments: &[(&NmResourceDescriptor, bool)],
-    resolve_color0: Option<&NmResourceDescriptor>,
+    resolves: &[&NmResourceDescriptor],
     render_w: u32,
     render_h: u32,
     sample_count: u32,
@@ -530,7 +623,7 @@ pub fn decide_render_mode_for_pass_with_resolve(
             reason: "unsupported_sample_count",
         };
     }
-    if let Some(res_desc) = resolve_color0 {
+    for &res_desc in resolves {
         if samples <= 1 {
             return RenderModeDecision::Sysmem {
                 reason: "resolve_requires_msaa",
@@ -664,6 +757,30 @@ pub fn decide_render_mode_for_pass_with_resolve(
         bin_height: best_h,
         gmem_bytes_per_bin: bytes,
     }
+}
+
+pub fn decide_render_mode_for_pass_with_resolve(
+    attachments: &[(&NmResourceDescriptor, bool)],
+    resolve_color0: Option<&NmResourceDescriptor>,
+    render_w: u32,
+    render_h: u32,
+    sample_count: u32,
+    allow_gmem_flag: bool,
+    has_self_feedback: bool,
+) -> RenderModeDecision {
+    let mut res_slice = Vec::new();
+    if let Some(r) = resolve_color0 {
+        res_slice.push(r);
+    }
+    decide_render_mode_for_pass_mrt(
+        attachments,
+        &res_slice,
+        render_w,
+        render_h,
+        sample_count,
+        allow_gmem_flag,
+        has_self_feedback,
+    )
 }
 
 pub fn decide_render_mode_for_pass(

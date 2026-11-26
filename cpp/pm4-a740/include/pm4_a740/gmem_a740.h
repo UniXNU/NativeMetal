@@ -43,6 +43,10 @@ typedef struct NmA740GmemTilePlan {
     uint32_t depth_cpp;
     uint32_t resolve_w_aligned;
     uint32_t resolve_h_aligned;
+    /* Phase 3 Layer 7: Multi-MRT (1..8) per-attachment GMEM offsets and sample-multiplied cpp. */
+    uint32_t color_count;
+    uint32_t color_gmem_offset[8];
+    uint32_t color_cpp[8];
 } NmA740GmemTilePlan;
 
 /* Returns 1 if A740 GMEM BLIT_EVENT_STORE hardware supports MSAA box-filter resolve directly
@@ -61,6 +65,13 @@ NmEmitStatus nm_a740_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
 NmEmitStatus nm_a740_plan_gmem_tiles_ex(const NmRenderPassBeginPayload *rp,
                                         const NmRenderPassAttachmentDesc *resolve_color0,
                                         NmA740GmemTilePlan *out_plan);
+
+/* Phase 3 Layer 7: Multi-MRT (1..8) GMEM tile planner with optional per-MRT resolve targets
+ * (bit i in resolve_mask indicates resolve_colors[i] is valid). */
+NmEmitStatus nm_a740_plan_gmem_tiles_mrt(const NmRenderPassBeginPayload *rp,
+                                         const NmRenderPassAttachmentDesc *resolve_colors,
+                                         uint32_t resolve_mask,
+                                         NmA740GmemTilePlan *out_plan);
 
 #ifdef __cplusplus
 }

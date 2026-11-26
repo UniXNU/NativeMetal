@@ -1617,4 +1617,343 @@ mod tests {
         p_bad_res.end_render_pass().unwrap();
         assert!(p_bad_res.freeze_to_batch(&reg, &mut cache, 1).is_err());
     }
+
+    #[test]
+    fn phase3_layer6_and_layer7_indirect_mipgen_events_mrt4() {
+        use native_metal_schema::{
+            BlendFactor, BlendOp, CullMode, IndexType, LoadAction, PrimitiveType, RenderMode,
+            StoreAction,
+        };
+
+        // 1. Linear mip layout calculation (128x128 BGRA8, 4 mips, 2 array layers)
+        let mip = compute_linear_mip_layout(128, 128, PixelFormat::Bgra8Unorm as u16, 4, 2)
+            .expect("128x128 4-mip 2-layer layout");
+        assert_eq!(mip.level_pitch[0], 512);
+        assert_eq!(mip.level_pitch[1], 256);
+        assert_eq!(mip.level_pitch[2], 128);
+        assert_eq!(mip.level_pitch[3], 64);
+        assert_eq!(mip.level_offset[0], 0);
+        assert_eq!(mip.level_offset[1], 512 * 128);
+        assert_eq!(mip.layer_size_bytes % 4096, 0);
+        assert_eq!(mip.total_bo_bytes, u64::from(mip.layer_size_bytes) * 2);
+
+        let mut reg = ResourceRegistry::new(7, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+
+        let mk_tex = |id: u64,
+                      va: u64,
+                      size: u64,
+                      w: u32,
+                      h: u32,
+                      stride: u32,
+                      fmt: PixelFormat,
+                      layout: ImageLayout,
+                      cap: u32| {
+            NmResourceDescriptor {
+                token: NmResourceToken {
+                    id,
+                    generation: 1,
+                    kind: ResourceKind::Texture2D as u16,
+                    flags: 0,
+                },
+                gpu_addr: NmGpuAddress {
+                    va,
+                    address_space_generation: 7,
+                    size_bytes: size,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: 3,
+                    capability_flags: cap,
+                },
+                layout: layout as u16,
+                pixel_format: fmt as u16,
+                width: w,
+                height: h,
+                stride_bytes: stride,
+            }
+        };
+
+        let ind_buf = reg
+            .register_resource(
+                make_buffer_desc(900, ADRENO740_VA_START + 0x5000_0000, 4096, 7, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let idx_buf = reg
+            .register_resource(
+                make_buffer_desc(901, ADRENO740_VA_START + 0x5001_0000, 4096, 7, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let ev_buf = reg
+            .register_resource(
+                make_buffer_desc(902, ADRENO740_VA_START + 0x5002_0000, 4096, 7, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let cs = reg
+            .register_resource(
+                make_buffer_desc(903, ADRENO740_VA_START + 0x5003_0000, 4096, 7, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let vs = reg
+            .register_resource(
+                make_buffer_desc(904, ADRENO740_VA_START + 0x5004_0000, 4096, 7, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let fs = reg
+            .register_resource(
+                make_buffer_desc(905, ADRENO740_VA_START + 0x5005_0000, 4096, 7, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let mip_tex = reg
+            .register_resource(
+                mk_tex(
+                    906,
+                    ADRENO740_VA_START + 0x5010_0000,
+                    mip.total_bo_bytes,
+                    128,
+                    128,
+                    512,
+                    PixelFormat::Bgra8Unorm,
+                    ImageLayout::Linear,
+                    0,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let ubwc_l = compute_ubwc4_layout(128, 128, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        let ubwc_tex = reg
+            .register_resource(
+                mk_tex(
+                    907,
+                    ADRENO740_VA_START + 0x5020_0000,
+                    ubwc_l.total_bo_bytes,
+                    128,
+                    128,
+                    ubwc_l.pixel_pitch,
+                    PixelFormat::Bgra8Unorm,
+                    ImageLayout::Ubwc4,
+                    visibility_flags::UBWC_APPROVED_BY_BACKEND | visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // 4 MRT attachments (BGRA8, RGBA8_sRGB, RGBA16F, RG8) + TILE6_3 Depth32F
+        let mrt0 = reg
+            .register_resource(
+                mk_tex(910, ADRENO740_VA_START + 0x5100_0000, 2048 * 512, 512, 512, 2048, PixelFormat::Bgra8Unorm, ImageLayout::Linear, visibility_flags::GMEM_APPROVED_BY_BACKEND),
+                None,
+                None,
+            )
+            .unwrap();
+        let mrt1 = reg
+            .register_resource(
+                mk_tex(911, ADRENO740_VA_START + 0x5120_0000, 2048 * 512, 512, 512, 2048, PixelFormat::Rgba8UnormSrgb, ImageLayout::Linear, visibility_flags::GMEM_APPROVED_BY_BACKEND),
+                None,
+                None,
+            )
+            .unwrap();
+        let mrt2 = reg
+            .register_resource(
+                mk_tex(912, ADRENO740_VA_START + 0x5140_0000, 4096 * 512, 512, 512, 4096, PixelFormat::Rgba16Float, ImageLayout::Linear, visibility_flags::GMEM_APPROVED_BY_BACKEND),
+                None,
+                None,
+            )
+            .unwrap();
+        let mrt3 = reg
+            .register_resource(
+                mk_tex(913, ADRENO740_VA_START + 0x5180_0000, 1024 * 512, 512, 512, 1024, PixelFormat::Rg8Unorm, ImageLayout::Linear, visibility_flags::GMEM_APPROVED_BY_BACKEND),
+                None,
+                None,
+            )
+            .unwrap();
+        let depth_t = compute_tiled63_layout(512, 512, PixelFormat::Depth32Float as u16, 1, 1).unwrap();
+        let depth = reg
+            .register_resource(
+                mk_tex(914, ADRENO740_VA_START + 0x51A0_0000, depth_t.total_bo_bytes, 512, 512, depth_t.pixel_pitch, PixelFormat::Depth32Float, ImageLayout::Tiled6_3, visibility_flags::GMEM_APPROVED_BY_BACKEND),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let flags_all = batch_flags::RELEASE_NO_SAMPLING
+            | batch_flags::ALLOW_GMEM_BINNING
+            | batch_flags::ALLOW_UBWC;
+
+        let mut plan = CommandPlan::new(901, BackendKind::XnuAdreno, 0, flags_all);
+        // Write indirect buffer first so HazardTracker inserts auto-barrier before indirect CS read!
+        plan.blit_fill_buffer(ind_buf, 0, 256, 1);
+        plan.bind_compute_pipeline(cs, 0, 4, 8, 2, 1);
+        plan.dispatch_compute_indirect(ind_buf, 0, [8, 8, 1], 0x10, None, vec![], vec![])
+            .unwrap();
+        plan.blit_generate_mipmaps(mip_tex, 4, 2).unwrap();
+        plan.signal_event(Some(ev_buf), 0, 7).unwrap();
+        plan.wait_event(Some(ev_buf), 0, 7, true).unwrap();
+
+        plan.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![
+                    RenderPassAttachment { texture: mrt0, resolve_texture: None, load_action: LoadAction::Clear, store_action: StoreAction::Store, clear_value: [0, 0, 0, 0x3F80_0000] },
+                    RenderPassAttachment { texture: mrt1, resolve_texture: None, load_action: LoadAction::Clear, store_action: StoreAction::Store, clear_value: [0x3F00_0000, 0, 0, 0x3F80_0000] },
+                    RenderPassAttachment { texture: mrt2, resolve_texture: None, load_action: LoadAction::Clear, store_action: StoreAction::Store, clear_value: [0, 0x3F80_0000, 0, 0x3F80_0000] },
+                    RenderPassAttachment { texture: mrt3, resolve_texture: None, load_action: LoadAction::Clear, store_action: StoreAction::Store, clear_value: [0x3F80_0000, 0x3F80_0000, 0, 0] },
+                ],
+                depth_stencil_attachment: Some(RenderPassAttachment {
+                    texture: depth,
+                    resolve_texture: None,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::DontCare,
+                    clear_value: [0x3F80_0000, 0, 0, 0],
+                }),
+                render_width: 512,
+                render_height: 512,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            },
+            true,
+        )
+        .unwrap();
+
+        let pso = RenderPipelineState {
+            vs_shader: vs,
+            vs_offset: 0,
+            vs_constlen_vec4s: 4,
+            vs_instrlen: 2,
+            vs_full_regs: 4,
+            vs_half_regs: 0,
+            vs_branchstack: 0,
+            vs_flags: 0,
+            fs_shader: fs,
+            fs_offset: 0,
+            fs_constlen_vec4s: 4,
+            fs_instrlen: 2,
+            fs_full_regs: 8,
+            fs_half_regs: 4,
+            fs_branchstack: 0,
+            fs_flags: 0,
+            vpc_stride: 4,
+            pos_loc: 0,
+            psize_loc: 255,
+            num_nonpos_var: 0,
+            vs_out_count: 1,
+            vfd_vertex_regid: 0,
+            vfd_instance_regid: 0xFC,
+            ps_ij_persp_pixel_regid: 0xFC,
+            vs_out_reg: [0x0000_0F00, 0, 0, 0],
+            vs_vpc_dst: [0x0000_0004, 0, 0, 0],
+            cull_mode: CullMode::None,
+            front_facing_cw: false,
+            sample_count: 1,
+            color_write_mask: 0xF,
+            blend_enable: false,
+            src_rgb_factor: BlendFactor::One,
+            dst_rgb_factor: BlendFactor::Zero,
+            rgb_blend_op: BlendOp::Add,
+            src_alpha_factor: BlendFactor::One,
+            dst_alpha_factor: BlendFactor::Zero,
+            alpha_blend_op: BlendOp::Add,
+            mrt0_format: PixelFormat::Bgra8Unorm as u16,
+            ps_output_regid: 0,
+            ps_sysval_regs: 0,
+        };
+        let mut mrt_ext = RenderPipelineMrtExt {
+            mrt_count: 4,
+            ..RenderPipelineMrtExt::default()
+        };
+        mrt_ext.mrts[0] = RenderPipelineMrtState { pixel_format: PixelFormat::Bgra8Unorm as u16, color_write_mask: 0xF, ps_output_regid: 0, ..RenderPipelineMrtState::default() };
+        mrt_ext.mrts[1] = RenderPipelineMrtState { pixel_format: PixelFormat::Rgba8UnormSrgb as u16, color_write_mask: 0xF, blend_enable: true, src_rgb_factor: BlendFactor::SrcAlpha, dst_rgb_factor: BlendFactor::OneMinusSrcAlpha, ps_output_regid: 4, ..RenderPipelineMrtState::default() };
+        mrt_ext.mrts[2] = RenderPipelineMrtState { pixel_format: PixelFormat::Rgba16Float as u16, color_write_mask: 0xF, ps_output_regid: 8, ps_output_half: true, ..RenderPipelineMrtState::default() };
+        mrt_ext.mrts[3] = RenderPipelineMrtState { pixel_format: PixelFormat::Rg8Unorm as u16, color_write_mask: 0x3, ps_output_regid: 12, ..RenderPipelineMrtState::default() };
+
+        plan.bind_render_pipeline_mrt(pso, Some(mrt_ext)).unwrap();
+        plan.fence_sync(true);
+        plan.fence_sync(false);
+        plan.draw_primitives_indirect(PrimitiveType::TriangleList, ind_buf, 64, 1, 16)
+            .unwrap();
+        plan.draw_indexed_primitives_indirect(
+            PrimitiveType::TriangleList,
+            idx_buf,
+            0,
+            IndexType::UInt16,
+            ind_buf,
+            128,
+            1,
+            20,
+        )
+        .unwrap();
+        plan.end_render_pass().unwrap();
+
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        let hdr = validate_command_batch(&frozen.batch_bytes, 7).unwrap();
+        assert!(hdr.command_count >= 12);
+        assert!(frozen.leases.iter().any(|(t, _)| t == ind_buf));
+        assert!(frozen.leases.iter().any(|(t, _)| t == ev_buf));
+        assert!(frozen.leases.iter().any(|(t, _)| t == mrt3));
+
+        // Negative 1: UBWC mipmap generation rejected honestly under Contract 7!
+        let mut p_ubwc_mip = CommandPlan::new(902, BackendKind::XnuAdreno, 0, flags_all);
+        p_ubwc_mip.blit_generate_mipmaps(ubwc_tex, 4, 1).unwrap();
+        assert!(matches!(
+            p_ubwc_mip.freeze_to_batch(&reg, &mut cache, 1),
+            Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+        ));
+
+        // Negative 2: Misaligned indirect offsets rejected immediately!
+        let mut p_bad_ind = CommandPlan::new(903, BackendKind::XnuAdreno, 0, flags_all);
+        assert!(p_bad_ind
+            .dispatch_compute_indirect(ind_buf, 2, [8, 8, 1], 0xFC, None, vec![], vec![])
+            .is_err());
+
+        // Negative 3: OOB indirect offset rejected at freeze!
+        let mut p_oob = CommandPlan::new(904, BackendKind::XnuAdreno, 0, flags_all);
+        p_oob
+            .dispatch_compute_indirect(ind_buf, 4092, [8, 8, 1], 0xFC, None, vec![], vec![])
+            .unwrap();
+        assert!(p_oob.freeze_to_batch(&reg, &mut cache, 1).is_err());
+
+        // Negative 4: Heap mark_aliasable & is_aliasable lifecycle!
+        let heap_desc = NmResourceDescriptor {
+            token: NmResourceToken { id: 920, generation: 1, kind: ResourceKind::Heap as u16, flags: 0 },
+            ..make_buffer_desc(920, ADRENO740_VA_START + 0x5200_0000, 65536, 7, CoherencyMode::OwnedCoherent)
+        };
+        let heap = reg.register_resource(heap_desc, None, None).unwrap();
+        let sub_a = reg
+            .create_heap_subresource(
+                heap,
+                NmResourceToken { id: 921, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                0,
+                4096,
+                4096,
+                ImageLayout::Linear,
+                0,
+                4096,
+                1,
+                4096,
+            )
+            .unwrap();
+        assert!(!reg.is_aliasable(sub_a).unwrap());
+        assert!(reg.mark_aliasable(sub_a).unwrap());
+        assert!(reg.is_aliasable(sub_a).unwrap());
+        // Standalone buffer mark_aliasable is Metal-compliant no-op returning false.
+        assert!(!reg.mark_aliasable(ind_buf).unwrap());
+    }
 }

@@ -5,16 +5,19 @@ use std::collections::{BTreeMap, VecDeque};
 
 use native_metal_schema::{
     batch_flags, command_flags, serialize_command_batch, stage_mask, BackendKind, CommandOpcode,
-    EmitStatus, IndexType, LoadAction, NmCommandRecord, NmFenceDependency, NmFenceToken,
-    NmFsPrefetchPayload, NmRelocEntry, NmRenderPassAttachmentDesc, NmRenderPassBeginPayload,
+    EmitStatus, ImageLayout, IndexType, LoadAction, NmCommandRecord, NmFenceDependency,
+    NmFenceToken, NmFsPrefetchPayload, NmMipmapGenPayload, NmRelocEntry,
+    NmRenderPassAttachmentDesc, NmRenderPassBeginPayload, NmRenderPipelineMrtExtPayload,
     NmResourceDescriptor, NmResourceToken, NmVertexAttributeDesc, NmVertexBufferBinding,
-    NmVertexInputPayload, PrimitiveType, RenderMode, StoreAction,
+    NmVertexInputPayload, PixelFormat, PrimitiveType, RenderMode, StoreAction,
 };
 
-use crate::layout::{decide_render_mode_for_pass_with_resolve, RenderModeDecision};
+use crate::layout::{
+    compute_linear_mip_layout, decide_render_mode_for_pass_mrt, RenderModeDecision,
+};
 use crate::render_pass::{
-    DepthStencilState, RenderPassDescriptor, RenderPipelineState, ScissorRect,
-    VertexAttributeSpec, VertexBufferBindingSpec, ViewportRect,
+    DepthStencilState, RenderPassDescriptor, RenderPipelineMrtExt, RenderPipelineState,
+    ScissorRect, VertexAttributeSpec, VertexBufferBindingSpec, ViewportRect,
 };
 use crate::resource::{ResourceError, ResourceLeaseSet, ResourceRegistry};
 use crate::sync::{
@@ -106,6 +109,7 @@ enum PlannedOp {
     },
     BindRenderPipeline {
         pso: RenderPipelineState,
+        mrt_ext: Option<RenderPipelineMrtExt>,
     },
     SetViewportScissor {
         viewport: ViewportRect,
@@ -167,6 +171,23 @@ enum PlannedOp {
         vertex_offset: i32,
         base_instance: u32,
     },
+    DrawPrimitivesIndirect {
+        prim_type: PrimitiveType,
+        indirect_buffer: NmResourceToken,
+        indirect_offset: u64,
+        draw_count: u32,
+        stride: u32,
+    },
+    DrawIndexedPrimitivesIndirect {
+        prim_type: PrimitiveType,
+        index_buffer: NmResourceToken,
+        index_offset: u64,
+        index_type: IndexType,
+        indirect_buffer: NmResourceToken,
+        indirect_offset: u64,
+        draw_count: u32,
+        stride: u32,
+    },
     BindComputePipeline {
         shader_token: NmResourceToken,
         shader_offset: u64,
@@ -179,6 +200,15 @@ enum PlannedOp {
     DispatchCompute {
         groups: [u32; 3],
         local_size: [u32; 3],
+        bindless_pool: Option<NmResourceToken>,
+        bound_resources: Vec<(NmResourceToken, u32)>,
+        push_constants: Vec<u8>,
+    },
+    DispatchComputeIndirect {
+        indirect_buffer: NmResourceToken,
+        indirect_offset: u64,
+        local_size: [u32; 3],
+        num_workgroups_constid: u32,
         bindless_pool: Option<NmResourceToken>,
         bound_resources: Vec<(NmResourceToken, u32)>,
         push_constants: Vec<u8>,
@@ -205,6 +235,25 @@ enum PlannedOp {
         dst: NmResourceToken,
         width: u32,
         height: u32,
+    },
+    BlitGenerateMipmaps {
+        texture: NmResourceToken,
+        mip_levels: u32,
+        array_layers: u32,
+    },
+    SignalEvent {
+        event_buffer: Option<NmResourceToken>,
+        event_offset: u64,
+        value: u64,
+    },
+    WaitEvent {
+        event_buffer: Option<NmResourceToken>,
+        event_offset: u64,
+        value: u64,
+        gpu_poll: bool,
+    },
+    FenceSync {
+        is_signal: bool,
     },
     WriteTimestamp {
         dst: NmResourceToken,
@@ -280,6 +329,9 @@ impl CommandPlan {
             return Err(EmitStatus::InvalidArgument.into());
         }
         for att in &desc.color_attachments {
+            if att.texture.id == 0 {
+                continue;
+            }
             self.explicit_leases.add(att.texture, ACCESS_READ | ACCESS_WRITE);
             if let Some(res_tex) = att.resolve_texture {
                 self.explicit_leases.add(res_tex, ACCESS_WRITE);
@@ -300,12 +352,21 @@ impl CommandPlan {
     }
 
     pub fn bind_render_pipeline(&mut self, pso: RenderPipelineState) -> Result<(), PlanError> {
+        self.bind_render_pipeline_mrt(pso, None)
+    }
+
+    /// Phase 3 Layer 7: Bind render pipeline with optional Multi-MRT (`1..8`) attachment/blend state.
+    pub fn bind_render_pipeline_mrt(
+        &mut self,
+        pso: RenderPipelineState,
+        mrt_ext: Option<RenderPipelineMrtExt>,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
         self.explicit_leases.add(pso.vs_shader, ACCESS_EXEC);
         self.explicit_leases.add(pso.fs_shader, ACCESS_EXEC);
-        self.ops.push(PlannedOp::BindRenderPipeline { pso });
+        self.ops.push(PlannedOp::BindRenderPipeline { pso, mrt_ext });
         Ok(())
     }
 
@@ -542,6 +603,66 @@ impl CommandPlan {
         Ok(())
     }
 
+    /// Phase 3 Layer 6: Indirect non-indexed draw (`CP_DRAW_INDIRECT_MULTI` `INDIRECT_OP_NORMAL`).
+    pub fn draw_primitives_indirect(
+        &mut self,
+        prim_type: PrimitiveType,
+        indirect_buffer: NmResourceToken,
+        indirect_offset: u64,
+        draw_count: u32,
+        stride: u32,
+    ) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if (indirect_offset & 3) != 0 || draw_count == 0 || stride < 16 || (stride & 3) != 0 {
+            return Err(EmitStatus::InvalidAlignment.into());
+        }
+        self.explicit_leases.add(indirect_buffer, ACCESS_READ);
+        self.ops.push(PlannedOp::DrawPrimitivesIndirect {
+            prim_type,
+            indirect_buffer,
+            indirect_offset,
+            draw_count,
+            stride,
+        });
+        Ok(())
+    }
+
+    /// Phase 3 Layer 6: Indirect indexed draw (`CP_DRAW_INDIRECT_MULTI` `INDIRECT_OP_INDEXED`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed_primitives_indirect(
+        &mut self,
+        prim_type: PrimitiveType,
+        index_buffer: NmResourceToken,
+        index_offset: u64,
+        index_type: IndexType,
+        indirect_buffer: NmResourceToken,
+        indirect_offset: u64,
+        draw_count: u32,
+        stride: u32,
+    ) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if (indirect_offset & 3) != 0 || draw_count == 0 || stride < 20 || (stride & 3) != 0 {
+            return Err(EmitStatus::InvalidAlignment.into());
+        }
+        self.explicit_leases.add(index_buffer, ACCESS_READ);
+        self.explicit_leases.add(indirect_buffer, ACCESS_READ);
+        self.ops.push(PlannedOp::DrawIndexedPrimitivesIndirect {
+            prim_type,
+            index_buffer,
+            index_offset,
+            index_type,
+            indirect_buffer,
+            indirect_offset,
+            draw_count,
+            stride,
+        });
+        Ok(())
+    }
+
     pub fn end_render_pass(&mut self) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
@@ -618,6 +739,40 @@ impl CommandPlan {
         });
     }
 
+    /// Phase 3 Layer 6: Indirect compute dispatch (`CP_EXEC_CS_INDIRECT` + optional `SS6_INDIRECT` num_workgroups).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_compute_indirect(
+        &mut self,
+        indirect_buffer: NmResourceToken,
+        indirect_offset: u64,
+        local_size: [u32; 3],
+        num_workgroups_constid: u32,
+        bindless_pool: Option<NmResourceToken>,
+        bound_resources: Vec<(NmResourceToken, u32)>,
+        push_constants: Vec<u8>,
+    ) -> Result<(), PlanError> {
+        if (indirect_offset & 3) != 0 {
+            return Err(EmitStatus::InvalidAlignment.into());
+        }
+        self.explicit_leases.add(indirect_buffer, ACCESS_READ);
+        if let Some(pool) = bindless_pool {
+            self.explicit_leases.add(pool, ACCESS_READ);
+        }
+        for &(tok, mask) in &bound_resources {
+            self.explicit_leases.add(tok, mask);
+        }
+        self.ops.push(PlannedOp::DispatchComputeIndirect {
+            indirect_buffer,
+            indirect_offset,
+            local_size,
+            num_workgroups_constid,
+            bindless_pool,
+            bound_resources,
+            push_constants,
+        });
+        Ok(())
+    }
+
     pub fn blit_fill_buffer(
         &mut self,
         dst: NmResourceToken,
@@ -676,6 +831,75 @@ impl CommandPlan {
             width,
             height,
         });
+    }
+
+    /// Phase 3 Layer 6: Hardware A2D bilinear mipmap generation chain (`generateMipmapsForTexture:`).
+    pub fn blit_generate_mipmaps(
+        &mut self,
+        texture: NmResourceToken,
+        mip_levels: u32,
+        array_layers: u32,
+    ) -> Result<(), PlanError> {
+        if !(2..=15).contains(&mip_levels) || array_layers == 0 || array_layers > 2048 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        self.explicit_leases.add(texture, ACCESS_READ | ACCESS_WRITE);
+        self.ops.push(PlannedOp::BlitGenerateMipmaps {
+            texture,
+            mip_levels,
+            array_layers,
+        });
+        Ok(())
+    }
+
+    /// Phase 3 Layer 7: Encode `MTLEvent` / `MTLSharedEvent` signal (barrier + optional GPU 64-bit `CP_MEM_WRITE`).
+    pub fn signal_event(
+        &mut self,
+        event_buffer: Option<NmResourceToken>,
+        event_offset: u64,
+        value: u64,
+    ) -> Result<(), PlanError> {
+        if let Some(buf) = event_buffer {
+            if (event_offset & 7) != 0 {
+                return Err(EmitStatus::InvalidAlignment.into());
+            }
+            self.explicit_leases.add(buf, ACCESS_WRITE);
+        }
+        self.ops.push(PlannedOp::SignalEvent {
+            event_buffer,
+            event_offset,
+            value,
+        });
+        Ok(())
+    }
+
+    /// Phase 3 Layer 7: Encode `MTLEvent` / `MTLSharedEvent` wait (barrier + optional same-submit `CP_WAIT_REG_MEM`).
+    pub fn wait_event(
+        &mut self,
+        event_buffer: Option<NmResourceToken>,
+        event_offset: u64,
+        value: u64,
+        gpu_poll: bool,
+    ) -> Result<(), PlanError> {
+        if let Some(buf) = event_buffer {
+            if (event_offset & 7) != 0 {
+                return Err(EmitStatus::InvalidAlignment.into());
+            }
+            self.explicit_leases.add(buf, ACCESS_READ);
+        }
+        self.ops.push(PlannedOp::WaitEvent {
+            event_buffer,
+            event_offset,
+            value,
+            gpu_poll,
+        });
+        Ok(())
+    }
+
+    /// Phase 3 Layer 7: Encode `MTLFence` `updateFence:` (`is_signal=true`) or `waitForFence:` (`is_signal=false`),
+    /// legal both inside and outside a render pass.
+    pub fn fence_sync(&mut self, is_signal: bool) {
+        self.ops.push(PlannedOp::FenceSync { is_signal });
     }
 
     pub fn write_timestamp(&mut self, dst: NmResourceToken, dst_offset: u64) {
@@ -817,6 +1041,9 @@ impl CommandPlan {
                         scan_targets.clear();
                         if let Some(rp) = desc {
                             for a in &rp.color_attachments {
+                                if a.texture.id == 0 {
+                                    continue;
+                                }
                                 let (va, end) = token_va_range(a.texture);
                                 scan_targets.push((a.texture.id, va, end));
                                 if let Some(rt) = a.resolve_texture {
@@ -906,13 +1133,18 @@ impl CommandPlan {
                             ..NmRenderPassBeginPayload::default()
                         };
                         let mut gmem_checks: Vec<(NmResourceDescriptor, bool)> = Vec::new();
-                        let mut resolve_color0_desc: Option<NmResourceDescriptor> = None;
-                        let mut resolve_color0_att: Option<NmRenderPassAttachmentDesc> = None;
+                        let mut resolve_descs: Vec<NmResourceDescriptor> = Vec::new();
+                        let mut resolve_atts: Vec<NmRenderPassAttachmentDesc> = Vec::new();
                         let samples = rp.sample_count.max(1);
                         if !matches!(samples, 1 | 2 | 4) {
                             return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                         }
                         for (i, att) in rp.color_attachments.iter().enumerate() {
+                            if att.texture.id == 0 {
+                                // Sparse unused MRT slot (e.g. MRT0 unused, MRT1 active).
+                                pl.colors[i] = NmRenderPassAttachmentDesc::default();
+                                continue;
+                            }
                             let ridx = ensure_res(att.texture, &mut resources, &mut res_index_by_id)?;
                             let rdesc = resources[ridx as usize];
                             validate_ubwc_usage(&rdesc, samples)?;
@@ -938,7 +1170,7 @@ impl CommandPlan {
                             gmem_checks.push((rdesc, needs_io));
                             let mut att_flags = 0u32;
                             if wants_resolve {
-                                if i != 0 || samples <= 1 {
+                                if samples <= 1 {
                                     return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                                 }
                                 let Some(res_tok) = att.resolve_texture else {
@@ -961,8 +1193,8 @@ impl CommandPlan {
                                     ACCESS_WRITE,
                                 );
                                 att_flags |= native_metal_schema::attachment_flags::HAS_RESOLVE_TARGET;
-                                resolve_color0_desc = Some(res_desc);
-                                resolve_color0_att = Some(NmRenderPassAttachmentDesc {
+                                resolve_descs.push(res_desc);
+                                resolve_atts.push(NmRenderPassAttachmentDesc {
                                     va: res_desc.gpu_addr.va,
                                     size_bytes: res_desc.gpu_addr.size_bytes,
                                     width: res_desc.width,
@@ -1076,30 +1308,26 @@ impl CommandPlan {
                             };
                             att_relocs.push((ridx, rdesc.gpu_addr.va));
                         }
-                        // Layer 2/5 GMEM policy: when pass requests GMEM, strictly validate backend
-                        // approval, 16x4 fast-resolve padding safety, optional MSAA resolve target
-                        // (BLIT_EVENT_STORE or Mesa store_cp_blit), single-MRT scope, and absence of
-                        // real self-feedback; cleanly auto-downgrade to SYSMEM otherwise.
+                        // Layer 2/5/7 GMEM policy: validate Multi-MRT (1..=8), backend approval,
+                        // 16x4 fast-resolve padding safety, optional per-MRT MSAA resolve targets
+                        // (BLIT_EVENT_STORE or Mesa store_cp_blit), and absence of real self-feedback;
+                        // cleanly auto-downgrade to SYSMEM when GMEM budget overflows.
                         if rp.render_mode == RenderMode::Gmem {
                             let has_feedback =
                                 pass_has_self_feedback.get(&pass_id).copied().unwrap_or(false);
                             let check_refs: Vec<(&NmResourceDescriptor, bool)> =
                                 gmem_checks.iter().map(|(d, io)| (d, *io)).collect();
-                            let decision = if rp.color_attachments.len() > 1 {
-                                RenderModeDecision::Sysmem {
-                                    reason: "multi_mrt_not_yet_gmem",
-                                }
-                            } else {
-                                decide_render_mode_for_pass_with_resolve(
-                                    &check_refs,
-                                    resolve_color0_desc.as_ref(),
-                                    rp.render_width,
-                                    rp.render_height,
-                                    samples,
-                                    allow_gmem_batch,
-                                    has_feedback,
-                                )
-                            };
+                            let res_refs: Vec<&NmResourceDescriptor> =
+                                resolve_descs.iter().collect();
+                            let decision = decide_render_mode_for_pass_mrt(
+                                &check_refs,
+                                &res_refs,
+                                rp.render_width,
+                                rp.render_height,
+                                samples,
+                                allow_gmem_batch,
+                                has_feedback,
+                            );
                             pl.render_mode = match decision {
                                 RenderModeDecision::Gmem { .. } => RenderMode::Gmem as u32,
                                 RenderModeDecision::Sysmem { .. } => RenderMode::Sysmem as u32,
@@ -1110,7 +1338,7 @@ impl CommandPlan {
                             let has_clear = rp
                                 .color_attachments
                                 .iter()
-                                .any(|a| matches!(a.load_action, LoadAction::Clear))
+                                .any(|a| a.texture.id != 0 && matches!(a.load_action, LoadAction::Clear))
                                 || rp
                                     .depth_stencil_attachment
                                     .as_ref()
@@ -1148,10 +1376,10 @@ impl CommandPlan {
                         };
                         payload.extend_from_slice(raw);
                         pay_len = raw.len() as u32;
-                        if let Some(res_att) = resolve_color0_att {
+                        for res_att in &resolve_atts {
                             let res_raw = unsafe {
                                 core::slice::from_raw_parts(
-                                    (&res_att as *const NmRenderPassAttachmentDesc).cast::<u8>(),
+                                    (res_att as *const NmRenderPassAttachmentDesc).cast::<u8>(),
                                     core::mem::size_of::<NmRenderPassAttachmentDesc>(),
                                 )
                             };
@@ -1199,7 +1427,7 @@ impl CommandPlan {
                     cur_pass_id = 0;
                     cur_pass_unsplittable = false;
                 }
-                PlannedOp::BindRenderPipeline { pso } => {
+                PlannedOp::BindRenderPipeline { pso, mrt_ext } => {
                     let vs_idx = ensure_res(pso.vs_shader, &mut resources, &mut res_index_by_id)?;
                     let fs_idx = ensure_res(pso.fs_shader, &mut resources, &mut res_index_by_id)?;
                     let vs_desc = resources[vs_idx as usize];
@@ -1221,6 +1449,18 @@ impl CommandPlan {
                         )
                     };
                     payload.extend_from_slice(raw);
+                    let mut pay_len = raw.len() as u32;
+                    if let Some(ext) = mrt_ext {
+                        let ext_pl = ext.to_payload();
+                        let ext_raw = unsafe {
+                            core::slice::from_raw_parts(
+                                (&ext_pl as *const NmRenderPipelineMrtExtPayload).cast::<u8>(),
+                                core::mem::size_of::<NmRenderPipelineMrtExtPayload>(),
+                            )
+                        };
+                        payload.extend_from_slice(ext_raw);
+                        pay_len += ext_raw.len() as u32;
+                    }
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BindRenderPipeline as u16,
@@ -1229,7 +1469,7 @@ impl CommandPlan {
                         resource_start: 0,
                         resource_count: 0,
                         payload_offset: pay_off,
-                        payload_bytes: raw.len() as u32,
+                        payload_bytes: pay_len,
                         inline_args: [vs_va, fs_va, 0, 0, 0],
                     });
                     relocs.push(NmRelocEntry {
@@ -1699,6 +1939,164 @@ impl CommandPlan {
                         reserved: 0,
                     });
                 }
+                PlannedOp::DrawPrimitivesIndirect {
+                    prim_type,
+                    indirect_buffer,
+                    indirect_offset,
+                    draw_count,
+                    stride,
+                } => {
+                    let ind_idx = ensure_res(indirect_buffer, &mut resources, &mut res_index_by_id)?;
+                    let ind_desc = resources[ind_idx as usize];
+                    let total_bytes = u64::from(draw_count)
+                        .checked_mul(u64::from(stride))
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    let end = indirect_offset
+                        .checked_add(total_bytes)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    if (indirect_offset & 3) != 0 || stride < 16 || (stride & 3) != 0 {
+                        return Err(EmitStatus::InvalidAlignment.into());
+                    }
+                    if end > ind_desc.gpu_addr.size_bytes {
+                        return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    let ind_va = ind_desc
+                        .gpu_addr
+                        .va
+                        .checked_add(indirect_offset)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    emit_barrier_if_needed(
+                        &mut hazards,
+                        &mut commands,
+                        cur_pass_id,
+                        cur_pass_unsplittable,
+                        indirect_buffer,
+                        stage_mask::VERTEX,
+                        ACCESS_READ,
+                    );
+                    let cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::DrawPrimitivesIndirect as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: ind_idx,
+                        resource_count: 1,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [
+                            ind_va,
+                            u64::from(prim_type as u32) | (u64::from(draw_count) << 32),
+                            u64::from(stride),
+                            0,
+                            0,
+                        ],
+                    });
+                    relocs.push(NmRelocEntry {
+                        command_index: cmd_idx,
+                        resource_index: ind_idx,
+                        offset_in_resource: indirect_offset,
+                        expected_va: ind_va,
+                        access_flags: ACCESS_READ,
+                        reserved: 0,
+                    });
+                }
+                PlannedOp::DrawIndexedPrimitivesIndirect {
+                    prim_type,
+                    index_buffer,
+                    index_offset,
+                    index_type,
+                    indirect_buffer,
+                    indirect_offset,
+                    draw_count,
+                    stride,
+                } => {
+                    let ib_idx = ensure_res(index_buffer, &mut resources, &mut res_index_by_id)?;
+                    let ind_idx = ensure_res(indirect_buffer, &mut resources, &mut res_index_by_id)?;
+                    let ib_desc = resources[ib_idx as usize];
+                    let ind_desc = resources[ind_idx as usize];
+                    let elem_bytes = match index_type {
+                        IndexType::UInt16 => 2u64,
+                        IndexType::UInt32 => 4u64,
+                    };
+                    if (index_offset % elem_bytes) != 0 || (indirect_offset & 3) != 0 || stride < 20 || (stride & 3) != 0 {
+                        return Err(EmitStatus::InvalidAlignment.into());
+                    }
+                    if index_offset >= ib_desc.gpu_addr.size_bytes {
+                        return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    let total_ind_bytes = u64::from(draw_count)
+                        .checked_mul(u64::from(stride))
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    let ind_end = indirect_offset
+                        .checked_add(total_ind_bytes)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    if ind_end > ind_desc.gpu_addr.size_bytes {
+                        return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    let idx_va = ib_desc
+                        .gpu_addr
+                        .va
+                        .checked_add(index_offset)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    let ind_va = ind_desc
+                        .gpu_addr
+                        .va
+                        .checked_add(indirect_offset)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    let max_indices = ((ib_desc.gpu_addr.size_bytes - index_offset) / elem_bytes)
+                        .min(u64::from(u32::MAX)) as u32;
+                    emit_barrier_if_needed(
+                        &mut hazards,
+                        &mut commands,
+                        cur_pass_id,
+                        cur_pass_unsplittable,
+                        index_buffer,
+                        stage_mask::VERTEX,
+                        ACCESS_READ,
+                    );
+                    emit_barrier_if_needed(
+                        &mut hazards,
+                        &mut commands,
+                        cur_pass_id,
+                        cur_pass_unsplittable,
+                        indirect_buffer,
+                        stage_mask::VERTEX,
+                        ACCESS_READ,
+                    );
+                    let cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::DrawIndexedPrimitivesIndirect as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: 0,
+                        resource_count: 0,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [
+                            idx_va,
+                            ind_va,
+                            u64::from(prim_type as u32) | (u64::from(index_type as u32) << 32),
+                            u64::from(max_indices) | (u64::from(draw_count) << 32),
+                            u64::from(stride),
+                        ],
+                    });
+                    relocs.push(NmRelocEntry {
+                        command_index: cmd_idx,
+                        resource_index: ib_idx,
+                        offset_in_resource: index_offset,
+                        expected_va: idx_va,
+                        access_flags: ACCESS_READ,
+                        reserved: 0,
+                    });
+                    relocs.push(NmRelocEntry {
+                        command_index: cmd_idx,
+                        resource_index: ind_idx,
+                        offset_in_resource: indirect_offset,
+                        expected_va: ind_va,
+                        access_flags: ACCESS_READ,
+                        reserved: 0,
+                    });
+                }
                 PlannedOp::BindComputePipeline {
                     shader_token,
                     shader_offset,
@@ -1830,6 +2228,123 @@ impl CommandPlan {
                             u64::from(local_size[2]),
                             bindless_va,
                         ],
+                    });
+                    if let Some(idx) = bindless_ridx {
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: idx,
+                            offset_in_resource: 0,
+                            expected_va: bindless_va,
+                            access_flags: ACCESS_READ,
+                            reserved: 0,
+                        });
+                    }
+                    for (ridx, mask) in bound_indices {
+                        let va = resources[ridx as usize].gpu_addr.va;
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: ridx,
+                            offset_in_resource: 0,
+                            expected_va: va,
+                            access_flags: mask,
+                            reserved: 0,
+                        });
+                    }
+                }
+                PlannedOp::DispatchComputeIndirect {
+                    indirect_buffer,
+                    indirect_offset,
+                    local_size,
+                    num_workgroups_constid,
+                    bindless_pool,
+                    bound_resources,
+                    push_constants,
+                } => {
+                    let ind_idx = ensure_res(indirect_buffer, &mut resources, &mut res_index_by_id)?;
+                    let ind_desc = resources[ind_idx as usize];
+                    if (indirect_offset & 3) != 0 {
+                        return Err(EmitStatus::InvalidAlignment.into());
+                    }
+                    let ind_end = indirect_offset
+                        .checked_add(12)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    if ind_end > ind_desc.gpu_addr.size_bytes {
+                        return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    let ind_va = ind_desc
+                        .gpu_addr
+                        .va
+                        .checked_add(indirect_offset)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    emit_barrier_if_needed(
+                        &mut hazards,
+                        &mut commands,
+                        cur_pass_id,
+                        cur_pass_unsplittable,
+                        indirect_buffer,
+                        stage_mask::COMPUTE,
+                        ACCESS_READ,
+                    );
+                    let mut bindless_va = 0u64;
+                    let mut bindless_ridx = None;
+                    if let Some(pool) = bindless_pool {
+                        let idx = ensure_res(pool, &mut resources, &mut res_index_by_id)?;
+                        bindless_va = resources[idx as usize].gpu_addr.va;
+                        bindless_ridx = Some(idx);
+                        emit_barrier_if_needed(
+                            &mut hazards,
+                            &mut commands,
+                            cur_pass_id,
+                            cur_pass_unsplittable,
+                            pool,
+                            stage_mask::COMPUTE,
+                            ACCESS_READ,
+                        );
+                    }
+                    let mut bound_indices: Vec<(u32, u32)> = Vec::with_capacity(bound_resources.len());
+                    for &(tok, mask) in &bound_resources {
+                        let ridx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+                        bound_indices.push((ridx, mask));
+                        emit_barrier_if_needed(
+                            &mut hazards,
+                            &mut commands,
+                            cur_pass_id,
+                            cur_pass_unsplittable,
+                            tok,
+                            stage_mask::COMPUTE,
+                            mask,
+                        );
+                    }
+                    let pay_off = payload.len() as u32;
+                    let pay_len = push_constants.len() as u32;
+                    payload.extend_from_slice(&push_constants);
+                    while payload.len() % 4 != 0 {
+                        payload.push(0);
+                    }
+                    let cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::DispatchComputeIndirect as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: ind_idx,
+                        resource_count: 1,
+                        payload_offset: pay_off,
+                        payload_bytes: pay_len,
+                        inline_args: [
+                            ind_va,
+                            u64::from(local_size[0]) | (u64::from(local_size[1]) << 32),
+                            u64::from(local_size[2]) | (u64::from(num_workgroups_constid) << 32),
+                            bindless_va,
+                            0,
+                        ],
+                    });
+                    relocs.push(NmRelocEntry {
+                        command_index: cmd_idx,
+                        resource_index: ind_idx,
+                        offset_in_resource: indirect_offset,
+                        expected_va: ind_va,
+                        access_flags: ACCESS_READ,
+                        reserved: 0,
                     });
                     if let Some(idx) = bindless_ridx {
                         relocs.push(NmRelocEntry {
@@ -2098,6 +2613,206 @@ impl CommandPlan {
                         reserved: 0,
                     });
                 }
+                PlannedOp::BlitGenerateMipmaps {
+                    texture,
+                    mip_levels,
+                    array_layers,
+                } => {
+                    let tex_idx = ensure_res(texture, &mut resources, &mut res_index_by_id)?;
+                    let desc = resources[tex_idx as usize];
+                    // Contract 7: reject UBWC/tiled/depth mipmap generation honestly.
+                    if desc.layout != ImageLayout::Linear as u16
+                        || desc.pixel_format == PixelFormat::Depth32Float as u16
+                        || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+                    {
+                        return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                    }
+                    let Some(mip_layout) = compute_linear_mip_layout(
+                        desc.width,
+                        desc.height,
+                        desc.pixel_format,
+                        mip_levels,
+                        array_layers,
+                    ) else {
+                        return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                    };
+                    if desc.gpu_addr.size_bytes < mip_layout.total_bo_bytes {
+                        return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    emit_barrier_if_needed(
+                        &mut hazards,
+                        &mut commands,
+                        cur_pass_id,
+                        cur_pass_unsplittable,
+                        texture,
+                        stage_mask::BLIT,
+                        ACCESS_READ | ACCESS_WRITE,
+                    );
+                    let mp = NmMipmapGenPayload {
+                        base_va: desc.gpu_addr.va,
+                        total_size_bytes: desc.gpu_addr.size_bytes,
+                        width0: desc.width,
+                        height0: desc.height,
+                        pitch0: mip_layout.level_pitch[0],
+                        layer_size_bytes: mip_layout.layer_size_bytes,
+                        pixel_format: desc.pixel_format,
+                        layout: desc.layout,
+                        mip_levels: mip_levels as u16,
+                        array_layers: array_layers as u16,
+                        pitchalign_shift: mip_layout.pitchalign_shift,
+                        flags: 0,
+                    };
+                    while payload.len() % 8 != 0 {
+                        payload.push(0);
+                    }
+                    let pay_off = payload.len() as u32;
+                    let raw = unsafe {
+                        core::slice::from_raw_parts(
+                            (&mp as *const NmMipmapGenPayload).cast::<u8>(),
+                            core::mem::size_of::<NmMipmapGenPayload>(),
+                        )
+                    };
+                    payload.extend_from_slice(raw);
+                    let cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::BlitGenerateMipmaps as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: tex_idx,
+                        resource_count: 1,
+                        payload_offset: pay_off,
+                        payload_bytes: raw.len() as u32,
+                        inline_args: [
+                            desc.gpu_addr.va,
+                            u64::from(mip_levels) | (u64::from(array_layers) << 32),
+                            0,
+                            0,
+                            0,
+                        ],
+                    });
+                    relocs.push(NmRelocEntry {
+                        command_index: cmd_idx,
+                        resource_index: tex_idx,
+                        offset_in_resource: 0,
+                        expected_va: desc.gpu_addr.va,
+                        access_flags: ACCESS_READ | ACCESS_WRITE,
+                        reserved: 0,
+                    });
+                }
+                PlannedOp::SignalEvent {
+                    event_buffer,
+                    event_offset,
+                    value,
+                } => {
+                    let mut event_va = 0u64;
+                    let mut ev_ridx = None;
+                    if let Some(buf) = event_buffer {
+                        let ridx = ensure_res(buf, &mut resources, &mut res_index_by_id)?;
+                        let desc = resources[ridx as usize];
+                        if (event_offset & 7) != 0 {
+                            return Err(EmitStatus::InvalidAlignment.into());
+                        }
+                        if event_offset
+                            .checked_add(8)
+                            .is_none_or(|e| e > desc.gpu_addr.size_bytes)
+                        {
+                            return Err(EmitStatus::BoundsOverflow.into());
+                        }
+                        event_va = desc
+                            .gpu_addr
+                            .va
+                            .checked_add(event_offset)
+                            .ok_or(EmitStatus::BoundsOverflow)?;
+                        ev_ridx = Some(ridx);
+                    }
+                    let cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::SignalFence as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: ev_ridx.unwrap_or(0),
+                        resource_count: u32::from(ev_ridx.is_some()),
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [event_va, value, 0, 0, 0],
+                    });
+                    if let Some(ridx) = ev_ridx {
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: ridx,
+                            offset_in_resource: event_offset,
+                            expected_va: event_va,
+                            access_flags: ACCESS_WRITE,
+                            reserved: 0,
+                        });
+                    }
+                }
+                PlannedOp::WaitEvent {
+                    event_buffer,
+                    event_offset,
+                    value,
+                    gpu_poll,
+                } => {
+                    let mut event_va = 0u64;
+                    let mut ev_ridx = None;
+                    if let Some(buf) = event_buffer {
+                        let ridx = ensure_res(buf, &mut resources, &mut res_index_by_id)?;
+                        let desc = resources[ridx as usize];
+                        if (event_offset & 7) != 0 {
+                            return Err(EmitStatus::InvalidAlignment.into());
+                        }
+                        if event_offset
+                            .checked_add(8)
+                            .is_none_or(|e| e > desc.gpu_addr.size_bytes)
+                        {
+                            return Err(EmitStatus::BoundsOverflow.into());
+                        }
+                        event_va = desc
+                            .gpu_addr
+                            .va
+                            .checked_add(event_offset)
+                            .ok_or(EmitStatus::BoundsOverflow)?;
+                        ev_ridx = Some(ridx);
+                    }
+                    let cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::WaitFence as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: ev_ridx.unwrap_or(0),
+                        resource_count: u32::from(ev_ridx.is_some()),
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [event_va, value, u64::from(gpu_poll), 0, 0],
+                    });
+                    if let Some(ridx) = ev_ridx {
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: ridx,
+                            offset_in_resource: event_offset,
+                            expected_va: event_va,
+                            access_flags: ACCESS_READ,
+                            reserved: 0,
+                        });
+                    }
+                }
+                PlannedOp::FenceSync { is_signal } => {
+                    let opcode = if is_signal {
+                        CommandOpcode::SignalFence
+                    } else {
+                        CommandOpcode::WaitFence
+                    };
+                    commands.push(NmCommandRecord {
+                        opcode: opcode as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: 0,
+                        resource_count: 0,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [0, 0, 0, 0, 0],
+                    });
+                }
                 PlannedOp::WriteTimestamp { dst, dst_offset } => {
                     let dst_idx = ensure_res(dst, &mut resources, &mut res_index_by_id)?;
                     let desc = resources[dst_idx as usize];
@@ -2153,11 +2868,11 @@ impl CommandPlan {
                         payload_offset: 0,
                         payload_bytes: 0,
                         inline_args: [
-                            u64::from(fence_idx),
+                            0, // no GPU event BO VA (FenceDep uses hdr.fences table)
                             dep.token.value,
+                            0,
+                            u64::from(fence_idx),
                             u64::from(dep.stage_mask),
-                            0,
-                            0,
                         ],
                     });
                 }

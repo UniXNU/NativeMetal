@@ -57,6 +57,7 @@ def main() -> int:
                 str(pm4_dir / "src/sysmem_3d.cpp"),
                 str(pm4_dir / "src/gmem_a740.cpp"),
                 str(pm4_dir / "src/ubwc_a740.cpp"),
+                str(pm4_dir / "src/descriptors_a740.cpp"),
                 str(pm4_dir / "tests/pm4_batch_to_rd.cpp"),
                 "-o",
                 str(cli_bin),
@@ -300,11 +301,67 @@ def main() -> int:
         ):
             if expected not in decoded_l5:
                 raise SystemExit(f"Missing expected Layer 4+5 token '{expected}' in cffdump output:\n{decoded_l5}")
+        # 8. Phase 3 Layer 6+7 E2E: Rust metal-plan (Indirect Compute + Bilinear MipGen +
+        #    MTLEvent GPU signal/wait + Multi-MRT 4x GMEM + MTLFence + Indirect Normal/Indexed Draws)
+        #    -> C++ pm4-a740 (ASan/UBSan) -> Mesa cffdump!
+        batch_l67 = td_path / "rust_layer6_7.batch"
+        out_l67_rd = td_path / "rust_to_cpp_layer6_7.rd"
+        subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--manifest-path",
+                str(repo_root / "Cargo.toml"),
+                "-p",
+                "metal-plan",
+                "--example",
+                "emit_layer6_7_batch",
+                "--",
+                str(batch_l67),
+            ],
+            check=True,
+        )
+        subprocess.run([str(cli_bin), str(batch_l67), "7", str(out_l67_rd)], check=True)
+        proc_l67 = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(out_l67_rd)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        decoded_l67 = proc_l67.stdout + proc_l67.stderr
+        assert "could not find" not in decoded_l67.lower(), decoded_l67
+        for expected in (
+            "0x43050a01",
+            "CP_EXEC_CS_INDIRECT",
+            "SS6_INDIRECT",
+            "TPL1_A2D_SRC_TEXTURE_INFO",
+            "FILTER",
+            "CP_MEM_WRITE",
+            "CP_WAIT_MEM_WRITES",
+            "CP_WAIT_REG_MEM",
+            "POLL_MEMORY",
+            "WRITE_GE",
+            "CP_DRAW_INDIRECT_MULTI",
+            "INDIRECT_OP_NORMAL",
+            "INDIRECT_OP_INDEXED",
+            "RB_MRT[0x3].BASE",
+            "SP_PS_MRT[0x3].REG",
+            "SP_PS_OUTPUT[0x3].REG",
+            "RB_SRGB_CNTL",
+            "RB_PS_OUTPUT_MASK",
+            "MODE = RM6_BIN_RENDER_START",
+            "TYPE = BLIT_EVENT_STORE",
+        ):
+            if expected not in decoded_l67:
+                raise SystemExit(f"Missing expected Layer 6+7 token '{expected}' in cffdump output:\n{decoded_l67}")
+
         for stream_name, stream_out in (
             ("sysmem_3d", decoded_3d),
             ("gmem_3d", decoded_gmem),
             ("ubwc4", decoded_ubwc),
             ("msaa4x_vp16", decoded_l5),
+            ("layer6_7", decoded_l67),
         ):
             for line in stream_out.splitlines():
                 assert not ("TILE6_3" in line and "COLOR_SWAP = WXYZ" in line), (
@@ -317,7 +374,7 @@ def main() -> int:
                     "RB_DEPTH_BUFFER_INFO" in line and "TILE6_LINEAR" in line and "DEPTH6_NONE" not in line
                 ), f"#228.2 regression (Linear D/S) in E2E {stream_name}: {line.strip()}"
 
-        print("PASS: End-to-end Rust(metal-plan Compute/Blit + Sysmem 3D + GMEM L2 + UBWC4 L3 + MSAA4x/16VP/Present L4+5) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
+        print("PASS: End-to-end Rust(metal-plan Compute/Blit + Sysmem 3D + GMEM L2 + UBWC4 L3 + MSAA4x/16VP/Present L4+5 + Indirect/MipGen/Events/MRT4 L6+7) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
     return 0
 
 

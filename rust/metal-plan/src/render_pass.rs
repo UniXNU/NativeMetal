@@ -3,8 +3,8 @@
 
 use native_metal_schema::{
     BlendFactor, BlendOp, CompareFunc, CullMode, LoadAction, NmDepthStencilPayload,
-    NmRenderPipelinePayload, NmResourceToken, NmViewportScissorPayload, RenderMode, StoreAction,
-    VertexFormat,
+    NmRenderPipelineMrtExtPayload, NmRenderPipelineMrtState, NmRenderPipelinePayload,
+    NmResourceToken, NmViewportScissorPayload, RenderMode, StoreAction, VertexFormat,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -144,6 +144,91 @@ impl RenderPipelineState {
             ps_output_regid: self.ps_output_regid,
             ps_sysval_regs: self.ps_sysval_regs,
             reserved: 0,
+        }
+    }
+}
+
+/// Phase 3 Layer 7: Per-MRT render pipeline attachment & blend state (MRT 0..7).
+#[derive(Debug, Clone, Copy)]
+pub struct RenderPipelineMrtState {
+    pub pixel_format: u16,
+    pub color_write_mask: u8,
+    pub blend_enable: bool,
+    pub src_rgb_factor: BlendFactor,
+    pub dst_rgb_factor: BlendFactor,
+    pub rgb_blend_op: BlendOp,
+    pub src_alpha_factor: BlendFactor,
+    pub dst_alpha_factor: BlendFactor,
+    pub alpha_blend_op: BlendOp,
+    pub ps_output_regid: u8,
+    pub ps_output_half: bool,
+}
+
+impl Default for RenderPipelineMrtState {
+    fn default() -> Self {
+        Self {
+            pixel_format: 0,
+            color_write_mask: 0xF,
+            blend_enable: false,
+            src_rgb_factor: BlendFactor::One,
+            dst_rgb_factor: BlendFactor::Zero,
+            rgb_blend_op: BlendOp::Add,
+            src_alpha_factor: BlendFactor::One,
+            dst_alpha_factor: BlendFactor::Zero,
+            alpha_blend_op: BlendOp::Add,
+            ps_output_regid: 0xFC,
+            ps_output_half: false,
+        }
+    }
+}
+
+/// Phase 3 Layer 7: Multi-MRT (1..8) extension state for `RenderPipelineState`.
+#[derive(Debug, Clone, Copy)]
+pub struct RenderPipelineMrtExt {
+    pub mrt_count: u32,
+    pub fs_depth_regid: u32,
+    pub fs_smask_regid: u32,
+    pub flags: u32,
+    pub mrts: [RenderPipelineMrtState; 8],
+}
+
+impl Default for RenderPipelineMrtExt {
+    fn default() -> Self {
+        Self {
+            mrt_count: 0,
+            fs_depth_regid: 0xFC,
+            fs_smask_regid: 0xFC,
+            flags: 0,
+            mrts: [RenderPipelineMrtState::default(); 8],
+        }
+    }
+}
+
+impl RenderPipelineMrtExt {
+    pub fn to_payload(&self) -> NmRenderPipelineMrtExtPayload {
+        let mut mrts = [NmRenderPipelineMrtState::default(); 8];
+        for (i, m) in self.mrts.iter().enumerate() {
+            mrts[i] = NmRenderPipelineMrtState {
+                pixel_format: m.pixel_format,
+                color_write_mask: m.color_write_mask & 0xF,
+                blend_enable: u8::from(m.blend_enable),
+                src_rgb_factor: m.src_rgb_factor as u8,
+                dst_rgb_factor: m.dst_rgb_factor as u8,
+                rgb_blend_op: m.rgb_blend_op as u8,
+                src_alpha_factor: m.src_alpha_factor as u8,
+                dst_alpha_factor: m.dst_alpha_factor as u8,
+                alpha_blend_op: m.alpha_blend_op as u8,
+                ps_output_regid: m.ps_output_regid,
+                ps_output_half: u8::from(m.ps_output_half),
+                reserved: 0,
+            };
+        }
+        NmRenderPipelineMrtExtPayload {
+            mrt_count: self.mrt_count.min(8),
+            fs_depth_regid: self.fs_depth_regid,
+            fs_smask_regid: self.fs_smask_regid,
+            flags: self.flags,
+            mrts,
         }
     }
 }

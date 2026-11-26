@@ -38,6 +38,7 @@ enum NmCommandOpcode {
     NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER = 23,
     NM_CMD_BLIT_COPY_TEXTURE          = 24,
     NM_CMD_BLIT_CLEAR_TEXTURE         = 25,
+    NM_CMD_BLIT_GENERATE_MIPMAPS      = 26,
     NM_CMD_BARRIER                    = 30,
     NM_CMD_WRITE_TIMESTAMP            = 31,
     NM_CMD_WAIT_FENCE                 = 32,
@@ -54,6 +55,8 @@ enum NmCommandOpcode {
     NM_CMD_SET_SHADER_UBO             = 49,
     NM_CMD_PRESENT_SCANOUT            = 50,
     NM_CMD_SET_FS_PREFETCH            = 51,
+    NM_CMD_DRAW_PRIMITIVES_INDIRECT   = 52,
+    NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT = 53,
 };
 
 /* Phase 3 3D Graphics enums (ABI v1.1) */
@@ -395,6 +398,47 @@ typedef struct NmFsPrefetchPayload {
     NmFsPrefetchCmd cmds[4];
 } NmFsPrefetchPayload;
 
+/* Phase 3 Layer 7: Optional trailing Multi-MRT (1..8) extension payload appended after
+ * NmRenderPipelinePayload in NM_CMD_BIND_RENDER_PIPELINE (zero breaking ABI change). */
+typedef struct NmRenderPipelineMrtState {
+    uint16_t pixel_format;
+    uint8_t color_write_mask;
+    uint8_t blend_enable;
+    uint8_t src_rgb_factor;
+    uint8_t dst_rgb_factor;
+    uint8_t rgb_blend_op;
+    uint8_t src_alpha_factor;
+    uint8_t dst_alpha_factor;
+    uint8_t alpha_blend_op;
+    uint8_t ps_output_regid;
+    uint8_t ps_output_half;
+    uint32_t reserved;
+} NmRenderPipelineMrtState;
+
+typedef struct NmRenderPipelineMrtExtPayload {
+    uint32_t mrt_count;
+    uint32_t fs_depth_regid;
+    uint32_t fs_smask_regid;
+    uint32_t flags;
+    NmRenderPipelineMrtState mrts[8];
+} NmRenderPipelineMrtExtPayload;
+
+/* Phase 3 Layer 6: Hardware A2D linear mipmap generation payload for NM_CMD_BLIT_GENERATE_MIPMAPS. */
+typedef struct NmMipmapGenPayload {
+    uint64_t base_va;
+    uint64_t total_size_bytes;
+    uint32_t width0;
+    uint32_t height0;
+    uint32_t pitch0;
+    uint32_t layer_size_bytes;
+    uint16_t pixel_format;
+    uint16_t layout;
+    uint16_t mip_levels;
+    uint16_t array_layers;
+    uint32_t pitchalign_shift;
+    uint32_t flags;
+} NmMipmapGenPayload;
+
 NM_STATIC_ASSERT(sizeof(NmRenderPassAttachmentDesc) == 64, "NmRenderPassAttachmentDesc must be 64 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPassBeginPayload) == 608, "NmRenderPassBeginPayload must be 608 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPipelinePayload) == 192, "NmRenderPipelinePayload must be 192 bytes");
@@ -405,6 +449,9 @@ NM_STATIC_ASSERT(sizeof(NmVertexInputPayload) == 336, "NmVertexInputPayload must
 NM_STATIC_ASSERT(sizeof(NmDepthStencilPayload) == 32, "NmDepthStencilPayload must be 32 bytes");
 NM_STATIC_ASSERT(sizeof(NmFsPrefetchCmd) == 16, "NmFsPrefetchCmd must be 16 bytes");
 NM_STATIC_ASSERT(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload must be 80 bytes");
+NM_STATIC_ASSERT(sizeof(NmRenderPipelineMrtState) == 16, "NmRenderPipelineMrtState must be 16 bytes");
+NM_STATIC_ASSERT(sizeof(NmRenderPipelineMrtExtPayload) == 144, "NmRenderPipelineMrtExtPayload must be 144 bytes");
+NM_STATIC_ASSERT(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload must be 48 bytes");
 
 NM_STATIC_ASSERT(sizeof(NmCommandBatchHeader) == 112, "NmCommandBatchHeader must be 112 bytes");
 NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, magic) == 0, "hdr.magic");

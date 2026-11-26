@@ -308,7 +308,6 @@ impl ResourceRegistry {
         }
 
         let token = descriptor.token;
-        let aliasable = (descriptor.visibility.capability_flags & visibility_flags::ALIASED_IN_HEAP) != 0;
         self.resources.insert(
             token.id,
             ManagedResource {
@@ -318,10 +317,31 @@ impl ResourceRegistry {
                 last_use_fences: BTreeMap::new(),
                 parent_token,
                 heap_range,
-                aliasable,
+                aliasable: false,
             },
         );
         Ok(token)
+    }
+
+    /// Marks a heap-backed sub-resource as aliasable (`-[MTLResource makeAliasable]`).
+    /// For standalone (non-heap) resources this is a Metal-compliant no-op returning `Ok(false)`.
+    pub fn mark_aliasable(&mut self, token: NmResourceToken) -> Result<bool, ResourceError> {
+        let entry = self
+            .resources
+            .get_mut(&token.id)
+            .ok_or(ResourceError::InvalidToken)?;
+        if entry.descriptor.token != token || entry.state != ResourceLifecycleState::Live {
+            return Err(ResourceError::ResourceNotLive(token));
+        }
+        if entry.heap_range.is_some() {
+            entry.aliasable = true;
+            entry.descriptor.visibility.capability_flags |= visibility_flags::ALIASED_IN_HEAP;
+        }
+        Ok(entry.aliasable)
+    }
+
+    pub fn is_aliasable(&self, token: NmResourceToken) -> Result<bool, ResourceError> {
+        Ok(self.get_live(token)?.aliasable)
     }
 
     pub fn create_heap_subresource(

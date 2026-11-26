@@ -42,6 +42,7 @@
         "BLIT_COPY_TEXTURE_TO_BUFFER": 23,
         "BLIT_COPY_TEXTURE": 24,
         "BLIT_CLEAR_TEXTURE": 25,
+        "BLIT_GENERATE_MIPMAPS": 26,
         "BARRIER": 30,
         "WRITE_TIMESTAMP": 31,
         "WAIT_FENCE": 32,
@@ -57,7 +58,9 @@
         "SET_GRAPHICS_BINDLESS": 48,
         "SET_SHADER_UBO": 49,
         "PRESENT_SCANOUT": 50,
-        "SET_FS_PREFETCH": 51
+        "SET_FS_PREFETCH": 51,
+        "DRAW_PRIMITIVES_INDIRECT": 52,
+        "DRAW_INDEXED_PRIMITIVES_INDIRECT": 53
       }
     },
     "NmCommandFlags": {
@@ -356,6 +359,53 @@
         {"name": "end_of_quad", "type": "u32", "offset": 8},
         {"name": "reserved", "type": "u32", "offset": 12},
         {"name": "cmds", "type": "[NmFsPrefetchCmd; 4]", "offset": 16}
+      ]
+    },
+    "NmRenderPipelineMrtState": {
+      "size": 16,
+      "align": 4,
+      "fields": [
+        {"name": "pixel_format", "type": "u16", "offset": 0},
+        {"name": "color_write_mask", "type": "u8", "offset": 2},
+        {"name": "blend_enable", "type": "u8", "offset": 3},
+        {"name": "src_rgb_factor", "type": "u8", "offset": 4},
+        {"name": "dst_rgb_factor", "type": "u8", "offset": 5},
+        {"name": "rgb_blend_op", "type": "u8", "offset": 6},
+        {"name": "src_alpha_factor", "type": "u8", "offset": 7},
+        {"name": "dst_alpha_factor", "type": "u8", "offset": 8},
+        {"name": "alpha_blend_op", "type": "u8", "offset": 9},
+        {"name": "ps_output_regid", "type": "u8", "offset": 10},
+        {"name": "ps_output_half", "type": "u8", "offset": 11},
+        {"name": "reserved", "type": "u32", "offset": 12}
+      ]
+    },
+    "NmRenderPipelineMrtExtPayload": {
+      "size": 144,
+      "align": 4,
+      "fields": [
+        {"name": "mrt_count", "type": "u32", "offset": 0},
+        {"name": "fs_depth_regid", "type": "u32", "offset": 4},
+        {"name": "fs_smask_regid", "type": "u32", "offset": 8},
+        {"name": "flags", "type": "u32", "offset": 12},
+        {"name": "mrts", "type": "[NmRenderPipelineMrtState; 8]", "offset": 16}
+      ]
+    },
+    "NmMipmapGenPayload": {
+      "size": 48,
+      "align": 8,
+      "fields": [
+        {"name": "base_va", "type": "u64", "offset": 0},
+        {"name": "total_size_bytes", "type": "u64", "offset": 8},
+        {"name": "width0", "type": "u32", "offset": 16},
+        {"name": "height0", "type": "u32", "offset": 20},
+        {"name": "pitch0", "type": "u32", "offset": 24},
+        {"name": "layer_size_bytes", "type": "u32", "offset": 28},
+        {"name": "pixel_format", "type": "u16", "offset": 32},
+        {"name": "layout", "type": "u16", "offset": 34},
+        {"name": "mip_levels", "type": "u16", "offset": 36},
+        {"name": "array_layers", "type": "u16", "offset": 38},
+        {"name": "pitchalign_shift", "type": "u32", "offset": 40},
+        {"name": "flags", "type": "u32", "offset": 44}
       ]
     }
   }

@@ -1084,11 +1084,10 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
                NM_EMIT_ERR_INVALID_ARGUMENT);
     }
 
-    // Negative 5 (#199.3): color_count > 1 rejected honestly until multi-MRT payloads land
+    // Negative 5 (Layer 7): color_count > 8 rejected honestly (Adreno 740 HW max is 8 MRTs)
     {
         NmRenderPassBeginPayload bad_rp = rp;
-        bad_rp.color_count = 2;
-        bad_rp.colors[1] = rp.colors[0];
+        bad_rp.color_count = 9;
         std::vector<uint8_t> pl(sizeof(bad_rp));
         std::memcpy(pl.data(), &bad_rp, sizeof(bad_rp));
         NmCommandRecord bp{};
@@ -2654,6 +2653,403 @@ void test_phase3_layer5_msaa4x_resolve_and_16_viewports(const char *rd_msaa_vp16
     nm_pm4_a740_result_free(&res);
 }
 
+void test_phase3_layer6_and_layer7_indirect_swizzle_mipgen_events_mrt4(const char *rd_layer67_path) {
+    const uint64_t as_gen = 99;
+
+    // 1. Layer 6: Exact A740 Linear Mipmap Layout + Texture Swizzle & min_lod_clamp Descriptor Packing
+    NmA740LinearMipLayout mip_lay{};
+    assert(nm_a740_compute_linear_mip_layout(256, 128, NM_FMT_BGRA8_UNORM, 4, 2, &mip_lay) == NM_EMIT_OK);
+    assert(mip_lay.cpp == 4u && mip_lay.pitchalign_shift == 6u);
+    assert(mip_lay.level_pitch[0] == 1024u);
+    assert(mip_lay.level_pitch[1] == 512u);
+    assert(mip_lay.level_pitch[2] == 256u);
+    assert(mip_lay.level_pitch[3] == 128u);
+    assert(mip_lay.level_offset[0] == 0u && mip_lay.level_offset[1] == 1024u * 128u);
+    assert((mip_lay.layer_size_bytes & 0xFFFu) == 0u);
+    assert(mip_lay.total_bo_bytes == static_cast<uint64_t>(mip_lay.layer_size_bytes) * 2ULL);
+
+    {
+        NmA740TextureDescParams td{};
+        td.gpu_va = 0x0000000130000000ULL + mip_lay.level_offset[1] + mip_lay.layer_size_bytes;
+        td.width = 128;
+        td.height = 64;
+        td.depth_or_layers = 1;
+        td.mip_levels = 3;
+        td.stride_bytes = mip_lay.level_pitch[1];
+        td.array_pitch_bytes = mip_lay.layer_size_bytes;
+        td.pixel_format = NM_FMT_BGRA8_UNORM;
+        td.tex_type = NM_A740_TEX_2D;
+        td.sample_count = 1;
+        td.layout = NM_LAYOUT_LINEAR;
+        const uint8_t swiz[4] = {
+            NM_A740_SWIZ_ALPHA, NM_A740_SWIZ_RED, NM_A740_SWIZ_ZERO, NM_A740_SWIZ_ONE
+        };
+        uint32_t dw[16]{};
+        assert(nm_a740_pack_texture_descriptor_ex(&td, swiz, 1.5f, dw) == NM_EMIT_OK);
+        // Verify A6XX_TEX_MEMOBJ_0 SWIZ_X=W(3), SWIZ_Y=X(0), SWIZ_Z=ZERO(4), SWIZ_W=ONE(5)
+        assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWIZ_X__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_X__SHIFT) == A6XX_TEX_W);
+        assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWIZ_Y__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_Y__SHIFT) == A6XX_TEX_X);
+        assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWIZ_Z__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_Z__SHIFT) == A6XX_TEX_ZERO);
+        assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWIZ_W__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_W__SHIFT) == A6XX_TEX_ONE);
+        assert(((dw[0] & A6XX_TEX_MEMOBJ_0_MIPLVLS__MASK) >> A6XX_TEX_MEMOBJ_0_MIPLVLS__SHIFT) == 2u);
+        assert(dw[6] == A6XX_TEX_MEMOBJ_6_MIN_LOD_CLAMP(1.5f));
+    }
+
+    // 2. Build full Layer 6 + Layer 7 batch:
+    //    - A2D bilinear Mipmap Generation (256x128 4-mip 2-layer -> 6 CP_BLITs)
+    //    - Indirect Compute Dispatch (CP_EXEC_CS_INDIRECT + SS6_INDIRECT num_workgroups)
+    //    - GPU Event Signal (CP_MEM_WRITE val=42) & Wait (CP_WAIT_REG_MEM WRITE_GE POLL_MEMORY)
+    //    - Multi-MRT 4x GMEM Pass (4 mixed formats + TILE6_3 Depth32F) with:
+    //        * NmRenderPipelineMrtExtPayload (4 distinct MRTs + per-MRT blend & write masks)
+    //        * Indirect Draw (CP_DRAW_INDIRECT_MULTI INDIRECT_OP_NORMAL)
+    //        * In-Pass Fence Sync (MTLFence updateFence/waitForFence)
+    //        * Indirect Indexed Draw (CP_DRAW_INDIRECT_MULTI INDIRECT_OP_INDEXED)
+    //    - Multi-MRT 4x Sysmem Pass (4 MRTs + TILE6_3 Depth32F)
+    NmA740Tiled63Layout ds_t63{};
+    assert(nm_a740_compute_tiled63_layout(256, 256, NM_FMT_DEPTH32_FLOAT, 1, 1, &ds_t63) == NM_EMIT_OK);
+
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(600, NM_RES_TEXTURE_2D, 0x0000000130000000ULL, mip_lay.total_bo_bytes, as_gen,
+                 NM_FMT_BGRA8_UNORM, 256, 128, mip_lay.level_pitch[0], NM_LAYOUT_LINEAR),
+        make_res(601, NM_RES_SHADER_BINARY, 0x0000000130400000ULL, 4096, as_gen), // CS
+        make_res(602, NM_RES_BUFFER, 0x0000000130410000ULL, 4096, as_gen),        // indirect dispatch + draw args
+        make_res(603, NM_RES_BUFFER, 0x0000000130420000ULL, 4096, as_gen),        // event BO
+        make_res(604, NM_RES_BUFFER, 0x0000000130430000ULL, 4096, as_gen),        // index buffer
+        make_res(605, NM_RES_SHADER_BINARY, 0x0000000130440000ULL, 4096, as_gen), // VS
+        make_res(606, NM_RES_SHADER_BINARY, 0x0000000130450000ULL, 4096, as_gen), // FS
+        make_res(607, NM_RES_TEXTURE_2D, 0x0000000131000000ULL, 1024ULL * 256ULL, as_gen,
+                 NM_FMT_BGRA8_UNORM, 256, 256, 1024, NM_LAYOUT_LINEAR),           // MRT0
+        make_res(608, NM_RES_TEXTURE_2D, 0x0000000131100000ULL, 1024ULL * 256ULL, as_gen,
+                 NM_FMT_RGBA8_UNORM_SRGB, 256, 256, 1024, NM_LAYOUT_LINEAR),      // MRT1 (sRGB!)
+        make_res(609, NM_RES_TEXTURE_2D, 0x0000000131200000ULL, 2048ULL * 256ULL, as_gen,
+                 NM_FMT_RGBA16_FLOAT, 256, 256, 2048, NM_LAYOUT_LINEAR),          // MRT2 (FP16!)
+        make_res(610, NM_RES_TEXTURE_2D, 0x0000000131300000ULL, 1024ULL * 256ULL, as_gen,
+                 NM_FMT_RGB10A2_UNORM, 256, 256, 1024, NM_LAYOUT_LINEAR),         // MRT3 (10A2!)
+        make_res(611, NM_RES_TEXTURE_2D, 0x0000000131400000ULL, ds_t63.total_bo_bytes, as_gen,
+                 NM_FMT_DEPTH32_FLOAT, 256, 256, ds_t63.pixel_pitch, NM_LAYOUT_TILED_6_3), // Depth TILE6_3
+    };
+
+    std::vector<uint8_t> payload;
+    auto push_bytes = [&](const void *src, size_t len) -> std::pair<uint32_t, uint32_t> {
+        while (payload.size() % 8 != 0) payload.push_back(0);
+        const uint32_t off = static_cast<uint32_t>(payload.size());
+        payload.resize(off + len);
+        std::memcpy(payload.data() + off, src, len);
+        return {off, static_cast<uint32_t>(len)};
+    };
+
+    // Mipmap gen payload
+    NmMipmapGenPayload mip_pl{};
+    mip_pl.base_va = ress[0].gpu_addr.va;
+    mip_pl.total_size_bytes = mip_lay.total_bo_bytes;
+    mip_pl.width0 = 256;
+    mip_pl.height0 = 128;
+    mip_pl.pitch0 = mip_lay.level_pitch[0];
+    mip_pl.layer_size_bytes = mip_lay.layer_size_bytes;
+    mip_pl.pixel_format = NM_FMT_BGRA8_UNORM;
+    mip_pl.layout = NM_LAYOUT_LINEAR;
+    mip_pl.mip_levels = 4;
+    mip_pl.array_layers = 2;
+    mip_pl.pitchalign_shift = 6;
+    auto [mip_off, mip_sz] = push_bytes(&mip_pl, sizeof(mip_pl));
+
+    // Multi-MRT 4x GMEM render pass
+    NmRenderPassBeginPayload rp_mrt4{};
+    rp_mrt4.render_mode = NM_RENDER_MODE_GMEM;
+    rp_mrt4.color_count = 4;
+    rp_mrt4.has_depth_stencil = 1;
+    rp_mrt4.sample_count = 1;
+    rp_mrt4.render_width = 256;
+    rp_mrt4.render_height = 256;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const auto &r = ress[7 + i];
+        rp_mrt4.colors[i].va = r.gpu_addr.va;
+        rp_mrt4.colors[i].size_bytes = r.gpu_addr.size_bytes;
+        rp_mrt4.colors[i].width = 256;
+        rp_mrt4.colors[i].height = 256;
+        rp_mrt4.colors[i].stride_bytes = r.stride_bytes;
+        rp_mrt4.colors[i].pixel_format = r.pixel_format;
+        rp_mrt4.colors[i].layout = NM_LAYOUT_LINEAR;
+        rp_mrt4.colors[i].load_action = NM_LOAD_ACTION_CLEAR;
+        rp_mrt4.colors[i].store_action = NM_STORE_ACTION_STORE;
+        rp_mrt4.colors[i].clear_value[3] = 0x3F800000u;
+    }
+    rp_mrt4.depth_stencil.va = ress[11].gpu_addr.va;
+    rp_mrt4.depth_stencil.size_bytes = ds_t63.total_bo_bytes;
+    rp_mrt4.depth_stencil.width = 256;
+    rp_mrt4.depth_stencil.height = 256;
+    rp_mrt4.depth_stencil.stride_bytes = ds_t63.pixel_pitch;
+    rp_mrt4.depth_stencil.array_pitch_bytes = ds_t63.layer_size;
+    rp_mrt4.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+    rp_mrt4.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+    rp_mrt4.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+    rp_mrt4.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+    rp_mrt4.depth_stencil.clear_value[0] = 0x3F800000u;
+    auto [rp_gmem_off, rp_gmem_sz] = push_bytes(&rp_mrt4, sizeof(rp_mrt4));
+
+    NmRenderPassBeginPayload rp_mrt4_sys = rp_mrt4;
+    rp_mrt4_sys.render_mode = NM_RENDER_MODE_SYSMEM;
+    auto [rp_sys_off, rp_sys_sz] = push_bytes(&rp_mrt4_sys, sizeof(rp_mrt4_sys));
+
+    // Render pipeline + NmRenderPipelineMrtExtPayload (4 distinct MRTs)
+    NmRenderPipelinePayload pso{};
+    pso.vs_va = ress[5].gpu_addr.va;
+    pso.fs_va = ress[6].gpu_addr.va;
+    pso.vs_instrlen = 4;
+    pso.fs_instrlen = 4;
+    pso.vs_full_regs = 4;
+    pso.fs_full_regs = 8;
+    pso.vpc_stride = 4;
+    pso.pos_loc = 0;
+    pso.psize_loc = 255;
+    pso.vs_out_count = 1;
+    pso.ps_ij_persp_pixel_regid = 0xFC;
+    pso.sample_count = 1;
+    pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+    pso.color_write_mask = 0xFu;
+
+    NmRenderPipelineMrtExtPayload mrt_ext{};
+    mrt_ext.mrt_count = 4;
+    mrt_ext.fs_depth_regid = 0xFC;
+    mrt_ext.fs_smask_regid = 0xFC;
+    const uint16_t fmts[4] = {
+        NM_FMT_BGRA8_UNORM, NM_FMT_RGBA8_UNORM_SRGB, NM_FMT_RGBA16_FLOAT, NM_FMT_RGB10A2_UNORM
+    };
+    for (uint32_t i = 0; i < 4u; ++i) {
+        mrt_ext.mrts[i].pixel_format = fmts[i];
+        mrt_ext.mrts[i].color_write_mask = 0xFu;
+        mrt_ext.mrts[i].blend_enable = (i == 0u || i == 2u) ? 1u : 0u;
+        mrt_ext.mrts[i].src_rgb_factor = NM_BLEND_SRC_ALPHA;
+        mrt_ext.mrts[i].dst_rgb_factor = NM_BLEND_ONE_MINUS_SRC_ALPHA;
+        mrt_ext.mrts[i].rgb_blend_op = NM_BLEND_OP_ADD;
+        mrt_ext.mrts[i].src_alpha_factor = NM_BLEND_ONE;
+        mrt_ext.mrts[i].dst_alpha_factor = NM_BLEND_ONE_MINUS_SRC_ALPHA;
+        mrt_ext.mrts[i].alpha_blend_op = NM_BLEND_OP_ADD;
+        mrt_ext.mrts[i].ps_output_regid = static_cast<uint8_t>(i * 4u);
+        mrt_ext.mrts[i].ps_output_half = (i == 2u) ? 1u : 0u;
+    }
+    std::vector<uint8_t> pso_full(sizeof(pso) + sizeof(mrt_ext));
+    std::memcpy(pso_full.data(), &pso, sizeof(pso));
+    std::memcpy(pso_full.data() + sizeof(pso), &mrt_ext, sizeof(mrt_ext));
+    auto [pso_off, pso_sz] = push_bytes(pso_full.data(), pso_full.size());
+
+    std::vector<NmCommandRecord> cmds;
+    // Cmd 0: Blit generateMipmapsForTexture
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BLIT_GENERATE_MIPMAPS;
+        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        c.resource_start = 0;
+        c.resource_count = 1;
+        c.payload_offset = mip_off;
+        c.payload_bytes = mip_sz;
+        cmds.push_back(c);
+    }
+    // Cmd 1: Bind compute pipeline
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        c.resource_start = 1;
+        c.resource_count = 1;
+        c.inline_args[0] = ress[1].gpu_addr.va;
+        c.inline_args[1] = 4; // constlen_vec4s
+        c.inline_args[2] = 4; // full_regs
+        c.inline_args[3] = 2; // half_regs
+        c.inline_args[4] = 1; // branchstack
+        cmds.push_back(c);
+    }
+    // Cmd 2: Indirect Compute Dispatch (with num_workgroups_constid = 2)
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_DISPATCH_COMPUTE_INDIRECT;
+        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        c.resource_start = 2;
+        c.resource_count = 1;
+        c.inline_args[0] = ress[2].gpu_addr.va;
+        c.inline_args[1] = 8ULL | (8ULL << 32u);
+        c.inline_args[2] = 1ULL | (2ULL << 32u); // lz=1, num_wg_constid=2
+        c.inline_args[3] = 0ULL;
+        cmds.push_back(c);
+    }
+    // Cmd 3: GPU Event Signal (val=42)
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_SIGNAL_FENCE;
+        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        c.resource_start = 3;
+        c.resource_count = 1;
+        c.inline_args[0] = ress[3].gpu_addr.va;
+        c.inline_args[1] = 42ULL;
+        cmds.push_back(c);
+    }
+    // Cmd 4: GPU Event Wait (gpu_poll=1, val=42)
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_WAIT_FENCE;
+        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        c.resource_start = 3;
+        c.resource_count = 1;
+        c.inline_args[0] = ress[3].gpu_addr.va;
+        c.inline_args[1] = 42ULL;
+        c.inline_args[2] = 1ULL; // explicit GPU poll mode
+        cmds.push_back(c);
+    }
+    // Pass 1: Multi-MRT 4x GMEM + Indirect Draw + In-Pass Fence + Indirect Indexed Draw
+    {
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1;
+        bp.resource_start = 7;
+        bp.resource_count = 5;
+        bp.payload_offset = rp_gmem_off;
+        bp.payload_bytes = rp_gmem_sz;
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        cmds.push_back(bp);
+
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bind.pass_id = 1;
+        bind.resource_start = 5;
+        bind.resource_count = 2;
+        bind.payload_offset = pso_off;
+        bind.payload_bytes = pso_sz;
+        cmds.push_back(bind);
+
+        NmCommandRecord dr_ind{};
+        dr_ind.opcode = NM_CMD_DRAW_PRIMITIVES_INDIRECT;
+        dr_ind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        dr_ind.pass_id = 1;
+        dr_ind.resource_start = 2;
+        dr_ind.resource_count = 1;
+        dr_ind.inline_args[0] = ress[2].gpu_addr.va + 64ULL;
+        dr_ind.inline_args[1] = static_cast<uint64_t>(NM_PRIM_TRIANGLE_LIST) | (1ULL << 32u);
+        dr_ind.inline_args[2] = 16ULL;
+        cmds.push_back(dr_ind);
+
+        NmCommandRecord f_sig{};
+        f_sig.opcode = NM_CMD_SIGNAL_FENCE;
+        f_sig.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        f_sig.pass_id = 1;
+        cmds.push_back(f_sig);
+
+        NmCommandRecord f_wait{};
+        f_wait.opcode = NM_CMD_WAIT_FENCE;
+        f_wait.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        f_wait.pass_id = 1;
+        cmds.push_back(f_wait);
+
+        NmCommandRecord dr_idx{};
+        dr_idx.opcode = NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT;
+        dr_idx.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        dr_idx.pass_id = 1;
+        dr_idx.resource_start = 4;
+        dr_idx.resource_count = 1;
+        dr_idx.inline_args[0] = ress[4].gpu_addr.va;
+        dr_idx.inline_args[1] = ress[2].gpu_addr.va + 128ULL;
+        dr_idx.inline_args[2] = static_cast<uint64_t>(NM_PRIM_TRIANGLE_LIST) |
+                                (static_cast<uint64_t>(NM_INDEX_TYPE_UINT16) << 32u);
+        dr_idx.inline_args[3] = 2048ULL | (1ULL << 32u); // max_indices=2048 (4096B / 2), draw_count=1
+        dr_idx.inline_args[4] = 20ULL;
+        cmds.push_back(dr_idx);
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1;
+        ep.inline_args[0] = 1;
+        cmds.push_back(ep);
+    }
+    // Pass 2: Multi-MRT 4x Sysmem + Indirect Draw
+    {
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 2;
+        bp.resource_start = 7;
+        bp.resource_count = 5;
+        bp.payload_offset = rp_sys_off;
+        bp.payload_bytes = rp_sys_sz;
+        bp.inline_args[0] = 2;
+        bp.inline_args[1] = 1;
+        cmds.push_back(bp);
+
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bind.pass_id = 2;
+        bind.payload_offset = pso_off;
+        bind.payload_bytes = pso_sz;
+        cmds.push_back(bind);
+
+        NmCommandRecord dr_ind{};
+        dr_ind.opcode = NM_CMD_DRAW_PRIMITIVES_INDIRECT;
+        dr_ind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        dr_ind.pass_id = 2;
+        dr_ind.inline_args[0] = ress[2].gpu_addr.va + 64ULL;
+        dr_ind.inline_args[1] = static_cast<uint64_t>(NM_PRIM_TRIANGLE_LIST) | (1ULL << 32u);
+        dr_ind.inline_args[2] = 16ULL;
+        cmds.push_back(dr_ind);
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 2;
+        ep.inline_args[0] = 2;
+        cmds.push_back(ep);
+    }
+
+    auto batch = build_batch(as_gen, cmds, ress, {}, {}, payload);
+    NmPm4SegmentedResult res{};
+    NmPm4EmitConfig cfg{32768, 256, 1024, 128};
+    assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+    assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+    if (rd_layer67_path) {
+        assert(nm_pm4_a740_write_rd(&res, 0x0000000132000000ULL, rd_layer67_path) == NM_EMIT_OK);
+    }
+    nm_pm4_a740_result_free(&res);
+
+    // 3. Negative Contract 7 checks:
+    //    - UBWC_4 mipmap generation rejected honestly!
+    //    - Misaligned indirect compute buffer rejected honestly!
+    {
+        NmMipmapGenPayload bad_mip = mip_pl;
+        bad_mip.layout = NM_LAYOUT_UBWC_4;
+        std::vector<uint8_t> bpl(sizeof(bad_mip));
+        std::memcpy(bpl.data(), &bad_mip, sizeof(bad_mip));
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BLIT_GENERATE_MIPMAPS;
+        c.payload_bytes = static_cast<uint32_t>(bpl.size());
+        auto b = build_batch(as_gen, {c}, ress, {}, {}, bpl);
+        NmPm4SegmentedResult bad_res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &bad_res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    {
+        NmCommandRecord bind_cs{};
+        bind_cs.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+        bind_cs.resource_start = 1;
+        bind_cs.resource_count = 1;
+        bind_cs.inline_args[0] = ress[1].gpu_addr.va;
+        bind_cs.inline_args[1] = 4;
+        bind_cs.inline_args[2] = 4;
+        bind_cs.inline_args[3] = 2;
+        bind_cs.inline_args[4] = 1;
+        NmCommandRecord bad_ind{};
+        bad_ind.opcode = NM_CMD_DISPATCH_COMPUTE_INDIRECT;
+        bad_ind.inline_args[0] = ress[2].gpu_addr.va + 2ULL; // NOT 4B aligned!
+        bad_ind.inline_args[1] = 8ULL | (1ULL << 32u);
+        bad_ind.inline_args[2] = 1ULL | (0xFCULL << 32u);
+        auto b = build_batch(as_gen, {bind_cs, bad_ind}, ress, {}, {}, {});
+        NmPm4SegmentedResult bad_res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &bad_res) ==
+               NM_EMIT_ERR_INVALID_ALIGNMENT);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2663,6 +3059,7 @@ int main(int argc, char **argv) {
     const char *rd_gmem = (argc >= 5) ? argv[4] : nullptr;
     const char *rd_ubwc = (argc >= 6) ? argv[5] : nullptr;
     const char *rd_msaa_vp16 = (argc >= 7) ? argv[6] : nullptr;
+    const char *rd_layer67 = (argc >= 8) ? argv[7] : nullptr;
     test_compute_and_blit_full_rd(full_rd);
     test_auto_segmentation_and_state_restore(split_rd);
     test_unsplittable_pass_strict_error();
@@ -2675,6 +3072,7 @@ int main(int argc, char **argv) {
     test_214_audit_regressions();
     test_phase3_layer3_ubwc4_layout_gmem_and_transitions(rd_ubwc);
     test_phase3_layer5_msaa4x_resolve_and_16_viewports(rd_msaa_vp16);
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/AutoSegment/#164+#179+#199+#214+#225, ASan/UBSan clean)\n");
+    test_phase3_layer6_and_layer7_indirect_swizzle_mipgen_events_mrt4(rd_layer67);
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/Indirect-MipGen-Event-MRT4-L67/AutoSegment/#164+#179+#199+#214+#225+#228, ASan/UBSan clean)\n");
     return 0;
 }

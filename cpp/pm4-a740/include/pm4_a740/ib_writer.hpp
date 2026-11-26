@@ -166,10 +166,14 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                 uint64_t expected_as_generation, const IbLimits &limits,
                                 SegmentedBatch &out);
 
-// Phase 3 Layer 1 + Layer 5: Sysmem 3D graphics emission helpers (sysmem_3d.cpp),
-// register-for-register cross-checked against golden A740 captures 07_api_boundary__pid2909__sub1/sub3.
+// Phase 3 Layer 1 + Layer 5 + Layer 7: Sysmem 3D graphics emission helpers (sysmem_3d.cpp),
+// register-for-register cross-checked against golden A740 captures 07_api_boundary__pid2909__sub1/sub3
+// and 02_window_drag__pid487__sub1 (Multi-MRT).
 NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl,
                                            const NmRenderPassAttachmentDesc *resolve_color0 = nullptr);
+NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderPassBeginPayload &pl,
+                                               const NmRenderPassAttachmentDesc *resolve_colors,
+                                               uint32_t resolve_mask);
 NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer);
 NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
                                       const NmRenderPassAttachmentDesc &src_msaa,
@@ -177,7 +181,7 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
                                       uint32_t render_w, uint32_t render_h,
                                       uint32_t sample_count);
 
-// Phase 3 Layer 2 + Layer 5: A740 GMEM Binning & Resolve emission helpers (gmem_a740.cpp),
+// Phase 3 Layer 2 + Layer 5 + Layer 7: A740 GMEM Binning & Resolve emission helpers (gmem_a740.cpp),
 // cross-checked against Mesa 85fda3b36405 and golden capture 05_ycbcr_video__pid661__sub1.
 NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      const NmRenderPassBeginPayload &rp,
@@ -191,8 +195,14 @@ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
                                 const NmRenderPassBeginPayload &rp,
                                 const NmA740GmemTilePlan &plan,
                                 const NmRenderPassAttachmentDesc *resolve_color0 = nullptr);
+NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+                                    const NmRenderPassBeginPayload &rp,
+                                    const NmA740GmemTilePlan &plan,
+                                    const NmRenderPassAttachmentDesc *resolve_colors,
+                                    uint32_t resolve_mask);
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
-NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl);
+NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
+                                        const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr);
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                            uint32_t count);
@@ -213,6 +223,13 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
                                           uint32_t index_type, uint32_t index_count,
                                           uint32_t instance_count, int32_t vertex_offset,
                                           uint32_t base_instance, uint64_t idx_bytes);
+NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                           uint64_t indirect_va, uint32_t draw_count,
+                                           uint32_t stride);
+NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                                   uint64_t idx_va, uint32_t index_type,
+                                                   uint32_t max_indices, uint64_t indirect_va,
+                                                   uint32_t draw_count, uint32_t stride);
 
 // Serialize a SegmentedBatch to a standard Mesa .rd file (chip_id = 0x43050a01)
 // so every unit test can cross-check emitted PM4 with cffdump.

@@ -76,6 +76,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         rd_gmem = td_path / "gmem_3d.rd"
         rd_ubwc = td_path / "ubwc4.rd"
         rd_msaa_vp16 = td_path / "msaa4x_vp16.rd"
+        rd_layer67 = td_path / "layer6_7.rd"
 
         cmd = [
             "g++",
@@ -101,7 +102,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         ]
         subprocess.run(cmd, check=True)
         subprocess.run(
-            [str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc), str(rd_msaa_vp16)],
+            [str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc), str(rd_msaa_vp16), str(rd_layer67)],
             check=True,
         )
 
@@ -444,7 +445,55 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
                     f"cffdump msaa4x_vp16.rd missing expected A740 Layer 5 token '{token}':\n{out_msaa}"
                 )
 
-        # Global A740 hardware invariants across ALL 6 .rd files (#225.1, #228.1, #228.2):
+        # Cross-check Phase 3 Layer 6 + Layer 7 (Indirect Compute/Draw, A2D MipGen, Events, Multi-MRT 4x) with cffdump!
+        p_l67 = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(rd_layer67)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_l67 = p_l67.stdout + p_l67.stderr
+        assert "could not find" not in out_l67.lower(), f"cffdump missing BO in layer6_7.rd:\n{out_l67}"
+        required_l67 = [
+            "0x43050a01",
+            # Layer 6: A2D bilinear mipmap generation
+            "TPL1_A2D_SRC_TEXTURE_INFO",
+            "FILTER",
+            "CP_BLIT",
+            # Layer 6: Indirect Compute Dispatch (golden sub5 match)
+            "CP_WAIT_FOR_ME",
+            "SS6_INDIRECT",
+            "CP_EXEC_CS_INDIRECT",
+            # Layer 7: GPU Event Signal + Wait
+            "CP_MEM_WRITE",
+            "CP_WAIT_MEM_WRITES",
+            "CP_WAIT_REG_MEM",
+            "WRITE_GE",
+            "POLL_MEMORY",
+            # Layer 6: Indirect Draw & Indirect Indexed Draw (Mesa tu_cmd_buffer match)
+            "CP_DRAW_INDIRECT_MULTI",
+            "INDIRECT_OP_NORMAL",
+            "INDIRECT_OP_INDEXED",
+            # Layer 7: Multi-MRT 4x (GMEM + Sysmem + per-MRT blend/sRGB/formats)
+            "RB_PS_MRT_CNTL: { MRT = 4 }",
+            "RB_PS_OUTPUT_MASK: { RT0 = 0xf | RT1 = 0xf | RT2 = 0xf | RT3 = 0xf | RT4 = 0 | RT5 = 0 | RT6 = 0 | RT7 = 0 }",
+            "SP_PS_MRT[0x3].REG",
+            "SP_PS_OUTPUT[0x3].REG",
+            "RB_MRT[0x3].BUF_INFO",
+            "RB_MRT[0x3].BASE_GMEM",
+            "RB_SRGB_CNTL: { SRGB_MRT1 }",
+            "SP_SRGB_CNTL: { SRGB_MRT1 }",
+            "INDEPENDENT_BLEND_EN",
+            "RM6_BIN_RENDER_START",
+            "RM6_DIRECT_RENDER",
+        ]
+        for token in required_l67:
+            if token not in out_l67:
+                raise SystemExit(
+                    f"cffdump layer6_7.rd missing expected A740 Layer 6+7 token '{token}':\n{out_l67}"
+                )
+
+        # Global A740 hardware invariants across ALL 7 .rd files (#225.1, #228.1, #228.2):
         for rd_name, rd_out in [
             ("full.rd", out_full),
             ("split.rd", out_split),
@@ -452,6 +501,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             ("gmem_3d.rd", out_gmem),
             ("ubwc4.rd", out_ubwc),
             ("msaa4x_vp16.rd", out_msaa),
+            ("layer6_7.rd", out_l67),
         ]:
             for line in rd_out.splitlines():
                 if "TILE6_3" in line and "COLOR_SWAP = WXYZ" in line:
@@ -470,7 +520,8 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             f"sysmem_3d.rd: {len(required_3d)}/{len(required_3d)} A740 3D tokens; "
             f"gmem_3d.rd: {len(required_gmem)}/{len(required_gmem)} A740 GMEM tokens across {tile_starts} tiles; "
             f"ubwc4.rd: {len(required_ubwc)}/{len(required_ubwc)} A740 UBWC 4.0 tokens; "
-            f"msaa4x_vp16.rd: {len(required_msaa)}/{len(required_msaa)} A740 MSAA4x+Resolve+16VP tokens)"
+            f"msaa4x_vp16.rd: {len(required_msaa)}/{len(required_msaa)} A740 MSAA4x+Resolve+16VP tokens; "
+            f"layer6_7.rd: {len(required_l67)}/{len(required_l67)} A740 Layer6+7 tokens)"
         )
 
 
