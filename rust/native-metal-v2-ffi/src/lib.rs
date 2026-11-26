@@ -3773,6 +3773,7 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         81 => PixelFormat::Bgra8UnormSrgb as u16,       // MTLPixelFormatBGRA8Unorm_sRGB
         90 => PixelFormat::Rgb10A2Unorm as u16,         // MTLPixelFormatRGB10A2Unorm
         92 => PixelFormat::Rg11B10Float as u16,         // MTLPixelFormatRG11B10Float
+        94 => PixelFormat::Bgr10A2Unorm as u16,         // MTLPixelFormatBGR10A2Unorm
         103 => PixelFormat::Rg32Uint as u16,            // MTLPixelFormatRG32Uint
         104 => PixelFormat::Rg32Sint as u16,            // MTLPixelFormatRG32Sint
         105 => PixelFormat::Rg32Float as u16,           // MTLPixelFormatRG32Float
@@ -5423,6 +5424,32 @@ mod tests {
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
 
         nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn bgr10a2_unorm_texture_alloc_and_format_map() {
+        assert_eq!(nm_v2_map_mtl_pixel_format(94), PixelFormat::Bgr10A2Unorm as u16);
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut tex = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                256 * 256 * 4,
+                4096,
+                PixelFormat::Bgr10A2Unorm as u16,
+                256,
+                256,
+                1024,
+                0,
+                &mut tex
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(tex.stride_bytes, 1024);
+        assert!(tex.size_bytes >= 256 * 1024);
         nm_v2_device_destroy(dev);
     }
 }

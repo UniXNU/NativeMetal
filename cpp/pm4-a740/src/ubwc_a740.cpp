@@ -79,6 +79,7 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_BGR10A2_UNORM:
         case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:
         case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u;
@@ -126,6 +127,7 @@ uint32_t base_cpp_ubwc(uint16_t fmt) {
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_BGR10A2_UNORM:
         case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:     return 4u;
         case NM_FMT_RG32_UINT:

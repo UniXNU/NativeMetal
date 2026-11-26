@@ -21,6 +21,7 @@ struct IbLimits {
     uint32_t max_bo_refs_per_ib = 256;
     uint32_t max_relocs_per_ib = 1024;
     uint32_t max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
+    bool emit_ib1_preamble = true;
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via
@@ -136,6 +137,12 @@ public:
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
 
+    // Emit mandatory Adreno 740 (0x43050a01) 3D hardware static non-context + context init
+    // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore and
+    // golden capture 07_api_boundary__pid2909__sub9.txt:9-263).
+    NmEmitStatus ensure_a740_3d_static_init();
+    [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
+
     // Emit compute pipeline state registers using A740 CP_CONTEXT_REG_BUNCH.
     NmEmitStatus emit_compute_pipeline_state(const PersistentComputeState &state);
 
@@ -144,7 +151,8 @@ public:
 
 private:
     static constexpr uint32_t kPostBarrierReserveDwords = 6;
-    static constexpr uint32_t kStateRestoreReserveDwords = 64;
+    static constexpr uint32_t kIb1PreambleDwords = 4;
+    static constexpr uint32_t kStateRestoreReserveDwords = 72;
 
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier);
@@ -156,6 +164,7 @@ private:
     IbLimits limits_;
     SegmentedBatch batch_;
     bool segment_open_ = false;
+    bool hw_3d_init_emitted_ = false;
     uint32_t active_pass_id_ = 0;
     bool pass_unsplittable_ = false;
     PersistentComputeState compute_state_{};

@@ -52,6 +52,7 @@ uint32_t pixel_format_cpp(uint16_t fmt) {
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_BGR10A2_UNORM:
         case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:          return 4u;
         case NM_FMT_RG32_UINT:
@@ -139,6 +140,7 @@ enum a6xx_format map_gmem_color_format(uint16_t fmt, enum a3xx_color_swap &swap,
         case NM_FMT_BGRA8_UNORM:       swap = WXYZ; return FMT6_8_8_8_8_UNORM;
         case NM_FMT_BGRA8_UNORM_SRGB:  swap = WXYZ; srgb = true; return FMT6_8_8_8_8_UNORM;
         case NM_FMT_RGB10A2_UNORM:     return FMT6_10_10_10_2_UNORM_DEST;
+        case NM_FMT_BGR10A2_UNORM:     swap = WXYZ; return FMT6_10_10_10_2_UNORM_DEST;
         case NM_FMT_RG11B10_FLOAT:     return FMT6_11_11_10_FLOAT;
         case NM_FMT_RG32_UINT:         return FMT6_32_32_UINT;
         case NM_FMT_RG32_SINT:         return FMT6_32_32_SINT;
@@ -351,6 +353,7 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
                         ((clear_bits[2] & 0xFFu) << 16u) | ((clear_bits[3] & 0xFFu) << 24u);
             break;
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_BGR10A2_UNORM:
             out_dw[0] = u10_unorm(c[0]) | (u10_unorm(c[1]) << 10u) |
                         (u10_unorm(c[2]) << 20u) | (u2_unorm(c[3]) << 30u);
             break;
@@ -770,6 +773,7 @@ enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
         case NM_FMT_RG16_FLOAT:
         case NM_FMT_RGBA16_FLOAT:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_BGR10A2_UNORM:
         case NM_FMT_RG11B10_FLOAT:
             return R2D_FLOAT16;
         case NM_FMT_R16_UNORM:
@@ -1006,6 +1010,7 @@ int nm_a740_gmem_blit_can_resolve(uint16_t pixel_format) {
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_BGR10A2_UNORM:
             return 1;
         default:
             return 0;

@@ -108,6 +108,7 @@ enum NmPixelFormat {
     NM_FMT_BGRA8_UNORM_SRGB       = 81,
     NM_FMT_RGB10A2_UNORM          = 90,
     NM_FMT_RG11B10_FLOAT          = 92,
+    NM_FMT_BGR10A2_UNORM          = 94,
     NM_FMT_RG32_UINT              = 103,
     NM_FMT_RG32_SINT              = 104,
     NM_FMT_RG32_FLOAT             = 105,

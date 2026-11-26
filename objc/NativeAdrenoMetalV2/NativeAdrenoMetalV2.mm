@@ -7805,11 +7805,34 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     return buf;
 }
 
+static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                              MTLTextureDescriptor *desc, uint16_t nmFmt, int32_t rc) {
+    fprintf(stderr,
+            "[NativeAdrenoMetalV2] %s -> nil (%s rc=%d mtlFmt=%lu nmFmt=%u type=%lu %lux%lu mips=%lu arr=%lu samp=%lu storage=%lu usage=0x%lx)\n",
+            method, reason, rc,
+            (unsigned long)(desc ? desc.pixelFormat : 0),
+            (unsigned)nmFmt,
+            (unsigned long)(desc ? desc.textureType : 0),
+            (unsigned long)(desc ? desc.width : 0),
+            (unsigned long)(desc ? desc.height : 0),
+            (unsigned long)(desc ? desc.mipmapLevelCount : 0),
+            (unsigned long)(desc ? desc.arrayLength : 0),
+            (unsigned long)(desc ? desc.sampleCount : 0),
+            (unsigned long)(desc ? desc.storageMode : 0),
+            (unsigned long)(desc ? desc.usage : 0));
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
     NMV2DeviceState *st = nm_v2_state(self);
-    if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) return nil;
+    if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
+        return nil;
+    }
     const NSUInteger sampleCount = desc.sampleCount ? desc.sampleCount : 1;
-    if (sampleCount != 1 && sampleCount != 2 && sampleCount != 4) return nil;
+    if (sampleCount != 1 && sampleCount != 2 && sampleCount != 4) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_sample_count", desc, 0, 0);
+        return nil;
+    }
 
     // Phase 3 Layer 3: Automatically enable Adreno 740 UBWC 4.0 lossless bandwidth compression
     // for owned GPU-only MTLStorageModePrivate single-mip 1x 2D textures (width >= 16).
@@ -7869,15 +7892,19 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 
     if (isDepthStencil) {
         NmA740Tiled63Layout tiled{};
-        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                           (uint32_t)sampleCount, (uint32_t)layers, &tiled) != NM_EMIT_OK) {
+        const NmEmitStatus tst = nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                                (uint32_t)sampleCount, (uint32_t)layers, &tiled);
+        if (tst != NM_EMIT_OK) {
+            nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_layout_err", desc, fmt, (int32_t)tst);
             return nil;
         }
         NmV2ResourceInfo info{};
-        if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
-                                             fmt, NM_LAYOUT_TILED_6_3,
-                                             (uint32_t)desc.width, (uint32_t)desc.height,
-                                             tiled.pixel_pitch, 0, &info) != NM_V2_OK) {
+        const int32_t arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
+                                                             fmt, NM_LAYOUT_TILED_6_3,
+                                                             (uint32_t)desc.width, (uint32_t)desc.height,
+                                                             tiled.pixel_pitch, 0, &info);
+        if (arc != NM_V2_OK) {
+            nm_v2_log_nil_tex("newTextureWithDescriptor:", "depth_alloc_err", desc, fmt, arc);
             return nil;
         }
         NMV2Texture *tex = [[NMV2Texture alloc] init];
@@ -7897,14 +7924,18 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     // Phase 3 Layer 6: Multi-mip and/or multi-slice (2DArray / Cube) Linear color texture layout.
     if (sampleCount == 1 && (mips > 1 || layers > 1)) {
         NmV2LinearMipLayout mipLayout{};
-        if (nm_v2_compute_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                            (uint32_t)mips, (uint32_t)layers, &mipLayout) != NM_V2_OK) {
+        const int32_t mrc = nm_v2_compute_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                            (uint32_t)mips, (uint32_t)layers, &mipLayout);
+        if (mrc != NM_V2_OK) {
+            nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_mip_layout_err", desc, fmt, mrc);
             return nil;
         }
         NmV2ResourceInfo info{};
-        if (nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
-                                 (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
-                                 0, &info) != NM_V2_OK) {
+        const int32_t arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
+                                                 (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
+                                                 0, &info);
+        if (arc != NM_V2_OK) {
+            nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_mip_alloc_err", desc, fmt, arc);
             return nil;
         }
         NMV2Texture *tex = [[NMV2Texture alloc] init];
@@ -7942,9 +7973,11 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
         ? (uint64_t)bytesPerImage
         : (uint64_t)bpr * (uint64_t)desc.height;
     NmV2ResourceInfo info{};
-    if (nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, totalBytes, 4096, fmt,
-                             (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr,
-                             0, &info) != NM_V2_OK) {
+    const int32_t arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, totalBytes, 4096, fmt,
+                                             (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr,
+                                             0, &info);
+    if (arc != NM_V2_OK) {
+        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "resource_alloc_err", desc, fmt, arc);
         return nil;
     }
     NMV2Texture *tex = [[NMV2Texture alloc] init];
@@ -7963,12 +7996,20 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
                                  iosurface:(IOSurfaceRef)iosurface
                                      plane:(NSUInteger)plane {
     NMV2DeviceState *st = nm_v2_state(self);
-    if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0) return nil;
-    if (desc.sampleCount > 1) return nil;
+    if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "invalid_args", desc, 0, 0);
+        return nil;
+    }
+    if (desc.sampleCount > 1) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "msaa_iosurface_unsupported", desc, 0, 0);
+        return nil;
+    }
 
     const size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
-    if (planeCount == 0 && plane != 0) return nil;
-    if (planeCount > 0 && plane >= planeCount) return nil;
+    if ((planeCount == 0 && plane != 0) || (planeCount > 0 && plane >= planeCount)) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "plane_oob", desc, 0, (int32_t)plane);
+        return nil;
+    }
 
     const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);
     uint16_t ycbcrFmt = NM_FMT_NONE;
@@ -7987,7 +8028,9 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 
     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and preserve exact sub-page
     // plane offsets by pinning the page-aligned surface root and creating sub-views (#179.4).
-    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+    const IOReturn lockRc = IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+    if (lockRc != kIOReturnSuccess) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_lock_err", desc, 0, (int32_t)lockRc);
         return nil;
     }
     void *surfBase = IOSurfaceGetBaseAddress(iosurface);
@@ -8022,19 +8065,23 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 
     const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt);
     NmV2ResourceInfo rootInfo{};
-    if (nm_v2_resource_alloc(st->_dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt,
-                             (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr,
-                             pageAlignedBase, &rootInfo) != NM_V2_OK) {
+    const int32_t rootRc = nm_v2_resource_alloc(st->_dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt,
+                                                (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr,
+                                                pageAlignedBase, &rootInfo);
+    if (rootRc != NM_V2_OK) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_alloc_err", desc, fmt, rootRc);
         return nil;
     }
 
     NmV2ResourceInfo activeInfo = rootInfo;
     if (planeOffsetFromPage > 0 || planeBytes < totalPinBytes) {
-        if (nm_v2_resource_create_view(st->_dev, rootInfo.token_id, rootInfo.token_generation,
-                                       rootInfo.token_kind, rootInfo.token_flags,
-                                       NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, planeBytes,
-                                       fmt, (uint32_t)desc.width, (uint32_t)desc.height,
-                                       (uint32_t)bpr, &activeInfo) != NM_V2_OK) {
+        const int32_t viewRc = nm_v2_resource_create_view(st->_dev, rootInfo.token_id, rootInfo.token_generation,
+                                                          rootInfo.token_kind, rootInfo.token_flags,
+                                                          NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, planeBytes,
+                                                          fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+                                                          (uint32_t)bpr, &activeInfo);
+        if (viewRc != NM_V2_OK) {
+            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_view_err", desc, fmt, viewRc);
             nm_v2_resource_destroy(st->_dev, rootInfo.token_id, rootInfo.token_generation,
                                    rootInfo.token_kind, rootInfo.token_flags);
             return nil;

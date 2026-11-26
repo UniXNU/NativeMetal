@@ -121,6 +121,7 @@
         "BGRA8_UNORM_SRGB": 81,
         "RGB10A2_UNORM": 90,
         "RG11B10_FLOAT": 92,
+        "BGR10A2_UNORM": 94,
         "RG32_UINT": 103,
         "RG32_SINT": 104,
         "RG32_FLOAT": 105,

@@ -110,6 +110,10 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
             // TPL1 texture format is FMT6_10_10_10_2_UNORM (NOT _DEST which is RB-only, #203.5).
             hw_fmt = FMT6_10_10_10_2_UNORM;
             return true;
+        case NM_FMT_BGR10A2_UNORM:
+            hw_fmt = FMT6_10_10_10_2_UNORM;
+            swap = WXYZ;
+            return true;
         case NM_FMT_RG11B10_FLOAT:
             hw_fmt = FMT6_11_11_10_FLOAT;
             return true;
@@ -220,6 +224,7 @@ uint32_t tex_format_cpp(uint16_t fmt) {
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_BGR10A2_UNORM:
         case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:         return 4u;
         case NM_FMT_RG32_UINT:

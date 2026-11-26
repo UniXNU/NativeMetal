@@ -105,6 +105,7 @@ const fn base_cpp_ubwc(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Bgra8Unorm as u16
         || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+        || pixel_format == PixelFormat::Bgr10A2Unorm as u16
         || pixel_format == PixelFormat::Rg11B10Float as u16
         || pixel_format == PixelFormat::Depth32Float as u16
     {
@@ -315,6 +316,7 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Bgra8Unorm as u16
         || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+        || pixel_format == PixelFormat::Bgr10A2Unorm as u16
         || pixel_format == PixelFormat::Rg11B10Float as u16
         || pixel_format == PixelFormat::Depth32Float as u16
         || pixel_format == PixelFormat::Depth32FloatStencil8 as u16
@@ -565,6 +567,7 @@ pub const fn blit_can_resolve(pixel_format: u16) -> bool {
         || pixel_format == PixelFormat::Bgra8Unorm as u16
         || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+        || pixel_format == PixelFormat::Bgr10A2Unorm as u16
 }
 
 /// Exact mirror of `cpp/pm4-a740/src/gmem_a740.cpp::attachment_safe_for_fast_gmem_resolve`
@@ -1010,6 +1013,7 @@ pub fn validate_present_drawable_target(desc: &NmResourceDescriptor) -> Result<(
         || desc.pixel_format == PixelFormat::Rgba8Unorm as u16
         || desc.pixel_format == PixelFormat::Rgba8UnormSrgb as u16
         || desc.pixel_format == PixelFormat::Rgb10A2Unorm as u16
+        || desc.pixel_format == PixelFormat::Bgr10A2Unorm as u16
         || desc.pixel_format == PixelFormat::Rgba16Float as u16;
     if !valid_fmt {
         return Err("unsupported present drawable pixel format");

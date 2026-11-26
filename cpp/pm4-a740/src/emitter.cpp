@@ -102,6 +102,10 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_RGB10A2_UNORM:
             ifmt_out = R2D_FLOAT16;
             return FMT6_10_10_10_2_UNORM_DEST;
+        case NM_FMT_BGR10A2_UNORM:
+            swap_out = WXYZ;
+            ifmt_out = R2D_FLOAT16;
+            return FMT6_10_10_10_2_UNORM_DEST;
         case NM_FMT_RG11B10_FLOAT:
             ifmt_out = R2D_FLOAT16;
             return FMT6_11_11_10_FLOAT;
@@ -171,6 +175,7 @@ uint32_t pixel_format_bpp(uint16_t fmt) {
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_BGR10A2_UNORM:
         case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:     return 4u;
         case NM_FMT_RG32_UINT:
@@ -374,7 +379,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     link_ext_ptr = &link_ext;
                 }
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(360, n_bo + 2, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(364, n_bo + 2, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -744,6 +749,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         // Record preamble and inner draw body once into bounded scratch IbWriters.
                         IbLimits scratch_lim = limits;
                         scratch_lim.max_segments = 1;
+                        scratch_lim.emit_ib1_preamble = false;
 
                         IbWriter preamble_scratch(scratch_lim);
                         st = preamble_scratch.ensure_budget(640, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
@@ -819,8 +825,9 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                             }
                             const uint64_t per_tile_words =
                                 tile_ctrl_words + static_cast<uint64_t>(body_words);
+                            // Reserve 320 dwords headroom for once-per-segment A740 3D static init.
                             return static_cast<uint64_t>(preamble_words) +
-                                   static_cast<uint64_t>(p.total_tiles) * per_tile_words + 64ULL;
+                                   static_cast<uint64_t>(p.total_tiles) * per_tile_words + 64ULL + 320ULL;
                         };
 
                         uint64_t total_gmem_words = compute_gmem_total_words(
@@ -1315,7 +1322,10 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                 }
                             }
 
-                            // Emit GMEM preamble -> serpentine tile replay -> GMEM epilogue.
+                            // Ensure mandatory A740 3D static init once per IB1 segment, then emit
+                            // GMEM preamble -> serpentine tile replay -> GMEM epilogue.
+                            st = writer.ensure_a740_3d_static_init();
+                            if (st != NM_EMIT_OK) return st;
                             st = writer.emit_raw_words(preamble_batch.words.data(),
                                                        static_cast<uint32_t>(preamble_batch.words.size()));
                             if (st != NM_EMIT_OK) return st;
@@ -1348,7 +1358,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         rp.render_mode = NM_RENDER_MODE_SYSMEM;
                     }
 
-                    st = writer.ensure_budget(1280, n_bos + rp.color_count * 2u + 3u, n_relocs,
+                    st = writer.ensure_budget(1680, n_bos + rp.color_count * 2u + 3u, n_relocs,
                                               NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (st != NM_EMIT_OK) return st;
                     st = writer.begin_pass(pass_id, unsplittable);

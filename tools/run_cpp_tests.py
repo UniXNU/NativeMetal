@@ -123,6 +123,9 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         assert "could not find" not in out_full.lower(), f"cffdump missing BO in full_rd:\n{out_full}"
         required_full = [
             "0x43050a01",
+            "CP_SET_MODE",
+            "CP_THREAD_CONTROL",
+            "CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE",
             "CP_CONTEXT_REG_BUNCH",
             "SP_CS_CONFIG",
             "BINDLESS_UAV",
@@ -187,6 +190,9 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             f"Expected SP_CS_BASE restored in continuation IB:\n{out_split}"
         )
         assert "CACHE_INVALIDATE7" in out_split, "Expected pre-barrier CACHE_INVALIDATE7 on continuation IB"
+        assert out_split.count("CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE") >= 2, (
+            f"Expected CP_THREAD_CONTROL(BR|CONCURRENT_BIN_DISABLE) on every split segment:\n{out_split}"
+        )
 
         # Cross-check Phase 3 Layer 1 Sysmem 3D .rd packet-by-packet with cffdump!
         p_3d = subprocess.run(
@@ -199,6 +205,20 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         assert "could not find" not in out_3d.lower(), f"cffdump missing BO in sysmem_3d.rd:\n{out_3d}"
         required_3d = [
             "0x43050a01",
+            "CP_SET_MODE",
+            "CP_THREAD_CONTROL",
+            "CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE",
+            "LRZ_CACHE_INVALIDATE",
+            "CP_SET_DRAW_STATE",
+            "DISABLE_ALL_GROUPS",
+            "CP_SKIP_IB2_ENABLE_GLOBAL",
+            "CP_SET_VISIBILITY_OVERRIDE",
+            "PC_MODE_CNTL",
+            "VFD_MODE_CNTL",
+            "TPL1_MODE_CNTL",
+            "RB_MODE_CNTL",
+            "GRAS_MODE_CNTL",
+            "RB_PS_OUTPUT_CNTL",
             "RM6_BLIT2DSCALE",
             "CP_BLIT",
             "RM6_DIRECT_RENDER",

@@ -117,6 +117,7 @@ pub enum PixelFormat {
     Bgra8UnormSrgb = 81,
     Rgb10A2Unorm = 90,
     Rg11B10Float = 92,
+    Bgr10A2Unorm = 94,
     Rg32Uint = 103,
     Rg32Sint = 104,
     Rg32Float = 105,
