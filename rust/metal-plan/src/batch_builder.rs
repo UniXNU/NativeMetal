@@ -1243,8 +1243,15 @@ impl CommandPlan {
         // Register all explicitly leased resources first (Rule 3).
         // C1-P1.2: Defer cache_tracker.prepare_for_gpu until AFTER serialize_command_batch succeeds
         // so a mid-freeze validation error never clears CpuDirty state!
+        // Phase 5 120 Hz (`import ro`): reject any GPU write lease targeting a GPU-read-only resource
+        // BEFORE emission so an RO SMMU mapping can NEVER suffer a hardware write fault.
         for (tok, access) in self.explicit_leases.iter() {
             let managed = registry.get_live(tok)?;
+            if (access & ACCESS_WRITE) != 0
+                && (managed.descriptor.visibility.gpu_access_mask & ACCESS_WRITE) == 0
+            {
+                return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+            }
             if !res_index_by_id.contains_key(&(tok.id, tok.generation)) {
                 let idx = resources.len() as u32;
                 resources.push(managed.descriptor);

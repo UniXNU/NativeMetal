@@ -3410,5 +3410,51 @@ mod tests {
             frozen_lin_depth.telemetry.gmem_pass_count, 1,
             "mid-pass barrier with Linear depth must stay GMEM instead of downgrading to illegal Sysmem"
         );
+
+        // Phase 5 120 Hz (`import ro`): reject any GPU ACCESS_WRITE lease targeting a
+        // GPU-read-only resource (gpu_access_mask == ACCESS_READ) BEFORE PM4 emission, while
+        // permitting GPU ACCESS_READ leases cleanly!
+        let ro_tex = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 9805,
+                        generation: 1,
+                        kind: ResourceKind::ExternalIoSurface as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x1800000,
+                        address_space_generation: as_gen,
+                        size_bytes: 256 * 256 * 4,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: ACCESS_READ,
+                        capability_flags: visibility_flags::EXTERNAL_SHARED,
+                    },
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    width: 256,
+                    height: 256,
+                    stride_bytes: 1024,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let mut bad_ro_write = CommandPlan::new(9805, BackendKind::XnuAdreno, 0, 0);
+        bad_ro_write.blit_copy_texture(rt, ro_tex, 256, 256);
+        assert!(
+            bad_ro_write.freeze_to_batch(&reg, &mut cache, 5).is_err(),
+            "GPU write to a read-only resource must be rejected before PM4 emission"
+        );
+        let mut ok_ro_read = CommandPlan::new(9806, BackendKind::XnuAdreno, 0, 0);
+        ok_ro_read.blit_copy_texture(ro_tex, rt, 256, 256);
+        let frozen_ro_read = ok_ro_read.freeze_to_batch(&reg, &mut cache, 6).unwrap();
+        assert!(validate_command_batch(&frozen_ro_read.batch_bytes, as_gen).is_ok());
     }
 }

@@ -487,7 +487,11 @@ pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64) 
             let Ok(g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
             };
-            g.last_submitted_fence
+            if g.lifecycle.inflight_count() == 0 {
+                0
+            } else {
+                g.last_submitted_fence
+            }
         };
         if target_fence == 0 {
             return NM_V2_OK;
@@ -528,6 +532,8 @@ fn resource_alloc_impl(
     height: u32,
     stride_bytes: u32,
     host_import_addr: u64,
+    gpu_access_mask: u32,
+    out_gpu_access_mask: *mut u32,
     out_res: *mut NmV2ResourceInfo,
 ) -> i32 {
     if dev.is_null() || out_res.is_null() || size_bytes == 0 {
@@ -542,11 +548,11 @@ fn resource_alloc_impl(
     if layout == ImageLayout::Ubwc4 as u16 && host_import_addr != 0 {
         return NM_V2_ERR_UNSUPPORTED;
     }
-    let d = unsafe { &*dev };
-    let Ok(mut g) = d.inner.lock() else {
-        return NM_V2_ERR_FAULT;
+    let req_gpu_access = if gpu_access_mask == 0 {
+        3
+    } else {
+        (gpu_access_mask & 3) | 1
     };
-    g.last_error.clear();
     let req = ResourceAllocRequest {
         kind: if kind == 0 { ResourceKind::Buffer as u16 } else { kind },
         size_bytes,
@@ -563,7 +569,7 @@ fn resource_alloc_impl(
                 CoherencyMode::OwnedCoherent as u32
             },
             cpu_access_mask: 3,
-            gpu_access_mask: 3,
+            gpu_access_mask: req_gpu_access,
             capability_flags: 0,
         },
         external_handle: if host_import_addr != 0 {
@@ -572,15 +578,66 @@ fn resource_alloc_impl(
             None
         },
     };
-    let desc = match g.backend.allocate_or_import(&req) {
-        Ok(d) => d,
-        Err(e) => {
-            g.last_error = format!(
-                "allocate_or_import failed: {:?} (kind={} layout={} fmt={} {}x{} stride={} bytes={} ext={})",
-                e, req.kind, req.layout, req.pixel_format, req.width, req.height,
-                req.stride_bytes, req.size_bytes, host_import_addr != 0
-            );
-            return NM_V2_ERR_BACKEND;
+    const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+    let d = unsafe { &*dev };
+    let (mut g, desc) = {
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        g.last_error.clear();
+        match g.backend.allocate_or_import(&req) {
+            Ok(desc) => (g, desc),
+            Err(e) => {
+                let should_drain = matches!(
+                    e,
+                    backend_xnu_adreno::XnuAdrenoError::IoKitError {
+                        method: backend_xnu_adreno::abi::method::BO_MAP,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    }
+                ) && host_import_addr != 0
+                    && (req.visibility.gpu_access_mask & 2) != 0
+                    && g.registry.has_pending_destroy()
+                    && g.lifecycle.inflight_count() > 0
+                    && g.last_submitted_fence > 0;
+                if !should_drain {
+                    g.last_error = format!(
+                        "allocate_or_import failed: {:?} (kind={} layout={} fmt={} {}x{} stride={} bytes={} ext={})",
+                        e, req.kind, req.layout, req.pixel_format, req.width, req.height,
+                        req.stride_bytes, req.size_bytes, host_import_addr != 0
+                    );
+                    return NM_V2_ERR_BACKEND;
+                }
+                // Deferred-destroyed RO mapping of overlapping pages may still be pinned by an
+                // in-flight batch (`NativeAdrenoVm::preflight` aliasClass conflict). Drop `d.inner`,
+                // wait & retire the latest fence to free deferred BOs, then retry BO_IMPORT+BO_MAP!
+                let drain_fence = g.last_submitted_fence;
+                drop(g);
+                let wrc = nm_v2_wait_fence(dev, drain_fence, 2_000_000_000);
+                if wrc == NM_V2_ERR_FAULT {
+                    return NM_V2_ERR_FAULT;
+                }
+                let Ok(mut g2) = d.inner.lock() else {
+                    return NM_V2_ERR_FAULT;
+                };
+                if wrc != NM_V2_OK {
+                    g2.last_error = format!(
+                        "deferred drain wait failed rc={} before BO_MAP retry (fence={})",
+                        wrc, drain_fence
+                    );
+                    return wrc;
+                }
+                match g2.backend.allocate_or_import(&req) {
+                    Ok(desc) => (g2, desc),
+                    Err(e2) => {
+                        g2.last_error = format!(
+                            "allocate_or_import failed after deferred drain: {:?} (kind={} layout={} fmt={} {}x{} stride={} bytes={} ext={})",
+                            e2, req.kind, req.layout, req.pixel_format, req.width, req.height,
+                            req.stride_bytes, req.size_bytes, host_import_addr != 0
+                        );
+                        return NM_V2_ERR_BACKEND;
+                    }
+                }
+            }
         }
     };
     if let Err(e) = g.registry.register_resource(desc, None, None) {
@@ -608,6 +665,11 @@ fn resource_alloc_impl(
         .bo_cpu_ptr(desc.token)
         .map(|(p, _)| p.cast::<c_void>())
         .unwrap_or(core::ptr::null_mut());
+    if !out_gpu_access_mask.is_null() {
+        unsafe {
+            *out_gpu_access_mask = desc.visibility.gpu_access_mask;
+        }
+    }
     unsafe {
         *out_res = NmV2ResourceInfo {
             token_id: desc.token.id,
@@ -649,6 +711,8 @@ pub extern "C" fn nm_v2_resource_alloc(
             height,
             stride_bytes,
             host_import_addr,
+            3,
+            core::ptr::null_mut(),
             out_res,
         )
     })
@@ -682,6 +746,47 @@ pub extern "C" fn nm_v2_resource_alloc_with_layout(
             height,
             stride_bytes,
             host_import_addr,
+            3,
+            core::ptr::null_mut(),
+            out_res,
+        )
+    })
+}
+
+/// Phase 5 120 Hz (`import ro`): Allocate or import a GPU resource with explicit `gpu_access_mask`
+/// (`1` = GPU read-only -> `BO_MAP(READ)` hardware I/O coherent `import ro`, `3` = read/write)
+/// and optional `out_gpu_access_mask` reporting the effective mapped permissions (including any
+/// `RO -> RW` same-process `aliasClass` fallback).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_alloc_ex(
+    dev: *mut NmV2Device,
+    kind: u16,
+    size_bytes: u64,
+    align_bytes: u32,
+    pixel_format: u16,
+    layout: u16,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    host_import_addr: u64,
+    gpu_access_mask: u32,
+    out_gpu_access_mask: *mut u32,
+    out_res: *mut NmV2ResourceInfo,
+) -> i32 {
+    guard_ffi(|| {
+        resource_alloc_impl(
+            dev,
+            kind,
+            size_bytes,
+            align_bytes,
+            pixel_format,
+            layout,
+            width,
+            height,
+            stride_bytes,
+            host_import_addr,
+            gpu_access_mask,
+            out_gpu_access_mask,
             out_res,
         )
     })
@@ -1175,11 +1280,13 @@ pub extern "C" fn nm_v2_resource_destroy(
                 if is_view {
                     g.view_to_root.remove(&token_id);
                     g.tiled_sample_counts.remove(&token_id);
+                    g.cache.remove(tok);
                 } else if g.backend.free_bo(tok).is_err() {
                     // C2-P0.4: Propagate kernel BO_FREE failure instead of swallowing it.
                     return NM_V2_ERR_BACKEND;
                 } else {
                     g.tiled_sample_counts.remove(&token_id);
+                    g.cache.remove(tok);
                 }
                 NM_V2_OK
             }
@@ -4163,6 +4270,7 @@ pub extern "C" fn nm_v2_wait_fence(
                 };
                 for tok in retired_tokens {
                     g.tiled_sample_counts.remove(&tok.id);
+                    g.cache.remove(tok);
                     if g.is_view_token(tok.id) {
                         g.view_to_root.remove(&tok.id);
                     } else {
@@ -4202,6 +4310,7 @@ pub extern "C" fn nm_v2_wait_fence(
                         };
                         for tok in retired_tokens {
                             g.tiled_sample_counts.remove(&tok.id);
+                            g.cache.remove(tok);
                             if g.is_view_token(tok.id) {
                                 g.view_to_root.remove(&tok.id);
                             } else {
@@ -4261,6 +4370,7 @@ pub extern "C" fn nm_v2_wait_fence(
             };
             for tok in retired_tokens {
                 g.tiled_sample_counts.remove(&tok.id);
+                g.cache.remove(tok);
                 if g.is_view_token(tok.id) {
                     g.view_to_root.remove(&tok.id);
                 } else {
@@ -6865,6 +6975,216 @@ mod tests {
         let _ = nm_v2_resource_destroy(dev, v2.token_id, v2.token_generation, v2.token_kind, v2.token_flags);
         let _ = nm_v2_resource_destroy(dev, v1.token_id, v1.token_generation, v1.token_kind, v1.token_flags);
         let _ = nm_v2_resource_destroy(dev, parent.token_id, parent.token_generation, parent.token_kind, parent.token_flags);
+        let _ = nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn phase5_import_ro_ffi_and_deferred_retire_drain_retry() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().enforce_import_alias_class = true;
+        }
+
+        let mut nv12_buf = vec![0u8; 20480];
+        let nv12_base = (nv12_buf.as_mut_ptr() as usize + 4095) & !4095;
+
+        // 1. Allocate single shared RO root for NV12 (Y + UV planes), verifying `import ro`
+        //    (`BO_MAP(READ)`, OwnedCoherent, gpu_access_mask == 1).
+        let mut ro_root = NmV2ResourceInfo::default();
+        let mut eff_mask = 0u32;
+        assert_eq!(
+            nm_v2_resource_alloc_ex(
+                dev,
+                ResourceKind::ExternalIoSurface as u16,
+                12288,
+                4096,
+                PixelFormat::R8Unorm as u16,
+                ImageLayout::Linear as u16,
+                64,
+                64,
+                64,
+                nv12_base as u64,
+                1,
+                &mut eff_mask,
+                &mut ro_root,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(eff_mask, 1);
+        assert_eq!(ro_root.coherency_mode, CoherencyMode::OwnedCoherent as u32);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(
+                g.backend.transport().last_mapped_permissions,
+                Some(backend_xnu_adreno::abi::map_perm::READ)
+            );
+        }
+
+        // 2. Two sub-views (Y + UV) share the single RO root without duplicate BO_IMPORT!
+        let mut y_view = NmV2ResourceInfo::default();
+        let mut uv_view = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                ro_root.token_id,
+                ro_root.token_generation,
+                ro_root.token_kind,
+                ro_root.token_flags,
+                ResourceKind::ExternalIoSurface as u16,
+                0,
+                4096,
+                PixelFormat::R8Unorm as u16,
+                64,
+                64,
+                64,
+                &mut y_view,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                ro_root.token_id,
+                ro_root.token_generation,
+                ro_root.token_kind,
+                ro_root.token_flags,
+                ResourceKind::ExternalIoSurface as u16,
+                4096,
+                4096,
+                PixelFormat::Rg8Unorm as u16,
+                32,
+                32,
+                64,
+                &mut uv_view,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(uv_view.gpu_va, ro_root.gpu_va + 4096);
+
+        // 3. GPU WRITE targeting RO view MUST be rejected by `metal-plan` BEFORE PM4 emit!
+        let mut bad_batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut bad_batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_fill_buffer(
+                bad_batch,
+                y_view.token_id,
+                y_view.token_generation,
+                y_view.token_kind,
+                y_view.token_flags,
+                0,
+                64,
+                0x11223344,
+            ),
+            NM_V2_OK
+        );
+        let mut bad_fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, bad_batch, &mut bad_fence), NM_V2_ERR_PLAN);
+        assert_eq!(bad_fence, 0);
+        nm_v2_batch_destroy(bad_batch);
+
+        // 4. Submit an in-flight batch READING `y_view`, then destroy `y_view`, `uv_view`, and
+        //    `ro_root` BEFORE waiting (so `ro_root` enters deferred destruction while still mapped
+        //    RO in kernel SMMU!). An immediate RW import of the SAME address MUST trigger
+        //    deferred-retire fence drain + retry and SUCCEED cleanly!
+        let mut dst = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 0, 0, 0, 0, &mut dst),
+            NM_V2_OK
+        );
+        let mut read_batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut read_batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                read_batch,
+                y_view.token_id,
+                y_view.token_generation,
+                y_view.token_kind,
+                y_view.token_flags,
+                0,
+                dst.token_id,
+                dst.token_generation,
+                dst.token_kind,
+                dst.token_flags,
+                0,
+                64,
+            ),
+            NM_V2_OK
+        );
+        let mut inflight_fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, read_batch, &mut inflight_fence), NM_V2_OK);
+        assert!(inflight_fence > 0);
+        nm_v2_batch_destroy(read_batch);
+
+        assert_eq!(
+            nm_v2_resource_destroy(dev, uv_view.token_id, uv_view.token_generation, uv_view.token_kind, uv_view.token_flags),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(dev, y_view.token_id, y_view.token_generation, y_view.token_kind, y_view.token_flags),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(dev, ro_root.token_id, ro_root.token_generation, ro_root.token_kind, ro_root.token_flags),
+            NM_V2_OK
+        );
+
+        let mut rw_root = NmV2ResourceInfo::default();
+        let mut rw_mask = 0u32;
+        assert_eq!(
+            nm_v2_resource_alloc_ex(
+                dev,
+                ResourceKind::ExternalIoSurface as u16,
+                12288,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Linear as u16,
+                64,
+                48,
+                256,
+                nv12_base as u64,
+                3,
+                &mut rw_mask,
+                &mut rw_root,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(rw_mask, 3);
+        assert_eq!(
+            rw_root.coherency_mode,
+            CoherencyMode::HostImportExplicitMaint as u32
+        );
+
+        // 5. While `rw_root` is live, requesting an RO import of the SAME address auto-falls back
+        //    to RW (`out_gpu_access_mask == 3`) instead of failing!
+        let mut ro_fb = NmV2ResourceInfo::default();
+        let mut fb_mask = 0u32;
+        assert_eq!(
+            nm_v2_resource_alloc_ex(
+                dev,
+                ResourceKind::ExternalIoSurface as u16,
+                12288,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Linear as u16,
+                64,
+                48,
+                256,
+                nv12_base as u64,
+                1,
+                &mut fb_mask,
+                &mut ro_fb,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(fb_mask, 3);
+
+        let _ = nm_v2_resource_destroy(dev, ro_fb.token_id, ro_fb.token_generation, ro_fb.token_kind, ro_fb.token_flags);
+        let _ = nm_v2_resource_destroy(dev, rw_root.token_id, rw_root.token_generation, rw_root.token_kind, rw_root.token_flags);
         let _ = nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags);
         nm_v2_device_destroy(dev);
     }

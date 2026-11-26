@@ -1131,28 +1131,78 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 return Err(e);
             }
         };
+        let want_gpu_ro =
+            is_imported && (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
         let writeback = u32::from(!is_imported && self.owned_is_coherent());
         let shareability = if writeback != 0 {
             map_perm::SHARE_INNER
         } else {
             map_perm::SHARE_OUTER
         };
-        let map_req = NativeAdrenoAbiBoMap {
+        let mut mapped_permissions = if want_gpu_ro {
+            map_perm::READ
+        } else {
+            map_perm::READ | map_perm::WRITE
+        };
+        let mut map_req = NativeAdrenoAbiBoMap {
             handle,
             iova,
-            permissions: map_perm::READ | map_perm::WRITE,
+            permissions: mapped_permissions,
             writeback,
             shareability,
             reserved: 0,
         };
         let mut map_rep = NativeAdrenoAbiBoMapReply::default();
-        if let Err(e) = self
+        const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+        let mut map_res = self
             .transport
-            .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep))
+            .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+        if matches!(
+            map_res,
+            Err(XnuAdrenoError::IoKitError {
+                method: method::BO_MAP,
+                status: K_IORETURN_BAD_ARGUMENT,
+            })
+        ) && want_gpu_ro
         {
+            // Same-process `NativeAdrenoVm::preflight` aliasClass conflict (overlapping pages
+            // already mapped RW non-coherent in this process's VM): automatically fall back to RW!
+            mapped_permissions = map_perm::READ | map_perm::WRITE;
+            map_req.permissions = mapped_permissions;
+            map_res = self
+                .transport
+                .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+        }
+        if let Err(e) = map_res {
             self.cleanup_raw_bo(handle, cpu_token, cpu_ptr, Some((iova, aligned_sz)));
             return Err(e);
         }
+
+        let effective_gpu_ro = is_imported && (mapped_permissions & map_perm::WRITE) == 0;
+        let (eff_coherency, eff_vis_flags, eff_gpu_access_mask) = if effective_gpu_ro {
+            if self.owned_is_coherent() {
+                // UniXNU `NativeAdrenoUserClient::mapBo`: `(imported && native_adreno_io_coherent && !(perms & 2))`
+                // upgrades this mapping to WB inner-shareable (`import ro`), eliminating map/unmap/submit/complete
+                // ARM64 cache sweeps in both kernel and userspace while forbidding GPU writes at SMMU PTE level.
+                (
+                    CoherencyMode::OwnedCoherent,
+                    visibility_flags::EXTERNAL_SHARED | visibility_flags::SCANOUT_COMPATIBLE,
+                    map_perm::READ,
+                )
+            } else {
+                (
+                    CoherencyMode::HostImportExplicitMaint,
+                    visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                        | visibility_flags::EXTERNAL_SHARED
+                        | visibility_flags::SCANOUT_COMPATIBLE,
+                    map_perm::READ,
+                )
+            }
+        } else if is_imported {
+            (coherency, vis_flags, map_perm::READ | map_perm::WRITE)
+        } else {
+            (coherency, vis_flags, req.visibility.gpu_access_mask)
+        };
 
         let id = self.next_token_id;
         self.next_token_id += 1;
@@ -1172,10 +1222,10 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 flags: 0,
             },
             visibility: NmVisibilityContract {
-                coherency_mode: coherency as u32,
+                coherency_mode: eff_coherency as u32,
                 cpu_access_mask: req.visibility.cpu_access_mask,
-                gpu_access_mask: req.visibility.gpu_access_mask,
-                capability_flags: req.visibility.capability_flags | vis_flags,
+                gpu_access_mask: eff_gpu_access_mask,
+                capability_flags: req.visibility.capability_flags | eff_vis_flags,
             },
             layout: req.layout,
             pixel_format: req.pixel_format,
@@ -1687,5 +1737,128 @@ mod tests {
         let _ = backend.retire(f4).unwrap();
         assert_eq!(backend.quarantined_ibs.len(), 0);
         assert_eq!(backend.transport().live_bo_count(), 0);
+    }
+
+    #[test]
+    fn phase5_import_ro_coherent_and_alias_class_fallback() {
+        let mut tr = MockXnuTransport::default();
+        tr.enforce_import_alias_class = true;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        assert!(backend.owned_is_coherent());
+
+        #[repr(align(4096))]
+        struct AlignedSurf([u8; 8192]);
+        let mut surf_a = Box::new(AlignedSurf([0u8; 8192]));
+        let mut surf_b = Box::new(AlignedSurf([0u8; 8192]));
+
+        let mk_req = |ptr: *mut u8, gpu_access_mask: u32| ResourceAllocRequest {
+            kind: ResourceKind::ExternalIoSurface as u16,
+            size_bytes: 8192,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: 32,
+            height: 32,
+            stride_bytes: 256,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask,
+                capability_flags: 0,
+            },
+            external_handle: Some(ptr as u64),
+        };
+
+        // 1. Read-only imported IOSurface maps with `permissions = READ` and upgrades to
+        //    OwnedCoherent (0 userspace cache cleans/invalidates) when IO coherence is active!
+        let ro_a = backend.allocate_or_import(&mk_req(surf_a.0.as_mut_ptr(), map_perm::READ)).unwrap();
+        assert_eq!(backend.transport().last_mapped_permissions, Some(map_perm::READ));
+        assert_eq!(ro_a.visibility.gpu_access_mask, map_perm::READ);
+        assert_eq!(ro_a.visibility.coherency_mode, CoherencyMode::OwnedCoherent as u32);
+        assert_eq!(
+            ro_a.visibility.capability_flags
+                & (visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU),
+            0
+        );
+        backend.make_gpu_visible(ro_a.token).unwrap();
+        backend.make_cpu_visible(ro_a.token).unwrap();
+        assert_eq!(backend.cpu_clean_count, 0);
+        assert_eq!(backend.cpu_invalidate_count, 0);
+
+        // 2. While `ro_a` is live, an overlapping RW import hits aliasClass `kIOReturnBadArgument`
+        //    and cleans up cleanly with ZERO leaked kernel BOs or IOVA!
+        let live_before = backend.transport().live_bo_count();
+        let iova_before = backend.free_iova_bytes();
+        let err = backend
+            .allocate_or_import(&mk_req(surf_a.0.as_mut_ptr(), map_perm::READ | map_perm::WRITE))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            XnuAdrenoError::IoKitError {
+                method: method::BO_MAP,
+                status,
+            } if status == (0xe000_02c2u32 as i32)
+        ));
+        assert_eq!(backend.transport().live_bo_count(), live_before);
+        assert_eq!(backend.free_iova_bytes(), iova_before);
+
+        // 3. Releasing `ro_a` allows subsequent RW import of `surf_a` to succeed cleanly!
+        backend.free_bo(ro_a.token).unwrap();
+        let rw_a = backend
+            .allocate_or_import(&mk_req(surf_a.0.as_mut_ptr(), map_perm::READ | map_perm::WRITE))
+            .unwrap();
+        assert_eq!(
+            backend.transport().last_mapped_permissions,
+            Some(map_perm::READ | map_perm::WRITE)
+        );
+        assert_eq!(rw_a.visibility.gpu_access_mask, map_perm::READ | map_perm::WRITE);
+        assert_eq!(
+            rw_a.visibility.coherency_mode,
+            CoherencyMode::HostImportExplicitMaint as u32
+        );
+
+        // 4. While `rw_a` is live, an overlapping RO import hits aliasClass conflict and
+        //    AUTOMATICALLY falls back to `BO_MAP(READ | WRITE)` with coherent RW flags!
+        let ro_fallback = backend
+            .allocate_or_import(&mk_req(surf_a.0.as_mut_ptr(), map_perm::READ))
+            .unwrap();
+        assert_eq!(
+            backend.transport().last_mapped_permissions,
+            Some(map_perm::READ | map_perm::WRITE)
+        );
+        assert_eq!(
+            ro_fallback.visibility.gpu_access_mask,
+            map_perm::READ | map_perm::WRITE
+        );
+        assert_eq!(
+            ro_fallback.visibility.coherency_mode,
+            CoherencyMode::HostImportExplicitMaint as u32
+        );
+
+        // 5. Non-coherent boot (`!OWNED_COHERENT`): RO import still maps `permissions = READ`,
+        //    requires CPU clean before GPU read, and skips CPU invalidate after GPU!
+        let mut tr_nc = MockXnuTransport::default();
+        tr_nc.params_flags = params_flags::HOST_IMPORT;
+        let mut backend_nc = XnuAdrenoBackend::new(tr_nc, 1).unwrap();
+        let ro_nc = backend_nc
+            .allocate_or_import(&mk_req(surf_b.0.as_mut_ptr(), map_perm::READ))
+            .unwrap();
+        assert_eq!(backend_nc.transport().last_mapped_permissions, Some(map_perm::READ));
+        assert_eq!(ro_nc.visibility.gpu_access_mask, map_perm::READ);
+        assert_ne!(
+            ro_nc.visibility.capability_flags & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU,
+            0
+        );
+        assert_eq!(
+            ro_nc.visibility.capability_flags & visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU,
+            0
+        );
+
+        backend.free_bo(ro_fallback.token).unwrap();
+        backend.free_bo(rw_a.token).unwrap();
+        backend_nc.free_bo(ro_nc.token).unwrap();
+        assert_eq!(backend.transport().live_bo_count(), 0);
+        assert_eq!(backend_nc.transport().live_bo_count(), 0);
     }
 }

@@ -635,6 +635,12 @@ impl ResourceRegistry {
         false
     }
 
+    pub fn has_pending_destroy(&self) -> bool {
+        self.resources
+            .values()
+            .any(|res| res.state == ResourceLifecycleState::PendingDestroy)
+    }
+
     pub fn accounting(&self) -> MemoryAccounting {
         let mut acc = MemoryAccounting {
             retired_count: self.retired_total,

@@ -471,6 +471,7 @@ struct MockKernelBo {
     bytes: usize,
     iova: Option<u64>,
     imported_ptr: Option<*mut u8>,
+    mapped_permissions: u32,
     backing: Vec<u8>,
     cpu_token: Option<u32>,
 }
@@ -483,6 +484,11 @@ pub struct MockXnuTransport {
     pub va_size_override: Option<u64>,
     pub fail_method: Option<u32>,
     pub fail_map_cpu_view: bool,
+    /// When true, mirrors UniXNU `NativeAdrenoVm::preflight` (`aliasClass` check): rejects
+    /// `BO_MAP` with `kIOReturnBadArgument` (`-536_870_206`) if another live imported BO covers
+    /// overlapping host addresses with different `permissions & WRITE` (RO coherent vs RW non-coherent).
+    pub enforce_import_alias_class: bool,
+    pub last_mapped_permissions: Option<u32>,
     pub faults: u64,
     pub suspends: u64,
     next_handle: u64,
@@ -504,6 +510,8 @@ impl Default for MockXnuTransport {
             va_size_override: None,
             fail_method: None,
             fail_map_cpu_view: false,
+            enforce_import_alias_class: false,
+            last_mapped_permissions: None,
             faults: 0,
             suspends: 0,
             next_handle: 1,
@@ -592,6 +600,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                         bytes: req.bytes as usize,
                         iova: None,
                         imported_ptr: None,
+                        mapped_permissions: 0,
                         backing: vec![0u8; req.bytes as usize],
                         cpu_token: None,
                     },
@@ -618,6 +627,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                         bytes: req.bytes as usize,
                         iova: None,
                         imported_ptr: Some(req.address as *mut u8),
+                        mapped_permissions: 0,
                         backing: Vec::new(),
                         cpu_token: None,
                     },
@@ -630,8 +640,39 @@ impl XnuAdrenoTransport for MockXnuTransport {
             method::BO_MAP => {
                 let mut req = NativeAdrenoAbiBoMap::default();
                 crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                let (imp_ptr, imp_len) = {
+                    let bo = self.bos.get(&req.handle).ok_or(XnuAdrenoError::InvalidBoHandle)?;
+                    (bo.imported_ptr.map(|p| p as usize), bo.bytes)
+                };
+                if self.enforce_import_alias_class {
+                    if let Some(a0) = imp_ptr {
+                        let a1 = a0.saturating_add(imp_len);
+                        let req_write = (req.permissions & crate::abi::map_perm::WRITE) != 0;
+                        let conflict = self.bos.iter().any(|(&h, other)| {
+                            if h == req.handle || other.iova.is_none() {
+                                return false;
+                            }
+                            let Some(b0) = other.imported_ptr.map(|p| p as usize) else {
+                                return false;
+                            };
+                            let b1 = b0.saturating_add(other.bytes);
+                            let overlaps = a0 < b1 && b0 < a1;
+                            let other_write =
+                                (other.mapped_permissions & crate::abi::map_perm::WRITE) != 0;
+                            overlaps && (other_write != req_write)
+                        });
+                        if conflict {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: method::BO_MAP,
+                                status: 0xe000_02c2u32 as i32, // kIOReturnBadArgument
+                            });
+                        }
+                    }
+                }
                 let bo = self.bos.get_mut(&req.handle).ok_or(XnuAdrenoError::InvalidBoHandle)?;
                 bo.iova = Some(req.iova);
+                bo.mapped_permissions = req.permissions;
+                self.last_mapped_permissions = Some(req.permissions);
                 let rep = NativeAdrenoAbiBoMapReply { iova: req.iova };
                 let b = as_bytes(&rep);
                 output[..b.len()].copy_from_slice(b);
