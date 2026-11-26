@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use harness_host::{
     audit_tier2_rd_manifest, normalize_tier3_metal_trace, run_rpc_bisect_gmem,
-    run_rpc_bisect_sysmem, run_rpc_smoke_3d, verify_fault_isolation_and_recovery,
-    verify_tier1_golden_pixels, NmrpClient,
+    run_rpc_bisect_sysmem, run_rpc_smoke_3d, run_rpc_smoke_frame2,
+    verify_fault_isolation_and_recovery, verify_tier1_golden_pixels, NmrpClient,
 };
 
 fn usage() {
@@ -20,6 +20,7 @@ fn usage() {
          \x20 --rpc-hello <host:port>         Query tablet pm4-runner HELLO + counters\n\
          \x20 --rpc-recovery <host:port>      Run Contract 5 fault isolation & reset recovery check\n\
          \x20 --rpc-smoke-3d <host:port>      Run live Adreno 740 3D Sysmem + GMEM + 3K-dw multi-draw proof\n\
+         \x20 --rpc-smoke-frame2 <host:port>  Run live Adreno 740 Frame #2 (VFD/DMA/Bindless/Prefetch/LateZ/3K) proof\n\
          \x20 --rpc-bisect-gmem <host:port>   Run 3 isolated 256x256 GMEM probes (clear/draw/store)\n\
          \x20 --rpc-bisect-sysmem <host:port> Run 3 isolated Sysmem probes (2x-submit / vs_tri / 12-draws)"
     );
@@ -94,6 +95,13 @@ fn main() {
         }
         "--rpc-smoke-3d" => {
             let rep = run_rpc_smoke_3d(&args[2], Duration::from_secs(10));
+            println!("{}", rep.to_json());
+            if !rep.all_passed {
+                std::process::exit(1);
+            }
+        }
+        "--rpc-smoke-frame2" => {
+            let rep = run_rpc_smoke_frame2(&args[2], Duration::from_secs(10));
             println!("{}", rep.to_json());
             if !rep.all_passed {
                 std::process::exit(1);

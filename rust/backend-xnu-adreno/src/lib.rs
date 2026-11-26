@@ -1011,8 +1011,8 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        let last_wait = wait_fences.last().copied();
-        self.submit_ibs(&[&words], last_wait, 5_000_000_000)
+        let max_wait = wait_fences.iter().max_by_key(|f| f.value).copied();
+        self.submit_ibs(&[&words], max_wait, 5_000_000_000)
     }
 
     fn wait(&mut self, fence: NmFenceToken, timeout_ns: u64) -> Result<bool, Self::Error> {

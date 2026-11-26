@@ -1331,9 +1331,24 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const auto sp_dither = SP_DITHER_CNTL(A7XX, .dword = 0u);
     const auto array_sz = GRAS_CL_ARRAY_SIZE(A7XX, .dword = 0u);
 
+    // Emit PKT4-only renderpass control registers via PKT4 (matching golden A740 Turnip 100%).
+    const struct fd_reg_pair rp_pkt4[] = {
+        rb_render,
+        gras_sc,
+        rb_sfreq,
+        gras_sfreq,
+        rb_mrt_cntl,
+        rb_out_mask,
+        rb_z_plane,
+        gras_z_plane,
+    };
+    for (const auto &r : rp_pkt4) {
+        st = writer.emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // Emit strictly CRB-proven MSAA/dither/MRT-buffer regs via CP_CONTEXT_REG_BUNCH.
     std::vector<std::pair<uint32_t, uint32_t>> bunch = {
-        {rb_render.reg, static_cast<uint32_t>(rb_render.value)},
-        {gras_sc.reg, static_cast<uint32_t>(gras_sc.value)},
         {gras_ras_msaa.reg, static_cast<uint32_t>(gras_ras_msaa.value)},
         {gras_dst_msaa.reg, static_cast<uint32_t>(gras_dst_msaa.value)},
         {rb_ras_msaa.reg, static_cast<uint32_t>(rb_ras_msaa.value)},
@@ -1343,12 +1358,6 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         {gras_spos.reg, static_cast<uint32_t>(gras_spos.value)},
         {rb_spos.reg, static_cast<uint32_t>(rb_spos.value)},
         {tpl_spos.reg, static_cast<uint32_t>(tpl_spos.value)},
-        {rb_sfreq.reg, static_cast<uint32_t>(rb_sfreq.value)},
-        {gras_sfreq.reg, static_cast<uint32_t>(gras_sfreq.value)},
-        {rb_mrt_cntl.reg, static_cast<uint32_t>(rb_mrt_cntl.value)},
-        {rb_out_mask.reg, static_cast<uint32_t>(rb_out_mask.value)},
-        {rb_z_plane.reg, static_cast<uint32_t>(rb_z_plane.value)},
-        {gras_z_plane.reg, static_cast<uint32_t>(gras_z_plane.value)},
         {rb_dither.reg, static_cast<uint32_t>(rb_dither.value)},
         {sp_dither.reg, static_cast<uint32_t>(sp_dither.value)},
         {array_sz.reg, static_cast<uint32_t>(array_sz.value)},
@@ -1427,6 +1436,10 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const auto lrz_mrt0 = GRAS_LRZ_MRT_BUFFER_INFO_0(A7XX, .color_format = mrt0_hw_fmt);
     bunch.push_back({lrz_mrt0.reg, static_cast<uint32_t>(lrz_mrt0.value)});
 
+    st = writer.emit_context_reg_bunch(bunch);
+    if (st != NM_EMIT_OK) return st;
+
+    // Program Depth/Stencil buffer via PKT4 (golden Turnip 280/280 PKT4, 0 CRB).
     if (rp.has_depth_stencil) {
         const auto &ds = rp.depth_stencil;
         const auto dfmt = map_gmem_depth_format(ds.pixel_format);
@@ -1467,16 +1480,26 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = is_ubwc ? ds.va : 0u});
         const auto dflag_pitch = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
             .dword = is_ubwc ? ubwc.flag_pitch_reg_val : 0u);
-        bunch.push_back({dinfo.reg, static_cast<uint32_t>(dinfo.value)});
-        bunch.push_back({gras_dinfo.reg, static_cast<uint32_t>(gras_dinfo.value)});
-        bunch.push_back({dpitch.reg, static_cast<uint32_t>(dpitch.value)});
-        bunch.push_back({dapitch.reg, static_cast<uint32_t>(dapitch.value)});
-        bunch.push_back({dbase.reg, static_cast<uint32_t>(dbase.value & 0xFFFFFFFFu)});
-        bunch.push_back({dbase.reg + 1, static_cast<uint32_t>((dbase.value >> 32u) & 0xFFFFFFFFu)});
-        bunch.push_back({dgmem.reg, static_cast<uint32_t>(dgmem.value)});
-        bunch.push_back({dflag_base.reg, static_cast<uint32_t>(dflag_base.value & 0xFFFFFFFFu)});
-        bunch.push_back({dflag_base.reg + 1, static_cast<uint32_t>((dflag_base.value >> 32u) & 0xFFFFFFFFu)});
-        bunch.push_back({dflag_pitch.reg, static_cast<uint32_t>(dflag_pitch.value)});
+        st = writer.emit_reg32(gras_dinfo);
+        if (st != NM_EMIT_OK) return st;
+        // Contiguous PKT4: RB_DEPTH_BUFFER_INFO..RB_DEPTH_GMEM_BASE (0x8872..0x8877).
+        const uint32_t d_regs[6] = {
+            static_cast<uint32_t>(dinfo.value),
+            static_cast<uint32_t>(dpitch.value),
+            static_cast<uint32_t>(dapitch.value),
+            static_cast<uint32_t>(dbase.value & 0xFFFFFFFFu),
+            static_cast<uint32_t>((dbase.value >> 32u) & 0xFFFFFFFFu),
+            static_cast<uint32_t>(dgmem.value),
+        };
+        st = writer.emit_pkt4(dinfo.reg, d_regs, 6);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t df_regs[3] = {
+            static_cast<uint32_t>(dflag_base.value & 0xFFFFFFFFu),
+            static_cast<uint32_t>((dflag_base.value >> 32u) & 0xFFFFFFFFu),
+            static_cast<uint32_t>(dflag_pitch.value),
+        };
+        st = writer.emit_pkt4(dflag_base.reg, df_regs, 3);
+        if (st != NM_EMIT_OK) return st;
 
         if (has_stencil) {
             // Transient separate stencil in GMEM (Mesa tu_cmd_buffer.cc:832-841, #214.3).
@@ -1484,39 +1507,40 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                 A7XX, .separate_stencil = true, .tilemode = TILE6_3);
             const auto st_pitch = A6XX_RB_STENCIL_BUFFER_PITCH(.rb_stencil_buffer_pitch = 0u);
             const auto st_apitch = A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH(.rb_stencil_buffer_array_pitch = 0u);
-            const auto st_base = pack_A6XX_RB_STENCIL_BUFFER_BASE({.qword = 0u});
             const auto st_gmem = A6XX_RB_STENCIL_GMEM_BASE(.dword = plan.stencil_gmem_offset);
-            bunch.push_back({st_info.reg, static_cast<uint32_t>(st_info.value)});
-            bunch.push_back({st_pitch.reg, static_cast<uint32_t>(st_pitch.value)});
-            bunch.push_back({st_apitch.reg, static_cast<uint32_t>(st_apitch.value)});
-            bunch.push_back({st_base.reg, 0u});
-            bunch.push_back({st_base.reg + 1, 0u});
-            bunch.push_back({st_gmem.reg, static_cast<uint32_t>(st_gmem.value)});
+            // Contiguous PKT4: RB_STENCIL_BUFFER_INFO..RB_STENCIL_GMEM_BASE (0x8881..0x8886).
+            const uint32_t st_regs[6] = {
+                static_cast<uint32_t>(st_info.value),
+                static_cast<uint32_t>(st_pitch.value),
+                static_cast<uint32_t>(st_apitch.value),
+                0u,
+                0u,
+                static_cast<uint32_t>(st_gmem.value),
+            };
+            return writer.emit_pkt4(st_info.reg, st_regs, 6);
         } else {
-            const auto st_info = RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u);
-            const auto st_gmem = A6XX_RB_STENCIL_GMEM_BASE(.dword = 0u);
-            bunch.push_back({st_info.reg, static_cast<uint32_t>(st_info.value)});
-            bunch.push_back({st_gmem.reg, static_cast<uint32_t>(st_gmem.value)});
+            st = writer.emit_reg32(RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u));
+            if (st != NM_EMIT_OK) return st;
+            return writer.emit_reg32(A6XX_RB_STENCIL_GMEM_BASE(.dword = 0u));
         }
     } else {
         const auto dinfo = RB_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE, .tilemode = TILE6_LINEAR);
         const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE);
         const auto dgmem = A6XX_RB_DEPTH_GMEM_BASE(.dword = 0u);
         const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = 0u});
-        const auto dflag_pitch = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(.dword = 0u);
-        const auto st_info = RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u);
-        const auto st_gmem = A6XX_RB_STENCIL_GMEM_BASE(.dword = 0u);
-        bunch.push_back({dinfo.reg, static_cast<uint32_t>(dinfo.value)});
-        bunch.push_back({gras_dinfo.reg, static_cast<uint32_t>(gras_dinfo.value)});
-        bunch.push_back({dgmem.reg, static_cast<uint32_t>(dgmem.value)});
-        bunch.push_back({dflag_base.reg, 0u});
-        bunch.push_back({dflag_base.reg + 1, 0u});
-        bunch.push_back({dflag_pitch.reg, 0u});
-        bunch.push_back({st_info.reg, static_cast<uint32_t>(st_info.value)});
-        bunch.push_back({st_gmem.reg, static_cast<uint32_t>(st_gmem.value)});
+        st = writer.emit_reg32(dinfo);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(gras_dinfo);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(dgmem);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t df_zero[3] = {0u, 0u, 0u};
+        st = writer.emit_pkt4(dflag_base.reg, df_zero, 3);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u));
+        if (st != NM_EMIT_OK) return st;
+        return writer.emit_reg32(A6XX_RB_STENCIL_GMEM_BASE(.dword = 0u));
     }
-
-    return writer.emit_context_reg_bunch(bunch);
 }
 
 NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,

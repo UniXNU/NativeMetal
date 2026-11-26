@@ -1871,6 +1871,8 @@ void test_214_audit_regressions() {
                 for (uint32_t k = 0; k < cnt; ++k) {
                     const uint32_t r = reg + k;
                     const uint32_t v = res.words[i + 1u + k];
+                    if (r == REG_A7XX_RB_STENCIL_BUFFER_INFO && (v & 1u) != 0u) saw_stencil_info = true;
+                    if (r == REG_A6XX_RB_STENCIL_GMEM_BASE && v == plan.stencil_gmem_offset) saw_stencil_gmem = true;
                     if (r == REG_A6XX_RB_RESOLVE_OPERATION && v == expected_op) saw_stencil_clear_op = true;
                     if (r == REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0 && v == 0x5Au) saw_stencil_clear_val = true;
                 }
@@ -1879,9 +1881,8 @@ void test_214_audit_regressions() {
                 if (op == CP_CONTEXT_REG_BUNCH) {
                     for (uint32_t k = 0; k < cnt; k += 2u) {
                         const uint32_t r = res.words[i + 1u + k];
-                        const uint32_t v = res.words[i + 2u + k];
-                        if (r == REG_A7XX_RB_STENCIL_BUFFER_INFO && (v & 1u) != 0u) saw_stencil_info = true;
-                        if (r == REG_A6XX_RB_STENCIL_GMEM_BASE && v == plan.stencil_gmem_offset) saw_stencil_gmem = true;
+                        assert(r != REG_A7XX_RB_STENCIL_BUFFER_INFO &&
+                               r != REG_A6XX_RB_STENCIL_GMEM_BASE);
                     }
                 }
             }
@@ -5107,6 +5108,199 @@ void test_stage_b_run4_br_bv_init_and_bgr10a2() {
     }
 }
 
+void test_stage_b_run5_frame2_fixes() {
+    // 1. VFD_FETCH_INSTR.UNK30 = 1 + 100% PKT4 for VFD/DS/DB (0 CRB).
+    {
+        nm::pm4::IbLimits lim{};
+        nm::pm4::IbWriter w(lim);
+        assert(w.ensure_budget(256, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        NmVertexInputPayload vi{};
+        vi.binding_count = 1u;
+        vi.attr_count = 2u;
+        vi.bindings[0].va = 0x0000000105000000ULL;
+        vi.bindings[0].size_bytes = 256u;
+        vi.bindings[0].stride = 32u;
+        vi.attrs[0].buffer_index = 0u;
+        vi.attrs[0].offset = 0u;
+        vi.attrs[0].vertex_format = NM_VTX_FMT_FLOAT4;
+        vi.attrs[0].dst_regid = 0u;
+        vi.attrs[1].buffer_index = 0u;
+        vi.attrs[1].offset = 16u;
+        vi.attrs[1].vertex_format = NM_VTX_FMT_FLOAT2;
+        vi.attrs[1].dst_regid = 4u;
+        assert(nm::pm4::emit_vertex_input_state(w, vi) == NM_EMIT_OK);
+
+        NmDepthStencilPayload ds{};
+        ds.depth_test_enable = 1u;
+        ds.depth_write_enable = 1u;
+        ds.depth_compare_func = NM_COMPARE_LESS_EQUAL;
+        ds.stencil_enable = 1u;
+        ds.stencil_read_write_mask = 0xFFFFFFFFu;
+        ds.stencil_ref = 0x00005A5Au;
+        assert(nm::pm4::emit_depth_stencil_state(w, ds) == NM_EMIT_OK);
+        assert(nm::pm4::emit_depth_bias_state(
+                   w, 1.0f, 2.0f, 0.5f, 1u,
+                   NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN | NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE,
+                   NM_CULL_NONE, false) == NM_EMIT_OK);
+
+        nm::pm4::SegmentedBatch sb{};
+        assert(w.finish(sb) == NM_EMIT_OK);
+        assert(sb.segments.size() == 1u);
+        const auto &words = sb.words;
+        bool saw_vfd_instr0_unk30 = false;
+        bool saw_vfd_instr1_unk30 = false;
+        bool saw_rb_dc = false;
+        bool saw_po_scale = false;
+        for (uint32_t i = 0; i < words.size();) {
+            const uint32_t hdr = words[i];
+            const uint32_t type = hdr >> 28u;
+            const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+            if (type == 7u) {
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                assert(op != CP_CONTEXT_REG_BUNCH); // ZERO CP_CONTEXT_REG_BUNCH for VFD/DS/DB!
+            } else {
+                assert(type == 4u);
+                const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const uint32_t r = reg + k;
+                    const uint32_t v = words[i + 1u + k];
+                    if (r == REG_A6XX_VFD_FETCH_INSTR_INSTR(0)) {
+                        assert((v & A6XX_VFD_FETCH_INSTR_INSTR_UNK30) != 0u);
+                        saw_vfd_instr0_unk30 = true;
+                    }
+                    if (r == REG_A6XX_VFD_FETCH_INSTR_INSTR(1)) {
+                        assert((v & A6XX_VFD_FETCH_INSTR_INSTR_UNK30) != 0u);
+                        saw_vfd_instr1_unk30 = true;
+                    }
+                    if (r == REG_A6XX_RB_DEPTH_CNTL) saw_rb_dc = true;
+                    if (r == REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE) saw_po_scale = true;
+                }
+            }
+            i += 1u + cnt;
+        }
+        assert(saw_vfd_instr0_unk30 && saw_vfd_instr1_unk30 && saw_rb_dc && saw_po_scale);
+    }
+
+    // 2. CP_DRAW_INDX_OFFSET word 6 = MAX_INDICES (element count, NOT bytes; #336 P0 #4).
+    {
+        nm::pm4::IbLimits lim{};
+        nm::pm4::IbWriter w(lim);
+        assert(w.ensure_budget(256, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(nm::pm4::emit_draw_indexed_primitives(
+                   w, NM_PRIM_TRIANGLE_LIST, 0x100000000ULL, NM_INDEX_TYPE_UINT16, 6u, 1u, 0, 0, 12u) == NM_EMIT_OK);
+        assert(nm::pm4::emit_draw_indexed_primitives(
+                   w, NM_PRIM_TRIANGLE_LIST, 0x100000000ULL, NM_INDEX_TYPE_UINT32, 6u, 1u, 0, 0, 24u) == NM_EMIT_OK);
+        // Reject byte length smaller than one index element.
+        assert(nm::pm4::emit_draw_indexed_primitives(
+                   w, NM_PRIM_TRIANGLE_LIST, 0x100000000ULL, NM_INDEX_TYPE_UINT16, 1u, 1u, 0, 0, 1u) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+        assert(nm::pm4::emit_draw_indexed_primitives(
+                   w, NM_PRIM_TRIANGLE_LIST, 0x100000000ULL, NM_INDEX_TYPE_UINT32, 1u, 1u, 0, 0, 3u) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+        nm::pm4::SegmentedBatch sb{};
+        assert(w.finish(sb) == NM_EMIT_OK);
+        const auto &words = sb.words;
+        std::vector<uint32_t> max_indices_seen;
+        for (uint32_t i = 0; i < words.size();) {
+            const uint32_t hdr = words[i];
+            const uint32_t type = hdr >> 28u;
+            const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+            if (type == 7u && ((hdr >> 16u) & 0x7Fu) == CP_DRAW_INDX_OFFSET) {
+                assert(cnt == 7u);
+                max_indices_seen.push_back(words[i + 7u]);
+            }
+            i += 1u + cnt;
+        }
+        assert(max_indices_seen.size() == 2u);
+        assert(max_indices_seen[0] == 6u); // 12 bytes / 2 (UINT16)
+        assert(max_indices_seen[1] == 6u); // 24 bytes / 4 (UINT32)
+    }
+
+    // 3. Pipeline linkage: NM_LINK_FLAG_PREFETCH_END_OF_QUAD (count=0, eoq=1), NM_LINK_FLAG_FORCE_LATE_Z,
+    //    and non-swapped ij_regid[5]=LINEAR_CENTROID / ij_regid[6]=LINEAR_SAMPLE (#336 P1 #5, #337).
+    {
+        nm::pm4::IbLimits lim{};
+        nm::pm4::IbWriter w(lim);
+        assert(w.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        NmRenderPipelinePayload pl{};
+        pl.vs_va = 0x100000000ULL;
+        pl.fs_va = 0x100001000ULL;
+        pl.vs_instrlen = 1u;
+        pl.fs_instrlen = 1u;
+        pl.vs_constlen_vec4s = 8u;
+        pl.fs_constlen_vec4s = 4u;
+        pl.vs_full_regs = 2u;
+        pl.fs_full_regs = 4u;
+        pl.vs_out_count = 2u;
+        pl.vpc_stride = 8u;
+        pl.num_nonpos_var = 4u;
+        pl.mrt0_format = NM_FMT_BGRA8_UNORM;
+        pl.color_write_mask = 0xFu;
+        pl.ps_output_regid = 0u;
+
+        NmRenderPipelineLinkageExtPayload lx{};
+        lx.flags = NM_LINK_FLAG_FORCE_LATE_Z | NM_LINK_FLAG_PREFETCH_END_OF_QUAD;
+        for (uint32_t i = 0; i < 7u; ++i) lx.fs_ij_regid[i] = 0xFCu;
+        lx.fs_ij_regid[5] = 0x04u; // LINEAR_CENTROID -> r1.x (regid 4)
+        lx.fs_ij_regid[6] = 0x08u; // LINEAR_SAMPLE   -> r2.x (regid 8)
+        lx.fs_face_regid = 0xFCu;
+        lx.fs_sample_id_regid = 0xFCu;
+        lx.fs_sample_mask_in_regid = 0xFCu;
+        lx.fs_coord_xy_regid = 0xFCu;
+        lx.fs_coord_zw_regid = 0xFCu;
+        lx.fs_stencilref_regid = 0xFCu;
+        lx.layer_loc = 255u;
+        lx.viewport_loc = 255u;
+        lx.primid_loc = 255u;
+        lx.viewid_loc = 255u;
+
+        assert(nm::pm4::emit_render_pipeline_state(w, pl, nullptr, &lx) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch sb{};
+        assert(w.finish(sb) == NM_EMIT_OK);
+        const auto writes = extract_reg_writes(sb.words.data(),
+                                               static_cast<uint32_t>(sb.words.size()));
+        bool saw_eoq = false, saw_rb_late_z = false, saw_gras_late_z = false;
+        bool saw_prog1 = false, saw_prog2 = false, saw_gras_interp = false, saw_rb_interp = false;
+        for (const auto &[reg, val] : writes) {
+            if (reg == REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL) {
+                assert((val & A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_COUNT__MASK) == 0u);
+                assert((val & A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_ENDOFQUAD) != 0u);
+                saw_eoq = true;
+            }
+            if (reg == REG_A6XX_RB_DEPTH_PLANE_CNTL) {
+                assert(val == static_cast<uint32_t>(A6XX_LATE_Z));
+                saw_rb_late_z = true;
+            }
+            if (reg == REG_A6XX_GRAS_SU_DEPTH_PLANE_CNTL) {
+                assert(val == static_cast<uint32_t>(A6XX_LATE_Z));
+                saw_gras_late_z = true;
+            }
+            if (reg == REG_A7XX_SP_REG_PROG_ID_1) {
+                // IJ_LINEAR_CENTROID is bits [31:24]
+                assert(((val >> 24u) & 0xFFu) == 0x04u);
+                saw_prog1 = true;
+            }
+            if (reg == REG_A7XX_SP_REG_PROG_ID_2) {
+                // IJ_LINEAR_SAMPLE is bits [15:8]
+                assert(((val >> 8u) & 0xFFu) == 0x08u);
+                saw_prog2 = true;
+            }
+            if (reg == REG_A6XX_GRAS_CL_INTERP_CNTL) {
+                assert((val & A6XX_GRAS_CL_INTERP_CNTL_IJ_LINEAR_CENTROID) != 0u);
+                assert((val & A6XX_GRAS_CL_INTERP_CNTL_IJ_LINEAR_SAMPLE) != 0u);
+                saw_gras_interp = true;
+            }
+            if (reg == REG_A6XX_RB_INTERP_CNTL) {
+                assert((val & A6XX_RB_INTERP_CNTL_IJ_LINEAR_CENTROID) != 0u);
+                assert((val & A6XX_RB_INTERP_CNTL_IJ_LINEAR_SAMPLE) != 0u);
+                saw_rb_interp = true;
+            }
+        }
+        assert(saw_eoq && saw_rb_late_z && saw_gras_late_z &&
+               saw_prog1 && saw_prog2 && saw_gras_interp && saw_rb_interp);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -5139,6 +5333,7 @@ int main(int argc, char **argv) {
     test_p0_1_full_linkage_and_fs_sysvals(rd_p01);
     test_stage_b_run3_blend_and_vertex_formats();
     test_stage_b_run4_br_bv_init_and_bgr10a2();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
+    test_stage_b_run5_frame2_fixes();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
     return 0;
 }

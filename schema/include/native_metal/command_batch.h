@@ -483,6 +483,8 @@ typedef struct NmRenderPipelineMrtState {
 #define NM_LINK_FLAG_NEED_PIXLOD         (1u << 4)
 #define NM_LINK_FLAG_NEED_FULL_QUAD      (1u << 5)
 #define NM_LINK_FLAG_DUAL_SRC_BLEND      (1u << 6)
+#define NM_LINK_FLAG_FORCE_LATE_Z        (1u << 7)
+#define NM_LINK_FLAG_PREFETCH_END_OF_QUAD (1u << 8)
 
 typedef struct NmRenderPipelineMrtExtPayload {
     uint32_t mrt_count;

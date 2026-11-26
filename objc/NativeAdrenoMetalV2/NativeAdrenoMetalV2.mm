@@ -2820,6 +2820,12 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         if (r.flags & NM_AIR_REFL_NEED_PIXLOD) fn->_fsLinkFlags |= NM_LINK_FLAG_NEED_PIXLOD;
         if (r.flags & NM_AIR_REFL_NEED_FULL_QUAD) fn->_fsLinkFlags |= NM_LINK_FLAG_NEED_FULL_QUAD;
         if (r.flags & NM_AIR_REFL_DUAL_SRC_BLEND) fn->_fsLinkFlags |= NM_LINK_FLAG_DUAL_SRC_BLEND;
+        if (r.flags & (NM_AIR_REFL_HAS_KILL | NM_AIR_REFL_USES_DISCARD | NM_AIR_REFL_NO_EARLYZ | NM_AIR_REFL_WRITES_DEPTH)) {
+            fn->_fsLinkFlags |= NM_LINK_FLAG_FORCE_LATE_Z;
+        }
+        if (r.prefetch_end_of_quad) {
+            fn->_fsLinkFlags |= NM_LINK_FLAG_PREFETCH_END_OF_QUAD;
+        }
         fn->_psSysvalRegs = r.fs_sysval_regs_count;
         fn->_numNonposVar = r.total_in;
 
@@ -2857,11 +2863,13 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         }
 
         memset(&fn->_fsPrefetch, 0, sizeof(fn->_fsPrefetch));
+        // Always populate ij_write_disable & end_of_quad even when num_sampler_prefetch == 0
+        // (Mesa tu_shader.cc:2347; QuartzCore fixed_frag_lph_cph sets eoq=1 with count=0, #337).
+        fn->_fsPrefetch.ij_write_disable = (r.fs_ij_regid[0] == NM_AIR_INVALID_REGID) ? 1u : 0u;
+        fn->_fsPrefetch.end_of_quad = r.prefetch_end_of_quad ? 1u : 0u;
         if (r.num_sampler_prefetch > 0) {
             const uint32_t cnt = (r.num_sampler_prefetch <= 4u) ? r.num_sampler_prefetch : 4u;
             fn->_fsPrefetch.count = cnt;
-            fn->_fsPrefetch.ij_write_disable = (r.fs_ij_regid[0] == NM_AIR_INVALID_REGID) ? 1u : 0u;
-            fn->_fsPrefetch.end_of_quad = r.prefetch_end_of_quad ? 1u : 0u;
             for (uint32_t i = 0; i < cnt; ++i) {
                 const NmAirSamplerPrefetch &sp = r.sampler_prefetch[i];
                 fn->_fsPrefetch.cmds[i].samp_bindless_id = sp.samp_bindless_id;
@@ -6680,7 +6688,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             [self _recordError:rc message:@"nm_v2_batch_bind_render_pipeline_full failed"];
             return NO;
         }
-        if (_pipeline->_fsPrefetch.count > 0) {
+        if (_pipeline->_fsPrefetch.count > 0 || _pipeline->_fsPrefetch.end_of_quad != 0) {
             const int32_t prc = nm_v2_batch_set_fs_prefetch(_cmdBuf->_batch, &_pipeline->_fsPrefetch);
             if (prc != NM_V2_OK) {
                 [self _recordError:prc message:@"nm_v2_batch_set_fs_prefetch failed"];

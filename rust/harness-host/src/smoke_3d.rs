@@ -693,7 +693,7 @@ impl Smoke3dSuiteReport {
     }
 }
 
-fn classify_rpc_err(e: &RpcClientError) -> (TestResultClass, String) {
+pub(crate) fn classify_rpc_err(e: &RpcClientError) -> (TestResultClass, String) {
     match e {
         RpcClientError::Remote(r) => {
             let cls = match r.result_class {

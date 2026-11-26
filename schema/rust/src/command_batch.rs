@@ -249,6 +249,8 @@ pub mod linkage_flags {
     pub const NEED_PIXLOD: u32 = 1 << 4;
     pub const NEED_FULL_QUAD: u32 = 1 << 5;
     pub const DUAL_SRC_BLEND: u32 = 1 << 6;
+    pub const FORCE_LATE_Z: u32 = 1 << 7;
+    pub const PREFETCH_END_OF_QUAD: u32 = 1 << 8;
 }
 
 pub mod ib_segment_flags {

@@ -8,6 +8,7 @@ pub mod report;
 pub mod rpc_client;
 pub mod sha256;
 pub mod smoke_3d;
+pub mod smoke_frame2;
 pub mod tiers;
 
 pub use report::{AcceptanceReport, CaseResult, ClassCounts};
@@ -19,6 +20,7 @@ pub use smoke_3d::{
     run_rpc_bisect_gmem, run_rpc_bisect_sysmem, run_rpc_smoke_3d, Smoke3dCaseOutcome,
     Smoke3dSuiteReport,
 };
+pub use smoke_frame2::run_rpc_smoke_frame2;
 pub use tiers::{
     audit_tier2_rd_manifest, builtin_tier1_specs, normalize_tier3_metal_trace,
     verify_tier1_golden_pixels, Tier1GoldenSpec, Tier2ManifestSummary, Tier3TraceSummary,

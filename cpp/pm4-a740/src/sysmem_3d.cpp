@@ -1714,9 +1714,19 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .frag_writes_sampmask = valid_regid(fs_smask_regid),
         .frag_writes_stencilref = valid_regid(stencilref_regid),
     );
+    const bool force_late_z =
+        (link_ext && (link_ext->flags & NM_LINK_FLAG_FORCE_LATE_Z) != 0u) ||
+        valid_regid(fs_depth_regid) || valid_regid(fs_smask_regid) || valid_regid(stencilref_regid);
+    const bool prefetch_eoq =
+        link_ext && ((link_ext->flags & NM_LINK_FLAG_PREFETCH_END_OF_QUAD) != 0u);
+    const auto rb_z_plane = A6XX_RB_DEPTH_PLANE_CNTL(
+        .z_mode = force_late_z ? A6XX_LATE_Z : A6XX_EARLY_Z);
+    const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(
+        A7XX, .z_mode = force_late_z ? A6XX_LATE_Z : A6XX_EARLY_Z);
     const auto sp_init_tex = A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(
         .count = 0u,
         .ij_write_disable = !uses_ij_persp,
+        .endofquad = prefetch_eoq,
         .constslotid = 0x1FFu,
         .constslotid4coord = 0x1FFu,
     );
@@ -1734,12 +1744,12 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .ij_persp_pixel = ij_regid[0],
         .ij_linear_pixel = ij_regid[4],
         .ij_persp_centroid = ij_regid[2],
-        .ij_linear_centroid = ij_regid[6],
+        .ij_linear_centroid = ij_regid[5],
     );
     const auto prog2 = SP_REG_PROG_ID_2(
         A7XX,
         .ij_persp_sample = ij_regid[1],
-        .ij_linear_sample = ij_regid[5],
+        .ij_linear_sample = ij_regid[6],
         .xycoordregid = coord_xy_regid,
         .zwcoordregid = coord_zw_regid,
     );
@@ -1825,8 +1835,8 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .ij_persp_centroid = valid_regid(ij_regid[2]),
         .ij_persp_sample = valid_regid(ij_regid[1]),
         .ij_linear_pixel = valid_regid(ij_regid[4]) || need_size,
-        .ij_linear_centroid = valid_regid(ij_regid[6]),
-        .ij_linear_sample = valid_regid(ij_regid[5]) || need_size_persamp,
+        .ij_linear_centroid = valid_regid(ij_regid[5]),
+        .ij_linear_sample = valid_regid(ij_regid[6]) || need_size_persamp,
         .coord_mask = fragcoord_compmask,
         .faceness = frag_face,
         .centerrhw = valid_regid(ij_regid[3]),
@@ -1836,8 +1846,8 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .ij_persp_centroid = valid_regid(ij_regid[2]),
         .ij_persp_sample = valid_regid(ij_regid[1]),
         .ij_linear_pixel = valid_regid(ij_regid[4]) || need_size,
-        .ij_linear_centroid = valid_regid(ij_regid[6]),
-        .ij_linear_sample = valid_regid(ij_regid[5]) || need_size_persamp,
+        .ij_linear_centroid = valid_regid(ij_regid[5]),
+        .ij_linear_sample = valid_regid(ij_regid[6]) || need_size_persamp,
         .coord_mask = fragcoord_compmask,
         .interp_en = enable_varyings,
     );
@@ -2015,6 +2025,8 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         gras_lrz_ps_in,
         gras_lrz_ps_sf,
         rb_blend,
+        rb_z_plane,
+        gras_z_plane,
     };
     for (const auto &r : pipe_pkt4) {
         st = writer.emit_reg32(r);
@@ -2310,23 +2322,20 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
     if (pl.binding_count > 8 || pl.attr_count > 8) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = pl.attr_count, .decode_cnt = pl.attr_count);
-    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
-        {vfd0.reg, static_cast<uint32_t>(vfd0.value)},
-    };
+    // Validate all bindings and attributes before emitting any PM4 words.
     for (uint32_t i = 0; i < pl.binding_count; ++i) {
         const auto &b = pl.bindings[i];
         if (b.va == 0 || b.size_bytes == 0 || b.size_bytes > UINT32_MAX) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
-        const auto vbase = pack_A6XX_VFD_VERTEX_BUFFER_BASE(i, {.qword = b.va});
-        const auto vsize = A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = static_cast<uint32_t>(b.size_bytes));
-        const auto vstride = A6XX_VFD_VERTEX_BUFFER_STRIDE(i, .dword = b.stride);
-        bunch.push_back({vbase.reg, static_cast<uint32_t>(vbase.value & 0xFFFFFFFFu)});
-        bunch.push_back({vbase.reg + 1, static_cast<uint32_t>((vbase.value >> 32) & 0xFFFFFFFFu)});
-        bunch.push_back({vsize.reg, static_cast<uint32_t>(vsize.value)});
-        bunch.push_back({vstride.reg, static_cast<uint32_t>(vstride.value)});
     }
+    struct ResolvedAttr {
+        uint32_t instr_reg;
+        uint32_t instr_val;
+        uint32_t step_val;
+        uint32_t dest_reg;
+        uint32_t dest_val;
+    } attrs[8]{};
     for (uint32_t i = 0; i < pl.attr_count; ++i) {
         const auto &a = pl.attrs[i];
         if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || a.dst_regid > 0xFFu) {
@@ -2340,6 +2349,8 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
+        // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
+        // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).
         const auto finstr = A6XX_VFD_FETCH_INSTR_INSTR(
             i,
             .idx = a.buffer_index,
@@ -2347,15 +2358,51 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
             .instanced = instanced,
             .format = hw_vfmt,
             .swap = vswap,
+            .unk30 = true,
             ._float = is_float,
         );
         const auto fstep = A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = 1u);
         const auto fdest = A6XX_VFD_DEST_CNTL_INSTR(i, .writemask = writemask, .regid = a.dst_regid);
-        bunch.push_back({finstr.reg, static_cast<uint32_t>(finstr.value)});
-        bunch.push_back({fstep.reg, static_cast<uint32_t>(fstep.value)});
-        bunch.push_back({fdest.reg, static_cast<uint32_t>(fdest.value)});
+        attrs[i] = {
+            finstr.reg,
+            static_cast<uint32_t>(finstr.value),
+            static_cast<uint32_t>(fstep.value),
+            fdest.reg,
+            static_cast<uint32_t>(fdest.value),
+        };
     }
-    return writer.emit_context_reg_bunch(bunch);
+
+    const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = pl.attr_count, .decode_cnt = pl.attr_count);
+    NmEmitStatus st = writer.emit_reg32(vfd0);
+    if (st != NM_EMIT_OK) return st;
+
+    for (uint32_t i = 0; i < pl.binding_count; ++i) {
+        const auto &b = pl.bindings[i];
+        const auto vbase = pack_A6XX_VFD_VERTEX_BUFFER_BASE(i, {.qword = b.va});
+        const auto vsize = A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = static_cast<uint32_t>(b.size_bytes));
+        const auto vstride = A6XX_VFD_VERTEX_BUFFER_STRIDE(i, .dword = b.stride);
+        const uint32_t vb[4] = {
+            static_cast<uint32_t>(vbase.value & 0xFFFFFFFFu),
+            static_cast<uint32_t>((vbase.value >> 32) & 0xFFFFFFFFu),
+            static_cast<uint32_t>(vsize.value),
+            static_cast<uint32_t>(vstride.value),
+        };
+        st = writer.emit_pkt4(vbase.reg, vb, 4);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    uint32_t dest_vals[8]{};
+    for (uint32_t i = 0; i < pl.attr_count; ++i) {
+        const uint32_t fi[2] = {attrs[i].instr_val, attrs[i].step_val};
+        st = writer.emit_pkt4(attrs[i].instr_reg, fi, 2);
+        if (st != NM_EMIT_OK) return st;
+        dest_vals[i] = attrs[i].dest_val;
+    }
+    if (pl.attr_count > 0) {
+        st = writer.emit_pkt4(attrs[0].dest_reg, dest_vals, pl.attr_count);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
 }
 
 NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl) {
@@ -2419,16 +2466,19 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
         .bfref = (pl.stencil_ref >> 8) & 0xFFu,
     );
 
-    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
-        {rb_dc.reg, static_cast<uint32_t>(rb_dc.value)},
-        {gras_dc.reg, static_cast<uint32_t>(gras_dc.value)},
-        {rb_sc.reg, static_cast<uint32_t>(rb_sc.value)},
-        {gras_sc.reg, static_cast<uint32_t>(gras_sc.value)},
-        {rb_smask.reg, static_cast<uint32_t>(rb_smask.value)},
-        {rb_swmask.reg, static_cast<uint32_t>(rb_swmask.value)},
-        {rb_sref.reg, static_cast<uint32_t>(rb_sref.value)},
+    // Golden A740 Turnip emits all depth/stencil control & mask/ref regs via PKT4 (never CRB).
+    const struct fd_reg_pair ds_pkt4[] = {rb_dc, gras_dc, rb_sc, gras_sc};
+    for (const auto &r : ds_pkt4) {
+        const NmEmitStatus st = writer.emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+    // Contiguous PKT4: RB_STENCIL_REF_CNTL (0x8887), MASK (0x8888), WRITE_MASK (0x8889).
+    const uint32_t sref_masks[3] = {
+        static_cast<uint32_t>(rb_sref.value),
+        static_cast<uint32_t>(rb_smask.value),
+        static_cast<uint32_t>(rb_swmask.value),
     };
-    return writer.emit_context_reg_bunch(bunch);
+    return writer.emit_pkt4(rb_sref.reg, sref_masks, 3);
 }
 
 // Phase 3 Layer 8A: Dynamic polygon depth bias (GRAS_SU_POLY_OFFSET_{SCALE,OFFSET,CLAMP} +
@@ -2459,12 +2509,12 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
         .line_mode = RECTANGULAR,
     );
 
-    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
-        {po_scale.reg, static_cast<uint32_t>(po_scale.value)},
-        {po_offset.reg, static_cast<uint32_t>(po_offset.value)},
-        {po_clamp.reg, static_cast<uint32_t>(po_clamp.value)},
-        {gras_su.reg, static_cast<uint32_t>(gras_su.value)},
-    };
+    // Golden A740 Turnip emits all polygon offset / GRAS_SU_CNTL / GRAS_CL_CNTL via PKT4 (never CRB).
+    const struct fd_reg_pair db_pkt4[] = {po_scale, po_offset, po_clamp, gras_su};
+    for (const auto &r : db_pkt4) {
+        const NmEmitStatus st = writer.emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
     if ((flags & NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE) != 0u) {
         const bool clamp_mode = (depth_clip_clamp != 0u);
         const auto gras_cl = GRAS_CL_CNTL(
@@ -2475,9 +2525,9 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
             .zero_gb_scale_z = true,
             .vp_clip_code_ignore = true,
         );
-        bunch.push_back({gras_cl.reg, static_cast<uint32_t>(gras_cl.value)});
+        return writer.emit_reg32(gras_cl);
     }
-    return writer.emit_context_reg_bunch(bunch);
+    return NM_EMIT_OK;
 }
 
 NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a) {
@@ -2690,6 +2740,11 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
     if (index_type != NM_INDEX_TYPE_UINT16 && !is_u32) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
+    const uint32_t elem_bytes = is_u32 ? 4u : 2u;
+    const uint64_t max_indices = idx_bytes / elem_bytes;
+    if (max_indices == 0 || max_indices > UINT32_MAX) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
     if ((is_u32 && (idx_va & 3u) != 0) || (!is_u32 && (idx_va & 1u) != 0)) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
@@ -2710,6 +2765,7 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
         .vis_cull = IGNORE_VISIBILITY,
         .index_size = is_u32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT,
     );
+    // Word 6 is MAX_INDICES (element count, NOT byte length; Mesa tu_cmd_buffer.cc:9085, #336 P0 #4).
     const uint32_t pkt[7] = {
         static_cast<uint32_t>(d0.value),
         instance_count,
@@ -2717,7 +2773,7 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
         0, // FIRST_INDX (already baked into idx_va)
         static_cast<uint32_t>(idx_va & 0xFFFFFFFFu),
         static_cast<uint32_t>((idx_va >> 32) & 0xFFFFFFFFu),
-        static_cast<uint32_t>(idx_bytes),
+        static_cast<uint32_t>(max_indices),
     };
     return writer.emit_pkt7(CP_DRAW_INDX_OFFSET, pkt, 7);
 }
