@@ -286,18 +286,6 @@ static uint32_t tex_coord_comps(uint32_t d, bool is_array) {
     return base + (is_array ? 1u : 0u);
 }
 
-static uint32_t fc_type_from_str(const std::string &s) {
-    if (s == "bool") return NM_AIR_FC_BOOL;
-    if (s == "char" || s == "int8_t") return NM_AIR_FC_INT8;
-    if (s == "uchar" || s == "uint8_t") return NM_AIR_FC_UINT8;
-    if (s == "short" || s == "int16_t") return NM_AIR_FC_INT16;
-    if (s == "ushort" || s == "uint16_t") return NM_AIR_FC_UINT16;
-    if (s == "int" || s == "int32_t") return NM_AIR_FC_INT32;
-    if (s == "uint" || s == "uint32_t") return NM_AIR_FC_UINT32;
-    if (s == "half") return NM_AIR_FC_HALF;
-    return NM_AIR_FC_FLOAT;
-}
-
 static float fp16_bits_to_float32(uint16_t h) {
     const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
     const uint32_t exp = (h >> 10) & 0x1Fu;
@@ -378,7 +366,7 @@ public:
         for (const auto &fc : cur_mod_->func_constants) {
             NmAirFuncConstInfo info{};
             info.index = fc.index;
-            info.type = fc_type_from_str(fc.type_name);
+            info.type = encode_air_fc_type_str(fc.type_name);
             info.required = fc.required ? 1u : 0u;
             const bool supplied = opts_.func_constants.find(fc.index) != opts_.func_constants.end();
             info.specialized = supplied ? 1u : 0u;
@@ -1269,33 +1257,66 @@ private:
         return AirVal{};
     }
 
-    nir_def *load_func_constant(uint32_t fc_index, uint32_t dst_tid) {
+    nir_def *load_func_constant(uint32_t fc_index, uint32_t dst_tid, nir_def *byte_offset) {
         auto it = opts_.func_constants.find(fc_index);
         uint32_t nc = 1, bs = 32;
         bool fp = false;
         get_vec_info(dst_tid, nc, bs, fp);
+        const uint32_t cnt = std::min<uint32_t>(nc, 4u);
         if (it == opts_.func_constants.end()) {
-            return nir_imm_zero(&b_, nc, bs);
+            return nir_imm_zero(&b_, cnt, bs);
         }
         const FuncConstBinding &fb = it->second;
-        if (bs == 1) {
-            return nir_imm_bool(&b_, fb.data[0] != 0);
-        }
-        nir_def *lanes[4];
-        const uint32_t src_elem_sz = (cur_mod_->types[dst_tid].kind == TypeKind::Half) ? 2u : (bs / 8u);
-        for (uint32_t i = 0; i < nc && i < 4; ++i) {
+        const uint32_t elem_tid =
+            (dst_tid < cur_mod_->types.size() && cur_mod_->types[dst_tid].kind == TypeKind::Vector)
+                ? cur_mod_->types[dst_tid].elem_type
+                : dst_tid;
+        const bool is_half_elem =
+            (elem_tid < cur_mod_->types.size() && cur_mod_->types[elem_tid].kind == TypeKind::Half);
+        const uint32_t src_elem_sz = (bs == 1u) ? 1u : (is_half_elem ? 2u : std::max<uint32_t>(1u, bs / 8u));
+        const size_t valid_bytes =
+            (fb.size > 0 && fb.size <= sizeof(fb.data)) ? static_cast<size_t>(fb.size) : sizeof(fb.data);
+
+        auto load_lane_at = [&](size_t off) -> nir_def * {
+            if (bs == 1u) {
+                const bool bv = (off < valid_bytes) && (fb.data[off] != 0);
+                return nir_imm_bool(&b_, bv);
+            }
             uint64_t raw = 0;
-            const size_t off = i * src_elem_sz;
-            if (off + src_elem_sz <= sizeof(fb.data)) {
-                std::memcpy(&raw, fb.data + off, std::min<size_t>(src_elem_sz, 8));
+            if (off + src_elem_sz <= valid_bytes) {
+                std::memcpy(&raw, fb.data + off, std::min<size_t>(src_elem_sz, 8u));
             }
-            if (fp && cur_mod_->types[dst_tid].kind == TypeKind::Half) {
-                lanes[i] = make_scalar_const_float(dst_tid, raw);
-            } else {
-                lanes[i] = nir_imm_intN_t(&b_, raw, bs);
+            if (fp && is_half_elem) {
+                return make_scalar_const_float(elem_tid, raw);
             }
+            return nir_imm_intN_t(&b_, raw, bs);
+        };
+
+        if (!byte_offset || nir_src_is_const(nir_src_for_ssa(byte_offset))) {
+            const size_t base_off =
+                byte_offset ? static_cast<size_t>(nir_src_as_uint(nir_src_for_ssa(byte_offset))) : 0u;
+            nir_def *lanes[4];
+            for (uint32_t i = 0; i < cnt; ++i) {
+                lanes[i] = load_lane_at(base_off + static_cast<size_t>(i) * src_elem_sz);
+            }
+            return (cnt == 1u) ? lanes[0] : nir_vec(&b_, lanes, cnt);
         }
-        return (nc == 1) ? lanes[0] : nir_vec(&b_, lanes, nc);
+
+        nir_def *off32 = as_u32(byte_offset);
+        auto load_dyn_lane = [&](nir_def *lane_off) -> nir_def * {
+            nir_def *acc = load_lane_at(0u);
+            for (size_t off = src_elem_sz; off + src_elem_sz <= valid_bytes; off += src_elem_sz) {
+                nir_def *eq = nir_ieq_imm(&b_, lane_off, static_cast<int>(off));
+                acc = nir_bcsel(&b_, eq, load_lane_at(off), acc);
+            }
+            return acc;
+        };
+        nir_def *lanes[4];
+        for (uint32_t i = 0; i < cnt; ++i) {
+            nir_def *lo = (i == 0u) ? off32 : nir_iadd_imm(&b_, off32, static_cast<int>(i * src_elem_sz));
+            lanes[i] = load_dyn_lane(lo);
+        }
+        return (cnt == 1u) ? lanes[0] : nir_vec(&b_, lanes, cnt);
     }
 
     bool compute_gep(const AirFunction &fn,
@@ -1544,7 +1565,7 @@ private:
     bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out) {
         out.type_id = res_tid;
         if (ptr.kind == PtrKind::FuncConstGlobal) {
-            out.ssa = load_func_constant(ptr.fc_index, res_tid);
+            out.ssa = load_func_constant(ptr.fc_index, res_tid, ptr.byte_offset);
             return true;
         }
         // Handle struct & small array load by decomposing into element loads

@@ -363,18 +363,32 @@ enum adreno_compare_func map_compare_func(uint32_t f) {
 
 enum adreno_rb_blend_factor map_blend_factor(uint32_t bf) {
     switch (bf) {
-        case NM_BLEND_ZERO:                return FACTOR_ZERO;
-        case NM_BLEND_ONE:                 return FACTOR_ONE;
-        case NM_BLEND_SRC_COLOR:           return FACTOR_SRC_COLOR;
-        case NM_BLEND_ONE_MINUS_SRC_COLOR: return FACTOR_ONE_MINUS_SRC_COLOR;
-        case NM_BLEND_SRC_ALPHA:           return FACTOR_SRC_ALPHA;
-        case NM_BLEND_ONE_MINUS_SRC_ALPHA: return FACTOR_ONE_MINUS_SRC_ALPHA;
-        case NM_BLEND_DST_COLOR:           return FACTOR_DST_COLOR;
-        case NM_BLEND_ONE_MINUS_DST_COLOR: return FACTOR_ONE_MINUS_DST_COLOR;
-        case NM_BLEND_DST_ALPHA:           return FACTOR_DST_ALPHA;
-        case NM_BLEND_ONE_MINUS_DST_ALPHA: return FACTOR_ONE_MINUS_DST_ALPHA;
-        default:                           return FACTOR_ONE;
+        case NM_BLEND_ZERO:                  return FACTOR_ZERO;
+        case NM_BLEND_ONE:                   return FACTOR_ONE;
+        case NM_BLEND_SRC_COLOR:             return FACTOR_SRC_COLOR;
+        case NM_BLEND_ONE_MINUS_SRC_COLOR:   return FACTOR_ONE_MINUS_SRC_COLOR;
+        case NM_BLEND_SRC_ALPHA:             return FACTOR_SRC_ALPHA;
+        case NM_BLEND_ONE_MINUS_SRC_ALPHA:   return FACTOR_ONE_MINUS_SRC_ALPHA;
+        case NM_BLEND_DST_COLOR:             return FACTOR_DST_COLOR;
+        case NM_BLEND_ONE_MINUS_DST_COLOR:   return FACTOR_ONE_MINUS_DST_COLOR;
+        case NM_BLEND_DST_ALPHA:             return FACTOR_DST_ALPHA;
+        case NM_BLEND_ONE_MINUS_DST_ALPHA:   return FACTOR_ONE_MINUS_DST_ALPHA;
+        case NM_BLEND_SRC_ALPHA_SATURATED:   return FACTOR_SRC_ALPHA_SATURATE;
+        case NM_BLEND_BLEND_COLOR:           return FACTOR_CONSTANT_COLOR;
+        case NM_BLEND_ONE_MINUS_BLEND_COLOR: return FACTOR_ONE_MINUS_CONSTANT_COLOR;
+        case NM_BLEND_BLEND_ALPHA:           return FACTOR_CONSTANT_ALPHA;
+        case NM_BLEND_ONE_MINUS_BLEND_ALPHA: return FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        case NM_BLEND_SRC1_COLOR:            return FACTOR_SRC1_COLOR;
+        case NM_BLEND_ONE_MINUS_SRC1_COLOR:  return FACTOR_ONE_MINUS_SRC1_COLOR;
+        case NM_BLEND_SRC1_ALPHA:            return FACTOR_SRC1_ALPHA;
+        case NM_BLEND_ONE_MINUS_SRC1_ALPHA:  return FACTOR_ONE_MINUS_SRC1_ALPHA;
+        default:                             return FACTOR_ONE;
     }
+}
+
+bool is_dual_src_blend_factor(uint32_t bf) {
+    return bf == NM_BLEND_SRC1_COLOR || bf == NM_BLEND_ONE_MINUS_SRC1_COLOR ||
+           bf == NM_BLEND_SRC1_ALPHA || bf == NM_BLEND_ONE_MINUS_SRC1_ALPHA;
 }
 
 enum a3xx_rb_blend_opcode map_blend_op(uint32_t op) {
@@ -400,39 +414,63 @@ enum adreno_stencil_op map_stencil_op(uint32_t op) {
     }
 }
 
-enum a6xx_format map_vertex_format(uint32_t vfmt, bool &is_float_out, uint32_t &writemask_out) {
+enum a6xx_format map_vertex_format(uint32_t vfmt, bool &is_float_out, uint32_t &writemask_out,
+                                   enum a3xx_color_swap &swap_out) {
     is_float_out = true;
     writemask_out = 0xFu;
+    swap_out = WZYX;
     switch (vfmt) {
-        case NM_VTX_FMT_FLOAT:
-            writemask_out = 0x1u;
-            return FMT6_32_FLOAT;
-        case NM_VTX_FMT_FLOAT2:
-            writemask_out = 0x3u;
-            return FMT6_32_32_FLOAT;
-        case NM_VTX_FMT_FLOAT3:
-            writemask_out = 0x7u;
-            return FMT6_32_32_32_FLOAT;
-        case NM_VTX_FMT_FLOAT4:
-            writemask_out = 0xFu;
-            return FMT6_32_32_32_32_FLOAT;
-        case NM_VTX_FMT_UCHAR4_NORM:
-            writemask_out = 0xFu;
-            return FMT6_8_8_8_8_UNORM;
-        case NM_VTX_FMT_HALF2:
-            writemask_out = 0x3u;
-            return FMT6_16_16_FLOAT;
-        case NM_VTX_FMT_HALF4:
-            writemask_out = 0xFu;
-            return FMT6_16_16_16_16_FLOAT;
-        case NM_VTX_FMT_UINT:
-            is_float_out = false;
-            writemask_out = 0x1u;
-            return FMT6_32_UINT;
-        case NM_VTX_FMT_UINT4:
-            is_float_out = false;
-            writemask_out = 0xFu;
-            return FMT6_32_32_32_32_UINT;
+        case NM_VTX_FMT_FLOAT:             writemask_out = 0x1u; return FMT6_32_FLOAT;
+        case NM_VTX_FMT_FLOAT2:            writemask_out = 0x3u; return FMT6_32_32_FLOAT;
+        case NM_VTX_FMT_FLOAT3:            writemask_out = 0x7u; return FMT6_32_32_32_FLOAT;
+        case NM_VTX_FMT_FLOAT4:            writemask_out = 0xFu; return FMT6_32_32_32_32_FLOAT;
+        case NM_VTX_FMT_UCHAR4_NORM:       writemask_out = 0xFu; return FMT6_8_8_8_8_UNORM;
+        case NM_VTX_FMT_UCHAR4_NORM_BGRA:  writemask_out = 0xFu; swap_out = WXYZ; return FMT6_8_8_8_8_UNORM;
+        case NM_VTX_FMT_HALF:              writemask_out = 0x1u; return FMT6_16_FLOAT;
+        case NM_VTX_FMT_HALF2:             writemask_out = 0x3u; return FMT6_16_16_FLOAT;
+        case NM_VTX_FMT_HALF3:             writemask_out = 0x7u; return FMT6_16_16_16_FLOAT;
+        case NM_VTX_FMT_HALF4:             writemask_out = 0xFu; return FMT6_16_16_16_16_FLOAT;
+        case NM_VTX_FMT_UCHAR:             is_float_out = false; writemask_out = 0x1u; return FMT6_8_UINT;
+        case NM_VTX_FMT_UCHAR_NORM:        writemask_out = 0x1u; return FMT6_8_UNORM;
+        case NM_VTX_FMT_UCHAR2:            is_float_out = false; writemask_out = 0x3u; return FMT6_8_8_UINT;
+        case NM_VTX_FMT_UCHAR2_NORM:       writemask_out = 0x3u; return FMT6_8_8_UNORM;
+        case NM_VTX_FMT_UCHAR3:            is_float_out = false; writemask_out = 0x7u; return FMT6_8_8_8_UINT;
+        case NM_VTX_FMT_UCHAR3_NORM:       writemask_out = 0x7u; return FMT6_8_8_8_UNORM;
+        case NM_VTX_FMT_UCHAR4:            is_float_out = false; writemask_out = 0xFu; return FMT6_8_8_8_8_UINT;
+        case NM_VTX_FMT_CHAR:              is_float_out = false; writemask_out = 0x1u; return FMT6_8_SINT;
+        case NM_VTX_FMT_CHAR_NORM:         writemask_out = 0x1u; return FMT6_8_SNORM;
+        case NM_VTX_FMT_CHAR2:             is_float_out = false; writemask_out = 0x3u; return FMT6_8_8_SINT;
+        case NM_VTX_FMT_CHAR2_NORM:        writemask_out = 0x3u; return FMT6_8_8_SNORM;
+        case NM_VTX_FMT_CHAR3:             is_float_out = false; writemask_out = 0x7u; return FMT6_8_8_8_SINT;
+        case NM_VTX_FMT_CHAR3_NORM:        writemask_out = 0x7u; return FMT6_8_8_8_SNORM;
+        case NM_VTX_FMT_CHAR4:             is_float_out = false; writemask_out = 0xFu; return FMT6_8_8_8_8_SINT;
+        case NM_VTX_FMT_CHAR4_NORM:        writemask_out = 0xFu; return FMT6_8_8_8_8_SNORM;
+        case NM_VTX_FMT_USHORT:            is_float_out = false; writemask_out = 0x1u; return FMT6_16_UINT;
+        case NM_VTX_FMT_USHORT_NORM:       writemask_out = 0x1u; return FMT6_16_UNORM;
+        case NM_VTX_FMT_USHORT2:           is_float_out = false; writemask_out = 0x3u; return FMT6_16_16_UINT;
+        case NM_VTX_FMT_USHORT2_NORM:      writemask_out = 0x3u; return FMT6_16_16_UNORM;
+        case NM_VTX_FMT_USHORT3:           is_float_out = false; writemask_out = 0x7u; return FMT6_16_16_16_UINT;
+        case NM_VTX_FMT_USHORT3_NORM:      writemask_out = 0x7u; return FMT6_16_16_16_UNORM;
+        case NM_VTX_FMT_USHORT4:           is_float_out = false; writemask_out = 0xFu; return FMT6_16_16_16_16_UINT;
+        case NM_VTX_FMT_USHORT4_NORM:      writemask_out = 0xFu; return FMT6_16_16_16_16_UNORM;
+        case NM_VTX_FMT_SHORT:             is_float_out = false; writemask_out = 0x1u; return FMT6_16_SINT;
+        case NM_VTX_FMT_SHORT_NORM:        writemask_out = 0x1u; return FMT6_16_SNORM;
+        case NM_VTX_FMT_SHORT2:            is_float_out = false; writemask_out = 0x3u; return FMT6_16_16_SINT;
+        case NM_VTX_FMT_SHORT2_NORM:       writemask_out = 0x3u; return FMT6_16_16_SNORM;
+        case NM_VTX_FMT_SHORT3:            is_float_out = false; writemask_out = 0x7u; return FMT6_16_16_16_SINT;
+        case NM_VTX_FMT_SHORT3_NORM:       writemask_out = 0x7u; return FMT6_16_16_16_SNORM;
+        case NM_VTX_FMT_SHORT4:            is_float_out = false; writemask_out = 0xFu; return FMT6_16_16_16_16_SINT;
+        case NM_VTX_FMT_SHORT4_NORM:       writemask_out = 0xFu; return FMT6_16_16_16_16_SNORM;
+        case NM_VTX_FMT_INT:               is_float_out = false; writemask_out = 0x1u; return FMT6_32_SINT;
+        case NM_VTX_FMT_INT2:              is_float_out = false; writemask_out = 0x3u; return FMT6_32_32_SINT;
+        case NM_VTX_FMT_INT3:              is_float_out = false; writemask_out = 0x7u; return FMT6_32_32_32_SINT;
+        case NM_VTX_FMT_INT4:              is_float_out = false; writemask_out = 0xFu; return FMT6_32_32_32_32_SINT;
+        case NM_VTX_FMT_UINT:              is_float_out = false; writemask_out = 0x1u; return FMT6_32_UINT;
+        case NM_VTX_FMT_UINT2:             is_float_out = false; writemask_out = 0x3u; return FMT6_32_32_UINT;
+        case NM_VTX_FMT_UINT3:             is_float_out = false; writemask_out = 0x7u; return FMT6_32_32_32_UINT;
+        case NM_VTX_FMT_UINT4:             is_float_out = false; writemask_out = 0xFu; return FMT6_32_32_32_32_UINT;
+        case NM_VTX_FMT_UINT1010102_NORM:  writemask_out = 0xFu; return FMT6_10_10_10_2_UNORM;
+        case NM_VTX_FMT_INT1010102_NORM:   writemask_out = 0xFu; return FMT6_10_10_10_2_SNORM;
         default:
             writemask_out = 0u;
             return FMT6_NONE;
@@ -1377,7 +1415,12 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     bool post_depth_cov = false;
     bool need_pixlod = false;
     bool need_full_quad = false;
-    bool dual_src_blend = false;
+    bool dual_src_blend =
+        mrt_active[0] && mrts[0].blend_enable != 0u &&
+        (is_dual_src_blend_factor(mrts[0].src_rgb_factor) ||
+         is_dual_src_blend_factor(mrts[0].dst_rgb_factor) ||
+         is_dual_src_blend_factor(mrts[0].src_alpha_factor) ||
+         is_dual_src_blend_factor(mrts[0].dst_alpha_factor));
     uint32_t layer_loc = 255u;
     uint32_t viewport_loc = 255u;
     uint32_t primid_loc = 255u;
@@ -1400,7 +1443,7 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         post_depth_cov = ((link_ext->flags & NM_LINK_FLAG_POST_DEPTH_COVERAGE) != 0u);
         need_pixlod = ((link_ext->flags & NM_LINK_FLAG_NEED_PIXLOD) != 0u);
         need_full_quad = ((link_ext->flags & NM_LINK_FLAG_NEED_FULL_QUAD) != 0u);
-        dual_src_blend = ((link_ext->flags & NM_LINK_FLAG_DUAL_SRC_BLEND) != 0u);
+        dual_src_blend = dual_src_blend || ((link_ext->flags & NM_LINK_FLAG_DUAL_SRC_BLEND) != 0u);
         layer_loc = sanitize_loc(link_ext->layer_loc);
         viewport_loc = sanitize_loc(link_ext->viewport_loc);
         primid_loc = sanitize_loc(link_ext->primid_loc);
@@ -1511,6 +1554,7 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         A7XX,
         .enable_blend = blend_mask,
         .independent_blend_en = true,
+        .dual_color_in_enable = dual_src_blend,
     );
     const auto sp_srgb = A6XX_SP_SRGB_CNTL(
         .srgb_mrt0 = mrt_srgb[0], .srgb_mrt1 = mrt_srgb[1],
@@ -1525,8 +1569,11 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .srgb_mrt6 = mrt_srgb[6], .srgb_mrt7 = mrt_srgb[7],
     );
     const auto sp_ps_mrt_cntl = A6XX_SP_PS_MRT_CNTL(.mrt = eff_mrt_count);
+    auto sp_rt_active = [&](uint32_t idx) -> bool {
+        return mrt_active[idx] || (dual_src_blend && idx == 1u && mrts[1].ps_output_regid != 0xFCu);
+    };
     auto sp_rt_mask = [&](uint32_t idx) -> uint32_t {
-        return (mrt_active[idx] && mrts[idx].ps_output_regid != 0xFCu) ? 0xFu : 0u;
+        return (sp_rt_active(idx) && mrts[idx].ps_output_regid != 0xFCu) ? 0xFu : 0u;
     };
     const auto sp_ps_out_mask = A6XX_SP_PS_OUTPUT_MASK(
         .rt0 = sp_rt_mask(0), .rt1 = sp_rt_mask(1),
@@ -1689,6 +1736,7 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     const auto rb_blend = A6XX_RB_BLEND_CNTL(
         .blend_reads_dest = blend_mask,
         .independent_blend = true,
+        .dual_color_in_enable = dual_src_blend,
         .sample_mask = 0xFFFFu,
     );
 
@@ -1785,10 +1833,11 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
             .color_sint = mrt_active[i] && is_pure_sint_format(mrts[i].pixel_format),
             .color_uint = mrt_active[i] && is_pure_uint_format(mrts[i].pixel_format),
         );
+        const bool sp_out_active = sp_rt_active(i);
         const auto sp_out = A6XX_SP_PS_OUTPUT_REG(
             i,
-            .regid = mrt_active[i] ? mrts[i].ps_output_regid : 0xFCu,
-            .half_precision = mrt_active[i] && (mrts[i].ps_output_half != 0u),
+            .regid = sp_out_active ? mrts[i].ps_output_regid : 0xFCu,
+            .half_precision = sp_out_active && (mrts[i].ps_output_half != 0u),
         );
         const bool bl = mrt_active[i] && (mrts[i].blend_enable != 0u);
         const auto rb_cntl = A6XX_RB_MRT_CONTROL(
@@ -2072,7 +2121,8 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         }
         bool is_float = true;
         uint32_t writemask = 0xFu;
-        const auto hw_vfmt = map_vertex_format(a.vertex_format, is_float, writemask);
+        enum a3xx_color_swap vswap = WZYX;
+        const auto hw_vfmt = map_vertex_format(a.vertex_format, is_float, writemask, vswap);
         if (hw_vfmt == FMT6_NONE) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
@@ -2083,7 +2133,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
             .offset = a.offset,
             .instanced = instanced,
             .format = hw_vfmt,
-            .swap = WZYX,
+            .swap = vswap,
             ._float = is_float,
         );
         const auto fstep = A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = 1u);

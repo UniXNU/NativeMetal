@@ -698,6 +698,109 @@ int main(int argc, char **argv) {
         std::string tag = "corpus_" + fname;
         compile_and_check(mblob, fname.c_str(), tag.c_str(), false,
                           supply_fcs ? default_fcs : nullptr, supply_fcs ? 64u : 0u);
+
+        // #295 live QuartzCore fixed_frag_lph_cph named & vector function constant metadata + compile check
+        if (fname == "fixed_frag_lph_cph") {
+            NmAirFuncConstInfo *q_fcs = nullptr;
+            uint32_t q_cnt = 0;
+            NmAirStatus qst = nm_air_metallib_list_function_constants(
+                mblob.data(), mblob.size(), "fixed_frag_lph_cph", &q_fcs, &q_cnt);
+            bool found_generic = false, found_att = false, found_opc0 = false, found_ext0 = false;
+            std::vector<NmAirFuncConstValue> named_vals;
+            if (qst == NM_AIR_OK && q_fcs && q_cnt == 62u) {
+                for (uint32_t qi = 0; qi < q_cnt; ++qi) {
+                    const NmAirFuncConstInfo &fi = q_fcs[qi];
+                    const uint32_t base = NM_AIR_FC_TYPE_BASE(fi.type);
+                    const uint32_t comps = NM_AIR_FC_TYPE_COMPONENTS(fi.type);
+                    if (std::strcmp(fi.name, "fc_generic") == 0) {
+                        found_generic = (fi.index == 0u && base == NM_AIR_FC_BOOL && comps == 1u && fi.required == 1u);
+                    } else if (std::strcmp(fi.name, "fc_attachment_count") == 0) {
+                        found_att = (fi.index == 5u && base == NM_AIR_FC_UINT8 && comps == 1u && fi.required == 1u);
+                    } else if (std::strcmp(fi.name, "fc_color_opcodes0") == 0) {
+                        found_opc0 = (fi.index == 59u && base == NM_AIR_FC_UINT8 && comps == 4u && fi.required == 0u);
+                    } else if (std::strcmp(fi.name, "fc_color_opcodes_ext0") == 0) {
+                        found_ext0 = (fi.index == 61u && base == NM_AIR_FC_UINT8 && comps == 2u && fi.required == 0u);
+                    }
+                    // Simulate NativeAdrenoMetalV2 resolving newNamedConstantArray -> index + vector FCs
+                    if (fi.required || std::strcmp(fi.name, "fc_color_opcodes0") == 0 ||
+                        std::strcmp(fi.name, "fc_color_opcodes_ext0") == 0) {
+                        NmAirFuncConstValue v{};
+                        v.index = fi.index;
+                        v.type = fi.type;
+                        const uint32_t elem_sz =
+                            (base == NM_AIR_FC_BOOL || base == NM_AIR_FC_INT8 || base == NM_AIR_FC_UINT8) ? 1u :
+                            (base == NM_AIR_FC_INT16 || base == NM_AIR_FC_UINT16 || base == NM_AIR_FC_HALF) ? 2u : 4u;
+                        v.size = comps * elem_sz;
+                        if (std::strcmp(fi.name, "fc_attachment_count") == 0 ||
+                            std::strcmp(fi.name, "fc_has_attachment_0") == 0) {
+                            v.data[0] = 1u;
+                        } else if (std::strcmp(fi.name, "fc_color_opcodes0") == 0) {
+                            v.data[0] = 1u; v.data[1] = 2u; v.data[2] = 3u; v.data[3] = 4u;
+                        } else if (std::strcmp(fi.name, "fc_color_opcodes_ext0") == 0) {
+                            v.data[0] = 5u; v.data[1] = 6u;
+                        }
+                        named_vals.push_back(v);
+                    }
+                }
+            }
+            NmAirCompileRequest nreq{};
+            nreq.metallib_bytes = mblob.data();
+            nreq.metallib_size = mblob.size();
+            nreq.function_name = "fixed_frag_lph_cph";
+            nreq.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+            nreq.func_constants = named_vals.data();
+            nreq.func_constant_count = static_cast<uint32_t>(named_vals.size());
+            NmAirCompiledShader nsh{};
+            NmAirStatus nst = nm_air_compile(compiler, &nreq, &nsh);
+            if (qst != NM_AIR_OK || q_cnt != 62u || !found_generic || !found_att || !found_opc0 || !found_ext0 ||
+                nst != NM_AIR_OK || nsh.ir3_byte_count == 0) {
+                std::fprintf(stderr,
+                             "[FAIL] #295 QuartzCore fixed_frag_lph_cph FC list+named/vec compile: "
+                             "qst=%d q_cnt=%u flags=%d%d%d%d nst=%d err=%s\n",
+                             qst, q_cnt, found_generic, found_att, found_opc0, found_ext0, nst,
+                             nsh.error_detail_utf8 ? nsh.error_detail_utf8 : "");
+                ++failures;
+            } else {
+                std::printf("[PASS] #295 nm_air_metallib_list_function_constants(QuartzCore fixed_frag_lph_cph): "
+                            "cnt=%u (fc_generic=bool[1]@0, fc_color_opcodes0=uchar4@59, ext0=uchar2@61) -> "
+                            "named+vec compile ir3=%uB\n",
+                            q_cnt, static_cast<unsigned>(nsh.ir3_byte_count));
+            }
+            nm_air_shader_free(&nsh);
+            nm_air_metallib_free_function_constants(q_fcs);
+        }
+    }
+
+    // #295 boundary.metallib nm_air_metallib_list_function_constants edge checks (2 FCs, 0 FCs, missing fn)
+    {
+        NmAirFuncConstInfo *bfcs = nullptr;
+        uint32_t bcnt = 0;
+        const NmAirStatus st_solid = nm_air_metallib_list_function_constants(
+            boundary_bytes.data(), boundary_bytes.size(), "solid_fs", &bfcs, &bcnt);
+        nm_air_metallib_free_function_constants(bfcs);
+
+        NmAirFuncConstInfo *vfcs = nullptr;
+        uint32_t vcnt = 99u;
+        const NmAirStatus st_tri = nm_air_metallib_list_function_constants(
+            boundary_bytes.data(), boundary_bytes.size(), "tri_vs", &vfcs, &vcnt);
+        nm_air_metallib_free_function_constants(vfcs);
+
+        NmAirFuncConstInfo *mfcs = nullptr;
+        uint32_t mcnt = 99u;
+        const NmAirStatus st_miss = nm_air_metallib_list_function_constants(
+            boundary_bytes.data(), boundary_bytes.size(), "does_not_exist_fn", &mfcs, &mcnt);
+        nm_air_metallib_free_function_constants(mfcs);
+
+        if (st_solid != NM_AIR_OK || bcnt != 2u ||
+            st_tri != NM_AIR_OK || vcnt != 0u || vfcs != nullptr ||
+            st_miss != NM_AIR_ERR_FUNCTION_NOT_FOUND || mcnt != 0u) {
+            std::fprintf(stderr, "[FAIL] #295 boundary list_function_constants edge check failed "
+                         "(solid=%d/%u tri=%d/%u miss=%d/%u)\n",
+                         st_solid, bcnt, st_tri, vcnt, st_miss, mcnt);
+            ++failures;
+        } else {
+            std::printf("[PASS] #295 nm_air_metallib_list_function_constants(boundary: solid_fs=2, tri_vs=0, missing=ERR_FUNCTION_NOT_FOUND)\n");
+        }
     }
 
     if (have_saved_vs && have_saved_fs) {

@@ -4702,6 +4702,199 @@ void test_p0_1_full_linkage_and_fs_sysvals(const char *rd_p01_path) {
     }
 }
 
+void test_stage_b_run3_blend_and_vertex_formats() {
+    const uint64_t as_gen = 930;
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(1, NM_RES_SHADER_BINARY, 0x0000000140000000ULL, 4096, as_gen),
+        make_res(2, NM_RES_SHADER_BINARY, 0x0000000140010000ULL, 4096, as_gen),
+        make_res(3, NM_RES_TEXTURE_2D,    0x0000000140100000ULL, 64u * 256u, as_gen),
+        make_res(4, NM_RES_BUFFER,        0x0000000140200000ULL, 4096, as_gen),
+    };
+
+    NmRenderPassBeginPayload rp{};
+    rp.color_count = 1;
+    rp.render_width = 64;
+    rp.render_height = 64;
+    rp.sample_count = 1;
+    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    rp.colors[0].va = ress[2].gpu_addr.va;
+    rp.colors[0].size_bytes = ress[2].gpu_addr.size_bytes;
+    rp.colors[0].width = 64;
+    rp.colors[0].height = 64;
+    rp.colors[0].stride_bytes = 256;
+    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+    rp.colors[0].sample_count = 1;
+
+    NmRenderPipelinePayload pso{};
+    pso.vs_va = ress[0].gpu_addr.va;
+    pso.vs_constlen_vec4s = 4;
+    pso.vs_instrlen = 1;
+    pso.vs_full_regs = 4;
+    pso.fs_va = ress[1].gpu_addr.va;
+    pso.fs_constlen_vec4s = 4;
+    pso.fs_instrlen = 1;
+    pso.fs_full_regs = 4;
+    pso.vpc_stride = 4;
+    pso.pos_loc = 0;
+    pso.psize_loc = 255;
+    pso.vs_out_count = 1;
+    pso.vfd_vertex_regid = 0xFC;
+    pso.vfd_instance_regid = 0xFC;
+    pso.ps_ij_persp_pixel_regid = 0xFC;
+    pso.sample_count = 1;
+    pso.color_write_mask = 0xF;
+    pso.blend_enable = 1;
+    pso.src_rgb_factor = NM_BLEND_SRC1_COLOR;
+    pso.dst_rgb_factor = NM_BLEND_ONE_MINUS_SRC1_COLOR;
+    pso.rgb_blend_op = NM_BLEND_OP_ADD;
+    pso.src_alpha_factor = NM_BLEND_BLEND_ALPHA;
+    pso.dst_alpha_factor = NM_BLEND_SRC_ALPHA_SATURATED;
+    pso.alpha_blend_op = NM_BLEND_OP_ADD;
+    pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+    pso.ps_output_regid = 0;
+
+    NmRenderPipelineMrtExtPayload mrt{};
+    mrt.mrt_count = 1;
+    mrt.fs_depth_regid = 0xFC;
+    mrt.fs_smask_regid = 0xFC;
+    for (int i = 0; i < 8; ++i) mrt.mrts[i].ps_output_regid = 0xFC;
+    mrt.mrts[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    mrt.mrts[0].color_write_mask = 0xF;
+    mrt.mrts[0].blend_enable = 1;
+    mrt.mrts[0].src_rgb_factor = NM_BLEND_SRC1_COLOR;
+    mrt.mrts[0].dst_rgb_factor = NM_BLEND_ONE_MINUS_SRC1_COLOR;
+    mrt.mrts[0].rgb_blend_op = NM_BLEND_OP_ADD;
+    mrt.mrts[0].src_alpha_factor = NM_BLEND_BLEND_ALPHA;
+    mrt.mrts[0].dst_alpha_factor = NM_BLEND_SRC_ALPHA_SATURATED;
+    mrt.mrts[0].alpha_blend_op = NM_BLEND_OP_ADD;
+    mrt.mrts[0].ps_output_regid = 0;
+    mrt.mrts[1].ps_output_regid = 4; // Dual-source color(0), index(1) in r1.x
+
+    NmVertexInputPayload vi{};
+    vi.binding_count = 2;
+    vi.attr_count = 7;
+    vi.bindings[0] = {ress[3].gpu_addr.va, 2048, 32, 0};
+    vi.bindings[1] = {ress[3].gpu_addr.va + 2048, 2048, 0, 0}; // MTLVertexStepFunctionConstant (stride=0)
+    vi.attrs[0] = {0, 0,  NM_VTX_FMT_SHORT2_NORM,      0};
+    vi.attrs[1] = {0, 4,  NM_VTX_FMT_USHORT4_NORM,     4};
+    vi.attrs[2] = {0, 12, NM_VTX_FMT_HALF,             8};
+    vi.attrs[3] = {0, 14, NM_VTX_FMT_HALF3,            12};
+    vi.attrs[4] = {0, 20, NM_VTX_FMT_UCHAR4_NORM_BGRA, 16};
+    vi.attrs[5] = {0, 24, NM_VTX_FMT_INT2,             20};
+    vi.attrs[6] = {1, 0,  NM_VTX_FMT_UINT1010102_NORM, 24};
+
+    std::vector<uint8_t> pl;
+    auto push_bytes = [&](const void *p, size_t n) -> uint32_t {
+        while (pl.size() % 8 != 0) pl.push_back(0);
+        uint32_t off = static_cast<uint32_t>(pl.size());
+        pl.resize(pl.size() + n);
+        std::memcpy(pl.data() + off, p, n);
+        return off;
+    };
+    const uint32_t rp_off = push_bytes(&rp, sizeof(rp));
+    const uint32_t pso_off = push_bytes(&pso, sizeof(pso));
+    pl.insert(pl.end(), reinterpret_cast<const uint8_t *>(&mrt),
+              reinterpret_cast<const uint8_t *>(&mrt) + sizeof(mrt));
+    const uint32_t vi_off = push_bytes(&vi, sizeof(vi));
+
+    std::vector<NmCommandRecord> cmds;
+    {
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1;
+        bp.resource_start = 2;
+        bp.resource_count = 1;
+        bp.payload_offset = rp_off;
+        bp.payload_bytes = sizeof(rp);
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        cmds.push_back(bp);
+
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bind.pass_id = 1;
+        bind.payload_offset = pso_off;
+        bind.payload_bytes = sizeof(pso) + sizeof(mrt);
+        cmds.push_back(bind);
+
+        NmCommandRecord svb{};
+        svb.opcode = NM_CMD_SET_VERTEX_BUFFERS;
+        svb.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        svb.pass_id = 1;
+        svb.payload_offset = vi_off;
+        svb.payload_bytes = sizeof(vi);
+        cmds.push_back(svb);
+
+        NmCommandRecord d{};
+        d.opcode = NM_CMD_DRAW_PRIMITIVES;
+        d.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        d.pass_id = 1;
+        d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        d.inline_args[1] = 3ULL << 32u;
+        d.inline_args[2] = 1ULL;
+        cmds.push_back(d);
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1;
+        ep.inline_args[0] = 1;
+        cmds.push_back(ep);
+    }
+
+    auto batch = build_batch(as_gen, cmds, ress, {}, {}, pl);
+    NmPm4SegmentedResult res{};
+    NmPm4EmitConfig cfg{32768, 256, 1024, 128};
+    assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+    assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+
+    bool saw_sp_blend_dual = false;
+    bool saw_rb_blend_dual = false;
+    bool saw_sp_out_cntl_dual = false;
+    bool saw_sp_out1_reg4 = false;
+    bool saw_sp_out_mask_rt01 = false;
+    bool saw_rb_mrt0_blend = false;
+    bool saw_bgra_wxyz_vfd = false;
+    bool saw_stride0_vfd = false;
+    for (uint32_t i = 0; i + 1 < res.word_count; ++i) {
+        const uint32_t reg = res.words[i];
+        const uint32_t val = res.words[i + 1];
+        if (reg == 0xA989u && (val & 0x200u)) saw_sp_blend_dual = true;            // SP_BLEND_CNTL.DUAL_COLOR_IN_ENABLE
+        if (reg == 0x8865u && (val & 0x200u)) saw_rb_blend_dual = true;            // RB_BLEND_CNTL.DUAL_COLOR_IN_ENABLE
+        if (reg == 0xA98Cu && (val & 0x1u)) saw_sp_out_cntl_dual = true;           // SP_PS_OUTPUT_CNTL.DUAL_COLOR_IN_ENABLE
+        if (reg == 0xA98Fu && (val & 0xFFu) == 4u) saw_sp_out1_reg4 = true;        // SP_PS_OUTPUT_REG[1].REGID == 4
+        if (reg == 0xA98Bu && (val & 0xFFu) == 0xFFu) saw_sp_out_mask_rt01 = true; // SP_PS_OUTPUT_MASK rt0=0xF, rt1=0xF
+        if (reg == 0x8821u) {
+            // RB_MRT_BLEND_CONTROL[0]: rgb_src=20(SRC1), rgb_dst=21(1-SRC1), alpha_src=14(CONST_A), alpha_dst=16(SAT)
+            const uint32_t rgb_src = val & 0x1Fu;
+            const uint32_t rgb_dst = (val >> 8) & 0x1Fu;
+            const uint32_t a_src = (val >> 16) & 0x1Fu;
+            const uint32_t a_dst = (val >> 24) & 0x1Fu;
+            if (rgb_src == 20u && rgb_dst == 21u && a_src == 14u && a_dst == 16u) saw_rb_mrt0_blend = true;
+        }
+        if (reg == 0xA098u) { // VFD_FETCH_INSTR[4].INSTR (UCHAR4_NORM_BGRA: fmt=48, swap=WXYZ(1), float=1)
+            const uint32_t fmt = (val >> 20) & 0xFFu;
+            const uint32_t sw = (val >> 28) & 0x3u;
+            const bool is_flt = (val & 0x80000000u) != 0u;
+            if (fmt == 48u && sw == 1u && is_flt) saw_bgra_wxyz_vfd = true;
+        }
+        if (reg == 0xA017u && val == 0u) saw_stride0_vfd = true; // VFD_VERTEX_BUFFER[1].STRIDE == 0
+    }
+    assert(saw_sp_blend_dual);
+    assert(saw_rb_blend_dual);
+    assert(saw_sp_out_cntl_dual);
+    assert(saw_sp_out1_reg4);
+    assert(saw_sp_out_mask_rt01);
+    assert(saw_rb_mrt0_blend);
+    assert(saw_bgra_wxyz_vfd);
+    assert(saw_stride0_vfd);
+    nm_pm4_a740_result_free(&res);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -4732,6 +4925,7 @@ int main(int argc, char **argv) {
     test_240_silicon_audit_regressions();
     test_phase5a_gmem_pass_fusion_and_negatives(rd_fusion);
     test_p0_1_full_linkage_and_fs_sysvals(rd_p01);
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
+    test_stage_b_run3_blend_and_vertex_formats();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
     return 0;
 }

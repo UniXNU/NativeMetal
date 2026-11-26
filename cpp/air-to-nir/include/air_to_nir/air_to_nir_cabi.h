@@ -109,9 +109,18 @@ typedef enum NmAirFuncConstType {
     NM_AIR_FC_HALF   = 9,
 } NmAirFuncConstType;
 
+/* Encode/decode optional vector width (2..4) in NmAirFuncConstInfo.type / NmAirFuncConstValue.type
+ * while preserving exact scalar values (bits 8..15 == 0 means scalar / 1 component). */
+#define NM_AIR_FC_MAKE_TYPE(base, comps) \
+    (((uint32_t)(base) & 0xFFu) | (((uint32_t)(comps) > 1u) ? (((uint32_t)(comps) & 0xFFu) << 8) : 0u))
+#define NM_AIR_FC_TYPE_BASE(t) \
+    ((uint32_t)(t) & 0xFFu)
+#define NM_AIR_FC_TYPE_COMPONENTS(t) \
+    ((((uint32_t)(t) >> 8) & 0xFFu) ? (((uint32_t)(t) >> 8) & 0xFFu) : 1u)
+
 typedef struct NmAirFuncConstValue {
     uint32_t index;
-    uint32_t type;    /* NmAirFuncConstType */
+    uint32_t type;    /* NM_AIR_FC_MAKE_TYPE(NmAirFuncConstType, 1..4) */
     uint32_t size;    /* bytes (1, 2, 4, or up to 16 for vector) */
     uint8_t  data[16];
 } NmAirFuncConstValue;
@@ -388,6 +397,15 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
                                            NmAirFunctionDesc **out_funcs,
                                            uint32_t *out_count);
 void        nm_air_metallib_free_functions(NmAirFunctionDesc *funcs);
+
+/* Fast metadata-only query of a function's !air.function_constants (index, name, encoded scalar/vector
+ * type via NM_AIR_FC_MAKE_TYPE, required). Accepts MTLB/FAT-MTLB or raw/wrapped AIR bitcode. */
+NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
+                                                    size_t metallib_size,
+                                                    const char *function_name,
+                                                    NmAirFuncConstInfo **out_fcs,
+                                                    uint32_t *out_count);
+void        nm_air_metallib_free_function_constants(NmAirFuncConstInfo *fcs);
 
 NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                            const NmAirCompileRequest *req,

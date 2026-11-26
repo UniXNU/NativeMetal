@@ -62,6 +62,29 @@ struct LoweringResult {
     std::vector<uint32_t> imm_words;
 };
 
+// Encodes Apple AIR !air.function_constants type strings (e.g. "bool", "uchar4", "uint4",
+// "half2", "packed_float3") into NM_AIR_FC_MAKE_TYPE(base, comps).
+inline uint32_t encode_air_fc_type_str(const std::string &raw) {
+    std::string s = raw;
+    if (s.rfind("packed_", 0) == 0) s.erase(0, 7);
+    uint32_t comps = 1u;
+    if (!s.empty() && s.back() >= '2' && s.back() <= '4') {
+        comps = static_cast<uint32_t>(s.back() - '0');
+        s.pop_back();
+    }
+    uint32_t base = NM_AIR_FC_FLOAT;
+    if (s == "bool") base = NM_AIR_FC_BOOL;
+    else if (s == "char" || s == "int8_t") base = NM_AIR_FC_INT8;
+    else if (s == "uchar" || s == "uint8_t") base = NM_AIR_FC_UINT8;
+    else if (s == "short" || s == "int16_t") base = NM_AIR_FC_INT16;
+    else if (s == "ushort" || s == "uint16_t") base = NM_AIR_FC_UINT16;
+    else if (s == "int" || s == "int32_t") base = NM_AIR_FC_INT32;
+    else if (s == "uint" || s == "uint32_t") base = NM_AIR_FC_UINT32;
+    else if (s == "half") base = NM_AIR_FC_HALF;
+    else if (s == "float") base = NM_AIR_FC_FLOAT;
+    return NM_AIR_FC_MAKE_TYPE(base, comps);
+}
+
 // Compiles a parsed AirModule entry function all the way through Mesa NIR -> A740 IR3.
 // When NM_AIR_HAS_MESA is not defined, returns NM_AIR_ERR_BACKEND_UNAVAILABLE honestly.
 LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,

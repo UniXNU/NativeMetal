@@ -13,6 +13,7 @@
 #include <objc/runtime.h>
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -246,6 +247,15 @@ static inline uint32_t nm_v2_map_blend_factor(MTLBlendFactor f) {
         case MTLBlendFactorOneMinusDestinationColor: return NM_BLEND_ONE_MINUS_DST_COLOR;
         case MTLBlendFactorDestinationAlpha:         return NM_BLEND_DST_ALPHA;
         case MTLBlendFactorOneMinusDestinationAlpha: return NM_BLEND_ONE_MINUS_DST_ALPHA;
+        case MTLBlendFactorSourceAlphaSaturated:     return NM_BLEND_SRC_ALPHA_SATURATED;
+        case MTLBlendFactorBlendColor:               return NM_BLEND_BLEND_COLOR;
+        case MTLBlendFactorOneMinusBlendColor:       return NM_BLEND_ONE_MINUS_BLEND_COLOR;
+        case MTLBlendFactorBlendAlpha:               return NM_BLEND_BLEND_ALPHA;
+        case MTLBlendFactorOneMinusBlendAlpha:       return NM_BLEND_ONE_MINUS_BLEND_ALPHA;
+        case MTLBlendFactorSource1Color:             return NM_BLEND_SRC1_COLOR;
+        case MTLBlendFactorOneMinusSource1Color:     return NM_BLEND_ONE_MINUS_SRC1_COLOR;
+        case MTLBlendFactorSource1Alpha:             return NM_BLEND_SRC1_ALPHA;
+        case MTLBlendFactorOneMinusSource1Alpha:     return NM_BLEND_ONE_MINUS_SRC1_ALPHA;
         default:                                     return NM_BLEND_ONE;
     }
 }
@@ -262,16 +272,58 @@ static inline uint32_t nm_v2_map_blend_op(MTLBlendOperation op) {
 
 static inline uint32_t nm_v2_map_vertex_format(MTLVertexFormat fmt) {
     switch (fmt) {
-        case MTLVertexFormatFloat:            return NM_VTX_FMT_FLOAT;
-        case MTLVertexFormatFloat2:           return NM_VTX_FMT_FLOAT2;
-        case MTLVertexFormatFloat3:           return NM_VTX_FMT_FLOAT3;
-        case MTLVertexFormatFloat4:           return NM_VTX_FMT_FLOAT4;
-        case MTLVertexFormatUChar4Normalized: return NM_VTX_FMT_UCHAR4_NORM;
-        case MTLVertexFormatHalf2:            return NM_VTX_FMT_HALF2;
-        case MTLVertexFormatHalf4:            return NM_VTX_FMT_HALF4;
-        case MTLVertexFormatUInt:             return NM_VTX_FMT_UINT;
-        case MTLVertexFormatUInt4:            return NM_VTX_FMT_UINT4;
-        default:                              return NM_VTX_FMT_NONE;
+        case MTLVertexFormatFloat:                 return NM_VTX_FMT_FLOAT;
+        case MTLVertexFormatFloat2:                return NM_VTX_FMT_FLOAT2;
+        case MTLVertexFormatFloat3:                return NM_VTX_FMT_FLOAT3;
+        case MTLVertexFormatFloat4:                return NM_VTX_FMT_FLOAT4;
+        case MTLVertexFormatUChar:                 return NM_VTX_FMT_UCHAR;
+        case MTLVertexFormatUCharNormalized:       return NM_VTX_FMT_UCHAR_NORM;
+        case MTLVertexFormatUChar2:                return NM_VTX_FMT_UCHAR2;
+        case MTLVertexFormatUChar2Normalized:      return NM_VTX_FMT_UCHAR2_NORM;
+        case MTLVertexFormatUChar3:                return NM_VTX_FMT_UCHAR3;
+        case MTLVertexFormatUChar3Normalized:      return NM_VTX_FMT_UCHAR3_NORM;
+        case MTLVertexFormatUChar4:                return NM_VTX_FMT_UCHAR4;
+        case MTLVertexFormatUChar4Normalized:      return NM_VTX_FMT_UCHAR4_NORM;
+        case MTLVertexFormatUChar4Normalized_BGRA: return NM_VTX_FMT_UCHAR4_NORM_BGRA;
+        case MTLVertexFormatChar:                  return NM_VTX_FMT_CHAR;
+        case MTLVertexFormatCharNormalized:        return NM_VTX_FMT_CHAR_NORM;
+        case MTLVertexFormatChar2:                 return NM_VTX_FMT_CHAR2;
+        case MTLVertexFormatChar2Normalized:       return NM_VTX_FMT_CHAR2_NORM;
+        case MTLVertexFormatChar3:                 return NM_VTX_FMT_CHAR3;
+        case MTLVertexFormatChar3Normalized:       return NM_VTX_FMT_CHAR3_NORM;
+        case MTLVertexFormatChar4:                 return NM_VTX_FMT_CHAR4;
+        case MTLVertexFormatChar4Normalized:       return NM_VTX_FMT_CHAR4_NORM;
+        case MTLVertexFormatUShort:                return NM_VTX_FMT_USHORT;
+        case MTLVertexFormatUShortNormalized:      return NM_VTX_FMT_USHORT_NORM;
+        case MTLVertexFormatUShort2:               return NM_VTX_FMT_USHORT2;
+        case MTLVertexFormatUShort2Normalized:     return NM_VTX_FMT_USHORT2_NORM;
+        case MTLVertexFormatUShort3:               return NM_VTX_FMT_USHORT3;
+        case MTLVertexFormatUShort3Normalized:     return NM_VTX_FMT_USHORT3_NORM;
+        case MTLVertexFormatUShort4:               return NM_VTX_FMT_USHORT4;
+        case MTLVertexFormatUShort4Normalized:     return NM_VTX_FMT_USHORT4_NORM;
+        case MTLVertexFormatShort:                 return NM_VTX_FMT_SHORT;
+        case MTLVertexFormatShortNormalized:       return NM_VTX_FMT_SHORT_NORM;
+        case MTLVertexFormatShort2:                return NM_VTX_FMT_SHORT2;
+        case MTLVertexFormatShort2Normalized:      return NM_VTX_FMT_SHORT2_NORM;
+        case MTLVertexFormatShort3:                return NM_VTX_FMT_SHORT3;
+        case MTLVertexFormatShort3Normalized:      return NM_VTX_FMT_SHORT3_NORM;
+        case MTLVertexFormatShort4:                return NM_VTX_FMT_SHORT4;
+        case MTLVertexFormatShort4Normalized:      return NM_VTX_FMT_SHORT4_NORM;
+        case MTLVertexFormatHalf:                  return NM_VTX_FMT_HALF;
+        case MTLVertexFormatHalf2:                 return NM_VTX_FMT_HALF2;
+        case MTLVertexFormatHalf3:                 return NM_VTX_FMT_HALF3;
+        case MTLVertexFormatHalf4:                 return NM_VTX_FMT_HALF4;
+        case MTLVertexFormatInt:                   return NM_VTX_FMT_INT;
+        case MTLVertexFormatInt2:                  return NM_VTX_FMT_INT2;
+        case MTLVertexFormatInt3:                  return NM_VTX_FMT_INT3;
+        case MTLVertexFormatInt4:                  return NM_VTX_FMT_INT4;
+        case MTLVertexFormatUInt:                  return NM_VTX_FMT_UINT;
+        case MTLVertexFormatUInt2:                 return NM_VTX_FMT_UINT2;
+        case MTLVertexFormatUInt3:                 return NM_VTX_FMT_UINT3;
+        case MTLVertexFormatUInt4:                 return NM_VTX_FMT_UINT4;
+        case MTLVertexFormatUInt1010102Normalized: return NM_VTX_FMT_UINT1010102_NORM;
+        case MTLVertexFormatInt1010102Normalized:  return NM_VTX_FMT_INT1010102_NORM;
+        default:                                   return NM_VTX_FMT_NONE;
     }
 }
 
@@ -716,12 +768,27 @@ struct NMV2InlineSamplerSlot {
     uint32_t dwords[16];    // Pre-packed A740 64B sampler descriptor
 };
 
+@interface NMV2FunctionConstant : MTLFunctionConstant {
+@public
+    NSString *_name;
+    MTLDataType _type;
+    NSUInteger _index;
+    BOOL _required;
+}
+@end
+
 @interface NMV2Function : NMV2Object <MTLFunction> {
 @public
     __weak id<MTLDevice> _device;
     NSString *_name;
+    NSString *_specializedName;
     MTLFunctionType _functionType;
+    MTLFunctionOptions _options;
     NSData *_metallibData; // Optional raw MTLB/FAT32 bytes for on-demand air-to-nir compilation
+    MTLFunctionConstantValues *_constantValuesSnapshot;
+    NSDictionary<NSString *, MTLFunctionConstant *> *_functionConstantsDictionary;
+    NSSet<NSNumber *> *_declaredFunctionConstantIndices;
+    BOOL _hasFunctionConstantMetadata;
     NSData *_ir3Bytecode;  // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
     NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
     uint32_t _immConstOffsetVec4;
@@ -790,6 +857,7 @@ struct NMV2InlineSamplerSlot {
 }
 @property(copy, nullable) NSString *label;
 - (const void *)bitCodeHash;
+- (void)_ensureFunctionConstantMetadata;
 @end
 
 @interface NMV2FunctionHandle : NMV2Object <MTLFunctionHandle> {
@@ -2319,16 +2387,124 @@ static uint32_t nm_v2_map_air_inline_cmp(uint32_t c, uint32_t *enableOut) {
 
 static BOOL nm_v2_map_mtl_fc_type(MTLDataType dt, uint32_t *outType, uint32_t *outSize) {
     switch (dt) {
-        case MTLDataTypeBool:   *outType = NM_AIR_FC_BOOL;   *outSize = 1; return YES;
-        case MTLDataTypeChar:   *outType = NM_AIR_FC_INT8;   *outSize = 1; return YES;
-        case MTLDataTypeUChar:  *outType = NM_AIR_FC_UINT8;  *outSize = 1; return YES;
-        case MTLDataTypeShort:  *outType = NM_AIR_FC_INT16;  *outSize = 2; return YES;
-        case MTLDataTypeUShort: *outType = NM_AIR_FC_UINT16; *outSize = 2; return YES;
-        case MTLDataTypeInt:    *outType = NM_AIR_FC_INT32;  *outSize = 4; return YES;
-        case MTLDataTypeUInt:   *outType = NM_AIR_FC_UINT32; *outSize = 4; return YES;
-        case MTLDataTypeFloat:  *outType = NM_AIR_FC_FLOAT;  *outSize = 4; return YES;
-        case MTLDataTypeHalf:   *outType = NM_AIR_FC_HALF;   *outSize = 2; return YES;
-        default:                return NO;
+        case MTLDataTypeBool:    *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_BOOL, 1);   *outSize = 1;  return YES;
+        case MTLDataTypeBool2:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_BOOL, 2);   *outSize = 2;  return YES;
+        case MTLDataTypeBool3:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_BOOL, 3);   *outSize = 3;  return YES;
+        case MTLDataTypeBool4:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_BOOL, 4);   *outSize = 4;  return YES;
+        case MTLDataTypeChar:    *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT8, 1);   *outSize = 1;  return YES;
+        case MTLDataTypeChar2:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT8, 2);   *outSize = 2;  return YES;
+        case MTLDataTypeChar3:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT8, 3);   *outSize = 3;  return YES;
+        case MTLDataTypeChar4:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT8, 4);   *outSize = 4;  return YES;
+        case MTLDataTypeUChar:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT8, 1);  *outSize = 1;  return YES;
+        case MTLDataTypeUChar2:  *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT8, 2);  *outSize = 2;  return YES;
+        case MTLDataTypeUChar3:  *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT8, 3);  *outSize = 3;  return YES;
+        case MTLDataTypeUChar4:  *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT8, 4);  *outSize = 4;  return YES;
+        case MTLDataTypeShort:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT16, 1);  *outSize = 2;  return YES;
+        case MTLDataTypeShort2:  *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT16, 2);  *outSize = 4;  return YES;
+        case MTLDataTypeShort3:  *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT16, 3);  *outSize = 6;  return YES;
+        case MTLDataTypeShort4:  *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT16, 4);  *outSize = 8;  return YES;
+        case MTLDataTypeUShort:  *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT16, 1); *outSize = 2;  return YES;
+        case MTLDataTypeUShort2: *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT16, 2); *outSize = 4;  return YES;
+        case MTLDataTypeUShort3: *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT16, 3); *outSize = 6;  return YES;
+        case MTLDataTypeUShort4: *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT16, 4); *outSize = 8;  return YES;
+        case MTLDataTypeInt:     *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT32, 1);  *outSize = 4;  return YES;
+        case MTLDataTypeInt2:    *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT32, 2);  *outSize = 8;  return YES;
+        case MTLDataTypeInt3:    *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT32, 3);  *outSize = 12; return YES;
+        case MTLDataTypeInt4:    *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT32, 4);  *outSize = 16; return YES;
+        case MTLDataTypeUInt:    *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT32, 1); *outSize = 4;  return YES;
+        case MTLDataTypeUInt2:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT32, 2); *outSize = 8;  return YES;
+        case MTLDataTypeUInt3:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT32, 3); *outSize = 12; return YES;
+        case MTLDataTypeUInt4:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT32, 4); *outSize = 16; return YES;
+        case MTLDataTypeHalf:    *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_HALF, 1);   *outSize = 2;  return YES;
+        case MTLDataTypeHalf2:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_HALF, 2);   *outSize = 4;  return YES;
+        case MTLDataTypeHalf3:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_HALF, 3);   *outSize = 6;  return YES;
+        case MTLDataTypeHalf4:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_HALF, 4);   *outSize = 8;  return YES;
+        case MTLDataTypeFloat:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_FLOAT, 1);  *outSize = 4;  return YES;
+        case MTLDataTypeFloat2:  *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_FLOAT, 2);  *outSize = 8;  return YES;
+        case MTLDataTypeFloat3:  *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_FLOAT, 3);  *outSize = 12; return YES;
+        case MTLDataTypeFloat4:  *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_FLOAT, 4);  *outSize = 16; return YES;
+        default:                 return NO;
+    }
+}
+
+static MTLDataType nm_v2_unmap_air_fc_type(uint32_t airType) {
+    const uint32_t base = NM_AIR_FC_TYPE_BASE(airType);
+    const uint32_t comps = NM_AIR_FC_TYPE_COMPONENTS(airType);
+    switch (base) {
+        case NM_AIR_FC_BOOL:
+            switch (comps) {
+                case 1: return MTLDataTypeBool;
+                case 2: return MTLDataTypeBool2;
+                case 3: return MTLDataTypeBool3;
+                case 4: return MTLDataTypeBool4;
+                default: return MTLDataTypeNone;
+            }
+        case NM_AIR_FC_INT8:
+            switch (comps) {
+                case 1: return MTLDataTypeChar;
+                case 2: return MTLDataTypeChar2;
+                case 3: return MTLDataTypeChar3;
+                case 4: return MTLDataTypeChar4;
+                default: return MTLDataTypeNone;
+            }
+        case NM_AIR_FC_UINT8:
+            switch (comps) {
+                case 1: return MTLDataTypeUChar;
+                case 2: return MTLDataTypeUChar2;
+                case 3: return MTLDataTypeUChar3;
+                case 4: return MTLDataTypeUChar4;
+                default: return MTLDataTypeNone;
+            }
+        case NM_AIR_FC_INT16:
+            switch (comps) {
+                case 1: return MTLDataTypeShort;
+                case 2: return MTLDataTypeShort2;
+                case 3: return MTLDataTypeShort3;
+                case 4: return MTLDataTypeShort4;
+                default: return MTLDataTypeNone;
+            }
+        case NM_AIR_FC_UINT16:
+            switch (comps) {
+                case 1: return MTLDataTypeUShort;
+                case 2: return MTLDataTypeUShort2;
+                case 3: return MTLDataTypeUShort3;
+                case 4: return MTLDataTypeUShort4;
+                default: return MTLDataTypeNone;
+            }
+        case NM_AIR_FC_INT32:
+            switch (comps) {
+                case 1: return MTLDataTypeInt;
+                case 2: return MTLDataTypeInt2;
+                case 3: return MTLDataTypeInt3;
+                case 4: return MTLDataTypeInt4;
+                default: return MTLDataTypeNone;
+            }
+        case NM_AIR_FC_UINT32:
+            switch (comps) {
+                case 1: return MTLDataTypeUInt;
+                case 2: return MTLDataTypeUInt2;
+                case 3: return MTLDataTypeUInt3;
+                case 4: return MTLDataTypeUInt4;
+                default: return MTLDataTypeNone;
+            }
+        case NM_AIR_FC_HALF:
+            switch (comps) {
+                case 1: return MTLDataTypeHalf;
+                case 2: return MTLDataTypeHalf2;
+                case 3: return MTLDataTypeHalf3;
+                case 4: return MTLDataTypeHalf4;
+                default: return MTLDataTypeNone;
+            }
+        case NM_AIR_FC_FLOAT:
+            switch (comps) {
+                case 1: return MTLDataTypeFloat;
+                case 2: return MTLDataTypeFloat2;
+                case 3: return MTLDataTypeFloat3;
+                case 4: return MTLDataTypeFloat4;
+                default: return MTLDataTypeNone;
+            }
+        default:
+            return MTLDataTypeNone;
     }
 }
 
@@ -2408,42 +2584,91 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             return YES;
         }
 
+        MTLFunctionConstantValues *effectiveCV =
+            constantValues ? [constantValues copy] : fn->_constantValuesSnapshot;
         std::vector<NmAirFuncConstValue> fcBuf;
         CC_SHA256_CTX fcSha;
         CC_SHA256_Init(&fcSha);
 
-        if (constantValues) {
+        if (effectiveCV) {
+            [fn _ensureFunctionConstantMetadata];
+            NSDictionary<NSString *, MTLFunctionConstant *> *fcDict = fn->_functionConstantsDictionary;
+            NSSet<NSNumber *> *declIndices = fn->_declaredFunctionConstantIndices;
+            std::map<uint32_t, NmAirFuncConstValue> fcByIndex;
+
+            SEL sIdx = NSSelectorFromString(@"index");
+            SEL sName = NSSelectorFromString(@"name");
+            SEL sType = NSSelectorFromString(@"dataType");
+            SEL sData = NSSelectorFromString(@"data");
+
+            auto recordFcEntry = [&](uint32_t idx, MTLDataType dt, const void *ptr) -> BOOL {
+                uint32_t airType = 0, airSize = 0;
+                if (!ptr || !nm_v2_map_mtl_fc_type(dt, &airType, &airSize) || airSize == 0 ||
+                    airSize > sizeof(((NmAirFuncConstValue *)nullptr)->data)) {
+                    if (error) {
+                        *error = nm_make_error(
+                            NM_V2_ERR_UNSUPPORTED,
+                            [NSString stringWithFormat:@"unsupported MTLFunctionConstantValues dataType (%lu) at index %u",
+                                                       (unsigned long)dt, idx]);
+                    }
+                    return NO;
+                }
+                NmAirFuncConstValue entry{};
+                entry.index = idx;
+                entry.type = airType;
+                entry.size = airSize;
+                memcpy(entry.data, ptr, airSize);
+                fcByIndex[idx] = entry;
+                return YES;
+            };
+
             SEL idxSel = NSSelectorFromString(@"newIndexedConstantArray");
-            if ([constantValues respondsToSelector:idxSel]) {
-                NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(constantValues, idxSel));
-                fcBuf.reserve(arr.count);
+            if ([effectiveCV respondsToSelector:idxSel]) {
+                NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(effectiveCV, idxSel));
                 for (id item in arr) {
-                    SEL sIdx = NSSelectorFromString(@"index");
-                    SEL sType = NSSelectorFromString(@"dataType");
-                    SEL sData = NSSelectorFromString(@"data");
                     if (![item respondsToSelector:sIdx] || ![item respondsToSelector:sType] ||
                         ![item respondsToSelector:sData]) {
                         continue;
                     }
                     const NSUInteger idx = ((NSUInteger (*)(id, SEL))objc_msgSend)(item, sIdx);
+                    // Ignore indexed constants not declared by this function (matches Apple Metal spec
+                    // and avoids cache-key misses when one MTLFunctionConstantValues is shared across shaders).
+                    if (declIndices && ![declIndices containsObject:@(idx)]) {
+                        continue;
+                    }
                     const MTLDataType dt = ((MTLDataType (*)(id, SEL))objc_msgSend)(item, sType);
                     const void *ptr = ((const void *(*)(id, SEL))objc_msgSend)(item, sData);
-                    uint32_t airType = 0, airSize = 0;
-                    if (!ptr || !nm_v2_map_mtl_fc_type(dt, &airType, &airSize)) {
-                        if (error) {
-                            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                                   @"unsupported MTLFunctionConstantValues dataType");
-                        }
+                    if (!recordFcEntry((uint32_t)idx, dt, ptr)) {
                         return NO;
                     }
-                    NmAirFuncConstValue entry{};
-                    entry.index = (uint32_t)idx;
-                    entry.type = airType;
-                    entry.size = airSize;
-                    memcpy(entry.data, ptr, airSize);
-                    CC_SHA256_Update(&fcSha, &entry, sizeof(NmAirFuncConstValue));
-                    fcBuf.push_back(entry);
                 }
+            }
+
+            SEL namSel = NSSelectorFromString(@"newNamedConstantArray");
+            if ([effectiveCV respondsToSelector:namSel]) {
+                NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(effectiveCV, namSel));
+                for (id item in arr) {
+                    if (![item respondsToSelector:sName] || ![item respondsToSelector:sType] ||
+                        ![item respondsToSelector:sData]) {
+                        continue;
+                    }
+                    NSString *nm = ((NSString *(*)(id, SEL))objc_msgSend)(item, sName);
+                    MTLFunctionConstant *decl = (nm && fcDict) ? fcDict[nm] : nil;
+                    if (!decl) {
+                        continue;
+                    }
+                    const MTLDataType dt = ((MTLDataType (*)(id, SEL))objc_msgSend)(item, sType);
+                    const void *ptr = ((const void *(*)(id, SEL))objc_msgSend)(item, sData);
+                    if (!recordFcEntry((uint32_t)decl.index, dt, ptr)) {
+                        return NO;
+                    }
+                }
+            }
+
+            fcBuf.reserve(fcByIndex.size());
+            for (const auto &kv : fcByIndex) {
+                CC_SHA256_Update(&fcSha, &kv.second, sizeof(NmAirFuncConstValue));
+                fcBuf.push_back(kv.second);
             }
         }
         uint8_t localFcHash[32]{};
@@ -2681,12 +2906,27 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         }
 
         // Publish compiled bytecode & ready flag LAST while holding @synchronized(fn).
+        if (effectiveCV) {
+            fn->_constantValuesSnapshot = effectiveCV;
+        }
         fn->_ir3Bytecode = [NSData dataWithBytes:compiled.ir3_bytes length:compiled.ir3_byte_count];
         fn->_hasAirCompiled = YES;
         return YES;
     }
 }
 #endif
+
+@implementation NMV2FunctionConstant
+- (NSString *)name { return _name; }
+- (MTLDataType)type { return _type; }
+- (NSUInteger)index { return _index; }
+- (BOOL)required { return _required; }
+- (BOOL)isRequired { return _required; }
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<NMV2FunctionConstant: name=%@ index=%lu type=%lu required=%d>",
+                                      _name ?: @"", (unsigned long)_index, (unsigned long)_type, (int)_required];
+}
+@end
 
 @implementation NMV2Function
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLFunction"; }
@@ -2720,14 +2960,80 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     return self;
 }
 - (id<MTLDevice>)device { return _device; }
-- (NSString *)name { return _name; }
+- (NSString *)name { return _specializedName ?: _name; }
 - (MTLFunctionType)functionType { return _functionType; }
-- (MTLFunctionOptions)options { return MTLFunctionOptionNone; }
+- (MTLFunctionOptions)options { return _options; }
 - (MTLPatchType)patchType { return MTLPatchTypeNone; }
 - (NSInteger)patchControlPointCount { return 0; }
 - (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
 - (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
-- (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary { return @{}; }
+- (void)_ensureFunctionConstantMetadata {
+    @synchronized(self) {
+        if (_hasFunctionConstantMetadata) return;
+        if (!_metallibData || _metallibData.length == 0 || !_name || _name.length == 0) {
+            _functionConstantsDictionary = @{};
+            _declaredFunctionConstantIndices = [NSSet set];
+            _hasFunctionConstantMetadata = YES;
+            return;
+        }
+#if NM_V2_HAS_AIR_COMPILER
+        NmAirFuncConstInfo *fcs = nullptr;
+        uint32_t count = 0;
+        const NmAirStatus st = nm_air_metallib_list_function_constants(
+            (const uint8_t *)_metallibData.bytes, _metallibData.length, _name.UTF8String, &fcs, &count);
+        if (st == NM_AIR_OK) {
+            NSMutableDictionary<NSString *, MTLFunctionConstant *> *dict =
+                [[NSMutableDictionary alloc] initWithCapacity:count];
+            NSMutableSet<NSNumber *> *indices = [[NSMutableSet alloc] initWithCapacity:count];
+            for (uint32_t i = 0; i < count && fcs != nullptr; ++i) {
+                [indices addObject:@(fcs[i].index)];
+                NSString *fcName = (fcs[i].name[0] != '\0')
+                    ? [NSString stringWithUTF8String:fcs[i].name]
+                    : @"";
+                NMV2FunctionConstant *fc = [[NMV2FunctionConstant alloc] init];
+                fc->_name = fcName;
+                fc->_type = nm_v2_unmap_air_fc_type(fcs[i].type);
+                fc->_index = fcs[i].index;
+                fc->_required = (fcs[i].required != 0);
+                if (fcName.length > 0) {
+                    dict[fcName] = fc;
+                }
+            }
+            if (fcs) nm_air_metallib_free_function_constants(fcs);
+            _functionConstantsDictionary = [dict copy];
+            _declaredFunctionConstantIndices = [indices copy];
+            _hasFunctionConstantMetadata = YES;
+            return;
+        }
+#endif
+        _functionConstantsDictionary = @{};
+        _declaredFunctionConstantIndices = nil;
+        _hasFunctionConstantMetadata = YES;
+    }
+}
+- (void)_copyFunctionConstantMetadataFrom:(NMV2Function *)proto {
+    if (!proto) return;
+    [proto _ensureFunctionConstantMetadata];
+    NSDictionary<NSString *, MTLFunctionConstant *> *dict = nil;
+    NSSet<NSNumber *> *indices = nil;
+    BOOL hasMeta = NO;
+    @synchronized(proto) {
+        dict = proto->_functionConstantsDictionary;
+        indices = proto->_declaredFunctionConstantIndices;
+        hasMeta = proto->_hasFunctionConstantMetadata;
+    }
+    @synchronized(self) {
+        _functionConstantsDictionary = dict;
+        _declaredFunctionConstantIndices = indices;
+        _hasFunctionConstantMetadata = hasMeta;
+    }
+}
+- (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary {
+    [self _ensureFunctionConstantMetadata];
+    @synchronized(self) {
+        return _functionConstantsDictionary ?: @{};
+    }
+}
 - (NSData *)bitcodeData { return _metallibData; }
 - (NSUInteger)renderTargetArrayIndexType { return 0; }
 - (NSArray *)arguments { return @[]; }
@@ -2751,6 +3057,12 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 #endif
 }
 @end
+
+static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
+    return [NSError errorWithDomain:MTLLibraryErrorDomain
+                               code:(NSInteger)code
+                           userInfo:@{NSLocalizedDescriptionKey: msg ?: @"MTLLibrary error"}];
+}
 
 @implementation NMV2Library
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLLibrary"; }
@@ -2781,6 +3093,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     fn->_functionType = proto->_functionType;
     fn->_metallibData = _metallibData;
     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
+    [fn _copyFunctionConstantMetadataFrom:proto];
     return fn;
 #else
     return proto;
@@ -2790,14 +3103,15 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
                         constantValues:(MTLFunctionConstantValues *)constantValues
                                  error:(NSError **)error {
     if (!functionName) {
-        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"functionName is nil");
+        if (error) *error = nm_make_library_error(MTLLibraryErrorFunctionNotFound, @"functionName is nil");
         return nil;
     }
     NMV2Function *proto = _functions[functionName];
     if (!proto) {
         if (error) {
-            *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                   [NSString stringWithFormat:@"function '%@' not found in library", functionName]);
+            *error = nm_make_library_error(
+                MTLLibraryErrorFunctionNotFound,
+                [NSString stringWithFormat:@"function '%@' not found in library", functionName]);
         }
         return nil;
     }
@@ -2809,6 +3123,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     fn->_functionType = proto->_functionType;
     fn->_metallibData = _metallibData;
     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
+    [fn _copyFunctionConstantMetadataFrom:proto];
     if (!nm_v2_compile_air_function(st, fn, constantValues, nil, error)) {
         return nil;
     }
@@ -2816,8 +3131,8 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 #else
     (void)constantValues;
     if (error) {
-        *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                               @"MTLFunctionConstantValues specialization requires cpp/air-to-nir");
+        *error = nm_make_library_error(MTLLibraryErrorUnsupported,
+                                       @"MTLFunctionConstantValues specialization requires cpp/air-to-nir");
     }
     return nil;
 #endif
@@ -2831,8 +3146,9 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             ? [self newFunctionWithName:name constantValues:constantValues error:&err]
             : [self newFunctionWithName:name];
         if (!fn && !err) {
-            err = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                [NSString stringWithFormat:@"function '%@' not found", name ?: @""]);
+            err = nm_make_library_error(
+                MTLLibraryErrorFunctionNotFound,
+                [NSString stringWithFormat:@"function '%@' not found", name ?: @""]);
         }
         if (completionHandler) completionHandler(fn, err);
     });
@@ -2847,8 +3163,9 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
     id<MTLFunction> fn = [self newFunctionWithName:name];
     if (!fn && error) {
-        *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                               [NSString stringWithFormat:@"function '%@' not found", name ?: @""]);
+        *error = nm_make_library_error(
+            MTLLibraryErrorFunctionNotFound,
+            [NSString stringWithFormat:@"function '%@' not found", name ?: @""]);
     }
     return fn;
 }
@@ -2875,18 +3192,31 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                                        error:(NSError **)error {
     if (!descriptor || !descriptor.name) {
-        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"MTLFunctionDescriptor missing name");
+        if (error) {
+            *error = nm_make_library_error(MTLLibraryErrorFunctionNotFound,
+                                           @"MTLFunctionDescriptor missing name");
+        }
         return nil;
     }
+    id<MTLFunction> fn = nil;
     if (descriptor.constantValues) {
-        return [self newFunctionWithName:descriptor.name
-                          constantValues:descriptor.constantValues
-                                   error:error];
+        fn = [self newFunctionWithName:descriptor.name
+                        constantValues:descriptor.constantValues
+                                 error:error];
+    } else {
+        fn = [self newFunctionWithName:descriptor.name];
+        if (!fn && error) {
+            *error = nm_make_library_error(
+                MTLLibraryErrorFunctionNotFound,
+                [NSString stringWithFormat:@"function '%@' not found", descriptor.name]);
+        }
     }
-    id<MTLFunction> fn = [self newFunctionWithName:descriptor.name];
-    if (!fn && error) {
-        *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                               [NSString stringWithFormat:@"function '%@' not found", descriptor.name]);
+    if (fn && [fn isKindOfClass:[NMV2Function class]]) {
+        NMV2Function *nvFn = (NMV2Function *)fn;
+        nvFn->_options = descriptor.options;
+        if (descriptor.specializedName && descriptor.specializedName.length > 0) {
+            nvFn->_specializedName = [descriptor.specializedName copy];
+        }
     }
     return fn;
 }
@@ -8202,8 +8532,12 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     NMV2Function *fn = [[NMV2Function alloc] init];
     fn->_device = src->_device;
     fn->_name = [src->_name copy];
+    fn->_specializedName = [src->_specializedName copy];
     fn->_functionType = src->_functionType;
+    fn->_options = src->_options;
     fn->_metallibData = src->_metallibData;
+    fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
+    [fn _copyFunctionConstantMetadataFrom:src];
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
     memcpy(fn->_fcHash, src->_fcHash, 32);
     return fn;
@@ -8615,14 +8949,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 }
                 MTLVertexBufferLayoutDescriptor *ld = vdesc.layouts[bufIdx];
                 if (ld) {
-                    // Contract 7 (#203.6): reject unsupported Constant stepFunction or stepRate != 1.
-                    if (ld.stepFunction == MTLVertexStepFunctionConstant ||
-                        (ld.stepFunction != MTLVertexStepFunctionPerVertex &&
-                         ld.stepFunction != MTLVertexStepFunctionPerInstance) ||
+                    // Support PerVertex, PerInstance (stepRate==1), and Constant (stride=0, stepRate==0).
+                    if ((ld.stepFunction != MTLVertexStepFunctionPerVertex &&
+                         ld.stepFunction != MTLVertexStepFunctionPerInstance &&
+                         ld.stepFunction != MTLVertexStepFunctionConstant) ||
+                        (ld.stepFunction == MTLVertexStepFunctionConstant && ld.stepRate != 0) ||
                         (ld.stepFunction == MTLVertexStepFunctionPerInstance && ld.stepRate != 1)) {
                         if (error) {
                             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                                   @"unsupported MTLVertexStepFunction or instance stepRate != 1");
+                                                   @"unsupported MTLVertexStepFunction or stepRate");
                         }
                         return nil;
                     }
@@ -8630,7 +8965,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 packedBinding = (int32_t)bindingCount;
                 slotToBinding[bufIdx] = packedBinding;
                 bindingSlotMap[bindingCount] = (uint32_t)bufIdx;
-                bindingStrides[bindingCount] = ld ? (uint32_t)ld.stride : 0u;
+                bindingStrides[bindingCount] =
+                    (ld && ld.stepFunction != MTLVertexStepFunctionConstant) ? (uint32_t)ld.stride : 0u;
                 bindingPerInstance[bindingCount] =
                     (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? 1u : 0u;
                 bindingCount += 1;
@@ -8692,6 +9028,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         mrtCount = (uint32_t)(i + 1u);
     }
     mrtExt.mrt_count = mrtCount;
+    if (mrtCount == 1u && (fsFn->_fsLinkFlags & NM_LINK_FLAG_DUAL_SRC_BLEND) != 0u &&
+        fsFn->_fsMrtRegid[1] != 0xFCu) {
+        const uint32_t reg1 = fsFn->_fsMrtRegid[1];
+        mrtExt.mrts[1].ps_output_regid = (uint8_t)(reg1 & 0xFFu);
+        mrtExt.mrts[1].ps_output_half =
+            (((fsFn->_fsMrtHalfMask & (1u << 1)) != 0u) || ((reg1 & 0x100u) != 0u)) ? 1u : 0u;
+    }
 
     // #237.2: NEVER fabricate a phantom BGRA8 MRT0 when mrtCount == 0 (depth-only pipeline)!
     const uint16_t mrt0Fmt = (mrtCount > 0u) ? mrtExt.mrts[0].pixel_format : NM_FMT_NONE;
