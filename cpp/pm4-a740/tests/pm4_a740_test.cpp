@@ -1642,8 +1642,8 @@ void assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(const uint32_t *words, ui
                 assert((cnt & 1u) == 0u);
                 for (uint32_t k = 0; k < cnt; k += 2u) {
                     const uint32_t reg = words[i + 1u + k];
-                    assert(reg != 0u && (reg & 0x0600u) != 0x0600u &&
-                           "Non-context register forbidden inside CP_CONTEXT_REG_BUNCH!");
+                    assert(reg >= 0x8000u && reg < 0xC000u && (reg & 0x0400u) == 0u &&
+                           "Non-context/A2D register forbidden inside CP_CONTEXT_REG_BUNCH!");
                 }
             }
             prev_was_wfi = (op == CP_WAIT_FOR_IDLE && cnt == 0u);
@@ -5062,6 +5062,15 @@ void test_stage_b_run4_br_bv_init_and_bgr10a2() {
     assert(saw_rb_ps_out_cntl);
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
     nm_pm4_a740_result_free(&res);
+
+    // 3. Negative: CP_CONTEXT_REG_BUNCH must strictly reject A2D non-context reg 0x840A
+    //    (GRAS_A2D_SCISSOR_TL, bit 10 set; caught on live A740 silicon!).
+    {
+        nm::pm4::IbLimits lim{};
+        nm::pm4::IbWriter w(lim);
+        assert(w.emit_context_reg_bunch({{0x840Au, 0u}}) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        assert(w.emit_context_reg_bunch({{0x0E00u, 0u}}) == NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
 }
 
 } // namespace

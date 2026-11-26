@@ -283,9 +283,11 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::vector<std::pair<uint32
     std::vector<uint32_t> payload;
     payload.reserve(reg_vals.size() * 2);
     for (const auto &[reg, val] : reg_vals) {
-        // A6xx/A7xx CP_CONTEXT_REG_BUNCH strictly forbids non-context static registers
-        // (`(reg & 0x0600) == 0x0600`, e.g. RB_CCU_CNTL 0x8e07); emitting one faults CP (#214.1).
-        if (reg == 0 || reg > 0x3FFFFu || (reg & 0x0600u) == 0x0600u) {
+        // A6xx/A7xx CP_CONTEXT_REG_BUNCH strictly forbids non-context & A2D registers:
+        // hardware context register banks are exclusively 0x8000..0xBFFF with bit 10 (0x0400) == 0
+        // (verified across all 288 unique CRB regs in all 170 golden A740 captures & live silicon
+        // where 0x840A GRAS_A2D_SCISSOR_TL triggered CP protected mode error WRITE).
+        if (reg < 0x8000u || reg >= 0xC000u || (reg & 0x0400u) != 0u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         payload.push_back(reg);

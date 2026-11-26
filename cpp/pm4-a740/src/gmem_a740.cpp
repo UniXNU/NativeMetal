@@ -1565,8 +1565,6 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         {vfd_mode.reg, static_cast<uint32_t>(vfd_mode.value)},
         {win_tl.reg, static_cast<uint32_t>(win_tl.value)},
         {win_br.reg, static_cast<uint32_t>(win_br.value)},
-        {a2d_tl.reg, static_cast<uint32_t>(a2d_tl.value)},
-        {a2d_br.reg, static_cast<uint32_t>(a2d_br.value)},
         {rb_wo.reg, static_cast<uint32_t>(rb_wo.value)},
         {rbr_wo.reg, static_cast<uint32_t>(rbr_wo.value)},
         {sp_wo.reg, static_cast<uint32_t>(sp_wo.value)},
@@ -1574,6 +1572,15 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         {tpla_wo.reg, static_cast<uint32_t>(tpla_wo.value)},
     };
     st = writer.emit_context_reg_bunch(tile_regs);
+    if (st != NM_EMIT_OK) return st;
+
+    // GRAS_A2D_SCISSOR_{TL,BR} (0x840a..0x840b) are A2D non-context regs (bit 10 set) — MUST use PKT4,
+    // NEVER CP_CONTEXT_REG_BUNCH (Mesa tu_cmd_buffer.cc:1140-1142; faults CP protected mode on A740!).
+    const uint32_t a2d_scissor[2] = {
+        static_cast<uint32_t>(a2d_tl.value),
+        static_cast<uint32_t>(a2d_br.value),
+    };
+    st = writer.emit_pkt4(a2d_tl.reg, a2d_scissor, 2);
     if (st != NM_EMIT_OK) return st;
 
     // 3. Software tiling visibility override + CP_SET_MODE(0) (tu6_emit_tile_select:1713-1717).
