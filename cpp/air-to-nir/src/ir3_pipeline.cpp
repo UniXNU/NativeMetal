@@ -33,6 +33,23 @@ uint32_t stage_to_cabi(AirStage st) {
     }
 }
 
+void format_io_tag(const std::string &tag, char dst[64]) {
+    if (tag.size() < 64u) {
+        std::snprintf(dst, 64u, "%s", tag.c_str());
+        return;
+    }
+    uint8_t digest[32]{};
+    sha256_bytes(reinterpret_cast<const uint8_t *>(tag.data()), tag.size(), digest);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::memcpy(dst, tag.data(), 45u);
+    dst[45] = '#';
+    for (size_t i = 0; i < 8u; ++i) {
+        dst[46u + i * 2u] = kHex[(digest[i] >> 4) & 0xFu];
+        dst[46u + i * 2u + 1u] = kHex[digest[i] & 0xFu];
+    }
+    dst[62] = '\0';
+}
+
 void run_frontend_nir_passes(nir_shader *nir) {
     nir_lower_global_vars_to_local(nir);
     nir_split_var_copies(nir);
@@ -229,6 +246,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.vs_psize_regid = kInvalidReg;
     refl.vs_layer_regid = kInvalidReg;
     refl.vs_viewport_regid = kInvalidReg;
+    refl.vs_driver_param_offset_vec4 = 0u;
+    refl.vs_driver_param_dwords = 0u;
+    refl.vs_clip_dist0_regid = kInvalidReg;
+    refl.vs_clip_dist1_regid = kInvalidReg;
+    refl.vs_clip_mask = 0u;
 
     refl.fs_face_regid = kInvalidReg;
     refl.fs_sample_id_regid = kInvalidReg;
@@ -250,13 +272,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     if (entry.stage == AirStage::Compute) {
         // On A740, ir3 allocates SYSTEM_VALUE_WORKGROUP_ID in shared reg r48.x (0xC0), NOT driver params!
+        // Leave cs_wgid_constid = 0xFC when unused (Mesa tu_shader.cc:2227) — never overwrite with dp_base!
         refl.cs_local_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
         refl.cs_wgid_constid = ir3_find_sysval_regid(v, SYSTEM_VALUE_WORKGROUP_ID);
         if (cs && cs->num_driver_params > 0) {
             const uint32_t dp_base = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4 * 4u;
-            if (!VALIDREG(refl.cs_wgid_constid)) {
-                refl.cs_wgid_constid = dp_base + IR3_DP_CS(workgroup_id_x);
-            }
             refl.cs_wgsize_constid = dp_base + IR3_DP_CS(local_group_size_x);
             refl.cs_num_workgroups_constid = dp_base + IR3_DP_CS(num_work_groups_x);
         }
@@ -267,6 +287,25 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         refl.vs_psize_regid = ir3_find_output_regid(v, VARYING_SLOT_PSIZ);
         refl.vs_layer_regid = ir3_find_output_regid(v, VARYING_SLOT_LAYER);
         refl.vs_viewport_regid = ir3_find_output_regid(v, VARYING_SLOT_VIEWPORT);
+        refl.vs_clip_dist0_regid = ir3_find_output_regid(v, VARYING_SLOT_CLIP_DIST0);
+        refl.vs_clip_dist1_regid = ir3_find_output_regid(v, VARYING_SLOT_CLIP_DIST1);
+        uint32_t cmask = v->clip_mask;
+        if (cmask == 0u) {
+            if (VALIDREG(refl.vs_clip_dist0_regid)) {
+                auto it = res.meta.output_compmask_by_slot.find(VARYING_SLOT_CLIP_DIST0);
+                cmask |= (it != res.meta.output_compmask_by_slot.end() && it->second) ? (it->second & 0xFu) : 0xFu;
+            }
+            if (VALIDREG(refl.vs_clip_dist1_regid)) {
+                auto it = res.meta.output_compmask_by_slot.find(VARYING_SLOT_CLIP_DIST1);
+                cmask |= ((it != res.meta.output_compmask_by_slot.end() && it->second) ? (it->second & 0xFu) : 0xFu) << 4;
+            }
+        }
+        refl.vs_clip_mask = cmask & 0xFFu;
+        if (cs && cs->num_driver_params > 0 &&
+            ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_DRIVER_PARAMS, v->constlen)) {
+            refl.vs_driver_param_offset_vec4 = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
+            refl.vs_driver_param_dwords = cs->num_driver_params;
+        }
     } else if (entry.stage == AirStage::Fragment) {
         refl.fs_fragcoord_compmask = v->fragcoord_compmask;
         refl.fs_face_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_FRONT_FACE);
@@ -343,6 +382,38 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             dst.half_precision = sp.half_precision;
             dst.tex_opc = (sp.tex_opc == OPC_SAM) ? 0u : static_cast<uint8_t>(sp.tex_opc);
         }
+
+        // Hard compile-time safety invariant (B1-P0.1 / #353): verify no FS varying slot collided
+        // with a barycentric/sysval slot in v->inputs[], and any active non-flat barycentric varying
+        // has a valid IJ sysval regid programmed!
+        bool has_nonflat_bary = false;
+        for (unsigned i = 0; i < v->inputs_count; ++i) {
+            if (v->inputs[i].sysval && v->inputs[i].bary) {
+                ir3_shader_destroy(shader);
+                res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+                res.error_detail = "internal compiler error: FS input slot collided between sysval and barycentric varying";
+                return res;
+            }
+            if (v->inputs[i].bary && !v->inputs[i].flat && v->inputs[i].compmask &&
+                v->inputs[i].inloc < v->total_in) {
+                has_nonflat_bary = true;
+            }
+        }
+        if (has_nonflat_bary) {
+            bool any_ij = false;
+            for (unsigned i = 0; i < 7u; ++i) {
+                if (VALIDREG(refl.fs_ij_regid[i])) {
+                    any_ij = true;
+                    break;
+                }
+            }
+            if (!any_ij || refl.fs_sysval_regs_count == 0u) {
+                ir3_shader_destroy(shader);
+                res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+                res.error_detail = "internal compiler error: FS uses non-flat barycentric varying without valid IJ sysval";
+                return res;
+            }
+        }
     }
 
     // Export IR3 hardware input/output registers merged with our AIR metadata.
@@ -362,7 +433,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             slot.interp_mode = iit->second;
         }
         if (auto nit = res.meta.input_name_by_slot.find(slot.slot); nit != res.meta.input_name_by_slot.end()) {
-            std::snprintf(slot.name, sizeof(slot.name), "%s", nit->second.c_str());
+            format_io_tag(nit->second, slot.name);
         }
         if (!slot.sysval) {
             if (entry.stage == AirStage::Vertex && slot.slot >= VERT_ATTRIB_GENERIC0)
@@ -391,7 +462,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             slot.compmask = 0xFu;
         }
         if (auto nit = res.meta.output_name_by_slot.find(slot.slot); nit != res.meta.output_name_by_slot.end()) {
-            std::snprintf(slot.name, sizeof(slot.name), "%s", nit->second.c_str());
+            format_io_tag(nit->second, slot.name);
         }
         if (entry.stage == AirStage::Fragment && slot.slot >= FRAG_RESULT_DATA0)
             slot.location = slot.slot - FRAG_RESULT_DATA0;
@@ -416,7 +487,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }
 
     // Exact Turnip tu_xs_get_immediates_packet_size_dwords() formula (tu_shader.cc:1836-1850):
-    // On A740 (load_shader_consts_via_preamble=true), immediates are loaded in shader preamble via stc.
+    // On A740 (a7xx_gen2, load_shader_consts_via_preamble=false), immediates are uploaded via CP_LOAD_STATE6_*.
     if (cs && v->imm_state.values && v->imm_state.count > 0 &&
         !compiler->info->props.load_shader_consts_via_preamble) {
         const uint32_t base = cs->allocs.max_const_offset_vec4;

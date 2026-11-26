@@ -253,6 +253,9 @@ typedef struct NmAirVsFsLinkage {
     uint32_t vpc_interp_mode[8]; /* Packed VPC_VARYING_INTERP_MODE(0..7) dwords */
     uint32_t vpc_ps_repl_mode[8];/* Packed VPC_VARYING_PS_REPL_MODE(0..7) dwords */
     uint32_t varmask[4];         /* Active VPC component bitset (invert for LM_TRANSFER_CNTL_DISABLE) */
+    uint32_t clip_mask;          /* VPC_VS_CLIP_CULL_CNTL.CLIP_MASK / PC_VS_CNTL.CLIP_MASK (bits 0..7) */
+    uint32_t clip_dist_03_loc;   /* VPC_VS_CLIP_CULL_CNTL.CLIP_DIST_03_LOC (0xFF if unused) */
+    uint32_t clip_dist_47_loc;   /* VPC_VS_CLIP_CULL_CNTL.CLIP_DIST_47_LOC (0xFF if unused) */
 } NmAirVsFsLinkage;
 
 typedef struct NmAirFuncConstInfo {
@@ -327,7 +330,7 @@ typedef struct NmAirReflection {
     uint32_t fs_sample_mask_in_regid;  /* SP_REG_PROG_ID_0.SAMPLEMASK */
     uint32_t fs_coord_xy_regid;        /* SP_REG_PROG_ID_2.XYCOORDREGID */
     uint32_t fs_coord_zw_regid;        /* SP_REG_PROG_ID_2.ZWCOORDREGID */
-    uint32_t fs_ij_regid[7];           /* Indexed by ir3_bary: 0=persp_pix,1=persp_samp,2=persp_cent,3=center_rhw,4=lin_pix,5=lin_samp,6=lin_cent */
+    uint32_t fs_ij_regid[7];           /* Indexed by ir3_bary: 0=persp_pix,1=persp_samp,2=persp_cent,3=center_rhw,4=lin_pix,5=lin_cent,6=lin_samp */
     uint32_t fs_depth_regid;           /* SP_PS_OUTPUT_CNTL.DEPTH_REGID */
     uint32_t fs_smask_out_regid;       /* SP_PS_OUTPUT_CNTL.SAMPMASK_REGID */
     uint32_t fs_stencilref_regid;      /* SP_PS_OUTPUT_CNTL.STENCILREF_REGID */
@@ -358,10 +361,17 @@ typedef struct NmAirReflection {
     NmAirInlineSamplerInfo *inline_samplers;
     uint32_t                inline_sampler_count;
 
-    /* Constant immediate words emitted by IR3 (0 on A740 when preamble lowers immediates). */
+    /* Constant immediate words emitted by IR3 (uploaded via CP_LOAD_STATE6_* on A740 a7xx_gen2). */
     uint32_t           *imm_words;
     uint32_t            imm_word_count;
     uint32_t            imm_const_offset_vec4;
+
+    /* Hardware VS driver-param constfile slot & clip-distance outputs (B2-P0.4 / P1). */
+    uint32_t            vs_driver_param_offset_vec4; /* IR3_CONST_ALLOC_DRIVER_PARAMS offset in vec4s (0 if unused) */
+    uint32_t            vs_driver_param_dwords;      /* cs->num_driver_params (0 if unused or unuploadable) */
+    uint32_t            vs_clip_dist0_regid;         /* VARYING_SLOT_CLIP_DIST0 output regid (0xFC if unused) */
+    uint32_t            vs_clip_dist1_regid;         /* VARYING_SLOT_CLIP_DIST1 output regid (0xFC if unused) */
+    uint32_t            vs_clip_mask;                /* 8-bit clip distance write mask (bits 0..7) */
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {

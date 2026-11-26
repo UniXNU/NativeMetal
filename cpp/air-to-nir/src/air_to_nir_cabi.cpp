@@ -5,12 +5,13 @@
 #include "air_to_nir/mtlb_parser.hpp"
 #include "air_to_nir_internal.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
 namespace {
 
-constexpr const char *kRevision = "air-to-nir-v5+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevision = "air-to-nir-v6+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -85,6 +86,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     opts.bindless_fb_read_descriptor = -1;
     opts.bindless_fb_read_slot = -1;
     opts.storage_16bit = info->props.storage_16bit;
+    opts.storage_8bit = info->props.storage_8bit;
     opts.uche_trap_base = 0x0001fffffffff000ull;
     ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, info, &opts);
     if (!ctx->ir3) {
@@ -236,6 +238,13 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     if (!compiler || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
     std::memset(out_shader, 0, sizeof(*out_shader));
 
+    if ((req->func_constant_count > 0 && !req->func_constants) ||
+        (req->linked_function_count > 0 && !req->linked_functions) ||
+        (req->visible_function_table_count > 0 && !req->visible_function_tables)) {
+        out_shader->error_detail_utf8 = dup_string("non-zero count with NULL array pointer in NmAirCompileRequest");
+        return NM_AIR_ERR_INVALID_ARGUMENT;
+    }
+
     // Contract 7: missing linked functions MUST fail explicitly.
     if (req->missing_linked_function_count > 0) {
         std::string msg = "missing linked function(s): ";
@@ -313,7 +322,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             break;
         }
     }
-    if (!entry && mod.entries.size() == 1) {
+    if (!entry && target_fn.empty() && mod.entries.size() == 1) {
         entry = &mod.entries[0];
     }
     if (!entry) {
@@ -371,7 +380,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             }
             const nm::air::MtlbFunctionEntry *lfe = nullptr;
             if (!entry_n.empty()) lfe = larc.find_function(entry_n);
-            if (!lfe && larc.functions.size() == 1) {
+            if (!lfe && entry_n.empty() && larc.functions.size() == 1) {
                 lfe = &larc.functions[0];
                 entry_n = lfe->name;
             }
@@ -455,6 +464,10 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             const NmAirVisibleFunctionTable &vft = req->visible_function_tables[ti];
             auto &vec = lopts.visible_function_tables[vft.location_index];
             vec.clear();
+            if (vft.entry_count > 0 && !vft.entries) {
+                out_shader->error_detail_utf8 = dup_string("visible_function_table has non-zero entry_count with NULL entries");
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            }
             if (vft.entries && vft.entry_count > 0) {
                 vec.reserve(vft.entry_count);
                 for (uint32_t ei = 0; ei < vft.entry_count; ++ei) {
@@ -544,7 +557,19 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
     out_link->viewport_loc = 0xFFu;
     out_link->primid_loc = fs ? fs->fs_primid_loc : 0xFFu;
     out_link->viewid_loc = fs ? fs->fs_viewid_loc : 0xFFu;
+    out_link->clip_mask = 0u;
+    out_link->clip_dist_03_loc = 0xFFu;
+    out_link->clip_dist_47_loc = 0xFFu;
     out_link->num_nonpos_var = fs ? fs->total_in : 0u;
+
+    // A740 combined VS+FS constant file budget check (max_const_pipeline = 512 vec4s, 4-vec4 aligned).
+    {
+        const uint32_t eff_vs_cl = std::max<uint32_t>(8u, (vs->constlen_vec4s + 3u) & ~3u);
+        const uint32_t eff_fs_cl = fs ? std::max<uint32_t>(4u, (fs->constlen_vec4s + 3u) & ~3u) : 0u;
+        if (eff_vs_cl + eff_fs_cl > 512u) {
+            return NM_AIR_ERR_IR3_COMPILE_FAILED;
+        }
+    }
 
     struct LinkVar {
         uint8_t regid;
@@ -554,6 +579,7 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
     LinkVar vars[32]{};
     uint32_t cnt = 0;
     uint32_t max_loc = 0;
+    bool overflow = false;
 
     auto add_var = [&](uint32_t regid_v, uint32_t compmask, uint32_t loc, bool is_varying) {
         const uint32_t ncomp = last_bit_u32(compmask);
@@ -566,13 +592,27 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
             }
         }
         if (loc + ncomp > max_loc) max_loc = loc + ncomp;
-        if ((regid_v & 0xFFu) != NM_AIR_INVALID_REGID && cnt < 32u) {
-            vars[cnt].regid = static_cast<uint8_t>(regid_v & 0xFFu);
-            vars[cnt].compmask = static_cast<uint8_t>(compmask & 0xFu);
-            vars[cnt].loc = static_cast<uint8_t>(loc & 0xFFu);
-            ++cnt;
+        if ((regid_v & 0xFFu) != NM_AIR_INVALID_REGID) {
+            if (cnt >= 32u) {
+                overflow = true;
+            } else {
+                vars[cnt].regid = static_cast<uint8_t>(regid_v & 0xFFu);
+                vars[cnt].compmask = static_cast<uint8_t>(compmask & 0xFu);
+                vars[cnt].loc = static_cast<uint8_t>(loc & 0xFFu);
+                ++cnt;
+            }
         }
     };
+
+    bool vs_has_gen_tags = false;
+    if (vs->outputs && vs->output_count > 0) {
+        for (uint32_t k = 0; k < vs->output_count; ++k) {
+            if (std::strncmp(vs->outputs[k].name, "generated(", 10) == 0) {
+                vs_has_gen_tags = true;
+                break;
+            }
+        }
+    }
 
     // 1. Link FS varying inputs (bary == 1, inloc < fs->total_in) against VS outputs (ir3_link_shaders)
     if (fs) {
@@ -600,9 +640,10 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
             const NmAirIoSlot &in = fs->inputs[i];
             if (!in.bary || !in.compmask || in.inloc >= fs->total_in) continue;
             uint32_t vs_reg = NM_AIR_INVALID_REGID;
+            const bool has_user_tag = (std::strncmp(in.name, "user(", 5) == 0);
+            const bool has_gen_tag = (std::strncmp(in.name, "generated(", 10) == 0);
             if (vs->outputs && vs->output_count > 0) {
-                const bool has_user_tag = (std::strncmp(in.name, "user(", 5) == 0);
-                if (has_user_tag) {
+                if (has_user_tag || has_gen_tag) {
                     for (uint32_t k = 0; k < vs->output_count; ++k) {
                         if (std::strcmp(vs->outputs[k].name, in.name) == 0) {
                             vs_reg = vs->outputs[k].regid;
@@ -610,7 +651,8 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                         }
                     }
                 }
-                if ((vs_reg & 0xFFu) == NM_AIR_INVALID_REGID) {
+                if ((vs_reg & 0xFFu) == NM_AIR_INVALID_REGID && !has_user_tag &&
+                    !(has_gen_tag && vs_has_gen_tags)) {
                     for (uint32_t k = 0; k < vs->output_count; ++k) {
                         if (vs->outputs[k].slot == in.slot) {
                             vs_reg = vs->outputs[k].regid;
@@ -619,6 +661,17 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                     }
                 }
             }
+            // B2-P0.5: Never fall back to numeric slot or silently link an unmatched explicit user(...) varying!
+            if (has_user_tag && (vs_reg & 0xFFu) == NM_AIR_INVALID_REGID) {
+                return NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
+            }
+#ifdef NM_AIR_HAS_MESA
+            if (in.slot == VARYING_SLOT_CLIP_DIST0 && out_link->clip_dist_03_loc == 0xFFu) {
+                out_link->clip_dist_03_loc = in.inloc;
+            } else if (in.slot == VARYING_SLOT_CLIP_DIST1 && out_link->clip_dist_47_loc == 0xFFu) {
+                out_link->clip_dist_47_loc = in.inloc;
+            }
+#endif
             add_var(vs_reg, in.compmask, in.inloc, true);
 
             // Pack VPC_VARYING_INTERP_MODE / VPC_VARYING_REPLACE_MODE per set bit in compmask
@@ -657,7 +710,8 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
         max_loc = fs->total_in;
     }
 
-    // 2. Append fixed-function VS outputs in Turnip A7XX order: LAYER, VIEWPORT, POS, PSIZE (tu_pipeline.cc:837-871)
+    // 2. Append fixed-function VS outputs in Turnip A7XX order: LAYER, VIEWPORT, POS, PSIZE, CLIP_DIST0/1
+    //    (Mesa tu_pipeline.cc:837-886)
     if ((vs->vs_layer_regid & 0xFFu) != NM_AIR_INVALID_REGID) {
         out_link->layer_loc = max_loc;
         add_var(vs->vs_layer_regid, 0x1u, max_loc, false);
@@ -673,6 +727,23 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
     if ((vs->vs_psize_regid & 0xFFu) != NM_AIR_INVALID_REGID) {
         out_link->psize_loc = max_loc;
         add_var(vs->vs_psize_regid, 0x1u, max_loc, false);
+    }
+    const uint32_t clip_mask = vs->vs_clip_mask & 0xFFu;
+    out_link->clip_mask = clip_mask;
+    if (out_link->clip_dist_03_loc == 0xFFu && (vs->vs_clip_dist0_regid & 0xFFu) != NM_AIR_INVALID_REGID) {
+        const uint32_t m0 = (clip_mask & 0xFu) ? (clip_mask & 0xFu) : 0xFu;
+        out_link->clip_dist_03_loc = max_loc;
+        add_var(vs->vs_clip_dist0_regid, m0, max_loc, false);
+    }
+    if (out_link->clip_dist_47_loc == 0xFFu && (vs->vs_clip_dist1_regid & 0xFFu) != NM_AIR_INVALID_REGID) {
+        const uint32_t m1 = ((clip_mask >> 4) & 0xFu) ? ((clip_mask >> 4) & 0xFu) : 0xFu;
+        out_link->clip_dist_47_loc = max_loc;
+        add_var(vs->vs_clip_dist1_regid, m1, max_loc, false);
+    }
+
+    // B2-P0.6: Never silently drop POS or overflow the 32-output SP_VS_OUTPUT_REG / 128-comp VPC table!
+    if (overflow || max_loc > 128u) {
+        return NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
     }
 
     // A7XX GPU hang guard: always emit at least 1 dummy output when cnt == 0 (tu_pipeline.cc:905)

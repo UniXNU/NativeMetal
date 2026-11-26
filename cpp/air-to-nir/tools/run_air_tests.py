@@ -78,11 +78,11 @@ def main():
             print("[SKIP] Live Mesa NIR->IR3 test (pass --mesa-src/--mesa-build to enable)")
             return 0
 
-        # 3. Full live AIR -> Mesa NIR -> A740 IR3 + ASan/UBSan + ir3-disasm -c 43050a01
-        ir3_bin = os.path.join(tmp, "test_air_to_ir3")
-        ir3_out = os.path.join(tmp, "ir3_out")
-        os.makedirs(ir3_out, exist_ok=True)
-        cmd = [
+        # 3. Compile shared AIR->NIR->IR3 object files ONCE (parallel) and link all Mesa ASan/UBSan test binaries
+        import concurrent.futures
+        obj_dir = os.path.join(tmp, "obj")
+        os.makedirs(obj_dir, exist_ok=True)
+        mesa_cxxflags = [
             "g++", "-std=c++20", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
             "-fsanitize=address,undefined",
             "-DNM_AIR_HAS_MESA=1", "-DNDEBUG",
@@ -102,13 +102,8 @@ def main():
             "-isystem", os.path.join(mesa_bld, "src/compiler/nir"),
             "-isystem", os.path.join(mesa_bld, "src/freedreno/ir3"),
             "-isystem", os.path.join(mesa_bld, "src/freedreno/isa"),
-            os.path.join(AIR_DIR, "src", "mtlb_parser.cpp"),
-            os.path.join(AIR_DIR, "src", "bitcode_reader.cpp"),
-            os.path.join(AIR_DIR, "src", "air_metadata.cpp"),
-            os.path.join(AIR_DIR, "src", "air_to_nir.cpp"),
-            os.path.join(AIR_DIR, "src", "ir3_pipeline.cpp"),
-            os.path.join(AIR_DIR, "src", "air_to_nir_cabi.cpp"),
-            os.path.join(AIR_DIR, "tests", "test_air_to_ir3.cpp"),
+        ]
+        mesa_libs = [
             "-Wl,--start-group",
             os.path.join(mesa_bld, "src/freedreno/ir3/libfreedreno_ir3.a"),
             os.path.join(mesa_bld, "src/freedreno/isa/libir3encode.a"),
@@ -123,9 +118,32 @@ def main():
             os.path.join(mesa_bld, "src/util/blake3/libblake3.a"),
             "-Wl,--end-group",
             "-lpthread", "-lm", "-ldl", "-lz",
-            "-o", ir3_bin,
         ]
-        subprocess.check_call(cmd)
+        lib_srcs = [
+            "mtlb_parser.cpp",
+            "bitcode_reader.cpp",
+            "air_metadata.cpp",
+            "air_to_nir.cpp",
+            "ir3_pipeline.cpp",
+            "air_to_nir_cabi.cpp",
+            "air_cache.cpp",
+        ]
+        lib_objs = {}
+        def compile_one_obj(fname):
+            src = os.path.join(AIR_DIR, "src", fname)
+            obj = os.path.join(obj_dir, fname + ".o")
+            subprocess.check_call(mesa_cxxflags + ["-c", src, "-o", obj])
+            return fname, obj
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(lib_srcs)) as ex:
+            for fname, obj in ex.map(compile_one_obj, lib_srcs):
+                lib_objs[fname] = obj
+        core_objs = [lib_objs[f] for f in lib_srcs[:6]]
+        cache_objs = [lib_objs[f] for f in lib_srcs]
+
+        ir3_bin = os.path.join(tmp, "test_air_to_ir3")
+        ir3_out = os.path.join(tmp, "ir3_out")
+        os.makedirs(ir3_out, exist_ok=True)
+        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_to_ir3.cpp")] + core_objs + mesa_libs + ["-o", ir3_bin])
 
         # Add real macOS 27.3 26C5035r corpus metallibs if available
         corpus_specs = []
@@ -277,52 +295,13 @@ def main():
         # 5. Atomic binary pipeline cache ASan/UBSan tests (key determinism, bit-exact round-trip, tamper/self-heal)
         cache_bin = os.path.join(tmp, "test_air_cache")
         cache_dir = os.path.join(tmp, "nm_cache")
-        cache_cmd = [
-            "g++", "-std=c++20", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
-            "-fsanitize=address,undefined",
-            "-DNM_AIR_HAS_MESA=1", "-DNDEBUG",
-            "-DUTIL_ARCH_LITTLE_ENDIAN=1", "-DUTIL_ARCH_BIG_ENDIAN=0",
-            "-DHAVE_PTHREAD=1", "-DHAVE_TIMESPEC_GET=1", "-DHAVE_STRUCT_TIMESPEC=1",
-            "-I", os.path.join(AIR_DIR, "include"),
-            "-I", os.path.join(AIR_DIR, "src"),
-            "-isystem", os.path.join(mesa_src, "include"),
-            "-isystem", os.path.join(mesa_src, "src"),
-            "-isystem", os.path.join(mesa_src, "src/compiler"),
-            "-isystem", os.path.join(mesa_src, "src/compiler/nir"),
-            "-isystem", os.path.join(mesa_src, "src/freedreno"),
-            "-isystem", os.path.join(mesa_src, "src/freedreno/common"),
-            "-isystem", os.path.join(mesa_src, "src/freedreno/ir3"),
-            "-isystem", os.path.join(mesa_bld, "src"),
-            "-isystem", os.path.join(mesa_bld, "src/compiler"),
-            "-isystem", os.path.join(mesa_bld, "src/compiler/nir"),
-            "-isystem", os.path.join(mesa_bld, "src/freedreno/ir3"),
-            "-isystem", os.path.join(mesa_bld, "src/freedreno/isa"),
-            os.path.join(AIR_DIR, "src", "mtlb_parser.cpp"),
-            os.path.join(AIR_DIR, "src", "bitcode_reader.cpp"),
-            os.path.join(AIR_DIR, "src", "air_metadata.cpp"),
-            os.path.join(AIR_DIR, "src", "air_to_nir.cpp"),
-            os.path.join(AIR_DIR, "src", "ir3_pipeline.cpp"),
-            os.path.join(AIR_DIR, "src", "air_to_nir_cabi.cpp"),
-            os.path.join(AIR_DIR, "src", "air_cache.cpp"),
-            os.path.join(AIR_DIR, "tests", "test_air_cache.cpp"),
-            "-Wl,--start-group",
-            os.path.join(mesa_bld, "src/freedreno/ir3/libfreedreno_ir3.a"),
-            os.path.join(mesa_bld, "src/freedreno/isa/libir3encode.a"),
-            os.path.join(mesa_bld, "src/freedreno/isa/libir3decode.a"),
-            os.path.join(mesa_bld, "src/freedreno/common/libfreedreno_common.a"),
-            os.path.join(mesa_bld, "src/compiler/nir/libnir.a"),
-            os.path.join(mesa_bld, "src/compiler/isaspec/libisaspec.a"),
-            os.path.join(mesa_bld, "src/compiler/libcompiler.a"),
-            os.path.join(mesa_bld, "src/util/libmesa_util.a"),
-            os.path.join(mesa_bld, "src/c11/impl/libmesa_util_c11.a"),
-            os.path.join(mesa_bld, "src/util/libmesa_util_simd.a"),
-            os.path.join(mesa_bld, "src/util/blake3/libblake3.a"),
-            "-Wl,--end-group",
-            "-lpthread", "-lm", "-ldl", "-lz",
-            "-o", cache_bin,
-        ]
-        subprocess.check_call(cache_cmd)
+        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_cache.cpp")] + cache_objs + mesa_libs + ["-o", cache_bin])
         subprocess.check_call([cache_bin, args.boundary_metallib, args.suite_metallib, cache_dir])
+
+        # 6. Targeted Pass B1+B2 (v6) synthetic AIR IR unit tests (ASan/UBSan + nir_validate + live IR3)
+        v6_unit_bin = os.path.join(tmp, "test_air_v6_unit")
+        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_v6_unit.cpp")] + core_objs + mesa_libs + ["-o", v6_unit_bin])
+        subprocess.check_call([v6_unit_bin])
 
     print("\nALL AIR -> NIR -> ADRENO 740 IR3 TESTS PASSED!")
     return 0

@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(2) /* v2: SHA-256 authenticates header[0..96) || payload */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(3) /* v3: SHA-256 auth + VS driver-param & clip-distance reflection fields */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 

@@ -54,7 +54,12 @@ bool compare_shaders_exact(const NmAirCompiledShader &a, const NmAirCompiledShad
         ra.num_sampler_prefetch != rb.num_sampler_prefetch ||
         ra.prefetch_bary_type != rb.prefetch_bary_type ||
         ra.prefetch_end_of_quad != rb.prefetch_end_of_quad ||
-        ra.imm_const_offset_vec4 != rb.imm_const_offset_vec4) {
+        ra.imm_const_offset_vec4 != rb.imm_const_offset_vec4 ||
+        ra.vs_driver_param_offset_vec4 != rb.vs_driver_param_offset_vec4 ||
+        ra.vs_driver_param_dwords != rb.vs_driver_param_dwords ||
+        ra.vs_clip_dist0_regid != rb.vs_clip_dist0_regid ||
+        ra.vs_clip_dist1_regid != rb.vs_clip_dist1_regid ||
+        ra.vs_clip_mask != rb.vs_clip_mask) {
         std::fprintf(stderr, "[FAIL] %s: reflection scalar mismatch!\n", tag);
         return false;
     }
@@ -224,7 +229,67 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "FAIL: P1 #6 fc.size==0 uchar4 data[3] 4 vs 5 collided on cache key!\n");
             return 1;
         }
-        std::printf("[PASS] P1 #6 fc.size==0 cache key derivation (bool0!=bool1==explicit1, uchar4[3] distinct)\n");
+        // B2-P0.3: fc.size==0 with non-zero trailing byte data[1] MUST NOT collide with fc.size==1!
+        NmAirFuncConstValue z_bool_trail = z_bool1;
+        z_bool_trail.data[1] = 0x7Fu;
+        NmAirFuncConstValue e_bool_trail = e_bool1;
+        e_bool_trail.data[1] = 0x7Fu;
+        NmAirCompileRequest rzt = r1, ret = r1;
+        rzt.func_constants = &z_bool_trail; rzt.func_constant_count = 1;
+        ret.func_constants = &e_bool_trail; ret.func_constant_count = 1;
+        NmAirCacheKey kzt{}, ket{};
+        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rzt, &kzt) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &ret, &ket) != NM_AIR_OK ||
+            std::strcmp(kzt.hex, kz1.hex) == 0 ||
+            std::strcmp(kzt.hex, ket.hex) == 0 ||
+            std::strcmp(ket.hex, ke1.hex) != 0) {
+            std::fprintf(stderr, "FAIL: B2-P0.3 fc.size==0 trailing byte isolation failed!\n");
+            return 1;
+        }
+
+        // B2-P0.3: IR3_SHADER_DEBUG env MUST change cache key!
+        NmAirCacheKey k_dbg{};
+        ::setenv("IR3_SHADER_DEBUG", "nouboopt", 1);
+        const NmAirStatus st_dbg = nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r1, &k_dbg);
+        ::unsetenv("IR3_SHADER_DEBUG");
+        if (st_dbg != NM_AIR_OK || std::strcmp(k_dbg.hex, k1.hex) == 0) {
+            std::fprintf(stderr, "FAIL: B2-P0.3 IR3_SHADER_DEBUG did not change cache key!\n");
+            return 1;
+        }
+
+        // B2-P0.3: Linked function alias canonicalization (`foo.MTL_VISIBLE_FN_REF` == `foo`, last-wins)!
+        NmAirLinkedFunction lf_a{}, lf_b{}, lf_dup[2]{};
+        lf_a.symbol_name = "custom_fn.MTL_VISIBLE_FN_REF";
+        lf_a.metallib_bytes = bnd.data(); lf_a.metallib_size = bnd.size();
+        lf_a.entry_name = "tri_vs";
+        lf_b = lf_a;
+        lf_b.symbol_name = "custom_fn";
+        lf_dup[0] = lf_a;
+        lf_dup[0].entry_name = "solid_fs";
+        lf_dup[1] = lf_b;
+        NmAirCompileRequest rl_a = r1, rl_b = r1, rl_dup = r1;
+        rl_a.linked_functions = &lf_a; rl_a.linked_function_count = 1;
+        rl_b.linked_functions = &lf_b; rl_b.linked_function_count = 1;
+        rl_dup.linked_functions = lf_dup; rl_dup.linked_function_count = 2;
+        NmAirCacheKey kla{}, klb{}, kld{};
+        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rl_a, &kla) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rl_b, &klb) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rl_dup, &kld) != NM_AIR_OK ||
+            std::strcmp(kla.hex, klb.hex) != 0 ||
+            std::strcmp(kla.hex, kld.hex) != 0) {
+            std::fprintf(stderr, "FAIL: B2-P0.3 linked function alias/last-wins canonicalization failed!\n");
+            return 1;
+        }
+
+        // Non-zero count + NULL pointer validation
+        NmAirCompileRequest r_null = r1;
+        r_null.func_constants = nullptr; r_null.func_constant_count = 1;
+        NmAirCacheKey knull{};
+        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r_null, &knull) != NM_AIR_ERR_INVALID_ARGUMENT) {
+            std::fprintf(stderr, "FAIL: null func_constants with count=1 not rejected!\n");
+            return 1;
+        }
+        std::printf("[PASS] P1 #6 + B2-P0.3 cache key (fc.size==0 full window, IR3_SHADER_DEBUG, linked alias last-wins, null guards)\n");
     }
 
     // 2. Round-trip cached compile across VS (constubo), FS (prefetch), CS (FP16 mad.f16 + imm_words)
@@ -383,7 +448,43 @@ int main(int argc, char **argv) {
             return 1;
         }
         nm_air_shader_free(&healed);
-        std::printf("[PASS] Adversarial tamper suite (store_guards, flip_reserved0, swap_nin_nout, zero_bytes, trunc_hdr, trailing_byte, flip_payload) + atomic self-heal verified\n");
+        // 4i. Verify NM_AIR_FLAG_VERIFY_MTLB_SHA rejects tampered MTLB wrapper even when cache is WARM!
+        {
+            std::vector<uint8_t> tampered_bnd = bnd;
+            // Flip a byte inside the target function's MTLB bitcode wrapper (last 32 bytes of wrapper/blob)
+            if (tampered_bnd.size() > 64) {
+                // Find the SHA-256 tag ("HASH") for tri_vs or mutate a byte in its wrapper region:
+                // Even simpler: find "HASH" in header and flip 1 bit of the recorded SHA-256 digest!
+                bool flipped = false;
+                for (size_t off = 0; off + 38 < tampered_bnd.size(); ++off) {
+                    if (tampered_bnd[off] == 'H' && tampered_bnd[off + 1] == 'A' &&
+                        tampered_bnd[off + 2] == 'S' && tampered_bnd[off + 3] == 'H' &&
+                        tampered_bnd[off + 4] == 32 && tampered_bnd[off + 5] == 0) {
+                        tampered_bnd[off + 6] ^= 0x01u;
+                        flipped = true;
+                    }
+                }
+                if (!flipped) {
+                    std::fprintf(stderr, "FAIL: could not locate HASH tag in boundary.metallib for warm SHA test\n");
+                    return 1;
+                }
+                NmAirCompileRequest treq = req;
+                treq.metallib_bytes = tampered_bnd.data();
+                treq.metallib_size = tampered_bnd.size();
+                treq.flags |= NM_AIR_FLAG_VERIFY_MTLB_SHA;
+                NmAirCompiledShader tsh{};
+                int thit = -1;
+                const NmAirStatus tst = nm_air_compile_cached(comp, cache_dir.c_str(), &treq, &tsh, &thit);
+                if (tst != NM_AIR_ERR_INVALID_MTLB || thit != 0 || tsh.ir3_bytes != nullptr) {
+                    std::fprintf(stderr, "FAIL: warm cache bypassed NM_AIR_FLAG_VERIFY_MTLB_SHA tamper (st=%d hit=%d)!\n",
+                                 tst, thit);
+                    nm_air_shader_free(&tsh);
+                    return 1;
+                }
+                nm_air_shader_free(&tsh);
+            }
+        }
+        std::printf("[PASS] Adversarial tamper suite (store_guards, flip_reserved0, swap_nin_nout, zero_bytes, trunc_hdr, trailing_byte, flip_payload, warm_mtlb_sha_tamper) + atomic self-heal verified\n");
     }
 
     nm_air_compiler_destroy(comp);

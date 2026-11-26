@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -619,6 +620,14 @@ private:
         return nir_u2u32(&b_, v);
     }
 
+    nir_def *as_i32_sext(nir_def *v) {
+        if (!v) return nir_imm_int(&b_, 0);
+        if (v->bit_size == 32) return v;
+        if (v->bit_size == 1) return nir_b2i32(&b_, v);
+        if (v->bit_size < 32) return nir_i2i32(&b_, v);
+        return nir_u2u32(&b_, v);
+    }
+
     nir_def *resize_vec(nir_def *v, uint32_t target_comps) {
         if (!v || v->num_components == target_comps) return v;
         nir_def *lanes[16];
@@ -678,6 +687,16 @@ private:
                 explicit_frag_vars.insert(a.location_index);
             }
         }
+        auto alloc_frag_input_base = [&](uint32_t &out_base) -> bool {
+            while (explicit_frag_vars.count(next_frag_var)) ++next_frag_var;
+            if (next_frag_var >= 32u) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "fragment shader exceeds 32 varying input slots");
+            }
+            out_base = next_frag_var++;
+            b_.shader->num_inputs = std::max(b_.shader->num_inputs, out_base + 1u);
+            return true;
+        };
 
         for (const auto &arg : entry_.inputs) {
             if (arg.arg_index >= fn.arg_value_ids.size()) continue;
@@ -798,11 +817,15 @@ private:
                 case AirArgKind::PointCoord: {
                     // Adreno 740 / ir3 consumes [[point_coord]] via VARYING_SLOT_PNTC interpolated varying
                     // (wired by driver to VPC_VARYING_PS_REPL_MODE PS_REPL_S/PS_REPL_T).
+                    // MUST update b_.shader->num_inputs & skip explicit_frag_vars so ir3 never collides
+                    // VARYING_SLOT_PNTC with SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL in so->inputs[] (B1-P0.1 / #353)!
+                    uint32_t pbase = 0;
+                    if (!alloc_frag_input_base(pbase)) return false;
                     struct _nir_load_barycentric_pixel_indices bidx{};
                     bidx.interp_mode = INTERP_MODE_SMOOTH;
                     nir_def *bary = _nir_build_load_barycentric_pixel(&b_, 32, bidx);
                     struct _nir_load_interpolated_input_indices idx{};
-                    idx.base = static_cast<int>(next_frag_var++);
+                    idx.base = static_cast<int>(pbase);
                     idx.component = 0;
                     idx.dest_type = nir_type_float32;
                     idx.io_semantics.location = VARYING_SLOT_PNTC;
@@ -814,8 +837,10 @@ private:
                 case AirArgKind::LayerId: {
                     // Adreno 740 / ir3 consumes fragment [[render_target_array_index]] via VARYING_SLOT_LAYER
                     // flat varying input (matching Turnip tu_pipeline.cc), not nir_intrinsic_load_layer_id.
+                    uint32_t lbase = 0;
+                    if (!alloc_frag_input_base(lbase)) return false;
                     struct _nir_load_input_indices idx{};
-                    idx.base = static_cast<int>(next_frag_var++);
+                    idx.base = static_cast<int>(lbase);
                     idx.range = 1;
                     idx.dest_type = nir_type_uint32;
                     idx.io_semantics.location = VARYING_SLOT_LAYER;
@@ -824,8 +849,10 @@ private:
                     break;
                 }
                 case AirArgKind::ViewportIndex: {
+                    uint32_t vbase = 0;
+                    if (!alloc_frag_input_base(vbase)) return false;
                     struct _nir_load_input_indices idx{};
-                    idx.base = static_cast<int>(next_frag_var++);
+                    idx.base = static_cast<int>(vbase);
                     idx.range = 1;
                     idx.dest_type = nir_type_uint32;
                     idx.io_semantics.location = VARYING_SLOT_VIEWPORT;
@@ -839,6 +866,8 @@ private:
                 case AirArgKind::RenderTargetInput: {
                     // Programmable blending / framebuffer fetch [[color(N)]] input:
                     // sample current pixel from dedicated FB-fetch descriptor slot (192 + rt_index).
+                    // B1-P0.7: nir_texop_txf/txf_ms requires 4-component dest (nir_tex_instr_dest_size == 4),
+                    // then slice to `nc` via nir_channels!
                     uint32_t nc = 4, bs = 32;
                     bool fp = true;
                     get_vec_info(tid, nc, bs, fp);
@@ -847,10 +876,11 @@ private:
                     record_binding(NM_AIR_BIND_FRAMEBUFFER_FETCH, arg, fb_slot);
                     nir_def *fc = nir_load_frag_coord(&b_);
                     nir_def *px = nir_f2i32(&b_, nir_channels(&b_, fc, 0x3));
+                    const bool is_ms_fb = (arg.tex_dim == 6u || arg.sample_interp);
                     const unsigned nsrcs = opts_.bindless ? 3u : 2u;
                     nir_tex_instr *tex = nir_tex_instr_create(b_.shader, nsrcs);
-                    tex->op = nir_texop_txf;
-                    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+                    tex->op = is_ms_fb ? nir_texop_txf_ms : nir_texop_txf;
+                    tex->sampler_dim = is_ms_fb ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
                     tex->coord_components = 2;
                     tex->dest_type = fp ? static_cast<nir_alu_type>(nir_type_float | bs)
                                         : static_cast<nir_alu_type>(nir_type_uint | bs);
@@ -861,10 +891,14 @@ private:
                         tex->texture_index = fb_slot;
                     }
                     tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, px);
-                    tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
-                    nir_def_init(&tex->instr, &tex->def, nc, bs);
+                    if (is_ms_fb) {
+                        tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_ms_index, nir_load_sample_id(&b_));
+                    } else {
+                        tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
+                    }
+                    nir_def_init(&tex->instr, &tex->def, 4, bs);
                     nir_builder_instr_insert(&b_, &tex->instr);
-                    av.ssa = &tex->def;
+                    av.ssa = (nc < 4u) ? nir_channels(&b_, &tex->def, (1u << nc) - 1u) : &tex->def;
                     break;
                 }
                 case AirArgKind::ThreadPosInGrid: {
@@ -957,12 +991,7 @@ private:
                         }
                         loc = arg.location_index;
                     } else {
-                        while (explicit_frag_vars.count(next_frag_var)) ++next_frag_var;
-                        if (next_frag_var >= 32u) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                                        "fragment shader exceeds 32 varying input slots");
-                        }
-                        loc = next_frag_var++;
+                        if (!alloc_frag_input_base(loc)) return false;
                     }
                     if (arg.unused) {
                         av = make_zero_val(tid);
@@ -979,7 +1008,7 @@ private:
                     const uint32_t vslot = VARYING_SLOT_VAR0 + loc;
                     meta_.input_interp_by_slot[vslot] =
                         (imode == INTERP_MODE_FLAT) ? 1u : ((imode == INTERP_MODE_NOPERSPECTIVE) ? 2u : 0u);
-                    if (starts_with(arg.stage_io_tag, "user(")) {
+                    if (starts_with(arg.stage_io_tag, "user(") || starts_with(arg.stage_io_tag, "generated(")) {
                         meta_.input_name_by_slot[vslot] = arg.stage_io_tag;
                     }
                     if (imode == INTERP_MODE_FLAT) {
@@ -1442,7 +1471,7 @@ private:
 
         for (size_t i = 0; i < idx_val_ids.size(); ++i) {
             AirVal iv = get_val(fn, vals, idx_val_ids[i]);
-            nir_def *idx32 = as_u32(iv.ssa);
+            nir_def *idx32 = as_i32_sext(iv.ssa);
             if (i == 0) {
                 const uint32_t stride = cur_mod_->type_size_bytes(cur_tid);
                 if (stride > 0) {
@@ -2133,7 +2162,14 @@ private:
             }
             if (scls == "f") {
                 if (sat) {
-                    const double maxv = static_cast<double>((dbs >= 32) ? 0xFFFFFFFFull : ((1ull << dbs) - 1ull));
+                    // Use exact representable max for u64 in f32 (0x1.fffffep+63) / f16 (65504.0),
+                    // u32 (0xFFFFFFFF), and narrower integer widths.
+                    double maxv = 0.0;
+                    if (dbs >= 64) {
+                        maxv = (x->bit_size == 16) ? 65504.0 : 18446742974197923840.0;
+                    } else {
+                        maxv = static_cast<double>((1ull << dbs) - 1ull);
+                    }
                     x = nir_fclamp(&b_, x, nir_imm_floatN_t(&b_, 0.0, x->bit_size),
                                    nir_imm_floatN_t(&b_, maxv, x->bit_size));
                 }
@@ -2148,8 +2184,10 @@ private:
                     if (dbs < x->bit_size) {
                         x = nir_imin(&b_, x, nir_imm_intN_t(&b_, (1ull << dbs) - 1ull, x->bit_size));
                     }
+                    return nir_u2uN(&b_, x, dbs);
                 }
-                return nir_u2uN(&b_, x, dbs);
+                // Non-saturating signed-to-unsigned conversion sign-extends narrow signed inputs (s8(-1) -> u32(0xFFFFFFFF)).
+                return nir_i2iN(&b_, x, dbs);
             }
             if (scls == "u") {
                 if (sat && dbs < x->bit_size) {
@@ -2245,10 +2283,15 @@ private:
             return true;
         }
         if (force_local || ptr.kind == PtrKind::ThreadgroupBuffer) {
+            // B1-P0.2: Mesa ir3 emit_intrinsic_atomic_shared() ignores nir_intrinsic_base(intr)
+            // and only reads src[0] -> fold shared_base + off into src[0] and set idx.base = 0!
+            nir_def *sh_off = (ptr.shared_base != 0u)
+                                  ? nir_iadd_imm(&b_, off, static_cast<int>(ptr.shared_base))
+                                  : off;
             struct _nir_shared_atomic_indices idx{};
-            idx.base = static_cast<int>(ptr.shared_base);
+            idx.base = 0;
             idx.atomic_op = aop;
-            out_def = _nir_build_shared_atomic(&b_, val->bit_size, off, val, idx);
+            out_def = _nir_build_shared_atomic(&b_, val->bit_size, sh_off, val, idx);
             return true;
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
@@ -2298,10 +2341,14 @@ private:
             return true;
         }
         if (force_local || ptr.kind == PtrKind::ThreadgroupBuffer) {
+            // B1-P0.2: fold shared_base + off into src[0] and set idx.base = 0!
+            nir_def *sh_off = (ptr.shared_base != 0u)
+                                  ? nir_iadd_imm(&b_, off, static_cast<int>(ptr.shared_base))
+                                  : off;
             struct _nir_shared_atomic_swap_indices idx{};
-            idx.base = static_cast<int>(ptr.shared_base);
+            idx.base = 0;
             idx.atomic_op = nir_atomic_op_cmpxchg;
-            out_def = _nir_build_shared_atomic_swap(&b_, cmp->bit_size, off, cmp, nw, idx);
+            out_def = _nir_build_shared_atomic_swap(&b_, cmp->bit_size, sh_off, cmp, nw, idx);
             return true;
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
@@ -2417,6 +2464,75 @@ private:
             return true;
         };
 
+        // B1-P0.4: If texture pointer carries a dynamic null condition (e.g. 3-way PHI (T0, T1, null)),
+        // guard the entire texture operation BEFORE dispatching into Selected leaves so null never samples T0!
+        if (args[0].ptr.null_tex_cond) {
+            nir_def *ncond = args[0].ptr.null_tex_cond;
+            bool const_null = false;
+            const bool is_void_op = starts_with(name, "air.write_texture_");
+            const bool is_sparse = (!is_void_op && inst.type_id < cur_mod_->types.size() &&
+                                    cur_mod_->types[inst.type_id].kind == TypeKind::Struct &&
+                                    cur_mod_->types[inst.type_id].fields.size() >= 2);
+            if (eval_const_bool(ncond, const_null)) {
+                if (const_null) {
+                    out = make_zero_val(inst.type_id);
+                    return true;
+                }
+                std::vector<AirVal> next_args = args;
+                next_args[0].ptr.null_tex_cond = nullptr;
+                next_args[0].ptr.is_null_tex = false;
+                return lower_texture_call(name, inst, next_args, out);
+            }
+            nir_variable *res_var0 = nullptr;
+            nir_variable *res_var1 = nullptr;
+            if (!is_void_op) {
+                if (is_sparse) {
+                    const uint32_t f0 = cur_mod_->types[inst.type_id].fields[0];
+                    const uint32_t f1 = cur_mod_->types[inst.type_id].fields[1];
+                    res_var0 = create_temp_var(glsl_type_for(f0), "ntex0");
+                    res_var1 = create_temp_var(glsl_type_for(f1), "ntex1");
+                    AirVal z0 = make_zero_val(f0);
+                    AirVal z1 = make_zero_val(f1);
+                    if (z0.ssa) nir_store_var(&b_, res_var0, z0.ssa, (1u << z0.ssa->num_components) - 1u);
+                    if (z1.ssa) nir_store_var(&b_, res_var1, z1.ssa, (1u << z1.ssa->num_components) - 1u);
+                } else {
+                    res_var0 = create_temp_var(glsl_type_for(inst.type_id), "ntex");
+                    AirVal z0 = make_zero_val(inst.type_id);
+                    if (z0.ssa) nir_store_var(&b_, res_var0, z0.ssa, (1u << z0.ssa->num_components) - 1u);
+                }
+            }
+            std::vector<AirVal> next_args = args;
+            next_args[0].ptr.null_tex_cond = nullptr;
+            next_args[0].ptr.is_null_tex = false;
+            ++dynamic_cf_depth_;
+            nir_if *nif = nir_push_if(&b_, nir_inot(&b_, ncond));
+            AirVal nv;
+            const bool ok = lower_texture_call(name, inst, next_args, nv);
+            if (ok && !is_void_op) {
+                if (is_sparse && nv.is_agg && nv.agg.size() >= 2) {
+                    if (nv.agg[0].ssa) nir_store_var(&b_, res_var0, nv.agg[0].ssa, (1u << nv.agg[0].ssa->num_components) - 1u);
+                    if (nv.agg[1].ssa) nir_store_var(&b_, res_var1, nv.agg[1].ssa, (1u << nv.agg[1].ssa->num_components) - 1u);
+                } else if (res_var0 && nv.ssa) {
+                    nir_store_var(&b_, res_var0, nv.ssa, (1u << nv.ssa->num_components) - 1u);
+                }
+            }
+            nir_pop_if(&b_, nif);
+            --dynamic_cf_depth_;
+            if (!ok) return false;
+            out.type_id = inst.type_id;
+            if (!is_void_op) {
+                if (is_sparse) {
+                    out.is_agg = true;
+                    AirVal cval; cval.type_id = cur_mod_->types[inst.type_id].fields[0]; cval.ssa = nir_load_var(&b_, res_var0);
+                    AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_load_var(&b_, res_var1);
+                    out.agg = {cval, rval};
+                } else {
+                    out.ssa = nir_load_var(&b_, res_var0);
+                }
+            }
+            return true;
+        }
+
         bool handled_sel = false;
         if (!dispatch_selected_arg(0u, handled_sel)) return false;
         if (handled_sel) return true;
@@ -2455,26 +2571,35 @@ private:
             if (args.size() < 3 || !args[1].ssa || !args[2].ssa) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed write args");
             }
-            // Metal write_texture args: (tex, coord[, array_idx], color[, lod])
+            // Metal write_texture args:
+            //   non-MS: (tex, coord[, array_idx], color[, lod])
+            //   2d_ms : (tex, coord[, array_idx], color, sample_idx)
+            const bool is_ms_write = (dim == GLSL_SAMPLER_DIM_MS) || contains(name, "2d_ms");
             nir_def *coord = args[1].ssa;
             nir_def *color = nullptr;
             nir_def *lod = nir_imm_int(&b_, 0);
+            nir_def *sample_idx = nir_imm_int(&b_, 0);
             if (is_array && args.size() >= 4 && args[2].ssa && args[3].ssa) {
                 nir_def *lanes[4];
                 for (uint32_t i = 0; i < ccomps - 1; ++i) lanes[i] = as_u32(nir_channel(&b_, coord, i));
                 lanes[ccomps - 1] = as_u32(args[2].ssa);
                 coord = nir_vec(&b_, lanes, ccomps);
                 color = args[3].ssa;
-                if (args.size() >= 5 && args[4].ssa) lod = as_u32(args[4].ssa);
+                if (args.size() >= 5 && args[4].ssa) {
+                    if (is_ms_write) sample_idx = as_u32(args[4].ssa);
+                    else lod = as_u32(args[4].ssa);
+                }
             } else {
                 coord = resize_vec(as_u32(coord), 4);
                 color = args[2].ssa;
-                if (args.size() >= 4 && args[3].ssa) lod = as_u32(args[3].ssa);
+                if (args.size() >= 4 && args[3].ssa) {
+                    if (is_ms_write) sample_idx = as_u32(args[3].ssa);
+                    else lod = as_u32(args[3].ssa);
+                }
             }
             if (coord->num_components < 4) coord = resize_vec(coord, 4);
             if (color->num_components < 4) color = resize_vec(color, 4);
 
-            nir_def *sample_idx = nir_imm_int(&b_, 0);
             if (opts_.bindless) {
                 nir_def *h = make_bindless_handle(stage_desc_set(), tex_ptr.desc_slot);
                 struct _nir_bindless_image_store_indices idx{};
@@ -2950,11 +3075,13 @@ private:
             return true;
         }
         if (starts_with(name, "air.is_null_texture_")) {
+            // B1-P0.4: Check null_tex_cond BEFORE recursing into Selected leaves so 3-way texture
+            // PHIs (T0, T1, null) properly report true when null!
             auto eval_tex_is_null = [&](auto &self, const PointerRef &tp) -> nir_def * {
+                if (tp.null_tex_cond) return tp.null_tex_cond;
                 if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
                     return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
                 }
-                if (tp.null_tex_cond) return tp.null_tex_cond;
                 return nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid);
             };
             if (!args.empty() && args[0].is_ptr) {
@@ -3112,14 +3239,16 @@ private:
                 const bool is_fp = contains(name, ".f32") || contains(name, ".f16");
                 const bool is_s = contains(name, ".s.");
                 nir_def *val = args[1].ssa;
-                std::string op_str = "add";
-                if (contains(name, ".sub.")) { op_str = "add"; val = is_fp ? nir_fneg(&b_, val) : nir_ineg(&b_, val); }
+                std::string op_str;
+                if (contains(name, ".add.")) op_str = "add";
+                else if (contains(name, ".sub.")) { op_str = "add"; val = is_fp ? nir_fneg(&b_, val) : nir_ineg(&b_, val); }
                 else if (contains(name, ".xchg.") || contains(name, ".exchange.")) op_str = "xchg";
                 else if (contains(name, ".and.")) op_str = "and";
                 else if (contains(name, ".or."))  op_str = "or";
                 else if (contains(name, ".xor.")) op_str = "xor";
                 else if (contains(name, ".min.")) op_str = "min";
                 else if (contains(name, ".max.")) op_str = "max";
+                else return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported atomic intrinsic: " + name);
                 const nir_atomic_op aop = map_atomic_op(op_str, is_s, is_fp);
                 nir_def *old = nullptr;
                 if (!lower_atomic_rmw(ptr, aop, val, is_local, old)) return false;
@@ -3159,12 +3288,26 @@ private:
             out.ssa = nir_fabs(&b_, a0());
             return true;
         }
-        if ((starts_with(op, "air.fmax.") || starts_with(op, "llvm.maxnum.") || starts_with(op, "llvm.maximum.")) && a0() && a1()) {
+        if ((starts_with(op, "air.fmax.") || starts_with(op, "llvm.maxnum.")) && a0() && a1()) {
             out.ssa = nir_fmax(&b_, a0(), a1());
             return true;
         }
-        if ((starts_with(op, "air.fmin.") || starts_with(op, "llvm.minnum.") || starts_with(op, "llvm.minimum.")) && a0() && a1()) {
+        if ((starts_with(op, "air.fmin.") || starts_with(op, "llvm.minnum.")) && a0() && a1()) {
             out.ssa = nir_fmin(&b_, a0(), a1());
+            return true;
+        }
+        if (starts_with(op, "llvm.maximum.") && a0() && a1()) {
+            nir_def *x = a0(), *y = a1();
+            nir_def *x_nan = nir_fneu(&b_, x, x);
+            nir_def *y_nan = nir_fneu(&b_, y, y);
+            out.ssa = nir_bcsel(&b_, x_nan, x, nir_bcsel(&b_, y_nan, y, nir_fmax(&b_, x, y)));
+            return true;
+        }
+        if (starts_with(op, "llvm.minimum.") && a0() && a1()) {
+            nir_def *x = a0(), *y = a1();
+            nir_def *x_nan = nir_fneu(&b_, x, x);
+            nir_def *y_nan = nir_fneu(&b_, y, y);
+            out.ssa = nir_bcsel(&b_, x_nan, x, nir_bcsel(&b_, y_nan, y, nir_fmin(&b_, x, y)));
             return true;
         }
         if (starts_with(op, "air.fmax3.") && a0() && a1() && a2()) {
@@ -3287,9 +3430,21 @@ private:
             out.ssa = nir_fmul_imm(&b_, nir_flog2(&b_, a0()), 0.3010299956639812);
             return true;
         }
-        if ((starts_with(op, "air.powr.") || starts_with(op, "air.pow.") || starts_with(op, "llvm.pow.")) && a0() && a1()) {
-            nir_def *base = starts_with(op, "air.powr.") ? a0() : nir_fabs(&b_, a0());
-            out.ssa = nir_fexp2(&b_, nir_fmul(&b_, a1(), nir_flog2(&b_, base)));
+        if (starts_with(op, "air.powr.") && a0() && a1()) {
+            out.ssa = nir_fexp2(&b_, nir_fmul(&b_, a1(), nir_flog2(&b_, a0())));
+            return true;
+        }
+        if ((starts_with(op, "air.pow.") || starts_with(op, "llvm.pow.")) && a0() && a1()) {
+            nir_def *x = a0(), *y = a1();
+            const uint32_t bs = x->bit_size;
+            nir_def *mag = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, nir_fabs(&b_, x))));
+            nir_def *is_neg = nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs));
+            nir_def *is_int = nir_feq(&b_, y, nir_ftrunc(&b_, y));
+            nir_def *half_y = nir_fmul(&b_, y, nir_imm_floatN_t(&b_, 0.5, bs));
+            nir_def *is_odd = nir_fneu(&b_, half_y, nir_ftrunc(&b_, half_y));
+            nir_def *nan_v = nir_imm_floatN_t(&b_, std::numeric_limits<double>::quiet_NaN(), bs);
+            nir_def *neg_res = nir_bcsel(&b_, is_int, nir_bcsel(&b_, is_odd, nir_fneg(&b_, mag), mag), nan_v);
+            out.ssa = nir_bcsel(&b_, is_neg, neg_res, mag);
             return true;
         }
         if (starts_with(op, "air.fmod.") && a0() && a1()) {
@@ -3826,8 +3981,19 @@ private:
             }
         }
         std::vector<nir_def *> clip_dists;
+        std::vector<nir_def *> psize_vals;
+        uint32_t psize_tid = 0;
 
         auto emit_one = [&](const AirOutputMeta &om, const AirVal &val) -> bool {
+            if (entry_.stage == AirStage::Vertex && om.kind == AirOutputKind::PointSize) {
+                if (val.ssa) {
+                    nir_def *ps = (val.ssa->bit_size == 16) ? nir_f2f32(&b_, val.ssa) : val.ssa;
+                    if (ps->num_components > 1) ps = nir_channel(&b_, ps, 0);
+                    psize_vals.push_back(ps);
+                    psize_tid = val.type_id;
+                }
+                return true;
+            }
             if (entry_.stage == AirStage::Vertex && om.kind == AirOutputKind::ClipDistance) {
                 auto append_clip = [&](nir_def *cd) {
                     if (!cd) return;
@@ -3881,7 +4047,7 @@ private:
                         vloc = next_vvar++;
                     }
                     idx.io_semantics.location = VARYING_SLOT_VAR0 + vloc;
-                    if (starts_with(om.stage_io_tag, "user(")) {
+                    if (starts_with(om.stage_io_tag, "user(") || starts_with(om.stage_io_tag, "generated(")) {
                         meta_.output_name_by_slot[idx.io_semantics.location] = om.stage_io_tag;
                     }
                 }
@@ -3927,6 +4093,27 @@ private:
             }
         } else if (!entry_.outputs.empty()) {
             if (!emit_one(entry_.outputs[0], ret_val)) return false;
+        }
+
+        if (entry_.stage == AirStage::Vertex && !psize_vals.empty()) {
+            // Coalesce multiple [[point_size]] struct fields (e.g., QuartzCore point_size_per +
+            // point_size_lin) into a single VARYING_SLOT_PSIZ output!
+            nir_def *ps = psize_vals[0];
+            for (size_t pi = 1; pi < psize_vals.size(); ++pi) {
+                nir_def *cand = psize_vals[pi];
+                ps = nir_bcsel(&b_, nir_flt(&b_, nir_imm_float(&b_, 0.0f), ps), ps, cand);
+            }
+            struct _nir_store_output_indices idx{};
+            idx.base = static_cast<int>(next_vout++);
+            idx.range = 1;
+            idx.write_mask = 0x1u;
+            idx.component = 0;
+            idx.src_type = psize_tid ? nir_alu_type_for(psize_tid) : nir_type_float32;
+            idx.io_semantics.location = VARYING_SLOT_PSIZ;
+            idx.io_semantics.num_slots = 1;
+            meta_.output_compmask_by_slot[VARYING_SLOT_PSIZ] = 0x1u;
+            _nir_build_store_output(&b_, ps, nir_imm_int(&b_, 0), idx);
+            b_.shader->num_outputs = std::max(b_.shader->num_outputs, static_cast<unsigned>(idx.base + 1));
         }
 
         if (entry_.stage == AirStage::Vertex && !clip_dists.empty()) {
@@ -4019,12 +4206,14 @@ private:
                 AirVal lv = get_val(fn, vals, inst.operands[0]);
                 AirVal rv = get_val(fn, vals, inst.operands[1]);
                 if (lv.is_ptr && rv.is_ptr) {
+                    // B1-P0.4: Check null_tex_cond FIRST before recursing into Selected leaves!
                     auto ptr_is_null = [&](auto &self, const PointerRef &p) -> nir_def * {
+                        if (p.null_tex_cond) return p.null_tex_cond;
                         switch (p.kind) {
                             case PtrKind::Invalid:
                                 return nir_imm_true(&b_);
                             case PtrKind::Texture:
-                                return p.null_tex_cond ? p.null_tex_cond : nir_imm_bool(&b_, p.is_null_tex);
+                                return nir_imm_bool(&b_, p.is_null_tex);
                             case PtrKind::LocalAlloca:
                             case PtrKind::ConstGlobalData:
                             case PtrKind::FuncConstGlobal:
@@ -4043,52 +4232,77 @@ private:
                                 return nullptr;
                         }
                     };
-                    auto same_ptr_base = [](const PointerRef &a, const PointerRef &b) -> bool {
-                        if (a.kind != b.kind || a.kind == PtrKind::Invalid || a.kind == PtrKind::Selected) return false;
-                        switch (a.kind) {
-                            case PtrKind::LocalAlloca:
-                                return a.local_var != nullptr && a.local_var == b.local_var;
-                            case PtrKind::ThreadgroupBuffer:
-                                return a.shared_base == b.shared_base && a.metal_index == b.metal_index;
-                            case PtrKind::FuncConstGlobal:
-                                return a.fc_index == b.fc_index;
-                            case PtrKind::FunctionRef:
-                                return a.fn_ref == b.fn_ref && a.fn_ref_mod == b.fn_ref_mod;
-                            default:
-                                return a.metal_index == b.metal_index && a.desc_slot == b.desc_slot;
-                        }
-                    };
                     if (inst.opcode == 32 || inst.opcode == 33) {
                         const bool is_ne = (inst.opcode == 33);
-                        if (lv.ptr.kind == PtrKind::Invalid && rv.ptr.kind == PtrKind::Invalid) {
-                            res.ssa = nir_imm_bool(&b_, !is_ne);
-                            vals[inst.value_id] = std::move(res);
-                            return true;
-                        }
-                        if (lv.ptr.kind == PtrKind::Invalid || rv.ptr.kind == PtrKind::Invalid) {
-                            const PointerRef &other = (lv.ptr.kind == PtrKind::Invalid) ? rv.ptr : lv.ptr;
-                            if (nir_def *ncond = ptr_is_null(ptr_is_null, other)) {
-                                res.ssa = is_ne ? nir_inot(&b_, ncond) : ncond;
-                                vals[inst.value_id] = std::move(res);
-                                return true;
+                        auto cmp_ptrs_eq = [&](auto &self, const PointerRef &a, const PointerRef &b) -> nir_def * {
+                            if (a.kind == PtrKind::Invalid && b.kind == PtrKind::Invalid) {
+                                return nir_imm_true(&b_);
                             }
-                        }
-                        // Distinct local allocas / constant globals never alias
-                        if ((lv.ptr.kind == PtrKind::LocalAlloca && rv.ptr.kind == PtrKind::LocalAlloca &&
-                             lv.ptr.local_var && rv.ptr.local_var && lv.ptr.local_var != rv.ptr.local_var) ||
-                            (lv.ptr.kind == PtrKind::ConstGlobalData && rv.ptr.kind == PtrKind::ConstGlobalData &&
-                             lv.ptr.metal_index != rv.ptr.metal_index)) {
-                            res.ssa = nir_imm_bool(&b_, is_ne);
+                            if (a.kind == PtrKind::Invalid) return ptr_is_null(ptr_is_null, b);
+                            if (b.kind == PtrKind::Invalid) return ptr_is_null(ptr_is_null, a);
+                            if (a.kind == PtrKind::Selected && a.sel_cond && a.sel_true && a.sel_false) {
+                                PointerRef at = *a.sel_true, af = *a.sel_false;
+                                if (!at.byte_offset) at.byte_offset = a.byte_offset;
+                                if (!af.byte_offset) af.byte_offset = a.byte_offset;
+                                nir_def *te = self(self, at, b);
+                                nir_def *fe = self(self, af, b);
+                                if (!te || !fe) return nullptr;
+                                nir_def *sel = nir_bcsel(&b_, a.sel_cond, te, fe);
+                                if (a.null_tex_cond) {
+                                    nir_def *bn = ptr_is_null(ptr_is_null, b);
+                                    if (!bn) return nullptr;
+                                    sel = nir_bcsel(&b_, a.null_tex_cond, bn, sel);
+                                }
+                                return sel;
+                            }
+                            if (b.kind == PtrKind::Selected && b.sel_cond && b.sel_true && b.sel_false) {
+                                PointerRef bt = *b.sel_true, bf = *b.sel_false;
+                                if (!bt.byte_offset) bt.byte_offset = b.byte_offset;
+                                if (!bf.byte_offset) bf.byte_offset = b.byte_offset;
+                                nir_def *te = self(self, a, bt);
+                                nir_def *fe = self(self, a, bf);
+                                if (!te || !fe) return nullptr;
+                                nir_def *sel = nir_bcsel(&b_, b.sel_cond, te, fe);
+                                if (b.null_tex_cond) {
+                                    nir_def *an = ptr_is_null(ptr_is_null, a);
+                                    if (!an) return nullptr;
+                                    sel = nir_bcsel(&b_, b.null_tex_cond, an, sel);
+                                }
+                                return sel;
+                            }
+                            nir_def *base_eq = nullptr;
+                            if (ptr_same_storage_base(a, b)) {
+                                nir_def *lo = a.byte_offset ? a.byte_offset : nir_imm_int(&b_, 0);
+                                nir_def *ro = b.byte_offset ? b.byte_offset : nir_imm_int(&b_, 0);
+                                base_eq = nir_ieq(&b_, lo, ro);
+                            } else if ((a.kind == PtrKind::LocalAlloca && b.kind == PtrKind::LocalAlloca &&
+                                        a.local_var && b.local_var && a.local_var != b.local_var) ||
+                                       (a.kind == PtrKind::ConstGlobalData && b.kind == PtrKind::ConstGlobalData &&
+                                        a.metal_index != b.metal_index) ||
+                                       (a.kind == PtrKind::LocalAlloca && b.kind != PtrKind::LocalAlloca) ||
+                                       (b.kind == PtrKind::LocalAlloca && a.kind != PtrKind::LocalAlloca)) {
+                                base_eq = nir_imm_false(&b_);
+                            }
+                            if (!base_eq) return nullptr;
+                            if (a.null_tex_cond || b.null_tex_cond) {
+                                nir_def *an = a.null_tex_cond ? a.null_tex_cond : nir_imm_false(&b_);
+                                nir_def *bn = b.null_tex_cond ? b.null_tex_cond : nir_imm_false(&b_);
+                                nir_def *both_null = nir_iand(&b_, an, bn);
+                                nir_def *either_null = nir_ior(&b_, an, bn);
+                                return nir_bcsel(&b_, either_null, both_null, base_eq);
+                            }
+                            return base_eq;
+                        };
+                        if (nir_def *eq = cmp_ptrs_eq(cmp_ptrs_eq, lv.ptr, rv.ptr)) {
+                            res.ssa = is_ne ? nir_inot(&b_, eq) : eq;
                             vals[inst.value_id] = std::move(res);
                             return true;
                         }
                     }
-                    if (same_ptr_base(lv.ptr, rv.ptr) && inst.opcode >= 32 && inst.opcode <= 41) {
+                    if (ptr_same_storage_base(lv.ptr, rv.ptr) && inst.opcode >= 34 && inst.opcode <= 41) {
                         nir_def *lo = lv.ptr.byte_offset ? lv.ptr.byte_offset : nir_imm_int(&b_, 0);
                         nir_def *ro = rv.ptr.byte_offset ? rv.ptr.byte_offset : nir_imm_int(&b_, 0);
                         switch (inst.opcode) {
-                            case 32: res.ssa = nir_ieq(&b_, lo, ro); break;
-                            case 33: res.ssa = nir_ine(&b_, lo, ro); break;
                             case 34: res.ssa = nir_ult(&b_, ro, lo); break;
                             case 35: res.ssa = nir_uge(&b_, lo, ro); break;
                             case 36: res.ssa = nir_ult(&b_, lo, ro); break;
@@ -4116,7 +4330,7 @@ private:
                     case 6:  res.ssa = nir_iand(&b_, nir_fneu(&b_, a, c), nir_iand(&b_, nir_feq(&b_, a, a), nir_feq(&b_, c, c))); break;
                     case 7:  res.ssa = nir_iand(&b_, nir_feq(&b_, a, a), nir_feq(&b_, c, c)); break;
                     case 8:  res.ssa = nir_ior(&b_, nir_fneu(&b_, a, a), nir_fneu(&b_, c, c)); break;
-                    case 9:  res.ssa = nir_inot(&b_, nir_fneu(&b_, a, c)); break;
+                    case 9:  res.ssa = nir_ior(&b_, nir_feq(&b_, a, c), nir_ior(&b_, nir_fneu(&b_, a, a), nir_fneu(&b_, c, c))); break;
                     case 10: res.ssa = nir_inot(&b_, nir_fge(&b_, c, a)); break;
                     case 11: res.ssa = nir_inot(&b_, nir_flt(&b_, a, c)); break;
                     case 12: res.ssa = nir_inot(&b_, nir_fge(&b_, a, c)); break;
@@ -4143,76 +4357,91 @@ private:
                 AirVal tv = get_val(fn, vals, inst.operands[1]);
                 AirVal fv = get_val(fn, vals, inst.operands[2]);
                 if (!cv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Select missing cond");
-                if (tv.is_ptr && fv.is_ptr) {
+                auto select_air_val = [&](auto &self, nir_def *cond, const AirVal &tval,
+                                          const AirVal &fval, AirVal &out_v) -> bool {
+                    out_v = AirVal{};
+                    out_v.type_id = tval.type_id ? tval.type_id : fval.type_id;
                     bool bval = false;
-                    if (eval_const_bool(cv.ssa, bval)) {
-                        res = bval ? tv : fv;
-                        vals[inst.value_id] = std::move(res);
+                    if (eval_const_bool(cond, bval)) {
+                        out_v = bval ? tval : fval;
                         return true;
                     }
-                    if (tv.ptr.kind == PtrKind::Texture && fv.ptr.kind == PtrKind::Texture &&
-                        (tv.ptr.is_null_tex || fv.ptr.is_null_tex)) {
-                        res = tv.ptr.is_null_tex ? fv : tv;
-                        nir_def *tn = tv.ptr.null_tex_cond ? tv.ptr.null_tex_cond : nir_imm_bool(&b_, tv.ptr.is_null_tex);
-                        nir_def *fn_c = fv.ptr.null_tex_cond ? fv.ptr.null_tex_cond : nir_imm_bool(&b_, fv.ptr.is_null_tex);
-                        res.ptr.is_null_tex = tv.ptr.is_null_tex && fv.ptr.is_null_tex;
-                        res.ptr.null_tex_cond = nir_bcsel(&b_, cv.ssa, tn, fn_c);
-                        vals[inst.value_id] = std::move(res);
-                        return true;
-                    }
-                    if (tv.ptr.kind == PtrKind::Invalid && fv.ptr.kind != PtrKind::Invalid) {
-                        res = fv;
-                        vals[inst.value_id] = std::move(res);
-                        return true;
-                    }
-                    if (fv.ptr.kind == PtrKind::Invalid && tv.ptr.kind != PtrKind::Invalid) {
-                        res = tv;
-                        vals[inst.value_id] = std::move(res);
-                        return true;
-                    }
-                    if (tv.ptr.kind == fv.ptr.kind && tv.ptr.metal_index == fv.ptr.metal_index &&
-                        tv.ptr.local_var == fv.ptr.local_var && tv.ptr.shared_base == fv.ptr.shared_base) {
-                        res = tv;
-                        nir_def *to = tv.ptr.byte_offset ? tv.ptr.byte_offset : nir_imm_int(&b_, 0);
-                        nir_def *fo = fv.ptr.byte_offset ? fv.ptr.byte_offset : nir_imm_int(&b_, 0);
-                        res.ptr.byte_offset = nir_bcsel(&b_, cv.ssa, to, fo);
-                        vals[inst.value_id] = std::move(res);
-                        return true;
-                    }
-                    // Dynamic/symbolic select between two different storage bases (e.g. ConstGlobalData vs ConstantBuffer).
-                    // Loads/stores on PtrKind::Selected emit guarded nir_push_if(sel_cond) so inactive base is never touched!
-                    res.is_ptr = true;
-                    res.ptr.kind = PtrKind::Selected;
-                    res.ptr.pointee_tid = tv.ptr.pointee_tid;
-                    res.ptr.sel_cond = cv.ssa;
-                    auto tp_ptr = std::make_shared<PointerRef>(tv.ptr);
-                    auto fp_ptr = std::make_shared<PointerRef>(fv.ptr);
-                    nir_def *to = tp_ptr->byte_offset ? tp_ptr->byte_offset : nir_imm_int(&b_, 0);
-                    nir_def *fo = fp_ptr->byte_offset ? fp_ptr->byte_offset : nir_imm_int(&b_, 0);
-                    tp_ptr->byte_offset = nullptr;
-                    fp_ptr->byte_offset = nullptr;
-                    res.ptr.sel_true = std::move(tp_ptr);
-                    res.ptr.sel_false = std::move(fp_ptr);
-                    res.ptr.byte_offset = nir_bcsel(&b_, cv.ssa, to, fo);
-                    vals[inst.value_id] = std::move(res);
-                    return true;
-                }
-                if (tv.is_agg && fv.is_agg && tv.agg.size() == fv.agg.size()) {
-                    res.is_agg = true;
-                    res.agg.resize(tv.agg.size());
-                    for (size_t fi = 0; fi < tv.agg.size(); ++fi) {
-                        res.agg[fi].type_id = tv.agg[fi].type_id;
-                        if (tv.agg[fi].ssa && fv.agg[fi].ssa) {
-                            res.agg[fi].ssa = nir_bcsel(&b_, cv.ssa, tv.agg[fi].ssa, fv.agg[fi].ssa);
-                        } else {
-                            res.agg[fi] = tv.agg[fi];
+                    if (tval.is_ptr && fval.is_ptr) {
+                        if (tval.ptr.kind == PtrKind::Texture && fval.ptr.kind == PtrKind::Texture &&
+                            (tval.ptr.is_null_tex || fval.ptr.is_null_tex)) {
+                            out_v = tval.ptr.is_null_tex ? fval : tval;
+                            nir_def *tn = tval.ptr.null_tex_cond ? tval.ptr.null_tex_cond : nir_imm_bool(&b_, tval.ptr.is_null_tex);
+                            nir_def *fn_c = fval.ptr.null_tex_cond ? fval.ptr.null_tex_cond : nir_imm_bool(&b_, fval.ptr.is_null_tex);
+                            out_v.ptr.is_null_tex = tval.ptr.is_null_tex && fval.ptr.is_null_tex;
+                            out_v.ptr.null_tex_cond = nir_bcsel(&b_, cond, tn, fn_c);
+                            return true;
                         }
+                        if (tval.ptr.kind == PtrKind::Invalid && fval.ptr.kind == PtrKind::Invalid) {
+                            out_v = tval;
+                            return true;
+                        }
+                        // Preserve nullability for `c ? nullptr : &x` and `c ? &x : nullptr`!
+                        if (tval.ptr.kind == PtrKind::Invalid && fval.ptr.kind != PtrKind::Invalid) {
+                            out_v = fval;
+                            nir_def *fn_c = fval.ptr.null_tex_cond ? fval.ptr.null_tex_cond : nir_imm_bool(&b_, fval.ptr.is_null_tex);
+                            out_v.ptr.null_tex_cond = nir_bcsel(&b_, cond, nir_imm_true(&b_), fn_c);
+                            return true;
+                        }
+                        if (fval.ptr.kind == PtrKind::Invalid && tval.ptr.kind != PtrKind::Invalid) {
+                            out_v = tval;
+                            nir_def *tn = tval.ptr.null_tex_cond ? tval.ptr.null_tex_cond : nir_imm_bool(&b_, tval.ptr.is_null_tex);
+                            out_v.ptr.null_tex_cond = nir_bcsel(&b_, cond, tn, nir_imm_true(&b_));
+                            return true;
+                        }
+                        // B1-P0.3: Use ptr_same_storage_base() so distinct Selected trees or ArgBuf desc_slots NEVER collapse!
+                        if (ptr_same_storage_base(tval.ptr, fval.ptr)) {
+                            out_v = tval;
+                            nir_def *to = tval.ptr.byte_offset ? tval.ptr.byte_offset : nir_imm_int(&b_, 0);
+                            nir_def *fo = fval.ptr.byte_offset ? fval.ptr.byte_offset : nir_imm_int(&b_, 0);
+                            out_v.ptr.byte_offset = nir_bcsel(&b_, cond, to, fo);
+                            if (tval.ptr.null_tex_cond || fval.ptr.null_tex_cond) {
+                                nir_def *tn = tval.ptr.null_tex_cond ? tval.ptr.null_tex_cond : nir_imm_bool(&b_, tval.ptr.is_null_tex);
+                                nir_def *fn_c = fval.ptr.null_tex_cond ? fval.ptr.null_tex_cond : nir_imm_bool(&b_, fval.ptr.is_null_tex);
+                                out_v.ptr.null_tex_cond = nir_bcsel(&b_, cond, tn, fn_c);
+                            }
+                            return true;
+                        }
+                        // Dynamic/symbolic select between two different storage bases (e.g. ConstGlobalData vs ConstantBuffer).
+                        out_v.is_ptr = true;
+                        out_v.ptr.kind = PtrKind::Selected;
+                        out_v.ptr.pointee_tid = tval.ptr.pointee_tid;
+                        out_v.ptr.sel_cond = cond;
+                        auto tp_ptr = std::make_shared<PointerRef>(tval.ptr);
+                        auto fp_ptr = std::make_shared<PointerRef>(fval.ptr);
+                        nir_def *to = tp_ptr->byte_offset ? tp_ptr->byte_offset : nir_imm_int(&b_, 0);
+                        nir_def *fo = fp_ptr->byte_offset ? fp_ptr->byte_offset : nir_imm_int(&b_, 0);
+                        tp_ptr->byte_offset = nullptr;
+                        fp_ptr->byte_offset = nullptr;
+                        if (tp_ptr->null_tex_cond || fp_ptr->null_tex_cond || tp_ptr->is_null_tex || fp_ptr->is_null_tex) {
+                            nir_def *tn = tp_ptr->null_tex_cond ? tp_ptr->null_tex_cond : nir_imm_bool(&b_, tp_ptr->is_null_tex);
+                            nir_def *fn_c = fp_ptr->null_tex_cond ? fp_ptr->null_tex_cond : nir_imm_bool(&b_, fp_ptr->is_null_tex);
+                            out_v.ptr.null_tex_cond = nir_bcsel(&b_, cond, tn, fn_c);
+                            tp_ptr->null_tex_cond = nullptr;
+                            fp_ptr->null_tex_cond = nullptr;
+                        }
+                        out_v.ptr.sel_true = std::move(tp_ptr);
+                        out_v.ptr.sel_false = std::move(fp_ptr);
+                        out_v.ptr.byte_offset = nir_bcsel(&b_, cond, to, fo);
+                        return true;
                     }
-                    vals[inst.value_id] = std::move(res);
+                    if (tval.is_agg && fval.is_agg && tval.agg.size() == fval.agg.size()) {
+                        out_v.is_agg = true;
+                        out_v.agg.resize(tval.agg.size());
+                        for (size_t fi = 0; fi < tval.agg.size(); ++fi) {
+                            if (!self(self, cond, tval.agg[fi], fval.agg[fi], out_v.agg[fi])) return false;
+                        }
+                        return true;
+                    }
+                    if (!tval.ssa || !fval.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Select missing SSA operands");
+                    out_v.ssa = nir_bcsel(&b_, cond, tval.ssa, fval.ssa);
                     return true;
-                }
-                if (!tv.ssa || !fv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Select missing SSA operands");
-                res.ssa = nir_bcsel(&b_, cv.ssa, tv.ssa, fv.ssa);
+                };
+                if (!select_air_val(select_air_val, cv.ssa, tv, fv, res)) return false;
                 vals[inst.value_id] = std::move(res);
                 return true;
             }
@@ -4571,9 +4800,54 @@ private:
                     if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
                     return true;
                 }
-                // Dynamic runtime VFT dispatch via if (idx == k) chain + result SpillSlot
+                // Dynamic runtime VFT dispatch via if (idx == k) chain + recursive result SpillSlot
                 SpillSlot ret_slot;
                 const bool has_ret = (inst.value_id != 0) && create_spill_slot(inst.type_id, "vft_ret", ret_slot);
+                std::function<void(SpillSlot &, const AirVal &)> store_vft = [&](SpillSlot &ss, const AirVal &v) {
+                    if (ss.is_agg && v.is_agg) {
+                        for (size_t fi = 0; fi < ss.agg_children.size() && fi < v.agg.size(); ++fi) {
+                            store_vft(ss.agg_children[fi], v.agg[fi]);
+                        }
+                    } else if (ss.is_ptr_offset && v.is_ptr) {
+                        if (!ss.has_ptr_tmpl && v.ptr.kind != PtrKind::Invalid) {
+                            ss.ptr_tmpl = v.ptr;
+                            ss.ptr_tmpl.byte_offset = nullptr;
+                            ss.ptr_tmpl.null_tex_cond = nullptr;
+                            ss.has_ptr_tmpl = true;
+                        }
+                        nir_store_var(&b_, ss.var, v.ptr.byte_offset ? v.ptr.byte_offset : nir_imm_int(&b_, 0), 1);
+                        if (ss.null_tex_var) {
+                            nir_def *nf = v.ptr.null_tex_cond
+                                              ? v.ptr.null_tex_cond
+                                              : nir_imm_bool(&b_, v.ptr.is_null_tex || v.ptr.kind == PtrKind::Invalid);
+                            if (v.ptr.null_tex_cond || v.ptr.is_null_tex || v.ptr.kind == PtrKind::Invalid) {
+                                ss.has_null_state = true;
+                            }
+                            nir_store_var(&b_, ss.null_tex_var, nf, 1);
+                        }
+                    } else if (ss.var && v.ssa) {
+                        nir_store_var(&b_, ss.var, v.ssa, (1u << v.ssa->num_components) - 1u);
+                    }
+                };
+                std::function<AirVal(const SpillSlot &)> load_vft = [&](const SpillSlot &ss) -> AirVal {
+                    AirVal out_v;
+                    out_v.type_id = ss.type_id;
+                    if (ss.is_agg) {
+                        out_v.is_agg = true;
+                        out_v.agg.reserve(ss.agg_children.size());
+                        for (const auto &ch : ss.agg_children) out_v.agg.push_back(load_vft(ch));
+                    } else if (ss.is_ptr_offset && ss.has_ptr_tmpl) {
+                        out_v.is_ptr = true;
+                        out_v.ptr = ss.ptr_tmpl;
+                        out_v.ptr.byte_offset = nir_load_var(&b_, ss.var);
+                        if (ss.null_tex_var && ss.has_null_state) {
+                            out_v.ptr.null_tex_cond = nir_load_var(&b_, ss.null_tex_var);
+                        }
+                    } else if (ss.var) {
+                        out_v.ssa = nir_load_var(&b_, ss.var);
+                    }
+                    return out_v;
+                };
                 std::vector<nir_if *> ifs;
                 for (size_t k = 0; k < targets.size(); ++k) {
                     const bool is_last = (k + 1 == targets.size());
@@ -4585,19 +4859,7 @@ private:
                     if (!inline_call_target(*targets[k].first, *targets[k].second, cargs, inst.type_id, branch_ret)) {
                         return false;
                     }
-                    if (has_ret) {
-                        if (ret_slot.is_agg && branch_ret.is_agg) {
-                            for (size_t fi = 0; fi < ret_slot.agg_vars.size() && fi < branch_ret.agg.size(); ++fi) {
-                                if (branch_ret.agg[fi].ssa) {
-                                    nir_store_var(&b_, ret_slot.agg_vars[fi], branch_ret.agg[fi].ssa,
-                                                  (1u << branch_ret.agg[fi].ssa->num_components) - 1u);
-                                }
-                            }
-                        } else if (ret_slot.var && branch_ret.ssa) {
-                            nir_store_var(&b_, ret_slot.var, branch_ret.ssa,
-                                          (1u << branch_ret.ssa->num_components) - 1u);
-                        }
-                    }
+                    if (has_ret) store_vft(ret_slot, branch_ret);
                     if (!is_last) {
                         nir_push_else(&b_, ifs.back());
                     }
@@ -4606,20 +4868,7 @@ private:
                     nir_pop_if(&b_, *it);
                 }
                 if (has_ret) {
-                    AirVal merged;
-                    merged.type_id = inst.type_id;
-                    if (ret_slot.is_agg) {
-                        merged.is_agg = true;
-                        for (size_t fi = 0; fi < ret_slot.agg_vars.size(); ++fi) {
-                            AirVal fv;
-                            fv.type_id = ret_slot.agg_field_tids[fi];
-                            fv.ssa = nir_load_var(&b_, ret_slot.agg_vars[fi]);
-                            merged.agg.push_back(std::move(fv));
-                        }
-                    } else if (ret_slot.var) {
-                        merged.ssa = nir_load_var(&b_, ret_slot.var);
-                    }
-                    vals[inst.value_id] = std::move(merged);
+                    vals[inst.value_id] = load_vft(ret_slot);
                 }
                 return true;
             }
@@ -4637,6 +4886,10 @@ private:
         } else if (v.is_agg && t.kind == TypeKind::Struct) {
             for (size_t fi = 0; fi < v.agg.size() && fi < t.fields.size(); ++fi) {
                 remap_val_types(v.agg[fi], dst_mod, t.fields[fi]);
+            }
+        } else if (v.is_agg && t.kind == TypeKind::Array) {
+            for (auto &el : v.agg) {
+                remap_val_types(el, dst_mod, t.elem_type);
             }
         }
     }
@@ -4692,54 +4945,67 @@ private:
         return true;
     }
 
-    // Unified spill/reload slot for cross-BB values & PHIs (SSA, Pointer, or flat Struct aggregate).
+    // Unified recursive spill/reload slot for cross-BB values, PHIs, and multi-exit returns
+    // (SSA, Pointer, or arbitrarily nested Struct/Array aggregates; B1-P0.5 & B1-P0.6).
     // Mesa's nir_lower_vars_to_ssa converts all of these temp vars back into pure SSA!
     struct SpillSlot {
         uint32_t type_id = 0;
         bool is_ptr_offset = false;
         bool is_agg = false;
+        bool has_ptr_tmpl = false;
+        bool has_null_state = false;
         nir_variable *var = nullptr;            // SSA value or Pointer byte_offset
-        nir_variable *null_tex_var = nullptr;   // optional i1 for Texture pointer null state
+        nir_variable *null_tex_var = nullptr;   // optional i1 for Pointer/Texture null state or Selected cond
         nir_variable *base_id_var = nullptr;    // optional u32 base selector for multi-base Pointer PHIs/spills
+        PointerRef ptr_tmpl{};                  // local template for pointer fields inside nested aggregates / returns
         std::vector<PointerRef> multi_bases;    // distinct active storage bases when base_id_var != nullptr
-        std::vector<nir_variable *> agg_vars;   // field vars for flat Struct aggregates
-        std::vector<uint32_t> agg_field_tids;
+        std::vector<SpillSlot> agg_children;    // recursive child slots for nested Struct/Array aggregates
     };
 
-    bool create_spill_slot(uint32_t tid, const char *prefix, SpillSlot &out) {
+    bool create_spill_slot_rec(uint32_t tid, const char *prefix, SpillSlot &out, uint32_t &leaf_budget, int depth) {
         out = SpillSlot{};
         out.type_id = tid;
-        if (tid >= cur_mod_->types.size()) return false;
+        if (depth > 8 || leaf_budget == 0 || tid >= cur_mod_->types.size()) return false;
         const AirType &t = cur_mod_->types[tid];
         if (t.kind == TypeKind::Pointer) {
+            --leaf_budget;
             out.is_ptr_offset = true;
             out.var = create_temp_var(glsl_uint_type(), prefix);
             out.null_tex_var = create_temp_var(glsl_bool_type(), "ptexnull");
             return true;
         }
-        if (t.kind == TypeKind::Struct && !t.fields.empty() && t.fields.size() <= 16) {
-            bool all_vec = true;
-            for (uint32_t fid : t.fields) {
-                uint32_t nc = 1, bs = 32; bool fp = false;
-                if (!get_vec_info(fid, nc, bs, fp)) { all_vec = false; break; }
-            }
-            if (all_vec) {
-                out.is_agg = true;
-                out.agg_field_tids = t.fields;
-                out.agg_vars.reserve(t.fields.size());
-                for (uint32_t fid : t.fields) {
-                    out.agg_vars.push_back(create_temp_var(glsl_type_for(fid), prefix));
+        if (t.kind == TypeKind::Struct && !t.fields.empty() && t.fields.size() <= 32) {
+            out.is_agg = true;
+            out.agg_children.resize(t.fields.size());
+            for (size_t fi = 0; fi < t.fields.size(); ++fi) {
+                if (!create_spill_slot_rec(t.fields[fi], prefix, out.agg_children[fi], leaf_budget, depth + 1)) {
+                    return false;
                 }
-                return true;
             }
-            return false;
+            return true;
+        }
+        if (t.kind == TypeKind::Array && t.count > 0 && t.count <= 32) {
+            out.is_agg = true;
+            out.agg_children.resize(static_cast<size_t>(t.count));
+            for (size_t ei = 0; ei < static_cast<size_t>(t.count); ++ei) {
+                if (!create_spill_slot_rec(t.elem_type, prefix, out.agg_children[ei], leaf_budget, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
         }
         uint32_t nc = 1, bs = 32; bool fp = false;
         if (get_vec_info(tid, nc, bs, fp)) {
+            --leaf_budget;
             out.var = create_temp_var(glsl_type_for(tid), prefix);
             return true;
         }
         return false;
+    }
+
+    bool create_spill_slot(uint32_t tid, const char *prefix, SpillSlot &out) {
+        uint32_t budget = 128u;
+        return create_spill_slot_rec(tid, prefix, out, budget, 0);
     }
 
     bool lower_function(const AirFunction &fn,
@@ -4778,11 +5044,12 @@ private:
 
         const size_t nbb = fn.blocks.size();
 
-        // Step 2: Pre-resolve base PointerRef templates & multi-base sets across the entire CFG
+        // Step 2: Pre-resolve base PointerRef templates, multi-base sets & nullability across the entire CFG
         // (fixed-point) so pointer PHIs and cross-BB pointer spills work across loop back-edges AND
-        // never silently drop alternate storage bases when a PHI/Select merges distinct resources!
+        // never silently drop alternate storage bases or loop-carried null states!
         std::unordered_map<uint32_t, PointerRef> ptr_templates;
         std::unordered_map<uint32_t, std::vector<PointerRef>> ptr_multi_bases;
+        std::unordered_set<uint32_t> ptr_maybe_null;
         for (const auto &[vid, av] : vals) {
             if (av.is_ptr) {
                 ptr_templates[vid] = av.ptr;
@@ -4790,8 +5057,21 @@ private:
                 if (collect_ptr_active_bases(av.ptr, bases) && !bases.empty()) {
                     ptr_multi_bases[vid] = std::move(bases);
                 }
+                if (av.ptr.null_tex_cond || av.ptr.is_null_tex || av.ptr.kind == PtrKind::Invalid) {
+                    ptr_maybe_null.insert(vid);
+                }
             }
         }
+        auto is_vid_maybe_null = [&](uint32_t vid) -> bool {
+            if (ptr_maybe_null.count(vid)) return true;
+            if (const AirConstant *c = cur_mod_->lookup_constant(&fn, vid)) {
+                if (c->kind == ValueKind::ConstNull || c->kind == ValueKind::ConstUndef ||
+                    c->kind == ValueKind::ConstPoison) {
+                    return true;
+                }
+            }
+            return false;
+        };
         auto lookup_ptr_tmpl = [&](uint32_t vid, PointerRef &out_p) -> bool {
             if (auto it = ptr_templates.find(vid); it != ptr_templates.end()) {
                 out_p = it->second;
@@ -4849,7 +5129,8 @@ private:
             if (cur->is_null_tex && !cand.is_null_tex) return true;
             return false;
         };
-        for (int pass = 0; pass < 16; ++pass) {
+        const size_t max_ptr_passes = std::max<size_t>(32u, nbb * 2u);
+        for (size_t pass = 0; pass < max_ptr_passes; ++pass) {
             bool changed = false;
             for (uint32_t bi = 0; bi < nbb; ++bi) {
                 for (const auto &inst : fn.blocks[bi].insts) {
@@ -4863,18 +5144,21 @@ private:
                         cand_bases = bit->second;
                     }
                     const size_t prev_base_count = cand_bases.size();
+                    bool maybe_null = false;
 
                     if (inst.kind == InstKind::Gep && !inst.operands.empty()) {
                         have_cand = lookup_ptr_tmpl(inst.operands[0], cand);
                         if (!lookup_ptr_bases(inst.operands[0], cand_bases)) {
                             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer GEP exceeds 16 distinct storage bases");
                         }
+                        if (is_vid_maybe_null(inst.operands[0])) maybe_null = true;
                     } else if (inst.kind == InstKind::Cast && !inst.operands.empty() &&
                                (inst.opcode == 11 || inst.opcode == 12 || inst.opcode == 0xFFFFu)) {
                         have_cand = lookup_ptr_tmpl(inst.operands[0], cand);
                         if (!lookup_ptr_bases(inst.operands[0], cand_bases)) {
                             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer cast exceeds 16 distinct storage bases");
                         }
+                        if (is_vid_maybe_null(inst.operands[0])) maybe_null = true;
                     } else if (inst.kind == InstKind::Select && inst.operands.size() >= 3) {
                         PointerRef tp, fp;
                         bool ht = lookup_ptr_tmpl(inst.operands[1], tp);
@@ -4883,6 +5167,7 @@ private:
                             !lookup_ptr_bases(inst.operands[2], cand_bases)) {
                             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer Select exceeds 16 distinct storage bases");
                         }
+                        if (is_vid_maybe_null(inst.operands[1]) || is_vid_maybe_null(inst.operands[2])) maybe_null = true;
                         if (ht && hf && tp.kind != PtrKind::Invalid && fp.kind != PtrKind::Invalid &&
                             !tp.is_null_tex && !fp.is_null_tex && !ptr_same_storage_base(tp, fp)) {
                             cand.kind = PtrKind::Selected;
@@ -4908,6 +5193,7 @@ private:
                             if (!lookup_ptr_bases(inc.val_id, cand_bases)) {
                                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer PHI exceeds 16 distinct storage bases");
                             }
+                            if (is_vid_maybe_null(inc.val_id)) maybe_null = true;
                         }
                     } else if (inst.kind == InstKind::Load && !inst.operands.empty()) {
                         std::vector<PointerRef> src_bases;
@@ -4962,6 +5248,7 @@ private:
                             cand.kind = PtrKind::Texture;
                             cand.is_null_tex = true;
                             have_cand = true;
+                            maybe_null = true;
                         } else if (callee && callee->name == "air.get_function_pointer_visible_function_table" &&
                                    !inst.operands.empty()) {
                             PointerRef vft_p;
@@ -4972,6 +5259,9 @@ private:
                                 collect_ptr_active_bases(cand, cand_bases);
                             }
                         }
+                    }
+                    if (maybe_null && ptr_maybe_null.insert(inst.value_id).second) {
+                        changed = true;
                     }
                     if (have_cand && is_better_tmpl(cand, cur)) {
                         cand.pointee_tid = cur_mod_->types[inst.type_id].elem_type;
@@ -4993,6 +5283,7 @@ private:
 
         auto attach_multi_base_slot = [&](uint32_t vid, SpillSlot &ss) {
             if (!ss.is_ptr_offset) return;
+            if (ptr_maybe_null.count(vid)) ss.has_null_state = true;
             auto bit = ptr_multi_bases.find(vid);
             if (bit != ptr_multi_bases.end() && bit->second.size() >= 2u) {
                 ss.multi_bases = bit->second;
@@ -5008,17 +5299,19 @@ private:
             for (const auto &inst : fn.blocks[bi].insts) {
                 if (inst.kind != InstKind::Phi) continue;
                 SpillSlot ss;
-                if (create_spill_slot(inst.type_id, "phi", ss)) {
-                    attach_multi_base_slot(inst.value_id, ss);
-                    phi_slots[inst.value_id] = std::move(ss);
-                    for (const auto &inc : inst.phi) {
-                        edge_copies[{inc.bb_idx, bi}].push_back({inst.value_id, inc.val_id});
-                    }
+                if (!create_spill_slot(inst.type_id, "phi", ss)) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                "unsupported aggregate/value type in PHI node");
+                }
+                attach_multi_base_slot(inst.value_id, ss);
+                phi_slots[inst.value_id] = std::move(ss);
+                for (const auto &inc : inst.phi) {
+                    edge_copies[{inc.bb_idx, bi}].push_back({inst.value_id, inc.val_id});
                 }
             }
         }
 
-        // Identify all non-PHI values (SSA, Pointer, or Struct) defined in one BB and referenced in another BB.
+        // Identify all non-PHI values (SSA, Pointer, or Struct/Array) defined in one BB and referenced in another BB.
         std::unordered_map<uint32_t, uint32_t> def_bb;
         std::unordered_map<uint32_t, uint32_t> def_tid;
         for (uint32_t bi = 0; bi < nbb; ++bi) {
@@ -5030,26 +5323,37 @@ private:
             }
         }
         std::unordered_map<uint32_t, SpillSlot> cross_bb_spills;
-        auto mark_use = [&](uint32_t use_bb, uint32_t vid) {
+        auto mark_use = [&](uint32_t use_bb, uint32_t vid) -> bool {
             auto it = def_bb.find(vid);
-            if (it == def_bb.end() || it->second == use_bb) return;
-            if (phi_slots.count(vid) || cross_bb_spills.count(vid)) return;
+            if (it == def_bb.end() || it->second == use_bb) return true;
+            if (phi_slots.count(vid) || cross_bb_spills.count(vid)) return true;
+            const uint32_t dt = def_tid[vid];
+            if (dt < cur_mod_->types.size() && cur_mod_->types[dt].kind == TypeKind::Void) return true;
             SpillSlot ss;
-            if (create_spill_slot(def_tid[vid], "xbb", ss)) {
-                attach_multi_base_slot(vid, ss);
-                cross_bb_spills[vid] = std::move(ss);
+            if (!create_spill_slot(dt, "xbb", ss)) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                            "unsupported aggregate/value type spilled across basic blocks");
             }
+            attach_multi_base_slot(vid, ss);
+            cross_bb_spills[vid] = std::move(ss);
+            return true;
         };
         for (uint32_t bi = 0; bi < nbb; ++bi) {
             for (const auto &inst : fn.blocks[bi].insts) {
                 if (inst.kind == InstKind::Phi) {
-                    for (const auto &inc : inst.phi) mark_use(inc.bb_idx, inc.val_id);
-                } else {
-                    for (uint32_t op : inst.operands) mark_use(bi, op);
-                    if (inst.kind == InstKind::Call && !cur_mod_->lookup_function(inst.callee_val_id)) {
-                        mark_use(bi, inst.callee_val_id);
+                    for (const auto &inc : inst.phi) {
+                        if (!mark_use(inc.bb_idx, inc.val_id)) return false;
                     }
-                    if (inst.kind == InstKind::Br && inst.br_is_cond) mark_use(bi, inst.br_cond_val);
+                } else {
+                    for (uint32_t op : inst.operands) {
+                        if (!mark_use(bi, op)) return false;
+                    }
+                    if (inst.kind == InstKind::Call && !cur_mod_->lookup_function(inst.callee_val_id)) {
+                        if (!mark_use(bi, inst.callee_val_id)) return false;
+                    }
+                    if (inst.kind == InstKind::Br && inst.br_is_cond) {
+                        if (!mark_use(bi, inst.br_cond_val)) return false;
+                    }
                 }
             }
         }
@@ -5058,55 +5362,64 @@ private:
         //  - Acyclic DAGs emit as flat depth-1 `if (pc == bi)` with zero nir_loop overhead.
         //  - Reducible cyclic CFGs decompose into nested natural-loop nir_loops so all lanes
         //    reconverge at every loop exit BEFORE any post-loop barrier / implicit-LOD sam / ddx/ddy!
-        //  - Irreducible regions with workgroup/simdgroup barriers are rejected (Contract 7);
-        //    barrier-free irreducible regions use localized balanced binary-tree PC dispatch.
+        //  - Irreducible regions decompose via Tarjan SCCs so post-SCC tails reconverge outside the loop,
+        //    and multi-entry SCCs containing barriers/subgroups/derivatives are rejected (Contract 7).
         nir_variable *pc_var = create_temp_var(glsl_uint_type(), "cfg_pc");
         nir_store_var(&b_, pc_var, nir_imm_int(&b_, 0), 1);
 
-        struct RetFieldSlot {
-            nir_variable *var = nullptr;
-            std::vector<nir_variable *> arr_vars;
-            uint32_t arr_elem_tid = 0;
-        };
-        nir_variable *ret_var = nullptr;
-        std::vector<RetFieldSlot> ret_agg_vars;
+        // Unified return spill slot (B1-P0.5 multi-exit pointer returns & B1-P0.6 nested struct/array returns).
+        constexpr uint32_t kRetSlotVid = 0xFFFFFFFEu;
+        bool has_ret_slot = false;
+        SpillSlot ret_slot{};
         uint32_t ret_tid = 0;
         if (fn.func_type_id < cur_mod_->types.size()) {
             ret_tid = cur_mod_->types[fn.func_type_id].elem_type;
-            if (ret_tid < cur_mod_->types.size() && cur_mod_->types[ret_tid].kind == TypeKind::Struct) {
-                const AirType &st = cur_mod_->types[ret_tid];
-                ret_agg_vars.reserve(st.fields.size());
-                for (uint32_t fid : st.fields) {
-                    RetFieldSlot rfs;
-                    if (fid < cur_mod_->types.size() && cur_mod_->types[fid].kind == TypeKind::Array &&
-                        cur_mod_->types[fid].count > 0 && cur_mod_->types[fid].count <= 16) {
-                        const AirType &at = cur_mod_->types[fid];
-                        uint32_t nc = 1, bs = 32; bool fp = false;
-                        if (get_vec_info(at.elem_type, nc, bs, fp)) {
-                            rfs.arr_elem_tid = at.elem_type;
-                            rfs.arr_vars.reserve(static_cast<size_t>(at.count));
-                            for (uint64_t ei = 0; ei < at.count; ++ei) {
-                                rfs.arr_vars.push_back(create_temp_var(glsl_type_for(at.elem_type), "ret_fa"));
+            if (ret_tid < cur_mod_->types.size() && cur_mod_->types[ret_tid].kind != TypeKind::Void) {
+                if (create_spill_slot(ret_tid, "fn_ret", ret_slot)) {
+                    has_ret_slot = true;
+                    if (ret_slot.is_ptr_offset) {
+                        std::vector<PointerRef> ret_bases;
+                        PointerRef ret_tmpl{};
+                        bool have_ret_tmpl = false;
+                        for (uint32_t bi = 0; bi < nbb; ++bi) {
+                            for (const auto &inst : fn.blocks[bi].insts) {
+                                if (inst.kind != InstKind::Ret || inst.operands.empty()) continue;
+                                const uint32_t rvid = inst.operands[0];
+                                PointerRef rp;
+                                if (lookup_ptr_tmpl(rvid, rp) && is_better_tmpl(rp, have_ret_tmpl ? &ret_tmpl : nullptr)) {
+                                    ret_tmpl = rp;
+                                    have_ret_tmpl = true;
+                                }
+                                if (!lookup_ptr_bases(rvid, ret_bases)) {
+                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                                "helper pointer return exceeds 16 distinct storage bases");
+                                }
+                                if (is_vid_maybe_null(rvid)) ret_slot.has_null_state = true;
                             }
                         }
-                    } else {
-                        rfs.var = create_temp_var(glsl_type_for(fid), "ret_f");
+                        if (have_ret_tmpl) {
+                            ret_tmpl.byte_offset = nullptr;
+                            ret_tmpl.null_tex_cond = nullptr;
+                            ret_tmpl.sel_cond = nullptr;
+                            ptr_templates[kRetSlotVid] = ret_tmpl;
+                            ret_slot.ptr_tmpl = ret_tmpl;
+                            ret_slot.has_ptr_tmpl = true;
+                        }
+                        if (ret_bases.size() >= 2u) {
+                            ret_slot.multi_bases = std::move(ret_bases);
+                            ret_slot.base_id_var = create_temp_var(glsl_uint_type(), "ret_pbase");
+                        }
                     }
-                    ret_agg_vars.push_back(std::move(rfs));
-                }
-            } else {
-                uint32_t nc = 1, bs = 32; bool fp = false;
-                if (get_vec_info(ret_tid, nc, bs, fp)) {
-                    ret_var = create_temp_var(glsl_type_for(ret_tid), "fn_ret");
                 }
             }
         }
 
+        // B1-P0.4: Check null_tex_cond FIRST before recursing into Selected leaves!
         auto eval_ptr_null_flag = [&](auto &self, const PointerRef &p) -> nir_def * {
+            if (p.null_tex_cond) return p.null_tex_cond;
             if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
                 return nir_bcsel(&b_, p.sel_cond, self(self, *p.sel_true), self(self, *p.sel_false));
             }
-            if (p.null_tex_cond) return p.null_tex_cond;
             return nir_imm_bool(&b_, p.is_null_tex || p.kind == PtrKind::Invalid);
         };
         auto resolve_ptr_base_id = [&](auto &self, const PointerRef &p,
@@ -5154,15 +5467,23 @@ private:
             return sel;
         };
 
-        auto store_to_slot = [&](uint32_t vid, const SpillSlot &ss, const AirVal &dv) -> bool {
+        std::function<bool(uint32_t, SpillSlot &, const AirVal &)> store_to_slot =
+            [&](uint32_t vid, SpillSlot &ss, const AirVal &dv) -> bool {
             if (ss.is_ptr_offset && dv.is_ptr) {
-                const PointerRef *cur = ptr_templates.count(vid) ? &ptr_templates[vid] : nullptr;
+                const PointerRef *cur = ss.has_ptr_tmpl
+                                            ? &ss.ptr_tmpl
+                                            : ((vid != 0u && ptr_templates.count(vid)) ? &ptr_templates[vid] : nullptr);
                 if (is_better_tmpl(dv.ptr, cur)) {
                     PointerRef tmpl = dv.ptr;
                     tmpl.byte_offset = nullptr;
                     tmpl.null_tex_cond = nullptr;
                     tmpl.sel_cond = nullptr;
-                    ptr_templates[vid] = tmpl;
+                    ss.ptr_tmpl = tmpl;
+                    ss.has_ptr_tmpl = true;
+                    if (vid != 0u) ptr_templates[vid] = tmpl;
+                }
+                if (dv.ptr.null_tex_cond || dv.ptr.is_null_tex || dv.ptr.kind == PtrKind::Invalid) {
+                    ss.has_null_state = true;
                 }
                 nir_store_var(&b_, ss.var, dv.ptr.byte_offset ? dv.ptr.byte_offset : nir_imm_int(&b_, 0), 1);
                 if (ss.base_id_var && !ss.multi_bases.empty()) {
@@ -5177,16 +5498,13 @@ private:
                     if (dv.ptr.kind == PtrKind::Selected) {
                         flag = dv.ptr.sel_cond ? dv.ptr.sel_cond : nir_imm_false(&b_);
                     } else {
-                        flag = dv.ptr.null_tex_cond ? dv.ptr.null_tex_cond : nir_imm_bool(&b_, dv.ptr.is_null_tex);
+                        flag = eval_ptr_null_flag(eval_ptr_null_flag, dv.ptr);
                     }
                     nir_store_var(&b_, ss.null_tex_var, flag, 1);
                 }
             } else if (ss.is_agg && dv.is_agg) {
-                for (size_t fi = 0; fi < ss.agg_vars.size() && fi < dv.agg.size(); ++fi) {
-                    if (dv.agg[fi].ssa) {
-                        nir_store_var(&b_, ss.agg_vars[fi], dv.agg[fi].ssa,
-                                      (1u << dv.agg[fi].ssa->num_components) - 1u);
-                    }
+                for (size_t fi = 0; fi < ss.agg_children.size() && fi < dv.agg.size(); ++fi) {
+                    if (!store_to_slot(0u, ss.agg_children[fi], dv.agg[fi])) return false;
                 }
             } else if (ss.var && dv.ssa) {
                 nir_store_var(&b_, ss.var, dv.ssa, (1u << dv.ssa->num_components) - 1u);
@@ -5194,7 +5512,8 @@ private:
             return true;
         };
 
-        auto load_from_slot = [&](uint32_t vid, const SpillSlot &ss, AirVal &out_av) -> bool {
+        std::function<bool(uint32_t, const SpillSlot &, AirVal &)> load_from_slot =
+            [&](uint32_t vid, const SpillSlot &ss, AirVal &out_av) -> bool {
             out_av = AirVal{};
             out_av.type_id = ss.type_id;
             if (ss.is_ptr_offset) {
@@ -5209,33 +5528,38 @@ private:
                     out_av.ptr = build_selected_ptr_tree(build_selected_ptr_tree,
                                                          ss.multi_bases, 0u, ss.multi_bases.size(),
                                                          bid, bo, ptid);
-                    if (ss.null_tex_var) {
+                    if (ss.null_tex_var && ss.has_null_state) {
                         out_av.ptr.null_tex_cond = nir_load_var(&b_, ss.null_tex_var);
                     }
                     return true;
                 }
-                auto tit = ptr_templates.find(vid);
-                if (tit == ptr_templates.end()) return false;
+                const PointerRef *tmpl_p = nullptr;
+                if (ss.has_ptr_tmpl) {
+                    tmpl_p = &ss.ptr_tmpl;
+                } else if (vid != 0u) {
+                    auto tit = ptr_templates.find(vid);
+                    if (tit != ptr_templates.end()) tmpl_p = &tit->second;
+                }
+                if (!tmpl_p) return false;
                 out_av.is_ptr = true;
-                out_av.ptr = tit->second;
+                out_av.ptr = *tmpl_p;
                 out_av.ptr.byte_offset = nir_load_var(&b_, ss.var);
                 if (out_av.ptr.kind == PtrKind::VisibleFuncPtr) {
                     out_av.ptr.vft_index = out_av.ptr.byte_offset;
                 } else if (out_av.ptr.kind == PtrKind::Selected && ss.null_tex_var) {
                     out_av.ptr.sel_cond = nir_load_var(&b_, ss.null_tex_var);
-                } else if (out_av.ptr.kind == PtrKind::Texture && ss.null_tex_var) {
+                } else if (ss.null_tex_var && (ss.has_null_state || out_av.ptr.kind == PtrKind::Texture)) {
                     out_av.ptr.null_tex_cond = nir_load_var(&b_, ss.null_tex_var);
                 }
                 return true;
             }
             if (ss.is_agg) {
                 out_av.is_agg = true;
-                out_av.agg.reserve(ss.agg_vars.size());
-                for (size_t fi = 0; fi < ss.agg_vars.size(); ++fi) {
-                    AirVal fv;
-                    fv.type_id = ss.agg_field_tids[fi];
-                    fv.ssa = nir_load_var(&b_, ss.agg_vars[fi]);
-                    out_av.agg.push_back(std::move(fv));
+                out_av.agg.resize(ss.agg_children.size());
+                for (size_t fi = 0; fi < ss.agg_children.size(); ++fi) {
+                    if (!load_from_slot(0u, ss.agg_children[fi], out_av.agg[fi])) {
+                        out_av.agg[fi] = make_zero_val(ss.agg_children[fi].type_id);
+                    }
                 }
                 return true;
             }
@@ -5441,25 +5765,10 @@ private:
                 if (inst.kind == InstKind::Ret) {
                     if (!inst.operands.empty()) {
                         AirVal rv = get_val(fn, bb_vals, inst.operands[0]);
-                        if (!ret_agg_vars.empty() && rv.is_agg) {
-                            for (size_t fi = 0; fi < ret_agg_vars.size() && fi < rv.agg.size(); ++fi) {
-                                const RetFieldSlot &rfs = ret_agg_vars[fi];
-                                if (!rfs.arr_vars.empty() && rv.agg[fi].is_agg) {
-                                    for (size_t ei = 0; ei < rfs.arr_vars.size() && ei < rv.agg[fi].agg.size(); ++ei) {
-                                        if (rv.agg[fi].agg[ei].ssa) {
-                                            nir_store_var(&b_, rfs.arr_vars[ei], rv.agg[fi].agg[ei].ssa,
-                                                          (1u << rv.agg[fi].agg[ei].ssa->num_components) - 1u);
-                                        }
-                                    }
-                                } else if (rfs.var && rv.agg[fi].ssa) {
-                                    nir_store_var(&b_, rfs.var, rv.agg[fi].ssa,
-                                                  (1u << rv.agg[fi].ssa->num_components) - 1u);
-                                }
-                            }
-                        } else if (ret_var && rv.ssa) {
-                            nir_store_var(&b_, ret_var, rv.ssa, (1u << rv.ssa->num_components) - 1u);
+                        if (has_ret_slot) {
+                            if (!store_to_slot(kRetSlotVid, ret_slot, rv)) return false;
                         } else {
-                            out_ret = rv;
+                            out_ret = std::move(rv);
                         }
                     }
                     emit_exit();
@@ -5660,13 +5969,80 @@ private:
                 }
             }
 
-            auto block_has_barrier = [&](uint32_t bi) -> bool {
-                for (const auto &inst : fn.blocks[bi].insts) {
-                    if (inst.kind != InstKind::Call) continue;
-                    const AirFunction *callee = cur_mod_->lookup_function(inst.callee_val_id);
-                    if (callee && (callee->name == "air.wg.barrier" || callee->name == "air.simdgroup.barrier")) {
-                        return true;
+            // B1-P0.8: Transitive convergent-op detector (barriers, simd/quad subgroup ops, derivatives)
+            // spanning direct calls, internal helpers, linked functions, and visible function tables.
+            auto is_convergent_intrinsic_name = [](const std::string &name) -> bool {
+                return name == "air.wg.barrier" ||
+                       name == "air.simdgroup.barrier" ||
+                       starts_with(name, "air.simd_") ||
+                       starts_with(name, "air.simdgroup_") ||
+                       starts_with(name, "air.quad_") ||
+                       starts_with(name, "air.dfdx") ||
+                       starts_with(name, "air.dfdy");
+            };
+            std::unordered_map<const AirFunction *, uint8_t> fn_conv_memo; // 1=visiting, 2=no, 3=yes
+            std::function<bool(const AirModule *, const AirFunction *)> fn_has_convergent_op;
+            auto inst_has_convergent_op = [&](const AirModule *m, const AirInst &inst) -> bool {
+                if (inst.kind != InstKind::Call) return false;
+                const AirFunction *callee = m->lookup_function(inst.callee_val_id);
+                if (callee) {
+                    if (is_convergent_intrinsic_name(callee->name)) return true;
+                    if (!callee->is_declaration) {
+                        return fn_has_convergent_op(m, callee);
                     }
+                    const std::string kVisSuffix = ".MTL_VISIBLE_FN_REF";
+                    std::string stripped = callee->name;
+                    if (stripped.size() > kVisSuffix.size() &&
+                        stripped.compare(stripped.size() - kVisSuffix.size(), kVisSuffix.size(), kVisSuffix) == 0) {
+                        stripped.resize(stripped.size() - kVisSuffix.size());
+                    }
+                    auto lit = opts_.linked_functions.find(callee->name);
+                    if (lit == opts_.linked_functions.end() && stripped != callee->name) {
+                        lit = opts_.linked_functions.find(stripped);
+                    }
+                    if (lit != opts_.linked_functions.end() && lit->second.module) {
+                        const AirFunction *lfn = lit->second.module->find_function_by_name(lit->second.entry_name);
+                        return fn_has_convergent_op(lit->second.module.get(), lfn);
+                    }
+                    if (stripped != callee->name) {
+                        const AirFunction *same = m->find_function_by_name(stripped);
+                        if (same && !same->is_declaration) return fn_has_convergent_op(m, same);
+                    }
+                    return false;
+                }
+                // Indirect VFT call: conservatively scan bound visible function table targets
+                for (const auto &[loc, tbl] : opts_.visible_function_tables) {
+                    (void)loc;
+                    for (const auto &ef : tbl) {
+                        if (ef.module) {
+                            const AirFunction *tf = ef.module->find_function_by_name(ef.entry_name);
+                            if (fn_has_convergent_op(ef.module.get(), tf)) return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            fn_has_convergent_op = [&](const AirModule *m, const AirFunction *f) -> bool {
+                if (!m || !f) return false;
+                auto it = fn_conv_memo.find(f);
+                if (it != fn_conv_memo.end()) return it->second == 3u;
+                fn_conv_memo[f] = 1u;
+                bool found = false;
+                for (const auto &blk : f->blocks) {
+                    for (const auto &inst : blk.insts) {
+                        if (inst_has_convergent_op(m, inst)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) break;
+                }
+                fn_conv_memo[f] = found ? 3u : 2u;
+                return found;
+            };
+            auto block_has_convergent_op = [&](uint32_t bi) -> bool {
+                for (const auto &inst : fn.blocks[bi].insts) {
+                    if (inst_has_convergent_op(cur_mod_, inst)) return true;
                 }
                 return false;
             };
@@ -5844,43 +6220,217 @@ private:
                     }
                 }
 
-                // Irreducible region fallback: reject honestly (Contract 7) if any block in the
-                // irreducible region contains a workgroup/simdgroup barrier (cannot guarantee reconvergence).
-                for (uint32_t bi : region_set) {
-                    if (block_has_barrier(bi)) {
-                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                    "irreducible CFG containing workgroup/simdgroup barrier cannot guarantee reconvergent execution");
+                // B1-P0.8: Irreducible region Tarjan SCC topological decomposition.
+                // Singleton acyclic SCCs (including post-SCC tails!) emit OUTSIDE any pc_var loop so
+                // lanes reconverge before post-SCC barriers/subgroups/derivatives; single-entry cyclic
+                // SCCs recurse as nested structured loops; only multi-entry irreducible SCCs run in a
+                // localized pc_var nir_loop (and reject convergent ops honestly under Contract 7).
+                std::vector<uint32_t> reg_bbs(region_set.begin(), region_set.end());
+                std::sort(reg_bbs.begin(), reg_bbs.end());
+                const size_t rn = reg_bbs.size();
+                std::unordered_map<uint32_t, uint32_t> reg_idx;
+                reg_idx.reserve(rn);
+                for (size_t i = 0; i < rn; ++i) reg_idx[reg_bbs[i]] = static_cast<uint32_t>(i);
+
+                std::vector<std::vector<uint32_t>> reg_succs(rn);
+                for (size_t i = 0; i < rn; ++i) {
+                    const uint32_t u = reg_bbs[i];
+                    for (uint32_t v : cfg_succs[u]) {
+                        if (loop_hdr != UINT32_MAX && v == loop_hdr) continue;
+                        auto vit = reg_idx.find(v);
+                        if (vit != reg_idx.end()) reg_succs[i].push_back(vit->second);
                     }
                 }
-                std::vector<uint32_t> irr_bbs(region_set.begin(), region_set.end());
-                std::sort(irr_bbs.begin(), irr_bbs.end());
-                nir_loop *iloop = nir_push_loop(&b_);
-                nir_def *cur_pc = nir_load_var(&b_, pc_var);
-                std::function<bool(size_t, size_t)> emit_irr = [&](size_t lo, size_t hi) -> bool {
-                    if (lo >= hi) {
-                        nir_jump(&b_, nir_jump_break);
-                        return true;
+
+                std::vector<int32_t> disc(rn, -1), low(rn, 0);
+                std::vector<uint8_t> on_stack(rn, 0);
+                std::vector<uint32_t> tstack;
+                std::vector<std::vector<uint32_t>> sccs;
+                std::vector<uint32_t> node_to_scc(rn, 0);
+                int32_t timer = 0;
+                std::function<void(uint32_t)> tarjan = [&](uint32_t u) {
+                    disc[u] = low[u] = timer++;
+                    tstack.push_back(u);
+                    on_stack[u] = 1;
+                    for (uint32_t v : reg_succs[u]) {
+                        if (disc[v] < 0) {
+                            tarjan(v);
+                            low[u] = std::min(low[u], low[v]);
+                        } else if (on_stack[v]) {
+                            low[u] = std::min(low[u], disc[v]);
+                        }
                     }
-                    if (lo + 1 == hi) {
-                        const uint32_t bbi = irr_bbs[lo];
-                        nir_if *eif = nir_push_if(&b_, nir_ieq_imm(&b_, cur_pc, static_cast<int>(bbi)));
-                        const bool ok = emit_block(bbi, false, UINT32_MAX, &region_set, true);
-                        nir_push_else(&b_, eif);
-                        nir_jump(&b_, nir_jump_break);
-                        nir_pop_if(&b_, eif);
-                        return ok;
+                    if (low[u] == disc[u]) {
+                        const uint32_t sid = static_cast<uint32_t>(sccs.size());
+                        std::vector<uint32_t> comp;
+                        while (true) {
+                            const uint32_t w = tstack.back();
+                            tstack.pop_back();
+                            on_stack[w] = 0;
+                            node_to_scc[w] = sid;
+                            comp.push_back(reg_bbs[w]);
+                            if (w == u) break;
+                        }
+                        std::sort(comp.begin(), comp.end());
+                        sccs.push_back(std::move(comp));
                     }
-                    const size_t mid = lo + (hi - lo) / 2u;
-                    nir_if *nif = nir_push_if(&b_, nir_ult_imm(&b_, cur_pc, static_cast<int>(irr_bbs[mid])));
-                    bool ok = emit_irr(lo, mid);
-                    nir_push_else(&b_, nif);
-                    if (ok) ok = emit_irr(mid, hi);
-                    nir_pop_if(&b_, nif);
-                    return ok;
                 };
-                const bool irr_ok = emit_irr(0u, irr_bbs.size());
-                nir_pop_loop(&b_, iloop);
-                return irr_ok;
+                if (auto eit = reg_idx.find(region_entry); eit != reg_idx.end()) {
+                    tarjan(eit->second);
+                }
+                for (uint32_t i = 0; i < rn; ++i) {
+                    if (disc[i] < 0) tarjan(i);
+                }
+
+                const size_t nscc = sccs.size();
+                std::vector<std::vector<uint32_t>> scc_succs(nscc);
+                std::vector<uint32_t> scc_indeg(nscc, 0);
+                for (size_t i = 0; i < rn; ++i) {
+                    const uint32_t su = node_to_scc[i];
+                    for (uint32_t vi : reg_succs[i]) {
+                        const uint32_t sv = node_to_scc[vi];
+                        if (su == sv) continue;
+                        if (std::find(scc_succs[su].begin(), scc_succs[su].end(), sv) == scc_succs[su].end()) {
+                            scc_succs[su].push_back(sv);
+                            ++scc_indeg[sv];
+                        }
+                    }
+                }
+                std::vector<uint32_t> scc_topo;
+                scc_topo.reserve(nscc);
+                std::vector<uint32_t> scc_q;
+                uint32_t entry_scc = UINT32_MAX;
+                if (auto eit = reg_idx.find(region_entry); eit != reg_idx.end()) {
+                    entry_scc = node_to_scc[eit->second];
+                    if (scc_indeg[entry_scc] == 0) scc_q.push_back(entry_scc);
+                }
+                for (uint32_t i = 0; i < nscc; ++i) {
+                    if (scc_indeg[i] == 0 && i != entry_scc) scc_q.push_back(i);
+                }
+                for (size_t qi = 0; qi < scc_q.size(); ++qi) {
+                    const uint32_t su = scc_q[qi];
+                    scc_topo.push_back(su);
+                    for (uint32_t sv : scc_succs[su]) {
+                        if (--scc_indeg[sv] == 0) scc_q.push_back(sv);
+                    }
+                }
+
+                for (size_t idx = 0; idx < scc_topo.size(); ++idx) {
+                    const auto &scc_bbs = sccs[scc_topo[idx]];
+                    bool is_cyclic = (scc_bbs.size() > 1u);
+                    if (!is_cyclic && scc_bbs.size() == 1u) {
+                        const uint32_t ui = reg_idx[scc_bbs[0]];
+                        for (uint32_t vi : reg_succs[ui]) {
+                            if (vi == ui) { is_cyclic = true; break; }
+                        }
+                    }
+
+                    if (!is_cyclic) {
+                        const uint32_t u = scc_bbs[0];
+                        const bool uncond_first = (idx == 0 && u == region_entry);
+                        if (uncond_first) {
+                            if (!emit_block(u, false, loop_hdr,
+                                            (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false)) {
+                                return false;
+                            }
+                        } else {
+                            nir_if *nif = nir_push_if(
+                                &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(u)));
+                            const bool ok = emit_block(u, false, loop_hdr,
+                                                       (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false);
+                            nir_pop_if(&b_, nif);
+                            if (!ok) return false;
+                        }
+                        continue;
+                    }
+
+                    std::unordered_set<uint32_t> scc_set(scc_bbs.begin(), scc_bbs.end());
+                    std::vector<uint32_t> entries;
+                    for (uint32_t v : scc_bbs) {
+                        bool is_entry_node = (v == region_entry);
+                        if (!is_entry_node && !(loop_hdr != UINT32_MAX && v == loop_hdr)) {
+                            for (uint32_t p : reach_preds[v]) {
+                                if (region_set.count(p) && !scc_set.count(p)) {
+                                    is_entry_node = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (is_entry_node) entries.push_back(v);
+                    }
+
+                    // Single-entry cyclic SCC: peel as nested structured nir_loop & recurse!
+                    if (entries.size() == 1u &&
+                        (scc_set.size() < region_set.size() || (loop_hdr == UINT32_MAX && entries[0] == region_entry))) {
+                        const uint32_t eh = entries[0];
+                        const bool uncond_first = (idx == 0 && eh == region_entry);
+                        nir_if *guard_if = nullptr;
+                        if (!uncond_first) {
+                            guard_if = nir_push_if(
+                                &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(eh)));
+                        }
+                        nir_loop *cloop = nir_push_loop(&b_);
+                        const bool ok = emit_region(scc_set, eh, eh);
+                        if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
+                            nir_if *ex_if = nir_push_if(
+                                &b_, nir_ine_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(eh)));
+                            nir_jump(&b_, nir_jump_break);
+                            nir_pop_if(&b_, ex_if);
+                        }
+                        nir_pop_loop(&b_, cloop);
+                        if (guard_if) nir_pop_if(&b_, guard_if);
+                        if (!ok) return false;
+                        continue;
+                    }
+
+                    // Multi-entry irreducible SCC: reject convergent ops (barriers/subgroups/derivatives).
+                    for (uint32_t bi : scc_bbs) {
+                        if (block_has_convergent_op(bi)) {
+                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                        "irreducible CFG SCC containing convergent op (barrier/subgroup/derivative) cannot guarantee reconvergent execution");
+                        }
+                    }
+
+                    nir_if *guard_if = nullptr;
+                    if (!entries.empty() && !(idx == 0 && entries.size() == 1u && entries[0] == region_entry)) {
+                        nir_def *epc = nir_load_var(&b_, pc_var);
+                        nir_def *in_ent = nir_ieq_imm(&b_, epc, static_cast<int>(entries[0]));
+                        for (size_t ei = 1; ei < entries.size(); ++ei) {
+                            in_ent = nir_ior(&b_, in_ent, nir_ieq_imm(&b_, epc, static_cast<int>(entries[ei])));
+                        }
+                        guard_if = nir_push_if(&b_, in_ent);
+                    }
+
+                    nir_loop *iloop = nir_push_loop(&b_);
+                    nir_def *cur_pc = nir_load_var(&b_, pc_var);
+                    std::function<bool(size_t, size_t)> emit_irr = [&](size_t lo, size_t hi) -> bool {
+                        if (lo >= hi) {
+                            nir_jump(&b_, nir_jump_break);
+                            return true;
+                        }
+                        if (lo + 1 == hi) {
+                            const uint32_t bbi = scc_bbs[lo];
+                            nir_if *eif = nir_push_if(&b_, nir_ieq_imm(&b_, cur_pc, static_cast<int>(bbi)));
+                            const bool ok = emit_block(bbi, false, UINT32_MAX, &scc_set, true);
+                            nir_push_else(&b_, eif);
+                            nir_jump(&b_, nir_jump_break);
+                            nir_pop_if(&b_, eif);
+                            return ok;
+                        }
+                        const size_t mid = lo + (hi - lo) / 2u;
+                        nir_if *nif = nir_push_if(&b_, nir_ult_imm(&b_, cur_pc, static_cast<int>(scc_bbs[mid])));
+                        bool ok = emit_irr(lo, mid);
+                        nir_push_else(&b_, nif);
+                        if (ok) ok = emit_irr(mid, hi);
+                        nir_pop_if(&b_, nif);
+                        return ok;
+                    };
+                    const bool irr_ok = emit_irr(0u, scc_bbs.size());
+                    nir_pop_loop(&b_, iloop);
+                    if (guard_if) nir_pop_if(&b_, guard_if);
+                    if (!irr_ok) return false;
+                }
+                return true;
             };
 
             std::unordered_set<uint32_t> all_reach(bfs.begin(), bfs.end());
@@ -5892,38 +6442,11 @@ private:
 
         // Reconstruct return value AFTER structured CFG so stage outputs (VS/FS store_output) always emit
         // at top-level function exit (never inside a loop!).
-        if (!ret_agg_vars.empty()) {
+        if (has_ret_slot) {
             AirVal rv;
-            rv.is_agg = true;
-            rv.type_id = ret_tid;
-            const AirType &st = cur_mod_->types[ret_tid];
-            for (size_t fi = 0; fi < ret_agg_vars.size() && fi < st.fields.size(); ++fi) {
-                const RetFieldSlot &rfs = ret_agg_vars[fi];
-                AirVal fv;
-                fv.type_id = st.fields[fi];
-                if (!rfs.arr_vars.empty()) {
-                    fv.is_agg = true;
-                    fv.agg.reserve(rfs.arr_vars.size());
-                    for (nir_variable *av : rfs.arr_vars) {
-                        AirVal el;
-                        el.type_id = rfs.arr_elem_tid;
-                        el.ssa = nir_load_var(&b_, av);
-                        fv.agg.push_back(std::move(el));
-                    }
-                } else if (rfs.var) {
-                    fv.ssa = nir_load_var(&b_, rfs.var);
-                }
-                rv.agg.push_back(std::move(fv));
+            if (!load_from_slot(kRetSlotVid, ret_slot, rv)) {
+                rv = make_zero_val(ret_tid);
             }
-            if (is_entry) {
-                if (!emit_stage_outputs(rv)) return false;
-            } else {
-                out_ret = std::move(rv);
-            }
-        } else if (ret_var) {
-            AirVal rv;
-            rv.type_id = ret_tid;
-            rv.ssa = nir_load_var(&b_, ret_var);
             if (is_entry) {
                 if (!emit_stage_outputs(rv)) return false;
             } else {

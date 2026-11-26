@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <map>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -196,11 +197,11 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
-void fsync_fd(int fd) {
+bool fsync_fd(int fd) {
 #ifdef F_FULLFSYNC
-    if (::fcntl(fd, F_FULLFSYNC) == 0) return;
+    if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
-    (void)::fsync(fd);
+    return ::fsync(fd) == 0;
 }
 
 std::string cache_subdir_path(const char *cache_dir, const NmAirCacheKey &key) {
@@ -309,6 +310,11 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection
         put_u8(b, sp.tex_opc);
     }
     put_u32(b, r.imm_const_offset_vec4);
+    put_u32(b, r.vs_driver_param_offset_vec4);
+    put_u32(b, r.vs_driver_param_dwords);
+    put_u32(b, r.vs_clip_dist0_regid);
+    put_u32(b, r.vs_clip_dist1_regid);
+    put_u32(b, r.vs_clip_mask);
 }
 
 bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
@@ -357,7 +363,10 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
              rd.get_u8(sp.dst) && rd.get_u8(sp.wrmask) && rd.get_u8(sp.half_precision) &&
              rd.get_u8(sp.tex_opc);
     }
-    ok = ok && rd.get_u32(r.imm_const_offset_vec4);
+    ok = ok && rd.get_u32(r.imm_const_offset_vec4) &&
+         rd.get_u32(r.vs_driver_param_offset_vec4) && rd.get_u32(r.vs_driver_param_dwords) &&
+         rd.get_u32(r.vs_clip_dist0_regid) && rd.get_u32(r.vs_clip_dist1_regid) &&
+         rd.get_u32(r.vs_clip_mask);
     return ok;
 }
 
@@ -370,6 +379,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
                                      NmAirCacheKey *out_key) {
     if (!req || !out_key) return NM_AIR_ERR_INVALID_ARGUMENT;
     std::memset(out_key, 0, sizeof(*out_key));
+    if ((req->func_constant_count > 0 && !req->func_constants) ||
+        (req->linked_function_count > 0 && !req->linked_functions) ||
+        (req->visible_function_table_count > 0 && !req->visible_function_tables)) {
+        return NM_AIR_ERR_INVALID_ARGUMENT;
+    }
 
     std::string target_fn = req->function_name ? req->function_name : "";
     uint8_t payload_hash[32]{};
@@ -389,6 +403,13 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
             return NM_AIR_ERR_INVALID_BITCODE;
         }
+        if ((req->flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) != 0 && fe->wrapper_ptr && fe->wrapper_size > 0) {
+            uint8_t digest[32]{};
+            nm::air::sha256_bytes(fe->wrapper_ptr, fe->wrapper_size, digest);
+            if (std::memcmp(digest, fe->sha256, 32) != 0) {
+                return NM_AIR_ERR_INVALID_MTLB;
+            }
+        }
         nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, payload_hash);
     } else if (req->bitcode_bytes && req->bitcode_size > 0) {
         nm::air::sha256_bytes(req->bitcode_bytes, req->bitcode_size, payload_hash);
@@ -404,68 +425,60 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_u32(buf, NM_AIR_CABI_VERSION);
     put_u32(buf, chip_id);
     put_lstr(buf, nm_air_compiler_revision());
+    const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
+    put_lstr(buf, ir3_dbg ? ir3_dbg : "");
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
     put_lstr(buf, target_fn);
     put_bytes(buf, payload_hash, 32);
 
-    // Canonicalize function constants (sorted by index)
-    std::vector<NmAirFuncConstValue> fcs;
+    // Canonicalize function constants (sorted by index; last value wins if index duplicated).
+    std::map<uint32_t, NmAirFuncConstValue> fc_map;
     if (req->func_constants && req->func_constant_count > 0) {
-        fcs.assign(req->func_constants, req->func_constants + req->func_constant_count);
-        std::sort(fcs.begin(), fcs.end(),
-                  [](const NmAirFuncConstValue &a, const NmAirFuncConstValue &b) { return a.index < b.index; });
-    }
-    put_u32(buf, static_cast<uint32_t>(fcs.size()));
-    for (const auto &fc : fcs) {
-        // If caller leaves fc.size == 0, derive canonical byte width from fc.type (matching
-        // load_func_constant) so distinct fc.data payloads never collide on a 0-byte hash!
-        uint32_t sz = std::min<uint32_t>(fc.size, 16u);
-        if (sz == 0u) {
-            const uint32_t base = NM_AIR_FC_TYPE_BASE(fc.type);
-            const uint32_t comps = std::min<uint32_t>(NM_AIR_FC_TYPE_COMPONENTS(fc.type), 4u);
-            uint32_t elem_sz = 4u;
-            switch (base) {
-                case NM_AIR_FC_BOOL:
-                case NM_AIR_FC_INT8:
-                case NM_AIR_FC_UINT8:  elem_sz = 1u; break;
-                case NM_AIR_FC_INT16:
-                case NM_AIR_FC_UINT16:
-                case NM_AIR_FC_HALF:   elem_sz = 2u; break;
-                case NM_AIR_FC_INT32:
-                case NM_AIR_FC_UINT32:
-                case NM_AIR_FC_FLOAT:  elem_sz = 4u; break;
-                default:               elem_sz = 16u; break;
-            }
-            sz = std::min<uint32_t>(std::max<uint32_t>(comps * elem_sz, 1u), 16u);
+        for (uint32_t i = 0; i < req->func_constant_count; ++i) {
+            fc_map[req->func_constants[i].index] = req->func_constants[i];
         }
+    }
+    put_u32(buf, static_cast<uint32_t>(fc_map.size()));
+    for (const auto &[fc_idx, fc] : fc_map) {
+        (void)fc_idx;
+        // Match load_func_constant's exact read window: valid_bytes = (size > 0 && size <= 16) ? size : 16,
+        // zero-padded to 16 bytes so {size=0, data={1,0..}} matches {size=1, data={1,0..}} while never
+        // leaving any byte readable by load_func_constant unhashed (B2-P0.3).
+        const uint32_t valid = (fc.size > 0u && fc.size <= 16u) ? fc.size : 16u;
+        uint8_t canon[16]{};
+        std::memcpy(canon, fc.data, valid);
         put_u32(buf, fc.index);
         put_u32(buf, fc.type);
-        put_u32(buf, sz);
-        put_bytes(buf, fc.data, sz);
+        put_bytes(buf, canon, 16u);
     }
 
-    // Canonicalize linked functions (sorted by symbol_name)
+    // Canonicalize linked functions by stripped base symbol name (matching nm_air_compile's
+    // last-wins unordered_map semantics for both `foo` and `foo.MTL_VISIBLE_FN_REF`).
     struct LinkedCanon {
-        std::string sym;
         std::string entry;
         uint8_t hash[32]{};
     };
-    std::vector<LinkedCanon> lfs;
+    std::map<std::string, LinkedCanon> lf_map;
     if (req->linked_functions && req->linked_function_count > 0) {
-        lfs.reserve(req->linked_function_count);
+        static constexpr char kVisSuffix[] = ".MTL_VISIBLE_FN_REF";
+        static constexpr size_t kVisSuffixLen = sizeof(kVisSuffix) - 1u;
         for (uint32_t i = 0; i < req->linked_function_count; ++i) {
             LinkedCanon lc;
-            lc.sym = req->linked_functions[i].symbol_name ? req->linked_functions[i].symbol_name : "";
             hash_linked_func(req->linked_functions[i], lc.hash, lc.entry);
-            lfs.push_back(std::move(lc));
+            std::string sym = (req->linked_functions[i].symbol_name && req->linked_functions[i].symbol_name[0])
+                                  ? std::string(req->linked_functions[i].symbol_name)
+                                  : lc.entry;
+            if (sym.size() > kVisSuffixLen &&
+                sym.compare(sym.size() - kVisSuffixLen, kVisSuffixLen, kVisSuffix) == 0) {
+                sym.resize(sym.size() - kVisSuffixLen);
+            }
+            lf_map[sym] = std::move(lc);
         }
-        std::sort(lfs.begin(), lfs.end(),
-                  [](const LinkedCanon &a, const LinkedCanon &b) { return a.sym < b.sym; });
     }
-    put_u32(buf, static_cast<uint32_t>(lfs.size()));
-    for (const auto &lc : lfs) {
-        put_lstr(buf, lc.sym);
+    put_u32(buf, static_cast<uint32_t>(lf_map.size()));
+    for (const auto &[sym, lc] : lf_map) {
+        put_lstr(buf, sym);
         put_lstr(buf, lc.entry);
         put_bytes(buf, lc.hash, 32);
     }
@@ -474,7 +487,12 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     std::vector<uint32_t> vft_order;
     if (req->visible_function_tables && req->visible_function_table_count > 0) {
         vft_order.resize(req->visible_function_table_count);
-        for (uint32_t i = 0; i < req->visible_function_table_count; ++i) vft_order[i] = i;
+        for (uint32_t i = 0; i < req->visible_function_table_count; ++i) {
+            if (req->visible_function_tables[i].entry_count > 0 && !req->visible_function_tables[i].entries) {
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            }
+            vft_order[i] = i;
+        }
         std::sort(vft_order.begin(), vft_order.end(), [&](uint32_t a, uint32_t b) {
             return req->visible_function_tables[a].location_index < req->visible_function_tables[b].location_index;
         });
@@ -513,6 +531,9 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
 
     const NmAirReflection &r = shader->reflection;
     if (r.binary_bytes != shader->ir3_byte_count ||
+        r.binding_count > 4096u || r.input_count > 1024u || r.output_count > 1024u ||
+        r.func_constant_count > 4096u || r.ubo_range_count > 4096u ||
+        r.inline_sampler_count > 256u || r.imm_word_count > 65536u ||
         (r.binding_count > 0 && !r.bindings) ||
         (r.input_count > 0 && !r.inputs) ||
         (r.output_count > 0 && !r.outputs) ||
@@ -616,7 +637,10 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         put_u32(payload, r.imm_words[i]);
     }
 
-    // Build fixed 128-byte header; v2 authenticates header[0..96) || payload under file_sha
+    // Build fixed 128-byte header; v3 authenticates header[0..96) || payload under file_sha
+    if (payload.size() > kMaxCacheFileBytes - 128u) {
+        return NM_AIR_CACHE_ERR_INVALID;
+    }
     std::vector<uint8_t> file_buf;
     file_buf.reserve(128 + payload.size());
     put_u32(file_buf, kCacheMagic);
@@ -664,9 +688,9 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     if (fd < 0) return NM_AIR_CACHE_ERR_IO;
 
     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
-    if (wrote) fsync_fd(fd);
+    const bool synced = wrote && fsync_fd(fd);
     const bool closed = (::close(fd) == 0);
-    if (!wrote || !closed) {
+    if (!synced || !closed) {
         (void)::unlink(tmp_path.c_str());
         return NM_AIR_CACHE_ERR_IO;
     }

@@ -122,6 +122,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         arg.arg_index = static_cast<uint32_t>(v);
         i = 1;
     }
+    bool saw_air_sample = false;
     while (i < node.operands.size()) {
         std::string key;
         if (!md_is_string(mod, node.operands[i], key)) { ++i; continue; }
@@ -243,8 +244,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
                 arg.type_align = static_cast<uint32_t>(v);
                 ++i;
             }
-        } else if (key == "air.read" || key == "air.sample") {
+        } else if (key == "air.read") {
             arg.access |= 1u;
+        } else if (key == "air.sample") {
+            saw_air_sample = true;
         } else if (key == "air.write") {
             arg.access |= 2u;
         } else if (key == "air.read_write") {
@@ -274,6 +277,14 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
                 arg.arg_name = s;
                 ++i;
             }
+        }
+    }
+    if (saw_air_sample) {
+        if (arg.kind == AirArgKind::FragmentInput || arg.kind == AirArgKind::Position ||
+            arg.kind == AirArgKind::RenderTargetInput) {
+            arg.sample_interp = true;
+        } else {
+            arg.access |= 1u;
         }
     }
     if (arg.kind == AirArgKind::Texture) {

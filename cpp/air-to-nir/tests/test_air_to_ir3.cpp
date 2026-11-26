@@ -771,6 +771,111 @@ int main(int argc, char **argv) {
             }
             nm_air_shader_free(&nsh);
             nm_air_metallib_free_function_constants(q_fcs);
+
+            // B1-P0.1 (Stage B Run #5 Hang #1-#15 smoking gun):
+            // Verify ALL 3 QuartzCore [[point_coord]] fragment shaders (fixed_frag_{lph_cph,lph_cpf,lpf_cpf})
+            // with fc_generic=1 AND fc=all1 preserve PERSP_PIXEL barycentric register (fs_ij_regid[0] != 0xFC),
+            // have zero sysval+bary collision, and link cleanly with fixed_vert_lph_gen (single PSIZ output,
+            // VPC_VARYING_REPLACE_MODE[2] == 0x00090000)!
+            {
+                const char *qc_pntc_fs[3] = {"fixed_frag_lph_cph", "fixed_frag_lph_cpf", "fixed_frag_lpf_cpf"};
+
+                // Compile fixed_vert_lph_gen with fc_generic=1 (all other required FCs=0) and verify single VARYING_SLOT_PSIZ output
+                NmAirFuncConstInfo *v_fcs = nullptr;
+                uint32_t v_fc_cnt = 0;
+                nm_air_metallib_list_function_constants(mblob.data(), mblob.size(), "fixed_vert_lph_gen", &v_fcs, &v_fc_cnt);
+                std::vector<NmAirFuncConstValue> v_fc_gen1(v_fc_cnt);
+                for (uint32_t k = 0; k < v_fc_cnt; ++k) {
+                    v_fc_gen1[k].index = v_fcs[k].index;
+                    v_fc_gen1[k].type = v_fcs[k].type;
+                    v_fc_gen1[k].size = 0;
+                    v_fc_gen1[k].data[0] = (v_fcs[k].index == 0u) ? 1u : 0u;
+                }
+                nm_air_metallib_free_function_constants(v_fcs);
+                NmAirCompileRequest vreq{};
+                vreq.metallib_bytes = mblob.data(); vreq.metallib_size = mblob.size();
+                vreq.function_name = "fixed_vert_lph_gen";
+                vreq.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+                vreq.func_constants = v_fc_gen1.data(); vreq.func_constant_count = static_cast<uint32_t>(v_fc_gen1.size());
+                NmAirCompiledShader vsh{};
+                const NmAirStatus vst = nm_air_compile(compiler, &vreq, &vsh);
+                uint32_t psiz_outs = 0;
+                if (vst == NM_AIR_OK) {
+                    for (uint32_t oi = 0; oi < vsh.reflection.output_count; ++oi) {
+                        if (vsh.reflection.outputs[oi].slot == VARYING_SLOT_PSIZ) ++psiz_outs;
+                    }
+                }
+                if (vst != NM_AIR_OK || psiz_outs != 1u) {
+                    std::fprintf(stderr, "[FAIL] B1-P0.1 QuartzCore fixed_vert_lph_gen(fc_generic=1): vst=%d psiz_outs=%u err=%s\n",
+                                 vst, psiz_outs, vsh.error_detail_utf8 ? vsh.error_detail_utf8 : "");
+                    ++failures;
+                }
+
+                for (int fi = 0; fi < 3; ++fi) {
+                    const char *fname = qc_pntc_fs[fi];
+                    NmAirFuncConstInfo *all_fcs = nullptr;
+                    uint32_t all_cnt = 0;
+                    nm_air_metallib_list_function_constants(mblob.data(), mblob.size(), fname, &all_fcs, &all_cnt);
+                    std::vector<NmAirFuncConstValue> fc_gen1_vec(all_cnt), fc_all1(all_cnt);
+                    for (uint32_t k = 0; k < all_cnt; ++k) {
+                        fc_gen1_vec[k].index = all_fcs[k].index;
+                        fc_gen1_vec[k].type = all_fcs[k].type;
+                        fc_gen1_vec[k].size = 0;
+                        fc_gen1_vec[k].data[0] = (all_fcs[k].index == 0u) ? 1u : 0u;
+                        fc_all1[k].index = all_fcs[k].index;
+                        fc_all1[k].type = all_fcs[k].type;
+                        fc_all1[k].size = 0;
+                        fc_all1[k].data[0] = 1u;
+                    }
+                    nm_air_metallib_free_function_constants(all_fcs);
+
+                    for (int mode = 0; mode < 2; ++mode) {
+                        NmAirCompileRequest freq{};
+                        freq.metallib_bytes = mblob.data(); freq.metallib_size = mblob.size();
+                        freq.function_name = fname;
+                        freq.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+                        if (mode == 0) {
+                            freq.func_constants = fc_gen1_vec.data(); freq.func_constant_count = static_cast<uint32_t>(fc_gen1_vec.size());
+                        } else {
+                            freq.func_constants = fc_all1.data(); freq.func_constant_count = static_cast<uint32_t>(fc_all1.size());
+                        }
+                        NmAirCompiledShader fsh{};
+                        const NmAirStatus fst = nm_air_compile(compiler, &freq, &fsh);
+                        bool bad_slot = false;
+                        if (fst == NM_AIR_OK) {
+                            for (uint32_t ii = 0; ii < fsh.reflection.input_count; ++ii) {
+                                const auto &inp = fsh.reflection.inputs[ii];
+                                if (inp.sysval && inp.bary) bad_slot = true;
+                            }
+                        }
+                        if (fst != NM_AIR_OK || bad_slot || fsh.reflection.fs_ij_regid[0] == 0xFCu ||
+                            fsh.reflection.fs_sysval_regs_count == 0u) {
+                            std::fprintf(stderr,
+                                         "[FAIL] B1-P0.1 %s (mode=%d): st=%d ij0=0x%x sysval_regs=%u bad_slot=%d err=%s\n",
+                                         fname, mode, fst, fsh.reflection.fs_ij_regid[0],
+                                         fsh.reflection.fs_sysval_regs_count, bad_slot ? 1 : 0,
+                                         fsh.error_detail_utf8 ? fsh.error_detail_utf8 : "");
+                            ++failures;
+                        } else if (fi == 0 && mode == 0 && vst == NM_AIR_OK) {
+                            NmAirVsFsLinkage qlk{};
+                            const NmAirStatus qst_lk = nm_air_link_vs_fs(&vsh.reflection, &fsh.reflection, &qlk);
+                            if (qst_lk != NM_AIR_OK || qlk.vpc_ps_repl_mode[2] != 0x00090000u) {
+                                std::fprintf(stderr,
+                                             "[FAIL] B1-P0.1 link(fixed_vert_lph_gen -> fixed_frag_lph_cph): st=%d repl[2]=0x%08x\n",
+                                             qst_lk, qlk.vpc_ps_repl_mode[2]);
+                                ++failures;
+                            } else {
+                                std::printf("[PASS] B1-P0.1 QuartzCore %s(fc_generic=1): ij0=0x%x sysval_regs=%u total_in=%u "
+                                            "repl[2]=0x%08x psiz_outs=%u (Stage B Run #5 IJ clobber FIXED!)\n",
+                                            fname, fsh.reflection.fs_ij_regid[0], fsh.reflection.fs_sysval_regs_count,
+                                            fsh.reflection.total_in, qlk.vpc_ps_repl_mode[2], psiz_outs);
+                            }
+                        }
+                        nm_air_shader_free(&fsh);
+                    }
+                }
+                nm_air_shader_free(&vsh);
+            }
         }
     }
 
@@ -1025,21 +1130,28 @@ int main(int argc, char **argv) {
                 const NmAirStatus sl = (sv == NM_AIR_OK && sf == NM_AIR_OK)
                                            ? nm_air_link_vs_fs(&lvs.reflection, &lfs.reflection, &llk)
                                            : NM_AIR_ERR_INVALID_ARGUMENT;
-                // Expected 3 linked varyings + 1 POS = 4 VS outputs (all valid regids!)
-                const bool link_ok = (sl == NM_AIR_OK && llk.vs_out_count == 4u && llk.pos_loc != 0xFFu);
+                // Expected 3 linked varyings + 1 POS + 1 CLIP_DIST0 = 5 VS outputs (all valid regids!)
+                const bool clip_ok = (lvs.reflection.vs_clip_mask == 0x3u &&
+                                      lvs.reflection.vs_clip_dist0_regid != 0xFCu &&
+                                      lvs.reflection.vs_clip_dist1_regid == 0xFCu &&
+                                      llk.clip_mask == 0x3u &&
+                                      llk.clip_dist_03_loc != 0xFFu &&
+                                      llk.clip_dist_47_loc == 0xFFu);
+                const bool link_ok = (sl == NM_AIR_OK && llk.vs_out_count == 5u && llk.pos_loc != 0xFFu && clip_ok);
                 if (sv != NM_AIR_OK || sf != NM_AIR_OK || !has_attr0 || !has_attr1 || !has_clip0 ||
                     !has_vs_locn0 || !has_vs_locn2 || !has_vs_norm || !link_ok) {
                     std::fprintf(stderr,
-                                 "[FAIL] P0 #2 locn_clip_vs/fs: sv=%d sf=%d sl=%d attr=%d%d clip0=%d "
+                                 "[FAIL] P0 #2 locn_clip_vs/fs: sv=%d sf=%d sl=%d attr=%d%d clip0=%d clip_ok=%d "
                                  "locn0=%d locn2=%d norm=%d vs_out=%u err_vs=%s err_fs=%s\n",
-                                 sv, sf, sl, has_attr0, has_attr1, has_clip0,
+                                 sv, sf, sl, has_attr0, has_attr1, has_clip0, clip_ok,
                                  has_vs_locn0, has_vs_locn2, has_vs_norm, llk.vs_out_count,
                                  lvs.error_detail_utf8 ? lvs.error_detail_utf8 : "",
                                  lfs.error_detail_utf8 ? lfs.error_detail_utf8 : "");
                     ++failures;
                 } else {
-                    std::printf("[PASS] P0 #2 locn_clip_vs + locn_clip_fs: attr(0,1) clip_dist0(0x3) "
+                    std::printf("[PASS] P0 #2 locn_clip_vs + locn_clip_fs: attr(0,1) clip_dist0(0x3@loc=%u,reg=%u) "
                                 "user(locn0,locn2,custom_norm) linked vs_out_count=%u stride=%u\n",
+                                llk.clip_dist_03_loc, lvs.reflection.vs_clip_dist0_regid,
                                 llk.vs_out_count, llk.stride_in_vpc);
                     write_file(out_dir + "/fix338_locn_clip_vs.ir3.bin", lvs.ir3_bytes, lvs.ir3_byte_count);
                     write_file(out_dir + "/fix338_locn_clip_fs.ir3.bin", lfs.ir3_bytes, lfs.ir3_byte_count);
@@ -1073,7 +1185,34 @@ int main(int argc, char **argv) {
             // P1 #8: Dynamic texture+sampler select, FMA + overflow-free ldexp, FS subgroup_size, VS base_vertex/instance
             compile_and_check(f338, "dyn_tex_select_fs",   "fix338_dyn_tex_select_fs",   false, nullptr, 0);
             compile_and_check(f338, "fma_ldexp_cs",        "fix338_fma_ldexp_cs",        false, nullptr, 0);
-            compile_and_check(f338, "vs_base_vtx_inst_vs", "fix338_vs_base_vtx_inst_vs", false, nullptr, 0);
+            {
+                // B2-P0.4: Verify vs_base_vtx_inst_vs exports VS driver param offset & dword count!
+                NmAirCompileRequest req{};
+                req.metallib_bytes = f338.data(); req.metallib_size = f338.size();
+                req.function_name = "vs_base_vtx_inst_vs";
+                req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+                NmAirCompiledShader sh{};
+                const NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+                const auto &r = sh.reflection;
+                if (st != NM_AIR_OK || r.vs_driver_param_dwords == 0u ||
+                    r.vs_driver_param_offset_vec4 >= r.constlen_vec4s) {
+                    std::fprintf(stderr, "[FAIL] B2-P0.4 vs_base_vtx_inst_vs: st=%d dp_off=%u dp_dw=%u constlen=%u err=%s\n",
+                                 st, r.vs_driver_param_offset_vec4, r.vs_driver_param_dwords, r.constlen_vec4s,
+                                 sh.error_detail_utf8 ? sh.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] B2-P0.4 vs_base_vtx_inst_vs: dp_off_vec4=%u dp_dwords=%u constlen=%u (no-DP tri_vs=%u/%u)\n",
+                                r.vs_driver_param_offset_vec4, r.vs_driver_param_dwords, r.constlen_vec4s,
+                                saved_vs.reflection.vs_driver_param_offset_vec4, saved_vs.reflection.vs_driver_param_dwords);
+                    if (have_saved_vs && (saved_vs.reflection.vs_driver_param_offset_vec4 != 0u ||
+                                          saved_vs.reflection.vs_driver_param_dwords != 0u)) {
+                        std::fprintf(stderr, "[FAIL] B2-P0.4 tri_vs unexpectedly reported VS driver params!\n");
+                        ++failures;
+                    }
+                    write_file(out_dir + "/fix338_vs_base_vtx_inst_vs.ir3.bin", sh.ir3_bytes, sh.ir3_byte_count);
+                }
+                nm_air_shader_free(&sh);
+            }
             {
                 NmAirCompileRequest req{};
                 req.metallib_bytes = f338.data(); req.metallib_size = f338.size();
@@ -1093,6 +1232,90 @@ int main(int argc, char **argv) {
                 }
                 nm_air_shader_free(&sh);
             }
+        }
+    }
+
+    // B2-P0.5 / B2-P0.6 / B2-P0.7 C ABI contract regressions:
+    {
+        // B2-P0.5: Unmatched user(...) tag at same numeric slot MUST NOT silently match!
+        NmAirIoSlot vs_outs[2]{};
+        vs_outs[0].slot = VARYING_SLOT_POS; vs_outs[0].regid = 0; vs_outs[0].compmask = 0xFu;
+        vs_outs[1].slot = VARYING_SLOT_VAR0; vs_outs[1].regid = 4; vs_outs[1].compmask = 0xFu;
+        std::snprintf(vs_outs[1].name, sizeof(vs_outs[1].name), "user(foo)");
+        NmAirIoSlot fs_ins[1]{};
+        fs_ins[0].slot = VARYING_SLOT_VAR0; fs_ins[0].inloc = 0; fs_ins[0].compmask = 0xFu; fs_ins[0].bary = 1;
+        std::snprintf(fs_ins[0].name, sizeof(fs_ins[0].name), "user(bar)");
+        NmAirReflection r_vs{}, r_fs{};
+        r_vs.stage = NM_AIR_STAGE_VERTEX; r_vs.constlen_vec4s = 4;
+        r_vs.outputs = vs_outs; r_vs.output_count = 2; r_vs.vs_pos_regid = 0;
+        r_vs.vs_psize_regid = r_vs.vs_layer_regid = r_vs.vs_viewport_regid =
+            r_vs.vs_clip_dist0_regid = r_vs.vs_clip_dist1_regid = NM_AIR_INVALID_REGID;
+        r_fs.stage = NM_AIR_STAGE_FRAGMENT; r_fs.constlen_vec4s = 4; r_fs.total_in = 4;
+        r_fs.inputs = fs_ins; r_fs.input_count = 1;
+        NmAirVsFsLinkage lk{};
+        if (nm_air_link_vs_fs(&r_vs, &r_fs, &lk) == NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] B2-P0.5 unmatched user(foo) vs user(bar) linked silently!\n");
+            ++failures;
+        } else {
+            std::printf("[PASS] B2-P0.5 unmatched user(foo) vs user(bar) rejected without numeric fallback\n");
+        }
+
+        // B2-P0.6: 32 non-POS varyings + POS = 33 outputs MUST fail instead of silently dropping POS!
+        std::vector<NmAirIoSlot> ov_vs(33), ov_fs(32);
+        for (uint32_t k = 0; k < 32; ++k) {
+            ov_vs[k].slot = VARYING_SLOT_VAR0 + k; ov_vs[k].regid = static_cast<uint8_t>(k * 4u); ov_vs[k].compmask = 0x1u;
+            ov_fs[k].slot = VARYING_SLOT_VAR0 + k; ov_fs[k].inloc = static_cast<uint8_t>(k); ov_fs[k].compmask = 0x1u; ov_fs[k].bary = 1;
+        }
+        ov_vs[32].slot = VARYING_SLOT_POS; ov_vs[32].regid = 128; ov_vs[32].compmask = 0xFu;
+        NmAirReflection ov_rvs{}, ov_rfs{};
+        ov_rvs.stage = NM_AIR_STAGE_VERTEX; ov_rvs.constlen_vec4s = 4;
+        ov_rvs.outputs = ov_vs.data(); ov_rvs.output_count = 33; ov_rvs.vs_pos_regid = 128;
+        ov_rvs.vs_psize_regid = ov_rvs.vs_layer_regid = ov_rvs.vs_viewport_regid =
+            ov_rvs.vs_clip_dist0_regid = ov_rvs.vs_clip_dist1_regid = NM_AIR_INVALID_REGID;
+        ov_rfs.stage = NM_AIR_STAGE_FRAGMENT; ov_rfs.constlen_vec4s = 4; ov_rfs.total_in = 32;
+        ov_rfs.inputs = ov_fs.data(); ov_rfs.input_count = 32;
+        if (nm_air_link_vs_fs(&ov_rvs, &ov_rfs, &lk) == NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] B2-P0.6 33-output VS+FS overflow succeeded!\n");
+            ++failures;
+        } else {
+            std::printf("[PASS] B2-P0.6 33-output VS+FS overflow rejected honestly\n");
+        }
+
+        // Paired VS+FS constlen > 512 vec4s check
+        NmAirReflection cl_vs = r_vs, cl_fs = r_fs;
+        cl_vs.constlen_vec4s = 300; cl_fs.constlen_vec4s = 220;
+        cl_fs.input_count = 0; cl_fs.inputs = nullptr; cl_fs.total_in = 0;
+        if (nm_air_link_vs_fs(&cl_vs, &cl_fs, &lk) == NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] VS+FS paired constlen 520 > 512 was not rejected!\n");
+            ++failures;
+        } else {
+            std::printf("[PASS] VS+FS paired constlen > 512 vec4s rejected honestly\n");
+        }
+
+        // B2-P0.7: Wrong explicit function_name on bitcode/metallib MUST fail + non-zero count NULL guard!
+        {
+            NmAirCompileRequest bad_req{};
+            bad_req.metallib_bytes = boundary_bytes.data(); bad_req.metallib_size = boundary_bytes.size();
+            bad_req.function_name = "tri_vs";
+            bad_req.func_constants = nullptr;
+            bad_req.func_constant_count = 1;
+            NmAirCompiledShader bad_sh{};
+            if (nm_air_compile(compiler, &bad_req, &bad_sh) != NM_AIR_ERR_INVALID_ARGUMENT) {
+                std::fprintf(stderr, "[FAIL] P2 null func_constants with count=1 was not rejected!\n");
+                ++failures;
+            }
+            nm_air_shader_free(&bad_sh);
+
+            // Extract raw bitcode from boundary_bytes[tri_vs] and request wrong explicit name!
+            bad_req.func_constant_count = 0;
+            bad_req.function_name = "explicitly_wrong_name_v6";
+            if (nm_air_compile(compiler, &bad_req, &bad_sh) != NM_AIR_ERR_FUNCTION_NOT_FOUND) {
+                std::fprintf(stderr, "[FAIL] B2-P0.7 wrong explicit function_name was not rejected!\n");
+                ++failures;
+            } else {
+                std::printf("[PASS] B2-P0.7 strict explicit entry_name & non-zero count NULL guard verified\n");
+            }
+            nm_air_shader_free(&bad_sh);
         }
     }
 #endif

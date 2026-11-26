@@ -1,0 +1,945 @@
+// SPDX-License-Identifier: MIT
+// Targeted Pass B1 + B2 (v6) unit regression suite directly exercising AirModule -> NIR -> A740 IR3.
+#include "air_to_nir/air_to_nir.hpp"
+#include "air_to_nir/air_to_nir_cabi.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#ifdef NM_AIR_HAS_MESA
+#include "air_to_nir_internal.hpp"
+#endif
+
+using namespace nm::air;
+
+namespace {
+
+struct ModBuilder {
+    AirModule mod;
+
+    ModBuilder() {
+        mod.target_triple = "air64_v28-apple-macosx26.0.0";
+    }
+
+    uint32_t add_type(AirType t) {
+        const uint32_t id = static_cast<uint32_t>(mod.types.size());
+        mod.types.push_back(std::move(t));
+        return id;
+    }
+    uint32_t t_void() { AirType t; t.kind = TypeKind::Void; return add_type(t); }
+    uint32_t t_int(uint32_t bits) { AirType t; t.kind = TypeKind::Integer; t.bit_width = bits; return add_type(t); }
+    uint32_t t_float() { AirType t; t.kind = TypeKind::Float; return add_type(t); }
+    uint32_t t_vec(uint32_t elem, uint64_t n) { AirType t; t.kind = TypeKind::Vector; t.elem_type = elem; t.count = n; return add_type(t); }
+    uint32_t t_arr(uint32_t elem, uint64_t n) { AirType t; t.kind = TypeKind::Array; t.elem_type = elem; t.count = n; return add_type(t); }
+    uint32_t t_ptr(uint32_t elem, uint32_t as = 0) { AirType t; t.kind = TypeKind::Pointer; t.elem_type = elem; t.addr_space = as; return add_type(t); }
+    uint32_t t_struct(std::vector<uint32_t> fields, const std::string &name = "") {
+        AirType t; t.kind = TypeKind::Struct; t.fields = std::move(fields); t.name = name; return add_type(t);
+    }
+    uint32_t t_opaque(const std::string &name) { AirType t; t.kind = TypeKind::Opaque; t.name = name; return add_type(t); }
+    uint32_t t_fn(uint32_t ret, std::vector<uint32_t> params) {
+        AirType t; t.kind = TypeKind::Function; t.elem_type = ret; t.fields = std::move(params); return add_type(t);
+    }
+
+    uint32_t add_const_int(uint32_t tid, uint64_t val) {
+        AirConstant c;
+        c.kind = ValueKind::ConstInt;
+        c.type_id = tid;
+        c.int_val = val;
+        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
+        mod.constants.push_back(std::move(c));
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(AirValueRef{ValueKind::ConstInt, tid, cidx});
+        return vid;
+    }
+
+    uint32_t add_const_float(uint32_t tid, float fval) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &fval, 4);
+        AirConstant c;
+        c.kind = ValueKind::ConstFloat;
+        c.type_id = tid;
+        c.int_val = bits;
+        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
+        mod.constants.push_back(std::move(c));
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(AirValueRef{ValueKind::ConstFloat, tid, cidx});
+        return vid;
+    }
+
+    uint32_t add_const_null(uint32_t tid) {
+        AirConstant c;
+        c.kind = ValueKind::ConstNull;
+        c.type_id = tid;
+        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
+        mod.constants.push_back(std::move(c));
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(AirValueRef{ValueKind::ConstNull, tid, cidx});
+        return vid;
+    }
+
+    uint32_t add_const_undef(uint32_t tid) {
+        AirConstant c;
+        c.kind = ValueKind::ConstUndef;
+        c.type_id = tid;
+        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
+        mod.constants.push_back(std::move(c));
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(AirValueRef{ValueKind::ConstUndef, tid, cidx});
+        return vid;
+    }
+
+    uint32_t add_func(const std::string &name, uint32_t fn_tid, bool is_decl) {
+        const uint32_t p_tid = t_ptr(fn_tid, 0);
+        const uint32_t fidx = static_cast<uint32_t>(mod.functions.size());
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        AirFunction fn;
+        fn.name = name;
+        fn.value_id = vid;
+        fn.func_type_id = fn_tid;
+        fn.ptr_type_id = p_tid;
+        fn.is_declaration = is_decl;
+        mod.functions.push_back(std::move(fn));
+        mod.values.push_back(AirValueRef{ValueKind::Function, p_tid, fidx});
+        return fidx;
+    }
+
+    // Call AFTER all module-level functions & constants are added so local_value_base is fixed!
+    void begin_func_body(uint32_t fidx, uint32_t num_blocks) {
+        AirFunction &fn = mod.functions[fidx];
+        fn.is_declaration = false;
+        fn.local_value_base = static_cast<uint32_t>(mod.values.size());
+        const auto &params = mod.types[fn.func_type_id].fields;
+        for (size_t i = 0; i < params.size(); ++i) {
+            const uint32_t vid = fn.local_value_base + static_cast<uint32_t>(fn.local_values.size());
+            fn.local_values.push_back(AirValueRef{ValueKind::Argument, params[i], static_cast<uint32_t>(i)});
+            fn.inst_locs.push_back({0, 0});
+            fn.arg_value_ids.push_back(vid);
+            fn.arg_type_ids.push_back(params[i]);
+        }
+        fn.blocks.resize(num_blocks);
+        for (uint32_t bi = 0; bi < num_blocks; ++bi) fn.blocks[bi].index = bi;
+    }
+
+    uint32_t emit(uint32_t fidx, uint32_t bb, AirInst inst, bool has_result = true) {
+        AirFunction &fn = mod.functions[fidx];
+        const uint32_t inst_idx = static_cast<uint32_t>(fn.blocks[bb].insts.size());
+        if (has_result) {
+            const uint32_t loc_idx = static_cast<uint32_t>(fn.local_values.size());
+            const uint32_t vid = fn.local_value_base + loc_idx;
+            inst.value_id = vid;
+            fn.local_values.push_back(AirValueRef{ValueKind::Instruction, inst.type_id, loc_idx});
+            fn.inst_locs.push_back({bb, inst_idx});
+        } else {
+            inst.value_id = 0;
+        }
+        fn.blocks[bb].insts.push_back(std::move(inst));
+        return fn.blocks[bb].insts.back().value_id;
+    }
+};
+
+AirArgMeta make_buf_arg(uint32_t idx, uint32_t loc, uint32_t as, uint32_t buf_sz = 0, uint32_t elem_sz = 4) {
+    AirArgMeta a;
+    a.arg_index = idx;
+    a.kind = AirArgKind::Buffer;
+    a.location_index = loc;
+    a.has_location_index = true;
+    a.address_space = as;
+    a.access = 3;
+    a.type_size = elem_sz;
+    a.buffer_size = buf_sz;
+    return a;
+}
+
+AirArgMeta make_sys_arg(uint32_t idx, AirArgKind kind) {
+    AirArgMeta a;
+    a.arg_index = idx;
+    a.kind = kind;
+    return a;
+}
+
+#ifdef NM_AIR_HAS_MESA
+
+// 1. B1-P0.2: Second threadgroup (addrspace 3) buffer atomic MUST fold non-zero shared_base into offset!
+bool test_b1_p0_2_shared_atomic_base(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tp_tg = mb.t_ptr(ti32, 3);
+    const uint32_t tp_dev = mb.t_ptr(ti32, 1);
+    const uint32_t fn_t = mb.t_fn(tv, {tp_tg, tp_tg, tp_dev, ti32});
+    const uint32_t fidx = mb.add_func("tg2_atomic_cs", fn_t, false);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    // GEP tg1[tid]
+    AirInst gep{};
+    gep.kind = InstKind::Gep; gep.type_id = tp_tg; gep.aux_type_id = ti32;
+    gep.operands = {args[1], args[3]};
+    const uint32_t p1 = mb.emit(fidx, 0, gep);
+
+    // AtomicRmw add (opcode 1) on tg1[tid]
+    AirInst armw{};
+    armw.kind = InstKind::AtomicRmw; armw.type_id = ti32; armw.opcode = 1;
+    armw.operands = {p1, c1};
+    const uint32_t old = mb.emit(fidx, 0, armw);
+
+    // Also touch tg0[tid] so tg0 is live and claims shared_base=0 (256B), placing tg1 at shared_base=256!
+    AirInst gep0{};
+    gep0.kind = InstKind::Gep; gep0.type_id = tp_tg; gep0.aux_type_id = ti32;
+    gep0.operands = {args[0], args[3]};
+    const uint32_t p0 = mb.emit(fidx, 0, gep0);
+    AirInst st0{};
+    st0.kind = InstKind::Store; st0.type_id = tv; st0.operands = {p0, old};
+    mb.emit(fidx, 0, st0, false);
+
+    AirInst gepo{};
+    gepo.kind = InstKind::Gep; gepo.type_id = tp_dev; gepo.aux_type_id = ti32;
+    gepo.operands = {args[2], args[3]};
+    const uint32_t po = mb.emit(fidx, 0, gepo);
+    AirInst sto{};
+    sto.kind = InstKind::Store; sto.type_id = tv; sto.operands = {po, old};
+    mb.emit(fidx, 0, sto, false);
+
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "tg2_atomic_cs";
+    ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {
+        make_buf_arg(0, 0, 3, 256, 4),
+        make_buf_arg(1, 1, 3, 256, 4),
+        make_buf_arg(2, 0, 1, 0, 4),
+        make_sys_arg(3, AirArgKind::ThreadIndexInThreadgroup),
+    };
+
+    LoweringOptions opts;
+    opts.capture_nir = true;
+    opts.capture_disasm = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.reflection.shared_size_bytes < 512u) {
+        std::fprintf(stderr, "[FAIL] B1-P0.2 tg2_atomic_cs: st=%d shared=%u err=%s\n",
+                     res.status, res.reflection.shared_size_bytes, res.error_detail.c_str());
+        return false;
+    }
+    // Verify NIR lowered shared_atomic with base=0 and folded +256 (0x100) into the offset expression!
+    const bool has_base0 = (res.nir_text.find("shared_atomic") != std::string::npos) &&
+                           (res.nir_text.find("base=0") != std::string::npos);
+    const bool has_256 = (res.nir_text.find("0x100") != std::string::npos ||
+                          res.nir_text.find("256") != std::string::npos);
+    const bool has_atomic_l = (res.disasm_text.find("atomic.") != std::string::npos &&
+                               res.disasm_text.find(".l") != std::string::npos);
+    if (!has_base0 || !has_256 || !has_atomic_l) {
+        std::fprintf(stderr, "[FAIL] B1-P0.2 tg2_atomic_cs: base0=%d has256=%d atomic_l=%d\nNIR:\n%s\nDISASM:\n%s\n",
+                     has_base0, has_256, has_atomic_l, res.nir_text.c_str(), res.disasm_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] B1-P0.2 2nd threadgroup buffer atomic folded shared_base=256 (shared=%uB, base=0 + 0x100)\n",
+                res.reflection.shared_size_bytes);
+    return true;
+}
+
+// 2. B1-P0.3: Select between two distinct buffers + (cond ? &local : nullptr) null check!
+bool test_b1_p0_3_select_ptr_and_null(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti1 = mb.t_int(1);
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tp_dev = mb.t_ptr(ti32, 1);
+    const uint32_t tp_loc = mb.t_ptr(ti32, 0);
+    const uint32_t fn_t = mb.t_fn(tv, {tp_dev, tp_dev, tp_dev, ti32});
+    const uint32_t fidx = mb.add_func("sel_ptr_null_cs", fn_t, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c7 = mb.add_const_int(ti32, 7);
+    const uint32_t c9 = mb.add_const_int(ti32, 9);
+    const uint32_t cnull_loc = mb.add_const_null(tp_loc);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+    AirInst loc{}; loc.kind = InstKind::Alloca; loc.type_id = tp_loc; loc.aux_type_id = ti32;
+    const uint32_t aloc = mb.emit(fidx, 0, loc);
+    AirInst st_a{}; st_a.kind = InstKind::Store; st_a.type_id = tv; st_a.operands = {aloc, c7};
+    mb.emit(fidx, 0, st_a, false);
+
+    AirInst cmp0{}; cmp0.kind = InstKind::Cmp; cmp0.type_id = ti1; cmp0.opcode = 32; // eq
+    cmp0.operands = {args[3], c0};
+    const uint32_t is0 = mb.emit(fidx, 0, cmp0);
+
+    // Distinct buffer Select
+    AirInst selb{}; selb.kind = InstKind::Select; selb.type_id = tp_dev;
+    selb.operands = {is0, args[0], args[1]};
+    const uint32_t psel = mb.emit(fidx, 0, selb);
+    AirInst ldb{}; ldb.kind = InstKind::Load; ldb.type_id = ti32; ldb.operands = {psel};
+    const uint32_t vbuf = mb.emit(fidx, 0, ldb);
+
+    // Nullable local pointer Select + icmp eq null
+    AirInst seln{}; seln.kind = InstKind::Select; seln.type_id = tp_loc;
+    seln.operands = {is0, aloc, cnull_loc};
+    const uint32_t pnull = mb.emit(fidx, 0, seln);
+    AirInst isnull{}; isnull.kind = InstKind::Cmp; isnull.type_id = ti1; isnull.opcode = 32;
+    isnull.operands = {pnull, cnull_loc};
+    const uint32_t bnull = mb.emit(fidx, 0, isnull);
+    AirInst selval{}; selval.kind = InstKind::Select; selval.type_id = ti32;
+    selval.operands = {bnull, c9, vbuf};
+    const uint32_t vout = mb.emit(fidx, 0, selval);
+
+    AirInst gepo{}; gepo.kind = InstKind::Gep; gepo.type_id = tp_dev; gepo.aux_type_id = ti32;
+    gepo.operands = {args[2], args[3]};
+    const uint32_t po = mb.emit(fidx, 0, gepo);
+    AirInst sto{}; sto.kind = InstKind::Store; sto.type_id = tv; sto.operands = {po, vout};
+    mb.emit(fidx, 0, sto, false);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "sel_ptr_null_cs";
+    ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {
+        make_buf_arg(0, 0, 1),
+        make_buf_arg(1, 1, 1),
+        make_buf_arg(2, 2, 1),
+        make_sys_arg(3, AirArgKind::ThreadPosInGrid),
+    };
+    LoweringOptions opts;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] B1-P0.3 sel_ptr_null_cs: st=%d err=%s\n", res.status, res.error_detail.c_str());
+        return false;
+    }
+    std::printf("[PASS] B1-P0.3 distinct-buffer Select + (cond ? &local : nullptr) icmp eq (ir3=%zuB)\n", res.ir3_bytes.size());
+    return true;
+}
+
+// 3. B1-P0.4: 3-way texture PHI (T0, T1, null) -> air.is_null_texture_2d + guarded sample_texture_2d!
+bool test_b1_p0_4_tex3way_phi_null(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t ti1 = mb.t_int(1);
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tf2 = mb.t_vec(tf32, 2);
+    const uint32_t tf4 = mb.t_vec(tf32, 4);
+    const uint32_t t_tex_op = mb.t_opaque("metal.texture2d");
+    const uint32_t t_smp_op = mb.t_opaque("metal.sampler");
+    const uint32_t tp_tex = mb.t_ptr(t_tex_op, 1);
+    const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
+
+    const uint32_t fn_t = mb.t_fn(tf4, {tp_tex, tp_tex, tp_smp, tf2, ti32});
+    const uint32_t null_tex_fn_t = mb.t_fn(tp_tex, {});
+    const uint32_t is_null_fn_t = mb.t_fn(ti1, {tp_tex});
+    const uint32_t sample_fn_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2, ti1, ti32, ti32, ti1, tf32, tf32, ti32});
+
+    const uint32_t fidx = mb.add_func("tex3way_phi_fs", fn_t, false);
+    const uint32_t f_null = mb.add_func("air.get_null_texture_2d.f32", null_tex_fn_t, true);
+    const uint32_t f_is_null = mb.add_func("air.is_null_texture_2d.f32", is_null_fn_t, true);
+    const uint32_t f_sample = mb.add_func("air.sample_texture_2d.v4f32", sample_fn_t, true);
+
+    const uint32_t c0_i1 = mb.add_const_int(ti1, 0);
+    const uint32_t c0_i32 = mb.add_const_int(ti32, 0);
+    const uint32_t c0_f32 = mb.add_const_float(tf32, 0.0f);
+    const uint32_t cz_f4 = mb.add_const_null(tf4);
+
+    mb.begin_func_body(fidx, 5);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+    // BB0: switch mode { 0 -> BB1, 1 -> BB2, default -> BB3 }
+    AirInst sw{};
+    sw.kind = InstKind::Switch; sw.operands = {args[4]}; sw.br_false_bb = 3;
+    sw.sw_cases = {{0, 1}, {1, 2}};
+    mb.emit(fidx, 0, sw, false);
+
+    // BB1 -> BB4 (passes tex0)
+    AirInst br1{}; br1.kind = InstKind::Br; br1.br_true_bb = 4;
+    mb.emit(fidx, 1, br1, false);
+    // BB2 -> BB4 (passes tex1)
+    AirInst br2{}; br2.kind = InstKind::Br; br2.br_true_bb = 4;
+    mb.emit(fidx, 2, br2, false);
+    // BB3: null_tex = call air.get_null_texture_2d(); br BB4
+    AirInst cnull{}; cnull.kind = InstKind::Call; cnull.type_id = tp_tex;
+    cnull.callee_val_id = mb.mod.functions[f_null].value_id;
+    const uint32_t v_null_tex = mb.emit(fidx, 3, cnull);
+    AirInst br3{}; br3.kind = InstKind::Br; br3.br_true_bb = 4;
+    mb.emit(fidx, 3, br3, false);
+
+    // BB4: phi_tex = phi [tex0, 1], [tex1, 2], [null_tex, 3]
+    AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = tp_tex;
+    phi.phi = {{args[0], 1}, {args[1], 2}, {v_null_tex, 3}};
+    const uint32_t v_phi_tex = mb.emit(fidx, 4, phi);
+
+    // b_null = call air.is_null_texture_2d(phi_tex)
+    AirInst cis{}; cis.kind = InstKind::Call; cis.type_id = ti1;
+    cis.callee_val_id = mb.mod.functions[f_is_null].value_id;
+    cis.operands = {v_phi_tex};
+    const uint32_t v_is_null = mb.emit(fidx, 4, cis);
+
+    // sampled = call air.sample_texture_2d(phi_tex, samp0, uv, ...)
+    AirInst csam{}; csam.kind = InstKind::Call; csam.type_id = tf4;
+    csam.callee_val_id = mb.mod.functions[f_sample].value_id;
+    csam.operands = {v_phi_tex, args[2], args[3], c0_i1, c0_i32, c0_i32, c0_i1, c0_f32, c0_f32, c0_i32};
+    const uint32_t v_sam = mb.emit(fidx, 4, csam);
+
+    AirInst sel{}; sel.kind = InstKind::Select; sel.type_id = tf4;
+    sel.operands = {v_is_null, cz_f4, v_sam};
+    const uint32_t v_out = mb.emit(fidx, 4, sel);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {v_out};
+    mb.emit(fidx, 4, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Fragment;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "tex3way_phi_fs";
+    AirArgMeta t0; t0.arg_index = 0; t0.kind = AirArgKind::Texture; t0.location_index = 0; t0.has_location_index = true; t0.tex_dim = 2;
+    AirArgMeta t1 = t0; t1.arg_index = 1; t1.location_index = 1;
+    AirArgMeta s0; s0.arg_index = 2; s0.kind = AirArgKind::Sampler; s0.location_index = 0; s0.has_location_index = true;
+    AirArgMeta uv; uv.arg_index = 3; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+    AirArgMeta md; md.arg_index = 4; md.kind = AirArgKind::FragmentInput; md.interp = AirInterpMode::Flat; md.stage_io_tag = "user(mode)";
+    ep.inputs = {t0, t1, s0, uv, md};
+    AirOutputMeta out0; out0.kind = AirOutputKind::RenderTarget; out0.rt_index = 0;
+    ep.outputs = {out0};
+
+    LoweringOptions opts;
+    opts.capture_nir = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] B1-P0.4 tex3way_phi_fs: st=%d err=%s\n", res.status, res.error_detail.c_str());
+        return false;
+    }
+    // Both tex0 and tex1 must be sampled inside guarded CF (not collapsed to unconditional sam or dead-dropped!)
+    const bool has_if = (res.nir_text.find("if ") != std::string::npos);
+    const bool has_tex = (res.nir_text.find("tex ") != std::string::npos);
+    if (!has_if || !has_tex) {
+        std::fprintf(stderr, "[FAIL] B1-P0.4 tex3way_phi_fs: expected dynamic null guard + tex (if=%d tex=%d)\n%s\n",
+                     has_if, has_tex, res.nir_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] B1-P0.4 3-way texture PHI (T0,T1,null) preserved null_tex_cond + guarded sample (ir3=%zuB)\n",
+                res.ir3_bytes.size());
+    return true;
+}
+
+// 4. B1-P0.5: Multi-exit helper returning distinct storage-base pointers!
+bool test_b1_p0_5_multi_exit_helper_ptr(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti1 = mb.t_int(1);
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tp_dev = mb.t_ptr(ti32, 1);
+
+    const uint32_t h_t = mb.t_fn(tp_dev, {ti1, tp_dev, tp_dev});
+    const uint32_t main_t = mb.t_fn(tv, {tp_dev, tp_dev, tp_dev, ti32});
+    const uint32_t hidx = mb.add_func("pick_ptr_helper", h_t, false);
+    const uint32_t fidx = mb.add_func("helper_ptr_ret_cs", main_t, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+
+    // Helper: BB0: br cond ? BB1 : BB2; BB1: ret b0; BB2: ret b1;
+    mb.begin_func_body(hidx, 3);
+    const auto &hargs = mb.mod.functions[hidx].arg_value_ids;
+    AirInst hbr{}; hbr.kind = InstKind::Br; hbr.br_is_cond = true;
+    hbr.br_cond_val = hargs[0]; hbr.br_true_bb = 1; hbr.br_false_bb = 2;
+    mb.emit(hidx, 0, hbr, false);
+    AirInst hr1{}; hr1.kind = InstKind::Ret; hr1.type_id = tp_dev; hr1.operands = {hargs[1]};
+    mb.emit(hidx, 1, hr1, false);
+    AirInst hr2{}; hr2.kind = InstKind::Ret; hr2.type_id = tp_dev; hr2.operands = {hargs[2]};
+    mb.emit(hidx, 2, hr2, false);
+
+    // Main: call pick_ptr_helper(tid == 0, b0, b1), load, store out[tid]
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.type_id = ti1; cmp.opcode = 32;
+    cmp.operands = {args[3], c0};
+    const uint32_t cond = mb.emit(fidx, 0, cmp);
+    AirInst call{}; call.kind = InstKind::Call; call.type_id = tp_dev;
+    call.callee_val_id = mb.mod.functions[hidx].value_id;
+    call.operands = {cond, args[0], args[1]};
+    const uint32_t pret = mb.emit(fidx, 0, call);
+    AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = ti32; ld.operands = {pret};
+    const uint32_t val = mb.emit(fidx, 0, ld);
+    AirInst gepo{}; gepo.kind = InstKind::Gep; gepo.type_id = tp_dev; gepo.aux_type_id = ti32;
+    gepo.operands = {args[2], args[3]};
+    const uint32_t po = mb.emit(fidx, 0, gepo);
+    AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, val};
+    mb.emit(fidx, 0, st, false);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "helper_ptr_ret_cs";
+    ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {
+        make_buf_arg(0, 0, 1),
+        make_buf_arg(1, 1, 1),
+        make_buf_arg(2, 2, 1),
+        make_sys_arg(3, AirArgKind::ThreadPosInGrid),
+    };
+    LoweringOptions opts;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || res.meta.bindings.size() < 3u) {
+        std::fprintf(stderr, "[FAIL] B1-P0.5 helper_ptr_ret_cs: st=%d binds=%zu err=%s\n",
+                     res.status, res.meta.bindings.size(), res.error_detail.c_str());
+        return false;
+    }
+    std::printf("[PASS] B1-P0.5 multi-exit helper returning distinct pointers (ir3=%zuB, binds=%zu)\n",
+                res.ir3_bytes.size(), res.meta.bindings.size());
+    return true;
+}
+
+// 5. B1-P0.6: Nested struct/array aggregate PHI across diamond CFG!
+bool test_b1_p0_6_nested_struct_array_phi(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti1 = mb.t_int(1);
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+    const uint32_t t_inner = mb.t_struct({tf32, tf32}, "Inner");
+    const uint32_t t_arr2 = mb.t_arr(tf32, 2);
+    const uint32_t t_outer = mb.t_struct({t_inner, t_arr2}, "Outer");
+
+    const uint32_t fn_t = mb.t_fn(tv, {tp_dev, ti32});
+    const uint32_t fidx = mb.add_func("nested_agg_phi_cs", fn_t, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t f1 = mb.add_const_float(tf32, 1.5f);
+    const uint32_t f2 = mb.add_const_float(tf32, 2.5f);
+    const uint32_t f3 = mb.add_const_float(tf32, 3.5f);
+    const uint32_t f4 = mb.add_const_float(tf32, 4.5f);
+    const uint32_t undef_outer = mb.add_const_undef(t_outer);
+
+    mb.begin_func_body(fidx, 4);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+    // BB0: br (tid == 0) ? BB1 : BB2
+    AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.type_id = ti1; cmp.opcode = 32;
+    cmp.operands = {args[1], c0};
+    const uint32_t cond = mb.emit(fidx, 0, cmp);
+    AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true;
+    br0.br_cond_val = cond; br0.br_true_bb = 1; br0.br_false_bb = 2;
+    mb.emit(fidx, 0, br0, false);
+
+    // BB1: outer1 = { {f1, f2}, [f1, f2] }
+    auto build_outer = [&](uint32_t bb, uint32_t a, uint32_t b) -> uint32_t {
+        AirInst iv0{}; iv0.kind = InstKind::InsertValue; iv0.type_id = t_outer;
+        iv0.operands = {undef_outer, a}; iv0.indices = {0, 0};
+        uint32_t v = mb.emit(fidx, bb, iv0);
+        AirInst iv1{}; iv1.kind = InstKind::InsertValue; iv1.type_id = t_outer;
+        iv1.operands = {v, b}; iv1.indices = {0, 1};
+        v = mb.emit(fidx, bb, iv1);
+        AirInst iv2{}; iv2.kind = InstKind::InsertValue; iv2.type_id = t_outer;
+        iv2.operands = {v, a}; iv2.indices = {1, 0};
+        v = mb.emit(fidx, bb, iv2);
+        AirInst iv3{}; iv3.kind = InstKind::InsertValue; iv3.type_id = t_outer;
+        iv3.operands = {v, b}; iv3.indices = {1, 1};
+        return mb.emit(fidx, bb, iv3);
+    };
+    const uint32_t o1 = build_outer(1, f1, f2);
+    AirInst br1{}; br1.kind = InstKind::Br; br1.br_true_bb = 3;
+    mb.emit(fidx, 1, br1, false);
+
+    const uint32_t o2 = build_outer(2, f3, f4);
+    AirInst br2{}; br2.kind = InstKind::Br; br2.br_true_bb = 3;
+    mb.emit(fidx, 2, br2, false);
+
+    // BB3: phi_outer = phi [o1, 1], [o2, 2]; out[tid] = phi_outer.inner.b + phi_outer.arr[1]
+    AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = t_outer;
+    phi.phi = {{o1, 1}, {o2, 2}};
+    const uint32_t op = mb.emit(fidx, 3, phi);
+    AirInst ev0{}; ev0.kind = InstKind::ExtractValue; ev0.type_id = tf32;
+    ev0.operands = {op}; ev0.indices = {0, 1};
+    const uint32_t e0 = mb.emit(fidx, 3, ev0);
+    AirInst ev1{}; ev1.kind = InstKind::ExtractValue; ev1.type_id = tf32;
+    ev1.operands = {op}; ev1.indices = {1, 1};
+    const uint32_t e1 = mb.emit(fidx, 3, ev1);
+    AirInst add{}; add.kind = InstKind::BinOp; add.type_id = tf32; add.opcode = 0;
+    add.operands = {e0, e1};
+    const uint32_t sum = mb.emit(fidx, 3, add);
+    AirInst gepo{}; gepo.kind = InstKind::Gep; gepo.type_id = tp_dev; gepo.aux_type_id = tf32;
+    gepo.operands = {args[0], args[1]};
+    const uint32_t po = mb.emit(fidx, 3, gepo);
+    AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, sum};
+    mb.emit(fidx, 3, st, false);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 3, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "nested_agg_phi_cs";
+    ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {
+        make_buf_arg(0, 0, 1),
+        make_sys_arg(1, AirArgKind::ThreadPosInGrid),
+    };
+    LoweringOptions opts;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] B1-P0.6 nested_agg_phi_cs: st=%d err=%s\n", res.status, res.error_detail.c_str());
+        return false;
+    }
+    std::printf("[PASS] B1-P0.6 nested struct+array PHI compiled cleanly (ir3=%zuB)\n", res.ir3_bytes.size());
+    return true;
+}
+
+// 6. B1-P0.7: Scalar (float) & vec2 (float2) + MSAA framebuffer fetch [[color(0)]] pass nir_validate!
+bool test_b1_p0_7_narrow_fb_fetch(struct ir3_compiler *ir3) {
+    for (int mode = 0; mode < 3; ++mode) {
+        ModBuilder mb;
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf2 = mb.t_vec(tf32, 2);
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t in_t = (mode == 0) ? tf32 : tf2;
+        const uint32_t fn_t = mb.t_fn(tf4, {in_t});
+        const std::string fname = (mode == 0) ? "fb_fetch_scalar_fs"
+                                : (mode == 1) ? "fb_fetch_vec2_fs"
+                                              : "fb_fetch_msaa_vec2_fs";
+        const uint32_t fidx = mb.add_func(fname, fn_t, false);
+        const uint32_t c0_i32 = mb.add_const_int(mb.t_int(32), 0);
+        const uint32_t cz4 = mb.add_const_null(tf4);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        uint32_t scalar_val = args[0];
+        if (mode != 0) {
+            AirInst ee{}; ee.kind = InstKind::ExtractElement; ee.type_id = tf32;
+            ee.operands = {args[0], c0_i32};
+            scalar_val = mb.emit(fidx, 0, ee);
+        }
+        AirInst ie{}; ie.kind = InstKind::InsertElement; ie.type_id = tf4;
+        ie.operands = {cz4, scalar_val, c0_i32};
+        const uint32_t out4 = mb.emit(fidx, 0, ie);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {out4};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = fname;
+        AirArgMeta fb;
+        fb.arg_index = 0; fb.kind = AirArgKind::RenderTargetInput; fb.location_index = 0;
+        if (mode == 2) fb.sample_interp = true;
+        ep.inputs = {fb};
+        AirOutputMeta out0; out0.kind = AirOutputKind::RenderTarget; out0.rt_index = 0;
+        ep.outputs = {out0};
+
+        LoweringOptions opts;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || res.meta.fb_fetch_mask != 1u) {
+            std::fprintf(stderr, "[FAIL] B1-P0.7 %s: st=%d fb_mask=0x%x err=%s\n",
+                         fname.c_str(), res.status, res.meta.fb_fetch_mask, res.error_detail.c_str());
+            return false;
+        }
+    }
+    std::printf("[PASS] B1-P0.7 scalar, vec2, and MSAA framebuffer fetch [[color(0)]] passed nir_validate + IR3\n");
+    return true;
+}
+
+// 7. B1-P0.8: Irreducible 2-entry SCC + post-SCC tail barrier (PASS) vs transitive barrier / simd_sum inside SCC (REJECT)!
+bool test_b1_p0_8_irreducible_scc(struct ir3_compiler *ir3) {
+    auto run_case = [&](int mode, LoweringResult &out_res) {
+        // mode 0: barrier in post-SCC tail BB3 -> MUST PASS (and barrier must appear OUTSIDE loop!)
+        // mode 1: helper containing barrier called inside BB1 (irreducible SCC) -> MUST REJECT!
+        // mode 2: air.simd_sum called inside BB2 (irreducible SCC) -> MUST REJECT!
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(ti32, 1);
+
+        const uint32_t bar_t = mb.t_fn(tv, {ti32, ti32});
+        const uint32_t hbar_t = mb.t_fn(tv, {});
+        const uint32_t simd_t = mb.t_fn(tf32, {tf32});
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev, ti32});
+
+        const uint32_t f_bar = mb.add_func("air.wg.barrier", bar_t, true);
+        const uint32_t f_hbar = mb.add_func("helper_with_barrier", hbar_t, false);
+        const uint32_t f_simd = mb.add_func("air.simd_sum.f32", simd_t, true);
+        const uint32_t fidx = mb.add_func("irr_scc_cs", fn_t, false);
+
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+        const uint32_t c10 = mb.add_const_int(ti32, 10);
+        const uint32_t cf1 = mb.add_const_float(tf32, 1.0f);
+
+        // helper_with_barrier: call air.wg.barrier(2, 1); ret void
+        mb.begin_func_body(f_hbar, 1);
+        AirInst hc{}; hc.kind = InstKind::Call; hc.type_id = tv;
+        hc.callee_val_id = mb.mod.functions[f_bar].value_id;
+        hc.operands = {c2, c1};
+        mb.emit(f_hbar, 0, hc, false);
+        AirInst hret{}; hret.kind = InstKind::Ret; hret.type_id = tv;
+        mb.emit(f_hbar, 0, hret, false);
+
+        // Main: BB0 -> {BB1, BB2}; BB1 -> {BB2, BB3}; BB2 -> {BB1, BB3}; BB3 -> ret
+        mb.begin_func_body(fidx, 4);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+        // BB0: br (tid & 1) == 0 ? BB1 : BB2
+        AirInst and1{}; and1.kind = InstKind::BinOp; and1.type_id = ti32; and1.opcode = 10; // and
+        and1.operands = {args[1], c1};
+        const uint32_t lowb = mb.emit(fidx, 0, and1);
+        AirInst cmp0{}; cmp0.kind = InstKind::Cmp; cmp0.type_id = ti1; cmp0.opcode = 32;
+        cmp0.operands = {lowb, c0};
+        const uint32_t cond0 = mb.emit(fidx, 0, cmp0);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true;
+        br0.br_cond_val = cond0; br0.br_true_bb = 1; br0.br_false_bb = 2;
+        mb.emit(fidx, 0, br0, false);
+
+        // BB1: x1 = phi [tid, BB0], [x2_inc, BB2]; x1_inc = x1 + 1; if (x1_inc < 10) BB2 else BB3
+        AirInst phi1{}; phi1.kind = InstKind::Phi; phi1.type_id = ti32;
+        const uint32_t x1 = mb.emit(fidx, 1, phi1);
+        if (mode == 1) {
+            AirInst ch{}; ch.kind = InstKind::Call; ch.type_id = tv;
+            ch.callee_val_id = mb.mod.functions[f_hbar].value_id;
+            mb.emit(fidx, 1, ch, false);
+        }
+        AirInst add1{}; add1.kind = InstKind::BinOp; add1.type_id = ti32; add1.opcode = 0;
+        add1.operands = {x1, c1};
+        const uint32_t x1_inc = mb.emit(fidx, 1, add1);
+        AirInst cmp1{}; cmp1.kind = InstKind::Cmp; cmp1.type_id = ti1; cmp1.opcode = 36; // ult
+        cmp1.operands = {x1_inc, c10};
+        const uint32_t cnd1 = mb.emit(fidx, 1, cmp1);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_is_cond = true;
+        br1.br_cond_val = cnd1; br1.br_true_bb = 2; br1.br_false_bb = 3;
+        mb.emit(fidx, 1, br1, false);
+
+        // BB2: x2 = phi [tid, BB0], [x1_inc, BB1]; x2_inc = x2 + 2; if (x2_inc < 10) BB1 else BB3
+        AirInst phi2{}; phi2.kind = InstKind::Phi; phi2.type_id = ti32;
+        const uint32_t x2 = mb.emit(fidx, 2, phi2);
+        if (mode == 2) {
+            AirInst cs{}; cs.kind = InstKind::Call; cs.type_id = tf32;
+            cs.callee_val_id = mb.mod.functions[f_simd].value_id;
+            cs.operands = {cf1};
+            mb.emit(fidx, 2, cs);
+        }
+        AirInst add2{}; add2.kind = InstKind::BinOp; add2.type_id = ti32; add2.opcode = 0;
+        add2.operands = {x2, c2};
+        const uint32_t x2_inc = mb.emit(fidx, 2, add2);
+        AirInst cmp2{}; cmp2.kind = InstKind::Cmp; cmp2.type_id = ti1; cmp2.opcode = 36;
+        cmp2.operands = {x2_inc, c10};
+        const uint32_t cnd2 = mb.emit(fidx, 2, cmp2);
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_is_cond = true;
+        br2.br_cond_val = cnd2; br2.br_true_bb = 1; br2.br_false_bb = 3;
+        mb.emit(fidx, 2, br2, false);
+
+        // Patch PHI incoming lists now that x1_inc / x2_inc exist!
+        mb.mod.functions[fidx].blocks[1].insts[0].phi = {{args[1], 0}, {x2_inc, 2}};
+        mb.mod.functions[fidx].blocks[2].insts[0].phi = {{args[1], 0}, {x1_inc, 1}};
+
+        // BB3 (post-SCC tail!): x_end = phi [x1_inc, BB1], [x2_inc, BB2]; barrier(); out[tid] = x_end; ret
+        AirInst phi3{}; phi3.kind = InstKind::Phi; phi3.type_id = ti32;
+        phi3.phi = {{x1_inc, 1}, {x2_inc, 2}};
+        const uint32_t xend = mb.emit(fidx, 3, phi3);
+        if (mode == 0) {
+            AirInst cb{}; cb.kind = InstKind::Call; cb.type_id = tv;
+            cb.callee_val_id = mb.mod.functions[f_bar].value_id;
+            cb.operands = {c2, c1};
+            mb.emit(fidx, 3, cb, false);
+        }
+        AirInst gepo{}; gepo.kind = InstKind::Gep; gepo.type_id = tp_dev; gepo.aux_type_id = ti32;
+        gepo.operands = {args[0], args[1]};
+        const uint32_t po = mb.emit(fidx, 3, gepo);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, xend};
+        mb.emit(fidx, 3, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 3, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "irr_scc_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+            make_sys_arg(1, AirArgKind::ThreadIndexInThreadgroup),
+        };
+        LoweringOptions opts;
+        opts.capture_nir = true;
+        out_res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    };
+
+    LoweringResult r0, r1, r2;
+    run_case(0, r0);
+    if (r0.status != NM_AIR_OK || r0.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] B1-P0.8a post-SCC tail barrier failed: st=%d err=%s\n",
+                     r0.status, r0.error_detail.c_str());
+        return false;
+    }
+    const size_t loop_pos = r0.nir_text.find("loop {");
+    const size_t bar_pos = r0.nir_text.find("@barrier");
+    if (loop_pos == std::string::npos || bar_pos == std::string::npos || bar_pos < loop_pos) {
+        std::fprintf(stderr, "[FAIL] B1-P0.8a expected @barrier AFTER localized irreducible loop!\n%s\n",
+                     r0.nir_text.c_str());
+        return false;
+    }
+    bool loop_closed_before_barrier = false;
+    int depth = 0;
+    bool seen_open = false;
+    for (size_t i = loop_pos; i < bar_pos; ++i) {
+        if (r0.nir_text[i] == '{') { ++depth; seen_open = true; }
+        else if (r0.nir_text[i] == '}') {
+            --depth;
+            if (seen_open && depth == 0) { loop_closed_before_barrier = true; break; }
+        }
+    }
+    if (!loop_closed_before_barrier) {
+        std::fprintf(stderr, "[FAIL] B1-P0.8a post-SCC barrier was still trapped INSIDE loop!\n%s\n",
+                     r0.nir_text.c_str());
+        return false;
+    }
+
+    run_case(1, r1);
+    if (r1.status != NM_AIR_ERR_UNSUPPORTED_OPCODE) {
+        std::fprintf(stderr, "[FAIL] B1-P0.8b transitive helper barrier inside irreducible SCC was NOT rejected (st=%d)!\n",
+                     r1.status);
+        return false;
+    }
+    run_case(2, r2);
+    if (r2.status != NM_AIR_ERR_UNSUPPORTED_OPCODE) {
+        std::fprintf(stderr, "[FAIL] B1-P0.8c simd_sum inside irreducible SCC was NOT rejected (st=%d)!\n",
+                     r2.status);
+        return false;
+    }
+    std::printf("[PASS] B1-P0.8 Tarjan SCC reconvergence (post-SCC barrier outside loop; transitive barrier & simd_sum inside SCC rejected)\n");
+    return true;
+}
+
+// 8. B2-P0.2: Compute shader with driver params (workgroup_size) but NO workgroup_id keeps cs_wgid_constid == 0xFC!
+bool test_b2_p0_2_cs_dp_no_wgid(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tu3 = mb.t_vec(ti32, 3);
+    const uint32_t tp_dev = mb.t_ptr(ti32, 1);
+    const uint32_t fn_t = mb.t_fn(tv, {tp_dev, tu3, ti32});
+    const uint32_t fidx = mb.add_func("cs_dp_no_wgid", fn_t, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    AirInst ee{}; ee.kind = InstKind::ExtractElement; ee.type_id = ti32;
+    ee.operands = {args[1], c0};
+    const uint32_t wgx = mb.emit(fidx, 0, ee);
+    AirInst add{}; add.kind = InstKind::BinOp; add.type_id = ti32; add.opcode = 0;
+    add.operands = {wgx, args[2]};
+    const uint32_t sum = mb.emit(fidx, 0, add);
+    AirInst gepo{}; gepo.kind = InstKind::Gep; gepo.type_id = tp_dev; gepo.aux_type_id = ti32;
+    gepo.operands = {args[0], args[2]};
+    const uint32_t po = mb.emit(fidx, 0, gepo);
+    AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, sum};
+    mb.emit(fidx, 0, st, false);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "cs_dp_no_wgid";
+    // reqd_workgroup_size == 0 -> variable local_size -> forces IR3_DP_CS(local_group_size_x) WITHOUT workgroup_id!
+    ep.inputs = {
+        make_buf_arg(0, 0, 1),
+        make_sys_arg(1, AirArgKind::ThreadsPerThreadgroup),
+        make_sys_arg(2, AirArgKind::ThreadIndexInThreadgroup),
+    };
+    LoweringOptions opts;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.reflection.cs_wgid_constid != 0xFCu) {
+        std::fprintf(stderr, "[FAIL] B2-P0.2 cs_dp_no_wgid: st=%d wgid=0x%x (expected 0xfc) err=%s\n",
+                     res.status, res.reflection.cs_wgid_constid, res.error_detail.c_str());
+        return false;
+    }
+    std::printf("[PASS] B2-P0.2 CS with driver params (wgsize) & no workgroup_id kept cs_wgid_constid=0xfc\n");
+    return true;
+}
+
+// 9. P2: Unknown atomic intrinsic op rejects honestly instead of silently emitting iadd!
+bool test_p2_unknown_atomic_reject(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tp_dev = mb.t_ptr(ti32, 1);
+    const uint32_t atom_t = mb.t_fn(ti32, {tp_dev, ti32, ti32, ti32, ti32});
+    const uint32_t fn_t = mb.t_fn(tv, {tp_dev, ti32});
+    const uint32_t f_atom = mb.add_func("air.atomic.global.mystery_op.u32", atom_t, true);
+    const uint32_t fidx = mb.add_func("bad_atomic_cs", fn_t, false);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    AirInst ca{}; ca.kind = InstKind::Call; ca.type_id = ti32;
+    ca.callee_val_id = mb.mod.functions[f_atom].value_id;
+    ca.operands = {args[0], c1, c1, c1, c1};
+    mb.emit(fidx, 0, ca);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "bad_atomic_cs";
+    ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {
+        make_buf_arg(0, 0, 1),
+        make_sys_arg(1, AirArgKind::ThreadPosInGrid),
+    };
+    LoweringOptions opts;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
+        std::fprintf(stderr, "[FAIL] P2 unknown atomic op was not rejected as UNSUPPORTED_INTRINSIC (st=%d)\n", res.status);
+        return false;
+    }
+    std::printf("[PASS] P2 unknown atomic intrinsic op rejected honestly: %s\n", res.error_detail.c_str());
+    return true;
+}
+
+#endif
+
+} // namespace
+
+int main() {
+#ifndef NM_AIR_HAS_MESA
+    std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
+    return 0;
+#else
+    struct fd_dev_id dev_id{};
+    dev_id.chip_id = NM_AIR_CHIP_ADRENO_740;
+    const struct fd_dev_info *info = fd_dev_info_raw(&dev_id);
+    if (!info) return 1;
+    struct ir3_compiler_options opts{};
+    opts.disable_cache = true;
+    opts.push_ubo_with_preamble = true;
+    opts.bindless_fb_read_descriptor = -1;
+    opts.bindless_fb_read_slot = -1;
+    opts.storage_16bit = info->props.storage_16bit;
+    opts.storage_8bit = info->props.storage_8bit;
+    opts.uche_trap_base = 0x0001fffffffff000ull;
+    struct ir3_compiler *ir3 = ir3_compiler_create(nullptr, &dev_id, info, &opts);
+    if (!ir3) return 1;
+    glsl_type_singleton_init_or_ref();
+
+    int failures = 0;
+    if (!test_b1_p0_2_shared_atomic_base(ir3)) ++failures;
+    if (!test_b1_p0_3_select_ptr_and_null(ir3)) ++failures;
+    if (!test_b1_p0_4_tex3way_phi_null(ir3)) ++failures;
+    if (!test_b1_p0_5_multi_exit_helper_ptr(ir3)) ++failures;
+    if (!test_b1_p0_6_nested_struct_array_phi(ir3)) ++failures;
+    if (!test_b1_p0_7_narrow_fb_fetch(ir3)) ++failures;
+    if (!test_b1_p0_8_irreducible_scc(ir3)) ++failures;
+    if (!test_b2_p0_2_cs_dp_no_wgid(ir3)) ++failures;
+    if (!test_p2_unknown_atomic_reject(ir3)) ++failures;
+
+    glsl_type_singleton_decref();
+    ir3_compiler_destroy(ir3);
+    std::printf("test_air_v6_unit: failures=%d\n", failures);
+    return failures == 0 ? 0 : 1;
+#endif
+}
