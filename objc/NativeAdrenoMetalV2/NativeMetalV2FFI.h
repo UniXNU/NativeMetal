@@ -57,10 +57,35 @@ typedef struct NmV2MemoryStats {
     uint32_t inflight_batches;
 } NmV2MemoryStats;
 
+typedef struct NmV2TelemetrySnapshot {
+    uint64_t gmem_pass_count;
+    uint64_t sysmem_pass_count;
+    uint64_t ubwc_alloc_count;
+    uint64_t linear_alloc_count;
+    uint64_t tiled_alloc_count;
+    uint64_t ubwc_pass_count;
+    uint64_t cache_clean_calls;
+    uint64_t cache_clean_bytes;
+    uint64_t cache_invalidate_calls;
+    uint64_t cache_invalidate_bytes;
+    uint64_t submit_count;
+    uint64_t completed_count;
+    uint64_t last_submit_ns;
+    uint64_t last_complete_ns;
+    uint64_t allocated_bytes;
+    uint64_t resident_bytes;
+    uint64_t inflight_bytes;
+    uint32_t active_resources;
+    uint32_t inflight_batches;
+} NmV2TelemetrySnapshot;
+
 int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
 void nm_v2_device_destroy(NmV2Device *dev);
 int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
 int32_t nm_v2_device_memory_stats(NmV2Device *dev, NmV2MemoryStats *out_stats);
+int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_snap);
+int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
+int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
 int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
@@ -348,6 +373,19 @@ int32_t nm_v2_pipeline_cache_key_digest(const char *compiler_rev, uint32_t shade
                                         uint64_t driver_feature_bits,
                                         uint32_t missing_linked_function_count,
                                         uint8_t out_digest[16]);
+int32_t nm_v2_pipeline_cache_key_digest_ex(const char *compiler_rev, uint32_t shader_abi,
+                                           const uint8_t shader_hash[32],
+                                           const uint8_t fc_hash[32],
+                                           const uint16_t *attachment_formats,
+                                           uint32_t attachment_format_count,
+                                           uint32_t sample_count,
+                                           const uint8_t *linked_hashes_32,
+                                           uint32_t linked_hash_count,
+                                           const uint8_t resource_layout_hash[32],
+                                           const uint8_t specialization_hash[32],
+                                           uint64_t driver_feature_bits,
+                                           uint32_t missing_linked_function_count,
+                                           uint8_t out_digest[16]);
 int32_t nm_v2_batch_draw_primitives(NmV2CommandBatch *batch, uint32_t prim_type,
                                     uint32_t vertex_start, uint32_t vertex_count,
                                     uint32_t instance_count, uint32_t base_instance);
@@ -445,6 +483,32 @@ int32_t nm_v2_batch_begin_render_pass_mrt(NmV2CommandBatch *batch, const NmV2Ren
 int32_t nm_v2_batch_bind_render_pipeline_mrt(NmV2CommandBatch *batch,
                                              const NmV2RenderPipelineDesc *desc,
                                              const NmV2RenderPipelineMrtExt *mrt_ext);
+
+/* Phase 3 Layer 8A: Depth Bias / Depth Clip Mode + Buffer <-> Texture Blit Copies. */
+int32_t nm_v2_batch_set_depth_bias(NmV2CommandBatch *batch, float depth_bias, float slope_scale,
+                                   float clamp, uint32_t depth_clip_clamp, uint32_t flags);
+int32_t nm_v2_batch_blit_copy_buffer_to_texture(NmV2CommandBatch *batch,
+                                                uint64_t src_id, uint32_t src_gen,
+                                                uint16_t src_kind, uint16_t src_flags,
+                                                uint64_t src_offset, uint32_t src_bpr,
+                                                uint64_t dst_id, uint32_t dst_gen,
+                                                uint16_t dst_kind, uint16_t dst_flags,
+                                                uint64_t dst_tex_byte_offset,
+                                                uint32_t dst_tex_w, uint32_t dst_tex_h,
+                                                uint32_t dst_tex_stride,
+                                                uint32_t origin_x, uint32_t origin_y,
+                                                uint32_t copy_w, uint32_t copy_h);
+int32_t nm_v2_batch_blit_copy_texture_to_buffer(NmV2CommandBatch *batch,
+                                                uint64_t src_id, uint32_t src_gen,
+                                                uint16_t src_kind, uint16_t src_flags,
+                                                uint64_t src_tex_byte_offset,
+                                                uint32_t src_tex_w, uint32_t src_tex_h,
+                                                uint32_t src_tex_stride,
+                                                uint32_t origin_x, uint32_t origin_y,
+                                                uint32_t copy_w, uint32_t copy_h,
+                                                uint64_t dst_id, uint32_t dst_gen,
+                                                uint16_t dst_kind, uint16_t dst_flags,
+                                                uint64_t dst_offset, uint32_t dst_bpr);
 
 int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *out_fence_value);
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);

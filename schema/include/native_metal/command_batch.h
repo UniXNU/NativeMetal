@@ -57,6 +57,7 @@ enum NmCommandOpcode {
     NM_CMD_SET_FS_PREFETCH            = 51,
     NM_CMD_DRAW_PRIMITIVES_INDIRECT   = 52,
     NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT = 53,
+    NM_CMD_SET_DEPTH_BIAS             = 54,
 };
 
 /* Phase 3 3D Graphics enums (ABI v1.1) */
@@ -173,6 +174,14 @@ enum NmIbSegmentFlags {
 #define NM_ATT_FLAG_STENCIL_STORE_MASK   0x3u
 #define NM_ATT_FLAG_HAS_STENCIL_ACTIONS  (1u << 4)
 #define NM_ATT_FLAG_HAS_RESOLVE_TARGET   (1u << 5)
+
+/* Inline flag bits for NM_CMD_SET_DEPTH_BIAS (inline_args[2]). */
+#define NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN  (1u << 0)
+#define NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE (1u << 1)
+#define NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE  (1u << 2)
+#define NM_DEPTH_BIAS_CULL_SHIFT           3u
+#define NM_DEPTH_BIAS_CULL_MASK            0x3u
+#define NM_DEPTH_BIAS_FLAG_FRONT_CW        (1u << 5)
 
 typedef enum NmEmitStatus {
     NM_EMIT_OK                                = 0,
@@ -439,6 +448,25 @@ typedef struct NmMipmapGenPayload {
     uint32_t flags;
 } NmMipmapGenPayload;
 
+/* Phase 3 Layer 8A: Hardware A2D Buffer <-> Texture region copy payload for
+ * NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE (22) and NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER (23). */
+typedef struct NmBufferTextureCopyPayload {
+    uint64_t buf_va;
+    uint64_t tex_va;
+    uint64_t tex_size_bytes;
+    uint32_t buf_bytes_per_row;
+    uint32_t tex_bytes_per_row;
+    uint32_t tex_width;
+    uint32_t tex_height;
+    uint32_t origin_x;
+    uint32_t origin_y;
+    uint32_t copy_width;
+    uint32_t copy_height;
+    uint16_t pixel_format;
+    uint16_t tex_layout;
+    uint32_t flags;
+} NmBufferTextureCopyPayload;
+
 NM_STATIC_ASSERT(sizeof(NmRenderPassAttachmentDesc) == 64, "NmRenderPassAttachmentDesc must be 64 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPassBeginPayload) == 608, "NmRenderPassBeginPayload must be 608 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPipelinePayload) == 192, "NmRenderPipelinePayload must be 192 bytes");
@@ -452,6 +480,7 @@ NM_STATIC_ASSERT(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload must be
 NM_STATIC_ASSERT(sizeof(NmRenderPipelineMrtState) == 16, "NmRenderPipelineMrtState must be 16 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPipelineMrtExtPayload) == 144, "NmRenderPipelineMrtExtPayload must be 144 bytes");
 NM_STATIC_ASSERT(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload must be 48 bytes");
+NM_STATIC_ASSERT(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload must be 64 bytes");
 
 NM_STATIC_ASSERT(sizeof(NmCommandBatchHeader) == 112, "NmCommandBatchHeader must be 112 bytes");
 NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, magic) == 0, "hdr.magic");

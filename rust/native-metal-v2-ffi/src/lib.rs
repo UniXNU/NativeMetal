@@ -122,6 +122,48 @@ pub struct NmV2MemoryStats {
     pub inflight_batches: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NmV2TelemetrySnapshot {
+    pub gmem_pass_count: u64,
+    pub sysmem_pass_count: u64,
+    pub ubwc_alloc_count: u64,
+    pub linear_alloc_count: u64,
+    pub tiled_alloc_count: u64,
+    pub ubwc_pass_count: u64,
+    pub cache_clean_calls: u64,
+    pub cache_clean_bytes: u64,
+    pub cache_invalidate_calls: u64,
+    pub cache_invalidate_bytes: u64,
+    pub submit_count: u64,
+    pub completed_count: u64,
+    pub last_submit_ns: u64,
+    pub last_complete_ns: u64,
+    pub allocated_bytes: u64,
+    pub resident_bytes: u64,
+    pub inflight_bytes: u64,
+    pub active_resources: u32,
+    pub inflight_batches: u32,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct DeviceTelemetry {
+    gmem_pass_count: u64,
+    sysmem_pass_count: u64,
+    ubwc_alloc_count: u64,
+    linear_alloc_count: u64,
+    tiled_alloc_count: u64,
+    ubwc_pass_count: u64,
+    cache_clean_calls: u64,
+    cache_clean_bytes: u64,
+    cache_invalidate_calls: u64,
+    cache_invalidate_bytes: u64,
+    submit_count: u64,
+    completed_count: u64,
+    last_submit_ns: u64,
+    last_complete_ns: u64,
+}
+
 const VIEW_TOKEN_TAG: u64 = 1u64 << 62;
 
 struct DeviceInner {
@@ -131,6 +173,9 @@ struct DeviceInner {
     cache: CacheOwnershipTracker,
     next_batch_id: u64,
     next_view_seq: u64,
+    last_submitted_fence: u64,
+    start_time: std::time::Instant,
+    telemetry: DeviceTelemetry,
     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
     view_to_root: BTreeMap<u64, NmResourceToken>,
 }
@@ -211,6 +256,9 @@ pub extern "C" fn nm_v2_device_create(
                 cache: CacheOwnershipTracker::default(),
                 next_batch_id: 1,
                 next_view_seq: 1,
+                last_submitted_fence: 0,
+                start_time: std::time::Instant::now(),
+                telemetry: DeviceTelemetry::default(),
                 view_to_root: BTreeMap::new(),
             }),
         });
@@ -290,6 +338,83 @@ pub extern "C" fn nm_v2_device_memory_stats(
             };
         }
         NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_get_telemetry(
+    dev: *mut NmV2Device,
+    out_snap: *mut NmV2TelemetrySnapshot,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_snap.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let acc = g.registry.accounting();
+        let t = g.telemetry;
+        unsafe {
+            *out_snap = NmV2TelemetrySnapshot {
+                gmem_pass_count: t.gmem_pass_count,
+                sysmem_pass_count: t.sysmem_pass_count,
+                ubwc_alloc_count: t.ubwc_alloc_count,
+                linear_alloc_count: t.linear_alloc_count,
+                tiled_alloc_count: t.tiled_alloc_count,
+                ubwc_pass_count: t.ubwc_pass_count,
+                cache_clean_calls: t.cache_clean_calls,
+                cache_clean_bytes: t.cache_clean_bytes,
+                cache_invalidate_calls: t.cache_invalidate_calls,
+                cache_invalidate_bytes: t.cache_invalidate_bytes,
+                submit_count: t.submit_count,
+                completed_count: t.completed_count,
+                last_submit_ns: t.last_submit_ns,
+                last_complete_ns: t.last_complete_ns,
+                allocated_bytes: acc.allocated_bytes,
+                resident_bytes: acc.resident_bytes,
+                inflight_bytes: acc.inflight_bytes,
+                active_resources: acc.active_resource_count as u32,
+                inflight_batches: g.lifecycle.inflight_count() as u32,
+            };
+        }
+        NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_reset_telemetry(dev: *mut NmV2Device) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        g.telemetry = DeviceTelemetry::default();
+        NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let target_fence = {
+            let d = unsafe { &*dev };
+            let Ok(g) = d.inner.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            g.last_submitted_fence
+        };
+        if target_fence == 0 {
+            return NM_V2_OK;
+        }
+        nm_v2_wait_fence(dev, target_fence, timeout_ns)
     })
 }
 
@@ -380,6 +505,11 @@ fn resource_alloc_impl(
         // Backend initialized the 0xFF uncompressed UBWC flag plane via CPU view; mark dirty
         // so non-coherent backends clean it before first GPU access.
         g.cache.mark_cpu_written(desc.token);
+        g.telemetry.ubwc_alloc_count = g.telemetry.ubwc_alloc_count.saturating_add(1);
+    } else if layout == ImageLayout::Tiled6_3 as u16 {
+        g.telemetry.tiled_alloc_count = g.telemetry.tiled_alloc_count.saturating_add(1);
+    } else if req.kind == ResourceKind::Texture2D as u16 || pixel_format != 0 {
+        g.telemetry.linear_alloc_count = g.telemetry.linear_alloc_count.saturating_add(1);
     }
     let cpu_ptr = g
         .backend
@@ -949,6 +1079,12 @@ pub extern "C" fn nm_v2_resource_prepare_cpu_read(
             if g.backend.make_cpu_visible(root_tok).is_err() {
                 return NM_V2_ERR_BACKEND;
             }
+            g.telemetry.cache_invalidate_calls =
+                g.telemetry.cache_invalidate_calls.saturating_add(1);
+            g.telemetry.cache_invalidate_bytes = g
+                .telemetry
+                .cache_invalidate_bytes
+                .saturating_add(desc.gpu_addr.size_bytes);
         }
         NM_V2_OK
     })
@@ -2215,6 +2351,42 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest(
     missing_linked_function_count: u32,
     out_digest: *mut u8,
 ) -> i32 {
+    nm_v2_pipeline_cache_key_digest_ex(
+        compiler_rev,
+        shader_abi,
+        shader_hash,
+        fc_hash,
+        attachment_formats,
+        attachment_format_count,
+        sample_count,
+        core::ptr::null(),
+        0,
+        resource_layout_hash,
+        specialization_hash,
+        driver_feature_bits,
+        missing_linked_function_count,
+        out_digest,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
+    compiler_rev: *const core::ffi::c_char,
+    shader_abi: u32,
+    shader_hash: *const u8,
+    fc_hash: *const u8,
+    attachment_formats: *const u16,
+    attachment_format_count: u32,
+    sample_count: u32,
+    linked_hashes_32: *const u8,
+    linked_hash_count: u32,
+    resource_layout_hash: *const u8,
+    specialization_hash: *const u8,
+    driver_feature_bits: u64,
+    missing_linked_function_count: u32,
+    out_digest: *mut u8,
+) -> i32 {
     guard_ffi(|| {
         if compiler_rev.is_null()
             || shader_hash.is_null()
@@ -2223,6 +2395,7 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest(
             || specialization_hash.is_null()
             || out_digest.is_null()
             || (attachment_format_count > 0 && attachment_formats.is_null())
+            || (linked_hash_count > 0 && linked_hashes_32.is_null())
         {
             return NM_V2_ERR_INVALID_ARG;
         }
@@ -2247,6 +2420,16 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest(
         } else {
             Vec::new()
         };
+        let mut linked_hashes = Vec::with_capacity(linked_hash_count as usize);
+        if linked_hash_count > 0 {
+            for i in 0..(linked_hash_count as usize) {
+                let mut h = [0u8; 32];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(linked_hashes_32.add(i * 32), h.as_mut_ptr(), 32);
+                }
+                linked_hashes.push(h);
+            }
+        }
         let missing = if missing_linked_function_count > 0 {
             vec!["unresolved_linked_function".to_string()]
         } else {
@@ -2260,7 +2443,7 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest(
             function_constants_hash: fc,
             attachment_formats: fmts,
             sample_count: sample_count.max(1),
-            linked_function_hashes: Vec::new(),
+            linked_function_hashes: linked_hashes,
             missing_linked_functions: missing,
             resource_layout_hash: rl,
             specialization_hash: sp,
@@ -2885,6 +3068,132 @@ pub extern "C" fn nm_v2_batch_bind_render_pipeline_mrt(
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_depth_bias(
+    batch: *mut NmV2CommandBatch,
+    depth_bias: f32,
+    slope_scale: f32,
+    clamp: f32,
+    depth_clip_clamp: u32,
+    flags: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_depth_bias(depth_bias, slope_scale, clamp, depth_clip_clamp != 0, flags) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_blit_copy_buffer_to_texture(
+    batch: *mut NmV2CommandBatch,
+    src_id: u64,
+    src_gen: u32,
+    src_kind: u16,
+    src_flags: u16,
+    src_offset: u64,
+    src_bpr: u32,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    dst_tex_byte_offset: u64,
+    dst_tex_w: u32,
+    dst_tex_h: u32,
+    dst_tex_stride: u32,
+    origin_x: u32,
+    origin_y: u32,
+    copy_w: u32,
+    copy_h: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || src_id == 0 || dst_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.blit_copy_buffer_to_texture(
+            token_from_raw(src_id, src_gen, src_kind, src_flags),
+            src_offset,
+            src_bpr,
+            token_from_raw(dst_id, dst_gen, dst_kind, dst_flags),
+            dst_tex_byte_offset,
+            dst_tex_w,
+            dst_tex_h,
+            dst_tex_stride,
+            origin_x,
+            origin_y,
+            copy_w,
+            copy_h,
+        ) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_blit_copy_texture_to_buffer(
+    batch: *mut NmV2CommandBatch,
+    src_id: u64,
+    src_gen: u32,
+    src_kind: u16,
+    src_flags: u16,
+    src_tex_byte_offset: u64,
+    src_tex_w: u32,
+    src_tex_h: u32,
+    src_tex_stride: u32,
+    origin_x: u32,
+    origin_y: u32,
+    copy_w: u32,
+    copy_h: u32,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    dst_offset: u64,
+    dst_bpr: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || src_id == 0 || dst_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.blit_copy_texture_to_buffer(
+            token_from_raw(src_id, src_gen, src_kind, src_flags),
+            src_tex_byte_offset,
+            src_tex_w,
+            src_tex_h,
+            src_tex_stride,
+            origin_x,
+            origin_y,
+            copy_w,
+            copy_h,
+            token_from_raw(dst_id, dst_gen, dst_kind, dst_flags),
+            dst_offset,
+            dst_bpr,
+        ) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
 /// Freezes the planned batch -> validates -> runs C++ `pm4-a740` emitter -> flushes required
 /// host-import caches -> submits segmented IBs to XNU `AGXAccelerator` -> returns fence value!
 #[unsafe(no_mangle)]
@@ -3036,6 +3345,29 @@ pub extern "C" fn nm_v2_batch_commit(
         if track_res.is_err() {
             return NM_V2_ERR_PLAN;
         }
+        g.last_submitted_fence = g.last_submitted_fence.max(fence.value);
+        g.telemetry.gmem_pass_count = g
+            .telemetry
+            .gmem_pass_count
+            .saturating_add(frozen.telemetry.gmem_pass_count);
+        g.telemetry.sysmem_pass_count = g
+            .telemetry
+            .sysmem_pass_count
+            .saturating_add(frozen.telemetry.sysmem_pass_count);
+        g.telemetry.ubwc_pass_count = g
+            .telemetry
+            .ubwc_pass_count
+            .saturating_add(frozen.telemetry.ubwc_pass_count);
+        g.telemetry.cache_clean_calls = g
+            .telemetry
+            .cache_clean_calls
+            .saturating_add(frozen.telemetry.cache_clean_calls);
+        g.telemetry.cache_clean_bytes = g
+            .telemetry
+            .cache_clean_bytes
+            .saturating_add(frozen.telemetry.cache_clean_bytes);
+        g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
+        g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
         unsafe {
             *out_fence_value = fence.value;
         }
@@ -3112,6 +3444,8 @@ pub extern "C" fn nm_v2_wait_fence(
                         let _ = g.backend.free_bo(tok);
                     }
                 }
+                g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+                g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
                 return NM_V2_OK;
             }
             // Mailbox fallback: poll in short 2ms slices releasing `d.inner` between slices.
@@ -3146,6 +3480,8 @@ pub extern "C" fn nm_v2_wait_fence(
                                 let _ = g.backend.free_bo(tok);
                             }
                         }
+                        g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+                        g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
                         return NM_V2_OK;
                     }
                     Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
@@ -3190,6 +3526,8 @@ pub extern "C" fn nm_v2_wait_fence(
                     let _ = g.backend.free_bo(tok);
                 }
             }
+            g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+            g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
             NM_V2_OK
         }
     })
@@ -3223,16 +3561,46 @@ pub extern "C" fn nm_v2_bytes_per_pixel(pixel_format: u16) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
     match mtl_fmt {
+        1 => PixelFormat::A8Unorm as u16,               // MTLPixelFormatA8Unorm
         10 => PixelFormat::R8Unorm as u16,              // MTLPixelFormatR8Unorm
+        12 => PixelFormat::R8Snorm as u16,              // MTLPixelFormatR8Snorm
+        13 => PixelFormat::R8Uint as u16,               // MTLPixelFormatR8Uint
+        14 => PixelFormat::R8Sint as u16,               // MTLPixelFormatR8Sint
         20 => PixelFormat::R16Unorm as u16,             // MTLPixelFormatR16Unorm (P010 Y plane)
+        23 => PixelFormat::R16Uint as u16,              // MTLPixelFormatR16Uint
+        24 => PixelFormat::R16Sint as u16,              // MTLPixelFormatR16Sint
+        25 => PixelFormat::R16Float as u16,             // MTLPixelFormatR16Float
         30 => PixelFormat::Rg8Unorm as u16,             // MTLPixelFormatRG8Unorm
+        32 => PixelFormat::Rg8Snorm as u16,             // MTLPixelFormatRG8Snorm
+        33 => PixelFormat::Rg8Uint as u16,              // MTLPixelFormatRG8Uint
+        34 => PixelFormat::Rg8Sint as u16,              // MTLPixelFormatRG8Sint
+        53 => PixelFormat::R32Uint as u16,              // MTLPixelFormatR32Uint
+        54 => PixelFormat::R32Sint as u16,              // MTLPixelFormatR32Sint
+        55 => PixelFormat::R32Float as u16,             // MTLPixelFormatR32Float
         60 => PixelFormat::Rg16Unorm as u16,            // MTLPixelFormatRG16Unorm (P010 UV plane)
+        63 => PixelFormat::Rg16Uint as u16,             // MTLPixelFormatRG16Uint
+        64 => PixelFormat::Rg16Sint as u16,             // MTLPixelFormatRG16Sint
+        65 => PixelFormat::Rg16Float as u16,            // MTLPixelFormatRG16Float
         70 => PixelFormat::Rgba8Unorm as u16,           // MTLPixelFormatRGBA8Unorm
         71 => PixelFormat::Rgba8UnormSrgb as u16,       // MTLPixelFormatRGBA8Unorm_sRGB
+        72 => PixelFormat::Rgba8Snorm as u16,           // MTLPixelFormatRGBA8Snorm
+        73 => PixelFormat::Rgba8Uint as u16,            // MTLPixelFormatRGBA8Uint
+        74 => PixelFormat::Rgba8Sint as u16,            // MTLPixelFormatRGBA8Sint
         80 => PixelFormat::Bgra8Unorm as u16,           // MTLPixelFormatBGRA8Unorm
         81 => PixelFormat::Bgra8UnormSrgb as u16,       // MTLPixelFormatBGRA8Unorm_sRGB
         90 => PixelFormat::Rgb10A2Unorm as u16,         // MTLPixelFormatRGB10A2Unorm
+        92 => PixelFormat::Rg11B10Float as u16,         // MTLPixelFormatRG11B10Float
+        103 => PixelFormat::Rg32Uint as u16,            // MTLPixelFormatRG32Uint
+        104 => PixelFormat::Rg32Sint as u16,            // MTLPixelFormatRG32Sint
+        105 => PixelFormat::Rg32Float as u16,           // MTLPixelFormatRG32Float
+        110 => PixelFormat::Rgba16Unorm as u16,         // MTLPixelFormatRGBA16Unorm
+        113 => PixelFormat::Rgba16Uint as u16,          // MTLPixelFormatRGBA16Uint
+        114 => PixelFormat::Rgba16Sint as u16,          // MTLPixelFormatRGBA16Sint
         115 => PixelFormat::Rgba16Float as u16,         // MTLPixelFormatRGBA16Float
+        123 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGBA32Uint
+        124 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGBA32Sint
+        125 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGBA32Float
+        250 => PixelFormat::Depth16Unorm as u16,        // MTLPixelFormatDepth16Unorm
         252 => PixelFormat::Depth32Float as u16,        // MTLPixelFormatDepth32Float
         260 => PixelFormat::Depth32FloatStencil8 as u16,// MTLPixelFormatDepth32Float_Stencil8
         _ => PixelFormat::None as u16,
@@ -4463,6 +4831,216 @@ mod tests {
         assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
         assert!(fence > 0);
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_phase3_layer8a_desktop_formats_depth_bias_buftex_telemetry_and_237() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+
+        // 1. All real desktop + WebKit/CoreImage Apple MTLPixelFormat mappings
+        assert_eq!(nm_v2_map_mtl_pixel_format(1), PixelFormat::A8Unorm as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(25), PixelFormat::R16Float as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(63), PixelFormat::Rg16Uint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(65), PixelFormat::Rg16Float as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(92), PixelFormat::Rg11B10Float as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(125), PixelFormat::Rgba32Float as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(250), PixelFormat::Depth16Unorm as u16);
+        assert_eq!(nm_v2_bytes_per_pixel(PixelFormat::A8Unorm as u16), 1);
+        assert_eq!(nm_v2_bytes_per_pixel(PixelFormat::Rg16Float as u16), 4);
+        assert_eq!(nm_v2_bytes_per_pixel(PixelFormat::Rgba32Float as u16), 16);
+        assert_eq!(nm_v2_bytes_per_pixel(PixelFormat::Depth16Unorm as u16), 2);
+
+        // 2. Allocate UBWC4 RG16Float, Linear A8Unorm, Tiled D16, Staging Buffer, Shaders, Bindless Pools
+        let ubwc_rg16f = metal_plan::compute_ubwc4_layout(128, 128, PixelFormat::Rg16Float as u16, 1, 1, 1).unwrap();
+        let d16_t = metal_plan::compute_tiled63_layout(128, 128, PixelFormat::Depth16Unorm as u16, 1, 1).unwrap();
+        let mut tex_rg16f = NmV2ResourceInfo::default();
+        let mut tex_a8 = NmV2ResourceInfo::default();
+        let mut tex_d16 = NmV2ResourceInfo::default();
+        let mut staging = NmV2ResourceInfo::default();
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        let mut bl_vs = NmV2ResourceInfo::default();
+        let mut bl_fs = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev, ResourceKind::Texture2D as u16, ubwc_rg16f.total_bo_bytes, 4096,
+                PixelFormat::Rg16Float as u16, ImageLayout::Ubwc4 as u16,
+                128, 128, ubwc_rg16f.pixel_pitch, 0, &mut tex_rg16f
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 128 * 128, 4096,
+                PixelFormat::A8Unorm as u16, 128, 128, 128, 0, &mut tex_a8
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev, ResourceKind::Texture2D as u16, d16_t.total_bo_bytes, 4096,
+                PixelFormat::Depth16Unorm as u16, ImageLayout::Tiled6_3 as u16,
+                128, 128, d16_t.pixel_pitch, 0, &mut tex_d16
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 65536, 4096, 0, 65536, 1, 65536, 0, &mut staging), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 16384, 4096, 0, 16384, 1, 16384, 0, &mut bl_vs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 16384, 4096, 0, 16384, 1, 16384, 0, &mut bl_fs), NM_V2_OK);
+
+        // 3. Record Blit buf<->tex, Depth-only MRT=0 pass (#237.2), GMEM UBWC4 pass + DepthBias + VS/FS Bindless(0,1)
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer_to_texture(
+                batch, staging.token_id, staging.token_generation, staging.token_kind, staging.token_flags,
+                0, 256, tex_rg16f.token_id, tex_rg16f.token_generation, tex_rg16f.token_kind, tex_rg16f.token_flags,
+                0, 128, 128, ubwc_rg16f.pixel_pitch, 0, 0, 64, 32
+            ),
+            NM_V2_OK
+        );
+
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 2;
+        rp.has_depth_stencil = 1;
+        rp.render_width = 128;
+        rp.render_height = 128;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Gmem as u32;
+        rp.colors[0] = NmV2RenderAttachmentDesc {
+            token_id: tex_rg16f.token_id,
+            token_generation: tex_rg16f.token_generation,
+            token_kind: tex_rg16f.token_kind,
+            token_flags: tex_rg16f.token_flags,
+            load_action: LoadAction::Load as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0; 4],
+        };
+        rp.colors[1] = NmV2RenderAttachmentDesc {
+            token_id: tex_a8.token_id,
+            token_generation: tex_a8.token_generation,
+            token_kind: tex_a8.token_kind,
+            token_flags: tex_a8.token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0, 0, 0, 0x3F80_0000],
+        };
+        rp.depth_stencil = NmV2RenderAttachmentDesc {
+            token_id: tex_d16.token_id,
+            token_generation: tex_d16.token_generation,
+            token_kind: tex_d16.token_kind,
+            token_flags: tex_d16.token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0x3F80_0000, 0, 0, 0],
+        };
+        assert_eq!(nm_v2_batch_begin_render_pass_mrt(batch, &rp, core::ptr::null(), 0), NM_V2_OK);
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            mrt0_format: PixelFormat::Rg16Float as u32,
+            color_write_mask: 0xF,
+            psize_loc: 255,
+            ..NmV2RenderPipelineDesc::default()
+        };
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_graphics_bindless(batch, 0, bl_vs.token_id, bl_vs.token_generation, bl_vs.token_kind, bl_vs.token_flags), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_graphics_bindless(batch, 1, bl_fs.token_id, bl_fs.token_generation, bl_fs.token_kind, bl_fs.token_flags), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_depth_bias(batch, 1.0, 2.0, 0.05, 1, 3), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        // Depth-only Sysmem pass (#237.2)
+        let mut rp_d = NmV2RenderPassDesc::default();
+        rp_d.color_count = 0;
+        rp_d.has_depth_stencil = 1;
+        rp_d.render_width = 128;
+        rp_d.render_height = 128;
+        rp_d.sample_count = 1;
+        rp_d.render_mode = RenderMode::Sysmem as u32;
+        rp_d.depth_stencil = rp.depth_stencil;
+        assert_eq!(nm_v2_batch_begin_render_pass_mrt(batch, &rp_d, core::ptr::null(), 0), NM_V2_OK);
+        let mut depth_pso = pso;
+        depth_pso.mrt0_format = PixelFormat::None as u32;
+        depth_pso.ps_output_regid = 0xFC;
+        let depth_ext = NmV2RenderPipelineMrtExt {
+            mrt_count: 0,
+            fs_depth_regid: 0xFC,
+            fs_smask_regid: 0xFC,
+            flags: 0,
+            mrts: [NmV2RenderPipelineMrtState::default(); 8],
+        };
+        assert_eq!(nm_v2_batch_bind_render_pipeline_mrt(batch, &depth_pso, &depth_ext), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        assert_eq!(
+            nm_v2_batch_blit_copy_texture_to_buffer(
+                batch, tex_rg16f.token_id, tex_rg16f.token_generation, tex_rg16f.token_kind, tex_rg16f.token_flags,
+                0, 128, 128, ubwc_rg16f.pixel_pitch, 0, 0, 64, 32,
+                staging.token_id, staging.token_generation, staging.token_kind, staging.token_flags, 0, 256
+            ),
+            NM_V2_OK
+        );
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_device_wait_idle(dev, 1_000_000), NM_V2_OK);
+
+        // 4. Verify Phase 5 Telemetry Counters!
+        let mut snap = NmV2TelemetrySnapshot::default();
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
+        assert_eq!(snap.ubwc_alloc_count, 1);
+        assert_eq!(snap.linear_alloc_count, 1);
+        assert_eq!(snap.tiled_alloc_count, 1);
+        assert_eq!(snap.gmem_pass_count, 1);
+        assert_eq!(snap.sysmem_pass_count, 1);
+        assert_eq!(snap.ubwc_pass_count, 1);
+        assert_eq!(snap.submit_count, 1);
+        assert_eq!(snap.completed_count, 1);
+        assert!(snap.last_complete_ns >= snap.last_submit_ns);
+
+        // 5. Verify pipeline cache key digest with linked_hashes changes digest!
+        let rev = c"nm-air-v2";
+        let z = [0u8; 32];
+        let lh1 = [0x11u8; 32];
+        let lh2 = [0x22u8; 32];
+        let mut d1 = [0u8; 16];
+        let mut d2 = [0u8; 16];
+        let fmts = [PixelFormat::Rg16Float as u16];
+        assert_eq!(
+            nm_v2_pipeline_cache_key_digest_ex(
+                rev.as_ptr(), 1, z.as_ptr(), z.as_ptr(), fmts.as_ptr(), 1, 1,
+                lh1.as_ptr(), 1, z.as_ptr(), z.as_ptr(), 0, 0, d1.as_mut_ptr()
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_pipeline_cache_key_digest_ex(
+                rev.as_ptr(), 1, z.as_ptr(), z.as_ptr(), fmts.as_ptr(), 1, 1,
+                lh2.as_ptr(), 1, z.as_ptr(), z.as_ptr(), 0, 0, d2.as_mut_ptr()
+            ),
+            NM_V2_OK
+        );
+        assert_ne!(d1, d2);
+
+        // Reset telemetry clears counters cleanly
+        assert_eq!(nm_v2_device_reset_telemetry(dev), NM_V2_OK);
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
+        assert_eq!(snap.submit_count, 0);
+        assert_eq!(snap.gmem_pass_count, 0);
 
         nm_v2_batch_destroy(batch);
         nm_v2_device_destroy(dev);

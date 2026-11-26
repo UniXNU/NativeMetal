@@ -67,28 +67,69 @@ const fn ceil_log2_u32(v: u32) -> u32 {
     }
 }
 
+const fn is_r8g8_2comp_format(pixel_format: u16) -> bool {
+    pixel_format == PixelFormat::Rg8Unorm as u16
+        || pixel_format == PixelFormat::Rg8Snorm as u16
+        || pixel_format == PixelFormat::Rg8Uint as u16
+        || pixel_format == PixelFormat::Rg8Sint as u16
+}
+
 const fn base_cpp_ubwc(pixel_format: u16) -> u32 {
-    if pixel_format == PixelFormat::R8Unorm as u16 {
+    if pixel_format == PixelFormat::A8Unorm as u16
+        || pixel_format == PixelFormat::R8Unorm as u16
+        || pixel_format == PixelFormat::R8Uint as u16
+        || pixel_format == PixelFormat::R8Sint as u16
+    {
         1
-    } else if pixel_format == PixelFormat::Rg8Unorm as u16 {
+    } else if pixel_format == PixelFormat::R16Unorm as u16
+        || pixel_format == PixelFormat::R16Uint as u16
+        || pixel_format == PixelFormat::R16Sint as u16
+        || pixel_format == PixelFormat::R16Float as u16
+        || pixel_format == PixelFormat::Rg8Unorm as u16
+        || pixel_format == PixelFormat::Rg8Uint as u16
+        || pixel_format == PixelFormat::Rg8Sint as u16
+        || pixel_format == PixelFormat::Depth16Unorm as u16
+    {
         2
-    } else if pixel_format == PixelFormat::Rgba8Unorm as u16
+    } else if pixel_format == PixelFormat::R32Uint as u16
+        || pixel_format == PixelFormat::R32Sint as u16
+        || pixel_format == PixelFormat::R32Float as u16
+        || pixel_format == PixelFormat::Rg16Unorm as u16
+        || pixel_format == PixelFormat::Rg16Uint as u16
+        || pixel_format == PixelFormat::Rg16Sint as u16
+        || pixel_format == PixelFormat::Rg16Float as u16
+        || pixel_format == PixelFormat::Rgba8Unorm as u16
         || pixel_format == PixelFormat::Rgba8UnormSrgb as u16
+        || pixel_format == PixelFormat::Rgba8Uint as u16
+        || pixel_format == PixelFormat::Rgba8Sint as u16
         || pixel_format == PixelFormat::Bgra8Unorm as u16
         || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+        || pixel_format == PixelFormat::Rg11B10Float as u16
         || pixel_format == PixelFormat::Depth32Float as u16
     {
         4
-    } else if pixel_format == PixelFormat::Rgba16Float as u16 {
+    } else if pixel_format == PixelFormat::Rg32Uint as u16
+        || pixel_format == PixelFormat::Rg32Sint as u16
+        || pixel_format == PixelFormat::Rg32Float as u16
+        || pixel_format == PixelFormat::Rgba16Unorm as u16
+        || pixel_format == PixelFormat::Rgba16Uint as u16
+        || pixel_format == PixelFormat::Rgba16Sint as u16
+        || pixel_format == PixelFormat::Rgba16Float as u16
+    {
         8
+    } else if pixel_format == PixelFormat::Rgba32Uint as u16
+        || pixel_format == PixelFormat::Rgba32Sint as u16
+        || pixel_format == PixelFormat::Rgba32Float as u16
+    {
+        16
     } else {
         0
     }
 }
 
 const fn ubwc_blocksize(pixel_format: u16, base_cpp: u32, samples: u32) -> Option<(u32, u32)> {
-    if pixel_format == PixelFormat::Rg8Unorm as u16 && samples == 1 {
+    if is_r8g8_2comp_format(pixel_format) && samples == 1 {
         return Some((16, 8));
     }
     if base_cpp <= 2 && samples > 1 {
@@ -140,7 +181,7 @@ pub fn compute_ubwc4_layout(
     let cpp = base_cpp * samples;
     let cpp_shift = cpp.trailing_zeros();
 
-    let (pitchalign_rel, height_align) = if (pixel_format == PixelFormat::Rg8Unorm as u16 && samples == 1)
+    let (pitchalign_rel, height_align) = if (is_r8g8_2comp_format(pixel_format) && samples == 1)
         || cpp == 1
     {
         (1u32, 32u32)
@@ -241,24 +282,58 @@ pub struct Tiled63Layout {
 }
 
 const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
-    if pixel_format == PixelFormat::R8Unorm as u16 {
+    if pixel_format == PixelFormat::A8Unorm as u16
+        || pixel_format == PixelFormat::R8Unorm as u16
+        || pixel_format == PixelFormat::R8Snorm as u16
+        || pixel_format == PixelFormat::R8Uint as u16
+        || pixel_format == PixelFormat::R8Sint as u16
+    {
         1
     } else if pixel_format == PixelFormat::R16Unorm as u16
+        || pixel_format == PixelFormat::R16Uint as u16
+        || pixel_format == PixelFormat::R16Sint as u16
+        || pixel_format == PixelFormat::R16Float as u16
         || pixel_format == PixelFormat::Rg8Unorm as u16
+        || pixel_format == PixelFormat::Rg8Snorm as u16
+        || pixel_format == PixelFormat::Rg8Uint as u16
+        || pixel_format == PixelFormat::Rg8Sint as u16
+        || pixel_format == PixelFormat::Depth16Unorm as u16
     {
         2
-    } else if pixel_format == PixelFormat::Rg16Unorm as u16
+    } else if pixel_format == PixelFormat::R32Uint as u16
+        || pixel_format == PixelFormat::R32Sint as u16
+        || pixel_format == PixelFormat::R32Float as u16
+        || pixel_format == PixelFormat::Rg16Unorm as u16
+        || pixel_format == PixelFormat::Rg16Uint as u16
+        || pixel_format == PixelFormat::Rg16Sint as u16
+        || pixel_format == PixelFormat::Rg16Float as u16
         || pixel_format == PixelFormat::Rgba8Unorm as u16
         || pixel_format == PixelFormat::Rgba8UnormSrgb as u16
+        || pixel_format == PixelFormat::Rgba8Snorm as u16
+        || pixel_format == PixelFormat::Rgba8Uint as u16
+        || pixel_format == PixelFormat::Rgba8Sint as u16
         || pixel_format == PixelFormat::Bgra8Unorm as u16
         || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+        || pixel_format == PixelFormat::Rg11B10Float as u16
         || pixel_format == PixelFormat::Depth32Float as u16
         || pixel_format == PixelFormat::Depth32FloatStencil8 as u16
     {
         4
-    } else if pixel_format == PixelFormat::Rgba16Float as u16 {
+    } else if pixel_format == PixelFormat::Rg32Uint as u16
+        || pixel_format == PixelFormat::Rg32Sint as u16
+        || pixel_format == PixelFormat::Rg32Float as u16
+        || pixel_format == PixelFormat::Rgba16Unorm as u16
+        || pixel_format == PixelFormat::Rgba16Uint as u16
+        || pixel_format == PixelFormat::Rgba16Sint as u16
+        || pixel_format == PixelFormat::Rgba16Float as u16
+    {
         8
+    } else if pixel_format == PixelFormat::Rgba32Uint as u16
+        || pixel_format == PixelFormat::Rgba32Sint as u16
+        || pixel_format == PixelFormat::Rgba32Float as u16
+    {
+        16
     } else {
         0
     }
@@ -291,7 +366,7 @@ pub fn compute_tiled63_layout(
     let cpp = base_cpp * samples;
     let cpp_shift = cpp.trailing_zeros();
     let (pitchalign_rel, height_align) =
-        if (pixel_format == PixelFormat::Rg8Unorm as u16 && samples == 1) || cpp == 1 {
+        if (is_r8g8_2comp_format(pixel_format) && samples == 1) || cpp == 1 {
             (1u32, 32u32)
         } else if cpp == 2 {
             (2u32, 16u32)
@@ -483,7 +558,8 @@ pub const fn bytes_per_pixel_gmem(pixel_format: u16) -> u32 {
 /// `BLIT_EVENT_STORE` hardware MSAA resolve averages <=10-bit unsigned normalized color formats.
 /// Formats like `Rgba16Float` or `Rg8Unorm` route to A2D MSAA resolve (`SAMPLES_AVERAGE`).
 pub const fn blit_can_resolve(pixel_format: u16) -> bool {
-    pixel_format == PixelFormat::R8Unorm as u16
+    pixel_format == PixelFormat::A8Unorm as u16
+        || pixel_format == PixelFormat::R8Unorm as u16
         || pixel_format == PixelFormat::Rgba8Unorm as u16
         || pixel_format == PixelFormat::Rgba8UnormSrgb as u16
         || pixel_format == PixelFormat::Bgra8Unorm as u16
@@ -518,7 +594,8 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         }
         return (desc.gpu_addr.va & 63) == 0 && (desc.stride_bytes & 63) == 0;
     }
-    let is_depth = desc.pixel_format == PixelFormat::Depth32Float as u16
+    let is_depth = desc.pixel_format == PixelFormat::Depth16Unorm as u16
+        || desc.pixel_format == PixelFormat::Depth32Float as u16
         || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
     // Contract 7 (#228.2): Linear Depth/Stencil (TILE6_LINEAR) is unsupported by A740 HW.
     if is_depth && needs_mem_io && desc.layout == ImageLayout::Linear as u16 {
@@ -845,25 +922,48 @@ pub fn ubwc_eligible(desc: &NmResourceDescriptor, allow_ubwc_flag: bool) -> bool
 }
 
 pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
-    if pixel_format == PixelFormat::R8Unorm as u16 {
+    if pixel_format == PixelFormat::None as u16 {
+        0
+    } else if pixel_format == PixelFormat::A8Unorm as u16
+        || pixel_format == PixelFormat::R8Unorm as u16
+        || pixel_format == PixelFormat::R8Snorm as u16
+        || pixel_format == PixelFormat::R8Uint as u16
+        || pixel_format == PixelFormat::R8Sint as u16
+    {
         1
-    } else if pixel_format == PixelFormat::Rg8Unorm as u16
-        || pixel_format == PixelFormat::R16Unorm as u16
+    } else if pixel_format == PixelFormat::R16Unorm as u16
+        || pixel_format == PixelFormat::R16Uint as u16
+        || pixel_format == PixelFormat::R16Sint as u16
+        || pixel_format == PixelFormat::R16Float as u16
+        || pixel_format == PixelFormat::Rg8Unorm as u16
+        || pixel_format == PixelFormat::Rg8Snorm as u16
+        || pixel_format == PixelFormat::Rg8Uint as u16
+        || pixel_format == PixelFormat::Rg8Sint as u16
+        || pixel_format == PixelFormat::Depth16Unorm as u16
     {
         2
-    } else if pixel_format == PixelFormat::Rgba16Float as u16
+    } else if pixel_format == PixelFormat::Rg32Uint as u16
+        || pixel_format == PixelFormat::Rg32Sint as u16
+        || pixel_format == PixelFormat::Rg32Float as u16
+        || pixel_format == PixelFormat::Rgba16Unorm as u16
+        || pixel_format == PixelFormat::Rgba16Uint as u16
+        || pixel_format == PixelFormat::Rgba16Sint as u16
+        || pixel_format == PixelFormat::Rgba16Float as u16
         || pixel_format == PixelFormat::Depth32FloatStencil8 as u16
     {
         8
-    } else if pixel_format == PixelFormat::None as u16 {
-        0
+    } else if pixel_format == PixelFormat::Rgba32Uint as u16
+        || pixel_format == PixelFormat::Rgba32Sint as u16
+        || pixel_format == PixelFormat::Rgba32Float as u16
+    {
+        16
     } else {
         4
     }
 }
 
 pub const fn required_linear_row_alignment(pixel_format: u16) -> u32 {
-    if pixel_format == PixelFormat::Rgba16Float as u16 {
+    if bytes_per_pixel(pixel_format) >= 8 {
         ADRENO740_LINEAR_ALIGN_RGBA16F
     } else {
         ADRENO740_LINEAR_ALIGN_BGRA8

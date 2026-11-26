@@ -208,6 +208,9 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
                                            uint32_t count);
 NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
 NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
+NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+                                   float clamp, uint32_t depth_clip_clamp, uint32_t flags,
+                                   uint32_t fallback_cull_mode, bool fallback_front_cw);
 NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);
 NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
                                      const uint8_t *data, uint32_t byte_len);

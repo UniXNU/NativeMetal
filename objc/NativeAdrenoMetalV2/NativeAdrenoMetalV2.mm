@@ -114,6 +114,64 @@ static inline uint32_t nm_v2_f32_bits(double v) {
     return bits;
 }
 
+static inline BOOL nm_v2_is_depth_stencil_format(uint16_t fmt) {
+    return fmt == NM_FMT_DEPTH16_UNORM ||
+           fmt == NM_FMT_DEPTH32_FLOAT ||
+           fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8;
+}
+
+static inline BOOL nm_v2_is_depth_ubwc_format(uint16_t fmt) {
+    return fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT;
+}
+
+static inline BOOL nm_v2_is_uint_format(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_R8_UINT:
+        case NM_FMT_R16_UINT:
+        case NM_FMT_R32_UINT:
+        case NM_FMT_RG8_UINT:
+        case NM_FMT_RG16_UINT:
+        case NM_FMT_RG32_UINT:
+        case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGBA16_UINT:
+        case NM_FMT_RGBA32_UINT:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static inline BOOL nm_v2_is_sint_format(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_R8_SINT:
+        case NM_FMT_R16_SINT:
+        case NM_FMT_R32_SINT:
+        case NM_FMT_RG8_SINT:
+        case NM_FMT_RG16_SINT:
+        case NM_FMT_RG32_SINT:
+        case NM_FMT_RGBA8_SINT:
+        case NM_FMT_RGBA16_SINT:
+        case NM_FMT_RGBA32_SINT:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static inline uint32_t nm_v2_pack_clear_channel(uint16_t fmt, double v) {
+    if (nm_v2_is_uint_format(fmt)) {
+        if (v <= 0.0) return 0u;
+        if (v >= 4294967295.0) return 0xFFFFFFFFu;
+        return (uint32_t)v;
+    }
+    if (nm_v2_is_sint_format(fmt)) {
+        if (v <= -2147483648.0) return (uint32_t)INT32_MIN;
+        if (v >= 2147483647.0) return (uint32_t)INT32_MAX;
+        return (uint32_t)(int32_t)v;
+    }
+    return nm_v2_f32_bits(v);
+}
+
 static inline uint32_t nm_v2_map_load_action(MTLLoadAction action) {
     switch (action) {
         case MTLLoadActionLoad:  return NM_LOAD_ACTION_LOAD;
@@ -479,6 +537,10 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
     NSUInteger _heapOffset;
     uint64_t _heapAllocSize;
     BOOL _aliasable;
+    void (^_deallocator)(void *pointer, NSUInteger length);
+    void *_noCopyPtr;
+    NSUInteger _noCopyLen;
+    BOOL _isHostImport;
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -600,6 +662,7 @@ struct NMV2InlineSamplerSlot {
     uint32_t _fbFetchMask;
     uint32_t _subgroupSize;
     BOOL _usesArgbufSlots;
+    BOOL _usesDescSet1;
     BOOL _hasBindingReflection;
     uint8_t _bitCodeHash[32];
     uint8_t _fcHash[32];
@@ -610,6 +673,24 @@ struct NMV2InlineSamplerSlot {
 }
 @property(copy, nullable) NSString *label;
 - (const void *)bitCodeHash;
+@end
+
+@interface NMV2FunctionHandle : NSObject <MTLFunctionHandle> {
+@public
+    __weak id<MTLDevice> _device;
+    NMV2Function *_function;
+    MTLFunctionType _functionType;
+    NSString *_name;
+}
+@end
+
+@interface NMV2VisibleFunctionTable : NSObject <MTLVisibleFunctionTable> {
+@public
+    __weak id<MTLDevice> _device;
+    NSUInteger _functionCount;
+    NSMutableArray *_entries;
+}
+@property(copy, nullable) NSString *label;
 @end
 
 @interface NMV2Library : NSObject <MTLLibrary> {
@@ -625,6 +706,7 @@ struct NMV2InlineSamplerSlot {
 @public
     __weak id<MTLDevice> _device;
     NMV2Function *_function;
+    NSArray<NMV2Function *> *_linkedFunctions;
     NmV2ResourceInfo _shaderRes;
     uint32_t _constlenVec4s;
     uint32_t _instrlenBlocks;
@@ -665,6 +747,8 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
     __weak id<MTLDevice> _device;
     NMV2Function *_vertexFunction;
     NMV2Function *_fragmentFunction;
+    NSArray<NMV2Function *> *_vertexLinkedFunctions;
+    NSArray<NMV2Function *> *_fragmentLinkedFunctions;
     NmV2ResourceInfo _vsRes;
     NmV2ResourceInfo _fsRes;
     NmV2RenderPipelineDesc _descTemplate;
@@ -685,11 +769,28 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
     uint32_t _rwBufSlotMask;
     uint64_t _rwTexSlotMaskLo;
     uint64_t _rwTexSlotMaskHi;
+    uint32_t _vsUboSlotMask;
+    uint32_t _vsRwBufSlotMask;
+    uint64_t _vsRwTexSlotMaskLo;
+    uint64_t _vsRwTexSlotMaskHi;
+    uint32_t _fsUboSlotMask;
+    uint32_t _fsRwBufSlotMask;
+    uint64_t _fsRwTexSlotMaskLo;
+    uint64_t _fsRwTexSlotMaskHi;
     uint32_t _fsFbFetchMask;
     BOOL _usesArgbufSlots;
+    BOOL _vsUsesArgbufSlots;
+    BOOL _fsUsesArgbufSlots;
+    BOOL _fsUsesDescSet1;
     BOOL _hasBindingReflection;
+    BOOL _vsHasBindingReflection;
+    BOOL _fsHasBindingReflection;
     NMV2InlineSamplerSlot _inlineSamplers[kNMV2MaxInlineSamplers];
     uint32_t _inlineSamplerCount;
+    NMV2InlineSamplerSlot _vsInlineSamplers[kNMV2MaxInlineSamplers];
+    uint32_t _vsInlineSamplerCount;
+    NMV2InlineSamplerSlot _fsInlineSamplers[kNMV2MaxInlineSamplers];
+    uint32_t _fsInlineSamplerCount;
     uint32_t _vertexBindingSlotMap[kNMV2MaxVertexBindings];
     uint32_t _vertexBindingStrides[kNMV2MaxVertexBindings];
     uint32_t _vertexBindingPerInstance[kNMV2MaxVertexBindings];
@@ -868,6 +969,7 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     uint64_t _boundSizes[kNMV2MaxComputeBufferSlots];
     NMV2Texture *_boundTextures[kNMV2MaxTextureSlots];
     NMV2SamplerState *_boundSamplers[kNMV2MaxSamplerSlots];
+    NMV2VisibleFunctionTable *_boundVFTs[kNMV2MaxComputeBufferSlots];
     NSData *_boundInlineBytes[kNMV2MaxComputeBufferSlots];
 }
 @property(copy, nullable) NSString *label;
@@ -889,23 +991,33 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     uint32_t _frontFacingCw;
     uint8_t _stencilFrontRef;
     uint8_t _stencilBackRef;
+    float _depthBias;
+    float _depthSlopeScale;
+    float _depthBiasClamp;
+    uint32_t _depthClipClamp;
+    BOOL _depthBiasDirty;
     BOOL _pipelineStateDirty;
     BOOL _depthStencilDirty;
     BOOL _vertexBuffersDirty;
     BOOL _bindlessDirty;
     BOOL _ended;
-    // Unified desc_set=0 bindless slots matching @air-compiler (#192):
-    // 0..30 buffers (VS/FS), 32..159 textures, 160..175 samplers, 176..191 inline samplers, 192 FB fetch.
+    // Phase 3 Layer 8A: Stage-isolated bindless tables:
+    // VS -> SP_GFX_BINDLESS_BASE[0] (desc_set=0), FS -> SP_GFX_BINDLESS_BASE[1] (desc_set=1)
+    // (fallback to unified desc_set=0 for synthetic non-AIR pipelines).
     NMV2Buffer *_vertexBuffers[kNMV2MaxComputeBufferSlots];
     NMV2TransientBO *_vertexTransientBuffers[kNMV2MaxComputeBufferSlots];
     uint64_t _vertexOffsets[kNMV2MaxComputeBufferSlots];
     uint64_t _vertexSizes[kNMV2MaxComputeBufferSlots];
+    NMV2Texture *_vertexTextures[kNMV2MaxTextureSlots];
+    NMV2SamplerState *_vertexSamplers[kNMV2MaxSamplerSlots];
+    NMV2VisibleFunctionTable *_vertexVFTs[kNMV2MaxComputeBufferSlots];
     NMV2Buffer *_fragmentBuffers[kNMV2MaxComputeBufferSlots];
     NMV2TransientBO *_fragmentTransientBuffers[kNMV2MaxComputeBufferSlots];
     uint64_t _fragmentOffsets[kNMV2MaxComputeBufferSlots];
     uint64_t _fragmentSizes[kNMV2MaxComputeBufferSlots];
-    NMV2Texture *_boundTextures[kNMV2MaxTextureSlots];
-    NMV2SamplerState *_boundSamplers[kNMV2MaxSamplerSlots];
+    NMV2Texture *_fragmentTextures[kNMV2MaxTextureSlots];
+    NMV2SamplerState *_fragmentSamplers[kNMV2MaxSamplerSlots];
+    NMV2VisibleFunctionTable *_fragmentVFTs[kNMV2MaxComputeBufferSlots];
 }
 @property(copy, nullable) NSString *label;
 - (void)_flushViewportsAndScissors;
@@ -1013,6 +1125,14 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     if (_heap && !_aliasable && _heapAllocSize > 0) {
         [_heap _reclaimAliasableRangeOffset:_heapOffset size:_heapAllocSize];
     }
+    if (_deallocator) {
+        if (_isHostImport && st && st->_dev) {
+            // Ensure zero active GPU leases remain before invoking caller's host page deallocator.
+            nm_v2_device_wait_idle(st->_dev, 5000000000ULL);
+        }
+        _deallocator(_noCopyPtr, _noCopyLen);
+        _deallocator = nil;
+    }
 }
 @end
 
@@ -1094,10 +1214,13 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     const NSUInteger lw = (_desc.width >> level) ? (_desc.width >> level) : 1;
     const NSUInteger lh = (_desc.height >> level) ? (_desc.height >> level) : 1;
     if (_hasMipLayout) {
-        const NSUInteger effLvl = (_minLodClamp > 0.0f) ? (level + _baseMipLevel) : level;
-        if (effLvl >= _mipLayout.mip_levels) return NO;
-        *outOffset = (uint64_t)slice * (uint64_t)_mipLayout.layer_size_bytes +
-                     (uint64_t)_mipLayout.level_offset[effLvl];
+        // #237.3: _res.gpu_va / _res.cpu_ptr already point to level_offset[_baseMipLevel],
+        // so level `level` inside this view sits at level_offset[level + _baseMipLevel] - level_offset[_baseMipLevel].
+        const NSUInteger effLvl = level + _baseMipLevel;
+        if (_baseMipLevel >= _mipLayout.mip_levels || effLvl >= _mipLayout.mip_levels) return NO;
+        const uint64_t baseLvlOff = (uint64_t)_mipLayout.level_offset[_baseMipLevel];
+        const uint64_t effLvlOff = (uint64_t)_mipLayout.level_offset[effLvl];
+        *outOffset = (uint64_t)slice * (uint64_t)_mipLayout.layer_size_bytes + (effLvlOff - baseLvlOff);
         *outPitch = (NSUInteger)_mipLayout.level_pitch[effLvl];
     } else {
         if (level != 0 || slice != 0) return NO;
@@ -1270,31 +1393,27 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
             return nil;
         }
     } else if (_hasMipLayout) {
+        // #237.3 (Mesa fd6_view.cc:161-205): point A740 base VA directly to absBaseLevel,
+        // set descriptor width/height/pitch to level absBaseLevel, MIPLVLS = levelRange.length - 1,
+        // and MIN_LOD_CLAMP = 0.0f so sample(level(k)), read(coord, 0), and get_width(0) are exact!
         const NSUInteger absBaseLevel = _baseMipLevel + levelRange.location;
-        const uint64_t sliceOff = (uint64_t)sliceRange.location * (uint64_t)_mipLayout.layer_size_bytes;
-        if (levelRange.length == 1) {
-            // Exact single-mip/single-slice sub-view (usable both for sampling and render targets!).
-            viewOffset = sliceOff + (uint64_t)_mipLayout.level_offset[absBaseLevel];
-            viewBytes = (sliceRange.length == 1)
-                ? (uint64_t)_mipLayout.level_size[absBaseLevel]
-                : ((uint64_t)sliceRange.length * (uint64_t)_mipLayout.layer_size_bytes -
-                   (uint64_t)_mipLayout.level_offset[absBaseLevel]);
-            hwW = (uint32_t)viewW;
-            hwH = (uint32_t)viewH;
-            hwStride = _mipLayout.level_pitch[absBaseLevel];
-            hwMips = 1u;
-            minLod = 0.0f;
-        } else {
-            // Multi-mip view: keep slice base at mip 0 so A740 fdl_pitch(L) stays bit-exact,
-            // and clamp sampling to base level via TEX_MEMOBJ_6_MIN_LOD_CLAMP.
-            viewOffset = sliceOff;
-            viewBytes = (uint64_t)sliceRange.length * (uint64_t)_mipLayout.layer_size_bytes;
-            hwW = _mipLayout.width0;
-            hwH = _mipLayout.height0;
-            hwStride = _mipLayout.level_pitch[0];
-            hwMips = (uint32_t)(absBaseLevel + levelRange.length);
-            minLod = (float)absBaseLevel;
+        if (_baseMipLevel >= _mipLayout.mip_levels || absBaseLevel >= _mipLayout.mip_levels) {
+            return nil;
         }
+        const uint64_t sliceOff = (uint64_t)sliceRange.location * (uint64_t)_mipLayout.layer_size_bytes;
+        const uint64_t parentBaseLvlOff = (uint64_t)_mipLayout.level_offset[_baseMipLevel];
+        const uint64_t targetLvlOff = (uint64_t)_mipLayout.level_offset[absBaseLevel];
+        viewOffset = sliceOff + (targetLvlOff - parentBaseLvlOff);
+        if (levelRange.length == 1 && sliceRange.length == 1) {
+            viewBytes = (uint64_t)_mipLayout.level_size[absBaseLevel];
+        } else {
+            viewBytes = (uint64_t)sliceRange.length * (uint64_t)_mipLayout.layer_size_bytes - targetLvlOff;
+        }
+        hwW = (uint32_t)viewW;
+        hwH = (uint32_t)viewH;
+        hwStride = _mipLayout.level_pitch[absBaseLevel];
+        hwMips = (uint32_t)levelRange.length;
+        minLod = 0.0f;
     } else if (levelRange.location != 0 || sliceRange.location != 0) {
         return nil;
     }
@@ -1342,7 +1461,7 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     view->_hwDescMips = hwMips;
     view->_minLodClamp = minLod;
     view->_mipLayout = _mipLayout;
-    view->_hasMipLayout = (_hasMipLayout && levelRange.length > 1);
+    view->_hasMipLayout = (_hasMipLayout && (levelRange.length > 1 || sliceRange.length > 1));
     view->_nmPixelFormat = viewFmt;
     view->_layout = _layout;
 
@@ -1573,8 +1692,7 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     if (fmt == NM_FMT_NONE) return nil;
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     const NSUInteger slices = nm_v2_total_slices_for_desc(desc);
-    const BOOL isDepthStencil =
-        (fmt == NM_FMT_DEPTH32_FLOAT || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+    const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
 
     uint16_t layout = NM_LAYOUT_LINEAR;
     uint32_t pitch = 0;
@@ -1689,6 +1807,45 @@ static NMV2TransientBO *nm_v2_alloc_transient_bo(id<MTLDevice> device, uint16_t 
     return bo;
 }
 
+// Collect resolved NMV2Function linked entries + SHA-256 hashes + missing count (Contract 7).
+static NSArray<NMV2Function *> *nm_v2_collect_linked_functions(
+    MTLLinkedFunctions *lf,
+    std::vector<uint8_t> *outHashes32,
+    uint32_t *outMissingCount) {
+    if (outMissingCount) *outMissingCount = 0u;
+    if (!lf) return @[];
+    NSMutableArray<NMV2Function *> *resolved = [[NSMutableArray alloc] init];
+    NSArray<NSArray *> *lists = @[
+        lf.functions ?: @[],
+        lf.binaryFunctions ?: @[],
+        lf.privateFunctions ?: @[],
+    ];
+    for (NSArray *arr in lists) {
+        for (id item in arr) {
+            if ([item isKindOfClass:[NMV2Function class]]) {
+                NMV2Function *fn = (NMV2Function *)item;
+                if (fn->_metallibData && fn->_metallibData.length > 0 &&
+                    fn->_name && fn->_name.length > 0) {
+                    [resolved addObject:fn];
+                    if (outHashes32) {
+                        uint8_t h[32]{};
+                        CC_SHA256_CTX ctx;
+                        CC_SHA256_Init(&ctx);
+                        const char *nm = fn->_name.UTF8String;
+                        CC_SHA256_Update(&ctx, nm, (CC_LONG)strlen(nm));
+                        CC_SHA256_Update(&ctx, fn->_bitCodeHash, 32);
+                        CC_SHA256_Final(h, &ctx);
+                        outHashes32->insert(outHashes32->end(), h, h + 32);
+                    }
+                    continue;
+                }
+            }
+            if (outMissingCount) *outMissingCount += 1u;
+        }
+    }
+    return resolved;
+}
+
 #if NM_V2_HAS_AIR_COMPILER
 static uint32_t nm_v2_map_air_inline_addr(uint32_t a) {
     switch (a) {
@@ -1732,9 +1889,10 @@ static BOOL nm_v2_map_mtl_fc_type(MTLDataType dt, uint32_t *outType, uint32_t *o
 }
 
 // Compile an NMV2Function from its raw AIR metallib bytes + optional MTLFunctionConstantValues
-// into real Adreno 740 IR3 + full C ABI v2 hardware reflection (#197/#200).
+// + optional MTLLinkedFunctions into real Adreno 740 IR3 + full C ABI v2 reflection (#197/#200/L8A).
 static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
                                        MTLFunctionConstantValues *constantValues,
+                                       MTLLinkedFunctions *linkedFunctions,
                                        NSError **error) {
     if (!st || !st->_airCompiler || !fn || !fn->_metallibData || fn->_metallibData.length == 0 ||
         !fn->_name || fn->_name.length == 0) {
@@ -1785,13 +1943,41 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
     CC_SHA256_Final(fn->_fcHash, &fcSha);
 
+    uint32_t missingLinked = 0;
+    NSArray<NMV2Function *> *resolvedLinked =
+        nm_v2_collect_linked_functions(linkedFunctions, nullptr, &missingLinked);
+    if (missingLinked > 0) {
+        if (error) {
+            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                   @"MTLLinkedFunctions contains function without AIR metallib bitcode");
+        }
+        return NO;
+    }
+    std::vector<NmAirLinkedFunction> airLinked;
+    airLinked.reserve(resolvedLinked.count);
+    for (NMV2Function *lf in resolvedLinked) {
+        NmAirLinkedFunction al{};
+        al.symbol_name = lf->_name.UTF8String;
+        al.metallib_bytes = (const uint8_t *)lf->_metallibData.bytes;
+        al.metallib_size = lf->_metallibData.length;
+        al.entry_name = lf->_name.UTF8String;
+        airLinked.push_back(al);
+    }
+
     NmAirCompileRequest req{};
     req.metallib_bytes = (const uint8_t *)fn->_metallibData.bytes;
     req.metallib_size = fn->_metallibData.length;
     req.function_name = fn->_name.UTF8String;
     req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+    if (fn->_functionType == MTLFunctionTypeFragment) {
+        // Phase 3 Layer 8A: Isolate Fragment bindless descriptors in desc_set=1 (SP_GFX_BINDLESS_BASE[1])
+        // so VS [[buffer(0)]]/[[texture(0)]] and FS [[buffer(0)]]/[[texture(0)]] NEVER collide!
+        req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
+    }
     req.func_constants = fcBuf.empty() ? nullptr : fcBuf.data();
     req.func_constant_count = (uint32_t)fcBuf.size();
+    req.linked_functions = airLinked.empty() ? nullptr : airLinked.data();
+    req.linked_function_count = (uint32_t)airLinked.size();
 
     NmAirCompiledShader compiled{};
     NmAirStatus ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
@@ -1885,9 +2071,13 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     fn->_fbFetchMask = r.fb_fetch_mask;
     fn->_subgroupSize = r.subgroup_size;
     fn->_usesArgbufSlots = NO;
+    fn->_usesDescSet1 = ((req.flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0u);
     fn->_hasBindingReflection = YES;
     for (uint32_t i = 0; i < r.binding_count && r.bindings != nullptr; ++i) {
         const NmAirBinding &b = r.bindings[i];
+        if (b.desc_set == 1u) {
+            fn->_usesDescSet1 = YES;
+        }
         if (b.desc_slot >= NM_A740_SLOT_ARGBUF_BASE) {
             fn->_usesArgbufSlots = YES;
         }
@@ -2036,7 +2226,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     fn->_functionType = proto->_functionType;
     fn->_metallibData = _metallibData;
     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
-    if (!nm_v2_compile_air_function(st, fn, constantValues, error)) {
+    if (!nm_v2_compile_air_function(st, fn, constantValues, nil, error)) {
         return nil;
     }
     return fn;
@@ -2069,11 +2259,67 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 }
 @end
 
+@implementation NMV2FunctionHandle
+- (id<MTLDevice>)device { return _device; }
+- (MTLFunctionType)functionType { return _functionType; }
+- (NSString *)name { return _name; }
+@end
+
+@implementation NMV2VisibleFunctionTable
+- (id<MTLDevice>)device { return _device; }
+- (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
+- (MTLStorageMode)storageMode { return MTLStorageModeShared; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
+- (MTLResourceOptions)resourceOptions { return MTLResourceStorageModeShared; }
+- (NSUInteger)allocatedSize { return _functionCount * 8u; }
+- (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index {
+    if (index >= _functionCount || !_entries) return;
+    _entries[index] = function ? (id)function : (id)[NSNull null];
+}
+- (void)setFunctions:(const id<MTLFunctionHandle> __nullable [__nonnull])functions
+           withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFunction:(functions ? functions[i] : nil) atIndex:(range.location + i)];
+    }
+}
+@end
+
 @implementation NMV2ComputePipelineState
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
 - (NSUInteger)threadExecutionWidth { return _threadsizeMode ? 128 : 64; }
 - (NSUInteger)staticThreadgroupMemoryLength { return _sharedSizeBytes; }
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
+    if (![function isKindOfClass:[NMV2Function class]]) return nil;
+    NMV2Function *fn = (NMV2Function *)function;
+    BOOL match = (fn == _function) || (fn->_name && _function && [fn->_name isEqualToString:_function->_name]);
+    if (!match) {
+        for (NMV2Function *lf in _linkedFunctions) {
+            if (lf == fn || (lf->_name && fn->_name && [lf->_name isEqualToString:fn->_name])) {
+                match = YES;
+                break;
+            }
+        }
+    }
+    if (!match) return nil;
+    NMV2FunctionHandle *h = [[NMV2FunctionHandle alloc] init];
+    h->_device = _device;
+    h->_function = fn;
+    h->_functionType = fn->_functionType;
+    h->_name = [fn->_name copy];
+    return h;
+}
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
+    if (!descriptor) return nil;
+    NMV2VisibleFunctionTable *vft = [[NMV2VisibleFunctionTable alloc] init];
+    vft->_device = _device;
+    vft->_functionCount = descriptor.functionCount;
+    vft->_entries = [[NSMutableArray alloc] initWithCapacity:descriptor.functionCount];
+    for (NSUInteger i = 0; i < descriptor.functionCount; ++i) {
+        [vft->_entries addObject:[NSNull null]];
+    }
+    return vft;
+}
 - (void)dealloc {
     NMV2DeviceState *st = nm_v2_state(_device);
     if (st && st->_dev && _shaderRes.token_id != 0) {
@@ -2085,6 +2331,43 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 
 @implementation NMV2RenderPipelineState
 - (id<MTLDevice>)device { return _device; }
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+                                              stage:(MTLRenderStages)stage {
+    if (![function isKindOfClass:[NMV2Function class]]) return nil;
+    NMV2Function *fn = (NMV2Function *)function;
+    NSArray<NMV2Function *> *list =
+        (stage == MTLRenderStageVertex) ? _vertexLinkedFunctions : _fragmentLinkedFunctions;
+    NMV2Function *primary = (stage == MTLRenderStageVertex) ? _vertexFunction : _fragmentFunction;
+    BOOL match = (fn == primary) || (fn->_name && primary && [fn->_name isEqualToString:primary->_name]);
+    if (!match) {
+        for (NMV2Function *lf in list) {
+            if (lf == fn || (lf->_name && fn->_name && [lf->_name isEqualToString:fn->_name])) {
+                match = YES;
+                break;
+            }
+        }
+    }
+    if (!match) return nil;
+    NMV2FunctionHandle *h = [[NMV2FunctionHandle alloc] init];
+    h->_device = _device;
+    h->_function = fn;
+    h->_functionType = fn->_functionType;
+    h->_name = [fn->_name copy];
+    return h;
+}
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
+                                                               stage:(MTLRenderStages)stage {
+    (void)stage;
+    if (!descriptor) return nil;
+    NMV2VisibleFunctionTable *vft = [[NMV2VisibleFunctionTable alloc] init];
+    vft->_device = _device;
+    vft->_functionCount = descriptor.functionCount;
+    vft->_entries = [[NSMutableArray alloc] initWithCapacity:descriptor.functionCount];
+    for (NSUInteger i = 0; i < descriptor.functionCount; ++i) {
+        [vft->_entries addObject:[NSNull null]];
+    }
+    return vft;
+}
 - (void)dealloc {
     NMV2DeviceState *st = nm_v2_state(_device);
     if (st && st->_dev) {
@@ -2473,7 +2756,10 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             }
         }
     }
-    const uint32_t gpuPoll = (signaledInSelf && ev->_eventRes.token_id != 0) ? 1u : 0u;
+    // #237.4: CP_WAIT_REG_MEM(WRITE_GE) is a 32-bit hardware compare on A740.
+    // Only use inline GPU polling when value fits in 32 bits; 64-bit values > UINT32_MAX
+    // fall back to full GPU barrier + CP_WAIT_FOR_ME (`gpuPoll = 0`) for exact same-CB ordering.
+    const uint32_t gpuPoll = (signaledInSelf && ev->_eventRes.token_id != 0 && value <= UINT32_MAX) ? 1u : 0u;
     const int32_t rc = nm_v2_batch_wait_event(
         _batch, ev->_eventRes.token_id, ev->_eventRes.token_generation,
         ev->_eventRes.token_kind, ev->_eventRes.token_flags, 0ULL, value, gpuPoll);
@@ -2747,6 +3033,21 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             return nil;
         }
         NMV2Texture *tex = (NMV2Texture *)texObj;
+        if (att.level > 0 || att.slice > 0) {
+            id<MTLTexture> subTex = [tex newTextureViewWithPixelFormat:tex.pixelFormat
+                                                           textureType:MTLTextureType2D
+                                                                levels:NSMakeRange(att.level, 1)
+                                                                slices:NSMakeRange(att.slice, 1)];
+            if (![subTex isKindOfClass:[NMV2Texture class]]) {
+                @synchronized(self) {
+                    _error = nm_make_error(
+                        NM_V2_ERR_UNSUPPORTED,
+                        @"color attachment mip level/slice sub-view targeting failed or is unsupported for this layout");
+                }
+                return nil;
+            }
+            tex = (NMV2Texture *)subTex;
+        }
         if (tex->_res.token_id == 0) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"color attachment texture lacks backing BO");
@@ -2796,6 +3097,20 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
                 return nil;
             }
             NMV2Texture *rtex = (NMV2Texture *)att.resolveTexture;
+            if (att.resolveLevel > 0 || att.resolveSlice > 0) {
+                id<MTLTexture> subR = [rtex newTextureViewWithPixelFormat:rtex.pixelFormat
+                                                              textureType:MTLTextureType2D
+                                                                   levels:NSMakeRange(att.resolveLevel, 1)
+                                                                   slices:NSMakeRange(att.resolveSlice, 1)];
+                if (![subR isKindOfClass:[NMV2Texture class]]) {
+                    @synchronized(self) {
+                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                               @"resolveTexture level/slice sub-view targeting failed");
+                    }
+                    return nil;
+                }
+                rtex = (NMV2Texture *)subR;
+            }
             const uint32_t rSamples = rtex->_desc.sampleCount ? (uint32_t)rtex->_desc.sampleCount : 1u;
             if (rtex->_res.token_id == 0 || rSamples != 1u) {
                 @synchronized(self) {
@@ -2845,10 +3160,11 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         dst.load_action = nm_v2_map_load_action(att.loadAction);
         dst.store_action = cStore;
         const MTLClearColor cc = att.clearColor;
-        dst.clear_value[0] = nm_v2_f32_bits(cc.red);
-        dst.clear_value[1] = nm_v2_f32_bits(cc.green);
-        dst.clear_value[2] = nm_v2_f32_bits(cc.blue);
-        dst.clear_value[3] = nm_v2_f32_bits(cc.alpha);
+        const uint16_t cFmt = tex->_nmPixelFormat;
+        dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
+        dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
+        dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
+        dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, cc.alpha);
         rp.color_count = (uint32_t)(i + 1u);
         activeColorCount += 1u;
         colorTextures[i] = tex;
@@ -2864,6 +3180,21 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             return nil;
         }
         NMV2Texture *dtex = (NMV2Texture *)depthAtt.texture;
+        if (depthAtt.level > 0 || depthAtt.slice > 0) {
+            id<MTLTexture> subD = [dtex newTextureViewWithPixelFormat:dtex.pixelFormat
+                                                          textureType:MTLTextureType2D
+                                                               levels:NSMakeRange(depthAtt.level, 1)
+                                                               slices:NSMakeRange(depthAtt.slice, 1)];
+            if (![subD isKindOfClass:[NMV2Texture class]]) {
+                @synchronized(self) {
+                    _error = nm_make_error(
+                        NM_V2_ERR_UNSUPPORTED,
+                        @"depth attachment mip level/slice sub-view targeting failed or is unsupported for tiled/UBWC depth");
+                }
+                return nil;
+            }
+            dtex = (NMV2Texture *)subD;
+        }
         if (dtex->_res.token_id == 0) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"depth attachment texture lacks backing BO");
@@ -3042,6 +3373,11 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     enc->_frontFacingCw = 0;
     enc->_stencilFrontRef = 0;
     enc->_stencilBackRef = 0;
+    enc->_depthBias = 0.0f;
+    enc->_depthSlopeScale = 0.0f;
+    enc->_depthBiasClamp = 0.0f;
+    enc->_depthClipClamp = 0u;
+    enc->_depthBiasDirty = NO;
     enc->_pipelineStateDirty = NO;
     enc->_depthStencilDirty = NO;
     enc->_vertexBuffersDirty = NO;
@@ -3167,13 +3503,420 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
     _cmdBuf->_hasGpuCommands = YES;
 }
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id<MTLTexture>)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin
+               options:(MTLBlitOption)options {
+    (void)sourceBytesPerImage;
+    if (options != MTLBlitOptionNone) {
+        if (_cmdBuf) {
+            @synchronized(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromBuffer:toTexture: non-default MTLBlitOption is unsupported");
+            }
+        }
+        return;
+    }
+    if (![sourceBuffer isKindOfClass:[NMV2Buffer class]] ||
+        ![destinationTexture isKindOfClass:[NMV2Texture class]] ||
+        !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0) {
+        return;
+    }
+    NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
+    NMV2Texture *d = (NMV2Texture *)destinationTexture;
+    if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+    if ((d->_desc && d->_desc.sampleCount > 1) || nm_v2_is_depth_stencil_format(d->_nmPixelFormat)) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                            @"copyFromBuffer:toTexture: MSAA or depth/stencil textures are unsupported");
+        }
+        return;
+    }
+    const uint16_t fmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+    const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
+    if (bpp == 0) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromBuffer:toTexture: unsupported pixelFormat");
+        }
+        return;
+    }
+    uint64_t mipOff = 0;
+    NSUInteger texPitch = 0, lw = 0, lh = 0;
+    if (d->_layout == NM_LAYOUT_UBWC_4 || d->_layout == NM_LAYOUT_TILED_6_3) {
+        if (destinationLevel != 0 || destinationSlice != 0) {
+            @synchronized(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromBuffer:toTexture: non-zero mip/slice on tiled/UBWC texture unsupported");
+            }
+            return;
+        }
+        mipOff = 0;
+        texPitch = d->_bytesPerRow;
+        lw = d->_desc.width;
+        lh = d->_desc.height;
+    } else if (![d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&mipOff
+                           outPitch:&texPitch outWidth:&lw outHeight:&lh]) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: mip level or slice out of range");
+        }
+        return;
+    }
+    if (destinationOrigin.x > lw || sourceSize.width > lw - destinationOrigin.x ||
+        destinationOrigin.y > lh || sourceSize.height > lh - destinationOrigin.y) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: destination rect out of bounds");
+        }
+        return;
+    }
+    const uint64_t rowBytes = (uint64_t)sourceSize.width * (uint64_t)bpp;
+    const uint64_t effBpr = sourceBytesPerRow ? (uint64_t)sourceBytesPerRow : rowBytes;
+    if (effBpr < rowBytes || effBpr > UINT32_MAX || sourceOffset > s->_length) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: invalid sourceBytesPerRow or offset");
+        }
+        return;
+    }
+    const uint64_t srcSpan = (sourceSize.height > 1)
+        ? ((uint64_t)(sourceSize.height - 1u) * effBpr + rowBytes)
+        : rowBytes;
+    if (srcSpan > (uint64_t)(s->_length - sourceOffset)) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: source buffer range out of bounds");
+        }
+        return;
+    }
+    [_cmdBuf->_retainedObjects addObject:s];
+    [_cmdBuf->_retainedObjects addObject:d];
+
+    const BOOL a2dAligned =
+        (((s->_res.gpu_va + (uint64_t)sourceOffset) & 63ULL) == 0ULL) &&
+        ((effBpr & 63ULL) == 0ULL) &&
+        (((d->_res.gpu_va + mipOff) & 63ULL) == 0ULL) &&
+        (((uint64_t)texPitch & 63ULL) == 0ULL);
+    const BOOL m2mAligned =
+        (d->_layout == NM_LAYOUT_LINEAR) &&
+        (((s->_res.gpu_va + (uint64_t)sourceOffset) & 3ULL) == 0ULL) &&
+        ((effBpr & 3ULL) == 0ULL) &&
+        (((d->_res.gpu_va + mipOff) & 3ULL) == 0ULL) &&
+        (((uint64_t)texPitch & 3ULL) == 0ULL) &&
+        ((((uint64_t)destinationOrigin.x * (uint64_t)bpp) & 3ULL) == 0ULL) &&
+        ((rowBytes & 3ULL) == 0ULL);
+
+    if (a2dAligned || m2mAligned) {
+        const int32_t rc = nm_v2_batch_blit_copy_buffer_to_texture(
+            _cmdBuf->_batch,
+            s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
+            (uint64_t)sourceOffset, (uint32_t)effBpr,
+            d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
+            mipOff, (uint32_t)lw, (uint32_t)lh, (uint32_t)texPitch,
+            (uint32_t)destinationOrigin.x, (uint32_t)destinationOrigin.y,
+            (uint32_t)sourceSize.width, (uint32_t)sourceSize.height);
+        if (rc != NM_V2_OK) {
+            @synchronized(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(rc, @"nm_v2_batch_blit_copy_buffer_to_texture failed");
+            }
+            return;
+        }
+        _cmdBuf->_hasGpuCommands = YES;
+        return;
+    }
+
+    NMV2DeviceState *st = nm_v2_state(_cmdBuf->_device);
+    if (!st || !st->_dev || !s->_res.cpu_ptr) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                            @"unaligned copyFromBuffer:toTexture: requires CPU-mapped source buffer");
+        }
+        return;
+    }
+    if (![_cmdBuf _flushPendingGpuCommandsForCpuSync]) return;
+    nm_v2_resource_prepare_cpu_read(st->_dev, s->_res.token_id, s->_res.token_generation,
+                                    s->_res.token_kind, s->_res.token_flags);
+
+    if (d->_layout == NM_LAYOUT_LINEAR && d->_res.cpu_ptr) {
+        if (d->_iosurface) IOSurfaceLock(d->_iosurface, 0, nullptr);
+        const uint8_t *srcBase = (const uint8_t *)s->_res.cpu_ptr + sourceOffset;
+        uint8_t *dstBase = (uint8_t *)d->_res.cpu_ptr + mipOff;
+        for (NSUInteger y = 0; y < sourceSize.height; ++y) {
+            const uint64_t dstRowOff =
+                (uint64_t)(destinationOrigin.y + y) * (uint64_t)texPitch +
+                (uint64_t)destinationOrigin.x * (uint64_t)bpp;
+            memcpy(dstBase + dstRowOff, srcBase + y * effBpr, (size_t)rowBytes);
+        }
+        if (d->_iosurface) IOSurfaceUnlock(d->_iosurface, 0, nullptr);
+        nm_v2_resource_mark_cpu_written(st->_dev, d->_res.token_id, d->_res.token_generation,
+                                        d->_res.token_kind, d->_res.token_flags);
+        return;
+    }
+
+    // Unaligned upload into UBWC_4 / TILED_6_3 texture: pack into 64B-aligned transient staging BO,
+    // then issue hardware A2D CP_BLIT into the tiled/UBWC texture!
+    const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
+    const uint64_t stageBytes = ((stagePitch * (uint64_t)sourceSize.height) + 4095ULL) & ~4095ULL;
+    NMV2TransientBO *stage = nm_v2_alloc_transient_bo(_cmdBuf->_device, NM_RES_BUFFER,
+                                                      nullptr, 0, (size_t)stageBytes);
+    if (!stage || !stage->_res.cpu_ptr) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for buffer->texture copy");
+        }
+        return;
+    }
+    const uint8_t *srcBase = (const uint8_t *)s->_res.cpu_ptr + sourceOffset;
+    uint8_t *stageBase = (uint8_t *)stage->_res.cpu_ptr;
+    for (NSUInteger y = 0; y < sourceSize.height; ++y) {
+        memcpy(stageBase + y * stagePitch, srcBase + y * effBpr, (size_t)rowBytes);
+    }
+    nm_v2_resource_mark_cpu_written(st->_dev, stage->_res.token_id, stage->_res.token_generation,
+                                    stage->_res.token_kind, stage->_res.token_flags);
+    [_cmdBuf->_retainedObjects addObject:stage];
+    const int32_t rc = nm_v2_batch_blit_copy_buffer_to_texture(
+        _cmdBuf->_batch,
+        stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
+        0ULL, (uint32_t)stagePitch,
+        d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
+        mipOff, (uint32_t)lw, (uint32_t)lh, (uint32_t)texPitch,
+        (uint32_t)destinationOrigin.x, (uint32_t)destinationOrigin.y,
+        (uint32_t)sourceSize.width, (uint32_t)sourceSize.height);
+    if (rc != NM_V2_OK) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(rc, @"staged nm_v2_batch_blit_copy_buffer_to_texture failed");
+        }
+        return;
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id<MTLTexture>)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin {
+    [self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset
+       sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage
+              sourceSize:sourceSize toTexture:destinationTexture
+        destinationSlice:destinationSlice destinationLevel:destinationLevel
+       destinationOrigin:destinationOrigin options:MTLBlitOptionNone];
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id<MTLBuffer>)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+                options:(MTLBlitOption)options {
+    (void)destinationBytesPerImage;
+    if (options != MTLBlitOptionNone) {
+        if (_cmdBuf) {
+            @synchronized(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromTexture:toBuffer: non-default MTLBlitOption is unsupported");
+            }
+        }
+        return;
+    }
+    if (![sourceTexture isKindOfClass:[NMV2Texture class]] ||
+        ![destinationBuffer isKindOfClass:[NMV2Buffer class]] ||
+        !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0) {
+        return;
+    }
+    NMV2Texture *s = (NMV2Texture *)sourceTexture;
+    NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
+    if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+    if ((s->_desc && s->_desc.sampleCount > 1) || nm_v2_is_depth_stencil_format(s->_nmPixelFormat)) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                            @"copyFromTexture:toBuffer: MSAA or depth/stencil textures are unsupported");
+        }
+        return;
+    }
+    const uint16_t fmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+    const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
+    if (bpp == 0) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture:toBuffer: unsupported pixelFormat");
+        }
+        return;
+    }
+    uint64_t mipOff = 0;
+    NSUInteger texPitch = 0, lw = 0, lh = 0;
+    if (s->_layout == NM_LAYOUT_UBWC_4 || s->_layout == NM_LAYOUT_TILED_6_3) {
+        if (sourceLevel != 0 || sourceSlice != 0) {
+            @synchronized(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromTexture:toBuffer: non-zero mip/slice on tiled/UBWC texture unsupported");
+            }
+            return;
+        }
+        mipOff = 0;
+        texPitch = s->_bytesPerRow;
+        lw = s->_desc.width;
+        lh = s->_desc.height;
+    } else if (![s _resolveMipLevel:sourceLevel slice:sourceSlice outOffset:&mipOff
+                           outPitch:&texPitch outWidth:&lw outHeight:&lh]) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: mip level or slice out of range");
+        }
+        return;
+    }
+    if (sourceOrigin.x > lw || sourceSize.width > lw - sourceOrigin.x ||
+        sourceOrigin.y > lh || sourceSize.height > lh - sourceOrigin.y) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: source rect out of bounds");
+        }
+        return;
+    }
+    const uint64_t rowBytes = (uint64_t)sourceSize.width * (uint64_t)bpp;
+    const uint64_t effBpr = destinationBytesPerRow ? (uint64_t)destinationBytesPerRow : rowBytes;
+    if (effBpr < rowBytes || effBpr > UINT32_MAX || destinationOffset > d->_length) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: invalid destinationBytesPerRow or offset");
+        }
+        return;
+    }
+    const uint64_t dstSpan = (sourceSize.height > 1)
+        ? ((uint64_t)(sourceSize.height - 1u) * effBpr + rowBytes)
+        : rowBytes;
+    if (dstSpan > (uint64_t)(d->_length - destinationOffset)) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: destination buffer range out of bounds");
+        }
+        return;
+    }
+    [_cmdBuf->_retainedObjects addObject:s];
+    [_cmdBuf->_retainedObjects addObject:d];
+
+    const BOOL a2dAligned =
+        (((d->_res.gpu_va + (uint64_t)destinationOffset) & 63ULL) == 0ULL) &&
+        ((effBpr & 63ULL) == 0ULL) &&
+        (((s->_res.gpu_va + mipOff) & 63ULL) == 0ULL) &&
+        (((uint64_t)texPitch & 63ULL) == 0ULL);
+    const BOOL m2mAligned =
+        (s->_layout == NM_LAYOUT_LINEAR) &&
+        (((d->_res.gpu_va + (uint64_t)destinationOffset) & 3ULL) == 0ULL) &&
+        ((effBpr & 3ULL) == 0ULL) &&
+        (((s->_res.gpu_va + mipOff) & 3ULL) == 0ULL) &&
+        (((uint64_t)texPitch & 3ULL) == 0ULL) &&
+        ((((uint64_t)sourceOrigin.x * (uint64_t)bpp) & 3ULL) == 0ULL) &&
+        ((rowBytes & 3ULL) == 0ULL);
+
+    if (a2dAligned || m2mAligned) {
+        const int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(
+            _cmdBuf->_batch,
+            s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
+            mipOff, (uint32_t)lw, (uint32_t)lh, (uint32_t)texPitch,
+            (uint32_t)sourceOrigin.x, (uint32_t)sourceOrigin.y,
+            (uint32_t)sourceSize.width, (uint32_t)sourceSize.height,
+            d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
+            (uint64_t)destinationOffset, (uint32_t)effBpr);
+        if (rc != NM_V2_OK) {
+            @synchronized(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(rc, @"nm_v2_batch_blit_copy_texture_to_buffer failed");
+            }
+            return;
+        }
+        _cmdBuf->_hasGpuCommands = YES;
+        return;
+    }
+
+    NMV2DeviceState *st = nm_v2_state(_cmdBuf->_device);
+    if (!st || !st->_dev || !d->_res.cpu_ptr) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                            @"unaligned copyFromTexture:toBuffer: requires CPU-mapped destination buffer");
+        }
+        return;
+    }
+
+    if (s->_layout == NM_LAYOUT_LINEAR && s->_res.cpu_ptr) {
+        if (![_cmdBuf _flushPendingGpuCommandsForCpuSync]) return;
+        nm_v2_resource_prepare_cpu_read(st->_dev, s->_res.token_id, s->_res.token_generation,
+                                        s->_res.token_kind, s->_res.token_flags);
+        if (s->_iosurface) IOSurfaceLock(s->_iosurface, kIOSurfaceLockReadOnly, nullptr);
+        const uint8_t *srcBase = (const uint8_t *)s->_res.cpu_ptr + mipOff;
+        uint8_t *dstBase = (uint8_t *)d->_res.cpu_ptr + destinationOffset;
+        for (NSUInteger y = 0; y < sourceSize.height; ++y) {
+            const uint64_t srcRowOff =
+                (uint64_t)(sourceOrigin.y + y) * (uint64_t)texPitch +
+                (uint64_t)sourceOrigin.x * (uint64_t)bpp;
+            memcpy(dstBase + y * effBpr, srcBase + srcRowOff, (size_t)rowBytes);
+        }
+        if (s->_iosurface) IOSurfaceUnlock(s->_iosurface, kIOSurfaceLockReadOnly, nullptr);
+        nm_v2_resource_mark_cpu_written(st->_dev, d->_res.token_id, d->_res.token_generation,
+                                        d->_res.token_kind, d->_res.token_flags);
+        return;
+    }
+
+    // Unaligned readback from UBWC_4 / TILED_6_3 texture: A2D detile into 64B-aligned staging BO,
+    // flush/wait GPU, then copy exact rows into destination buffer!
+    const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
+    const uint64_t stageBytes = ((stagePitch * (uint64_t)sourceSize.height) + 4095ULL) & ~4095ULL;
+    NMV2TransientBO *stage = nm_v2_alloc_transient_bo(_cmdBuf->_device, NM_RES_BUFFER,
+                                                      nullptr, 0, (size_t)stageBytes);
+    if (!stage || !stage->_res.cpu_ptr) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for texture->buffer copy");
+        }
+        return;
+    }
+    [_cmdBuf->_retainedObjects addObject:stage];
+    const int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(
+        _cmdBuf->_batch,
+        s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
+        mipOff, (uint32_t)lw, (uint32_t)lh, (uint32_t)texPitch,
+        (uint32_t)sourceOrigin.x, (uint32_t)sourceOrigin.y,
+        (uint32_t)sourceSize.width, (uint32_t)sourceSize.height,
+        stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
+        0ULL, (uint32_t)stagePitch);
+    if (rc != NM_V2_OK) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(rc, @"staged nm_v2_batch_blit_copy_texture_to_buffer failed");
+        }
+        return;
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+    if (![_cmdBuf _flushPendingGpuCommandsForCpuSync]) return;
+    nm_v2_resource_prepare_cpu_read(st->_dev, stage->_res.token_id, stage->_res.token_generation,
+                                    stage->_res.token_kind, stage->_res.token_flags);
+    const uint8_t *stageBase = (const uint8_t *)stage->_res.cpu_ptr;
+    uint8_t *dstBase = (uint8_t *)d->_res.cpu_ptr + destinationOffset;
+    for (NSUInteger y = 0; y < sourceSize.height; ++y) {
+        memcpy(dstBase + y * effBpr, stageBase + y * stagePitch, (size_t)rowBytes);
+    }
+    nm_v2_resource_mark_cpu_written(st->_dev, d->_res.token_id, d->_res.token_generation,
+                                    d->_res.token_kind, d->_res.token_flags);
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id<MTLBuffer>)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+    [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel
+             sourceOrigin:sourceOrigin sourceSize:sourceSize toBuffer:destinationBuffer
+        destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow
+ destinationBytesPerImage:destinationBytesPerImage options:MTLBlitOptionNone];
+}
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
     if (![texture isKindOfClass:[NMV2Texture class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     NMV2Texture *tex = (NMV2Texture *)texture;
     const NSUInteger mips = tex->_desc ? (tex->_desc.mipmapLevelCount ? tex->_desc.mipmapLevelCount : 1) : 1;
     if (mips <= 1) return;
-    const BOOL isDepth =
-        (tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT || tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+    const BOOL isDepth = nm_v2_is_depth_stencil_format(tex->_nmPixelFormat);
     // Contract 7 strict honesty: reject UBWC/tiled/MSAA/depth mipmap generation honestly.
     if (tex->_res.token_id == 0 || tex->_layout != NM_LAYOUT_LINEAR || !tex->_hasMipLayout ||
         isDepth || (tex->_desc && tex->_desc.sampleCount > 1)) {
@@ -3245,8 +3988,11 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         _pipeline->_reflectFlags,
         _pipeline->_localIdRegid,
         _pipeline->_wgidConstid,
-        _pipeline->_wgsizeConstid,
-        _pipeline->_wgoffsetConstid);
+        // #237.5 (Mesa tu_shader.cc:2227-2230): SP_CS_WIE_CNTL_0.{WGSIZE,WGOFFSET}CONSTID target
+        // hardware GPRs (must stay 0xFC = r63.x), NEVER c[] driver-param offsets (which clobber r0.x!).
+        // _pipeline->_wgoffsetConstid is used strictly for ir3_driver_params_cs (c[dpVec4]) & SS6_INDIRECT.
+        0xFCu,
+        0xFCu);
     if (rc != NM_V2_OK) {
         @synchronized(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(rc, @"nm_v2_batch_bind_compute_pipeline_ex failed");
@@ -3386,6 +4132,24 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         [self setSamplerState:(samplers ? samplers[i] : nil) atIndex:(range.location + i)];
     }
 }
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable
+                  atBufferIndex:(NSUInteger)bufferIndex {
+    if (bufferIndex >= kNMV2MaxComputeBufferSlots) return;
+    if (!visibleFunctionTable) {
+        _boundVFTs[bufferIndex] = nil;
+        return;
+    }
+    if (![visibleFunctionTable isKindOfClass:[NMV2VisibleFunctionTable class]]) return;
+    _boundVFTs[bufferIndex] = (NMV2VisibleFunctionTable *)visibleFunctionTable;
+    if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:visibleFunctionTable];
+}
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])visibleFunctionTables
+                 withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setVisibleFunctionTable:(visibleFunctionTables ? visibleFunctionTables[i] : nil)
+                        atBufferIndex:(range.location + i)];
+    }
+}
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
     const uint32_t isWrite = (usage & MTLResourceUsageWrite) ? 1u : 0u;
@@ -3439,12 +4203,16 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         return;
     }
     if (indirectBuf) {
+        // #237.1: When shader reads [[threadgroups_per_grid]], A740 CP_LOAD_STATE6_FRAG(SS6_INDIRECT)
+        // loads 1 vec4 (16 bytes) from indirectBuf + indirectOffset; otherwise CP_EXEC_CS_INDIRECT reads 12 bytes.
+        const uint64_t minIndBytes = (_pipeline->_wgoffsetConstid != 0xFCu) ? 16ULL : 12ULL;
         if (indirectBuf->_res.token_id == 0 || (indirectOffset & 3u) != 0 ||
-            indirectOffset > indirectBuf->_length || 12u > indirectBuf->_length - indirectOffset) {
+            indirectOffset > indirectBuf->_length ||
+            minIndBytes > (uint64_t)(indirectBuf->_length - indirectOffset)) {
             @synchronized(_cmdBuf) {
                 _cmdBuf->_error = nm_make_error(
                     NM_V2_ERR_INVALID_ARG,
-                    @"dispatchThreadgroupsWithIndirectBuffer invalid alignment or range (requires 4B-aligned 12B)");
+                    @"dispatchThreadgroupsWithIndirectBuffer invalid alignment or range (requires 4B-aligned 12B/16B)");
             }
             return;
         }
@@ -3649,6 +4417,10 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     const uint8_t *dispatchPushConsts = _pipeline->_hasBindingReflection ? nullptr : pushConsts;
     const uint32_t dispatchPushConstBytes = _pipeline->_hasBindingReflection ? 0u : pushConstBytes;
     if (indirectBuf) {
+        // #237.1: _wgoffsetConstid is in scalar dword units (like dpVec4 = _wgoffsetConstid / 4u above),
+        // while pm4-a740 CP_LOAD_STATE6_FRAG(SS6_INDIRECT) takes dst_off in vec4 units!
+        const uint32_t numWgConstVec4 =
+            (_pipeline->_wgoffsetConstid != 0xFCu) ? (_pipeline->_wgoffsetConstid / 4u) : 0xFCu;
         const int32_t irc = nm_v2_batch_dispatch_compute_indirect(
             _cmdBuf->_batch,
             indirectBuf->_res.token_id, indirectBuf->_res.token_generation,
@@ -3657,7 +4429,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             (uint32_t)threadsPerThreadgroup.width,
             (uint32_t)threadsPerThreadgroup.height,
             (uint32_t)threadsPerThreadgroup.depth,
-            _pipeline->_wgoffsetConstid,
+            numWgConstVec4,
             ids, gens, kinds, offsets, slots, boundCount,
             dispatchPushConsts, dispatchPushConstBytes);
         if (irc != NM_V2_OK) {
@@ -3685,6 +4457,19 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
                      indirectBuffer:nil
                      indirectOffset:0
               threadsPerThreadgroup:threadsPerThreadgroup];
+}
+- (void)dispatchThreads:(MTLSize)threadsPerGrid
+  threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (threadsPerGrid.width == 0 || threadsPerGrid.height == 0 || threadsPerGrid.depth == 0 ||
+        threadsPerThreadgroup.width == 0 || threadsPerThreadgroup.height == 0 ||
+        threadsPerThreadgroup.depth == 0) {
+        return;
+    }
+    const MTLSize groups = MTLSizeMake(
+        (threadsPerGrid.width + threadsPerThreadgroup.width - 1u) / threadsPerThreadgroup.width,
+        (threadsPerGrid.height + threadsPerThreadgroup.height - 1u) / threadsPerThreadgroup.height,
+        (threadsPerGrid.depth + threadsPerThreadgroup.depth - 1u) / threadsPerThreadgroup.depth);
+    [self dispatchThreadgroups:groups threadsPerThreadgroup:threadsPerThreadgroup];
 }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
                           indirectBufferOffset:(NSUInteger)indirectBufferOffset
@@ -3836,6 +4621,20 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
 }
 
+- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
+    if (_ended) return;
+    _depthBias = depthBias;
+    _depthSlopeScale = slopeScale;
+    _depthBiasClamp = clamp;
+    _depthBiasDirty = YES;
+}
+
+- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {
+    if (_ended) return;
+    _depthClipClamp = (depthClipMode == MTLDepthClipModeClamp) ? 1u : 0u;
+    _depthBiasDirty = YES;
+}
+
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {
     if (_ended) return;
     if (!depthStencilState) {
@@ -3952,13 +4751,13 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
     if (_ended || index >= kNMV2MaxTextureSlots) return;
     if (!texture) {
-        _boundTextures[index] = nil;
+        _vertexTextures[index] = nil;
         _bindlessDirty = YES;
         return;
     }
     if (![texture isKindOfClass:[NMV2Texture class]]) return;
     NMV2Texture *t = (NMV2Texture *)texture;
-    _boundTextures[index] = t;
+    _vertexTextures[index] = t;
     if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:t];
     _bindlessDirty = YES;
 }
@@ -3972,13 +4771,13 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
     if (_ended || index >= kNMV2MaxSamplerSlots) return;
     if (!sampler) {
-        _boundSamplers[index] = nil;
+        _vertexSamplers[index] = nil;
         _bindlessDirty = YES;
         return;
     }
     if (![sampler isKindOfClass:[NMV2SamplerState class]]) return;
     NMV2SamplerState *s = (NMV2SamplerState *)sampler;
-    _boundSamplers[index] = s;
+    _vertexSamplers[index] = s;
     if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:s];
     _bindlessDirty = YES;
 }
@@ -3986,6 +4785,26 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) {
         [self setVertexSamplerState:(samplers ? samplers[i] : nil) atIndex:(range.location + i)];
+    }
+}
+
+- (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable
+                        atBufferIndex:(NSUInteger)bufferIndex {
+    if (_ended || bufferIndex >= kNMV2MaxComputeBufferSlots) return;
+    if (!functionTable) {
+        _vertexVFTs[bufferIndex] = nil;
+        return;
+    }
+    if (![functionTable isKindOfClass:[NMV2VisibleFunctionTable class]]) return;
+    _vertexVFTs[bufferIndex] = (NMV2VisibleFunctionTable *)functionTable;
+    if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:functionTable];
+}
+
+- (void)setVertexVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])functionTables
+                       withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setVertexVisibleFunctionTable:(functionTables ? functionTables[i] : nil)
+                              atBufferIndex:(range.location + i)];
     }
 }
 
@@ -4058,19 +4877,63 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 }
 
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
-    [self setVertexTexture:texture atIndex:index];
+    if (_ended || index >= kNMV2MaxTextureSlots) return;
+    if (!texture) {
+        _fragmentTextures[index] = nil;
+        _bindlessDirty = YES;
+        return;
+    }
+    if (![texture isKindOfClass:[NMV2Texture class]]) return;
+    NMV2Texture *t = (NMV2Texture *)texture;
+    _fragmentTextures[index] = t;
+    if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:t];
+    _bindlessDirty = YES;
 }
 
 - (void)setFragmentTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
-    [self setVertexTextures:textures withRange:range];
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentTexture:(textures ? textures[i] : nil) atIndex:(range.location + i)];
+    }
 }
 
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
-    [self setVertexSamplerState:sampler atIndex:index];
+    if (_ended || index >= kNMV2MaxSamplerSlots) return;
+    if (!sampler) {
+        _fragmentSamplers[index] = nil;
+        _bindlessDirty = YES;
+        return;
+    }
+    if (![sampler isKindOfClass:[NMV2SamplerState class]]) return;
+    NMV2SamplerState *s = (NMV2SamplerState *)sampler;
+    _fragmentSamplers[index] = s;
+    if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:s];
+    _bindlessDirty = YES;
 }
 
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
-    [self setVertexSamplerStates:samplers withRange:range];
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentSamplerState:(samplers ? samplers[i] : nil) atIndex:(range.location + i)];
+    }
+}
+
+- (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable
+                          atBufferIndex:(NSUInteger)bufferIndex {
+    if (_ended || bufferIndex >= kNMV2MaxComputeBufferSlots) return;
+    if (!functionTable) {
+        _fragmentVFTs[bufferIndex] = nil;
+        return;
+    }
+    if (![functionTable isKindOfClass:[NMV2VisibleFunctionTable class]]) return;
+    _fragmentVFTs[bufferIndex] = (NMV2VisibleFunctionTable *)functionTable;
+    if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:functionTable];
+}
+
+- (void)setFragmentVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])functionTables
+                         withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentVisibleFunctionTable:(functionTables ? functionTables[i] : nil)
+                                atBufferIndex:(range.location + i)];
+    }
 }
 
 - (BOOL)_flushDrawState {
@@ -4142,6 +5005,24 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         }
         _pipelineStateDirty = NO;
         _bindlessDirty = YES;
+        if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u) {
+            _depthBiasDirty = YES;
+        }
+    }
+
+    if (_depthBiasDirty) {
+        uint32_t dbFlags = NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE;
+        if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
+            dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
+        }
+        const int32_t rc = nm_v2_batch_set_depth_bias(
+            _cmdBuf->_batch, _depthBias, _depthSlopeScale, _depthBiasClamp,
+            _depthClipClamp, dbFlags);
+        if (rc != NM_V2_OK) {
+            [self _recordError:rc message:@"nm_v2_batch_set_depth_bias failed"];
+            return NO;
+        }
+        _depthBiasDirty = NO;
     }
 
     if (_depthStencilDirty) {
@@ -4197,138 +5078,198 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
 
     if (_bindlessDirty) {
-        const size_t gfxPoolBytes = _pipeline->_usesArgbufSlots
-            ? (size_t)NM_A740_BINDLESS_ARGBUF_TABLE_BYTES
-            : (size_t)NM_A740_BINDLESS_TABLE_BYTES;
-        NMV2TransientBO *descPool = nm_v2_alloc_transient_bo(_cmdBuf->_device, NM_RES_DESCRIPTOR_POOL,
-                                                             nullptr, 0, gfxPoolBytes);
-        if (!descPool || !descPool->_res.cpu_ptr) {
-            [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
-            return NO;
-        }
-        uint8_t *poolBase = (uint8_t *)descPool->_res.cpu_ptr;
-        auto slotPtr = [&](uint32_t slot) -> uint32_t * {
-            return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES);
+        auto emitStageBindless = [&](uint32_t bindlessSlot,
+                                     BOOL usesArgbuf,
+                                     BOOL hasRefl,
+                                     uint32_t uboMask,
+                                     uint32_t rwBufMask,
+                                     uint64_t rwTexLo,
+                                     uint64_t rwTexHi,
+                                     NMV2Buffer *const *bufs,
+                                     NMV2TransientBO *const *tbufs,
+                                     const uint64_t *offs,
+                                     const uint64_t *szs,
+                                     NMV2Buffer *const *fallbackBufs,
+                                     NMV2TransientBO *const *fallbackTbufs,
+                                     const uint64_t *fallbackOffs,
+                                     const uint64_t *fallbackSzs,
+                                     NMV2Texture *const *texs,
+                                     NMV2Texture *const *fallbackTexs,
+                                     NMV2SamplerState *const *samps,
+                                     NMV2SamplerState *const *fallbackSamps,
+                                     const NMV2InlineSamplerSlot *inlineSamps,
+                                     uint32_t inlineSampCount,
+                                     uint32_t fbFetchMask) -> BOOL {
+            const size_t poolBytes = usesArgbuf
+                ? (size_t)NM_A740_BINDLESS_ARGBUF_TABLE_BYTES
+                : (size_t)NM_A740_BINDLESS_TABLE_BYTES;
+            NMV2TransientBO *descPool = nm_v2_alloc_transient_bo(_cmdBuf->_device, NM_RES_DESCRIPTOR_POOL,
+                                                                 nullptr, 0, poolBytes);
+            if (!descPool || !descPool->_res.cpu_ptr) {
+                [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
+                return NO;
+            }
+            uint8_t *poolBase = (uint8_t *)descPool->_res.cpu_ptr;
+            auto slotPtr = [&](uint32_t slot) -> uint32_t * {
+                return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES);
+            };
+
+            std::vector<uint64_t> refIds;
+            std::vector<uint32_t> refGens;
+            std::vector<uint16_t> refKinds;
+            std::vector<uint16_t> refFlags;
+            std::vector<uint8_t> refWrites;
+            auto pushRef = [&](const NmV2ResourceInfo &r, uint8_t isWrite) {
+                if (r.token_id == 0) return;
+                refIds.push_back(r.token_id);
+                refGens.push_back(r.token_generation);
+                refKinds.push_back(r.token_kind);
+                refFlags.push_back(r.token_flags);
+                refWrites.push_back(isWrite);
+            };
+
+            for (uint32_t slot = 0; slot < kNMV2MaxComputeBufferSlots; ++slot) {
+                uint64_t va = 0;
+                uint64_t sz = 0;
+                const NmV2ResourceInfo *chosenRes = nullptr;
+                BOOL isTransient = NO;
+                if (bufs && bufs[slot] && bufs[slot]->_res.gpu_va != 0) {
+                    va = bufs[slot]->_res.gpu_va + offs[slot];
+                    sz = szs[slot] ? szs[slot] : (bufs[slot]->_length - offs[slot]);
+                    chosenRes = &bufs[slot]->_res;
+                } else if (tbufs && tbufs[slot] && tbufs[slot]->_res.gpu_va != 0) {
+                    va = tbufs[slot]->_res.gpu_va;
+                    sz = szs[slot] ? szs[slot] : tbufs[slot]->_res.size_bytes;
+                    chosenRes = &tbufs[slot]->_res;
+                    isTransient = YES;
+                } else if (fallbackBufs && fallbackBufs[slot] && fallbackBufs[slot]->_res.gpu_va != 0) {
+                    va = fallbackBufs[slot]->_res.gpu_va + fallbackOffs[slot];
+                    sz = fallbackSzs[slot] ? fallbackSzs[slot] : (fallbackBufs[slot]->_length - fallbackOffs[slot]);
+                    chosenRes = &fallbackBufs[slot]->_res;
+                } else if (fallbackTbufs && fallbackTbufs[slot] && fallbackTbufs[slot]->_res.gpu_va != 0) {
+                    va = fallbackTbufs[slot]->_res.gpu_va;
+                    sz = fallbackSzs[slot] ? fallbackSzs[slot] : fallbackTbufs[slot]->_res.size_bytes;
+                    chosenRes = &fallbackTbufs[slot]->_res;
+                    isTransient = YES;
+                }
+                if (va != 0 && sz > 0) {
+                    const BOOL isUbo = (uboMask & (1u << slot)) != 0u;
+                    const NmEmitStatus pst = isUbo
+                        ? nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+                        : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+                    if (pst != NM_EMIT_OK) {
+                        [self _recordError:NM_V2_ERR_INVALID_ARG
+                                   message:[NSString stringWithFormat:@"graphics set %u buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
+                                                                      bindlessSlot, slot, (int)pst, (unsigned long long)va, (unsigned long long)sz]];
+                        return NO;
+                    }
+                    if (chosenRes) {
+                        const uint8_t isWrite = (isUbo || isTransient)
+                            ? 0u
+                            : ((!hasRefl || (rwBufMask & (1u << slot))) ? 1u : 0u);
+                        pushRef(*chosenRes, isWrite);
+                    }
+                }
+            }
+            for (uint32_t t = 0; t < kNMV2MaxTextureSlots; ++t) {
+                NMV2Texture *tex = (texs && texs[t]) ? texs[t] : ((fallbackTexs && fallbackTexs[t]) ? fallbackTexs[t] : nil);
+                if (tex) {
+                    [tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)];
+                    const BOOL texWritable = hasRefl
+                        ? ((t < 64u) ? ((rwTexLo & (1ULL << t)) != 0ULL)
+                                     : ((rwTexHi & (1ULL << (t - 64u))) != 0ULL))
+                        : ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0);
+                    const uint8_t tw = texWritable ? 1u : 0u;
+                    pushRef(tex->_res, tw);
+                    if (tex->_plane1Res.token_id != 0) pushRef(tex->_plane1Res, tw);
+                }
+            }
+            for (uint32_t s = 0; s < kNMV2MaxSamplerSlots; ++s) {
+                NMV2SamplerState *samp = (samps && samps[s]) ? samps[s] : ((fallbackSamps && fallbackSamps[s]) ? fallbackSamps[s] : nil);
+                if (samp) {
+                    memcpy(slotPtr(NM_A740_SLOT_SAMPLER_BASE + s), samp->_a740Descriptor,
+                           NM_A740_BINDLESS_DESC_BYTES);
+                }
+            }
+            for (uint32_t i = 0; i < inlineSampCount && i < kNMV2MaxInlineSamplers; ++i) {
+                const NMV2InlineSamplerSlot &is = inlineSamps[i];
+                if (is.slot >= NM_A740_SLOT_INLINE_SAMP_BASE &&
+                    is.slot < NM_A740_SLOT_INLINE_SAMP_BASE + NM_A740_SLOT_INLINE_SAMP_MAX) {
+                    memcpy(slotPtr(is.slot), is.dwords, NM_A740_BINDLESS_DESC_BYTES);
+                }
+            }
+            // Layer 2/7 GMEM: ONLY bind/ref _colorAttachments[0..7] into FB fetch slots 192..199 when
+            // the fragment shader genuinely declares [[color(i)]] framebuffer fetch.
+            for (uint32_t mi = 0; mi < 8u; ++mi) {
+                if (_colorAttachments[mi] && (fbFetchMask & (1u << mi)) != 0u) {
+                    [_colorAttachments[mi] _packA740Descriptor:slotPtr(NM_A740_SLOT_FB_FETCH_BASE + mi)];
+                    pushRef(_colorAttachments[mi]->_res, 0u);
+                }
+            }
+
+            NMV2DeviceState *st = nm_v2_state(_cmdBuf->_device);
+            if (st && st->_dev) {
+                nm_v2_resource_mark_cpu_written(st->_dev, descPool->_res.token_id,
+                                                descPool->_res.token_generation,
+                                                descPool->_res.token_kind,
+                                                descPool->_res.token_flags);
+            }
+            [_cmdBuf->_retainedObjects addObject:descPool];
+            const int32_t brc = nm_v2_batch_set_graphics_bindless_ex(
+                _cmdBuf->_batch, bindlessSlot, descPool->_res.token_id, descPool->_res.token_generation,
+                descPool->_res.token_kind, descPool->_res.token_flags,
+                refIds.empty() ? nullptr : refIds.data(),
+                refGens.empty() ? nullptr : refGens.data(),
+                refKinds.empty() ? nullptr : refKinds.data(),
+                refFlags.empty() ? nullptr : refFlags.data(),
+                refWrites.empty() ? nullptr : refWrites.data(),
+                (uint32_t)refIds.size());
+            if (brc != NM_V2_OK) {
+                [self _recordError:brc message:@"nm_v2_batch_set_graphics_bindless_ex failed"];
+                return NO;
+            }
+            return YES;
         };
 
-        std::vector<uint64_t> refIds;
-        std::vector<uint32_t> refGens;
-        std::vector<uint16_t> refKinds;
-        std::vector<uint16_t> refFlags;
-        std::vector<uint8_t> refWrites;
-        auto pushRef = [&](const NmV2ResourceInfo &r, uint8_t isWrite) {
-            if (r.token_id == 0) return;
-            refIds.push_back(r.token_id);
-            refGens.push_back(r.token_generation);
-            refKinds.push_back(r.token_kind);
-            refFlags.push_back(r.token_flags);
-            refWrites.push_back(isWrite);
-        };
-
-        // Unified desc_set=0 buffers 0..30: prefer fragment binding over VFD vertex buffer on same index.
-        for (uint32_t slot = 0; slot < kNMV2MaxComputeBufferSlots; ++slot) {
-            uint64_t va = 0;
-            uint64_t sz = 0;
-            const NmV2ResourceInfo *chosenRes = nullptr;
-            BOOL isTransient = NO;
-            if (_fragmentBuffers[slot] && _fragmentBuffers[slot]->_res.gpu_va != 0) {
-                va = _fragmentBuffers[slot]->_res.gpu_va + _fragmentOffsets[slot];
-                sz = _fragmentSizes[slot] ? _fragmentSizes[slot]
-                                          : (_fragmentBuffers[slot]->_length - _fragmentOffsets[slot]);
-                chosenRes = &_fragmentBuffers[slot]->_res;
-            } else if (_fragmentTransientBuffers[slot] && _fragmentTransientBuffers[slot]->_res.gpu_va != 0) {
-                va = _fragmentTransientBuffers[slot]->_res.gpu_va;
-                sz = _fragmentSizes[slot] ? _fragmentSizes[slot]
-                                          : _fragmentTransientBuffers[slot]->_res.size_bytes;
-                chosenRes = &_fragmentTransientBuffers[slot]->_res;
-                isTransient = YES;
-            } else if (_vertexBuffers[slot] && _vertexBuffers[slot]->_res.gpu_va != 0) {
-                va = _vertexBuffers[slot]->_res.gpu_va + _vertexOffsets[slot];
-                sz = _vertexSizes[slot] ? _vertexSizes[slot]
-                                        : (_vertexBuffers[slot]->_length - _vertexOffsets[slot]);
-                chosenRes = &_vertexBuffers[slot]->_res;
-            } else if (_vertexTransientBuffers[slot] && _vertexTransientBuffers[slot]->_res.gpu_va != 0) {
-                va = _vertexTransientBuffers[slot]->_res.gpu_va;
-                sz = _vertexSizes[slot] ? _vertexSizes[slot]
-                                        : _vertexTransientBuffers[slot]->_res.size_bytes;
-                chosenRes = &_vertexTransientBuffers[slot]->_res;
-                isTransient = YES;
+        if (_pipeline->_fsUsesDescSet1) {
+            // Phase 3 Layer 8A: Full VS/FS bindless isolation:
+            //   desc_set=0 (SP_GFX_BINDLESS_BASE[0]) = Vertex stage ONLY
+            //   desc_set=1 (SP_GFX_BINDLESS_BASE[1]) = Fragment stage ONLY (+ FB fetch)
+            if (!emitStageBindless(0u, _pipeline->_vsUsesArgbufSlots, _pipeline->_vsHasBindingReflection,
+                                   _pipeline->_vsUboSlotMask, _pipeline->_vsRwBufSlotMask,
+                                   _pipeline->_vsRwTexSlotMaskLo, _pipeline->_vsRwTexSlotMaskHi,
+                                   _vertexBuffers, _vertexTransientBuffers, _vertexOffsets, _vertexSizes,
+                                   nullptr, nullptr, nullptr, nullptr,
+                                   _vertexTextures, nullptr,
+                                   _vertexSamplers, nullptr,
+                                   _pipeline->_vsInlineSamplers, _pipeline->_vsInlineSamplerCount,
+                                   0u)) {
+                return NO;
             }
-            if (va != 0 && sz > 0) {
-                const BOOL isUbo = (_pipeline->_uboSlotMask & (1u << slot)) != 0u;
-                const NmEmitStatus pst = isUbo
-                    ? nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
-                    : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
-                if (pst != NM_EMIT_OK) {
-                    [self _recordError:NM_V2_ERR_INVALID_ARG
-                               message:[NSString stringWithFormat:@"graphics buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
-                                                                  slot, (int)pst, (unsigned long long)va, (unsigned long long)sz]];
-                    return NO;
-                }
-                if (chosenRes) {
-                    const uint8_t isWrite = (isUbo || isTransient)
-                        ? 0u
-                        : ((!_pipeline->_hasBindingReflection || (_pipeline->_rwBufSlotMask & (1u << slot))) ? 1u : 0u);
-                    pushRef(*chosenRes, isWrite);
-                }
+            if (!emitStageBindless(1u, _pipeline->_fsUsesArgbufSlots, _pipeline->_fsHasBindingReflection,
+                                   _pipeline->_fsUboSlotMask, _pipeline->_fsRwBufSlotMask,
+                                   _pipeline->_fsRwTexSlotMaskLo, _pipeline->_fsRwTexSlotMaskHi,
+                                   _fragmentBuffers, _fragmentTransientBuffers, _fragmentOffsets, _fragmentSizes,
+                                   nullptr, nullptr, nullptr, nullptr,
+                                   _fragmentTextures, nullptr,
+                                   _fragmentSamplers, nullptr,
+                                   _pipeline->_fsInlineSamplers, _pipeline->_fsInlineSamplerCount,
+                                   _pipeline->_fsFbFetchMask)) {
+                return NO;
             }
-        }
-        for (uint32_t t = 0; t < kNMV2MaxTextureSlots; ++t) {
-            NMV2Texture *tex = _boundTextures[t];
-            if (tex) {
-                [tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)];
-                const BOOL texWritable = _pipeline->_hasBindingReflection
-                    ? ((t < 64u) ? ((_pipeline->_rwTexSlotMaskLo & (1ULL << t)) != 0ULL)
-                                 : ((_pipeline->_rwTexSlotMaskHi & (1ULL << (t - 64u))) != 0ULL))
-                    : ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0);
-                const uint8_t tw = texWritable ? 1u : 0u;
-                pushRef(tex->_res, tw);
-                if (tex->_plane1Res.token_id != 0) pushRef(tex->_plane1Res, tw);
+        } else {
+            // Legacy/synthetic non-AIR fallback: unified desc_set=0 merging FS over VS.
+            if (!emitStageBindless(0u, _pipeline->_usesArgbufSlots, _pipeline->_hasBindingReflection,
+                                   _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
+                                   _pipeline->_rwTexSlotMaskLo, _pipeline->_rwTexSlotMaskHi,
+                                   _fragmentBuffers, _fragmentTransientBuffers, _fragmentOffsets, _fragmentSizes,
+                                   _vertexBuffers, _vertexTransientBuffers, _vertexOffsets, _vertexSizes,
+                                   _fragmentTextures, _vertexTextures,
+                                   _fragmentSamplers, _vertexSamplers,
+                                   _pipeline->_inlineSamplers, _pipeline->_inlineSamplerCount,
+                                   _pipeline->_fsFbFetchMask)) {
+                return NO;
             }
-        }
-        for (uint32_t s = 0; s < kNMV2MaxSamplerSlots; ++s) {
-            if (_boundSamplers[s]) {
-                memcpy(slotPtr(NM_A740_SLOT_SAMPLER_BASE + s), _boundSamplers[s]->_a740Descriptor,
-                       NM_A740_BINDLESS_DESC_BYTES);
-            }
-        }
-        for (uint32_t i = 0; i < _pipeline->_inlineSamplerCount && i < kNMV2MaxInlineSamplers; ++i) {
-            const NMV2InlineSamplerSlot &is = _pipeline->_inlineSamplers[i];
-            if (is.slot >= NM_A740_SLOT_INLINE_SAMP_BASE &&
-                is.slot < NM_A740_SLOT_INLINE_SAMP_BASE + NM_A740_SLOT_INLINE_SAMP_MAX) {
-                memcpy(slotPtr(is.slot), is.dwords, NM_A740_BINDLESS_DESC_BYTES);
-            }
-        }
-        // Layer 2/7 GMEM: ONLY bind/ref _colorAttachments[0..7] into FB fetch slots 192..199 when
-        // the fragment shader genuinely declares [[color(i)]] framebuffer fetch.
-        // Otherwise normal render passes do NOT falsely appear as self-feedback loops!
-        for (uint32_t mi = 0; mi < 8u; ++mi) {
-            if (_colorAttachments[mi] && (_pipeline->_fsFbFetchMask & (1u << mi)) != 0u) {
-                [_colorAttachments[mi] _packA740Descriptor:slotPtr(NM_A740_SLOT_FB_FETCH_BASE + mi)];
-                pushRef(_colorAttachments[mi]->_res, 0u);
-            }
-        }
-
-        NMV2DeviceState *st = nm_v2_state(_cmdBuf->_device);
-        if (st && st->_dev) {
-            nm_v2_resource_mark_cpu_written(st->_dev, descPool->_res.token_id,
-                                            descPool->_res.token_generation,
-                                            descPool->_res.token_kind,
-                                            descPool->_res.token_flags);
-        }
-        [_cmdBuf->_retainedObjects addObject:descPool];
-        const int32_t brc = nm_v2_batch_set_graphics_bindless_ex(
-            _cmdBuf->_batch, 0u, descPool->_res.token_id, descPool->_res.token_generation,
-            descPool->_res.token_kind, descPool->_res.token_flags,
-            refIds.empty() ? nullptr : refIds.data(),
-            refGens.empty() ? nullptr : refGens.data(),
-            refKinds.empty() ? nullptr : refKinds.data(),
-            refFlags.empty() ? nullptr : refFlags.data(),
-            refWrites.empty() ? nullptr : refWrites.data(),
-            (uint32_t)refIds.size());
-        if (brc != NM_V2_OK) {
-            [self _recordError:brc message:@"nm_v2_batch_set_graphics_bindless_ex failed"];
-            return NO;
         }
         _bindlessDirty = NO;
     }
@@ -4710,6 +5651,39 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     if (nm_v2_device_memory_stats(st->_dev, &ms) != NM_V2_OK) return 0;
     return (NSUInteger)ms.allocated_bytes;
 }
+- (NSDictionary<NSString *, NSNumber *> *)nmTelemetrySnapshot {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st || !st->_dev) return @{};
+    NmV2TelemetrySnapshot snap{};
+    if (nm_v2_device_get_telemetry(st->_dev, &snap) != NM_V2_OK) return @{};
+    return @{
+        @"gmem_pass_count": @(snap.gmem_pass_count),
+        @"sysmem_pass_count": @(snap.sysmem_pass_count),
+        @"ubwc_alloc_count": @(snap.ubwc_alloc_count),
+        @"linear_alloc_count": @(snap.linear_alloc_count),
+        @"tiled_alloc_count": @(snap.tiled_alloc_count),
+        @"ubwc_pass_count": @(snap.ubwc_pass_count),
+        @"cache_clean_calls": @(snap.cache_clean_calls),
+        @"cache_clean_bytes": @(snap.cache_clean_bytes),
+        @"cache_invalidate_calls": @(snap.cache_invalidate_calls),
+        @"cache_invalidate_bytes": @(snap.cache_invalidate_bytes),
+        @"submit_count": @(snap.submit_count),
+        @"completed_count": @(snap.completed_count),
+        @"last_submit_ns": @(snap.last_submit_ns),
+        @"last_complete_ns": @(snap.last_complete_ns),
+        @"allocated_bytes": @(snap.allocated_bytes),
+        @"resident_bytes": @(snap.resident_bytes),
+        @"inflight_bytes": @(snap.inflight_bytes),
+        @"active_resources": @(snap.active_resources),
+        @"inflight_batches": @(snap.inflight_batches),
+    };
+}
+- (void)nmResetTelemetry {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (st && st->_dev) {
+        nm_v2_device_reset_telemetry(st->_dev);
+    }
+}
 - (NSUInteger)maxBufferLength {
     NMV2DeviceState *st = nm_v2_state(self);
     return (st && st->_devInfo.max_bo_bytes)
@@ -4780,6 +5754,44 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     return buf;
 }
 
+- (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer
+                                   length:(NSUInteger)length
+                                  options:(MTLResourceOptions)options
+                              deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st || !st->_dev || !pointer || length == 0) return nil;
+    const uintptr_t addr = (uintptr_t)pointer;
+    if ((addr & 4095u) == 0u && (length & 4095u) == 0u) {
+        NmV2ResourceInfo info{};
+        if (nm_v2_resource_alloc(st->_dev, NM_RES_BUFFER, (uint64_t)length, 4096, NM_FMT_NONE,
+                                 (uint32_t)length, 1, (uint32_t)length, (uint64_t)addr,
+                                 &info) == NM_V2_OK) {
+            if (!info.cpu_ptr) info.cpu_ptr = pointer;
+            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                            info.token_kind, info.token_flags);
+            NMV2Buffer *buf = [[NMV2Buffer alloc] init];
+            buf->_device = (id<MTLDevice>)self;
+            buf->_res = info;
+            buf->_length = length;
+            buf->_options = options;
+            buf->_deallocator = [deallocator copy];
+            buf->_noCopyPtr = pointer;
+            buf->_noCopyLen = length;
+            buf->_isHostImport = YES;
+            return buf;
+        }
+    }
+    // Unaligned pointer/length or kernel import fallback: allocate owned coherent BO,
+    // copy initial contents, and preserve caller's deallocator lifetime cleanly.
+    NMV2Buffer *buf = (NMV2Buffer *)[self newBufferWithBytes:pointer length:length options:options];
+    if (!buf) return nil;
+    buf->_deallocator = [deallocator copy];
+    buf->_noCopyPtr = pointer;
+    buf->_noCopyLen = length;
+    buf->_isHostImport = NO;
+    return buf;
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) return nil;
@@ -4800,26 +5812,26 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     const NSUInteger layers = nm_v2_total_slices_for_desc(desc);
-    const BOOL isDepthStencil =
-        (fmt == NM_FMT_DEPTH32_FLOAT || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+    const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
     const BOOL is2dOrMsaa =
         (desc.textureType == MTLTextureType2D || desc.textureType == MTLTextureType2DMultisample);
 
-    // Phase 3 Layer 3 + #228.2:
+    // Phase 3 Layer 3 + #228.2 + Layer 8A:
     // - Depth/Stencil NEVER uses NM_LAYOUT_LINEAR on Adreno 740 HW (Mesa fd6_layout.c:158,163;
-    //   tu_cmd_buffer.cc:798): allocate D32F (1x/2x/4x MSAA, width >= 16) as UBWC 4.0 when
+    //   tu_cmd_buffer.cc:798): allocate D32F/D16 (1x/2x/4x MSAA, width >= 16) as UBWC 4.0 when
     //   eligible, otherwise ALWAYS allocate Depth/Stencil as NM_LAYOUT_TILED_6_3.
-    // - Color Private 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0 unless
-    //   NATIVE_METAL_DISABLE_UBWC=1.
+    // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
+    //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
     NmA740Ubwc4Layout ubwc{};
     const BOOL ubwcEligible =
         !sDisableUbwc &&
         is2dOrMsaa &&
         mips == 1 && layers == 1 &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
-        ((isDepthStencil && fmt == NM_FMT_DEPTH32_FLOAT &&
+        ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) &&
           (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)) ||
-         (!isDepthStencil && sampleCount == 1 && desc.storageMode == MTLStorageModePrivate));
+         (!isDepthStencil && sampleCount == 1 &&
+          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)));
     if (ubwcEligible &&
         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                      (uint32_t)sampleCount, 1, 1, &ubwc) == NM_EMIT_OK) {
@@ -5079,8 +6091,7 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     const NSUInteger slices = nm_v2_total_slices_for_desc(desc);
-    const BOOL isDepthStencil =
-        (fmt == NM_FMT_DEPTH32_FLOAT || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+    const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
     if (isDepthStencil) {
         NmA740Tiled63Layout tiled{};
         if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
@@ -5293,14 +6304,42 @@ static const char *nm_v2_compiler_rev_str(void) {
 #endif
 }
 
-static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
-    if (!lf) return 0;
-    NSUInteger n = lf.functions.count + lf.binaryFunctions.count + lf.privateFunctions.count;
-    return (n > UINT32_MAX) ? UINT32_MAX : (uint32_t)n;
+#if NM_V2_HAS_AIR_COMPILER
+static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
+    NMV2Function *fn = [[NMV2Function alloc] init];
+    fn->_device = src->_device;
+    fn->_name = [src->_name copy];
+    fn->_functionType = src->_functionType;
+    fn->_metallibData = src->_metallibData;
+    memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
+    memcpy(fn->_fcHash, src->_fcHash, 32);
+    return fn;
+}
+#endif
+
+static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+    NMV2Function *fn = [[NMV2Function alloc] init];
+    fn->_device = device;
+    fn->_name = @"__nm_empty_depth_only_fs";
+    fn->_functionType = MTLFunctionTypeFragment;
+    // Exact A740 IR3 cat0 OPC_END (6 << 55 => hi word 0x03000000) + nops, 128B (1 instrlen block).
+    uint32_t stub[32]{};
+    stub[1] = 0x03000000u;
+    fn->_ir3Bytecode = [NSData dataWithBytes:stub length:sizeof(stub)];
+    fn->_instrlenBlocks = 1u;
+    fn->_constlenVec4s = 0u;
+    fn->_fullRegs = 0u;
+    fn->_halfRegs = 0u;
+    fn->_branchstack = 0u;
+    fn->_usesDescSet1 = YES;
+    fn->_hasBindingReflection = YES;
+    const char *tag = "nm-a740-empty-depth-only-fs-v1";
+    CC_SHA256(tag, (CC_LONG)strlen(tag), fn->_bitCodeHash);
+    return fn;
 }
 
 - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
-                                                        linkedCount:(uint32_t)linkedCount
+                                                    linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
                                                               label:(NSString *)label
                                                               error:(NSError **)error {
     NMV2DeviceState *st = nm_v2_state(self);
@@ -5312,13 +6351,30 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid compute function");
         return nil;
     }
+    std::vector<uint8_t> linkedHashes;
+    uint32_t missingLinked = 0;
+    NSArray<NMV2Function *> *resolvedLinked =
+        nm_v2_collect_linked_functions(linkedFunctions, &linkedHashes, &missingLinked);
+
     NMV2Function *fn = (NMV2Function *)computeFunction;
 #if NM_V2_HAS_AIR_COMPILER
-    if ((!fn->_ir3Bytecode || fn->_ir3Bytecode.length == 0) &&
-        fn->_metallibData && fn->_metallibData.length > 0) {
-        if (!nm_v2_compile_air_function(st, fn, nil, error)) {
+    const BOOL needsLinkedRecompile = (resolvedLinked.count > 0 && missingLinked == 0 &&
+                                       fn->_metallibData && fn->_metallibData.length > 0);
+    if (needsLinkedRecompile) {
+        NMV2Function *linkedFn = nm_v2_clone_function_for_compile(fn);
+        if (!nm_v2_compile_air_function(st, linkedFn, nil, linkedFunctions, error)) {
             return nil;
         }
+        fn = linkedFn;
+    } else if ((!fn->_ir3Bytecode || fn->_ir3Bytecode.length == 0) &&
+               fn->_metallibData && fn->_metallibData.length > 0) {
+        if (!nm_v2_compile_air_function(st, fn, nil, linkedFunctions, error)) {
+            return nil;
+        }
+    }
+#else
+    if (resolvedLinked.count > 0) {
+        missingLinked += (uint32_t)resolvedLinked.count;
     }
 #endif
     // Contract 7 strict honesty: NEVER succeed with token_id == 0 / missing IR3 bytecode (#179.4).
@@ -5349,9 +6405,12 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
     }
     uint8_t cacheDigest[16]{};
     const uint64_t featureBits = 0x43050a01ULL | (1ULL << 32); // A740 + bindless desc_set=0
-    const int32_t krc = nm_v2_pipeline_cache_key_digest(
+    const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
+    const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
         nm_v2_compiler_rev_str(), 2u, fn->_bitCodeHash, fn->_fcHash,
-        nullptr, 0u, 1u, layoutHash, specHash, featureBits, linkedCount, cacheDigest);
+        nullptr, 0u, 1u,
+        linkedHashCount ? linkedHashes.data() : nullptr, linkedHashCount,
+        layoutHash, specHash, featureBits, missingLinked, cacheDigest);
     if (krc != NM_V2_OK) {
         if (error) {
             *error = nm_make_error(krc, @"compute pipeline cache key rejected (missing linked functions or invalid key)");
@@ -5382,6 +6441,7 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
     NMV2ComputePipelineState *pso = [[NMV2ComputePipelineState alloc] init];
     pso->_device = (id<MTLDevice>)self;
     pso->_function = fn;
+    pso->_linkedFunctions = [resolvedLinked copy];
     pso->_shaderRes = shaderInfo;
     pso->_constlenVec4s = fn->_constlenVec4s;
     pso->_instrlenBlocks = fn->_instrlenBlocks ? fn->_instrlenBlocks : (uint32_t)((codeBytes + 127u) / 128u);
@@ -5423,7 +6483,7 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                              error:(NSError **)error {
-    return [self _newComputePipelineStateWithFunction:computeFunction linkedCount:0u label:nil error:error];
+    return [self _newComputePipelineStateWithFunction:computeFunction linkedFunctions:nil label:nil error:error];
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -5437,7 +6497,7 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
         return nil;
     }
     return [self _newComputePipelineStateWithFunction:descriptor.computeFunction
-                                          linkedCount:nm_v2_count_linked_functions(descriptor.linkedFunctions)
+                                      linkedFunctions:descriptor.linkedFunctions
                                                 label:descriptor.label
                                                 error:error];
 }
@@ -5453,26 +6513,80 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"render pipeline descriptor is nil");
         return nil;
     }
-    if (![descriptor.vertexFunction isKindOfClass:[NMV2Function class]] ||
-        ![descriptor.fragmentFunction isKindOfClass:[NMV2Function class]]) {
+    if (![descriptor.vertexFunction isKindOfClass:[NMV2Function class]]) {
         if (error) {
             *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                   @"render pipeline requires valid NativeAdrenoMetalV2 vertex and fragment functions");
+                                   @"render pipeline requires valid NativeAdrenoMetalV2 vertex function");
         }
         return nil;
     }
 
+    BOOL hasAnyColorAttachment = NO;
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+        if (ca && ca.pixelFormat != MTLPixelFormatInvalid) {
+            hasAnyColorAttachment = YES;
+            break;
+        }
+    }
+
     NMV2Function *vsFn = (NMV2Function *)descriptor.vertexFunction;
-    NMV2Function *fsFn = (NMV2Function *)descriptor.fragmentFunction;
+    NMV2Function *fsFn = nil;
+    BOOL synthesizedEmptyDepthFs = NO;
+    if (!descriptor.fragmentFunction) {
+        // #237.2: Metal allows fragmentFunction == nil for depth-only / shadow-map pipelines!
+        if (hasAnyColorAttachment) {
+            if (error) {
+                *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                       @"render pipeline with color attachments requires a fragment function");
+            }
+            return nil;
+        }
+        fsFn = nm_v2_make_empty_depth_only_fs((id<MTLDevice>)self);
+        synthesizedEmptyDepthFs = YES;
+    } else if (![descriptor.fragmentFunction isKindOfClass:[NMV2Function class]]) {
+        if (error) {
+            *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                   @"render pipeline requires valid NativeAdrenoMetalV2 fragment function");
+        }
+        return nil;
+    } else {
+        fsFn = (NMV2Function *)descriptor.fragmentFunction;
+    }
+
+    std::vector<uint8_t> linkedHashes;
+    uint32_t vsMissingLinked = 0, fsMissingLinked = 0;
+    NSArray<NMV2Function *> *vsResolvedLinked =
+        nm_v2_collect_linked_functions(descriptor.vertexLinkedFunctions, &linkedHashes, &vsMissingLinked);
+    NSArray<NMV2Function *> *fsResolvedLinked =
+        nm_v2_collect_linked_functions(descriptor.fragmentLinkedFunctions, &linkedHashes, &fsMissingLinked);
+    uint32_t missingLinked = vsMissingLinked + fsMissingLinked;
+
 #if NM_V2_HAS_AIR_COMPILER
-    if ((!vsFn->_ir3Bytecode || vsFn->_ir3Bytecode.length == 0) &&
+    if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 &&
         vsFn->_metallibData && vsFn->_metallibData.length > 0) {
-        if (!nm_v2_compile_air_function(st, vsFn, nil, error)) return nil;
+        NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
+        if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error)) return nil;
+        vsFn = linkedVs;
+    } else if ((!vsFn->_ir3Bytecode || vsFn->_ir3Bytecode.length == 0) &&
+               vsFn->_metallibData && vsFn->_metallibData.length > 0) {
+        if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error)) return nil;
     }
-    if ((!fsFn->_ir3Bytecode || fsFn->_ir3Bytecode.length == 0) &&
-        fsFn->_metallibData && fsFn->_metallibData.length > 0) {
-        if (!nm_v2_compile_air_function(st, fsFn, nil, error)) return nil;
+    if (!synthesizedEmptyDepthFs) {
+        if (fsResolvedLinked.count > 0 && fsMissingLinked == 0 &&
+            fsFn->_metallibData && fsFn->_metallibData.length > 0) {
+            NMV2Function *linkedFs = nm_v2_clone_function_for_compile(fsFn);
+            if (!nm_v2_compile_air_function(st, linkedFs, nil, descriptor.fragmentLinkedFunctions, error)) return nil;
+            fsFn = linkedFs;
+        } else if ((!fsFn->_ir3Bytecode || fsFn->_ir3Bytecode.length == 0) &&
+                   fsFn->_metallibData && fsFn->_metallibData.length > 0) {
+            if (!nm_v2_compile_air_function(st, fsFn, nil, descriptor.fragmentLinkedFunctions, error)) return nil;
+        }
     }
+#else
+    (void)synthesizedEmptyDepthFs;
+    if (vsResolvedLinked.count > 0) missingLinked += (uint32_t)vsResolvedLinked.count;
+    if (fsResolvedLinked.count > 0) missingLinked += (uint32_t)fsResolvedLinked.count;
 #endif
     // Contract 7 strict honesty: NEVER succeed without compiled A740 IR3 bytecode for BOTH stages.
     if (!vsFn->_ir3Bytecode || vsFn->_ir3Bytecode.length == 0 ||
@@ -5571,7 +6685,7 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
         }
     }
 
-    // Phase 3 Layer 7: Extract Multi-MRT (1..8) formats, blend states, write masks, and FS output regids.
+    // Phase 3 Layer 7 + #237.2: Extract Multi-MRT (0..8) formats, blend states, write masks, and FS output regids.
     NmV2RenderPipelineMrtExt mrtExt{};
     mrtExt.fs_depth_regid = fsFn->_fsDepthRegid;
     mrtExt.fs_smask_regid = fsFn->_fsSmaskOutRegid;
@@ -5621,9 +6735,10 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
     }
     mrtExt.mrt_count = mrtCount;
 
-    const uint16_t mrt0Fmt = mrtExt.mrts[0].pixel_format ? mrtExt.mrts[0].pixel_format : NM_FMT_BGRA8_UNORM;
-    const uint32_t colorWriteMask = mrtExt.mrts[0].color_write_mask;
-    const uint32_t blendEnable = mrtExt.mrts[0].blend_enable;
+    // #237.2: NEVER fabricate a phantom BGRA8 MRT0 when mrtCount == 0 (depth-only pipeline)!
+    const uint16_t mrt0Fmt = (mrtCount > 0u) ? mrtExt.mrts[0].pixel_format : NM_FMT_NONE;
+    const uint32_t colorWriteMask = (mrtCount > 0u) ? mrtExt.mrts[0].color_write_mask : 0u;
+    const uint32_t blendEnable = (mrtCount > 0u) ? mrtExt.mrts[0].blend_enable : 0u;
     const uint32_t srcRgb = mrtExt.mrts[0].src_rgb_factor;
     const uint32_t dstRgb = mrtExt.mrts[0].dst_rgb_factor;
     const uint32_t rgbOp = mrtExt.mrts[0].rgb_blend_op;
@@ -5632,9 +6747,6 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
     const uint32_t alphaOp = mrtExt.mrts[0].alpha_blend_op;
 
     // 10-dimensional PipelineCacheKey (Contract 7 rejects unresolved linked functions).
-    const uint32_t missingLinked =
-        nm_v2_count_linked_functions(descriptor.vertexLinkedFunctions) +
-        nm_v2_count_linked_functions(descriptor.fragmentLinkedFunctions);
     uint8_t combinedShaderHash[32]{};
     {
         CC_SHA256_CTX ctx;
@@ -5685,10 +6797,14 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
         return nil;
     }
     uint8_t cacheDigest[16]{};
-    const uint64_t featureBits = 0x43050a01ULL | (1ULL << 32);
-    const int32_t krc = nm_v2_pipeline_cache_key_digest(
+    const uint64_t featureBits =
+        0x43050a01ULL | (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL);
+    const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
+    const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
         nm_v2_compiler_rev_str(), 2u, combinedShaderHash, combinedFcHash,
-        attFmts, 10u, sampleCount, layoutHash, specHash, featureBits, missingLinked, cacheDigest);
+        attFmts, 10u, sampleCount,
+        linkedHashCount ? linkedHashes.data() : nullptr, linkedHashCount,
+        layoutHash, specHash, featureBits, missingLinked, cacheDigest);
     if (krc != NM_V2_OK) {
         if (error) {
             *error = nm_make_error(krc, @"render pipeline cache key rejected (missing linked functions or invalid key)");
@@ -5756,9 +6872,19 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
 
     BOOL linkedFromAir = NO;
 #if NM_V2_HAS_AIR_COMPILER
-    if (vsFn->_hasAirCompiled && fsFn->_hasAirCompiled) {
+    if (vsFn->_hasAirCompiled && (fsFn->_hasAirCompiled || synthesizedEmptyDepthFs)) {
+        NmAirReflection emptyFsRefl{};
+        emptyFsRefl.stage = NM_AIR_STAGE_FRAGMENT;
+        emptyFsRefl.fs_depth_regid = NM_AIR_INVALID_REGID;
+        emptyFsRefl.fs_smask_out_regid = NM_AIR_INVALID_REGID;
+        emptyFsRefl.fs_primid_loc = 255u;
+        emptyFsRefl.fs_viewid_loc = 255u;
+        for (int i = 0; i < 8; ++i) emptyFsRefl.fs_mrt_regid[i] = NM_AIR_INVALID_REGID;
+        for (int i = 0; i < 7; ++i) emptyFsRefl.fs_ij_regid[i] = NM_AIR_INVALID_REGID;
+        const NmAirReflection *fsReflPtr =
+            fsFn->_hasAirCompiled ? &fsFn->_airCompiled.reflection : &emptyFsRefl;
         NmAirVsFsLinkage link{};
-        if (nm_air_link_vs_fs(&vsFn->_airCompiled.reflection, &fsFn->_airCompiled.reflection, &link) == NM_AIR_OK) {
+        if (nm_air_link_vs_fs(&vsFn->_airCompiled.reflection, fsReflPtr, &link) == NM_AIR_OK) {
             tpl.vpc_stride = link.stride_in_vpc ? link.stride_in_vpc : 4u;
             tpl.pos_loc = link.pos_loc;
             tpl.psize_loc = link.psize_loc;
@@ -5807,11 +6933,15 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
     pso->_device = (id<MTLDevice>)self;
     pso->_vertexFunction = vsFn;
     pso->_fragmentFunction = fsFn;
+    pso->_vertexLinkedFunctions = [vsResolvedLinked copy];
+    pso->_fragmentLinkedFunctions = [fsResolvedLinked copy];
     pso->_vsRes = vsInfo;
     pso->_fsRes = fsInfo;
     pso->_descTemplate = tpl;
     pso->_mrtExt = mrtExt;
-    pso->_hasMrtExt = (mrtCount > 0u);
+    // #237.2: ALWAYS pass mrtExt (including mrt_count == 0 for depth-only PSOs) so pm4-a740
+    // explicitly zeroes all 8 MRTs and never leaks stale MRT0..7 state across PSO switches!
+    pso->_hasMrtExt = YES;
     pso->_fsPrefetch = fsFn->_fsPrefetch;
     pso->_vsConstsUboIdx = vsFn->_constsUboIdx;
     pso->_vsConstantDataOffset = vsFn->_constantDataOffset;
@@ -5827,15 +6957,36 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
     pso->_rwBufSlotMask = vsFn->_rwBufSlotMask | fsFn->_rwBufSlotMask;
     pso->_rwTexSlotMaskLo = vsFn->_rwTexSlotMaskLo | fsFn->_rwTexSlotMaskLo;
     pso->_rwTexSlotMaskHi = vsFn->_rwTexSlotMaskHi | fsFn->_rwTexSlotMaskHi;
+    pso->_vsUboSlotMask = vsFn->_uboSlotMask;
+    pso->_vsRwBufSlotMask = vsFn->_rwBufSlotMask;
+    pso->_vsRwTexSlotMaskLo = vsFn->_rwTexSlotMaskLo;
+    pso->_vsRwTexSlotMaskHi = vsFn->_rwTexSlotMaskHi;
+    pso->_fsUboSlotMask = fsFn->_uboSlotMask;
+    pso->_fsRwBufSlotMask = fsFn->_rwBufSlotMask;
+    pso->_fsRwTexSlotMaskLo = fsFn->_rwTexSlotMaskLo;
+    pso->_fsRwTexSlotMaskHi = fsFn->_rwTexSlotMaskHi;
     pso->_fsFbFetchMask = fsFn->_fbFetchMask;
     pso->_usesArgbufSlots = (vsFn->_usesArgbufSlots || fsFn->_usesArgbufSlots);
+    pso->_vsUsesArgbufSlots = vsFn->_usesArgbufSlots;
+    pso->_fsUsesArgbufSlots = fsFn->_usesArgbufSlots;
+    pso->_fsUsesDescSet1 = fsFn->_usesDescSet1;
     pso->_hasBindingReflection = (vsFn->_hasBindingReflection && fsFn->_hasBindingReflection);
+    pso->_vsHasBindingReflection = vsFn->_hasBindingReflection;
+    pso->_fsHasBindingReflection = fsFn->_hasBindingReflection;
     pso->_inlineSamplerCount = 0;
-    for (uint32_t i = 0; i < vsFn->_inlineSamplerCount && pso->_inlineSamplerCount < kNMV2MaxInlineSamplers; ++i) {
-        pso->_inlineSamplers[pso->_inlineSamplerCount++] = vsFn->_inlineSamplers[i];
+    pso->_vsInlineSamplerCount = 0;
+    pso->_fsInlineSamplerCount = 0;
+    for (uint32_t i = 0; i < vsFn->_inlineSamplerCount && pso->_vsInlineSamplerCount < kNMV2MaxInlineSamplers; ++i) {
+        pso->_vsInlineSamplers[pso->_vsInlineSamplerCount++] = vsFn->_inlineSamplers[i];
+        if (pso->_inlineSamplerCount < kNMV2MaxInlineSamplers) {
+            pso->_inlineSamplers[pso->_inlineSamplerCount++] = vsFn->_inlineSamplers[i];
+        }
     }
-    for (uint32_t i = 0; i < fsFn->_inlineSamplerCount && pso->_inlineSamplerCount < kNMV2MaxInlineSamplers; ++i) {
-        pso->_inlineSamplers[pso->_inlineSamplerCount++] = fsFn->_inlineSamplers[i];
+    for (uint32_t i = 0; i < fsFn->_inlineSamplerCount && pso->_fsInlineSamplerCount < kNMV2MaxInlineSamplers; ++i) {
+        pso->_fsInlineSamplers[pso->_fsInlineSamplerCount++] = fsFn->_inlineSamplers[i];
+        if (pso->_inlineSamplerCount < kNMV2MaxInlineSamplers) {
+            pso->_inlineSamplers[pso->_inlineSamplerCount++] = fsFn->_inlineSamplers[i];
+        }
     }
     pso->_vertexBindingCount = bindingCount;
     for (uint32_t i = 0; i < bindingCount; ++i) {

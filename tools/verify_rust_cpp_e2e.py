@@ -356,12 +356,67 @@ def main() -> int:
             if expected not in decoded_l67:
                 raise SystemExit(f"Missing expected Layer 6+7 token '{expected}' in cffdump output:\n{decoded_l67}")
 
+        # 9. Phase 3 Layer 8A + #237 E2E: Rust metal-plan (Desktop formats RG16U/RG16F-UBWC4/R16F/A8/D16 +
+        #    VS/FS isolated bindless 0/1 + DepthBias/Clip + DepthOnly PSO + Buffer<->UBWC4 Texture)
+        #    -> C++ pm4-a740 (ASan/UBSan) -> Mesa cffdump!
+        batch_l8a = td_path / "rust_layer8a.batch"
+        out_l8a_rd = td_path / "rust_to_cpp_layer8a.rd"
+        subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--manifest-path",
+                str(repo_root / "Cargo.toml"),
+                "-p",
+                "metal-plan",
+                "--example",
+                "emit_layer8a_batch",
+                "--",
+                str(batch_l8a),
+            ],
+            check=True,
+        )
+        subprocess.run([str(cli_bin), str(batch_l8a), "7", str(out_l8a_rd)], check=True)
+        proc_l8a = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(out_l8a_rd)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        decoded_l8a = proc_l8a.stdout + proc_l8a.stderr
+        assert "could not find" not in decoded_l8a.lower(), decoded_l8a
+        for expected in (
+            "0x43050a01",
+            "FMT6_16_16_UINT",
+            "FMT6_16_16_FLOAT",
+            "FMT6_16_FLOAT",
+            "FMT6_A8_UNORM",
+            "DEPTH6_16",
+            "SP_GFX_BINDLESS_BASE[0].DESCRIPTOR",
+            "SP_GFX_BINDLESS_BASE[0x1].DESCRIPTOR",
+            "GRAS_SU_POLY_OFFSET_SCALE",
+            "GRAS_SU_POLY_OFFSET_OFFSET",
+            "GRAS_SU_POLY_OFFSET_OFFSET_CLAMP",
+            "POLY_OFFSET",
+            "ZNEAR_CLIP_DISABLE",
+            "ZFAR_CLIP_DISABLE",
+            "Z_CLAMP_ENABLE",
+            "SP_PS_MRT_CNTL: { MRT = 0 }",
+            "RB_PS_MRT_CNTL: { MRT = 0 }",
+            "CP_BLIT",
+            "LOSSLESSCOMPEN",
+        ):
+            if expected not in decoded_l8a:
+                raise SystemExit(f"Missing expected Layer 8A token '{expected}' in cffdump output:\n{decoded_l8a}")
+
         for stream_name, stream_out in (
             ("sysmem_3d", decoded_3d),
             ("gmem_3d", decoded_gmem),
             ("ubwc4", decoded_ubwc),
             ("msaa4x_vp16", decoded_l5),
             ("layer6_7", decoded_l67),
+            ("layer8a", decoded_l8a),
         ):
             for line in stream_out.splitlines():
                 assert not ("TILE6_3" in line and "COLOR_SWAP = WXYZ" in line), (
@@ -374,7 +429,7 @@ def main() -> int:
                     "RB_DEPTH_BUFFER_INFO" in line and "TILE6_LINEAR" in line and "DEPTH6_NONE" not in line
                 ), f"#228.2 regression (Linear D/S) in E2E {stream_name}: {line.strip()}"
 
-        print("PASS: End-to-end Rust(metal-plan Compute/Blit + Sysmem 3D + GMEM L2 + UBWC4 L3 + MSAA4x/16VP/Present L4+5 + Indirect/MipGen/Events/MRT4 L6+7) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
+        print("PASS: End-to-end Rust(metal-plan Compute/Blit + Sysmem 3D + GMEM L2 + UBWC4 L3 + MSAA4x/16VP/Present L4+5 + Indirect/MipGen/Events/MRT4 L6+7 + DesktopFormats/Bindless01/DepthBias/DepthOnly/BufTex L8A+#237) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
     return 0
 
 

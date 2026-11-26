@@ -49,6 +49,7 @@ pub enum CommandOpcode {
     SetFsPrefetch = 51,
     DrawPrimitivesIndirect = 52,
     DrawIndexedPrimitivesIndirect = 53,
+    SetDepthBias = 54,
 }
 
 #[repr(u16)]
@@ -176,6 +177,16 @@ pub mod attachment_flags {
     pub const STENCIL_STORE_MASK: u32 = 0x3;
     pub const HAS_STENCIL_ACTIONS: u32 = 1 << 4;
     pub const HAS_RESOLVE_TARGET: u32 = 1 << 5;
+}
+
+/// Inline flag bits for `CommandOpcode::SetDepthBias` (`inline_args[2]`).
+pub mod depth_bias_flags {
+    pub const POLY_OFFSET_EN: u32 = 1 << 0;
+    pub const APPLY_CLIP_MODE: u32 = 1 << 1;
+    pub const HAS_CULL_STATE: u32 = 1 << 2;
+    pub const CULL_SHIFT: u32 = 3;
+    pub const CULL_MASK: u32 = 0x3;
+    pub const FRONT_CW: u32 = 1 << 5;
 }
 
 pub mod ib_segment_flags {
@@ -484,6 +495,25 @@ pub struct NmMipmapGenPayload {
     pub flags: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmBufferTextureCopyPayload {
+    pub buf_va: u64,
+    pub tex_va: u64,
+    pub tex_size_bytes: u64,
+    pub buf_bytes_per_row: u32,
+    pub tex_bytes_per_row: u32,
+    pub tex_width: u32,
+    pub tex_height: u32,
+    pub origin_x: u32,
+    pub origin_y: u32,
+    pub copy_width: u32,
+    pub copy_height: u32,
+    pub pixel_format: u16,
+    pub tex_layout: u16,
+    pub flags: u32,
+}
+
 const _: () = {
     assert!(size_of::<NmCommandBatchHeader>() == 112);
     assert!(align_of::<NmCommandBatchHeader>() == 8);
@@ -558,6 +588,7 @@ const _: () = {
     assert!(size_of::<NmRenderPipelineMrtState>() == 16 && align_of::<NmRenderPipelineMrtState>() == 4);
     assert!(size_of::<NmRenderPipelineMrtExtPayload>() == 144 && align_of::<NmRenderPipelineMrtExtPayload>() == 4);
     assert!(size_of::<NmMipmapGenPayload>() == 48 && align_of::<NmMipmapGenPayload>() == 8);
+    assert!(size_of::<NmBufferTextureCopyPayload>() == 64 && align_of::<NmBufferTextureCopyPayload>() == 8);
 };
 
 fn align_up(v: usize, align: usize) -> Result<usize, EmitStatus> {

@@ -63,21 +63,92 @@ uint32_t f32_to_f16_bits(float v) {
     return sign | h;
 }
 
-// Pack canonical IEEE-754 f32 bit patterns [R, G, B, A] into A740 RB_A2D_CLEAR_COLOR_DW0..3
-// matching golden captures (`05_ycbcr_video`, `06_colorspace_darkmode`, `07_api_boundary`).
-void pack_a2d_clear_color(const uint32_t clear_f32_bits[4], enum a6xx_2d_ifmt clear_ifmt,
+uint32_t f32_to_snorm8(float c) {
+    if (std::isnan(c)) return 0u;
+    if (c <= -1.0f) return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(-127)));
+    if (c >= 1.0f) return 127u;
+    const long v = std::lround(c * 127.0f);
+    const int8_t clamped = static_cast<int8_t>(std::clamp<long>(v, -127, 127));
+    return static_cast<uint32_t>(static_cast<uint8_t>(clamped));
+}
+
+uint32_t f32_quantize_unorm16_bits(float c) {
+    if (!(c > 0.0f)) return std::bit_cast<uint32_t>(0.0f);
+    if (c >= 1.0f) return std::bit_cast<uint32_t>(1.0f);
+    const float q = static_cast<float>(std::lround(c * 65535.0f)) / 65535.0f;
+    return std::bit_cast<uint32_t>(q);
+}
+
+bool is_16bit_unorm_format(uint16_t fmt) {
+    return fmt == NM_FMT_R16_UNORM || fmt == NM_FMT_RG16_UNORM ||
+           fmt == NM_FMT_RGBA16_UNORM || fmt == NM_FMT_DEPTH16_UNORM;
+}
+
+enum a6xx_sp_a2d_output_ifmt_type a2d_output_ifmt_type(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_R8_UINT:
+        case NM_FMT_R16_UINT:
+        case NM_FMT_RG8_UINT:
+        case NM_FMT_R32_UINT:
+        case NM_FMT_RG16_UINT:
+        case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RG32_UINT:
+        case NM_FMT_RGBA16_UINT:
+        case NM_FMT_RGBA32_UINT:
+            return OUTPUT_IFMT_2D_UINT;
+        case NM_FMT_R8_SINT:
+        case NM_FMT_R16_SINT:
+        case NM_FMT_RG8_SINT:
+        case NM_FMT_R32_SINT:
+        case NM_FMT_RG16_SINT:
+        case NM_FMT_RGBA8_SINT:
+        case NM_FMT_RG32_SINT:
+        case NM_FMT_RGBA16_SINT:
+        case NM_FMT_RGBA32_SINT:
+            return OUTPUT_IFMT_2D_SINT;
+        default:
+            return OUTPUT_IFMT_2D_FLOAT;
+    }
+}
+
+bool a2d_is_half_precision(uint16_t fmt) {
+    return fmt == NM_FMT_R16_FLOAT || fmt == NM_FMT_RG16_FLOAT ||
+           fmt == NM_FMT_RGBA16_FLOAT || fmt == NM_FMT_RG11B10_FLOAT ||
+           fmt == NM_FMT_RGB10A2_UNORM;
+}
+
+enum a6xx_format a2d_src_fmt(enum a6xx_format hw_fmt) {
+    return (hw_fmt == FMT6_10_10_10_2_UNORM_DEST) ? FMT6_10_10_10_2_UNORM : hw_fmt;
+}
+
+enum a6xx_format a2d_sp_fmt(enum a6xx_format hw_fmt) {
+    return (hw_fmt == FMT6_10_10_10_2_UNORM_DEST) ? FMT6_16_16_16_16_FLOAT : hw_fmt;
+}
+
+// Pack canonical IEEE-754 f32 bit patterns (or raw u32/i32 lanes for pure integer formats)
+// into A740 RB_A2D_CLEAR_COLOR_DW0..3 matching Mesa 85fda3b36405 tu_clear_blit.cc:426-445.
+void pack_a2d_clear_color(uint16_t fmt, const uint32_t clear_bits[4], enum a6xx_2d_ifmt clear_ifmt,
                           bool is_srgb, uint32_t out_dw[4]) {
+    const bool is_unorm16 = is_16bit_unorm_format(fmt);
     for (int i = 0; i < 4; ++i) {
-        float f = std::bit_cast<float>(clear_f32_bits[i]);
+        if (clear_ifmt == R2D_INT8 || clear_ifmt == R2D_INT16 || clear_ifmt == R2D_INT32) {
+            out_dw[i] = clear_bits[i];
+            continue;
+        }
+        float f = std::bit_cast<float>(clear_bits[i]);
         if (clear_ifmt == R2D_UNORM8) {
             if (is_srgb && i < 3) {
                 f = linear_to_srgb_f32(f);
             }
             out_dw[i] = f32_to_unorm8(f);
+        } else if (clear_ifmt == R2D_SNORM8) {
+            out_dw[i] = f32_to_snorm8(f);
         } else if (clear_ifmt == R2D_FLOAT16) {
             out_dw[i] = f32_to_f16_bits(f);
+        } else if (clear_ifmt == R2D_FLOAT32 && is_unorm16) {
+            out_dw[i] = f32_quantize_unorm16_bits(f);
         } else {
-            out_dw[i] = clear_f32_bits[i];
+            out_dw[i] = clear_bits[i];
         }
     }
 }
@@ -88,16 +159,78 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
     ifmt_out = R2D_UNORM8;
     srgb_out = false;
     switch (fmt) {
+        case NM_FMT_A8_UNORM:
+            return FMT6_A8_UNORM;
         case NM_FMT_R8_UNORM:
             return FMT6_8_UNORM;
+        case NM_FMT_R8_SNORM:
+            ifmt_out = R2D_SNORM8;
+            return FMT6_8_SNORM;
+        case NM_FMT_R8_UINT:
+            ifmt_out = R2D_INT8;
+            return FMT6_8_UINT;
+        case NM_FMT_R8_SINT:
+            ifmt_out = R2D_INT8;
+            return FMT6_8_SINT;
+        case NM_FMT_R16_UNORM:
+            ifmt_out = R2D_FLOAT32;
+            return FMT6_16_UNORM;
+        case NM_FMT_R16_UINT:
+            ifmt_out = R2D_INT16;
+            return FMT6_16_UINT;
+        case NM_FMT_R16_SINT:
+            ifmt_out = R2D_INT16;
+            return FMT6_16_SINT;
+        case NM_FMT_R16_FLOAT:
+            ifmt_out = R2D_FLOAT16;
+            return FMT6_16_FLOAT;
         case NM_FMT_RG8_UNORM:
             return FMT6_8_8_UNORM;
+        case NM_FMT_RG8_SNORM:
+            ifmt_out = R2D_SNORM8;
+            return FMT6_8_8_SNORM;
+        case NM_FMT_RG8_UINT:
+            ifmt_out = R2D_INT8;
+            return FMT6_8_8_UINT;
+        case NM_FMT_RG8_SINT:
+            ifmt_out = R2D_INT8;
+            return FMT6_8_8_SINT;
+        case NM_FMT_R32_UINT:
+            ifmt_out = R2D_INT32;
+            return FMT6_32_UINT;
+        case NM_FMT_R32_SINT:
+            ifmt_out = R2D_INT32;
+            return FMT6_32_SINT;
+        case NM_FMT_R32_FLOAT:
+            ifmt_out = R2D_FLOAT32;
+            return FMT6_32_FLOAT;
+        case NM_FMT_RG16_UNORM:
+            ifmt_out = R2D_FLOAT32;
+            return FMT6_16_16_UNORM;
+        case NM_FMT_RG16_UINT:
+            ifmt_out = R2D_INT16;
+            return FMT6_16_16_UINT;
+        case NM_FMT_RG16_SINT:
+            ifmt_out = R2D_INT16;
+            return FMT6_16_16_SINT;
+        case NM_FMT_RG16_FLOAT:
+            ifmt_out = R2D_FLOAT16;
+            return FMT6_16_16_FLOAT;
         case NM_FMT_RGBA8_UNORM:
             return FMT6_8_8_8_8_UNORM;
         case NM_FMT_RGBA8_UNORM_SRGB:
             ifmt_out = R2D_UNORM8_SRGB;
             srgb_out = true;
             return FMT6_8_8_8_8_UNORM;
+        case NM_FMT_RGBA8_SNORM:
+            ifmt_out = R2D_SNORM8;
+            return FMT6_8_8_8_8_SNORM;
+        case NM_FMT_RGBA8_UINT:
+            ifmt_out = R2D_INT8;
+            return FMT6_8_8_8_8_UINT;
+        case NM_FMT_RGBA8_SINT:
+            ifmt_out = R2D_INT8;
+            return FMT6_8_8_8_8_SINT;
         case NM_FMT_BGRA8_UNORM:
             swap_out = WXYZ;
             return FMT6_8_8_8_8_UNORM;
@@ -109,9 +242,39 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_RGB10A2_UNORM:
             ifmt_out = R2D_FLOAT16;
             return FMT6_10_10_10_2_UNORM_DEST;
+        case NM_FMT_RG11B10_FLOAT:
+            ifmt_out = R2D_FLOAT16;
+            return FMT6_11_11_10_FLOAT;
+        case NM_FMT_RG32_UINT:
+            ifmt_out = R2D_INT32;
+            return FMT6_32_32_UINT;
+        case NM_FMT_RG32_SINT:
+            ifmt_out = R2D_INT32;
+            return FMT6_32_32_SINT;
+        case NM_FMT_RG32_FLOAT:
+            ifmt_out = R2D_FLOAT32;
+            return FMT6_32_32_FLOAT;
+        case NM_FMT_RGBA16_UNORM:
+            ifmt_out = R2D_FLOAT32;
+            return FMT6_16_16_16_16_UNORM;
+        case NM_FMT_RGBA16_UINT:
+            ifmt_out = R2D_INT16;
+            return FMT6_16_16_16_16_UINT;
+        case NM_FMT_RGBA16_SINT:
+            ifmt_out = R2D_INT16;
+            return FMT6_16_16_16_16_SINT;
         case NM_FMT_RGBA16_FLOAT:
             ifmt_out = R2D_FLOAT16;
             return FMT6_16_16_16_16_FLOAT;
+        case NM_FMT_RGBA32_UINT:
+            ifmt_out = R2D_INT32;
+            return FMT6_32_32_32_32_UINT;
+        case NM_FMT_RGBA32_SINT:
+            ifmt_out = R2D_INT32;
+            return FMT6_32_32_32_32_SINT;
+        case NM_FMT_RGBA32_FLOAT:
+            ifmt_out = R2D_FLOAT32;
+            return FMT6_32_32_32_32_FLOAT;
         default:
             return FMT6_NONE;
     }
@@ -119,6 +282,8 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
 
 enum a6xx_depth_format map_depth_format(uint16_t fmt) {
     switch (fmt) {
+        case NM_FMT_DEPTH16_UNORM:
+            return DEPTH6_16;
         case NM_FMT_DEPTH32_FLOAT:
             return DEPTH6_32;
         // Contract 7 (#214.3): Sysmem DEPTH32_FLOAT_STENCIL8 requires a separate DDR stencil plane VA
@@ -258,14 +423,45 @@ uint32_t pack_marker(enum a6xx_marker mode) {
 
 uint32_t sysmem_color_bpp(uint16_t fmt) {
     switch (fmt) {
-        case NM_FMT_R8_UNORM:          return 1u;
-        case NM_FMT_RG8_UNORM:         return 2u;
+        case NM_FMT_A8_UNORM:
+        case NM_FMT_R8_UNORM:
+        case NM_FMT_R8_SNORM:
+        case NM_FMT_R8_UINT:
+        case NM_FMT_R8_SINT:           return 1u;
+        case NM_FMT_R16_UNORM:
+        case NM_FMT_R16_UINT:
+        case NM_FMT_R16_SINT:
+        case NM_FMT_R16_FLOAT:
+        case NM_FMT_RG8_UNORM:
+        case NM_FMT_RG8_SNORM:
+        case NM_FMT_RG8_UINT:
+        case NM_FMT_RG8_SINT:          return 2u;
+        case NM_FMT_R32_UINT:
+        case NM_FMT_R32_SINT:
+        case NM_FMT_R32_FLOAT:
+        case NM_FMT_RG16_UNORM:
+        case NM_FMT_RG16_UINT:
+        case NM_FMT_RG16_SINT:
+        case NM_FMT_RG16_FLOAT:
         case NM_FMT_RGBA8_UNORM:
         case NM_FMT_RGBA8_UNORM_SRGB:
+        case NM_FMT_RGBA8_SNORM:
+        case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGBA8_SINT:
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
-        case NM_FMT_RGB10A2_UNORM:     return 4u;
+        case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_RG11B10_FLOAT:     return 4u;
+        case NM_FMT_RG32_UINT:
+        case NM_FMT_RG32_SINT:
+        case NM_FMT_RG32_FLOAT:
+        case NM_FMT_RGBA16_UNORM:
+        case NM_FMT_RGBA16_UINT:
+        case NM_FMT_RGBA16_SINT:
         case NM_FMT_RGBA16_FLOAT:      return 8u;
+        case NM_FMT_RGBA32_UINT:
+        case NM_FMT_RGBA32_SINT:
+        case NM_FMT_RGBA32_FLOAT:      return 16u;
         default:                       return 0u;
     }
 }
@@ -412,8 +608,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         // Contract 7 (#228.1 & #228.2):
         // - Linear Depth/Stencil (TILE6_LINEAR) is unsupported by A740 HW (Mesa fd6_layout.c:158,163;
         //   tu_cmd_buffer.cc:798; 1163/1163 TILE6_3 in golden captures).
-        // - Sysmem A2D depth clear only supports pure DEPTH32_FLOAT (never D24S8/D32FS8) and 1x MSAA.
-        if (ds.layout == NM_LAYOUT_LINEAR || ds.pixel_format != NM_FMT_DEPTH32_FLOAT) {
+        // - Sysmem A2D depth clear supports pure DEPTH16_UNORM / DEPTH32_FLOAT (never D32FS8) and 1x MSAA.
+        if (ds.layout == NM_LAYOUT_LINEAR ||
+            (ds.pixel_format != NM_FMT_DEPTH32_FLOAT && ds.pixel_format != NM_FMT_DEPTH16_UNORM)) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         if (samples > 1u && ds.load_action == NM_LOAD_ACTION_CLEAR) {
@@ -480,14 +677,14 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
             A7XX,
-            .half_precision = (clear_ifmt == R2D_FLOAT16),
-            .ifmt_type = OUTPUT_IFMT_2D_FLOAT,
-            .color_format = hw_fmt,
+            .half_precision = a2d_is_half_precision(att.pixel_format),
+            .ifmt_type = a2d_output_ifmt_type(att.pixel_format),
+            .color_format = a2d_sp_fmt(hw_fmt),
             .mask = 0xFu));
         if (st != NM_EMIT_OK) return st;
 
         uint32_t clear_dw[4] = {0, 0, 0, 0};
-        pack_a2d_clear_color(att.clear_value, clear_ifmt, srgb, clear_dw);
+        pack_a2d_clear_color(att.pixel_format, att.clear_value, clear_ifmt, srgb, clear_dw);
         const auto clr0 = A6XX_RB_A2D_CLEAR_COLOR_DW0(.dword = clear_dw[0]);
         st = writer.emit_pkt4(clr0.reg, clear_dw, 4);
         if (st != NM_EMIT_OK) return st;
@@ -544,14 +741,16 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_blit, 1);
         if (st != NM_EMIT_OK) return st;
 
+        const bool is_d16 = (ds.pixel_format == NM_FMT_DEPTH16_UNORM);
+        const enum a6xx_format ds_a2d_fmt = is_d16 ? FMT6_16_UNORM : FMT6_32_FLOAT;
         st = writer.emit_reg32(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
-            .rotate = ROTATE_0, .solid_color = true, .color_format = FMT6_32_FLOAT,
+            .rotate = ROTATE_0, .solid_color = true, .color_format = ds_a2d_fmt,
             .mask = 0xFu, .ifmt = R2D_FLOAT32, .raster_mode = TYPE_TILED));
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
-            A7XX, .rotate = ROTATE_0, .solid_color = true, .color_format = FMT6_32_FLOAT,
+            A7XX, .rotate = ROTATE_0, .solid_color = true, .color_format = ds_a2d_fmt,
             .mask = 0xFu, .ifmt = R2D_FLOAT32, .raster_mode = TYPE_TILED));
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(
@@ -561,17 +760,20 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             A7XX,
             .half_precision = false,
             .ifmt_type = OUTPUT_IFMT_2D_FLOAT,
-            .color_format = FMT6_32_FLOAT,
+            .color_format = ds_a2d_fmt,
             .mask = 0xFu));
         if (st != NM_EMIT_OK) return st;
 
-        const uint32_t zclear[4] = {ds.clear_value[0], 0u, 0u, 0u};
+        const uint32_t z0 = is_d16
+            ? f32_quantize_unorm16_bits(std::bit_cast<float>(ds.clear_value[0]))
+            : ds.clear_value[0];
+        const uint32_t zclear[4] = {z0, 0u, 0u, 0u};
         const auto clr0 = A6XX_RB_A2D_CLEAR_COLOR_DW0(.dword = zclear[0]);
         st = writer.emit_pkt4(clr0.reg, zclear, 4);
         if (st != NM_EMIT_OK) return st;
 
         const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
-            .color_format = FMT6_32_FLOAT, .tile_mode = dtile, .color_swap = WZYX,
+            .color_format = ds_a2d_fmt, .tile_mode = dtile, .color_swap = WZYX,
             .flags = ubwc, .srgb = false);
         const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = ds.stride_bytes);
         const uint32_t dst_regs[4] = {
@@ -945,16 +1147,16 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
         A7XX,
-        .half_precision = (ifmt == R2D_FLOAT16),
-        .ifmt_type = OUTPUT_IFMT_2D_FLOAT,
-        .color_format = hw_fmt,
+        .half_precision = a2d_is_half_precision(src_msaa.pixel_format),
+        .ifmt_type = a2d_output_ifmt_type(src_msaa.pixel_format),
+        .color_format = a2d_sp_fmt(hw_fmt),
         .srgb = srgb,
         .mask = 0xFu));
     if (st != NM_EMIT_OK) return st;
 
     const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
         A7XX,
-        .color_format = hw_fmt,
+        .color_format = a2d_src_fmt(hw_fmt),
         .tile_mode = src_tile,
         .color_swap = eff_src_sw,
         .flags = src_ubwc,
@@ -1400,13 +1602,14 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     };
 
     // Program SP_PS_MRT_REG(0..7), SP_PS_OUTPUT_REG(0..7), RB_MRT_CONTROL(0..7), RB_MRT_BLEND_CONTROL(0..7).
-    const uint32_t emit_mrts = (mrt_ext != nullptr) ? 8u : 1u;
-    for (uint32_t i = 0; i < emit_mrts; ++i) {
+    // Always emit all 8 MRT slots (even on depth-only or single-MRT PSOs) so switching from Multi-MRT
+    // to a 1-MRT or depth-only PSO never leaks stale MRT1..7 state (#237.2).
+    for (uint32_t i = 0; i < 8u; ++i) {
         const auto sp_mrt = A6XX_SP_PS_MRT_REG(i, .color_format = mrt_active[i] ? mrt_hw_fmt[i] : FMT6_NONE);
         const auto sp_out = A6XX_SP_PS_OUTPUT_REG(
             i,
-            .regid = mrt_active[i] ? mrts[i].ps_output_regid : (i == 0 ? mrts[0].ps_output_regid : 0xFCu),
-            .half_precision = (mrt_active[i] || i == 0) && (mrts[i].ps_output_half != 0u),
+            .regid = mrt_active[i] ? mrts[i].ps_output_regid : 0xFCu,
+            .half_precision = mrt_active[i] && (mrts[i].ps_output_half != 0u),
         );
         const bool bl = mrt_active[i] && (mrts[i].blend_enable != 0u);
         const auto rb_cntl = A6XX_RB_MRT_CONTROL(
@@ -1414,7 +1617,7 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
             .color_blend_en = bl,
             .alpha_blend_en = bl,
             .rop_code = ROP_COPY,
-            .component_enable = (mrt_active[i] || i == 0) ? (mrts[i].color_write_mask & 0xFu) : 0u,
+            .component_enable = mrt_active[i] ? (mrts[i].color_write_mask & 0xFu) : 0u,
         );
         const auto rb_bl = A6XX_RB_MRT_BLEND_CONTROL(
             i,
@@ -1428,7 +1631,9 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         bunch.push_back({sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)});
         bunch.push_back({sp_out.reg, static_cast<uint32_t>(sp_out.value)});
         bunch.push_back({rb_cntl.reg, static_cast<uint32_t>(rb_cntl.value)});
-        bunch.push_back({rb_bl.reg, static_cast<uint32_t>(rb_bl.value)});
+        if (bl) {
+            bunch.push_back({rb_bl.reg, static_cast<uint32_t>(rb_bl.value)});
+        }
     }
 
     // Match golden 07_api_boundary__pid2909__sub1.txt:3154-3157 & tu_shader.cc:2491-2505 (#203.3):
@@ -1750,6 +1955,55 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
         {rb_swmask.reg, static_cast<uint32_t>(rb_swmask.value)},
         {rb_sref.reg, static_cast<uint32_t>(rb_sref.value)},
     };
+    return writer.emit_context_reg_bunch(bunch);
+}
+
+// Phase 3 Layer 8A: Dynamic polygon depth bias (GRAS_SU_POLY_OFFSET_{SCALE,OFFSET,CLAMP} +
+// GRAS_SU_CNTL.POLY_OFFSET) and depth clip/clamp mode (GRAS_CL_CNTL.ZNEAR/ZFAR_CLIP_DISABLE)
+// cross-checked against Mesa 85fda3b36405 tu_pipeline.cc:3127-3133, 3562-3571.
+NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+                                   float clamp, uint32_t depth_clip_clamp, uint32_t flags,
+                                   uint32_t fallback_cull_mode, bool fallback_front_cw) {
+    const bool poly_en = (flags & NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN) != 0u;
+    const bool has_cull = (flags & NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE) != 0u;
+    const uint32_t eff_cull = has_cull
+        ? ((flags >> NM_DEPTH_BIAS_CULL_SHIFT) & NM_DEPTH_BIAS_CULL_MASK)
+        : fallback_cull_mode;
+    const bool eff_front_cw = has_cull
+        ? ((flags & NM_DEPTH_BIAS_FLAG_FRONT_CW) != 0u)
+        : fallback_front_cw;
+
+    const auto po_scale = GRAS_SU_POLY_OFFSET_SCALE(A7XX, .gras_su_poly_offset_scale = slope_scale);
+    const auto po_offset = GRAS_SU_POLY_OFFSET_OFFSET(A7XX, .gras_su_poly_offset_offset = depth_bias);
+    const auto po_clamp = GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(A7XX, .gras_su_poly_offset_offset_clamp = clamp);
+    const auto gras_su = GRAS_SU_CNTL(
+        A7XX,
+        .cull_front = (eff_cull == NM_CULL_FRONT),
+        .cull_back = (eff_cull == NM_CULL_BACK),
+        .front_cw = eff_front_cw,
+        .linehalfwidth = 0.5f,
+        .poly_offset = poly_en,
+        .line_mode = RECTANGULAR,
+    );
+
+    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
+        {po_scale.reg, static_cast<uint32_t>(po_scale.value)},
+        {po_offset.reg, static_cast<uint32_t>(po_offset.value)},
+        {po_clamp.reg, static_cast<uint32_t>(po_clamp.value)},
+        {gras_su.reg, static_cast<uint32_t>(gras_su.value)},
+    };
+    if ((flags & NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE) != 0u) {
+        const bool clamp_mode = (depth_clip_clamp != 0u);
+        const auto gras_cl = GRAS_CL_CNTL(
+            A7XX,
+            .znear_clip_disable = clamp_mode,
+            .zfar_clip_disable = clamp_mode,
+            .z_clamp_enable = true,
+            .zero_gb_scale_z = true,
+            .vp_clip_code_ignore = true,
+        );
+        bunch.push_back({gras_cl.reg, static_cast<uint32_t>(gras_cl.value)});
+    }
     return writer.emit_context_reg_bunch(bunch);
 }
 

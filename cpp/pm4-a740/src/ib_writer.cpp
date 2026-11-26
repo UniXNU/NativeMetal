@@ -420,6 +420,17 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         .wgtilewidth = state.wg_tile_width > 0 ? state.wg_tile_width : 4u,
         .wgtileheight = state.wg_tile_height > 0 ? state.wg_tile_height : 4u,
     );
+    // #237.5 (Mesa tu_shader.cc:2227-2230): SP_CS_WIE_CNTL_0 targets shared GPRs (r48..r55 = 0xC0..0xDF)
+    // or disabled sentinel r63.x (0xFC) — NEVER c[] driver-param offsets (e.g. 0x00/0x08), which would
+    // overwrite LOCALIDREGID (r0.x) and r2.x on real Adreno 740 silicon!
+    auto is_valid_wie_shared_gpr = [](uint32_t reg) {
+        return reg == 0xFCu || (reg >= 0xC0u && reg < 0xE0u);
+    };
+    if (!is_valid_wie_shared_gpr(state.wgid_constid) ||
+        !is_valid_wie_shared_gpr(state.wgsize_constid) ||
+        !is_valid_wie_shared_gpr(state.wgoffset_constid)) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
     const auto cs_wie_0 = A6XX_SP_CS_WIE_CNTL_0(
         .wgidconstid = state.wgid_constid,
         .wgsizeconstid = state.wgsize_constid,

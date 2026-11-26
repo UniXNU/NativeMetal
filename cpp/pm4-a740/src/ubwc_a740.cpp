@@ -43,35 +43,101 @@ uint32_t ceil_log2_u32(uint32_t v) {
     return bits;
 }
 
+bool is_r8g8_2comp_format(uint16_t fmt) {
+    return fmt == NM_FMT_RG8_UNORM || fmt == NM_FMT_RG8_SNORM ||
+           fmt == NM_FMT_RG8_UINT || fmt == NM_FMT_RG8_SINT;
+}
+
 uint32_t base_cpp_tiled63(uint16_t fmt) {
     switch (fmt) {
-        case NM_FMT_R8_UNORM:               return 1u;
+        case NM_FMT_A8_UNORM:
+        case NM_FMT_R8_UNORM:
+        case NM_FMT_R8_SNORM:
+        case NM_FMT_R8_UINT:
+        case NM_FMT_R8_SINT:                return 1u;
         case NM_FMT_R16_UNORM:
-        case NM_FMT_RG8_UNORM:              return 2u;
+        case NM_FMT_R16_UINT:
+        case NM_FMT_R16_SINT:
+        case NM_FMT_R16_FLOAT:
+        case NM_FMT_RG8_UNORM:
+        case NM_FMT_RG8_SNORM:
+        case NM_FMT_RG8_UINT:
+        case NM_FMT_RG8_SINT:
+        case NM_FMT_DEPTH16_UNORM:          return 2u;
+        case NM_FMT_R32_UINT:
+        case NM_FMT_R32_SINT:
+        case NM_FMT_R32_FLOAT:
         case NM_FMT_RG16_UNORM:
+        case NM_FMT_RG16_UINT:
+        case NM_FMT_RG16_SINT:
+        case NM_FMT_RG16_FLOAT:
         case NM_FMT_RGBA8_UNORM:
         case NM_FMT_RGBA8_UNORM_SRGB:
+        case NM_FMT_RGBA8_SNORM:
+        case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGBA8_SINT:
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:
         case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u;
+        case NM_FMT_RG32_UINT:
+        case NM_FMT_RG32_SINT:
+        case NM_FMT_RG32_FLOAT:
+        case NM_FMT_RGBA16_UNORM:
+        case NM_FMT_RGBA16_UINT:
+        case NM_FMT_RGBA16_SINT:
         case NM_FMT_RGBA16_FLOAT:           return 8u;
+        case NM_FMT_RGBA32_UINT:
+        case NM_FMT_RGBA32_SINT:
+        case NM_FMT_RGBA32_FLOAT:           return 16u;
         default:                            return 0u;
     }
 }
 
 uint32_t base_cpp_ubwc(uint16_t fmt) {
+    // SNORM formats conservatively remain Linear/TILED_6_3 (Contract 7); all UNORM/FLOAT/UINT/SINT
+    // and D16/D32F formats map natively to A740 UBWC 4.0 (Mesa tu_image.cc + fd6_layout.c).
     switch (fmt) {
-        case NM_FMT_R8_UNORM:          return 1u;
-        case NM_FMT_RG8_UNORM:         return 2u;
+        case NM_FMT_A8_UNORM:
+        case NM_FMT_R8_UNORM:
+        case NM_FMT_R8_UINT:
+        case NM_FMT_R8_SINT:           return 1u;
+        case NM_FMT_R16_UNORM:
+        case NM_FMT_R16_UINT:
+        case NM_FMT_R16_SINT:
+        case NM_FMT_R16_FLOAT:
+        case NM_FMT_RG8_UNORM:
+        case NM_FMT_RG8_UINT:
+        case NM_FMT_RG8_SINT:
+        case NM_FMT_DEPTH16_UNORM:     return 2u;
+        case NM_FMT_R32_UINT:
+        case NM_FMT_R32_SINT:
+        case NM_FMT_R32_FLOAT:
+        case NM_FMT_RG16_UNORM:
+        case NM_FMT_RG16_UINT:
+        case NM_FMT_RG16_SINT:
+        case NM_FMT_RG16_FLOAT:
         case NM_FMT_RGBA8_UNORM:
         case NM_FMT_RGBA8_UNORM_SRGB:
+        case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGBA8_SINT:
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:     return 4u;
+        case NM_FMT_RG32_UINT:
+        case NM_FMT_RG32_SINT:
+        case NM_FMT_RG32_FLOAT:
+        case NM_FMT_RGBA16_UNORM:
+        case NM_FMT_RGBA16_UINT:
+        case NM_FMT_RGBA16_SINT:
         case NM_FMT_RGBA16_FLOAT:      return 8u;
+        case NM_FMT_RGBA32_UINT:
+        case NM_FMT_RGBA32_SINT:
+        case NM_FMT_RGBA32_FLOAT:      return 16u;
         default:                       return 0u;
     }
 }
@@ -79,7 +145,7 @@ uint32_t base_cpp_ubwc(uint16_t fmt) {
 bool get_ubwc_blocksize(uint16_t fmt, uint32_t base_cpp, uint32_t samples,
                         uint32_t &bw_out, uint32_t &bh_out) {
     // Match Mesa 85fda3b36405 fd6_layout.c:17-75 fdl6_get_ubwc_blockwidth.
-    if (fmt == NM_FMT_RG8_UNORM && samples == 1u) {
+    if (is_r8g8_2comp_format(fmt) && samples == 1u) {
         bw_out = 16u;
         bh_out = 8u;
         return true;
@@ -165,7 +231,7 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
     // Match Mesa fd6_layout.c:78-92 fdl6_tile_alignment + fdl_set_pitchalign(pitchalign + 6).
     uint32_t pitchalign_rel = cpp_shift;
     uint32_t height_align = 16u;
-    if ((pixel_format == NM_FMT_RG8_UNORM && samples == 1u) || cpp == 1u) {
+    if ((is_r8g8_2comp_format(pixel_format) && samples == 1u) || cpp == 1u) {
         pitchalign_rel = 1u;
         height_align = 32u;
     } else if (cpp == 2u) {
@@ -315,7 +381,7 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
     // Exact match to Mesa 85fda3b36405 fd6_layout.c:78-92 fdl6_tile_alignment:
     uint32_t pitchalign_rel = cpp_shift;
     uint32_t height_align = 16u;
-    if ((pixel_format == NM_FMT_RG8_UNORM && samples == 1u) || cpp == 1u) {
+    if ((is_r8g8_2comp_format(pixel_format) && samples == 1u) || cpp == 1u) {
         pitchalign_rel = 1u;
         height_align = 32u;
     } else if (cpp == 2u) {

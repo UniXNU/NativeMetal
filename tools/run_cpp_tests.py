@@ -77,6 +77,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         rd_ubwc = td_path / "ubwc4.rd"
         rd_msaa_vp16 = td_path / "msaa4x_vp16.rd"
         rd_layer67 = td_path / "layer6_7.rd"
+        rd_layer8a = td_path / "layer8a.rd"
 
         cmd = [
             "g++",
@@ -102,7 +103,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         ]
         subprocess.run(cmd, check=True)
         subprocess.run(
-            [str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc), str(rd_msaa_vp16), str(rd_layer67)],
+            [str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc), str(rd_msaa_vp16), str(rd_layer67), str(rd_layer8a)],
             check=True,
         )
 
@@ -493,7 +494,44 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
                     f"cffdump layer6_7.rd missing expected A740 Layer 6+7 token '{token}':\n{out_l67}"
                 )
 
-        # Global A740 hardware invariants across ALL 7 .rd files (#225.1, #228.1, #228.2):
+        # Cross-check Phase 3 Layer 8A + #237 regressions (Desktop Formats + VS/FS Bindless0/1 + DepthBias/Clip + DepthOnly + Buf<->Tex)
+        p_l8a = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(rd_layer8a)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_l8a = p_l8a.stdout + p_l8a.stderr
+        assert "could not find" not in out_l8a.lower(), f"cffdump missing BO in layer8a.rd:\n{out_l8a}"
+        required_l8a = [
+            "0x43050a01",
+            "FMT6_16_16_UINT",
+            "FMT6_16_16_FLOAT",
+            "FMT6_16_FLOAT",
+            "FMT6_A8_UNORM",
+            "DEPTH6_16",
+            "SP_GFX_BINDLESS_BASE[0].DESCRIPTOR",
+            "SP_GFX_BINDLESS_BASE[0x1].DESCRIPTOR",
+            "GRAS_SU_POLY_OFFSET_SCALE",
+            "GRAS_SU_POLY_OFFSET_OFFSET",
+            "GRAS_SU_POLY_OFFSET_OFFSET_CLAMP",
+            "POLY_OFFSET",
+            "ZNEAR_CLIP_DISABLE",
+            "ZFAR_CLIP_DISABLE",
+            "Z_CLAMP_ENABLE",
+            "SP_PS_MRT_CNTL: { MRT = 0 }",
+            "RB_PS_MRT_CNTL: { MRT = 0 }",
+            "CP_BLIT",
+            "CP_MEM_TO_MEM",
+            "LOSSLESSCOMPEN",
+        ]
+        for token in required_l8a:
+            if token not in out_l8a:
+                raise SystemExit(
+                    f"cffdump layer8a.rd missing expected A740 Layer 8A token '{token}':\n{out_l8a}"
+                )
+
+        # Global A740 hardware invariants across ALL 8 .rd files (#225.1, #228.1, #228.2):
         for rd_name, rd_out in [
             ("full.rd", out_full),
             ("split.rd", out_split),
@@ -502,6 +540,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             ("ubwc4.rd", out_ubwc),
             ("msaa4x_vp16.rd", out_msaa),
             ("layer6_7.rd", out_l67),
+            ("layer8a.rd", out_l8a),
         ]:
             for line in rd_out.splitlines():
                 if "TILE6_3" in line and "COLOR_SWAP = WXYZ" in line:
@@ -521,7 +560,8 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             f"gmem_3d.rd: {len(required_gmem)}/{len(required_gmem)} A740 GMEM tokens across {tile_starts} tiles; "
             f"ubwc4.rd: {len(required_ubwc)}/{len(required_ubwc)} A740 UBWC 4.0 tokens; "
             f"msaa4x_vp16.rd: {len(required_msaa)}/{len(required_msaa)} A740 MSAA4x+Resolve+16VP tokens; "
-            f"layer6_7.rd: {len(required_l67)}/{len(required_l67)} A740 Layer6+7 tokens)"
+            f"layer6_7.rd: {len(required_l67)}/{len(required_l67)} A740 Layer6+7 tokens; "
+            f"layer8a.rd: {len(required_l8a)}/{len(required_l8a)} A740 Layer8A+#237 tokens)"
         )
 
 

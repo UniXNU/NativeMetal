@@ -60,7 +60,8 @@
         "PRESENT_SCANOUT": 50,
         "SET_FS_PREFETCH": 51,
         "DRAW_PRIMITIVES_INDIRECT": 52,
-        "DRAW_INDEXED_PRIMITIVES_INDIRECT": 53
+        "DRAW_INDEXED_PRIMITIVES_INDIRECT": 53,
+        "SET_DEPTH_BIAS": 54
       }
     },
     "NmCommandFlags": {
@@ -406,6 +407,26 @@
         {"name": "array_layers", "type": "u16", "offset": 38},
         {"name": "pitchalign_shift", "type": "u32", "offset": 40},
         {"name": "flags", "type": "u32", "offset": 44}
+      ]
+    },
+    "NmBufferTextureCopyPayload": {
+      "size": 64,
+      "align": 8,
+      "fields": [
+        {"name": "buf_va", "type": "u64", "offset": 0},
+        {"name": "tex_va", "type": "u64", "offset": 8},
+        {"name": "tex_size_bytes", "type": "u64", "offset": 16},
+        {"name": "buf_bytes_per_row", "type": "u32", "offset": 24},
+        {"name": "tex_bytes_per_row", "type": "u32", "offset": 28},
+        {"name": "tex_width", "type": "u32", "offset": 32},
+        {"name": "tex_height", "type": "u32", "offset": 36},
+        {"name": "origin_x", "type": "u32", "offset": 40},
+        {"name": "origin_y", "type": "u32", "offset": 44},
+        {"name": "copy_width", "type": "u32", "offset": 48},
+        {"name": "copy_height", "type": "u32", "offset": 52},
+        {"name": "pixel_format", "type": "u16", "offset": 56},
+        {"name": "tex_layout", "type": "u16", "offset": 58},
+        {"name": "flags", "type": "u32", "offset": 60}
       ]
     }
   }

@@ -242,6 +242,10 @@ static void test_abi_v1_1_3d_layouts() {
     static_assert(sizeof(NmDepthStencilPayload) == 32, "NmDepthStencilPayload == 32B");
     static_assert(sizeof(NmFsPrefetchCmd) == 16, "NmFsPrefetchCmd == 16B");
     static_assert(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload == 80B");
+    static_assert(sizeof(NmRenderPipelineMrtState) == 16, "NmRenderPipelineMrtState == 16B");
+    static_assert(sizeof(NmRenderPipelineMrtExtPayload) == 144, "NmRenderPipelineMrtExtPayload == 144B");
+    static_assert(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload == 48B");
+    static_assert(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload == 64B");
 
     // Verify backward compatibility with ABI v1.0 batches (abi_minor = 0 <= 1)
     auto v10 = build_valid_batch(7);

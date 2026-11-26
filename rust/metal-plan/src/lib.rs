@@ -1956,4 +1956,257 @@ mod tests {
         // Standalone buffer mark_aliasable is Metal-compliant no-op returning false.
         assert!(!reg.mark_aliasable(ind_buf).unwrap());
     }
+
+    #[test]
+    fn phase3_layer8a_desktop_formats_depth_bias_buf_tex_telemetry_and_237_fixes() {
+        use native_metal_schema::{
+            BlendFactor, BlendOp, CullMode, LoadAction, PrimitiveType, RenderMode, StoreAction,
+        };
+        let mut reg = ResourceRegistry::new(7, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let flags_all = batch_flags::ALLOW_GMEM_BINNING | batch_flags::ALLOW_UBWC;
+
+        // 1. Real desktop formats (A8Unorm, R16Float, RG16Uint, RG16Float, Depth16Unorm) + UBWC4
+        let ubwc_rg16f = compute_ubwc4_layout(128, 128, PixelFormat::Rg16Float as u16, 1, 1, 1).unwrap();
+        let d16_tiled = compute_tiled63_layout(128, 128, PixelFormat::Depth16Unorm as u16, 1, 1).unwrap();
+        assert_eq!(bytes_per_pixel(PixelFormat::A8Unorm as u16), 1);
+        assert_eq!(bytes_per_pixel(PixelFormat::R16Float as u16), 2);
+        assert_eq!(bytes_per_pixel(PixelFormat::Rg16Uint as u16), 4);
+        assert_eq!(bytes_per_pixel(PixelFormat::Rg16Float as u16), 4);
+        assert_eq!(bytes_per_pixel(PixelFormat::Depth16Unorm as u16), 2);
+        assert_eq!(bytes_per_pixel(PixelFormat::Rgba32Float as u16), 16);
+        assert!(blit_can_resolve(PixelFormat::A8Unorm as u16));
+        assert!(!blit_can_resolve(PixelFormat::Rg16Uint as u16));
+        assert!(!blit_can_resolve(PixelFormat::Rg16Float as u16));
+
+        let make_tex = |id: u64, va: u64, sz: u64, fmt: PixelFormat, lay: ImageLayout, stride: u32| {
+            NmResourceDescriptor {
+                token: NmResourceToken {
+                    id,
+                    generation: 1,
+                    kind: ResourceKind::Texture2D as u16,
+                    flags: 0,
+                },
+                gpu_addr: NmGpuAddress {
+                    va,
+                    address_space_generation: 7,
+                    size_bytes: sz,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: 3,
+                    capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND
+                        | visibility_flags::UBWC_APPROVED_BY_BACKEND,
+                },
+                layout: lay as u16,
+                pixel_format: fmt as u16,
+                width: 128,
+                height: 128,
+                stride_bytes: stride,
+            }
+        };
+
+        let vs = reg
+            .register_resource(
+                make_buffer_desc(1001, ADRENO740_VA_START + 0x6000_0000, 4096, 7, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let fs = reg
+            .register_resource(
+                make_buffer_desc(1002, ADRENO740_VA_START + 0x6001_0000, 4096, 7, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let bl_vs = reg
+            .register_resource(
+                make_buffer_desc(1003, ADRENO740_VA_START + 0x6002_0000, 16384, 7, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let bl_fs = reg
+            .register_resource(
+                make_buffer_desc(1004, ADRENO740_VA_START + 0x6003_0000, 16384, 7, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let rt_rg16u = reg
+            .register_resource(
+                make_tex(1005, ADRENO740_VA_START + 0x6010_0000, 128 * 512, PixelFormat::Rg16Uint, ImageLayout::Linear, 512),
+                None,
+                None,
+            )
+            .unwrap();
+        let rt_rg16f = reg
+            .register_resource(
+                make_tex(1006, ADRENO740_VA_START + 0x6020_0000, ubwc_rg16f.total_bo_bytes, PixelFormat::Rg16Float, ImageLayout::Ubwc4, ubwc_rg16f.pixel_pitch),
+                None,
+                None,
+            )
+            .unwrap();
+        let rt_a8 = reg
+            .register_resource(
+                make_tex(1007, ADRENO740_VA_START + 0x6030_0000, 128 * 128, PixelFormat::A8Unorm, ImageLayout::Linear, 128),
+                None,
+                None,
+            )
+            .unwrap();
+        let ds_d16 = reg
+            .register_resource(
+                make_tex(1008, ADRENO740_VA_START + 0x6040_0000, d16_tiled.total_bo_bytes, PixelFormat::Depth16Unorm, ImageLayout::Tiled6_3, d16_tiled.pixel_pitch),
+                None,
+                None,
+            )
+            .unwrap();
+        let staging = reg
+            .register_resource(
+                make_buffer_desc(1009, ADRENO740_VA_START + 0x6050_0000, 65536, 7, CoherencyMode::HostImportExplicitMaint),
+                None,
+                None,
+            )
+            .unwrap();
+        cache.mark_cpu_written(staging);
+
+        let mut plan = CommandPlan::new(1000, BackendKind::XnuAdreno, 0, flags_all);
+        plan.blit_copy_buffer_to_texture(staging, 0, 256, rt_rg16f, 0, 128, 128, ubwc_rg16f.pixel_pitch, 0, 0, 64, 32)
+            .unwrap();
+        plan.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![
+                    RenderPassAttachment {
+                        texture: rt_rg16u,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::Store,
+                        clear_value: [1, 2, 0, 0],
+                        resolve_texture: None,
+                    },
+                    RenderPassAttachment {
+                        texture: rt_rg16f,
+                        load_action: LoadAction::Load,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                        resolve_texture: None,
+                    },
+                    RenderPassAttachment {
+                        texture: rt_a8,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::Store,
+                        clear_value: [0, 0, 0, 1.0f32.to_bits()],
+                        resolve_texture: None,
+                    },
+                ],
+                depth_stencil_attachment: Some(RenderPassAttachment {
+                    texture: ds_d16,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [1.0f32.to_bits(), 0, 0, 0],
+                    resolve_texture: None,
+                }),
+                render_width: 128,
+                render_height: 128,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            },
+            true,
+        )
+        .unwrap();
+        let pso = RenderPipelineState {
+            vs_shader: vs,
+            vs_offset: 0,
+            vs_constlen_vec4s: 0,
+            vs_instrlen: 4,
+            vs_full_regs: 4,
+            vs_half_regs: 0,
+            vs_branchstack: 2,
+            vs_flags: 0,
+            fs_shader: fs,
+            fs_offset: 0,
+            fs_constlen_vec4s: 0,
+            fs_instrlen: 4,
+            fs_full_regs: 4,
+            fs_half_regs: 0,
+            fs_branchstack: 2,
+            fs_flags: 0,
+            vpc_stride: 4,
+            pos_loc: 0,
+            psize_loc: 255,
+            num_nonpos_var: 0,
+            vs_out_count: 1,
+            vfd_vertex_regid: 0xFC,
+            vfd_instance_regid: 0xFC,
+            ps_ij_persp_pixel_regid: 0xFC,
+            vs_out_reg: [0; 4],
+            vs_vpc_dst: [0; 4],
+            cull_mode: CullMode::Back,
+            front_facing_cw: false,
+            sample_count: 1,
+            color_write_mask: 0xF,
+            blend_enable: false,
+            src_rgb_factor: BlendFactor::One,
+            dst_rgb_factor: BlendFactor::Zero,
+            rgb_blend_op: BlendOp::Add,
+            src_alpha_factor: BlendFactor::One,
+            dst_alpha_factor: BlendFactor::Zero,
+            alpha_blend_op: BlendOp::Add,
+            mrt0_format: PixelFormat::Rg16Uint as u16,
+            ps_output_regid: 0,
+            ps_sysval_regs: 0,
+        };
+        plan.bind_render_pipeline(pso).unwrap();
+        plan.set_graphics_bindless(0, bl_vs).unwrap();
+        plan.set_graphics_bindless(1, bl_fs).unwrap();
+        plan.set_depth_bias(
+            2.0,
+            1.5,
+            0.01,
+            true,
+            native_metal_schema::depth_bias_flags::POLY_OFFSET_EN
+                | native_metal_schema::depth_bias_flags::APPLY_CLIP_MODE,
+        )
+        .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.end_render_pass().unwrap();
+        plan.blit_copy_texture_to_buffer(rt_rg16f, 0, 128, 128, ubwc_rg16f.pixel_pitch, 0, 0, 64, 32, staging, 0, 256)
+            .unwrap();
+
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert!(validate_command_batch(&frozen.batch_bytes, 7).is_ok());
+        assert_eq!(frozen.telemetry.gmem_pass_count, 1);
+        assert_eq!(frozen.telemetry.sysmem_pass_count, 0);
+        assert_eq!(frozen.telemetry.ubwc_pass_count, 1);
+        assert_eq!(frozen.telemetry.cache_clean_calls, 1);
+        assert_eq!(frozen.telemetry.cache_clean_bytes, 65536);
+
+        // #237.1 regression: 16B SS6_INDIRECT bound check when num_workgroups_constid != 0xFC
+        let ind_4k = reg
+            .register_resource(
+                make_buffer_desc(1010, ADRENO740_VA_START + 0x6060_0000, 4096, 7, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let mut p_237_1 = CommandPlan::new(1001, BackendKind::XnuAdreno, 0, flags_all);
+        p_237_1.dispatch_compute_indirect(ind_4k, 4084, [8, 1, 1], 16, None, vec![], vec![]).unwrap();
+        assert!(matches!(
+            p_237_1.freeze_to_batch(&reg, &mut cache, 1),
+            Err(PlanError::Emit(EmitStatus::BoundsOverflow))
+        ));
+
+        // #237.4 regression: 64-bit event_val > u32::MAX with gpu_poll=true rejected honestly!
+        let mut p_237_4 = CommandPlan::new(1002, BackendKind::XnuAdreno, 0, flags_all);
+        p_237_4.wait_event(Some(ind_4k), 0, 1u64 << 32, true).unwrap();
+        assert!(matches!(
+            p_237_4.freeze_to_batch(&reg, &mut cache, 1),
+            Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+        ));
+    }
 }
