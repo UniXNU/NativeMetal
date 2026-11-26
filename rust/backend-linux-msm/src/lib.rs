@@ -528,6 +528,35 @@ impl GpuBackendPrimitives for LinuxMsmBackend {
             let aligned = ((request.size_bytes.max(1) + u64::from(ADRENO740_PAGE_BYTES) - 1)
                 / u64::from(ADRENO740_PAGE_BYTES))
                 * u64::from(ADRENO740_PAGE_BYTES);
+            let ubwc_layout = if request.layout == ImageLayout::Ubwc4 as u16 {
+                if self.hw.ubwc_swizzle == 0
+                    || (request.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0
+                {
+                    return Err(LinuxMsmError::InvalidArgument(
+                        "UBWC 4.0 unavailable or unsupported on external shared BO",
+                    ));
+                }
+                let Some(u) = metal_plan::compute_ubwc4_layout(
+                    request.width,
+                    request.height,
+                    request.pixel_format,
+                    1,
+                    1,
+                    1,
+                ) else {
+                    return Err(LinuxMsmError::InvalidArgument(
+                        "ineligible dimensions or format for A740 UBWC 4.0",
+                    ));
+                };
+                if request.stride_bytes != u.pixel_pitch || aligned < u.total_bo_bytes {
+                    return Err(LinuxMsmError::InvalidArgument(
+                        "UBWC 4.0 surface stride_bytes or size_bytes mismatch",
+                    ));
+                }
+                Some(u)
+            } else {
+                None
+            };
             let requested_flags =
                 if request.visibility.coherency_mode == CoherencyMode::OwnedCoherent as u32 {
                     MSM_BO_CACHED_COHERENT
@@ -542,6 +571,18 @@ impl GpuBackendPrimitives for LinuxMsmBackend {
                     }
                     Err(e) => return Err(e),
                 };
+            if let Some(u) = ubwc_layout {
+                let flag_len = (u.flag_total_bytes as usize).min(aligned as usize);
+                if !ptr.is_null() && flag_len > 0 {
+                    unsafe {
+                        core::ptr::write_bytes(
+                            ptr,
+                            metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                            flag_len,
+                        );
+                    }
+                }
+            }
 
             let id = self.next_token_id;
             self.next_token_id += 1;
@@ -566,7 +607,9 @@ impl GpuBackendPrimitives for LinuxMsmBackend {
             if self.hw.gmem_bytes >= 3 * 1024 * 1024 {
                 vis.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
             }
-            if self.hw.ubwc_swizzle != 0 {
+            if self.hw.ubwc_swizzle != 0
+                && (vis.capability_flags & visibility_flags::EXTERNAL_SHARED) == 0
+            {
                 vis.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
             }
 

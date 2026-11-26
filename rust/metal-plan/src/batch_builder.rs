@@ -831,6 +831,17 @@ impl CommandPlan {
             }
         }
         let allow_gmem_batch = (self.batch_flags & batch_flags::ALLOW_GMEM_BINNING) != 0;
+        let allow_ubwc_batch = (self.batch_flags & batch_flags::ALLOW_UBWC) != 0;
+        let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
+            if desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                if !crate::layout::ubwc_eligible(desc, allow_ubwc_batch)
+                    || crate::layout::validate_ubwc4_surface(desc, samples).is_none()
+                {
+                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                }
+            }
+            Ok(())
+        };
 
         for op in self.ops {
             let base_flags = if cur_pass_unsplittable {
@@ -866,6 +877,7 @@ impl CommandPlan {
                         for (i, att) in rp.color_attachments.iter().enumerate() {
                             let ridx = ensure_res(att.texture, &mut resources, &mut res_index_by_id)?;
                             let rdesc = resources[ridx as usize];
+                            validate_ubwc_usage(&rdesc, rp.sample_count.max(1))?;
                             emit_barrier_if_needed(
                                 &mut hazards,
                                 &mut commands,
@@ -898,6 +910,7 @@ impl CommandPlan {
                         if let Some(ds) = rp.depth_stencil_attachment {
                             let ridx = ensure_res(ds.texture, &mut resources, &mut res_index_by_id)?;
                             let rdesc = resources[ridx as usize];
+                            validate_ubwc_usage(&rdesc, rp.sample_count.max(1))?;
                             emit_barrier_if_needed(
                                 &mut hazards,
                                 &mut commands,
@@ -1786,6 +1799,7 @@ impl CommandPlan {
                 } => {
                     let dst_idx = ensure_res(dst, &mut resources, &mut res_index_by_id)?;
                     let desc = resources[dst_idx as usize];
+                    validate_ubwc_usage(&desc, 1)?;
                     emit_barrier_if_needed(
                         &mut hazards,
                         &mut commands,
@@ -1833,6 +1847,17 @@ impl CommandPlan {
                     let dst_idx = ensure_res(dst, &mut resources, &mut res_index_by_id)?;
                     let src_desc = resources[src_idx as usize];
                     let dst_desc = resources[dst_idx as usize];
+                    validate_ubwc_usage(&src_desc, 1)?;
+                    validate_ubwc_usage(&dst_desc, 1)?;
+                    // Contract 7: A2D UBWC layout transitions derive flag-plane geometry from
+                    // full surface dims; reject partial sub-rect copies on UBWC surfaces honestly.
+                    if (src_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+                        && (width != src_desc.width || height != src_desc.height))
+                        || (dst_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+                            && (width != dst_desc.width || height != dst_desc.height))
+                    {
+                        return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                    }
                     emit_barrier_if_needed(
                         &mut hazards,
                         &mut commands,

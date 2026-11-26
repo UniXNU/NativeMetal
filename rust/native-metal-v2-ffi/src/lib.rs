@@ -313,6 +313,94 @@ pub extern "C" fn nm_v2_device_set_priority(
     })
 }
 
+fn resource_alloc_impl(
+    dev: *mut NmV2Device,
+    kind: u16,
+    size_bytes: u64,
+    align_bytes: u32,
+    pixel_format: u16,
+    layout: u16,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    host_import_addr: u64,
+    out_res: *mut NmV2ResourceInfo,
+) -> i32 {
+    if dev.is_null() || out_res.is_null() || size_bytes == 0 {
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    if layout != ImageLayout::Linear as u16
+        && layout != ImageLayout::Tiled6_3 as u16
+        && layout != ImageLayout::Ubwc4 as u16
+    {
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    if layout == ImageLayout::Ubwc4 as u16 && host_import_addr != 0 {
+        return NM_V2_ERR_UNSUPPORTED;
+    }
+    let d = unsafe { &*dev };
+    let Ok(mut g) = d.inner.lock() else {
+        return NM_V2_ERR_FAULT;
+    };
+    let req = ResourceAllocRequest {
+        kind: if kind == 0 { ResourceKind::Buffer as u16 } else { kind },
+        size_bytes,
+        align_bytes: align_bytes.max(4096),
+        layout,
+        pixel_format,
+        width,
+        height,
+        stride_bytes,
+        visibility: NmVisibilityContract {
+            coherency_mode: if host_import_addr != 0 {
+                CoherencyMode::HostImportExplicitMaint as u32
+            } else {
+                CoherencyMode::OwnedCoherent as u32
+            },
+            cpu_access_mask: 3,
+            gpu_access_mask: 3,
+            capability_flags: 0,
+        },
+        external_handle: if host_import_addr != 0 {
+            Some(host_import_addr)
+        } else {
+            None
+        },
+    };
+    let desc = match g.backend.allocate_or_import(&req) {
+        Ok(d) => d,
+        Err(_) => return NM_V2_ERR_BACKEND,
+    };
+    if g.registry.register_resource(desc, None, None).is_err() {
+        let _ = g.backend.free_bo(desc.token);
+        return NM_V2_ERR_PLAN;
+    }
+    if layout == ImageLayout::Ubwc4 as u16 {
+        // Backend initialized the 0xFF uncompressed UBWC flag plane via CPU view; mark dirty
+        // so non-coherent backends clean it before first GPU access.
+        g.cache.mark_cpu_written(desc.token);
+    }
+    let cpu_ptr = g
+        .backend
+        .bo_cpu_ptr(desc.token)
+        .map(|(p, _)| p.cast::<c_void>())
+        .unwrap_or(core::ptr::null_mut());
+    unsafe {
+        *out_res = NmV2ResourceInfo {
+            token_id: desc.token.id,
+            token_generation: desc.token.generation,
+            token_kind: desc.token.kind,
+            token_flags: desc.token.flags,
+            gpu_va: desc.gpu_addr.va,
+            size_bytes: desc.gpu_addr.size_bytes,
+            cpu_ptr,
+            coherency_mode: desc.visibility.coherency_mode,
+            stride_bytes: desc.stride_bytes,
+        };
+    }
+    NM_V2_OK
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_resource_alloc(
     dev: *mut NmV2Device,
@@ -327,65 +415,52 @@ pub extern "C" fn nm_v2_resource_alloc(
     out_res: *mut NmV2ResourceInfo,
 ) -> i32 {
     guard_ffi(|| {
-        if dev.is_null() || out_res.is_null() || size_bytes == 0 {
-            return NM_V2_ERR_INVALID_ARG;
-        }
-        let d = unsafe { &*dev };
-        let Ok(mut g) = d.inner.lock() else {
-            return NM_V2_ERR_FAULT;
-        };
-        let req = ResourceAllocRequest {
-            kind: if kind == 0 { ResourceKind::Buffer as u16 } else { kind },
+        resource_alloc_impl(
+            dev,
+            kind,
             size_bytes,
-            align_bytes: align_bytes.max(4096),
-            layout: ImageLayout::Linear as u16,
+            align_bytes,
             pixel_format,
+            ImageLayout::Linear as u16,
             width,
             height,
             stride_bytes,
-            visibility: NmVisibilityContract {
-                coherency_mode: if host_import_addr != 0 {
-                    CoherencyMode::HostImportExplicitMaint as u32
-                } else {
-                    CoherencyMode::OwnedCoherent as u32
-                },
-                cpu_access_mask: 3,
-                gpu_access_mask: 3,
-                capability_flags: 0,
-            },
-            external_handle: if host_import_addr != 0 {
-                Some(host_import_addr)
-            } else {
-                None
-            },
-        };
-        let desc = match g.backend.allocate_or_import(&req) {
-            Ok(d) => d,
-            Err(_) => return NM_V2_ERR_BACKEND,
-        };
-        if g.registry.register_resource(desc, None, None).is_err() {
-            let _ = g.backend.free_bo(desc.token);
-            return NM_V2_ERR_PLAN;
-        }
-        let cpu_ptr = g
-            .backend
-            .bo_cpu_ptr(desc.token)
-            .map(|(p, _)| p.cast::<c_void>())
-            .unwrap_or(core::ptr::null_mut());
-        unsafe {
-            *out_res = NmV2ResourceInfo {
-                token_id: desc.token.id,
-                token_generation: desc.token.generation,
-                token_kind: desc.token.kind,
-                token_flags: desc.token.flags,
-                gpu_va: desc.gpu_addr.va,
-                size_bytes: desc.gpu_addr.size_bytes,
-                cpu_ptr,
-                coherency_mode: desc.visibility.coherency_mode,
-                stride_bytes: desc.stride_bytes,
-            };
-        }
-        NM_V2_OK
+            host_import_addr,
+            out_res,
+        )
+    })
+}
+
+/// Phase 3 Layer 3: Allocate a GPU resource with explicit A740 image layout (`NM_LAYOUT_LINEAR`
+/// or `NM_LAYOUT_UBWC_4`). UBWC 4.0 is strictly restricted to owned (non-external) surfaces.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_alloc_with_layout(
+    dev: *mut NmV2Device,
+    kind: u16,
+    size_bytes: u64,
+    align_bytes: u32,
+    pixel_format: u16,
+    layout: u16,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    host_import_addr: u64,
+    out_res: *mut NmV2ResourceInfo,
+) -> i32 {
+    guard_ffi(|| {
+        resource_alloc_impl(
+            dev,
+            kind,
+            size_bytes,
+            align_bytes,
+            pixel_format,
+            layout,
+            width,
+            height,
+            stride_bytes,
+            host_import_addr,
+            out_res,
+        )
     })
 }
 
@@ -420,6 +495,9 @@ pub extern "C" fn nm_v2_resource_create_view(
             Ok(r) => r.descriptor,
             Err(_) => return NM_V2_ERR_PLAN,
         };
+        if parent_desc.layout == ImageLayout::Ubwc4 as u16 {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
         let Some(end_off) = byte_offset.checked_add(view_size_bytes) else {
             return NM_V2_ERR_INVALID_ARG;
         };
@@ -616,7 +694,8 @@ pub extern "C" fn nm_v2_batch_create(
             BackendKind::XnuAdreno,
             0,
             native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
-                | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING,
+                | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
+                | native_metal_schema::batch_flags::ALLOW_UBWC,
         );
         let batch = Box::new(NmV2CommandBatch {
             plan: Mutex::new(plan),
@@ -1914,7 +1993,8 @@ pub extern "C" fn nm_v2_batch_commit(
                 BackendKind::XnuAdreno,
                 0,
                 native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
-                    | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING,
+                    | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
+                    | native_metal_schema::batch_flags::ALLOW_UBWC,
             ),
         );
         let frozen = {
@@ -2842,6 +2922,185 @@ mod tests {
                 0
             );
         }
+
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_phase3_layer3_ubwc4_ffi_gmem_and_layout_transitions() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        let ubwc_c = metal_plan::compute_ubwc4_layout(1024, 768, PixelFormat::Bgra8Unorm as u16, 1, 1, 1)
+            .expect("1024x768 BGRA8 UBWC layout");
+
+        let mut rt_ubwc = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                ubwc_c.total_bo_bytes,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                1024,
+                768,
+                ubwc_c.pixel_pitch,
+                0,
+                &mut rt_ubwc,
+            ),
+            NM_V2_OK
+        );
+        assert!(rt_ubwc.token_id != 0 && (rt_ubwc.gpu_va & 4095) == 0);
+        // Verify backend initialized UBWC flag plane to 0xFF (all uncompressed blocks)
+        assert!(!rt_ubwc.cpu_ptr.is_null());
+        let flag_slice = unsafe {
+            core::slice::from_raw_parts(rt_ubwc.cpu_ptr.cast::<u8>(), ubwc_c.flag_total_bytes as usize)
+        };
+        assert!(flag_slice.iter().all(|&b| b == 0xFF));
+
+        // Verify capability flags: UBWC_APPROVED_BY_BACKEND + GMEM_APPROVED_BY_BACKEND, NOT SCANOUT_COMPATIBLE
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            let desc = g
+                .registry
+                .get_live(token_from_raw(
+                    rt_ubwc.token_id,
+                    rt_ubwc.token_generation,
+                    rt_ubwc.token_kind,
+                    rt_ubwc.token_flags,
+                ))
+                .unwrap()
+                .descriptor;
+            assert_eq!(desc.layout, ImageLayout::Ubwc4 as u16);
+            assert_ne!(
+                desc.visibility.capability_flags & native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND,
+                0
+            );
+            assert_ne!(
+                desc.visibility.capability_flags & native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                0
+            );
+            assert_eq!(
+                desc.visibility.capability_flags & native_metal_schema::visibility_flags::SCANOUT_COMPATIBLE,
+                0
+            );
+        }
+
+        // Negative 1: UBWC on external host-imported surface (IOSurface) rejected with NM_V2_ERR_UNSUPPORTED
+        let mut ext_buf = vec![0u8; (ubwc_c.total_bo_bytes as usize) + 4096];
+        let ext_ptr = ((ext_buf.as_mut_ptr() as usize + 4095) & !4095) as u64;
+        let mut bad_ext = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                ubwc_c.total_bo_bytes,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                1024,
+                768,
+                ubwc_c.pixel_pitch,
+                ext_ptr,
+                &mut bad_ext,
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
+
+        // Negative 2: Linear view over UBWC parent BO rejected with NM_V2_ERR_UNSUPPORTED
+        let mut bad_view = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                rt_ubwc.token_id,
+                rt_ubwc.token_generation,
+                rt_ubwc.token_kind,
+                rt_ubwc.token_flags,
+                ResourceKind::Texture2D as u16,
+                0,
+                4096 * 64,
+                PixelFormat::Bgra8Unorm as u16,
+                1024,
+                64,
+                4096,
+                &mut bad_view,
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
+
+        // Allocate linear destination + shaders, run GMEM+UBWC render pass + UBWC_4 -> LINEAR copy!
+        let mut rt_lin = NmV2ResourceInfo::default();
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 4096 * 768, 4096,
+                PixelFormat::Bgra8Unorm as u16, 1024, 768, 4096, 0, &mut rt_lin
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.render_width = 1024;
+        rp.render_height = 768;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Gmem as u32;
+        rp.colors[0].token_id = rt_ubwc.token_id;
+        rp.colors[0].token_generation = rt_ubwc.token_generation;
+        rp.colors[0].token_kind = rt_ubwc.token_kind;
+        rp.colors[0].token_flags = rt_ubwc.token_flags;
+        rp.colors[0].load_action = LoadAction::Clear as u32;
+        rp.colors[0].store_action = StoreAction::Store as u32;
+        assert_eq!(nm_v2_batch_begin_render_pass(batch, &rp), NM_V2_OK);
+
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            color_write_mask: 0xF,
+            psize_loc: 255,
+            ..NmV2RenderPipelineDesc::default()
+        };
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        // Hardware UBWC_4 -> LINEAR decompress transition
+        assert_eq!(
+            nm_v2_batch_blit_copy_texture(
+                batch,
+                rt_ubwc.token_id, rt_ubwc.token_generation, rt_ubwc.token_kind, rt_ubwc.token_flags,
+                rt_lin.token_id, rt_lin.token_generation, rt_lin.token_kind, rt_lin.token_flags,
+                1024, 768
+            ),
+            NM_V2_OK
+        );
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
 
         nm_v2_batch_destroy(batch);
         nm_v2_device_destroy(dev);

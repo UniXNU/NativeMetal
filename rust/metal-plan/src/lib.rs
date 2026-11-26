@@ -1093,4 +1093,177 @@ mod tests {
             Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
         ));
     }
+
+    #[test]
+    fn phase3_layer3_ubwc4_layout_gmem_and_transitions() {
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+        // 1. Bit-exact Golden A (128x128 BGRA8), Golden B (3048x256 BGRA8), and Mesa fd6_layout_test (16384x129)
+        let ga = compute_ubwc4_layout(128, 128, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        assert_eq!(ga.pixel_pitch, 512);
+        assert_eq!(ga.pixel_offset, 0x1000);
+        assert_eq!(ga.flag_pitch, 64);
+        assert_eq!(ga.flag_layer_size, 4096);
+        assert_eq!(ga.flag_pitch_reg_val, 0x0000_4001);
+        assert_eq!(ga.total_bo_bytes, 0x1_1000);
+
+        let gb = compute_ubwc4_layout(3048, 256, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        assert_eq!(gb.pixel_pitch, 12288);
+        assert_eq!(gb.pixel_offset, 0x3000);
+        assert_eq!(gb.flag_pitch, 192);
+        assert_eq!(gb.flag_layer_size, 12288);
+        assert_eq!(gb.flag_pitch_reg_val, 0x0000_c003);
+
+        let gm = compute_ubwc4_layout(16384, 129, PixelFormat::Rgba8Unorm as u16, 1, 1, 1).unwrap();
+        assert_eq!(gm.pixel_pitch, 65536);
+        assert_eq!(gm.pixel_offset, 49152);
+
+        // Ineligible widths/formats/mips return None
+        assert!(compute_ubwc4_layout(15, 64, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).is_none());
+        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).is_none());
+        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 1, 1, 1).is_none());
+
+        // 2. GMEM + UBWC 4.0 combined pass + LINEAR <-> UBWC_4 transitions + strict Contract-7 negatives
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let u1024 = compute_ubwc4_layout(1024, 768, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+
+        let mk_res = |id: u64, va: u64, sz: u64, stride: u32, layout: ImageLayout, caps: u32| NmResourceDescriptor {
+            token: NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va,
+                address_space_generation: 1,
+                size_bytes: sz,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: caps,
+            },
+            layout: layout as u16,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: 1024,
+            height: 768,
+            stride_bytes: stride,
+        };
+
+        let lin = reg
+            .register_resource(
+                mk_res(
+                    501,
+                    ADRENO740_VA_START + 0x2000_0000,
+                    4096 * 768,
+                    4096,
+                    ImageLayout::Linear,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND | visibility_flags::SCANOUT_COMPATIBLE,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let ubwc_ok = reg
+            .register_resource(
+                mk_res(
+                    502,
+                    ADRENO740_VA_START + 0x2040_0000,
+                    u1024.total_bo_bytes,
+                    u1024.pixel_pitch,
+                    ImageLayout::Ubwc4,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND
+                        | visibility_flags::UBWC_APPROVED_BY_BACKEND,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let ubwc_ext = reg
+            .register_resource(
+                mk_res(
+                    503,
+                    ADRENO740_VA_START + 0x2080_0000,
+                    u1024.total_bo_bytes,
+                    u1024.pixel_pitch,
+                    ImageLayout::Ubwc4,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND
+                        | visibility_flags::UBWC_APPROVED_BY_BACKEND
+                        | visibility_flags::EXTERNAL_SHARED,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let flags_all = batch_flags::RELEASE_NO_SAMPLING
+            | batch_flags::ALLOW_GMEM_BINNING
+            | batch_flags::ALLOW_UBWC;
+
+        // Positive: LINEAR -> UBWC_4 -> GMEM+UBWC_4 pass -> UBWC_4 -> LINEAR
+        let mut p = CommandPlan::new(501, BackendKind::XnuAdreno, 0, flags_all);
+        p.blit_copy_texture(lin, ubwc_ok, 1024, 768);
+        p.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: ubwc_ok,
+                    load_action: LoadAction::Load,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 1024,
+                render_height: 768,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            },
+            true,
+        )
+        .unwrap();
+        p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        p.end_render_pass().unwrap();
+        p.blit_copy_texture(ubwc_ok, lin, 1024, 768);
+        let frozen = p.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert!(!frozen.batch_bytes.is_empty());
+
+        // Negative 1: UBWC without batch_flags::ALLOW_UBWC rejected
+        let mut p_noflag = CommandPlan::new(
+            502,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        p_noflag.blit_copy_texture(lin, ubwc_ok, 1024, 768);
+        assert!(matches!(
+            p_noflag.freeze_to_batch(&reg, &mut cache, 1),
+            Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+        ));
+
+        // Negative 2: External shared UBWC rejected
+        let mut p_ext = CommandPlan::new(503, BackendKind::XnuAdreno, 0, flags_all);
+        p_ext.blit_clear_texture(ubwc_ext, [0; 4]);
+        assert!(matches!(
+            p_ext.freeze_to_batch(&reg, &mut cache, 1),
+            Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+        ));
+
+        // Negative 3: Partial sub-rect UBWC copy rejected honestly
+        let mut p_sub = CommandPlan::new(504, BackendKind::XnuAdreno, 0, flags_all);
+        p_sub.blit_copy_texture(ubwc_ok, lin, 512, 512);
+        assert!(matches!(
+            p_sub.freeze_to_batch(&reg, &mut cache, 1),
+            Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+        ));
+
+        // Negative 4: Direct PresentScanout on UBWC rejected (must decompress to linear first)
+        let mut p_scan = CommandPlan::new(505, BackendKind::XnuAdreno, 0, flags_all);
+        p_scan.present_scanout(ubwc_ok);
+        assert!(p_scan.freeze_to_batch(&reg, &mut cache, 1).is_err());
+    }
 }

@@ -5,6 +5,7 @@
 
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
+#include "pm4_a740/ubwc_a740.h"
 
 #include <algorithm>
 #include <cstring>
@@ -177,9 +178,12 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
     if (!params || !out_dwords || params->gpu_va == 0 || params->width == 0 || params->height == 0) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    if (params->layout == NM_LAYOUT_UBWC_4) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    if (params->layout != NM_LAYOUT_LINEAR &&
+        params->layout != NM_LAYOUT_TILED_6_3 &&
+        params->layout != NM_LAYOUT_UBWC_4) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
+    const bool is_ubwc = (params->layout == NM_LAYOUT_UBWC_4);
     if ((params->gpu_va & 0x3FULL) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
@@ -199,6 +203,9 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     if (is_ycbcr_2plane) {
+        if (is_ubwc) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
         if (params->plane1_gpu_va == 0 || (params->plane1_gpu_va & 0x3FULL) != 0 ||
             params->plane1_stride_bytes == 0 || (params->plane1_stride_bytes & 0x3Fu) != 0) {
             return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -220,8 +227,9 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
         default:                   return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
+    const uint32_t samples = params->sample_count ? params->sample_count : 1u;
     enum a3xx_msaa_samples msaa = MSAA_ONE;
-    switch (params->sample_count ? params->sample_count : 1u) {
+    switch (samples) {
         case 1: msaa = MSAA_ONE; break;
         case 2: msaa = MSAA_TWO; break;
         case 4: msaa = MSAA_FOUR; break;
@@ -229,14 +237,13 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
         default: return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
 
-    const enum a6xx_tile_mode tile =
-        (params->layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
     const uint32_t mips = params->mip_levels ? params->mip_levels : 1u;
     if (mips > 15u || (is_ycbcr_2plane && mips > 1u)) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
-    uint32_t depth = params->depth_or_layers ? params->depth_or_layers : 1u;
+    const uint32_t total_layers = params->depth_or_layers ? params->depth_or_layers : 1u;
+    uint32_t depth = total_layers;
     if (params->tex_type == NM_A740_TEX_CUBE) {
         if ((depth % 6u) != 0) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -247,6 +254,32 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
+    NmA740Ubwc4Layout ubwc{};
+    uint32_t pitchalign_rel = 0u;
+    uint64_t pixel_va = params->gpu_va;
+    if (is_ubwc) {
+        if (params->tex_type == NM_A740_TEX_1D ||
+            params->tex_type == NM_A740_TEX_3D ||
+            params->tex_type == NM_A740_TEX_BUFFER) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
+            params->gpu_va, 0u, 0u /* check_size=0 */,
+            params->width, params->height, params->stride_bytes,
+            params->pixel_format, samples, mips, total_layers, &ubwc);
+        if (ust != NM_EMIT_OK) {
+            return ust;
+        }
+        if (params->array_pitch_bytes != 0 && params->array_pitch_bytes != ubwc.pixel_layer_size) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        pitchalign_rel = ubwc.pitchalign_rel;
+        pixel_va = params->gpu_va + ubwc.pixel_offset;
+    }
+
+    const enum a6xx_tile_mode tile =
+        (is_ubwc || params->layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+
     // A6XX_TEX_MEMOBJ_3_ARRAY_PITCH is encoded in 4096-byte units (`!(val & 0xfff)`).
     if (params->array_pitch_bytes != 0 && (params->array_pitch_bytes & 0xFFFu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -254,13 +287,15 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
     const uint64_t default_array_pitch =
         ((static_cast<uint64_t>(params->stride_bytes) * static_cast<uint64_t>(params->height)) + 4095ULL) &
         ~4095ULL;
-    const uint32_t array_pitch = params->array_pitch_bytes
-        ? params->array_pitch_bytes
-        : static_cast<uint32_t>(std::min<uint64_t>(default_array_pitch, 0xFFFFF000ULL));
+    const uint32_t array_pitch = is_ubwc
+        ? ubwc.pixel_layer_size
+        : (params->array_pitch_bytes
+            ? params->array_pitch_bytes
+            : static_cast<uint32_t>(std::min<uint64_t>(default_array_pitch, 0xFFFFF000ULL)));
 
     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
 
-    // Match golden `05_ycbcr_video__pid661__sub1.txt:2610-2645` and Mesa `fd6_view.cc:252-315`.
+    // Match golden `05_ycbcr_video__pid661__sub1.txt:2610-2645` and Mesa `fd6_view.cc:252-339`.
     uint32_t w0 =
         A6XX_TEX_MEMOBJ_0_TILE_MODE(tile) |
         (srgb ? A6XX_TEX_MEMOBJ_0_SRGB : 0u) |
@@ -284,13 +319,19 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
         A6XX_TEX_MEMOBJ_1_WIDTH(params->width) |
         A6XX_TEX_MEMOBJ_1_HEIGHT(params->height);
     out_dwords[2] =
-        A6XX_TEX_MEMOBJ_2_PITCHALIGN(0) |
+        A6XX_TEX_MEMOBJ_2_PITCHALIGN(pitchalign_rel) |
         A6XX_TEX_MEMOBJ_2_PITCH(params->stride_bytes) |
         A6XX_TEX_MEMOBJ_2_TYPE(hw_type);
     out_dwords[3] = A6XX_TEX_MEMOBJ_3_ARRAY_PITCH(array_pitch);
-    out_dwords[4] = static_cast<uint32_t>(params->gpu_va & 0xFFFFFFFFULL);
+    if (is_ubwc) {
+        out_dwords[3] |= A6XX_TEX_MEMOBJ_3_FLAG;
+        if (params->pixel_format == NM_FMT_DEPTH32_FLOAT) {
+            out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
+        }
+    }
+    out_dwords[4] = static_cast<uint32_t>(pixel_va & 0xFFFFFFFFULL);
     out_dwords[5] =
-        static_cast<uint32_t>((params->gpu_va >> 32u) & 0x1FFFFULL) |
+        static_cast<uint32_t>((pixel_va >> 32u) & 0x1FFFFULL) |
         A6XX_TEX_MEMOBJ_5_DEPTH(depth);
 
     if (is_ycbcr_2plane) {
@@ -299,6 +340,16 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
         out_dwords[8] = static_cast<uint32_t>((params->plane1_gpu_va >> 32u) & 0x1FFFFULL);
     } else {
         out_dwords[6] = A6XX_TEX_MEMOBJ_6_MIN_LOD_CLAMP(0.0f);
+        if (is_ubwc) {
+            const uint64_t flag_va = params->gpu_va;
+            out_dwords[7] = static_cast<uint32_t>(flag_va & 0xFFFFFFFFULL);
+            out_dwords[8] = static_cast<uint32_t>((flag_va >> 32u) & 0x1FFFFULL);
+            out_dwords[9] = A6XX_TEX_MEMOBJ_9_FLAG_BUFFER_ARRAY_PITCH(ubwc.flag_layer_size >> 2u);
+            out_dwords[10] =
+                A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_PITCH(ubwc.flag_pitch) |
+                A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGW(ubwc.flag_logw) |
+                A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGH(ubwc.flag_logh);
+        }
     }
     return NM_EMIT_OK;
 }

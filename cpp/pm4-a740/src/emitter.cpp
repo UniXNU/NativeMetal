@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
+#include "pm4_a740/ubwc_a740.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +51,10 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
             swap_out = WZYX;
             ifmt_out = R2D_FLOAT16;
             return FMT6_16_16_16_16_FLOAT;
+        case NM_FMT_DEPTH32_FLOAT:
+            swap_out = WZYX;
+            ifmt_out = R2D_FLOAT32;
+            return FMT6_32_FLOAT;
         default:
             return FMT6_NONE;
     }
@@ -886,14 +891,13 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     static_cast<uint32_t>(cmd.inline_args[4] >> 32),
                 };
 
+                if (layout != NM_LAYOUT_LINEAR && layout != NM_LAYOUT_TILED_6_3 &&
+                    layout != NM_LAYOUT_UBWC_4) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
                 if (dst_va == 0 || (dst_va & 0x3Fu) != 0 || width == 0 || height == 0 ||
                     stride == 0 || (stride & 0x3Fu) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
-                }
-                // Phase 2 safety (#164.2): reject UBWC until Phase 3 wires flag-buffer VAs
-                // (emitting .flags = true without RB_A2D_DEST_FLAG_BUFFER_BASE/PITCH causes SMMU fault).
-                if (layout == NM_LAYOUT_UBWC_4) {
-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                 }
                 enum a3xx_color_swap swap{};
                 enum a6xx_2d_ifmt ifmt{};
@@ -904,8 +908,22 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 }
                 bool ubwc_flags = false;
                 const enum a6xx_tile_mode tile_mode = map_tile_mode(layout, ubwc_flags);
+                NmA740Ubwc4Layout dst_ubwc{};
+                if (ubwc_flags) {
+                    st = nm_a740_validate_ubwc4_surface(
+                        dst_va, 0u, 0u /* check_size=0 */, width, height, stride, fmt, 1u, 1u, 1u, &dst_ubwc);
+                    if (st != NM_EMIT_OK) return st;
+                    for (uint32_t r = 0; r < cmd.resource_count; ++r) {
+                        const auto &res = resources[cmd.resource_start + r];
+                        if (res.gpu_addr.va == dst_va && res.gpu_addr.size_bytes != 0 &&
+                            res.gpu_addr.size_bytes < dst_ubwc.total_bo_bytes) {
+                            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                        }
+                    }
+                }
+                const uint64_t dst_pixel_va = ubwc_flags ? (dst_va + dst_ubwc.pixel_offset) : dst_va;
 
-                st = writer.ensure_budget(40, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
+                st = writer.ensure_budget(48, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
@@ -956,11 +974,21 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = stride);
                 const uint32_t dst_regs[4] = {
                     static_cast<uint32_t>(dst_info.value),
-                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
-                    static_cast<uint32_t>((dst_va >> 32) & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(dst_pixel_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_pixel_va >> 32) & 0xFFFFFFFFu),
                     static_cast<uint32_t>(dst_pitch.value),
                 };
                 st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+                if (st != NM_EMIT_OK) return st;
+
+                // Match golden 01_desktop_idle__pid169__sub1.txt:805-808,1003-1006:
+                // Always program RB_A2D_DEST_FLAG_BUFFER_BASE/PITCH (flag_va+pitch for UBWC 4.0, 0 otherwise).
+                const uint32_t dst_flag_regs[3] = {
+                    ubwc_flags ? static_cast<uint32_t>(dst_va & 0xFFFFFFFFu) : 0u,
+                    ubwc_flags ? static_cast<uint32_t>((dst_va >> 32) & 0xFFFFFFFFu) : 0u,
+                    ubwc_flags ? dst_ubwc.flag_pitch_reg_val : 0u,
+                };
+                st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
                 if (st != NM_EMIT_OK) return st;
 
                 const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
@@ -1000,14 +1028,16 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const uint16_t src_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 32) & 0xFFFFu);
                 const uint16_t dst_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 48) & 0xFFFFu);
 
+                if ((src_layout != NM_LAYOUT_LINEAR && src_layout != NM_LAYOUT_TILED_6_3 &&
+                     src_layout != NM_LAYOUT_UBWC_4) ||
+                    (dst_layout != NM_LAYOUT_LINEAR && dst_layout != NM_LAYOUT_TILED_6_3 &&
+                     dst_layout != NM_LAYOUT_UBWC_4)) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
                 if (src_va == 0 || dst_va == 0 || (src_va & 0x3Fu) != 0 || (dst_va & 0x3Fu) != 0 ||
                     width == 0 || height == 0 || src_stride == 0 || dst_stride == 0 ||
                     (src_stride & 0x3Fu) != 0 || (dst_stride & 0x3Fu) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
-                }
-                // Phase 2 safety (#164.2): reject UBWC until Phase 3 wires flag-buffer VAs.
-                if (src_layout == NM_LAYOUT_UBWC_4 || dst_layout == NM_LAYOUT_UBWC_4) {
-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                 }
                 enum a3xx_color_swap src_swap{}, dst_swap{};
                 enum a6xx_2d_ifmt src_ifmt{}, dst_ifmt{};
@@ -1020,8 +1050,36 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 bool src_ubwc = false, dst_ubwc = false;
                 const auto src_tile = map_tile_mode(src_layout, src_ubwc);
                 const auto dst_tile = map_tile_mode(dst_layout, dst_ubwc);
+                NmA740Ubwc4Layout src_ubwc_layout{};
+                NmA740Ubwc4Layout dst_ubwc_layout{};
+                if (src_ubwc) {
+                    st = nm_a740_validate_ubwc4_surface(
+                        src_va, 0u, 0u, width, height, src_stride, src_fmt, 1u, 1u, 1u, &src_ubwc_layout);
+                    if (st != NM_EMIT_OK) return st;
+                    for (uint32_t r = 0; r < cmd.resource_count; ++r) {
+                        const auto &res = resources[cmd.resource_start + r];
+                        if (res.gpu_addr.va == src_va && res.gpu_addr.size_bytes != 0 &&
+                            res.gpu_addr.size_bytes < src_ubwc_layout.total_bo_bytes) {
+                            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                        }
+                    }
+                }
+                if (dst_ubwc) {
+                    st = nm_a740_validate_ubwc4_surface(
+                        dst_va, 0u, 0u, width, height, dst_stride, dst_fmt, 1u, 1u, 1u, &dst_ubwc_layout);
+                    if (st != NM_EMIT_OK) return st;
+                    for (uint32_t r = 0; r < cmd.resource_count; ++r) {
+                        const auto &res = resources[cmd.resource_start + r];
+                        if (res.gpu_addr.va == dst_va && res.gpu_addr.size_bytes != 0 &&
+                            res.gpu_addr.size_bytes < dst_ubwc_layout.total_bo_bytes) {
+                            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                        }
+                    }
+                }
+                const uint64_t src_pixel_va = src_ubwc ? (src_va + src_ubwc_layout.pixel_offset) : src_va;
+                const uint64_t dst_pixel_va = dst_ubwc ? (dst_va + dst_ubwc_layout.pixel_offset) : dst_va;
 
-                st = writer.ensure_budget(52, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
+                st = writer.ensure_budget(68, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
@@ -1086,11 +1144,22 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const uint32_t src_regs[5] = {
                     static_cast<uint32_t>(src_info.value),
                     static_cast<uint32_t>(src_size.value),
-                    static_cast<uint32_t>(src_va & 0xFFFFFFFFu),
-                    static_cast<uint32_t>((src_va >> 32) & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(src_pixel_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((src_pixel_va >> 32) & 0xFFFFFFFFu),
                     static_cast<uint32_t>(src_pitch_r.value),
                 };
                 st = writer.emit_pkt4(src_info.reg, src_regs, 5);
+                if (st != NM_EMIT_OK) return st;
+
+                // Hardware A2D layout transition (LINEAR <-> UBWC_4 / UBWC_4 -> UBWC_4):
+                // Match golden 07_api_boundary__pid2909__sub6.txt:780-783 & Mesa tu_clear_blit.cc:513.
+                const uint32_t src_flag_reg = __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A7XX>({}).reg;
+                const uint32_t src_flag_words[3] = {
+                    src_ubwc ? static_cast<uint32_t>(src_va & 0xFFFFFFFFu) : 0u,
+                    src_ubwc ? static_cast<uint32_t>((src_va >> 32) & 0xFFFFFFFFu) : 0u,
+                    src_ubwc ? src_ubwc_layout.flag_pitch_reg_val : 0u,
+                };
+                st = writer.emit_pkt4(src_flag_reg, src_flag_words, 3);
                 if (st != NM_EMIT_OK) return st;
 
                 const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
@@ -1104,11 +1173,19 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const auto dst_pitch_r = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_stride);
                 const uint32_t dst_regs[4] = {
                     static_cast<uint32_t>(dst_info.value),
-                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
-                    static_cast<uint32_t>((dst_va >> 32) & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(dst_pixel_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_pixel_va >> 32) & 0xFFFFFFFFu),
                     static_cast<uint32_t>(dst_pitch_r.value),
                 };
                 st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+                if (st != NM_EMIT_OK) return st;
+
+                const uint32_t dst_flag_words[3] = {
+                    dst_ubwc ? static_cast<uint32_t>(dst_va & 0xFFFFFFFFu) : 0u,
+                    dst_ubwc ? static_cast<uint32_t>((dst_va >> 32) & 0xFFFFFFFFu) : 0u,
+                    dst_ubwc ? dst_ubwc_layout.flag_pitch_reg_val : 0u,
+                };
+                st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_words, 3);
                 if (st != NM_EMIT_OK) return st;
 
                 const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);

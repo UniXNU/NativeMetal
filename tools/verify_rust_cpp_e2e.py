@@ -56,6 +56,7 @@ def main() -> int:
                 str(pm4_dir / "src/emitter.cpp"),
                 str(pm4_dir / "src/sysmem_3d.cpp"),
                 str(pm4_dir / "src/gmem_a740.cpp"),
+                str(pm4_dir / "src/ubwc_a740.cpp"),
                 str(pm4_dir / "tests/pm4_batch_to_rd.cpp"),
                 "-o",
                 str(cli_bin),
@@ -199,7 +200,57 @@ def main() -> int:
         draws = decoded_gmem.count("opcode: CP_DRAW_INDX_OFFSET")
         assert tiles == 5 and draws == 5, f"Expected 5 tiles & 5 draw replays, got tiles={tiles} draws={draws}"
 
-        print("PASS: End-to-end Rust(metal-plan Compute/Blit + Sysmem 3D + GMEM L2) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
+        # 6. Phase 3 Layer 3 E2E: Rust metal-plan UBWC 4.0 (LINEAR<->UBWC4 + GMEM+UBWC4) -> C++ pm4-a740 -> Mesa cffdump!
+        batch_ubwc = td_path / "rust_ubwc4.batch"
+        out_ubwc_rd = td_path / "rust_to_cpp_ubwc4.rd"
+        subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--manifest-path",
+                str(repo_root / "Cargo.toml"),
+                "-p",
+                "metal-plan",
+                "--example",
+                "emit_ubwc4_batch",
+                "--",
+                str(batch_ubwc),
+            ],
+            check=True,
+        )
+        subprocess.run([str(cli_bin), str(batch_ubwc), "7", str(out_ubwc_rd)], check=True)
+        proc_ubwc = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(out_ubwc_rd)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        decoded_ubwc = proc_ubwc.stdout + proc_ubwc.stderr
+        assert "could not find" not in decoded_ubwc.lower(), decoded_ubwc
+        for expected in (
+            "0x43050a01",
+            "TILE6_3",
+            "FLAGS",
+            "LOSSLESSCOMPEN",
+            "RB_A2D_DEST_FLAG_BUFFER_BASE",
+            "RB_A2D_DEST_FLAG_BUFFER_PITCH",
+            "TPL1_A2D_SRC_TEXTURE_FLAG_BASE",
+            "TPL1_A2D_SRC_TEXTURE_FLAG_PITCH",
+            "RB_COLOR_FLAG_BUFFER[0].ADDR",
+            "RB_DEPTH_FLAG_BUFFER_BASE",
+            "RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE",
+            "MODE = RM6_BIN_RENDER_START",
+            "TYPE = BLIT_EVENT_LOAD",
+            "TYPE = BLIT_EVENT_STORE",
+            "opcode: CP_DRAW_INDX_OFFSET",
+        ):
+            if expected not in decoded_ubwc:
+                raise SystemExit(f"Missing expected UBWC 4.0 token '{expected}' in cffdump output:\n{decoded_ubwc}")
+        ubwc_tiles = decoded_ubwc.count("MODE = RM6_BIN_RENDER_START")
+        assert ubwc_tiles == 3, f"Expected 3 GMEM+UBWC4 tiles for 1024x768 8Bpp, got {ubwc_tiles}"
+
+        print("PASS: End-to-end Rust(metal-plan Compute/Blit + Sysmem 3D + GMEM L2 + UBWC4 L3) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
     return 0
 
 

@@ -21,6 +21,7 @@
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
+#include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
 
 #if !defined(NM_V2_NO_AIR_COMPILER) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
 #define NM_V2_HAS_AIR_COMPILER 1
@@ -361,6 +362,7 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
     NSUInteger _bytesPerImage;
     NSUInteger _bufferOffset;
     uint16_t _nmPixelFormat;
+    uint16_t _layout;
     BOOL _aliasable;
 }
 @property(copy, nullable) NSString *label;
@@ -802,9 +804,13 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
 - (NSUInteger)bufferBytesPerRow { return _bytesPerRow; }
 - (NSUInteger)allocatedSize { return (NSUInteger)_res.size_bytes; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
-- (MTLStorageMode)storageMode { return MTLStorageModeShared; }
+- (MTLStorageMode)storageMode {
+    return (_layout == NM_LAYOUT_UBWC_4) ? MTLStorageModePrivate : MTLStorageModeShared;
+}
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
-- (MTLResourceOptions)resourceOptions { return MTLResourceStorageModeShared; }
+- (MTLResourceOptions)resourceOptions {
+    return (_layout == NM_LAYOUT_UBWC_4) ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
+}
 - (id<MTLHeap>)heap { return nil; }
 - (NSUInteger)heapOffset { return 0; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return state; }
@@ -816,6 +822,9 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
             withBytes:(const void *)pixelBytes
           bytesPerRow:(NSUInteger)bytesPerRow {
     (void)level;
+    if (_layout == NM_LAYOUT_UBWC_4) {
+        return;
+    }
     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0) {
         return;
     }
@@ -857,6 +866,9 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
       fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level {
     (void)level;
+    if (_layout == NM_LAYOUT_UBWC_4) {
+        return;
+    }
     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0) {
         return;
     }
@@ -911,7 +923,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     p.mip_levels = (uint32_t)(_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1);
     p.sample_count = (uint32_t)(_desc.sampleCount ? _desc.sampleCount : 1);
     p.pixel_format = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
-    p.layout = NM_LAYOUT_LINEAR;
+    p.layout = _layout;
     p.tex_type = nm_v2_map_tex_type(_desc.textureType);
     p.chroma_midpoint_x = 1;
     p.chroma_midpoint_y = 1;
@@ -1985,13 +1997,30 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
     NMV2Texture *s = (NMV2Texture *)sourceTexture;
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+    if ((s->_layout == NM_LAYOUT_UBWC_4 || d->_layout == NM_LAYOUT_UBWC_4) &&
+        (sourceOrigin.x != 0 || sourceOrigin.y != 0 || destinationOrigin.x != 0 || destinationOrigin.y != 0 ||
+         sourceSize.width != s->_desc.width || sourceSize.height != s->_desc.height ||
+         sourceSize.width != d->_desc.width || sourceSize.height != d->_desc.height)) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                            @"partial sub-rect copyFromTexture on UBWC 4.0 texture is unsupported");
+        }
+        return;
+    }
     [_cmdBuf->_retainedObjects addObject:s];
     [_cmdBuf->_retainedObjects addObject:d];
-    nm_v2_batch_blit_copy_texture(_cmdBuf->_batch, s->_res.token_id, s->_res.token_generation,
-                                  s->_res.token_kind, s->_res.token_flags,
-                                  d->_res.token_id, d->_res.token_generation,
-                                  d->_res.token_kind, d->_res.token_flags,
-                                  (uint32_t)sourceSize.width, (uint32_t)sourceSize.height);
+    const int32_t crc = nm_v2_batch_blit_copy_texture(
+        _cmdBuf->_batch, s->_res.token_id, s->_res.token_generation,
+        s->_res.token_kind, s->_res.token_flags,
+        d->_res.token_id, d->_res.token_generation,
+        d->_res.token_kind, d->_res.token_flags,
+        (uint32_t)sourceSize.width, (uint32_t)sourceSize.height);
+    if (crc != NM_V2_OK) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(crc, @"nm_v2_batch_blit_copy_texture failed");
+        }
+        return;
+    }
     _cmdBuf->_hasGpuCommands = YES;
 }
 @end
@@ -3260,6 +3289,49 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) return nil;
+    if (desc.sampleCount > 1) return nil;
+
+    // Phase 3 Layer 3: Automatically enable Adreno 740 UBWC 4.0 lossless bandwidth compression
+    // for owned GPU-only MTLStorageModePrivate single-mip 2D textures (width >= 16).
+    // CPU-accessible Shared/Managed, IOSurface, scanout, and buffer-aliased textures stay Linear.
+    // Diagnostic override: NATIVE_METAL_DISABLE_UBWC=1.
+    static BOOL sDisableUbwc = NO;
+    static dispatch_once_t sDisableUbwcOnce;
+    dispatch_once(&sDisableUbwcOnce, ^{
+        const char *env = getenv("NATIVE_METAL_DISABLE_UBWC");
+        sDisableUbwc = (env != nullptr && env[0] == '1');
+    });
+
+    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+    const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+    const NSUInteger layers = desc.arrayLength ? desc.arrayLength : 1;
+    NmA740Ubwc4Layout ubwc{};
+    if (!sDisableUbwc &&
+        desc.storageMode == MTLStorageModePrivate &&
+        desc.textureType == MTLTextureType2D &&
+        mips == 1 && layers == 1 &&
+        desc.width >= NM_A740_UBWC_MIN_WIDTH &&
+        nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt, 1, 1, 1, &ubwc) == NM_EMIT_OK) {
+        NmV2ResourceInfo info{};
+        if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, ubwc.total_bo_bytes, 4096,
+                                             fmt, NM_LAYOUT_UBWC_4,
+                                             (uint32_t)desc.width, (uint32_t)desc.height,
+                                             ubwc.pixel_pitch, 0, &info) == NM_V2_OK) {
+            NMV2Texture *tex = [[NMV2Texture alloc] init];
+            tex->_device = (id<MTLDevice>)self;
+            tex->_res = info;
+            tex->_desc = [desc copy];
+            tex->_bytesPerRow = ubwc.pixel_pitch;
+            tex->_bytesPerImage = (NSUInteger)ubwc.total_bo_bytes;
+            tex->_bufferOffset = 0;
+            tex->_nmPixelFormat = fmt;
+            tex->_layout = NM_LAYOUT_UBWC_4;
+            return tex;
+        }
+    }
+
     const NSUInteger bpr = [self requiredLinearTextureBytesPerRowForDescriptor:desc];
     return [self newLinearTextureWithDescriptor:desc offset:0 bytesPerRow:bpr bytesPerImage:bpr * desc.height];
 }

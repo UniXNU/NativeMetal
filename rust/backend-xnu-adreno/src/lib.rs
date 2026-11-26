@@ -716,6 +716,11 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
 
         let (handle, cpu_ptr, cpu_token, is_imported, coherency, vis_flags) =
             if let Some(host_addr) = req.external_handle {
+                if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                    return Err(XnuAdrenoError::InvalidArgument(
+                        "UBWC 4.0 layout is not supported for external host-imported surfaces",
+                    ));
+                }
                 if (self.params.flags & params_flags::HOST_IMPORT) == 0 {
                     return Err(XnuAdrenoError::UnsupportedMethod(method::BO_IMPORT));
                 }
@@ -761,6 +766,30 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     imp_flags,
                 )
             } else {
+                // Phase 3 Layer 3: Strictly validate owned UBWC 4.0 surfaces BEFORE allocating kernel BO.
+                let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                    let Some(u) = metal_plan::compute_ubwc4_layout(
+                        req.width,
+                        req.height,
+                        req.pixel_format,
+                        1,
+                        1,
+                        1,
+                    ) else {
+                        return Err(XnuAdrenoError::InvalidArgument(
+                            "ineligible dimensions or format for A740 UBWC 4.0",
+                        ));
+                    };
+                    if req.stride_bytes != u.pixel_pitch || aligned_sz < u.total_bo_bytes {
+                        return Err(XnuAdrenoError::InvalidArgument(
+                            "UBWC 4.0 surface stride_bytes or size_bytes does not match A740 macrotile layout",
+                        ));
+                    }
+                    Some(u)
+                } else {
+                    None
+                };
+
                 let align_log2 = align.trailing_zeros().clamp(12, 24);
                 let alloc_req = NativeAdrenoAbiBoAlloc {
                     bytes: aligned_sz,
@@ -792,14 +821,34 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                         return Err(e);
                     }
                 };
+                if let Some(u) = ubwc_layout {
+                    // Initialize UBWC 4.0 flag plane to 0xFF (all uncompressed blocks) so even an
+                    // uncleared texture never decodes stale metadata garbage.
+                    let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
+                    if !ptr.is_null() && flag_len > 0 {
+                        unsafe {
+                            core::ptr::write_bytes(
+                                ptr,
+                                metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                                flag_len,
+                            );
+                        }
+                    }
+                }
                 let coherent = self.owned_is_coherent();
                 let mode = if coherent {
                     CoherencyMode::OwnedCoherent
                 } else {
                     CoherencyMode::NonCoherent
                 };
-                let mut flags = visibility_flags::GMEM_APPROVED_BY_BACKEND
-                    | visibility_flags::SCANOUT_COMPATIBLE;
+                let mut flags = visibility_flags::GMEM_APPROVED_BY_BACKEND;
+                if ubwc_layout.is_some() {
+                    // Owned GPU-private UBWC 4.0 surface: approved for UBWC, NOT directly scanout-compatible
+                    // (GopFramebuffer scanout is linear BGRA8 and requires A2D UBWC_4 -> LINEAR decompress).
+                    flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+                } else {
+                    flags |= visibility_flags::SCANOUT_COMPATIBLE;
+                }
                 if !coherent {
                     flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
                         | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;

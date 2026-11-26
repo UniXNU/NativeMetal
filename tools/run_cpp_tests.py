@@ -36,13 +36,14 @@ def run_compiler_shim_tests(repo_root: Path) -> None:
             run_args.append(str(GOLDEN_IR3_DIR))
         subprocess.run(run_args, check=True)
 
-        # Also verify pure C11 inclusion of compiler_shim_cabi.h, pm4_a740_cabi.h, descriptors_a740.h, and gmem_a740.h
+        # Also verify pure C11 inclusion of compiler_shim_cabi.h, pm4_a740_cabi.h, descriptors_a740.h, gmem_a740.h, and ubwc_a740.h
         c_check = Path(td) / "c11_cabi_check.c"
         c_check.write_text(
             '#include "compiler_shim/compiler_shim_cabi.h"\n'
             '#include "pm4_a740/pm4_a740_cabi.h"\n'
             '#include "pm4_a740/descriptors_a740.h"\n'
             '#include "pm4_a740/gmem_a740.h"\n'
+            '#include "pm4_a740/ubwc_a740.h"\n'
             "int main(void) { return 0; }\n"
         )
         subprocess.run(
@@ -73,6 +74,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         split_rd = td_path / "auto_segment_split.rd"
         rd_3d = td_path / "sysmem_3d.rd"
         rd_gmem = td_path / "gmem_3d.rd"
+        rd_ubwc = td_path / "ubwc4.rd"
 
         cmd = [
             "g++",
@@ -90,13 +92,14 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/emitter.cpp"),
             str(pm4_dir / "src/sysmem_3d.cpp"),
             str(pm4_dir / "src/gmem_a740.cpp"),
+            str(pm4_dir / "src/ubwc_a740.cpp"),
             str(pm4_dir / "src/descriptors_a740.cpp"),
             str(pm4_dir / "tests/pm4_a740_test.cpp"),
             "-o",
             str(bin_path),
         ]
         subprocess.run(cmd, check=True)
-        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem)], check=True)
+        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc)], check=True)
 
         if not GOLDEN_CFFDUMP.is_file():
             raise SystemExit(f"Missing cffdump binary at {GOLDEN_CFFDUMP}")
@@ -313,12 +316,52 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             f"Expected 1 draw replay per tile ({tile_starts}), got {draw_count}"
         )
 
+        # Cross-check Phase 3 Layer 3 UBWC 4.0 (A2D clear + LINEAR<->UBWC4 + GMEM+UBWC4 + Sysmem+UBWC4) with cffdump!
+        p_ubwc = subprocess.run(
+            [str(GOLDEN_CFFDUMP), "--no-color", str(rd_ubwc)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_ubwc = p_ubwc.stdout + p_ubwc.stderr
+        assert "could not find" not in out_ubwc.lower(), f"cffdump missing BO in ubwc4.rd:\n{out_ubwc}"
+        required_ubwc = [
+            "0x43050a01",
+            # Golden A A2D UBWC clear (bit-exact match to 01_desktop_idle__pid169__sub1.txt:995-1021)
+            "RB_A2D_DEST_BUFFER_BASE: 0x105337000",
+            "RB_A2D_DEST_FLAG_BUFFER_BASE: 0x105336000",
+            "RB_A2D_DEST_FLAG_BUFFER_PITCH: { PITCH = 64 | ARRAY_PITCH = 1024 }",
+            # TPL1 A2D UBWC_4 -> LINEAR hardware decompress transition
+            "TPL1_A2D_SRC_TEXTURE_INFO",
+            "TPL1_A2D_SRC_TEXTURE_FLAG_BASE",
+            "TPL1_A2D_SRC_TEXTURE_FLAG_PITCH",
+            # GMEM + UBWC 4.0 + Sysmem + UBWC 4.0
+            "TILE6_3",
+            "FLAGS",
+            "LOSSLESSCOMPEN",
+            "RB_COLOR_FLAG_BUFFER[0].ADDR",
+            "RB_COLOR_FLAG_BUFFER[0].PITCH",
+            "RB_DEPTH_FLAG_BUFFER_BASE",
+            "RB_DEPTH_FLAG_BUFFER_PITCH",
+            "RB_RESOLVE_SYSTEM_BUFFER_INFO",
+            "RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE",
+            "RB_RESOLVE_SYSTEM_FLAG_BUFFER_PITCH",
+            "RM6_BIN_RENDER_START",
+            "RM6_DIRECT_RENDER",
+            "TYPE = BLIT_EVENT_LOAD",
+            "TYPE = BLIT_EVENT_STORE",
+        ]
+        for token in required_ubwc:
+            if token not in out_ubwc:
+                raise SystemExit(f"cffdump ubwc4.rd missing expected A740 UBWC 4.0 token '{token}':\n{out_ubwc}")
+
         print(
             f"PASS: cffdump packet verification green "
             f"(full_rd: {len(required_full)}/{len(required_full)} A740 tokens; "
             f"split_rd: {out_split.count('cmdstream[')} IBs with SP_CS_BASE state restore; "
             f"sysmem_3d.rd: {len(required_3d)}/{len(required_3d)} A740 3D tokens; "
-            f"gmem_3d.rd: {len(required_gmem)}/{len(required_gmem)} A740 GMEM tokens across {tile_starts} tiles)"
+            f"gmem_3d.rd: {len(required_gmem)}/{len(required_gmem)} A740 GMEM tokens across {tile_starts} tiles; "
+            f"ubwc4.rd: {len(required_ubwc)}/{len(required_ubwc)} A740 UBWC 4.0 tokens)"
         )
 
 
