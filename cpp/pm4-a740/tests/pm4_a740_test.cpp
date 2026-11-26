@@ -643,9 +643,13 @@ void test_179_shared_size_and_cs_config_bounds() {
 
 void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     const uint64_t as_gen = 7;
+    NmA740Tiled63Layout d_tiled{};
+    assert(nm_a740_compute_tiled63_layout(512, 512, NM_FMT_DEPTH32_FLOAT, 1, 1, &d_tiled) == NM_EMIT_OK);
+    assert(d_tiled.pixel_pitch == 2048u && d_tiled.layer_size == 1048576u && d_tiled.pitchalign_rel == 2u);
     std::vector<NmResourceDescriptor> ress = {
         make_res(60, NM_RES_TEXTURE_2D, 0x0000000108000000ULL, 1048576, as_gen, NM_FMT_BGRA8_UNORM, 512, 512, 2048),
-        make_res(61, NM_RES_TEXTURE_2D, 0x0000000108200000ULL, 1048576, as_gen, NM_FMT_DEPTH32_FLOAT, 512, 512, 2048),
+        make_res(61, NM_RES_TEXTURE_2D, 0x0000000108200000ULL, d_tiled.total_bo_bytes, as_gen,
+                 NM_FMT_DEPTH32_FLOAT, 512, 512, d_tiled.pixel_pitch, NM_LAYOUT_TILED_6_3),
         make_res(62, NM_RES_SHADER_BINARY, 0x0000000108400000ULL, 4096, as_gen),
         make_res(63, NM_RES_SHADER_BINARY, 0x0000000108404000ULL, 4096, as_gen),
         make_res(64, NM_RES_BUFFER, 0x0000000108500000ULL, 4096, as_gen),
@@ -682,17 +686,42 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     rp.colors[0].clear_value[0] = 0x3F000000u;
     rp.colors[0].clear_value[3] = 0x3F800000u;
     rp.depth_stencil.va = ress[1].gpu_addr.va;
-    rp.depth_stencil.size_bytes = 1048576;
+    rp.depth_stencil.size_bytes = d_tiled.total_bo_bytes;
     rp.depth_stencil.width = 512;
     rp.depth_stencil.height = 512;
-    rp.depth_stencil.stride_bytes = 2048;
-    rp.depth_stencil.array_pitch_bytes = 1048576;
+    rp.depth_stencil.stride_bytes = d_tiled.pixel_pitch;
+    rp.depth_stencil.array_pitch_bytes = d_tiled.layer_size;
     rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
-    rp.depth_stencil.layout = NM_LAYOUT_LINEAR;
+    rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
     rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
     rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
     rp.depth_stencil.clear_value[0] = 0x3F800000u; // 1.0f depth
     auto [rp_off, rp_sz] = push_pod(rp);
+
+    // #228.1 & #228.2 Contract 7 negative checks on Sysmem render pass:
+    // - Linear depth/stencil is unsupported on Adreno 740 HW
+    // - Sysmem D32FS8 is unsupported (A2D FMT6_32_FLOAT clear would corrupt stencil)
+    // - Sysmem MSAA CLEAR is unsupported (A2D cannot write dst.samples > 1)
+    {
+        nm::pm4::IbWriter neg_w(nm::pm4::IbLimits{4096, 64, 128, 16});
+        assert(neg_w.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        NmRenderPassBeginPayload bad_lin_ds = rp;
+        bad_lin_ds.depth_stencil.layout = NM_LAYOUT_LINEAR;
+        assert(nm::pm4::emit_sysmem_render_pass_begin(neg_w, bad_lin_ds) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+        NmRenderPassBeginPayload bad_d32s8 = rp;
+        bad_d32s8.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+        assert(nm::pm4::emit_sysmem_render_pass_begin(neg_w, bad_d32s8) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+        NmRenderPassBeginPayload bad_msaa_clr = rp;
+        bad_msaa_clr.has_depth_stencil = 0;
+        bad_msaa_clr.sample_count = 4;
+        bad_msaa_clr.colors[0].sample_count = 4;
+        bad_msaa_clr.colors[0].stride_bytes = 512u * 4u * 4u;
+        bad_msaa_clr.colors[0].size_bytes = static_cast<uint64_t>(bad_msaa_clr.colors[0].stride_bytes) * 512ULL;
+        bad_msaa_clr.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        assert(nm::pm4::emit_sysmem_render_pass_begin(neg_w, bad_msaa_clr) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
 
     NmRenderPipelinePayload pso{};
     pso.vs_va = ress[2].gpu_addr.va;
@@ -1299,12 +1328,24 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         rp.depth_stencil.height = 512;
         rp.depth_stencil.stride_bytes = 0;
         rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
-        rp.depth_stencil.layout = NM_LAYOUT_LINEAR;
+        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
         rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
         rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
 
         NmA740GmemTilePlan plan{};
         assert(nm_a740_plan_gmem_tiles(&rp, &plan) == NM_EMIT_OK);
+
+        // #228.2 negative: active DDR Linear depth in GMEM must be rejected honestly!
+        {
+            NmRenderPassBeginPayload bad_ds = rp;
+            bad_ds.depth_stencil.va = 0x000000010A400000ULL;
+            bad_ds.depth_stencil.stride_bytes = 2048;
+            bad_ds.depth_stencil.size_bytes = 2048u * 512u;
+            bad_ds.depth_stencil.layout = NM_LAYOUT_LINEAR;
+            bad_ds.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+            NmA740GmemTilePlan bad_p{};
+            assert(nm_a740_plan_gmem_tiles(&bad_ds, &bad_p) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        }
         assert(plan.total_tiles == 1u);
         assert((plan.bin_w % NM_A740_TILE_ALIGN_W) == 0u);
         assert((plan.bin_h % NM_A740_TILE_ALIGN_H) == 0u);
@@ -1408,14 +1449,14 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
     rp1.colors[0].clear_value[1] = 0x3ECCCCCDu; // 0.4f
     rp1.colors[0].clear_value[2] = 0x3F4CCCCDu; // 0.8f
     rp1.colors[0].clear_value[3] = 0x3F800000u; // 1.0f
-    // Memoryless depth buffer (CLEAR -> DONT_CARE -> zero DDR traffic!)
+    // Memoryless depth buffer (CLEAR -> DONT_CARE -> zero DDR traffic, TILE6_3 on HW!)
     rp1.depth_stencil.va = 0;
     rp1.depth_stencil.size_bytes = 0;
     rp1.depth_stencil.width = 1024;
     rp1.depth_stencil.height = 768;
     rp1.depth_stencil.stride_bytes = 0;
     rp1.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
-    rp1.depth_stencil.layout = NM_LAYOUT_LINEAR;
+    rp1.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
     rp1.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
     rp1.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
     rp1.depth_stencil.clear_value[0] = 0x3F800000u; // 1.0f
@@ -2354,11 +2395,36 @@ void test_phase3_layer5_msaa4x_resolve_and_16_viewports(const char *rd_msaa_vp16
     rp_gmem_msaa.depth_stencil.width = 512;
     rp_gmem_msaa.depth_stencil.height = 512;
     rp_gmem_msaa.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
-    rp_gmem_msaa.depth_stencil.layout = NM_LAYOUT_LINEAR;
+    rp_gmem_msaa.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
     rp_gmem_msaa.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
     rp_gmem_msaa.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
     rp_gmem_msaa.depth_stencil.sample_count = 4;
     rp_gmem_msaa.depth_stencil.clear_value[0] = 0x3F800000u;
+
+    // #228.2: Validate TILE6_3 layout & TPL1 descriptor packing for 1x/2x/4x Depth32F!
+    {
+        NmA740Tiled63Layout d1{}, d2{}, d4{};
+        assert(nm_a740_compute_tiled63_layout(64, 64, NM_FMT_DEPTH32_FLOAT, 1, 1, &d1) == NM_EMIT_OK);
+        assert(nm_a740_compute_tiled63_layout(64, 64, NM_FMT_DEPTH32_FLOAT, 2, 1, &d2) == NM_EMIT_OK);
+        assert(nm_a740_compute_tiled63_layout(64, 64, NM_FMT_DEPTH32_FLOAT, 4, 1, &d4) == NM_EMIT_OK);
+        assert(d1.pitch_align_bytes == 256u && d2.pitch_align_bytes == 512u && d4.pitch_align_bytes == 1024u);
+        assert(d1.height_align == 16u && d1.pitchalign_rel == 2u && d4.pitchalign_rel == 4u);
+        NmA740TextureDescParams td{};
+        td.gpu_va = 0x0000000120800000ULL;
+        td.width = 64;
+        td.height = 64;
+        td.depth_or_layers = 1;
+        td.mip_levels = 1;
+        td.stride_bytes = d1.pixel_pitch;
+        td.pixel_format = NM_FMT_DEPTH32_FLOAT;
+        td.tex_type = NM_A740_TEX_2D;
+        td.sample_count = 1;
+        td.layout = NM_LAYOUT_TILED_6_3;
+        uint32_t desc_dw[16]{};
+        assert(nm_a740_pack_texture_descriptor(&td, desc_dw) == NM_EMIT_OK);
+        assert((desc_dw[0] & 0x3u) == TILE6_3);
+        assert((desc_dw[2] & 0xFu) == d1.pitchalign_rel);
+    }
 
     NmRenderPassAttachmentDesc resolve_ubwc_att{};
     resolve_ubwc_att.va = 0x0000000120000000ULL;
@@ -2415,12 +2481,14 @@ void test_phase3_layer5_msaa4x_resolve_and_16_viewports(const char *rd_msaa_vp16
     auto [rp1_off, rp1_sz] = push_bytes(rp1_bytes.data(), rp1_bytes.size());
 
     // 16 viewports + 16 scissors matching golden 07_api_boundary__pid2909__sub3.txt!
+    // Viewport 0 intentionally sets a smaller sub-viewport [16, 8, 64, 48] inside a larger [0, 0, 128, 128]
+    // scissor rect so #228.3 verifies GRAS_SC_VIEWPORT_SCISSOR != GRAS_SC_SCREEN_SCISSOR!
     NmViewportScissorPayload vps[16]{};
     for (uint32_t i = 0; i < 16u; ++i) {
-        vps[i].origin_x = static_cast<float>((i % 4u) * 128u);
-        vps[i].origin_y = static_cast<float>((i / 4u) * 128u);
-        vps[i].width = 128.0f;
-        vps[i].height = 128.0f;
+        vps[i].origin_x = (i == 0u) ? 16.0f : static_cast<float>((i % 4u) * 128u);
+        vps[i].origin_y = (i == 0u) ? 8.0f  : static_cast<float>((i / 4u) * 128u);
+        vps[i].width = (i == 0u) ? 64.0f : 128.0f;
+        vps[i].height = (i == 0u) ? 48.0f : 128.0f;
         vps[i].znear = 0.0f;
         vps[i].zfar = 1.0f;
         vps[i].scissor_x = (i % 4u) * 128u;
@@ -2434,18 +2502,20 @@ void test_phase3_layer5_msaa4x_resolve_and_16_viewports(const char *rd_msaa_vp16
     }
     auto [vp16_off, vp16_sz] = push_bytes(vps, sizeof(vps));
 
-    // Pass 2 payload: EDR RGBA16F 4x MSAA requesting GMEM -> auto-downgrades to Sysmem A2D resolve!
+    // Pass 2 payload: EDR RGBA16F 4x MSAA stays in GMEM (#228.1)!
+    // BLIT_EVENT_CLEAR clears 4x MSAA GMEM in place (zero 4x DDR write) and Mesa store_cp_blit
+    // resolves TILE6_2 MSAA GMEM (@ 0x01000000) -> 1x Linear RGBA16F (MSAA_ONE destination)!
     NmRenderPassBeginPayload rp_edr{};
     rp_edr.render_mode = NM_RENDER_MODE_GMEM;
     rp_edr.color_count = 1;
     rp_edr.sample_count = 4;
     rp_edr.render_width = 128;
     rp_edr.render_height = 128;
-    rp_edr.colors[0].va = ress[1].gpu_addr.va;
-    rp_edr.colors[0].size_bytes = ress[1].gpu_addr.size_bytes;
+    rp_edr.colors[0].va = 0; // memoryless 4x MSAA EDR in GMEM!
+    rp_edr.colors[0].size_bytes = 0;
     rp_edr.colors[0].width = 128;
     rp_edr.colors[0].height = 128;
-    rp_edr.colors[0].stride_bytes = 4096;
+    rp_edr.colors[0].stride_bytes = 0;
     rp_edr.colors[0].pixel_format = NM_FMT_RGBA16_FLOAT;
     rp_edr.colors[0].layout = NM_LAYOUT_LINEAR;
     rp_edr.colors[0].load_action = NM_LOAD_ACTION_CLEAR;

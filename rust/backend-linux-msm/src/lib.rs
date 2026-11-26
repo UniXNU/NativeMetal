@@ -536,25 +536,47 @@ impl GpuBackendPrimitives for LinuxMsmBackend {
                         "UBWC 4.0 unavailable or unsupported on external shared BO",
                     ));
                 }
-                let Some(u) = metal_plan::compute_ubwc4_layout(
-                    request.width,
-                    request.height,
-                    request.pixel_format,
-                    1,
-                    1,
-                    1,
-                ) else {
+                let Some(u) = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
+                    metal_plan::compute_ubwc4_layout(
+                        request.width,
+                        request.height,
+                        request.pixel_format,
+                        s,
+                        1,
+                        1,
+                    )
+                    .filter(|u| u.pixel_pitch == request.stride_bytes && aligned >= u.total_bo_bytes)
+                }) else {
                     return Err(LinuxMsmError::InvalidArgument(
-                        "ineligible dimensions or format for A740 UBWC 4.0",
+                        "UBWC 4.0 surface dimensions/stride/size mismatch",
                     ));
                 };
-                if request.stride_bytes != u.pixel_pitch || aligned < u.total_bo_bytes {
-                    return Err(LinuxMsmError::InvalidArgument(
-                        "UBWC 4.0 surface stride_bytes or size_bytes mismatch",
-                    ));
-                }
                 Some(u)
             } else {
+                if request.layout == ImageLayout::Tiled6_3 as u16
+                    && request.width > 0
+                    && request.height > 0
+                {
+                    let ok = [1u32, 2u32, 4u32].into_iter().any(|s| {
+                        metal_plan::compute_tiled63_layout(
+                            request.width,
+                            request.height,
+                            request.pixel_format,
+                            s,
+                            1,
+                        )
+                        .is_some_and(|t| {
+                            request.stride_bytes >= t.pixel_pitch
+                                && (request.stride_bytes % t.pitch_align_bytes) == 0
+                                && aligned >= t.total_bo_bytes
+                        })
+                    });
+                    if !ok {
+                        return Err(LinuxMsmError::InvalidArgument(
+                            "TILE6_3 surface stride_bytes or size_bytes mismatch",
+                        ));
+                    }
+                }
                 None
             };
             let requested_flags =

@@ -292,6 +292,7 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
     NmA740Ubwc4Layout color_ubwc[1]{};
     bool color_is_ubwc[1] = {false};
     NmA740Ubwc4Layout ds_ubwc{};
+    NmA740Tiled63Layout ds_tiled{};
     bool ds_is_ubwc = false;
 
     // Validate all attachments before emitting any packets (no partial UBWC/misaligned writes!).
@@ -301,6 +302,12 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
             att.layout != NM_LAYOUT_TILED_6_3 &&
             att.layout != NM_LAYOUT_UBWC_4) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        // Contract 7 (#228.1): A740 A2D (CP_BLIT) cannot write dst.samples > 1
+        // (Mesa fd6_view.cc:560-566, tu_clear_blit.cc:5310). Reject Sysmem MSAA CLEAR;
+        // MSAA CLEAR passes use GMEM (BLIT_EVENT_CLEAR + BLIT_EVENT_STORE / store_cp_blit).
+        if (samples > 1u && att.load_action == NM_LOAD_ACTION_CLEAR) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         if (att.store_action != NM_STORE_ACTION_DONT_CARE &&
             att.store_action != NM_STORE_ACTION_STORE &&
@@ -323,6 +330,15 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
                 return ust;
             }
             color_is_ubwc[i] = true;
+        } else if (att.layout == NM_LAYOUT_TILED_6_3) {
+            NmA740Tiled63Layout color_tiled{};
+            NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+                att.va, att.size_bytes, 1u /* check_size */,
+                att.width, att.height, att.stride_bytes,
+                att.pixel_format, samples, 1u, &color_tiled);
+            if (tst != NM_EMIT_OK) {
+                return tst;
+            }
         } else {
             const uint64_t min_row = static_cast<uint64_t>(att.width) *
                                      static_cast<uint64_t>(sysmem_color_bpp(att.pixel_format)) *
@@ -377,7 +393,14 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
         if (ds.width == 0 || ds.height == 0) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
-        if (map_depth_format(ds.pixel_format) == DEPTH6_NONE) {
+        // Contract 7 (#228.1 & #228.2):
+        // - Linear Depth/Stencil (TILE6_LINEAR) is unsupported by A740 HW (Mesa fd6_layout.c:158,163;
+        //   tu_cmd_buffer.cc:798; 1163/1163 TILE6_3 in golden captures).
+        // - Sysmem A2D depth clear only supports pure DEPTH32_FLOAT (never D24S8/D32FS8) and 1x MSAA.
+        if (ds.layout == NM_LAYOUT_LINEAR || ds.pixel_format != NM_FMT_DEPTH32_FLOAT) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        if (samples > 1u && ds.load_action == NM_LOAD_ACTION_CLEAR) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         if (ds.layout == NM_LAYOUT_UBWC_4) {
@@ -390,10 +413,12 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
             }
             ds_is_ubwc = true;
         } else {
-            const uint64_t d_min_row = static_cast<uint64_t>(ds.width) * 4ULL * static_cast<uint64_t>(samples);
-            if (ds.va == 0 || (ds.va & 0x3Fu) != 0 || ds.stride_bytes == 0 || (ds.stride_bytes & 0x3Fu) != 0 ||
-                static_cast<uint64_t>(ds.stride_bytes) < d_min_row) {
-                return NM_EMIT_ERR_INVALID_ALIGNMENT;
+            NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+                ds.va, ds.size_bytes, 1u /* check_size */,
+                ds.width, ds.height, ds.stride_bytes,
+                ds.pixel_format, samples, 1u, &ds_tiled);
+            if (tst != NM_EMIT_OK) {
+                return tst;
             }
         }
     }
@@ -451,9 +476,10 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
         st = writer.emit_pkt4(clr0.reg, clear_dw, 4);
         if (st != NM_EMIT_OK) return st;
 
+        // A2D clear is strictly 1x (samples > 1 rejected above per Mesa fd6_view.cc:560-566, #228.1).
         const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
             .color_format = hw_fmt, .tile_mode = tile, .color_swap = eff_sw,
-            .flags = ubwc, .srgb = false, .samples = hw_samples);
+            .flags = ubwc, .srgb = false);
         const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = att.stride_bytes);
         const uint32_t dst_regs[4] = {
             static_cast<uint32_t>(dst_info.value),
@@ -491,7 +517,8 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
     if (pl.has_depth_stencil && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) {
         const auto &ds = pl.depth_stencil;
         const bool ubwc = ds_is_ubwc;
-        const auto dtile = (ubwc || ds.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+        // A740 HW depth is always TILE6_3 (TILE6_LINEAR rejected above, #228.2).
+        const auto dtile = TILE6_3;
         const uint64_t pixel_va = ubwc ? (ds.va + ds_ubwc.pixel_offset) : ds.va;
         const uint32_t d_w = ds.width ? ds.width : pl.render_width;
         const uint32_t d_h = ds.height ? ds.height : pl.render_height;
@@ -529,7 +556,7 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
 
         const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
             .color_format = FMT6_32_FLOAT, .tile_mode = dtile, .color_swap = WZYX,
-            .flags = ubwc, .srgb = false, .samples = hw_samples);
+            .flags = ubwc, .srgb = false);
         const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = ds.stride_bytes);
         const uint32_t dst_regs[4] = {
             static_cast<uint32_t>(dst_info.value),
@@ -763,15 +790,14 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
         const auto &ds = pl.depth_stencil;
         const auto dfmt = map_depth_format(ds.pixel_format);
         const bool ubwc = ds_is_ubwc;
-        const auto dtile = (ubwc || ds.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+        // A740 HW depth is always TILE6_3 (Mesa tu_cmd_buffer.cc:798, #228.2).
+        const auto dtile = TILE6_3;
         const uint64_t pixel_va = ubwc ? (ds.va + ds_ubwc.pixel_offset) : ds.va;
         const auto dinfo = RB_DEPTH_BUFFER_INFO(
             A7XX, .depth_format = dfmt, .tilemode = dtile, .losslesscompen = ubwc);
         const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = dfmt);
         const auto dpitch = A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch = ds.stride_bytes);
-        const uint32_t darr = ubwc
-            ? ds_ubwc.pixel_layer_size
-            : (ds.array_pitch_bytes ? ds.array_pitch_bytes : (ds.stride_bytes * ds.height));
+        const uint32_t darr = ubwc ? ds_ubwc.pixel_layer_size : ds_tiled.layer_size;
         const auto dapitch = A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(.rb_depth_buffer_array_pitch = darr);
         const auto dbase = pack_A6XX_RB_DEPTH_BUFFER_BASE({.qword = pixel_va});
         const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = ubwc ? ds.va : 0u});
@@ -1417,14 +1443,39 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         bunch.push_back({vzsc.reg, static_cast<uint32_t>(vzsc.value)});
     }
 
-    // 2. GRAS_SC_VIEWPORT_SCISSOR[idx].{TL,BR}
+    // 2. GRAS_SC_VIEWPORT_SCISSOR[idx].{TL,BR} — derived from viewport bounds [origin, origin + size],
+    //    matching Mesa 85fda3b36405 tu_pipeline.cc:2666-2696 (#228.3); GRAS_SC_SCREEN_SCISSOR holds
+    //    the scissor rect so Metal's full-RT default scissor still clamps to smaller sub-viewports.
     for (uint32_t i = 0; i < count; ++i) {
         const auto &pl = pls[i];
         const uint32_t idx = pl.viewport_index;
-        const uint32_t sx1 = pl.scissor_x + pl.scissor_w - 1u;
-        const uint32_t sy1 = pl.scissor_y + pl.scissor_h - 1u;
-        const auto vp_tl = GRAS_SC_VIEWPORT_SCISSOR_TL(A7XX, idx, .x = pl.scissor_x, .y = pl.scissor_y);
-        const auto vp_br = GRAS_SC_VIEWPORT_SCISSOR_BR(A7XX, idx, .x = sx1, .y = sy1);
+        int32_t min_x = static_cast<int32_t>(pl.origin_x);
+        int32_t max_x = static_cast<int32_t>(std::ceil(pl.origin_x + pl.width));
+        int32_t min_y = 0;
+        int32_t max_y = 0;
+        if (pl.height >= 0.0f) {
+            min_y = static_cast<int32_t>(pl.origin_y);
+            max_y = static_cast<int32_t>(std::ceil(pl.origin_y + pl.height));
+        } else {
+            min_y = static_cast<int32_t>(pl.origin_y + pl.height);
+            max_y = static_cast<int32_t>(std::ceil(pl.origin_y));
+        }
+        if (min_x == max_x) max_x += 1;
+        if (min_y == max_y) max_y += 1;
+        if (min_x < 0) min_x = 0;
+        if (min_y < 0) min_y = 0;
+        if (max_x < 1) max_x = 1;
+        if (max_y < 1) max_y = 1;
+        if (min_x > 16383) min_x = 16383;
+        if (min_y > 16383) min_y = 16383;
+        if (max_x > 16384) max_x = 16384;
+        if (max_y > 16384) max_y = 16384;
+        if (min_x >= max_x) min_x = max_x - 1;
+        if (min_y >= max_y) min_y = max_y - 1;
+        const auto vp_tl = GRAS_SC_VIEWPORT_SCISSOR_TL(
+            A7XX, idx, .x = static_cast<uint32_t>(min_x), .y = static_cast<uint32_t>(min_y));
+        const auto vp_br = GRAS_SC_VIEWPORT_SCISSOR_BR(
+            A7XX, idx, .x = static_cast<uint32_t>(max_x - 1), .y = static_cast<uint32_t>(max_y - 1));
         bunch.push_back({vp_tl.reg, static_cast<uint32_t>(vp_tl.value)});
         bunch.push_back({vp_br.reg, static_cast<uint32_t>(vp_br.value)});
     }

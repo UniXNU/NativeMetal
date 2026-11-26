@@ -72,6 +72,41 @@ NmEmitStatus nm_a740_validate_ubwc4_surface(uint64_t bo_va,
                                             uint32_t layers,
                                             NmA740Ubwc4Layout *out_layout);
 
+typedef struct NmA740Tiled63Layout {
+    uint32_t cpp;
+    uint32_t pitchalign_rel;
+    uint32_t pitch_align_bytes;
+    uint32_t height_align;
+    uint32_t pixel_pitch;
+    uint32_t pixel_height_aligned;
+    uint32_t layer_size;
+    uint64_t total_bo_bytes;
+} NmA740Tiled63Layout;
+
+/* Compute exact Adreno 740 non-UBWC macrotiled (TILE6_3) layout matching Mesa 85fda3b36405
+ * `fd6_layout.c:78-92` (`fdl6_tile_alignment`: base_align=4096, height_align=16/32,
+ * pitch_align=64*cpp). Required on A740 HW for non-UBWC Depth/Stencil (TILE6_LINEAR D/S
+ * is unsupported by A740 HW per fd6_layout.c:158,163 and tu_cmd_buffer.cc:798). */
+NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
+                                            uint32_t height,
+                                            uint16_t pixel_format,
+                                            uint32_t sample_count,
+                                            uint32_t layers,
+                                            NmA740Tiled63Layout *out_layout);
+
+/* Validate an existing TILE6_3 surface BO (4 KiB base VA, exact macrotile pitch,
+ * and sufficient backing size when check_size != 0) and compute its layout. */
+NmEmitStatus nm_a740_validate_tiled63_surface(uint64_t bo_va,
+                                              uint64_t size_bytes,
+                                              uint32_t check_size,
+                                              uint32_t width,
+                                              uint32_t height,
+                                              uint32_t stride_bytes,
+                                              uint16_t pixel_format,
+                                              uint32_t sample_count,
+                                              uint32_t layers,
+                                              NmA740Tiled63Layout *out_layout);
+
 #ifdef __cplusplus
 }
 #endif

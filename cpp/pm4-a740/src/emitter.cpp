@@ -401,8 +401,13 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     const NmRenderPassAttachmentDesc *resolve_ptr = has_resolve ? &resolve_color0 : nullptr;
 
                     auto can_fallback_to_sysmem = [](const NmRenderPassBeginPayload &r) -> bool {
+                        const uint32_t eff_samples = r.sample_count ? r.sample_count : 1u;
                         for (uint32_t i = 0; i < r.color_count; ++i) {
                             const auto &att = r.colors[i];
+                            // Contract 7 (#228.1): A2D cannot clear dst.samples > 1 in Sysmem.
+                            if (eff_samples > 1u && att.load_action == NM_LOAD_ACTION_CLEAR) {
+                                return false;
+                            }
                             if (att.va == 0 || (att.va & 0x3Fu) != 0 ||
                                 att.stride_bytes == 0 || (att.stride_bytes & 0x3Fu) != 0) {
                                 return false;
@@ -410,7 +415,11 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         }
                         if (r.has_depth_stencil) {
                             const auto &ds = r.depth_stencil;
-                            if (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                            // Contract 7 (#228.1 & #228.2): Sysmem requires TILE6_3/UBWC4 pure D32F
+                            // and cannot clear MSAA depth via A2D.
+                            if (ds.pixel_format != NM_FMT_DEPTH32_FLOAT ||
+                                ds.layout == NM_LAYOUT_LINEAR ||
+                                (eff_samples > 1u && ds.load_action == NM_LOAD_ACTION_CLEAR)) {
                                 return false;
                             }
                             if (ds.va == 0 || (ds.va & 0x3Fu) != 0 ||
@@ -423,16 +432,10 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
 
                     NmA740GmemTilePlan plan{};
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
-                        // Phase 3 Layer 2/5: A740 GMEM Binning & Resolve multi-tile pass (incl. MSAA 2x/4x)!
+                        // Phase 3 Layer 2/5: A740 GMEM Binning & Resolve multi-tile pass (incl. MSAA 2x/4x
+                        // with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit for RGBA16F/RG8)!
                         st = nm_a740_plan_gmem_tiles_ex(&rp, resolve_ptr, &plan);
-                        if (st == NM_EMIT_ERR_UNSUPPORTED_FEATURE &&
-                            rp.color_count == 1u && has_resolve &&
-                            !nm_a740_gmem_blit_can_resolve(rp.colors[0].pixel_format) &&
-                            can_fallback_to_sysmem(rp)) {
-                            // Formats like RGBA16_FLOAT / RG8_UNORM cannot MSAA-resolve via GMEM
-                            // BLIT_EVENT_STORE (Mesa blit_can_resolve); cleanly use Sysmem + A2D resolve.
-                            rp.render_mode = NM_RENDER_MODE_SYSMEM;
-                        } else if (st != NM_EMIT_OK) {
+                        if (st != NM_EMIT_OK) {
                             return st;
                         }
                     }
@@ -509,9 +512,9 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         }
 
                         // Exact safe upper-bound word budget for the full GMEM pass:
-                        // preamble + tiles * (tile_begin <= 144 + draw_body + tile_end <= 112) + epilogue <= 64.
+                        // preamble + tiles * (tile_begin <= 144 + draw_body + tile_end <= 184 incl. store_cp_blit) + epilogue <= 64.
                         const uint64_t per_tile_words =
-                            264ULL + static_cast<uint64_t>(body_batch.words.size());
+                            336ULL + static_cast<uint64_t>(body_batch.words.size());
                         const uint64_t total_gmem_words =
                             static_cast<uint64_t>(preamble_batch.words.size()) +
                             static_cast<uint64_t>(plan.total_tiles) * per_tile_words + 64ULL;

@@ -49,7 +49,8 @@ static const char *nm_v2_air_cache_dir(void) {
         }
         NSString *dir = nil;
         const char *dirEnv = getenv("NATIVE_METAL_CACHE_DIR");
-        if (dirEnv && dirEnv[0] != '\0') {
+        const BOOL isExplicitEnv = (dirEnv && dirEnv[0] != '\0');
+        if (isExplicitEnv) {
             dir = [NSString stringWithUTF8String:dirEnv];
         } else {
             NSString *tmp = NSTemporaryDirectory();
@@ -61,18 +62,42 @@ static const char *nm_v2_air_cache_dir(void) {
             }
         }
         if (!dir || dir.length == 0) return;
-        NSError *mkErr = nil;
-        if (![[NSFileManager defaultManager] createDirectoryAtPath:dir
-                                       withIntermediateDirectories:YES
-                                                        attributes:@{NSFilePosixPermissions: @0700}
-                                                             error:&mkErr]) {
-            return;
-        }
         const char *utf8 = dir.fileSystemRepresentation;
         if (!utf8 || utf8[0] == '\0') return;
         const size_t len = strlen(utf8);
         if (len >= sizeof(sCacheDir)) return;
-        if (access(utf8, W_OK | X_OK) != 0) return;
+
+        BOOL isDir = NO;
+        const BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:dir isDirectory:&isDir];
+        if (isExplicitEnv) {
+            // #228.4: Accept existing read-only precompiled cache dirs (R_OK | X_OK) without
+            // attempting createDirectoryAtPath:; nm_air_compile_cached() serves read-only hits cleanly.
+            if (exists) {
+                if (!isDir || access(utf8, R_OK | X_OK) != 0) return;
+            } else {
+                NSError *mkErr = nil;
+                if (![[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                               withIntermediateDirectories:YES
+                                                                attributes:@{NSFilePosixPermissions: @0700}
+                                                                     error:&mkErr]) {
+                    return;
+                }
+                if (access(utf8, R_OK | X_OK) != 0) return;
+            }
+        } else {
+            if (!exists) {
+                NSError *mkErr = nil;
+                if (![[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                               withIntermediateDirectories:YES
+                                                                attributes:@{NSFilePosixPermissions: @0700}
+                                                                     error:&mkErr]) {
+                    return;
+                }
+            } else if (!isDir) {
+                return;
+            }
+            if (access(utf8, W_OK | X_OK) != 0) return;
+        }
         memcpy(sCacheDir, utf8, len + 1u);
         sCacheEnabled = YES;
     });
@@ -888,14 +913,14 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
 - (MTLStorageMode)storageMode {
     if (_desc && _desc.storageMode == MTLStorageModeMemoryless) return MTLStorageModeMemoryless;
-    return (_layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1))
+    return (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3 || (_desc && _desc.sampleCount > 1))
         ? MTLStorageModePrivate
         : MTLStorageModeShared;
 }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
 - (MTLResourceOptions)resourceOptions {
     if (_desc && _desc.storageMode == MTLStorageModeMemoryless) return MTLResourceStorageModeMemoryless;
-    return (_layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1))
+    return (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3 || (_desc && _desc.sampleCount > 1))
         ? MTLResourceStorageModePrivate
         : MTLResourceStorageModeShared;
 }
@@ -910,7 +935,7 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
             withBytes:(const void *)pixelBytes
           bytesPerRow:(NSUInteger)bytesPerRow {
     (void)level;
-    if (_layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1)) {
+    if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3 || (_desc && _desc.sampleCount > 1)) {
         return;
     }
     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0) {
@@ -954,7 +979,7 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
       fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level {
     (void)level;
-    if (_layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1)) {
+    if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3 || (_desc && _desc.sampleCount > 1)) {
         return;
     }
     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0) {
@@ -2288,13 +2313,13 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
     NMV2Texture *s = (NMV2Texture *)sourceTexture;
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
-    if ((s->_layout == NM_LAYOUT_UBWC_4 || d->_layout == NM_LAYOUT_UBWC_4) &&
+    if ((s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR) &&
         (sourceOrigin.x != 0 || sourceOrigin.y != 0 || destinationOrigin.x != 0 || destinationOrigin.y != 0 ||
          sourceSize.width != s->_desc.width || sourceSize.height != s->_desc.height ||
          sourceSize.width != d->_desc.width || sourceSize.height != d->_desc.height)) {
         @synchronized(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                            @"partial sub-rect copyFromTexture on UBWC 4.0 texture is unsupported");
+                                            @"partial sub-rect copyFromTexture on tiled/UBWC texture is unsupported");
         }
         return;
     }
@@ -3639,14 +3664,28 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     const NSUInteger layers = desc.arrayLength ? desc.arrayLength : 1;
+    const BOOL isDepthStencil =
+        (fmt == NM_FMT_DEPTH32_FLOAT || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+    const BOOL is2dOrMsaa =
+        (desc.textureType == MTLTextureType2D || desc.textureType == MTLTextureType2DMultisample);
+
+    // Phase 3 Layer 3 + #228.2:
+    // - Depth/Stencil NEVER uses NM_LAYOUT_LINEAR on Adreno 740 HW (Mesa fd6_layout.c:158,163;
+    //   tu_cmd_buffer.cc:798): allocate D32F (1x/2x/4x MSAA, width >= 16) as UBWC 4.0 when
+    //   eligible, otherwise ALWAYS allocate Depth/Stencil as NM_LAYOUT_TILED_6_3.
+    // - Color Private 1x 2D textures (width >= 16) use UBWC 4.0 unless NATIVE_METAL_DISABLE_UBWC=1.
     NmA740Ubwc4Layout ubwc{};
-    if (!sDisableUbwc &&
-        sampleCount == 1 &&
-        desc.storageMode == MTLStorageModePrivate &&
-        desc.textureType == MTLTextureType2D &&
+    const BOOL ubwcEligible =
+        !sDisableUbwc &&
+        is2dOrMsaa &&
         mips == 1 && layers == 1 &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
-        nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt, 1, 1, 1, &ubwc) == NM_EMIT_OK) {
+        ((isDepthStencil && fmt == NM_FMT_DEPTH32_FLOAT &&
+          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)) ||
+         (!isDepthStencil && sampleCount == 1 && desc.storageMode == MTLStorageModePrivate));
+    if (ubwcEligible &&
+        nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                     (uint32_t)sampleCount, 1, 1, &ubwc) == NM_EMIT_OK) {
         NmV2ResourceInfo info{};
         if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, ubwc.total_bo_bytes, 4096,
                                              fmt, NM_LAYOUT_UBWC_4,
@@ -3663,6 +3702,31 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
             tex->_layout = NM_LAYOUT_UBWC_4;
             return tex;
         }
+    }
+
+    if (isDepthStencil) {
+        NmA740Tiled63Layout tiled{};
+        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                           (uint32_t)sampleCount, (uint32_t)layers, &tiled) != NM_EMIT_OK) {
+            return nil;
+        }
+        NmV2ResourceInfo info{};
+        if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
+                                             fmt, NM_LAYOUT_TILED_6_3,
+                                             (uint32_t)desc.width, (uint32_t)desc.height,
+                                             tiled.pixel_pitch, 0, &info) != NM_V2_OK) {
+            return nil;
+        }
+        NMV2Texture *tex = [[NMV2Texture alloc] init];
+        tex->_device = (id<MTLDevice>)self;
+        tex->_res = info;
+        tex->_desc = [desc copy];
+        tex->_bytesPerRow = tiled.pixel_pitch;
+        tex->_bytesPerImage = (NSUInteger)tiled.total_bo_bytes;
+        tex->_bufferOffset = 0;
+        tex->_nmPixelFormat = fmt;
+        tex->_layout = NM_LAYOUT_TILED_6_3;
+        return tex;
     }
 
     const NSUInteger bpr = [self requiredLinearTextureBytesPerRowForDescriptor:desc];

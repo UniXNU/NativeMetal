@@ -67,6 +67,7 @@ fn main() {
     let depth = reg
         .register_resource(
             NmResourceDescriptor {
+                layout: ImageLayout::Tiled6_3 as u16,
                 pixel_format: PixelFormat::Depth32Float as u16,
                 width: 512,
                 height: 512,

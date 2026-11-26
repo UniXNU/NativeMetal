@@ -554,6 +554,7 @@ mod tests {
                 align_bytes: 4096,
                 flags: 0,
             },
+            layout: ImageLayout::Tiled6_3 as u16,
             pixel_format: PixelFormat::Depth32Float as u16,
             ..color_desc
         };
@@ -1482,7 +1483,7 @@ mod tests {
         p.blit_copy_texture(res_ubwc, drawable_lin, 512, 512);
         p.present_drawable(drawable_lin);
 
-        // Pass 2: EDR RGBA16F 4x MSAA requests GMEM -> cleanly auto-downgrades to Sysmem A2D resolve
+        // Pass 2: EDR RGBA16F 4x MSAA stays in GMEM via Mesa store_cp_blit (#228.1: zero A2D MSAA clear!)
         p.begin_render_pass_with_desc(
             RenderPassDescriptor {
                 color_attachments: vec![RenderPassAttachment {
@@ -1509,6 +1510,81 @@ mod tests {
 
         let frozen = p.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         assert!(!frozen.batch_bytes.is_empty());
+
+        // Negative (#228.1): Sysmem 4x MSAA with LoadAction::Clear rejected honestly!
+        let mut p_bad_msaa_clr = CommandPlan::new(604, BackendKind::XnuAdreno, 0, flags_all);
+        p_bad_msaa_clr
+            .begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: edr_msaa,
+                        resolve_texture: Some(edr_lin),
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::MultisampleResolve,
+                        clear_value: [0, 0, 0, 0x3F80_0000],
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 128,
+                    render_height: 128,
+                    sample_count: 4,
+                    render_mode: RenderMode::Sysmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            )
+            .unwrap();
+        p_bad_msaa_clr.end_render_pass().unwrap();
+        assert!(p_bad_msaa_clr.freeze_to_batch(&reg, &mut cache, 1).is_err());
+
+        // Negative (#228.2): Active Linear Depth32Float in Sysmem rejected honestly!
+        let bad_lin_depth = reg
+            .register_resource(
+                mk_tex(
+                    606,
+                    ADRENO740_VA_START + 0x3180_0000,
+                    2048 * 512,
+                    512,
+                    512,
+                    2048,
+                    PixelFormat::Depth32Float,
+                    ImageLayout::Linear,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let mut p_bad_ds = CommandPlan::new(605, BackendKind::XnuAdreno, 0, flags_all);
+        p_bad_ds
+            .begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: drawable_lin,
+                        resolve_texture: None,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    }],
+                    depth_stencil_attachment: Some(RenderPassAttachment {
+                        texture: bad_lin_depth,
+                        resolve_texture: None,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::Store,
+                        clear_value: [0x3F80_0000, 0, 0, 0],
+                    }),
+                    render_width: 512,
+                    render_height: 512,
+                    sample_count: 1,
+                    render_mode: RenderMode::Sysmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            )
+            .unwrap();
+        p_bad_ds.end_render_pass().unwrap();
+        assert!(p_bad_ds.freeze_to_batch(&reg, &mut cache, 1).is_err());
 
         // Negative: PresentDrawable directly on UBWC4 texture rejected!
         let mut p_bad_pres = CommandPlan::new(602, BackendKind::XnuAdreno, 0, flags_all);

@@ -226,6 +226,140 @@ pub fn validate_ubwc4_surface(
     Some(ubwc)
 }
 
+/// Bit-exact Rust mirror of `NmA740Tiled63Layout` (`cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`)
+/// and Mesa `85fda3b36405` `fd6_layout.c:78-92` (`fdl6_tile_alignment`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tiled63Layout {
+    pub cpp: u32,
+    pub pitchalign_rel: u32,
+    pub pitch_align_bytes: u32,
+    pub height_align: u32,
+    pub pixel_pitch: u32,
+    pub pixel_height_aligned: u32,
+    pub layer_size: u32,
+    pub total_bo_bytes: u64,
+}
+
+const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
+    if pixel_format == PixelFormat::R8Unorm as u16 {
+        1
+    } else if pixel_format == PixelFormat::R16Unorm as u16
+        || pixel_format == PixelFormat::Rg8Unorm as u16
+    {
+        2
+    } else if pixel_format == PixelFormat::Rg16Unorm as u16
+        || pixel_format == PixelFormat::Rgba8Unorm as u16
+        || pixel_format == PixelFormat::Rgba8UnormSrgb as u16
+        || pixel_format == PixelFormat::Bgra8Unorm as u16
+        || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
+        || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+        || pixel_format == PixelFormat::Depth32Float as u16
+        || pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+    {
+        4
+    } else if pixel_format == PixelFormat::Rgba16Float as u16 {
+        8
+    } else {
+        0
+    }
+}
+
+/// Computes the exact Adreno 740 non-UBWC macrotiled (`TILE6_3`) layout matching
+/// `nm_a740_compute_tiled63_layout` and Mesa `fd6_layout.c:78-92`.
+pub fn compute_tiled63_layout(
+    width: u32,
+    height: u32,
+    pixel_format: u16,
+    sample_count: u32,
+    layers: u32,
+) -> Option<Tiled63Layout> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return None;
+    }
+    let samples = if sample_count == 0 { 1 } else { sample_count };
+    if !matches!(samples, 1 | 2 | 4) {
+        return None;
+    }
+    let nlayers = if layers == 0 { 1 } else { layers };
+    if nlayers > 2048 {
+        return None;
+    }
+    let base_cpp = base_cpp_tiled63(pixel_format);
+    if base_cpp == 0 {
+        return None;
+    }
+    let cpp = base_cpp * samples;
+    let cpp_shift = cpp.trailing_zeros();
+    let (pitchalign_rel, height_align) =
+        if (pixel_format == PixelFormat::Rg8Unorm as u16 && samples == 1) || cpp == 1 {
+            (1u32, 32u32)
+        } else if cpp == 2 {
+            (2u32, 16u32)
+        } else {
+            (cpp_shift, 16u32)
+        };
+    let pitch_align_bytes = 1u32 << (pitchalign_rel + 6);
+    let pitch_64 = align_up_u64(
+        u64::from(width) * u64::from(cpp),
+        u64::from(pitch_align_bytes),
+    );
+    if pitch_64 > 0x3F_FFC0 {
+        return None;
+    }
+    let pixel_pitch = pitch_64 as u32;
+    let pixel_height_aligned = align_up_u32(align_up_u32(height, height_align), 4);
+    let layer_size = align_up_u64(
+        u64::from(pixel_height_aligned) * u64::from(pixel_pitch),
+        ADRENO740_UBWC_BASE_ALIGN,
+    );
+    if layer_size > u64::from(u32::MAX) {
+        return None;
+    }
+    let total_bo_bytes = layer_size.checked_mul(u64::from(nlayers))?;
+    Some(Tiled63Layout {
+        cpp,
+        pitchalign_rel,
+        pitch_align_bytes,
+        height_align,
+        pixel_pitch,
+        pixel_height_aligned,
+        layer_size: layer_size as u32,
+        total_bo_bytes,
+    })
+}
+
+/// Validates an allocated `TILE6_3` surface descriptor (4 KiB base VA, macrotile-aligned pitch,
+/// and sufficient backing BO size).
+pub fn validate_tiled63_surface(
+    desc: &NmResourceDescriptor,
+    sample_count: u32,
+) -> Option<Tiled63Layout> {
+    if desc.gpu_addr.va == 0 || (desc.gpu_addr.va & (ADRENO740_UBWC_BASE_ALIGN - 1)) != 0 {
+        return None;
+    }
+    let mut tiled = compute_tiled63_layout(
+        desc.width,
+        desc.height,
+        desc.pixel_format,
+        sample_count,
+        1,
+    )?;
+    if desc.stride_bytes < tiled.pixel_pitch || (desc.stride_bytes % tiled.pitch_align_bytes) != 0 {
+        return None;
+    }
+    let eff_layer = align_up_u64(
+        u64::from(tiled.pixel_height_aligned) * u64::from(desc.stride_bytes),
+        ADRENO740_UBWC_BASE_ALIGN,
+    );
+    if eff_layer > u64::from(u32::MAX) || desc.gpu_addr.size_bytes < eff_layer {
+        return None;
+    }
+    tiled.pixel_pitch = desc.stride_bytes;
+    tiled.layer_size = eff_layer as u32;
+    tiled.total_bo_bytes = eff_layer;
+    Some(tiled)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderModeDecision {
     Gmem {
@@ -291,6 +425,12 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         }
         return (desc.gpu_addr.va & 63) == 0 && (desc.stride_bytes & 63) == 0;
     }
+    let is_depth = desc.pixel_format == PixelFormat::Depth32Float as u16
+        || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
+    // Contract 7 (#228.2): Linear Depth/Stencil (TILE6_LINEAR) is unsupported by A740 HW.
+    if is_depth && needs_mem_io && desc.layout == ImageLayout::Linear as u16 {
+        return false;
+    }
     // Phase 3 Layer 3: GMEM + UBWC 4.0 combined!
     // Require explicit backend approval, non-external ownership, 4 KiB VA, exact macrotile pitch,
     // and backing size >= flag_plane + macrotile_pixels.
@@ -310,6 +450,19 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         let aligned_h = align_up_u32(render_h, ADRENO740_GMEM_ALIGN_H);
         return u64::from(ubwc.pixel_pitch) >= u64::from(aligned_w).saturating_mul(u64::from(ubwc.cpp))
             && ubwc.pixel_height_aligned >= aligned_h;
+    }
+    if desc.layout == ImageLayout::Tiled6_3 as u16 {
+        if !needs_mem_io && desc.gpu_addr.va == 0 {
+            return (desc.stride_bytes & 63) == 0;
+        }
+        let Some(tiled) = validate_tiled63_surface(desc, eff_samples) else {
+            return false;
+        };
+        let aligned_w = align_up_u32(render_w, ADRENO740_GMEM_ALIGN_W);
+        let aligned_h = align_up_u32(render_h, ADRENO740_GMEM_ALIGN_H);
+        return u64::from(tiled.pixel_pitch)
+            >= u64::from(aligned_w).saturating_mul(u64::from(tiled.cpp))
+            && tiled.pixel_height_aligned >= aligned_h;
     }
     if !needs_mem_io {
         // Transient attachment (DONT_CARE/CLEAR load + DONT_CARE/MULTISAMPLE_RESOLVE) never touches DDR.
@@ -378,14 +531,37 @@ pub fn decide_render_mode_for_pass_with_resolve(
         };
     }
     if let Some(res_desc) = resolve_color0 {
-        if samples <= 1 || !blit_can_resolve(res_desc.pixel_format) {
+        if samples <= 1 {
             return RenderModeDecision::Sysmem {
-                reason: "resolve_requires_a2d_sysmem",
+                reason: "resolve_requires_msaa",
             };
         }
-        if (res_desc.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND) == 0
-            || !attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true)
+        // Formats with blit_can_resolve use fast BLIT_EVENT_STORE resolve; other formats (e.g.
+        // EDR RGBA16_FLOAT, RG8_UNORM) stay in GMEM via Mesa store_cp_blit (TILE6_2 -> 1x, #228.1)
+        // so MSAA CLEAR uses BLIT_EVENT_CLEAR and A2D never writes dst.samples > 1.
+        let resolve_ok = if (res_desc.visibility.capability_flags
+            & visibility_flags::GMEM_APPROVED_BY_BACKEND)
+            == 0
         {
+            false
+        } else if blit_can_resolve(res_desc.pixel_format)
+            || res_desc.layout != ImageLayout::Linear as u16
+        {
+            attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true)
+        } else {
+            let cpp = bytes_per_pixel_gmem(res_desc.pixel_format);
+            cpp > 0
+                && res_desc.width >= render_w
+                && res_desc.height >= render_h
+                && res_desc.gpu_addr.va != 0
+                && (res_desc.gpu_addr.va & 63) == 0
+                && res_desc.stride_bytes != 0
+                && (res_desc.stride_bytes & 63) == 0
+                && u64::from(res_desc.stride_bytes) >= u64::from(render_w).saturating_mul(u64::from(cpp))
+                && res_desc.gpu_addr.size_bytes
+                    >= u64::from(res_desc.stride_bytes).saturating_mul(u64::from(render_h))
+        };
+        if !resolve_ok {
             return RenderModeDecision::Sysmem {
                 reason: "resolve_target_unsafe_for_gmem",
             };

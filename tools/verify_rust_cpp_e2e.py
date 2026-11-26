@@ -292,14 +292,30 @@ def main() -> int:
             "SAMPLES = MSAA_ONE",
             "TYPE = BLIT_EVENT_STORE",
             "TPL1_A2D_SRC_TEXTURE_FLAG_BASE",
+            "TILE6_2",
+            "TPL1_A2D_SRC_TEXTURE_BASE: 0x1000000",
             "FMT6_16_16_16_16_FLOAT",
             "SAMPLES_AVERAGE",
             "CACHE_FLUSH7",
         ):
             if expected not in decoded_l5:
                 raise SystemExit(f"Missing expected Layer 4+5 token '{expected}' in cffdump output:\n{decoded_l5}")
-        bad_l5_swaps = [l.strip() for l in decoded_l5.splitlines() if "TILE6_3" in l and "COLOR_SWAP = WXYZ" in l]
-        assert not bad_l5_swaps, f"#225.1 regression in E2E Layer 4+5 stream: {bad_l5_swaps[:5]}"
+        for stream_name, stream_out in (
+            ("sysmem_3d", decoded_3d),
+            ("gmem_3d", decoded_gmem),
+            ("ubwc4", decoded_ubwc),
+            ("msaa4x_vp16", decoded_l5),
+        ):
+            for line in stream_out.splitlines():
+                assert not ("TILE6_3" in line and "COLOR_SWAP = WXYZ" in line), (
+                    f"#225.1 regression in E2E {stream_name}: {line.strip()}"
+                )
+                assert not ("RB_A2D_DEST_BUFFER_INFO" in line and any(
+                    m in line for m in ("MSAA_TWO", "MSAA_FOUR", "MSAA_EIGHT")
+                )), f"#228.1 regression (A2D MSAA dst) in E2E {stream_name}: {line.strip()}"
+                assert not (
+                    "RB_DEPTH_BUFFER_INFO" in line and "TILE6_LINEAR" in line and "DEPTH6_NONE" not in line
+                ), f"#228.2 regression (Linear D/S) in E2E {stream_name}: {line.strip()}"
 
         print("PASS: End-to-end Rust(metal-plan Compute/Blit + Sysmem 3D + GMEM L2 + UBWC4 L3 + MSAA4x/16VP/Present L4+5) -> C++(pm4-a740 ASan/UBSan) -> Mesa cffdump verified!")
     return 0

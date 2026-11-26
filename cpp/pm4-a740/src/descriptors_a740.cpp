@@ -261,6 +261,8 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
     }
 
     NmA740Ubwc4Layout ubwc{};
+    NmA740Tiled63Layout tiled{};
+    const bool is_tiled63 = (params->layout == NM_LAYOUT_TILED_6_3);
     uint32_t pitchalign_rel = 0u;
     uint64_t pixel_va = params->gpu_va;
     if (is_ubwc) {
@@ -281,10 +283,24 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
         }
         pitchalign_rel = ubwc.pitchalign_rel;
         pixel_va = params->gpu_va + ubwc.pixel_offset;
+    } else if (is_tiled63) {
+        if (params->tex_type == NM_A740_TEX_1D ||
+            params->tex_type == NM_A740_TEX_3D ||
+            params->tex_type == NM_A740_TEX_BUFFER || mips > 1u) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+            params->gpu_va, 0u, 0u /* check_size=0 */,
+            params->width, params->height, params->stride_bytes,
+            params->pixel_format, samples, total_layers, &tiled);
+        if (tst != NM_EMIT_OK) {
+            return tst;
+        }
+        pitchalign_rel = tiled.pitchalign_rel;
     }
 
     const enum a6xx_tile_mode tile =
-        (is_ubwc || params->layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+        (is_ubwc || is_tiled63) ? TILE6_3 : TILE6_LINEAR;
     // Mesa fd6_format_table.c:392-397 (`fd6_pipe2swap`): CCU always uses WZYX when tiled,
     // so TPL1 must also use WZYX on TILE6_3 / UBWC_4 surfaces so R<->B never swaps on silicon (#225.1).
     const enum a3xx_color_swap eff_swap = (tile != TILE6_LINEAR) ? WZYX : swap;
@@ -298,9 +314,11 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
         ~4095ULL;
     const uint32_t array_pitch = is_ubwc
         ? ubwc.pixel_layer_size
-        : (params->array_pitch_bytes
-            ? params->array_pitch_bytes
-            : static_cast<uint32_t>(std::min<uint64_t>(default_array_pitch, 0xFFFFF000ULL)));
+        : (is_tiled63
+            ? (params->array_pitch_bytes ? params->array_pitch_bytes : tiled.layer_size)
+            : (params->array_pitch_bytes
+                ? params->array_pitch_bytes
+                : static_cast<uint32_t>(std::min<uint64_t>(default_array_pitch, 0xFFFFF000ULL))));
 
     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
 

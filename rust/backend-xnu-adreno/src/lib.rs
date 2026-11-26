@@ -766,27 +766,50 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     imp_flags,
                 )
             } else {
-                // Phase 3 Layer 3: Strictly validate owned UBWC 4.0 surfaces BEFORE allocating kernel BO.
+                // Phase 3 Layer 3/5: Strictly validate owned UBWC 4.0 (1x/2x/4x MSAA) and TILE6_3 surfaces
+                // BEFORE allocating kernel BO (#228.2).
                 let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
-                    let Some(u) = metal_plan::compute_ubwc4_layout(
-                        req.width,
-                        req.height,
-                        req.pixel_format,
-                        1,
-                        1,
-                        1,
-                    ) else {
+                    let Some(u) = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
+                        metal_plan::compute_ubwc4_layout(
+                            req.width,
+                            req.height,
+                            req.pixel_format,
+                            s,
+                            1,
+                            1,
+                        )
+                        .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
+                    }) else {
                         return Err(XnuAdrenoError::InvalidArgument(
-                            "ineligible dimensions or format for A740 UBWC 4.0",
+                            "UBWC 4.0 surface dimensions/stride/size do not match A740 macrotile layout",
                         ));
                     };
-                    if req.stride_bytes != u.pixel_pitch || aligned_sz < u.total_bo_bytes {
-                        return Err(XnuAdrenoError::InvalidArgument(
-                            "UBWC 4.0 surface stride_bytes or size_bytes does not match A740 macrotile layout",
-                        ));
-                    }
                     Some(u)
                 } else {
+                    if req.layout == native_metal_schema::ImageLayout::Tiled6_3 as u16
+                        && req.width > 0
+                        && req.height > 0
+                    {
+                        let ok = [1u32, 2u32, 4u32].into_iter().any(|s| {
+                            metal_plan::compute_tiled63_layout(
+                                req.width,
+                                req.height,
+                                req.pixel_format,
+                                s,
+                                1,
+                            )
+                            .is_some_and(|t| {
+                                req.stride_bytes >= t.pixel_pitch
+                                    && (req.stride_bytes % t.pitch_align_bytes) == 0
+                                    && aligned_sz >= t.total_bo_bytes
+                            })
+                        });
+                        if !ok {
+                            return Err(XnuAdrenoError::InvalidArgument(
+                                "TILE6_3 surface stride_bytes or size_bytes does not match A740 macrotile layout",
+                            ));
+                        }
+                    }
                     None
                 };
 
@@ -846,7 +869,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     // Owned GPU-private UBWC 4.0 surface: approved for UBWC, NOT directly scanout-compatible
                     // (GopFramebuffer scanout is linear BGRA8 and requires A2D UBWC_4 -> LINEAR decompress).
                     flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
-                } else {
+                } else if req.layout == native_metal_schema::ImageLayout::Linear as u16 {
                     flags |= visibility_flags::SCANOUT_COMPATIBLE;
                 }
                 if !coherent {

@@ -419,6 +419,11 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             "GRAS_SC_VIEWPORT_SCISSOR[0xf].BR",
             "GRAS_CL_VIEWPORT_ZCLAMP[0xf].MAX",
             "GRAS_SC_SCREEN_SCISSOR[0xf].BR",
+            # #228.3: Viewport 0 sub-viewport [16,8,64,48] vs larger scissor [0,0,128,128]
+            "GRAS_SC_VIEWPORT_SCISSOR[0].TL: { X = 16 | Y = 8 }",
+            "GRAS_SC_VIEWPORT_SCISSOR[0].BR: { X = 79 | Y = 55 }",
+            "GRAS_SC_SCREEN_SCISSOR[0].TL: { X = 0 | Y = 0 }",
+            "GRAS_SC_SCREEN_SCISSOR[0].BR: { X = 127 | Y = 127 }",
             # Pass 1: GMEM 4x -> 1x UBWC 4.0 hardware resolve (BLIT_EVENT_STORE)
             "RB_RESOLVE_GMEM_BUFFER_INFO: { SAMPLES = MSAA_FOUR }",
             "RB_RESOLVE_SYSTEM_BUFFER_INFO",
@@ -426,8 +431,9 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             "FLAGS",
             "SAMPLES = MSAA_ONE",
             "TYPE = BLIT_EVENT_STORE",
-            # Pass 2: EDR RGBA16F 4x -> 1x Sysmem A2D MSAA resolve (SAMPLES_AVERAGE)
-            "RM6_DIRECT_RENDER",
+            # Pass 2: EDR RGBA16F 4x MSAA stays in GMEM via Mesa store_cp_blit (TILE6_2 -> 1x MSAA_ONE, #228.1)
+            "TILE6_2",
+            "TPL1_A2D_SRC_TEXTURE_BASE: 0x1000000",
             "FMT6_16_16_16_16_FLOAT",
             "SAMPLES_AVERAGE",
             "CP_BLIT",
@@ -437,13 +443,25 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
                 raise SystemExit(
                     f"cffdump msaa4x_vp16.rd missing expected A740 Layer 5 token '{token}':\n{out_msaa}"
                 )
-        bad_msaa_swaps = [
-            l.strip()
-            for l in out_msaa.splitlines()
-            if "TILE6_3" in l and "COLOR_SWAP = WXYZ" in l
-        ]
-        if bad_msaa_swaps:
-            raise SystemExit(f"TILE6_3 WXYZ swap bug in msaa4x_vp16.rd:\n{bad_msaa_swaps[:5]}")
+
+        # Global A740 hardware invariants across ALL 6 .rd files (#225.1, #228.1, #228.2):
+        for rd_name, rd_out in [
+            ("full.rd", out_full),
+            ("split.rd", out_split),
+            ("sysmem_3d.rd", out_3d),
+            ("gmem_3d.rd", out_gmem),
+            ("ubwc4.rd", out_ubwc),
+            ("msaa4x_vp16.rd", out_msaa),
+        ]:
+            for line in rd_out.splitlines():
+                if "TILE6_3" in line and "COLOR_SWAP = WXYZ" in line:
+                    raise SystemExit(f"#225.1 regression in {rd_name}: {line.strip()}")
+                if "RB_A2D_DEST_BUFFER_INFO" in line and (
+                    "MSAA_TWO" in line or "MSAA_FOUR" in line or "MSAA_EIGHT" in line
+                ):
+                    raise SystemExit(f"#228.1 regression (A2D MSAA dst) in {rd_name}: {line.strip()}")
+                if "RB_DEPTH_BUFFER_INFO" in line and "TILE6_LINEAR" in line and "DEPTH6_NONE" not in line:
+                    raise SystemExit(f"#228.2 regression (Linear D/S) in {rd_name}: {line.strip()}")
 
         print(
             f"PASS: cffdump packet verification green "

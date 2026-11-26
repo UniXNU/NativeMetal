@@ -2932,9 +2932,10 @@ mod tests {
             NM_V2_OK
         );
         assert_eq!(
-            nm_v2_resource_alloc(
+            nm_v2_resource_alloc_with_layout(
                 dev, ResourceKind::Texture2D as u16, 4096 * 768, 4096,
-                PixelFormat::Depth32Float as u16, 1024, 768, 4096, 0, &mut depth
+                PixelFormat::Depth32Float as u16, ImageLayout::Tiled6_3 as u16,
+                1024, 768, 4096, 0, &mut depth
             ),
             NM_V2_OK
         );
@@ -3278,9 +3279,10 @@ mod tests {
             NM_V2_OK
         );
         assert_eq!(
-            nm_v2_resource_alloc(
+            nm_v2_resource_alloc_with_layout(
                 dev, ResourceKind::Texture2D as u16, 4096 * 256, 4096,
-                PixelFormat::Depth32Float as u16, 256, 256, 4096, 0, &mut msaa_d
+                PixelFormat::Depth32Float as u16, ImageLayout::Tiled6_3 as u16,
+                256, 256, 4096, 0, &mut msaa_d
             ),
             NM_V2_OK
         );

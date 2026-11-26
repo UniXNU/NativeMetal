@@ -122,7 +122,7 @@ fn main() {
                 512,
                 8192,
                 PixelFormat::Depth32Float,
-                ImageLayout::Linear,
+                ImageLayout::Tiled6_3,
                 visibility_flags::GMEM_APPROVED_BY_BACKEND,
             ),
             None,

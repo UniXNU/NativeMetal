@@ -237,6 +237,13 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
         (att.store_action == NM_STORE_ACTION_STORE) ||
         (att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
 
+    // Contract 7 (#228.2): Linear Depth/Stencil (TILE6_LINEAR) is unsupported by Adreno 740 HW
+    // (Mesa fd6_layout.c:158,163; tu_cmd_buffer.cc:798; 1163/1163 TILE6_3 in golden captures).
+    // Reject active DDR depth I/O when layout == NM_LAYOUT_LINEAR.
+    if (!is_color && needs_mem_io && att.layout == NM_LAYOUT_LINEAR) {
+        return false;
+    }
+
     // Phase 3 Layer 3: GMEM + UBWC 4.0 combined!
     // UBWC 4.0 macrotile padding (pitch >= 128..512B, height >= 16..32) naturally exceeds
     // 16x4 CCU_RESOLVE alignment; strictly validate 4 KiB base VA, pixel_pitch, and total BO size.
@@ -257,6 +264,23 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
                ubwc.pixel_height_aligned >= aligned_h;
     }
 
+    if (att.layout == NM_LAYOUT_TILED_6_3) {
+        if (!needs_mem_io && att.va == 0) {
+            return (att.stride_bytes & 0x3Fu) == 0;
+        }
+        NmA740Tiled63Layout tiled{};
+        if (nm_a740_validate_tiled63_surface(
+                att.va, att.size_bytes, 1u /* check_size */,
+                att.width, att.height, att.stride_bytes,
+                att.pixel_format, eff_samples, 1u, &tiled) != NM_EMIT_OK) {
+            return false;
+        }
+        const uint32_t aligned_w = align_up_u32(render_w, NM_A740_GMEM_ALIGN_W);
+        const uint32_t aligned_h = align_up_u32(render_h, NM_A740_GMEM_ALIGN_H);
+        return tiled.pixel_pitch >= static_cast<uint64_t>(aligned_w) * static_cast<uint64_t>(tiled.cpp) &&
+               tiled.pixel_height_aligned >= aligned_h;
+    }
+
     if (!needs_mem_io) {
         // Transient / memoryless attachment (DONT_CARE/CLEAR load + DONT_CARE/MULTISAMPLE_RESOLVE):
         // never touches DDR! Allow va==0 / stride==0, validate 64B alignment if non-zero.
@@ -265,6 +289,14 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
     }
     if (att.va == 0 || (att.va & 0x3FULL) != 0) return false;
     if (att.stride_bytes == 0 || (att.stride_bytes & 0x3Fu) != 0) return false;
+
+    // For GMEM store_cp_blit resolve targets (formats where !blit_can_resolve, e.g. RGBA16F),
+    // CP_BLIT clips cleanly to the exact render area without 16x4 over-fetch padding.
+    if (is_resolve_target && !nm_a740_gmem_blit_can_resolve(att.pixel_format)) {
+        const uint64_t min_row = static_cast<uint64_t>(render_w) * static_cast<uint64_t>(cpp);
+        const uint64_t min_bytes = static_cast<uint64_t>(att.stride_bytes) * static_cast<uint64_t>(render_h);
+        return att.stride_bytes >= min_row && att.size_bytes >= min_bytes;
+    }
 
     // Per Mesa tu_clear_blit.cc:5765, CCU_RESOLVE moves whole 16x4 blocks.
     // For MSAA DDR I/O, linear cpp is multiplied by sample count (fd6_layout.c:116).
@@ -379,6 +411,10 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
     bool srgb = false;
     enum a6xx_format hw_fmt = FMT6_NONE;
     if (is_depth) {
+        // Contract 7 (#228.2): Linear D/S is unsupported on Adreno 740 HW.
+        if (att.layout == NM_LAYOUT_LINEAR) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
         if (att.pixel_format == NM_FMT_DEPTH32_FLOAT ||
             att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
             hw_fmt = FMT6_32_FLOAT;
@@ -398,8 +434,15 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
             att.width, att.height, att.stride_bytes,
             att.pixel_format, eff_sys_samples, 1u, 1u, &ubwc);
         if (ust != NM_EMIT_OK) return ust;
+    } else if (att.layout == NM_LAYOUT_TILED_6_3) {
+        NmA740Tiled63Layout tiled{};
+        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+            att.va, att.size_bytes, 1u /* check_size */,
+            att.width, att.height, att.stride_bytes,
+            att.pixel_format, eff_sys_samples, 1u, &tiled);
+        if (tst != NM_EMIT_OK) return tst;
     }
-    const auto tile_mode = (is_ubwc || att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+    const auto tile_mode = (is_depth || is_ubwc || att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
     // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
     const enum a3xx_color_swap eff_sw = (tile_mode != TILE6_LINEAR) ? WZYX : sw;
     const uint64_t pixel_va = is_ubwc ? (att.va + ubwc.pixel_offset) : att.va;
@@ -457,6 +500,188 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
 
     return emit_event_write7(writer, CCU_RESOLVE);
+}
+
+enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
+    if (srgb) return R2D_UNORM8_SRGB;
+    switch (fmt) {
+        case NM_FMT_RGBA16_FLOAT:
+        case NM_FMT_RGB10A2_UNORM:
+            return R2D_FLOAT16;
+        default:
+            return R2D_UNORM8;
+    }
+}
+
+// Match Mesa 85fda3b36405 tu_clear_blit.cc:5983-6081 (`store_cp_blit`):
+// Resolves MSAA GMEM (TILE6_2 @ NM_ADRENO740_GMEM_BASE + gmem_offset) into a 1x Sysmem target
+// (Linear, TILE6_3, or UBWC 4.0) via A2D CP_BLIT with SAMPLES_AVERAGE = true.
+// Used for formats that BLIT_EVENT_STORE cannot hardware-average (e.g. EDR RGBA16_FLOAT, RG8_UNORM),
+// keeping MSAA CLEAR in GMEM (BLIT_EVENT_CLEAR) so A2D never writes dst.samples > 1 (#228.1).
+// Note: GMEM usable window is already capped at 0x2F4000 (avoiding the top 48 KiB color CCU @ 0x2F4000).
+NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
+                                             const NmRenderPassAttachmentDesc &dst_1x,
+                                             uint32_t gmem_offset,
+                                             uint32_t gmem_sample_count,
+                                             uint32_t gmem_cpp,
+                                             uint32_t bin_w,
+                                             uint32_t render_w,
+                                             uint32_t render_h) {
+    if (gmem_sample_count <= 1u || render_w == 0 || render_h == 0 ||
+        dst_1x.width < render_w || dst_1x.height < render_h) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    enum a3xx_color_swap dst_sw = WZYX;
+    bool dst_srgb = false;
+    const auto dst_hw_fmt = map_gmem_color_format(dst_1x.pixel_format, dst_sw, dst_srgb);
+    if (dst_hw_fmt == FMT6_NONE) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    const auto src_hw_fmt = (dst_hw_fmt == FMT6_10_10_10_2_UNORM_DEST)
+        ? FMT6_10_10_10_2_UNORM
+        : dst_hw_fmt;
+    const auto sp_hw_fmt = (dst_hw_fmt == FMT6_10_10_10_2_UNORM_DEST)
+        ? FMT6_16_16_16_16_FLOAT
+        : dst_hw_fmt;
+    const auto dst_ifmt = map_gmem_a2d_ifmt(dst_1x.pixel_format, dst_srgb);
+
+    const bool dst_ubwc = (dst_1x.layout == NM_LAYOUT_UBWC_4);
+    NmA740Ubwc4Layout ubwc{};
+    if (dst_ubwc) {
+        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
+            dst_1x.va, dst_1x.size_bytes, 1u /* check_size */,
+            dst_1x.width, dst_1x.height, dst_1x.stride_bytes,
+            dst_1x.pixel_format, 1u, 1u, 1u, &ubwc);
+        if (ust != NM_EMIT_OK) return ust;
+    } else if (dst_1x.layout == NM_LAYOUT_TILED_6_3) {
+        NmA740Tiled63Layout tiled{};
+        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+            dst_1x.va, dst_1x.size_bytes, 1u /* check_size */,
+            dst_1x.width, dst_1x.height, dst_1x.stride_bytes,
+            dst_1x.pixel_format, 1u, 1u, &tiled);
+        if (tst != NM_EMIT_OK) return tst;
+    } else if (dst_1x.va == 0 || (dst_1x.va & 0x3Fu) != 0 ||
+               dst_1x.stride_bytes == 0 || (dst_1x.stride_bytes & 0x3Fu) != 0) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+
+    const auto dst_tile = (dst_ubwc || dst_1x.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+    // Mesa fd6_pipe2swap (#225.1): tiled/UBWC uses WZYX; linear preserves format swap.
+    const enum a3xx_color_swap dst_eff_sw = (dst_tile != TILE6_LINEAR) ? WZYX : dst_sw;
+    const uint64_t dst_pixel_va = dst_ubwc ? (dst_1x.va + ubwc.pixel_offset) : dst_1x.va;
+
+    bool dummy_dis = false;
+    const auto gmem_hw_samples = map_gmem_samples(gmem_sample_count, dummy_dis);
+    const uint64_t gmem_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_offset);
+
+    // 1. r2d_coords (full render area; clipped per-tile by GRAS_A2D_SCISSOR + TPL1_A2D_WINDOW_OFFSET).
+    const auto d_tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
+    const auto d_br = GRAS_A2D_DEST_BR(A7XX, .x = render_w - 1u, .y = render_h - 1u);
+    const uint32_t dest_rect[2] = {static_cast<uint32_t>(d_tl.value), static_cast<uint32_t>(d_br.value)};
+    NmEmitStatus st = writer.emit_pkt4(d_tl.reg, dest_rect, 2);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto sx0 = GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = 0);
+    const auto sx1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(render_w - 1u));
+    const auto sy0 = GRAS_A2D_SRC_YMIN(A7XX, .gras_a2d_src_ymin = 0);
+    const auto sy1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(render_h - 1u));
+    const uint32_t src_rect[4] = {
+        static_cast<uint32_t>(sx0.value),
+        static_cast<uint32_t>(sx1.value),
+        static_cast<uint32_t>(sy0.value),
+        static_cast<uint32_t>(sy1.value),
+    };
+    st = writer.emit_pkt4(sx0.reg, src_rect, 4);
+    if (st != NM_EMIT_OK) return st;
+
+    // 2. r2d_setup_common (tu_clear_blit.cc:713-803, scissor=true).
+    st = writer.emit_reg32(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
+        .rotate = ROTATE_0, .solid_color = false, .color_format = dst_hw_fmt,
+        .scissor = true, .mask = 0xFu, .ifmt = dst_ifmt));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
+        A7XX, .rotate = ROTATE_0, .solid_color = false, .color_format = dst_hw_fmt,
+        .scissor = true, .mask = 0xFu, .ifmt = dst_ifmt));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(A7XX, .raw_copy = false, .type = A6XX_TEX_2D));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
+        A7XX,
+        .half_precision = (dst_ifmt == R2D_FLOAT16),
+        .ifmt_type = OUTPUT_IFMT_2D_FLOAT,
+        .color_format = sp_hw_fmt,
+        .srgb = dst_srgb,
+        .mask = 0xFu));
+    if (st != NM_EMIT_OK) return st;
+
+    // 3. 1x Sysmem destination (MSAA_ONE, never MSAA!).
+    const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+        .color_format = dst_hw_fmt, .tile_mode = dst_tile, .color_swap = dst_eff_sw,
+        .flags = dst_ubwc, .srgb = dst_srgb);
+    const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_1x.stride_bytes);
+    const uint32_t dst_regs[4] = {
+        static_cast<uint32_t>(dst_info.value),
+        static_cast<uint32_t>(dst_pixel_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((dst_pixel_va >> 32u) & 0xFFFFFFFFu),
+        static_cast<uint32_t>(dst_pitch.value),
+    };
+    st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t dst_flag_regs[3] = {
+        dst_ubwc ? static_cast<uint32_t>(dst_1x.va & 0xFFFFFFFFu) : 0u,
+        dst_ubwc ? static_cast<uint32_t>((dst_1x.va >> 32u) & 0xFFFFFFFFu) : 0u,
+        dst_ubwc ? ubwc.flag_pitch_reg_val : 0u,
+    };
+    st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
+    if (st != NM_EMIT_OK) return st;
+
+    // 4. MSAA GMEM source (TILE6_2 @ NM_ADRENO740_GMEM_BASE + gmem_offset, pitch = bin_w * gmem_cpp).
+    const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
+        A7XX,
+        .color_format = src_hw_fmt,
+        .tile_mode = TILE6_2,
+        .color_swap = WZYX,
+        .flags = false,
+        .srgb = dst_srgb,
+        .samples = gmem_hw_samples,
+        .samples_average = true,
+        .unk20 = true,
+        .unk22 = true,
+    );
+    const auto src_size = TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = render_w, .height = render_h);
+    const auto src_pitch = TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = bin_w * gmem_cpp);
+    const uint32_t src_regs[5] = {
+        static_cast<uint32_t>(src_info.value),
+        static_cast<uint32_t>(src_size.value),
+        static_cast<uint32_t>(gmem_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((gmem_va >> 32u) & 0xFFFFFFFFu),
+        static_cast<uint32_t>(src_pitch.value),
+    };
+    st = writer.emit_pkt4(src_info.reg, src_regs, 5);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t src_flag_reg = __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A7XX>({}).reg;
+    const uint32_t zero_flags[3] = {0u, 0u, 0u};
+    st = writer.emit_pkt4(src_flag_reg, zero_flags, 3);
+    if (st != NM_EMIT_OK) return st;
+
+    // 5. Sync GMEM writes with TPL1/cache, run CP_BLIT, then clean color CCU to sysmem
+    //    (exact Mesa tu_clear_blit.cc:6064-6080).
+    st = emit_event_write7(writer, CACHE_INVALIDATE7);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+    st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    return emit_event_write7(writer, CCU_CLEAN_COLOR);
 }
 
 } // namespace
@@ -530,7 +755,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_ex(const NmRenderPassBeginPayload *rp,
             (c0.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
              c0.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
         if (wants_resolve) {
-            if (samples <= 1u || !resolve_color0 || !nm_a740_gmem_blit_can_resolve(c0.pixel_format)) {
+            if (samples <= 1u || !resolve_color0) {
                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
             }
             if ((resolve_color0->sample_count != 0u && resolve_color0->sample_count != 1u) ||
@@ -837,15 +1062,25 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         const auto dfmt = map_gmem_depth_format(ds.pixel_format);
         const bool has_stencil = (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
         const bool is_ubwc = (!has_stencil && ds.layout == NM_LAYOUT_UBWC_4 && ds.va != 0);
+        const bool is_tiled63 = (!is_ubwc && !has_stencil && ds.layout == NM_LAYOUT_TILED_6_3 && ds.va != 0);
         NmA740Ubwc4Layout ubwc{};
+        NmA740Tiled63Layout tiled{};
         if (is_ubwc) {
             st = nm_a740_validate_ubwc4_surface(
                 ds.va, ds.size_bytes, 1u /* check_size */,
                 ds.width, ds.height, ds.stride_bytes,
                 ds.pixel_format, samples, 1u, 1u, &ubwc);
             if (st != NM_EMIT_OK) return st;
+        } else if (is_tiled63) {
+            st = nm_a740_validate_tiled63_surface(
+                ds.va, ds.size_bytes, 1u /* check_size */,
+                ds.width, ds.height, ds.stride_bytes,
+                ds.pixel_format, samples, 1u, &tiled);
+            if (st != NM_EMIT_OK) return st;
         }
-        const auto dtile = (is_ubwc || has_stencil || ds.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+        // Mesa tu_cmd_buffer.cc:798 & fd6_layout.c:158,163 (#228.2): active RB_DEPTH_BUFFER_INFO
+        // ALWAYS uses TILE6_3 on Adreno 740 HW (TILE6_LINEAR D/S is unsupported).
+        const auto dtile = TILE6_3;
         const uint64_t pixel_va = is_ubwc ? (ds.va + ubwc.pixel_offset) : ds.va;
         const auto dinfo = RB_DEPTH_BUFFER_INFO(
             A7XX, .depth_format = dfmt, .tilemode = dtile, .losslesscompen = is_ubwc);
@@ -853,7 +1088,9 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         const auto dpitch = A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch = ds.stride_bytes);
         const uint32_t darr = is_ubwc
             ? ubwc.pixel_layer_size
-            : (ds.array_pitch_bytes ? ds.array_pitch_bytes : (ds.stride_bytes * ds.height));
+            : (is_tiled63
+                ? tiled.layer_size
+                : (ds.array_pitch_bytes ? ds.array_pitch_bytes : (ds.stride_bytes * ds.height)));
         const auto dapitch = A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(.rb_depth_buffer_array_pitch = darr);
         const auto dbase = pack_A6XX_RB_DEPTH_BUFFER_BASE({.qword = pixel_va});
         const auto dgmem = A6XX_RB_DEPTH_GMEM_BASE(.dword = plan.depth_gmem_offset);
@@ -1053,9 +1290,12 @@ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
 
     // 2. Store & hardware-resolve eligible attachments:
     //    - DONT_CARE -> zero DDR write
-    //    - MULTISAMPLE_RESOLVE -> zero 4x DDR write; hardware averages MSAA GMEM -> 1x resolve_color0!
-    //    - STORE_AND_MULTISAMPLE_RESOLVE -> stores MSAA c0 (buffer_id 0) + resolves 1x resolve_color0 (buffer_id 1)
+    //    - MULTISAMPLE_RESOLVE -> zero 4x DDR write; hardware averages MSAA GMEM -> 1x resolve_color0:
+    //        * formats with nm_a740_gmem_blit_can_resolve -> fast BLIT_EVENT_STORE resolve
+    //        * formats without (e.g. EDR RGBA16_FLOAT, RG8_UNORM) -> Mesa store_cp_blit (TILE6_2 -> 1x)
+    //    - STORE_AND_MULTISAMPLE_RESOLVE -> stores MSAA c0 (buffer_id 0) + resolves 1x resolve_color0
     bool emitted_store = false;
+    bool needs_cp_blit_resolve = false;
     if (rp.color_count == 1u) {
         const auto &c0 = rp.colors[0];
         uint32_t next_color_buf_id = 0u;
@@ -1072,12 +1312,16 @@ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
             if (!resolve_color0) {
                 return NM_EMIT_ERR_INVALID_ARGUMENT;
             }
-            st = emit_resolve_mem_blit(writer, *resolve_color0, plan.color0_gmem_offset,
-                                       rp.sample_count, 1u /* resolve to MSAA_ONE */,
-                                       next_color_buf_id++, false, BLIT_EVENT_STORE,
-                                       plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
-            if (st != NM_EMIT_OK) return st;
-            emitted_store = true;
+            if (nm_a740_gmem_blit_can_resolve(c0.pixel_format)) {
+                st = emit_resolve_mem_blit(writer, *resolve_color0, plan.color0_gmem_offset,
+                                           rp.sample_count, 1u /* resolve to MSAA_ONE */,
+                                           next_color_buf_id++, false, BLIT_EVENT_STORE,
+                                           plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+                if (st != NM_EMIT_OK) return st;
+                emitted_store = true;
+            } else {
+                needs_cp_blit_resolve = true;
+            }
         }
     }
     if (rp.has_depth_stencil) {
@@ -1092,6 +1336,13 @@ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
     }
     if (emitted_store) {
         st = emit_event_write7(writer, CCU_END_RESOLVE_GROUP);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (needs_cp_blit_resolve) {
+        st = emit_gmem_store_cp_blit_resolve(
+            writer, *resolve_color0, plan.color0_gmem_offset,
+            rp.sample_count ? rp.sample_count : 1u, plan.color0_cpp,
+            plan.bin_w, rp.render_width, rp.render_height);
         if (st != NM_EMIT_OK) return st;
     }
 

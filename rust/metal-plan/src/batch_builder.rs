@@ -1049,6 +1049,15 @@ impl CommandPlan {
                             {
                                 return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                             }
+                            let ds_array_pitch = if rdesc.layout
+                                == native_metal_schema::ImageLayout::Tiled6_3 as u16
+                            {
+                                crate::layout::validate_tiled63_surface(&rdesc, samples)
+                                    .map(|t| t.layer_size)
+                                    .unwrap_or_else(|| rdesc.stride_bytes.saturating_mul(rdesc.height))
+                            } else {
+                                rdesc.stride_bytes.saturating_mul(rdesc.height)
+                            };
                             gmem_checks.push((rdesc, needs_io));
                             pl.depth_stencil = NmRenderPassAttachmentDesc {
                                 va: rdesc.gpu_addr.va,
@@ -1056,7 +1065,7 @@ impl CommandPlan {
                                 width: rdesc.width,
                                 height: rdesc.height,
                                 stride_bytes: rdesc.stride_bytes,
-                                array_pitch_bytes: rdesc.stride_bytes.saturating_mul(rdesc.height),
+                                array_pitch_bytes: ds_array_pitch,
                                 pixel_format: rdesc.pixel_format,
                                 layout: rdesc.layout,
                                 load_action: ds.load_action as u16,
@@ -1069,8 +1078,8 @@ impl CommandPlan {
                         }
                         // Layer 2/5 GMEM policy: when pass requests GMEM, strictly validate backend
                         // approval, 16x4 fast-resolve padding safety, optional MSAA resolve target
-                        // (blit_can_resolve), single-MRT scope, and absence of real self-feedback;
-                        // cleanly auto-downgrade to SYSMEM (+ A2D MSAA resolve) otherwise.
+                        // (BLIT_EVENT_STORE or Mesa store_cp_blit), single-MRT scope, and absence of
+                        // real self-feedback; cleanly auto-downgrade to SYSMEM otherwise.
                         if rp.render_mode == RenderMode::Gmem {
                             let has_feedback =
                                 pass_has_self_feedback.get(&pass_id).copied().unwrap_or(false);
@@ -1095,6 +1104,37 @@ impl CommandPlan {
                                 RenderModeDecision::Gmem { .. } => RenderMode::Gmem as u32,
                                 RenderModeDecision::Sysmem { .. } => RenderMode::Sysmem as u32,
                             };
+                        }
+                        // Contract 7 (#228.1 & #228.2) strict Adreno 740 HW guards:
+                        if pl.render_mode == RenderMode::Sysmem as u32 {
+                            let has_clear = rp
+                                .color_attachments
+                                .iter()
+                                .any(|a| matches!(a.load_action, LoadAction::Clear))
+                                || rp
+                                    .depth_stencil_attachment
+                                    .as_ref()
+                                    .is_some_and(|d| matches!(d.load_action, LoadAction::Clear));
+                            if samples > 1 && has_clear {
+                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                            }
+                            if pl.has_depth_stencil != 0
+                                && (pl.depth_stencil.layout
+                                    == native_metal_schema::ImageLayout::Linear as u16
+                                    || pl.depth_stencil.pixel_format
+                                        != native_metal_schema::PixelFormat::Depth32Float as u16)
+                            {
+                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                            }
+                        } else if pl.has_depth_stencil != 0 {
+                            let ds_io = pl.depth_stencil.load_action == LoadAction::Load as u16
+                                || pl.depth_stencil.store_action == StoreAction::Store as u16;
+                            if ds_io
+                                && pl.depth_stencil.layout
+                                    == native_metal_schema::ImageLayout::Linear as u16
+                            {
+                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                            }
                         }
                         while payload.len() % 8 != 0 {
                             payload.push(0);
