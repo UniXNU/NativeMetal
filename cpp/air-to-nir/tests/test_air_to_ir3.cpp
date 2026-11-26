@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "air_to_nir/air_to_nir_cabi.h"
+#ifdef NM_AIR_HAS_MESA
+#include "compiler/shader_enums.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -731,6 +734,109 @@ int main(int argc, char **argv) {
     }
     if (have_saved_vs) nm_air_shader_free(&saved_vs);
     if (have_saved_fs) nm_air_shader_free(&saved_fs);
+
+#ifdef NM_AIR_HAS_MESA
+    // #268 P1-3 + a6xx.xml:3036-3048 regression: sparse compmask packing in nm_air_link_vs_fs
+    // (vpc_interp_mode INTERP_FLAT=1/INTERP_ZERO=2/INTERP_ONE=3 & vpc_ps_repl_mode PS_REPL_S=1/PS_REPL_T=2).
+    {
+        auto mode2_at = [](const uint32_t arr[8], uint32_t cloc) -> uint32_t {
+            return (arr[cloc / 16u] >> ((cloc % 16u) * 2u)) & 0x3u;
+        };
+
+        NmAirIoSlot vs_outs[5]{};
+        vs_outs[0].slot = VARYING_SLOT_VAR0;     vs_outs[0].regid = 4u;  vs_outs[0].compmask = 0xFu;
+        vs_outs[1].slot = VARYING_SLOT_VAR0 + 1; vs_outs[1].regid = 8u;  vs_outs[1].compmask = 0x1u;
+        vs_outs[2].slot = VARYING_SLOT_VAR0 + 2; vs_outs[2].regid = 12u; vs_outs[2].compmask = 0x1u;
+        vs_outs[3].slot = VARYING_SLOT_VAR0 + 3; vs_outs[3].regid = 16u; vs_outs[3].compmask = 0x1u;
+        vs_outs[4].slot = VARYING_SLOT_LAYER;    vs_outs[4].regid = 20u; vs_outs[4].compmask = 0x1u;
+
+        NmAirReflection syn_vs{};
+        syn_vs.stage = NM_AIR_STAGE_VERTEX;
+        syn_vs.vs_pos_regid = 0u;
+        syn_vs.vs_psize_regid = NM_AIR_INVALID_REGID;
+        syn_vs.vs_layer_regid = 20u;
+        syn_vs.vs_viewport_regid = NM_AIR_INVALID_REGID;
+        syn_vs.outputs = vs_outs;
+        syn_vs.output_count = 5u;
+
+        NmAirIoSlot fs_ins[7]{};
+        // 0: VARYING_SLOT_PNTC .y-only (compmask=0x2) at inloc=2 -> cloc=2 must be PS_REPL_T(2), cloc=3 untouched!
+        fs_ins[0].slot = VARYING_SLOT_PNTC;      fs_ins[0].bary = 1u; fs_ins[0].compmask = 0x2u; fs_ins[0].inloc = 2u;
+        // 1: smooth scalar immediately adjacent at inloc=3
+        fs_ins[1].slot = VARYING_SLOT_VAR0 + 1;  fs_ins[1].bary = 1u; fs_ins[1].compmask = 0x1u; fs_ins[1].inloc = 3u;
+        // 2: VARYING_SLOT_PNTC full .xyzw (compmask=0xF) at inloc=4 -> S(1),T(2) in ps_repl; ZERO(2),ONE(3) in interp
+        fs_ins[2].slot = VARYING_SLOT_PNTC;      fs_ins[2].bary = 1u; fs_ins[2].compmask = 0xFu; fs_ins[2].inloc = 4u;
+        // 3: VARYING_SLOT_LAYER written by VS (reg 20) at inloc=8 -> INTERP_FLAT(1)
+        fs_ins[3].slot = VARYING_SLOT_LAYER;     fs_ins[3].bary = 1u; fs_ins[3].compmask = 0x1u; fs_ins[3].inloc = 8u; fs_ins[3].flat = 1u;
+        // 4: VARYING_SLOT_VIEWPORT NOT written by VS at inloc=9 -> INTERP_ZERO(2)
+        fs_ins[4].slot = VARYING_SLOT_VIEWPORT;  fs_ins[4].bary = 1u; fs_ins[4].compmask = 0x1u; fs_ins[4].inloc = 9u; fs_ins[4].flat = 1u;
+        // 5: Sparse flat compmask=0b1010 (0xA) at inloc=15 (crosses dword boundary 15->16!) -> ONLY cloc 15,16 = INTERP_FLAT(1)
+        fs_ins[5].slot = VARYING_SLOT_VAR0;      fs_ins[5].bary = 1u; fs_ins[5].compmask = 0xAu; fs_ins[5].inloc = 15u; fs_ins[5].flat = 1u;
+        // 6: Smooth scalar immediately after packed 0xA at inloc=17 -> MUST remain INTERP_SMOOTH(0), never overwritten!
+        fs_ins[6].slot = VARYING_SLOT_VAR0 + 2;  fs_ins[6].bary = 1u; fs_ins[6].compmask = 0x1u; fs_ins[6].inloc = 17u;
+
+        NmAirReflection syn_fs{};
+        syn_fs.stage = NM_AIR_STAGE_FRAGMENT;
+        syn_fs.total_in = 19u;
+        syn_fs.fs_primid_loc = 0xFFu;
+        syn_fs.fs_viewid_loc = 0xFFu;
+        syn_fs.inputs = fs_ins;
+        syn_fs.input_count = 7u;
+
+        NmAirVsFsLinkage sl{};
+        const NmAirStatus lst = nm_air_link_vs_fs(&syn_vs, &syn_fs, &sl);
+        const bool ok =
+            lst == NM_AIR_OK &&
+            // PNTC .y-only at inloc=2: PS_REPL_T(2) at cloc=2, cloc=3 clean
+            mode2_at(sl.vpc_ps_repl_mode, 2u) == 2u &&
+            mode2_at(sl.vpc_ps_repl_mode, 3u) == 0u &&
+            mode2_at(sl.vpc_interp_mode, 2u) == 0u &&
+            mode2_at(sl.vpc_interp_mode, 3u) == 0u &&
+            // PNTC .xyzw at inloc=4..7
+            mode2_at(sl.vpc_ps_repl_mode, 4u) == 1u &&
+            mode2_at(sl.vpc_ps_repl_mode, 5u) == 2u &&
+            mode2_at(sl.vpc_ps_repl_mode, 6u) == 0u &&
+            mode2_at(sl.vpc_ps_repl_mode, 7u) == 0u &&
+            mode2_at(sl.vpc_interp_mode, 4u) == 0u &&
+            mode2_at(sl.vpc_interp_mode, 5u) == 0u &&
+            mode2_at(sl.vpc_interp_mode, 6u) == 2u &&
+            mode2_at(sl.vpc_interp_mode, 7u) == 3u &&
+            // LAYER (written by VS) -> INTERP_FLAT(1); VIEWPORT (unwritten by VS) -> INTERP_ZERO(2)
+            mode2_at(sl.vpc_interp_mode, 8u) == 1u &&
+            mode2_at(sl.vpc_interp_mode, 9u) == 2u &&
+            // Sparse flat 0b1010 at inloc=15..16 (crosses dword boundary!), adjacent cloc=17 stays SMOOTH(0)
+            mode2_at(sl.vpc_interp_mode, 15u) == 1u &&
+            mode2_at(sl.vpc_interp_mode, 16u) == 1u &&
+            mode2_at(sl.vpc_interp_mode, 17u) == 0u &&
+            mode2_at(sl.vpc_interp_mode, 18u) == 0u;
+        if (!ok) {
+            std::fprintf(stderr,
+                         "[FAIL] P1-3 sparse compmask / VPC interp+repl linkage failed: st=%d "
+                         "interp[0]=0x%08x interp[1]=0x%08x repl[0]=0x%08x\n",
+                         lst, sl.vpc_interp_mode[0], sl.vpc_interp_mode[1], sl.vpc_ps_repl_mode[0]);
+            ++failures;
+        } else {
+            std::printf("[PASS] P1-3 nm_air_link_vs_fs sparse compmask (0b1010 @15->16, PNTC .y 0x2 @2, "
+                        "PNTC .xyzw @4..7, LAYER=FLAT(1), VIEWPORT=ZERO(2)): interp[0]=0x%08x interp[1]=0x%08x repl[0]=0x%08x\n",
+                        sl.vpc_interp_mode[0], sl.vpc_interp_mode[1], sl.vpc_ps_repl_mode[0]);
+        }
+
+        // Also check when VS omits LAYER (must switch LAYER to INTERP_ZERO=2) and writes VIEWPORT (INTERP_FLAT=1)
+        vs_outs[4].slot = VARYING_SLOT_VIEWPORT;
+        syn_vs.vs_layer_regid = NM_AIR_INVALID_REGID;
+        syn_vs.vs_viewport_regid = 20u;
+        NmAirVsFsLinkage sl2{};
+        if (nm_air_link_vs_fs(&syn_vs, &syn_fs, &sl2) != NM_AIR_OK ||
+            mode2_at(sl2.vpc_interp_mode, 8u) != 2u ||
+            mode2_at(sl2.vpc_interp_mode, 9u) != 1u) {
+            std::fprintf(stderr, "[FAIL] P1-3 LAYER(unwritten)/VIEWPORT(written) interp check failed: "
+                         "layer=%u vp=%u\n", mode2_at(sl2.vpc_interp_mode, 8u), mode2_at(sl2.vpc_interp_mode, 9u));
+            ++failures;
+        } else {
+            std::printf("[PASS] P1-3 LAYER(unwritten)=ZERO(2) VIEWPORT(written)=FLAT(1)\n");
+        }
+    }
+#endif
 
     nm_air_compiler_destroy(compiler);
     std::printf("\nTotal failures: %d\n", failures);

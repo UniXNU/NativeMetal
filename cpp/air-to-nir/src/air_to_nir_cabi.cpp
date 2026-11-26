@@ -515,6 +515,21 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
         }
     }
     if (fs && fs->inputs && fs->input_count > 0) {
+        // Adreno A6XX/A7XX VPC_VARYING_INTERP_MODE / VPC_VARYING_REPLACE_MODE
+        // (a6xx.xml:3036-3048, tu_pipeline.cc:688-787): 2 bits per packed varying scalar component.
+        constexpr uint32_t kInterpFlat = 1u;
+#ifdef NM_AIR_HAS_MESA
+        constexpr uint32_t kInterpZero = 2u;
+        constexpr uint32_t kInterpOne  = 3u;
+        constexpr uint32_t kPsReplS    = 1u;
+        constexpr uint32_t kPsReplT    = 2u;
+#endif
+        auto set_mode2 = [](uint32_t arr[8], uint32_t cloc, uint32_t val2) {
+            if (cloc < 128u) {
+                arr[cloc / 16u] |= ((val2 & 0x3u) << ((cloc % 16u) * 2u));
+            }
+        };
+
         for (uint32_t i = 0; i < fs->input_count; ++i) {
             const NmAirIoSlot &in = fs->inputs[i];
             if (!in.bary || !in.compmask || in.inloc >= fs->total_in) continue;
@@ -529,18 +544,32 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
             }
             add_var(vs_reg, in.compmask, in.inloc, true);
 
-            // Pack VPC_VARYING_INTERP_MODE (2 bits per scalar component: 0=smooth, 2=flat)
-            const uint32_t ncomp = last_bit_u32(in.compmask);
-            const uint32_t imode = in.flat ? 2u : 0u;
-            for (uint32_t j = 0; j < ncomp; ++j) {
-                const uint32_t cloc = in.inloc + j;
-                if (cloc < 128u) {
-                    out_link->vpc_interp_mode[cloc / 16u] |= (imode << ((cloc % 16u) * 2u));
+            // Pack VPC_VARYING_INTERP_MODE / VPC_VARYING_REPLACE_MODE per set bit in compmask
+            // (sparse compmask packs only active components into consecutive VPC locations,
+            // matching Mesa tu6_vpc_varying_mode / tu6_emit_vpc_varying_modes).
+            const uint32_t cm = in.compmask & 0xFu;
 #ifdef NM_AIR_HAS_MESA
-                    if (in.slot == VARYING_SLOT_PNTC && j < 2u) {
-                        out_link->vpc_ps_repl_mode[cloc / 16u] |= ((j + 1u) << ((cloc % 16u) * 2u));
-                    }
+            if (in.slot == VARYING_SLOT_PNTC) {
+                uint32_t cloc = in.inloc;
+                if (cm & 0x1u) set_mode2(out_link->vpc_ps_repl_mode, cloc++, kPsReplS);
+                if (cm & 0x2u) set_mode2(out_link->vpc_ps_repl_mode, cloc++, kPsReplT);
+                if (cm & 0x4u) set_mode2(out_link->vpc_interp_mode,  cloc++, kInterpZero);
+                if (cm & 0x8u) set_mode2(out_link->vpc_interp_mode,  cloc++, kInterpOne);
+            } else if (in.slot == VARYING_SLOT_LAYER || in.slot == VARYING_SLOT_VIEWPORT) {
+                // If VS doesn't statically write LAYER/VIEWPORT, FS must read 0 (INTERP_ZERO).
+                if ((vs_reg & 0xFFu) == NM_AIR_INVALID_REGID && (cm & 0x1u)) {
+                    set_mode2(out_link->vpc_interp_mode, in.inloc, kInterpZero);
+                } else {
+                    set_mode2(out_link->vpc_interp_mode, in.inloc, kInterpFlat);
+                }
+            } else
 #endif
+            if (in.flat) {
+                uint32_t cloc = in.inloc;
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    if (cm & (1u << c)) {
+                        set_mode2(out_link->vpc_interp_mode, cloc++, kInterpFlat);
+                    }
                 }
             }
         }
