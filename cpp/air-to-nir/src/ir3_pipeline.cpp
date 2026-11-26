@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: MIT
+#include "air_to_nir_internal.hpp"
+#include "air_to_nir/mtlb_parser.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace nm::air {
+
+#ifdef NM_AIR_HAS_MESA
+namespace {
+
+std::string nir_to_string(nir_shader *s) {
+    char *buf = nullptr;
+    size_t len = 0;
+    FILE *f = open_memstream(&buf, &len);
+    if (!f) return {};
+    nir_print_shader(s, f);
+    std::fclose(f);
+    std::string out(buf ? buf : "", len);
+    std::free(buf);
+    return out;
+}
+
+uint32_t stage_to_cabi(AirStage st) {
+    switch (st) {
+        case AirStage::Vertex:   return NM_AIR_STAGE_VERTEX;
+        case AirStage::Fragment: return NM_AIR_STAGE_FRAGMENT;
+        case AirStage::Compute:  return NM_AIR_STAGE_COMPUTE;
+        case AirStage::Visible:  return NM_AIR_STAGE_VISIBLE;
+        default:                 return NM_AIR_STAGE_UNKNOWN;
+    }
+}
+
+void run_frontend_nir_passes(nir_shader *nir) {
+    nir_lower_global_vars_to_local(nir);
+    nir_split_var_copies(nir);
+    nir_lower_var_copies(nir);
+    nir_lower_vars_to_ssa(nir);
+    nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+
+    nir_lower_system_values(nir);
+    if (nir->info.stage == MESA_SHADER_COMPUTE) {
+        nir_lower_compute_system_values_options cs_opts{};
+        nir_lower_compute_system_values(nir, &cs_opts);
+    }
+
+    for (int iter = 0; iter < 6; ++iter) {
+        bool progress = false;
+        progress |= nir_opt_copy_prop(nir);
+        progress |= nir_opt_constant_folding(nir);
+        progress |= nir_opt_algebraic(nir);
+        progress |= nir_opt_dce(nir);
+        progress |= nir_opt_cse(nir);
+        progress |= nir_opt_dead_cf(nir);
+        progress |= nir_opt_if(nir, nir_opt_if_optimize_phi_true_false);
+        progress |= nir_opt_loop(nir);
+        progress |= nir_opt_remove_phis(nir);
+        progress |= nir_opt_undef(nir);
+        if (!progress) break;
+    }
+
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+
+} // namespace
+#endif
+
+LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+                                        uint32_t chip_id,
+                                        const AirModule &mod,
+                                        const AirEntryPointMeta &entry,
+                                        const LoweringOptions &opts) {
+    LoweringResult res;
+#ifndef NM_AIR_HAS_MESA
+    (void)mesa_ir3_compiler;
+    (void)chip_id;
+    (void)mod;
+    (void)entry;
+    (void)opts;
+    res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    res.error_detail = "air-to-nir compiled without NM_AIR_HAS_MESA backend";
+    return res;
+#else
+    auto *compiler = static_cast<struct ir3_compiler *>(mesa_ir3_compiler);
+    if (!compiler) {
+        res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+        res.error_detail = "null Mesa ir3_compiler handle";
+        return res;
+    }
+
+    NirBuildOutput built = lower_air_to_nir(compiler, mod, entry, opts);
+    if (built.status != NM_AIR_OK || !built.nir) {
+        res.status = built.status != NM_AIR_OK ? built.status : NM_AIR_ERR_NIR_LOWERING_FAILED;
+        res.error_detail = built.error_detail;
+        if (built.nir) ralloc_free(built.nir);
+        return res;
+    }
+
+    nir_shader *nir = built.nir;
+    res.meta = std::move(built.meta);
+
+#ifndef NDEBUG
+    nir_validate_shader(nir, "air-to-nir raw");
+#endif
+    run_frontend_nir_passes(nir);
+#ifndef NDEBUG
+    nir_validate_shader(nir, "air-to-nir post-frontend");
+#endif
+
+    struct ir3_shader_nir_options ir3_nir_opts{};
+    ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
+
+    const bool nir_uses_fp16 = (nir->info.bit_sizes_float & 16u) != 0;
+
+    if (opts.capture_nir) {
+        res.nir_text = nir_to_string(nir);
+    }
+
+    struct ir3_shader_options sh_opts{};
+    sh_opts.api_wavesize = IR3_SINGLE_OR_DOUBLE;
+    sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+
+    // ir3_shader_from_nir takes ownership of `nir`!
+    struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
+    if (!shader) {
+        ralloc_free(nir);
+        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.error_detail = "ir3_shader_from_nir returned null";
+        return res;
+    }
+
+    struct ir3_shader_key key{};
+    struct ir3_shader_variant *v =
+        ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
+    if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
+        ir3_shader_destroy(shader);
+        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
+        return res;
+    }
+
+    res.ir3_bytes.resize(v->info.size);
+    std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
+
+    if (opts.capture_disasm && v->disasm_info.disasm) {
+        res.disasm_text = v->disasm_info.disasm;
+    }
+
+    NmAirReflection &refl = res.reflection;
+    std::memset(&refl, 0, sizeof(refl));
+    refl.chip_id = chip_id;
+    refl.stage = stage_to_cabi(entry.stage);
+    refl.sizedwords = v->info.sizedwords;
+    refl.binary_bytes = v->info.size;
+    refl.constlen_vec4s = v->constlen;
+    refl.instrlen_blocks = v->instrlen;
+    refl.max_full_reg = v->info.max_reg;
+    refl.max_half_reg = v->info.max_half_reg;
+    refl.full_reg_footprint = (v->info.max_reg >= 0) ? static_cast<uint32_t>(v->info.max_reg + 1) : 0u;
+    refl.half_reg_footprint = (v->info.max_half_reg >= 0) ? static_cast<uint32_t>(v->info.max_half_reg + 1) : 0u;
+    refl.branchstack = ir3_shader_branchstack_hw(v);
+    refl.shared_size_bytes = v->shared_size;
+    refl.pvtmem_size_bytes = v->pvtmem_size;
+    refl.subgroup_size = v->info.subgroup_size;
+    refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
+    refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
+    refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];
+
+    refl.total_in = v->total_in;
+    refl.sysval_in = v->sysval_in;
+    refl.varying_in = v->varying_in;
+    refl.attr_in = v->attr_in;
+    refl.num_uavs = v->num_uavs;
+    refl.num_samp = (v->num_samp > 0) ? static_cast<uint32_t>(v->num_samp) : 0u;
+    refl.fb_fetch_mask = res.meta.fb_fetch_mask;
+
+    const bool has_kill = v->has_kill || res.meta.uses_discard;
+    if (v->info.max_half_reg >= 0 || nir_uses_fp16) refl.flags |= NM_AIR_REFL_USES_FP16;
+    if (res.meta.uses_bindless)    refl.flags |= NM_AIR_REFL_USES_BINDLESS;
+    if (v->info.double_threadsize) refl.flags |= NM_AIR_REFL_DOUBLE_THREADSIZE;
+    if (v->writes_pos)             refl.flags |= NM_AIR_REFL_WRITES_POSITION;
+    if (has_kill)                  refl.flags |= (NM_AIR_REFL_USES_DISCARD | NM_AIR_REFL_HAS_KILL);
+    if (v->early_preamble)         refl.flags |= NM_AIR_REFL_EARLY_PREAMBLE;
+    if (res.meta.uses_subgroups)   refl.flags |= NM_AIR_REFL_USES_SUBGROUPS;
+    if (v->shared_size > 0 || res.meta.uses_shared_mem) refl.flags |= NM_AIR_REFL_USES_SHARED_MEM;
+    if (v->mergedregs)             refl.flags |= NM_AIR_REFL_MERGED_REGS;
+    if (v->need_pixlod)            refl.flags |= NM_AIR_REFL_NEED_PIXLOD;
+    if (v->need_full_quad)         refl.flags |= NM_AIR_REFL_NEED_FULL_QUAD;
+    if (v->no_earlyz)              refl.flags |= NM_AIR_REFL_NO_EARLYZ;
+    if (v->sample_shading)         refl.flags |= NM_AIR_REFL_SAMPLE_SHADING;
+    if (v->dual_src_blend)         refl.flags |= NM_AIR_REFL_DUAL_SRC_BLEND;
+    if (v->writes_smask)           refl.flags |= NM_AIR_REFL_WRITES_SMASK;
+    if (v->writes_psize)           refl.flags |= NM_AIR_REFL_WRITES_PSIZE;
+    if (v->pvtmem_per_wave)        refl.flags |= NM_AIR_REFL_PVTMEM_PER_WAVE;
+    if (v->frag_face)              refl.flags |= NM_AIR_REFL_FRAG_FACE;
+    if (entry.stage == AirStage::Compute && v->cs.force_linear_dispatch) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
+    if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
+
+    sha256_bytes(res.ir3_bytes.data(), res.ir3_bytes.size(), refl.binary_sha256);
+
+    // Initialize all hardware regids/locs to unused sentinels (0xFC for regids, 0xFF for VPC locs).
+    constexpr uint32_t kInvalidReg = NM_AIR_INVALID_REGID;
+    constexpr uint32_t kInvalidLoc = 0xFFu;
+    refl.consts_ubo_idx = -1;
+    refl.constant_data_offset = v->info.constant_data_offset;
+    refl.constant_data_size = v->constant_data_size;
+
+    refl.cs_local_id_regid = kInvalidReg;
+    refl.cs_wgid_constid = kInvalidReg;
+    refl.cs_wgsize_constid = kInvalidReg;
+    refl.cs_num_workgroups_constid = kInvalidReg;
+
+    refl.vs_vertex_id_regid = kInvalidReg;
+    refl.vs_instance_id_regid = kInvalidReg;
+    refl.vs_pos_regid = kInvalidReg;
+    refl.vs_psize_regid = kInvalidReg;
+    refl.vs_layer_regid = kInvalidReg;
+    refl.vs_viewport_regid = kInvalidReg;
+
+    refl.fs_face_regid = kInvalidReg;
+    refl.fs_sample_id_regid = kInvalidReg;
+    refl.fs_sample_mask_in_regid = kInvalidReg;
+    refl.fs_coord_xy_regid = kInvalidReg;
+    refl.fs_coord_zw_regid = kInvalidReg;
+    for (int i = 0; i < 7; ++i) refl.fs_ij_regid[i] = kInvalidReg;
+    refl.fs_depth_regid = kInvalidReg;
+    refl.fs_smask_out_regid = kInvalidReg;
+    refl.fs_stencilref_regid = kInvalidReg;
+    for (int i = 0; i < 8; ++i) refl.fs_mrt_regid[i] = kInvalidReg;
+    refl.fs_primid_loc = kInvalidLoc;
+    refl.fs_viewid_loc = kInvalidLoc;
+
+    const struct ir3_const_state *cs = ir3_const_state(v);
+    if (cs) {
+        refl.consts_ubo_idx = cs->consts_ubo.idx;
+    }
+
+    if (entry.stage == AirStage::Compute) {
+        // On A740, ir3 allocates SYSTEM_VALUE_WORKGROUP_ID in shared reg r48.x (0xC0), NOT driver params!
+        refl.cs_local_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
+        refl.cs_wgid_constid = ir3_find_sysval_regid(v, SYSTEM_VALUE_WORKGROUP_ID);
+        if (cs && cs->num_driver_params > 0) {
+            const uint32_t dp_base = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4 * 4u;
+            if (!VALIDREG(refl.cs_wgid_constid)) {
+                refl.cs_wgid_constid = dp_base + IR3_DP_CS(workgroup_id_x);
+            }
+            refl.cs_wgsize_constid = dp_base + IR3_DP_CS(local_group_size_x);
+            refl.cs_num_workgroups_constid = dp_base + IR3_DP_CS(num_work_groups_x);
+        }
+    } else if (entry.stage == AirStage::Vertex) {
+        refl.vs_vertex_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_VERTEX_ID);
+        refl.vs_instance_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_INSTANCE_ID);
+        refl.vs_pos_regid = ir3_find_output_regid(v, VARYING_SLOT_POS);
+        refl.vs_psize_regid = ir3_find_output_regid(v, VARYING_SLOT_PSIZ);
+        refl.vs_layer_regid = ir3_find_output_regid(v, VARYING_SLOT_LAYER);
+        refl.vs_viewport_regid = ir3_find_output_regid(v, VARYING_SLOT_VIEWPORT);
+    } else if (entry.stage == AirStage::Fragment) {
+        refl.fs_fragcoord_compmask = v->fragcoord_compmask;
+        refl.fs_face_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_FRONT_FACE);
+        refl.fs_sample_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_SAMPLE_ID);
+        refl.fs_sample_mask_in_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_SAMPLE_MASK_IN);
+        refl.fs_coord_xy_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_FRAG_COORD);
+        refl.fs_coord_zw_regid = VALIDREG(refl.fs_coord_xy_regid) ? (refl.fs_coord_xy_regid + 2u) : kInvalidReg;
+        const uint32_t shading_rate_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_FRAG_SHADING_RATE);
+        for (unsigned i = 0; i < 7u; ++i) {
+            refl.fs_ij_regid[i] = ir3_find_sysval_regid(v, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL + i);
+        }
+        // Exact A7XX SP_PS_CNTL_1.SYSVAL_REGS_COUNT formula (tu_shader.cc:2395-2414):
+        uint32_t sysval_regs = 0;
+        for (unsigned i = 0; i < 7u; ++i) {
+            if (VALIDREG(refl.fs_ij_regid[i])) {
+                sysval_regs += (i == static_cast<unsigned>(IJ_PERSP_CENTER_RHW)) ? 1u : 2u;
+            }
+        }
+        for (uint32_t sv : {refl.fs_face_regid, refl.fs_sample_id_regid,
+                            refl.fs_sample_mask_in_regid, shading_rate_regid}) {
+            if (VALIDREG(sv)) sysval_regs += 1u;
+        }
+        for (uint32_t sv : {refl.fs_coord_xy_regid, refl.fs_coord_zw_regid}) {
+            if (VALIDREG(sv)) sysval_regs += 2u;
+        }
+        refl.fs_sysval_regs_count = sysval_regs;
+
+        refl.fs_depth_regid = ir3_find_output_regid(v, FRAG_RESULT_DEPTH);
+        refl.fs_smask_out_regid = ir3_find_output_regid(v, FRAG_RESULT_SAMPLE_MASK);
+        refl.fs_stencilref_regid = ir3_find_output_regid(v, FRAG_RESULT_STENCIL);
+        if (VALIDREG(refl.fs_depth_regid)) refl.flags |= NM_AIR_REFL_WRITES_DEPTH;
+
+        for (unsigned i = 0; i < 8u; ++i) {
+            int oidx = ir3_find_output(v, static_cast<gl_varying_slot>(FRAG_RESULT_DATA0 + i));
+            if (oidx >= 0) {
+                const struct ir3_shader_output &fo = v->outputs[oidx];
+                refl.fs_mrt_regid[i] = ir3_get_output_regid(&fo);
+                if (VALIDREG(fo.regid) || fo.aliased_components) {
+                    refl.fs_mrt_written_mask |= (1u << i);
+                    if (fo.half) refl.fs_mrt_half_mask |= (1u << i);
+                }
+            }
+        }
+
+        // Exact VPC varying LM transfer mask (tu_shader.cc:2487-2505)
+        for (int i = ir3_next_varying(v, -1); i < static_cast<int>(v->inputs_count);
+             i = ir3_next_varying(v, i)) {
+            if (v->inputs[i].inloc >= v->total_in) continue;
+            const unsigned loc = v->inputs[i].inloc;
+            const unsigned ncomp = static_cast<unsigned>(util_last_bit(v->inputs[i].compmask));
+            for (unsigned j = 0; j < ncomp; ++j) {
+                const unsigned comploc = loc + j;
+                if (comploc < 128u) refl.fs_varmask[comploc / 32u] |= (1u << (comploc % 32u));
+            }
+        }
+        refl.fs_primid_loc = ir3_find_input_loc(v, VARYING_SLOT_PRIMITIVE_ID);
+        refl.fs_viewid_loc = ir3_find_input_loc(v, VARYING_SLOT_VIEW_INDEX);
+
+        // FS initial texture prefetch state (SP_PS_INITIAL_TEX_LOAD_{CNTL,CMD} + INDEX_CMD)
+        refl.num_sampler_prefetch = std::min<uint32_t>(v->num_sampler_prefetch, NM_AIR_MAX_SAMPLER_PREFETCH);
+        refl.prefetch_bary_type = static_cast<uint32_t>(v->prefetch_bary_type);
+        refl.prefetch_end_of_quad = v->prefetch_end_of_quad ? 1u : 0u;
+        for (uint32_t i = 0; i < refl.num_sampler_prefetch; ++i) {
+            const struct ir3_sampler_prefetch &sp = v->sampler_prefetch[i];
+            NmAirSamplerPrefetch &dst = refl.sampler_prefetch[i];
+            dst.src = sp.src;
+            dst.bindless = sp.bindless ? 1u : 0u;
+            dst.samp_id = sp.samp_id;
+            dst.tex_id = sp.tex_id;
+            dst.samp_bindless_id = sp.samp_bindless_id;
+            dst.tex_bindless_id = sp.tex_bindless_id;
+            dst.dst = sp.dst;
+            dst.wrmask = sp.wrmask;
+            dst.half_precision = sp.half_precision;
+            dst.tex_opc = (sp.tex_opc == OPC_SAM) ? 0u : static_cast<uint8_t>(sp.tex_opc);
+        }
+    }
+
+    // Export IR3 hardware input/output registers merged with our AIR metadata.
+    res.meta.inputs.clear();
+    for (unsigned i = 0; i < v->inputs_count; ++i) {
+        NmAirIoSlot slot{};
+        slot.slot = v->inputs[i].slot;
+        slot.regid = v->inputs[i].regid;
+        slot.inloc = v->inputs[i].inloc;
+        slot.compmask = v->inputs[i].compmask;
+        slot.half = v->inputs[i].half ? 1u : 0u;
+        slot.sysval = v->inputs[i].sysval ? 1u : 0u;
+        slot.bary = v->inputs[i].bary ? 1u : 0u;
+        slot.flat = v->inputs[i].flat ? 1u : 0u;
+        slot.interp_mode = v->inputs[i].flat ? 1u : 0u;
+        if (!slot.sysval) {
+            if (entry.stage == AirStage::Vertex && slot.slot >= VERT_ATTRIB_GENERIC0)
+                slot.location = slot.slot - VERT_ATTRIB_GENERIC0;
+            else if (entry.stage == AirStage::Fragment && slot.slot >= VARYING_SLOT_VAR0)
+                slot.location = slot.slot - VARYING_SLOT_VAR0;
+        }
+        res.meta.inputs.push_back(slot);
+    }
+
+    res.meta.outputs.clear();
+    for (unsigned i = 0; i < v->outputs_count; ++i) {
+        NmAirIoSlot slot{};
+        slot.slot = v->outputs[i].slot;
+        slot.regid = v->outputs[i].regid;
+        slot.half = v->outputs[i].half ? 1u : 0u;
+        slot.aliased_components = v->outputs[i].aliased_components;
+        if (auto mit = res.meta.output_compmask_by_slot.find(slot.slot);
+            mit != res.meta.output_compmask_by_slot.end() && mit->second != 0) {
+            slot.compmask = mit->second;
+        } else if (slot.slot == VARYING_SLOT_PSIZ || slot.slot == VARYING_SLOT_LAYER ||
+                   slot.slot == VARYING_SLOT_VIEWPORT || slot.slot == FRAG_RESULT_DEPTH ||
+                   slot.slot == FRAG_RESULT_SAMPLE_MASK || slot.slot == FRAG_RESULT_STENCIL) {
+            slot.compmask = 0x1u;
+        } else {
+            slot.compmask = 0xFu;
+        }
+        if (entry.stage == AirStage::Fragment && slot.slot >= FRAG_RESULT_DATA0)
+            slot.location = slot.slot - FRAG_RESULT_DATA0;
+        else if (entry.stage == AirStage::Vertex && slot.slot >= VARYING_SLOT_VAR0)
+            slot.location = slot.slot - VARYING_SLOT_VAR0;
+        res.meta.outputs.push_back(slot);
+    }
+
+    if (cs) {
+        for (unsigned i = 0; i < cs->ubo_state.num_enabled; ++i) {
+            const struct ir3_ubo_range &r = cs->ubo_state.range[i];
+            NmAirUboRange ur{};
+            ur.binding = r.ubo.block;
+            ur.desc_set = r.ubo.bindless_base;
+            ur.bindless = r.ubo.bindless ? 1u : 0u;
+            ur.start_bytes = r.start;
+            ur.end_bytes = r.end;
+            ur.dst_offset_bytes = r.offset;
+            res.ubo_ranges.push_back(ur);
+        }
+        refl.imm_const_offset_vec4 = cs->allocs.max_const_offset_vec4;
+    }
+
+    // Exact Turnip tu_xs_get_immediates_packet_size_dwords() formula (tu_shader.cc:1836-1850):
+    // On A740 (load_shader_consts_via_preamble=true), immediates are loaded in shader preamble via stc.
+    if (cs && v->imm_state.values && v->imm_state.count > 0 &&
+        !compiler->info->props.load_shader_consts_via_preamble) {
+        const uint32_t base = cs->allocs.max_const_offset_vec4;
+        const int32_t raw_vec4s = static_cast<int32_t>((v->imm_state.count + 3u) / 4u);
+        const int32_t clamped_vec4s = std::max<int32_t>(
+            std::min<int32_t>(raw_vec4s + static_cast<int32_t>(base), static_cast<int32_t>(v->constlen)) -
+                static_cast<int32_t>(base),
+            0);
+        const uint32_t imm_dwords = static_cast<uint32_t>(clamped_vec4s) * 4u;
+        if (imm_dwords > 0) {
+            res.imm_words.assign(imm_dwords, 0u);
+            const uint32_t copy_n = std::min<uint32_t>(imm_dwords, v->imm_state.count);
+            std::memcpy(res.imm_words.data(), v->imm_state.values, copy_n * sizeof(uint32_t));
+        }
+    }
+
+    ir3_shader_destroy(shader);
+    res.status = NM_AIR_OK;
+    return res;
+#endif
+}
+
+} // namespace nm::air

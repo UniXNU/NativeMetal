@@ -1,0 +1,407 @@
+/* SPDX-License-Identifier: MIT */
+/* Zero-m2v Apple AIR -> Mesa NIR -> Adreno 740 IR3 Compiler C ABI.
+ * Zero libLLVM, zero metal2vulkan, zero Vulkan/Turnip runtime linkage.
+ * Safe for inclusion from C11, C++20, ObjC++, and Rust bindgen/FFI. */
+#ifndef NATIVE_METAL_AIR_TO_NIR_CABI_H
+#define NATIVE_METAL_AIR_TO_NIR_CABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
+#define NM_AIR_CABI_VERSION         UINT32_C(2)
+#define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
+#define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
+
+typedef struct NmAirCompiler NmAirCompiler;
+
+typedef enum NmAirShaderStage {
+    NM_AIR_STAGE_VERTEX   = 0,
+    NM_AIR_STAGE_FRAGMENT = 1,
+    NM_AIR_STAGE_COMPUTE  = 2,
+    NM_AIR_STAGE_VISIBLE  = 4,
+    NM_AIR_STAGE_UNKNOWN  = 255,
+} NmAirShaderStage;
+
+typedef enum NmAirStatus {
+    NM_AIR_OK                           = 0,
+    NM_AIR_ERR_INVALID_ARGUMENT         = -1,
+    NM_AIR_ERR_UNSUPPORTED_CHIP         = -2,
+    NM_AIR_ERR_INVALID_MTLB             = -3,
+    NM_AIR_ERR_FUNCTION_NOT_FOUND       = -4,
+    NM_AIR_ERR_INVALID_BITCODE          = -5,
+    NM_AIR_ERR_UNSUPPORTED_STAGE        = -6,
+    NM_AIR_ERR_UNSUPPORTED_OPCODE       = -7,
+    NM_AIR_ERR_UNSUPPORTED_INTRINSIC    = -8,
+    NM_AIR_ERR_MISSING_LINKED_FUNCTION  = -9,
+    NM_AIR_ERR_MISSING_REQUIRED_FC      = -10,
+    NM_AIR_ERR_NIR_LOWERING_FAILED      = -11,
+    NM_AIR_ERR_NIR_VALIDATION_FAILED    = -12,
+    NM_AIR_ERR_IR3_COMPILE_FAILED       = -13,
+    NM_AIR_ERR_BACKEND_UNAVAILABLE      = -14,
+    NM_AIR_ERR_OUT_OF_MEMORY            = -15,
+} NmAirStatus;
+
+enum NmAirCompileFlags {
+    NM_AIR_FLAG_ALLOW_FP16      = 1u << 0, /* Preserve native 16-bit half ALU (mad.f16) */
+    NM_AIR_FLAG_BINDLESS        = 1u << 1, /* Emit A740 bindless_resource_ir3 descriptors */
+    NM_AIR_FLAG_CAPTURE_DISASM  = 1u << 2, /* Capture IR3 disassembly string */
+    NM_AIR_FLAG_CAPTURE_NIR     = 1u << 3, /* Capture lowered NIR text */
+    NM_AIR_FLAG_VERIFY_MTLB_SHA = 1u << 4, /* Verify MTLB per-module SHA-256 hash */
+    NM_AIR_FLAG_FS_DESC_SET_1   = 1u << 5, /* Emit Fragment bindless resources in desc_set=1 (SP_BINDLESS_BASE[1]) for VS/FS isolation */
+};
+
+enum NmAirReflectionFlags {
+    NM_AIR_REFL_USES_FP16         = 1u << 0,
+    NM_AIR_REFL_USES_BINDLESS     = 1u << 1,
+    NM_AIR_REFL_DOUBLE_THREADSIZE = 1u << 2,
+    NM_AIR_REFL_WRITES_POSITION   = 1u << 3,
+    NM_AIR_REFL_USES_DISCARD      = 1u << 4,
+    NM_AIR_REFL_EARLY_PREAMBLE    = 1u << 5,
+    NM_AIR_REFL_USES_SUBGROUPS    = 1u << 6,
+    NM_AIR_REFL_USES_SHARED_MEM   = 1u << 7,
+    NM_AIR_REFL_MERGED_REGS       = 1u << 8,  /* SP_*_CNTL_0.MERGEDREGS */
+    NM_AIR_REFL_NEED_PIXLOD       = 1u << 9,  /* SP_PS_CNTL_0.PIXLODENABLE */
+    NM_AIR_REFL_NEED_FULL_QUAD    = 1u << 10, /* SP_PS_CNTL_0.LODPIXMASK */
+    NM_AIR_REFL_NO_EARLYZ         = 1u << 11, /* Prevents early-Z */
+    NM_AIR_REFL_HAS_KILL          = 1u << 12, /* Shader executes kill/discard */
+    NM_AIR_REFL_SAMPLE_SHADING    = 1u << 13, /* RB_PS_SAMPLEFREQ_CNTL */
+    NM_AIR_REFL_DUAL_SRC_BLEND    = 1u << 14, /* SP_PS_OUTPUT_CNTL.DUAL_COLOR_IN_ENABLE */
+    NM_AIR_REFL_WRITES_DEPTH      = 1u << 15, /* Writes FRAG_RESULT_DEPTH */
+    NM_AIR_REFL_WRITES_SMASK      = 1u << 16, /* Writes FRAG_RESULT_SAMPLE_MASK */
+    NM_AIR_REFL_WRITES_PSIZE      = 1u << 17, /* Writes VARYING_SLOT_PSIZ */
+    NM_AIR_REFL_PVTMEM_PER_WAVE   = 1u << 18, /* SP_*_PVT_MEM_SIZE.PERWAVEMEMLAYOUT */
+    NM_AIR_REFL_FRAG_FACE         = 1u << 19, /* GRAS_CL_INTERP_CNTL / RB_PS_INPUT_CNTL.FACENESS */
+    NM_AIR_REFL_CS_FORCE_LINEAR   = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
+    NM_AIR_REFL_CS_ROUND_ROBIN    = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
+};
+
+typedef enum NmAirBindingKind {
+    NM_AIR_BIND_BUFFER_DEVICE      = 1,
+    NM_AIR_BIND_BUFFER_CONSTANT    = 2,
+    NM_AIR_BIND_BUFFER_THREADGROUP = 3,
+    NM_AIR_BIND_TEXTURE            = 4,
+    NM_AIR_BIND_SAMPLER            = 5,
+    NM_AIR_BIND_INLINE_SAMPLER     = 6,
+    NM_AIR_BIND_FRAMEBUFFER_FETCH  = 7,
+    NM_AIR_BIND_ARGUMENT_BUFFER    = 8, /* Metal [[buffer(B)]] argument buffer (POD UBO at slot B; resource fields at 256+B*32+id) */
+    NM_AIR_BIND_VISIBLE_FN_TABLE   = 9, /* Metal visible_function_table at [[buffer(N)]] */
+} NmAirBindingKind;
+
+typedef enum NmAirAccessFlags {
+    NM_AIR_ACCESS_READ  = 1u << 0,
+    NM_AIR_ACCESS_WRITE = 1u << 1,
+} NmAirAccessFlags;
+
+typedef enum NmAirFuncConstType {
+    NM_AIR_FC_BOOL   = 1,
+    NM_AIR_FC_INT8   = 2,
+    NM_AIR_FC_UINT8  = 3,
+    NM_AIR_FC_INT16  = 4,
+    NM_AIR_FC_UINT16 = 5,
+    NM_AIR_FC_INT32  = 6,
+    NM_AIR_FC_UINT32 = 7,
+    NM_AIR_FC_FLOAT  = 8,
+    NM_AIR_FC_HALF   = 9,
+} NmAirFuncConstType;
+
+typedef struct NmAirFuncConstValue {
+    uint32_t index;
+    uint32_t type;    /* NmAirFuncConstType */
+    uint32_t size;    /* bytes (1, 2, 4, or up to 16 for vector) */
+    uint8_t  data[16];
+} NmAirFuncConstValue;
+
+typedef struct NmAirLinkedFunction {
+    /* Symbol referenced by caller (e.g. "custom_blend" or "custom_blend.MTL_VISIBLE_FN_REF"). */
+    const char    *symbol_name;
+    /* Provide EITHER metallib_bytes (+ entry_name) OR bitcode_bytes directly. */
+    const uint8_t *metallib_bytes;
+    size_t         metallib_size;
+    const uint8_t *bitcode_bytes;
+    size_t         bitcode_size;
+    /* Optional function name inside metallib/bitcode (defaults to symbol_name if NULL/empty). */
+    const char    *entry_name;
+} NmAirLinkedFunction;
+
+typedef struct NmAirVisibleFunctionTable {
+    uint32_t                   location_index; /* Metal visible_function_table [[buffer(N)]] index */
+    const NmAirLinkedFunction *entries;        /* Table slots 0..entry_count-1 */
+    uint32_t                   entry_count;
+} NmAirVisibleFunctionTable;
+
+typedef struct NmAirCompileRequest {
+    /* Provide EITHER metallib_bytes (+ function_name) OR bitcode_bytes directly. */
+    const uint8_t *metallib_bytes;
+    size_t         metallib_size;
+    const uint8_t *bitcode_bytes;
+    size_t         bitcode_size;
+    const char    *function_name;  /* Optional if bitcode has a single entry point */
+    uint32_t       flags;          /* NmAirCompileFlags */
+    uint32_t       local_size_override[3]; /* Optional CS workgroup size if non-zero */
+
+    const NmAirFuncConstValue *func_constants;
+    uint32_t                   func_constant_count;
+
+    const char *const *missing_linked_functions;
+    uint32_t           missing_linked_function_count;
+
+    /* Optional MTLLinkedFunctions direct visible function bindings (zero-init safe). */
+    const NmAirLinkedFunction       *linked_functions;
+    uint32_t                         linked_function_count;
+
+    /* Optional MTLVisibleFunctionTable bindings (zero-init safe). */
+    const NmAirVisibleFunctionTable *visible_function_tables;
+    uint32_t                         visible_function_table_count;
+} NmAirCompileRequest;
+
+/* Deterministic A740 bindless descriptor slot map (desc_set = 0):
+ *   0..31         : direct [[buffer(0..31)]] (device / constant / argument-buffer POD UBO)
+ *   32..159       : direct [[texture(0..127)]]
+ *   160..175      : direct [[sampler(0..15)]]
+ *   176..191      : inline constexpr samplers (!air.sampler_states)
+ *   192..199      : framebuffer fetch [[color(0..7)]]
+ *   256 + B*32+F  : argument buffer [[buffer(B)]] resource field [[id(F)]] */
+typedef struct NmAirBinding {
+    uint32_t kind;          /* NmAirBindingKind */
+    uint32_t metal_index;   /* Metal [[buffer(N)]] / [[texture(N)]] / [[sampler(N)]] */
+    uint32_t desc_set;      /* A740 bindless descriptor set (0) */
+    uint32_t desc_slot;     /* A740 descriptor slot in set */
+    uint32_t access;        /* NmAirAccessFlags */
+    uint32_t address_space; /* LLVM addrspace (1=device, 2=constant, 3=threadgroup) */
+    uint32_t tex_dim;       /* 1=1D, 2=2D, 3=3D, 4=Cube, 5=Buffer, 6=2DMS */
+    uint32_t tex_array;     /* 1 if array texture */
+    uint32_t type_size;     /* Element/struct byte size from AIR metadata */
+    uint32_t buffer_size;   /* Known buffer byte size (0 if unbounded) */
+    char     name[64];
+} NmAirBinding;
+
+typedef struct NmAirIoSlot {
+    uint32_t location;           /* Metal attribute/varying/color index */
+    uint32_t slot;               /* Mesa gl_vert_attrib / gl_varying_slot / gl_frag_result */
+    uint32_t regid;              /* IR3 hardware register ID */
+    uint32_t inloc;              /* IR3 VPC input location (FS) */
+    uint32_t compmask;           /* Component bitmask (non-zero on all active inputs & outputs) */
+    uint32_t half;               /* 1 if 16-bit half register */
+    uint32_t sysval;             /* 1 if system value */
+    uint32_t interp_mode;        /* 0=smooth, 1=flat, 2=noperspective */
+    uint32_t bary;               /* FS input: 1 if fetched varying via bary.f */
+    uint32_t flat;               /* FS input: 1 if flat varying */
+    uint32_t aliased_components; /* FS output: aliased component mask */
+    char     name[64];
+} NmAirIoSlot;
+
+typedef struct NmAirSamplerPrefetch {
+    uint8_t  src;              /* VPC inloc for prefetch coordinates */
+    uint8_t  bindless;         /* 1 if bindless descriptor indexing */
+    uint8_t  samp_id;          /* Bindful sampler ID or bindless base */
+    uint8_t  tex_id;           /* Bindful texture ID or bindless base */
+    uint16_t samp_bindless_id; /* SP_PS_INITIAL_TEX_INDEX_CMD.SAMP_ID */
+    uint16_t tex_bindless_id;  /* SP_PS_INITIAL_TEX_INDEX_CMD.TEX_ID */
+    uint8_t  dst;              /* Destination hardware regid */
+    uint8_t  wrmask;           /* Component write mask */
+    uint8_t  half_precision;   /* 1 if half-precision destination */
+    uint8_t  tex_opc;          /* 0 = TEX_PREFETCH_SAM (OPC_SAM) */
+} NmAirSamplerPrefetch;
+
+typedef struct NmAirInlineSamplerInfo {
+    uint32_t desc_slot;           /* 176..191 in desc_set 0 */
+    uint32_t desc_set;            /* 0 */
+    uint32_t address_s;           /* 0=clamp_to_border/zero, 1=clamp_to_edge, 2=repeat, 3=mirrored_repeat */
+    uint32_t address_t;
+    uint32_t address_r;
+    uint32_t mag_filter;          /* 0=nearest, 1=linear */
+    uint32_t min_filter;          /* 0=nearest, 1=linear */
+    uint32_t mip_filter;          /* 0=none, 1=nearest, 2=linear */
+    uint32_t unnormalized_coords; /* 0=normalized, 1=pixel */
+    uint32_t compare_func;        /* 8=none, 0=never, 1=less, 2=leq, 3=gt, 4=geq, 5=eq, 6=neq, 7=always */
+    uint32_t max_anisotropy;      /* 1..16 */
+    uint32_t border_color;        /* 0=transparent_black, 1=opaque_black, 2=opaque_white */
+    float    lod_min;
+    float    lod_max;
+    uint64_t raw_state[2];        /* Raw Apple AIR [2 x i64] sampler_state words */
+    char     global_name[64];
+} NmAirInlineSamplerInfo;
+
+typedef struct NmAirVsFsLinkage {
+    uint32_t stride_in_vpc;      /* VPC_VS_CNTL / PC_VS_CNTL STRIDE_IN_VPC */
+    uint32_t num_nonpos_var;     /* VPC_PS_CNTL.NUMNONPOSVAR */
+    uint32_t pos_loc;            /* VPC_VS_CNTL.POSITIONLOC (0xFF if none) */
+    uint32_t psize_loc;          /* VPC_VS_CNTL.PSIZELOC (0xFF if none) */
+    uint32_t layer_loc;          /* VPC_VS_SIV_CNTL.LAYERLOC (0xFF if none) */
+    uint32_t viewport_loc;       /* VPC_VS_SIV_CNTL.VIEWLOC (0xFF if none) */
+    uint32_t primid_loc;         /* VPC_PS_CNTL.PRIMIDLOC (0xFF if none) */
+    uint32_t viewid_loc;         /* VPC_PS_CNTL.VIEWIDLOC (0xFF if none) */
+    uint32_t vs_out_count;       /* SP_VS_OUTPUT_CNTL.OUT (1..32) */
+    uint32_t sp_out_reg_count;   /* Number of valid entries in vs_out_reg[] (ceil(vs_out_count/2)) */
+    uint32_t sp_vpc_dst_count;   /* Number of valid entries in vs_vpc_dst[] (ceil(vs_out_count/4)) */
+    uint32_t vs_out_reg[16];     /* Packed A6XX_SP_VS_OUTPUT_REG(0..15) dwords */
+    uint32_t vs_vpc_dst[8];      /* Packed A6XX_SP_VS_VPC_DEST_REG(0..7) dwords */
+    uint32_t vpc_interp_mode[8]; /* Packed VPC_VARYING_INTERP_MODE(0..7) dwords */
+    uint32_t vpc_ps_repl_mode[8];/* Packed VPC_VARYING_PS_REPL_MODE(0..7) dwords */
+    uint32_t varmask[4];         /* Active VPC component bitset (invert for LM_TRANSFER_CNTL_DISABLE) */
+} NmAirVsFsLinkage;
+
+typedef struct NmAirFuncConstInfo {
+    uint32_t index;
+    uint32_t type;          /* NmAirFuncConstType */
+    uint32_t required;      /* 1 if required */
+    uint32_t specialized;   /* 1 if value was supplied */
+    char     name[64];
+} NmAirFuncConstInfo;
+
+typedef struct NmAirUboRange {
+    uint32_t binding;
+    uint32_t desc_set;
+    uint32_t bindless;
+    uint32_t start_bytes;
+    uint32_t end_bytes;
+    uint32_t dst_offset_bytes;
+} NmAirUboRange;
+
+typedef struct NmAirReflection {
+    uint32_t chip_id;
+    uint32_t stage;              /* NmAirShaderStage */
+    uint32_t sizedwords;
+    uint32_t binary_bytes;
+    uint32_t constlen_vec4s;
+    uint32_t instrlen_blocks;
+    int32_t  max_full_reg;       /* Signed: -1 if no full regs */
+    int32_t  max_half_reg;       /* Signed: -1 if mergedregs or no half regs */
+    uint32_t full_reg_footprint; /* SP_*_CNTL_0.FULLREGFOOTPRINT = max_full_reg + 1 */
+    uint32_t half_reg_footprint; /* SP_*_CNTL_0.HALFREGFOOTPRINT = max_half_reg + 1 */
+    uint32_t branchstack;        /* ir3_shader_branchstack_hw(v): 2-aligned, clamped to max_branchstack */
+    uint32_t shared_size_bytes;
+    uint32_t pvtmem_size_bytes;
+    uint32_t subgroup_size;
+    uint32_t local_size[3];
+    uint32_t flags;              /* NmAirReflectionFlags */
+    uint8_t  binary_sha256[32];
+
+    /* Hardware input/resource summary counts (matches ir3_shader_variant). */
+    uint32_t total_in;           /* FS: scalar varying components (VPC_PS_CNTL.NUMNONPOSVAR) */
+    uint32_t sysval_in;          /* Scalar sysval components */
+    uint32_t varying_in;         /* FS: total varying inputs */
+    uint32_t attr_in;            /* VS: generic attribute count (VFD_CNTL_0.FETCH_CNT/DECODE_CNT) */
+    uint32_t num_uavs;           /* Total hardware UAVs (SSBOs + images) */
+    uint32_t num_samp;           /* Bindful sampler count */
+    uint32_t fb_fetch_mask;      /* Bitmask of [[color(0..7)]] framebuffer fetch inputs */
+
+    /* Embedded constant-data UBO appended to IR3 binary (ST6_UBO[consts_ubo_idx]). */
+    int32_t  consts_ubo_idx;     /* -1 if unused */
+    uint32_t constant_data_offset; /* Byte offset from binary_iova (v->info.constant_data_offset) */
+    uint32_t constant_data_size;   /* Byte size of appended constant data (v->constant_data_size) */
+
+    /* Hardware CS system-value register / const offsets (0xFC = unused). */
+    uint32_t cs_local_id_regid;        /* SP_CS_WIE_CNTL_0.LOCALIDREGID */
+    uint32_t cs_wgid_constid;          /* SP_CS_WIE_CNTL_0.WGIDCONSTID (r48.x = 0xC0 on A740) */
+    uint32_t cs_wgsize_constid;        /* Driver-param const offset or 0xFC */
+    uint32_t cs_num_workgroups_constid;/* Driver-param const offset or 0xFC */
+
+    /* Hardware VS system-value & fixed-function output regids (0xFC = unused). */
+    uint32_t vs_vertex_id_regid;       /* VFD_CNTL_1.REGID4VTX */
+    uint32_t vs_instance_id_regid;     /* VFD_CNTL_1.REGID4INST */
+    uint32_t vs_pos_regid;             /* VARYING_SLOT_POS output regid */
+    uint32_t vs_psize_regid;           /* VARYING_SLOT_PSIZ output regid */
+    uint32_t vs_layer_regid;           /* VARYING_SLOT_LAYER output regid */
+    uint32_t vs_viewport_regid;        /* VARYING_SLOT_VIEWPORT output regid */
+
+    /* Hardware FS system-value, barycentric, VPC & MRT output regids (0xFC = unused). */
+    uint32_t fs_sysval_regs_count;     /* SP_PS_CNTL_1.SYSVAL_REGS_COUNT */
+    uint32_t fs_fragcoord_compmask;    /* GRAS_CL_INTERP_CNTL / RB_INTERP_CNTL COORD_MASK */
+    uint32_t fs_face_regid;            /* SP_REG_PROG_ID_0.FACEREGID */
+    uint32_t fs_sample_id_regid;       /* SP_REG_PROG_ID_0.SAMPLEID */
+    uint32_t fs_sample_mask_in_regid;  /* SP_REG_PROG_ID_0.SAMPLEMASK */
+    uint32_t fs_coord_xy_regid;        /* SP_REG_PROG_ID_2.XYCOORDREGID */
+    uint32_t fs_coord_zw_regid;        /* SP_REG_PROG_ID_2.ZWCOORDREGID */
+    uint32_t fs_ij_regid[7];           /* Indexed by ir3_bary: 0=persp_pix,1=persp_samp,2=persp_cent,3=center_rhw,4=lin_pix,5=lin_samp,6=lin_cent */
+    uint32_t fs_depth_regid;           /* SP_PS_OUTPUT_CNTL.DEPTH_REGID */
+    uint32_t fs_smask_out_regid;       /* SP_PS_OUTPUT_CNTL.SAMPMASK_REGID */
+    uint32_t fs_stencilref_regid;      /* SP_PS_OUTPUT_CNTL.STENCILREF_REGID */
+    uint32_t fs_mrt_regid[8];          /* SP_PS_OUTPUT_REG(0..7).REGID (0xFC if unwritten; bit 0x100 = HALF_REG_ID) */
+    uint32_t fs_mrt_half_mask;         /* Bitmask of MRTs 0..7 using half precision */
+    uint32_t fs_mrt_written_mask;      /* Bitmask of MRTs 0..7 written by shader */
+    uint32_t fs_varmask[4];            /* Active VPC varying component bitset (invert for LM_TRANSFER_CNTL_DISABLE) */
+    uint32_t fs_primid_loc;            /* VPC_PS_CNTL.PRIMIDLOC (0xFF if unused) */
+    uint32_t fs_viewid_loc;            /* VPC_PS_CNTL.VIEWIDLOC (0xFF if unused) */
+
+    /* FS initial texture prefetch state (SP_PS_INITIAL_TEX_LOAD_{CNTL,CMD} + INDEX_CMD). */
+    uint32_t             num_sampler_prefetch;
+    uint32_t             prefetch_bary_type;   /* enum ir3_bary */
+    uint32_t             prefetch_end_of_quad; /* SP_PS_INITIAL_TEX_LOAD_CNTL.ENDOFQUAD */
+    NmAirSamplerPrefetch sampler_prefetch[NM_AIR_MAX_SAMPLER_PREFETCH];
+
+    /* Reflection tables (owned by NmAirCompiledShader, freed by nm_air_shader_free). */
+    NmAirBinding           *bindings;
+    uint32_t                binding_count;
+    NmAirIoSlot            *inputs;
+    uint32_t                input_count;
+    NmAirIoSlot            *outputs;
+    uint32_t                output_count;
+    NmAirFuncConstInfo     *func_constants;
+    uint32_t                func_constant_count;
+    NmAirUboRange          *ubo_ranges;
+    uint32_t                ubo_range_count;
+    NmAirInlineSamplerInfo *inline_samplers;
+    uint32_t                inline_sampler_count;
+
+    /* Constant immediate words emitted by IR3 (0 on A740 when preamble lowers immediates). */
+    uint32_t           *imm_words;
+    uint32_t            imm_word_count;
+    uint32_t            imm_const_offset_vec4;
+} NmAirReflection;
+
+typedef struct NmAirCompiledShader {
+    uint8_t        *ir3_bytes;
+    size_t          ir3_byte_count;
+    char           *disasm_utf8;
+    size_t          disasm_bytes;
+    char           *nir_utf8;
+    size_t          nir_bytes;
+    char           *error_detail_utf8; /* Populated with exact failing intrinsic/op on error */
+    NmAirReflection reflection;
+} NmAirCompiledShader;
+
+typedef struct NmAirFunctionDesc {
+    char     name[256];
+    uint32_t stage;         /* NmAirShaderStage */
+    uint32_t air_major;
+    uint32_t air_minor;
+    uint32_t lang_major;
+    uint32_t lang_minor;
+    uint64_t bitcode_size;
+    uint8_t  sha256[32];
+} NmAirFunctionDesc;
+
+NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);
+void        nm_air_compiler_destroy(NmAirCompiler *compiler);
+int         nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler);
+const char *nm_air_compiler_revision(void);
+
+NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
+                                           size_t metallib_size,
+                                           int verify_sha256,
+                                           NmAirFunctionDesc **out_funcs,
+                                           uint32_t *out_count);
+void        nm_air_metallib_free_functions(NmAirFunctionDesc *funcs);
+
+NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+                           const NmAirCompileRequest *req,
+                           NmAirCompiledShader *out_shader);
+
+void        nm_air_shader_free(NmAirCompiledShader *shader);
+
+/* Pure-C A740 VS -> VPC -> FS linkage helper matching Mesa ir3_link_shaders + tu_pipeline.cc. */
+NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
+                              const NmAirReflection *fs,
+                              NmAirVsFsLinkage *out_link);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NATIVE_METAL_AIR_TO_NIR_CABI_H */

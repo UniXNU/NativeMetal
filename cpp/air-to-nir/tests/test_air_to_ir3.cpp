@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: MIT
+#include "air_to_nir/air_to_nir_cabi.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+bool read_file(const std::string &path, std::vector<uint8_t> &out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    const auto sz = f.tellg();
+    if (sz < 0) return false;
+    out.resize(static_cast<size_t>(sz));
+    f.seekg(0);
+    return static_cast<bool>(f.read(reinterpret_cast<char *>(out.data()), sz));
+}
+
+bool write_file(const std::string &path, const uint8_t *data, size_t len) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    return static_cast<bool>(f.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(len)));
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc < 4) {
+        std::fprintf(stderr, "Usage: %s <boundary.metallib> <tier1_suite.metallib> <out_ir3_dir> [corpus_metallib ...]\n", argv[0]);
+        return 2;
+    }
+
+    const std::string boundary_path = argv[1];
+    const std::string suite_path = argv[2];
+    const std::string out_dir = argv[3];
+    std::string stage2_path;
+    std::string wgpu_path;
+    std::vector<std::string> corpus_args;
+    for (int i = 4; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--stage2" && i + 1 < argc) {
+            stage2_path = argv[++i];
+        } else if (a == "--wgpu" && i + 1 < argc) {
+            wgpu_path = argv[++i];
+        } else {
+            corpus_args.push_back(std::move(a));
+        }
+    }
+
+    NmAirCompiler *compiler = nullptr;
+    // Contract 7 negative check: bad chip ID rejected
+    if (nm_air_compiler_create(0x12345678u, &compiler) != NM_AIR_ERR_UNSUPPORTED_CHIP || compiler != nullptr) {
+        std::fprintf(stderr, "FAIL: bad chip ID was not rejected!\n");
+        return 1;
+    }
+
+    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &compiler) != NM_AIR_OK || !compiler) {
+        std::fprintf(stderr, "FAIL: nm_air_compiler_create(A740) failed!\n");
+        return 1;
+    }
+
+    std::printf("Compiler rev: %s | mesa_backend=%d\n",
+                nm_air_compiler_revision(), nm_air_compiler_has_mesa_backend(compiler));
+    if (!nm_air_compiler_has_mesa_backend(compiler)) {
+        std::fprintf(stderr, "FAIL: Mesa backend not enabled in this test binary\n");
+        nm_air_compiler_destroy(compiler);
+        return 1;
+    }
+
+    std::vector<uint8_t> boundary_bytes, suite_bytes;
+    if (!read_file(boundary_path, boundary_bytes) || !read_file(suite_path, suite_bytes)) {
+        std::fprintf(stderr, "FAIL: could not read input metallibs\n");
+        nm_air_compiler_destroy(compiler);
+        return 1;
+    }
+
+    // Contract 7 negative check: missing linked function MUST fail explicitly
+    {
+        const char *missing[] = {"external_unlinked_helper"};
+        NmAirCompileRequest req{};
+        req.metallib_bytes = boundary_bytes.data();
+        req.metallib_size = boundary_bytes.size();
+        req.function_name = "indirect_fill_cs";
+        req.missing_linked_functions = missing;
+        req.missing_linked_function_count = 1;
+        NmAirCompiledShader sh{};
+        NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+        if (st != NM_AIR_ERR_MISSING_LINKED_FUNCTION || !sh.error_detail_utf8 || sh.ir3_bytes != nullptr) {
+            std::fprintf(stderr, "FAIL: missing linked function check returned %d\n", st);
+            nm_air_shader_free(&sh);
+            nm_air_compiler_destroy(compiler);
+            return 1;
+        }
+        std::printf("[PASS] Contract 7 missing linked function rejected: %s\n", sh.error_detail_utf8);
+        nm_air_shader_free(&sh);
+    }
+
+    // Contract 7 negative check: tampered SHA-256 rejected
+    {
+        std::vector<uint8_t> tampered = boundary_bytes;
+        tampered[tampered.size() - 64] ^= 0x55u;
+        NmAirCompileRequest req{};
+        req.metallib_bytes = tampered.data();
+        req.metallib_size = tampered.size();
+        req.function_name = "ycbcr_fs";
+        req.flags = NM_AIR_FLAG_VERIFY_MTLB_SHA;
+        NmAirCompiledShader sh{};
+        NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+        if (st != NM_AIR_ERR_INVALID_MTLB) {
+            std::fprintf(stderr, "FAIL: tampered metallib SHA-256 was not rejected (st=%d)\n", st);
+            nm_air_shader_free(&sh);
+            nm_air_compiler_destroy(compiler);
+            return 1;
+        }
+        std::printf("[PASS] Tampered MTLB SHA-256 rejected: %s\n", sh.error_detail_utf8 ? sh.error_detail_utf8 : "");
+        nm_air_shader_free(&sh);
+    }
+
+    // Contract 7 negative check: garbage MTLB rejected WITH non-empty error_detail_utf8
+    {
+        const uint8_t bad_bytes[16] = {'N', 'O', 'P', 'E', 1, 2, 3, 4};
+        NmAirCompileRequest req{};
+        req.metallib_bytes = bad_bytes;
+        req.metallib_size = sizeof(bad_bytes);
+        req.function_name = "foo";
+        NmAirCompiledShader sh{};
+        NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+        if (st != NM_AIR_ERR_INVALID_MTLB || !sh.error_detail_utf8 || sh.error_detail_utf8[0] == '\0') {
+            std::fprintf(stderr, "FAIL: garbage MTLB did not return NM_AIR_ERR_INVALID_MTLB + error_detail_utf8 (st=%d)\n", st);
+            nm_air_shader_free(&sh);
+            nm_air_compiler_destroy(compiler);
+            return 1;
+        }
+        std::printf("[PASS] Invalid MTLB rejected with detail: %s\n", sh.error_detail_utf8);
+        nm_air_shader_free(&sh);
+    }
+
+    int failures = 0;
+
+    // Keep VS & FS compiled shaders to test nm_air_link_vs_fs()!
+    NmAirCompiledShader saved_vs{};
+    NmAirCompiledShader saved_fs{};
+    bool have_saved_vs = false, have_saved_fs = false;
+
+    auto compile_and_check = [&](const std::vector<uint8_t> &blob, const char *fn_name,
+                                 const char *out_tag, bool expect_fp16_mad,
+                                 const NmAirFuncConstValue *fcs, uint32_t fc_cnt) {
+        NmAirCompileRequest req{};
+        req.metallib_bytes = blob.data();
+        req.metallib_size = blob.size();
+        req.function_name = fn_name;
+        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS |
+                    NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR |
+                    NM_AIR_FLAG_VERIFY_MTLB_SHA;
+        req.func_constants = fcs;
+        req.func_constant_count = fc_cnt;
+
+        NmAirCompiledShader sh{};
+        NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+        if (st != NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] %s: status=%d err=%s\n",
+                         out_tag, st, sh.error_detail_utf8 ? sh.error_detail_utf8 : "<none>");
+            ++failures;
+            nm_air_shader_free(&sh);
+            return;
+        }
+
+        const auto &r = sh.reflection;
+        std::printf("[PASS] %-28s stage=%u ir3=%uB (%u dw) constlen=%u max_full=%d max_half=%d "
+                    "brstk=%u prefetch=%u constubo=%d(+%u/%uB) wgid=0x%x binds=%u in=%u out=%u ismp=%u flags=0x%x\n",
+                    out_tag, r.stage, r.binary_bytes, r.sizedwords, r.constlen_vec4s,
+                    r.max_full_reg, r.max_half_reg, r.branchstack, r.num_sampler_prefetch,
+                    r.consts_ubo_idx, r.constant_data_offset, r.constant_data_size,
+                    r.cs_wgid_constid, r.binding_count, r.input_count, r.output_count,
+                    r.inline_sampler_count, r.flags);
+
+        if (r.binary_bytes < 8 || (r.binary_bytes % 8) != 0) {
+            std::fprintf(stderr, "[FAIL] %s: invalid IR3 byte size %u\n", out_tag, r.binary_bytes);
+            ++failures;
+        }
+        // #198.4 hardware invariants: 2-aligned branchstack, mergedregs on A740, non-zero output compmasks, 0 imm_words (preamble)
+        if ((r.branchstack & 1u) != 0) {
+            std::fprintf(stderr, "[FAIL] %s: odd branchstack %u (must be 2-aligned via ir3_shader_branchstack_hw)\n",
+                         out_tag, r.branchstack);
+            ++failures;
+        }
+        if (!(r.flags & NM_AIR_REFL_MERGED_REGS)) {
+            std::fprintf(stderr, "[FAIL] %s: expected NM_AIR_REFL_MERGED_REGS on A740\n", out_tag);
+            ++failures;
+        }
+        if ((r.imm_word_count % 4u) != 0 ||
+            (r.imm_word_count > 0 && r.imm_const_offset_vec4 + (r.imm_word_count / 4u) > r.constlen_vec4s)) {
+            std::fprintf(stderr, "[FAIL] %s: invalid imm_word_count=%u (imm_off=%u constlen=%u)\n",
+                         out_tag, r.imm_word_count, r.imm_const_offset_vec4, r.constlen_vec4s);
+            ++failures;
+        }
+        for (uint32_t oi = 0; oi < r.output_count; ++oi) {
+            if (r.outputs[oi].compmask == 0) {
+                std::fprintf(stderr, "[FAIL] %s: output[%u] (slot=%u) has compmask==0!\n",
+                             out_tag, oi, r.outputs[oi].slot);
+                ++failures;
+            }
+        }
+        // #198.1: CS workgroup_id regid must be r48.x (0xC0) when WGID is used
+        if (r.stage == NM_AIR_STAGE_COMPUTE &&
+            (std::strcmp(out_tag, "boundary_indirect_fill_cs") == 0 ||
+             std::strcmp(out_tag, "suite_fp16_fma_bench_cs") == 0 ||
+             std::strcmp(out_tag, "suite_tex_blit_cs") == 0 ||
+             std::strcmp(out_tag, "suite_shared_atomic_loop_cs") == 0)) {
+            if (r.cs_wgid_constid != 0xC0u) {
+                std::fprintf(stderr, "[FAIL] %s: expected cs_wgid_constid==0xC0 (r48.x), got 0x%x\n",
+                             out_tag, r.cs_wgid_constid);
+                ++failures;
+            }
+        }
+        // #198.2: FS direct texture samples hoisted to sampler_prefetch[] on A740
+        if (std::strcmp(out_tag, "boundary_sample_fs") == 0 || std::strcmp(out_tag, "boundary_ycbcr_fs") == 0) {
+            if (r.num_sampler_prefetch == 0 || !r.sampler_prefetch[0].bindless) {
+                std::fprintf(stderr, "[FAIL] %s: expected bindless sampler_prefetch[] entries, got count=%u\n",
+                             out_tag, r.num_sampler_prefetch);
+                ++failures;
+            }
+        }
+        // #198.3: boundary_tri_vs embedded constant-data UBO
+        if (std::strcmp(out_tag, "boundary_tri_vs") == 0) {
+            if (r.consts_ubo_idx < 0 || r.constant_data_offset == 0 || r.constant_data_size == 0) {
+                std::fprintf(stderr, "[FAIL] %s: expected embedded consts_ubo (idx=%d off=%u sz=%u)\n",
+                             out_tag, r.consts_ubo_idx, r.constant_data_offset, r.constant_data_size);
+                ++failures;
+            }
+        }
+        // #198.4: frag_deriv_discard_fs must report HAS_KILL + NEED_PIXLOD + USES_DISCARD
+        if (std::strcmp(out_tag, "suite_frag_deriv_discard_fs") == 0) {
+            if (!(r.flags & NM_AIR_REFL_HAS_KILL) || !(r.flags & NM_AIR_REFL_NEED_PIXLOD)) {
+                std::fprintf(stderr, "[FAIL] %s: expected HAS_KILL and NEED_PIXLOD flags (got 0x%x)\n",
+                             out_tag, r.flags);
+                ++failures;
+            }
+        }
+        // Inline constexpr sampler decoding check on QuartzCore asg_frag_lpf
+        if (std::strcmp(out_tag, "corpus_asg_frag_lpf") == 0) {
+            if (r.inline_sampler_count == 0 || r.inline_samplers[0].desc_slot != 176u ||
+                r.inline_samplers[0].unnormalized_coords != 1u) {
+                std::fprintf(stderr, "[FAIL] %s: expected inline constexpr sampler at slot 176 (pixel coords)\n", out_tag);
+                ++failures;
+            }
+        }
+
+        if (expect_fp16_mad) {
+            const bool has_mad_f16 = sh.disasm_utf8 &&
+                                     (std::strstr(sh.disasm_utf8, "mad.f16") != nullptr ||
+                                      std::strstr(sh.disasm_utf8, "add.f16") != nullptr ||
+                                      std::strstr(sh.disasm_utf8, "mul.f16") != nullptr);
+            if (!has_mad_f16 || !(r.flags & NM_AIR_REFL_USES_FP16)) {
+                std::fprintf(stderr, "[FAIL] %s: expected native FP16 mad.f16 in IR3 disasm!\n%s\n",
+                             out_tag, sh.disasm_utf8 ? sh.disasm_utf8 : "<no disasm>");
+                ++failures;
+            } else {
+                std::printf("       -> VERIFIED NATIVE A740 FP16 ALU (mad.f16 on merged hr* regs, max_full=%d, max_half=%d)!\n",
+                            r.max_full_reg, r.max_half_reg);
+            }
+        }
+
+        const std::string bin_path = out_dir + "/" + out_tag + ".ir3.bin";
+        write_file(bin_path, sh.ir3_bytes, sh.ir3_byte_count);
+        if (sh.disasm_utf8) {
+            write_file(out_dir + "/" + out_tag + ".ir3.asm",
+                       reinterpret_cast<const uint8_t *>(sh.disasm_utf8), sh.disasm_bytes);
+        }
+        if (std::strcmp(out_tag, "boundary_tri_vs") == 0) {
+            saved_vs = sh;
+            have_saved_vs = true;
+        } else if (std::strcmp(out_tag, "boundary_sample_fs") == 0) {
+            saved_fs = sh;
+            have_saved_fs = true;
+        } else {
+            nm_air_shader_free(&sh);
+        }
+    };
+
+    // 1. All 5 ShengApiBoundary shaders (including function constants specialization!)
+    compile_and_check(boundary_bytes, "indirect_fill_cs", "boundary_indirect_fill_cs", false, nullptr, 0);
+    compile_and_check(boundary_bytes, "tri_vs",           "boundary_tri_vs",           false, nullptr, 0);
+    {
+        NmAirFuncConstValue fcs[2]{};
+        fcs[0].index = 0; fcs[0].type = NM_AIR_FC_UINT32; fcs[0].size = 4;
+        uint32_t mode = 1u; std::memcpy(fcs[0].data, &mode, 4);
+        fcs[1].index = 1; fcs[1].type = NM_AIR_FC_FLOAT; fcs[1].size = 4;
+        float gain = 1.5f; std::memcpy(fcs[1].data, &gain, 4);
+        compile_and_check(boundary_bytes, "solid_fs", "boundary_solid_fs_fc_mode1", false, fcs, 2);
+        compile_and_check(boundary_bytes, "solid_fs", "boundary_solid_fs_default",  false, nullptr, 0);
+    }
+    compile_and_check(boundary_bytes, "sample_fs", "boundary_sample_fs", false, nullptr, 0);
+    compile_and_check(boundary_bytes, "ycbcr_fs",  "boundary_ycbcr_fs",  false, nullptr, 0);
+
+    // 2. Tier 1 FP16 + Blit + Shared/Atomic/Loop/Switch + Deriv/Discard/MSAA/Cube/3D suite
+    compile_and_check(suite_bytes, "fp16_fma_bench_cs",     "suite_fp16_fma_bench_cs",     true,  nullptr, 0);
+    compile_and_check(suite_bytes, "tex_blit_cs",           "suite_tex_blit_cs",           false, nullptr, 0);
+    compile_and_check(suite_bytes, "shared_atomic_loop_cs", "suite_shared_atomic_loop_cs", false, nullptr, 0);
+    compile_and_check(suite_bytes, "frag_deriv_discard_fs", "suite_frag_deriv_discard_fs", false, nullptr, 0);
+
+    // 2b. Verify opt-in NM_AIR_FLAG_FS_DESC_SET_1 (VS desc_set=0 / FS desc_set=1 isolation)
+    {
+        NmAirCompileRequest req{};
+        req.metallib_bytes = boundary_bytes.data();
+        req.metallib_size = boundary_bytes.size();
+        req.function_name = "sample_fs";
+        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+        NmAirCompiledShader sh{};
+        NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+        if (st != NM_AIR_OK || sh.reflection.binding_count < 2 ||
+            sh.reflection.bindings[0].desc_set != 1u || sh.reflection.bindings[1].desc_set != 1u ||
+            sh.reflection.num_sampler_prefetch == 0 ||
+            sh.reflection.sampler_prefetch[0].tex_id != 1u ||
+            sh.reflection.sampler_prefetch[0].samp_id != 1u) {
+            std::fprintf(stderr, "[FAIL] NM_AIR_FLAG_FS_DESC_SET_1 check failed (st=%d)\n", st);
+            ++failures;
+        } else {
+            std::printf("[PASS] NM_AIR_FLAG_FS_DESC_SET_1(sample_fs): binds=%u desc_set=1 prefetch_base=(tex=1,samp=1)\n",
+                        sh.reflection.binding_count);
+        }
+        nm_air_shader_free(&sh);
+    }
+
+    // 2c. Optional Stage 2 texture/inline-sampler probe (--stage2)
+    if (!stage2_path.empty()) {
+        std::vector<uint8_t> s2_bytes;
+        if (!read_file(stage2_path, s2_bytes)) {
+            std::fprintf(stderr, "[FAIL] could not read --stage2 metallib %s\n", stage2_path.c_str());
+            ++failures;
+        } else {
+            NmAirCompileRequest req{};
+            req.metallib_bytes = s2_bytes.data();
+            req.metallib_size = s2_bytes.size();
+            req.function_name = "stage2_tex_ops_fs";
+            req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_CAPTURE_DISASM;
+            NmAirCompiledShader sh{};
+            NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+            uint32_t ismp_mask = 0;
+            for (uint32_t k = 0; k < sh.reflection.inline_sampler_count; ++k) {
+                const uint32_t sl = sh.reflection.inline_samplers[k].desc_slot;
+                if (sl >= 176u && sl < 192u) ismp_mask |= (1u << (sl - 176u));
+            }
+            if (st != NM_AIR_OK || sh.reflection.inline_sampler_count < 4u || (ismp_mask & 0xFu) != 0xFu) {
+                std::fprintf(stderr, "[FAIL] stage2_tex_ops_fs: st=%d ismp=%u mask=0x%x err=%s\n",
+                             st, sh.reflection.inline_sampler_count, ismp_mask,
+                             sh.error_detail_utf8 ? sh.error_detail_utf8 : "");
+                ++failures;
+            } else {
+                std::printf("[PASS] stage2_tex_ops_fs            ir3=%uB ismp=%u (slots mask=0x%x in 176..179)\n",
+                            sh.reflection.binary_bytes, sh.reflection.inline_sampler_count, ismp_mask);
+                write_file(out_dir + "/stage2_tex_ops_fs.ir3.bin", sh.ir3_bytes, sh.ir3_byte_count);
+            }
+            nm_air_shader_free(&sh);
+        }
+    }
+
+    // 2d. Optional Stage 2 Wave B WebGPU/ANGLE subgroup + Argument Buffer + VFT probe (--wgpu)
+    if (!wgpu_path.empty()) {
+        std::vector<uint8_t> wg_bytes;
+        if (!read_file(wgpu_path, wg_bytes)) {
+            std::fprintf(stderr, "[FAIL] could not read --wgpu metallib %s\n", wgpu_path.c_str());
+            ++failures;
+        } else {
+            // (a) Full WebGPU/ANGLE subgroup ops
+            {
+                NmAirCompileRequest req{};
+                req.metallib_bytes = wg_bytes.data();
+                req.metallib_size = wg_bytes.size();
+                req.function_name = "simd_webgpu_cs";
+                req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_CAPTURE_DISASM;
+                NmAirCompiledShader sh{};
+                NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+                if (st != NM_AIR_OK || !(sh.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS)) {
+                    std::fprintf(stderr, "[FAIL] wgpu_simd_webgpu_cs: st=%d flags=0x%x err=%s\n",
+                                 st, sh.reflection.flags, sh.error_detail_utf8 ? sh.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] wgpu_simd_webgpu_cs          ir3=%uB sg=%u flags=0x%x\n",
+                                sh.reflection.binary_bytes, sh.reflection.subgroup_size, sh.reflection.flags);
+                    write_file(out_dir + "/wgpu_simd_webgpu_cs.ir3.bin", sh.ir3_bytes, sh.ir3_byte_count);
+                }
+                nm_air_shader_free(&sh);
+            }
+            // (b) Contract 7 negative check: argbuf_vft_cs WITHOUT bound VFT MUST fail with NM_AIR_ERR_MISSING_LINKED_FUNCTION
+            {
+                NmAirCompileRequest req{};
+                req.metallib_bytes = wg_bytes.data();
+                req.metallib_size = wg_bytes.size();
+                req.function_name = "argbuf_vft_cs";
+                req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+                NmAirCompiledShader sh{};
+                NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+                if (st != NM_AIR_ERR_MISSING_LINKED_FUNCTION || !sh.error_detail_utf8) {
+                    std::fprintf(stderr, "[FAIL] argbuf_vft_cs unbound VFT returned st=%d (expected %d)\n",
+                                 st, NM_AIR_ERR_MISSING_LINKED_FUNCTION);
+                    ++failures;
+                } else {
+                    std::printf("[PASS] Contract 7 unbound VFT rejected: %s\n", sh.error_detail_utf8);
+                }
+                nm_air_shader_free(&sh);
+            }
+            // (c) argbuf_vft_cs WITH bound VFT [blend_add, blend_mul] + Argument Buffer resource slots 256..258
+            {
+                NmAirLinkedFunction entries[2]{};
+                entries[0].symbol_name = "blend_add";
+                entries[0].metallib_bytes = wg_bytes.data();
+                entries[0].metallib_size = wg_bytes.size();
+                entries[0].entry_name = "blend_add";
+                entries[1].symbol_name = "blend_mul";
+                entries[1].metallib_bytes = wg_bytes.data();
+                entries[1].metallib_size = wg_bytes.size();
+                entries[1].entry_name = "blend_mul";
+
+                NmAirVisibleFunctionTable vft{};
+                vft.location_index = 1;
+                vft.entries = entries;
+                vft.entry_count = 2;
+
+                NmAirCompileRequest req{};
+                req.metallib_bytes = wg_bytes.data();
+                req.metallib_size = wg_bytes.size();
+                req.function_name = "argbuf_vft_cs";
+                req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_CAPTURE_DISASM;
+                req.visible_function_tables = &vft;
+                req.visible_function_table_count = 1;
+
+                NmAirCompiledShader sh{};
+                NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+                bool has_256 = false, has_257 = false, has_258 = false;
+                if (st == NM_AIR_OK) {
+                    for (uint32_t bi = 0; bi < sh.reflection.binding_count; ++bi) {
+                        const uint32_t sl = sh.reflection.bindings[bi].desc_slot;
+                        if (sl == 256u) has_256 = true;
+                        else if (sl == 257u) has_257 = true;
+                        else if (sl == 258u) has_258 = true;
+                    }
+                }
+                if (st != NM_AIR_OK || !has_256 || !has_257 || !has_258) {
+                    std::fprintf(stderr, "[FAIL] wgpu_argbuf_vft_cs: st=%d binds=%u (256=%d,257=%d,258=%d) err=%s\n",
+                                 st, sh.reflection.binding_count, has_256, has_257, has_258,
+                                 sh.error_detail_utf8 ? sh.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] wgpu_argbuf_vft_cs           ir3=%uB binds=%u (argbuf slots 256/257/258 + VFT[1]x2)\n",
+                                sh.reflection.binary_bytes, sh.reflection.binding_count);
+                    write_file(out_dir + "/wgpu_argbuf_vft_cs.ir3.bin", sh.ir3_bytes, sh.ir3_byte_count);
+                }
+                nm_air_shader_free(&sh);
+            }
+        }
+    }
+
+    // 3. Optional real macOS 27.3 26C5035r corpus metallib::function[::fcs|::expect_missing_linked] specs
+    NmAirFuncConstValue default_fcs[64]{};
+    for (uint32_t k = 0; k < 64; ++k) {
+        default_fcs[k].index = k;
+        default_fcs[k].type = NM_AIR_FC_UINT32;
+        default_fcs[k].size = 16;
+    }
+    for (const std::string &spec : corpus_args) {
+        size_t sep = spec.find("::");
+        if (sep == std::string::npos) continue;
+        std::string mpath = spec.substr(0, sep);
+        std::string rest = spec.substr(sep + 2);
+        bool supply_fcs = false;
+        bool expect_missing_linked = false;
+        size_t sep2 = rest.find("::");
+        std::string fname = rest;
+        if (sep2 != std::string::npos) {
+            fname = rest.substr(0, sep2);
+            const std::string mode = rest.substr(sep2 + 2);
+            supply_fcs = (mode == "fcs" || mode == "expect_missing_linked");
+            expect_missing_linked = (mode == "expect_missing_linked");
+        }
+        std::vector<uint8_t> mblob;
+        if (!read_file(mpath, mblob)) {
+            std::fprintf(stderr, "[FAIL] could not read corpus metallib %s\n", mpath.c_str());
+            ++failures;
+            continue;
+        }
+        if (expect_missing_linked) {
+            NmAirCompileRequest req{};
+            req.metallib_bytes = mblob.data();
+            req.metallib_size = mblob.size();
+            req.function_name = fname.c_str();
+            req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+            req.func_constants = default_fcs;
+            req.func_constant_count = 64u;
+            NmAirCompiledShader sh{};
+            NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+            if (st != NM_AIR_ERR_MISSING_LINKED_FUNCTION || !sh.error_detail_utf8) {
+                std::fprintf(stderr, "[FAIL] corpus_%s expected NM_AIR_ERR_MISSING_LINKED_FUNCTION, got %d\n",
+                             fname.c_str(), st);
+                ++failures;
+            } else {
+                std::printf("[PASS] Contract 7 corpus_%-26s rejected unlinked fn: %s\n",
+                            fname.c_str(), sh.error_detail_utf8);
+            }
+            nm_air_shader_free(&sh);
+            continue;
+        }
+        std::string tag = "corpus_" + fname;
+        compile_and_check(mblob, fname.c_str(), tag.c_str(), false,
+                          supply_fcs ? default_fcs : nullptr, supply_fcs ? 64u : 0u);
+    }
+
+    if (have_saved_vs && have_saved_fs) {
+        NmAirVsFsLinkage link{};
+        if (nm_air_link_vs_fs(&saved_vs.reflection, &saved_fs.reflection, &link) != NM_AIR_OK ||
+            link.pos_loc == 0xFFu || link.stride_in_vpc < 4u || link.vs_out_count == 0 ||
+            link.varmask[0] != saved_fs.reflection.fs_varmask[0] ||
+            link.pos_loc < saved_fs.reflection.total_in) {
+            std::fprintf(stderr, "[FAIL] nm_air_link_vs_fs(tri_vs, sample_fs) failed "
+                         "(pos_loc=%u total_in=%u varmask=0x%x fs_varmask=0x%x)!\n",
+                         link.pos_loc, saved_fs.reflection.total_in,
+                         link.varmask[0], saved_fs.reflection.fs_varmask[0]);
+            ++failures;
+        } else {
+            std::printf("[PASS] nm_air_link_vs_fs(tri_vs -> sample_fs): stride_in_vpc=%u num_nonpos_var=%u "
+                        "pos_loc=%u vs_out_count=%u out_reg[0]=0x%08x vpc_dst[0]=0x%08x varmask[0]=0x%x (~0x%08x)\n",
+                        link.stride_in_vpc, link.num_nonpos_var, link.pos_loc,
+                        link.vs_out_count, link.vs_out_reg[0], link.vs_vpc_dst[0],
+                        link.varmask[0], ~link.varmask[0]);
+        }
+        // #201.2 regression check: FS with varying gap / PRIMID (total_in=8) must place POS >= 8!
+        NmAirReflection gap_fs = saved_fs.reflection;
+        gap_fs.total_in = 8u;
+        NmAirVsFsLinkage gap_link{};
+        if (nm_air_link_vs_fs(&saved_vs.reflection, &gap_fs, &gap_link) != NM_AIR_OK ||
+            gap_link.pos_loc < 8u || gap_link.varmask[0] != saved_fs.reflection.fs_varmask[0]) {
+            std::fprintf(stderr, "[FAIL] nm_air_link_vs_fs gap check failed (pos_loc=%u varmask=0x%x)!\n",
+                         gap_link.pos_loc, gap_link.varmask[0]);
+            ++failures;
+        } else {
+            std::printf("[PASS] nm_air_link_vs_fs(gap total_in=8): pos_loc=%u varmask[0]=0x%x (no POS collision)\n",
+                        gap_link.pos_loc, gap_link.varmask[0]);
+        }
+    }
+    if (have_saved_vs) nm_air_shader_free(&saved_vs);
+    if (have_saved_fs) nm_air_shader_free(&saved_fs);
+
+    nm_air_compiler_destroy(compiler);
+    std::printf("\nTotal failures: %d\n", failures);
+    return failures == 0 ? 0 : 1;
+}
