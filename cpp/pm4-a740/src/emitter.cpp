@@ -444,55 +444,92 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         }
 
                         // Exact safe upper-bound word budget for the full GMEM pass:
-                        // preamble + tiles * (tile_begin <= 112 + draw_body + tile_end <= 72) + epilogue <= 64.
+                        // preamble + tiles * (tile_begin <= 144 + draw_body + tile_end <= 72) + epilogue <= 64.
                         const uint64_t per_tile_words =
-                            192ULL + static_cast<uint64_t>(body_batch.words.size());
+                            224ULL + static_cast<uint64_t>(body_batch.words.size());
                         const uint64_t total_gmem_words =
                             static_cast<uint64_t>(preamble_batch.words.size()) +
                             static_cast<uint64_t>(plan.total_tiles) * per_tile_words + 64ULL;
-                        if (total_gmem_words > UINT32_MAX) {
-                            return NM_EMIT_ERR_OUT_OF_CAPACITY;
-                        }
 
-                        st = writer.ensure_budget(static_cast<uint32_t>(total_gmem_words),
-                                                  static_cast<uint32_t>(unique_bos.size()),
-                                                  total_pass_relocs,
-                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
-                        if (st != NM_EMIT_OK) return st;
-                        st = writer.begin_pass(pass_id, unsplittable);
-                        if (st != NM_EMIT_OK) return st;
-                        for (uint32_t j = ci; j <= end_ci; ++j) {
-                            st = attach_refs_for(j);
-                            if (st != NM_EMIT_OK) return st;
-                        }
-
-                        // Emit GMEM preamble -> serpentine tile replay -> GMEM epilogue.
-                        st = writer.emit_raw_words(preamble_batch.words.data(),
-                                                   static_cast<uint32_t>(preamble_batch.words.size()));
-                        if (st != NM_EMIT_OK) return st;
-
-                        for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
-                            for (uint32_t ix = 0; ix < plan.tile_count_x; ++ix) {
-                                const uint32_t tx = (ty & 1u) ? (plan.tile_count_x - 1u - ix) : ix;
-                                st = emit_gmem_tile_begin(writer, rp, plan, tx, ty);
-                                if (st != NM_EMIT_OK) return st;
-                                if (!body_batch.words.empty()) {
-                                    st = writer.emit_raw_words(body_batch.words.data(),
-                                                               static_cast<uint32_t>(body_batch.words.size()));
-                                    if (st != NM_EMIT_OK) return st;
+                        auto can_fallback_to_sysmem = [](const NmRenderPassBeginPayload &r) -> bool {
+                            for (uint32_t i = 0; i < r.color_count; ++i) {
+                                const auto &att = r.colors[i];
+                                if (att.va == 0 || (att.va & 0x3Fu) != 0 ||
+                                    att.stride_bytes == 0 || (att.stride_bytes & 0x3Fu) != 0) {
+                                    return false;
                                 }
-                                st = emit_gmem_tile_end(writer, rp, plan);
-                                if (st != NM_EMIT_OK) return st;
+                            }
+                            if (r.has_depth_stencil) {
+                                const auto &ds = r.depth_stencil;
+                                if (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                                    return false;
+                                }
+                                if (ds.va == 0 || (ds.va & 0x3Fu) != 0 ||
+                                    ds.stride_bytes == 0 || (ds.stride_bytes & 0x3Fu) != 0) {
+                                    return false;
+                                }
+                            }
+                            return true;
+                        };
+
+                        bool fallback_sysmem = false;
+                        if (total_gmem_words > UINT32_MAX || total_gmem_words > limits.max_dwords_per_ib) {
+                            if (can_fallback_to_sysmem(rp)) {
+                                fallback_sysmem = true;
+                            } else {
+                                return NM_EMIT_ERR_OUT_OF_CAPACITY;
+                            }
+                        } else {
+                            st = writer.ensure_budget(static_cast<uint32_t>(total_gmem_words),
+                                                      static_cast<uint32_t>(unique_bos.size()),
+                                                      total_pass_relocs,
+                                                      NM_IB_SEG_CONTAINS_RENDER_PASS);
+                            if (st == NM_EMIT_ERR_OUT_OF_CAPACITY && can_fallback_to_sysmem(rp)) {
+                                fallback_sysmem = true;
+                            } else if (st != NM_EMIT_OK) {
+                                return st;
                             }
                         }
 
-                        st = emit_gmem_pass_epilogue(writer);
-                        if (st != NM_EMIT_OK) return st;
-                        st = writer.end_pass(pass_id);
-                        if (st != NM_EMIT_OK) return st;
-                        render_pipeline_bound = false;
-                        ci = end_ci;
-                        break;
+                        if (!fallback_sysmem) {
+                            st = writer.begin_pass(pass_id, unsplittable);
+                            if (st != NM_EMIT_OK) return st;
+                            for (uint32_t j = ci; j <= end_ci; ++j) {
+                                st = attach_refs_for(j);
+                                if (st != NM_EMIT_OK) return st;
+                            }
+
+                            // Emit GMEM preamble -> serpentine tile replay -> GMEM epilogue.
+                            st = writer.emit_raw_words(preamble_batch.words.data(),
+                                                       static_cast<uint32_t>(preamble_batch.words.size()));
+                            if (st != NM_EMIT_OK) return st;
+
+                            for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
+                                for (uint32_t ix = 0; ix < plan.tile_count_x; ++ix) {
+                                    const uint32_t tx = (ty & 1u) ? (plan.tile_count_x - 1u - ix) : ix;
+                                    st = emit_gmem_tile_begin(writer, rp, plan, tx, ty);
+                                    if (st != NM_EMIT_OK) return st;
+                                    if (!body_batch.words.empty()) {
+                                        st = writer.emit_raw_words(body_batch.words.data(),
+                                                                   static_cast<uint32_t>(body_batch.words.size()));
+                                        if (st != NM_EMIT_OK) return st;
+                                    }
+                                    st = emit_gmem_tile_end(writer, rp, plan);
+                                    if (st != NM_EMIT_OK) return st;
+                                }
+                            }
+
+                            st = emit_gmem_pass_epilogue(writer);
+                            if (st != NM_EMIT_OK) return st;
+                            st = writer.end_pass(pass_id);
+                            if (st != NM_EMIT_OK) return st;
+                            render_pipeline_bound = false;
+                            ci = end_ci;
+                            break;
+                        }
+                        // Large inlined tile replay exceeded max_dwords_per_ib (#214.4): cleanly
+                        // auto-downgrade this DDR-backed render pass to SYSMEM direct rendering.
+                        rp.render_mode = NM_RENDER_MODE_SYSMEM;
                     }
 
                     st = writer.ensure_budget(600, n_bos + rp.color_count + 2, n_relocs,

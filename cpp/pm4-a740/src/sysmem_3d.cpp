@@ -119,8 +119,9 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
 enum a6xx_depth_format map_depth_format(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_DEPTH32_FLOAT:
-        case NM_FMT_DEPTH32_FLOAT_STENCIL8:
             return DEPTH6_32;
+        // Contract 7 (#214.3): Sysmem DEPTH32_FLOAT_STENCIL8 requires a separate DDR stencil plane VA
+        // (not yet in ABI); reject honestly rather than silently dropping stencil.
         default:
             return DEPTH6_NONE;
     }
@@ -470,6 +471,13 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
         .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
         .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
     );
+    // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
+    // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(ccu_cntl);
+    if (st != NM_EMIT_OK) return st;
+
     const auto ccu_cache = RB_CCU_CACHE_CNTL(
         A7XX,
         .depth_offset_hi = 0,
@@ -549,7 +557,6 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
     const auto tpla_wo_sys = TPL1_A2D_WINDOW_OFFSET(A7XX, .x = 0, .y = 0);
 
     std::vector<std::pair<uint32_t, uint32_t>> bunch = {
-        {ccu_cntl.reg, static_cast<uint32_t>(ccu_cntl.value)},
         {ccu_cache.reg, static_cast<uint32_t>(ccu_cache.value)},
         {buf_cntl.reg, static_cast<uint32_t>(buf_cntl.value)},
         {clear_tgt.reg, static_cast<uint32_t>(clear_tgt.value)},

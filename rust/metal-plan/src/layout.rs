@@ -64,6 +64,14 @@ pub fn attachment_safe_for_fast_gmem_resolve(
     if cpp == 0 {
         return false;
     }
+    // Contract 7 (#214.3): Depth32FloatStencil8 has a separate 1B/px hardware stencil plane
+    // with no separate DDR stencil VA in the ABI yet; only transient/memoryless GMEM is valid.
+    if desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+        if needs_mem_io {
+            return false;
+        }
+        return (desc.gpu_addr.va & 63) == 0 && (desc.stride_bytes & 63) == 0;
+    }
     if !needs_mem_io {
         // Transient attachment (DONT_CARE/CLEAR load + DONT_CARE store) never touches DDR.
         return (desc.gpu_addr.va & 63) == 0 && (desc.stride_bytes & 63) == 0;
@@ -145,6 +153,13 @@ pub fn decide_render_mode_for_pass(
         min_cpp = min_cpp.min(cpp);
         cpp_total = cpp_total.saturating_add(cpp);
         cpps.push(cpp);
+        if att.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+            // Allocate separate 1B/px * samples stencil plane in GMEM (#214.3, Mesa tu_pass.cc).
+            let stencil_cpp = samples;
+            min_cpp = min_cpp.min(stencil_cpp);
+            cpp_total = cpp_total.saturating_add(stencil_cpp);
+            cpps.push(stencil_cpp);
+        }
     }
 
     // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM block layout math.

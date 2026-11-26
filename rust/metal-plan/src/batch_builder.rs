@@ -758,11 +758,30 @@ impl CommandPlan {
         };
 
         // Pre-scan passes for real self-feedback loops (same pass binds an active color/depth
-        // attachment for shader/UBO/vertex read). Never blanket-force SYSMEM like m2v!
+        // attachment for shader/UBO/vertex read — matching both token ID AND backing GPU VA
+        // range so aliased texture views/heaps are caught too, #214). Never blanket-force SYSMEM!
         let mut pass_has_self_feedback: BTreeMap<u32, bool> = BTreeMap::new();
         {
             let mut scan_pid: u32 = 0;
-            let mut scan_targets: Vec<u64> = Vec::new();
+            // Each entry: (token_id, backing_va_start, backing_va_end)
+            let mut scan_targets: Vec<(u64, u64, u64)> = Vec::new();
+            let token_va_range = |tok: NmResourceToken| -> (u64, u64) {
+                registry
+                    .get_live(tok)
+                    .map(|m| {
+                        let va = m.descriptor.gpu_addr.va;
+                        let sz = m.descriptor.gpu_addr.size_bytes;
+                        (va, va.saturating_add(sz))
+                    })
+                    .unwrap_or((0, 0))
+            };
+            let matches_target = |tok: NmResourceToken, targets: &[(u64, u64, u64)]| -> bool {
+                let (va, end) = token_va_range(tok);
+                targets.iter().any(|&(tid, tva, tend)| {
+                    tok.id == tid
+                        || (va != 0 && end > va && tva != 0 && tend > tva && va < tend && tva < end)
+                })
+            };
             for op in &self.ops {
                 match op {
                     PlannedOp::BeginPass { pass_id, desc, .. } => {
@@ -770,10 +789,12 @@ impl CommandPlan {
                         scan_targets.clear();
                         if let Some(rp) = desc {
                             for a in &rp.color_attachments {
-                                scan_targets.push(a.texture.id);
+                                let (va, end) = token_va_range(a.texture);
+                                scan_targets.push((a.texture.id, va, end));
                             }
                             if let Some(ds) = rp.depth_stencil_attachment {
-                                scan_targets.push(ds.texture.id);
+                                let (va, end) = token_va_range(ds.texture);
+                                scan_targets.push((ds.texture.id, va, end));
                             }
                         }
                     }
@@ -787,18 +808,21 @@ impl CommandPlan {
                     } if scan_pid != 0 => {
                         if referenced_resources
                             .iter()
-                            .any(|(tok, _)| scan_targets.contains(&tok.id))
+                            .any(|&(tok, _)| matches_target(tok, &scan_targets))
                         {
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
                     }
                     PlannedOp::SetShaderUbo { buffer, .. } if scan_pid != 0 => {
-                        if scan_targets.contains(&buffer.id) {
+                        if matches_target(*buffer, &scan_targets) {
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
                     }
                     PlannedOp::SetVertexBuffers { bindings, .. } if scan_pid != 0 => {
-                        if bindings.iter().any(|b| scan_targets.contains(&b.buffer.id)) {
+                        if bindings
+                            .iter()
+                            .any(|b| matches_target(b.buffer, &scan_targets))
+                        {
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
                     }
@@ -883,8 +907,35 @@ impl CommandPlan {
                                 stage_mask::DEPTH_STENCIL,
                                 ACCESS_READ | ACCESS_WRITE,
                             );
-                            let needs_io = matches!(ds.load_action, LoadAction::Load)
+                            let depth_needs_io = matches!(ds.load_action, LoadAction::Load)
                                 || matches!(ds.store_action, StoreAction::Store);
+                            let stencil_needs_io = if rdesc.pixel_format
+                                == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16
+                            {
+                                use native_metal_schema::attachment_flags;
+                                let (s_load, s_store) =
+                                    if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+                                        (
+                                            (rp.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+                                                & attachment_flags::STENCIL_LOAD_MASK,
+                                            (rp.stencil_flags >> attachment_flags::STENCIL_STORE_SHIFT)
+                                                & attachment_flags::STENCIL_STORE_MASK,
+                                        )
+                                    } else {
+                                        (ds.load_action as u32, ds.store_action as u32)
+                                    };
+                                s_load == LoadAction::Load as u32
+                                    || s_store == StoreAction::Store as u32
+                            } else {
+                                false
+                            };
+                            let needs_io = depth_needs_io || stencil_needs_io;
+                            if rdesc.pixel_format
+                                == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16
+                                && needs_io
+                            {
+                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                            }
                             gmem_checks.push((rdesc, needs_io));
                             pl.depth_stencil = NmRenderPassAttachmentDesc {
                                 va: rdesc.gpu_addr.va,
@@ -899,7 +950,7 @@ impl CommandPlan {
                                 store_action: ds.store_action as u16,
                                 clear_value: ds.clear_value,
                                 sample_count: rp.sample_count.max(1),
-                                flags: 0,
+                                flags: rp.stencil_flags,
                             };
                             att_relocs.push((ridx, rdesc.gpu_addr.va));
                         }

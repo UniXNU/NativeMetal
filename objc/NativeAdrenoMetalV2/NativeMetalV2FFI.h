@@ -141,6 +141,12 @@ typedef struct NmV2RenderAttachmentDesc {
     uint32_t clear_value[4];
 } NmV2RenderAttachmentDesc;
 
+#define NM_V2_STENCIL_LOAD_SHIFT       0u
+#define NM_V2_STENCIL_LOAD_MASK        0x3u
+#define NM_V2_STENCIL_STORE_SHIFT      2u
+#define NM_V2_STENCIL_STORE_MASK       0x3u
+#define NM_V2_STENCIL_FLAG_HAS_ACTIONS (1u << 4)
+
 typedef struct NmV2RenderPassDesc {
     NmV2RenderAttachmentDesc colors[8];
     NmV2RenderAttachmentDesc depth_stencil;
@@ -151,7 +157,7 @@ typedef struct NmV2RenderPassDesc {
     uint32_t sample_count;
     uint32_t render_mode;
     uint32_t stencil_clear_value;
-    uint32_t reserved;
+    uint32_t stencil_flags;
 } NmV2RenderPassDesc;
 
 typedef struct NmV2RenderPipelineDesc {

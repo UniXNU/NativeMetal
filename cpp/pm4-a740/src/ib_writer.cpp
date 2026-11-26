@@ -262,7 +262,9 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::vector<std::pair<uint32
     std::vector<uint32_t> payload;
     payload.reserve(reg_vals.size() * 2);
     for (const auto &[reg, val] : reg_vals) {
-        if (reg == 0 || reg > 0x3FFFFu) {
+        // A6xx/A7xx CP_CONTEXT_REG_BUNCH strictly forbids non-context static registers
+        // (`(reg & 0x0600) == 0x0600`, e.g. RB_CCU_CNTL 0x8e07); emitting one faults CP (#214.1).
+        if (reg == 0 || reg > 0x3FFFFu || (reg & 0x0600u) == 0x0600u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         payload.push_back(reg);

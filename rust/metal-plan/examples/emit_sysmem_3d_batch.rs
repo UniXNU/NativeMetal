@@ -112,6 +112,7 @@ fn main() {
         sample_count: 1,
         render_mode: RenderMode::Sysmem,
         stencil_clear_value: 0,
+        stencil_flags: 0,
     }, true).unwrap();
     plan.bind_render_pipeline(RenderPipelineState {
         vs_shader: vs,

@@ -591,6 +591,7 @@ mod tests {
             sample_count: 1,
             render_mode: RenderMode::Sysmem,
             stencil_clear_value: 0,
+            stencil_flags: 0,
         };
         let pso = RenderPipelineState {
             vs_shader: vs,
@@ -757,6 +758,7 @@ mod tests {
             sample_count: 1,
             render_mode: RenderMode::Sysmem,
             stencil_clear_value: 0,
+            stencil_flags: 0,
         };
         let _pid = plan.begin_render_pass_with_desc(rp, true).unwrap();
         plan.set_graphics_bindless_with_refs(
@@ -885,6 +887,7 @@ mod tests {
                 sample_count: 1,
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
+            stencil_flags: 0,
             },
             true,
         )
@@ -911,6 +914,7 @@ mod tests {
                 sample_count: 1,
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
+            stencil_flags: 0,
             },
             true,
         )
@@ -937,6 +941,7 @@ mod tests {
                 sample_count: 1,
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
+            stencil_flags: 0,
             },
             true,
         )
@@ -962,6 +967,7 @@ mod tests {
                 sample_count: 1,
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
+            stencil_flags: 0,
             },
             true,
         )
@@ -970,5 +976,121 @@ mod tests {
         p4.end_render_pass().unwrap();
         let f4 = p4.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         assert_eq!(extract_render_mode(&f4.batch_bytes), RenderMode::Gmem as u32);
+
+        // 5. #214: Aliased backing VA self-feedback (distinct token IDs sharing same backing VA)
+        //    -> safely auto-downgrades to SYSMEM!
+        let rt_alias = reg
+            .register_resource(
+                mk_tex(307, ADRENO740_VA_START + 0x0A00_0000, 1024, 768, 4096, 4096 * 768, PixelFormat::Bgra8Unorm, true),
+                None,
+                None,
+            )
+            .unwrap();
+        let mut p5 = CommandPlan::new(405, BackendKind::XnuAdreno, 0, flags_gmem);
+        p5.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt_ok,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 1024,
+                render_height: 768,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            },
+            true,
+        )
+        .unwrap();
+        p5.set_graphics_bindless_with_refs(0, pool, vec![(rt_alias, ACCESS_READ)])
+            .unwrap();
+        p5.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+            .unwrap();
+        p5.end_render_pass().unwrap();
+        let f5 = p5.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert_eq!(extract_render_mode(&f5.batch_bytes), RenderMode::Sysmem as u32);
+
+        // 6. #214.3: Depth32FloatStencil8 transient GMEM passes (with 1bpp stencil 192w tile align),
+        //    while DDR stencil STORE is rejected honestly with UnsupportedFeature!
+        let d32s8 = reg
+            .register_resource(
+                mk_tex(308, ADRENO740_VA_START + 0x1000_0000, 1024, 768, 8192, 8192 * 768, PixelFormat::Depth32FloatStencil8, true),
+                None,
+                None,
+            )
+            .unwrap();
+        let mut p6 = CommandPlan::new(406, BackendKind::XnuAdreno, 0, flags_gmem);
+        p6.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt_ok,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: Some(RenderPassAttachment {
+                    texture: d32s8,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::DontCare,
+                    clear_value: [0x3F80_0000, 0, 0, 0],
+                }),
+                render_width: 1024,
+                render_height: 768,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0x5A,
+                stencil_flags: native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+                    | ((LoadAction::Clear as u32)
+                        << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+                    | ((StoreAction::DontCare as u32)
+                        << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT),
+            },
+            true,
+        )
+        .unwrap();
+        p6.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+            .unwrap();
+        p6.end_render_pass().unwrap();
+        let f6 = p6.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert_eq!(extract_render_mode(&f6.batch_bytes), RenderMode::Gmem as u32);
+
+        let mut p7 = CommandPlan::new(407, BackendKind::XnuAdreno, 0, flags_gmem);
+        p7.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt_ok,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: Some(RenderPassAttachment {
+                    texture: d32s8,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::DontCare,
+                    clear_value: [0x3F80_0000, 0, 0, 0],
+                }),
+                render_width: 1024,
+                render_height: 768,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0x5A,
+                stencil_flags: native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+                    | ((LoadAction::Clear as u32)
+                        << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+                    | ((StoreAction::Store as u32)
+                        << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT),
+            },
+            true,
+        )
+        .unwrap();
+        p7.end_render_pass().unwrap();
+        assert!(matches!(
+            p7.freeze_to_batch(&reg, &mut cache, 1),
+            Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+        ));
     }
 }

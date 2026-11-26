@@ -163,6 +163,17 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_f32_bits[4], ui
     }
 }
 
+void extract_stencil_actions(const NmRenderPassAttachmentDesc &ds,
+                             uint32_t &s_load, uint32_t &s_store) {
+    if ((ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u) {
+        s_load = (ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK;
+        s_store = (ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & NM_ATT_FLAG_STENCIL_STORE_MASK;
+    } else {
+        s_load = ds.load_action;
+        s_store = ds.store_action;
+    }
+}
+
 bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att,
                                            uint32_t render_w, uint32_t render_h,
                                            uint32_t cpp, uint32_t samples) {
@@ -180,6 +191,30 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
         return false;
     }
     (void)samples;
+
+    // Contract 7 (#214.3): DEPTH32_FLOAT_STENCIL8 has a separate 1B/px hardware stencil plane
+    // with no DDR stencil VA in the ABI yet. Support transient/memoryless GMEM depth+stencil
+    // (CLEAR|DONT_CARE load, DONT_CARE store for both depth and stencil) and reject DDR I/O.
+    if (att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        uint32_t s_load = 0u, s_store = 0u;
+        extract_stencil_actions(att, s_load, s_store);
+        if (s_load != NM_LOAD_ACTION_DONT_CARE &&
+            s_load != NM_LOAD_ACTION_LOAD &&
+            s_load != NM_LOAD_ACTION_CLEAR) {
+            return false;
+        }
+        if (s_store != NM_STORE_ACTION_DONT_CARE && s_store != NM_STORE_ACTION_STORE) {
+            return false;
+        }
+        if (att.load_action == NM_LOAD_ACTION_LOAD ||
+            att.store_action == NM_STORE_ACTION_STORE ||
+            s_load == NM_LOAD_ACTION_LOAD ||
+            s_store == NM_STORE_ACTION_STORE) {
+            return false;
+        }
+        if ((att.va & 0x3FULL) != 0 || (att.stride_bytes & 0x3Fu) != 0) return false;
+        return true;
+    }
 
     const bool needs_mem_io =
         (att.load_action == NM_LOAD_ACTION_LOAD) ||
@@ -214,7 +249,9 @@ NmEmitStatus emit_event_write7(nm::pm4::IbWriter &writer, enum vgt_event_type ev
     return writer.emit_pkt7(CP_EVENT_WRITE7, &w, 1);
 }
 
-// Match Mesa 85fda3b36405 tu_clear_blit.cc:4858-4887 clear_gmem_attachment:
+enum class ResolveClearAspect { Color, Depth, Stencil };
+
+// Match Mesa 85fda3b36405 tu_clear_blit.cc:4858-4986 clear_gmem_attachment:
 // Clears GMEM in place (RB_CLEAR_TARGET = CLEAR_MODE_GMEM) with ZERO DDR accesses —
 // works cleanly even for transient/memoryless attachments with va == 0!
 NmEmitStatus emit_resolve_clear(nm::pm4::IbWriter &writer,
@@ -222,7 +259,7 @@ NmEmitStatus emit_resolve_clear(nm::pm4::IbWriter &writer,
                                 uint32_t gmem_offset,
                                 uint32_t sample_count,
                                 uint32_t buffer_id,
-                                bool is_depth,
+                                ResolveClearAspect aspect,
                                 const uint32_t clear_vals[4],
                                 uint32_t render_w,
                                 uint32_t render_h) {
@@ -232,7 +269,10 @@ NmEmitStatus emit_resolve_clear(nm::pm4::IbWriter &writer,
     enum a3xx_color_swap sw = WZYX;
     bool srgb = false;
     enum a6xx_format hw_fmt = FMT6_NONE;
-    if (is_depth) {
+    if (aspect == ResolveClearAspect::Stencil) {
+        // Mesa tu_clear_blit.cc:4981-4985: PIPE_FORMAT_S8_UINT -> FMT6_8_UINT, buffer_id=0x9, clear_mask=0xF.
+        hw_fmt = FMT6_8_UINT;
+    } else if (aspect == ResolveClearAspect::Depth) {
         if (att.pixel_format == NM_FMT_DEPTH32_FLOAT ||
             att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
             hw_fmt = FMT6_32_FLOAT;
@@ -386,6 +426,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
 
     uint32_t c0_cpp = 0u;
     uint32_t ds_cpp = 0u;
+    uint32_t stencil_cpp = 0u;
     uint32_t min_cpp = 256u;
 
     if (rp->color_count == 1u) {
@@ -414,9 +455,14 @@ NmEmitStatus nm_a740_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         min_cpp = std::min(min_cpp, ds_cpp);
+        if (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            // Allocate separate 1B/px * samples stencil plane in GMEM (#214.3, Mesa tu_pass.cc).
+            stencil_cpp = 1u * samples;
+            min_cpp = std::min(min_cpp, stencil_cpp);
+        }
     }
 
-    const uint32_t cpp_total = c0_cpp + ds_cpp;
+    const uint32_t cpp_total = c0_cpp + ds_cpp + stencil_cpp;
     if (cpp_total == 0u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -438,6 +484,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
     uint32_t max_pixels = UINT32_MAX;
     uint32_t c0_off = 0u;
     uint32_t ds_off = 0u;
+    uint32_t st_off = 0u;
 
     auto alloc_att = [&](uint32_t cpp, uint32_t &out_off) -> bool {
         if (cpp == 0u) return true;
@@ -453,7 +500,8 @@ NmEmitStatus nm_a740_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
         return true;
     };
 
-    if (!alloc_att(c0_cpp, c0_off) || !alloc_att(ds_cpp, ds_off) || max_pixels == UINT32_MAX) {
+    if (!alloc_att(c0_cpp, c0_off) || !alloc_att(ds_cpp, ds_off) ||
+        !alloc_att(stencil_cpp, st_off) || max_pixels == UINT32_MAX) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
 
@@ -498,7 +546,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
     out_plan->total_tiles = best_tiles;
     out_plan->color0_gmem_offset = c0_off;
     out_plan->depth_gmem_offset = ds_off;
-    out_plan->stencil_gmem_offset = 0u;
+    out_plan->stencil_gmem_offset = st_off;
     out_plan->gmem_bytes_used = offset;
     out_plan->color0_cpp = c0_cpp;
     out_plan->depth_cpp = ds_cpp;
@@ -536,6 +584,13 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
         .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
     );
+    // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
+    // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(ccu_cntl);
+    if (st != NM_EMIT_OK) return st;
+
     // Bit-exact A740 GMEM CCU carveout @ 0x2F4000 (golden 05_ycbcr_video__pid661__sub1.txt:481).
     const auto ccu_cache = RB_CCU_CACHE_CNTL(
         A7XX,
@@ -579,7 +634,6 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const auto array_sz = GRAS_CL_ARRAY_SIZE(A7XX, .dword = 0u);
 
     std::vector<std::pair<uint32_t, uint32_t>> bunch = {
-        {ccu_cntl.reg, static_cast<uint32_t>(ccu_cntl.value)},
         {ccu_cache.reg, static_cast<uint32_t>(ccu_cache.value)},
         {buf_cntl.reg, static_cast<uint32_t>(buf_cntl.value)},
         {clear_tgt.reg, static_cast<uint32_t>(clear_tgt.value)},
@@ -647,7 +701,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     if (rp.has_depth_stencil) {
         const auto &ds = rp.depth_stencil;
         const auto dfmt = map_gmem_depth_format(ds.pixel_format);
-        const auto dtile = (ds.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+        const bool has_stencil = (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+        const auto dtile = (has_stencil || ds.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
         const auto dinfo = RB_DEPTH_BUFFER_INFO(
             A7XX, .depth_format = dfmt, .tilemode = dtile, .losslesscompen = false);
         const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = dfmt);
@@ -668,16 +723,39 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         bunch.push_back({dflag_base.reg, 0u});
         bunch.push_back({dflag_base.reg + 1, 0u});
         bunch.push_back({dflag_pitch.reg, static_cast<uint32_t>(dflag_pitch.value)});
+
+        if (has_stencil) {
+            // Transient separate stencil in GMEM (Mesa tu_cmd_buffer.cc:832-841, #214.3).
+            const auto st_info = RB_STENCIL_BUFFER_INFO(
+                A7XX, .separate_stencil = true, .tilemode = TILE6_3);
+            const auto st_pitch = A6XX_RB_STENCIL_BUFFER_PITCH(.rb_stencil_buffer_pitch = 0u);
+            const auto st_apitch = A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH(.rb_stencil_buffer_array_pitch = 0u);
+            const auto st_base = pack_A6XX_RB_STENCIL_BUFFER_BASE({.qword = 0u});
+            const auto st_gmem = A6XX_RB_STENCIL_GMEM_BASE(.dword = plan.stencil_gmem_offset);
+            bunch.push_back({st_info.reg, static_cast<uint32_t>(st_info.value)});
+            bunch.push_back({st_pitch.reg, static_cast<uint32_t>(st_pitch.value)});
+            bunch.push_back({st_apitch.reg, static_cast<uint32_t>(st_apitch.value)});
+            bunch.push_back({st_base.reg, 0u});
+            bunch.push_back({st_base.reg + 1, 0u});
+            bunch.push_back({st_gmem.reg, static_cast<uint32_t>(st_gmem.value)});
+        } else {
+            const auto st_info = RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u);
+            const auto st_gmem = A6XX_RB_STENCIL_GMEM_BASE(.dword = 0u);
+            bunch.push_back({st_info.reg, static_cast<uint32_t>(st_info.value)});
+            bunch.push_back({st_gmem.reg, static_cast<uint32_t>(st_gmem.value)});
+        }
     } else {
         const auto dinfo = RB_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE, .tilemode = TILE6_LINEAR);
         const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE);
         const auto dgmem = A6XX_RB_DEPTH_GMEM_BASE(.dword = 0u);
+        const auto st_info = RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u);
+        const auto st_gmem = A6XX_RB_STENCIL_GMEM_BASE(.dword = 0u);
         bunch.push_back({dinfo.reg, static_cast<uint32_t>(dinfo.value)});
         bunch.push_back({gras_dinfo.reg, static_cast<uint32_t>(gras_dinfo.value)});
         bunch.push_back({dgmem.reg, static_cast<uint32_t>(dgmem.value)});
+        bunch.push_back({st_info.reg, static_cast<uint32_t>(st_info.value)});
+        bunch.push_back({st_gmem.reg, static_cast<uint32_t>(st_gmem.value)});
     }
-    const auto st_info = RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u);
-    bunch.push_back({st_info.reg, static_cast<uint32_t>(st_info.value)});
 
     return writer.emit_context_reg_bunch(bunch);
 }
@@ -762,7 +840,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
             uint32_t cvals[4]{};
             pack_resolve_clear_color(c0.pixel_format, c0.clear_value, cvals);
             st = emit_resolve_clear(writer, c0, plan.color0_gmem_offset, rp.sample_count,
-                                    0u /* color buffer_id 0 */, false, cvals,
+                                    0u /* color buffer_id 0 */, ResolveClearAspect::Color, cvals,
                                     rp.render_width, rp.render_height);
             if (st != NM_EMIT_OK) return st;
             emitted_resolve = true;
@@ -780,7 +858,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
             uint32_t dvals[4]{};
             pack_resolve_clear_color(ds.pixel_format, ds.clear_value, dvals);
             st = emit_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-                                    0x8u /* depth buffer_id 0x8 */, true, dvals,
+                                    0x8u /* depth buffer_id 0x8 */, ResolveClearAspect::Depth, dvals,
                                     rp.render_width, rp.render_height);
             if (st != NM_EMIT_OK) return st;
             emitted_resolve = true;
@@ -790,6 +868,19 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                        plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
             if (st != NM_EMIT_OK) return st;
             emitted_resolve = true;
+        }
+        if (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            uint32_t s_load = 0u, s_store = 0u;
+            extract_stencil_actions(ds, s_load, s_store);
+            (void)s_store;
+            if (s_load == NM_LOAD_ACTION_CLEAR) {
+                const uint32_t svals[4] = {rp.stencil_clear_value & 0xFFu, 0u, 0u, 0u};
+                st = emit_resolve_clear(writer, ds, plan.stencil_gmem_offset, rp.sample_count,
+                                        0x9u /* stencil buffer_id 0x9 */, ResolveClearAspect::Stencil,
+                                        svals, rp.render_width, rp.render_height);
+                if (st != NM_EMIT_OK) return st;
+                emitted_resolve = true;
+            }
         }
     }
     if (emitted_resolve) {

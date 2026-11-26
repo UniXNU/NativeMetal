@@ -162,6 +162,7 @@ fn main() {
             sample_count: 1,
             render_mode: RenderMode::Gmem,
             stencil_clear_value: 0,
+            stencil_flags: 0,
         },
         true,
     )
@@ -203,6 +204,7 @@ fn main() {
             sample_count: 1,
             render_mode: RenderMode::Gmem,
             stencil_clear_value: 0,
+            stencil_flags: 0,
         },
         true,
     )

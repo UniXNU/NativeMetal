@@ -160,6 +160,13 @@ enum NmIbSegmentFlags {
     NM_IB_SEG_CONTAINS_RENDER_PASS   = 1u << 5,
 };
 
+/* NmRenderPassAttachmentDesc.flags bits for combined DEPTH32_FLOAT_STENCIL8 stencil actions */
+#define NM_ATT_FLAG_STENCIL_LOAD_SHIFT   0u
+#define NM_ATT_FLAG_STENCIL_LOAD_MASK    0x3u
+#define NM_ATT_FLAG_STENCIL_STORE_SHIFT  2u
+#define NM_ATT_FLAG_STENCIL_STORE_MASK   0x3u
+#define NM_ATT_FLAG_HAS_STENCIL_ACTIONS  (1u << 4)
+
 typedef enum NmEmitStatus {
     NM_EMIT_OK                                = 0,
     NM_EMIT_ERR_INVALID_ARGUMENT              = -1,

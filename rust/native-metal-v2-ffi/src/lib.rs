@@ -858,7 +858,7 @@ pub struct NmV2RenderPassDesc {
     pub sample_count: u32,
     pub render_mode: u32,
     pub stencil_clear_value: u32,
-    pub reserved: u32,
+    pub stencil_flags: u32,
 }
 
 #[repr(C)]
@@ -941,10 +941,11 @@ fn map_load_action(v: u32) -> LoadAction {
     }
 }
 
-fn map_store_action(v: u32) -> StoreAction {
+fn map_store_action_strict(v: u32) -> Option<StoreAction> {
     match v {
-        1 => StoreAction::Store,
-        _ => StoreAction::DontCare,
+        0 => Some(StoreAction::DontCare),
+        1 => Some(StoreAction::Store),
+        _ => None,
     }
 }
 
@@ -1039,16 +1040,22 @@ pub extern "C" fn nm_v2_batch_begin_render_pass(
         if d.color_count > 8 || d.render_width == 0 || d.render_height == 0 {
             return NM_V2_ERR_INVALID_ARG;
         }
+        if d.sample_count > 1 {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
         let mut color_attachments = Vec::with_capacity(d.color_count as usize);
         for i in 0..d.color_count as usize {
             let a = d.colors[i];
             if a.token_id == 0 {
                 return NM_V2_ERR_INVALID_ARG;
             }
+            let Some(store_action) = map_store_action_strict(a.store_action) else {
+                return NM_V2_ERR_UNSUPPORTED;
+            };
             color_attachments.push(RenderPassAttachment {
                 texture: token_from_raw(a.token_id, a.token_generation, a.token_kind, a.token_flags),
                 load_action: map_load_action(a.load_action),
-                store_action: map_store_action(a.store_action),
+                store_action,
                 clear_value: a.clear_value,
             });
         }
@@ -1057,10 +1064,13 @@ pub extern "C" fn nm_v2_batch_begin_render_pass(
             if ds.token_id == 0 {
                 return NM_V2_ERR_INVALID_ARG;
             }
+            let Some(store_action) = map_store_action_strict(ds.store_action) else {
+                return NM_V2_ERR_UNSUPPORTED;
+            };
             Some(RenderPassAttachment {
                 texture: token_from_raw(ds.token_id, ds.token_generation, ds.token_kind, ds.token_flags),
                 load_action: map_load_action(ds.load_action),
-                store_action: map_store_action(ds.store_action),
+                store_action,
                 clear_value: ds.clear_value,
             })
         } else {
@@ -1074,6 +1084,7 @@ pub extern "C" fn nm_v2_batch_begin_render_pass(
             sample_count: d.sample_count.max(1),
             render_mode,
             stencil_clear_value: d.stencil_clear_value,
+            stencil_flags: d.stencil_flags,
         };
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
@@ -2758,10 +2769,17 @@ mod tests {
         assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
         assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
 
-        // Invalid render_mode=99 still rejected strictly!
+        // Invalid render_mode=99, sample_count > 1, and unsupported store_action (MultisampleResolve=2)
+        // are all rejected strictly under Contract 7 (#214).
         let mut bad_rp = rp;
         bad_rp.render_mode = 99;
         assert_eq!(nm_v2_batch_begin_render_pass(batch, &bad_rp), NM_V2_ERR_UNSUPPORTED);
+        let mut bad_msaa = rp;
+        bad_msaa.sample_count = 4;
+        assert_eq!(nm_v2_batch_begin_render_pass(batch, &bad_msaa), NM_V2_ERR_UNSUPPORTED);
+        let mut bad_store = rp;
+        bad_store.colors[0].store_action = 2; // MTLStoreActionMultisampleResolve
+        assert_eq!(nm_v2_batch_begin_render_pass(batch, &bad_store), NM_V2_ERR_UNSUPPORTED);
 
         let mut fence = 0u64;
         assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);

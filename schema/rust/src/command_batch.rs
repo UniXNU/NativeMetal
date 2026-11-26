@@ -162,6 +162,15 @@ pub mod batch_flags {
     pub const ALLOW_UBWC: u32 = 1 << 3;
 }
 
+/// Bit definitions for `NmRenderPassAttachmentDesc::flags` (combined `Depth32FloatStencil8` stencil actions).
+pub mod attachment_flags {
+    pub const STENCIL_LOAD_SHIFT: u32 = 0;
+    pub const STENCIL_LOAD_MASK: u32 = 0x3;
+    pub const STENCIL_STORE_SHIFT: u32 = 2;
+    pub const STENCIL_STORE_MASK: u32 = 0x3;
+    pub const HAS_STENCIL_ACTIONS: u32 = 1 << 4;
+}
+
 pub mod ib_segment_flags {
     pub const REQUIRES_STATE_RESTORE: u32 = 1 << 0;
     pub const HAS_PRE_BARRIER: u32 = 1 << 1;

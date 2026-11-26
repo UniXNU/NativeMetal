@@ -44,8 +44,19 @@ static inline uint32_t nm_v2_map_load_action(MTLLoadAction action) {
     }
 }
 
-static inline uint32_t nm_v2_map_store_action(MTLStoreAction action) {
-    return (action == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE : NM_STORE_ACTION_STORE;
+static inline BOOL nm_v2_map_store_action(MTLStoreAction action, uint32_t *out) {
+    switch (action) {
+        case MTLStoreActionDontCare:
+            *out = NM_STORE_ACTION_DONT_CARE;
+            return YES;
+        case MTLStoreActionStore:
+            *out = NM_STORE_ACTION_STORE;
+            return YES;
+        default:
+            // Contract 7 (#214): reject MTLStoreActionMultisampleResolve /
+            // StoreAndMultisampleResolve / unknown rather than silently mapping to STORE.
+            return NO;
+    }
 }
 
 static inline BOOL nm_v2_map_prim_type(MTLPrimitiveType pt, uint32_t *out) {
@@ -1663,14 +1674,15 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     uint32_t derivedWidth = (uint32_t)desc.renderTargetWidth;
     uint32_t derivedHeight = (uint32_t)desc.renderTargetHeight;
     NMV2Texture *color0Tex = nil;
+    NMV2Texture *depth0Tex = nil;
 
-    // Contract 7 strict single-MRT check (#199.3): Layer 1/1.5 supports colorAttachments[0] only.
+    // Contract 7 strict single-MRT check (#199.3): Layer 1/1.5/2 supports colorAttachments[0] only.
     for (NSUInteger i = 1; i < 8; ++i) {
         MTLRenderPassColorAttachmentDescriptor *extraAtt = desc.colorAttachments[i];
         if (extraAtt && extraAtt.texture) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                       @"Layer 1.5 Sysmem 3D supports single color attachment [0] only (MRT > 1 unsupported)");
+                                       @"Single color attachment [0] supported only (MRT > 1 unsupported)");
             }
             return nil;
         }
@@ -1692,6 +1704,21 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             }
             return nil;
         }
+        if (tex->_desc.sampleCount > 1 || att.resolveTexture != nil) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"MSAA sampleCount > 1 and resolveTexture are not yet supported");
+            }
+            return nil;
+        }
+        uint32_t cStore = 0;
+        if (!nm_v2_map_store_action(att.storeAction, &cStore)) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"unsupported color attachment MTLStoreAction (e.g. MultisampleResolve)");
+            }
+            return nil;
+        }
         if (derivedWidth == 0) derivedWidth = (uint32_t)tex->_desc.width;
         if (derivedHeight == 0) derivedHeight = (uint32_t)tex->_desc.height;
 
@@ -1701,7 +1728,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         dst.token_kind = tex->_res.token_kind;
         dst.token_flags = tex->_res.token_flags;
         dst.load_action = nm_v2_map_load_action(att.loadAction);
-        dst.store_action = nm_v2_map_store_action(att.storeAction);
+        dst.store_action = cStore;
         const MTLClearColor cc = att.clearColor;
         dst.clear_value[0] = nm_v2_f32_bits(cc.red);
         dst.clear_value[1] = nm_v2_f32_bits(cc.green);
@@ -1727,6 +1754,21 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             }
             return nil;
         }
+        if (dtex->_desc.sampleCount > 1 || depthAtt.resolveTexture != nil) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"MSAA depth sampleCount > 1 and resolveTexture are not yet supported");
+            }
+            return nil;
+        }
+        uint32_t dStore = 0;
+        if (!nm_v2_map_store_action(depthAtt.storeAction, &dStore)) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"unsupported depth attachment MTLStoreAction (e.g. MultisampleResolve)");
+            }
+            return nil;
+        }
         if (derivedWidth == 0) derivedWidth = (uint32_t)dtex->_desc.width;
         if (derivedHeight == 0) derivedHeight = (uint32_t)dtex->_desc.height;
         rp.has_depth_stencil = 1;
@@ -1735,13 +1777,80 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         rp.depth_stencil.token_kind = dtex->_res.token_kind;
         rp.depth_stencil.token_flags = dtex->_res.token_flags;
         rp.depth_stencil.load_action = nm_v2_map_load_action(depthAtt.loadAction);
-        rp.depth_stencil.store_action = nm_v2_map_store_action(depthAtt.storeAction);
+        rp.depth_stencil.store_action = dStore;
         rp.depth_stencil.clear_value[0] = nm_v2_f32_bits(depthAtt.clearDepth);
+        depth0Tex = dtex;
         [passTextures addObject:dtex];
     }
 
-    if (desc.stencilAttachment) {
-        rp.stencil_clear_value = (uint32_t)(desc.stencilAttachment.clearStencil & 0xFFu);
+    // Contract 7 (#214.3): Strictly validate stencil attachment — support transient/memoryless
+    // combined Depth32Float_Stencil8 in GMEM, and reject stencil-only / separate-stencil / DDR
+    // stencil LOAD or STORE honestly rather than silently dropping stencil.
+    MTLRenderPassStencilAttachmentDescriptor *stencilAtt = desc.stencilAttachment;
+    if (stencilAtt && stencilAtt.texture) {
+        if (![stencilAtt.texture isKindOfClass:[NMV2Texture class]]) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"stencil attachment is not a NativeAdrenoMetalV2 texture");
+            }
+            return nil;
+        }
+        NMV2Texture *stex = (NMV2Texture *)stencilAtt.texture;
+        if (stex->_res.token_id == 0) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"stencil attachment texture lacks backing BO");
+            }
+            return nil;
+        }
+        if (stex->_desc.sampleCount > 1 || stencilAtt.resolveTexture != nil) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"MSAA stencil sampleCount > 1 and resolveTexture are not yet supported");
+            }
+            return nil;
+        }
+        uint32_t sStore = 0;
+        if (!nm_v2_map_store_action(stencilAtt.storeAction, &sStore)) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"unsupported stencil attachment MTLStoreAction");
+            }
+            return nil;
+        }
+        const uint32_t sLoad = nm_v2_map_load_action(stencilAtt.loadAction);
+        if (!depth0Tex || stex != depth0Tex || depth0Tex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"stencil-only or separate stencil attachment is unsupported (requires combined Depth32Float_Stencil8)");
+            }
+            return nil;
+        }
+        if (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+            sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE ||
+            rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
+            rp.depth_stencil.store_action == NM_STORE_ACTION_STORE) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM mode is unsupported (only transient GMEM CLEAR/DONT_CARE stencil is supported)");
+            }
+            return nil;
+        }
+        rp.stencil_clear_value = (uint32_t)(stencilAtt.clearStencil & 0xFFu);
+        rp.stencil_flags = NM_V2_STENCIL_FLAG_HAS_ACTIONS |
+                           ((sLoad & NM_V2_STENCIL_LOAD_MASK) << NM_V2_STENCIL_LOAD_SHIFT) |
+                           ((sStore & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
+    } else if (depth0Tex && depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        if (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+            rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
+            rp.depth_stencil.store_action == NM_STORE_ACTION_STORE) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM mode is unsupported");
+            }
+            return nil;
+        }
+        rp.stencil_flags = NM_V2_STENCIL_FLAG_HAS_ACTIONS |
+                           ((NM_LOAD_ACTION_DONT_CARE & NM_V2_STENCIL_LOAD_MASK) << NM_V2_STENCIL_LOAD_SHIFT) |
+                           ((NM_STORE_ACTION_DONT_CARE & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
     }
 
     if ((rp.color_count == 0 && rp.has_depth_stencil == 0) || derivedWidth == 0 || derivedHeight == 0) {
@@ -2171,7 +2280,11 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             offsets[boundCount] = 0;
             slots[boundCount] = slot;
             boundCount += 1;
-            if (_boundInlineBytes[slot].length > 0 && pushConstBytes < sizeof(pushConsts)) {
+            // #214.2: Reserve dst_off=0 pushConsts strictly for legacy non-reflected microkernels.
+            // Reflected air-to-nir CS shaders read setBytes: via bindless UBO (ldc.u) and keep
+            // ir3_driver_params_cs (c0..c3, incl. subgroup_size @ dp+7) in SB6_CS_SHADER consts.
+            if (!_pipeline->_hasBindingReflection &&
+                _boundInlineBytes[slot].length > 0 && pushConstBytes < sizeof(pushConsts)) {
                 const NSUInteger avail = sizeof(pushConsts) - pushConstBytes;
                 const NSUInteger copyLen =
                     (_boundInlineBytes[slot].length < avail) ? _boundInlineBytes[slot].length : avail;
@@ -2264,6 +2377,8 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         }
     }
 
+    const uint8_t *dispatchPushConsts = _pipeline->_hasBindingReflection ? nullptr : pushConsts;
+    const uint32_t dispatchPushConstBytes = _pipeline->_hasBindingReflection ? 0u : pushConstBytes;
     nm_v2_batch_dispatch_compute(_cmdBuf->_batch,
                                  (uint32_t)threadgroupsPerGrid.width,
                                  (uint32_t)threadgroupsPerGrid.height,
@@ -2272,7 +2387,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
                                  (uint32_t)threadsPerThreadgroup.height,
                                  (uint32_t)threadsPerThreadgroup.depth,
                                  ids, gens, kinds, offsets, slots, boundCount,
-                                 pushConsts, pushConstBytes);
+                                 dispatchPushConsts, dispatchPushConstBytes);
     _cmdBuf->_hasGpuCommands = YES;
 }
 @end
@@ -3155,6 +3270,8 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
                                    bytesPerImage:(NSUInteger)bytesPerImage {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) return nil;
+    // Contract 7 (#214): reject MSAA sampleCount > 1 honestly rather than silently allocating 1x.
+    if (desc.sampleCount > 1) return nil;
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     const NSUInteger bpr = bytesPerRow ? bytesPerRow : [self requiredLinearTextureBytesPerRowForDescriptor:desc];
     const uint64_t totalBytes = (bytesPerImage >= bpr * desc.height)
@@ -3843,6 +3960,13 @@ static uint32_t nm_v2_count_linked_functions(MTLLinkedFunctions *lf) {
         nm_v2_map_mtl_pixel_format((uint64_t)descriptor.stencilAttachmentPixelFormat),
     };
     const uint32_t sampleCount = descriptor.rasterSampleCount ? (uint32_t)descriptor.rasterSampleCount : 1u;
+    if (sampleCount > 1u) {
+        if (error) {
+            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                   @"MSAA rasterSampleCount > 1 is not yet supported");
+        }
+        return nil;
+    }
     uint8_t cacheDigest[16]{};
     const uint64_t featureBits = 0x43050a01ULL | (1ULL << 32);
     const int32_t krc = nm_v2_pipeline_cache_key_digest(

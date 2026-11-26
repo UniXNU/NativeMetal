@@ -24,6 +24,9 @@ pub struct RenderPassDescriptor {
     pub sample_count: u32,
     pub render_mode: RenderMode,
     pub stencil_clear_value: u32,
+    /// Optional `attachment_flags::*` encoding explicit stencil load/store actions for
+    /// combined `Depth32FloatStencil8` attachments (0 = inherit depth load/store actions).
+    pub stencil_flags: u32,
 }
 
 impl RenderPassDescriptor {
@@ -47,6 +50,7 @@ impl RenderPassDescriptor {
             sample_count: 1,
             render_mode: RenderMode::Sysmem,
             stencil_clear_value: 0,
+            stencil_flags: 0,
         }
     }
 }
