@@ -311,11 +311,21 @@ enum a6xx_depth_format map_depth_format(uint16_t fmt) {
         case NM_FMT_DEPTH16_UNORM:
             return DEPTH6_16;
         case NM_FMT_DEPTH32_FLOAT:
+        case NM_FMT_DEPTH32_FLOAT_STENCIL8:
             return DEPTH6_32;
-        // Contract 7 (#214.3): Sysmem DEPTH32_FLOAT_STENCIL8 requires a separate DDR stencil plane VA
-        // (not yet in ABI); reject honestly rather than silently dropping stencil.
         default:
             return DEPTH6_NONE;
+    }
+}
+
+void extract_sysmem_stencil_actions(const NmRenderPassAttachmentDesc &ds,
+                                    uint32_t &s_load, uint32_t &s_store) {
+    if ((ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u) {
+        s_load = (ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK;
+        s_store = (ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & NM_ATT_FLAG_STENCIL_STORE_MASK;
+    } else {
+        s_load = ds.load_action;
+        s_store = ds.store_action;
     }
 }
 
@@ -677,6 +687,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             }
         }
     }
+    bool ds_has_stencil = false;
+    bool ds_is_s8_only = false;
+    uint32_t ds_s_load = NM_LOAD_ACTION_DONT_CARE;
+    uint32_t ds_s_store = NM_STORE_ACTION_DONT_CARE;
+    uint64_t ds_stencil_va = 0ULL;
+    NmA740Tiled63Layout ds_stencil_tiled{};
     if (pl.has_depth_stencil) {
         const auto &ds = pl.depth_stencil;
         if (ds.layout != NM_LAYOUT_LINEAR &&
@@ -687,15 +703,29 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (ds.width == 0 || ds.height == 0) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
-        // Contract 7 (#228.1 & #228.2):
+        ds_is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+        ds_has_stencil = ds_is_s8_only || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+        if (ds_has_stencil) {
+            extract_sysmem_stencil_actions(ds, ds_s_load, ds_s_store);
+        }
+        // Contract 7 (#228.1 & #228.2 + Stage B Run #8):
         // - Linear Depth/Stencil (TILE6_LINEAR) is unsupported by A740 HW (Mesa fd6_layout.c:158,163;
         //   tu_cmd_buffer.cc:798; 1163/1163 TILE6_3 in golden captures).
-        // - Sysmem A2D depth clear supports pure DEPTH16_UNORM / DEPTH32_FLOAT (never D32FS8) and 1x MSAA.
+        // - Sysmem supports TILE6_3/UBWC4 D16/D32F and TILE6_3 STENCIL8 / DEPTH32_FLOAT_STENCIL8.
+        // - A2D clear cannot write dst.samples > 1.
         if (ds.layout == NM_LAYOUT_LINEAR ||
-            (ds.pixel_format != NM_FMT_DEPTH32_FLOAT && ds.pixel_format != NM_FMT_DEPTH16_UNORM)) {
+            (ds.pixel_format != NM_FMT_DEPTH32_FLOAT &&
+             ds.pixel_format != NM_FMT_DEPTH16_UNORM &&
+             ds.pixel_format != NM_FMT_STENCIL8 &&
+             ds.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
-        if (samples > 1u && ds.load_action == NM_LOAD_ACTION_CLEAR) {
+        if (ds_has_stencil && ds.layout == NM_LAYOUT_UBWC_4) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        const bool depth_clears = !ds_is_s8_only && (ds.load_action == NM_LOAD_ACTION_CLEAR);
+        const bool stencil_clears = ds_has_stencil && (ds_s_load == NM_LOAD_ACTION_CLEAR);
+        if (samples > 1u && (depth_clears || stencil_clears)) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         if (ds.layout == NM_LAYOUT_UBWC_4) {
@@ -714,6 +744,21 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                 ds.pixel_format, samples, 1u, &ds_tiled);
             if (tst != NM_EMIT_OK) {
                 return tst;
+            }
+            if (ds_is_s8_only) {
+                ds_stencil_va = ds.va;
+                ds_stencil_tiled = ds_tiled;
+            } else if (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                uint64_t st_off = 0ULL;
+                NmEmitStatus sst = nm_a740_compute_d32s8_stencil_plane(
+                    ds.width, ds.height, ds.stride_bytes, samples, &st_off, &ds_stencil_tiled);
+                if (sst != NM_EMIT_OK) {
+                    return sst;
+                }
+                if (ds.size_bytes < st_off + ds_stencil_tiled.layer_size) {
+                    return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                }
+                ds_stencil_va = ds.va + st_off;
             }
         }
     }
@@ -827,7 +872,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
         if (st != NM_EMIT_OK) return st;
     }
-    if (pl.has_depth_stencil && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) {
+    bool emitted_ds_clear = false;
+    if (pl.has_depth_stencil && !ds_is_s8_only && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) {
         const auto &ds = pl.depth_stencil;
         const bool ubwc = ds_is_ubwc;
         // A740 HW depth is always TILE6_3 (TILE6_LINEAR rejected above, #228.2).
@@ -836,6 +882,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         const uint32_t d_w = ds.width ? ds.width : pl.render_width;
         const uint32_t d_h = ds.height ? ds.height : pl.render_height;
         emitted_clear = true;
+        emitted_ds_clear = true;
 
         const uint32_t m_blit = pack_marker(RM6_BLIT2DSCALE);
         NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_blit, 1);
@@ -909,8 +956,79 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
         if (st != NM_EMIT_OK) return st;
     }
+    if (pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR) {
+        // Mesa tu_clear_blit.cc:186,400,5384: Sysmem S8 clear uses A2D FMT6_8_UINT / R2D_INT8 / TILE6_3.
+        const auto &ds = pl.depth_stencil;
+        const uint32_t d_w = ds.width ? ds.width : pl.render_width;
+        const uint32_t d_h = ds.height ? ds.height : pl.render_height;
+        emitted_clear = true;
+        emitted_ds_clear = true;
+
+        const uint32_t m_blit = pack_marker(RM6_BLIT2DSCALE);
+        NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_blit, 1);
+        if (st != NM_EMIT_OK) return st;
+
+        st = writer.emit_reg32(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
+            .rotate = ROTATE_0, .solid_color = true, .color_format = FMT6_8_UINT,
+            .mask = 0xFu, .ifmt = R2D_INT8, .raster_mode = TYPE_TILED));
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
+            A7XX, .rotate = ROTATE_0, .solid_color = true, .color_format = FMT6_8_UINT,
+            .mask = 0xFu, .ifmt = R2D_INT8, .raster_mode = TYPE_TILED));
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(
+            A7XX, .type = A6XX_TEX_2D, .start_offset_texels = 0));
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
+            A7XX,
+            .half_precision = false,
+            .ifmt_type = OUTPUT_IFMT_2D_UINT,
+            .color_format = FMT6_8_UINT,
+            .mask = 0xFu));
+        if (st != NM_EMIT_OK) return st;
+
+        const uint32_t sclear[4] = {pl.stencil_clear_value & 0xFFu, 0u, 0u, 0u};
+        const auto clr0 = A6XX_RB_A2D_CLEAR_COLOR_DW0(.dword = sclear[0]);
+        st = writer.emit_pkt4(clr0.reg, sclear, 4);
+        if (st != NM_EMIT_OK) return st;
+
+        const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+            .color_format = FMT6_8_UINT, .tile_mode = TILE6_3, .color_swap = WZYX,
+            .flags = false, .srgb = false);
+        const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = ds_stencil_tiled.pixel_pitch);
+        const uint32_t dst_regs[4] = {
+            static_cast<uint32_t>(dst_info.value),
+            static_cast<uint32_t>(ds_stencil_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((ds_stencil_va >> 32) & 0xFFFFFFFFu),
+            static_cast<uint32_t>(dst_pitch.value),
+        };
+        st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+        if (st != NM_EMIT_OK) return st;
+
+        const uint32_t dst_flag_regs[3] = {0u, 0u, 0u};
+        st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
+        if (st != NM_EMIT_OK) return st;
+
+        const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
+        const auto br = GRAS_A2D_DEST_BR(A7XX, .x = d_w - 1, .y = d_h - 1);
+        const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
+        st = writer.emit_pkt4(tl.reg, rect, 2);
+        if (st != NM_EMIT_OK) return st;
+
+        const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+        const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = d_w - 1, .y = d_h - 1);
+        const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
+        st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
+        if (st != NM_EMIT_OK) return st;
+
+        const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+        st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+        if (st != NM_EMIT_OK) return st;
+    }
     if (emitted_clear) {
-        if (pl.has_depth_stencil && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) {
+        if (emitted_ds_clear) {
             const auto ev_z = CP_EVENT_WRITE7_0(
                 .event = CCU_CLEAN_DEPTH, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
             const uint32_t wz = static_cast<uint32_t>(ev_z.value);
@@ -1102,9 +1220,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     }
 
     // Program Depth/Stencil buffer via PKT4 (golden Turnip 280/280 PKT4, 0 CRB).
-    st = writer.emit_reg32(RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u));
-    if (st != NM_EMIT_OK) return st;
-    if (pl.has_depth_stencil) {
+    if (pl.has_depth_stencil && !ds_is_s8_only) {
         const auto &ds = pl.depth_stencil;
         const auto dfmt = map_depth_format(ds.pixel_format);
         const bool ubwc = ds_is_ubwc;
@@ -1149,6 +1265,30 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
         const uint32_t df_zero[3] = {0u, 0u, 0u};
         st = writer.emit_pkt4(dflag_base.reg, df_zero, 3);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (pl.has_depth_stencil && ds_has_stencil) {
+        // Mesa tu_cmd_buffer.cc:832-841: separate TILE6_3 stencil plane in SYSMEM.
+        const uint32_t st_arr = ds_is_s8_only ? ds_stencil_tiled.layer_size : ds_tiled.layer_size;
+        const auto st_info = RB_STENCIL_BUFFER_INFO(
+            A7XX, .separate_stencil = true, .tilemode = TILE6_3);
+        const auto st_pitch = A6XX_RB_STENCIL_BUFFER_PITCH(
+            .rb_stencil_buffer_pitch = ds_stencil_tiled.pixel_pitch);
+        const auto st_apitch = A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH(
+            .rb_stencil_buffer_array_pitch = st_arr);
+        const auto st_base = pack_A6XX_RB_STENCIL_BUFFER_BASE({.qword = ds_stencil_va});
+        const uint32_t st_regs[6] = {
+            static_cast<uint32_t>(st_info.value),
+            static_cast<uint32_t>(st_pitch.value),
+            static_cast<uint32_t>(st_apitch.value),
+            static_cast<uint32_t>(st_base.value & 0xFFFFFFFFu),
+            static_cast<uint32_t>((st_base.value >> 32u) & 0xFFFFFFFFu),
+            0u, // RB_STENCIL_GMEM_BASE = 0 in SYSMEM
+        };
+        st = writer.emit_pkt4(st_info.reg, st_regs, 6);
+        if (st != NM_EMIT_OK) return st;
+    } else {
+        st = writer.emit_reg32(RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u));
         if (st != NM_EMIT_OK) return st;
     }
 
@@ -1620,12 +1760,13 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     bool post_depth_cov = false;
     bool need_pixlod = false;
     bool need_full_quad = false;
-    bool dual_src_blend =
+    const bool blend_uses_dual_src =
         mrt_active[0] && mrts[0].blend_enable != 0u &&
         (is_dual_src_blend_factor(mrts[0].src_rgb_factor) ||
          is_dual_src_blend_factor(mrts[0].dst_rgb_factor) ||
          is_dual_src_blend_factor(mrts[0].src_alpha_factor) ||
          is_dual_src_blend_factor(mrts[0].dst_alpha_factor));
+    bool fs_dual_src_blend = blend_uses_dual_src;
     uint32_t layer_loc = 255u;
     uint32_t viewport_loc = 255u;
     uint32_t primid_loc = 255u;
@@ -1648,7 +1789,7 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         post_depth_cov = ((link_ext->flags & NM_LINK_FLAG_POST_DEPTH_COVERAGE) != 0u);
         need_pixlod = ((link_ext->flags & NM_LINK_FLAG_NEED_PIXLOD) != 0u);
         need_full_quad = ((link_ext->flags & NM_LINK_FLAG_NEED_FULL_QUAD) != 0u);
-        dual_src_blend = dual_src_blend || ((link_ext->flags & NM_LINK_FLAG_DUAL_SRC_BLEND) != 0u);
+        fs_dual_src_blend = ((link_ext->flags & NM_LINK_FLAG_DUAL_SRC_BLEND) != 0u);
         layer_loc = sanitize_loc(link_ext->layer_loc);
         viewport_loc = sanitize_loc(link_ext->viewport_loc);
         primid_loc = sanitize_loc(link_ext->primid_loc);
@@ -1772,12 +1913,17 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     const auto ps_pvt_size = A6XX_SP_PS_PVT_MEM_SIZE(.totalpvtmemsize = ps_pvt_sp, .perwavememlayout = ps_pvt_wave);
     const auto ps_pvt_off = A6XX_SP_PS_PVT_MEM_STACK_OFFSET(.offset = ps_pvt_sp);
 
-    // Mandatory SP/RB Multi-MRT (1..8) Output / Blend / sRGB twins (golden 02_window_drag:4089-4112, 4481-4495).
+    // Mandatory SP/RB Multi-MRT (1..8) Output / Blend / sRGB twins (golden 02_window_drag:4089-4112, 4481-4495,
+    // Mesa tu_pipeline.cc:3393-3414 & tu_shader.cc:2559,2597):
+    //   SP_BLEND_CNTL / RB_BLEND_CNTL follow blend state (`blend_uses_dual_src`), while
+    //   SP_PS_OUTPUT_CNTL / RB_PS_OUTPUT_CNTL / OUTPUT_MASK follow shader outputs (`fs_dual_src_blend`).
     const auto sp_blend = SP_BLEND_CNTL(
         A7XX,
         .enable_blend = blend_mask,
         .independent_blend_en = true,
-        .dual_color_in_enable = dual_src_blend,
+        .dual_color_in_enable = blend_uses_dual_src,
+        .alpha_to_coverage = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u),
+        .alpha_to_one = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_ONE) != 0u),
     );
     const auto sp_srgb = A6XX_SP_SRGB_CNTL(
         .srgb_mrt0 = mrt_srgb[0], .srgb_mrt1 = mrt_srgb[1],
@@ -1794,7 +1940,7 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     const auto sp_ps_mrt_cntl = A6XX_SP_PS_MRT_CNTL(.mrt = eff_mrt_count);
     const auto rb_ps_mrt_cntl = A6XX_RB_PS_MRT_CNTL(.mrt = eff_mrt_count);
     auto sp_rt_active = [&](uint32_t idx) -> bool {
-        return mrt_active[idx] || (dual_src_blend && idx == 1u && mrts[1].ps_output_regid != 0xFCu);
+        return mrt_active[idx] || (fs_dual_src_blend && idx == 1u && mrts[1].ps_output_regid != 0xFCu);
     };
     auto sp_rt_mask = [&](uint32_t idx) -> uint32_t {
         return (sp_rt_active(idx) && mrts[idx].ps_output_regid != 0xFCu) ? 0xFu : 0u;
@@ -1809,13 +1955,13 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     // golden 03_liquid_glass & 04_system_apps:8221-8222) so sparse/empty-output or dual-src PSOs never stall RB.
     const auto rb_ps_out_mask = A6XX_RB_PS_OUTPUT_MASK(.dword = static_cast<uint32_t>(sp_ps_out_mask.value));
     const auto sp_ps_out_cntl = A6XX_SP_PS_OUTPUT_CNTL(
-        .dual_color_in_enable = dual_src_blend,
+        .dual_color_in_enable = fs_dual_src_blend,
         .depth_regid = fs_depth_regid,
         .sampmask_regid = fs_smask_regid,
         .stencilref_regid = stencilref_regid,
     );
     const auto rb_ps_out_cntl = A6XX_RB_PS_OUTPUT_CNTL(
-        .dual_color_in_enable = dual_src_blend,
+        .dual_color_in_enable = fs_dual_src_blend,
         .frag_writes_z = valid_regid(fs_depth_regid),
         .frag_writes_sampmask = valid_regid(fs_smask_regid),
         .frag_writes_stencilref = valid_regid(stencilref_regid),
@@ -1998,7 +2144,7 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     const auto rb_blend = A6XX_RB_BLEND_CNTL(
         .blend_reads_dest = blend_mask,
         .independent_blend = true,
-        .dual_color_in_enable = dual_src_blend,
+        .dual_color_in_enable = blend_uses_dual_src,
         .alpha_to_coverage = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u),
         .alpha_to_one = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_ONE) != 0u),
         .sample_mask = 0xFFFFu,
@@ -2569,14 +2715,17 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
         front_valid ? map_stencil_op((pl.stencil_front_word >> 8) & 0x7u) : STENCIL_KEEP;
     const enum adreno_stencil_op f_zfail =
         front_valid ? map_stencil_op((pl.stencil_front_word >> 12) & 0x7u) : STENCIL_KEEP;
+    // Stage B Run #8 (#385.2): NEVER mirror front stencil ops onto back when back_valid == false!
+    // Metal specifies backFaceStencil == nil as ALWAYS/KEEP/writeMask=0, and Adreno RB_STENCIL_CNTL
+    // needs stencil_enable_bf = sten so HW uses the independent *_bf no-op fields instead of front.
     const enum adreno_compare_func b_func =
-        back_valid ? map_compare_func(pl.stencil_back_word & 0x7u) : f_func;
+        back_valid ? map_compare_func(pl.stencil_back_word & 0x7u) : FUNC_ALWAYS;
     const enum adreno_stencil_op b_fail =
-        back_valid ? map_stencil_op((pl.stencil_back_word >> 4) & 0x7u) : f_fail;
+        back_valid ? map_stencil_op((pl.stencil_back_word >> 4) & 0x7u) : STENCIL_KEEP;
     const enum adreno_stencil_op b_zpass =
-        back_valid ? map_stencil_op((pl.stencil_back_word >> 8) & 0x7u) : f_zpass;
+        back_valid ? map_stencil_op((pl.stencil_back_word >> 8) & 0x7u) : STENCIL_KEEP;
     const enum adreno_stencil_op b_zfail =
-        back_valid ? map_stencil_op((pl.stencil_back_word >> 12) & 0x7u) : f_zfail;
+        back_valid ? map_stencil_op((pl.stencil_back_word >> 12) & 0x7u) : STENCIL_KEEP;
 
     const auto rb_sc = A6XX_RB_STENCIL_CNTL(
         .stencil_enable = sten,

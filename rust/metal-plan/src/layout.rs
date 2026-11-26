@@ -288,6 +288,7 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::R8Snorm as u16
         || pixel_format == PixelFormat::R8Uint as u16
         || pixel_format == PixelFormat::R8Sint as u16
+        || pixel_format == PixelFormat::Stencil8 as u16
     {
         1
     } else if pixel_format == PixelFormat::R16Unorm as u16
@@ -385,10 +386,14 @@ pub fn compute_tiled63_layout(
     }
     let pixel_pitch = pitch_64 as u32;
     let pixel_height_aligned = align_up_u32(align_up_u32(height, height_align), 4);
-    let layer_size = align_up_u64(
+    let mut layer_size = align_up_u64(
         u64::from(pixel_height_aligned) * u64::from(pixel_pitch),
         ADRENO740_UBWC_BASE_ALIGN,
     );
+    if pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+        let st_layout = compute_tiled63_layout(width, height, PixelFormat::Stencil8 as u16, samples, 1)?;
+        layer_size = layer_size.checked_add(u64::from(st_layout.layer_size))?;
+    }
     if layer_size > u64::from(u32::MAX) {
         return None;
     }
@@ -424,10 +429,20 @@ pub fn validate_tiled63_surface(
     if desc.stride_bytes < tiled.pixel_pitch || (desc.stride_bytes % tiled.pitch_align_bytes) != 0 {
         return None;
     }
-    let eff_layer = align_up_u64(
+    let mut eff_layer = align_up_u64(
         u64::from(tiled.pixel_height_aligned) * u64::from(desc.stride_bytes),
         ADRENO740_UBWC_BASE_ALIGN,
     );
+    if desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+        let st_layout = compute_tiled63_layout(
+            desc.width,
+            desc.height,
+            PixelFormat::Stencil8 as u16,
+            sample_count,
+            1,
+        )?;
+        eff_layer = eff_layer.checked_add(u64::from(st_layout.layer_size))?;
+    }
     if eff_layer > u64::from(u32::MAX) || desc.gpu_addr.size_bytes < eff_layer {
         return None;
     }
@@ -610,16 +625,52 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         return false;
     }
     let eff_samples = samples.max(1);
-    // Contract 7 (#214.3): Depth32FloatStencil8 has a separate 1B/px hardware stencil plane
-    // with no separate DDR stencil VA in the ABI yet; only transient/memoryless linear GMEM is valid.
-    if desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
-        if desc.layout == ImageLayout::Ubwc4 as u16 || needs_mem_io {
+    // Stage B Run #8: Support standalone Stencil8 (253) and combined Depth32FloatStencil8 (260)
+    // in GMEM, including transient AND persistent TILE6_3 DDR LOAD/STORE via RB_STENCIL_BUFFER_*.
+    if desc.pixel_format == PixelFormat::Stencil8 as u16
+        || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+    {
+        if desc.layout == ImageLayout::Ubwc4 as u16 {
             return false;
         }
-        return (desc.gpu_addr.va & 63) == 0 && (desc.stride_bytes & 63) == 0;
+        if !needs_mem_io {
+            return (desc.gpu_addr.va & 63) == 0 && (desc.stride_bytes & 63) == 0;
+        }
+        if desc.layout != ImageLayout::Tiled6_3 as u16 {
+            return false;
+        }
+        let Some(tiled) = validate_tiled63_surface(desc, eff_samples) else {
+            return false;
+        };
+        let aligned_w = align_up_u32(render_w, ADRENO740_GMEM_ALIGN_W);
+        let aligned_h = align_up_u32(render_h, ADRENO740_GMEM_ALIGN_H);
+        if u64::from(tiled.pixel_pitch) < u64::from(aligned_w).saturating_mul(u64::from(tiled.cpp))
+            || tiled.pixel_height_aligned < aligned_h
+        {
+            return false;
+        }
+        if desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+            let Some(st_tiled) = compute_tiled63_layout(
+                desc.width,
+                desc.height,
+                PixelFormat::Stencil8 as u16,
+                eff_samples,
+                1,
+            ) else {
+                return false;
+            };
+            if u64::from(st_tiled.pixel_pitch)
+                < u64::from(aligned_w).saturating_mul(u64::from(st_tiled.cpp))
+                || st_tiled.pixel_height_aligned < aligned_h
+            {
+                return false;
+            }
+        }
+        return true;
     }
     let is_depth = desc.pixel_format == PixelFormat::Depth16Unorm as u16
         || desc.pixel_format == PixelFormat::Depth32Float as u16
+        || desc.pixel_format == PixelFormat::Stencil8 as u16
         || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
     // Contract 7 (#228.2): Linear Depth/Stencil (TILE6_LINEAR) is unsupported by A740 HW.
     if is_depth && needs_mem_io && desc.layout == ImageLayout::Linear as u16 {
@@ -955,6 +1006,7 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::R8Snorm as u16
         || pixel_format == PixelFormat::R8Uint as u16
         || pixel_format == PixelFormat::R8Sint as u16
+        || pixel_format == PixelFormat::Stencil8 as u16
     {
         1
     } else if pixel_format == PixelFormat::R16Unorm as u16

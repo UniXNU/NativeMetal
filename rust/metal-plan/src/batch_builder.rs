@@ -1631,11 +1631,15 @@ impl CommandPlan {
                                 stage_mask::DEPTH_STENCIL,
                                 ACCESS_READ | ACCESS_WRITE,
                             );
-                            let depth_needs_io = matches!(ds.load_action, LoadAction::Load)
-                                || matches!(ds.store_action, StoreAction::Store);
-                            let stencil_needs_io = if rdesc.pixel_format
-                                == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16
-                            {
+                            let is_s8_only = rdesc.pixel_format
+                                == native_metal_schema::PixelFormat::Stencil8 as u16;
+                            let has_stencil = is_s8_only
+                                || rdesc.pixel_format
+                                    == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16;
+                            let depth_needs_io = !is_s8_only
+                                && (matches!(ds.load_action, LoadAction::Load)
+                                    || matches!(ds.store_action, StoreAction::Store));
+                            let stencil_needs_io = if has_stencil {
                                 use native_metal_schema::attachment_flags;
                                 let (s_load, s_store) =
                                     if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
@@ -1654,11 +1658,13 @@ impl CommandPlan {
                                 false
                             };
                             let needs_io = depth_needs_io || stencil_needs_io;
-                            if rdesc.pixel_format
-                                == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16
-                                && needs_io
-                            {
-                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                            if has_stencil && needs_io {
+                                if rdesc.layout != native_metal_schema::ImageLayout::Tiled6_3 as u16
+                                    || crate::layout::validate_tiled63_surface(&rdesc, samples)
+                                        .is_none()
+                                {
+                                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                }
                             }
                             let ds_array_pitch = if rdesc.layout
                                 == native_metal_schema::ImageLayout::Tiled6_3 as u16
@@ -1770,30 +1776,107 @@ impl CommandPlan {
                             for ratt in &resolve_atts {
                                 validate_linear_att(ratt, 1)?;
                             }
+                            let ds_stencil_clears = if pl.has_depth_stencil != 0
+                                && (pl.depth_stencil.pixel_format
+                                    == native_metal_schema::PixelFormat::Stencil8 as u16
+                                    || pl.depth_stencil.pixel_format
+                                        == native_metal_schema::PixelFormat::Depth32FloatStencil8
+                                            as u16)
+                            {
+                                use native_metal_schema::attachment_flags;
+                                let s_load = if (pl.depth_stencil.flags
+                                    & attachment_flags::HAS_STENCIL_ACTIONS)
+                                    != 0
+                                {
+                                    (pl.depth_stencil.flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+                                        & attachment_flags::STENCIL_LOAD_MASK
+                                } else {
+                                    u32::from(pl.depth_stencil.load_action)
+                                };
+                                s_load == LoadAction::Clear as u32
+                            } else {
+                                false
+                            };
                             let has_clear = rp
                                 .color_attachments
                                 .iter()
                                 .any(|a| a.texture.id != 0 && matches!(a.load_action, LoadAction::Clear))
-                                || rp
-                                    .depth_stencil_attachment
-                                    .as_ref()
-                                    .is_some_and(|d| matches!(d.load_action, LoadAction::Clear));
+                                || (pl.has_depth_stencil != 0
+                                    && pl.depth_stencil.pixel_format
+                                        != native_metal_schema::PixelFormat::Stencil8 as u16
+                                    && pl.depth_stencil.load_action == LoadAction::Clear as u16)
+                                || ds_stencil_clears;
                             if samples > 1 && has_clear {
                                 return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                             }
-                            if pl.has_depth_stencil != 0
-                                && (pl.depth_stencil.layout
+                            if pl.has_depth_stencil != 0 {
+                                let ds_fmt = pl.depth_stencil.pixel_format;
+                                let ds_has_s = ds_fmt
+                                    == native_metal_schema::PixelFormat::Stencil8 as u16
+                                    || ds_fmt
+                                        == native_metal_schema::PixelFormat::Depth32FloatStencil8
+                                            as u16;
+                                let ds_fmt_ok = ds_fmt
+                                    == native_metal_schema::PixelFormat::Depth32Float as u16
+                                    || ds_fmt
+                                        == native_metal_schema::PixelFormat::Depth16Unorm as u16
+                                    || ds_has_s;
+                                if pl.depth_stencil.layout
                                     == native_metal_schema::ImageLayout::Linear as u16
-                                    || (pl.depth_stencil.pixel_format
-                                        != native_metal_schema::PixelFormat::Depth32Float as u16
-                                        && pl.depth_stencil.pixel_format
-                                            != native_metal_schema::PixelFormat::Depth16Unorm as u16))
-                            {
-                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                    || !ds_fmt_ok
+                                    || (ds_has_s
+                                        && pl.depth_stencil.layout
+                                            != native_metal_schema::ImageLayout::Tiled6_3 as u16)
+                                {
+                                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                }
+                                if ds_has_s {
+                                    let Some(ds_desc) = gmem_checks.last().map(|(d, _)| d) else {
+                                        return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                    };
+                                    if crate::layout::validate_tiled63_surface(ds_desc, samples)
+                                        .is_none()
+                                    {
+                                        return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                    }
+                                }
                             }
                         } else if pl.has_depth_stencil != 0 {
-                            let ds_io = pl.depth_stencil.load_action == LoadAction::Load as u16
-                                || pl.depth_stencil.store_action == StoreAction::Store as u16;
+                            let is_s8_only = pl.depth_stencil.pixel_format
+                                == native_metal_schema::PixelFormat::Stencil8 as u16;
+                            let has_s = is_s8_only
+                                || pl.depth_stencil.pixel_format
+                                    == native_metal_schema::PixelFormat::Depth32FloatStencil8
+                                        as u16;
+                            let s_io = if has_s {
+                                use native_metal_schema::attachment_flags;
+                                let (s_load, s_store) = if (pl.depth_stencil.flags
+                                    & attachment_flags::HAS_STENCIL_ACTIONS)
+                                    != 0
+                                {
+                                    (
+                                        (pl.depth_stencil.flags
+                                            >> attachment_flags::STENCIL_LOAD_SHIFT)
+                                            & attachment_flags::STENCIL_LOAD_MASK,
+                                        (pl.depth_stencil.flags
+                                            >> attachment_flags::STENCIL_STORE_SHIFT)
+                                            & attachment_flags::STENCIL_STORE_MASK,
+                                    )
+                                } else {
+                                    (
+                                        u32::from(pl.depth_stencil.load_action),
+                                        u32::from(pl.depth_stencil.store_action),
+                                    )
+                                };
+                                s_load == LoadAction::Load as u32
+                                    || s_store == StoreAction::Store as u32
+                            } else {
+                                false
+                            };
+                            let ds_io = (!is_s8_only
+                                && (pl.depth_stencil.load_action == LoadAction::Load as u16
+                                    || pl.depth_stencil.store_action == StoreAction::Store as u16))
+                                || s_io;
                             if ds_io
                                 && pl.depth_stencil.layout
                                     == native_metal_schema::ImageLayout::Linear as u16
@@ -3555,6 +3638,7 @@ impl CommandPlan {
                     if desc.layout != ImageLayout::Linear as u16
                         || desc.pixel_format == PixelFormat::Depth16Unorm as u16
                         || desc.pixel_format == PixelFormat::Depth32Float as u16
+                        || desc.pixel_format == PixelFormat::Stencil8 as u16
                         || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
                     {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
@@ -4068,9 +4152,13 @@ fn eval_gmem_eligible_for_fusion(
         {
             return None;
         }
-        let depth_needs_io =
-            matches!(ds.load_action, LoadAction::Load) || matches!(ds.store_action, StoreAction::Store);
-        let stencil_needs_io = if rdesc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+        let is_s8_only = rdesc.pixel_format == PixelFormat::Stencil8 as u16;
+        let has_stencil =
+            is_s8_only || rdesc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
+        let depth_needs_io = !is_s8_only
+            && (matches!(ds.load_action, LoadAction::Load)
+                || matches!(ds.store_action, StoreAction::Store));
+        let stencil_needs_io = if has_stencil {
             use native_metal_schema::attachment_flags;
             let (s_load, s_store) = if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0
             {
@@ -4088,7 +4176,11 @@ fn eval_gmem_eligible_for_fusion(
             false
         };
         let needs_io = depth_needs_io || stencil_needs_io;
-        if rdesc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 && needs_io {
+        if has_stencil
+            && needs_io
+            && (rdesc.layout != ImageLayout::Tiled6_3 as u16
+                || crate::layout::validate_tiled63_surface(&rdesc, samples).is_none())
+        {
             return None;
         }
         gmem_checks.push((rdesc, needs_io));
@@ -4181,7 +4273,9 @@ fn try_merge_gmem_pass_descs(
             let Ok(ds_managed) = registry.get_live(ds1.texture) else {
                 return None;
             };
-            if ds_managed.descriptor.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+            if ds_managed.descriptor.pixel_format == PixelFormat::Stencil8 as u16
+                || ds_managed.descriptor.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+            {
                 use native_metal_schema::attachment_flags;
                 let (s_load1, s_store1) =
                     if (d1.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
@@ -4205,7 +4299,10 @@ fn try_merge_gmem_pass_descs(
                     } else {
                         (ds2.load_action as u32, ds2.store_action as u32)
                     };
-                if s_store1 != StoreAction::DontCare as u32 || s_load2 != LoadAction::DontCare as u32
+                if s_store1 == StoreAction::Store as u32 && s_load2 == LoadAction::Load as u32 {
+                    saw_store_to_load = true;
+                } else if !(s_store1 == StoreAction::DontCare as u32
+                    && s_load2 == LoadAction::DontCare as u32)
                 {
                     return None;
                 }

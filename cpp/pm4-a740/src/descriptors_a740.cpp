@@ -28,6 +28,7 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
             hw_fmt = FMT6_8_SNORM;
             return true;
         case NM_FMT_R8_UINT:
+        case NM_FMT_STENCIL8:
             hw_fmt = FMT6_8_UINT;
             return true;
         case NM_FMT_R8_SINT:
@@ -199,7 +200,8 @@ uint32_t tex_format_cpp(uint16_t fmt) {
         case NM_FMT_R8_UNORM:
         case NM_FMT_R8_SNORM:
         case NM_FMT_R8_UINT:
-        case NM_FMT_R8_SINT:               return 1u;
+        case NM_FMT_R8_SINT:
+        case NM_FMT_STENCIL8:              return 1u;
         case NM_FMT_R16_UNORM:
         case NM_FMT_R16_UINT:
         case NM_FMT_R16_SINT:
@@ -226,7 +228,8 @@ uint32_t tex_format_cpp(uint16_t fmt) {
         case NM_FMT_RGB10A2_UNORM:
         case NM_FMT_BGR10A2_UNORM:
         case NM_FMT_RG11B10_FLOAT:
-        case NM_FMT_DEPTH32_FLOAT:         return 4u;
+        case NM_FMT_DEPTH32_FLOAT:
+        case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u;
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:

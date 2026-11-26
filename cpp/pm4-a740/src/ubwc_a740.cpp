@@ -54,7 +54,8 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
         case NM_FMT_R8_UNORM:
         case NM_FMT_R8_SNORM:
         case NM_FMT_R8_UINT:
-        case NM_FMT_R8_SINT:                return 1u;
+        case NM_FMT_R8_SINT:
+        case NM_FMT_STENCIL8:               return 1u;
         case NM_FMT_R16_UNORM:
         case NM_FMT_R16_UINT:
         case NM_FMT_R16_SINT:
@@ -397,9 +398,20 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
     }
     const uint32_t pitch = static_cast<uint32_t>(pitch_64);
     const uint32_t h_aligned = align_up_u32(align_up_u32(height, height_align), 4u);
-    const uint64_t layer_size = align_up_u64(
+    uint64_t layer_size = align_up_u64(
         static_cast<uint64_t>(h_aligned) * static_cast<uint64_t>(pitch),
         NM_A740_UBWC_BASE_ALIGN);
+    if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        // Combined D32F_S8 stores a 4 KiB-aligned TILE6_3 S8 plane right after the D32F plane
+        // inside each slice so both GMEM LOAD/STORE and Sysmem have a dedicated RB_STENCIL_BUFFER_BASE.
+        NmA740Tiled63Layout st_layout{};
+        NmEmitStatus sst = nm_a740_compute_tiled63_layout(
+            width, height, NM_FMT_STENCIL8, samples, 1u, &st_layout);
+        if (sst != NM_EMIT_OK) {
+            return sst;
+        }
+        layer_size += static_cast<uint64_t>(st_layout.layer_size);
+    }
     if (layer_size > UINT32_MAX) {
         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
     }
@@ -439,9 +451,18 @@ NmEmitStatus nm_a740_validate_tiled63_surface(uint64_t bo_va,
     if (stride_bytes < dst->pixel_pitch || (stride_bytes % dst->pitch_align_bytes) != 0u) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
-    const uint64_t effective_layer = align_up_u64(
+    uint64_t effective_layer = align_up_u64(
         static_cast<uint64_t>(dst->pixel_height_aligned) * static_cast<uint64_t>(stride_bytes),
         NM_A740_UBWC_BASE_ALIGN);
+    if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        NmA740Tiled63Layout st_layout{};
+        NmEmitStatus sst = nm_a740_compute_tiled63_layout(
+            width, height, NM_FMT_STENCIL8, sample_count, 1u, &st_layout);
+        if (sst != NM_EMIT_OK) {
+            return sst;
+        }
+        effective_layer += static_cast<uint64_t>(st_layout.layer_size);
+    }
     if (effective_layer > UINT32_MAX) {
         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
     }
@@ -451,6 +472,37 @@ NmEmitStatus nm_a740_validate_tiled63_surface(uint64_t bo_va,
     if (check_size && size_bytes < dst->total_bo_bytes) {
         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
     }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_compute_d32s8_stencil_plane(uint32_t width,
+                                                 uint32_t height,
+                                                 uint32_t depth_stride_bytes,
+                                                 uint32_t sample_count,
+                                                 uint64_t *out_stencil_offset,
+                                                 NmA740Tiled63Layout *out_stencil_layout) {
+    if (!out_stencil_offset || !out_stencil_layout) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    NmA740Tiled63Layout d_layout{};
+    NmEmitStatus dst = nm_a740_compute_tiled63_layout(
+        width, height, NM_FMT_DEPTH32_FLOAT, sample_count, 1u, &d_layout);
+    if (dst != NM_EMIT_OK) {
+        return dst;
+    }
+    const uint32_t eff_depth_stride = depth_stride_bytes ? depth_stride_bytes : d_layout.pixel_pitch;
+    if (eff_depth_stride < d_layout.pixel_pitch || (eff_depth_stride % d_layout.pitch_align_bytes) != 0u) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    const uint64_t depth_layer = align_up_u64(
+        static_cast<uint64_t>(d_layout.pixel_height_aligned) * static_cast<uint64_t>(eff_depth_stride),
+        NM_A740_UBWC_BASE_ALIGN);
+    NmEmitStatus sst = nm_a740_compute_tiled63_layout(
+        width, height, NM_FMT_STENCIL8, sample_count, 1u, out_stencil_layout);
+    if (sst != NM_EMIT_OK) {
+        return sst;
+    }
+    *out_stencil_offset = depth_layer;
     return NM_EMIT_OK;
 }
 

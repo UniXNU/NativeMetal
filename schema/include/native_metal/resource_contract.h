@@ -121,6 +121,7 @@ enum NmPixelFormat {
     NM_FMT_RGBA32_FLOAT           = 125,
     NM_FMT_DEPTH16_UNORM          = 250,
     NM_FMT_DEPTH32_FLOAT          = 252,
+    NM_FMT_STENCIL8               = 253,
     NM_FMT_DEPTH32_FLOAT_STENCIL8 = 260,
     NM_FMT_YCBCR_420V             = 500,
     NM_FMT_YCBCR_420F             = 501,

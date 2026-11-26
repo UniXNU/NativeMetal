@@ -107,6 +107,15 @@ NmEmitStatus nm_a740_validate_tiled63_surface(uint64_t bo_va,
                                               uint32_t layers,
                                               NmA740Tiled63Layout *out_layout);
 
+/* Compute the separate TILE6_3 1B/px*samples stencil plane offset (4 KiB-aligned after the
+ * depth plane) and layout inside a combined NM_FMT_DEPTH32_FLOAT_STENCIL8 TILE6_3 slice. */
+NmEmitStatus nm_a740_compute_d32s8_stencil_plane(uint32_t width,
+                                                 uint32_t height,
+                                                 uint32_t depth_stride_bytes,
+                                                 uint32_t sample_count,
+                                                 uint64_t *out_stencil_offset,
+                                                 NmA740Tiled63Layout *out_stencil_layout);
+
 #ifdef __cplusplus
 }
 #endif

@@ -134,6 +134,7 @@
         "RGBA32_FLOAT": 125,
         "DEPTH16_UNORM": 250,
         "DEPTH32_FLOAT": 252,
+        "STENCIL8": 253,
         "DEPTH32_FLOAT_STENCIL8": 260,
         "YCBCR_420V": 500,
         "YCBCR_420F": 501,

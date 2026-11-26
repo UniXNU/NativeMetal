@@ -9,18 +9,23 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <map>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -122,7 +127,8 @@ static inline uint32_t nm_v2_f32_bits(double v) {
 static inline BOOL nm_v2_is_depth_stencil_format(uint16_t fmt) {
     return fmt == NM_FMT_DEPTH16_UNORM ||
            fmt == NM_FMT_DEPTH32_FLOAT ||
-           fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8;
+           fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+           fmt == NM_FMT_STENCIL8;
 }
 
 static inline BOOL nm_v2_is_depth_ubwc_format(uint16_t fmt) {
@@ -458,6 +464,7 @@ static inline NSString *nm_v2_hex16(const uint8_t digest[16]) {
 // /private/var/tmp/NativeAdrenoMetal.cache/runtime-stderr.log (or NATIVE_METAL_DIAG_LOG).
 static void nm_v2_diag_logf(const char *fmt, ...) {
     static std::atomic<uint32_t> sBytesWritten{0};
+    static std::atomic<bool> sFileDenied{false};
     static constexpr uint32_t kMaxDiagBytes = 65536u;
     if (!fmt || sBytesWritten.load(std::memory_order_relaxed) >= kMaxDiagBytes) return;
 
@@ -475,7 +482,7 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
 
     fputs(line, stderr);
     const uint32_t prev = sBytesWritten.fetch_add((uint32_t)len, std::memory_order_relaxed);
-    if (prev >= kMaxDiagBytes) return;
+    if (prev >= kMaxDiagBytes || sFileDenied.load(std::memory_order_relaxed)) return;
 
     const char *logPath = getenv("NATIVE_METAL_DIAG_LOG");
     if (!logPath || logPath[0] == '\0') {
@@ -487,8 +494,12 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
     }
     FILE *fp = fopen(logPath, "a");
     if (fp) {
+        (void)fchmod(fileno(fp), 0666);
         (void)fwrite(line, 1, len, fp);
         fclose(fp);
+    } else if (errno == EPERM || errno == EACCES || errno == EROFS) {
+        // Sandboxed daemons (e.g. iconservicesagent) cannot write /private/var/tmp: stop after 1 deny.
+        sFileDenied.store(true, std::memory_order_relaxed);
     }
 }
 
@@ -929,6 +940,29 @@ struct NMV2InlineSamplerSlot {
     uint32_t dwords[16];    // Pre-packed A740 64B sampler descriptor
 };
 
+struct NMV2FlatStitchArg {
+    uint32_t isInput;
+    uint32_t index;
+};
+
+struct NMV2FlatStitchNode {
+    std::string calleeName;
+    std::vector<NMV2FlatStitchArg> args;
+};
+
+@class NMV2Function;
+
+@interface NMV2StitchGraphData : NSObject {
+@public
+    NSString *_symbolName;
+    std::vector<NMV2FlatStitchNode> _nodes;
+    uint32_t _outputNodeIndex;
+    NSArray<NMV2Function *> *_functions;
+}
+@end
+@implementation NMV2StitchGraphData
+@end
+
 @interface NMV2FunctionConstant : MTLFunctionConstant {
 @public
     NSString *_name;
@@ -946,6 +980,8 @@ struct NMV2InlineSamplerSlot {
     MTLFunctionType _functionType;
     MTLFunctionOptions _options;
     NSData *_metallibData; // Optional raw MTLB/FAT32 bytes for on-demand air-to-nir compilation
+    BOOL _isStitched;
+    NMV2StitchGraphData *_stitchData;
     MTLFunctionConstantValues *_constantValuesSnapshot;
     NSDictionary<NSString *, MTLFunctionConstant *> *_functionConstantsDictionary;
     NSSet<NSNumber *> *_declaredFunctionConstantIndices;
@@ -2140,11 +2176,29 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     const NSUInteger viewW = (_desc.width >> levelRange.location) ? (_desc.width >> levelRange.location) : 1;
     const NSUInteger viewH = (_desc.height >> levelRange.location) ? (_desc.height >> levelRange.location) : 1;
 
-    if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3) {
-        // Contract 7: UBWC_4 / TILE6_3 views only allow full-surface format/swizzle reinterpret.
+    if (_layout == NM_LAYOUT_UBWC_4) {
+        // Contract 7: UBWC_4 views only allow full-surface format/swizzle reinterpret.
         if (levelRange.location != 0 || levelRange.length != parentMips ||
             sliceRange.location != 0 || sliceRange.length != parentSlices) {
             return nil;
+        }
+    } else if (_layout == NM_LAYOUT_TILED_6_3) {
+        // TILE6_3 allows full-surface format/swizzle reinterpret OR single-slice view (level 0, 4 KiB layer stride).
+        const BOOL fullSurface =
+            (levelRange.location == 0 && levelRange.length == parentMips &&
+             sliceRange.location == 0 && sliceRange.length == parentSlices);
+        const BOOL sliceView =
+            (levelRange.location == 0 && levelRange.length == 1 && parentMips == 1 &&
+             sliceRange.length >= 1 && _layerSizeBytes > 0u);
+        if (!fullSurface && !sliceView) {
+            return nil;
+        }
+        if (sliceView && !fullSurface) {
+            viewOffset = (uint64_t)sliceRange.location * (uint64_t)_layerSizeBytes;
+            viewBytes = (uint64_t)sliceRange.length * (uint64_t)_layerSizeBytes;
+            if (viewOffset >= _res.size_bytes || viewBytes > _res.size_bytes - viewOffset) {
+                return nil;
+            }
         }
     } else if (_hasMipLayout) {
         // #237.3 (Mesa fd6_view.cc:161-205): point A740 base VA directly to absBaseLevel,
@@ -2713,16 +2767,25 @@ static NSArray<NMV2Function *> *nm_v2_collect_linked_functions(
         for (id item in arr) {
             if ([item isKindOfClass:[NMV2Function class]]) {
                 NMV2Function *fn = (NMV2Function *)item;
-                if (fn->_metallibData && fn->_metallibData.length > 0 &&
-                    fn->_name && fn->_name.length > 0) {
+                const BOOL hasBitcode = (fn->_metallibData && fn->_metallibData.length > 0);
+                const BOOL hasStitch = (fn->_isStitched && fn->_stitchData != nil &&
+                                        !fn->_stitchData->_nodes.empty());
+                if ((hasBitcode || hasStitch) && fn->_name && fn->_name.length > 0) {
                     [resolved addObject:fn];
                     if (outHashes32) {
                         uint8_t h[32]{};
                         CC_SHA256_CTX ctx;
                         CC_SHA256_Init(&ctx);
-                        const char *nm = fn->_name.UTF8String;
-                        CC_SHA256_Update(&ctx, nm, (CC_LONG)strlen(nm));
+                        NSString *effSym =
+                            (fn->_specializedName && fn->_specializedName.length > 0)
+                                ? fn->_specializedName
+                                : fn->_name;
+                        const char *sym = effSym.UTF8String ?: "";
+                        const char *nm = fn->_name.UTF8String ?: "";
+                        CC_SHA256_Update(&ctx, sym, (CC_LONG)strlen(sym) + 1u);
+                        CC_SHA256_Update(&ctx, nm, (CC_LONG)strlen(nm) + 1u);
                         CC_SHA256_Update(&ctx, fn->_bitCodeHash, 32);
+                        CC_SHA256_Update(&ctx, fn->_fcHash, 32);
                         CC_SHA256_Final(h, &ctx);
                         outHashes32->insert(outHashes32->end(), h, h + 32);
                     }
@@ -2925,15 +2988,251 @@ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
 }
 #endif
 
-// Compile an NMV2Function from its raw AIR metallib bytes + optional MTLFunctionConstantValues
-// + optional MTLLinkedFunctions into real Adreno 740 IR3 + full C ABI v2 reflection (#197/#200/L8A).
+// Extract declared Metal function constant values (named first, indexed overrides) + SHA-256 hash.
+static BOOL nm_v2_extract_fc_values(NMV2Function *fn,
+                                    MTLFunctionConstantValues *effectiveCV,
+                                    std::vector<NmAirFuncConstValue> &outFcBuf,
+                                    uint8_t outFcHash[32],
+                                    NSError **error) {
+    outFcBuf.clear();
+    CC_SHA256_CTX fcSha;
+    CC_SHA256_Init(&fcSha);
+
+    if (effectiveCV && fn) {
+        [fn _ensureFunctionConstantMetadata];
+        NSDictionary<NSString *, MTLFunctionConstant *> *fcDict = fn->_functionConstantsDictionary;
+        NSSet<NSNumber *> *declIndices = fn->_declaredFunctionConstantIndices;
+        std::map<uint32_t, NmAirFuncConstValue> fcByIndex;
+
+        SEL sIdx = NSSelectorFromString(@"index");
+        SEL sName = NSSelectorFromString(@"name");
+        SEL sType = NSSelectorFromString(@"dataType");
+        SEL sData = NSSelectorFromString(@"data");
+
+        auto recordFcEntry = [&](uint32_t idx, MTLDataType dt, const void *ptr) -> BOOL {
+            uint32_t airType = 0, airSize = 0;
+            if (!ptr || !nm_v2_map_mtl_fc_type(dt, &airType, &airSize) || airSize == 0 ||
+                airSize > sizeof(((NmAirFuncConstValue *)nullptr)->data)) {
+                if (error) {
+                    *error = nm_make_error(
+                        NM_V2_ERR_UNSUPPORTED,
+                        [NSString stringWithFormat:@"unsupported MTLFunctionConstantValues dataType (%lu) at index %u",
+                                                   (unsigned long)dt, idx]);
+                }
+                return NO;
+            }
+            NmAirFuncConstValue entry{};
+            entry.index = idx;
+            entry.type = airType;
+            entry.size = airSize;
+            memcpy(entry.data, ptr, airSize);
+            fcByIndex[idx] = entry;
+            return YES;
+        };
+
+        // Metal spec (Pass D1/D2 P1): named constants are applied FIRST, then indexed constants
+        // override named constants at the same index (index wins).
+        SEL namSel = NSSelectorFromString(@"newNamedConstantArray");
+        if ([effectiveCV respondsToSelector:namSel]) {
+            NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(effectiveCV, namSel));
+            for (id item in arr) {
+                if (![item respondsToSelector:sName] || ![item respondsToSelector:sType] ||
+                    ![item respondsToSelector:sData]) {
+                    continue;
+                }
+                NSString *nm = ((NSString *(*)(id, SEL))objc_msgSend)(item, sName);
+                MTLFunctionConstant *decl = (nm && fcDict) ? fcDict[nm] : nil;
+                if (!decl) {
+                    continue;
+                }
+                const MTLDataType dt = ((MTLDataType (*)(id, SEL))objc_msgSend)(item, sType);
+                const void *ptr = ((const void *(*)(id, SEL))objc_msgSend)(item, sData);
+                if (!recordFcEntry((uint32_t)decl.index, dt, ptr)) {
+                    return NO;
+                }
+            }
+        }
+
+        SEL idxSel = NSSelectorFromString(@"newIndexedConstantArray");
+        if ([effectiveCV respondsToSelector:idxSel]) {
+            NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(effectiveCV, idxSel));
+            for (id item in arr) {
+                if (![item respondsToSelector:sIdx] || ![item respondsToSelector:sType] ||
+                    ![item respondsToSelector:sData]) {
+                    continue;
+                }
+                const NSUInteger idx = ((NSUInteger (*)(id, SEL))objc_msgSend)(item, sIdx);
+                // Ignore indexed constants not declared by this function (matches Apple Metal spec
+                // and avoids cache-key misses when one MTLFunctionConstantValues is shared across shaders).
+                if (declIndices && ![declIndices containsObject:@(idx)]) {
+                    continue;
+                }
+                const MTLDataType dt = ((MTLDataType (*)(id, SEL))objc_msgSend)(item, sType);
+                const void *ptr = ((const void *(*)(id, SEL))objc_msgSend)(item, sData);
+                if (!recordFcEntry((uint32_t)idx, dt, ptr)) {
+                    return NO;
+                }
+            }
+        }
+
+        outFcBuf.reserve(fcByIndex.size());
+        for (const auto &kv : fcByIndex) {
+            CC_SHA256_Update(&fcSha, &kv.second, sizeof(NmAirFuncConstValue));
+            outFcBuf.push_back(kv.second);
+        }
+    }
+    CC_SHA256_Final(outFcHash, &fcSha);
+    return YES;
+}
+
+// Pointer-stable backing storage for C ABI v3 NmAirLinkedFunction / NmAirStitchGraph arrays.
+struct AirLinkedCompileBundle {
+    std::deque<std::string> strings;
+    std::deque<std::vector<NmAirFuncConstValue>> fcArrays;
+    std::deque<std::vector<NmAirStitchArg>> argArrays;
+    std::deque<std::vector<NmAirStitchNode>> nodeArrays;
+    std::deque<std::vector<NmAirLinkedFunction>> graphFuncArrays;
+    std::vector<NmAirLinkedFunction> linkedFuncs;
+    std::vector<NmAirStitchGraph> stitchedGraphs;
+    std::unordered_set<std::string> visitingStitched;
+    std::unordered_set<std::string> emittedStitched;
+
+    const char *intern(const char *s) {
+        strings.emplace_back(s ? s : "");
+        return strings.back().c_str();
+    }
+
+    const char *internNS(NSString *s) {
+        return intern((s && s.UTF8String) ? s.UTF8String : "");
+    }
+
+    BOOL appendLinkedFunction(NMV2Function *lf,
+                              std::vector<NmAirLinkedFunction> &outVec,
+                              BOOL allowStitchedRef,
+                              NSError **error) {
+        if (!lf || !lf->_name || lf->_name.length == 0) {
+            if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid linked function");
+            return NO;
+        }
+        NSString *effSym =
+            (lf->_specializedName && lf->_specializedName.length > 0) ? lf->_specializedName : lf->_name;
+        if (lf->_isStitched && lf->_stitchData != nil && !lf->_stitchData->_nodes.empty()) {
+            if (!appendStitchedGraph(lf, effSym, error)) return NO;
+            if (allowStitchedRef) {
+                NmAirLinkedFunction ref{};
+                const char *symPtr = internNS(effSym);
+                ref.symbol_name = symPtr;
+                ref.entry_name = symPtr;
+                outVec.push_back(ref);
+            }
+            return YES;
+        }
+        if (!lf->_metallibData || lf->_metallibData.length == 0) {
+            if (error) {
+                *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"linked function lacks AIR metallib bitcode");
+            }
+            return NO;
+        }
+        NmAirLinkedFunction al{};
+        al.symbol_name = internNS(effSym);
+        al.metallib_bytes = (const uint8_t *)lf->_metallibData.bytes;
+        al.metallib_size = lf->_metallibData.length;
+        al.entry_name = internNS(lf->_name);
+        if (lf->_constantValuesSnapshot) {
+            fcArrays.emplace_back();
+            uint8_t lfFcHash[32]{};
+            if (!nm_v2_extract_fc_values(lf, lf->_constantValuesSnapshot, fcArrays.back(), lfFcHash, error)) {
+                return NO;
+            }
+            if (!fcArrays.back().empty()) {
+                al.func_constants = fcArrays.back().data();
+                al.func_constant_count = (uint32_t)fcArrays.back().size();
+            }
+        }
+        outVec.push_back(al);
+        return YES;
+    }
+
+    BOOL appendStitchedGraph(NMV2Function *fn, NSString *overrideSymbol, NSError **error) {
+        NMV2StitchGraphData *gd = fn ? fn->_stitchData : nil;
+        if (!gd || gd->_nodes.empty() || gd->_outputNodeIndex >= gd->_nodes.size()) {
+            if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid stitched function graph");
+            return NO;
+        }
+        NSString *sym = (overrideSymbol && overrideSymbol.length > 0)
+            ? overrideSymbol
+            : ((gd->_symbolName && gd->_symbolName.length > 0) ? gd->_symbolName : fn->_name);
+        const std::string symKey = (sym && sym.UTF8String) ? sym.UTF8String : "";
+        if (emittedStitched.count(symKey)) {
+            return YES;
+        }
+        if (visitingStitched.count(symKey)) {
+            if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"cyclic nested MTLFunctionStitchingGraph");
+            return NO;
+        }
+        visitingStitched.insert(symKey);
+
+        nodeArrays.emplace_back();
+        auto &nodes = nodeArrays.back();
+        nodes.reserve(gd->_nodes.size());
+        for (const auto &sn : gd->_nodes) {
+            NmAirStitchNode cn{};
+            cn.callee_name = intern(sn.calleeName.c_str());
+            if (!sn.args.empty()) {
+                argArrays.emplace_back();
+                auto &args = argArrays.back();
+                args.reserve(sn.args.size());
+                for (const auto &sa : sn.args) {
+                    args.push_back(NmAirStitchArg{sa.isInput ? 1u : 0u, sa.index});
+                }
+                cn.args = args.data();
+                cn.arg_count = (uint32_t)args.size();
+            }
+            nodes.push_back(cn);
+        }
+
+        graphFuncArrays.emplace_back();
+        auto &gfuncs = graphFuncArrays.back();
+        gfuncs.reserve(gd->_functions.count);
+        for (NMV2Function *cf in gd->_functions) {
+            // Nested stitched graphs emit into stitchedGraphs without adding a bitcode-less entry to gfuncs.
+            if (!appendLinkedFunction(cf, gfuncs, NO, error)) {
+                visitingStitched.erase(symKey);
+                return NO;
+            }
+        }
+
+        NmAirStitchGraph sg{};
+        sg.symbol_name = internNS(sym);
+        sg.nodes = nodes.data();
+        sg.node_count = (uint32_t)nodes.size();
+        sg.output_node_index = gd->_outputNodeIndex;
+        sg.functions = gfuncs.empty() ? nullptr : gfuncs.data();
+        sg.function_count = (uint32_t)gfuncs.size();
+        stitchedGraphs.push_back(sg);
+        visitingStitched.erase(symKey);
+        emittedStitched.insert(symKey);
+        return YES;
+    }
+};
+
+// Compile an NMV2Function from its raw AIR metallib bytes (or standalone stitched graph) + optional
+// MTLFunctionConstantValues + optional MTLLinkedFunctions into real Adreno 740 IR3 + C ABI v3 reflection.
 // P0-2: Synchronized on `fn` (lock order: always `fn` -> `st`, never `st` -> `fn`) with fast-path
 // reuse so concurrent pipeline creations sharing one MTLFunction never race or double-free.
-static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
-                                       MTLFunctionConstantValues *constantValues,
-                                       MTLLinkedFunctions *linkedFunctions,
-                                       NSError **error) {
-    if (!st || !st->_airCompiler || !fn || !fn->_metallibData || fn->_metallibData.length == 0 ||
+static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                                          MTLFunctionConstantValues *constantValues,
+                                          MTLLinkedFunctions *linkedFunctions,
+                                          BOOL allowDeferOnMissingLinked,
+                                          BOOL forceFsDescSet1,
+                                          BOOL *outDeferred,
+                                          NSError **error) {
+    if (outDeferred) *outDeferred = NO;
+    const BOOL hasBitcode = (fn && fn->_metallibData && fn->_metallibData.length > 0);
+    const BOOL hasStitch = (fn && fn->_isStitched && fn->_stitchData != nil &&
+                            !fn->_stitchData->_nodes.empty());
+    if (!st || !st->_airCompiler || !fn || (!hasBitcode && !hasStitch) ||
         !fn->_name || fn->_name.length == 0) {
         if (error) {
             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -2964,120 +3263,52 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         MTLFunctionConstantValues *effectiveCV =
             constantValues ? [constantValues copy] : fn->_constantValuesSnapshot;
         std::vector<NmAirFuncConstValue> fcBuf;
-        CC_SHA256_CTX fcSha;
-        CC_SHA256_Init(&fcSha);
-
-        if (effectiveCV) {
-            [fn _ensureFunctionConstantMetadata];
-            NSDictionary<NSString *, MTLFunctionConstant *> *fcDict = fn->_functionConstantsDictionary;
-            NSSet<NSNumber *> *declIndices = fn->_declaredFunctionConstantIndices;
-            std::map<uint32_t, NmAirFuncConstValue> fcByIndex;
-
-            SEL sIdx = NSSelectorFromString(@"index");
-            SEL sName = NSSelectorFromString(@"name");
-            SEL sType = NSSelectorFromString(@"dataType");
-            SEL sData = NSSelectorFromString(@"data");
-
-            auto recordFcEntry = [&](uint32_t idx, MTLDataType dt, const void *ptr) -> BOOL {
-                uint32_t airType = 0, airSize = 0;
-                if (!ptr || !nm_v2_map_mtl_fc_type(dt, &airType, &airSize) || airSize == 0 ||
-                    airSize > sizeof(((NmAirFuncConstValue *)nullptr)->data)) {
-                    if (error) {
-                        *error = nm_make_error(
-                            NM_V2_ERR_UNSUPPORTED,
-                            [NSString stringWithFormat:@"unsupported MTLFunctionConstantValues dataType (%lu) at index %u",
-                                                       (unsigned long)dt, idx]);
-                    }
-                    return NO;
-                }
-                NmAirFuncConstValue entry{};
-                entry.index = idx;
-                entry.type = airType;
-                entry.size = airSize;
-                memcpy(entry.data, ptr, airSize);
-                fcByIndex[idx] = entry;
-                return YES;
-            };
-
-            // Metal spec (Pass D1/D2 P1): named constants are applied FIRST, then indexed constants
-            // override named constants at the same index (index wins).
-            SEL namSel = NSSelectorFromString(@"newNamedConstantArray");
-            if ([effectiveCV respondsToSelector:namSel]) {
-                NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(effectiveCV, namSel));
-                for (id item in arr) {
-                    if (![item respondsToSelector:sName] || ![item respondsToSelector:sType] ||
-                        ![item respondsToSelector:sData]) {
-                        continue;
-                    }
-                    NSString *nm = ((NSString *(*)(id, SEL))objc_msgSend)(item, sName);
-                    MTLFunctionConstant *decl = (nm && fcDict) ? fcDict[nm] : nil;
-                    if (!decl) {
-                        continue;
-                    }
-                    const MTLDataType dt = ((MTLDataType (*)(id, SEL))objc_msgSend)(item, sType);
-                    const void *ptr = ((const void *(*)(id, SEL))objc_msgSend)(item, sData);
-                    if (!recordFcEntry((uint32_t)decl.index, dt, ptr)) {
-                        return NO;
-                    }
-                }
+        uint8_t localFcHash[32]{};
+        if (hasBitcode) {
+            if (!nm_v2_extract_fc_values(fn, effectiveCV, fcBuf, localFcHash, error)) {
+                return NO;
             }
+        } else {
+            CC_SHA256("", 0, localFcHash);
+        }
 
-            SEL idxSel = NSSelectorFromString(@"newIndexedConstantArray");
-            if ([effectiveCV respondsToSelector:idxSel]) {
-                NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(effectiveCV, idxSel));
-                for (id item in arr) {
-                    if (![item respondsToSelector:sIdx] || ![item respondsToSelector:sType] ||
-                        ![item respondsToSelector:sData]) {
-                        continue;
-                    }
-                    const NSUInteger idx = ((NSUInteger (*)(id, SEL))objc_msgSend)(item, sIdx);
-                    // Ignore indexed constants not declared by this function (matches Apple Metal spec
-                    // and avoids cache-key misses when one MTLFunctionConstantValues is shared across shaders).
-                    if (declIndices && ![declIndices containsObject:@(idx)]) {
-                        continue;
-                    }
-                    const MTLDataType dt = ((MTLDataType (*)(id, SEL))objc_msgSend)(item, sType);
-                    const void *ptr = ((const void *(*)(id, SEL))objc_msgSend)(item, sData);
-                    if (!recordFcEntry((uint32_t)idx, dt, ptr)) {
-                        return NO;
-                    }
-                }
-            }
-
-            fcBuf.reserve(fcByIndex.size());
-            for (const auto &kv : fcByIndex) {
-                CC_SHA256_Update(&fcSha, &kv.second, sizeof(NmAirFuncConstValue));
-                fcBuf.push_back(kv.second);
+        AirLinkedCompileBundle bundle;
+        if (hasStitch) {
+            NSString *entrySym =
+                (fn->_specializedName && fn->_specializedName.length > 0) ? fn->_specializedName : fn->_name;
+            if (!bundle.appendStitchedGraph(fn, entrySym, error)) {
+                return NO;
             }
         }
-        uint8_t localFcHash[32]{};
-        CC_SHA256_Final(localFcHash, &fcSha);
-
-        std::vector<NmAirLinkedFunction> airLinked;
-        airLinked.reserve(resolvedLinked.count);
+        bundle.linkedFuncs.reserve(resolvedLinked.count);
         for (NMV2Function *lf in resolvedLinked) {
-            NmAirLinkedFunction al{};
-            al.symbol_name = lf->_name.UTF8String;
-            al.metallib_bytes = (const uint8_t *)lf->_metallibData.bytes;
-            al.metallib_size = lf->_metallibData.length;
-            al.entry_name = lf->_name.UTF8String;
-            airLinked.push_back(al);
+            if (!bundle.appendLinkedFunction(lf, bundle.linkedFuncs, YES, error)) {
+                return NO;
+            }
         }
 
         NmAirCompileRequest req{};
-        req.metallib_bytes = (const uint8_t *)fn->_metallibData.bytes;
-        req.metallib_size = fn->_metallibData.length;
-        req.function_name = fn->_name.UTF8String;
+        if (hasBitcode) {
+            req.metallib_bytes = (const uint8_t *)fn->_metallibData.bytes;
+            req.metallib_size = fn->_metallibData.length;
+            req.function_name = fn->_name.UTF8String;
+        } else {
+            NSString *entrySym =
+                (fn->_specializedName && fn->_specializedName.length > 0) ? fn->_specializedName : fn->_name;
+            req.function_name = bundle.internNS(entrySym);
+        }
         req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
-        if (fn->_functionType == MTLFunctionTypeFragment) {
+        if (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1) {
             // Phase 3 Layer 8A: Isolate Fragment bindless descriptors in desc_set=1 (SP_GFX_BINDLESS_BASE[1])
             // so VS [[buffer(0)]]/[[texture(0)]] and FS [[buffer(0)]]/[[texture(0)]] NEVER collide!
             req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
         }
         req.func_constants = fcBuf.empty() ? nullptr : fcBuf.data();
         req.func_constant_count = (uint32_t)fcBuf.size();
-        req.linked_functions = airLinked.empty() ? nullptr : airLinked.data();
-        req.linked_function_count = (uint32_t)airLinked.size();
+        req.linked_functions = bundle.linkedFuncs.empty() ? nullptr : bundle.linkedFuncs.data();
+        req.linked_function_count = (uint32_t)bundle.linkedFuncs.size();
+        req.stitched_functions = bundle.stitchedGraphs.empty() ? nullptr : bundle.stitchedGraphs.data();
+        req.stitched_function_count = (uint32_t)bundle.stitchedGraphs.size();
 
         NmAirCompiledShader compiled{};
         NmAirStatus ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
@@ -3120,6 +3351,19 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             ast = nm_air_compile(st->_airCompiler, &req, &compiled);
         }
 #endif
+        if (ast == NM_AIR_ERR_MISSING_LINKED_FUNCTION && allowDeferOnMissingLinked &&
+            resolvedLinked.count == 0) {
+            // Stage B Run #8 (#385.1): Functions referencing visible/stitched callees (e.g. RenderBox
+            // custom_*_fragment -> custom_fn.MTL_VISIBLE_FN_REF) cannot compile until pipeline creation
+            // attaches MTLLinkedFunctions. Retain FCs & defer cleanly without failing or spamming logs!
+            nm_air_shader_free(&compiled);
+            if (effectiveCV) {
+                fn->_constantValuesSnapshot = effectiveCV;
+            }
+            memcpy(fn->_fcHash, localFcHash, 32);
+            if (outDeferred) *outDeferred = YES;
+            return YES;
+        }
         if (ast != NM_AIR_OK || !compiled.ir3_bytes || compiled.ir3_byte_count == 0) {
             NSString *detail = compiled.error_detail_utf8
                 ? [NSString stringWithUTF8String:compiled.error_detail_utf8]
@@ -3312,6 +3556,13 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         return YES;
     }
 }
+
+static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
+                                       MTLFunctionConstantValues *constantValues,
+                                       MTLLinkedFunctions *linkedFunctions,
+                                       NSError **error) {
+    return nm_v2_compile_air_function_ex(st, fn, constantValues, linkedFunctions, NO, NO, nullptr, error);
+}
 #endif
 
 @implementation NMV2FunctionConstant
@@ -3494,6 +3745,8 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     fn->_name = [proto->_name copy];
     fn->_functionType = proto->_functionType;
     fn->_metallibData = _metallibData;
+    fn->_isStitched = proto->_isStitched;
+    fn->_stitchData = proto->_stitchData;
     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
     [fn _copyFunctionConstantMetadataFrom:proto];
     return fn;
@@ -3524,9 +3777,32 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     fn->_name = [proto->_name copy];
     fn->_functionType = proto->_functionType;
     fn->_metallibData = _metallibData;
+    fn->_isStitched = proto->_isStitched;
+    fn->_stitchData = proto->_stitchData;
+    fn->_constantValuesSnapshot = constantValues ? [constantValues copy] : nil;
     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
     [fn _copyFunctionConstantMetadataFrom:proto];
-    if (!nm_v2_compile_air_function(st, fn, constantValues, nil, error)) {
+
+    // Stage B Run #8 (#385.1): Visible, intersection, and stitched functions are NOT standalone
+    // GPU entry points — validate & snapshot their function constants + fcHash for later inlining
+    // via MTLLinkedFunctions / MTLStitchedLibraryDescriptor without invoking standalone IR3 compile!
+    if (fn->_isStitched ||
+        fn->_functionType == MTLFunctionTypeVisible ||
+        fn->_functionType == MTLFunctionTypeIntersection) {
+        if (fn->_metallibData && fn->_metallibData.length > 0 && fn->_constantValuesSnapshot) {
+            std::vector<NmAirFuncConstValue> fcBuf;
+            if (!nm_v2_extract_fc_values(fn, fn->_constantValuesSnapshot, fcBuf, fn->_fcHash, error)) {
+                return nil;
+            }
+        }
+        return fn;
+    }
+
+    // For entry-point functions (Vertex/Fragment/Kernel), allow clean deferral when the shader
+    // references linked/visible callees (NM_AIR_ERR_MISSING_LINKED_FUNCTION) that will be supplied
+    // at newRenderPipelineStateWithDescriptor: / newComputePipelineStateWithDescriptor: time!
+    BOOL deferred = NO;
+    if (!nm_v2_compile_air_function_ex(st, fn, constantValues, nil, YES, NO, &deferred, error)) {
         return nil;
     }
     return fn;
@@ -3699,11 +3975,13 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 }
 - (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name {
     if (!name) return nil;
-    if (_function && _function->_name && [_function->_name isEqualToString:name]) {
+    if (_function && (([_function name] && [[_function name] isEqualToString:name]) ||
+                      (_function->_name && [_function->_name isEqualToString:name]))) {
         return [self functionHandleWithFunction:_function];
     }
     for (NMV2Function *lf in _linkedFunctions) {
-        if (lf->_name && [lf->_name isEqualToString:name]) {
+        if (([lf name] && [[lf name] isEqualToString:name]) ||
+            (lf->_name && [lf->_name isEqualToString:name])) {
             return [self functionHandleWithFunction:lf];
         }
     }
@@ -3712,10 +3990,15 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
     if (![function isKindOfClass:[NMV2Function class]]) return nil;
     NMV2Function *fn = (NMV2Function *)function;
-    BOOL match = (fn == _function) || (fn->_name && _function && [fn->_name isEqualToString:_function->_name]);
+    NSString *fnSym = [fn name];
+    BOOL match = (fn == _function) ||
+        (_function && fnSym && [_function name] && [fnSym isEqualToString:[_function name]]) ||
+        (fn->_name && _function && [fn->_name isEqualToString:_function->_name]);
     if (!match) {
         for (NMV2Function *lf in _linkedFunctions) {
-            if (lf == fn || (lf->_name && fn->_name && [lf->_name isEqualToString:fn->_name])) {
+            if (lf == fn ||
+                (fnSym && [lf name] && [fnSym isEqualToString:[lf name]]) ||
+                (lf->_name && fn->_name && [lf->_name isEqualToString:fn->_name])) {
                 match = YES;
                 break;
             }
@@ -3726,7 +4009,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     h->_device = _device;
     h->_function = fn;
     h->_functionType = fn->_functionType;
-    h->_name = [fn->_name copy];
+    h->_name = [fnSym copy];
     return h;
 }
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
@@ -3789,13 +4072,18 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
                                               stage:(MTLRenderStages)stage {
     if (![function isKindOfClass:[NMV2Function class]]) return nil;
     NMV2Function *fn = (NMV2Function *)function;
+    NSString *fnSym = [fn name];
     NSArray<NMV2Function *> *list =
         (stage == MTLRenderStageVertex) ? _vertexLinkedFunctions : _fragmentLinkedFunctions;
     NMV2Function *primary = (stage == MTLRenderStageVertex) ? _vertexFunction : _fragmentFunction;
-    BOOL match = (fn == primary) || (fn->_name && primary && [fn->_name isEqualToString:primary->_name]);
+    BOOL match = (fn == primary) ||
+        (primary && fnSym && [primary name] && [fnSym isEqualToString:[primary name]]) ||
+        (fn->_name && primary && [fn->_name isEqualToString:primary->_name]);
     if (!match) {
         for (NMV2Function *lf in list) {
-            if (lf == fn || (lf->_name && fn->_name && [lf->_name isEqualToString:fn->_name])) {
+            if (lf == fn ||
+                (fnSym && [lf name] && [fnSym isEqualToString:[lf name]]) ||
+                (lf->_name && fn->_name && [lf->_name isEqualToString:fn->_name])) {
                 match = YES;
                 break;
             }
@@ -3806,7 +4094,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     h->_device = _device;
     h->_function = fn;
     h->_functionType = fn->_functionType;
-    h->_name = [fn->_name copy];
+    h->_name = [fnSym copy];
     return h;
 }
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
@@ -5265,6 +5553,12 @@ static char kNMV2SubmitQueueKey = 0;
             }
             return nil;
         }
+        if (dtex->_nmPixelFormat == NM_FMT_STENCIL8) {
+            @synchronized(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"MTLPixelFormatStencil8 cannot be used as depthAttachment");
+            }
+            return nil;
+        }
         const uint32_t dSamples = dtex->_desc.sampleCount ? (uint32_t)dtex->_desc.sampleCount : 1u;
         if (dSamples != 1u && dSamples != 2u && dSamples != 4u) {
             @synchronized(self) {
@@ -5290,8 +5584,7 @@ static char kNMV2SubmitQueueKey = 0;
         }
         uint32_t dStore = 0;
         if (depthAtt.storeAction == MTLStoreActionUnknown) {
-            dStore = ((dtex->_desc && dtex->_desc.storageMode == MTLStorageModeMemoryless) ||
-                      dtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8)
+            dStore = (dtex->_desc && dtex->_desc.storageMode == MTLStorageModeMemoryless)
                 ? NM_STORE_ACTION_DONT_CARE
                 : NM_STORE_ACTION_STORE;
         } else if (!nm_v2_map_store_action(depthAtt.storeAction, &dStore) ||
@@ -5323,9 +5616,10 @@ static char kNMV2SubmitQueueKey = 0;
         [passTextures addObject:dtex];
     }
 
-    // Contract 7 (#214.3): Strictly validate stencil attachment — support transient/memoryless
-    // combined Depth32Float_Stencil8 in GMEM, and reject stencil-only / separate-stencil / DDR
-    // stencil LOAD or STORE honestly rather than silently dropping stencil.
+    // Stage B Run #8: Support BOTH standalone MTLPixelFormatStencil8 (253) (RenderBox / WidgetKit /
+    // NotificationCenter / ControlCenter) AND persistent TILE6_3 Depth32Float_Stencil8 (260) in both
+    // GMEM (transient & DDR LOAD/STORE) and SYSMEM. Reject mismatched separate depth+stencil textures
+    // or non-TILE6_3 stencil DDR I/O honestly per Contract 7.
     MTLRenderPassStencilAttachmentDescriptor *stencilAtt = desc.stencilAttachment;
     if (stencilAtt && stencilAtt.texture) {
         if (![stencilAtt.texture isKindOfClass:[NMV2Texture class]]) {
@@ -5335,6 +5629,21 @@ static char kNMV2SubmitQueueKey = 0;
             return nil;
         }
         NMV2Texture *stex = (NMV2Texture *)stencilAtt.texture;
+        if (stencilAtt.level > 0 || stencilAtt.slice > 0) {
+            id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:stex.pixelFormat
+                                                          textureType:MTLTextureType2D
+                                                               levels:NSMakeRange(stencilAtt.level, 1)
+                                                               slices:NSMakeRange(stencilAtt.slice, 1)];
+            if (![subS isKindOfClass:[NMV2Texture class]]) {
+                @synchronized(self) {
+                    _error = nm_make_error(
+                        NM_V2_ERR_UNSUPPORTED,
+                        @"stencil attachment mip level/slice sub-view targeting failed or is unsupported");
+                }
+                return nil;
+            }
+            stex = (NMV2Texture *)subS;
+        }
         if (stex->_res.token_id == 0) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"stencil attachment texture lacks backing BO");
@@ -5356,6 +5665,7 @@ static char kNMV2SubmitQueueKey = 0;
             }
             return nil;
         }
+        passSampleCount = sSamples;
         if (stencilAtt.resolveTexture != nil) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -5365,7 +5675,9 @@ static char kNMV2SubmitQueueKey = 0;
         }
         uint32_t sStore = 0;
         if (stencilAtt.storeAction == MTLStoreActionUnknown) {
-            sStore = NM_STORE_ACTION_DONT_CARE;
+            sStore = (stex->_desc && stex->_desc.storageMode == MTLStorageModeMemoryless)
+                ? NM_STORE_ACTION_DONT_CARE
+                : NM_STORE_ACTION_STORE;
         } else if (!nm_v2_map_store_action(stencilAtt.storeAction, &sStore) ||
                    sStore == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
                    sStore == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
@@ -5376,44 +5688,91 @@ static char kNMV2SubmitQueueKey = 0;
             return nil;
         }
         const uint32_t sLoad = nm_v2_map_load_action(stencilAtt.loadAction);
-        // Pass D1/D2 P1: Compare raw texture/level/slice identity so non-zero mip/slice subviews match!
-        const BOOL sameCombinedDS =
-            (depth0Tex != nil) &&
-            (stencilAtt.texture == depthRawTex) &&
-            (stencilAtt.level == depthRawLevel) &&
-            (stencilAtt.slice == depthRawSlice) &&
-            (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8);
-        if (!sameCombinedDS) {
-            @synchronized(self) {
-                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                       @"stencil-only or separate stencil attachment is unsupported (requires combined Depth32Float_Stencil8)");
+        if (depth0Tex != nil) {
+            // Pass D1/D2 P1: Compare raw texture/level/slice identity so non-zero mip/slice subviews match!
+            const BOOL sameCombinedDS =
+                (stencilAtt.texture == depthRawTex) &&
+                (stencilAtt.level == depthRawLevel) &&
+                (stencilAtt.slice == depthRawSlice) &&
+                (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+            if (!sameCombinedDS) {
+                @synchronized(self) {
+                    _error = nm_make_error(
+                        NM_V2_ERR_UNSUPPORTED,
+                        @"separate distinct depth and stencil attachment textures are unsupported (requires combined Depth32Float_Stencil8)");
+                }
+                return nil;
             }
-            return nil;
-        }
-        if (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
-            sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE ||
-            rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
-            rp.depth_stencil.store_action == NM_STORE_ACTION_STORE) {
-            nm_v2_diag_logf("renderCommandEncoder -> nil (D32S8 mode=%u dLoad=%u dStore=%u sLoad=%u sStore=%u)",
-                            rp.render_mode, rp.depth_stencil.load_action, rp.depth_stencil.store_action,
-                            sLoad, sStore);
-            @synchronized(self) {
-                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                       @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM mode is unsupported (only transient GMEM CLEAR/DONT_CARE stencil is supported)");
+            const BOOL dsNeedsIo =
+                (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+                 sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE ||
+                 rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
+                 rp.depth_stencil.store_action == NM_STORE_ACTION_STORE);
+            if (dsNeedsIo && depth0Tex->_layout != NM_LAYOUT_TILED_6_3) {
+                nm_v2_diag_logf("renderCommandEncoder -> nil (non-TILE6_3 D32S8 layout=%u mode=%u dLoad=%u dStore=%u sLoad=%u sStore=%u)",
+                                (unsigned)depth0Tex->_layout, rp.render_mode, rp.depth_stencil.load_action,
+                                rp.depth_stencil.store_action, sLoad, sStore);
+                @synchronized(self) {
+                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                           @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
+                }
+                return nil;
             }
-            return nil;
+        } else {
+            // Stencil-only pass (depthAttachment == nil): accepts STENCIL8 (253) or DEPTH32_FLOAT_STENCIL8 (260).
+            if (stex->_nmPixelFormat != NM_FMT_STENCIL8 &&
+                stex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                @synchronized(self) {
+                    _error = nm_make_error(
+                        NM_V2_ERR_UNSUPPORTED,
+                        @"stencil-only attachment requires MTLPixelFormatStencil8 or MTLPixelFormatDepth32Float_Stencil8");
+                }
+                return nil;
+            }
+            const BOOL sNeedsIo =
+                (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+                 sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE);
+            if (sNeedsIo && stex->_layout != NM_LAYOUT_TILED_6_3) {
+                nm_v2_diag_logf("renderCommandEncoder -> nil (non-TILE6_3 stencil-only fmt=%u layout=%u mode=%u sLoad=%u sStore=%u)",
+                                (unsigned)stex->_nmPixelFormat, (unsigned)stex->_layout,
+                                rp.render_mode, sLoad, sStore);
+                @synchronized(self) {
+                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                           @"stencil attachment DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
+                }
+                return nil;
+            }
+            if (!explicitWidth) {
+                const uint32_t w = (uint32_t)stex->_desc.width;
+                derivedWidth = (derivedWidth == 0u || w < derivedWidth) ? w : derivedWidth;
+            }
+            if (!explicitHeight) {
+                const uint32_t h = (uint32_t)stex->_desc.height;
+                derivedHeight = (derivedHeight == 0u || h < derivedHeight) ? h : derivedHeight;
+            }
+            rp.has_depth_stencil = 1;
+            rp.depth_stencil.token_id = stex->_res.token_id;
+            rp.depth_stencil.token_generation = stex->_res.token_generation;
+            rp.depth_stencil.token_kind = stex->_res.token_kind;
+            rp.depth_stencil.token_flags = stex->_res.token_flags;
+            rp.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
+            rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+            rp.depth_stencil.clear_value[0] = nm_v2_f32_bits(1.0);
+            [passTextures addObject:stex];
         }
         rp.stencil_clear_value = (uint32_t)(stencilAtt.clearStencil & 0xFFu);
         rp.stencil_flags = NM_V2_STENCIL_FLAG_HAS_ACTIONS |
                            ((sLoad & NM_V2_STENCIL_LOAD_MASK) << NM_V2_STENCIL_LOAD_SHIFT) |
                            ((sStore & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
     } else if (depth0Tex && depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
-        if (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
-            rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
-            rp.depth_stencil.store_action == NM_STORE_ACTION_STORE) {
+        const BOOL dNeedsIo =
+            (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+             rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
+             rp.depth_stencil.store_action == NM_STORE_ACTION_STORE);
+        if (dNeedsIo && depth0Tex->_layout != NM_LAYOUT_TILED_6_3) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                       @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM mode is unsupported");
+                                       @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
             }
             return nil;
         }
@@ -8592,7 +8951,10 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (BOOL)supportsTileShaders { return NO; }
 - (BOOL)supportsImageBlocks { return NO; }
 - (BOOL)supportsProgrammableBlending { return NO; }
-- (BOOL)isFramebufferReadSupported { return YES; }
+// Contract 7 honest reporting (Stage B Run #8): RenderBox checks isFramebufferReadSupported to set
+// bit 0x4000 in its UInt4 FC and drop MTLTextureUsageShaderRead; since framebuffer fetch bindings
+// (slots 192..199) are not wired yet, report NO so RenderBox uses standard texture sampling cleanly!
+- (BOOL)isFramebufferReadSupported { return NO; }
 // Contract 7 honest reporting (Stage B Run #7): Adreno 740 Sysmem fallback requires DDR backing,
 // so we do not claim zero-DDR Apple-TBDR memoryless render targets (matches Mac2 GPUs &
 // isMemorylessRender == NO, prevents SkyLight MetalContext::StartComposite AddMemorylessTarget
@@ -9684,10 +10046,217 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     });
 }
 
+#if NM_V2_HAS_AIR_COMPILER
+static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph *graph,
+                                                       NSArray<NMV2Function *> *functions,
+                                                       uint8_t outHash32[32],
+                                                       NSError **error) {
+    if (!graph || ![graph isKindOfClass:[MTLFunctionStitchingGraph class]]) {
+        if (error) *error = nm_make_library_error(MTLLibraryErrorCompileFailure, @"invalid MTLFunctionStitchingGraph");
+        return nil;
+    }
+    NSString *fnName = graph.functionName;
+    if (!fnName || fnName.length == 0 || !fnName.UTF8String) {
+        if (error) *error = nm_make_library_error(MTLLibraryErrorCompileFailure, @"MTLFunctionStitchingGraph missing functionName");
+        return nil;
+    }
+    MTLFunctionStitchingFunctionNode *rootNode = graph.outputNode;
+    if (!rootNode && graph.nodes.count > 0) {
+        rootNode = graph.nodes.lastObject;
+    }
+    if (!rootNode) {
+        if (error) *error = nm_make_library_error(MTLLibraryErrorCompileFailure, @"MTLFunctionStitchingGraph has no outputNode");
+        return nil;
+    }
+
+    struct StitchFlattener {
+        std::vector<NMV2FlatStitchNode> nodes;
+        std::unordered_map<const void *, uint32_t> visited;
+        std::unordered_map<const void *, uint8_t> state;
+        NSString *errMsg = nil;
+
+        int32_t visit(MTLFunctionStitchingFunctionNode *node) {
+            if (!node || ![node isKindOfClass:[MTLFunctionStitchingFunctionNode class]]) {
+                errMsg = @"MTLFunctionStitchingGraph contains nil or invalid function node";
+                return -1;
+            }
+            const void *key = (__bridge const void *)node;
+            auto sit = state.find(key);
+            if (sit != state.end()) {
+                if (sit->second == 1u) {
+                    errMsg = @"MTLFunctionStitchingGraph contains a cycle";
+                    return -1;
+                }
+                return (int32_t)visited[key];
+            }
+            NSString *callee = node.name;
+            if (!callee || callee.length == 0 || !callee.UTF8String) {
+                errMsg = @"MTLFunctionStitchingFunctionNode missing callee name";
+                return -1;
+            }
+            state[key] = 1u;
+            for (MTLFunctionStitchingFunctionNode *dep in (node.controlDependencies ?: @[])) {
+                if (visit(dep) < 0) return -1;
+            }
+            NMV2FlatStitchNode flat;
+            flat.calleeName = callee.UTF8String;
+            NSArray<id<MTLFunctionStitchingNode>> *args = node.arguments ?: @[];
+            flat.args.reserve(args.count);
+            for (id arg in args) {
+                if ([arg isKindOfClass:[MTLFunctionStitchingInputNode class]]) {
+                    MTLFunctionStitchingInputNode *inNode = (MTLFunctionStitchingInputNode *)arg;
+                    flat.args.push_back(NMV2FlatStitchArg{1u, (uint32_t)inNode.argumentIndex});
+                } else if ([arg isKindOfClass:[MTLFunctionStitchingFunctionNode class]]) {
+                    const int32_t childIdx = visit((MTLFunctionStitchingFunctionNode *)arg);
+                    if (childIdx < 0) return -1;
+                    flat.args.push_back(NMV2FlatStitchArg{0u, (uint32_t)childIdx});
+                } else {
+                    errMsg = @"MTLFunctionStitchingFunctionNode argument has unsupported node type";
+                    return -1;
+                }
+            }
+            const uint32_t myIdx = (uint32_t)nodes.size();
+            nodes.push_back(std::move(flat));
+            visited[key] = myIdx;
+            state[key] = 2u;
+            return (int32_t)myIdx;
+        }
+    };
+
+    StitchFlattener fl;
+    const int32_t outIdx = fl.visit(rootNode);
+    if (outIdx < 0 || fl.nodes.empty()) {
+        if (error) {
+            *error = nm_make_library_error(MTLLibraryErrorCompileFailure,
+                                           fl.errMsg ?: @"failed to flatten MTLFunctionStitchingGraph");
+        }
+        return nil;
+    }
+
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    static const char kTag[] = "NM-STITCH-V1";
+    CC_SHA256_Update(&ctx, kTag, (CC_LONG)sizeof(kTag));
+    const char *symUtf8 = fnName.UTF8String;
+    CC_SHA256_Update(&ctx, symUtf8, (CC_LONG)strlen(symUtf8) + 1u);
+    const uint32_t uOutIdx = (uint32_t)outIdx;
+    const uint32_t uNodeCnt = (uint32_t)fl.nodes.size();
+    CC_SHA256_Update(&ctx, &uOutIdx, sizeof(uOutIdx));
+    CC_SHA256_Update(&ctx, &uNodeCnt, sizeof(uNodeCnt));
+    for (const auto &sn : fl.nodes) {
+        CC_SHA256_Update(&ctx, sn.calleeName.c_str(), (CC_LONG)sn.calleeName.size() + 1u);
+        const uint32_t ac = (uint32_t)sn.args.size();
+        CC_SHA256_Update(&ctx, &ac, sizeof(ac));
+        if (ac > 0) {
+            CC_SHA256_Update(&ctx, sn.args.data(), (CC_LONG)(ac * sizeof(NMV2FlatStitchArg)));
+        }
+    }
+    const uint32_t fCnt = (uint32_t)functions.count;
+    CC_SHA256_Update(&ctx, &fCnt, sizeof(fCnt));
+    for (NMV2Function *cf in functions) {
+        NSString *csym = (cf->_specializedName && cf->_specializedName.length > 0) ? cf->_specializedName : cf->_name;
+        const char *cs = (csym && csym.UTF8String) ? csym.UTF8String : "";
+        const char *cn = (cf->_name && cf->_name.UTF8String) ? cf->_name.UTF8String : "";
+        CC_SHA256_Update(&ctx, cs, (CC_LONG)strlen(cs) + 1u);
+        CC_SHA256_Update(&ctx, cn, (CC_LONG)strlen(cn) + 1u);
+        CC_SHA256_Update(&ctx, cf->_bitCodeHash, 32);
+        CC_SHA256_Update(&ctx, cf->_fcHash, 32);
+    }
+    CC_SHA256_Final(outHash32, &ctx);
+
+    NMV2StitchGraphData *gd = [[NMV2StitchGraphData alloc] init];
+    gd->_symbolName = [fnName copy];
+    gd->_nodes = std::move(fl.nodes);
+    gd->_outputNodeIndex = uOutIdx;
+    gd->_functions = [functions copy];
+    return gd;
+}
+#endif
+
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                                             error:(NSError **)error {
+    if (!descriptor || ![descriptor isKindOfClass:[MTLStitchedLibraryDescriptor class]]) {
+        if (error) *error = nm_make_library_error(MTLLibraryErrorCompileFailure, @"MTLStitchedLibraryDescriptor is nil or invalid");
+        return nil;
+    }
+#if NM_V2_HAS_AIR_COMPILER
+    NSArray<MTLFunctionStitchingGraph *> *graphs = descriptor.functionGraphs;
+    if (!graphs || graphs.count == 0) {
+        if (error) *error = nm_make_library_error(MTLLibraryErrorCompileFailure, @"MTLStitchedLibraryDescriptor has no functionGraphs");
+        return nil;
+    }
+    NSArray<id<MTLFunction>> *rawFuncs = descriptor.functions ?: @[];
+    NSMutableArray<NMV2Function *> *resolvedFuncs = [[NSMutableArray alloc] initWithCapacity:rawFuncs.count];
+    for (id item in rawFuncs) {
+        if (![item isKindOfClass:[NMV2Function class]]) {
+            if (error) {
+                *error = nm_make_library_error(MTLLibraryErrorCompileFailure,
+                                               @"MTLStitchedLibraryDescriptor contains non-NativeAdrenoMetalV2 function");
+            }
+            return nil;
+        }
+        NMV2Function *cf = (NMV2Function *)item;
+        const BOOL hasBitcode = (cf->_metallibData && cf->_metallibData.length > 0);
+        const BOOL hasStitch = (cf->_isStitched && cf->_stitchData != nil && !cf->_stitchData->_nodes.empty());
+        if ((!hasBitcode && !hasStitch) || !cf->_name || cf->_name.length == 0) {
+            if (error) {
+                *error = nm_make_library_error(MTLLibraryErrorCompileFailure,
+                                               @"MTLStitchedLibraryDescriptor function lacks AIR metallib bitcode or stitch graph");
+            }
+            return nil;
+        }
+        [resolvedFuncs addObject:cf];
+    }
+
+    NMV2Library *lib = [[NMV2Library alloc] init];
+    lib->_device = (id<MTLDevice>)self;
+    lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:graphs.count];
+    for (MTLFunctionStitchingGraph *g in graphs) {
+        uint8_t hash32[32]{};
+        NMV2StitchGraphData *gd = nm_v2_flatten_stitch_graph(g, resolvedFuncs, hash32, error);
+        if (!gd) {
+            return nil;
+        }
+        NMV2Function *fn = [[NMV2Function alloc] init];
+        fn->_device = (id<MTLDevice>)self;
+        fn->_name = [gd->_symbolName copy];
+        fn->_functionType = MTLFunctionTypeVisible;
+        fn->_isStitched = YES;
+        fn->_stitchData = gd;
+        memcpy(fn->_bitCodeHash, hash32, 32);
+        lib->_functions[fn->_name] = fn;
+    }
+    return lib;
+#else
+    if (error) {
+        *error = nm_make_library_error(MTLLibraryErrorUnsupported,
+                                       @"MTLStitchedLibraryDescriptor requires cpp/air-to-nir linked");
+    }
+    return nil;
+#endif
+}
+
+- (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                       completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&err];
+        if (completionHandler) completionHandler(lib, err);
+    });
+}
+
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptorSPI:(MTLStitchedLibraryDescriptor *)descriptor
+                                                error:(NSError **)error {
+    return [self newLibraryWithStitchedDescriptor:descriptor error:error];
+}
+
 - (id<MTLLibrary>)newLibraryWithDescriptor:(id)descriptor error:(NSError **)error {
     if (!descriptor) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"library descriptor is nil");
         return nil;
+    }
+    if ([descriptor isKindOfClass:[MTLStitchedLibraryDescriptor class]]) {
+        return [self newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor error:error];
     }
     SEL sSource = NSSelectorFromString(@"source");
     if ([descriptor respondsToSelector:sSource]) {
@@ -9764,6 +10333,8 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     fn->_functionType = src->_functionType;
     fn->_options = src->_options;
     fn->_metallibData = src->_metallibData;
+    fn->_isStitched = src->_isStitched;
+    fn->_stitchData = src->_stitchData;
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
     [fn _copyFunctionConstantMetadataFrom:src];
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
@@ -9815,15 +10386,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
     NMV2Function *fn = (NMV2Function *)computeFunction;
 #if NM_V2_HAS_AIR_COMPILER
-    const BOOL needsLinkedRecompile = (resolvedLinked.count > 0 && missingLinked == 0 &&
-                                       fn->_metallibData && fn->_metallibData.length > 0);
+    const BOOL hasAirSource =
+        (fn->_metallibData && fn->_metallibData.length > 0) ||
+        (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
+    const BOOL needsLinkedRecompile = (resolvedLinked.count > 0 && missingLinked == 0 && hasAirSource);
     if (needsLinkedRecompile) {
         NMV2Function *linkedFn = nm_v2_clone_function_for_compile(fn);
         if (!nm_v2_compile_air_function(st, linkedFn, nil, linkedFunctions, error)) {
             return nil;
         }
         fn = linkedFn;
-    } else if (fn->_metallibData && fn->_metallibData.length > 0) {
+    } else if (hasAirSource) {
         // P0-2: Always route through @synchronized(fn) inside nm_v2_compile_air_function (fast-path
         // returns immediately if already compiled) to avoid unsynchronized reads of _ir3Bytecode/ivars.
         if (!nm_v2_compile_air_function(st, fn, nil, linkedFunctions, error)) {
@@ -10115,23 +10688,29 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     uint32_t missingLinked = vsMissingLinked + fsMissingLinked;
 
 #if NM_V2_HAS_AIR_COMPILER
-    if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 &&
-        vsFn->_metallibData && vsFn->_metallibData.length > 0) {
+    const BOOL vsHasAirSource =
+        (vsFn->_metallibData && vsFn->_metallibData.length > 0) ||
+        (vsFn->_isStitched && vsFn->_stitchData != nil && !vsFn->_stitchData->_nodes.empty());
+    if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 && vsHasAirSource) {
         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
         if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error)) return nil;
         vsFn = linkedVs;
-    } else if (vsFn->_metallibData && vsFn->_metallibData.length > 0) {
+    } else if (vsHasAirSource) {
         // P0-2: Always synchronize via nm_v2_compile_air_function fast-path on shared MTLFunctions.
         if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error)) return nil;
     }
     if (!synthesizedEmptyDepthFs) {
-        if (fsResolvedLinked.count > 0 && fsMissingLinked == 0 &&
-            fsFn->_metallibData && fsFn->_metallibData.length > 0) {
+        const BOOL fsHasAirSource =
+            (fsFn->_metallibData && fsFn->_metallibData.length > 0) ||
+            (fsFn->_isStitched && fsFn->_stitchData != nil && !fsFn->_stitchData->_nodes.empty());
+        if (fsResolvedLinked.count > 0 && fsMissingLinked == 0 && fsHasAirSource) {
             NMV2Function *linkedFs = nm_v2_clone_function_for_compile(fsFn);
-            if (!nm_v2_compile_air_function(st, linkedFs, nil, descriptor.fragmentLinkedFunctions, error)) return nil;
+            if (!nm_v2_compile_air_function_ex(st, linkedFs, nil, descriptor.fragmentLinkedFunctions,
+                                               NO, YES, nullptr, error)) return nil;
             fsFn = linkedFs;
-        } else if (fsFn->_metallibData && fsFn->_metallibData.length > 0) {
-            if (!nm_v2_compile_air_function(st, fsFn, nil, descriptor.fragmentLinkedFunctions, error)) return nil;
+        } else if (fsHasAirSource) {
+            if (!nm_v2_compile_air_function_ex(st, fsFn, nil, descriptor.fragmentLinkedFunctions,
+                                               NO, YES, nullptr, error)) return nil;
         }
     }
 #else
@@ -10780,15 +11359,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         ds->_stencilBackWord = nm_v2_pack_stencil_word(back);
         ds->_stencilFrontReadMask = (uint8_t)(front ? (front.readMask & 0xFFu) : 0xFFu);
         ds->_stencilBackReadMask = (uint8_t)(back ? (back.readMask & 0xFFu) : 0xFFu);
-        ds->_stencilFrontWriteMask = (uint8_t)(front ? (front.writeMask & 0xFFu) : 0xFFu);
-        ds->_stencilBackWriteMask = (uint8_t)(back ? (back.writeMask & 0xFFu) : 0xFFu);
+        ds->_stencilFrontWriteMask = (uint8_t)(front ? (front.writeMask & 0xFFu) : 0x00u);
+        ds->_stencilBackWriteMask = (uint8_t)(back ? (back.writeMask & 0xFFu) : 0x00u);
         ds->_label = [descriptor.label copy];
     } else {
         ds->_depthCompareFunc = NM_COMPARE_ALWAYS;
         ds->_stencilFrontReadMask = 0xFFu;
         ds->_stencilBackReadMask = 0xFFu;
-        ds->_stencilFrontWriteMask = 0xFFu;
-        ds->_stencilBackWriteMask = 0xFFu;
+        ds->_stencilFrontWriteMask = 0x00u;
+        ds->_stencilBackWriteMask = 0x00u;
     }
     return ds;
 }

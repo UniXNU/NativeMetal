@@ -130,6 +130,7 @@ pub enum PixelFormat {
     Rgba32Float = 125,
     Depth16Unorm = 250,
     Depth32Float = 252,
+    Stencil8 = 253,
     Depth32FloatStencil8 = 260,
     YCbCr420v = 500,
     YCbCr420f = 501,

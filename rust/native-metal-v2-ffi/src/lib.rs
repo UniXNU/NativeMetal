@@ -4223,6 +4223,7 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         125 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGBA32Float
         250 => PixelFormat::Depth16Unorm as u16,        // MTLPixelFormatDepth16Unorm
         252 => PixelFormat::Depth32Float as u16,        // MTLPixelFormatDepth32Float
+        253 => PixelFormat::Stencil8 as u16,            // MTLPixelFormatStencil8
         260 => PixelFormat::Depth32FloatStencil8 as u16,// MTLPixelFormatDepth32Float_Stencil8
         _ => PixelFormat::None as u16,
     }
@@ -6207,6 +6208,112 @@ mod tests {
                 NM_V2_OK
             );
         }
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn stage_b_run8_stencil8_format_map_and_persistent_stencil_commit() {
+        assert_eq!(nm_v2_map_mtl_pixel_format(253), PixelFormat::Stencil8 as u16);
+        assert_eq!(nm_v2_bytes_per_pixel(PixelFormat::Stencil8 as u16), 1);
+
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        let mut rt = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                256 * 256 * 4,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                256,
+                256,
+                1024,
+                0,
+                &mut rt,
+            ),
+            NM_V2_OK
+        );
+
+        let s8_layout = metal_plan::layout::compute_tiled63_layout(
+            256,
+            256,
+            PixelFormat::Stencil8 as u16,
+            1,
+            1,
+        )
+        .unwrap();
+        let mut s8 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                s8_layout.total_bo_bytes,
+                4096,
+                PixelFormat::Stencil8 as u16,
+                ImageLayout::Tiled6_3 as u16,
+                256,
+                256,
+                s8_layout.pixel_pitch,
+                0,
+                &mut s8,
+            ),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert!(!batch.is_null());
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.render_width = 256;
+        rp.render_height = 256;
+        rp.color_count = 1;
+        rp.has_depth_stencil = 1;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Gmem as u32;
+        rp.stencil_clear_value = 0x11;
+        rp.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::Store as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
+        rp.colors[0] = NmV2RenderAttachmentDesc {
+            token_id: rt.token_id,
+            token_generation: rt.token_generation,
+            token_kind: rt.token_kind,
+            token_flags: rt.token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0; 4],
+        };
+        rp.depth_stencil = NmV2RenderAttachmentDesc {
+            token_id: s8.token_id,
+            token_generation: s8.token_generation,
+            token_kind: s8.token_kind,
+            token_flags: s8.token_flags,
+            load_action: LoadAction::DontCare as u32,
+            store_action: StoreAction::DontCare as u32,
+            clear_value: [0; 4],
+        };
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_ex(batch, &rp, core::ptr::null(), 0, 1),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+
+        nm_v2_batch_destroy(batch);
+        assert_eq!(
+            nm_v2_resource_destroy(dev, s8.token_id, s8.token_generation, s8.token_kind, s8.token_flags),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags),
+            NM_V2_OK
+        );
         nm_v2_device_destroy(dev);
     }
 }

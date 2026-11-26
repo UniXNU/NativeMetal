@@ -791,16 +791,34 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         }
                         if (r.has_depth_stencil) {
                             const auto &ds = r.depth_stencil;
-                            // Contract 7 (#228.1 & #228.2): Sysmem requires TILE6_3/UBWC4 pure D16/D32F
-                            // and cannot clear MSAA depth via A2D.
+                            const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+                            const bool has_stencil = is_s8_only || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+                            // Contract 7 (#228.1 & #228.2 + Stage B Run #8): Sysmem supports TILE6_3/UBWC4
+                            // D16/D32F and TILE6_3 STENCIL8 / DEPTH32_FLOAT_STENCIL8 (1x for A2D clear).
                             if ((ds.pixel_format != NM_FMT_DEPTH32_FLOAT &&
-                                 ds.pixel_format != NM_FMT_DEPTH16_UNORM) ||
+                                 ds.pixel_format != NM_FMT_DEPTH16_UNORM &&
+                                 ds.pixel_format != NM_FMT_STENCIL8 &&
+                                 ds.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
                                 ds.layout == NM_LAYOUT_LINEAR ||
-                                (eff_samples > 1u && ds.load_action == NM_LOAD_ACTION_CLEAR)) {
+                                (has_stencil && ds.layout == NM_LAYOUT_UBWC_4)) {
+                                return false;
+                            }
+                            const uint32_t s_load = (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
+                                ? ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
+                                : ds.load_action;
+                            const bool depth_clears = !is_s8_only && (ds.load_action == NM_LOAD_ACTION_CLEAR);
+                            const bool stencil_clears = has_stencil && (s_load == NM_LOAD_ACTION_CLEAR);
+                            if (eff_samples > 1u && (depth_clears || stencil_clears)) {
                                 return false;
                             }
                             if (ds.va == 0 || (ds.va & 0x3Fu) != 0 ||
                                 ds.stride_bytes == 0 || (ds.stride_bytes & 0x3Fu) != 0) {
+                                return false;
+                            }
+                            if (has_stencil &&
+                                nm_a740_validate_tiled63_surface(
+                                    ds.va, ds.size_bytes, 1u, ds.width, ds.height,
+                                    ds.stride_bytes, ds.pixel_format, eff_samples, 1u, nullptr) != NM_EMIT_OK) {
                                 return false;
                             }
                         }
@@ -1169,7 +1187,8 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                              d2.load_action == NM_LOAD_ACTION_DONT_CARE)) {
                                     return false;
                                 }
-                                if (d1.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                                if (d1.pixel_format == NM_FMT_STENCIL8 ||
+                                    d1.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
                                     const uint32_t s_load1 = (d1.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
                                         ? ((d1.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
                                         : d1.load_action;
@@ -1182,8 +1201,11 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     const uint32_t s_store2 = (d2.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
                                         ? ((d2.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & NM_ATT_FLAG_STENCIL_STORE_MASK)
                                         : d2.store_action;
-                                    if (s_store1 != NM_STORE_ACTION_DONT_CARE ||
-                                        s_load2 != NM_LOAD_ACTION_DONT_CARE) {
+                                    if (s_store1 == NM_STORE_ACTION_STORE &&
+                                        s_load2 == NM_LOAD_ACTION_LOAD) {
+                                        saw_store_to_load = true;
+                                    } else if (!(s_store1 == NM_STORE_ACTION_DONT_CARE &&
+                                                 s_load2 == NM_LOAD_ACTION_DONT_CARE)) {
                                         return false;
                                     }
                                     out_rp.depth_stencil.flags =

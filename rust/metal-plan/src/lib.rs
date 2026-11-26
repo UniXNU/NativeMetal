@@ -3065,4 +3065,236 @@ mod tests {
         let frozen_b = bplan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         assert!(validate_command_batch(&frozen_b.batch_bytes, as_gen).is_ok());
     }
+
+    #[test]
+    fn stage_b_run8_stencil8_and_persistent_d32s8_plan_and_gmem_fusion() {
+        use native_metal_schema::{attachment_flags, LoadAction, RenderMode, StoreAction};
+        let as_gen = 808u64;
+        let mut reg = ResourceRegistry::new(as_gen, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+
+        // 1. Standalone TILE6_3 Stencil8 (253) layout + GMEM LOAD/STORE + SYSMEM CLEAR/STORE.
+        let s8_layout = crate::layout::compute_tiled63_layout(256, 256, PixelFormat::Stencil8 as u16, 1, 1)
+            .expect("TILE6_3 Stencil8 layout must succeed");
+        assert_eq!(s8_layout.cpp, 1);
+        assert!(s8_layout.total_bo_bytes >= 256 * 256);
+
+        let rt = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 9801,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x1000000,
+                        address_space_generation: as_gen,
+                        size_bytes: 256 * 256 * 4,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                    },
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    width: 256,
+                    height: 256,
+                    stride_bytes: 1024,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let s8_tex = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 9802,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x1200000,
+                        address_space_generation: as_gen,
+                        size_bytes: s8_layout.total_bo_bytes,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                    },
+                    layout: ImageLayout::Tiled6_3 as u16,
+                    pixel_format: PixelFormat::Stencil8 as u16,
+                    width: 256,
+                    height: 256,
+                    stride_bytes: s8_layout.pixel_pitch,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        let s_clear_store = attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::Store as u32) << attachment_flags::STENCIL_STORE_SHIFT);
+        let s_load_store = attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Load as u32) << attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::Store as u32) << attachment_flags::STENCIL_STORE_SHIFT);
+
+        // GMEM stencil-only + color pass fusion (CLEAR+STORE -> LOAD+STORE)!
+        let mut plan = CommandPlan::new(9801, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_GMEM_BINNING);
+        plan.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt,
+                    resolve_texture: None,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: Some(RenderPassAttachment {
+                    texture: s8_tex,
+                    resolve_texture: None,
+                    load_action: LoadAction::DontCare,
+                    store_action: StoreAction::DontCare,
+                    clear_value: [0; 4],
+                }),
+                render_width: 256,
+                render_height: 256,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: s_clear_store,
+            },
+            false,
+        )
+        .unwrap();
+        plan.end_render_pass().unwrap();
+        plan.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt,
+                    resolve_texture: None,
+                    load_action: LoadAction::Load,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: Some(RenderPassAttachment {
+                    texture: s8_tex,
+                    resolve_texture: None,
+                    load_action: LoadAction::DontCare,
+                    store_action: StoreAction::DontCare,
+                    clear_value: [0; 4],
+                }),
+                render_width: 256,
+                render_height: 256,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: s_load_store,
+            },
+            false,
+        )
+        .unwrap();
+        plan.end_render_pass().unwrap();
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert!(validate_command_batch(&frozen.batch_bytes, as_gen).is_ok());
+        assert_eq!(frozen.telemetry.gmem_pass_count, 1);
+        assert_eq!(frozen.telemetry.gmem_fused_pass_count, 1);
+
+        // 2. Persistent 2-plane TILE6_3 Depth32FloatStencil8 (260) in BOTH GMEM and SYSMEM!
+        let d32s8_layout = crate::layout::compute_tiled63_layout(
+            256,
+            256,
+            PixelFormat::Depth32FloatStencil8 as u16,
+            1,
+            1,
+        )
+        .expect("TILE6_3 D32S8 layout must succeed");
+        let d32_only =
+            crate::layout::compute_tiled63_layout(256, 256, PixelFormat::Depth32Float as u16, 1, 1)
+                .unwrap();
+        assert!(d32s8_layout.total_bo_bytes > d32_only.total_bo_bytes);
+
+        let d32s8_tex = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 9803,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x1400000,
+                        address_space_generation: as_gen,
+                        size_bytes: d32s8_layout.total_bo_bytes,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                    },
+                    layout: ImageLayout::Tiled6_3 as u16,
+                    pixel_format: PixelFormat::Depth32FloatStencil8 as u16,
+                    width: 256,
+                    height: 256,
+                    stride_bytes: d32s8_layout.pixel_pitch,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        for mode in [RenderMode::Gmem, RenderMode::Sysmem] {
+            let mut dplan = CommandPlan::new(
+                9802,
+                BackendKind::XnuAdreno,
+                0,
+                if mode == RenderMode::Gmem { batch_flags::ALLOW_GMEM_BINNING } else { 0 },
+            );
+            dplan
+                .begin_render_pass_with_desc(
+                    RenderPassDescriptor {
+                        color_attachments: vec![RenderPassAttachment {
+                            texture: rt,
+                            resolve_texture: None,
+                            load_action: LoadAction::Clear,
+                            store_action: StoreAction::Store,
+                            clear_value: [0; 4],
+                        }],
+                        depth_stencil_attachment: Some(RenderPassAttachment {
+                            texture: d32s8_tex,
+                            resolve_texture: None,
+                            load_action: LoadAction::Load,
+                            store_action: StoreAction::Store,
+                            clear_value: [0x3F80_0000, 0, 0, 0],
+                        }),
+                        render_width: 256,
+                        render_height: 256,
+                        sample_count: 1,
+                        render_mode: mode,
+                        stencil_clear_value: 0x5A,
+                        stencil_flags: s_load_store,
+                    },
+                    false,
+                )
+                .unwrap();
+            dplan.end_render_pass().unwrap();
+            let f = dplan.freeze_to_batch(&reg, &mut cache, 2).unwrap();
+            assert!(validate_command_batch(&f.batch_bytes, as_gen).is_ok());
+        }
+    }
 }
