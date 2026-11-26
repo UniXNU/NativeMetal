@@ -1,7 +1,7 @@
 //! Contracts 2 & 4: Arena-buffered `CommandPlan` encoding (zero per-draw FFI),
 //! frozen `CommandBatch` serialization, and completion-driven `BatchLifecycleManager`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use native_metal_schema::{
     batch_flags, command_flags, serialize_command_batch, stage_mask, BackendKind, CommandOpcode,
@@ -314,6 +314,14 @@ pub struct CommandPlan {
     next_pass_id: u32,
     ops: Vec<PlannedOp>,
     explicit_leases: ResourceLeaseSet,
+    /// Per-render-pass `useResource:` / `useHeap:` declarations (#250.2) for exact self-feedback,
+    /// UAV-write, and resolve-WAR hazard tracking across GMEM pass fusion.
+    pass_use_resources: BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
+    /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
+    /// `pm4-a740` `IbLimits` (#250.1). Defaults match `IbLimits::default()` (`16384 / 256 / 1024`).
+    max_ib_dwords: u32,
+    max_ib_bo_refs: u32,
+    max_ib_relocs: u32,
     committed: bool,
 }
 
@@ -328,13 +336,31 @@ impl CommandPlan {
             next_pass_id: 1,
             ops: Vec::new(),
             explicit_leases: ResourceLeaseSet::default(),
+            pass_use_resources: BTreeMap::new(),
+            max_ib_dwords: 16384,
+            max_ib_bo_refs: 256,
+            max_ib_relocs: 1024,
             committed: false,
         }
+    }
+
+    /// Configure target emitter IB budget limits so planner-level GMEM pass fusion matches
+    /// the exact downstream `NmPm4EmitConfig` (`#250.1`).
+    pub fn set_ib_limits(&mut self, max_dwords: u32, max_bo_refs: u32, max_relocs: u32) {
+        self.max_ib_dwords = max_dwords;
+        self.max_ib_bo_refs = max_bo_refs;
+        self.max_ib_relocs = max_relocs;
     }
 
     /// Rule 3: Explicit `useResource` / `useHeap` residency declaration.
     pub fn use_resource(&mut self, token: NmResourceToken, access_mask: u32) {
         self.explicit_leases.add(token, access_mask);
+        if self.active_pass_id != 0 {
+            self.pass_use_resources
+                .entry(self.active_pass_id)
+                .or_default()
+                .push((token, access_mask));
+        }
     }
 
     pub fn begin_render_pass(&mut self, unsplittable: bool) -> Result<u32, PlanError> {
@@ -1203,6 +1229,16 @@ impl CommandPlan {
                                 let (va, end) = token_va_range(ds.texture);
                                 scan_targets.push((ds.texture.id, va, end));
                             }
+                            // #250.2: Also check per-pass useResource:/useHeap: declarations for
+                            // argument-buffer / heap self-feedback against any active attachment!
+                            if let Some(used) = self.pass_use_resources.get(pass_id) {
+                                if used
+                                    .iter()
+                                    .any(|&(tok, _)| matches_target(tok, &scan_targets))
+                                {
+                                    pass_has_self_feedback.insert(*pass_id, true);
+                                }
+                            }
                         }
                     }
                     PlannedOp::EndPass { .. } => {
@@ -1275,6 +1311,10 @@ impl CommandPlan {
                 allow_gmem_batch,
                 allow_ubwc_batch,
                 &pass_has_self_feedback,
+                &self.pass_use_resources,
+                self.max_ib_dwords,
+                self.max_ib_bo_refs,
+                self.max_ib_relocs,
             );
         }
         let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
@@ -3512,13 +3552,13 @@ fn eval_gmem_eligible_for_fusion(
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
     has_feedback: bool,
-) -> bool {
+) -> Option<(u32, u32)> {
     if !allow_gmem_batch || rp.render_mode != RenderMode::Gmem || has_feedback {
-        return false;
+        return None;
     }
     let samples = rp.sample_count.max(1);
     if !matches!(samples, 1 | 2 | 4) {
-        return false;
+        return None;
     }
     let mut gmem_checks: Vec<(NmResourceDescriptor, bool)> = Vec::new();
     let mut resolve_descs: Vec<NmResourceDescriptor> = Vec::new();
@@ -3527,14 +3567,14 @@ fn eval_gmem_eligible_for_fusion(
             continue;
         }
         let Ok(managed) = registry.get_live(att.texture) else {
-            return false;
+            return None;
         };
         let rdesc = managed.descriptor;
         if rdesc.layout == ImageLayout::Ubwc4 as u16
             && (!crate::layout::ubwc_eligible(&rdesc, allow_ubwc_batch)
                 || crate::layout::validate_ubwc4_surface(&rdesc, samples).is_none())
         {
-            return false;
+            return None;
         }
         let wants_resolve = matches!(
             att.store_action,
@@ -3542,23 +3582,23 @@ fn eval_gmem_eligible_for_fusion(
         );
         if wants_resolve {
             if samples <= 1 {
-                return false;
+                return None;
             }
             let Some(res_tok) = att.resolve_texture else {
-                return false;
+                return None;
             };
             if res_tok == att.texture {
-                return false;
+                return None;
             }
             let Ok(rm) = registry.get_live(res_tok) else {
-                return false;
+                return None;
             };
             let rd = rm.descriptor;
             if rd.layout == ImageLayout::Ubwc4 as u16
                 && (!crate::layout::ubwc_eligible(&rd, allow_ubwc_batch)
                     || crate::layout::validate_ubwc4_surface(&rd, 1).is_none())
             {
-                return false;
+                return None;
             }
             resolve_descs.push(rd);
         }
@@ -3576,17 +3616,17 @@ fn eval_gmem_eligible_for_fusion(
                 StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
             )
         {
-            return false;
+            return None;
         }
         let Ok(managed) = registry.get_live(ds.texture) else {
-            return false;
+            return None;
         };
         let rdesc = managed.descriptor;
         if rdesc.layout == ImageLayout::Ubwc4 as u16
             && (!crate::layout::ubwc_eligible(&rdesc, allow_ubwc_batch)
                 || crate::layout::validate_ubwc4_surface(&rdesc, samples).is_none())
         {
-            return false;
+            return None;
         }
         let depth_needs_io =
             matches!(ds.load_action, LoadAction::Load) || matches!(ds.store_action, StoreAction::Store);
@@ -3609,25 +3649,29 @@ fn eval_gmem_eligible_for_fusion(
         };
         let needs_io = depth_needs_io || stencil_needs_io;
         if rdesc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 && needs_io {
-            return false;
+            return None;
         }
         gmem_checks.push((rdesc, needs_io));
     }
     let check_refs: Vec<(&NmResourceDescriptor, bool)> =
         gmem_checks.iter().map(|(d, io)| (d, *io)).collect();
     let res_refs: Vec<&NmResourceDescriptor> = resolve_descs.iter().collect();
-    matches!(
-        decide_render_mode_for_pass_mrt(
-            &check_refs,
-            &res_refs,
-            rp.render_width,
-            rp.render_height,
-            samples,
-            allow_gmem_batch,
-            has_feedback,
-        ),
-        RenderModeDecision::Gmem { .. }
-    )
+    match decide_render_mode_for_pass_mrt(
+        &check_refs,
+        &res_refs,
+        rp.render_width,
+        rp.render_height,
+        samples,
+        allow_gmem_batch,
+        has_feedback,
+    ) {
+        RenderModeDecision::Gmem {
+            bin_width,
+            bin_height,
+            ..
+        } if bin_width > 0 && bin_height > 0 => Some((bin_width, bin_height)),
+        _ => None,
+    }
 }
 
 fn try_merge_gmem_pass_descs(
@@ -3636,7 +3680,7 @@ fn try_merge_gmem_pass_descs(
     registry: &ResourceRegistry,
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
-) -> Option<RenderPassDescriptor> {
+) -> Option<(RenderPassDescriptor, u32, u32)> {
     if d1.render_width != d2.render_width
         || d1.render_height != d2.render_height
         || d1.sample_count.max(1) != d2.sample_count.max(1)
@@ -3756,19 +3800,25 @@ fn try_merge_gmem_pass_descs(
         stencil_clear_value: merged_stencil_clear,
         stencil_flags: merged_stencil_flags,
     };
-    if !eval_gmem_eligible_for_fusion(
+    let (bin_w, bin_h) = eval_gmem_eligible_for_fusion(
         &merged,
         registry,
         allow_gmem_batch,
         allow_ubwc_batch,
         false,
-    ) {
-        return None;
-    }
-    Some(merged)
+    )?;
+    Some((merged, bin_w, bin_h))
 }
 
-fn pass_has_uav_write(ops: &[PlannedOp]) -> bool {
+fn pass_has_uav_write(
+    ops: &[PlannedOp],
+    use_resources: Option<&[(NmResourceToken, u32)]>,
+) -> bool {
+    if let Some(used) = use_resources {
+        if used.iter().any(|&(_, acc)| (acc & ACCESS_WRITE) != 0) {
+            return true;
+        }
+    }
     ops.iter().any(|op| match op {
         PlannedOp::SetGraphicsBindless {
             referenced_resources,
@@ -3793,8 +3843,22 @@ fn pass_has_sync_or_non_render_op(ops: &[PlannedOp]) -> bool {
     })
 }
 
+/// `#250.3A`: Seam reset restores viewport 0 only; decline chaining after any pass that
+/// programs viewports `1..15` (`SetViewportsScissors` with `len > 1` or `viewport_index != 0`).
+fn pass_uses_multi_viewport(ops: &[PlannedOp]) -> bool {
+    ops.iter().any(|op| match op {
+        PlannedOp::SetViewportScissor { viewport_index, .. } => *viewport_index != 0,
+        PlannedOp::SetViewportsScissors { entries } => {
+            entries.len() > 1 || entries.iter().any(|&(_, _, idx)| idx != 0)
+        }
+        _ => false,
+    })
+}
+
 fn pass_body_references_any_target(
     ops: &[PlannedOp],
+    fused_pass_ids: &[u32],
+    pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
     targets: &[(u64, u64, u64)],
     registry: &ResourceRegistry,
 ) -> bool {
@@ -3814,6 +3878,13 @@ fn pass_body_references_any_target(
                 || (va != 0 && end > va && tva != 0 && tend > tva && va < tend && tva < end)
         })
     };
+    for pid in fused_pass_ids {
+        if let Some(used) = pass_use_resources.get(pid) {
+            if used.iter().any(|&(tok, _)| matches_target(tok)) {
+                return true;
+            }
+        }
+    }
     ops.iter().any(|op| match op {
         PlannedOp::SetGraphicsBindless {
             referenced_resources,
@@ -3838,14 +3909,181 @@ fn pass_body_references_any_target(
     })
 }
 
+/// `#250.1`: Conservative upper-bound tile-multiplied IB dword, unique BO, and reloc estimator
+/// mirroring `cpp/pm4-a740/src/emitter.cpp`'s exact GMEM word-budget formula and per-opcode
+/// `ensure_budget` upper bounds. Because every component is `>=` actual emitted words/BOs/relocs,
+/// any fusion accepted here is guaranteed to fit inside `pm4-a740` GMEM without overflowing to
+/// Sysmem or failing with `NM_EMIT_ERR_OUT_OF_CAPACITY`.
+fn estimate_fused_gmem_ib_budget(
+    desc: &RenderPassDescriptor,
+    body_ops: &[PlannedOp],
+    extra_ops: &[PlannedOp],
+    seam_count: u64,
+    fused_pass_ids: &[u32],
+    pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
+    bin_w: u32,
+    bin_h: u32,
+) -> (u64, u64, usize, u32) {
+    let mut tile_ctrl_words: u64 = 96;
+    let mut bos: BTreeSet<u64> = BTreeSet::new();
+    let mut relocs: u32 = 0;
+
+    for att in &desc.color_attachments {
+        if att.texture.id == 0 {
+            continue;
+        }
+        bos.insert(att.texture.id);
+        relocs = relocs.saturating_add(1);
+        if att.load_action != LoadAction::DontCare {
+            tile_ctrl_words += 28;
+        }
+        if matches!(
+            att.store_action,
+            StoreAction::Store | StoreAction::StoreAndMultisampleResolve
+        ) {
+            tile_ctrl_words += 32;
+        }
+        if matches!(
+            att.store_action,
+            StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+        ) {
+            tile_ctrl_words += 64;
+            if let Some(rt) = att.resolve_texture {
+                bos.insert(rt.id);
+                relocs = relocs.saturating_add(1);
+            }
+        }
+    }
+    if let Some(ds) = desc.depth_stencil_attachment {
+        tile_ctrl_words += 64;
+        bos.insert(ds.texture.id);
+        relocs = relocs.saturating_add(1);
+    }
+
+    let mut body_words: u64 = seam_count.saturating_mul(108); // 5 seam resets (24+8+16+44+16)
+    let mut account_op = |op: &PlannedOp| {
+        match op {
+            PlannedOp::BindRenderPipeline { pso, .. } => {
+                body_words = body_words.saturating_add(296);
+                bos.insert(pso.vs_shader.id);
+                bos.insert(pso.fs_shader.id);
+                relocs = relocs.saturating_add(2);
+            }
+            PlannedOp::SetViewportScissor { .. } => {
+                body_words = body_words.saturating_add(44);
+            }
+            PlannedOp::SetViewportsScissors { entries } => {
+                body_words = body_words.saturating_add(28u64 * (entries.len() as u64) + 16);
+            }
+            PlannedOp::SetVertexBuffers { bindings, .. } => {
+                body_words = body_words.saturating_add(140);
+                for b in bindings {
+                    bos.insert(b.buffer.id);
+                    relocs = relocs.saturating_add(1);
+                }
+            }
+            PlannedOp::SetDepthStencilState { .. } => {
+                body_words = body_words.saturating_add(24);
+            }
+            PlannedOp::SetDepthBias { .. } => {
+                body_words = body_words.saturating_add(16);
+            }
+            PlannedOp::SetBlendColor { .. } => {
+                body_words = body_words.saturating_add(8);
+            }
+            PlannedOp::SetGraphicsConstants { bytes, .. } => {
+                let vec4s = (bytes.len() as u64 + 15) / 16;
+                body_words = body_words.saturating_add(8 + vec4s * 4);
+            }
+            PlannedOp::SetGraphicsBindless {
+                pool,
+                referenced_resources,
+                ..
+            } => {
+                body_words = body_words.saturating_add(8);
+                bos.insert(pool.id);
+                relocs = relocs.saturating_add(1);
+                for &(tok, _) in referenced_resources {
+                    bos.insert(tok.id);
+                    relocs = relocs.saturating_add(1);
+                }
+            }
+            PlannedOp::SetShaderUbo { buffer, .. } => {
+                body_words = body_words.saturating_add(8);
+                bos.insert(buffer.id);
+                relocs = relocs.saturating_add(1);
+            }
+            PlannedOp::SetFsPrefetch { .. } => {
+                body_words = body_words.saturating_add(16);
+            }
+            PlannedOp::DrawPrimitives { .. } => {
+                body_words = body_words.saturating_add(12);
+            }
+            PlannedOp::DrawIndexedPrimitives { index_buffer, .. } => {
+                body_words = body_words.saturating_add(16);
+                bos.insert(index_buffer.id);
+                relocs = relocs.saturating_add(1);
+            }
+            PlannedOp::DrawPrimitivesIndirect {
+                indirect_buffer, ..
+            } => {
+                body_words = body_words.saturating_add(12);
+                bos.insert(indirect_buffer.id);
+                relocs = relocs.saturating_add(1);
+            }
+            PlannedOp::DrawIndexedPrimitivesIndirect {
+                index_buffer,
+                indirect_buffer,
+                ..
+            } => {
+                body_words = body_words.saturating_add(16);
+                bos.insert(index_buffer.id);
+                bos.insert(indirect_buffer.id);
+                relocs = relocs.saturating_add(2);
+            }
+            _ => {
+                body_words = body_words.saturating_add(16);
+            }
+        }
+    };
+    for op in body_ops {
+        account_op(op);
+    }
+    for op in extra_ops {
+        account_op(op);
+    }
+    for pid in fused_pass_ids {
+        if let Some(used) = pass_use_resources.get(pid) {
+            for &(tok, _) in used {
+                bos.insert(tok.id);
+            }
+        }
+    }
+
+    let tile_x = u64::from(desc.render_width.div_ceil(bin_w.max(1)));
+    let tile_y = u64::from(desc.render_height.div_ceil(bin_h.max(1)));
+    let total_tiles = tile_x.saturating_mul(tile_y);
+    let per_tile = tile_ctrl_words.saturating_add(body_words);
+    // 640 (preamble) + tiles * per_tile + 64 (epilogue) + 64 (fresh IB restore) + 6 (post barrier)
+    let total_dwords = 640u64
+        .saturating_add(total_tiles.saturating_mul(per_tile))
+        .saturating_add(134u64);
+    (body_words, total_dwords, bos.len(), relocs)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fuse_legal_intra_cb_gmem_passes(
     ops: &mut Vec<PlannedOp>,
     registry: &ResourceRegistry,
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
     pass_has_self_feedback: &BTreeMap<u32, bool>,
+    pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
+    max_ib_dwords: u32,
+    max_ib_bo_refs: u32,
+    max_ib_relocs: u32,
 ) -> u64 {
-    // Keep fused GMEM tile-replay bodies strictly within safe IB dword budgets.
+    // Keep fused GMEM tile-replay bodies strictly within safe op/draw AND tile-multiplied IB budgets.
     const MAX_FUSED_PASS_OPS: usize = 192;
     const MAX_FUSED_PASS_DRAWS: usize = 48;
 
@@ -3882,10 +4120,15 @@ fn fuse_legal_intra_cb_gmem_passes(
         let fb1 = pass_has_self_feedback.get(&pid1).copied().unwrap_or(false);
         let p1_body = &orig[(idx + 1)..end1];
         let p1_has_sync = pass_has_sync_or_non_render_op(p1_body);
-        let p1_has_uav_write = pass_has_uav_write(p1_body);
+        let p1_has_uav_write =
+            pass_has_uav_write(p1_body, pass_use_resources.get(&pid1).map(|v| v.as_slice()));
+        // #250.3A: Seam resets viewport 0 only; never fuse a follow-on pass after multi-viewport P1!
+        let p1_multi_vp = pass_uses_multi_viewport(p1_body);
         if p1_has_sync
             || p1_has_uav_write
-            || !eval_gmem_eligible_for_fusion(d1, registry, allow_gmem_batch, allow_ubwc_batch, fb1)
+            || p1_multi_vp
+            || eval_gmem_eligible_for_fusion(d1, registry, allow_gmem_batch, allow_ubwc_batch, fb1)
+                .is_none()
         {
             out.extend_from_slice(&orig[idx..=end1]);
             idx = end1 + 1;
@@ -3896,6 +4139,7 @@ fn fuse_legal_intra_cb_gmem_passes(
         let mut merged_unspl = unspl1;
         let mut merged_body: Vec<PlannedOp> = p1_body.to_vec();
         let mut merged_draws = merged_body.iter().filter(|o| is_draw_op(o)).count();
+        let mut fused_pass_ids: Vec<u32> = vec![pid1];
         let mut cur_end = end1;
 
         // Greedily fuse immediately adjacent legal GMEM passes (P1 + P2 + P3 ...) with ZERO
@@ -3922,26 +4166,29 @@ fn fuse_legal_intra_cb_gmem_passes(
             }
             let p2_body = &orig[(next_begin + 1)..end2];
             let p2_has_sync = pass_has_sync_or_non_render_op(p2_body);
-            // Block BOTH P1 and P2 UAV writes to prevent cross-tile RAW, WAW, AND WAR hazards!
-            let p2_has_uav_write = pass_has_uav_write(p2_body);
+            // Block BOTH P1 and P2 UAV writes (bindless + useResource/useHeap) for RAW/WAW/WAR safety!
+            let p2_has_uav_write =
+                pass_has_uav_write(p2_body, pass_use_resources.get(&pid2).map(|v| v.as_slice()));
+            let p2_multi_vp = pass_uses_multi_viewport(p2_body);
             let p2_draws = p2_body.iter().filter(|o| is_draw_op(o)).count();
             let fb2 = pass_has_self_feedback.get(&pid2).copied().unwrap_or(false);
             if p2_has_sync
                 || p2_has_uav_write
                 || merged_body.len() + 5 + p2_body.len() > MAX_FUSED_PASS_OPS
                 || merged_draws + p2_draws > MAX_FUSED_PASS_DRAWS
-                || !eval_gmem_eligible_for_fusion(
+                || eval_gmem_eligible_for_fusion(
                     d2,
                     registry,
                     allow_gmem_batch,
                     allow_ubwc_batch,
                     fb2,
                 )
+                .is_none()
             {
                 break;
             }
-            // If P2 introduces MSAA resolve targets, verify earlier fused pass bodies do NOT read
-            // any of P2's resolve targets (prevents cross-tile WAR hazard on the resolve buffer!).
+            // If P2 introduces MSAA resolve targets, verify earlier fused pass bodies AND their
+            // useResource:/useHeap: declarations do NOT read any of P2's resolve targets!
             let p2_resolve_targets: Vec<(u64, u64, u64)> = d2
                 .color_attachments
                 .iter()
@@ -3957,10 +4204,16 @@ fn fuse_legal_intra_cb_gmem_passes(
                     (rt.id, va, end)
                 })
                 .collect();
-            if pass_body_references_any_target(&merged_body, &p2_resolve_targets, registry) {
+            if pass_body_references_any_target(
+                &merged_body,
+                &fused_pass_ids,
+                pass_use_resources,
+                &p2_resolve_targets,
+                registry,
+            ) {
                 break;
             }
-            let Some(next_merged) = try_merge_gmem_pass_descs(
+            let Some((next_merged, bin_w, bin_h)) = try_merge_gmem_pass_descs(
                 &merged_desc,
                 d2,
                 registry,
@@ -3970,8 +4223,31 @@ fn fuse_legal_intra_cb_gmem_passes(
                 break;
             };
 
+            // #250.1: Enforce conservative tile-multiplied IB dword + BO + reloc upper-bound
+            // guard BEFORE accepting fusion so planner fusion NEVER overflows emitter IB limits!
+            let mut cand_pass_ids = fused_pass_ids.clone();
+            cand_pass_ids.push(pid2);
+            let (cand_body_dw, cand_total_dw, cand_bos, cand_relocs) =
+                estimate_fused_gmem_ib_budget(
+                    &next_merged,
+                    &merged_body,
+                    p2_body,
+                    1,
+                    &cand_pass_ids,
+                    pass_use_resources,
+                    bin_w,
+                    bin_h,
+                );
+            if cand_body_dw > u64::from(max_ib_dwords.saturating_sub(16))
+                || cand_total_dw > u64::from(max_ib_dwords)
+                || cand_bos > max_ib_bo_refs as usize
+                || cand_relocs > max_ib_relocs
+            {
+                break;
+            }
+
             // Seam state reset: restore exact Metal default render-encoder state before P2's body
-            // so zero DepthStencil / BlendColor / DepthBias / CullMode / ClipMode / Viewport /
+            // so zero DepthStencil / BlendColor / DepthBias / CullMode / ClipMode / Viewport0 /
             // FsPrefetch state ever leaks from P1 into P2!
             let w = next_merged.render_width;
             let h = next_merged.render_height;
@@ -4013,8 +4289,14 @@ fn fuse_legal_intra_cb_gmem_passes(
             merged_desc = next_merged;
             merged_unspl = merged_unspl || unspl2;
             merged_draws += p2_draws;
+            fused_pass_ids = cand_pass_ids;
             cur_end = end2;
             fused_count += 1;
+            // #250.3A: If P2 used multi-viewport, stop chaining further passes after P2 so P3
+            // cannot inherit dirty viewports 1..15!
+            if p2_multi_vp {
+                break;
+            }
         }
 
         out.push(PlannedOp::BeginPass {

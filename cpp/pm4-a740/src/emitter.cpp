@@ -841,26 +841,57 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                             return false;
                         };
 
+                        // #250.3A: Seam resets viewport 0 only; detect any pass touching viewports 1..15.
+                        auto pass_body_uses_multi_viewport = [&](uint32_t b_ci, uint32_t e_ci) -> bool {
+                            for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
+                                const auto &c = commands[j];
+                                if (c.opcode == NM_CMD_SET_VIEWPORT_SCISSOR &&
+                                    c.payload_bytes >= sizeof(NmViewportScissorPayload)) {
+                                    if (c.payload_bytes > sizeof(NmViewportScissorPayload)) {
+                                        return true;
+                                    }
+                                    NmViewportScissorPayload vp{};
+                                    std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vp));
+                                    if (vp.viewport_index != 0u || vp.viewport_count > 1u) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        };
+
+                        // #250.3B: Never silently skip active attachments with va != 0 && size_bytes == 0;
+                        // fall back to max(stride_bytes * height, 4096) or decline fusion if size is unknowable.
                         auto collect_target_ranges = [](const NmRenderPassBeginPayload &r,
                                                         const NmRenderPassAttachmentDesc *res_cols,
                                                         uint32_t res_mask,
-                                                        std::vector<std::pair<uint64_t, uint64_t>> &out_ranges) {
-                            auto add_rng = [&](uint64_t va, uint64_t sz) {
-                                if (va != 0ULL && sz > 0ULL) {
-                                    const uint64_t end = (UINT64_MAX - va < sz) ? UINT64_MAX : (va + sz);
-                                    out_ranges.push_back({va, end});
+                                                        std::vector<std::pair<uint64_t, uint64_t>> &out_ranges) -> bool {
+                            auto add_att = [&](const NmRenderPassAttachmentDesc &att) -> bool {
+                                if (att.va == 0ULL) return true;
+                                uint64_t sz = att.size_bytes;
+                                if (sz == 0ULL) {
+                                    if (att.stride_bytes == 0u || att.height == 0u) {
+                                        return false;
+                                    }
+                                    const uint64_t est =
+                                        static_cast<uint64_t>(att.stride_bytes) * static_cast<uint64_t>(att.height);
+                                    sz = (est > 4096ULL) ? est : 4096ULL;
                                 }
+                                const uint64_t end = (UINT64_MAX - att.va < sz) ? UINT64_MAX : (att.va + sz);
+                                out_ranges.push_back({att.va, end});
+                                return true;
                             };
                             for (uint32_t k = 0; k < r.color_count; ++k) {
                                 if (r.colors[k].pixel_format == NM_FMT_NONE) continue;
-                                add_rng(r.colors[k].va, r.colors[k].size_bytes);
+                                if (!add_att(r.colors[k])) return false;
                                 if (res_cols && (res_mask & (1u << k)) != 0u) {
-                                    add_rng(res_cols[k].va, res_cols[k].size_bytes);
+                                    if (!add_att(res_cols[k])) return false;
                                 }
                             }
                             if (r.has_depth_stencil) {
-                                add_rng(r.depth_stencil.va, r.depth_stencil.size_bytes);
+                                if (!add_att(r.depth_stencil)) return false;
                             }
+                            return true;
                         };
 
                         auto range_overlaps_any = [](uint64_t va, uint64_t sz,
@@ -875,6 +906,14 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                             return false;
                         };
 
+                        auto res_eff_size = [](const NmResourceDescriptor &rd) -> uint64_t {
+                            if (rd.gpu_addr.size_bytes > 0ULL) return rd.gpu_addr.size_bytes;
+                            if (rd.gpu_addr.va == 0ULL) return 0ULL;
+                            const uint64_t est =
+                                static_cast<uint64_t>(rd.stride_bytes) * static_cast<uint64_t>(rd.height);
+                            return (est > 4096ULL) ? est : 4096ULL;
+                        };
+
                         auto pass_body_overlaps_ranges =
                             [&](uint32_t b_ci, uint32_t e_ci,
                                 const std::vector<std::pair<uint64_t, uint64_t>> &ranges) -> bool {
@@ -883,13 +922,13 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                 const auto &c = commands[j];
                                 for (uint32_t r = 0; r < c.resource_count; ++r) {
                                     const auto &rd = resources[c.resource_start + r];
-                                    if (range_overlaps_any(rd.gpu_addr.va, rd.gpu_addr.size_bytes, ranges)) {
+                                    if (range_overlaps_any(rd.gpu_addr.va, res_eff_size(rd), ranges)) {
                                         return true;
                                     }
                                 }
                                 for (const auto &rel : relocs_by_cmd[j]) {
                                     const auto &rd = resources[rel.resource_index];
-                                    if (range_overlaps_any(rd.gpu_addr.va, rd.gpu_addr.size_bytes, ranges)) {
+                                    if (range_overlaps_any(rd.gpu_addr.va, res_eff_size(rd), ranges)) {
                                         return true;
                                     }
                                 }
@@ -1022,10 +1061,11 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         if (total_gmem_words + 64ULL <= eff_dw_limit &&
                             unique_bos.size() <= limits.max_bo_refs_per_ib &&
                             total_pass_relocs <= limits.max_relocs_per_ib &&
-                            !pass_body_has_sync_or_uav_write(ci, end_ci)) {
+                            !pass_body_has_sync_or_uav_write(ci, end_ci) &&
+                            !pass_body_uses_multi_viewport(ci, end_ci)) {
                             std::vector<std::pair<uint64_t, uint64_t>> p1_ranges;
-                            collect_target_ranges(rp, resolve_colors, resolve_mask, p1_ranges);
-                            if (!pass_body_overlaps_ranges(ci, end_ci, p1_ranges)) {
+                            if (collect_target_ranges(rp, resolve_colors, resolve_mask, p1_ranges) &&
+                                !pass_body_overlaps_ranges(ci, end_ci, p1_ranges)) {
                                 while (cur_end_ci + 1u < hdr.command_count &&
                                        commands[cur_end_ci + 1u].opcode == NM_CMD_BEGIN_PASS) {
                                     const uint32_t next_ci = cur_end_ci + 1u;
@@ -1087,25 +1127,36 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     // Check zero self-feedback in P2 AND zero WAR hazard between earlier
                                     // fused bodies and any resolve target introduced by P2!
                                     std::vector<std::pair<uint64_t, uint64_t>> cand_ranges;
-                                    collect_target_ranges(cand_rp, resolve2, resolve_mask2, cand_ranges);
-                                    if (pass_body_overlaps_ranges(next_ci, end2, cand_ranges)) {
+                                    if (!collect_target_ranges(cand_rp, resolve2, resolve_mask2, cand_ranges) ||
+                                        pass_body_overlaps_ranges(next_ci, end2, cand_ranges)) {
                                         break;
                                     }
                                     bool prev_overlaps_res2 = false;
                                     if (resolve_mask2 != 0u) {
                                         std::vector<std::pair<uint64_t, uint64_t>> res2_ranges;
                                         for (uint32_t k = 0; k < cand_rp.color_count; ++k) {
-                                            if ((resolve_mask2 & (1u << k)) != 0u &&
-                                                resolve2[k].va != 0ULL && resolve2[k].size_bytes > 0ULL) {
+                                            if ((resolve_mask2 & (1u << k)) != 0u && resolve2[k].va != 0ULL) {
                                                 const uint64_t v = resolve2[k].va;
-                                                const uint64_t s = resolve2[k].size_bytes;
+                                                uint64_t s = resolve2[k].size_bytes;
+                                                if (s == 0ULL) {
+                                                    if (resolve2[k].stride_bytes == 0u || resolve2[k].height == 0u) {
+                                                        prev_overlaps_res2 = true;
+                                                        break;
+                                                    }
+                                                    const uint64_t est =
+                                                        static_cast<uint64_t>(resolve2[k].stride_bytes) *
+                                                        static_cast<uint64_t>(resolve2[k].height);
+                                                    s = (est > 4096ULL) ? est : 4096ULL;
+                                                }
                                                 res2_ranges.push_back({v, (UINT64_MAX - v < s) ? UINT64_MAX : (v + s)});
                                             }
                                         }
-                                        for (const auto &sp : fused_spans) {
-                                            if (pass_body_overlaps_ranges(sp.first, sp.second, res2_ranges)) {
-                                                prev_overlaps_res2 = true;
-                                                break;
+                                        if (!prev_overlaps_res2) {
+                                            for (const auto &sp : fused_spans) {
+                                                if (pass_body_overlaps_ranges(sp.first, sp.second, res2_ranges)) {
+                                                    prev_overlaps_res2 = true;
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -1216,6 +1267,11 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     cur_unsplittable = cur_unsplittable || next_unspl;
                                     fused_spans.push_back({next_ci, end2});
                                     cur_end_ci = end2;
+                                    // #250.3A: If P2 touched multi-viewport state (1..15), stop chaining
+                                    // so no subsequent P3 can inherit stale viewports 1..15!
+                                    if (pass_body_uses_multi_viewport(next_ci, end2)) {
+                                        break;
+                                    }
                                 }
                             }
                         }

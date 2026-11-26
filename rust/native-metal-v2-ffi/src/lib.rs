@@ -1111,7 +1111,8 @@ pub extern "C" fn nm_v2_batch_create(
         };
         let bid = g.next_batch_id;
         g.next_batch_id += 1;
-        let plan = CommandPlan::new(
+        #[allow(unused_mut)]
+        let mut plan = CommandPlan::new(
             bid,
             BackendKind::XnuAdreno,
             0,
@@ -1119,6 +1120,10 @@ pub extern "C" fn nm_v2_batch_create(
                 | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
                 | native_metal_schema::batch_flags::ALLOW_UBWC,
         );
+        // #250.1: Match exact downstream NmPm4EmitConfig IB limits so planner GMEM fusion
+        // never exceeds the emitter segment capacity on high-tile 3048x2032 passes.
+        #[cfg(target_os = "macos")]
+        plan.set_ib_limits(65536, 256, 1024);
         let batch = Box::new(NmV2CommandBatch {
             plan: Mutex::new(plan),
         });

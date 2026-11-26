@@ -4301,6 +4301,172 @@ void test_phase5a_gmem_pass_fusion_and_negatives(const char *rd_fusion_path) {
         assert(starts == 2u && ends == 2u && res.segment_count >= 2u);
         nm_pm4_a740_result_free(&res);
     }
+
+    // 8. #250.3A regression: P1 emits 2-viewport NM_CMD_SET_VIEWPORT_SCISSOR -> MUST NOT fuse into P2!
+    {
+        std::vector<uint8_t> pl;
+        auto push_b = [&](const void *p, size_t n) -> uint32_t {
+            while (pl.size() % 8 != 0) pl.push_back(0);
+            uint32_t o = static_cast<uint32_t>(pl.size());
+            pl.resize(o + n);
+            std::memcpy(pl.data() + o, p, n);
+            return o;
+        };
+        uint32_t rp1_o = push_b(&rp1, sizeof(rp1));
+        uint32_t rp2_o = push_b(&rp2, sizeof(rp2));
+        uint32_t pso_o = push_b(&pso, sizeof(pso));
+        NmViewportScissorPayload vps[2]{};
+        for (uint32_t v = 0; v < 2u; ++v) {
+            vps[v].origin_x = static_cast<float>(v * 128u);
+            vps[v].width = 128.0f;
+            vps[v].height = 256.0f;
+            vps[v].zfar = 1.0f;
+            vps[v].scissor_x = v * 128u;
+            vps[v].scissor_w = 128u;
+            vps[v].scissor_h = 256u;
+            vps[v].viewport_index = v;
+            vps[v].viewport_count = 2u;
+        }
+        uint32_t vp2_o = push_b(vps, sizeof(vps));
+        std::vector<NmCommandRecord> cmds;
+        for (uint32_t pid = 1u; pid <= 2u; ++pid) {
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = pid;
+            bp.resource_start = 2;
+            bp.resource_count = 2;
+            bp.payload_offset = (pid == 1u) ? rp1_o : rp2_o;
+            bp.payload_bytes = sizeof(NmRenderPassBeginPayload);
+            bp.inline_args[0] = pid;
+            bp.inline_args[1] = 1;
+            cmds.push_back(bp);
+
+            NmCommandRecord bind{};
+            bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bind.pass_id = pid;
+            bind.payload_offset = pso_o;
+            bind.payload_bytes = sizeof(pso);
+            cmds.push_back(bind);
+
+            if (pid == 1u) {
+                NmCommandRecord vp{};
+                vp.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+                vp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                vp.pass_id = pid;
+                vp.payload_offset = vp2_o;
+                vp.payload_bytes = sizeof(vps);
+                cmds.push_back(vp);
+            }
+            NmCommandRecord dr{};
+            dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+            dr.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            dr.pass_id = pid;
+            dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            dr.inline_args[1] = 3ULL << 32u;
+            dr.inline_args[2] = 1ULL;
+            cmds.push_back(dr);
+
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = pid;
+            ep.inline_args[0] = pid;
+            cmds.push_back(ep);
+        }
+        auto batch = build_batch(as_gen, cmds, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+        uint32_t starts = 0, ends = 0, clears = 0, loads = 0, stores = 0;
+        count_gmem_markers_and_resolves(res.words, res.word_count, starts, ends, clears, loads, stores);
+        assert(starts == 2u && ends == 2u && loads == 2u);
+        nm_pm4_a740_result_free(&res);
+    }
+
+    // 9. #250.3B regression: Zero-size attachment (va != 0, size_bytes == 0) MUST still catch P2 UBO
+    //    VA overlap via max(stride*height, 4096) fallback AND decline fusion if size is unknowable!
+    {
+        NmRenderPassBeginPayload rp1_z = rp1;
+        NmRenderPassBeginPayload rp2_z = rp2;
+        rp1_z.depth_stencil.layout = NM_LAYOUT_LINEAR;
+        rp1_z.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp1_z.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp1_z.depth_stencil.size_bytes = 0; // Non-zero VA, zero size_bytes!
+        rp2_z.depth_stencil.layout = NM_LAYOUT_LINEAR;
+        rp2_z.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
+        rp2_z.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp2_z.depth_stencil.size_bytes = 0; // Non-zero VA, zero size_bytes!
+
+        std::vector<uint8_t> pl;
+        auto push_b = [&](const void *p, size_t n) -> uint32_t {
+            while (pl.size() % 8 != 0) pl.push_back(0);
+            uint32_t o = static_cast<uint32_t>(pl.size());
+            pl.resize(o + n);
+            std::memcpy(pl.data() + o, p, n);
+            return o;
+        };
+        uint32_t rp1_o = push_b(&rp1_z, sizeof(rp1_z));
+        uint32_t rp2_o = push_b(&rp2_z, sizeof(rp2_z));
+        uint32_t pso_o = push_b(&pso, sizeof(pso));
+        std::vector<NmCommandRecord> cmds;
+        for (uint32_t pid = 1u; pid <= 2u; ++pid) {
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = pid;
+            bp.resource_start = 2;
+            bp.resource_count = 2;
+            bp.payload_offset = (pid == 1u) ? rp1_o : rp2_o;
+            bp.payload_bytes = sizeof(NmRenderPassBeginPayload);
+            bp.inline_args[0] = pid;
+            bp.inline_args[1] = 1;
+            cmds.push_back(bp);
+
+            NmCommandRecord bind{};
+            bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bind.pass_id = pid;
+            bind.payload_offset = pso_o;
+            bind.payload_bytes = sizeof(pso);
+            cmds.push_back(bind);
+
+            if (pid == 2u) {
+                // P2 binds a UBO inside depth_stencil's VA range (size_bytes==0 on depth_stencil)!
+                NmCommandRecord ubo{};
+                ubo.opcode = NM_CMD_SET_SHADER_UBO;
+                ubo.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                ubo.pass_id = pid;
+                ubo.inline_args[0] = 4;
+                ubo.inline_args[1] = 0;
+                ubo.inline_args[2] = rp2_z.depth_stencil.va + 4096ULL;
+                ubo.inline_args[3] = 256;
+                cmds.push_back(ubo);
+            }
+            NmCommandRecord dr{};
+            dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+            dr.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            dr.pass_id = pid;
+            dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            dr.inline_args[1] = 3ULL << 32u;
+            dr.inline_args[2] = 1ULL;
+            cmds.push_back(dr);
+
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = pid;
+            ep.inline_args[0] = pid;
+            cmds.push_back(ep);
+        }
+        auto batch = build_batch(as_gen, cmds, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+        uint32_t starts = 0, ends = 0, clears = 0, loads = 0, stores = 0;
+        count_gmem_markers_and_resolves(res.words, res.word_count, starts, ends, clears, loads, stores);
+        assert(starts == 2u && ends == 2u && loads == 1u);
+        nm_pm4_a740_result_free(&res);
+    }
 }
 
 } // namespace

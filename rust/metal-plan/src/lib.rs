@@ -2665,5 +2665,200 @@ mod tests {
             assert_eq!(frozen.telemetry.gmem_pass_count, 2);
             assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
         }
+
+        // 10. #250.1 regression: High-tile sheng 3048x2032 MSAA 4x RGBA16F + Depth32F MUST decline
+        //     fusion when tile-multiplied IB dwords would exceed max_ib_dwords (16384 default),
+        //     keeping BOTH passes cleanly in GMEM instead of overflowing emitter IB capacity!
+        {
+            let msaa3k_w = 3048u32;
+            let msaa3k_h = 2032u32;
+            let ds3k_t63 = compute_tiled63_layout(msaa3k_w, msaa3k_h, PixelFormat::Depth32Float as u16, 4, 1).unwrap();
+            let rt3k_t63 = compute_tiled63_layout(msaa3k_w, msaa3k_h, PixelFormat::Rgba16Float as u16, 4, 1).unwrap();
+            let rt3k = reg
+                .register_resource(
+                    make_gmem_tex(2020, ADRENO740_VA_START + 0x8000_0000, msaa3k_w, msaa3k_h, PixelFormat::Rgba16Float, ImageLayout::Tiled6_3, rt3k_t63.pixel_pitch, rt3k_t63.total_bo_bytes),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let ds3k = reg
+                .register_resource(
+                    make_gmem_tex(2021, ADRENO740_VA_START + 0x9000_0000, msaa3k_w, msaa3k_h, PixelFormat::Depth32Float, ImageLayout::Tiled6_3, ds3k_t63.pixel_pitch, ds3k_t63.total_bo_bytes),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let mut pso4 = pso;
+            pso4.sample_count = 4;
+            pso4.mrt0_format = PixelFormat::Rgba16Float as u16;
+            let make_3k_rp = |load: LoadAction| RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt3k,
+                    load_action: load,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                    resolve_texture: None,
+                }],
+                depth_stencil_attachment: Some(RenderPassAttachment {
+                    texture: ds3k,
+                    load_action: load,
+                    store_action: StoreAction::Store,
+                    clear_value: [1.0f32.to_bits(), 0, 0, 0],
+                    resolve_texture: None,
+                }),
+                render_width: msaa3k_w,
+                render_height: msaa3k_h,
+                sample_count: 4,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            };
+            let mut plan = CommandPlan::new(2010, BackendKind::XnuAdreno, 0, flags_all);
+            for load in [LoadAction::Clear, LoadAction::Load] {
+                plan.begin_render_pass_with_desc(make_3k_rp(load), true).unwrap();
+                plan.bind_render_pipeline(pso4).unwrap();
+                plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                plan.end_render_pass().unwrap();
+            }
+            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen.telemetry.gmem_pass_count, 2);
+            assert_eq!(frozen.telemetry.sysmem_pass_count, 0);
+            assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
+
+            // Also verify explicit tight set_ib_limits declines fusion on 1024x768!
+            let mut plan_tight = CommandPlan::new(2011, BackendKind::XnuAdreno, 0, flags_all);
+            plan_tight.set_ib_limits(1500, 256, 1024);
+            for load in [LoadAction::Clear, LoadAction::Load] {
+                plan_tight.begin_render_pass_with_desc(make_rp(load, StoreAction::Store, 1024, 768), true).unwrap();
+                plan_tight.bind_render_pipeline(pso).unwrap();
+                plan_tight.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                plan_tight.end_render_pass().unwrap();
+            }
+            let frozen_tight = plan_tight.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen_tight.telemetry.gmem_pass_count, 2);
+            assert_eq!(frozen_tight.telemetry.gmem_fused_pass_count, 0);
+        }
+
+        // 11. #250.2 regression: per-pass useResource:/useHeap: declarations catch UAV writes (P1/P2),
+        //     argument-buffer attachment self-feedback reads, and MSAA resolve-buffer WAR hazards!
+        {
+            // 11a: use_resource(uav_buf, ACCESS_READ | ACCESS_WRITE) in P1 OR P2 blocks fusion!
+            for write_in_p2 in [false, true] {
+                let mut plan = CommandPlan::new(2012 + u64::from(write_in_p2), BackendKind::XnuAdreno, 0, flags_all);
+                plan.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 1024, 768), true).unwrap();
+                if !write_in_p2 {
+                    plan.use_resource(uav_buf, ACCESS_READ | ACCESS_WRITE);
+                } else {
+                    plan.use_resource(uav_buf, ACCESS_READ);
+                }
+                plan.bind_render_pipeline(pso).unwrap();
+                plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                plan.end_render_pass().unwrap();
+
+                plan.begin_render_pass_with_desc(make_rp(LoadAction::Load, StoreAction::Store, 1024, 768), true).unwrap();
+                if write_in_p2 {
+                    plan.use_resource(uav_buf, ACCESS_READ | ACCESS_WRITE);
+                }
+                plan.bind_render_pipeline(pso).unwrap();
+                plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                plan.end_render_pass().unwrap();
+
+                let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+                assert_eq!(frozen.telemetry.gmem_pass_count, 2);
+                assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
+            }
+
+            // 11b: P2 use_resource(rt, ACCESS_READ) catches argument-buffer self-feedback!
+            let mut plan_fb = CommandPlan::new(2014, BackendKind::XnuAdreno, 0, flags_all);
+            plan_fb.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 1024, 768), true).unwrap();
+            plan_fb.bind_render_pipeline(pso).unwrap();
+            plan_fb.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan_fb.end_render_pass().unwrap();
+            plan_fb.begin_render_pass_with_desc(make_rp(LoadAction::Load, StoreAction::Store, 1024, 768), true).unwrap();
+            plan_fb.use_resource(rt, ACCESS_READ);
+            plan_fb.bind_render_pipeline(pso).unwrap();
+            plan_fb.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan_fb.end_render_pass().unwrap();
+            let frozen_fb = plan_fb.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen_fb.telemetry.gmem_fused_pass_count, 0);
+            assert_eq!(frozen_fb.telemetry.gmem_pass_count, 1);
+            assert_eq!(frozen_fb.telemetry.sysmem_pass_count, 1);
+
+            // 11c: P1 use_resource(resolve_1x, ACCESS_READ) + P2 resolve -> resolve_1x blocks fusion (WAR)!
+            let mut pso4 = pso;
+            pso4.sample_count = 4;
+            let mut plan_rwar = CommandPlan::new(2015, BackendKind::XnuAdreno, 0, flags_all);
+            plan_rwar.begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: msaa_rt,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                        resolve_texture: None,
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 256,
+                    render_height: 256,
+                    sample_count: 4,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            ).unwrap();
+            plan_rwar.use_resource(resolve_1x, ACCESS_READ);
+            plan_rwar.bind_render_pipeline(pso4).unwrap();
+            plan_rwar.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan_rwar.end_render_pass().unwrap();
+            plan_rwar.begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: msaa_rt,
+                        load_action: LoadAction::Load,
+                        store_action: StoreAction::MultisampleResolve,
+                        clear_value: [0; 4],
+                        resolve_texture: Some(resolve_1x),
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 256,
+                    render_height: 256,
+                    sample_count: 4,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            ).unwrap();
+            plan_rwar.bind_render_pipeline(pso4).unwrap();
+            plan_rwar.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan_rwar.end_render_pass().unwrap();
+            let frozen_rwar = plan_rwar.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen_rwar.telemetry.gmem_pass_count, 2);
+            assert_eq!(frozen_rwar.telemetry.gmem_fused_pass_count, 0);
+        }
+
+        // 12. #250.3A regression: Multi-viewport P1 (SetViewportsScissors count > 1) MUST NOT fuse into P2!
+        {
+            let mut plan = CommandPlan::new(2016, BackendKind::XnuAdreno, 0, flags_all);
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            let vp0 = ViewportRect { origin_x: 0.0, origin_y: 0.0, width: 512.0, height: 768.0, znear: 0.0, zfar: 1.0 };
+            let vp1 = ViewportRect { origin_x: 512.0, origin_y: 0.0, width: 512.0, height: 768.0, znear: 0.0, zfar: 1.0 };
+            let sc0 = ScissorRect { x: 0, y: 0, width: 512, height: 768 };
+            let sc1 = ScissorRect { x: 512, y: 0, width: 512, height: 768 };
+            plan.set_viewports_and_scissors(vec![(vp0, sc0, 0), (vp1, sc1, 1)]).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+
+            plan.begin_render_pass_with_desc(make_rp(LoadAction::Load, StoreAction::Store, 1024, 768), true).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+
+            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen.telemetry.gmem_pass_count, 2);
+            assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
+        }
     }
 }
