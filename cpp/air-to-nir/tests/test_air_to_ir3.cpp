@@ -883,6 +883,106 @@ int main(int argc, char **argv) {
                 }
                 nm_air_shader_free(&vsh);
             }
+
+            // v8 (#403 + BUG #1) Real QuartzCore regression suite:
+            //   1. half4 VS IO (fixed_vert_lph_spc, std_vert0_lph, std_vert2_lph, path_blit_vert_lph):
+            //      zero half==1 inputs/outputs and zero gl_Position/color register collision.
+            //   2. flat half4 FS input (path_blit_frag_lph): half==0 flat.b + cov.f32f16.
+            //   3. level(lod) -> saml (glass_background_minimal_lph, downsample_8_frag_lpf) &
+            //      bias(b) -> samb (fixed_frag_lph_cph with fc_has_lod_bias=1, fc_has_image_0A=1).
+            {
+                const char *v8_qc_vs[4] = {"fixed_vert_lph_spc", "std_vert0_lph", "std_vert2_lph", "path_blit_vert_lph"};
+                for (int vi = 0; vi < 4; ++vi) {
+                    NmAirFuncConstInfo *vfcs = nullptr;
+                    uint32_t vfc_cnt = 0;
+                    nm_air_metallib_list_function_constants(mblob.data(), mblob.size(), v8_qc_vs[vi], &vfcs, &vfc_cnt);
+                    std::vector<NmAirFuncConstValue> vfc_vals(vfc_cnt);
+                    for (uint32_t k = 0; k < vfc_cnt; ++k) {
+                        vfc_vals[k].index = vfcs[k].index;
+                        vfc_vals[k].type = vfcs[k].type;
+                        vfc_vals[k].size = 0;
+                        vfc_vals[k].data[0] = (vfcs[k].index == 0u) ? 1u : 0u;
+                    }
+                    nm_air_metallib_free_function_constants(vfcs);
+                    NmAirCompileRequest vr{};
+                    vr.metallib_bytes = mblob.data(); vr.metallib_size = mblob.size();
+                    vr.function_name = v8_qc_vs[vi];
+                    vr.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+                    vr.func_constants = vfc_vals.data(); vr.func_constant_count = vfc_cnt;
+                    NmAirCompiledShader vs{};
+                    const NmAirStatus vst2 = nm_air_compile(compiler, &vr, &vs);
+                    bool bad = (vst2 != NM_AIR_OK || vs.ir3_byte_count == 0);
+                    uint32_t pos_r = vs.reflection.vs_pos_regid;
+                    if (!bad) {
+                        for (uint32_t ii = 0; ii < vs.reflection.input_count; ++ii) {
+                            if (!vs.reflection.inputs[ii].sysval && vs.reflection.inputs[ii].half) bad = true;
+                        }
+                        for (uint32_t oi = 0; oi < vs.reflection.output_count; ++oi) {
+                            if (vs.reflection.outputs[oi].half) bad = true;
+                            if (std::strstr(vs.reflection.outputs[oi].name, "color") != nullptr &&
+                                vs.reflection.outputs[oi].regid == pos_r) bad = true;
+                        }
+                    }
+                    if (bad) {
+                        std::fprintf(stderr, "[FAIL] v8 QuartzCore VS %s failed half-IO/collision check (st=%d err=%s)\n",
+                                     v8_qc_vs[vi], vst2, vs.error_detail_utf8 ? vs.error_detail_utf8 : "");
+                        ++failures;
+                    } else {
+                        std::printf("[PASS] v8 QuartzCore VS %-20s ir3=%uB pos_reg=%u (0 half-IO, 0 color/pos collision)\n",
+                                    v8_qc_vs[vi], static_cast<unsigned>(vs.ir3_byte_count), pos_r);
+                    }
+                    nm_air_shader_free(&vs);
+                }
+
+                // path_blit_frag_lph: flat half4 color -> flat.b + cov.f32f16
+                {
+                    NmAirCompileRequest fr{};
+                    fr.metallib_bytes = mblob.data(); fr.metallib_size = mblob.size();
+                    fr.function_name = "path_blit_frag_lph";
+                    fr.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 | NM_AIR_FLAG_CAPTURE_DISASM;
+                    NmAirCompiledShader fs{};
+                    const NmAirStatus fst2 = nm_air_compile(compiler, &fr, &fs);
+                    const std::string d = fs.disasm_utf8 ? fs.disasm_utf8 : "";
+                    if (fst2 != NM_AIR_OK || d.find("flat.b") == std::string::npos || d.find("cov.f32f16") == std::string::npos) {
+                        std::fprintf(stderr, "[FAIL] v8 QuartzCore path_blit_frag_lph flat half4 check failed (st=%d)\n", fst2);
+                        ++failures;
+                    } else {
+                        std::printf("[PASS] v8 QuartzCore FS path_blit_frag_lph  ir3=%uB (flat.b + cov.f32f16 verified)\n",
+                                    static_cast<unsigned>(fs.ir3_byte_count));
+                    }
+                    nm_air_shader_free(&fs);
+                }
+
+                // glass_background_minimal_lph & downsample_8_frag_lpf: level(lod) -> saml
+                for (const char *lfn : {"glass_background_minimal_lph", "downsample_8_frag_lpf"}) {
+                    NmAirFuncConstInfo *lfcs = nullptr;
+                    uint32_t lfc_cnt = 0;
+                    nm_air_metallib_list_function_constants(mblob.data(), mblob.size(), lfn, &lfcs, &lfc_cnt);
+                    std::vector<NmAirFuncConstValue> lfc_vals(lfc_cnt);
+                    for (uint32_t k = 0; k < lfc_cnt; ++k) {
+                        lfc_vals[k].index = lfcs[k].index;
+                        lfc_vals[k].type = lfcs[k].type;
+                        lfc_vals[k].size = 0;
+                    }
+                    nm_air_metallib_free_function_constants(lfcs);
+                    NmAirCompileRequest lr{};
+                    lr.metallib_bytes = mblob.data(); lr.metallib_size = mblob.size();
+                    lr.function_name = lfn;
+                    lr.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 | NM_AIR_FLAG_CAPTURE_DISASM;
+                    lr.func_constants = lfc_vals.data(); lr.func_constant_count = lfc_cnt;
+                    NmAirCompiledShader ls{};
+                    const NmAirStatus lst2 = nm_air_compile(compiler, &lr, &ls);
+                    const std::string d = ls.disasm_utf8 ? ls.disasm_utf8 : "";
+                    if (lst2 != NM_AIR_OK || d.find("saml") == std::string::npos) {
+                        std::fprintf(stderr, "[FAIL] v8 QuartzCore %s expected explicit LOD saml (st=%d)\n", lfn, lst2);
+                        ++failures;
+                    } else {
+                        std::printf("[PASS] v8 QuartzCore FS %-28s ir3=%uB (explicit level()->saml verified)\n",
+                                    lfn, static_cast<unsigned>(ls.ir3_byte_count));
+                    }
+                    nm_air_shader_free(&ls);
+                }
+            }
         }
 
         // v7 RenderBox regression suite (dynamic [[color(expr)]]/[[texture(expr)]], FC predicates,

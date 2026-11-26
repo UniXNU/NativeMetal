@@ -11,7 +11,7 @@
 
 namespace {
 
-constexpr const char *kRevision = "air-to-nir-v7+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevision = "air-to-nir-v8+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -810,8 +810,8 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                     }
                 }
             }
-            // B2-P0.5: Never fall back to numeric slot or silently link an unmatched explicit user(...) varying!
-            if (has_user_tag && (vs_reg & 0xFFu) == NM_AIR_INVALID_REGID) {
+            // B2-P0.5 / v8: Never fall back to numeric slot or silently link an unmatched explicit user(...)/generated(...) varying!
+            if ((has_user_tag || has_gen_tag) && (vs_reg & 0xFFu) == NM_AIR_INVALID_REGID) {
                 return NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
             }
 #ifdef NM_AIR_HAS_MESA

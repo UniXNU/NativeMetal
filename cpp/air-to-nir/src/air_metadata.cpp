@@ -2,6 +2,7 @@
 #include "air_to_nir/bitcode_reader.hpp"
 
 #include <cstring>
+#include <unordered_set>
 
 namespace nm::air {
 
@@ -542,24 +543,37 @@ bool parse_air_metadata(AirModule &mod, std::string &err) {
     }
 
     // Trace air.static_init constructors (e.g. @_GLOBAL__sub_I_*) to map runtime globals (@_ZL5kMode)
-    // directly back to their .MTL_FC_INIT_* function constant indices!
+    // directly back to their .MTL_FC_INIT_* function constant indices — ONLY for unconditional
+    // single-store copies in the entry basic block (BB0) so conditional constructors never clobber
+    // a global's default initializer with an unconditional FC alias!
     for (const auto &fn : mod.functions) {
-        if (fn.is_declaration) continue;
+        if (fn.is_declaration || fn.blocks.empty()) continue;
         const bool is_ctor = (fn.section == "air.static_init") ||
                              (fn.name.rfind("_GLOBAL__sub_I_", 0) == 0);
         if (!is_ctor) continue;
-        std::unordered_map<uint32_t, uint32_t> val_to_fc;
-        for (const auto &bb : fn.blocks) {
-            for (const auto &inst : bb.insts) {
-                if (inst.kind == InstKind::Load && !inst.operands.empty()) {
-                    const uint32_t src_ptr = inst.operands[0];
-                    auto it = mod.global_to_fc_index.find(src_ptr);
-                    if (it != mod.global_to_fc_index.end()) {
-                        val_to_fc[inst.value_id] = it->second;
-                    }
-                } else if (inst.kind == InstKind::Store && inst.operands.size() >= 2) {
+        std::unordered_map<uint32_t, uint32_t> store_count;
+        std::unordered_set<uint32_t> stored_non_entry;
+        for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+            for (const auto &inst : fn.blocks[bi].insts) {
+                if (inst.kind == InstKind::Store && inst.operands.size() >= 2) {
                     const uint32_t dst_ptr = inst.operands[0];
-                    const uint32_t val = inst.operands[1];
+                    store_count[dst_ptr]++;
+                    if (bi != 0) stored_non_entry.insert(dst_ptr);
+                }
+            }
+        }
+        std::unordered_map<uint32_t, uint32_t> val_to_fc;
+        for (const auto &inst : fn.blocks[0].insts) {
+            if (inst.kind == InstKind::Load && !inst.operands.empty()) {
+                const uint32_t src_ptr = inst.operands[0];
+                auto it = mod.global_to_fc_index.find(src_ptr);
+                if (it != mod.global_to_fc_index.end()) {
+                    val_to_fc[inst.value_id] = it->second;
+                }
+            } else if (inst.kind == InstKind::Store && inst.operands.size() >= 2) {
+                const uint32_t dst_ptr = inst.operands[0];
+                const uint32_t val = inst.operands[1];
+                if (store_count[dst_ptr] == 1u && !stored_non_entry.count(dst_ptr)) {
                     auto it = val_to_fc.find(val);
                     if (it != val_to_fc.end()) {
                         mod.global_to_fc_index[dst_ptr] = it->second;

@@ -306,6 +306,26 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             refl.vs_driver_param_offset_vec4 = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
             refl.vs_driver_param_dwords = cs->num_driver_params;
         }
+
+        // Hard compile-time safety invariant (v8 / #403): on Adreno A6XX/A7XX, neither
+        // VFD_DEST_CNTL_INSTR nor SP_VS_OUTPUT_REG has a HALF_PRECISION bit — both always read/write
+        // 32-bit full registers (rN.c), and VPC interpolators are always 32-bit.
+        for (unsigned i = 0; i < v->inputs_count; ++i) {
+            if (!v->inputs[i].sysval && v->inputs[i].half) {
+                ir3_shader_destroy(shader);
+                res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+                res.error_detail = "internal compiler error: VS input allocated to 16-bit half register (VFD requires 32-bit full reg)";
+                return res;
+            }
+        }
+        for (unsigned i = 0; i < v->outputs_count; ++i) {
+            if (v->outputs[i].half) {
+                ir3_shader_destroy(shader);
+                res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+                res.error_detail = "internal compiler error: VS output allocated to 16-bit half register (SP_VS_OUTPUT_REG/VPC requires 32-bit full reg)";
+                return res;
+            }
+        }
     } else if (entry.stage == AirStage::Fragment) {
         refl.fs_fragcoord_compmask = v->fragcoord_compmask;
         refl.fs_face_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_FRONT_FACE);
@@ -383,15 +403,23 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             dst.tex_opc = (sp.tex_opc == OPC_SAM) ? 0u : static_cast<uint8_t>(sp.tex_opc);
         }
 
-        // Hard compile-time safety invariant (B1-P0.1 / #353): verify no FS varying slot collided
-        // with a barycentric/sysval slot in v->inputs[], and any active non-flat barycentric varying
-        // has a valid IJ sysval regid programmed!
+        // Hard compile-time safety invariant (B1-P0.1 / #353 & v8 / #403): verify no FS varying slot
+        // collided with a barycentric/sysval slot in v->inputs[], no active flat varying was allocated
+        // to a 16-bit half register (flat.b cannot downconvert 32-bit VPC values), and any active
+        // non-flat barycentric varying has a valid IJ sysval regid programmed!
         bool has_nonflat_bary = false;
         for (unsigned i = 0; i < v->inputs_count; ++i) {
             if (v->inputs[i].sysval && v->inputs[i].bary) {
                 ir3_shader_destroy(shader);
                 res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
                 res.error_detail = "internal compiler error: FS input slot collided between sysval and barycentric varying";
+                return res;
+            }
+            if (v->inputs[i].bary && v->inputs[i].flat && v->inputs[i].half &&
+                v->inputs[i].compmask && v->inputs[i].inloc < v->total_in) {
+                ir3_shader_destroy(shader);
+                res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+                res.error_detail = "internal compiler error: FS flat varying allocated to 16-bit half register (flat.b requires 32-bit load)";
                 return res;
             }
             if (v->inputs[i].bary && !v->inputs[i].flat && v->inputs[i].compmask &&

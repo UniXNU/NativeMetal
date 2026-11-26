@@ -2,6 +2,7 @@
 // Targeted Pass B1 + B2 (v6) unit regression suite directly exercising AirModule -> NIR -> A740 IR3.
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
+#include "air_to_nir/bitcode_reader.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,7 @@ struct ModBuilder {
     }
     uint32_t t_void() { AirType t; t.kind = TypeKind::Void; return add_type(t); }
     uint32_t t_int(uint32_t bits) { AirType t; t.kind = TypeKind::Integer; t.bit_width = bits; return add_type(t); }
+    uint32_t t_half() { AirType t; t.kind = TypeKind::Half; return add_type(t); }
     uint32_t t_float() { AirType t; t.kind = TypeKind::Float; return add_type(t); }
     uint32_t t_vec(uint32_t elem, uint64_t n) { AirType t; t.kind = TypeKind::Vector; t.elem_type = elem; t.count = n; return add_type(t); }
     uint32_t t_arr(uint32_t elem, uint64_t n) { AirType t; t.kind = TypeKind::Array; t.elem_type = elem; t.count = n; return add_type(t); }
@@ -88,6 +90,35 @@ struct ModBuilder {
         mod.constants.push_back(std::move(c));
         const uint32_t vid = static_cast<uint32_t>(mod.values.size());
         mod.values.push_back(AirValueRef{ValueKind::ConstUndef, tid, cidx});
+        return vid;
+    }
+
+    uint32_t add_const_agg(uint32_t tid, std::vector<uint32_t> elem_vids) {
+        AirConstant c;
+        c.kind = ValueKind::ConstAggregate;
+        c.type_id = tid;
+        c.elems = std::move(elem_vids);
+        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
+        mod.constants.push_back(std::move(c));
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(AirValueRef{ValueKind::ConstAggregate, tid, cidx});
+        return vid;
+    }
+
+    uint32_t add_global(const std::string &name, uint32_t val_tid, uint32_t addr_space, uint32_t init_vid_plus1 = 0) {
+        const uint32_t p_tid = t_ptr(val_tid, addr_space);
+        const uint32_t gidx = static_cast<uint32_t>(mod.globals.size());
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        AirGlobalVar gv;
+        gv.name = name;
+        gv.value_id = vid;
+        gv.value_type_id = val_tid;
+        gv.ptr_type_id = p_tid;
+        gv.addr_space = addr_space;
+        gv.is_const = (addr_space == 2);
+        gv.init_val_id = init_vid_plus1;
+        mod.globals.push_back(std::move(gv));
+        mod.values.push_back(AirValueRef{ValueKind::GlobalVar, p_tid, gidx});
         return vid;
     }
 
@@ -901,6 +932,391 @@ bool test_p2_unknown_atomic_reject(struct ir3_compiler *ir3) {
     return true;
 }
 
+// 10. v8 (#403): half4 VS input & output widened to 32-bit full regs (zero half==1, zero gl_Position collision),
+//     flat half4 FS input loads 32-bit flat.b + cov.f32f16, and unmatched generated(...) tag fails link!
+bool test_v8_half_vs_io_and_flat_fs(struct ir3_compiler *ir3) {
+    // 10a. Synthetic VS: (float4 pos [[attribute(0)]], half4 color [[attribute(1)]]) -> { float4 pos, half4 color }
+    LoweringResult vs_res;
+    {
+        ModBuilder mb;
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t tv4h = mb.t_vec(tf16, 4);
+        const uint32_t tret = mb.t_struct({tv4f, tv4h}, "VsOut");
+        const uint32_t fn_t = mb.t_fn(tret, {tv4f, tv4h});
+        const uint32_t fidx = mb.add_func("half4_io_vs", fn_t, false);
+        const uint32_t cu = mb.add_const_undef(tret);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst iv0{}; iv0.kind = InstKind::InsertValue; iv0.type_id = tret;
+        iv0.operands = {cu, args[0]}; iv0.indices = {0};
+        const uint32_t s0 = mb.emit(fidx, 0, iv0);
+        AirInst iv1{}; iv1.kind = InstKind::InsertValue; iv1.type_id = tret;
+        iv1.operands = {s0, args[1]}; iv1.indices = {1};
+        const uint32_t s1 = mb.emit(fidx, 0, iv1);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tret; ret.operands = {s1};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Vertex;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "half4_io_vs";
+        AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::VertexInput; a0.location_index = 0; a0.has_location_index = true; a0.arg_name = "pos"; a0.type_name = "float4";
+        AirArgMeta a1{}; a1.arg_index = 1; a1.kind = AirArgKind::VertexInput; a1.location_index = 1; a1.has_location_index = true; a1.arg_name = "color"; a1.type_name = "half4";
+        ep.inputs = {a0, a1};
+        AirOutputMeta o0{}; o0.struct_elem_index = 0; o0.kind = AirOutputKind::Position; o0.type_name = "float4";
+        AirOutputMeta o1{}; o1.struct_elem_index = 1; o1.kind = AirOutputKind::VertexOutput; o1.stage_io_tag = "generated(5colorDv4_Dh)"; o1.type_name = "half4";
+        ep.outputs = {o0, o1};
+
+        LoweringOptions opts;
+        opts.allow_fp16 = true;
+        opts.capture_disasm = true;
+        vs_res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (vs_res.status != NM_AIR_OK || vs_res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] v8 half4_io_vs compile failed: st=%d err=%s\n",
+                         vs_res.status, vs_res.error_detail.c_str());
+            return false;
+        }
+        uint32_t pos_reg = vs_res.reflection.vs_pos_regid;
+        uint32_t col_reg = NM_AIR_INVALID_REGID;
+        for (const auto &in : vs_res.meta.inputs) {
+            if (!in.sysval && in.half) {
+                std::fprintf(stderr, "[FAIL] v8 half4_io_vs input slot=%u still half=1!\n", in.slot);
+                return false;
+            }
+        }
+        for (const auto &o : vs_res.meta.outputs) {
+            if (o.half) {
+                std::fprintf(stderr, "[FAIL] v8 half4_io_vs output slot=%u still half=1!\n", o.slot);
+                return false;
+            }
+            if (std::strcmp(o.name, "generated(5colorDv4_Dh)") == 0) col_reg = o.regid;
+        }
+        if (col_reg == NM_AIR_INVALID_REGID || pos_reg == NM_AIR_INVALID_REGID || col_reg == pos_reg) {
+            std::fprintf(stderr, "[FAIL] v8 half4_io_vs pos/color reg collision: pos=%u color=%u\n", pos_reg, col_reg);
+            return false;
+        }
+    }
+
+    // 10b. Synthetic FS with flat half4 color input -> must load 32-bit flat.b + cov.f32f16 and link cleanly!
+    LoweringResult fs_res;
+    {
+        ModBuilder mb;
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tv4h = mb.t_vec(tf16, 4);
+        const uint32_t fn_t = mb.t_fn(tv4h, {tv4h});
+        const uint32_t fidx = mb.add_func("flat_half4_fs", fn_t, false);
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4h; ret.operands = {args[0]};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "flat_half4_fs";
+        AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::FragmentInput; a0.interp = AirInterpMode::Flat;
+        a0.stage_io_tag = "generated(5colorDv4_Dh)"; a0.type_name = "half4";
+        ep.inputs = {a0};
+        AirOutputMeta o0{}; o0.struct_elem_index = 0; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0; o0.type_name = "half4";
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        opts.allow_fp16 = true;
+        opts.capture_disasm = true;
+        fs_res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (fs_res.status != NM_AIR_OK || fs_res.disasm_text.find("flat.b") == std::string::npos ||
+            fs_res.disasm_text.find("cov.f32f16") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v8 flat_half4_fs expected flat.b + cov.f32f16 (st=%d err=%s)\n%s\n",
+                         fs_res.status, fs_res.error_detail.c_str(), fs_res.disasm_text.c_str());
+            return false;
+        }
+        for (const auto &in : fs_res.meta.inputs) {
+            if (in.bary && in.flat && in.half) {
+                std::fprintf(stderr, "[FAIL] v8 flat_half4_fs flat input still half=1!\n");
+                return false;
+            }
+        }
+    }
+
+    // 10c. Link matched generated(5colorDv4_Dh) -> OK; link unmatched generated(9missingDv4_Dh) -> REJECT!
+    vs_res.reflection.outputs = vs_res.meta.outputs.data();
+    vs_res.reflection.output_count = static_cast<uint32_t>(vs_res.meta.outputs.size());
+    fs_res.reflection.inputs = fs_res.meta.inputs.data();
+    fs_res.reflection.input_count = static_cast<uint32_t>(fs_res.meta.inputs.size());
+    NmAirVsFsLinkage lk{};
+    if (nm_air_link_vs_fs(&vs_res.reflection, &fs_res.reflection, &lk) != NM_AIR_OK) {
+        std::fprintf(stderr, "[FAIL] v8 matched generated(5colorDv4_Dh) link failed!\n");
+        return false;
+    }
+    auto bad_ins = fs_res.meta.inputs;
+    for (auto &in : bad_ins) {
+        if (std::strcmp(in.name, "generated(5colorDv4_Dh)") == 0) {
+            std::snprintf(in.name, sizeof(in.name), "%s", "generated(9missingDv4_Dh)");
+        }
+    }
+    NmAirReflection bad_fs = fs_res.reflection;
+    bad_fs.inputs = bad_ins.data();
+    bad_fs.input_count = static_cast<uint32_t>(bad_ins.size());
+    if (nm_air_link_vs_fs(&vs_res.reflection, &bad_fs, &lk) == NM_AIR_OK) {
+        std::fprintf(stderr, "[FAIL] v8 unmatched generated(...) tag was NOT rejected by nm_air_link_vs_fs!\n");
+        return false;
+    }
+    std::printf("[PASS] v8 (#403) half4 VS IO (0 half, distinct regs) + flat half4 FS (flat.b+cov.f32f16) + unmatched generated(...) reject\n");
+    return true;
+}
+
+// 11. v8 BUG #1 + #5: air.sample_texture_2d level(lod)->saml, bias(b)->samb, implicit->sam,
+//     plus stage-wide inline constexpr sampler deduplication across linked AIR modules (zero slot-176 collision)!
+bool test_v8_sample_lod_bias_and_inline_smp_dedup(struct ir3_compiler *ir3) {
+    // Helper module with its OWN @__air_sampler_state at module-local idx=0 (different state from main!)
+    auto helper_mod = std::make_shared<AirModule>();
+    {
+        ModBuilder hb;
+        const uint32_t tf32 = hb.t_float();
+        const uint32_t ti32 = hb.t_int(32);
+        const uint32_t ti64 = hb.t_int(64);
+        const uint32_t ti8 = hb.t_int(8);
+        const uint32_t ti1 = hb.t_int(1);
+        const uint32_t tv2f = hb.t_vec(tf32, 2);
+        const uint32_t tv4f = hb.t_vec(tf32, 4);
+        const uint32_t tv2i = hb.t_vec(ti32, 2);
+        const uint32_t ttex_opq = hb.t_opaque("struct._texture_2d_t");
+        const uint32_t tsmp_opq = hb.t_opaque("struct._sampler_t");
+        const uint32_t tp_tex = hb.t_ptr(ttex_opq, 1);
+        const uint32_t tp_smp = hb.t_ptr(tsmp_opq, 2);
+        const uint32_t tsmp_arr = hb.t_arr(ti64, 2);
+        const uint32_t tres = hb.t_struct({tv4f, ti8}, "TexRes");
+
+        // Distinct raw0 (linear + pixel coords = 0x007bff0000088a00)
+        const uint32_t cw0 = hb.add_const_int(ti64, 0x007bff0000088a00ull);
+        const uint32_t cw1 = hb.add_const_int(ti64, 0ull);
+        const uint32_t cinit = hb.add_const_agg(tsmp_arr, {cw0, cw1});
+        const uint32_t gsmp = hb.add_global("__air_sampler_state", tsmp_arr, 2, cinit + 1u);
+        hb.mod.inline_sampler_global_idx[gsmp] = 0u;
+
+        const uint32_t samp_t = hb.t_fn(tres, {tp_tex, tp_smp, tv2f, ti1, tv2i, ti1, tf32, tf32, ti32});
+        const uint32_t f_samp = hb.add_func("air.sample_texture_2d.v4f32", samp_t, true);
+        const uint32_t fn_t = hb.t_fn(tv4f, {tp_tex, tv2f});
+        const uint32_t fidx = hb.add_func("linked_helper_bias", fn_t, false);
+
+        const uint32_t ctrue = hb.add_const_int(ti1, 1);
+        const uint32_t cfalse = hb.add_const_int(ti1, 0);
+        const uint32_t coff0 = hb.add_const_null(tv2i);
+        const uint32_t cbias = hb.add_const_float(tf32, 1.25f);
+        const uint32_t cmin0 = hb.add_const_float(tf32, 0.0f);
+        const uint32_t cmode0 = hb.add_const_int(ti32, 0);
+
+        hb.begin_func_body(fidx, 1);
+        const auto &args = hb.mod.functions[fidx].arg_value_ids;
+        // is_lod=false, val=1.25f -> MUST emit txb (samb)!
+        AirInst ca{}; ca.kind = InstKind::Call; ca.type_id = tres;
+        ca.callee_val_id = hb.mod.functions[f_samp].value_id;
+        ca.operands = {args[0], gsmp, args[1], ctrue, coff0, cfalse, cbias, cmin0, cmode0};
+        const uint32_t tr = hb.emit(fidx, 0, ca);
+        AirInst ev{}; ev.kind = InstKind::ExtractValue; ev.type_id = tv4f;
+        ev.operands = {tr}; ev.indices = {0};
+        const uint32_t col = hb.emit(fidx, 0, ev);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {col};
+        hb.emit(fidx, 0, ret, false);
+        *helper_mod = std::move(hb.mod);
+    }
+
+    // Main FS module with its OWN @__air_sampler_state at module-local idx=0 (clamp_to_edge, nearest, normalized)
+    // calling sample(..., level(2.5f)) AND calling linked_helper_bias(...)
+    ModBuilder mb;
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t ti64 = mb.t_int(64);
+    const uint32_t ti8 = mb.t_int(8);
+    const uint32_t ti1 = mb.t_int(1);
+    const uint32_t tv2f = mb.t_vec(tf32, 2);
+    const uint32_t tv4f = mb.t_vec(tf32, 4);
+    const uint32_t tv2i = mb.t_vec(ti32, 2);
+    const uint32_t ttex_opq = mb.t_opaque("struct._texture_2d_t");
+    const uint32_t tsmp_opq = mb.t_opaque("struct._sampler_t");
+    const uint32_t tp_tex = mb.t_ptr(ttex_opq, 1);
+    const uint32_t tp_smp = mb.t_ptr(tsmp_opq, 2);
+    const uint32_t tsmp_arr = mb.t_arr(ti64, 2);
+    const uint32_t tres = mb.t_struct({tv4f, ti8}, "TexRes");
+
+    const uint32_t cw0 = mb.add_const_int(ti64, 0x007bff0000080049ull);
+    const uint32_t cw1 = mb.add_const_int(ti64, 0ull);
+    const uint32_t cinit = mb.add_const_agg(tsmp_arr, {cw0, cw1});
+    const uint32_t gsmp = mb.add_global("__air_sampler_state", tsmp_arr, 2, cinit + 1u);
+    mb.mod.inline_sampler_global_idx[gsmp] = 0u;
+
+    const uint32_t samp_t = mb.t_fn(tres, {tp_tex, tp_smp, tv2f, ti1, tv2i, ti1, tf32, tf32, ti32});
+    const uint32_t f_samp = mb.add_func("air.sample_texture_2d.v4f32", samp_t, true);
+    const uint32_t h_t = mb.t_fn(tv4f, {tp_tex, tv2f});
+    const uint32_t f_help = mb.add_func("linked_helper_bias", h_t, true);
+    const uint32_t fn_t = mb.t_fn(tv4f, {tp_tex, tv2f});
+    const uint32_t fidx = mb.add_func("lod_bias_ismp_fs", fn_t, false);
+
+    const uint32_t ctrue = mb.add_const_int(ti1, 1);
+    const uint32_t coff0 = mb.add_const_null(tv2i);
+    const uint32_t clod = mb.add_const_float(tf32, 2.5f);
+    const uint32_t cmin0 = mb.add_const_float(tf32, 0.0f);
+    const uint32_t cmode0 = mb.add_const_int(ti32, 0);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    // is_lod=true, val=2.5f -> MUST emit txl (saml)!
+    AirInst ca{}; ca.kind = InstKind::Call; ca.type_id = tres;
+    ca.callee_val_id = mb.mod.functions[f_samp].value_id;
+    ca.operands = {args[0], gsmp, args[1], ctrue, coff0, ctrue, clod, cmin0, cmode0};
+    const uint32_t tr = mb.emit(fidx, 0, ca);
+    AirInst ev{}; ev.kind = InstKind::ExtractValue; ev.type_id = tv4f;
+    ev.operands = {tr}; ev.indices = {0};
+    const uint32_t c_lod = mb.emit(fidx, 0, ev);
+    AirInst ch{}; ch.kind = InstKind::Call; ch.type_id = tv4f;
+    ch.callee_val_id = mb.mod.functions[f_help].value_id;
+    ch.operands = {args[0], args[1]};
+    const uint32_t c_bias = mb.emit(fidx, 0, ch);
+    AirInst sum{}; sum.kind = InstKind::BinOp; sum.type_id = tv4f; sum.opcode = 0;
+    sum.operands = {c_lod, c_bias};
+    const uint32_t out_c = mb.emit(fidx, 0, sum);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {out_c};
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Fragment;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "lod_bias_ismp_fs";
+    AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::Texture; a0.location_index = 0; a0.has_location_index = true; a0.tex_dim = 2;
+    AirArgMeta a1{}; a1.arg_index = 1; a1.kind = AirArgKind::FragmentInput; a1.location_index = 0; a1.has_location_index = true; a1.type_name = "float2";
+    ep.inputs = {a0, a1};
+    AirOutputMeta o0{}; o0.struct_elem_index = 0; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0; o0.type_name = "float4";
+    ep.outputs = {o0};
+
+    LoweringOptions opts;
+    opts.capture_disasm = true;
+    opts.capture_nir = true;
+    LinkedFunctionTarget lt;
+    lt.module = helper_mod;
+    lt.entry_name = "linked_helper_bias";
+    opts.linked_functions["linked_helper_bias"] = lt;
+
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK ||
+        res.disasm_text.find("saml") == std::string::npos ||
+        res.disasm_text.find("samb") == std::string::npos ||
+        res.meta.inline_samplers.size() != 2u ||
+        res.meta.inline_samplers[0].desc_slot != 176u ||
+        res.meta.inline_samplers[1].desc_slot != 177u) {
+        std::fprintf(stderr, "[FAIL] v8 lod/bias + linked inline sampler dedup: st=%d ismp=%zu err=%s\n%s\n",
+                     res.status, res.meta.inline_samplers.size(), res.error_detail.c_str(), res.disasm_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] v8 BUG #1+#5: level()->saml + bias()->samb + cross-module inline samplers allocated distinct slots 176 & 177\n");
+    return true;
+}
+
+// 12. v8 (#405 #2+#3): branch-local pointer store preserves BOTH buffers across merge,
+//     and multi-BB air.static_init conditional FC store does NOT alias global unconditionally!
+bool test_v8_branch_local_ptr_and_cond_ctor_fc(struct ir3_compiler *ir3) {
+    // 12a. Branch-local pointer store: if (tid == 0) *slot = buf0; else *slot = buf1; (**slot) = 42;
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t tp_dev = mb.t_ptr(ti32, 1);
+        const uint32_t tpp = mb.t_ptr(tp_dev, 0);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("branch_lptr_cs", fn_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c42 = mb.add_const_int(ti32, 42);
+
+        mb.begin_func_body(fidx, 4);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tpp; al.aux_type_id = tp_dev; al.operands = {c1};
+        const uint32_t slot = mb.emit(fidx, 0, al);
+        AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.type_id = ti1; cmp.opcode = 32; // eq
+        cmp.operands = {args[2], c0};
+        const uint32_t cond = mb.emit(fidx, 0, cmp);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true; br0.br_cond_val = cond; br0.br_true_bb = 1; br0.br_false_bb = 2;
+        mb.emit(fidx, 0, br0, false);
+
+        AirInst st1{}; st1.kind = InstKind::Store; st1.type_id = tv; st1.operands = {slot, args[0]};
+        mb.emit(fidx, 1, st1, false);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_true_bb = 3;
+        mb.emit(fidx, 1, br1, false);
+
+        AirInst st2{}; st2.kind = InstKind::Store; st2.type_id = tv; st2.operands = {slot, args[1]};
+        mb.emit(fidx, 2, st2, false);
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_true_bb = 3;
+        mb.emit(fidx, 2, br2, false);
+
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tp_dev; ld.operands = {slot};
+        const uint32_t ptr = mb.emit(fidx, 3, ld);
+        AirInst st3{}; st3.kind = InstKind::Store; st3.type_id = tv; st3.operands = {ptr, c42};
+        mb.emit(fidx, 3, st3, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 3, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "branch_lptr_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+            make_buf_arg(1, 1, 1),
+            make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        size_t stib_n = 0, p = 0;
+        while ((p = res.disasm_text.find("stib", p)) != std::string::npos) { ++stib_n; p += 4; }
+        if (res.status != NM_AIR_OK || stib_n < 2u) {
+            std::fprintf(stderr, "[FAIL] v8 branch_lptr_cs lost branch buffer target (st=%d stib=%zu err=%s)\n%s\n",
+                         res.status, stib_n, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // 12b. Multi-BB air.static_init conditionally storing FC into global initialized to 1 -> must NOT alias in global_to_fc_index!
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t ctrue = mb.add_const_int(ti1, 1);
+        const uint32_t gfc = mb.add_global("kMode.MTL_FC_INIT_0_u", ti32, 2, 0);
+        const uint32_t grun = mb.add_global("_ZL5kMode", ti32, 0, c1 + 1u);
+        mb.mod.global_to_fc_index[gfc] = 0u;
+
+        const uint32_t ctor_t = mb.t_fn(tv, {});
+        const uint32_t ctor_idx = mb.add_func("_GLOBAL__sub_I_cond_fc", ctor_t, false);
+        mb.mod.functions[ctor_idx].section = "air.static_init";
+        mb.begin_func_body(ctor_idx, 3);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true; br0.br_cond_val = ctrue; br0.br_true_bb = 1; br0.br_false_bb = 2;
+        mb.emit(ctor_idx, 0, br0, false);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = ti32; ld.operands = {gfc};
+        const uint32_t fv = mb.emit(ctor_idx, 1, ld);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {grun, fv};
+        mb.emit(ctor_idx, 1, st, false);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_true_bb = 2;
+        mb.emit(ctor_idx, 1, br1, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(ctor_idx, 2, ret, false);
+
+        std::string err;
+        if (!parse_air_metadata(mb.mod, err) || mb.mod.global_to_fc_index.count(grun) != 0u) {
+            std::fprintf(stderr, "[FAIL] v8 conditional air.static_init wrongly aliased _ZL5kMode into global_to_fc_index!\n");
+            return false;
+        }
+    }
+    std::printf("[PASS] v8 (#405) branch-local pointer store preserves both buffers (stib>=2) & conditional ctor FC not aliased\n");
+    return true;
+}
+
 #endif
 
 } // namespace
@@ -936,6 +1352,9 @@ int main() {
     if (!test_b1_p0_8_irreducible_scc(ir3)) ++failures;
     if (!test_b2_p0_2_cs_dp_no_wgid(ir3)) ++failures;
     if (!test_p2_unknown_atomic_reject(ir3)) ++failures;
+    if (!test_v8_half_vs_io_and_flat_fs(ir3)) ++failures;
+    if (!test_v8_sample_lod_bias_and_inline_smp_dedup(ir3)) ++failures;
+    if (!test_v8_branch_local_ptr_and_cond_ctor_fc(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
