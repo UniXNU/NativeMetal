@@ -44,7 +44,8 @@ capture_file() {
         add_entry "$src" "$rel" "permission_denied" 0 ""
         return 0
     fi
-    if cp "$src" "$dst" 2>/dev/null || cat "$src" > "$dst" 2>/dev/null; then
+    if (command -v timeout >/dev/null 2>&1 && timeout 2 cat "$src" > "$dst" 2>/dev/null) || \
+       (! command -v timeout >/dev/null 2>&1 && cat "$src" > "$dst" 2>/dev/null); then
         sz="$(wc -c < "$dst" | tr -d ' ')"
         sha="$(sha256sum "$dst" | awk '{print $1}')"
         add_entry "$src" "$rel" "ok" "${sz:-0}" "$sha"
@@ -81,11 +82,11 @@ for devcd in "$DEVCD_DIR"/devcd*; do
     fi
 done
 
-# 3) /sys/kernel/debug/dri/* (gpu state, fault regs, ringbuffers, gem, mm, hangrd)
+# 3) /sys/kernel/debug/dri/* (non-blocking snapshot nodes only; skip streaming FIFOs rd/hangrd)
 for dri in "$DRI_DEBUG_DIR"/*; do
     [ -d "$dri" ] || continue
     dname="$(basename "$dri")"
-    for item in gpu gem mm rd hangrd clients framebuffer state; do
+    for item in gpu gem mm clients framebuffer state; do
         [ -e "$dri/$item" ] && capture_file "$dri/$item" "debugfs_dri_${dname}/${item}"
     done
 done

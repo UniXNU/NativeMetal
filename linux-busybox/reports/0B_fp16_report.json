@@ -1,0 +1,69 @@
+{
+  "schema": "sheng-m0b-fp16-report/v1",
+  "milestone": "0B",
+  "device_name": "Turnip Adreno (TM) 740",
+  "driver_info": "Mesa 26.3.1",
+  "devfreq_before": {
+    "devfreq_path": "/sys/class/devfreq/3d00000.gpu",
+    "governor": "simple_ondemand",
+    "cur_freq_hz": "475000000",
+    "min_freq_hz": "440000000",
+    "max_freq_hz": "680000000",
+    "available_frequencies_hz": "220000000 295000000 348000000 401000000 475000000 550000000 615000000 680000000",
+    "gpu_thermal_mc": 37800
+  },
+  "devfreq_after": {
+    "devfreq_path": "/sys/class/devfreq/3d00000.gpu",
+    "governor": "simple_ondemand",
+    "cur_freq_hz": "680000000",
+    "min_freq_hz": "680000000",
+    "max_freq_hz": "680000000",
+    "available_frequencies_hz": "220000000 295000000 348000000 401000000 475000000 550000000 615000000 680000000",
+    "gpu_thermal_mc": 40600
+  },
+  "live_hw_status": "pass",
+  "kernels": {
+    "fp32_fma_native": {
+      "ok": true,
+      "gpu_ms_min": 1.4594,
+      "gpu_ms_median": 2.0897,
+      "work_gflop": 2.147484,
+      "gflops_median": 1027.63,
+      "gflops_peak": 1471.51,
+      "sink_fnv1a": "0x90caa8714e74a325"
+    },
+    "fp16_fma_m2v_promoted": {
+      "ok": true,
+      "gpu_ms_min": 4.7373,
+      "gpu_ms_median": 4.7406,
+      "work_gflop": 4.294967,
+      "gflops_median": 906.0,
+      "gflops_peak": 906.63,
+      "sink_fnv1a": "0x66dbd1136f8b2325"
+    },
+    "fp16_fma_native_v4f16": {
+      "ok": true,
+      "gpu_ms_min": 1.8718,
+      "gpu_ms_median": 1.8743,
+      "work_gflop": 4.294967,
+      "gflops_median": 2291.54,
+      "gflops_peak": 2294.54,
+      "sink_fnv1a": "0x66dbd1136f8b2325"
+    },
+    "fp16_fma_native_ilp8": {
+      "ok": true,
+      "gpu_ms_min": 8.4837,
+      "gpu_ms_median": 8.4852,
+      "work_gflop": 4.294967,
+      "gflops_median": 506.17,
+      "gflops_peak": 506.26,
+      "sink_fnv1a": "0x07d6828ef5d64325"
+    }
+  },
+  "ratios": {
+    "fp16_native_over_fp32": 2.2299,
+    "fp16_ilp8_over_fp32": 0.4926,
+    "fp16_native_over_m2v_promoted": 2.5293
+  },
+  "attribution": "compiler_chain_m2v_fp16_promotion_confirmed_live_2x_native_fp16"
+}

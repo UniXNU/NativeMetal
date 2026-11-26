@@ -1,0 +1,156 @@
+{
+  "schema": "sheng-m0a-gmem-report/v1",
+  "milestone": "0A",
+  "live_hw_status": "pass",
+  "devfreq_thermal": {
+    "devfreq_path": "/sys/class/devfreq/3d00000.gpu",
+    "governor": "simple_ondemand",
+    "cur_freq_hz": "475000000",
+    "min_freq_hz": "440000000",
+    "max_freq_hz": "680000000",
+    "available_frequencies_hz": "220000000 295000000 348000000 401000000 475000000 550000000 615000000 680000000",
+    "gpu_thermal_mc": 37400
+  },
+  "m2v_state_diff": {
+    "primary_blocker": "VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT set unconditionally on all m2v render pipelines",
+    "diagnostic_gmem_policy": "TU_DEBUG=gmem is diagnostic-only and must never be default"
+  },
+  "turnip_heuristic_result": {
+    "direct_clean_vulkan_auto": "",
+    "m2v_feedback_loop_auto": "TU: warning: Disabling gmem due to VK_EXT_attachment_feedback_loop_layout  | TU: warning: Disabling gmem due to VK_EXT_attachment_feedback_loop_layout  | TU: warning: Disabling gmem due to VK_EXT_attachment_feedback_loop_layout  | TU: warning: Disabling gmem due to VK_EXT_attachment_feedback_loop_layout  | TU: warning: Disabling gmem due to VK_EXT_attachment_feedback_loop_layout  | TU: warning: Disabling gmem due to VK_EXT_attachment_feedback_loop_layout  | TU: warning: Disabling gmem due to VK_EXT_attachm",
+    "direct_clean_diagnostic_gmem": "",
+    "direct_clean_diagnostic_sysmem": "",
+    "m2v_feedback_loop_diagnostic_gmem": "TU: warning: Disabling gmem due to VK_EXT_attachment_feedback_loop_layout  | TU: warning: Disabling gmem due to VK_EXT_attachment_feedback_loop_layout  | TU: warning: Disabling gmem due to VK_EXT_attachment_feedback_loop_layout  | TU: warning: Disabling gmem due to VK_EXT_attachment_feedback_loop_layout  | TU: warning: Disabling gmem due to VK_EXT_attachment_feedback_loop_layout  | TU: warning: Disabling gmem due to VK_EXT_attachment_feedback_loop_layout  | TU: warning: Disabling gmem due to VK_EXT_attachm"
+  },
+  "gmem_eligibility": {
+    "direct_clean_vulkan_ran": true,
+    "m2v_feedback_loop_ran": true,
+    "m2v_feedback_loop_overrides_tu_debug_gmem": true
+  },
+  "pixel_result": {
+    "all_controls_pixel_exact": true,
+    "exact_576x640_16x": true,
+    "exact_3048x2032_8x": true,
+    "ref_fnv1a_576x640_16x": "0x397672184d2f5a9d",
+    "ref_fnv1a_3048x2032_8x": "0x2bcad84c073b78ad"
+  },
+  "bandwidth_result": {
+    "cases": [
+      {
+        "ok": true,
+        "case": "direct_clean_vulkan_auto",
+        "tu_debug": "perf",
+        "m2v_feedback_loop": false,
+        "linear": false,
+        "pass_576x640_16x": {
+          "gpu_ms_min": 0.1982,
+          "gpu_ms_median": 0.1986,
+          "gpix_s": 29.7,
+          "implied_sysmem_gbs": 237.6,
+          "pixel_fnv1a": "0x397672184d2f5a9d",
+          "first_pixel": "0xff4f812a"
+        },
+        "pass_3048x2032_8x": {
+          "gpu_ms_min": 1.7116,
+          "gpu_ms_median": 1.7149,
+          "gpix_s": 28.893,
+          "implied_sysmem_gbs": 231.143,
+          "pixel_fnv1a": "0x2bcad84c073b78ad",
+          "first_pixel": "0xff416b24"
+        }
+      },
+      {
+        "ok": true,
+        "case": "m2v_feedback_loop_auto",
+        "tu_debug": "perf",
+        "m2v_feedback_loop": true,
+        "linear": false,
+        "pass_576x640_16x": {
+          "gpu_ms_min": 0.3028,
+          "gpu_ms_median": 0.3086,
+          "gpix_s": 19.113,
+          "implied_sysmem_gbs": 152.906,
+          "pixel_fnv1a": "0x397672184d2f5a9d",
+          "first_pixel": "0xff4f812a"
+        },
+        "pass_3048x2032_8x": {
+          "gpu_ms_min": 2.4099,
+          "gpu_ms_median": 2.4257,
+          "gpix_s": 20.426,
+          "implied_sysmem_gbs": 163.409,
+          "pixel_fnv1a": "0x2bcad84c073b78ad",
+          "first_pixel": "0xff416b24"
+        }
+      },
+      {
+        "ok": true,
+        "case": "direct_clean_diagnostic_gmem",
+        "tu_debug": "gmem,perf",
+        "m2v_feedback_loop": false,
+        "linear": false,
+        "pass_576x640_16x": {
+          "gpu_ms_min": 0.2829,
+          "gpu_ms_median": 0.283,
+          "gpix_s": 20.84,
+          "implied_sysmem_gbs": 166.722,
+          "pixel_fnv1a": "0x397672184d2f5a9d",
+          "first_pixel": "0xff4f812a"
+        },
+        "pass_3048x2032_8x": {
+          "gpu_ms_min": 1.7105,
+          "gpu_ms_median": 1.7119,
+          "gpix_s": 28.944,
+          "implied_sysmem_gbs": 231.551,
+          "pixel_fnv1a": "0x2bcad84c073b78ad",
+          "first_pixel": "0xff416b24"
+        }
+      },
+      {
+        "ok": true,
+        "case": "direct_clean_diagnostic_sysmem",
+        "tu_debug": "sysmem,perf",
+        "m2v_feedback_loop": false,
+        "linear": false,
+        "pass_576x640_16x": {
+          "gpu_ms_min": 0.3119,
+          "gpu_ms_median": 0.3147,
+          "gpix_s": 18.743,
+          "implied_sysmem_gbs": 149.945,
+          "pixel_fnv1a": "0x397672184d2f5a9d",
+          "first_pixel": "0xff4f812a"
+        },
+        "pass_3048x2032_8x": {
+          "gpu_ms_min": 2.4165,
+          "gpu_ms_median": 2.4418,
+          "gpix_s": 20.292,
+          "implied_sysmem_gbs": 162.336,
+          "pixel_fnv1a": "0x2bcad84c073b78ad",
+          "first_pixel": "0xff416b24"
+        }
+      },
+      {
+        "ok": true,
+        "case": "m2v_feedback_loop_diagnostic_gmem",
+        "tu_debug": "gmem,perf",
+        "m2v_feedback_loop": true,
+        "linear": false,
+        "pass_576x640_16x": {
+          "gpu_ms_min": 0.3041,
+          "gpu_ms_median": 0.3098,
+          "gpix_s": 19.036,
+          "implied_sysmem_gbs": 152.289,
+          "pixel_fnv1a": "0x397672184d2f5a9d",
+          "first_pixel": "0xff4f812a"
+        },
+        "pass_3048x2032_8x": {
+          "gpu_ms_min": 2.3909,
+          "gpu_ms_median": 2.432,
+          "gpix_s": 20.373,
+          "implied_sysmem_gbs": 162.986,
+          "pixel_fnv1a": "0x2bcad84c073b78ad",
+          "first_pixel": "0xff416b24"
+        }
+      }
+    ]
+  }
+}

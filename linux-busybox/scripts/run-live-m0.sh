@@ -120,9 +120,9 @@ capture_webcam() {
     fi
     if [ -c "$WEBCAM_DEV" ] && command -v ffmpeg >/dev/null 2>&1; then
         echo "[run-live-m0] Capturing 1080p MJPEG webcam frame from $WEBCAM_DEV -> $dst"
-        ffmpeg -hide_banner -loglevel error -y \
+        ffmpeg -nostdin -hide_banner -loglevel error -y \
             -f v4l2 -input_format mjpeg -video_size 1920x1080 -i "$WEBCAM_DEV" \
-            -frames:v 1 -q:v 2 "$dst" || \
+            -vf "select=gte(n\,20)" -frames:v 1 -q:v 2 "$dst" || \
             echo "[run-live-m0] WARN: webcam capture failed (non-fatal)" >&2
     else
         echo "[run-live-m0] Webcam skipped ($WEBCAM_DEV or ffmpeg unavailable)"

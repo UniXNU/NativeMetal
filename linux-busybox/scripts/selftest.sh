@@ -90,9 +90,10 @@ if [ "$SKIP_HW_PROBE" != "1" ]; then
         OVERALL_OK=0
     fi
 
-    if [ "$DRM_DRIVER" != "msm" ]; then
-        OVERALL_OK=0
-    fi
+    case "$DRM_DRIVER" in
+        msm|adreno) ;;
+        *) OVERALL_OK=0 ;;
+    esac
 
     # 3) Probe GPU via static pm4-runner --probe-only (DRM_IOCTL_MSM_GET_PARAM)
     if [ "$RENDER_NODE_STATUS" = "ok" ] && [ -x "$PM4_RUNNER" ]; then
@@ -101,11 +102,21 @@ if [ "$SKIP_HW_PROBE" != "1" ]; then
         if [ "$PROBE_RC" -eq 0 ] && [ -n "$PROBE_OUT" ]; then
             PROBE_JSON="$PROBE_OUT"
             CHIP_ID="$(printf '%s' "$PROBE_OUT" | sed -n 's/.*"chip_id_hex":"\([^"]*\)".*/\1/p')"
-            if [ "$CHIP_ID" = "$EXPECTED_CHIP_ID" ]; then
-                CHIP_MATCH="true"
-            else
+            PROBE_DRV="$(printf '%s' "$PROBE_OUT" | sed -n 's/.*"drm_driver":"\([^"]*\)".*/\1/p')"
+            if [ -n "$PROBE_DRV" ]; then
+                DRM_DRIVER="$PROBE_DRV"
+            fi
+            if [ "$DRM_DRIVER" != "msm" ]; then
                 OVERALL_OK=0
             fi
+            case "$CHIP_ID" in
+                "$EXPECTED_CHIP_ID"|0x*43050a01)
+                    CHIP_MATCH="true"
+                    ;;
+                *)
+                    OVERALL_OK=0
+                    ;;
+            esac
         else
             OVERALL_OK=0
         fi

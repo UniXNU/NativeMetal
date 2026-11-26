@@ -27,6 +27,7 @@ DEFAULT_TAGS_ADDR = 0x01E00000
 
 DEFAULT_CMDLINE = (
     "rdinit=/init console=tty0 udmabuf.size_limit_mb=256 "
+    "msm.separate_gpu_kms=1 "
     "sheng.usb_mode=ecm sheng.ip=10.42.74.2/24 sheng.mtu=1500 sheng.rpc_port=7400"
 )
 

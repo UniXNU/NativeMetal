@@ -309,7 +309,7 @@ echo "  initramfs.cpio.gz: $(ls -lh "$INITRAMFS_OUT" | awk '{print $5}')"
 
 BOOTIMG_OUT="$OUT_DIR/boot-sheng-busybox.img"
 DTB_OUT="$OUT_DIR/sm8550-xiaomi-sheng-patched.dtb"
-CMDLINE="rdinit=/init console=tty0 udmabuf.size_limit_mb=256 sheng.usb_mode=${USB_MODE} sheng.ip=${TABLET_IP_CIDR} sheng.mtu=1500 sheng.rpc_port=${RPC_PORT}"
+CMDLINE="rdinit=/init console=tty0 udmabuf.size_limit_mb=256 msm.separate_gpu_kms=1 sheng.usb_mode=${USB_MODE} sheng.ip=${TABLET_IP_CIDR} sheng.mtu=1500 sheng.rpc_port=${RPC_PORT}"
 
 python3 "$SCRIPT_DIR/repack-bootimg.py" \
     --base-bootimg "$CACHE_DIR/kernel/boot_sheng_singleboot.img" \
