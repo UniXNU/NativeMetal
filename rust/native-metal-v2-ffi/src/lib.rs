@@ -722,17 +722,32 @@ fn resource_create_view_impl(
             return NM_V2_ERR_PLAN;
         }
     };
-    // Contract 7: UBWC_4 / TILE6_3 parents only allow full-surface same-layout views
-    // (e.g. sRGB/linear reinterpret or swizzle view with identical bpp & geometry);
-    // linear or sub-range views over tiled/UBWC backing are strictly rejected.
+    // Contract 7: UBWC_4 parents only allow full-surface same-layout views (format/swizzle
+    // reinterpret); TILE6_3 parents allow full-surface views OR level-0 slice views aligned to
+    // the A740 macrotile `layer_size` (e.g. RenderBox/QuartzCore multi-slice Stencil8/D32S8).
+    // Linear or arbitrary sub-range views over tiled/UBWC backing are strictly rejected.
     if parent_desc.layout == ImageLayout::Ubwc4 as u16
         || parent_desc.layout == ImageLayout::Tiled6_3 as u16
     {
         let parent_bpp = metal_plan::bytes_per_pixel(parent_desc.pixel_format);
         let view_bpp = metal_plan::bytes_per_pixel(pixel_format);
+        let full_surface_ok = byte_offset == 0 && view_size_bytes == parent_desc.gpu_addr.size_bytes;
+        let tiled63_slice_ok = parent_desc.layout == ImageLayout::Tiled6_3 as u16
+            && view_size_bytes > 0
+            && (byte_offset & 4095) == 0
+            && [1u32, 2u32, 4u32].into_iter().any(|s| {
+                metal_plan::compute_tiled63_layout(width, height, parent_desc.pixel_format, s, 1)
+                    .is_some_and(|t| {
+                        let ls = u64::from(t.layer_size);
+                        t.pixel_pitch == parent_desc.stride_bytes
+                            && ls > 0
+                            && (byte_offset % ls) == 0
+                            && view_size_bytes >= ls
+                            && (view_size_bytes % ls) == 0
+                    })
+            });
         if view_layout != parent_desc.layout
-            || byte_offset != 0
-            || view_size_bytes != parent_desc.gpu_addr.size_bytes
+            || (!full_surface_ok && !tiled63_slice_ok)
             || width != parent_desc.width
             || height != parent_desc.height
             || stride_bytes != parent_desc.stride_bytes
@@ -1180,8 +1195,16 @@ pub extern "C" fn nm_v2_resource_prepare_cpu_read(
             Ok(r) => r.descriptor,
             Err(_) => return NM_V2_ERR_PLAN,
         };
-        if g.cache.prepare_for_cpu_read(&desc) == CacheAction::MakeCpuVisible(tok) {
-            let root_tok = g.root_bo_token(tok);
+        let root_tok = g.root_bo_token(tok);
+        let mut need_inv = g.cache.prepare_for_cpu_read(&desc) == CacheAction::MakeCpuVisible(tok);
+        if !need_inv && root_tok != tok {
+            if let Ok(root_managed) = g.registry.get_live(root_tok) {
+                let root_desc = root_managed.descriptor;
+                need_inv =
+                    g.cache.prepare_for_cpu_read(&root_desc) == CacheAction::MakeCpuVisible(root_tok);
+            }
+        }
+        if need_inv {
             if g.backend.make_cpu_visible(root_tok).is_err() {
                 return NM_V2_ERR_BACKEND;
             }
@@ -4023,7 +4046,12 @@ pub extern "C" fn nm_v2_wait_fence(
                     {
                         return NM_V2_ERR_TIMEOUT;
                     }
-                    Err(_) => return NM_V2_ERR_FAULT,
+                    Err(_) => {
+                        if let Ok(mut g) = d.inner.lock() {
+                            let _ = g.backend.poll_status();
+                        }
+                        return NM_V2_ERR_FAULT;
+                    }
                 }
                 let Ok(mut g) = d.inner.lock() else {
                     return NM_V2_ERR_FAULT;
@@ -4105,7 +4133,12 @@ pub extern "C" fn nm_v2_wait_fence(
                         drop(g);
                         std::thread::sleep(rem.min(std::time::Duration::from_micros(500)));
                     }
-                    Err(_) => return NM_V2_ERR_FAULT,
+                    Err(_) => {
+                        if let Ok(mut g) = d.inner.lock() {
+                            let _ = g.backend.poll_status();
+                        }
+                        return NM_V2_ERR_FAULT;
+                    }
                 }
             }
         }
@@ -6310,6 +6343,100 @@ mod tests {
             nm_v2_resource_destroy(dev, s8.token_id, s8.token_generation, s8.token_kind, s8.token_flags),
             NM_V2_OK
         );
+
+        // Stage B Run #9: 2-slice TILE6_3 Stencil8 allows slice-1 sub-view while rejecting
+        // misaligned/OOB tiled views!
+        let s8_arr_layout = metal_plan::layout::compute_tiled63_layout(
+            256,
+            256,
+            PixelFormat::Stencil8 as u16,
+            1,
+            2,
+        )
+        .unwrap();
+        let mut s8_arr = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                s8_arr_layout.total_bo_bytes,
+                4096,
+                PixelFormat::Stencil8 as u16,
+                ImageLayout::Tiled6_3 as u16,
+                256,
+                256,
+                s8_arr_layout.pixel_pitch,
+                0,
+                &mut s8_arr,
+            ),
+            NM_V2_OK
+        );
+        let mut s8_slice1 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                s8_arr.token_id,
+                s8_arr.token_generation,
+                s8_arr.token_kind,
+                s8_arr.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                u64::from(s8_arr_layout.layer_size),
+                u64::from(s8_arr_layout.layer_size),
+                PixelFormat::Stencil8 as u16,
+                256,
+                256,
+                s8_arr_layout.pixel_pitch,
+                &mut s8_slice1,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            s8_slice1.gpu_va,
+            s8_arr.gpu_va + u64::from(s8_arr_layout.layer_size)
+        );
+        // Misaligned offset over TILE6_3 must still be rejected!
+        let mut bad_view = NmV2ResourceInfo::default();
+        assert_ne!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                s8_arr.token_id,
+                s8_arr.token_generation,
+                s8_arr.token_kind,
+                s8_arr.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                4096,
+                u64::from(s8_arr_layout.layer_size),
+                PixelFormat::Stencil8 as u16,
+                256,
+                256,
+                s8_arr_layout.pixel_pitch,
+                &mut bad_view,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                s8_slice1.token_id,
+                s8_slice1.token_generation,
+                s8_slice1.token_kind,
+                s8_slice1.token_flags
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                s8_arr.token_id,
+                s8_arr.token_generation,
+                s8_arr.token_kind,
+                s8_arr.token_flags
+            ),
+            NM_V2_OK
+        );
+
         assert_eq!(
             nm_v2_resource_destroy(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags),
             NM_V2_OK

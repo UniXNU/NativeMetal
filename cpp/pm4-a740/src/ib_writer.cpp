@@ -420,6 +420,28 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
         const uint32_t wd = static_cast<uint32_t>(ev_depth.value);
         st = emit_pkt7(CP_EVENT_WRITE7, &wd, 1);
         if (st != NM_EMIT_OK) return st;
+
+        // Mesa tu_cmd_buffer.cc:374-383: invalidate CCU AFTER cleaning CCU when read invalidation is
+        // requested (e.g., mid-pass render barrier / UAV->RT hazard), preventing stale CCU lines.
+        if (invalidate_reads) {
+            const auto ev_inv_color = CP_EVENT_WRITE7_0(
+                .event = CCU_INVALIDATE_COLOR,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t wic = static_cast<uint32_t>(ev_inv_color.value);
+            st = emit_pkt7(CP_EVENT_WRITE7, &wic, 1);
+            if (st != NM_EMIT_OK) return st;
+
+            const auto ev_inv_depth = CP_EVENT_WRITE7_0(
+                .event = CCU_INVALIDATE_DEPTH,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t wid = static_cast<uint32_t>(ev_inv_depth.value);
+            st = emit_pkt7(CP_EVENT_WRITE7, &wid, 1);
+            if (st != NM_EMIT_OK) return st;
+        }
     }
     if (flush_writes) {
         const auto ev_flush = CP_EVENT_WRITE7_0(

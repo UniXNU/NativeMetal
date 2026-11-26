@@ -1307,6 +1307,7 @@ impl CommandPlan {
         // range so aliased texture views/heaps are caught too, #214). Never blanket-force SYSMEM!
         let mut pass_has_self_feedback: BTreeMap<u32, bool> = BTreeMap::new();
         let mut pass_has_uav_writes: BTreeMap<u32, bool> = BTreeMap::new();
+        let mut pass_has_midpass_barrier: BTreeMap<u32, bool> = BTreeMap::new();
         {
             let mut scan_pid: u32 = 0;
             // Each entry: (token_id, backing_va_start, backing_va_end)
@@ -1420,6 +1421,11 @@ impl CommandPlan {
                         {
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
+                    }
+                    PlannedOp::ExplicitBarrier { .. } if scan_pid != 0 => {
+                        // Mid-pass memoryBarrierWithScope: / textureBarrier / FB-fetch barrier
+                        // requires CCU flush to DDR before TPL1 reads -> downgrade to SYSMEM when legal.
+                        pass_has_midpass_barrier.insert(scan_pid, true);
                     }
                     _ => {}
                 }
@@ -1715,6 +1721,22 @@ impl CommandPlan {
                             );
                             let has_uav_write =
                                 pass_has_uav_writes.get(&pass_id).copied().unwrap_or(false);
+                            let has_midpass_barrier =
+                                pass_has_midpass_barrier.get(&pass_id).copied().unwrap_or(false);
+                            // Check if SYSMEM can legally execute this pass (A2D cannot clear MSAA > 1x).
+                            let any_msaa_clear = samples > 1
+                                && (rp.color_attachments.iter().any(|a| {
+                                    a.texture.id != 0 && a.load_action == LoadAction::Clear
+                                }) || rp.depth_stencil_attachment.is_some_and(|ds| {
+                                    ds.load_action == LoadAction::Clear
+                                        || ((rp.stencil_flags
+                                            & native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS)
+                                            != 0
+                                            && ((rp.stencil_flags
+                                                >> native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+                                                & native_metal_schema::attachment_flags::STENCIL_LOAD_MASK)
+                                                == LoadAction::Clear as u32)
+                                }));
                             pl.render_mode = match decision {
                                 RenderModeDecision::Gmem {
                                     bin_width,
@@ -1723,7 +1745,9 @@ impl CommandPlan {
                                 } => {
                                     let tiles = rp.render_width.div_ceil(bin_width.max(1))
                                         * rp.render_height.div_ceil(bin_height.max(1));
-                                    if tiles > 1 && has_uav_write {
+                                    if (tiles > 1 && has_uav_write)
+                                        || (has_midpass_barrier && !any_msaa_clear)
+                                    {
                                         RenderMode::Sysmem as u32
                                     } else {
                                         RenderMode::Gmem as u32

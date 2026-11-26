@@ -1446,8 +1446,20 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         .rt6 = rt_active(6),
         .rt7 = rt_active(7),
     );
-    const auto rb_z_plane = A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_EARLY_Z);
-    const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_EARLY_Z);
+    const bool gmem_s8_only = rp.has_depth_stencil && (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8);
+    const auto gmem_init_z_mode = gmem_s8_only ? A6XX_LATE_Z : A6XX_EARLY_Z;
+    const auto rb_z_plane = A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = gmem_init_z_mode);
+    const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = gmem_init_z_mode);
+    // Reset depth/stencil enable registers to Metal default (disabled) at pass begin so an S8-only
+    // or color-only pass using default MTLDepthStencilState never inherits prior depth writes!
+    st = writer.emit_reg32(A6XX_RB_DEPTH_CNTL(.dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(GRAS_SU_DEPTH_CNTL(A7XX, .dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_RB_STENCIL_CNTL(.dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(GRAS_SU_STENCIL_CNTL(A7XX, .dword = 0u));
+    if (st != NM_EMIT_OK) return st;
     const auto rb_dither = A6XX_RB_DITHER_CNTL(.dword = 0u);
     const auto sp_dither = SP_DITHER_CNTL(A7XX, .dword = 0u);
     const uint32_t arr_sz = (rp.reserved > 1u) ? std::min<uint32_t>(rp.reserved - 1u, 2047u) : 0u;
@@ -1586,25 +1598,37 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         }
 
         if (is_s8_only) {
-            // Standalone STENCIL8 (253): DEPTH6_NONE on depth plane + separate TILE6_3 stencil plane
-            // (exact Mesa tu_cmd_buffer.cc:780-841).
-            const auto dinfo = RB_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE, .tilemode = TILE6_LINEAR);
-            const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE);
-            const auto dgmem = A6XX_RB_DEPTH_GMEM_BASE(.dword = 0u);
+            // Standalone STENCIL8 (253): exact Mesa Turnip (tu_util.h:378, tu_cmd_buffer.cc:780-841,
+            // fd6_gmem.cc:150-163) — A740 HW implements S8 as DEPTH6_32 + TILE6_3 on RB/GRAS depth
+            // registers paired with separate TILE6_3 stencil plane (with depth test/write disabled).
+            const uint64_t st_va = is_tiled63 ? ds.va : 0ULL;
+            const uint32_t st_pitch_val = is_tiled63 ? tiled.pixel_pitch : 0u;
+            const uint32_t st_apitch_val = is_tiled63 ? tiled.layer_size : 0u;
+
+            const auto dinfo = RB_DEPTH_BUFFER_INFO(
+                A7XX, .depth_format = DEPTH6_32, .tilemode = TILE6_3, .losslesscompen = false);
+            const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_32);
+            const auto dpitch = A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch = st_pitch_val);
+            const auto dapitch = A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(.rb_depth_buffer_array_pitch = st_apitch_val);
+            const auto dbase = pack_A6XX_RB_DEPTH_BUFFER_BASE({.qword = st_va});
+            const auto dgmem = A6XX_RB_DEPTH_GMEM_BASE(.dword = plan.stencil_gmem_offset);
             const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = 0u});
-            st = writer.emit_reg32(dinfo);
-            if (st != NM_EMIT_OK) return st;
             st = writer.emit_reg32(gras_dinfo);
             if (st != NM_EMIT_OK) return st;
-            st = writer.emit_reg32(dgmem);
+            const uint32_t d_regs[6] = {
+                static_cast<uint32_t>(dinfo.value),
+                static_cast<uint32_t>(dpitch.value),
+                static_cast<uint32_t>(dapitch.value),
+                static_cast<uint32_t>(dbase.value & 0xFFFFFFFFu),
+                static_cast<uint32_t>((dbase.value >> 32u) & 0xFFFFFFFFu),
+                static_cast<uint32_t>(dgmem.value),
+            };
+            st = writer.emit_pkt4(dinfo.reg, d_regs, 6);
             if (st != NM_EMIT_OK) return st;
             const uint32_t df_zero[3] = {0u, 0u, 0u};
             st = writer.emit_pkt4(dflag_base.reg, df_zero, 3);
             if (st != NM_EMIT_OK) return st;
 
-            const uint64_t st_va = is_tiled63 ? ds.va : 0ULL;
-            const uint32_t st_pitch_val = is_tiled63 ? tiled.pixel_pitch : 0u;
-            const uint32_t st_apitch_val = is_tiled63 ? tiled.layer_size : 0u;
             const auto st_info = RB_STENCIL_BUFFER_INFO(
                 A7XX, .separate_stencil = true, .tilemode = TILE6_3);
             const auto st_pitch = A6XX_RB_STENCIL_BUFFER_PITCH(.rb_stencil_buffer_pitch = st_pitch_val);
@@ -1675,6 +1699,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                     ds.size_bytes >= st_off + st_layout.layer_size) {
                     st_va = ds.va + st_off;
                     st_pitch_val = st_layout.pixel_pitch;
+                    // ubwc_a740.cpp:404-418 interleaves multi-slice D32S8 as [D0 S0][D1 S1],
+                    // so slice-to-slice stencil array pitch equals the full slice stride `tiled.layer_size`.
                     st_apitch_val = tiled.layer_size;
                 }
             }

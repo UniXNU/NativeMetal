@@ -1125,8 +1125,19 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         .rt6 = rt_active(6),
         .rt7 = rt_active(7),
     );
-    const auto rb_z_plane = A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_EARLY_Z);
-    const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_EARLY_Z);
+    const auto init_z_mode = ds_is_s8_only ? A6XX_LATE_Z : A6XX_EARLY_Z;
+    const auto rb_z_plane = A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = init_z_mode);
+    const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = init_z_mode);
+    // Reset depth/stencil enable registers to Metal default (disabled) at pass begin so an S8-only
+    // or color-only pass using default MTLDepthStencilState never inherits prior depth writes!
+    st = writer.emit_reg32(A6XX_RB_DEPTH_CNTL(.dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(GRAS_SU_DEPTH_CNTL(A7XX, .dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_RB_STENCIL_CNTL(.dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(GRAS_SU_STENCIL_CNTL(A7XX, .dword = 0u));
+    if (st != NM_EMIT_OK) return st;
     // Explicitly reset bin/window/resolve/clear-mode state to SYSMEM so a Sysmem pass
     // following a Layer 2 GMEM pass never inherits stale tile BINW/BINH or window offsets.
     const auto clear_tgt = RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_SYSMEM);
@@ -1220,18 +1231,25 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     }
 
     // Program Depth/Stencil buffer via PKT4 (golden Turnip 280/280 PKT4, 0 CRB).
-    if (pl.has_depth_stencil && !ds_is_s8_only) {
+    if (pl.has_depth_stencil) {
         const auto &ds = pl.depth_stencil;
-        const auto dfmt = map_depth_format(ds.pixel_format);
-        const bool ubwc = ds_is_ubwc;
+        // Exact Mesa Turnip (tu_util.h:378, tu_cmd_buffer.cc:780-813): standalone STENCIL8 uses
+        // DEPTH6_32 + TILE6_3 on RB/GRAS depth registers paired with separate TILE6_3 stencil plane.
+        const auto dfmt = ds_is_s8_only ? DEPTH6_32 : map_depth_format(ds.pixel_format);
+        const bool ubwc = !ds_is_s8_only && ds_is_ubwc;
         // A740 HW depth is always TILE6_3 (Mesa tu_cmd_buffer.cc:798, #228.2).
         const auto dtile = TILE6_3;
-        const uint64_t pixel_va = ubwc ? (ds.va + ds_ubwc.pixel_offset) : ds.va;
+        const uint64_t pixel_va = ds_is_s8_only
+            ? ds_stencil_va
+            : (ubwc ? (ds.va + ds_ubwc.pixel_offset) : ds.va);
+        const uint32_t dpitch_val = ds_is_s8_only ? ds_stencil_tiled.pixel_pitch : ds.stride_bytes;
+        const uint32_t darr = ds_is_s8_only
+            ? ds_stencil_tiled.layer_size
+            : (ubwc ? ds_ubwc.pixel_layer_size : ds_tiled.layer_size);
         const auto dinfo = RB_DEPTH_BUFFER_INFO(
             A7XX, .depth_format = dfmt, .tilemode = dtile, .losslesscompen = ubwc);
         const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = dfmt);
-        const auto dpitch = A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch = ds.stride_bytes);
-        const uint32_t darr = ubwc ? ds_ubwc.pixel_layer_size : ds_tiled.layer_size;
+        const auto dpitch = A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch = dpitch_val);
         const auto dapitch = A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(.rb_depth_buffer_array_pitch = darr);
         const auto dbase = pack_A6XX_RB_DEPTH_BUFFER_BASE({.qword = pixel_va});
         const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = ubwc ? ds.va : 0u});
@@ -1269,6 +1287,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     }
     if (pl.has_depth_stencil && ds_has_stencil) {
         // Mesa tu_cmd_buffer.cc:832-841: separate TILE6_3 stencil plane in SYSMEM.
+        // ubwc_a740.cpp:404-418 interleaves multi-slice D32S8 as [D0 S0][D1 S1], so D32S8 slice-to-slice
+        // stencil stride equals `ds_tiled.layer_size`, while standalone S8 uses `ds_stencil_tiled.layer_size`.
         const uint32_t st_arr = ds_is_s8_only ? ds_stencil_tiled.layer_size : ds_tiled.layer_size;
         const auto st_info = RB_STENCIL_BUFFER_INFO(
             A7XX, .separate_stencil = true, .tilemode = TILE6_3);

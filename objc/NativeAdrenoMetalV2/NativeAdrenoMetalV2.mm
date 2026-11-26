@@ -584,12 +584,15 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
 @end
 
 // Allocate a transient GPU buffer BO for inline set*Bytes or bindless tables, retained on cmdBuf
-// so Rust's completion-gated deferred destruction frees it strictly after GPU fence retirement.
+// so fence-retired recycling (or deferred destruction on error/uncommitted CB) never aliases live GPU reads.
 @interface NMV2TransientBO : NSObject {
 @public
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     NmV2ResourceInfo _res;
+    BOOL _poolEligible;
+    BOOL _checkedOut;
+    uint64_t _poolEpoch;
 }
 @end
 
@@ -646,6 +649,9 @@ static BOOL nm_check_publish_marker(void) {
     NMV2TransientBO *_wavePvtMemBO;
     NMV2TransientBO *_fiberPvtMemBO;
     NSMutableArray *_timedOutRetained;
+    NSMutableArray<NMV2TransientBO *> *_transientBoPool;
+    uint64_t _transientBoPoolBytes;
+    uint64_t _transientBoPoolEpoch;
     uint64_t _diagSubmitCount;
 #if NM_V2_HAS_AIR_COMPILER
     NmAirCompiler *_airCompiler;
@@ -653,7 +659,14 @@ static BOOL nm_check_publish_marker(void) {
 }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perWave:(BOOL)perWave;
+- (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes;
+- (void)_recycleTransientBO:(NMV2TransientBO *)bo;
+- (void)_purgeTransientBoPool;
 @end
+
+static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 128ULL * 1024ULL;
+static constexpr NSUInteger kNMV2TransientPoolMaxCount = 128u;
+static constexpr uint64_t kNMV2TransientPoolMaxTotalBytes = 4ULL * 1024ULL * 1024ULL;
 
 @implementation NMV2DeviceState
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -672,10 +685,66 @@ static BOOL nm_check_publish_marker(void) {
                                              DISPATCH_QUEUE_SERIAL);
     _pipelineCache = [[NSMutableDictionary alloc] init];
     _timedOutRetained = [[NSMutableArray alloc] init];
+    _transientBoPool = [[NSMutableArray alloc] init];
+    _transientBoPoolBytes = 0ULL;
+    _transientBoPoolEpoch = 1ULL;
 #if NM_V2_HAS_AIR_COMPILER
     nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &_airCompiler);
 #endif
     return self;
+}
+
+- (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes {
+    if (alignedBytes == 0ULL || alignedBytes > kNMV2TransientPoolMaxBoBytes) return nil;
+    @synchronized(self) {
+        for (NSInteger i = (NSInteger)_transientBoPool.count - 1; i >= 0; --i) {
+            NMV2TransientBO *bo = _transientBoPool[(NSUInteger)i];
+            if (bo && bo->_res.token_id != 0 && bo->_res.cpu_ptr &&
+                bo->_res.token_kind == kind && bo->_res.size_bytes == alignedBytes) {
+                [_transientBoPool removeObjectAtIndex:(NSUInteger)i];
+                if (_transientBoPoolBytes >= bo->_res.size_bytes) {
+                    _transientBoPoolBytes -= bo->_res.size_bytes;
+                } else {
+                    _transientBoPoolBytes = 0ULL;
+                }
+                bo->_checkedOut = YES;
+                bo->_poolEpoch = _transientBoPoolEpoch;
+                return bo;
+            }
+        }
+    }
+    return nil;
+}
+
+- (void)_recycleTransientBO:(NMV2TransientBO *)bo {
+    if (!bo || !bo->_poolEligible || bo->_res.token_id == 0 || !bo->_res.cpu_ptr ||
+        bo->_res.size_bytes == 0ULL || bo->_res.size_bytes > kNMV2TransientPoolMaxBoBytes) {
+        return;
+    }
+    @synchronized(self) {
+        if (!bo->_checkedOut) return;
+        bo->_checkedOut = NO;
+        // Never re-pool a BO checked out before a fault/purge epoch bump!
+        if (bo->_poolEpoch != _transientBoPoolEpoch) return;
+        if (_transientBoPool.count < kNMV2TransientPoolMaxCount &&
+            _transientBoPoolBytes + bo->_res.size_bytes <= kNMV2TransientPoolMaxTotalBytes) {
+            [_transientBoPool addObject:bo];
+            _transientBoPoolBytes += bo->_res.size_bytes;
+        }
+    }
+}
+
+- (void)_purgeTransientBoPool {
+    NSArray<NMV2TransientBO *> *evicted = nil;
+    @synchronized(self) {
+        _transientBoPoolEpoch += 1ULL;
+        if (_transientBoPool.count > 0) {
+            evicted = [_transientBoPool copy];
+            [_transientBoPool removeAllObjects];
+        }
+        _transientBoPoolBytes = 0ULL;
+    }
+    (void)evicted; // ARC releases outside lock, calling nm_v2_resource_destroy per BO.
 }
 
 - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perWave:(BOOL)perWave {
@@ -714,6 +783,8 @@ static BOOL nm_check_publish_marker(void) {
 #endif
     _wavePvtMemBO = nil;
     _fiberPvtMemBO = nil;
+    _transientBoPool = nil;
+    _transientBoPoolBytes = 0ULL;
     _timedOutRetained = nil;
     _pipelineCache = nil;
     // `_backendBox` owns `_dev` and `_acceleratorPort` so surviving resources stay safe.
@@ -1712,7 +1783,13 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     tex->_desc = [desc copy];
     tex->_bytesPerRow = bpr;
     tex->_bytesPerImage = (NSUInteger)sliceStride;
-    tex->_layerSizeBytes = (sliceStride <= UINT32_MAX) ? (uint32_t)sliceStride : 0u;
+    // Stage B Run #9: single-layer linear 1D/2D buffer-backed textures (e.g. glyph/mask atlases)
+    // can have non-4K `bytesPerRow * height`; only set `_layerSizeBytes` for multi-layer/3D/Cube.
+    const BOOL multiLayer = (zOrLayers > 1) ||
+        (desc.textureType == MTLTextureType3D) ||
+        (desc.textureType == MTLTextureTypeCube) ||
+        (desc.textureType == MTLTextureTypeCubeArray);
+    tex->_layerSizeBytes = (multiLayer && sliceStride <= UINT32_MAX) ? (uint32_t)sliceStride : 0u;
     tex->_bufferOffset = offset;
     tex->_nmPixelFormat = fmt;
     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
@@ -2380,12 +2457,15 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
             : (uint32_t)nm_v2_total_slices_for_desc(_desc);
     p.stride_bytes = _hwDescStride ? _hwDescStride : (uint32_t)_bytesPerRow;
     p.plane1_stride_bytes = (uint32_t)_plane1BytesPerRow;
-    p.array_pitch_bytes = _layerSizeBytes;
     p.mip_levels = _hwDescMips ? _hwDescMips : (uint32_t)(_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1);
     p.sample_count = (uint32_t)(_desc.sampleCount ? _desc.sampleCount : 1);
     p.pixel_format = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
     p.layout = _layout;
     p.tex_type = nm_v2_map_tex_type(_desc.textureType);
+    const BOOL needsExplicitArrayPitch =
+        (p.depth_or_layers > 1u) || (p.tex_type == NM_A740_TEX_3D) ||
+        (p.tex_type == NM_A740_TEX_CUBE) || (_layout != NM_LAYOUT_LINEAR);
+    p.array_pitch_bytes = needsExplicitArrayPitch ? _layerSizeBytes : 0u;
     p.chroma_midpoint_x = 1;
     p.chroma_midpoint_y = 1;
     return nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, outDwords) == NM_EMIT_OK;
@@ -2682,34 +2762,56 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 }
 @end
 
-static NMV2TransientBO *nm_v2_alloc_transient_bo(id<MTLDevice> device, uint16_t kind,
-                                                 const void *initBytes, size_t byteLen,
-                                                 size_t allocBytes) {
+static NMV2TransientBO *nm_v2_alloc_transient_bo_ex(id<MTLDevice> device, uint16_t kind,
+                                                    const void *initBytes, size_t byteLen,
+                                                    size_t allocBytes, BOOL poolable) {
     NMV2DeviceState *st = nm_v2_state(device);
     if (!st || !st->_dev || allocBytes == 0) return nil;
-    NmV2ResourceInfo info{};
-    if (nm_v2_resource_alloc(st->_dev, kind, (uint64_t)allocBytes, 4096, NM_FMT_NONE,
-                             (uint32_t)allocBytes, 1, (uint32_t)allocBytes, 0,
-                             &info) != NM_V2_OK ||
-        info.token_id == 0 || !info.cpu_ptr) {
-        return nil;
+    const uint64_t alignedBytes = ((uint64_t)allocBytes + 4095ULL) & ~4095ULL;
+    NMV2TransientBO *bo = nil;
+    if (poolable && alignedBytes <= kNMV2TransientPoolMaxBoBytes) {
+        bo = [st _popTransientBOForKind:kind alignedBytes:alignedBytes];
+    }
+    if (!bo) {
+        NmV2ResourceInfo info{};
+        if (nm_v2_resource_alloc(st->_dev, kind, (uint64_t)allocBytes, 4096, NM_FMT_NONE,
+                                 (uint32_t)allocBytes, 1, (uint32_t)allocBytes, 0,
+                                 &info) != NM_V2_OK ||
+            info.token_id == 0 || !info.cpu_ptr) {
+            return nil;
+        }
+        bo = [[NMV2TransientBO alloc] init];
+        bo->_device = device;
+        bo->_backendBox = st->_backendBox;
+        bo->_res = info;
+        bo->_poolEligible = (poolable && info.size_bytes <= kNMV2TransientPoolMaxBoBytes);
+        bo->_checkedOut = bo->_poolEligible;
+        if (bo->_poolEligible) {
+            @synchronized(st) {
+                bo->_poolEpoch = st->_transientBoPoolEpoch;
+            }
+        }
+    } else {
+        bo->_device = device;
     }
     if (initBytes && byteLen > 0) {
         const size_t n = (byteLen < allocBytes) ? byteLen : allocBytes;
-        memcpy(info.cpu_ptr, initBytes, n);
+        memcpy(bo->_res.cpu_ptr, initBytes, n);
         if (n < allocBytes) {
-            memset((uint8_t *)info.cpu_ptr + n, 0, allocBytes - n);
+            memset((uint8_t *)bo->_res.cpu_ptr + n, 0, allocBytes - n);
         }
-        nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
-                                        info.token_kind, info.token_flags);
+        nm_v2_resource_mark_cpu_written(st->_dev, bo->_res.token_id, bo->_res.token_generation,
+                                        bo->_res.token_kind, bo->_res.token_flags);
     } else {
-        memset(info.cpu_ptr, 0, allocBytes);
+        memset(bo->_res.cpu_ptr, 0, allocBytes);
     }
-    NMV2TransientBO *bo = [[NMV2TransientBO alloc] init];
-    bo->_device = device;
-    bo->_backendBox = st->_backendBox;
-    bo->_res = info;
     return bo;
+}
+
+static NMV2TransientBO *nm_v2_alloc_transient_bo(id<MTLDevice> device, uint16_t kind,
+                                                 const void *initBytes, size_t byteLen,
+                                                 size_t allocBytes) {
+    return nm_v2_alloc_transient_bo_ex(device, kind, initBytes, byteLen, allocBytes, YES);
 }
 
 // D2-P0.2 / #354 #1: Metal allows 4B/8B-aligned constant buffer offsets (e.g. QuartzCore/AppKit
@@ -4968,11 +5070,21 @@ static char kNMV2SubmitQueueKey = 0;
         }
     }
     if (shouldPresent && presents.count > 0) {
+        static BOOL sForcePresentCpuSync = NO;
+        static dispatch_once_t sPresentSyncOnce;
+        dispatch_once(&sPresentSyncOnce, ^{
+            const char *env = getenv("NATIVE_METAL_PRESENT_CPU_SYNC");
+            sForcePresentCpuSync = (env && env[0] == '1') ? YES : NO;
+        });
         NMV2DeviceState *st = nm_v2_state(_device);
         for (NMV2PendingPresent *p in presents) {
-            if (p->_texture && st && st->_dev && p->_texture->_res.token_id != 0) {
-                // Phase 3 Layer 4: make GPU writes visible to CPU / GopFramebuffer / WindowServer
-                // on non-coherent external IOSurfaces (zero-cost no-op for OwnedCoherent BOs).
+            // Stage B Run #9 Phase 5 120 Hz win: presented CAMetalDrawables are consumed by
+            // WindowServer (Adreno GPU TPL1) or GopFramebuffer DPU DMA (`dpu-scanout=2`) / GPU copy
+            // (`fb-gpu=1`), and UniXNU's legacy CPU copy fallback explicitly calls `flush_dcache64`
+            // (NativeLegacyDisplay.cpp:717). Keeping `GpuDirty` intact in sync.rs ensures any
+            // explicit Metal CPU `getBytes:` readback still invalidates CPU cache on demand while
+            // eliminating hundreds of MiB/s of redundant ARM64 `dc civac` on every presentDrawable!
+            if (sForcePresentCpuSync && p->_texture && st && st->_dev && p->_texture->_res.token_id != 0) {
                 nm_v2_resource_prepare_cpu_read(
                     st->_dev,
                     p->_texture->_res.token_id,
@@ -4998,19 +5110,22 @@ static char kNMV2SubmitQueueKey = 0;
                         wrc, (unsigned long long)_fenceValue, _diagDrawCount, _diagDispatchCount,
                         _error.localizedDescription.UTF8String ?: "");
     }
+    NMV2DeviceState *recycleSt = nm_v2_state(_device);
+    NSArray *retiredToRecycle = nil;
     @synchronized(self) {
         _finished = YES;
         // Pass D1/D2 P1: On NM_V2_ERR_TIMEOUT, the GPU may STILL be reading transient BOs!
-        // Keep _retainedObjects alive on the device state instead of releasing them prematurely.
+        // Keep _retainedObjects alive on the device state instead of releasing/recycling them.
         if (wrc == NM_V2_ERR_TIMEOUT) {
-            NMV2DeviceState *st = nm_v2_state(_device);
-            if (st && _retainedObjects.count > 0) {
-                @synchronized(st) {
-                    if (st->_timedOutRetained.count < 4096) {
-                        [st->_timedOutRetained addObjectsFromArray:_retainedObjects];
+            if (recycleSt && _retainedObjects.count > 0) {
+                @synchronized(recycleSt) {
+                    if (recycleSt->_timedOutRetained.count < 4096) {
+                        [recycleSt->_timedOutRetained addObjectsFromArray:_retainedObjects];
                     }
                 }
             }
+        } else if (wrc == NM_V2_OK && recycleSt && _retainedObjects.count > 0) {
+            retiredToRecycle = [_retainedObjects copy];
         }
         [_retainedObjects removeAllObjects];
         if (_completedHandlers.count > 0) {
@@ -5018,6 +5133,18 @@ static char kNMV2SubmitQueueKey = 0;
             [merged addObjectsFromArray:_completedHandlers];
             [_completedHandlers removeAllObjects];
             handlers = merged;
+        }
+    }
+    if (wrc != NM_V2_OK && recycleSt) {
+        [recycleSt _purgeTransientBoPool];
+    } else if (retiredToRecycle && recycleSt) {
+        for (id obj in retiredToRecycle) {
+            if ([obj isKindOfClass:[NMV2TransientBO class]]) {
+                NMV2TransientBO *tbo = (NMV2TransientBO *)obj;
+                if (tbo->_poolEligible) {
+                    [recycleSt _recycleTransientBO:tbo];
+                }
+            }
         }
     }
     // Pass D1/D2 P1: Run inline completedHandlers BEFORE signaling _doneSem so callers of
@@ -6409,8 +6536,8 @@ static char kNMV2SubmitQueueKey = 0;
     // until commit, then issue hardware A2D CP_BLIT stage -> tiled/UBWC texture in the next segment!
     const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
     const uint64_t stageBytes = ((stagePitch * (uint64_t)sourceSize.height) + 4095ULL) & ~4095ULL;
-    NMV2TransientBO *stage = nm_v2_alloc_transient_bo(_cmdBuf->_device, NM_RES_BUFFER,
-                                                      nullptr, 0, (size_t)stageBytes);
+    NMV2TransientBO *stage = nm_v2_alloc_transient_bo_ex(_cmdBuf->_device, NM_RES_BUFFER,
+                                                         nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || !stage->_res.cpu_ptr) {
         @synchronized(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for buffer->texture copy");
@@ -6664,8 +6791,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     // staging BO, then defer copying stage -> destination buffer until after GPU A2D completes on commit!
     const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
     const uint64_t stageBytes = ((stagePitch * (uint64_t)sourceSize.height) + 4095ULL) & ~4095ULL;
-    NMV2TransientBO *stage = nm_v2_alloc_transient_bo(_cmdBuf->_device, NM_RES_BUFFER,
-                                                      nullptr, 0, (size_t)stageBytes);
+    NMV2TransientBO *stage = nm_v2_alloc_transient_bo_ex(_cmdBuf->_device, NM_RES_BUFFER,
+                                                         nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || !stage->_res.cpu_ptr) {
         @synchronized(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for texture->buffer copy");
@@ -6833,7 +6960,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)insertCompressedTextureReinterpretationFlush {}
 - (void)insertUncompressedToCompressedFlush {}
-- (void)endEncoding {}
+- (void)endEncoding {
+    for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+        _boundTransientBuffers[i] = nil;
+    }
+}
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
     if (![state isKindOfClass:[NMV2ComputePipelineState class]] || !_cmdBuf || !_cmdBuf->_batch) {
         return;
@@ -7266,7 +7397,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     for (uint32_t t = 0; t < kNMV2MaxTextureSlots; ++t) {
         NMV2Texture *tex = _boundTextures[t];
         if (tex) {
-            [tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)];
+            if (![tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)]) {
+                // Log clearly without aborting unrelated dispatches if a stale/unused slot fails pack.
+                nm_v2_diag_logf("compute texture slot %u descriptor pack failed fmt=%u %lux%lu stride=%lu layer=%u",
+                                t, (unsigned)tex->_nmPixelFormat, (unsigned long)tex->_desc.width,
+                                (unsigned long)tex->_desc.height, (unsigned long)tex->_bytesPerRow,
+                                (unsigned)tex->_layerSizeBytes);
+            }
             const BOOL texWritable = !_pipeline->_hasBindingReflection
                 ? ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0)
                 : ((t < 64u) ? ((_pipeline->_rwTexSlotMaskLo & (1ULL << t)) != 0ULL)
@@ -7372,8 +7509,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         const uint64_t indRem = (uint64_t)(indirectBuf->_length - indirectOffset);
         NmV2ResourceInfo scratchRes{};
         if (numWgConstVec4 != 0xFCu && (((indVa & 15ULL) != 0ULL) || indRem < 16ULL)) {
-            NMV2TransientBO *scratchBo = nm_v2_alloc_transient_bo(
-                _cmdBuf->_device, NM_RES_BUFFER, nullptr, 0, 64u);
+            NMV2TransientBO *scratchBo = nm_v2_alloc_transient_bo_ex(
+                _cmdBuf->_device, NM_RES_BUFFER, nullptr, 0, 64u, NO);
             if (!scratchBo) {
                 @synchronized(_cmdBuf) {
                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate 16B indirect CS scratch BO");
@@ -7591,6 +7728,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                       beforeStages:(MTLRenderStages)before {
     (void)resources; (void)count;
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
+}
+- (void)textureBarrier {
+    [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+                     afterStages:MTLRenderStageFragment
+                    beforeStages:MTLRenderStageFragment];
 }
 - (void)useResourceGroup:(id)group usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     if (![group isKindOfClass:[NMV2ResourceGroup class]]) return;
@@ -8309,7 +8451,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             for (uint32_t t = 0; t < kNMV2MaxTextureSlots; ++t) {
                 NMV2Texture *tex = (texs && texs[t]) ? texs[t] : ((fallbackTexs && fallbackTexs[t]) ? fallbackTexs[t] : nil);
                 if (tex) {
-                    [tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)];
+                    if (![tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)]) {
+                        // Log clearly without aborting unrelated draws if a stale/unused slot fails pack
+                        // (e.g. non-64B-stride IOSurface bound on an unreferenced slot).
+                        nm_v2_diag_logf("graphics set %u texture slot %u descriptor pack failed fmt=%u %lux%lu stride=%lu layer=%u",
+                                        bindlessSlot, t, (unsigned)tex->_nmPixelFormat,
+                                        (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
+                                        (unsigned long)tex->_bytesPerRow, (unsigned)tex->_layerSizeBytes);
+                    }
                     const BOOL texWritable = hasRefl
                         ? ((t < 64u) ? ((rwTexLo & (1ULL << t)) != 0ULL)
                                      : ((rwTexHi & (1ULL << (t - 64u))) != 0ULL))
@@ -8337,7 +8486,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             // the fragment shader genuinely declares [[color(i)]] framebuffer fetch.
             for (uint32_t mi = 0; mi < 8u; ++mi) {
                 if (_colorAttachments[mi] && (fbFetchMask & (1u << mi)) != 0u) {
-                    [_colorAttachments[mi] _packA740Descriptor:slotPtr(NM_A740_SLOT_FB_FETCH_BASE + mi)];
+                    if (![_colorAttachments[mi] _packA740Descriptor:slotPtr(NM_A740_SLOT_FB_FETCH_BASE + mi)]) {
+                        [self _recordError:NM_V2_ERR_INVALID_ARG
+                                   message:[NSString stringWithFormat:@"graphics FB-fetch color[%u] descriptor pack failed", mi]];
+                        return NO;
+                    }
                     pushRef(_colorAttachments[mi]->_res, 0u);
                 }
             }
@@ -8730,6 +8883,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
+    for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+        _vertexTransientBuffers[i] = nil;
+        _fragmentTransientBuffers[i] = nil;
+    }
     if (_cmdBuf && _cmdBuf->_batch) {
         const int32_t rc = nm_v2_batch_end_render_pass(_cmdBuf->_batch);
         if (rc != NM_V2_OK) {
@@ -10428,12 +10585,31 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     }
     uint8_t specHash[32]{};
     {
-        const uint32_t specWords[8] = {
+        CC_SHA256_CTX ctx;
+        CC_SHA256_Init(&ctx);
+        const uint32_t specWords[18] = {
             fn->_constlenVec4s, fn->_fullRegs, fn->_halfRegs, fn->_branchstack,
             fn->_sharedSizeBytes, fn->_shaderFlags,
             fn->_pvtmemSizeBytes, fn->_pvtmemPerWave ? 1u : 0u,
+            fn->_csLocalIdRegid, fn->_csWgidConstid, fn->_csWgsizeConstid,
+            fn->_csNumWorkgroupsConstid, fn->_immConstOffsetVec4,
+            fn->_uboSlotMask, fn->_rwBufSlotMask, fn->_subgroupSize,
+            fn->_usesArgbufSlots ? 1u : 0u, fn->_hasBindingReflection ? 1u : 0u,
         };
-        CC_SHA256(specWords, (CC_LONG)sizeof(specWords), specHash);
+        CC_SHA256_Update(&ctx, specWords, (CC_LONG)sizeof(specWords));
+        const uint64_t rwTexMasks[2] = { fn->_rwTexSlotMaskLo, fn->_rwTexSlotMaskHi };
+        CC_SHA256_Update(&ctx, rwTexMasks, (CC_LONG)sizeof(rwTexMasks));
+        const uint32_t isCnt = std::min(fn->_inlineSamplerCount, kNMV2MaxInlineSamplers);
+        CC_SHA256_Update(&ctx, &isCnt, (CC_LONG)sizeof(isCnt));
+        if (isCnt > 0u) {
+            CC_SHA256_Update(&ctx, fn->_inlineSamplers, (CC_LONG)(isCnt * sizeof(NMV2InlineSamplerSlot)));
+        }
+        const uint32_t immLen = (uint32_t)fn->_immWordsData.length;
+        CC_SHA256_Update(&ctx, &immLen, (CC_LONG)sizeof(immLen));
+        if (immLen > 0u && fn->_immWordsData.bytes) {
+            CC_SHA256_Update(&ctx, fn->_immWordsData.bytes, (CC_LONG)immLen);
+        }
+        CC_SHA256_Final(specHash, &ctx);
     }
     uint8_t cacheDigest[16]{};
     const uint64_t featureBits = 0x43050a01ULL | (1ULL << 32); // A740 + bindless desc_set=0
@@ -10935,6 +11111,69 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         };
         CC_SHA256_Update(&ctx, extraWords, sizeof(extraWords));
         CC_SHA256_Update(&ctx, &mrtExt, sizeof(mrtExt));
+        // Stage B Run #9: include non-bytecode shader state (inline samplers, FS hardware prefetch,
+        // immediate constant pools, VPC linkage/sysvals, and binding reflection masks) so two PSOs
+        // with identical IR3 bytecode bytes but distinct prefetch/sampler/constant metadata NEVER collide!
+        const uint32_t vsIsCnt = std::min(vsFn->_inlineSamplerCount, kNMV2MaxInlineSamplers);
+        const uint32_t fsIsCnt = std::min(fsFn->_inlineSamplerCount, kNMV2MaxInlineSamplers);
+        CC_SHA256_Update(&ctx, &vsIsCnt, (CC_LONG)sizeof(vsIsCnt));
+        if (vsIsCnt > 0u) {
+            CC_SHA256_Update(&ctx, vsFn->_inlineSamplers, (CC_LONG)(vsIsCnt * sizeof(NMV2InlineSamplerSlot)));
+        }
+        CC_SHA256_Update(&ctx, &fsIsCnt, (CC_LONG)sizeof(fsIsCnt));
+        if (fsIsCnt > 0u) {
+            CC_SHA256_Update(&ctx, fsFn->_inlineSamplers, (CC_LONG)(fsIsCnt * sizeof(NMV2InlineSamplerSlot)));
+        }
+        CC_SHA256_Update(&ctx, &fsFn->_fsPrefetch, (CC_LONG)sizeof(fsFn->_fsPrefetch));
+        const uint32_t linkMetaWords[28] = {
+            vsFn->_vpcStride, vsFn->_posLoc, vsFn->_psizeLoc, vsFn->_numNonposVar,
+            vsFn->_vsOutCount, vsFn->_vfdVertexRegid, vsFn->_vfdInstanceRegid,
+            vsFn->_immConstOffsetVec4, vsFn->_uboSlotMask, vsFn->_rwBufSlotMask,
+            vsFn->_usesArgbufSlots ? 1u : 0u, vsFn->_hasBindingReflection ? 1u : 0u,
+            fsFn->_fsLinkFlags, fsFn->_fsFragcoordCompmask, fsFn->_fsFaceRegid,
+            fsFn->_fsSampleIdRegid, fsFn->_fsSampleMaskInRegid, fsFn->_fsCoordXyRegid,
+            fsFn->_fsCoordZwRegid, fsFn->_fsDepthRegid, fsFn->_fsSmaskOutRegid,
+            fsFn->_fsStencilrefRegid, fsFn->_immConstOffsetVec4, fsFn->_fbFetchMask,
+            fsFn->_uboSlotMask, fsFn->_rwBufSlotMask,
+            fsFn->_usesArgbufSlots ? 1u : 0u, fsFn->_hasBindingReflection ? 1u : 0u,
+        };
+        CC_SHA256_Update(&ctx, linkMetaWords, (CC_LONG)sizeof(linkMetaWords));
+        const uint64_t gfxRwTexMasks[4] = {
+            vsFn->_rwTexSlotMaskLo, vsFn->_rwTexSlotMaskHi,
+            fsFn->_rwTexSlotMaskLo, fsFn->_rwTexSlotMaskHi,
+        };
+        CC_SHA256_Update(&ctx, gfxRwTexMasks, (CC_LONG)sizeof(gfxRwTexMasks));
+        CC_SHA256_Update(&ctx, vsFn->_vsOutReg, (CC_LONG)sizeof(vsFn->_vsOutReg));
+        CC_SHA256_Update(&ctx, vsFn->_vsVpcDst, (CC_LONG)sizeof(vsFn->_vsVpcDst));
+        CC_SHA256_Update(&ctx, fsFn->_fsIjRegid, (CC_LONG)sizeof(fsFn->_fsIjRegid));
+#if NM_V2_HAS_AIR_COMPILER
+        if (vsFn->_hasAirCompiled) {
+            const uint32_t voCnt = vsFn->_airCompiled.reflection.output_count;
+            CC_SHA256_Update(&ctx, &voCnt, (CC_LONG)sizeof(voCnt));
+            if (voCnt > 0u && vsFn->_airCompiled.reflection.outputs) {
+                CC_SHA256_Update(&ctx, vsFn->_airCompiled.reflection.outputs,
+                                 (CC_LONG)(voCnt * sizeof(NmAirIoSlot)));
+            }
+        }
+        if (fsFn->_hasAirCompiled) {
+            const uint32_t fiCnt = fsFn->_airCompiled.reflection.input_count;
+            CC_SHA256_Update(&ctx, &fiCnt, (CC_LONG)sizeof(fiCnt));
+            if (fiCnt > 0u && fsFn->_airCompiled.reflection.inputs) {
+                CC_SHA256_Update(&ctx, fsFn->_airCompiled.reflection.inputs,
+                                 (CC_LONG)(fiCnt * sizeof(NmAirIoSlot)));
+            }
+        }
+#endif
+        const uint32_t vsImmLen = (uint32_t)vsFn->_immWordsData.length;
+        const uint32_t fsImmLen = (uint32_t)fsFn->_immWordsData.length;
+        CC_SHA256_Update(&ctx, &vsImmLen, (CC_LONG)sizeof(vsImmLen));
+        if (vsImmLen > 0u && vsFn->_immWordsData.bytes) {
+            CC_SHA256_Update(&ctx, vsFn->_immWordsData.bytes, (CC_LONG)vsImmLen);
+        }
+        CC_SHA256_Update(&ctx, &fsImmLen, (CC_LONG)sizeof(fsImmLen));
+        if (fsImmLen > 0u && fsFn->_immWordsData.bytes) {
+            CC_SHA256_Update(&ctx, fsFn->_immWordsData.bytes, (CC_LONG)fsImmLen);
+        }
         CC_SHA256_Final(specHash, &ctx);
     }
     uint16_t attFmts[10]{};

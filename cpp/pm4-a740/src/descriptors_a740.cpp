@@ -599,13 +599,24 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     const enum a3xx_color_swap eff_swap = (tile != TILE6_LINEAR) ? WZYX : swap;
 
     // A6XX_TEX_MEMOBJ_3_ARRAY_PITCH is encoded in 4096-byte units (`!(val & 0xfff)`).
-    if (params->array_pitch_bytes != 0 && (params->array_pitch_bytes & 0xFFFu) != 0) {
-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    // Multi-layer / 3D / Cube / tiled textures strictly require 4096-byte aligned array_pitch_bytes;
+    // single-layer linear 1D/2D textures (e.g. Metal buffer-backed glyph/mask textures with arbitrary
+    // `bytesPerRow * height`) do not index past slice 0 and cleanly fall back to `default_array_pitch`.
+    const bool single_layer_linear_2d =
+        !is_ubwc && !is_tiled63 && total_layers <= 1u &&
+        params->tex_type != NM_A740_TEX_3D && params->tex_type != NM_A740_TEX_CUBE;
+    uint32_t eff_array_pitch_param = params->array_pitch_bytes;
+    if (eff_array_pitch_param != 0 && (eff_array_pitch_param & 0xFFFu) != 0) {
+        if (single_layer_linear_2d) {
+            eff_array_pitch_param = 0u;
+        } else {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
     }
     uint64_t default_array_pitch =
         ((static_cast<uint64_t>(params->stride_bytes) * static_cast<uint64_t>(params->height)) + 4095ULL) &
         ~4095ULL;
-    if (!is_ubwc && !is_tiled63 && !is_ycbcr_2plane && params->array_pitch_bytes == 0u && mips > 1u) {
+    if (!is_ubwc && !is_tiled63 && !is_ycbcr_2plane && eff_array_pitch_param == 0u && mips > 1u) {
         NmA740LinearMipLayout mip_l{};
         if (nm_a740_compute_linear_mip_layout_ex(
                 params->width, params->height, params->pixel_format,
@@ -616,9 +627,9 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     const uint32_t array_pitch = is_ubwc
         ? ubwc.pixel_layer_size
         : (is_tiled63
-            ? (params->array_pitch_bytes ? params->array_pitch_bytes : tiled.layer_size)
-            : (params->array_pitch_bytes
-                ? params->array_pitch_bytes
+            ? (eff_array_pitch_param ? eff_array_pitch_param : tiled.layer_size)
+            : (eff_array_pitch_param
+                ? eff_array_pitch_param
                 : static_cast<uint32_t>(std::min<uint64_t>(default_array_pitch, 0xFFFFF000ULL))));
 
     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
@@ -655,10 +666,11 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_FLAG;
     }
     // Mesa fd6_layout.c:163-165 & fd6_view.cc:278-279 (#240.5):
-    // Set TILE_ALL on all tiled/UBWC depth/stencil surfaces (D16, D32F, D32FS8).
+    // Set TILE_ALL on all tiled/UBWC depth/stencil surfaces (D16, D32F, S8, D32FS8).
     const bool is_depth_stencil_fmt =
         (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
          params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
+         params->pixel_format == NM_FMT_STENCIL8 ||
          params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
     if (is_depth_stencil_fmt && (is_ubwc || is_tiled63)) {
         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;

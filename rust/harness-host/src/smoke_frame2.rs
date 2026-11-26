@@ -63,6 +63,8 @@ const OFF_F2_V6_FS_PNTC: u64 = 0x0500;
 const OFF_F2_FS_FULL16_THREAD64: u64 = 0x0600;
 const OFF_F2_FS_PVTMEM_SPILL: u64 = 0x0C00;
 const OFF_F2_CS_LONG_GT127: u64 = 0x1400;
+const OFF_F2_V8_VS_HALF4_IO: u64 = 0x7800;
+const OFF_F2_V8_FS_HALF4_IO: u64 = 0x7900;
 
 const F2_V6_VS_PNTC_IR3: &[u8] = include_bytes!("../assets/frame2_v6/f2_v6_vs_pntc.ir3.bin");
 const F2_V6_FS_PNTC_IR3: &[u8] = include_bytes!("../assets/frame2_v6/f2_v6_fs_pntc.ir3.bin");
@@ -72,6 +74,10 @@ const F2_FS_PVTMEM_SPILL_IR3: &[u8] =
     include_bytes!("../assets/frame2_v6/f2_fs_pvtmem_spill.ir3.bin");
 const F2_CS_LONG_GT127_IR3: &[u8] =
     include_bytes!("../assets/frame2_v6/f2_cs_long_instrlen_gt127.ir3.bin");
+const F2_V8_VS_HALF4_IO_IR3: &[u8] =
+    include_bytes!("../assets/frame2_v8/f2_v8_vs_half4_io.ir3.bin");
+const F2_V8_FS_HALF4_IO_IR3: &[u8] =
+    include_bytes!("../assets/frame2_v8/f2_v8_fs_half4_io.ir3.bin");
 
 const F2_VTX_BO_BYTES: u64 = 4096;
 const F2_IDX_BO_BYTES: u64 = 4096;
@@ -98,6 +104,7 @@ const BGRA_VARYING_GREEN: [u8; 4] = [64, 255, 0, 255]; // RGBA(0.0, 1.0, 0.25, 1
 const BGRA_TEX_TINTED: [u8; 4] = [51, 128, 128, 255]; // tex(1.0,0.5,0.8,1.0) * tint(0.5,1.0,0.25,1.0)
 const BGRA_FULL16_OUT: [u8; 4] = [64, 230, 191, 255]; // RGBA(15/20=0.75, 18/20=0.90, 0.25, 1.0)
 const BGRA_PVTMEM_OUT: [u8; 4] = [64, 223, 191, 255]; // RGBA(48/64=0.75, 56/64=0.875, 0.25, 1.0)
+const BGRA_V8_HALF4_OUT: [u8; 4] = [64, 255, 191, 255]; // smooth(0.5,0.5,0.25,1.0)+flat(0.25,0.5,0,0) = RGBA(0.75,1.0,0.25,1.0)
 
 /// `f2_vs_vfd_var`: VFD passthrough (`pos` @ r0.xyzw, `col` @ r1.xyzw, `uv` @ r2.xy).
 /// Reflection: instrlen=1, constlen=8, full_fp=3, half_fp=0, bstack=0, vtx_id=0xfc, inst_id=0xfc.
@@ -232,6 +239,7 @@ pub enum Frame2CaseKind {
     PvtMemSpill,
     LongCsInstrlenGt127IndirectTail,
     Display3kGmemBottomRow,
+    Half4VsIoColorV8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -277,6 +285,12 @@ fn pack_f2_shader_bo_image() -> Vec<u8> {
     img[OFF_F2_CS_LONG_GT127 as usize
         ..OFF_F2_CS_LONG_GT127 as usize + F2_CS_LONG_GT127_IR3.len()]
         .copy_from_slice(F2_CS_LONG_GT127_IR3);
+    img[OFF_F2_V8_VS_HALF4_IO as usize
+        ..OFF_F2_V8_VS_HALF4_IO as usize + F2_V8_VS_HALF4_IO_IR3.len()]
+        .copy_from_slice(F2_V8_VS_HALF4_IO_IR3);
+    img[OFF_F2_V8_FS_HALF4_IO as usize
+        ..OFF_F2_V8_FS_HALF4_IO as usize + F2_V8_FS_HALF4_IO_IR3.len()]
+        .copy_from_slice(F2_V8_FS_HALF4_IO_IR3);
     img
 }
 
@@ -799,6 +813,7 @@ pub fn build_frame2_batch(
     let mut ps_ij0 = 0x0u32;
     let mut ps_sysvals = 2u32;
     let mut repl0 = 0u32;
+    let mut interp0 = 0u32;
     let mut uses_bindless_ubo_only = false;
 
     let (fs_off, fs_full_regs, fs_bstack, fs_flags, ps_out_regid, num_nonpos_var, varmask0, lx_flags, uses_bindless_prefetch) =
@@ -916,6 +931,31 @@ pub fn build_frame2_batch(
                     false,
                 )
             }
+            Frame2CaseKind::Half4VsIoColorV8 => {
+                // Stage B Run #9 (`air-to-nir-v8` `fc71e23`): Metal `half4` VS input + `half4`
+                // smooth varying + `flat half4` varying -> 32-bit VFD/VPC/flat.b with distinct
+                // full regs r0.x (pos), r1.x (smooth_col), r2.x (flat_col).
+                vs_off = OFF_F2_V8_VS_HALF4_IO;
+                vpc_stride = 12;
+                pos_loc = 8;
+                vs_out_count = 3;
+                sp_out_reg_count = 2;
+                vs_out_reg0 = 0x0f08_0f04u32;
+                vs_out_reg1 = 0x0000_0f00u32;
+                vs_vpc_dst0 = 0x0008_0400u32;
+                interp0 = 0x0000_5500u32; // loc 0..3 smooth, loc 4..7 FLAT
+                (
+                    OFF_F2_V8_FS_HALF4_IO,
+                    4u32,
+                    0u32,
+                    1u32 << 1, // THREAD128
+                    0x0Au32,   // r2.z
+                    8u32,
+                    0x00FFu32,
+                    linkage_flags::HAS_VARMASK,
+                    false,
+                )
+            }
             Frame2CaseKind::LongCsInstrlenGt127IndirectTail => unreachable!(),
         };
 
@@ -971,6 +1011,7 @@ pub fn build_frame2_batch(
     lx.vs_out_reg[1] = vs_out_reg1;
     lx.vs_vpc_dst[0] = vs_vpc_dst0;
     lx.varmask[0] = varmask0;
+    lx.vpc_interp_mode[0] = interp0;
     lx.vpc_ps_repl_mode[0] = repl0;
 
     if kind == Frame2CaseKind::PvtMemSpill {
@@ -1238,7 +1279,7 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
         }
     }
 
-    let cases: [(&str, Frame2CaseKind); 10] = [
+    let cases: [(&str, Frame2CaseKind); 11] = [
         (
             "f2_case1_vfd_dma_indexed_varying",
             Frame2CaseKind::VfdDmaIndexedVarying,
@@ -1275,6 +1316,10 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
         (
             "f2_case10_display_3048x2032_gmem_bottom_row",
             Frame2CaseKind::Display3kGmemBottomRow,
+        ),
+        (
+            "f2_case11_half4_vs_io_color",
+            Frame2CaseKind::Half4VsIoColorV8,
         ),
     ];
 
@@ -1539,6 +1584,12 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
                                     ("inside_center", 128, 128, BGRA_PVTMEM_OUT, 2),
                                     ("inside_br", 170, 170, BGRA_PVTMEM_OUT, 2),
                                 ],
+                                Frame2CaseKind::Half4VsIoColorV8 => vec![
+                                    ("outside_tl", 16, 16, BGRA_BLUE, 0),
+                                    ("inside_tl", 96, 96, BGRA_V8_HALF4_OUT, 1),
+                                    ("inside_center", 128, 128, BGRA_V8_HALF4_OUT, 1),
+                                    ("inside_br", 160, 160, BGRA_V8_HALF4_OUT, 1),
+                                ],
                                 Frame2CaseKind::QuartzCorePntcBaryV6 => {
                                     // Verify outside clear, TriangleList bary.f col.b == 64 & alpha == 255,
                                     // AND PointList [[point_coord]] gradient across 32x32 sprite [16..48, 16..48]!
@@ -1723,6 +1774,7 @@ mod tests {
             ("f2_case8", Frame2CaseKind::PvtMemSpill),
             ("f2_case9", Frame2CaseKind::LongCsInstrlenGt127IndirectTail),
             ("f2_case10", Frame2CaseKind::Display3kGmemBottomRow),
+            ("f2_case11", Frame2CaseKind::Half4VsIoColorV8),
         ];
 
         for (i, (name, kind)) in cases.into_iter().enumerate() {
@@ -1832,6 +1884,14 @@ mod tests {
                                 && text.contains("SP_PS_PVT_MEM_SIZE:")
                                 && text.contains("SP_PS_PVT_MEM_STACK_OFFSET:"),
                             "{name}: A-P0.2 missing SP_PS_PVT_MEM_* registers for 1024B spill"
+                        );
+                    }
+                    Frame2CaseKind::Half4VsIoColorV8 => {
+                        assert!(
+                            text.contains("VPC_VARYING_INTERP_MODE[0].MODE: 0x5500")
+                                && text.contains("SP_VS_OUTPUT[0].REG: { A_REGID = r1.x | A_COMPMASK = 0xf | B_REGID = r2.x | B_COMPMASK = 0xf }")
+                                && text.contains("SP_VS_OUTPUT[0x1].REG: { A_REGID = r0.x | A_COMPMASK = 0xf"),
+                            "{name}: v8 half4 VS IO + flat FS must emit non-colliding 32-bit r1.x/r2.x/r0.x outputs and FLAT interp mode (0x5500)"
                         );
                     }
                     Frame2CaseKind::VfdDmaIndexedVarying

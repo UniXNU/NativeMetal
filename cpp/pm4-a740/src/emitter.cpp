@@ -316,6 +316,8 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         uint32_t vs_dp_dwords = 0u;
         uint32_t rt_w = 0u;
         uint32_t rt_h = 0u;
+        bool has_depth_plane = false;
+        bool ds_is_s8_only = false;
     };
     PassInnerState cur_pass_state{};
     uint32_t active_sysmem_resolve_mask = 0u;
@@ -390,7 +392,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         const auto &c = commands[idx];
         switch (c.opcode) {
             case NM_CMD_NOP: return 2u;
-            case NM_CMD_BIND_RENDER_PIPELINE: return 392u;
+            case NM_CMD_BIND_RENDER_PIPELINE: return 400u;
             case NM_CMD_SET_VIEWPORT_SCISSOR: {
                 const uint32_t cnt = (c.payload_bytes >= sizeof(NmViewportScissorPayload))
                     ? (c.payload_bytes / static_cast<uint32_t>(sizeof(NmViewportScissorPayload)))
@@ -411,7 +413,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 16u;
             case NM_CMD_WAIT_FENCE:
             case NM_CMD_SIGNAL_FENCE:
-            case NM_CMD_BARRIER: return 12u;
+            case NM_CMD_BARRIER: return 16u;
             default: return 16u;
         }
     };
@@ -469,13 +471,21 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     ext2_ptr = &ext2;
                 }
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(392, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(400, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
                 rs = emit_render_pipeline_state(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
                 if (rs != NM_EMIT_OK) return rs;
+                // Mesa tu_cmd_buffer.cc:8306: standalone STENCIL8 (implemented as DEPTH6_32 + separate S8)
+                // forces A6XX_LATE_Z so early-Z never consults the dummy Z32 depth plane!
+                if (pstate.ds_is_s8_only) {
+                    rs = dst_writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_LATE_Z));
+                    if (rs != NM_EMIT_OK) return rs;
+                    rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_LATE_Z));
+                    if (rs != NM_EMIT_OK) return rs;
+                }
                 pstate.pipe_bound = true;
                 pstate.cull_mode = rp_pl.cull_mode;
                 pstate.front_cw = (rp_pl.front_facing_cw != 0u);
@@ -521,6 +531,13 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 }
                 NmDepthStencilPayload ds{};
                 std::memcpy(&ds, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(ds));
+                // Metal semantics + A740 S8-only DEPTH6_32 safety: when the pass has no depth plane
+                // (e.g. standalone STENCIL8 or color-only pass), force depth test/write disabled so
+                // RB never reads or writes the dummy Z32 plane.
+                if (!pstate.has_depth_plane) {
+                    ds.depth_test_enable = 0u;
+                    ds.depth_write_enable = 0u;
+                }
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(24, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
@@ -708,9 +725,9 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const bool flush = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
                 const bool inv = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(12, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                    rs = dst_writer.ensure_budget(16, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                     if (rs != NM_EMIT_OK) return rs;
-                    return dst_writer.emit_a740_barrier(flush, inv, flush);
+                    return dst_writer.emit_a740_barrier(flush, inv, flush || inv);
                 }
                 // Inside a GMEM tile replay: sync UCHE/WFI without flushing CCU to SYSMEM mid-tile.
                 return dst_writer.emit_a740_barrier(flush, inv, false);
@@ -882,6 +899,10 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         PassInnerState gmem_pstate{};
                         gmem_pstate.rt_w = rp.render_width;
                         gmem_pstate.rt_h = rp.render_height;
+                        gmem_pstate.ds_is_s8_only =
+                            rp.has_depth_stencil && (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8);
+                        gmem_pstate.has_depth_plane =
+                            rp.has_depth_stencil && !gmem_pstate.ds_is_s8_only;
                         for (uint32_t j = ci + 1u; j < end_ci; ++j) {
                             st = emit_render_pass_inner_cmd(body_scratch, j, true, gmem_pstate);
                             if (st != NM_EMIT_OK) return st;
@@ -1374,6 +1395,11 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     PassInnerState p2_pstate{};
                                     p2_pstate.rt_w = rp2.render_width;
                                     p2_pstate.rt_h = rp2.render_height;
+                                    p2_pstate.ds_is_s8_only =
+                                        cand_rp.has_depth_stencil &&
+                                        (cand_rp.depth_stencil.pixel_format == NM_FMT_STENCIL8);
+                                    p2_pstate.has_depth_plane =
+                                        cand_rp.has_depth_stencil && !p2_pstate.ds_is_s8_only;
                                     for (uint32_t j = next_ci + 1u; s_st == NM_EMIT_OK && j < end2; ++j) {
                                         s_st = emit_render_pass_inner_cmd(cand_seam_p2_w, j, true, p2_pstate);
                                     }
@@ -1440,11 +1466,23 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         }
 
                         bool fallback_sysmem = false;
+                        // Mid-pass explicit barriers (memoryBarrierWithScope: / textureBarrier /
+                        // framebuffer-fetch coherency) require CCU flush to DDR before TPL1 reads;
+                        // GMEM defers attachment writes until tile store, so fall back to SYSMEM!
+                        bool has_midpass_barrier = false;
+                        for (uint32_t j = ci + 1u; j < end_ci; ++j) {
+                            if (commands[j].opcode == NM_CMD_BARRIER) {
+                                has_midpass_barrier = true;
+                                break;
+                            }
+                        }
                         // Pass A P1 (Mesa tu_cmd_buffer.cc:3733-3744): multi-tile GMEM replays the
                         // draw body once per tile, which would duplicate VS/FS UAV writes/atomics or
                         // intra-pass syncs. Cleanly fall back to Sysmem (or fail honestly if Sysmem
                         // cannot execute e.g. MSAA clear).
-                        if (plan.total_tiles > 1u && pass_body_unsafe_for_multitile_gmem(ci, end_ci)) {
+                        if (has_midpass_barrier && can_fallback_to_sysmem(rp)) {
+                            fallback_sysmem = true;
+                        } else if (plan.total_tiles > 1u && pass_body_unsafe_for_multitile_gmem(ci, end_ci)) {
                             if (can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
                             } else {
@@ -1594,6 +1632,10 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     active_sysmem_h = rp.render_height;
                     cur_pass_state.rt_w = rp.render_width;
                     cur_pass_state.rt_h = rp.render_height;
+                    cur_pass_state.ds_is_s8_only =
+                        rp.has_depth_stencil && (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8);
+                    cur_pass_state.has_depth_plane =
+                        rp.has_depth_stencil && !cur_pass_state.ds_is_s8_only;
                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
                     for (uint32_t i = 0; i < rp.color_count; ++i) {
                         if ((resolve_mask & (1u << i)) != 0u &&
@@ -2987,9 +3029,9 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
             case NM_CMD_BARRIER: {
                 const bool flush = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
-                st = writer.ensure_budget(12, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                st = writer.ensure_budget(16, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                 if (st != NM_EMIT_OK) return st;
-                st = writer.emit_a740_barrier(flush, inv, flush);
+                st = writer.emit_a740_barrier(flush, inv, flush || inv);
                 if (st != NM_EMIT_OK) return st;
                 break;
             }
@@ -3030,7 +3072,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 if (event_va != 0ULL && (event_va & 7ULL) != 0ULL) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
-                st = writer.ensure_budget(20, n_bos + (event_va ? 1u : 0u), n_relocs, NM_IB_SEG_HAS_POST_BARRIER);
+                st = writer.ensure_budget(24, n_bos + (event_va ? 1u : 0u), n_relocs, NM_IB_SEG_HAS_POST_BARRIER);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
@@ -3068,7 +3110,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 if (event_va != 0ULL && gpu_poll && event_val > UINT32_MAX) {
                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                 }
-                st = writer.ensure_budget(24, n_bos + (event_va ? 1u : 0u), n_relocs, NM_IB_SEG_HAS_POST_BARRIER);
+                st = writer.ensure_budget(28, n_bos + (event_va ? 1u : 0u), n_relocs, NM_IB_SEG_HAS_POST_BARRIER);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;

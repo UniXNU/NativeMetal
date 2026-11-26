@@ -3296,5 +3296,43 @@ mod tests {
             let f = dplan.freeze_to_batch(&reg, &mut cache, 2).unwrap();
             assert!(validate_command_batch(&f.batch_bytes, as_gen).is_ok());
         }
+
+        // Stage B Run #9: mid-pass explicit_barrier inside a GMEM pass forces SYSMEM downgrade
+        // so CCU flushes to DDR before TPL1 reads (memoryBarrierWithScope: / textureBarrier / FB-fetch).
+        let mut bar_plan = CommandPlan::new(
+            9803,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::ALLOW_GMEM_BINNING,
+        );
+        bar_plan
+            .begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: rt,
+                        resolve_texture: None,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 256,
+                    render_height: 256,
+                    sample_count: 1,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                false,
+            )
+            .unwrap();
+        bar_plan.explicit_barrier(true, true);
+        bar_plan.end_render_pass().unwrap();
+        let frozen_bar = bar_plan.freeze_to_batch(&reg, &mut cache, 3).unwrap();
+        assert!(validate_command_batch(&frozen_bar.batch_bytes, as_gen).is_ok());
+        assert_eq!(
+            frozen_bar.telemetry.gmem_pass_count, 0,
+            "mid-pass explicit_barrier must downgrade GMEM pass to SYSMEM"
+        );
     }
 }

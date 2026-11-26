@@ -6068,11 +6068,18 @@ void test_stage_b_run8_stencil8_d32s8_and_backface_stencil() {
             A6XX_RB_RESOLVE_OPERATION(.type = BLIT_EVENT_LOAD, .sample_0 = true, .depth = true, .buffer_id = 0x9u).value);
         const uint32_t exp_st_store = static_cast<uint32_t>(
             A6XX_RB_RESOLVE_OPERATION(.type = BLIT_EVENT_STORE, .sample_0 = true, .depth = true, .buffer_id = 0x9u).value);
-        bool saw_depth_none = false;
+        bool saw_depth_d32_t63 = false;
+        bool saw_gras_depth_d32 = false;
+        bool saw_late_z = false;
         bool saw_st_info = false;
         bool saw_st_base_lo = false;
         bool saw_st_load = false;
         bool saw_st_store = false;
+        const uint32_t exp_d32_t63 = static_cast<uint32_t>(
+            RB_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_32, .tilemode = TILE6_3, .losslesscompen = false).value);
+        const auto exp_gras_d32_pair = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_32);
+        const uint32_t exp_rb_late_z = static_cast<uint32_t>(
+            A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_LATE_Z).value);
         for (uint32_t i = 0; i < res.word_count;) {
             const uint32_t hdr = res.words[i];
             const uint32_t type = hdr >> 28u;
@@ -6082,7 +6089,9 @@ void test_stage_b_run8_stencil8_d32s8_and_backface_stencil() {
                 for (uint32_t k = 0; k < cnt; ++k) {
                     const uint32_t r = reg + k;
                     const uint32_t v = res.words[i + 1u + k];
-                    if (r == REG_A7XX_RB_DEPTH_BUFFER_INFO && (v & 0x7u) == static_cast<uint32_t>(DEPTH6_NONE)) saw_depth_none = true;
+                    if (r == REG_A7XX_RB_DEPTH_BUFFER_INFO && v == exp_d32_t63) saw_depth_d32_t63 = true;
+                    if (r == exp_gras_d32_pair.reg && v == static_cast<uint32_t>(exp_gras_d32_pair.value)) saw_gras_depth_d32 = true;
+                    if (r == REG_A6XX_RB_DEPTH_PLANE_CNTL && v == exp_rb_late_z) saw_late_z = true;
                     if (r == REG_A7XX_RB_STENCIL_BUFFER_INFO && (v & 1u) != 0u) saw_st_info = true;
                     if (r == REG_A6XX_RB_STENCIL_BUFFER_BASE && v == static_cast<uint32_t>(ress[1].gpu_addr.va)) saw_st_base_lo = true;
                     if (r == REG_A6XX_RB_RESOLVE_OPERATION && v == exp_st_load) saw_st_load = true;
@@ -6091,10 +6100,12 @@ void test_stage_b_run8_stencil8_d32s8_and_backface_stencil() {
             }
             i += 1u + cnt;
         }
-        assert(saw_depth_none && saw_st_info && saw_st_base_lo && saw_st_load && saw_st_store);
+        assert(saw_depth_d32_t63 && saw_gras_depth_d32 && saw_late_z &&
+               saw_st_info && saw_st_base_lo && saw_st_load && saw_st_store);
         nm_pm4_a740_result_free(&res);
 
-        // Standalone STENCIL8 in SYSMEM with CLEAR + STORE emits A2D FMT6_8_UINT solid clear + RB_STENCIL_BUFFER_*!
+        // Standalone STENCIL8 in SYSMEM with CLEAR + STORE emits A2D FMT6_8_UINT solid clear +
+        // Mesa Turnip DEPTH6_32/TILE6_3 + A6XX_LATE_Z + RB_STENCIL_BUFFER_*!
         NmRenderPassBeginPayload rp_sys = rp;
         rp_sys.render_mode = NM_RENDER_MODE_SYSMEM;
         rp_sys.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
@@ -6107,6 +6118,8 @@ void test_stage_b_run8_stencil8_d32s8_and_backface_stencil() {
         assert(nm_pm4_a740_emit_batch(b_sys.data(), b_sys.size(), as_gen, &cfg, &res_sys) == NM_EMIT_OK);
         bool saw_a2d_st_val = false;
         bool saw_sys_st_info = false;
+        bool saw_sys_d32_t63 = false;
+        bool saw_sys_late_z = false;
         for (uint32_t i = 0; i < res_sys.word_count;) {
             const uint32_t hdr = res_sys.words[i];
             const uint32_t type = hdr >> 28u;
@@ -6118,11 +6131,13 @@ void test_stage_b_run8_stencil8_d32s8_and_backface_stencil() {
                     const uint32_t v = res_sys.words[i + 1u + k];
                     if (r == REG_A6XX_RB_A2D_CLEAR_COLOR_DW0 && v == 0x3Cu) saw_a2d_st_val = true;
                     if (r == REG_A7XX_RB_STENCIL_BUFFER_INFO && (v & 1u) != 0u) saw_sys_st_info = true;
+                    if (r == REG_A7XX_RB_DEPTH_BUFFER_INFO && v == exp_d32_t63) saw_sys_d32_t63 = true;
+                    if (r == REG_A6XX_RB_DEPTH_PLANE_CNTL && v == exp_rb_late_z) saw_sys_late_z = true;
                 }
             }
             i += 1u + cnt;
         }
-        assert(saw_a2d_st_val && saw_sys_st_info);
+        assert(saw_a2d_st_val && saw_sys_st_info && saw_sys_d32_t63 && saw_sys_late_z);
         nm_pm4_a740_result_free(&res_sys);
     }
 
@@ -6198,7 +6213,11 @@ void test_stage_b_run8_stencil8_d32s8_and_backface_stencil() {
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
         bool saw_depth_base = false;
         bool saw_stencil_base = false;
+        bool saw_stencil_apitch = false;
         const uint32_t exp_st_lo = static_cast<uint32_t>((d32s8_va + st_off) & 0xFFFFFFFFULL);
+        // ubwc_a740.cpp interleaves multi-slice D32S8 as [D0 S0][D1 S1], so slice stride is d32s8_tiled.layer_size!
+        const uint32_t exp_st_apitch = static_cast<uint32_t>(
+            A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH(.rb_stencil_buffer_array_pitch = d32s8_tiled.layer_size).value);
         for (uint32_t i = 0; i < res.word_count;) {
             const uint32_t hdr = res.words[i];
             const uint32_t type = hdr >> 28u;
@@ -6210,14 +6229,15 @@ void test_stage_b_run8_stencil8_d32s8_and_backface_stencil() {
                     const uint32_t v = res.words[i + 1u + k];
                     if (r == REG_A6XX_RB_DEPTH_BUFFER_BASE && v == static_cast<uint32_t>(d32s8_va)) saw_depth_base = true;
                     if (r == REG_A6XX_RB_STENCIL_BUFFER_BASE && v == exp_st_lo) saw_stencil_base = true;
+                    if (r == REG_A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH && v == exp_st_apitch) saw_stencil_apitch = true;
                 }
             }
             i += 1u + cnt;
         }
-        assert(saw_depth_base && saw_stencil_base);
+        assert(saw_depth_base && saw_stencil_base && saw_stencil_apitch);
         nm_pm4_a740_result_free(&res);
 
-        // SYSMEM persistent D32S8 CLEAR+STORE succeeds cleanly as well.
+        // SYSMEM persistent D32S8 CLEAR+STORE succeeds cleanly & uses stencil plane layer_size!
         NmRenderPassBeginPayload rp_sys = rp;
         rp_sys.render_mode = NM_RENDER_MODE_SYSMEM;
         rp_sys.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
@@ -6229,7 +6249,142 @@ void test_stage_b_run8_stencil8_d32s8_and_backface_stencil() {
         auto b_sys = build_batch(as_gen, {bp, ep}, ress, {}, {}, pl_sys);
         NmPm4SegmentedResult res_sys{};
         assert(nm_pm4_a740_emit_batch(b_sys.data(), b_sys.size(), as_gen, &cfg, &res_sys) == NM_EMIT_OK);
+        bool saw_sys_st_apitch = false;
+        for (uint32_t i = 0; i < res_sys.word_count;) {
+            const uint32_t hdr = res_sys.words[i];
+            const uint32_t type = hdr >> 28u;
+            const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+            if (type == 4u) {
+                const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    if ((reg + k) == REG_A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH &&
+                        res_sys.words[i + 1u + k] == exp_st_apitch) {
+                        saw_sys_st_apitch = true;
+                    }
+                }
+            }
+            i += 1u + cnt;
+        }
+        assert(saw_sys_st_apitch);
         nm_pm4_a740_result_free(&res_sys);
+    }
+
+    // 2b. Stage B Run #9: single-layer linear 2D buffer-backed glyph/mask texture with non-4K
+    // array_pitch_bytes (e.g. R8Unorm 256x15 stride=256 -> 3840) packs validly (never all-zero!),
+    // while multi-layer 2DArray non-4K array_pitch_bytes still strictly rejects!
+    {
+        NmA740TextureDescParams p{};
+        p.gpu_va = 0x0000000100100000ULL;
+        p.width = 256;
+        p.height = 15;
+        p.depth_or_layers = 1;
+        p.stride_bytes = 256;
+        p.array_pitch_bytes = 256 * 15; // 3840 (non-4K!)
+        p.mip_levels = 1;
+        p.sample_count = 1;
+        p.pixel_format = NM_FMT_R8_UNORM;
+        p.layout = NM_LAYOUT_LINEAR;
+        p.tex_type = NM_A740_TEX_2D;
+        uint32_t dwords[16]{};
+        assert(nm_a740_pack_texture_descriptor(&p, dwords) == NM_EMIT_OK);
+        assert((dwords[4] != 0u || dwords[5] != 0u) && "single-layer 2D glyph descriptor must not be zero");
+
+        NmA740TextureDescParams p_arr = p;
+        p_arr.depth_or_layers = 2;
+        assert(nm_a740_pack_texture_descriptor(&p_arr, dwords) == NM_EMIT_ERR_INVALID_ALIGNMENT);
+
+        // Narrow TILE6_3 STENCIL8 texture sets TILE_ALL (Mesa fd6_layout.c:163).
+        NmA740Tiled63Layout s8_narrow{};
+        assert(nm_a740_compute_tiled63_layout(32, 32, NM_FMT_STENCIL8, 1, 1, &s8_narrow) == NM_EMIT_OK);
+        NmA740TextureDescParams p_s8{};
+        p_s8.gpu_va = 0x0000000100200000ULL;
+        p_s8.width = 32;
+        p_s8.height = 32;
+        p_s8.depth_or_layers = 1;
+        p_s8.stride_bytes = s8_narrow.pixel_pitch;
+        p_s8.array_pitch_bytes = s8_narrow.layer_size;
+        p_s8.mip_levels = 1;
+        p_s8.sample_count = 1;
+        p_s8.pixel_format = NM_FMT_STENCIL8;
+        p_s8.layout = NM_LAYOUT_TILED_6_3;
+        p_s8.tex_type = NM_A740_TEX_2D;
+        assert(nm_a740_pack_texture_descriptor(&p_s8, dwords) == NM_EMIT_OK);
+        assert((dwords[3] & A6XX_TEX_MEMOBJ_3_TILE_ALL) != 0u);
+    }
+
+    // 2c. Stage B Run #9: mid-pass NM_CMD_BARRIER inside GMEM render pass automatically downgrades
+    // to SYSMEM and emits CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + CACHE_FLUSH7 + CACHE_INVALIDATE7!
+    {
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(820, NM_RES_TEXTURE_2D, 0x0000000182000000ULL, 256ULL * 4ULL * 256ULL, as_gen,
+                     NM_FMT_BGRA8_UNORM, 256, 256, 1024, NM_LAYOUT_LINEAR),
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = 256;
+        rp.render_height = 256;
+        rp.color_count = 1;
+        rp.sample_count = 1;
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.colors[0].va = ress[0].gpu_addr.va;
+        rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+        rp.colors[0].width = 256;
+        rp.colors[0].height = 256;
+        rp.colors[0].stride_bytes = 1024;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        std::vector<uint8_t> pl(sizeof(rp));
+        std::memcpy(pl.data(), &rp, sizeof(rp));
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1;
+        bp.resource_start = 0;
+        bp.resource_count = 1;
+        bp.payload_bytes = static_cast<uint32_t>(pl.size());
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        NmCommandRecord bar{};
+        bar.opcode = NM_CMD_BARRIER;
+        bar.flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+        bar.pass_id = 1;
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1;
+        ep.inline_args[0] = 1;
+        auto b = build_batch(as_gen, {bp, bar, ep}, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        NmPm4EmitConfig cfg{16384, 256, 1024, 128};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+        bool saw_gmem_tile = false;
+        bool saw_direct = false;
+        uint32_t ccu_clean_after_direct = 0u;
+        uint32_t ccu_inv_after_direct = 0u;
+        for (uint32_t i = 0; i < res.word_count;) {
+            const uint32_t hdr = res.words[i];
+            const uint32_t type = hdr >> 28u;
+            const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+            if (type == 7u && cnt >= 1u) {
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                if (op == CP_SET_MARKER) {
+                    const uint32_t mk = res.words[i + 1u] & 0xFu;
+                    if (mk == static_cast<uint32_t>(RM6_BIN_RENDER_START)) saw_gmem_tile = true;
+                    if (mk == static_cast<uint32_t>(RM6_DIRECT_RENDER)) saw_direct = true;
+                } else if (op == CP_EVENT_WRITE7 && saw_direct) {
+                    const uint32_t ev = res.words[i + 1u] & 0xFFu;
+                    if (ev == static_cast<uint32_t>(CCU_CLEAN_COLOR)) ccu_clean_after_direct += 1u;
+                    if (ev == static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) ccu_inv_after_direct += 1u;
+                }
+            }
+            i += 1u + cnt;
+        }
+        // After RM6_DIRECT_RENDER: END_PASS emits CCU_CLEAN_COLOR only (no CCU_INVALIDATE_COLOR),
+        // so ccu_clean_after_direct >= 2 && ccu_inv_after_direct >= 1 uniquely proves the mid-pass
+        // NM_CMD_BARRIER itself emitted both CCU_CLEAN_COLOR and CCU_INVALIDATE_COLOR!
+        assert(!saw_gmem_tile && saw_direct && ccu_clean_after_direct >= 2u && ccu_inv_after_direct >= 1u);
+        nm_pm4_a740_result_free(&res);
     }
 
     // 3. #385.2: backFaceStencil == nil (front valid, back invalid, back_write_mask=0) emits
