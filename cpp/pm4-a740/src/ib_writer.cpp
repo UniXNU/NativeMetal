@@ -63,20 +63,23 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
     segment_open_ = true;
     hw_3d_init_emitted_ = false;
 
-    // Adreno 740 Gen7 BR/BV dual-pipe contract (Mesa fd6_emit.cc:1100-1110, tu_cmd_buffer.cc:461-475,
-    // UniXNU NativeAdrenoRing.cpp:32): both Linux drm/msm and UniXNU enter every user IB1 in
-    // CP_SET_THREAD_BOTH. Immediately switch to CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE so BV
-    // skips all BR-only 3D/A2D/Compute packets cleanly and never stalls mid-IB1 (#304/#305/#306).
+    // Adreno 740 Gen7 BR/BV dual-pipe contract (Mesa tu_cmd_buffer.cc:2466-2536, golden
+    // 01_desktop_idle__pid169__sub1.txt:6-7,261-262): enter IB1 in CP_SET_THREAD_BOTH, run
+    // shared CCU/LRZ/UCHE invalidations + static non-context/context register init on BOTH
+    // threads (so compute-first, blit-first, and continuation IB1s never inherit stale
+    // TPL1_DBG_ECO_CNTL*/RB_CCU_CNTL), then switch to CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE.
     if (limits_.emit_ib1_preamble) {
         const uint32_t mode0 = 0u;
         NmEmitStatus st = emit_pkt7(CP_SET_MODE, &mode0, 1);
         if (st != NM_EMIT_OK) {
             return st;
         }
-        const uint32_t br_only =
-            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
-            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
-        st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
+        const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
+        st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
+        if (st != NM_EMIT_OK) {
+            return st;
+        }
+        st = ensure_a740_3d_static_init();
         if (st != NM_EMIT_OK) {
             return st;
         }
@@ -98,6 +101,27 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
             st = emit_compute_pipeline_state(compute_state_);
             if (st != NM_EMIT_OK) {
                 return st;
+            }
+            bool restored_any_bl = false;
+            for (uint32_t s = 0; s < 8u; ++s) {
+                if (compute_state_.bindless_va[s] != 0ULL) {
+                    if (compute_state_.bindless_tokens[s].id != 0ULL) {
+                        st = add_bo_ref(compute_state_.bindless_tokens[s]);
+                        if (st != NM_EMIT_OK) return st;
+                    }
+                    const auto bl_desc = __SP_CS_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+                        s, {
+                               .desc_size = BINDLESS_DESCRIPTOR_64B,
+                               .qword = compute_state_.bindless_va[s],
+                           });
+                    st = emit_reg64(bl_desc, 0);
+                    if (st != NM_EMIT_OK) return st;
+                    restored_any_bl = true;
+                }
+            }
+            if (restored_any_bl) {
+                st = emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu));
+                if (st != NM_EMIT_OK) return st;
             }
         }
     }
@@ -229,7 +253,24 @@ void IbWriter::add_fence(const NmFenceDependency &fence) {
 }
 
 void IbWriter::set_compute_state(const PersistentComputeState &state) {
+    uint64_t saved_va[8]{};
+    NmResourceToken saved_tok[8]{};
+    std::memcpy(saved_va, compute_state_.bindless_va, sizeof(saved_va));
+    std::memcpy(saved_tok, compute_state_.bindless_tokens, sizeof(saved_tok));
     compute_state_ = state;
+    for (uint32_t s = 0; s < 8u; ++s) {
+        if (compute_state_.bindless_va[s] == 0ULL && saved_va[s] != 0ULL) {
+            compute_state_.bindless_va[s] = saved_va[s];
+            compute_state_.bindless_tokens[s] = saved_tok[s];
+        }
+    }
+}
+
+void IbWriter::set_compute_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token) {
+    if (slot < 8u) {
+        compute_state_.bindless_va[slot] = va;
+        compute_state_.bindless_tokens[slot] = token;
+    }
 }
 
 NmEmitStatus IbWriter::emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
@@ -578,6 +619,14 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     st = emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override_on, 1);
     if (st != NM_EMIT_OK) return st;
 
+    // After shared BOTH-thread static init completes, switch to BR-only with concurrent binning
+    // disabled (Mesa tu_cmd_buffer.cc:2536, golden 01_desktop_idle__pid169__sub1.txt:261-262).
+    const uint32_t br_only =
+        CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+        CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+    st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
+    if (st != NM_EMIT_OK) return st;
+
     hw_3d_init_emitted_ = true;
     return NM_EMIT_OK;
 }
@@ -590,6 +639,18 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
         state.half_regs > 63u || state.branchstack > 63u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (state.pvtmem_size_per_item != 0u || state.pvtmem_total_size != 0u || state.pvtmem_va != 0ULL) {
+        if (state.pvtmem_va == 0ULL || state.pvtmem_size_per_item == 0u ||
+            state.pvtmem_total_size == 0u ||
+            (state.pvtmem_size_per_item & 0x1FFu) != 0u ||
+            (state.pvtmem_total_size & 0xFFFu) != 0u ||
+            (state.pvtmem_stack_offset & 0x7FFu) != 0u ||
+            (state.pvtmem_size_per_item >> 9u) > 0xFFu ||
+            (state.pvtmem_total_size >> 12u) > 0x3FFFFu ||
+            (state.pvtmem_stack_offset >> 11u) > 0x7FFFFu) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
     }
     const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
     enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
@@ -692,6 +753,13 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
             ? WORKITEMRASTORDER_TILED
             : WORKITEMRASTORDER_LINEAR,
     );
+    // Mesa tu_shader.cc:2225 & golden 07_api_boundary__pid2909__sub5.txt:2997 (A-P0.4):
+    // always emit SP_PS_WAVE_CNTL = THREAD64 alongside compute pipeline state.
+    const auto ps_wave_cs = SP_PS_WAVE_CNTL(
+        A7XX,
+        .threadsize = THREAD64,
+        .varyings = false,
+    );
 
     std::vector<std::pair<uint32_t, uint32_t>> bunch = {
         {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
@@ -714,7 +782,9 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         {cs_wie_0.reg, static_cast<uint32_t>(cs_wie_0.value)},
         {cs_wie_1.reg, static_cast<uint32_t>(cs_wie_1.value)},
     };
-    return emit_context_reg_bunch(bunch);
+    NmEmitStatus st = emit_context_reg_bunch(bunch);
+    if (st != NM_EMIT_OK) return st;
+    return emit_reg32(ps_wave_cs);
 }
 
 NmEmitStatus IbWriter::finish(SegmentedBatch &out) {

@@ -339,12 +339,48 @@ const _: () = {
     assert!(size_of::<NgpTransfer>() == 16);
 };
 
+/// Marker trait for verified zero-padding `#[repr(C)]` NativeAdrenoABI wire types (`C2-P2`).
+///
+/// # Safety
+/// Implementors MUST be `#[repr(C)]` POD structs with zero uninitialized padding bytes and all
+/// bit patterns valid.
+pub unsafe trait AbiWirePod: Copy {}
+
+unsafe impl AbiWirePod for NativeAdrenoAbiParams {}
+unsafe impl AbiWirePod for NativeAdrenoAbiDeviceInfo {}
+unsafe impl AbiWirePod for NativeAdrenoAbiQueue {}
+unsafe impl AbiWirePod for NativeAdrenoAbiQueueReply {}
+unsafe impl AbiWirePod for NativeAdrenoAbiBoAlloc {}
+unsafe impl AbiWirePod for NativeAdrenoAbiBoAllocReply {}
+unsafe impl AbiWirePod for NativeAdrenoAbiBoImport {}
+unsafe impl AbiWirePod for NativeAdrenoAbiBoMap {}
+unsafe impl AbiWirePod for NativeAdrenoAbiBoMapReply {}
+unsafe impl AbiWirePod for NativeAdrenoAbiBoCpuMap {}
+unsafe impl AbiWirePod for NativeAdrenoAbiBoCpuMapReply {}
+unsafe impl AbiWirePod for NativeAdrenoAbiBoCpuUnmap {}
+unsafe impl AbiWirePod for NativeAdrenoAbiBoFree {}
+unsafe impl AbiWirePod for NativeAdrenoAbiSubmitBuffer {}
+unsafe impl AbiWirePod for NativeAdrenoAbiSubmit {}
+unsafe impl AbiWirePod for NativeAdrenoAbiSubmitReply {}
+unsafe impl AbiWirePod for NativeAdrenoAbiWaitFence {}
+unsafe impl AbiWirePod for NativeAdrenoAbiMetadata {}
+unsafe impl AbiWirePod for NativeAdrenoAbiTimestamp {}
+unsafe impl AbiWirePod for NativeAdrenoAbiStatus {}
+unsafe impl AbiWirePod for NativeAdrenoAbiPriority {}
+unsafe impl AbiWirePod for NativeAdrenoAbiNote {}
+unsafe impl AbiWirePod for NgpWait {}
+unsafe impl AbiWirePod for NgpSwap {}
+unsafe impl AbiWirePod for NgpComplete {}
+unsafe impl AbiWirePod for NgpMode {}
+unsafe impl AbiWirePod for NgpPresent {}
+unsafe impl AbiWirePod for NgpTransfer {}
+
 #[inline]
-pub fn as_bytes<T>(val: &T) -> &[u8] {
+pub fn as_bytes<T: AbiWirePod>(val: &T) -> &[u8] {
     unsafe { core::slice::from_raw_parts((val as *const T).cast::<u8>(), size_of::<T>()) }
 }
 
 #[inline]
-pub fn as_bytes_mut<T>(val: &mut T) -> &mut [u8] {
+pub fn as_bytes_mut<T: AbiWirePod>(val: &mut T) -> &mut [u8] {
     unsafe { core::slice::from_raw_parts_mut((val as *mut T).cast::<u8>(), size_of::<T>()) }
 }

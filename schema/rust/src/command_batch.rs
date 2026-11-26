@@ -253,6 +253,16 @@ pub mod linkage_flags {
     pub const PREFETCH_END_OF_QUAD: u32 = 1 << 8;
 }
 
+/// Flag bits for `NmRenderPipelineExt2Payload.ext2_flags` (PVT_MEM, clip/cull, VS driver params, MSAA alpha).
+pub mod ext2_flags {
+    pub const VS_PVT_PER_WAVE: u32 = 1 << 0;
+    pub const FS_PVT_PER_WAVE: u32 = 1 << 1;
+    pub const HAS_PSIZE: u32 = 1 << 2;
+    pub const ALPHA_TO_COVERAGE: u32 = 1 << 3;
+    pub const ALPHA_TO_ONE: u32 = 1 << 4;
+    pub const RASTER_DISCARD: u32 = 1 << 5;
+}
+
 pub mod ib_segment_flags {
     pub const REQUIRES_STATE_RESTORE: u32 = 1 << 0;
     pub const HAS_PRE_BARRIER: u32 = 1 << 1;
@@ -597,6 +607,46 @@ impl Default for NmRenderPipelineLinkageExtPayload {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NmRenderPipelineExt2Payload {
+    pub vs_pvtmem_va: u64,
+    pub fs_pvtmem_va: u64,
+    pub vs_pvtmem_size_per_item: u32,
+    pub vs_pvtmem_total_size: u32,
+    pub fs_pvtmem_size_per_item: u32,
+    pub fs_pvtmem_total_size: u32,
+    pub vs_driver_param_offset_vec4: u32,
+    pub vs_driver_param_dwords: u32,
+    pub clip_mask: u32,
+    pub clip_dist_03_loc: u32,
+    pub clip_dist_47_loc: u32,
+    pub ext2_flags: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+}
+
+impl Default for NmRenderPipelineExt2Payload {
+    fn default() -> Self {
+        Self {
+            vs_pvtmem_va: 0,
+            fs_pvtmem_va: 0,
+            vs_pvtmem_size_per_item: 0,
+            vs_pvtmem_total_size: 0,
+            fs_pvtmem_size_per_item: 0,
+            fs_pvtmem_total_size: 0,
+            vs_driver_param_offset_vec4: 0,
+            vs_driver_param_dwords: 0,
+            clip_mask: 0,
+            clip_dist_03_loc: 0xFF,
+            clip_dist_47_loc: 0xFF,
+            ext2_flags: 0,
+            reserved0: 0,
+            reserved1: 0,
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NmMipmapGenPayload {
     pub base_va: u64,
@@ -715,6 +765,11 @@ const _: () = {
     assert!(offset_of!(NmRenderPipelineLinkageExtPayload, vpc_interp_mode) == 184);
     assert!(offset_of!(NmRenderPipelineLinkageExtPayload, vpc_ps_repl_mode) == 216);
     assert!(offset_of!(NmRenderPipelineLinkageExtPayload, varmask) == 248);
+    assert!(size_of::<NmRenderPipelineExt2Payload>() == 64 && align_of::<NmRenderPipelineExt2Payload>() == 8);
+    assert!(offset_of!(NmRenderPipelineExt2Payload, vs_pvtmem_size_per_item) == 16);
+    assert!(offset_of!(NmRenderPipelineExt2Payload, vs_driver_param_offset_vec4) == 32);
+    assert!(offset_of!(NmRenderPipelineExt2Payload, clip_mask) == 40);
+    assert!(offset_of!(NmRenderPipelineExt2Payload, ext2_flags) == 52);
     assert!(size_of::<NmMipmapGenPayload>() == 48 && align_of::<NmMipmapGenPayload>() == 8);
     assert!(size_of::<NmBufferTextureCopyPayload>() == 64 && align_of::<NmBufferTextureCopyPayload>() == 8);
 };

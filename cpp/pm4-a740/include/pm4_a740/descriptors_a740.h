@@ -156,6 +156,13 @@ NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0
                                                uint32_t array_layers,
                                                NmA740LinearMipLayout *out_layout);
 
+/* Same as nm_a740_compute_linear_mip_layout, honoring an explicit 64B-aligned mip-0 pitch0_override
+ * when non-zero (must be >= align_up(width0 * cpp, 64)). */
+NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t height0,
+                                                  uint16_t pixel_format, uint32_t mip_levels,
+                                                  uint32_t array_layers, uint32_t pitch0_override,
+                                                  NmA740LinearMipLayout *out_layout);
+
 /* Pack a 64B A740 texture/image/YCbCr descriptor (identity swizzle, min_lod=0). */
 NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *params,
                                              uint32_t out_dwords[16]);

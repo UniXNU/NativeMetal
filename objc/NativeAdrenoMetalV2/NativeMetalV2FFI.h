@@ -21,6 +21,7 @@ enum {
     NM_V2_ERR_EMIT        = -4,
     NM_V2_ERR_UNSUPPORTED = -5,
     NM_V2_ERR_FAULT       = -6,
+    NM_V2_ERR_TIMEOUT     = -10,
     NM_V2_ERR_PANIC       = -99,
 };
 
@@ -163,6 +164,21 @@ int32_t nm_v2_batch_bind_compute_pipeline_ex(NmV2CommandBatch *batch, uint64_t s
                                              uint32_t threadsize_mode, uint32_t reflect_flags,
                                              uint32_t local_id_regid, uint32_t wgid_constid,
                                              uint32_t wgsize_constid, uint32_t wgoffset_constid);
+int32_t nm_v2_batch_bind_compute_pipeline_ex2(NmV2CommandBatch *batch, uint64_t shader_id,
+                                              uint32_t shader_gen, uint16_t shader_kind,
+                                              uint16_t shader_flags, uint64_t shader_offset,
+                                              uint32_t constlen_vec4s, uint32_t full_regs,
+                                              uint32_t half_regs, uint32_t branchstack,
+                                              uint32_t instrlen, uint32_t shared_size_bytes,
+                                              uint32_t threadsize_mode, uint32_t reflect_flags,
+                                              uint32_t local_id_regid, uint32_t wgid_constid,
+                                              uint32_t wgsize_constid, uint32_t wgoffset_constid,
+                                              uint64_t pvt_id, uint32_t pvt_gen,
+                                              uint16_t pvt_kind, uint16_t pvt_flags,
+                                              uint32_t pvtmem_size_per_item,
+                                              uint32_t pvtmem_total_size,
+                                              uint32_t pvtmem_stack_offset,
+                                              uint32_t pvtmem_per_wave);
 int32_t nm_v2_batch_set_compute_bindless(NmV2CommandBatch *batch, uint32_t slot,
                                          uint64_t pool_id, uint32_t pool_gen,
                                          uint16_t pool_kind, uint16_t pool_flags);
@@ -513,6 +529,66 @@ int32_t nm_v2_batch_bind_render_pipeline_full(NmV2CommandBatch *batch,
                                               const NmV2RenderPipelineDesc *desc,
                                               const NmV2RenderPipelineMrtExt *mrt_ext,
                                               const NmV2RenderPipelineLinkageExt *linkage_ext);
+
+/* Astra Pass A/C2/D additive extensions: VS/FS PVT_MEM, VS driver params, clip distances,
+ * alpha-to-coverage/one, rasterizer discard, fill mode, indirect CS scratch, array RT, barrier. */
+#define NM_V2_RP_EXT2_VS_PVT_PER_WAVE    (1u << 0)
+#define NM_V2_RP_EXT2_FS_PVT_PER_WAVE    (1u << 1)
+#define NM_V2_RP_EXT2_HAS_PSIZE          (1u << 2)
+#define NM_V2_RP_EXT2_ALPHA_TO_COVERAGE  (1u << 3)
+#define NM_V2_RP_EXT2_ALPHA_TO_ONE       (1u << 4)
+#define NM_V2_RP_EXT2_RASTER_DISCARD     (1u << 5)
+
+typedef struct NmV2RenderPipelineExt2 {
+    uint64_t vs_pvtmem_va;
+    uint64_t fs_pvtmem_va;
+    uint32_t vs_pvtmem_size_per_item;
+    uint32_t vs_pvtmem_total_size;
+    uint32_t fs_pvtmem_size_per_item;
+    uint32_t fs_pvtmem_total_size;
+    uint32_t vs_driver_param_offset_vec4;
+    uint32_t vs_driver_param_dwords;
+    uint32_t clip_mask;
+    uint32_t clip_dist_03_loc;
+    uint32_t clip_dist_47_loc;
+    uint32_t ext2_flags;
+    uint32_t reserved0;
+    uint32_t reserved1;
+} NmV2RenderPipelineExt2;
+
+int32_t nm_v2_batch_begin_render_pass_mrt_ex(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+                                             const NmV2RenderAttachmentDesc *resolves_8,
+                                             uint32_t resolve_mask,
+                                             uint32_t render_array_length);
+int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch,
+                                                   const NmV2RenderPipelineDesc *desc,
+                                                   const NmV2RenderPipelineMrtExt *mrt_ext,
+                                                   const NmV2RenderPipelineLinkageExt *linkage_ext,
+                                                   const NmV2RenderPipelineExt2 *ext2,
+                                                   uint64_t vs_pvt_id, uint32_t vs_pvt_gen,
+                                                   uint16_t vs_pvt_kind, uint16_t vs_pvt_flags,
+                                                   uint64_t fs_pvt_id, uint32_t fs_pvt_gen,
+                                                   uint16_t fs_pvt_kind, uint16_t fs_pvt_flags,
+                                                   uint32_t fill_mode);
+int32_t nm_v2_batch_dispatch_compute_indirect_ex(NmV2CommandBatch *batch,
+                                                 uint64_t ind_id, uint32_t ind_gen,
+                                                 uint16_t ind_kind, uint16_t ind_flags,
+                                                 uint64_t ind_offset,
+                                                 uint32_t lx, uint32_t ly, uint32_t lz,
+                                                 uint32_t num_wg_constid,
+                                                 const uint64_t *bound_token_ids,
+                                                 const uint32_t *bound_token_gens,
+                                                 const uint16_t *bound_token_kinds,
+                                                 const uint64_t *bound_offsets,
+                                                 const uint32_t *bound_slots,
+                                                 uint32_t bound_count,
+                                                 const uint8_t *push_consts,
+                                                 uint32_t push_const_bytes,
+                                                 uint64_t scratch_id, uint32_t scratch_gen,
+                                                 uint16_t scratch_kind, uint16_t scratch_flags,
+                                                 uint64_t scratch_offset);
+int32_t nm_v2_batch_barrier(NmV2CommandBatch *batch, uint32_t flush_cache,
+                            uint32_t invalidate_cache);
 
 /* Phase 3 Layer 8A: Depth Bias / Depth Clip Mode + Buffer <-> Texture Blit Copies. */
 int32_t nm_v2_batch_set_depth_bias(NmV2CommandBatch *batch, float depth_bias, float slope_scale,

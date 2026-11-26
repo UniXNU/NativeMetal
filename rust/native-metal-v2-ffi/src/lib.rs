@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use backend_xnu_adreno::XnuAdrenoBackend;
@@ -22,9 +23,9 @@ use metal_plan::{
 use native_metal_schema::{
     BackendKind, BlendFactor, BlendOp, CoherencyMode, CompareFunc, CullMode, ImageLayout,
     IndexType, LoadAction, NmFenceToken, NmFsPrefetchCmd, NmFsPrefetchPayload, NmGpuAddress,
-    NmIbSegmentDesc, NmRenderPipelineLinkageExtPayload, NmResourceDescriptor, NmResourceToken,
-    NmVisibilityContract, PixelFormat, PrimitiveType, RenderMode, ResourceKind, StoreAction,
-    VertexFormat, ADRENO740_CHIP_ID, ADRENO740_GMEM_BYTES,
+    NmIbSegmentDesc, NmRenderPipelineExt2Payload, NmRenderPipelineLinkageExtPayload,
+    NmResourceDescriptor, NmResourceToken, NmVisibilityContract, PixelFormat, PrimitiveType,
+    RenderMode, ResourceKind, StoreAction, VertexFormat, ADRENO740_CHIP_ID, ADRENO740_GMEM_BYTES,
 };
 
 const MAX_BINDLESS_REFS: u32 = 4096;
@@ -86,7 +87,11 @@ pub const NM_V2_ERR_PLAN: i32 = -3;
 pub const NM_V2_ERR_EMIT: i32 = -4;
 pub const NM_V2_ERR_UNSUPPORTED: i32 = -5;
 pub const NM_V2_ERR_FAULT: i32 = -6;
+pub const NM_V2_ERR_TIMEOUT: i32 = -10;
 pub const NM_V2_ERR_PANIC: i32 = -99;
+
+const K_IORETURN_TIMEOUT: i32 = -536_870_186;
+static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -174,6 +179,7 @@ struct DeviceTelemetry {
 const VIEW_TOKEN_TAG: u64 = 1u64 << 62;
 
 struct DeviceInner {
+    device_id: u64,
     backend: XnuAdrenoBackend<ActiveTransport>,
     registry: ResourceRegistry,
     lifecycle: BatchLifecycleManager,
@@ -202,6 +208,7 @@ pub struct NmV2Device {
 }
 
 pub struct NmV2CommandBatch {
+    owner_device_id: u64,
     plan: Mutex<CommandPlan>,
 }
 
@@ -257,6 +264,7 @@ pub extern "C" fn nm_v2_device_create(
         let registry = ResourceRegistry::new(backend.address_space_generation(), MemoryLimits::default());
         let dev = Box::new(NmV2Device {
             inner: Mutex::new(DeviceInner {
+                device_id: NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed),
                 backend,
                 registry,
                 lifecycle: BatchLifecycleManager::new(64),
@@ -1024,8 +1032,9 @@ pub extern "C" fn nm_v2_resource_destroy(
                 // Views never free the parent's kernel BO.
                 if is_view {
                     g.view_to_root.remove(&token_id);
-                } else {
-                    let _ = g.backend.free_bo(tok);
+                } else if g.backend.free_bo(tok).is_err() {
+                    // C2-P0.4: Propagate kernel BO_FREE failure instead of swallowing it.
+                    return NM_V2_ERR_BACKEND;
                 }
                 NM_V2_OK
             }
@@ -1130,6 +1139,7 @@ pub extern "C" fn nm_v2_batch_create(
         #[cfg(target_os = "macos")]
         plan.set_ib_limits(65536, 256, 1024);
         let batch = Box::new(NmV2CommandBatch {
+            owner_device_id: g.device_id,
             plan: Mutex::new(plan),
         });
         unsafe {
@@ -1301,16 +1311,23 @@ pub extern "C" fn nm_v2_batch_dispatch_compute(
         if batch.is_null() {
             return NM_V2_ERR_INVALID_ARG;
         }
+        // C2-P1: Reject non-zero counts paired with NULL pointers instead of silently dropping args.
+        if bound_count > 0
+            && (bound_token_ids.is_null()
+                || bound_token_gens.is_null()
+                || bound_token_kinds.is_null())
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if push_const_bytes > 0 && push_consts.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
         let mut ordered: Vec<(u32, NmResourceToken, u64)> = Vec::new();
-        if bound_count > 0
-            && !bound_token_ids.is_null()
-            && !bound_token_gens.is_null()
-            && !bound_token_kinds.is_null()
-        {
+        if bound_count > 0 {
             for i in 0..bound_count as usize {
                 let id = unsafe { *bound_token_ids.add(i) };
                 let generation = unsafe { *bound_token_gens.add(i) };
@@ -1335,7 +1352,7 @@ pub extern "C" fn nm_v2_batch_dispatch_compute(
             .iter()
             .map(|&(_, tok, _)| (tok, ACCESS_READ | ACCESS_WRITE))
             .collect();
-        let pc = if push_const_bytes > 0 && !push_consts.is_null() {
+        let pc = if push_const_bytes > 0 {
             unsafe { core::slice::from_raw_parts(push_consts, push_const_bytes as usize).to_vec() }
         } else {
             Vec::new()
@@ -1635,6 +1652,17 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt(
     resolves_8: *const NmV2RenderAttachmentDesc,
     resolve_mask: u32,
 ) -> i32 {
+    nm_v2_batch_begin_render_pass_mrt_ex(batch, desc, resolves_8, resolve_mask, 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_ex(
+    batch: *mut NmV2CommandBatch,
+    desc: *const NmV2RenderPassDesc,
+    resolves_8: *const NmV2RenderAttachmentDesc,
+    resolve_mask: u32,
+    render_array_length: u32,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || desc.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -1744,7 +1772,7 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.begin_render_pass_with_desc(rp, true) {
+        match p.begin_render_pass_with_desc_array_len(rp, true, render_array_length) {
             Ok(_) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
@@ -1997,6 +2025,7 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers(
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "C" fn nm_v2_batch_bind_compute_pipeline_ex(
     batch: *mut NmV2CommandBatch,
     shader_id: u64,
@@ -2017,26 +2046,108 @@ pub extern "C" fn nm_v2_batch_bind_compute_pipeline_ex(
     wgsize_constid: u32,
     wgoffset_constid: u32,
 ) -> i32 {
+    nm_v2_batch_bind_compute_pipeline_ex2(
+        batch,
+        shader_id,
+        shader_gen,
+        shader_kind,
+        shader_flags,
+        shader_offset,
+        constlen_vec4s,
+        full_regs,
+        half_regs,
+        branchstack,
+        instrlen,
+        shared_size_bytes,
+        threadsize_mode,
+        reflect_flags,
+        local_id_regid,
+        wgid_constid,
+        wgsize_constid,
+        wgoffset_constid,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_bind_compute_pipeline_ex2(
+    batch: *mut NmV2CommandBatch,
+    shader_id: u64,
+    shader_gen: u32,
+    shader_kind: u16,
+    shader_flags: u16,
+    shader_offset: u64,
+    constlen_vec4s: u32,
+    full_regs: u32,
+    half_regs: u32,
+    branchstack: u32,
+    instrlen: u32,
+    shared_size_bytes: u32,
+    threadsize_mode: u32,
+    reflect_flags: u32,
+    local_id_regid: u32,
+    wgid_constid: u32,
+    wgsize_constid: u32,
+    wgoffset_constid: u32,
+    pvt_id: u64,
+    pvt_gen: u32,
+    pvt_kind: u16,
+    pvt_flags: u16,
+    pvtmem_size_per_item: u32,
+    pvtmem_total_size: u32,
+    pvtmem_stack_offset: u32,
+    pvtmem_per_wave: u32,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || shader_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let has_pvt = pvt_id != 0 || pvtmem_size_per_item != 0 || pvtmem_total_size != 0;
+        if has_pvt && (pvt_id == 0 || pvtmem_size_per_item == 0 || pvtmem_total_size == 0) {
             return NM_V2_ERR_INVALID_ARG;
         }
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
+        let mut rflags = reflect_flags;
+        if pvtmem_per_wave != 0 {
+            rflags |= 1u32 << 7; // NM_CS_REFLECT_PVT_PER_WAVE
+        }
         let refl = ComputePipelineReflectionPayload {
             instrlen: instrlen.max(1),
             shared_size_bytes,
             threadsize_mode,
-            flags: reflect_flags,
+            flags: rflags,
             local_id_regid,
             wgid_constid,
             wgsize_constid,
             wgoffset_constid,
+            pvtmem_va: 0, // Populated from `pvtmem_bo` descriptor VA during batch freeze.
+            pvtmem_size_per_item,
+            pvtmem_hw_stack_size: 0,
+            pvtmem_total_size,
+            pvtmem_stack_offset: if has_pvt && pvtmem_stack_offset == 0 {
+                pvtmem_total_size
+            } else {
+                pvtmem_stack_offset
+            },
             ..ComputePipelineReflectionPayload::default()
         };
-        p.bind_compute_pipeline_with_reflection(
+        let pvt_bo = if pvt_id != 0 {
+            Some(token_from_raw(pvt_id, pvt_gen, pvt_kind, pvt_flags))
+        } else {
+            None
+        };
+        p.bind_compute_pipeline_with_reflection_pvtmem(
             token_from_raw(shader_id, shader_gen, shader_kind, shader_flags),
             shader_offset,
             constlen_vec4s,
@@ -2044,6 +2155,7 @@ pub extern "C" fn nm_v2_batch_bind_compute_pipeline_ex(
             half_regs,
             branchstack,
             Some(refl),
+            pvt_bo,
         );
         NM_V2_OK
     })
@@ -2843,8 +2955,73 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_indirect(
     push_consts: *const u8,
     push_const_bytes: u32,
 ) -> i32 {
+    nm_v2_batch_dispatch_compute_indirect_ex(
+        batch,
+        ind_id,
+        ind_gen,
+        ind_kind,
+        ind_flags,
+        ind_offset,
+        lx,
+        ly,
+        lz,
+        num_wg_constid,
+        bound_token_ids,
+        bound_token_gens,
+        bound_token_kinds,
+        bound_offsets,
+        bound_slots,
+        bound_count,
+        push_consts,
+        push_const_bytes,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_dispatch_compute_indirect_ex(
+    batch: *mut NmV2CommandBatch,
+    ind_id: u64,
+    ind_gen: u32,
+    ind_kind: u16,
+    ind_flags: u16,
+    ind_offset: u64,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+    num_wg_constid: u32,
+    bound_token_ids: *const u64,
+    bound_token_gens: *const u32,
+    bound_token_kinds: *const u16,
+    bound_offsets: *const u64,
+    bound_slots: *const u32,
+    bound_count: u32,
+    push_consts: *const u8,
+    push_const_bytes: u32,
+    scratch_id: u64,
+    scratch_gen: u32,
+    scratch_kind: u16,
+    scratch_flags: u16,
+    scratch_offset: u64,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || ind_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        // C2-P1: Reject non-zero counts paired with NULL pointers.
+        if bound_count > 0
+            && (bound_token_ids.is_null()
+                || bound_token_gens.is_null()
+                || bound_token_kinds.is_null())
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if push_const_bytes > 0 && push_consts.is_null() {
             return NM_V2_ERR_INVALID_ARG;
         }
         let b = unsafe { &*batch };
@@ -2852,11 +3029,7 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_indirect(
             return NM_V2_ERR_FAULT;
         };
         let mut ordered: Vec<(u32, NmResourceToken, u64)> = Vec::new();
-        if bound_count > 0
-            && !bound_token_ids.is_null()
-            && !bound_token_gens.is_null()
-            && !bound_token_kinds.is_null()
-        {
+        if bound_count > 0 {
             for i in 0..bound_count as usize {
                 let id = unsafe { *bound_token_ids.add(i) };
                 let generation = unsafe { *bound_token_gens.add(i) };
@@ -2881,12 +3054,20 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_indirect(
             .iter()
             .map(|&(_, tok, _)| (tok, ACCESS_READ | ACCESS_WRITE))
             .collect();
-        let pc = if push_const_bytes > 0 && !push_consts.is_null() {
+        let pc = if push_const_bytes > 0 {
             unsafe { core::slice::from_raw_parts(push_consts, push_const_bytes as usize).to_vec() }
         } else {
             Vec::new()
         };
-        match p.dispatch_compute_indirect(
+        let scratch = if scratch_id != 0 {
+            Some((
+                token_from_raw(scratch_id, scratch_gen, scratch_kind, scratch_flags),
+                scratch_offset,
+            ))
+        } else {
+            None
+        };
+        match p.dispatch_compute_indirect_with_scratch(
             token_from_raw(ind_id, ind_gen, ind_kind, ind_flags),
             ind_offset,
             [lx, ly, lz],
@@ -2894,6 +3075,7 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_indirect(
             None,
             bound,
             pc,
+            scratch,
         ) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
@@ -3098,6 +3280,70 @@ pub extern "C" fn nm_v2_batch_fence_sync(
     })
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NmV2RenderPipelineExt2 {
+    pub vs_pvtmem_va: u64,
+    pub fs_pvtmem_va: u64,
+    pub vs_pvtmem_size_per_item: u32,
+    pub vs_pvtmem_total_size: u32,
+    pub fs_pvtmem_size_per_item: u32,
+    pub fs_pvtmem_total_size: u32,
+    pub vs_driver_param_offset_vec4: u32,
+    pub vs_driver_param_dwords: u32,
+    pub clip_mask: u32,
+    pub clip_dist_03_loc: u32,
+    pub clip_dist_47_loc: u32,
+    pub ext2_flags: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+}
+
+const _: () = assert!(
+    core::mem::size_of::<NmV2RenderPipelineExt2>()
+        == core::mem::size_of::<NmRenderPipelineExt2Payload>()
+);
+
+impl NmV2RenderPipelineExt2 {
+    fn to_schema(self) -> NmRenderPipelineExt2Payload {
+        NmRenderPipelineExt2Payload {
+            vs_pvtmem_va: self.vs_pvtmem_va,
+            fs_pvtmem_va: self.fs_pvtmem_va,
+            vs_pvtmem_size_per_item: self.vs_pvtmem_size_per_item,
+            vs_pvtmem_total_size: self.vs_pvtmem_total_size,
+            fs_pvtmem_size_per_item: self.fs_pvtmem_size_per_item,
+            fs_pvtmem_total_size: self.fs_pvtmem_total_size,
+            vs_driver_param_offset_vec4: self.vs_driver_param_offset_vec4,
+            vs_driver_param_dwords: self.vs_driver_param_dwords,
+            clip_mask: self.clip_mask,
+            clip_dist_03_loc: self.clip_dist_03_loc,
+            clip_dist_47_loc: self.clip_dist_47_loc,
+            ext2_flags: self.ext2_flags,
+            reserved0: self.reserved0,
+            reserved1: self.reserved1,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_barrier(
+    batch: *mut NmV2CommandBatch,
+    flush_cache: u32,
+    invalidate_cache: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.explicit_barrier(flush_cache != 0, invalidate_cache != 0);
+        NM_V2_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_bind_render_pipeline_mrt(
     batch: *mut NmV2CommandBatch,
@@ -3113,6 +3359,42 @@ pub extern "C" fn nm_v2_batch_bind_render_pipeline_full(
     desc: *const NmV2RenderPipelineDesc,
     mrt_ext: *const NmV2RenderPipelineMrtExt,
     linkage_ext: *const NmV2RenderPipelineLinkageExt,
+) -> i32 {
+    nm_v2_batch_bind_render_pipeline_full_ext2(
+        batch,
+        desc,
+        mrt_ext,
+        linkage_ext,
+        core::ptr::null(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_bind_render_pipeline_full_ext2(
+    batch: *mut NmV2CommandBatch,
+    desc: *const NmV2RenderPipelineDesc,
+    mrt_ext: *const NmV2RenderPipelineMrtExt,
+    linkage_ext: *const NmV2RenderPipelineLinkageExt,
+    ext2: *const NmV2RenderPipelineExt2,
+    vs_pvt_id: u64,
+    vs_pvt_gen: u32,
+    vs_pvt_kind: u16,
+    vs_pvt_flags: u16,
+    fs_pvt_id: u64,
+    fs_pvt_gen: u32,
+    fs_pvt_kind: u16,
+    fs_pvt_flags: u16,
+    fill_mode: u32,
 ) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || desc.is_null() {
@@ -3204,11 +3486,24 @@ pub extern "C" fn nm_v2_batch_bind_render_pipeline_full(
         } else {
             None
         };
+        let ext2_opt = if !ext2.is_null() {
+            let e2 = unsafe { *ext2 };
+            Some(e2.to_schema())
+        } else {
+            None
+        };
+        let mut ext2_bos = Vec::new();
+        if vs_pvt_id != 0 {
+            ext2_bos.push(token_from_raw(vs_pvt_id, vs_pvt_gen, vs_pvt_kind, vs_pvt_flags));
+        }
+        if fs_pvt_id != 0 && (fs_pvt_id != vs_pvt_id || fs_pvt_gen != vs_pvt_gen) {
+            ext2_bos.push(token_from_raw(fs_pvt_id, fs_pvt_gen, fs_pvt_kind, fs_pvt_flags));
+        }
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.bind_render_pipeline_full(pso, ext, link) {
+        match p.bind_render_pipeline_full_ext2(pso, ext, link, ext2_opt, ext2_bos, fill_mode) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
@@ -3382,6 +3677,10 @@ pub extern "C" fn nm_v2_batch_commit(
         let Ok(mut g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
+        // C2-P0.5: Reject committing a batch against a different device than created it.
+        if b.owner_device_id != g.device_id {
+            return NM_V2_ERR_INVALID_ARG;
+        }
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
@@ -3389,17 +3688,18 @@ pub extern "C" fn nm_v2_batch_commit(
         let as_gen = g.backend.address_space_generation();
         let next_id = g.next_batch_id;
         g.next_batch_id += 1;
-        let taken_plan = core::mem::replace(
-            &mut *p,
-            CommandPlan::new(
-                next_id,
-                BackendKind::XnuAdreno,
-                0,
-                native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
-                    | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
-                    | native_metal_schema::batch_flags::ALLOW_UBWC,
-            ),
+        #[allow(unused_mut)]
+        let mut replacement = CommandPlan::new(
+            next_id,
+            BackendKind::XnuAdreno,
+            0,
+            native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
+                | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
+                | native_metal_schema::batch_flags::ALLOW_UBWC,
         );
+        #[cfg(target_os = "macos")]
+        replacement.set_ib_limits(65536, 256, 1024);
+        let taken_plan = core::mem::replace(&mut *p, replacement);
         let frozen = {
             let DeviceInner {
                 ref registry,
@@ -3589,15 +3889,19 @@ pub extern "C" fn nm_v2_wait_fence(
             };
             let (tunnel_handle, queue_id, as_gen) = wait_info;
             if let Some((connect, selector)) = tunnel_handle {
-                if backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
+                match backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
                     connect,
                     selector,
                     fence_value,
                     timeout_ns,
-                )
-                .is_err()
-                {
-                    return NM_V2_ERR_FAULT;
+                ) {
+                    Ok(()) => {}
+                    Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
+                        if status == K_IORETURN_TIMEOUT =>
+                    {
+                        return NM_V2_ERR_TIMEOUT;
+                    }
+                    Err(_) => return NM_V2_ERR_FAULT,
                 }
                 let Ok(mut g) = d.inner.lock() else {
                     return NM_V2_ERR_FAULT;
@@ -3631,7 +3935,8 @@ pub extern "C" fn nm_v2_wait_fence(
                 g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
                 return NM_V2_OK;
             }
-            // Mailbox fallback: poll in short 2ms slices releasing `d.inner` between slices.
+            // Mailbox fallback: poll in short <=2ms slices bounded by remaining deadline,
+            // releasing `d.inner` between slices and returning distinct `NM_V2_ERR_TIMEOUT`.
             let start = std::time::Instant::now();
             let deadline = std::time::Duration::from_nanos(timeout_ns);
             loop {
@@ -3644,7 +3949,8 @@ pub extern "C" fn nm_v2_wait_fence(
                     g.backend.address_space_generation(),
                     fence_value,
                 );
-                let slice_ns = timeout_ns.min(2_000_000);
+                let remaining = deadline.saturating_sub(start.elapsed());
+                let slice_ns = (remaining.as_nanos().min(2_000_000)) as u64;
                 match g.backend.wait(fence, slice_ns) {
                     Ok(_) => {
                         let _ = g.backend.retire(fence);
@@ -3668,11 +3974,14 @@ pub extern "C" fn nm_v2_wait_fence(
                         return NM_V2_OK;
                     }
                     Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
-                        if status == -536_870_186 && start.elapsed() < deadline =>
+                        if status == K_IORETURN_TIMEOUT =>
                     {
-                        // kIOReturnTimeout: drop lock and yield briefly so main thread proceeds.
+                        let rem = deadline.saturating_sub(start.elapsed());
+                        if rem.is_zero() {
+                            return NM_V2_ERR_TIMEOUT;
+                        }
                         drop(g);
-                        std::thread::sleep(std::time::Duration::from_micros(500));
+                        std::thread::sleep(rem.min(std::time::Duration::from_micros(500)));
                     }
                     Err(_) => return NM_V2_ERR_FAULT,
                 }
@@ -3690,8 +3999,14 @@ pub extern "C" fn nm_v2_wait_fence(
                 g.backend.address_space_generation(),
                 fence_value,
             );
-            if g.backend.wait(fence, timeout_ns).is_err() {
-                return NM_V2_ERR_FAULT;
+            match g.backend.wait(fence, timeout_ns) {
+                Ok(_) => {}
+                Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
+                    if status == K_IORETURN_TIMEOUT =>
+                {
+                    return NM_V2_ERR_TIMEOUT;
+                }
+                Err(_) => return NM_V2_ERR_FAULT,
             }
             let _ = g.backend.retire(fence);
             let retired_tokens = {
@@ -5451,5 +5766,119 @@ mod tests {
         assert_eq!(tex.stride_bytes, 1024);
         assert!(tex.size_bytes >= 256 * 1024);
         nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn audit_v6_pass_c2_ffi_regressions() {
+        // 1. C2-P0.5: Cross-device batch commit MUST fail with NM_V2_ERR_INVALID_ARG!
+        let mut dev_a: *mut NmV2Device = core::ptr::null_mut();
+        let mut dev_b: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev_a), NM_V2_OK);
+        assert_eq!(nm_v2_device_create(0, &mut dev_b), NM_V2_OK);
+        let mut batch_a: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev_a, &mut batch_a), NM_V2_OK);
+        assert!(!batch_a.is_null());
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev_b, batch_a, &mut fence), NM_V2_ERR_INVALID_ARG);
+
+        // 2. C2-P1: Non-zero bound_count or push_const_bytes with NULL pointers MUST fail cleanly!
+        assert_eq!(
+            nm_v2_batch_dispatch_compute_indirect_ex(
+                batch_a,
+                1, 1, ResourceKind::Buffer as u16, 0, 0,
+                8, 1, 1, 0xFC,
+                core::ptr::null(), core::ptr::null(), core::ptr::null(),
+                core::ptr::null(), core::ptr::null(), 1,
+                core::ptr::null(), 0,
+                0, 0, 0, 0, 0,
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            nm_v2_batch_dispatch_compute_indirect_ex(
+                batch_a,
+                1, 1, ResourceKind::Buffer as u16, 0, 0,
+                8, 1, 1, 0xFC,
+                core::ptr::null(), core::ptr::null(), core::ptr::null(),
+                core::ptr::null(), core::ptr::null(), 0,
+                core::ptr::null(), 16, // non-zero len with NULL ptr!
+                0, 0, 0, 0, 0,
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+
+        // 3. Additive ext2 + barrier + begin_render_pass FFI roundtrip on dev_a!
+        let mut rt = NmV2ResourceInfo::default();
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        let mut pvt = NmV2ResourceInfo::default();
+        assert_eq!(nm_v2_resource_alloc(dev_a, ResourceKind::Texture2D as u16, 256 * 256 * 4, 4096, PixelFormat::Bgra8Unorm as u16, 256, 256, 1024, 0, &mut rt), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev_a, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev_a, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev_a, ResourceKind::Buffer as u16, 12 * 1024 * 1024, 4096, 0, 12 * 1024 * 1024, 1, 12 * 1024 * 1024, 0, &mut pvt), NM_V2_OK);
+
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.render_width = 256;
+        rp.render_height = 256;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Sysmem as u32;
+        rp.colors[0] = NmV2RenderAttachmentDesc {
+            token_id: rt.token_id,
+            token_generation: rt.token_generation,
+            token_kind: rt.token_kind,
+            token_flags: rt.token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0; 4],
+        };
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_ex(batch_a, &rp, core::ptr::null(), 0, 1),
+            NM_V2_OK
+        );
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            color_write_mask: 0xF,
+            psize_loc: 255,
+            vs_out_count: 1,
+            ..NmV2RenderPipelineDesc::default()
+        };
+        let ext2 = NmV2RenderPipelineExt2 {
+            fs_pvtmem_va: pvt.gpu_va,
+            fs_pvtmem_size_per_item: 512,
+            fs_pvtmem_total_size: 2 * 1024 * 1024,
+            clip_dist_03_loc: 255,
+            clip_dist_47_loc: 255,
+            ..NmV2RenderPipelineExt2::default()
+        };
+        assert_eq!(
+            nm_v2_batch_bind_render_pipeline_full_ext2(
+                batch_a,
+                &pso,
+                core::ptr::null(),
+                core::ptr::null(),
+                &ext2,
+                0, 0, 0, 0,
+                pvt.token_id, pvt.token_generation, pvt.token_kind, pvt.token_flags,
+                0,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_barrier(batch_a, 1, 1), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch_a), NM_V2_OK);
+        assert_eq!(nm_v2_batch_commit(dev_a, batch_a, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev_a, fence, 1_000_000), NM_V2_OK);
+
+        nm_v2_batch_destroy(batch_a);
+        nm_v2_device_destroy(dev_b);
+        nm_v2_device_destroy(dev_a);
     }
 }

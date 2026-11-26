@@ -185,13 +185,13 @@ impl BindlessDescriptorPool {
 /// owned by an in-flight command batch until GPU completion retires it.
 #[derive(Debug, Default, Clone)]
 pub struct ResourceLeaseSet {
-    leases: BTreeMap<u64, (NmResourceToken, u32)>, // token.id -> (token, access_mask)
+    leases: BTreeMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
 }
 
 impl ResourceLeaseSet {
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
         self.leases
-            .entry(token.id)
+            .entry((token.id, token.generation))
             .and_modify(|(_, mask)| *mask |= access_mask)
             .or_insert((token, access_mask));
     }

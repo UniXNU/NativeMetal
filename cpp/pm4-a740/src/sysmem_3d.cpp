@@ -562,6 +562,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     const auto hw_samples = map_samples(samples, msaa_disable);
 
     NmA740Ubwc4Layout color_ubwc[8]{};
+    NmA740Tiled63Layout color_tiled[8]{};
     bool color_is_ubwc[8]{};
     NmA740Ubwc4Layout ds_ubwc{};
     NmA740Tiled63Layout ds_tiled{};
@@ -606,11 +607,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             }
             color_is_ubwc[i] = true;
         } else if (att.layout == NM_LAYOUT_TILED_6_3) {
-            NmA740Tiled63Layout color_tiled{};
             NmEmitStatus tst = nm_a740_validate_tiled63_surface(
                 att.va, att.size_bytes, 1u /* check_size */,
                 att.width, att.height, att.stride_bytes,
-                att.pixel_format, samples, 1u, &color_tiled);
+                att.pixel_format, samples, 1u, &color_tiled[i]);
             if (tst != NM_EMIT_OK) {
                 return tst;
             }
@@ -622,6 +622,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                 att.stride_bytes == 0 || (att.stride_bytes & 0x3Fu) != 0 ||
                 static_cast<uint64_t>(att.stride_bytes) < min_row) {
                 return NM_EMIT_ERR_INVALID_ALIGNMENT;
+            }
+            const uint64_t req_bytes =
+                static_cast<uint64_t>(att.height - 1u) * static_cast<uint64_t>(att.stride_bytes) + min_row;
+            if (att.size_bytes < req_bytes) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
             }
         }
         const bool wants_resolve =
@@ -646,14 +651,26 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                     res.width, res.height, res.stride_bytes,
                     res.pixel_format, 1u, 1u, 1u, &res_ubwc);
                 if (rst != NM_EMIT_OK) return rst;
-            } else if (res.layout == NM_LAYOUT_LINEAR ||
-                       res.layout == NM_LAYOUT_TILED_6_3) {
+            } else if (res.layout == NM_LAYOUT_TILED_6_3) {
+                NmA740Tiled63Layout res_tiled{};
+                NmEmitStatus rst = nm_a740_validate_tiled63_surface(
+                    res.va, res.size_bytes, 1u,
+                    res.width, res.height, res.stride_bytes,
+                    res.pixel_format, 1u, 1u, &res_tiled);
+                if (rst != NM_EMIT_OK) return rst;
+            } else if (res.layout == NM_LAYOUT_LINEAR) {
                 const uint64_t res_min_row = static_cast<uint64_t>(res.width) *
                                              static_cast<uint64_t>(sysmem_color_bpp(res.pixel_format));
                 if (res.va == 0 || (res.va & 0x3Fu) != 0 ||
                     res.stride_bytes == 0 || (res.stride_bytes & 0x3Fu) != 0 ||
                     static_cast<uint64_t>(res.stride_bytes) < res_min_row) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                }
+                const uint64_t res_req_bytes =
+                    static_cast<uint64_t>(res.height - 1u) * static_cast<uint64_t>(res.stride_bytes) +
+                    res_min_row;
+                if (res.size_bytes < res_req_bytes) {
+                    return NM_EMIT_ERR_BOUNDS_OVERFLOW;
                 }
             } else {
                 return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -1012,7 +1029,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     const auto vfd_rm_sys = A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS);
     const auto rb_dither_sys = A6XX_RB_DITHER_CNTL(.dword = 0u);
     const auto sp_dither_sys = SP_DITHER_CNTL(A7XX, .dword = 0u);
-    const auto cl_arr_sys = GRAS_CL_ARRAY_SIZE(A7XX, .dword = 0u);
+    const uint32_t arr_sz = (pl.reserved > 1u) ? std::min<uint32_t>(pl.reserved - 1u, 2047u) : 0u;
+    const auto cl_arr_sys = GRAS_CL_ARRAY_SIZE(A7XX, .gras_cl_array_size = arr_sz);
 
     // Emit window scissor, A2D scissor, window offsets, bin size, buffer/clear/CCU regs via PKT4
     // BEFORE RM6_DIRECT_RENDER (exact Mesa Turnip tu6_sysmem_render_begin sequence).
@@ -1172,7 +1190,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             const auto pitch = A6XX_RB_MRT_PITCH(i, .rb_mrt_pitch = att.stride_bytes);
             const uint32_t arr_pitch = ubwc
                 ? color_ubwc[i].pixel_layer_size
-                : (att.array_pitch_bytes ? att.array_pitch_bytes : (att.stride_bytes * att.height));
+                : (att.layout == NM_LAYOUT_TILED_6_3
+                    ? (att.array_pitch_bytes ? att.array_pitch_bytes : color_tiled[i].layer_size)
+                    : (att.array_pitch_bytes ? att.array_pitch_bytes : (att.stride_bytes * att.height)));
             const auto apitch = A6XX_RB_MRT_ARRAY_PITCH(i, .rb_mrt_array_pitch = arr_pitch);
             const auto base = pack_A6XX_RB_MRT_BASE(i, {.qword = pixel_va});
             const auto gmem = A6XX_RB_MRT_BASE_GMEM(i, .dword = 0);
@@ -1279,9 +1299,29 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
             src_msaa.width, src_msaa.height, src_msaa.stride_bytes,
             src_msaa.pixel_format, sample_count, 1u, 1u, &src_ubwc_layout);
         if (ust != NM_EMIT_OK) return ust;
-    } else if (src_msaa.va == 0 || (src_msaa.va & 0x3Fu) != 0 ||
-               src_msaa.stride_bytes == 0 || (src_msaa.stride_bytes & 0x3Fu) != 0) {
-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    } else if (src_msaa.layout == NM_LAYOUT_TILED_6_3) {
+        NmA740Tiled63Layout src_tiled{};
+        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+            src_msaa.va, src_msaa.size_bytes, 1u,
+            src_msaa.width, src_msaa.height, src_msaa.stride_bytes,
+            src_msaa.pixel_format, sample_count, 1u, &src_tiled);
+        if (tst != NM_EMIT_OK) return tst;
+    } else if (src_msaa.layout == NM_LAYOUT_LINEAR) {
+        const uint64_t min_row = static_cast<uint64_t>(src_msaa.width) *
+                                 static_cast<uint64_t>(sysmem_color_bpp(src_msaa.pixel_format)) *
+                                 static_cast<uint64_t>(sample_count);
+        if (src_msaa.va == 0 || (src_msaa.va & 0x3Fu) != 0 ||
+            src_msaa.stride_bytes == 0 || (src_msaa.stride_bytes & 0x3Fu) != 0 ||
+            static_cast<uint64_t>(src_msaa.stride_bytes) < min_row) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        const uint64_t req_bytes =
+            static_cast<uint64_t>(src_msaa.height - 1u) * static_cast<uint64_t>(src_msaa.stride_bytes) + min_row;
+        if (src_msaa.size_bytes < req_bytes) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+    } else {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     if (dst_ubwc) {
         NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
@@ -1289,9 +1329,28 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
             dst_1x.width, dst_1x.height, dst_1x.stride_bytes,
             dst_1x.pixel_format, 1u, 1u, 1u, &dst_ubwc_layout);
         if (ust != NM_EMIT_OK) return ust;
-    } else if (dst_1x.va == 0 || (dst_1x.va & 0x3Fu) != 0 ||
-               dst_1x.stride_bytes == 0 || (dst_1x.stride_bytes & 0x3Fu) != 0) {
-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    } else if (dst_1x.layout == NM_LAYOUT_TILED_6_3) {
+        NmA740Tiled63Layout dst_tiled{};
+        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+            dst_1x.va, dst_1x.size_bytes, 1u,
+            dst_1x.width, dst_1x.height, dst_1x.stride_bytes,
+            dst_1x.pixel_format, 1u, 1u, &dst_tiled);
+        if (tst != NM_EMIT_OK) return tst;
+    } else if (dst_1x.layout == NM_LAYOUT_LINEAR) {
+        const uint64_t min_row = static_cast<uint64_t>(dst_1x.width) *
+                                 static_cast<uint64_t>(sysmem_color_bpp(dst_1x.pixel_format));
+        if (dst_1x.va == 0 || (dst_1x.va & 0x3Fu) != 0 ||
+            dst_1x.stride_bytes == 0 || (dst_1x.stride_bytes & 0x3Fu) != 0 ||
+            static_cast<uint64_t>(dst_1x.stride_bytes) < min_row) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        const uint64_t req_bytes =
+            static_cast<uint64_t>(dst_1x.height - 1u) * static_cast<uint64_t>(dst_1x.stride_bytes) + min_row;
+        if (dst_1x.size_bytes < req_bytes) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+    } else {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
     bool dummy_dis = false;
@@ -1421,7 +1480,8 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
 
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
                                         const NmRenderPipelineMrtExtPayload *mrt_ext,
-                                        const NmRenderPipelineLinkageExtPayload *link_ext) {
+                                        const NmRenderPipelineLinkageExtPayload *link_ext,
+                                        const NmRenderPipelineExt2Payload *ext2) {
     // A740 SP_{VS,PS}_BASE requires 128-byte (icache block) alignment (`tu_shader.cc:1892`, #199.4).
     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -1433,9 +1493,39 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
+    const uint32_t eff_vs_out_cnt_chk = pl.vs_out_count ? pl.vs_out_count : 1u;
+    const uint32_t min_sp_out_regs = (eff_vs_out_cnt_chk + 1u) / 2u;
+    const uint32_t min_sp_vpc_regs = (eff_vs_out_cnt_chk + 3u) / 4u;
     if (link_ext) {
         if (link_ext->sp_out_reg_count > 16u || link_ext->sp_vpc_dst_count > 8u ||
             link_ext->fs_fragcoord_compmask > 0xFu) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        if ((link_ext->sp_out_reg_count != 0u && link_ext->sp_out_reg_count < min_sp_out_regs) ||
+            (link_ext->sp_vpc_dst_count != 0u && link_ext->sp_vpc_dst_count < min_sp_vpc_regs)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+    } else if (pl.vs_out_count > 8u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    auto validate_pvtmem = [](uint64_t va, uint32_t per_item, uint32_t total_sp) -> bool {
+        if (va == 0ULL && per_item == 0u && total_sp == 0u) return true;
+        if (va == 0ULL || per_item == 0u || total_sp == 0u) return false;
+        if ((per_item & 0x1FFu) != 0u || (total_sp & 0xFFFu) != 0u) return false;
+        if ((per_item >> 9u) > 0xFFu || (total_sp >> 12u) > 0x3FFFFu || (total_sp >> 11u) > 0x7FFFFu) {
+            return false;
+        }
+        return true;
+    };
+    if (ext2) {
+        if (!validate_pvtmem(ext2->vs_pvtmem_va, ext2->vs_pvtmem_size_per_item, ext2->vs_pvtmem_total_size) ||
+            !validate_pvtmem(ext2->fs_pvtmem_va, ext2->fs_pvtmem_size_per_item, ext2->fs_pvtmem_total_size)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        if (ext2->clip_mask > 0xFFu) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        if (ext2->vs_driver_param_dwords > 0u && ext2->vs_driver_param_offset_vec4 >= 512u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
     }
@@ -1582,8 +1672,12 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     const bool has_varyings = pl.num_nonpos_var > 0u;
     const bool uses_ij_persp = valid_regid(ij_regid[0]);
     const bool enable_varyings = link_ext ? has_varyings : (has_varyings || uses_ij_persp);
-    const enum a6xx_threadsize ps_ts =
-        ((pl.fs_flags & (1u << 1)) != 0 || pl.fs_full_regs <= 24u) ? THREAD128 : THREAD64;
+    // A-P0.1 / B2-P0.1 (Mesa tu_shader.cc:2423): for AIR-compiled pipelines (link_ext != nullptr),
+    // strictly honor IR3's reflected DOUBLE_THREADSIZE bit (pl.fs_flags bit 1) so full=16 / subgroup
+    // THREAD64 shaders are NEVER overridden to THREAD128; cap legacy fallback at <= 12 full regs.
+    const enum a6xx_threadsize ps_ts = link_ext
+        ? (((pl.fs_flags & (1u << 1)) != 0u) ? THREAD128 : THREAD64)
+        : (((pl.fs_flags & (1u << 1)) != 0u || pl.fs_full_regs <= 12u) ? THREAD128 : THREAD64);
 
     const auto sp_mode = A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL);
     // Match Mesa Turnip tu_pipeline.cc:1370 (0x0000009f): NEVER set gfx_bindless=0xff inside
@@ -1619,10 +1713,14 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     const auto vs_pc = A6XX_SP_VS_PROGRAM_COUNTER_OFFSET(.sp_vs_program_counter_offset = 0);
     const auto vs_base = pack_A6XX_SP_VS_BASE({.qword = pl.vs_va});
     const auto vs_out_cntl = A6XX_SP_VS_OUTPUT_CNTL(.out = pl.vs_out_count ? pl.vs_out_count : 1u);
-    const auto vs_pvt_param = A6XX_SP_VS_PVT_MEM_PARAM(.memsizeperitem = 0, .hwstacksizeperthread = 0);
-    const auto vs_pvt_base = pack_A6XX_SP_VS_PVT_MEM_BASE({.qword = 0});
-    const auto vs_pvt_size = A6XX_SP_VS_PVT_MEM_SIZE(.totalpvtmemsize = 0);
-    const auto vs_pvt_off = A6XX_SP_VS_PVT_MEM_STACK_OFFSET(.offset = 0);
+    const uint64_t vs_pvt_va = ext2 ? ext2->vs_pvtmem_va : 0ULL;
+    const uint32_t vs_pvt_item = ext2 ? ext2->vs_pvtmem_size_per_item : 0u;
+    const uint32_t vs_pvt_sp = ext2 ? ext2->vs_pvtmem_total_size : 0u;
+    const bool vs_pvt_wave = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_VS_PVT_PER_WAVE) != 0u);
+    const auto vs_pvt_param = A6XX_SP_VS_PVT_MEM_PARAM(.memsizeperitem = vs_pvt_item, .hwstacksizeperthread = 0);
+    const auto vs_pvt_base = pack_A6XX_SP_VS_PVT_MEM_BASE({.qword = vs_pvt_va});
+    const auto vs_pvt_size = A6XX_SP_VS_PVT_MEM_SIZE(.totalpvtmemsize = vs_pvt_sp, .perwavememlayout = vs_pvt_wave);
+    const auto vs_pvt_off = A6XX_SP_VS_PVT_MEM_STACK_OFFSET(.offset = vs_pvt_sp);
 
     // Disable unused HS/DS/GS stages cleanly (SP_{HS,DS,GS}_CONST_CONFIG & SP_{VS,PS}_VGS_CNTL
     // are initialized to 0 once per IB1 segment in ensure_a740_3d_static_init()).
@@ -1665,10 +1763,14 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     const auto ps_isz = A6XX_SP_PS_INSTR_SIZE(.sp_ps_instr_size = pl.fs_instrlen ? pl.fs_instrlen : 1u);
     const auto ps_pc = A6XX_SP_PS_PROGRAM_COUNTER_OFFSET(.sp_ps_program_counter_offset = 0);
     const auto ps_base = pack_A6XX_SP_PS_BASE({.qword = pl.fs_va});
-    const auto ps_pvt_param = A6XX_SP_PS_PVT_MEM_PARAM(.memsizeperitem = 0, .hwstacksizeperthread = 0);
-    const auto ps_pvt_base = pack_A6XX_SP_PS_PVT_MEM_BASE({.qword = 0});
-    const auto ps_pvt_size = A6XX_SP_PS_PVT_MEM_SIZE(.totalpvtmemsize = 0);
-    const auto ps_pvt_off = A6XX_SP_PS_PVT_MEM_STACK_OFFSET(.offset = 0);
+    const uint64_t ps_pvt_va = ext2 ? ext2->fs_pvtmem_va : 0ULL;
+    const uint32_t ps_pvt_item = ext2 ? ext2->fs_pvtmem_size_per_item : 0u;
+    const uint32_t ps_pvt_sp = ext2 ? ext2->fs_pvtmem_total_size : 0u;
+    const bool ps_pvt_wave = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_FS_PVT_PER_WAVE) != 0u);
+    const auto ps_pvt_param = A6XX_SP_PS_PVT_MEM_PARAM(.memsizeperitem = ps_pvt_item, .hwstacksizeperthread = 0);
+    const auto ps_pvt_base = pack_A6XX_SP_PS_PVT_MEM_BASE({.qword = ps_pvt_va});
+    const auto ps_pvt_size = A6XX_SP_PS_PVT_MEM_SIZE(.totalpvtmemsize = ps_pvt_sp, .perwavememlayout = ps_pvt_wave);
+    const auto ps_pvt_off = A6XX_SP_PS_PVT_MEM_STACK_OFFSET(.offset = ps_pvt_sp);
 
     // Mandatory SP/RB Multi-MRT (1..8) Output / Blend / sRGB twins (golden 02_window_drag:4089-4112, 4481-4495).
     const auto sp_blend = SP_BLEND_CNTL(
@@ -1690,6 +1792,7 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .srgb_mrt6 = mrt_srgb[6], .srgb_mrt7 = mrt_srgb[7],
     );
     const auto sp_ps_mrt_cntl = A6XX_SP_PS_MRT_CNTL(.mrt = eff_mrt_count);
+    const auto rb_ps_mrt_cntl = A6XX_RB_PS_MRT_CNTL(.mrt = eff_mrt_count);
     auto sp_rt_active = [&](uint32_t idx) -> bool {
         return mrt_active[idx] || (dual_src_blend && idx == 1u && mrts[1].ps_output_regid != 0xFCu);
     };
@@ -1702,6 +1805,9 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .rt4 = sp_rt_mask(4), .rt5 = sp_rt_mask(5),
         .rt6 = sp_rt_mask(6), .rt7 = sp_rt_mask(7),
     );
+    // Sync RB_PS_OUTPUT_MASK & RB_PS_MRT_CNTL with SP on every PSO bind (#354 #2, Mesa tu_shader.cc:2600,
+    // golden 03_liquid_glass & 04_system_apps:8221-8222) so sparse/empty-output or dual-src PSOs never stall RB.
+    const auto rb_ps_out_mask = A6XX_RB_PS_OUTPUT_MASK(.dword = static_cast<uint32_t>(sp_ps_out_mask.value));
     const auto sp_ps_out_cntl = A6XX_SP_PS_OUTPUT_CNTL(
         .dual_color_in_enable = dual_src_blend,
         .depth_regid = fs_depth_regid,
@@ -1771,22 +1877,41 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .varying = enable_varyings,
         .viewidloc = viewid_loc,
     );
-    const auto vpc_clip = VPC_VS_CLIP_CULL_CNTL(A7XX, .clip_mask = 0, .clip_dist_03_loc = 255, .clip_dist_47_loc = 255);
-    const auto vpc_clip2 = VPC_VS_CLIP_CULL_CNTL_V2(A7XX, .clip_mask = 0, .clip_dist_03_loc = 255, .clip_dist_47_loc = 255);
+    const uint32_t clip_mask = ext2 ? (ext2->clip_mask & 0xFFu) : 0u;
+    const uint32_t clip0_loc = ext2 ? sanitize_loc(ext2->clip_dist_03_loc) : 255u;
+    const uint32_t clip1_loc = ext2 ? sanitize_loc(ext2->clip_dist_47_loc) : 255u;
+    const bool has_psize = ext2
+        ? (((ext2->ext2_flags & NM_EXT2_FLAG_HAS_PSIZE) != 0u) || pl.psize_loc != 255u)
+        : (link_ext ? (pl.psize_loc != 255u) : (pl.psize_loc != 255u && pl.psize_loc != 0u));
+    const enum a6xx_polygon_mode poly_mode =
+        (pl.fill_mode == 1u) ? POLYMODE6_LINES : POLYMODE6_TRIANGLES;
+    const bool rast_discard = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_RASTER_DISCARD) != 0u);
+    const auto vpc_clip = VPC_VS_CLIP_CULL_CNTL(
+        A7XX, .clip_mask = clip_mask, .clip_dist_03_loc = clip0_loc, .clip_dist_47_loc = clip1_loc);
+    const auto vpc_clip2 = VPC_VS_CLIP_CULL_CNTL_V2(
+        A7XX, .clip_mask = clip_mask, .clip_dist_03_loc = clip0_loc, .clip_dist_47_loc = clip1_loc);
+    const auto gras_clip = GRAS_CL_VS_CLIP_CULL_DISTANCE(
+        A7XX, .clip_mask = clip_mask, .cull_mask = 0u);
     const auto vpc_siv = VPC_VS_SIV_CNTL(A7XX, .layerloc = layer_loc, .viewloc = viewport_loc, .shadingrateloc = 255);
     const auto vpc_siv2 = VPC_VS_SIV_CNTL_V2(A7XX, .layerloc = layer_loc, .viewloc = viewport_loc, .shadingrateloc = 255);
-    const auto vpc_rast = VPC_RAST_CNTL(A7XX, .mode = POLYMODE6_TRIANGLES);
-    const auto vpc_ps_rast = VPC_PS_RAST_CNTL(A7XX, .mode = POLYMODE6_TRIANGLES);
+    const auto gras_siv = GRAS_SU_VS_SIV_CNTL(
+        A7XX, .writes_layer = (layer_loc != 255u), .writes_view = (viewport_loc != 255u));
+    const auto vpc_rast = VPC_RAST_CNTL(A7XX, .mode = poly_mode);
+    const auto vpc_ps_rast = VPC_PS_RAST_CNTL(A7XX, .mode = poly_mode);
+    const auto vpc_rast_stream = VPC_RAST_STREAM_CNTL(A7XX, .discard = rast_discard);
+    const auto vpc_rast_stream2 = VPC_RAST_STREAM_CNTL_V2(A7XX, .discard = rast_discard);
     const auto vpc_stereo = VPC_STEREO_RENDERING_CNTL(A7XX, .disablemultipos = true, .views = 1);
     const auto vpc_so = VPC_SO_OVERRIDE(A7XX, .disable = true);
 
     const auto pc_vs = PC_VS_CNTL(
         A7XX,
         .stride_in_vpc = vpc_stride,
-        .psize = (pl.psize_loc != 255u && pl.psize_loc != 0u),
-        .clip_mask = 0,
+        .psize = has_psize,
+        .layer = (layer_loc != 255u),
+        .view = (viewport_loc != 255u),
+        .clip_mask = clip_mask,
     );
-    const auto pc_rast = PC_DGEN_RAST_CNTL(A7XX, .mode = POLYMODE6_TRIANGLES);
+    const auto pc_rast = PC_DGEN_RAST_CNTL(A7XX, .mode = poly_mode);
     const auto pc_stereo = PC_STEREO_RENDERING_CNTL(A7XX, .disablemultipos = true, .views = 1);
 
     // ---- VFD system-value register IDs + reset VFD_CNTL_0 for bufferless draws (#199.1) ----
@@ -1874,6 +1999,8 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         .blend_reads_dest = blend_mask,
         .independent_blend = true,
         .dual_color_in_enable = dual_src_blend,
+        .alpha_to_coverage = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u),
+        .alpha_to_one = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_ONE) != 0u),
         .sample_mask = 0xFFFFu,
     );
 
@@ -1943,8 +2070,10 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         {vpc_vs.reg, static_cast<uint32_t>(vpc_vs.value)},
         {vpc_clip.reg, static_cast<uint32_t>(vpc_clip.value)},
         {vpc_clip2.reg, static_cast<uint32_t>(vpc_clip2.value)},
+        {gras_clip.reg, static_cast<uint32_t>(gras_clip.value)},
         {vpc_siv.reg, static_cast<uint32_t>(vpc_siv.value)},
         {vpc_siv2.reg, static_cast<uint32_t>(vpc_siv2.value)},
+        {gras_siv.reg, static_cast<uint32_t>(gras_siv.value)},
         {pc_vs.reg, static_cast<uint32_t>(pc_vs.value)},
         {sp_srgb.reg, static_cast<uint32_t>(sp_srgb.value)},
         {rb_srgb.reg, static_cast<uint32_t>(rb_srgb.value)},
@@ -1999,7 +2128,9 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         ps_wave,
         sp_blend,
         sp_ps_mrt_cntl,
+        rb_ps_mrt_cntl,
         sp_ps_out_mask,
+        rb_ps_out_mask,
         sp_ps_out_cntl,
         rb_ps_out_cntl,
         sp_init_tex,
@@ -2007,6 +2138,8 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         vpc_ps,
         vpc_rast,
         vpc_ps_rast,
+        vpc_rast_stream,
+        vpc_rast_stream2,
         vpc_stereo,
         vpc_so,
         pc_rast,
@@ -2156,7 +2289,7 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
 //      + GRAS_CL_VIEWPORT_ZCLAMP[idx] + RB_VIEWPORT_ZCLAMP_{MIN,MAX} + GRAS_CL_GUARDBAND_CLIP_ADJ
 //   2. Contiguous PKT4 (or per-slot PKT4): GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR}
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
-                                           uint32_t count) {
+                                           uint32_t count, uint32_t max_rt_w, uint32_t max_rt_h) {
     if (!pls || count == 0u || count > 16u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -2178,6 +2311,12 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         const uint64_t sy1_64 = static_cast<uint64_t>(pl.scissor_y) + pl.scissor_h - 1u;
         if (pl.scissor_x > 0x3FFFu || pl.scissor_y > 0x3FFFu || sx1_64 > 0x3FFFu || sy1_64 > 0x3FFFu) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        if (max_rt_w > 0u && max_rt_h > 0u) {
+            if (static_cast<uint64_t>(pl.scissor_x) + pl.scissor_w > max_rt_w ||
+                static_cast<uint64_t>(pl.scissor_y) + pl.scissor_h > max_rt_h) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
         }
         if (pl.viewport_index != i) {
             contiguous_from_zero = false;
@@ -2699,9 +2838,35 @@ NmEmitStatus emit_fs_prefetch_state(IbWriter &writer, const NmFsPrefetchPayload 
     return NM_EMIT_OK;
 }
 
+static NmEmitStatus emit_vs_driver_params(IbWriter &writer, uint32_t dst_off_vec4,
+                                          uint32_t dp_dwords, uint32_t draw_id,
+                                          uint32_t vtxid_base, uint32_t instid_base) {
+    if (dp_dwords == 0u) return NM_EMIT_OK;
+    if (dst_off_vec4 >= 512u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    // Match Mesa tu_cmd_buffer.cc:8959-8961 (IR3_DP_VS: draw_id=0, vtxid_base=1, instid_base=2).
+    const auto ls0 = CP_LOAD_STATE6_0(
+        .dst_off = dst_off_vec4,
+        .state_type = ST6_CONSTANTS,
+        .state_src = SS6_DIRECT,
+        .state_block = SB6_VS_SHADER,
+        .num_unit = 1,
+    );
+    const uint32_t pkt[7] = {
+        static_cast<uint32_t>(ls0.value),
+        0u,
+        0u,
+        draw_id,
+        vtxid_base,
+        instid_base,
+        0u,
+    };
+    return writer.emit_pkt7(CP_LOAD_STATE6_GEOM, pkt, 7);
+}
+
 NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t vertex_start,
                                   uint32_t vertex_count, uint32_t instance_count,
-                                  uint32_t base_instance) {
+                                  uint32_t base_instance, uint32_t vs_dp_offset_vec4,
+                                  uint32_t vs_dp_dwords) {
     if (vertex_count == 0 || instance_count == 0) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -2713,6 +2878,8 @@ NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t
     NmEmitStatus st = writer.emit_reg32(A6XX_VFD_INDEX_OFFSET(.dword = vertex_start));
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(A6XX_VFD_INSTANCE_START_OFFSET(.dword = base_instance));
+    if (st != NM_EMIT_OK) return st;
+    st = emit_vs_driver_params(writer, vs_dp_offset_vec4, vs_dp_dwords, 0u, vertex_start, base_instance);
     if (st != NM_EMIT_OK) return st;
 
     const auto d0 = CP_DRAW_INDX_OFFSET_0(
@@ -2731,7 +2898,8 @@ NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t
 NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, uint64_t idx_va,
                                           uint32_t index_type, uint32_t index_count,
                                           uint32_t instance_count, int32_t vertex_offset,
-                                          uint32_t base_instance, uint64_t idx_bytes) {
+                                          uint32_t base_instance, uint64_t idx_bytes,
+                                          uint32_t vs_dp_offset_vec4, uint32_t vs_dp_dwords) {
     if (index_count == 0 || instance_count == 0 || idx_va == 0 || idx_bytes == 0 ||
         idx_bytes > UINT32_MAX) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -2758,6 +2926,9 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(A6XX_VFD_INSTANCE_START_OFFSET(.dword = base_instance));
     if (st != NM_EMIT_OK) return st;
+    st = emit_vs_driver_params(writer, vs_dp_offset_vec4, vs_dp_dwords, 0u,
+                               static_cast<uint32_t>(vertex_offset), base_instance);
+    if (st != NM_EMIT_OK) return st;
 
     const auto d0 = CP_DRAW_INDX_OFFSET_0(
         .prim_type = pt,
@@ -2783,8 +2954,8 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
 // Consumes standard 16B MTLDrawPrimitivesIndirectArguments {vertexCount, instanceCount, vertexStart, baseInstance}.
 NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
                                            uint64_t indirect_va, uint32_t draw_count,
-                                           uint32_t stride) {
-    if (indirect_va == 0 || draw_count == 0 || stride < 16u) {
+                                           uint32_t stride, uint32_t vs_dp_dst_off) {
+    if (indirect_va == 0 || draw_count == 0 || stride < 16u || vs_dp_dst_off >= 512u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     if ((indirect_va & 3u) != 0u || (stride & 3u) != 0u) {
@@ -2805,7 +2976,7 @@ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
         A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(IGNORE_VISIBILITY);
     const uint32_t w1 =
         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) |
-        A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(0u);
+        A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_dp_dst_off);
     const uint32_t pkt[6] = {
         w0,
         w1,
@@ -2824,8 +2995,10 @@ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
 NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t prim_type,
                                                    uint64_t idx_va, uint32_t index_type,
                                                    uint32_t max_indices, uint64_t indirect_va,
-                                                   uint32_t draw_count, uint32_t stride) {
-    if (idx_va == 0 || max_indices == 0 || indirect_va == 0 || draw_count == 0 || stride < 20u) {
+                                                   uint32_t draw_count, uint32_t stride,
+                                                   uint32_t vs_dp_dst_off) {
+    if (idx_va == 0 || max_indices == 0 || indirect_va == 0 || draw_count == 0 || stride < 20u ||
+        vs_dp_dst_off >= 512u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     const bool is_u32 = (index_type == NM_INDEX_TYPE_UINT32);
@@ -2851,7 +3024,7 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
         A6XX_CP_DRAW_INDIRECT_MULTI_0_INDEX_SIZE(is_u32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT);
     const uint32_t w1 =
         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDEXED) |
-        A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(0u);
+        A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_dp_dst_off);
     const uint32_t pkt[9] = {
         w0,
         w1,

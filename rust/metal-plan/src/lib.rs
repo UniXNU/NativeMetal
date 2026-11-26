@@ -823,10 +823,11 @@ mod tests {
                 None,
             )
             .unwrap();
-        // Tight unpadded 3048x2032 external IOSurface (stride = 3048*4 = 12192 < 3056*4) -> MUST fall back to SYSMEM!
+        // Tight unpadded 3048x2030 external IOSurface (64B-aligned stride=12224, height not 4-row-padded
+        // for 16x4 GMEM resolve: 12224*2030 < 12224*2032) -> MUST fall back to SYSMEM!
         let rt_tight = reg
             .register_resource(
-                mk_tex(303, ADRENO740_VA_START + 0x0B00_0000, 3048, 2032, 3048 * 4, 3048 * 4 * 2032, PixelFormat::Bgra8Unorm, true),
+                mk_tex(303, ADRENO740_VA_START + 0x0B00_0000, 3048, 2030, 3056 * 4, 3056 * 4 * 2030, PixelFormat::Bgra8Unorm, true),
                 None,
                 None,
             )
@@ -932,7 +933,7 @@ mod tests {
         let f2 = p2.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         assert_eq!(extract_render_mode(&f2.batch_bytes), RenderMode::Sysmem as u32);
 
-        // 3. Tight unpadded 3048x2032 IOSurface (stride=12192) -> auto-downgrade to SYSMEM!
+        // 3. Tight unpadded 3048x2030 IOSurface (64B-aligned stride=12224, unpadded height) -> auto-downgrade to SYSMEM!
         let mut p3 = CommandPlan::new(403, BackendKind::XnuAdreno, 0, flags_gmem);
         p3.begin_render_pass_with_desc(
             RenderPassDescriptor {
@@ -945,7 +946,7 @@ mod tests {
                 }],
                 depth_stencil_attachment: None,
                 render_width: 3048,
-                render_height: 2032,
+                render_height: 2030,
                 sample_count: 1,
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
@@ -2567,8 +2568,11 @@ mod tests {
             assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
         }
 
-        // 7. Negative 5: P1 OR P2 shader UAV write (ACCESS_WRITE) MUST NOT fuse (RAW/WAW & WAR safety)!
+        // 7. Negative 5: P1 OR P2 shader UAV write (ACCESS_WRITE) MUST NOT fuse (RAW/WAW & WAR safety),
+        //    AND multi-tile GMEM passes with UAV writes MUST auto-downgrade to Sysmem while single-tile
+        //    GMEM passes with UAV writes stay GMEM without fusing!
         for uav_in_p2 in [false, true] {
+            // 7a. Multi-tile (1024x768, 3 tiles): UAV-writing pass downgrades to Sysmem (no multi-tile replay!).
             let mut plan = CommandPlan::new(2006 + u64::from(uav_in_p2), BackendKind::XnuAdreno, 0, flags_all);
             plan.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 1024, 768), true).unwrap();
             plan.bind_render_pipeline(pso).unwrap();
@@ -2589,8 +2593,34 @@ mod tests {
             plan.end_render_pass().unwrap();
 
             let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
-            assert_eq!(frozen.telemetry.gmem_pass_count, 2);
+            assert_eq!(frozen.telemetry.gmem_pass_count, 1);
+            assert_eq!(frozen.telemetry.sysmem_pass_count, 1);
             assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
+
+            // 7b. Single-tile (256x256, 1 tile): stays GMEM (safe on 1 tile), still refuses fusion!
+            let mut plan_st = CommandPlan::new(2026 + u64::from(uav_in_p2), BackendKind::XnuAdreno, 0, flags_all);
+            plan_st.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 256, 256), true).unwrap();
+            plan_st.bind_render_pipeline(pso).unwrap();
+            if !uav_in_p2 {
+                plan_st.set_graphics_bindless_with_refs(1, bl_pool, vec![(uav_buf, ACCESS_WRITE)]).unwrap();
+            } else {
+                plan_st.set_graphics_bindless_with_refs(1, bl_pool, vec![(uav_buf, ACCESS_READ)]).unwrap();
+            }
+            plan_st.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan_st.end_render_pass().unwrap();
+
+            plan_st.begin_render_pass_with_desc(make_rp(LoadAction::Load, StoreAction::Store, 256, 256), true).unwrap();
+            plan_st.bind_render_pipeline(pso).unwrap();
+            if uav_in_p2 {
+                plan_st.set_graphics_bindless_with_refs(1, bl_pool, vec![(uav_buf, ACCESS_WRITE)]).unwrap();
+            }
+            plan_st.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan_st.end_render_pass().unwrap();
+
+            let frozen_st = plan_st.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(frozen_st.telemetry.gmem_pass_count, 2);
+            assert_eq!(frozen_st.telemetry.sysmem_pass_count, 0);
+            assert_eq!(frozen_st.telemetry.gmem_fused_pass_count, 0);
         }
 
         // 8. Negative 6: P1 reads P2's MSAA resolve target (cross-tile WAR) MUST NOT fuse!
@@ -2742,7 +2772,8 @@ mod tests {
         // 11. #250.2 regression: per-pass useResource:/useHeap: declarations catch UAV writes (P1/P2),
         //     argument-buffer attachment self-feedback reads, and MSAA resolve-buffer WAR hazards!
         {
-            // 11a: use_resource(uav_buf, ACCESS_READ | ACCESS_WRITE) in P1 OR P2 blocks fusion!
+            // 11a: use_resource(uav_buf, ACCESS_READ | ACCESS_WRITE) in P1 OR P2 blocks fusion,
+            //      and downgrades multi-tile GMEM (1024x768) to Sysmem while keeping single-tile (256x256) in GMEM!
             for write_in_p2 in [false, true] {
                 let mut plan = CommandPlan::new(2012 + u64::from(write_in_p2), BackendKind::XnuAdreno, 0, flags_all);
                 plan.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 1024, 768), true).unwrap();
@@ -2764,8 +2795,33 @@ mod tests {
                 plan.end_render_pass().unwrap();
 
                 let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
-                assert_eq!(frozen.telemetry.gmem_pass_count, 2);
+                assert_eq!(frozen.telemetry.gmem_pass_count, 1);
+                assert_eq!(frozen.telemetry.sysmem_pass_count, 1);
                 assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
+
+                let mut plan_st = CommandPlan::new(2032 + u64::from(write_in_p2), BackendKind::XnuAdreno, 0, flags_all);
+                plan_st.begin_render_pass_with_desc(make_rp(LoadAction::Clear, StoreAction::Store, 256, 256), true).unwrap();
+                if !write_in_p2 {
+                    plan_st.use_resource(uav_buf, ACCESS_READ | ACCESS_WRITE);
+                } else {
+                    plan_st.use_resource(uav_buf, ACCESS_READ);
+                }
+                plan_st.bind_render_pipeline(pso).unwrap();
+                plan_st.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                plan_st.end_render_pass().unwrap();
+
+                plan_st.begin_render_pass_with_desc(make_rp(LoadAction::Load, StoreAction::Store, 256, 256), true).unwrap();
+                if write_in_p2 {
+                    plan_st.use_resource(uav_buf, ACCESS_READ | ACCESS_WRITE);
+                }
+                plan_st.bind_render_pipeline(pso).unwrap();
+                plan_st.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                plan_st.end_render_pass().unwrap();
+
+                let frozen_st = plan_st.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+                assert_eq!(frozen_st.telemetry.gmem_pass_count, 2);
+                assert_eq!(frozen_st.telemetry.sysmem_pass_count, 0);
+                assert_eq!(frozen_st.telemetry.gmem_fused_pass_count, 0);
             }
 
             // 11b: P2 use_resource(rt, ACCESS_READ) catches argument-buffer self-feedback!
@@ -2860,5 +2916,153 @@ mod tests {
             assert_eq!(frozen.telemetry.gmem_pass_count, 2);
             assert_eq!(frozen.telemetry.gmem_fused_pass_count, 0);
         }
+    }
+
+    #[test]
+    fn audit_v6_pass_c1_regressions() {
+        use crate::resource::ResourceLeaseSet;
+        use native_metal_schema::{LoadAction, RenderMode, StoreAction};
+        let as_gen = 77u64;
+        let mut reg = ResourceRegistry::new(as_gen, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+
+        // 1. C1-P0.1: Undersized Sysmem linear color attachment BO MUST fail with BoundsOverflow!
+        let small_rt = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 9001,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x10000,
+                        address_space_generation: as_gen,
+                        size_bytes: 4096, // way smaller than 256*256*4!
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: 0,
+                    },
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    width: 256,
+                    height: 256,
+                    stride_bytes: 1024,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let mut bad_plan = CommandPlan::new(9001, BackendKind::XnuAdreno, 0, 0);
+        bad_plan
+            .begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: small_rt,
+                        resolve_texture: None,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 256,
+                    render_height: 256,
+                    sample_count: 1,
+                    render_mode: RenderMode::Sysmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                false,
+            )
+            .unwrap();
+        bad_plan.end_render_pass().unwrap();
+        assert!(matches!(
+            bad_plan.freeze_to_batch(&reg, &mut cache, 1),
+            Err(PlanError::Emit(EmitStatus::BoundsOverflow))
+        ));
+
+        // 2. C1-P0.3: ResourceLeaseSet keys by (id, generation) so same-id generation reuse cannot alias!
+        let mut leases = ResourceLeaseSet::default();
+        let tok_g1 = NmResourceToken {
+            id: 42,
+            generation: 1,
+            kind: ResourceKind::Buffer as u16,
+            flags: 0,
+        };
+        let tok_g2 = NmResourceToken {
+            id: 42,
+            generation: 2,
+            kind: ResourceKind::Buffer as u16,
+            flags: 0,
+        };
+        leases.add(tok_g1, ACCESS_READ);
+        leases.add(tok_g2, ACCESS_WRITE);
+        assert_eq!(leases.len(), 2);
+
+        // 3. C1-P0.4: explicit_barrier emits NM_CMD_BARRIER with flush/invalidate flags cleanly!
+        let ok_rt = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 9002,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x200000,
+                        address_space_generation: as_gen,
+                        size_bytes: 256 * 256 * 4,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: 0,
+                    },
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    width: 256,
+                    height: 256,
+                    stride_bytes: 1024,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let mut bplan = CommandPlan::new(9002, BackendKind::XnuAdreno, 0, 0);
+        bplan
+            .begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: ok_rt,
+                        resolve_texture: None,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 256,
+                    render_height: 256,
+                    sample_count: 1,
+                    render_mode: RenderMode::Sysmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                false,
+            )
+            .unwrap();
+        bplan.explicit_barrier(true, true);
+        bplan.end_render_pass().unwrap();
+        let frozen_b = bplan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert!(validate_command_batch(&frozen_b.batch_bytes, as_gen).is_ok());
     }
 }

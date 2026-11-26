@@ -258,10 +258,10 @@ bool map_swizzle_channel(uint8_t swiz, enum a6xx_tex_swiz default_ch, enum a6xx_
 
 extern "C" {
 
-NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0,
-                                               uint16_t pixel_format, uint32_t mip_levels,
-                                               uint32_t array_layers,
-                                               NmA740LinearMipLayout *out_layout) {
+NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t height0,
+                                                  uint16_t pixel_format, uint32_t mip_levels,
+                                                  uint32_t array_layers, uint32_t pitch0_override,
+                                                  NmA740LinearMipLayout *out_layout) {
     if (!out_layout || width0 == 0 || height0 == 0 || width0 > 16384u || height0 > 16384u ||
         mip_levels == 0 || mip_levels > NM_A740_MAX_MIP_LEVELS ||
         array_layers == 0 || array_layers > 2048u) {
@@ -274,16 +274,25 @@ NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0
     std::memset(out_layout, 0, sizeof(*out_layout));
 
     // Exact Mesa 85fda3b36405 fd6_layout.c & freedreno_layout.h `fdl_pitch`:
-    // pitchalign_shift = 6 (64B), pitch0 = align(width0 * cpp, 64),
+    // pitchalign_shift = 6 (64B), pitch0 = align(width0 * cpp, 64) (or caller pitch0_override),
     // pitch(L) = align(max(pitch0 >> L, 1), 64), last-level height aligned up to 4.
     constexpr uint32_t kPitchAlignShift = 6u;
     constexpr uint32_t kPitchAlign = 1u << kPitchAlignShift;
     const uint64_t raw_pitch0 = static_cast<uint64_t>(width0) * static_cast<uint64_t>(cpp);
-    const uint64_t pitch0_64 = (raw_pitch0 + (kPitchAlign - 1u)) & ~static_cast<uint64_t>(kPitchAlign - 1u);
-    if (pitch0_64 == 0 || pitch0_64 > 0x0FFFFFC0ULL) {
+    const uint64_t min_pitch0_64 = (raw_pitch0 + (kPitchAlign - 1u)) & ~static_cast<uint64_t>(kPitchAlign - 1u);
+    if (min_pitch0_64 == 0 || min_pitch0_64 > 0x0FFFFFC0ULL) {
         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
     }
-    const uint32_t pitch0 = static_cast<uint32_t>(pitch0_64);
+    uint32_t pitch0 = static_cast<uint32_t>(min_pitch0_64);
+    if (pitch0_override != 0u) {
+        if ((pitch0_override & (kPitchAlign - 1u)) != 0u || pitch0_override < pitch0) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        if (pitch0_override > 0x0FFFFFC0u) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        pitch0 = pitch0_override;
+    }
 
     uint64_t offset = 0u;
     for (uint32_t lvl = 0; lvl < mip_levels; ++lvl) {
@@ -315,6 +324,14 @@ NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0
     out_layout->layer_size_bytes = static_cast<uint32_t>(layer_sz);
     out_layout->total_bo_bytes = total_bytes;
     return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0,
+                                               uint16_t pixel_format, uint32_t mip_levels,
+                                               uint32_t array_layers,
+                                               NmA740LinearMipLayout *out_layout) {
+    return nm_a740_compute_linear_mip_layout_ex(
+        width0, height0, pixel_format, mip_levels, array_layers, 0u, out_layout);
 }
 
 NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
@@ -418,13 +435,6 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         params->layout != NM_LAYOUT_UBWC_4) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const bool is_ubwc = (params->layout == NM_LAYOUT_UBWC_4);
-    if ((params->gpu_va & 0x3FULL) != 0) {
-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
-    }
-    if (params->width > 16384u || params->height > 16384u) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
-    }
 
     enum a6xx_format hw_fmt = FMT6_NONE;
     enum a3xx_color_swap swap = WZYX;
@@ -432,6 +442,57 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     bool is_ycbcr_2plane = false;
     if (!map_tex_format(params->pixel_format, hw_fmt, swap, srgb, is_ycbcr_2plane)) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+
+    // Typed texture buffer (MTLTextureTypeTextureBuffer): encode A6XX_TEX_BUFFER using
+    // Mesa fd6_view.cc:601-618 (NUM_ELEMENTS split across WIDTH[14:0]/HEIGHT[29:15],
+    // STRUCTSIZETEXELS=1, STARTOFFSETTEXELS=(va & 0x3f)/elem_size, 64B-aligned base IOVA).
+    if (params->tex_type == NM_A740_TEX_BUFFER) {
+        const uint32_t elem_size = tex_format_cpp(params->pixel_format);
+        const uint32_t samples = params->sample_count ? params->sample_count : 1u;
+        const uint32_t mips = params->mip_levels ? params->mip_levels : 1u;
+        if (is_ycbcr_2plane || elem_size == 0u || params->layout != NM_LAYOUT_LINEAR ||
+            samples > 1u || mips > 1u) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        if ((params->gpu_va % elem_size) != 0ULL) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        const uint32_t elements = params->width;
+        if (elements == 0u || elements > (1u << 27u)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        const uint64_t base_iova = params->gpu_va & ~0x3FULL;
+        const uint32_t texel_offset = static_cast<uint32_t>((params->gpu_va & 0x3FULL) / elem_size);
+        std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+        out_dwords[0] =
+            A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
+            (srgb ? A6XX_TEX_MEMOBJ_0_SRGB : 0u) |
+            A6XX_TEX_MEMOBJ_0_FMT(hw_fmt) |
+            A6XX_TEX_MEMOBJ_0_SWAP(swap) |
+            A6XX_TEX_MEMOBJ_0_MIPLVLS(0) |
+            A6XX_TEX_MEMOBJ_0_SWIZ_X(swiz_x) |
+            A6XX_TEX_MEMOBJ_0_SWIZ_Y(swiz_y) |
+            A6XX_TEX_MEMOBJ_0_SWIZ_Z(swiz_z) |
+            A6XX_TEX_MEMOBJ_0_SWIZ_W(swiz_w);
+        out_dwords[1] =
+            A6XX_TEX_MEMOBJ_1_WIDTH(elements & 0x7FFFu) |
+            A6XX_TEX_MEMOBJ_1_HEIGHT(elements >> 15u);
+        out_dwords[2] =
+            A6XX_TEX_MEMOBJ_2_STRUCTSIZETEXELS(1) |
+            A6XX_TEX_MEMOBJ_2_STARTOFFSETTEXELS(texel_offset) |
+            A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
+        out_dwords[4] = static_cast<uint32_t>(base_iova & 0xFFFFFFFFULL);
+        out_dwords[5] = static_cast<uint32_t>((base_iova >> 32u) & 0x1FFFFULL);
+        return NM_EMIT_OK;
+    }
+
+    const bool is_ubwc = (params->layout == NM_LAYOUT_UBWC_4);
+    if ((params->gpu_va & 0x3FULL) != 0) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    if (params->width > 16384u || params->height > 16384u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
     if (params->stride_bytes == 0 || (params->stride_bytes & 0x3Fu) != 0) {
@@ -538,9 +599,17 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     if (params->array_pitch_bytes != 0 && (params->array_pitch_bytes & 0xFFFu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
-    const uint64_t default_array_pitch =
+    uint64_t default_array_pitch =
         ((static_cast<uint64_t>(params->stride_bytes) * static_cast<uint64_t>(params->height)) + 4095ULL) &
         ~4095ULL;
+    if (!is_ubwc && !is_tiled63 && !is_ycbcr_2plane && params->array_pitch_bytes == 0u && mips > 1u) {
+        NmA740LinearMipLayout mip_l{};
+        if (nm_a740_compute_linear_mip_layout_ex(
+                params->width, params->height, params->pixel_format,
+                mips, total_layers, params->stride_bytes, &mip_l) == NM_EMIT_OK) {
+            default_array_pitch = mip_l.layer_size_bytes;
+        }
+    }
     const uint32_t array_pitch = is_ubwc
         ? ubwc.pixel_layer_size
         : (is_tiled63

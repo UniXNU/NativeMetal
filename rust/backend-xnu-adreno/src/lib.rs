@@ -53,6 +53,7 @@ struct XnuBo {
     handle: u64,
     iova: u64,
     size_bytes: u64,
+    as_generation: u64,
     cpu_ptr: Option<*mut u8>,
     cpu_token: Option<u32>,
     is_imported: bool,
@@ -239,6 +240,13 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
 
 impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     pub fn new(mut transport: T, address_space_generation: u64) -> Result<Self, XnuAdrenoError> {
+        // C2-P0.1: Reject single-page 0xC0DE mailbox at open time — NativeAdrenoAbiSubmit is
+        // 3104 B > 0x700 (1792 B) mailbox limit, so every mailbox submit would fail.
+        if !transport.supports_submit() {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "mailbox transport cannot carry 3104-byte NativeAdrenoAbiSubmit; IOKit tunnel required",
+            ));
+        }
         let mut params = NativeAdrenoAbiParams::default();
         transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut params))?;
         if params.abi_version != NATIVE_ADRENO_ABI_VERSION {
@@ -456,31 +464,55 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn free_bo(&mut self, token: NmResourceToken) -> Result<(), XnuAdrenoError> {
-        let bo = self
-            .bos
-            .remove(&token.id)
-            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
-        if let Some(tok) = bo.cpu_token {
-            if let Some(ptr) = bo.cpu_ptr {
+        // C2-P0.4: Validate & keep BO handle in `self.bos` until kernel BO_FREE succeeds so a
+        // transient kernel error can be retried and never drops the handle silently.
+        let (handle, cpu_token, cpu_ptr, iova, size_bytes) = {
+            let bo = self
+                .bos
+                .get(&token.id)
+                .filter(|b| b.token == token)
+                .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+            (bo.handle, bo.cpu_token, bo.cpu_ptr, bo.iova, bo.size_bytes)
+        };
+        if let Some(tok) = cpu_token {
+            if let Some(ptr) = cpu_ptr {
                 let _ = self.transport.unmap_cpu_view(tok, ptr);
             }
             let unmap_req = NativeAdrenoAbiBoCpuUnmap {
-                handle: bo.handle,
+                handle,
                 token: tok,
                 reserved: 0,
             };
             let _ = self
                 .transport
                 .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
+            if let Some(bo) = self.bos.get_mut(&token.id) {
+                bo.cpu_ptr = None;
+                bo.cpu_token = None;
+            }
         }
-        let free_req = NativeAdrenoAbiBoFree { handle: bo.handle };
+        let free_req = NativeAdrenoAbiBoFree { handle };
         let free_res = self
             .transport
             .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut []);
-        // P1-2: Check BO_FREE result BEFORE recycling IOVA so a failed kernel free quarantines the
-        // VA range instead of aliasing a live SMMU page-table entry.
+        // P1-2 & C2-P0.4: Check BO_FREE result BEFORE removing BO entry or recycling IOVA so a
+        // failed kernel free quarantines the VA range and retains the handle for retry.
         free_res?;
-        self.iova_alloc.free(bo.iova, bo.size_bytes);
+        self.bos.remove(&token.id);
+        self.iova_alloc.free(iova, size_bytes);
+        Ok(())
+    }
+
+    /// Validates that a wait fence belongs to this backend's active timeline (`C2-P0.2`).
+    fn validate_wait_fence(&self, f: NmFenceToken) -> Result<(), XnuAdrenoError> {
+        if f.backend_kind != BackendKind::XnuAdreno as u32
+            || f.ctx_id != self.queue_id as u32
+            || f.generation != self.address_space_generation
+        {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "wait_fence belongs to different backend, queue, or address-space generation",
+            ));
+        }
         Ok(())
     }
 
@@ -498,6 +530,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         if ibs.len() > NATIVE_ADRENO_ABI_MAX_BUFFERS {
             return Err(XnuAdrenoError::TooManyIbs(ibs.len()));
+        }
+        if let Some(wf) = wait_fence {
+            self.validate_wait_fence(wf)?;
         }
 
         let mut sub = NativeAdrenoAbiSubmit {
@@ -587,7 +622,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 return Err(e);
             }
 
-            let (ptr, _) = match self.transport.map_cpu_view(cmap_rep.token) {
+            let (ptr, mapped_len) = match self.transport.map_cpu_view(cmap_rep.token) {
                 Ok(v) => v,
                 Err(e) => {
                     self.cleanup_raw_bo(handle, Some(cmap_rep.token), None, Some((iova, aligned_sz)));
@@ -597,6 +632,20 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     return Err(e);
                 }
             };
+            if ptr.is_null() || mapped_len < byte_len {
+                self.cleanup_raw_bo(
+                    handle,
+                    Some(cmap_rep.token),
+                    if ptr.is_null() { None } else { Some(ptr) },
+                    Some((iova, aligned_sz)),
+                );
+                for (h, tok, p, va, sz) in uploaded {
+                    self.cleanup_raw_bo(h, tok, p, Some((va, sz)));
+                }
+                return Err(XnuAdrenoError::InvalidArgument(
+                    "map_cpu_view returned mapping smaller than IB byte_len",
+                ));
+            }
             unsafe {
                 core::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr, byte_len);
             }
@@ -644,7 +693,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn bo_descriptor(&self, token: NmResourceToken) -> Option<&NmResourceDescriptor> {
         self.bos.get(&token.id).and_then(|b| {
-            if b.token == token {
+            // C2-P0.3: Never return stale BO descriptors from a lost address-space generation.
+            if b.token == token && b.as_generation == self.address_space_generation {
                 Some(&b.descriptor)
             } else {
                 None
@@ -657,9 +707,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .get(&token.id)
             .filter(|b| b.token == token)
             .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        // C2-P0.3: Reject stale BOs mapped before a GPU fault/suspend bumped address_space_generation!
+        if bo.as_generation != self.address_space_generation {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "BO belongs to lost address-space generation; re-allocate/re-map required",
+            ));
+        }
         Ok(NmGpuAddress {
             va: bo.iova,
-            address_space_generation: self.address_space_generation,
+            address_space_generation: bo.as_generation,
             size_bytes: bo.size_bytes,
             align_bytes: bo.descriptor.gpu_addr.align_bytes,
             flags: 0,
@@ -843,13 +899,24 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     self.cleanup_raw_bo(alloc_rep.handle, None, None, None);
                     return Err(e);
                 }
-                let (ptr, _) = match self.transport.map_cpu_view(cmap_rep.token) {
+                let (ptr, mapped_len) = match self.transport.map_cpu_view(cmap_rep.token) {
                     Ok(v) => v,
                     Err(e) => {
                         self.cleanup_raw_bo(alloc_rep.handle, Some(cmap_rep.token), None, None);
                         return Err(e);
                     }
                 };
+                if ptr.is_null() || (mapped_len as u64) < aligned_sz {
+                    self.cleanup_raw_bo(
+                        alloc_rep.handle,
+                        Some(cmap_rep.token),
+                        if ptr.is_null() { None } else { Some(ptr) },
+                        None,
+                    );
+                    return Err(XnuAdrenoError::InvalidArgument(
+                        "map_cpu_view returned mapping smaller than BO size",
+                    ));
+                }
                 if let Some(u) = ubwc_layout {
                     // Initialize UBWC 4.0 flag plane to 0xFF (all uncompressed blocks) so even an
                     // uncleared texture never decodes stale metadata garbage.
@@ -952,6 +1019,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 handle,
                 iova: map_rep.iova,
                 size_bytes: aligned_sz,
+                as_generation: self.address_space_generation,
                 cpu_ptr,
                 cpu_token,
                 is_imported,
@@ -967,6 +1035,11 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             .get(&token.id)
             .filter(|b| b.token == token)
             .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        if bo.as_generation != self.address_space_generation {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "BO belongs to lost address-space generation",
+            ));
+        }
         // Explicit ARM64 cache clean ONLY when required by visibility contract
         // (HostImport / IOSurface or non-coherent BOs); ZERO cost on OwnedCoherent!
         if (bo.descriptor.visibility.capability_flags
@@ -1011,11 +1084,20 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        let max_wait = wait_fences.iter().max_by_key(|f| f.value).copied();
+        // C2-P0.2: Validate every wait fence's backend/queue/generation identity before merging!
+        let mut max_wait: Option<NmFenceToken> = None;
+        for &wf in wait_fences {
+            self.validate_wait_fence(wf)?;
+            max_wait = match max_wait {
+                Some(prev) if prev.value >= wf.value => Some(prev),
+                _ => Some(wf),
+            };
+        }
         self.submit_ibs(&[&words], max_wait, 5_000_000_000)
     }
 
     fn wait(&mut self, fence: NmFenceToken, timeout_ns: u64) -> Result<bool, Self::Error> {
+        self.validate_wait_fence(fence)?;
         let req = NativeAdrenoAbiWaitFence {
             fence: fence.value,
             timeout_ns,
@@ -1290,5 +1372,53 @@ mod tests {
         assert_eq!(backend.free_iova_bytes(), 56 * 1024);
         backend.free_bo(b.token).unwrap();
         assert_eq!(backend.free_iova_bytes(), 60 * 1024);
+    }
+
+    #[test]
+    fn audit_v6_pass_c2_backend_regressions() {
+        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 4096,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let bo = backend.allocate_or_import(&req).unwrap();
+
+        // 1. C2-P0.2: wait_fences with wrong backend/ctx/generation MUST be rejected!
+        let bad_fence = NmFenceToken {
+            backend_kind: BackendKind::LinuxMsm as u32,
+            ctx_id: 1,
+            generation: 1,
+            value: 1,
+        };
+        assert!(backend.wait(bad_fence, 1_000_000).is_err());
+        let nop_ib_bytes: [u8; 8] = [0x01, 0x00, 0x10, 0x70, 0, 0, 0, 0];
+        assert!(backend.submit(&nop_ib_bytes, &[bad_fence]).is_err());
+
+        // 2. C2-P0.4: Failing BO_FREE retains BO in map so a subsequent retry succeeds cleanly!
+        backend.transport_mut().fail_method = Some(method::BO_FREE);
+        assert!(backend.free_bo(bo.token).is_err());
+        backend.transport_mut().fail_method = None;
+        assert!(backend.free_bo(bo.token).is_ok());
+
+        // 3. C2-P0.3: Context loss bumps address_space_generation and rejects stale-generation BO GPU use!
+        let bo2 = backend.allocate_or_import(&req).unwrap();
+        backend.transport_mut().faults += 1;
+        assert!(backend.poll_status().is_err());
+        assert!(backend.map_gpu_va(bo2.token).is_err());
+        assert!(backend.bo_descriptor(bo2.token).is_none());
+        assert!(backend.make_gpu_visible(bo2.token).is_err());
     }
 }

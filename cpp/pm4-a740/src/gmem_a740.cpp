@@ -189,20 +189,48 @@ float linear_to_srgb(float c) {
 }
 
 uint16_t float32_to_fp16(float f) {
+    // IEEE 754 binary32 -> binary16 with round-to-nearest-even (RNE).
+    // Never encodes finite overflow (e.g. 70000.0f) as NaN (0x7c01); only f32 NaN produces NaN.
     const uint32_t x = std::bit_cast<uint32_t>(f);
     const uint32_t sign = (x >> 16u) & 0x8000u;
-    int32_t exp = static_cast<int32_t>((x >> 23u) & 0xFFu) - 127 + 15;
-    uint32_t mant = x & 0x007FFFFFu;
-    if (exp <= 0) {
-        if (exp < -10) return static_cast<uint16_t>(sign);
-        mant |= 0x00800000u;
-        const uint32_t shift = static_cast<uint32_t>(14 - exp);
-        return static_cast<uint16_t>(sign | (mant >> shift));
+    const uint32_t raw_exp = (x >> 23u) & 0xFFu;
+    const uint32_t mant = x & 0x007FFFFFu;
+    if (raw_exp == 0xFFu) {
+        if (mant == 0u) {
+            return static_cast<uint16_t>(sign | 0x7C00u); // +/- Inf
+        }
+        uint32_t nan_payload = mant >> 13u;
+        if (nan_payload == 0u) nan_payload = 1u;
+        return static_cast<uint16_t>(sign | 0x7E00u | nan_payload); // qNaN
     }
+    const int32_t exp = static_cast<int32_t>(raw_exp) - 127 + 15;
     if (exp >= 31) {
-        return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 1u : 0u));
+        return static_cast<uint16_t>(sign | 0x7C00u); // Finite overflow -> +/- Inf
     }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u));
+    if (exp <= 0) {
+        if (exp < -10) {
+            return static_cast<uint16_t>(sign); // Underflow to +/- 0
+        }
+        const uint32_t sig = mant | 0x00800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - exp); // 14..24
+        const uint32_t half_bit = 1u << (shift - 1u);
+        const uint32_t rem_mask = (1u << shift) - 1u;
+        const uint32_t rem = sig & rem_mask;
+        uint32_t rounded = sig >> shift;
+        if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) {
+            rounded += 1u;
+        }
+        return static_cast<uint16_t>(sign | rounded);
+    }
+    const uint32_t rem = mant & 0x1FFFu;
+    uint32_t out = (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u);
+    if (rem > 0x1000u || (rem == 0x1000u && (out & 1u) != 0u)) {
+        out += 1u;
+        if ((out & 0x7C00u) == 0x7C00u) {
+            return static_cast<uint16_t>(sign | 0x7C00u);
+        }
+    }
+    return static_cast<uint16_t>(sign | out);
 }
 
 uint32_t float32_to_uf11(float f) {
@@ -1170,8 +1198,14 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt(const NmRenderPassBeginPayload *rp,
 
     // Choose largest square-ish (bin_w, bin_h) aligned to (tile_align_w, tile_align_h)
     // fitting within max_pixels and clamped to A740 tile_max_w (2016) x tile_max_h (2032).
-    const uint32_t max_w = std::min(NM_A740_TILE_MAX_W, align_up_u32(rp->render_width, tile_align_w));
-    const uint32_t max_h = std::min(NM_A740_TILE_MAX_H, align_up_u32(rp->render_height, tile_align_h));
+    // Floor max_h down to a multiple of tile_align_h (32 -> max 2016, never 2032 % 32 == 16;
+    // Mesa freedreno_devices.py:1079-1082 & tu_util.cc:296-304).
+    const uint32_t max_w =
+        (std::min(NM_A740_TILE_MAX_W, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
+        tile_align_w;
+    const uint32_t max_h =
+        (std::min(NM_A740_TILE_MAX_H, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
+        tile_align_h;
 
     uint32_t best_w = 0u;
     uint32_t best_h = 0u;
@@ -1179,7 +1213,8 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt(const NmRenderPassBeginPayload *rp,
     uint32_t best_aspect = UINT32_MAX;
 
     for (uint32_t bw = tile_align_w; bw <= max_w; bw += tile_align_w) {
-        const uint32_t bh_cap = std::min(max_h, (max_pixels / bw) / tile_align_h * tile_align_h);
+        const uint32_t bh_cap =
+            (std::min(max_h, max_pixels / bw) / tile_align_h) * tile_align_h;
         if (bh_cap < tile_align_h) continue;
         const uint32_t bh = bh_cap;
         const uint32_t tx = (rp->render_width + bw - 1u) / bw;
@@ -1197,8 +1232,8 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt(const NmRenderPassBeginPayload *rp,
     if (best_w == 0u || best_h == 0u || best_tiles == 0u || best_tiles > NM_A740_GMEM_MAX_TILES) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
-    // Verify RB_CNTL.BINW (multiple of 32) and BINH (multiple of 16) hardware constraints.
-    if ((best_w & 31u) != 0u || (best_h & 15u) != 0u) {
+    // Verify A740 tile_align_w (96 -> multiple of 32) and tile_align_h (32) hardware constraints.
+    if ((best_w % tile_align_w) != 0u || (best_h % tile_align_h) != 0u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
@@ -1329,7 +1364,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_EARLY_Z);
     const auto rb_dither = A6XX_RB_DITHER_CNTL(.dword = 0u);
     const auto sp_dither = SP_DITHER_CNTL(A7XX, .dword = 0u);
-    const auto array_sz = GRAS_CL_ARRAY_SIZE(A7XX, .dword = 0u);
+    const uint32_t arr_sz = (rp.reserved > 1u) ? std::min<uint32_t>(rp.reserved - 1u, 2047u) : 0u;
+    const auto array_sz = GRAS_CL_ARRAY_SIZE(A7XX, .gras_cl_array_size = arr_sz);
 
     // Emit PKT4-only renderpass control registers via PKT4 (matching golden A740 Turnip 100%).
     const struct fd_reg_pair rp_pkt4[] = {

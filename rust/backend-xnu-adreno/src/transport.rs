@@ -57,6 +57,12 @@ pub trait XnuAdrenoTransport: Send {
 
     /// Unmaps a previously mapped BO CPU view (`IOConnectUnmapMemory64`).
     fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError>;
+
+    /// Returns whether this transport supports full-size `NativeAdrenoAbiSubmit` (3104 B).
+    /// The single-page `0xC0DE` mailbox is capped at `0x700` (1792 B) and cannot submit IBs (`C2-P0.1`).
+    fn supports_submit(&self) -> bool {
+        true
+    }
 }
 
 // ============================================================================
@@ -373,6 +379,10 @@ pub mod iokit {
     }
 
     impl XnuAdrenoTransport for IoKitAdrenoTransport {
+        fn supports_submit(&self) -> bool {
+            !self.is_mailbox()
+        }
+
         fn call_tunnel(
             &mut self,
             abi_method: u32,

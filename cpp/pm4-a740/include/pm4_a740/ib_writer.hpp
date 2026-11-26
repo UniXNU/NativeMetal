@@ -90,6 +90,8 @@ struct PersistentComputeState {
     uint32_t pvtmem_total_size = 0;
     uint32_t pvtmem_stack_offset = 0;
     NmResourceToken shader_token{};
+    uint64_t bindless_va[8] = {};
+    NmResourceToken bindless_tokens[8] = {};
 };
 
 struct SegmentedBatch {
@@ -121,8 +123,9 @@ public:
     NmEmitStatus add_reloc(const NmRelocEntry &reloc);
     void add_fence(const NmFenceDependency &fence);
 
-    // Update cached persistent compute pipeline state (re-emitted automatically across IB splits).
+    // Update cached persistent compute pipeline & bindless state (re-emitted automatically across IB splits).
     void set_compute_state(const PersistentComputeState &state);
+    void set_compute_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token);
     [[nodiscard]] const PersistentComputeState &compute_state() const { return compute_state_; }
     [[nodiscard]] uint32_t segment_count() const { return static_cast<uint32_t>(batch_.segments.size()); }
 
@@ -151,8 +154,8 @@ public:
 
 private:
     static constexpr uint32_t kPostBarrierReserveDwords = 6;
-    static constexpr uint32_t kIb1PreambleDwords = 4;
-    static constexpr uint32_t kStateRestoreReserveDwords = 72;
+    static constexpr uint32_t kIb1PreambleDwords = 336;
+    static constexpr uint32_t kStateRestoreReserveDwords = 432;
 
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier);
@@ -212,10 +215,11 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
                                         const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
-                                        const NmRenderPipelineLinkageExtPayload *link_ext = nullptr);
+                                        const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+                                        const NmRenderPipelineExt2Payload *ext2 = nullptr);
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
-                                           uint32_t count);
+                                           uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
 NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
 NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
 NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
@@ -231,18 +235,22 @@ NmEmitStatus emit_shader_ubo_state(IbWriter &writer, uint32_t stage, uint32_t ub
 NmEmitStatus emit_fs_prefetch_state(IbWriter &writer, const NmFsPrefetchPayload &pl);
 NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t vertex_start,
                                   uint32_t vertex_count, uint32_t instance_count,
-                                  uint32_t base_instance);
+                                  uint32_t base_instance, uint32_t vs_dp_offset_vec4 = 0,
+                                  uint32_t vs_dp_dwords = 0);
 NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, uint64_t idx_va,
                                           uint32_t index_type, uint32_t index_count,
                                           uint32_t instance_count, int32_t vertex_offset,
-                                          uint32_t base_instance, uint64_t idx_bytes);
+                                          uint32_t base_instance, uint64_t idx_bytes,
+                                          uint32_t vs_dp_offset_vec4 = 0,
+                                          uint32_t vs_dp_dwords = 0);
 NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
                                            uint64_t indirect_va, uint32_t draw_count,
-                                           uint32_t stride);
+                                           uint32_t stride, uint32_t vs_dp_dst_off = 0);
 NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t prim_type,
                                                    uint64_t idx_va, uint32_t index_type,
                                                    uint32_t max_indices, uint64_t indirect_va,
-                                                   uint32_t draw_count, uint32_t stride);
+                                                   uint32_t draw_count, uint32_t stride,
+                                                   uint32_t vs_dp_dst_off = 0);
 
 // Serialize a SegmentedBatch to a standard Mesa .rd file (chip_id = 0x43050a01)
 // so every unit test can cross-check emitted PM4 with cffdump.

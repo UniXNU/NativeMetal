@@ -418,6 +418,26 @@
         {"name": "varmask", "type": "[u32; 4]", "offset": 248}
       ]
     },
+    "NmRenderPipelineExt2Payload": {
+      "size": 64,
+      "align": 8,
+      "fields": [
+        {"name": "vs_pvtmem_va", "type": "u64", "offset": 0},
+        {"name": "fs_pvtmem_va", "type": "u64", "offset": 8},
+        {"name": "vs_pvtmem_size_per_item", "type": "u32", "offset": 16},
+        {"name": "vs_pvtmem_total_size", "type": "u32", "offset": 20},
+        {"name": "fs_pvtmem_size_per_item", "type": "u32", "offset": 24},
+        {"name": "fs_pvtmem_total_size", "type": "u32", "offset": 28},
+        {"name": "vs_driver_param_offset_vec4", "type": "u32", "offset": 32},
+        {"name": "vs_driver_param_dwords", "type": "u32", "offset": 36},
+        {"name": "clip_mask", "type": "u32", "offset": 40},
+        {"name": "clip_dist_03_loc", "type": "u32", "offset": 44},
+        {"name": "clip_dist_47_loc", "type": "u32", "offset": 48},
+        {"name": "ext2_flags", "type": "u32", "offset": 52},
+        {"name": "reserved0", "type": "u32", "offset": 56},
+        {"name": "reserved1", "type": "u32", "offset": 60}
+      ]
+    },
     "NmMipmapGenPayload": {
       "size": 48,
       "align": 8,

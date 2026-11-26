@@ -486,6 +486,14 @@ typedef struct NmRenderPipelineMrtState {
 #define NM_LINK_FLAG_FORCE_LATE_Z        (1u << 7)
 #define NM_LINK_FLAG_PREFETCH_END_OF_QUAD (1u << 8)
 
+/* NmRenderPipelineExt2Payload.ext2_flags bits (VS/FS private scratch, clip/cull, VS driver params). */
+#define NM_EXT2_FLAG_VS_PVT_PER_WAVE     (1u << 0)
+#define NM_EXT2_FLAG_FS_PVT_PER_WAVE     (1u << 1)
+#define NM_EXT2_FLAG_HAS_PSIZE           (1u << 2)
+#define NM_EXT2_FLAG_ALPHA_TO_COVERAGE   (1u << 3)
+#define NM_EXT2_FLAG_ALPHA_TO_ONE        (1u << 4)
+#define NM_EXT2_FLAG_RASTER_DISCARD      (1u << 5)
+
 typedef struct NmRenderPipelineMrtExtPayload {
     uint32_t mrt_count;
     uint32_t fs_depth_regid;
@@ -521,6 +529,27 @@ typedef struct NmRenderPipelineLinkageExtPayload {
     uint32_t vpc_ps_repl_mode[8];
     uint32_t varmask[4];
 } NmRenderPipelineLinkageExtPayload;
+
+/* Optional trailing Extended 3D Pipeline payload appended after NmRenderPipelineLinkageExtPayload
+ * in NM_CMD_BIND_RENDER_PIPELINE (192 + 144 + 264 + 64 = 664B, zero breaking ABI change).
+ * Carries VS/FS private scratch memory BOs, VS draw driver-param const offset, clip distance
+ * linkage, and alpha-to-coverage/alpha-to-one/raster-discard flags. */
+typedef struct NmRenderPipelineExt2Payload {
+    uint64_t vs_pvtmem_va;
+    uint64_t fs_pvtmem_va;
+    uint32_t vs_pvtmem_size_per_item;
+    uint32_t vs_pvtmem_total_size;
+    uint32_t fs_pvtmem_size_per_item;
+    uint32_t fs_pvtmem_total_size;
+    uint32_t vs_driver_param_offset_vec4;
+    uint32_t vs_driver_param_dwords;
+    uint32_t clip_mask;
+    uint32_t clip_dist_03_loc;
+    uint32_t clip_dist_47_loc;
+    uint32_t ext2_flags;
+    uint32_t reserved0;
+    uint32_t reserved1;
+} NmRenderPipelineExt2Payload;
 
 /* Phase 3 Layer 6: Hardware A2D linear mipmap generation payload for NM_CMD_BLIT_GENERATE_MIPMAPS. */
 typedef struct NmMipmapGenPayload {
@@ -576,6 +605,11 @@ NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, vs_vpc_dst) == 152,
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, vpc_interp_mode) == 184, "link.vpc_interp_mode");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, vpc_ps_repl_mode) == 216, "link.vpc_ps_repl_mode");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, varmask) == 248, "link.varmask");
+NM_STATIC_ASSERT(sizeof(NmRenderPipelineExt2Payload) == 64, "NmRenderPipelineExt2Payload must be 64 bytes");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, vs_pvtmem_size_per_item) == 16, "ext2.vs_pvtmem_size_per_item");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, vs_driver_param_offset_vec4) == 32, "ext2.vs_driver_param_offset_vec4");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, clip_mask) == 40, "ext2.clip_mask");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, ext2_flags) == 52, "ext2.ext2_flags");
 NM_STATIC_ASSERT(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload must be 48 bytes");
 NM_STATIC_ASSERT(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload must be 64 bytes");
 

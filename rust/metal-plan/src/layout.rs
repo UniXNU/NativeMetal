@@ -461,12 +461,13 @@ pub struct LinearMipLayout {
 /// - `level_pitch[L] = align_up(max(pitch0 >> L, 1), 64)` (matches hardware `fdl_pitch`)
 /// - last level height aligned up to 4 rows for 16x4 safety
 /// - `layer_size_bytes` aligned up to 4096 bytes for `TEX_MEMOBJ_3_ARRAY_PITCH`.
-pub fn compute_linear_mip_layout(
+pub fn compute_linear_mip_layout_with_pitch0(
     width0: u32,
     height0: u32,
     pixel_format: u16,
     mip_levels: u32,
     array_layers: u32,
+    pitch0_override: u32,
 ) -> Option<LinearMipLayout> {
     if width0 == 0 || height0 == 0 || width0 > 16384 || height0 > 16384 {
         return None;
@@ -480,11 +481,21 @@ pub fn compute_linear_mip_layout(
     if cpp == 0 {
         return None;
     }
-    let pitch0_64 = align_up_u64(u64::from(width0) * u64::from(cpp), 64);
-    if pitch0_64 > 0x3F_FFC0 {
+    let min_pitch0_64 = align_up_u64(u64::from(width0) * u64::from(cpp), 64);
+    if min_pitch0_64 > 0x3F_FFC0 {
         return None;
     }
-    let pitch0 = pitch0_64 as u32;
+    let pitch0 = if pitch0_override != 0 {
+        if (pitch0_override & 63) != 0
+            || u64::from(pitch0_override) < min_pitch0_64
+            || u64::from(pitch0_override) > 0x3F_FFC0
+        {
+            return None;
+        }
+        pitch0_override
+    } else {
+        min_pitch0_64 as u32
+    };
     let mut level_offset = [0u32; ADRENO740_MAX_MIP_LEVELS];
     let mut level_pitch = [0u32; ADRENO740_MAX_MIP_LEVELS];
     let mut level_size = [0u32; ADRENO740_MAX_MIP_LEVELS];
@@ -528,6 +539,16 @@ pub fn compute_linear_mip_layout(
         layer_size_bytes,
         total_bo_bytes,
     })
+}
+
+pub fn compute_linear_mip_layout(
+    width0: u32,
+    height0: u32,
+    pixel_format: u16,
+    mip_levels: u32,
+    array_layers: u32,
+) -> Option<LinearMipLayout> {
+    compute_linear_mip_layout_with_pitch0(width0, height0, pixel_format, mip_levels, array_layers, 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -800,8 +821,10 @@ pub fn decide_render_mode_for_pass_mrt(
         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
     }
 
-    let max_w = ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w));
-    let max_h = ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h));
+    let max_w = (ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
+        * tile_align_w;
+    let max_h = (ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
+        * tile_align_h;
     let mut best_w = 0u32;
     let mut best_h = 0u32;
     let mut best_tiles = u32::MAX;
@@ -809,7 +832,7 @@ pub fn decide_render_mode_for_pass_mrt(
 
     let mut bw = tile_align_w;
     while bw <= max_w {
-        let bh = max_h.min((max_pixels / bw) / tile_align_h * tile_align_h);
+        let bh = (max_h.min(max_pixels / bw) / tile_align_h) * tile_align_h;
         if bh >= tile_align_h {
             let tx = (render_w + bw - 1) / bw;
             let ty = (render_h + bh - 1) / bh;
@@ -960,8 +983,29 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rgba32Float as u16
     {
         16
-    } else {
+    } else if pixel_format == PixelFormat::R32Uint as u16
+        || pixel_format == PixelFormat::R32Sint as u16
+        || pixel_format == PixelFormat::R32Float as u16
+        || pixel_format == PixelFormat::Rg16Unorm as u16
+        || pixel_format == PixelFormat::Rg16Uint as u16
+        || pixel_format == PixelFormat::Rg16Sint as u16
+        || pixel_format == PixelFormat::Rg16Float as u16
+        || pixel_format == PixelFormat::Rgba8Unorm as u16
+        || pixel_format == PixelFormat::Rgba8UnormSrgb as u16
+        || pixel_format == PixelFormat::Rgba8Snorm as u16
+        || pixel_format == PixelFormat::Rgba8Uint as u16
+        || pixel_format == PixelFormat::Rgba8Sint as u16
+        || pixel_format == PixelFormat::Bgra8Unorm as u16
+        || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
+        || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+        || pixel_format == PixelFormat::Rg11B10Float as u16
+        || pixel_format == PixelFormat::Bgr10A2Unorm as u16
+        || pixel_format == PixelFormat::Depth32Float as u16
+    {
         4
+    } else {
+        // Multi-plane YCbCr (420v/420f/P010) and unknown formats have no single-plane bpp.
+        0
     }
 }
 

@@ -1816,12 +1816,17 @@ mod tests {
                 "{name}: expected >= {min_words} words, got {}",
                 em.total_words
             );
-            // Word 0..3 MUST be CP_SET_MODE(0) + CP_THREAD_CONTROL(BR | CONCURRENT_BIN_DISABLE)!
+            // Word 0..3 MUST be CP_SET_MODE(0) + CP_THREAD_CONTROL(BOTH) before A740 static init,
+            // followed by CP_THREAD_CONTROL(BR | CONCURRENT_BIN_DISABLE) at end of static init (A-P0.3)!
             let seg = &em.segments[0];
             assert_eq!(seg[1], 0x0000_0000, "{name}: CP_SET_MODE payload must be 0");
             assert_eq!(
-                seg[3], 0x0800_0001,
-                "{name}: CP_THREAD_CONTROL payload must be CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE (0x08000001)"
+                seg[3], 0x0000_0003,
+                "{name}: initial CP_THREAD_CONTROL payload must be CP_SET_THREAD_BOTH (0x00000003)"
+            );
+            assert!(
+                seg.contains(&0x0800_0001),
+                "{name}: static init must emit CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE (0x08000001)"
             );
             if cffdump.is_file() {
                 let out = Command::new(cffdump)
