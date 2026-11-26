@@ -386,6 +386,26 @@ int main(int argc, char **argv) {
                 }
                 nm_air_shader_free(&sh);
             }
+            // (a2) Quad broadcast, quad swap h/v/d, dynamic quad_shuffle/xor/down/up, quad_sum
+            {
+                NmAirCompileRequest req{};
+                req.metallib_bytes = wg_bytes.data();
+                req.metallib_size = wg_bytes.size();
+                req.function_name = "quad_webgpu_cs";
+                req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_CAPTURE_DISASM;
+                NmAirCompiledShader sh{};
+                NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+                if (st != NM_AIR_OK || !(sh.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS)) {
+                    std::fprintf(stderr, "[FAIL] wgpu_quad_webgpu_cs: st=%d flags=0x%x err=%s\n",
+                                 st, sh.reflection.flags, sh.error_detail_utf8 ? sh.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] wgpu_quad_webgpu_cs          ir3=%uB sg=%u flags=0x%x\n",
+                                sh.reflection.binary_bytes, sh.reflection.subgroup_size, sh.reflection.flags);
+                    write_file(out_dir + "/wgpu_quad_webgpu_cs.ir3.bin", sh.ir3_bytes, sh.ir3_byte_count);
+                }
+                nm_air_shader_free(&sh);
+            }
             // (b) Contract 7 negative check: argbuf_vft_cs WITHOUT bound VFT MUST fail with NM_AIR_ERR_MISSING_LINKED_FUNCTION
             {
                 NmAirCompileRequest req{};

@@ -175,6 +175,10 @@ def main():
             elif "wgpu_simd_webgpu_cs" in bf:
                 assert "brcst.active" in res.stdout, f"Expected brcst.active subgroup ISA in {bf}!\n{res.stdout}"
                 print(f"[PASS] ir3-disasm -c 43050a01 {bf}: verified A740 subgroup brcst.active ISA ({os.path.getsize(full)}B)")
+            elif "wgpu_quad_webgpu_cs" in bf:
+                assert "quad_shuffle" in res.stdout and ("brcst.active" in res.stdout or "shfl" in res.stdout), \
+                    f"Expected quad_shuffle + subgroup shuffle ISA in {bf}!\n{res.stdout}"
+                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: verified A740 quad_shuffle + subgroup shuffle ISA ({os.path.getsize(full)}B)")
             elif "wgpu_argbuf_vft_cs" in bf:
                 assert "0x101" in res.stdout and "0x102" in res.stdout and "256" in res.stdout, \
                     f"Expected argbuf slots 256/0x101/0x102 in {bf}!\n{res.stdout}"

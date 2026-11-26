@@ -154,16 +154,22 @@ static bool eval_const_u64(nir_def *d, uint64_t &out, unsigned chan = 0, int dep
                 if (!eval_src(0, a)) return false;
                 out = (uint64_t(0) - a) & mask;
                 return true;
-            case nir_op_iand:
-                if (eval_src(0, a) && (a & mask) == 0) { out = 0; return true; }
-                if (eval_src(1, b) && (b & mask) == 0) { out = 0; return true; }
-                if (eval_src(0, a) && eval_src(1, b)) { out = (a & b) & mask; return true; }
+            case nir_op_iand: {
+                const bool ok0 = eval_src(0, a);
+                if (ok0 && (a & mask) == 0) { out = 0; return true; }
+                const bool ok1 = eval_src(1, b);
+                if (ok1 && (b & mask) == 0) { out = 0; return true; }
+                if (ok0 && ok1) { out = (a & b) & mask; return true; }
                 return false;
-            case nir_op_ior:
-                if (eval_src(0, a) && (a & mask) == mask) { out = mask; return true; }
-                if (eval_src(1, b) && (b & mask) == mask) { out = mask; return true; }
-                if (eval_src(0, a) && eval_src(1, b)) { out = (a | b) & mask; return true; }
+            }
+            case nir_op_ior: {
+                const bool ok0 = eval_src(0, a);
+                if (ok0 && (a & mask) == mask) { out = mask; return true; }
+                const bool ok1 = eval_src(1, b);
+                if (ok1 && (b & mask) == mask) { out = mask; return true; }
+                if (ok0 && ok1) { out = (a | b) & mask; return true; }
                 return false;
+            }
             case nir_op_ixor:
                 if (!eval_src(0, a) || !eval_src(1, b)) return false;
                 out = (a ^ b) & mask;
@@ -431,6 +437,7 @@ private:
     std::string err_;
     uint32_t next_temp_id_ = 0;
     uint32_t inline_depth_ = 0;
+    uint32_t dynamic_cf_depth_ = 0;
     bool in_static_init_ = false;
     std::map<std::pair<const AirModule *, uint32_t>, PointerRef> const_global_ptrs_;
     std::unordered_map<const nir_variable *, std::vector<uint32_t>> const_global_shadow_;
@@ -1650,9 +1657,14 @@ private:
             }
             if (ptr.kind == PtrKind::ConstGlobalData && ptr.local_var && glsl_type_is_array(ptr.local_var->type)) {
                 store_to_word_array(ptr.local_var, off, val.ssa, val.type_id);
-                // Keep compile-time constant shadow buffer in sync for FC-derived static_init globals!
+                // Keep compile-time constant shadow buffer in sync for FC-derived static_init globals,
+                // but immediately invalidate if this store executes inside a non-folded dynamic branch/loop!
                 auto sit = const_global_shadow_.find(ptr.local_var);
                 if (sit != const_global_shadow_.end()) {
+                    if (dynamic_cf_depth_ > 0) {
+                        const_global_shadow_.erase(sit);
+                        return true;
+                    }
                     uint64_t bo = 0;
                     bool ok = eval_const_u64(off, bo);
                     const uint32_t mem_bs = is_half_mem ? 16u : (val.ssa->bit_size == 1 ? 8u : val.ssa->bit_size);
@@ -1721,12 +1733,14 @@ private:
             PointerRef fp_p = *ptr.sel_false;
             tp.byte_offset = off;
             fp_p.byte_offset = off;
+            ++dynamic_cf_depth_;
             nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
-            if (!lower_store(tp, val, align)) return false;
+            bool ok = lower_store(tp, val, align);
             nir_push_else(&b_, nif);
-            if (!lower_store(fp_p, val, align)) return false;
+            if (ok) ok = lower_store(fp_p, val, align);
             nir_pop_if(&b_, nif);
-            return true;
+            --dynamic_cf_depth_;
+            return ok;
         }
         return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "store to read-only or untracked pointer origin");
     }
@@ -3078,16 +3092,33 @@ private:
             return true;
         }
         // 5. Quad broadcast & shuffles (WebGPU quadSwap* / Dawn-Metal)
-        if ((starts_with(op, "air.quad_broadcast.") || starts_with(op, "air.quad_shuffle.")) && a0() && a1()) {
+        if (starts_with(op, "air.quad_broadcast.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *qlane = as_u32(a1());
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_quad_broadcast(&b_, c, qlane); });
+            return true;
+        }
+        if (starts_with(op, "air.quad_shuffle.") && a0() && a1()) {
+            meta_.uses_subgroups = true;
+            nir_def *qlane = nir_iand_imm(&b_, as_u32(a1()), 3);
+            uint64_t kl = 0;
+            if (eval_const_u64(a1(), kl)) {
+                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_quad_broadcast(&b_, c, qlane); });
+            } else {
+                nir_def *inv = nir_load_subgroup_invocation(&b_);
+                nir_def *sg_lane = nir_ior(&b_, nir_iand_imm(&b_, inv, ~3), qlane);
+                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
+            }
             return true;
         }
         if (starts_with(op, "air.quad_shuffle_xor.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             uint64_t km = 0;
             if (eval_const_u64(a1(), km)) {
+                if ((km & 3u) == 0u) {
+                    out.ssa = a0();
+                    return true;
+                }
                 if ((km & 3u) == 1u) {
                     out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_quad_swap_horizontal(&b_, c); });
                     return true;
@@ -3101,17 +3132,20 @@ private:
                     return true;
                 }
             }
-            nir_def *ql = nir_ixor(&b_, nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 3), as_u32(a1()));
-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_quad_broadcast(&b_, c, nir_iand_imm(&b_, ql, 3)); });
+            nir_def *inv = nir_load_subgroup_invocation(&b_);
+            nir_def *sg_lane = nir_ixor(&b_, inv, nir_iand_imm(&b_, as_u32(a1()), 3));
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
             return true;
         }
         if ((starts_with(op, "air.quad_shuffle_down.") || starts_with(op, "air.quad_shuffle_up.")) && a0() && a1()) {
             meta_.uses_subgroups = true;
             const bool is_down = starts_with(op, "air.quad_shuffle_down.");
-            nir_def *ql = nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 3);
+            nir_def *inv = nir_load_subgroup_invocation(&b_);
+            nir_def *ql = nir_iand_imm(&b_, inv, 3);
             nir_def *d = as_u32(a1());
             nir_def *target = nir_iand_imm(&b_, is_down ? nir_iadd(&b_, ql, d) : nir_isub(&b_, ql, d), 3);
-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_quad_broadcast(&b_, c, target); });
+            nir_def *sg_lane = nir_ior(&b_, nir_iand_imm(&b_, inv, ~3), target);
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
             return true;
         }
 
@@ -4366,7 +4400,11 @@ private:
         }
         const bool is_dag = (topo.size() == bfs.size());
         std::vector<uint8_t> live_bb(nbb, 0);
-        if (nbb > 0) live_bb[0] = 1;
+        std::vector<uint8_t> bb_is_dynamic(nbb, 0);
+        if (nbb > 0) {
+            live_bb[0] = 1;
+            bb_is_dynamic[0] = (dynamic_cf_depth_ > 0) ? 1u : 0u;
+        }
 
         auto emit_block = [&](uint32_t bi, bool in_loop) -> bool {
             const bool dag_mode = !in_loop;
@@ -4442,7 +4480,10 @@ private:
                 }
                 if (inst.kind == InstKind::Br) {
                     if (!inst.br_is_cond) {
-                        if (inst.br_true_bb < nbb) live_bb[inst.br_true_bb] = 1;
+                        if (inst.br_true_bb < nbb) {
+                            live_bb[inst.br_true_bb] = 1;
+                            if (bb_is_dynamic[bi]) bb_is_dynamic[inst.br_true_bb] = 1;
+                        }
                         emit_edge_copies(bi, inst.br_true_bb, bb_vals, dag_mode);
                         nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(inst.br_true_bb)), 1);
                     } else {
@@ -4451,12 +4492,21 @@ private:
                         bool const_cond = false;
                         if (dag_mode && eval_const_bool(c1, const_cond)) {
                             const uint32_t target = const_cond ? inst.br_true_bb : inst.br_false_bb;
-                            if (target < nbb) live_bb[target] = 1;
+                            if (target < nbb) {
+                                live_bb[target] = 1;
+                                if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
+                            }
                             emit_edge_copies(bi, target, bb_vals, true);
                             nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(target)), 1);
                         } else {
-                            if (inst.br_true_bb < nbb) live_bb[inst.br_true_bb] = 1;
-                            if (inst.br_false_bb < nbb) live_bb[inst.br_false_bb] = 1;
+                            if (inst.br_true_bb < nbb) {
+                                live_bb[inst.br_true_bb] = 1;
+                                bb_is_dynamic[inst.br_true_bb] = 1;
+                            }
+                            if (inst.br_false_bb < nbb) {
+                                live_bb[inst.br_false_bb] = 1;
+                                bb_is_dynamic[inst.br_false_bb] = 1;
+                            }
                             nir_if *bif = nir_push_if(&b_, c1);
                             emit_edge_copies(bi, inst.br_true_bb, bb_vals, dag_mode);
                             nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(inst.br_true_bb)), 1);
@@ -4482,20 +4532,29 @@ private:
                                 break;
                             }
                         }
-                        if (target < nbb) live_bb[target] = 1;
+                        if (target < nbb) {
+                            live_bb[target] = 1;
+                            if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
+                        }
                         emit_edge_copies(bi, target, bb_vals, true);
                         nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(target)), 1);
                     } else {
                         std::vector<nir_if *> sw_ifs;
                         for (const auto &sc : inst.sw_cases) {
-                            if (sc.bb_idx < nbb) live_bb[sc.bb_idx] = 1;
+                            if (sc.bb_idx < nbb) {
+                                live_bb[sc.bb_idx] = 1;
+                                bb_is_dynamic[sc.bb_idx] = 1;
+                            }
                             nir_if *sif = nir_push_if(&b_, nir_ieq_imm(&b_, sval, static_cast<int64_t>(sc.val)));
                             sw_ifs.push_back(sif);
                             emit_edge_copies(bi, sc.bb_idx, bb_vals, dag_mode);
                             nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(sc.bb_idx)), 1);
                             nir_push_else(&b_, sif);
                         }
-                        if (inst.br_false_bb < nbb) live_bb[inst.br_false_bb] = 1;
+                        if (inst.br_false_bb < nbb) {
+                            live_bb[inst.br_false_bb] = 1;
+                            bb_is_dynamic[inst.br_false_bb] = 1;
+                        }
                         emit_edge_copies(bi, inst.br_false_bb, bb_vals, dag_mode);
                         nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(inst.br_false_bb)), 1);
                         for (auto it = sw_ifs.rbegin(); it != sw_ifs.rend(); ++it) {
@@ -4532,15 +4591,21 @@ private:
         if (is_dag) {
             for (uint32_t bi : topo) {
                 if (!live_bb[bi]) continue;
+                const bool dyn = bb_is_dynamic[bi] != 0;
+                if (dyn) ++dynamic_cf_depth_;
+                bool ok = true;
                 if (bi == 0) {
-                    if (!emit_block(0, false)) return false;
+                    ok = emit_block(0, false);
                 } else {
                     nir_if *nif = nir_push_if(&b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(bi)));
-                    if (!emit_block(bi, false)) return false;
+                    ok = emit_block(bi, false);
                     nir_pop_if(&b_, nif);
                 }
+                if (dyn) --dynamic_cf_depth_;
+                if (!ok) return false;
             }
         } else {
+            ++dynamic_cf_depth_;
             nir_loop *loop = nir_push_loop(&b_);
             nir_def *cur_pc = nir_load_var(&b_, pc_var);
 
@@ -4561,8 +4626,10 @@ private:
                 nir_pop_if(&b_, nif);
                 return true;
             };
-            if (!emit_dispatch(0, static_cast<uint32_t>(nbb))) return false;
+            const bool loop_ok = emit_dispatch(0, static_cast<uint32_t>(nbb));
             nir_pop_loop(&b_, loop);
+            --dynamic_cf_depth_;
+            if (!loop_ok) return false;
         }
 
         // Reconstruct return value AFTER loop so stage outputs (VS/FS store_output) always emit
