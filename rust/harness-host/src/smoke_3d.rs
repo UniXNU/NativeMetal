@@ -456,6 +456,89 @@ pub fn build_box_tri_batch(
     Ok(frozen.batch_bytes)
 }
 
+/// Build a configurable 256x256 GMEM bisection probe batch (clear/draw/store independently toggled).
+pub fn build_gmem_probe_batch(
+    batch_id: u64,
+    as_gen: u64,
+    shader_tok: NmResourceToken,
+    shader_va: u64,
+    rt_tok: NmResourceToken,
+    rt_va: u64,
+    load_action: LoadAction,
+    do_draw: bool,
+    store_action: StoreAction,
+) -> Result<Vec<u8>, String> {
+    let width = 256u32;
+    let height = 256u32;
+    let reg = register_smoke_resources(
+        as_gen, shader_tok, shader_va, rt_tok, rt_va, width, height, true,
+    )?;
+    let mut cache = CacheOwnershipTracker::default();
+    let mut plan = CommandPlan::new(
+        batch_id,
+        BackendKind::LinuxMsm,
+        0,
+        batch_flags::ALLOW_GMEM_BINNING,
+    );
+    let clear_blue = [
+        0.0f32.to_bits(),
+        0.0f32.to_bits(),
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+    ];
+    let rp = RenderPassDescriptor {
+        color_attachments: vec![RenderPassAttachment {
+            texture: rt_tok,
+            resolve_texture: None,
+            load_action,
+            store_action,
+            clear_value: clear_blue,
+        }],
+        depth_stencil_attachment: None,
+        render_width: width,
+        render_height: height,
+        sample_count: 1,
+        render_mode: RenderMode::Gmem,
+        stencil_clear_value: 0,
+        stencil_flags: 0,
+    };
+    plan.begin_render_pass_with_desc(rp, false)
+        .map_err(|e| format!("begin_render_pass_with_desc: {e:?}"))?;
+    if do_draw {
+        let pso = make_smoke_pso(shader_tok, OFF_VS_BOX_TRI, 0x0000_0f02, OFF_FS_RED);
+        plan.bind_render_pipeline(pso)
+            .map_err(|e| format!("bind_render_pipeline: {e:?}"))?;
+        plan.set_viewport_and_scissor(
+            ViewportRect {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: width as f32,
+                height: height as f32,
+                znear: 0.0,
+                zfar: 1.0,
+            },
+            ScissorRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            0,
+        )
+        .map_err(|e| format!("set_viewport_and_scissor: {e:?}"))?;
+        plan.set_graphics_constants(0, 1, words_to_le_bytes(&SMOKE_VS_BOX_TRI_IMM))
+            .map_err(|e| format!("set_graphics_constants: {e:?}"))?;
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+            .map_err(|e| format!("draw_primitives: {e:?}"))?;
+    }
+    plan.end_render_pass()
+        .map_err(|e| format!("end_render_pass: {e:?}"))?;
+    let frozen = plan
+        .freeze_to_batch(&reg, &mut cache, 0)
+        .map_err(|e| format!("freeze_to_batch: {e:?}"))?;
+    Ok(frozen.batch_bytes)
+}
+
 /// Build Case 4: Single Sysmem 3D IB1 >= 2800 dwords reproducing Stage B Run #3 WindowServer's
 /// `3222`-dword multi-draw / multi-PSO rebind IB1 pattern (clears to Dark Blue, executes 12
 /// back-to-back PSO + viewport/scissor + VS-constant rebinds ending in Red left / Green right /
@@ -945,155 +1028,10 @@ pub fn run_rpc_smoke_3d(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
         }
     }
 
-    // ---- Case 2: GMEM 3D 256x256 Clear + Draw + Resolve (bit-exact SHA-256 parity with Case 1) ----
-    if !poisoned {
-        let batch = build_box_tri_batch(
-            2,
-            as_gen,
-            shader_tok,
-            shader_addr.va,
-            rt256_tok,
-            rt256_addr.va,
-            256,
-            256,
-            RenderMode::Gmem,
-        );
-        match batch {
-            Err(e) => {
-                rep.cases.push(Smoke3dCaseOutcome {
-                    name: "gmem_3d_clear_draw_resolve".into(),
-                    class: TestResultClass::Fault,
-                    ib_segments: 0,
-                    ib_words: 0,
-                    elapsed_us: 0,
-                    fb_sha256: String::new(),
-                    detail: e,
-                });
-                poisoned = true;
-            }
-            Ok(bytes) => match run_one(&mut client, "gmem_3d_clear_draw_resolve", &bytes, rt256_tok, rt256_bytes) {
-                Err(o) => {
-                    if matches!(o.class, TestResultClass::Hang | TestResultClass::Fault) {
-                        poisoned = true;
-                    }
-                    rep.cases.push(o);
-                }
-                Ok((em, us, fb)) => {
-                    let sha = sha256_hex(&fb);
-                    let checks = [
-                        ("outside_tl", 16, 16, BGRA_BLUE),
-                        ("outside_ur_diag", 160, 80, BGRA_BLUE),
-                        ("inside_mid", 80, 160, BGRA_RED),
-                        ("inside_bot", 100, 175, BGRA_RED),
-                    ];
-                    let mut mismatches = Vec::new();
-                    for (lbl, x, y, exp) in checks {
-                        let got = pixel_at(&fb, 256, x, y);
-                        if got != exp {
-                            mismatches.push(format!("{lbl}({x},{y}) got={got:?} exp={exp:?}"));
-                        }
-                    }
-                    if !case1_sha.is_empty() && sha != case1_sha {
-                        mismatches.push(format!("sha256 mismatch vs sysmem: gmem={sha} sysmem={case1_sha}"));
-                    }
-                    let (cls, detail) = if mismatches.is_empty() {
-                        (
-                            TestResultClass::Pass,
-                            "GMEM 3D 256x256 bit-exact SHA-256 match with Sysmem 3D".into(),
-                        )
-                    } else {
-                        (TestResultClass::PixelMismatch, mismatches.join("; "))
-                    };
-                    rep.cases.push(Smoke3dCaseOutcome {
-                        name: "gmem_3d_clear_draw_resolve".into(),
-                        class: cls,
-                        ib_segments: em.segments.len(),
-                        ib_words: em.total_words,
-                        elapsed_us: us,
-                        fb_sha256: sha,
-                        detail,
-                    });
-                }
-            },
-        }
-    }
-
-    // ---- Case 3: Multi-Tile GMEM 3D 1024x1024 (4 MiB > 3 MiB GMEM => forces multi-tile binning!) ----
-    if !poisoned {
-        let batch = build_box_tri_batch(
-            3,
-            as_gen,
-            shader_tok,
-            shader_addr.va,
-            rt1024_tok,
-            rt1024_addr.va,
-            1024,
-            1024,
-            RenderMode::Gmem,
-        );
-        match batch {
-            Err(e) => {
-                rep.cases.push(Smoke3dCaseOutcome {
-                    name: "gmem_3d_multitile_1024x1024".into(),
-                    class: TestResultClass::Fault,
-                    ib_segments: 0,
-                    ib_words: 0,
-                    elapsed_us: 0,
-                    fb_sha256: String::new(),
-                    detail: e,
-                });
-                poisoned = true;
-            }
-            Ok(bytes) => match run_one(&mut client, "gmem_3d_multitile_1024x1024", &bytes, rt1024_tok, rt1024_bytes) {
-                Err(o) => {
-                    if matches!(o.class, TestResultClass::Hang | TestResultClass::Fault) {
-                        poisoned = true;
-                    }
-                    rep.cases.push(o);
-                }
-                Ok((em, us, fb)) => {
-                    let sha = sha256_hex(&fb);
-                    let checks = [
-                        ("outside_tl", 64, 64, BGRA_BLUE),
-                        ("outside_ur_diag", 640, 320, BGRA_BLUE),
-                        ("outside_br", 900, 900, BGRA_BLUE),
-                        ("inside_mid", 320, 640, BGRA_RED),
-                        ("inside_bot", 400, 700, BGRA_RED),
-                        ("inside_right_tile", 600, 720, BGRA_RED),
-                    ];
-                    let mut mismatches = Vec::new();
-                    for (lbl, x, y, exp) in checks {
-                        let got = pixel_at(&fb, 1024, x, y);
-                        if got != exp {
-                            mismatches.push(format!("{lbl}({x},{y}) got={got:?} exp={exp:?}"));
-                        }
-                    }
-                    let (cls, detail) = if mismatches.is_empty() {
-                        (
-                            TestResultClass::Pass,
-                            "Multi-tile GMEM 3D 1024x1024 (>3 MiB GMEM) bit-exact across tile seams (6/6 probes)".into(),
-                        )
-                    } else {
-                        (TestResultClass::PixelMismatch, mismatches.join("; "))
-                    };
-                    rep.cases.push(Smoke3dCaseOutcome {
-                        name: "gmem_3d_multitile_1024x1024".into(),
-                        class: cls,
-                        ib_segments: em.segments.len(),
-                        ib_words: em.total_words,
-                        elapsed_us: us,
-                        fb_sha256: sha,
-                        detail,
-                    });
-                }
-            },
-        }
-    }
-
-    // ---- Case 4: Sysmem 3D >=3000-dw Multi-Draw / Multi-PSO Rebind IB1 (WindowServer Run #3 repro) ----
+    // ---- Case 2: Sysmem 3D >=3000-dw Multi-Draw / Multi-PSO Rebind IB1 (WindowServer Run #3 repro) ----
     if !poisoned {
         let batch = build_multidraw_3k_batch(
-            4,
+            2,
             as_gen,
             shader_tok,
             shader_addr.va,
@@ -1164,6 +1102,151 @@ pub fn run_rpc_smoke_3d(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
         }
     }
 
+    // ---- Case 3: GMEM 3D 256x256 Clear + Draw + Resolve (bit-exact SHA-256 parity with Case 1) ----
+    if !poisoned {
+        let batch = build_box_tri_batch(
+            3,
+            as_gen,
+            shader_tok,
+            shader_addr.va,
+            rt256_tok,
+            rt256_addr.va,
+            256,
+            256,
+            RenderMode::Gmem,
+        );
+        match batch {
+            Err(e) => {
+                rep.cases.push(Smoke3dCaseOutcome {
+                    name: "gmem_3d_clear_draw_resolve".into(),
+                    class: TestResultClass::Fault,
+                    ib_segments: 0,
+                    ib_words: 0,
+                    elapsed_us: 0,
+                    fb_sha256: String::new(),
+                    detail: e,
+                });
+                poisoned = true;
+            }
+            Ok(bytes) => match run_one(&mut client, "gmem_3d_clear_draw_resolve", &bytes, rt256_tok, rt256_bytes) {
+                Err(o) => {
+                    if matches!(o.class, TestResultClass::Hang | TestResultClass::Fault) {
+                        poisoned = true;
+                    }
+                    rep.cases.push(o);
+                }
+                Ok((em, us, fb)) => {
+                    let sha = sha256_hex(&fb);
+                    let checks = [
+                        ("outside_tl", 16, 16, BGRA_BLUE),
+                        ("outside_ur_diag", 160, 80, BGRA_BLUE),
+                        ("inside_mid", 80, 160, BGRA_RED),
+                        ("inside_bot", 100, 175, BGRA_RED),
+                    ];
+                    let mut mismatches = Vec::new();
+                    for (lbl, x, y, exp) in checks {
+                        let got = pixel_at(&fb, 256, x, y);
+                        if got != exp {
+                            mismatches.push(format!("{lbl}({x},{y}) got={got:?} exp={exp:?}"));
+                        }
+                    }
+                    if !case1_sha.is_empty() && sha != case1_sha {
+                        mismatches.push(format!("sha256 mismatch vs sysmem: gmem={sha} sysmem={case1_sha}"));
+                    }
+                    let (cls, detail) = if mismatches.is_empty() {
+                        (
+                            TestResultClass::Pass,
+                            "GMEM 3D 256x256 bit-exact SHA-256 match with Sysmem 3D".into(),
+                        )
+                    } else {
+                        (TestResultClass::PixelMismatch, mismatches.join("; "))
+                    };
+                    rep.cases.push(Smoke3dCaseOutcome {
+                        name: "gmem_3d_clear_draw_resolve".into(),
+                        class: cls,
+                        ib_segments: em.segments.len(),
+                        ib_words: em.total_words,
+                        elapsed_us: us,
+                        fb_sha256: sha,
+                        detail,
+                    });
+                }
+            },
+        }
+    }
+
+    // ---- Case 4: Multi-Tile GMEM 3D 1024x1024 (4 MiB > 3 MiB GMEM => forces multi-tile binning!) ----
+    if !poisoned {
+        let batch = build_box_tri_batch(
+            4,
+            as_gen,
+            shader_tok,
+            shader_addr.va,
+            rt1024_tok,
+            rt1024_addr.va,
+            1024,
+            1024,
+            RenderMode::Gmem,
+        );
+        match batch {
+            Err(e) => {
+                rep.cases.push(Smoke3dCaseOutcome {
+                    name: "gmem_3d_multitile_1024x1024".into(),
+                    class: TestResultClass::Fault,
+                    ib_segments: 0,
+                    ib_words: 0,
+                    elapsed_us: 0,
+                    fb_sha256: String::new(),
+                    detail: e,
+                });
+                poisoned = true;
+            }
+            Ok(bytes) => match run_one(&mut client, "gmem_3d_multitile_1024x1024", &bytes, rt1024_tok, rt1024_bytes) {
+                Err(o) => {
+                    if matches!(o.class, TestResultClass::Hang | TestResultClass::Fault) {
+                        poisoned = true;
+                    }
+                    rep.cases.push(o);
+                }
+                Ok((em, us, fb)) => {
+                    let sha = sha256_hex(&fb);
+                    let checks = [
+                        ("outside_tl", 64, 64, BGRA_BLUE),
+                        ("outside_ur_diag", 640, 320, BGRA_BLUE),
+                        ("outside_br", 900, 900, BGRA_BLUE),
+                        ("inside_mid", 320, 640, BGRA_RED),
+                        ("inside_bot", 400, 700, BGRA_RED),
+                        ("inside_right_tile", 600, 720, BGRA_RED),
+                    ];
+                    let mut mismatches = Vec::new();
+                    for (lbl, x, y, exp) in checks {
+                        let got = pixel_at(&fb, 1024, x, y);
+                        if got != exp {
+                            mismatches.push(format!("{lbl}({x},{y}) got={got:?} exp={exp:?}"));
+                        }
+                    }
+                    let (cls, detail) = if mismatches.is_empty() {
+                        (
+                            TestResultClass::Pass,
+                            "Multi-tile GMEM 3D 1024x1024 (>3 MiB GMEM) bit-exact across tile seams (6/6 probes)".into(),
+                        )
+                    } else {
+                        (TestResultClass::PixelMismatch, mismatches.join("; "))
+                    };
+                    rep.cases.push(Smoke3dCaseOutcome {
+                        name: "gmem_3d_multitile_1024x1024".into(),
+                        class: cls,
+                        ib_segments: em.segments.len(),
+                        ib_words: em.total_words,
+                        elapsed_us: us,
+                        fb_sha256: sha,
+                        detail,
+                    });
+                }
+            },
+        }
+    }
+
     if poisoned || rep.cases.iter().any(|c| !c.class.is_pass()) {
         if let Ok(dump) = client.capture_dev_coredump("nm_smoke_3d_failure") {
             rep.coredump_excerpt = dump.chars().take(1024).collect();
@@ -1180,6 +1263,270 @@ pub fn run_rpc_smoke_3d(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
     }
 
     rep.all_passed = rep.cases.len() == 4 && rep.cases.iter().all(|c| c.class.is_pass());
+    rep
+}
+
+/// Run 3 isolated 256x256 GMEM probes (`CLEAR+STORE`, `DRAW+STORE`, `CLEAR+DRAW`),
+/// automatically resetting the GPU session between hangs to bisect GMEM phases in one shot.
+pub fn run_rpc_bisect_gmem(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
+    let mut rep = Smoke3dSuiteReport {
+        chip_id: 0,
+        gmem_bytes: 0,
+        gmem_base: 0,
+        all_passed: false,
+        cases: Vec::new(),
+        counters_after: String::new(),
+        coredump_excerpt: String::new(),
+    };
+
+    let mut client = match NmrpClient::connect(addr, timeout) {
+        Ok(c) => c,
+        Err(e) => {
+            let (cls, detail) = classify_rpc_err(&e);
+            rep.cases.push(Smoke3dCaseOutcome {
+                name: "connect".into(),
+                class: cls,
+                ib_segments: 0,
+                ib_words: 0,
+                elapsed_us: 0,
+                fb_sha256: String::new(),
+                detail,
+            });
+            return rep;
+        }
+    };
+    let hi = match client.hello() {
+        Ok(h) => h,
+        Err(e) => {
+            let (cls, detail) = classify_rpc_err(&e);
+            rep.cases.push(Smoke3dCaseOutcome {
+                name: "hello".into(),
+                class: cls,
+                ib_segments: 0,
+                ib_words: 0,
+                elapsed_us: 0,
+                fb_sha256: String::new(),
+                detail,
+            });
+            return rep;
+        }
+    };
+    rep.chip_id = hi.chip_id;
+    rep.gmem_bytes = hi.gmem_bytes;
+    rep.gmem_base = hi.gmem_base;
+
+    const BGRA_BLUE: [u8; 4] = [255, 0, 0, 255];
+    const BGRA_RED: [u8; 4] = [0, 0, 255, 255];
+    const POISON_CC: [u8; 4] = [0xCC, 0xCC, 0xCC, 0xCC];
+    let rt256_bytes: usize = 256 * 256 * 4;
+
+    let probes = [
+        ("probe1_gmem_clear_store_only", LoadAction::Clear, false, StoreAction::Store),
+        ("probe2_gmem_noclear_draw_store", LoadAction::DontCare, true, StoreAction::Store),
+        ("probe3_gmem_clear_draw_nostore", LoadAction::Clear, true, StoreAction::DontCare),
+    ];
+
+    for (idx, (name, load_act, do_draw, store_act)) in probes.into_iter().enumerate() {
+        let (_, as_gen) = match client.session_open() {
+            Ok(v) => v,
+            Err(e) => {
+                let (cls, detail) = classify_rpc_err(&e);
+                rep.cases.push(Smoke3dCaseOutcome {
+                    name: name.into(),
+                    class: cls,
+                    ib_segments: 0,
+                    ib_words: 0,
+                    elapsed_us: 0,
+                    fb_sha256: String::new(),
+                    detail: format!("session_open failed: {detail}"),
+                });
+                let _ = client.reset_gpu_context();
+                continue;
+            }
+        };
+        let shader_alloc = client.bo_alloc(SHADER_BO_BYTES, 4096, 0, CoherencyMode::NonCoherent as u32);
+        let rt_alloc = client.bo_alloc(rt256_bytes as u64, 4096, 0, CoherencyMode::NonCoherent as u32);
+        let ((shader_tok, shader_addr), (rt_tok, rt_addr)) = match (shader_alloc, rt_alloc) {
+            (Ok(s), Ok(r)) => (s, r),
+            (Err(e), _) | (_, Err(e)) => {
+                let (cls, detail) = classify_rpc_err(&e);
+                rep.cases.push(Smoke3dCaseOutcome {
+                    name: name.into(),
+                    class: cls,
+                    ib_segments: 0,
+                    ib_words: 0,
+                    elapsed_us: 0,
+                    fb_sha256: String::new(),
+                    detail: format!("bo_alloc failed: {detail}"),
+                });
+                let _ = client.reset_gpu_context();
+                continue;
+            }
+        };
+        if let Err(e) = client.bo_write(shader_tok.id, 0, &pack_shader_bo_image()) {
+            let (cls, detail) = classify_rpc_err(&e);
+            rep.cases.push(Smoke3dCaseOutcome {
+                name: name.into(),
+                class: cls,
+                ib_segments: 0,
+                ib_words: 0,
+                elapsed_us: 0,
+                fb_sha256: String::new(),
+                detail: format!("shader upload failed: {detail}"),
+            });
+            let _ = client.reset_gpu_context();
+            continue;
+        }
+        let poison = vec![0xCCu8; rt256_bytes];
+        if let Err(e) = client.bo_write(rt_tok.id, 0, &poison) {
+            let (cls, detail) = classify_rpc_err(&e);
+            rep.cases.push(Smoke3dCaseOutcome {
+                name: name.into(),
+                class: cls,
+                ib_segments: 0,
+                ib_words: 0,
+                elapsed_us: 0,
+                fb_sha256: String::new(),
+                detail: format!("RT poison failed: {detail}"),
+            });
+            let _ = client.reset_gpu_context();
+            continue;
+        }
+
+        let batch = match build_gmem_probe_batch(
+            (idx + 1) as u64,
+            as_gen,
+            shader_tok,
+            shader_addr.va,
+            rt_tok,
+            rt_addr.va,
+            load_act,
+            do_draw,
+            store_act,
+        ) {
+            Ok(b) => b,
+            Err(detail) => {
+                rep.cases.push(Smoke3dCaseOutcome {
+                    name: name.into(),
+                    class: TestResultClass::Fault,
+                    ib_segments: 0,
+                    ib_words: 0,
+                    elapsed_us: 0,
+                    fb_sha256: String::new(),
+                    detail,
+                });
+                let _ = client.session_close();
+                continue;
+            }
+        };
+        let em = match emit_batch_to_ibs(&batch, as_gen, None) {
+            Ok(e) => e,
+            Err(detail) => {
+                rep.cases.push(Smoke3dCaseOutcome {
+                    name: name.into(),
+                    class: TestResultClass::Fault,
+                    ib_segments: 0,
+                    ib_words: 0,
+                    elapsed_us: 0,
+                    fb_sha256: String::new(),
+                    detail,
+                });
+                let _ = client.session_close();
+                continue;
+            }
+        };
+        let slices: Vec<&[u32]> = em.segments.iter().map(|v| v.as_slice()).collect();
+        let bo_refs = [shader_tok.id, rt_tok.id];
+        match client.submit_ibs(&slices, &bo_refs, 5000) {
+            Err(e) => {
+                let (cls, detail) = classify_rpc_err(&e);
+                rep.cases.push(Smoke3dCaseOutcome {
+                    name: name.into(),
+                    class: cls,
+                    ib_segments: em.segments.len(),
+                    ib_words: em.total_words,
+                    elapsed_us: 0,
+                    fb_sha256: String::new(),
+                    detail,
+                });
+                if rep.coredump_excerpt.is_empty() {
+                    if let Ok(dump) = client.capture_dev_coredump(name) {
+                        rep.coredump_excerpt = dump.chars().take(1024).collect();
+                    }
+                }
+                let _ = client.reset_gpu_context();
+            }
+            Ok(sub) => {
+                let fb = match client.bo_read(rt_tok.id, 0, rt256_bytes) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let (cls, detail) = classify_rpc_err(&e);
+                        rep.cases.push(Smoke3dCaseOutcome {
+                            name: name.into(),
+                            class: cls,
+                            ib_segments: em.segments.len(),
+                            ib_words: em.total_words,
+                            elapsed_us: sub.elapsed_us,
+                            fb_sha256: String::new(),
+                            detail: format!("bo_read failed: {detail}"),
+                        });
+                        let _ = client.reset_gpu_context();
+                        continue;
+                    }
+                };
+                let sha = sha256_hex(&fb);
+                let mut mismatches = Vec::new();
+                match idx {
+                    0 => {
+                        for (lbl, x, y) in [("tl", 16, 16), ("mid", 128, 128), ("br", 240, 240)] {
+                            let got = pixel_at(&fb, 256, x, y);
+                            if got != BGRA_BLUE {
+                                mismatches.push(format!("{lbl}({x},{y}) got={got:?} exp={BGRA_BLUE:?}"));
+                            }
+                        }
+                    }
+                    1 => {
+                        for (lbl, x, y) in [("inside_mid", 80, 160), ("inside_bot", 100, 175)] {
+                            let got = pixel_at(&fb, 256, x, y);
+                            if got != BGRA_RED {
+                                mismatches.push(format!("{lbl}({x},{y}) got={got:?} exp={BGRA_RED:?}"));
+                            }
+                        }
+                    }
+                    _ => {
+                        for (lbl, x, y) in [("tl", 16, 16), ("mid", 80, 160)] {
+                            let got = pixel_at(&fb, 256, x, y);
+                            if got != POISON_CC {
+                                mismatches.push(format!("{lbl}({x},{y}) got={got:?} exp={POISON_CC:?}"));
+                            }
+                        }
+                    }
+                }
+                let (cls, detail) = if mismatches.is_empty() {
+                    (TestResultClass::Pass, format!("{name} passed (0 hangs, bit-exact)"))
+                } else {
+                    (TestResultClass::PixelMismatch, mismatches.join("; "))
+                };
+                rep.cases.push(Smoke3dCaseOutcome {
+                    name: name.into(),
+                    class: cls,
+                    ib_segments: em.segments.len(),
+                    ib_words: em.total_words,
+                    elapsed_us: sub.elapsed_us,
+                    fb_sha256: sha,
+                    detail,
+                });
+                let _ = client.bo_free(rt_tok.id);
+                let _ = client.bo_free(shader_tok.id);
+                let _ = client.session_close();
+            }
+        }
+    }
+
+    if let Ok(ctrs) = client.query_counters() {
+        rep.counters_after = ctrs;
+    }
+    rep.all_passed = rep.cases.len() == 3 && rep.cases.iter().all(|c| c.class.is_pass());
     rep
 }
 
@@ -1211,6 +1558,9 @@ mod tests {
         let b2 = build_box_tri_batch(2, 1, shader_tok, shader_va, rt_tok, rt_va, 256, 256, RenderMode::Gmem).unwrap();
         let b3 = build_box_tri_batch(3, 1, shader_tok, shader_va, rt_tok, rt_va, 1024, 1024, RenderMode::Gmem).unwrap();
         let b4 = build_multidraw_3k_batch(4, 1, shader_tok, shader_va, rt_tok, rt_va).unwrap();
+        let bp1 = build_gmem_probe_batch(5, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::Clear, false, StoreAction::Store).unwrap();
+        let bp2 = build_gmem_probe_batch(6, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::DontCare, true, StoreAction::Store).unwrap();
+        let bp3 = build_gmem_probe_batch(7, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::Clear, true, StoreAction::DontCare).unwrap();
 
         let td = std::env::temp_dir().join(format!("nm_smoke3d_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&td);
@@ -1221,6 +1571,9 @@ mod tests {
             ("case2_gmem_256", b2, 100usize, Some("RM6_BIN_RENDER_START")),
             ("case3_gmem_1024", b3, 400usize, Some("RM6_BIN_RENDER_START")),
             ("case4_multidraw_3k", b4, 2800usize, Some("RM6_DIRECT_RENDER")),
+            ("probe1_clear_store", bp1, 100usize, Some("BLIT_EVENT_CLEAR")),
+            ("probe2_draw_store", bp2, 100usize, Some("BLIT_EVENT_STORE")),
+            ("probe3_clear_draw", bp3, 100usize, Some("RM6_BIN_RENDER_START")),
         ];
 
         for (name, bytes, min_words, req_tok) in cases {

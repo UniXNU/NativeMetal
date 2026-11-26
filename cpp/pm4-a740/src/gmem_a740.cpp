@@ -1260,6 +1260,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
 
     // Bit-exact A740 GMEM CCU carveout @ 0x2F4000 (golden 05_ycbcr_video__pid661__sub1.txt:481).
+    // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits these via PKT4, never CRB.
     const auto ccu_cache = RB_CCU_CACHE_CNTL(
         A7XX,
         .depth_offset_hi = 0,
@@ -1274,6 +1275,17 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const auto clear_tgt = RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_GMEM);
     const auto gras_fov = GRAS_BIN_FOVEAT(A7XX, .dword = 0u);
     const auto rb_fov = RB_BIN_FOVEAT(A7XX, .dword = 0u);
+    st = writer.emit_reg32(ccu_cache);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(buf_cntl);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(clear_tgt);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(gras_fov);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(rb_fov);
+    if (st != NM_EMIT_OK) return st;
+
     const auto rb_render = RB_RENDER_CNTL(
         A7XX,
         .raster_mode = TYPE_TILED,
@@ -1320,11 +1332,6 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const auto array_sz = GRAS_CL_ARRAY_SIZE(A7XX, .dword = 0u);
 
     std::vector<std::pair<uint32_t, uint32_t>> bunch = {
-        {ccu_cache.reg, static_cast<uint32_t>(ccu_cache.value)},
-        {buf_cntl.reg, static_cast<uint32_t>(buf_cntl.value)},
-        {clear_tgt.reg, static_cast<uint32_t>(clear_tgt.value)},
-        {gras_fov.reg, static_cast<uint32_t>(gras_fov.value)},
-        {rb_fov.reg, static_cast<uint32_t>(rb_fov.value)},
         {rb_render.reg, static_cast<uint32_t>(rb_render.value)},
         {gras_sc.reg, static_cast<uint32_t>(gras_sc.value)},
         {gras_ras_msaa.reg, static_cast<uint32_t>(gras_ras_msaa.value)},
@@ -1522,11 +1529,14 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_start, 1);
     if (st != NM_EMIT_OK) return st;
 
-    // 2. Bin size + GMEM buffer location + VFD rendering pass (tu6_emit_bin_size:960-1005).
+    // 2. Bin size + GMEM buffer location + VFD rendering pass (tu6_emit_bin_size:960-1005,
+    //    tu6_emit_tile_select:1657-1685).
+    //    Mesa Turnip emits bin/cntl/scissor regs via PKT4 (never CRB) and uses the full
+    //    tile extents (clamped to MAX_VIEWPORT_SIZE) for GRAS_SC/A2D window scissors.
     const uint32_t x1 = tx * plan.bin_w;
     const uint32_t y1 = ty * plan.bin_h;
-    const uint32_t x2 = std::min(x1 + plan.bin_w, rp.render_width) - 1u;
-    const uint32_t y2 = std::min(y1 + plan.bin_h, rp.render_height) - 1u;
+    const uint32_t x2 = std::min<uint32_t>(x1 + plan.bin_w, 16384u) - 1u;
+    const uint32_t y2 = std::min<uint32_t>(y1 + plan.bin_h, 16384u) - 1u;
 
     const auto gras_bin = GRAS_SC_BIN_CNTL(
         A7XX,
@@ -1558,20 +1568,20 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     const auto tpl_wo = A6XX_TPL1_WINDOW_OFFSET(.x = x1, .y = y1);
     const auto tpla_wo = TPL1_A2D_WINDOW_OFFSET(A7XX, .x = x1, .y = y1);
 
-    const std::vector<std::pair<uint32_t, uint32_t>> tile_regs = {
-        {gras_bin.reg, static_cast<uint32_t>(gras_bin.value)},
-        {rb_cntl.reg, static_cast<uint32_t>(rb_cntl.value)},
-        {res_cntl3.reg, static_cast<uint32_t>(res_cntl3.value)},
-        {vfd_mode.reg, static_cast<uint32_t>(vfd_mode.value)},
-        {win_tl.reg, static_cast<uint32_t>(win_tl.value)},
-        {win_br.reg, static_cast<uint32_t>(win_br.value)},
-        {rb_wo.reg, static_cast<uint32_t>(rb_wo.value)},
-        {rbr_wo.reg, static_cast<uint32_t>(rbr_wo.value)},
-        {sp_wo.reg, static_cast<uint32_t>(sp_wo.value)},
-        {tpl_wo.reg, static_cast<uint32_t>(tpl_wo.value)},
-        {tpla_wo.reg, static_cast<uint32_t>(tpla_wo.value)},
+    st = writer.emit_reg32(gras_bin);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(rb_cntl);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(res_cntl3);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(vfd_mode);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t win_scissor[2] = {
+        static_cast<uint32_t>(win_tl.value),
+        static_cast<uint32_t>(win_br.value),
     };
-    st = writer.emit_context_reg_bunch(tile_regs);
+    st = writer.emit_pkt4(win_tl.reg, win_scissor, 2);
     if (st != NM_EMIT_OK) return st;
 
     // GRAS_A2D_SCISSOR_{TL,BR} (0x840a..0x840b) are A2D non-context regs (bit 10 set) — MUST use PKT4,
@@ -1581,6 +1591,17 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         static_cast<uint32_t>(a2d_br.value),
     };
     st = writer.emit_pkt4(a2d_tl.reg, a2d_scissor, 2);
+    if (st != NM_EMIT_OK) return st;
+
+    // tu6_emit_window_offset (tu_cmd_buffer.cc:1150-1158): 5-reg CRB for window offsets only.
+    const std::vector<std::pair<uint32_t, uint32_t>> win_offsets = {
+        {rb_wo.reg, static_cast<uint32_t>(rb_wo.value)},
+        {rbr_wo.reg, static_cast<uint32_t>(rbr_wo.value)},
+        {sp_wo.reg, static_cast<uint32_t>(sp_wo.value)},
+        {tpl_wo.reg, static_cast<uint32_t>(tpl_wo.value)},
+        {tpla_wo.reg, static_cast<uint32_t>(tpla_wo.value)},
+    };
+    st = writer.emit_context_reg_bunch(win_offsets);
     if (st != NM_EMIT_OK) return st;
 
     // 3. Software tiling visibility override + CP_SET_MODE(0) (tu6_emit_tile_select:1713-1717).
@@ -1655,9 +1676,17 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     const NmA740GmemTilePlan &plan,
                                     const NmRenderPassAttachmentDesc *resolve_colors,
                                     uint32_t resolve_mask) {
-    // 1. RM6_BIN_RESOLVE | USES_GMEM (tu6_emit_tile_store_cs:2136).
+    // 1. Disable draw-state groups (fd6_gmem.cc:1964) + RM6_BIN_RESOLVE | USES_GMEM (tu6_emit_tile_store_cs:2136).
+    const uint32_t dis_ds[3] = {
+        static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
+        0u,
+        0u,
+    };
+    NmEmitStatus st = writer.emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3);
+    if (st != NM_EMIT_OK) return st;
+
     const uint32_t m_resolve = pack_marker(RM6_BIN_RESOLVE, true);
-    NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_resolve, 1);
+    st = writer.emit_pkt7(CP_SET_MARKER, &m_resolve, 1);
     if (st != NM_EMIT_OK) return st;
 
     // 2. Store & hardware-resolve eligible MRTs (0..7) + Depth (0x8):
@@ -1854,20 +1883,27 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
     const auto tpl_wo = A6XX_TPL1_WINDOW_OFFSET(.x = 0, .y = 0);
     const auto tpla_wo = TPL1_A2D_WINDOW_OFFSET(A7XX, .x = 0, .y = 0);
 
-    const std::vector<std::pair<uint32_t, uint32_t>> restore = {
-        {ccu_sys.reg, static_cast<uint32_t>(ccu_sys.value)},
-        {buf_sys.reg, static_cast<uint32_t>(buf_sys.value)},
-        {clear_sys.reg, static_cast<uint32_t>(clear_sys.value)},
-        {gras_bin_sys.reg, static_cast<uint32_t>(gras_bin_sys.value)},
-        {rb_cntl_sys.reg, static_cast<uint32_t>(rb_cntl_sys.value)},
-        {res_cntl3_sys.reg, static_cast<uint32_t>(res_cntl3_sys.value)},
+    st = writer.emit_reg32(ccu_sys);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(buf_sys);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(clear_sys);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(gras_bin_sys);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(rb_cntl_sys);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(res_cntl3_sys);
+    if (st != NM_EMIT_OK) return st;
+
+    const std::vector<std::pair<uint32_t, uint32_t>> restore_wo = {
         {rb_wo.reg, static_cast<uint32_t>(rb_wo.value)},
         {rbr_wo.reg, static_cast<uint32_t>(rbr_wo.value)},
         {sp_wo.reg, static_cast<uint32_t>(sp_wo.value)},
         {tpl_wo.reg, static_cast<uint32_t>(tpl_wo.value)},
         {tpla_wo.reg, static_cast<uint32_t>(tpla_wo.value)},
     };
-    return writer.emit_context_reg_bunch(restore);
+    return writer.emit_context_reg_bunch(restore_wo);
 }
 
 } // namespace nm::pm4
