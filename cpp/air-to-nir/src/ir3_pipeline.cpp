@@ -123,8 +123,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }
 
     struct ir3_shader_options sh_opts{};
-    sh_opts.api_wavesize = IR3_SINGLE_OR_DOUBLE;
-    sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+    if (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) {
+        // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size folds to
+        // immediate 64 instead of reading unpopulated IR3_DP_FS(subgroup_size) driver params.
+        sh_opts.api_wavesize = IR3_SINGLE_ONLY;
+        sh_opts.real_wavesize = IR3_SINGLE_ONLY;
+    } else {
+        sh_opts.api_wavesize = IR3_SINGLE_OR_DOUBLE;
+        sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+    }
 
     // ir3_shader_from_nir takes ownership of `nir`!
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
@@ -351,6 +358,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         slot.bary = v->inputs[i].bary ? 1u : 0u;
         slot.flat = v->inputs[i].flat ? 1u : 0u;
         slot.interp_mode = v->inputs[i].flat ? 1u : 0u;
+        if (auto iit = res.meta.input_interp_by_slot.find(slot.slot); iit != res.meta.input_interp_by_slot.end()) {
+            slot.interp_mode = iit->second;
+        }
+        if (auto nit = res.meta.input_name_by_slot.find(slot.slot); nit != res.meta.input_name_by_slot.end()) {
+            std::snprintf(slot.name, sizeof(slot.name), "%s", nit->second.c_str());
+        }
         if (!slot.sysval) {
             if (entry.stage == AirStage::Vertex && slot.slot >= VERT_ATTRIB_GENERIC0)
                 slot.location = slot.slot - VERT_ATTRIB_GENERIC0;
@@ -376,6 +389,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             slot.compmask = 0x1u;
         } else {
             slot.compmask = 0xFu;
+        }
+        if (auto nit = res.meta.output_name_by_slot.find(slot.slot); nit != res.meta.output_name_by_slot.end()) {
+            std::snprintf(slot.name, sizeof(slot.name), "%s", nit->second.c_str());
         }
         if (entry.stage == AirStage::Fragment && slot.slot >= FRAG_RESULT_DATA0)
             slot.location = slot.slot - FRAG_RESULT_DATA0;

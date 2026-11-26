@@ -157,6 +157,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::VertexInput;
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
                 arg.location_index = static_cast<uint32_t>(v);
+                arg.has_location_index = true;
                 ++i;
             }
         } else if (key == "air.fragment_input") {
@@ -167,6 +168,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
                 ++i;
             } else if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
                 arg.location_index = static_cast<uint32_t>(v);
+                arg.has_location_index = true;
                 ++i;
             }
         } else if (key == "air.front_facing") {
@@ -214,6 +216,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         } else if (key == "air.location_index") {
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
                 arg.location_index = static_cast<uint32_t>(v);
+                arg.has_location_index = true;
                 ++i;
             }
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {

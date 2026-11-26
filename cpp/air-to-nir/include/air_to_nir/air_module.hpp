@@ -257,6 +257,7 @@ struct AirArgMeta {
     uint32_t arg_index = 0;
     AirArgKind kind = AirArgKind::Unknown;
     uint32_t location_index = 0;
+    bool has_location_index = false;
     uint32_t array_length = 1;
     uint32_t address_space = 0;
     uint32_t access = 0;         // 1=read, 2=write, 3=read_write

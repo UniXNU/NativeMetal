@@ -182,6 +182,49 @@ int main(int argc, char **argv) {
             return 1;
         }
         std::printf("[PASS] Cache key canonicalization & semantic isolation (%s != %s)\n", k1.hex, k3.hex);
+
+        // #336 P1 #6 regression: fc.size == 0 must derive canonical byte width from fc.type
+        // instead of hashing 0 bytes of fc.data (which collided distinct constant values!).
+        NmAirFuncConstValue z_bool0{}, z_bool1{}, e_bool1{};
+        z_bool0.index = 0; z_bool0.type = NM_AIR_FC_BOOL; z_bool0.size = 0; z_bool0.data[0] = 0;
+        z_bool1.index = 0; z_bool1.type = NM_AIR_FC_BOOL; z_bool1.size = 0; z_bool1.data[0] = 1;
+        e_bool1.index = 0; e_bool1.type = NM_AIR_FC_BOOL; e_bool1.size = 1; e_bool1.data[0] = 1;
+
+        NmAirFuncConstValue z_u8x4_a{}, z_u8x4_b{};
+        z_u8x4_a.index = 59; z_u8x4_a.type = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT8, 4); z_u8x4_a.size = 0;
+        z_u8x4_a.data[0] = 1; z_u8x4_a.data[1] = 2; z_u8x4_a.data[2] = 3; z_u8x4_a.data[3] = 4;
+        z_u8x4_b = z_u8x4_a;
+        z_u8x4_b.data[3] = 5;
+
+        NmAirCompileRequest rz0 = r1, rz1 = r1, re1 = r1, rv0 = r1, rv1 = r1;
+        rz0.func_constants = &z_bool0; rz0.func_constant_count = 1;
+        rz1.func_constants = &z_bool1; rz1.func_constant_count = 1;
+        re1.func_constants = &e_bool1; re1.func_constant_count = 1;
+        rv0.func_constants = &z_u8x4_a; rv0.func_constant_count = 1;
+        rv1.func_constants = &z_u8x4_b; rv1.func_constant_count = 1;
+
+        NmAirCacheKey kz0{}, kz1{}, ke1{}, kv0{}, kv1{};
+        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rz0, &kz0) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rz1, &kz1) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &re1, &ke1) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rv0, &kv0) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &rv1, &kv1) != NM_AIR_OK) {
+            std::fprintf(stderr, "FAIL: P1 #6 fc.size==0 cache key compute failed\n");
+            return 1;
+        }
+        if (std::strcmp(kz0.hex, kz1.hex) == 0) {
+            std::fprintf(stderr, "FAIL: P1 #6 fc.size==0 bool 0 vs 1 collided on cache key!\n");
+            return 1;
+        }
+        if (std::strcmp(kz1.hex, ke1.hex) != 0) {
+            std::fprintf(stderr, "FAIL: P1 #6 fc.size==0 bool 1 did not match explicit fc.size==1 key!\n");
+            return 1;
+        }
+        if (std::strcmp(kv0.hex, kv1.hex) == 0) {
+            std::fprintf(stderr, "FAIL: P1 #6 fc.size==0 uchar4 data[3] 4 vs 5 collided on cache key!\n");
+            return 1;
+        }
+        std::printf("[PASS] P1 #6 fc.size==0 cache key derivation (bool0!=bool1==explicit1, uchar4[3] distinct)\n");
     }
 
     // 2. Round-trip cached compile across VS (constubo), FS (prefetch), CS (FP16 mad.f16 + imm_words)

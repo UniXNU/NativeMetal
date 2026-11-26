@@ -418,7 +418,27 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     }
     put_u32(buf, static_cast<uint32_t>(fcs.size()));
     for (const auto &fc : fcs) {
-        const uint32_t sz = std::min<uint32_t>(fc.size, 16u);
+        // If caller leaves fc.size == 0, derive canonical byte width from fc.type (matching
+        // load_func_constant) so distinct fc.data payloads never collide on a 0-byte hash!
+        uint32_t sz = std::min<uint32_t>(fc.size, 16u);
+        if (sz == 0u) {
+            const uint32_t base = NM_AIR_FC_TYPE_BASE(fc.type);
+            const uint32_t comps = std::min<uint32_t>(NM_AIR_FC_TYPE_COMPONENTS(fc.type), 4u);
+            uint32_t elem_sz = 4u;
+            switch (base) {
+                case NM_AIR_FC_BOOL:
+                case NM_AIR_FC_INT8:
+                case NM_AIR_FC_UINT8:  elem_sz = 1u; break;
+                case NM_AIR_FC_INT16:
+                case NM_AIR_FC_UINT16:
+                case NM_AIR_FC_HALF:   elem_sz = 2u; break;
+                case NM_AIR_FC_INT32:
+                case NM_AIR_FC_UINT32:
+                case NM_AIR_FC_FLOAT:  elem_sz = 4u; break;
+                default:               elem_sz = 16u; break;
+            }
+            sz = std::min<uint32_t>(std::max<uint32_t>(comps * elem_sz, 1u), 16u);
+        }
         put_u32(buf, fc.index);
         put_u32(buf, fc.type);
         put_u32(buf, sz);

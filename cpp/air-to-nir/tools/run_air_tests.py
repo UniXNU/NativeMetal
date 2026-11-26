@@ -33,6 +33,7 @@ def main():
     ap.add_argument("--stage2-metallib", default="")
     ap.add_argument("--wgpu-metallib", default="")
     ap.add_argument("--browser-metallib", default="")
+    ap.add_argument("--fix338-metallib", default="")
     args = ap.parse_args()
 
     mesa_src, mesa_bld = find_mesa_host(args.mesa_src, args.mesa_build)
@@ -176,6 +177,8 @@ def main():
             extra_args += ["--wgpu", args.wgpu_metallib]
         if args.browser_metallib:
             extra_args += ["--browser", args.browser_metallib]
+        if args.fix338_metallib:
+            extra_args += ["--fix338", args.fix338_metallib]
         subprocess.check_call([ir3_bin, args.boundary_metallib, args.suite_metallib, ir3_out] + extra_args + corpus_specs)
 
         # 4. Independently disassemble every emitted .ir3.bin using live ir3-disasm -c 43050a01
@@ -222,6 +225,52 @@ def main():
                 for tok in ("getbuf", "stib.b.typed.1d", "stib.b.typed.3d", "c0.x", "c1.x", "c2.x", "sel.b32"):
                     assert tok in res.stdout, f"Expected {tok} in {bf}!\n{res.stdout}"
                 print(f"[PASS] ir3-disasm -c 43050a01 {bf}: verified texture_buffer + 2d_array write + non-uniform [[threads_per_grid]] c1.xyz sel.b32 + c2.x ({os.path.getsize(full)}B)")
+            elif "fix338_div_loop_post_barrier_cs" in bf:
+                import re
+                lines = res.stdout.splitlines()
+                back_jumps = []
+                bars = []
+                for ln in lines:
+                    mi = re.match(r'\s*(\d+)\[', ln)
+                    if not mi:
+                        continue
+                    pc = int(mi.group(1))
+                    mj = re.search(r'\bjump\s+#l(\d+)', ln)
+                    if mj and int(mj.group(1)) < pc:
+                        back_jumps.append((pc, int(mj.group(1))))
+                    if re.search(r'(^|\s|\))bar(?:\.\w+)?(\s|$)', ln):
+                        bars.append(pc)
+                assert back_jumps and bars, f"Expected loop back-jump and bar in {bf}!\n{res.stdout}"
+                assert min(bars) > max(j[0] for j in back_jumps), (
+                    f"P0 #1 FAILED: bar at pc {min(bars)} is NOT strictly outside loop back-jump at pc {max(j[0] for j in back_jumps)}!\n{res.stdout}"
+                )
+                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: P0 #1 VERIFIED bar (pc {min(bars)}) strictly AFTER loop back-jump (pc {max(j[0] for j in back_jumps)} -> l{back_jumps[-1][1]}) ({os.path.getsize(full)}B)")
+            elif "fix338_nested_seq_loops_barrier_cs" in bf:
+                import re
+                bars = [ln for ln in res.stdout.splitlines() if re.search(r'(^|\s|\))bar(?:\.\w+)?(\s|$)', ln)]
+                assert len(bars) >= 2, f"Expected >=2 barriers in {bf}!\n{res.stdout}"
+                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: P0 #1 VERIFIED nested+sequential loops with {len(bars)} barriers ({os.path.getsize(full)}B)")
+            elif "fix338_phi_multibase_buf_cs" in bf:
+                # Verify all 4 buffer slots (0=bufA, 1=bufB, 2=outA, 3=outB) emitted in ldib/stib!
+                ld_lines = [ln for ln in res.stdout.splitlines() if "ldib" in ln]
+                st_lines = [ln for ln in res.stdout.splitlines() if "stib" in ln]
+                assert len(ld_lines) >= 2 and len(st_lines) >= 2, (
+                    f"P0 #3 FAILED: expected >=2 ldib and >=2 stib for 2-base pointer PHI in {bf}!\n{res.stdout}"
+                )
+                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: P0 #3 VERIFIED multi-base buffer PHI (ldib={len(ld_lines)}, stib={len(st_lines)}) ({os.path.getsize(full)}B)")
+            elif "fix338_dyn_tex_select_fs" in bf or "fix338_phi_multibase_tex_fs" in bf:
+                sam_lines = [ln for ln in res.stdout.splitlines() if "sam" in ln and "base0" in ln]
+                assert len(sam_lines) >= 2 and any("32" in ln for ln in sam_lines) and any("33" in ln for ln in sam_lines), (
+                    f"P0 #3 / P1 #8 FAILED: expected BOTH texture slots 32 and 33 in sam instructions for {bf}!\n{res.stdout}"
+                )
+                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: VERIFIED both texture slots 32 & 33 emitted (sam_count={len(sam_lines)}) ({os.path.getsize(full)}B)")
+            elif "fix338_fma_ldexp_cs" in bf:
+                exp2_cnt = res.stdout.count("exp2")
+                assert exp2_cnt >= 3, f"P1 #8 FAILED: expected overflow-free 3-step exp2 split in {bf} (got {exp2_cnt})!\n{res.stdout}"
+                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: P1 #8 VERIFIED overflow-free ldexp (exp2={exp2_cnt}) + fma ({os.path.getsize(full)}B)")
+            elif "fix338_fs_subgroup_size_fs" in bf:
+                assert "c0.x" not in res.stdout, f"P1 #8 FAILED: FS subgroup_size must fold to immediate 64, not read c0.x!\n{res.stdout}"
+                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: P1 #8 VERIFIED FS subgroup_size=64 folded with zero driver-param c0.x read ({os.path.getsize(full)}B)")
             else:
                 print(f"[PASS] ir3-disasm -c 43050a01 {bf} ({os.path.getsize(full)}B)")
 

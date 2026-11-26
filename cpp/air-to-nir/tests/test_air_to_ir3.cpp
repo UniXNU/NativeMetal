@@ -43,6 +43,7 @@ int main(int argc, char **argv) {
     std::string stage2_path;
     std::string wgpu_path;
     std::string browser_path;
+    std::string fix338_path;
     std::vector<std::string> link_specs;
     std::vector<std::string> corpus_args;
     for (int i = 4; i < argc; ++i) {
@@ -53,6 +54,8 @@ int main(int argc, char **argv) {
             wgpu_path = argv[++i];
         } else if (a == "--browser" && i + 1 < argc) {
             browser_path = argv[++i];
+        } else if (a == "--fix338" && i + 1 < argc) {
+            fix338_path = argv[++i];
         } else if (a == "--link-spec" && i + 1 < argc) {
             link_specs.push_back(argv[++i]);
         } else {
@@ -937,6 +940,159 @@ int main(int argc, char **argv) {
             ++failures;
         } else {
             std::printf("[PASS] P1-3 LAYER(unwritten)=ZERO(2) VIEWPORT(written)=FLAT(1)\n");
+        }
+
+        // #336 P0 #2 synthetic linkage regression: user(<name>) matching across mismatched positional slots!
+        NmAirIoSlot u_vs_outs[2]{};
+        u_vs_outs[0].slot = VARYING_SLOT_VAR0 + 0; u_vs_outs[0].regid = 4u;  u_vs_outs[0].compmask = 0xFu;
+        std::snprintf(u_vs_outs[0].name, sizeof(u_vs_outs[0].name), "%s", "user(texturecoord)");
+        u_vs_outs[1].slot = VARYING_SLOT_VAR0 + 1; u_vs_outs[1].regid = 8u;  u_vs_outs[1].compmask = 0xFu;
+        std::snprintf(u_vs_outs[1].name, sizeof(u_vs_outs[1].name), "%s", "user(custom_norm)");
+        NmAirReflection u_vs{};
+        u_vs.stage = NM_AIR_STAGE_VERTEX;
+        u_vs.vs_pos_regid = 0u;
+        u_vs.vs_psize_regid = NM_AIR_INVALID_REGID;
+        u_vs.vs_layer_regid = NM_AIR_INVALID_REGID;
+        u_vs.vs_viewport_regid = NM_AIR_INVALID_REGID;
+        u_vs.outputs = u_vs_outs;
+        u_vs.output_count = 2u;
+
+        NmAirIoSlot u_fs_ins[2]{};
+        // Intentionally reversed positional slots (0 gets custom_norm, 1 gets texturecoord!)
+        u_fs_ins[0].slot = VARYING_SLOT_VAR0 + 0; u_fs_ins[0].bary = 1u; u_fs_ins[0].compmask = 0x7u; u_fs_ins[0].inloc = 0u;
+        std::snprintf(u_fs_ins[0].name, sizeof(u_fs_ins[0].name), "%s", "user(custom_norm)");
+        u_fs_ins[1].slot = VARYING_SLOT_VAR0 + 1; u_fs_ins[1].bary = 1u; u_fs_ins[1].compmask = 0x3u; u_fs_ins[1].inloc = 3u;
+        std::snprintf(u_fs_ins[1].name, sizeof(u_fs_ins[1].name), "%s", "user(texturecoord)");
+        NmAirReflection u_fs{};
+        u_fs.stage = NM_AIR_STAGE_FRAGMENT;
+        u_fs.total_in = 5u;
+        u_fs.fs_primid_loc = 0xFFu;
+        u_fs.fs_viewid_loc = 0xFFu;
+        u_fs.inputs = u_fs_ins;
+        u_fs.input_count = 2u;
+
+        NmAirVsFsLinkage ul{};
+        const uint32_t reg0 = (nm_air_link_vs_fs(&u_vs, &u_fs, &ul) == NM_AIR_OK) ? (ul.vs_out_reg[0] & 0xFFu) : 0xFFu;
+        const uint32_t reg1 = ((ul.vs_out_reg[0] >> 16) & 0xFFu);
+        if (reg0 != 8u || reg1 != 4u) {
+            std::fprintf(stderr, "[FAIL] P0 #2 user(name) linkage mismatch: expected regs 8,4 got %u,%u\n", reg0, reg1);
+            ++failures;
+        } else {
+            std::printf("[PASS] P0 #2 nm_air_link_vs_fs user(name) tag matching across swapped slots (regs 8, 4)\n");
+        }
+    }
+
+    // #336/#338 Real Apple xcrun metal regression suite (P0 #1..3, P1 #7..8)
+    if (!fix338_path.empty()) {
+        std::vector<uint8_t> f338;
+        if (!read_file(fix338_path, f338)) {
+            std::fprintf(stderr, "[FAIL] could not read --fix338 metallib %s\n", fix338_path.c_str());
+            ++failures;
+        } else {
+            // P0 #1: Divergent loop + post-loop barrier & nested/sequential loops + barriers
+            compile_and_check(f338, "div_loop_post_barrier_cs",     "fix338_div_loop_post_barrier_cs",     false, nullptr, 0);
+            compile_and_check(f338, "nested_seq_loops_barrier_cs",  "fix338_nested_seq_loops_barrier_cs",  false, nullptr, 0);
+
+            // P0 #2: Out-of-order VertexInput attribute(0), user(locnN), user(custom_norm), clip_distance[2]
+            {
+                NmAirCompiledShader lvs{}, lfs{};
+                NmAirCompileRequest rvs{}, rfs{};
+                rvs.metallib_bytes = f338.data(); rvs.metallib_size = f338.size();
+                rvs.function_name = "locn_clip_vs";
+                rvs.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+                rfs = rvs;
+                rfs.function_name = "locn_clip_fs";
+                const NmAirStatus sv = nm_air_compile(compiler, &rvs, &lvs);
+                const NmAirStatus sf = nm_air_compile(compiler, &rfs, &lfs);
+
+                bool has_attr0 = false, has_attr1 = false, has_clip0 = false;
+                bool has_vs_locn0 = false, has_vs_locn2 = false, has_vs_norm = false;
+                if (sv == NM_AIR_OK) {
+                    for (uint32_t i = 0; i < lvs.reflection.input_count; ++i) {
+                        const auto &in = lvs.reflection.inputs[i];
+                        if (!in.sysval && in.slot == VERT_ATTRIB_GENERIC0 + 0u) has_attr0 = true;
+                        if (!in.sysval && in.slot == VERT_ATTRIB_GENERIC0 + 1u) has_attr1 = true;
+                    }
+                    for (uint32_t i = 0; i < lvs.reflection.output_count; ++i) {
+                        const auto &o = lvs.reflection.outputs[i];
+                        if (o.slot == VARYING_SLOT_CLIP_DIST0 && o.compmask == 0x3u) has_clip0 = true;
+                        if (o.slot == VARYING_SLOT_VAR0 + 0u && std::strcmp(o.name, "user(locn0)") == 0) has_vs_locn0 = true;
+                        if (o.slot == VARYING_SLOT_VAR0 + 2u && std::strcmp(o.name, "user(locn2)") == 0) has_vs_locn2 = true;
+                        if (std::strcmp(o.name, "user(custom_norm)") == 0) has_vs_norm = true;
+                    }
+                }
+                NmAirVsFsLinkage llk{};
+                const NmAirStatus sl = (sv == NM_AIR_OK && sf == NM_AIR_OK)
+                                           ? nm_air_link_vs_fs(&lvs.reflection, &lfs.reflection, &llk)
+                                           : NM_AIR_ERR_INVALID_ARGUMENT;
+                // Expected 3 linked varyings + 1 POS = 4 VS outputs (all valid regids!)
+                const bool link_ok = (sl == NM_AIR_OK && llk.vs_out_count == 4u && llk.pos_loc != 0xFFu);
+                if (sv != NM_AIR_OK || sf != NM_AIR_OK || !has_attr0 || !has_attr1 || !has_clip0 ||
+                    !has_vs_locn0 || !has_vs_locn2 || !has_vs_norm || !link_ok) {
+                    std::fprintf(stderr,
+                                 "[FAIL] P0 #2 locn_clip_vs/fs: sv=%d sf=%d sl=%d attr=%d%d clip0=%d "
+                                 "locn0=%d locn2=%d norm=%d vs_out=%u err_vs=%s err_fs=%s\n",
+                                 sv, sf, sl, has_attr0, has_attr1, has_clip0,
+                                 has_vs_locn0, has_vs_locn2, has_vs_norm, llk.vs_out_count,
+                                 lvs.error_detail_utf8 ? lvs.error_detail_utf8 : "",
+                                 lfs.error_detail_utf8 ? lfs.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] P0 #2 locn_clip_vs + locn_clip_fs: attr(0,1) clip_dist0(0x3) "
+                                "user(locn0,locn2,custom_norm) linked vs_out_count=%u stride=%u\n",
+                                llk.vs_out_count, llk.stride_in_vpc);
+                    write_file(out_dir + "/fix338_locn_clip_vs.ir3.bin", lvs.ir3_bytes, lvs.ir3_byte_count);
+                    write_file(out_dir + "/fix338_locn_clip_fs.ir3.bin", lfs.ir3_bytes, lfs.ir3_byte_count);
+                }
+                nm_air_shader_free(&lvs);
+                nm_air_shader_free(&lfs);
+            }
+
+            // P0 #3: Multi-base pointer PHI (buffers + textures)
+            compile_and_check(f338, "phi_multibase_buf_cs", "fix338_phi_multibase_buf_cs", false, nullptr, 0);
+            compile_and_check(f338, "phi_multibase_tex_fs", "fix338_phi_multibase_tex_fs", false, nullptr, 0);
+
+            // P1 #7: Argument buffer id(32) MUST fail honestly (Contract 7, zero collision with buffer(1)!)
+            {
+                NmAirCompileRequest req{};
+                req.metallib_bytes = f338.data(); req.metallib_size = f338.size();
+                req.function_name = "argbuf_id32_overflow_cs";
+                req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+                NmAirCompiledShader sh{};
+                const NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+                if (st != NM_AIR_ERR_UNSUPPORTED_INTRINSIC || !sh.error_detail_utf8 || sh.ir3_bytes != nullptr) {
+                    std::fprintf(stderr, "[FAIL] P1 #7 argbuf_id32_overflow_cs expected ERR_UNSUPPORTED_INTRINSIC, got %d (%s)\n",
+                                 st, sh.error_detail_utf8 ? sh.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] P1 #7 Contract 7 rejected argbuf id(32) collision: %s\n", sh.error_detail_utf8);
+                }
+                nm_air_shader_free(&sh);
+            }
+
+            // P1 #8: Dynamic texture+sampler select, FMA + overflow-free ldexp, FS subgroup_size, VS base_vertex/instance
+            compile_and_check(f338, "dyn_tex_select_fs",   "fix338_dyn_tex_select_fs",   false, nullptr, 0);
+            compile_and_check(f338, "fma_ldexp_cs",        "fix338_fma_ldexp_cs",        false, nullptr, 0);
+            compile_and_check(f338, "vs_base_vtx_inst_vs", "fix338_vs_base_vtx_inst_vs", false, nullptr, 0);
+            {
+                NmAirCompileRequest req{};
+                req.metallib_bytes = f338.data(); req.metallib_size = f338.size();
+                req.function_name = "fs_subgroup_size_fs";
+                req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+                NmAirCompiledShader sh{};
+                const NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+                const auto &r = sh.reflection;
+                if (st != NM_AIR_OK || r.subgroup_size != 64u || (r.flags & NM_AIR_REFL_DOUBLE_THREADSIZE)) {
+                    std::fprintf(stderr, "[FAIL] P1 #8 fs_subgroup_size_fs: st=%d sg=%u flags=0x%x err=%s\n",
+                                 st, r.subgroup_size, r.flags, sh.error_detail_utf8 ? sh.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] P1 #8 fs_subgroup_size_fs: ir3=%uB subgroup_size=%u (IR3_SINGLE_ONLY folded)\n",
+                                r.binary_bytes, r.subgroup_size);
+                    write_file(out_dir + "/fix338_fs_subgroup_size_fs.ir3.bin", sh.ir3_bytes, sh.ir3_byte_count);
+                }
+                nm_air_shader_free(&sh);
+            }
         }
     }
 #endif

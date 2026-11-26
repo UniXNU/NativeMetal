@@ -10,7 +10,7 @@
 
 namespace {
 
-constexpr const char *kRevision = "air-to-nir-v4+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevision = "air-to-nir-v5+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -601,10 +601,21 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
             if (!in.bary || !in.compmask || in.inloc >= fs->total_in) continue;
             uint32_t vs_reg = NM_AIR_INVALID_REGID;
             if (vs->outputs && vs->output_count > 0) {
-                for (uint32_t k = 0; k < vs->output_count; ++k) {
-                    if (vs->outputs[k].slot == in.slot) {
-                        vs_reg = vs->outputs[k].regid;
-                        break;
+                const bool has_user_tag = (std::strncmp(in.name, "user(", 5) == 0);
+                if (has_user_tag) {
+                    for (uint32_t k = 0; k < vs->output_count; ++k) {
+                        if (std::strcmp(vs->outputs[k].name, in.name) == 0) {
+                            vs_reg = vs->outputs[k].regid;
+                            break;
+                        }
+                    }
+                }
+                if ((vs_reg & 0xFFu) == NM_AIR_INVALID_REGID) {
+                    for (uint32_t k = 0; k < vs->output_count; ++k) {
+                        if (vs->outputs[k].slot == in.slot) {
+                            vs_reg = vs->outputs[k].regid;
+                            break;
+                        }
                     }
                 }
             }
