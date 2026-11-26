@@ -32,6 +32,7 @@ def main():
     ap.add_argument("--suite-metallib", required=True)
     ap.add_argument("--stage2-metallib", default="")
     ap.add_argument("--wgpu-metallib", default="")
+    ap.add_argument("--browser-metallib", default="")
     args = ap.parse_args()
 
     mesa_src, mesa_bld = find_mesa_host(args.mesa_src, args.mesa_build)
@@ -134,7 +135,8 @@ def main():
             wanted = [
                 ("QuartzCore.framework/Versions/A/Resources/default.metallib",
                  ["buffer_image_blit_vert_lph", "buffer_image_blit_frag_lph", "dynamic_system_ootf_decimate",
-                  "asg_frag_lpf", "fixed_vert_lph_spc::fcs", "fixed_frag_lph_cph::fcs"]),
+                  "asg_frag_lpf", "downsample_blur_vert_lph", "downsample_8_frag_lph",
+                  "narrow_blur_15_frag_lph", "fixed_vert_lph_spc::fcs", "fixed_frag_lph_cph::fcs"]),
                 ("SkyLightShaders.air64.metallib",
                  ["SimpleVertexShadow", "InPlaceAlphaUnpremultiply", "InPlaceSover",
                   "ShadowHorizontalBlurFragment::fcs", "InPlaceColorOrClampEDR"]),
@@ -147,6 +149,8 @@ def main():
                   "accumulator_custom_fragment::expect_missing_linked"]),
                 ("MediaCoreUI.framework/Versions/A/Resources/default.metallib",
                  ["rotation_fragment"]),
+                ("VideoToolbox.framework/Versions/A/Resources/default.metallib",
+                 ["VTMTSVertexFunction", "VTMTSFragmentRGtoRGFunctionf", "VTMTSComputeDirect_btp2_to_btp2"]),
             ]
             for path_sub, fns in wanted:
                 e = next((x for x in m["entries"] if path_sub in x["path"]), None)
@@ -154,12 +158,24 @@ def main():
                     full = os.path.join(base, e["cas_relpath"])
                     for fn in fns:
                         corpus_specs.append(f"{full}::{fn}")
+            # Cross-module RenderBox + IconRendering dynamic_intercepts MTLLinkedFunctions tests
+            rb_e = next((x for x in m["entries"] if "RenderBox.framework/Versions/A/Resources/default.metallib" in x["path"]), None)
+            ir_e = next((x for x in m["entries"] if "IconRendering.framework/Versions/A/Resources/default.metallib" in x["path"]), None)
+            if rb_e and ir_e:
+                rb_full = os.path.join(base, rb_e["cas_relpath"])
+                ir_full = os.path.join(base, ir_e["cas_relpath"])
+                corpus_specs += [
+                    "--link-spec", f"{rb_full}::custom_effect_fragment::custom_fn.MTL_VISIBLE_FN_REF::{ir_full}::clampToEdges_v1",
+                    "--link-spec", f"{rb_full}::primitive_custom_fragment::custom_fn.MTL_VISIBLE_FN_REF::{ir_full}::glassHighlight_v1",
+                ]
 
         extra_args = []
         if args.stage2_metallib:
             extra_args += ["--stage2", args.stage2_metallib]
         if args.wgpu_metallib:
             extra_args += ["--wgpu", args.wgpu_metallib]
+        if args.browser_metallib:
+            extra_args += ["--browser", args.browser_metallib]
         subprocess.check_call([ir3_bin, args.boundary_metallib, args.suite_metallib, ir3_out] + extra_args + corpus_specs)
 
         # 4. Independently disassemble every emitted .ir3.bin using live ir3-disasm -c 43050a01
@@ -191,6 +207,18 @@ def main():
                 assert "0x101" in res.stdout and "0x102" in res.stdout and "256" in res.stdout, \
                     f"Expected argbuf slots 256/0x101/0x102 in {bf}!\n{res.stdout}"
                 print(f"[PASS] ir3-disasm -c 43050a01 {bf}: verified argbuf slots 256/257/258 + VFT inlining ({os.path.getsize(full)}B)")
+            elif "browser_msaa_array_depth_fs" in bf:
+                for tok in ("sam.s", "gather4r.s", "sam.a.s", "gather4g.a.o", "isamm", "getinfo"):
+                    assert tok in res.stdout, f"Expected {tok} in {bf}!\n{res.stdout}"
+                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: verified depth2d/array/ms + gather_compare + sample_id/mask ISA ({os.path.getsize(full)}B)")
+            elif "browser_cube_array_fs" in bf:
+                for tok in ("sam.3d.a", "sam.3d.a.s", "getsize.3d.a"):
+                    assert tok in res.stdout, f"Expected {tok} in {bf}!\n{res.stdout}"
+                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: verified texturecube_array + depthcube_array ISA ({os.path.getsize(full)}B)")
+            elif "browser_texbuf_nonuniform_cs" in bf:
+                for tok in ("getbuf", "stib.b.typed.1d", "stib.b.typed.3d", "c2.x"):
+                    assert tok in res.stdout, f"Expected {tok} in {bf}!\n{res.stdout}"
+                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: verified texture_buffer + 2d_array write + dynamic local_group_size c2.x ({os.path.getsize(full)}B)")
             else:
                 print(f"[PASS] ir3-disasm -c 43050a01 {bf} ({os.path.getsize(full)}B)")
 

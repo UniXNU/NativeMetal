@@ -173,7 +173,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::FrontFacing;
         } else if (key == "air.sample_id") {
             arg.kind = AirArgKind::SampleId;
-        } else if (key == "air.sample_mask") {
+        } else if (key == "air.sample_mask" || key == "air.sample_mask_in") {
             arg.kind = AirArgKind::SampleMask;
         } else if (key == "air.point_coord") {
             arg.kind = AirArgKind::PointCoord;

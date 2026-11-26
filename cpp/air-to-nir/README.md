@@ -61,13 +61,15 @@ MTLB / FAT32 (.metallib)
   - **15,638 entry shaders** (`15,375` visible helpers, `1,932` symbol-only) → **`11,353` PASS (`72.6%`)** / `4,285` strict Contract-7 rejections (`patchCoord` tessellation, LLVM `bfloat16` type code 23, raytracing `acceleration_structure`, MPS required function constants > 63, Apple TBDR `imageblock`, unbound VFTs).
   - **`86.22 MiB` Adreno 740 IR3 emitted** (`4,798` native FP16 shaders, `882` subgroup shaders, `3,646` inline-sampler shaders).
   - **Atomic Pipeline Cache v2 (`fc=0` real runtime keys)**: compiles first with `func_constant_count=0` so cached keys match real `NativeAdrenoMetalV2` runtime calls (retries with synthetic zero FCs only on `NM_AIR_ERR_MISSING_REQUIRED_FC` without polluting the cache, reporting `pass_fc0` vs `pass_synthetic_fc` separately). Across the 5 core desktop frameworks (`SkyLight`, `QuartzCore`, `RenderBox`, `CoreImage`, `MediaCoreUI`): **531 / 531 (`100.0%`) warm runtime `fc=0` cache hits**, `0` stores, `0` `.tmp` orphans (`344` unique deduplicated `.nmir3` v2 entries).
-- **Core Desktop Frameworks (ASan + UBSan, `0` crashes, `0` UB)**:
+- **Core Desktop, Dynamic Intercept & Browser/ANGLE/Dawn Frameworks (ASan + UBSan + `ir3-disasm -c 43050a01`, `0` crashes, `0` UB)**:
   - `SkyLight` (`SkyLightShaders.air64.metallib`): **33 / 33 (`100.0%`)**
   - `MediaCoreUI` (`default.metallib`): **12 / 12 (`100.0%`)**
   - `SpriteKit` (`default.metallib`): **19 / 19 (`100.0%`)** (via `VARYING_SLOT_PNTC` point-sprite lowering)
   - `CoreImage` (`default.metallib`): **60 / 60 (`100.0%`)**
-  - `RenderBox` (`default.metallib`): **74 / 74 (`100.0%`)** of standard + VFT-gated shaders including `uber_fragment` & `accumulator_color_fragment` (`74 / 82` total; `8 / 8` custom-effect shaders strictly return `NM_AIR_ERR_MISSING_LINKED_FUNCTION` for `custom_fn.MTL_VISIBLE_FN_REF` when unlinked!)
-  - `QuartzCore` (`default.metallib`): **194 / 194 (`100.0%`)** of non-imageblock shaders including 754-block `fixed_frag_lph_cph` & `fixed_vert_lph_spc` (`194 / 240` total; `46` honestly rejected as Apple TBDR `imageblock` tile shaders)
+  - `VideoToolbox` (`default.metallib`, `WallpaperAerialsExtension`): **5 / 5 (`100.0%`)** non-ProRes-RAW shaders (incl. `air.pack.unorm.rgb10a2.v4f16`, up to `3.31 MiB` IR3; remaining `7` strictly require ProRes FC `index=241`)
+  - `RenderBox` + `IconRendering` (`com.apple.dock.extra` / `NotificationCenter`): **74 / 74 (`100.0%`)** standard + VFT-gated shaders + verified cross-module `MTLLinkedFunctions` linking (`custom_effect_fragment` + `clampToEdges_v1`, `primitive_custom_fragment` + `glassHighlight_v1`)
+  - `QuartzCore` (`WindowServer` / `TextEdit` / `Terminal`): **194 / 194 (`100.0%`)** of non-imageblock shaders including `downsample_blur_vert_lph`, `downsample_8_frag_lph`, `narrow_blur_15_frag_lph`, `buffer_image_blit_*`, 754-block `fixed_frag_lph_cph` & `fixed_vert_lph_spc` (`46` honestly rejected as Apple TBDR `imageblock` tile shaders)
+  - **Browser / ANGLE-Metal / Dawn-Metal (`--browser-metallib`)**: verified `texture2d_array`, `depth2d`/`depth2d_array`/`depth2d_ms` (`sample`/`sample_compare`/`gather_compare`/`read`/`get_*`), `texturecube_array`/`depthcube_array`, `texture_buffer` (`getbuf`/`isam`/`stib.b.typed.1d`), dynamic `workgroup_size_variable` (`IR3_DP_CS(local_group_size_x..z)` `c2.xyz`) + `[[threads_per_grid]]`, `[[sample_id]]`, `[[sample_mask]]` in/out (`air.sample_mask_in` + `FRAG_RESULT_SAMPLE_MASK`), dense `[[depth(any)]]` (`FRAG_RESULT_DEPTH`), and `[[render_target_array_index]]`/`[[viewport_array_index]]` VS+FS (`VARYING_SLOT_LAYER`/`VARYING_SLOT_VIEWPORT`).
 
 ## Critical Mesa ABI Note (`HAVE_FUNC_ATTRIBUTE_PACKED`)
 

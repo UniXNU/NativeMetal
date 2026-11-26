@@ -39,6 +39,8 @@ int main(int argc, char **argv) {
     const std::string out_dir = argv[3];
     std::string stage2_path;
     std::string wgpu_path;
+    std::string browser_path;
+    std::vector<std::string> link_specs;
     std::vector<std::string> corpus_args;
     for (int i = 4; i < argc; ++i) {
         std::string a = argv[i];
@@ -46,6 +48,10 @@ int main(int argc, char **argv) {
             stage2_path = argv[++i];
         } else if (a == "--wgpu" && i + 1 < argc) {
             wgpu_path = argv[++i];
+        } else if (a == "--browser" && i + 1 < argc) {
+            browser_path = argv[++i];
+        } else if (a == "--link-spec" && i + 1 < argc) {
+            link_specs.push_back(argv[++i]);
         } else {
             corpus_args.push_back(std::move(a));
         }
@@ -475,12 +481,174 @@ int main(int argc, char **argv) {
         }
     }
 
+    // 2e. Optional Browser / ANGLE-Metal / Dawn-Metal probe (--browser):
+    // texture2d_array, depth2d/depth2d_array/depth2d_ms, cube_array, texture_buffer,
+    // non-uniform [[threads_per_grid]] / variable workgroup_size, [[sample_id]]/[[sample_mask]] in/out,
+    // [[depth(any)]] dense output regid, [[render_target_array_index]]/[[viewport_array_index]] VS+FS.
+    if (!browser_path.empty()) {
+        std::vector<uint8_t> br_bytes;
+        if (!read_file(browser_path, br_bytes)) {
+            std::fprintf(stderr, "[FAIL] could not read --browser metallib %s\n", browser_path.c_str());
+            ++failures;
+        } else {
+            NmAirCompiledShader bvs{}, bfs{};
+            bool have_bvs = false, have_bfs = false;
+            {
+                NmAirCompileRequest req{};
+                req.metallib_bytes = br_bytes.data(); req.metallib_size = br_bytes.size();
+                req.function_name = "browser_layer_vp_vs";
+                req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+                NmAirStatus st = nm_air_compile(compiler, &req, &bvs);
+                if (st != NM_AIR_OK || bvs.reflection.vs_pos_regid == NM_AIR_INVALID_REGID ||
+                    bvs.reflection.vs_layer_regid == NM_AIR_INVALID_REGID ||
+                    bvs.reflection.vs_viewport_regid == NM_AIR_INVALID_REGID) {
+                    std::fprintf(stderr, "[FAIL] browser_layer_vp_vs: st=%d pos=0x%x layer=0x%x vp=0x%x err=%s\n",
+                                 st, bvs.reflection.vs_pos_regid, bvs.reflection.vs_layer_regid,
+                                 bvs.reflection.vs_viewport_regid,
+                                 bvs.error_detail_utf8 ? bvs.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    have_bvs = true;
+                    std::printf("[PASS] browser_layer_vp_vs          ir3=%uB pos=0x%x layer=0x%x vp=0x%x\n",
+                                bvs.reflection.binary_bytes, bvs.reflection.vs_pos_regid,
+                                bvs.reflection.vs_layer_regid, bvs.reflection.vs_viewport_regid);
+                    write_file(out_dir + "/browser_layer_vp_vs.ir3.bin", bvs.ir3_bytes, bvs.ir3_byte_count);
+                }
+            }
+            {
+                NmAirCompileRequest req{};
+                req.metallib_bytes = br_bytes.data(); req.metallib_size = br_bytes.size();
+                req.function_name = "browser_msaa_array_depth_fs";
+                req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+                NmAirStatus st = nm_air_compile(compiler, &req, &bfs);
+                const auto &r = bfs.reflection;
+                if (st != NM_AIR_OK || r.fs_sample_id_regid == NM_AIR_INVALID_REGID ||
+                    r.fs_sample_mask_in_regid == NM_AIR_INVALID_REGID ||
+                    r.fs_depth_regid == NM_AIR_INVALID_REGID ||
+                    r.fs_smask_out_regid == NM_AIR_INVALID_REGID ||
+                    !(r.flags & NM_AIR_REFL_WRITES_DEPTH) || r.output_count != 3u) {
+                    std::fprintf(stderr, "[FAIL] browser_msaa_array_depth_fs: st=%d sid=0x%x smin=0x%x z=0x%x smout=0x%x out=%u flags=0x%x err=%s\n",
+                                 st, r.fs_sample_id_regid, r.fs_sample_mask_in_regid, r.fs_depth_regid,
+                                 r.fs_smask_out_regid, r.output_count, r.flags,
+                                 bfs.error_detail_utf8 ? bfs.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    have_bfs = true;
+                    std::printf("[PASS] browser_msaa_array_depth_fs  ir3=%uB sid=0x%x smin=0x%x z=0x%x smout=0x%x out=%u\n",
+                                r.binary_bytes, r.fs_sample_id_regid, r.fs_sample_mask_in_regid,
+                                r.fs_depth_regid, r.fs_smask_out_regid, r.output_count);
+                    write_file(out_dir + "/browser_msaa_array_depth_fs.ir3.bin", bfs.ir3_bytes, bfs.ir3_byte_count);
+                }
+            }
+            if (have_bvs && have_bfs) {
+                NmAirVsFsLinkage blk{};
+                if (nm_air_link_vs_fs(&bvs.reflection, &bfs.reflection, &blk) != NM_AIR_OK ||
+                    blk.pos_loc == 0xFFu || blk.layer_loc == 0xFFu || blk.viewport_loc == 0xFFu) {
+                    std::fprintf(stderr, "[FAIL] nm_air_link_vs_fs(browser_layer_vp_vs -> browser_msaa_array_depth_fs) failed!\n");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] nm_air_link_vs_fs(layer_vp -> msaa_depth): pos=%u layer=%u vp=%u stride=%u\n",
+                                blk.pos_loc, blk.layer_loc, blk.viewport_loc, blk.stride_in_vpc);
+                }
+            }
+            nm_air_shader_free(&bvs);
+            nm_air_shader_free(&bfs);
+            {
+                NmAirCompileRequest req{};
+                req.metallib_bytes = br_bytes.data(); req.metallib_size = br_bytes.size();
+                req.function_name = "browser_cube_array_fs";
+                req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+                NmAirCompiledShader sh{};
+                NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+                if (st != NM_AIR_OK) {
+                    std::fprintf(stderr, "[FAIL] browser_cube_array_fs: st=%d err=%s\n",
+                                 st, sh.error_detail_utf8 ? sh.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] browser_cube_array_fs        ir3=%uB in=%u out=%u\n",
+                                sh.reflection.binary_bytes, sh.reflection.input_count, sh.reflection.output_count);
+                    write_file(out_dir + "/browser_cube_array_fs.ir3.bin", sh.ir3_bytes, sh.ir3_byte_count);
+                }
+                nm_air_shader_free(&sh);
+            }
+            {
+                NmAirCompileRequest req{};
+                req.metallib_bytes = br_bytes.data(); req.metallib_size = br_bytes.size();
+                req.function_name = "browser_texbuf_nonuniform_cs";
+                req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+                NmAirCompiledShader sh{};
+                NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+                const auto &r = sh.reflection;
+                if (st != NM_AIR_OK || r.cs_wgid_constid != 0xC0u ||
+                    r.cs_wgsize_constid == NM_AIR_INVALID_REGID ||
+                    r.cs_num_workgroups_constid == NM_AIR_INVALID_REGID ||
+                    r.local_size[0] != 0u) {
+                    std::fprintf(stderr, "[FAIL] browser_texbuf_nonuniform_cs: st=%d wgid=0x%x wgsize=0x%x nwg=0x%x ls=%u err=%s\n",
+                                 st, r.cs_wgid_constid, r.cs_wgsize_constid, r.cs_num_workgroups_constid,
+                                 r.local_size[0], sh.error_detail_utf8 ? sh.error_detail_utf8 : "");
+                    ++failures;
+                } else {
+                    std::printf("[PASS] browser_texbuf_nonuniform_cs ir3=%uB wgid=0x%x wgsize=0x%x nwg=0x%x (variable local_size)\n",
+                                r.binary_bytes, r.cs_wgid_constid, r.cs_wgsize_constid, r.cs_num_workgroups_constid);
+                    write_file(out_dir + "/browser_texbuf_nonuniform_cs.ir3.bin", sh.ir3_bytes, sh.ir3_byte_count);
+                }
+                nm_air_shader_free(&sh);
+            }
+        }
+    }
+
     // 3. Optional real macOS 27.3 26C5035r corpus metallib::function[::fcs|::expect_missing_linked] specs
     NmAirFuncConstValue default_fcs[64]{};
     for (uint32_t k = 0; k < 64; ++k) {
         default_fcs[k].index = k;
         default_fcs[k].type = NM_AIR_FC_UINT32;
         default_fcs[k].size = 16;
+    }
+
+    // 3a. Optional cross-module MTLLinkedFunctions specs (--link-spec host_lib::host_fn::sym::vis_lib::vis_fn)
+    for (const std::string &lspec : link_specs) {
+        std::vector<std::string> parts;
+        size_t pos = 0;
+        while (true) {
+            size_t nxt = lspec.find("::", pos);
+            if (nxt == std::string::npos) { parts.push_back(lspec.substr(pos)); break; }
+            parts.push_back(lspec.substr(pos, nxt - pos));
+            pos = nxt + 2;
+        }
+        if (parts.size() != 5) continue;
+        std::vector<uint8_t> hblob, vblob;
+        if (!read_file(parts[0], hblob) || !read_file(parts[3], vblob)) {
+            std::fprintf(stderr, "[FAIL] could not read --link-spec metallibs\n");
+            ++failures;
+            continue;
+        }
+        NmAirLinkedFunction lf{};
+        lf.symbol_name = parts[2].c_str();
+        lf.entry_name = parts[4].c_str();
+        lf.metallib_bytes = vblob.data();
+        lf.metallib_size = vblob.size();
+        NmAirCompileRequest req{};
+        req.metallib_bytes = hblob.data();
+        req.metallib_size = hblob.size();
+        req.function_name = parts[1].c_str();
+        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        req.func_constants = default_fcs;
+        req.func_constant_count = 64u;
+        req.linked_functions = &lf;
+        req.linked_function_count = 1u;
+        NmAirCompiledShader sh{};
+        NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+        if (st != NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] linked %s + %s: st=%d err=%s\n",
+                         parts[1].c_str(), parts[4].c_str(), st,
+                         sh.error_detail_utf8 ? sh.error_detail_utf8 : "");
+            ++failures;
+        } else {
+            std::printf("[PASS] linked %-26s + %-18s ir3=%uB\n",
+                        parts[1].c_str(), parts[4].c_str(), sh.reflection.binary_bytes);
+            write_file(out_dir + "/linked_" + parts[4] + ".ir3.bin", sh.ir3_bytes, sh.ir3_byte_count);
+        }
+        nm_air_shader_free(&sh);
     }
     for (const std::string &spec : corpus_args) {
         size_t sep = spec.find("::");

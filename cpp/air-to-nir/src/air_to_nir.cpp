@@ -351,14 +351,27 @@ public:
         b_.shader->info.shared_size = 0;
 
         if (stage == MESA_SHADER_COMPUTE) {
-            for (int i = 0; i < 3; ++i) {
-                uint32_t ls = opts_.local_size_override[i];
-                if (ls == 0) ls = entry_.reqd_workgroup_size[i];
-                if (ls == 0) ls = (i == 0) ? 64u : 1u;
-                b_.shader->info.workgroup_size[i] = static_cast<uint16_t>(ls);
-                meta_.local_size[i] = ls;
+            const bool has_fixed_ls =
+                (opts_.local_size_override[0] || opts_.local_size_override[1] || opts_.local_size_override[2]) ||
+                (entry_.reqd_workgroup_size[0] || entry_.reqd_workgroup_size[1] || entry_.reqd_workgroup_size[2]);
+            if (has_fixed_ls) {
+                for (int i = 0; i < 3; ++i) {
+                    uint32_t ls = opts_.local_size_override[i];
+                    if (ls == 0) ls = entry_.reqd_workgroup_size[i];
+                    if (ls == 0) ls = 1u;
+                    b_.shader->info.workgroup_size[i] = static_cast<uint16_t>(ls);
+                    meta_.local_size[i] = ls;
+                }
+                b_.shader->info.workgroup_size_variable = false;
+            } else {
+                // Metal compute kernels receive threadsPerThreadgroup dynamically at dispatch time
+                // via IR3_DP_CS(local_group_size_x..z); do not constant-fold {64,1,1}.
+                for (int i = 0; i < 3; ++i) {
+                    b_.shader->info.workgroup_size[i] = 0;
+                    meta_.local_size[i] = 0;
+                }
+                b_.shader->info.workgroup_size_variable = true;
             }
-            b_.shader->info.workgroup_size_variable = false;
         }
 
         // Record function constant metadata & enforce required function constants (Contract 7).
@@ -731,9 +744,18 @@ private:
                     av.ssa = cast_sysval_to_type(pc, tid);
                     break;
                 }
-                case AirArgKind::LayerId:
-                    av.ssa = cast_sysval_to_type(nir_load_layer_id(&b_), tid);
+                case AirArgKind::LayerId: {
+                    // Adreno 740 / ir3 consumes fragment [[render_target_array_index]] via VARYING_SLOT_LAYER
+                    // flat varying input (matching Turnip tu_pipeline.cc), not nir_intrinsic_load_layer_id.
+                    struct _nir_load_input_indices idx{};
+                    idx.base = static_cast<int>(next_frag_var++);
+                    idx.range = 1;
+                    idx.dest_type = nir_type_uint32;
+                    idx.io_semantics.location = VARYING_SLOT_LAYER;
+                    idx.io_semantics.num_slots = 1;
+                    av.ssa = cast_sysval_to_type(_nir_build_load_input(&b_, 1, 32, nir_imm_int(&b_, 0), idx), tid);
                     break;
+                }
                 case AirArgKind::ViewportIndex: {
                     struct _nir_load_input_indices idx{};
                     idx.base = static_cast<int>(next_frag_var++);
@@ -2067,34 +2089,35 @@ private:
             return true;
         }
 
-        // 2. Texture dimension / query intrinsics
-        if (starts_with(name, "air.get_width_texture_") ||
-            starts_with(name, "air.get_height_texture_") ||
+        // 2. Texture & depth dimension / query intrinsics
+        if (starts_with(name, "air.get_width_texture_") || starts_with(name, "air.get_width_depth_") ||
+            starts_with(name, "air.get_height_texture_") || starts_with(name, "air.get_height_depth_") ||
             starts_with(name, "air.get_depth_texture_") ||
-            starts_with(name, "air.get_array_size_texture_") ||
-            starts_with(name, "air.get_num_mip_levels_texture_") ||
-            starts_with(name, "air.get_num_samples_texture_")) {
+            starts_with(name, "air.get_array_size_texture_") || starts_with(name, "air.get_array_size_depth_") ||
+            starts_with(name, "air.get_num_mip_levels_texture_") || starts_with(name, "air.get_num_mip_levels_depth_") ||
+            starts_with(name, "air.get_num_samples_texture_") || starts_with(name, "air.get_num_samples_depth_")) {
             nir_texop op = nir_texop_txs;
-            uint32_t comp = 0;
-            uint32_t res_comps = ccomps;
             if (starts_with(name, "air.get_num_mip_levels_")) {
-                op = nir_texop_query_levels; res_comps = 1;
+                op = nir_texop_query_levels;
             } else if (starts_with(name, "air.get_num_samples_")) {
-                op = nir_texop_texture_samples; res_comps = 1;
-            } else if (starts_with(name, "air.get_height_")) {
-                comp = 1;
-            } else if (starts_with(name, "air.get_depth_")) {
-                comp = 2;
-            } else if (starts_with(name, "air.get_array_size_")) {
-                comp = ccomps - 1;
+                op = nir_texop_texture_samples;
             }
-            const bool has_lod = (op == nir_texop_txs && dim != GLSL_SAMPLER_DIM_MS && dim != GLSL_SAMPLER_DIM_BUF);
+            const bool has_lod = (op == nir_texop_txs);
             const unsigned nsrcs = (opts_.bindless ? 1u : 0u) + (has_lod ? 1u : 0u);
             nir_tex_instr *tex = nir_tex_instr_create(b_.shader, nsrcs);
             tex->op = op;
             tex->sampler_dim = dim;
             tex->is_array = is_array;
             tex->dest_type = nir_type_uint32;
+            const uint32_t res_comps = nir_tex_instr_dest_size(tex);
+            uint32_t comp = 0;
+            if (starts_with(name, "air.get_height_")) {
+                comp = 1;
+            } else if (starts_with(name, "air.get_depth_")) {
+                comp = 2;
+            } else if (starts_with(name, "air.get_array_size_")) {
+                comp = (res_comps > 0) ? (res_comps - 1u) : 0u;
+            }
             unsigned si = 0;
             if (opts_.bindless) {
                 tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_bindless_handle(stage_desc_set(), tex_ptr.desc_slot));
@@ -2102,7 +2125,10 @@ private:
                 tex->texture_index = tex_ptr.metal_index;
             }
             if (has_lod) {
-                nir_def *lod = (args.size() >= 2 && args[1].ssa) ? as_u32(args[1].ssa) : nir_imm_int(&b_, 0);
+                const bool takes_lod_arg = (dim != GLSL_SAMPLER_DIM_MS && dim != GLSL_SAMPLER_DIM_BUF);
+                nir_def *lod = (takes_lod_arg && args.size() >= 2 && args[1].ssa)
+                                   ? as_u32(args[1].ssa)
+                                   : nir_imm_int(&b_, 0);
                 tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
             }
             nir_def_init(&tex->instr, &tex->def, res_comps, 32);
@@ -2139,11 +2165,17 @@ private:
             return p;
         };
 
-        // 3. Read texture -> txf / txf_ms
-        if (starts_with(name, "air.read_texture_")) {
-            // Apple AIR 2.x passes (tex, read_sampler_ptr, coord[, array_idx][, offset], lod_or_sample[, clamp_mode])
+        // 3. Read texture / depth -> txf / txf_ms
+        if (starts_with(name, "air.read_texture_") || starts_with(name, "air.read_depth_")) {
+            // Apple AIR 2.x passes:
+            //   read_texture_*: (tex, read_sampler_ptr, coord[, array_idx][, offset], lod_or_sample[, clamp_mode])
+            //   read_depth_*  : (tex, read_sampler_ptr, i32 mode_flag, coord[, array_idx][, offset], lod_or_sample[, clamp_mode])
             const PointerRef rtex_ptr = resolve_tex_or_smp_ptr(tex_ptr);
             size_t ai = (args.size() >= 2 && args[1].is_ptr) ? 2u : 1u;
+            if (starts_with(name, "air.read_depth_") && ai < args.size() && args[ai].ssa &&
+                !is_fp_type(args[ai].type_id) && args[ai].ssa->num_components == 1) {
+                ++ai; // skip i32 depth read mode flag
+            }
             if (ai >= args.size() || !args[ai].ssa) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing coord");
             }
@@ -2186,29 +2218,31 @@ private:
             tex->op = is_ms ? nir_texop_txf_ms : nir_texop_txf;
             tex->sampler_dim = dim;
             tex->is_array = is_array;
-            tex->is_shadow = is_depth;
+            tex->is_shadow = false;
             tex->coord_components = static_cast<uint8_t>(ccomps);
             tex->dest_type = dest_alu;
             if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;
             for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
-            nir_def_init(&tex->instr, &tex->def, dnc, dbs);
+            const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
+            nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
             nir_builder_instr_insert(&b_, &tex->instr);
 
+            nir_def *color_res = (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
             out.type_id = inst.type_id;
             if (returns_sparse_struct) {
                 out.is_agg = true;
-                AirVal cval; cval.type_id = color_tid; cval.ssa = &tex->def;
+                AirVal cval; cval.type_id = color_tid; cval.ssa = color_res;
                 AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
                 out.agg = {cval, rval};
             } else {
-                out.ssa = &tex->def;
+                out.ssa = color_res;
             }
             return true;
         }
 
-        // 4. Sample / Sample-Compare / Gather texture -> tex / txb / txl / txd / tg4
-        if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_compare_") ||
-            starts_with(name, "air.gather_")) {
+        // 4. Sample / Sample-Depth / Sample-Compare / Gather / Gather-Compare -> tex / txb / txl / txd / tg4
+        if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
+            starts_with(name, "air.sample_compare_") || starts_with(name, "air.gather_")) {
             if (args.size() < 3 || !args[1].is_ptr) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing sampler");
             }
@@ -2216,17 +2250,19 @@ private:
             const PointerRef smp_ptr = resolve_tex_or_smp_ptr(args[1].ptr);
             const bool is_gather = starts_with(name, "air.gather_");
             const bool is_grad = contains(name, "_grad");
-            const bool is_compare = starts_with(name, "air.sample_compare_") || contains(name, "compare_") || is_depth;
+            const bool is_compare = starts_with(name, "air.sample_compare_") || contains(name, "compare_");
 
             // Apple AIR signatures (verified against xcrun metal 32023.883):
             //   sample_texture_2d      : (tex, smp, coord[, arr], i1 is_off_const, <2xi32> offset, i1 is_bias, f32 bias_or_lod, f32 min_lod, i32 lod_mode)
-            //   sample_texture_2d_grad : (tex, smp, coord[, arr], ddx, ddy, f32 min_lod, i1 is_off_const, <2xi32> offset, i32 clamp_mode)
+            //   sample_depth_2d[_array]: (tex, smp, i32 depth_flag, coord[, arr], i1 is_off_const, <2xi32> offset, i1 is_bias, f32 bias_or_lod, f32 min_lod, i32 lod_mode)
+            //   sample_depth_cube_array: (tex, smp, i32 depth_flag, <3xf32> dir, i32 arr, i1 is_bias, f32 bias_or_lod, f32 min_lod, i32 lod_mode)
+            //   sample_compare_depth_* : (tex, smp, i32 cmp_flag, coord[, arr], f32 cmp_ref, [i1, offset,] i1 is_bias, f32 bias_or_lod, f32 min_lod, i32 lod_mode)
             //   gather_texture_2d      : (tex, smp, coord[, arr], i1 is_off_const, <2xi32> offset, i32 component, i32 clamp_mode)
-            //   sample_compare_depth_2d: (tex, smp, i32 cmp_flag, coord[, arr], f32 cmp_ref, i1 is_off_const, <2xi32> offset, i1 is_bias, f32 bias_or_lod, f32 min_lod, i32 lod_mode)
+            //   gather_compare_depth_2d: (tex, smp, i32 cmp_flag, coord[, arr], f32 cmp_ref, i1 is_off_const, <2xi32> offset, i32 clamp_mode)
             size_t ai = 2;
-            if (starts_with(name, "air.sample_compare_") && ai < args.size() && args[ai].ssa &&
+            if ((is_compare || is_depth) && ai < args.size() && args[ai].ssa &&
                 !is_fp_type(args[ai].type_id) && args[ai].ssa->num_components == 1) {
-                ++ai; // skip i32 compare_func flag
+                ++ai; // skip i32 depth/compare mode flag
             }
             if (ai >= args.size() || !args[ai].ssa) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing coord");
@@ -2358,7 +2394,7 @@ private:
                 tex->sampler_index = smp_ptr.metal_index;
             }
             for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
-            const uint32_t tex_comps = (cmp_val && !is_gather) ? 1u : dnc;
+            const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
             nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
             nir_builder_instr_insert(&b_, &tex->instr);
 
@@ -2533,13 +2569,18 @@ private:
             return true;
         }
 
-        // Texture & image operations
-        if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_compare_") ||
-            starts_with(name, "air.read_texture_") || starts_with(name, "air.write_texture_") ||
-            starts_with(name, "air.gather_") || starts_with(name, "air.get_width_texture_") ||
-            starts_with(name, "air.get_height_texture_") || starts_with(name, "air.get_depth_texture_") ||
-            starts_with(name, "air.get_array_size_texture_") || starts_with(name, "air.get_num_mip_levels_texture_") ||
-            starts_with(name, "air.get_num_samples_texture_")) {
+        // Texture, depth-texture & image operations
+        if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
+            starts_with(name, "air.sample_compare_") ||
+            starts_with(name, "air.read_texture_") || starts_with(name, "air.read_depth_") ||
+            starts_with(name, "air.write_texture_") ||
+            starts_with(name, "air.gather_") ||
+            starts_with(name, "air.get_width_texture_") || starts_with(name, "air.get_width_depth_") ||
+            starts_with(name, "air.get_height_texture_") || starts_with(name, "air.get_height_depth_") ||
+            starts_with(name, "air.get_depth_texture_") ||
+            starts_with(name, "air.get_array_size_texture_") || starts_with(name, "air.get_array_size_depth_") ||
+            starts_with(name, "air.get_num_mip_levels_texture_") || starts_with(name, "air.get_num_mip_levels_depth_") ||
+            starts_with(name, "air.get_num_samples_texture_") || starts_with(name, "air.get_num_samples_depth_")) {
             return lower_texture_call(name, inst, args, out);
         }
 
@@ -2562,6 +2603,18 @@ private:
             nir_def *c3 = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_ushr_imm(&b_, u, 30)), 1.0 / 3.0);
             nir_def *v = nir_vec4(&b_, c0, c1, c2, c3);
             out.ssa = (bs == 16) ? nir_f2f16(&b_, v) : v;
+            return true;
+        }
+        if ((starts_with(name, "air.pack.unorm.rgb10a2.") || starts_with(name, "air.pack.unorm10a2.")) &&
+            !args.empty() && args[0].ssa) {
+            nir_def *v = args[0].ssa;
+            if (v->bit_size == 16) v = nir_f2f32(&b_, v);
+            nir_def *r = nir_f2u32(&b_, nir_fround_even(&b_, nir_fmul_imm(&b_, nir_fsat(&b_, nir_channel(&b_, v, 0)), 1023.0)));
+            nir_def *g = nir_f2u32(&b_, nir_fround_even(&b_, nir_fmul_imm(&b_, nir_fsat(&b_, nir_channel(&b_, v, 1)), 1023.0)));
+            nir_def *bl = nir_f2u32(&b_, nir_fround_even(&b_, nir_fmul_imm(&b_, nir_fsat(&b_, nir_channel(&b_, v, 2)), 1023.0)));
+            nir_def *a = nir_f2u32(&b_, nir_fround_even(&b_, nir_fmul_imm(&b_, nir_fsat(&b_, nir_channel(&b_, v, 3)), 3.0)));
+            out.ssa = nir_ior(&b_, nir_ior(&b_, r, nir_ishl_imm(&b_, g, 10)),
+                              nir_ior(&b_, nir_ishl_imm(&b_, bl, 20), nir_ishl_imm(&b_, a, 30)));
             return true;
         }
         if ((starts_with(name, "air.unpack.unorm.4x8.") || starts_with(name, "air.unpack.unorm4x8.")) &&
@@ -3366,6 +3419,8 @@ private:
     bool emit_stage_outputs(const AirVal &ret_val) {
         if (entry_.stage == AirStage::Compute) return true;
         uint32_t next_vout = 0;
+        uint32_t next_vvar = 0;
+        uint32_t next_fout = 0;
 
         auto emit_one = [&](const AirOutputMeta &om, const AirVal &val) -> bool {
             if (!val.ssa) return true;
@@ -3379,22 +3434,17 @@ private:
             idx.src_type = nir_alu_type_for(val.type_id);
 
             if (entry_.stage == AirStage::Vertex) {
+                idx.base = static_cast<int>(next_vout++);
                 if (om.kind == AirOutputKind::Position) {
-                    idx.base = 0;
                     idx.io_semantics.location = VARYING_SLOT_POS;
                 } else if (om.kind == AirOutputKind::PointSize) {
-                    idx.base = static_cast<int>(1 + next_vout++);
                     idx.io_semantics.location = VARYING_SLOT_PSIZ;
                 } else if (om.kind == AirOutputKind::Layer) {
-                    idx.base = static_cast<int>(1 + next_vout++);
                     idx.io_semantics.location = VARYING_SLOT_LAYER;
                 } else if (om.kind == AirOutputKind::ViewportIndex) {
-                    idx.base = static_cast<int>(1 + next_vout++);
                     idx.io_semantics.location = VARYING_SLOT_VIEWPORT;
                 } else {
-                    const uint32_t loc = next_vout++;
-                    idx.base = static_cast<int>(1 + loc);
-                    idx.io_semantics.location = VARYING_SLOT_VAR0 + loc;
+                    idx.io_semantics.location = VARYING_SLOT_VAR0 + (next_vvar++);
                 }
                 idx.io_semantics.num_slots = 1;
                 meta_.output_compmask_by_slot[idx.io_semantics.location] = wrmask;
@@ -3403,16 +3453,21 @@ private:
                 return true;
             }
             if (entry_.stage == AirStage::Fragment) {
+                // Dense idx.base (0, 1, 2, ...) prevents zero-initialized slot holes whose slot==0
+                // collides with FRAG_RESULT_DEPTH (0) inside ir3_find_output_regid()!
                 if (om.kind == AirOutputKind::RenderTarget) {
-                    idx.base = static_cast<int>(om.rt_index);
+                    idx.base = static_cast<int>(next_fout++);
                     idx.io_semantics.location = FRAG_RESULT_DATA0 + om.rt_index;
                     idx.io_semantics.dual_source_blend_index = om.rt_color_idx;
                 } else if (om.kind == AirOutputKind::Depth) {
-                    idx.base = 8;
+                    idx.base = static_cast<int>(next_fout++);
                     idx.io_semantics.location = FRAG_RESULT_DEPTH;
                 } else if (om.kind == AirOutputKind::SampleMask) {
-                    idx.base = 9;
+                    idx.base = static_cast<int>(next_fout++);
                     idx.io_semantics.location = FRAG_RESULT_SAMPLE_MASK;
+                } else if (om.kind == AirOutputKind::Stencil) {
+                    idx.base = static_cast<int>(next_fout++);
+                    idx.io_semantics.location = FRAG_RESULT_STENCIL;
                 } else {
                     return true;
                 }
