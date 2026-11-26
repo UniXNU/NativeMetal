@@ -144,6 +144,10 @@ int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
 int32_t nm_v2_resource_prepare_cpu_read(NmV2Device *dev, uint64_t token_id,
                                         uint32_t token_generation, uint16_t token_kind,
                                         uint16_t token_flags);
+int32_t nm_v2_resource_is_gpu_dirty(NmV2Device *dev, uint64_t token_id,
+                                    uint32_t token_generation, uint16_t token_kind,
+                                    uint16_t token_flags);
+int32_t nm_v2_batch_has_write_to(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t token_id);
 
 int32_t nm_v2_batch_create(NmV2Device *dev, NmV2CommandBatch **out_batch);
 void nm_v2_batch_destroy(NmV2CommandBatch *batch);
@@ -197,6 +201,13 @@ int32_t nm_v2_batch_set_compute_bindless_ex(NmV2CommandBatch *batch, uint32_t sl
                                             const uint64_t *ref_ids, const uint32_t *ref_gens,
                                             const uint16_t *ref_kinds, const uint16_t *ref_flags,
                                             const uint8_t *ref_is_write, uint32_t ref_count);
+int32_t nm_v2_batch_set_compute_bindless_at(NmV2CommandBatch *batch, uint32_t slot,
+                                            uint64_t pool_id, uint32_t pool_gen,
+                                            uint16_t pool_kind, uint16_t pool_flags,
+                                            uint64_t pool_offset, uint64_t pool_slice_bytes,
+                                            const uint64_t *ref_ids, const uint32_t *ref_gens,
+                                            const uint16_t *ref_kinds, const uint16_t *ref_flags,
+                                            const uint8_t *ref_is_write, uint32_t ref_count);
 int32_t nm_v2_batch_dispatch_compute(NmV2CommandBatch *batch, uint32_t gx, uint32_t gy, uint32_t gz,
                                      uint32_t lx, uint32_t ly, uint32_t lz,
                                      const uint64_t *bound_token_ids,
@@ -207,6 +218,17 @@ int32_t nm_v2_batch_dispatch_compute(NmV2CommandBatch *batch, uint32_t gx, uint3
                                      uint32_t bound_count,
                                      const uint8_t *push_consts,
                                      uint32_t push_const_bytes);
+int32_t nm_v2_batch_dispatch_compute_ex(NmV2CommandBatch *batch, uint32_t gx, uint32_t gy, uint32_t gz,
+                                        uint32_t lx, uint32_t ly, uint32_t lz,
+                                        const uint64_t *bound_token_ids,
+                                        const uint32_t *bound_token_gens,
+                                        const uint16_t *bound_token_kinds,
+                                        const uint64_t *bound_offsets,
+                                        const uint32_t *bound_slots,
+                                        const uint8_t *bound_is_write,
+                                        uint32_t bound_count,
+                                        const uint8_t *push_consts,
+                                        uint32_t push_const_bytes);
 
 typedef struct NmV2RenderAttachmentDesc {
     uint64_t token_id;
@@ -337,6 +359,10 @@ int32_t nm_v2_batch_present_drawable(NmV2CommandBatch *batch, uint64_t target_id
 int32_t nm_v2_batch_set_vertex_buffers(NmV2CommandBatch *batch,
                                        const NmV2VertexBindingDesc *bindings, uint32_t binding_count,
                                        const NmV2VertexAttrDesc *attrs, uint32_t attr_count);
+int32_t nm_v2_batch_set_vertex_buffers_ex(NmV2CommandBatch *batch,
+                                          const NmV2VertexBindingDesc *bindings,
+                                          const uint64_t *binding_sizes, uint32_t binding_count,
+                                          const NmV2VertexAttrDesc *attrs, uint32_t attr_count);
 int32_t nm_v2_batch_set_depth_stencil(NmV2CommandBatch *batch, uint32_t depth_test_enable,
                                       uint32_t depth_write_enable, uint32_t depth_compare_func,
                                       uint32_t stencil_enable, uint8_t stencil_read_mask,
@@ -358,6 +384,13 @@ int32_t nm_v2_batch_set_graphics_bindless(NmV2CommandBatch *batch, uint32_t slot
 int32_t nm_v2_batch_set_graphics_bindless_ex(NmV2CommandBatch *batch, uint32_t slot,
                                              uint64_t pool_id, uint32_t pool_gen,
                                              uint16_t pool_kind, uint16_t pool_flags,
+                                             const uint64_t *ref_ids, const uint32_t *ref_gens,
+                                             const uint16_t *ref_kinds, const uint16_t *ref_flags,
+                                             const uint8_t *ref_is_write, uint32_t ref_count);
+int32_t nm_v2_batch_set_graphics_bindless_at(NmV2CommandBatch *batch, uint32_t slot,
+                                             uint64_t pool_id, uint32_t pool_gen,
+                                             uint16_t pool_kind, uint16_t pool_flags,
+                                             uint64_t pool_offset, uint64_t pool_slice_bytes,
                                              const uint64_t *ref_ids, const uint32_t *ref_gens,
                                              const uint16_t *ref_kinds, const uint16_t *ref_flags,
                                              const uint8_t *ref_is_write, uint32_t ref_count);
@@ -596,6 +629,24 @@ int32_t nm_v2_batch_dispatch_compute_indirect_ex(NmV2CommandBatch *batch,
                                                  uint64_t scratch_id, uint32_t scratch_gen,
                                                  uint16_t scratch_kind, uint16_t scratch_flags,
                                                  uint64_t scratch_offset);
+int32_t nm_v2_batch_dispatch_compute_indirect_ex2(NmV2CommandBatch *batch,
+                                                  uint64_t ind_id, uint32_t ind_gen,
+                                                  uint16_t ind_kind, uint16_t ind_flags,
+                                                  uint64_t ind_offset,
+                                                  uint32_t lx, uint32_t ly, uint32_t lz,
+                                                  uint32_t num_wg_constid,
+                                                  const uint64_t *bound_token_ids,
+                                                  const uint32_t *bound_token_gens,
+                                                  const uint16_t *bound_token_kinds,
+                                                  const uint64_t *bound_offsets,
+                                                  const uint32_t *bound_slots,
+                                                  const uint8_t *bound_is_write,
+                                                  uint32_t bound_count,
+                                                  const uint8_t *push_consts,
+                                                  uint32_t push_const_bytes,
+                                                  uint64_t scratch_id, uint32_t scratch_gen,
+                                                  uint16_t scratch_kind, uint16_t scratch_flags,
+                                                  uint64_t scratch_offset);
 int32_t nm_v2_batch_barrier(NmV2CommandBatch *batch, uint32_t flush_cache,
                             uint32_t invalidate_cache);
 

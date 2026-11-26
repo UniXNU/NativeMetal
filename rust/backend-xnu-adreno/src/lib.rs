@@ -906,6 +906,27 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
 impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
     fn drop(&mut self) {
+        // Close the kernel queue BEFORE releasing BOs / pending IBs so any active GPU context
+        // is torn down before its backing mappings are freed. If CLOSE_QUEUE fails while
+        // fences/IBs remain unretired, skip freeing BOs/IBs rather than triggering DMA UAF.
+        let mut queue_closed_ok = true;
+        if self.queue_id != 0 {
+            let q = NativeAdrenoAbiQueue {
+                queue: self.queue_id,
+            };
+            if self
+                .transport
+                .call_tunnel(method::CLOSE_QUEUE, as_bytes(&q), &mut [])
+                .is_ok()
+            {
+                self.queue_id = 0;
+            } else {
+                queue_closed_ok = false;
+            }
+        }
+        if !queue_closed_ok && !self.pending_ibs.is_empty() {
+            return;
+        }
         let tokens: Vec<NmResourceToken> = self.bos.values().map(|b| b.token).collect();
         for t in tokens {
             let _ = self.free_bo(t);
@@ -914,15 +935,6 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
             self.cleanup_raw_bo(ib.handle, ib.cpu_token, ib.cpu_ptr, Some((ib.iova, ib.size_bytes)));
         }
         self.purge_ib_pool();
-        if self.queue_id != 0 {
-            let q = NativeAdrenoAbiQueue {
-                queue: self.queue_id,
-            };
-            let _ = self
-                .transport
-                .call_tunnel(method::CLOSE_QUEUE, as_bytes(&q), &mut []);
-            self.queue_id = 0;
-        }
     }
 }
 

@@ -202,6 +202,7 @@ struct DeviceInner {
     next_batch_id: u64,
     next_view_seq: u64,
     last_submitted_fence: u64,
+    last_completed_fence: u64,
     start_time: std::time::Instant,
     telemetry: DeviceTelemetry,
     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
@@ -297,6 +298,7 @@ pub extern "C" fn nm_v2_device_create(
                 next_batch_id: 1,
                 next_view_seq: 1,
                 last_submitted_fence: 0,
+                last_completed_fence: 0,
                 start_time: std::time::Instant::now(),
                 telemetry: DeviceTelemetry::default(),
                 view_to_root: BTreeMap::new(),
@@ -487,7 +489,8 @@ pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64) 
             let Ok(g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
             };
-            if g.lifecycle.inflight_count() == 0 {
+            if g.lifecycle.inflight_count() == 0 && g.last_completed_fence >= g.last_submitted_fence
+            {
                 0
             } else {
                 g.last_submitted_fence
@@ -1571,6 +1574,46 @@ pub extern "C" fn nm_v2_batch_dispatch_compute(
     push_consts: *const u8,
     push_const_bytes: u32,
 ) -> i32 {
+    nm_v2_batch_dispatch_compute_ex(
+        batch,
+        gx,
+        gy,
+        gz,
+        lx,
+        ly,
+        lz,
+        bound_token_ids,
+        bound_token_gens,
+        bound_token_kinds,
+        bound_offsets,
+        bound_slots,
+        std::ptr::null(),
+        bound_count,
+        push_consts,
+        push_const_bytes,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_dispatch_compute_ex(
+    batch: *mut NmV2CommandBatch,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+    bound_token_ids: *const u64,
+    bound_token_gens: *const u32,
+    bound_token_kinds: *const u16,
+    bound_offsets: *const u64,
+    bound_slots: *const u32,
+    bound_is_write: *const u8,
+    bound_count: u32,
+    push_consts: *const u8,
+    push_const_bytes: u32,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -1590,7 +1633,7 @@ pub extern "C" fn nm_v2_batch_dispatch_compute(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let mut ordered: Vec<(u32, NmResourceToken, u64)> = Vec::new();
+        let mut ordered: Vec<(u32, NmResourceToken, u64, u32)> = Vec::new();
         if bound_count > 0 {
             for i in 0..bound_count as usize {
                 let id = unsafe { *bound_token_ids.add(i) };
@@ -1606,15 +1649,20 @@ pub extern "C" fn nm_v2_batch_dispatch_compute(
                 } else {
                     i as u32
                 };
+                let access = if bound_is_write.is_null() || unsafe { *bound_is_write.add(i) } != 0 {
+                    ACCESS_READ | ACCESS_WRITE
+                } else {
+                    ACCESS_READ
+                };
                 if id != 0 {
-                    ordered.push((slot, token_from_raw(id, generation, kind, 0), offset));
+                    ordered.push((slot, token_from_raw(id, generation, kind, 0), offset, access));
                 }
             }
         }
-        ordered.sort_by_key(|&(slot, _, _)| slot);
+        ordered.sort_by_key(|&(slot, _, _, _)| slot);
         let bound: Vec<(NmResourceToken, u32)> = ordered
             .iter()
-            .map(|&(_, tok, _)| (tok, ACCESS_READ | ACCESS_WRITE))
+            .map(|&(_, tok, _, access)| (tok, access))
             .collect();
         let pc = if push_const_bytes > 0 {
             unsafe { core::slice::from_raw_parts(push_consts, push_const_bytes as usize).to_vec() }
@@ -2244,6 +2292,25 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers(
     attrs: *const NmV2VertexAttrDesc,
     attr_count: u32,
 ) -> i32 {
+    nm_v2_batch_set_vertex_buffers_ex(
+        batch,
+        bindings,
+        std::ptr::null(),
+        binding_count,
+        attrs,
+        attr_count,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_vertex_buffers_ex(
+    batch: *mut NmV2CommandBatch,
+    bindings: *const NmV2VertexBindingDesc,
+    binding_sizes: *const u64,
+    binding_count: u32,
+    attrs: *const NmV2VertexAttrDesc,
+    attr_count: u32,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || binding_count > 8 || attr_count > 8 {
             return NM_V2_ERR_INVALID_ARG;
@@ -2252,6 +2319,11 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers(
             return NM_V2_ERR_INVALID_ARG;
         }
         let mut vb_specs = Vec::with_capacity(binding_count as usize);
+        let mut vb_sizes = if !binding_sizes.is_null() {
+            Vec::with_capacity(binding_count as usize)
+        } else {
+            Vec::new()
+        };
         for i in 0..binding_count as usize {
             let v = unsafe { *bindings.add(i) };
             if v.token_id == 0 {
@@ -2263,6 +2335,9 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers(
                 stride: v.stride,
                 per_instance: v.per_instance != 0,
             });
+            if !binding_sizes.is_null() {
+                vb_sizes.push(unsafe { *binding_sizes.add(i) });
+            }
         }
         let mut va_specs = Vec::with_capacity(attr_count as usize);
         for i in 0..attr_count as usize {
@@ -2281,7 +2356,7 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.set_vertex_buffers(vb_specs, va_specs) {
+        match p.set_vertex_buffers_with_sizes(vb_specs, vb_sizes, va_specs) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
@@ -2466,6 +2541,77 @@ pub extern "C" fn nm_v2_batch_set_compute_bindless_ex(
     ref_is_write: *const u8,
     ref_count: u32,
 ) -> i32 {
+    batch_set_bindless_impl(
+        batch,
+        false,
+        slot,
+        pool_id,
+        pool_gen,
+        pool_kind,
+        pool_flags,
+        None,
+        ref_ids,
+        ref_gens,
+        ref_kinds,
+        ref_flags,
+        ref_is_write,
+        ref_count,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_set_compute_bindless_at(
+    batch: *mut NmV2CommandBatch,
+    slot: u32,
+    pool_id: u64,
+    pool_gen: u32,
+    pool_kind: u16,
+    pool_flags: u16,
+    pool_offset: u64,
+    pool_slice_bytes: u64,
+    ref_ids: *const u64,
+    ref_gens: *const u32,
+    ref_kinds: *const u16,
+    ref_flags: *const u16,
+    ref_is_write: *const u8,
+    ref_count: u32,
+) -> i32 {
+    batch_set_bindless_impl(
+        batch,
+        false,
+        slot,
+        pool_id,
+        pool_gen,
+        pool_kind,
+        pool_flags,
+        Some((pool_offset, pool_slice_bytes)),
+        ref_ids,
+        ref_gens,
+        ref_kinds,
+        ref_flags,
+        ref_is_write,
+        ref_count,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn batch_set_bindless_impl(
+    batch: *mut NmV2CommandBatch,
+    is_graphics: bool,
+    slot: u32,
+    pool_id: u64,
+    pool_gen: u32,
+    pool_kind: u16,
+    pool_flags: u16,
+    explicit_slice: Option<(u64, u64)>,
+    ref_ids: *const u64,
+    ref_gens: *const u32,
+    ref_kinds: *const u16,
+    ref_flags: *const u16,
+    ref_is_write: *const u8,
+    ref_count: u32,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || pool_id == 0 || ref_count > MAX_BINDLESS_REFS {
             return NM_V2_ERR_INVALID_ARG;
@@ -2500,11 +2646,14 @@ pub extern "C" fn nm_v2_batch_set_compute_bindless_ex(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.set_compute_bindless_with_refs(
-            slot,
-            token_from_raw(pool_id, pool_gen, pool_kind, pool_flags),
-            refs,
-        ) {
+        let pool_tok = token_from_raw(pool_id, pool_gen, pool_kind, pool_flags);
+        let res = match (is_graphics, explicit_slice) {
+            (true, Some((off, sz))) => p.set_graphics_bindless_at(slot, pool_tok, off, sz, refs),
+            (true, None) => p.set_graphics_bindless_with_refs(slot, pool_tok, refs),
+            (false, Some((off, sz))) => p.set_compute_bindless_at(slot, pool_tok, off, sz, refs),
+            (false, None) => p.set_compute_bindless_with_refs(slot, pool_tok, refs),
+        };
+        match res {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
@@ -2625,47 +2774,118 @@ pub extern "C" fn nm_v2_batch_set_graphics_bindless_ex(
     ref_is_write: *const u8,
     ref_count: u32,
 ) -> i32 {
+    batch_set_bindless_impl(
+        batch,
+        true,
+        slot,
+        pool_id,
+        pool_gen,
+        pool_kind,
+        pool_flags,
+        None,
+        ref_ids,
+        ref_gens,
+        ref_kinds,
+        ref_flags,
+        ref_is_write,
+        ref_count,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_set_graphics_bindless_at(
+    batch: *mut NmV2CommandBatch,
+    slot: u32,
+    pool_id: u64,
+    pool_gen: u32,
+    pool_kind: u16,
+    pool_flags: u16,
+    pool_offset: u64,
+    pool_slice_bytes: u64,
+    ref_ids: *const u64,
+    ref_gens: *const u32,
+    ref_kinds: *const u16,
+    ref_flags: *const u16,
+    ref_is_write: *const u8,
+    ref_count: u32,
+) -> i32 {
+    batch_set_bindless_impl(
+        batch,
+        true,
+        slot,
+        pool_id,
+        pool_gen,
+        pool_kind,
+        pool_flags,
+        Some((pool_offset, pool_slice_bytes)),
+        ref_ids,
+        ref_gens,
+        ref_kinds,
+        ref_flags,
+        ref_is_write,
+        ref_count,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_is_gpu_dirty(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    token_gen: u32,
+    token_kind: u16,
+    token_flags: u16,
+) -> i32 {
     guard_ffi(|| {
-        if batch.is_null() || pool_id == 0 || ref_count > MAX_BINDLESS_REFS {
-            return NM_V2_ERR_INVALID_ARG;
+        if dev.is_null() || token_id == 0 {
+            return 0;
         }
-        let mut refs = Vec::with_capacity(ref_count as usize);
-        if ref_count > 0 {
-            if ref_ids.is_null() || ref_gens.is_null() || ref_kinds.is_null() || ref_flags.is_null() {
-                return NM_V2_ERR_INVALID_ARG;
-            }
-            let ids = unsafe { std::slice::from_raw_parts(ref_ids, ref_count as usize) };
-            let gens = unsafe { std::slice::from_raw_parts(ref_gens, ref_count as usize) };
-            let kinds = unsafe { std::slice::from_raw_parts(ref_kinds, ref_count as usize) };
-            let flags = unsafe { std::slice::from_raw_parts(ref_flags, ref_count as usize) };
-            let writes = if ref_is_write.is_null() {
-                None
-            } else {
-                Some(unsafe { std::slice::from_raw_parts(ref_is_write, ref_count as usize) })
-            };
-            for i in 0..(ref_count as usize) {
-                if ids[i] == 0 {
-                    continue;
-                }
-                let access = if writes.map(|w| w[i] != 0).unwrap_or(false) {
-                    ACCESS_READ | ACCESS_WRITE
-                } else {
-                    ACCESS_READ
-                };
-                refs.push((token_from_raw(ids[i], gens[i], kinds[i], flags[i]), access));
-            }
-        }
-        let b = unsafe { &*batch };
-        let Ok(mut p) = b.plan.lock() else {
-            return NM_V2_ERR_FAULT;
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return 0;
         };
-        match p.set_graphics_bindless_with_refs(
-            slot,
-            token_from_raw(pool_id, pool_gen, pool_kind, pool_flags),
-            refs,
-        ) {
-            Ok(()) => NM_V2_OK,
-            Err(_) => NM_V2_ERR_PLAN,
+        let tok = token_from_raw(token_id, token_gen, token_kind, token_flags);
+        let root = g.root_bo_token(tok);
+        if g.cache.owner(tok) == metal_plan::CacheOwner::GpuDirty
+            || g.cache.owner(root) == metal_plan::CacheOwner::GpuDirty
+        {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_has_write_to(
+    dev: *mut NmV2Device,
+    batch: *mut NmV2CommandBatch,
+    token_id: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || batch.is_null() || token_id == 0 {
+            return 0;
+        }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return 0;
+        };
+        let target_root_id = g
+            .view_to_root
+            .get(&token_id)
+            .map(|r| r.id)
+            .unwrap_or(token_id);
+        let b = unsafe { &*batch };
+        let Ok(p) = b.plan.lock() else {
+            return 0;
+        };
+        if p.has_write_matching(|tok| {
+            let root_id = g.view_to_root.get(&tok.id).map(|r| r.id).unwrap_or(tok.id);
+            tok.id == token_id || root_id == target_root_id
+        }) {
+            1
+        } else {
+            0
         }
     })
 }
@@ -3273,6 +3493,62 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_indirect_ex(
     scratch_flags: u16,
     scratch_offset: u64,
 ) -> i32 {
+    nm_v2_batch_dispatch_compute_indirect_ex2(
+        batch,
+        ind_id,
+        ind_gen,
+        ind_kind,
+        ind_flags,
+        ind_offset,
+        lx,
+        ly,
+        lz,
+        num_wg_constid,
+        bound_token_ids,
+        bound_token_gens,
+        bound_token_kinds,
+        bound_offsets,
+        bound_slots,
+        std::ptr::null(),
+        bound_count,
+        push_consts,
+        push_const_bytes,
+        scratch_id,
+        scratch_gen,
+        scratch_kind,
+        scratch_flags,
+        scratch_offset,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_dispatch_compute_indirect_ex2(
+    batch: *mut NmV2CommandBatch,
+    ind_id: u64,
+    ind_gen: u32,
+    ind_kind: u16,
+    ind_flags: u16,
+    ind_offset: u64,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+    num_wg_constid: u32,
+    bound_token_ids: *const u64,
+    bound_token_gens: *const u32,
+    bound_token_kinds: *const u16,
+    bound_offsets: *const u64,
+    bound_slots: *const u32,
+    bound_is_write: *const u8,
+    bound_count: u32,
+    push_consts: *const u8,
+    push_const_bytes: u32,
+    scratch_id: u64,
+    scratch_gen: u32,
+    scratch_kind: u16,
+    scratch_flags: u16,
+    scratch_offset: u64,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || ind_id == 0 {
             return NM_V2_ERR_INVALID_ARG;
@@ -3292,7 +3568,7 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_indirect_ex(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let mut ordered: Vec<(u32, NmResourceToken, u64)> = Vec::new();
+        let mut ordered: Vec<(u32, NmResourceToken, u64, u32)> = Vec::new();
         if bound_count > 0 {
             for i in 0..bound_count as usize {
                 let id = unsafe { *bound_token_ids.add(i) };
@@ -3308,15 +3584,20 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_indirect_ex(
                 } else {
                     i as u32
                 };
+                let access = if bound_is_write.is_null() || unsafe { *bound_is_write.add(i) } != 0 {
+                    ACCESS_READ | ACCESS_WRITE
+                } else {
+                    ACCESS_READ
+                };
                 if id != 0 {
-                    ordered.push((slot, token_from_raw(id, generation, kind, 0), offset));
+                    ordered.push((slot, token_from_raw(id, generation, kind, 0), offset, access));
                 }
             }
         }
-        ordered.sort_by_key(|&(slot, _, _)| slot);
+        ordered.sort_by_key(|&(slot, _, _, _)| slot);
         let bound: Vec<(NmResourceToken, u32)> = ordered
             .iter()
-            .map(|&(_, tok, _)| (tok, ACCESS_READ | ACCESS_WRITE))
+            .map(|&(_, tok, _, access)| (tok, access))
             .collect();
         let pc = if push_const_bytes > 0 {
             unsafe { core::slice::from_raw_parts(push_consts, push_const_bytes as usize).to_vec() }
@@ -4039,6 +4320,16 @@ pub extern "C" fn nm_v2_batch_commit(
             .cache_clean_bytes
             .saturating_add(extra_clean_bytes);
 
+        // P0 Fix: Pre-validate inflight slot capacity and resource/ancestor lease liveness BEFORE
+        // emitting PM4 or submitting to the kernel, so post-submit tracking is strictly infallible.
+        let prepared_submit = match g.lifecycle.prepare_submit(&g.registry, &frozen) {
+            Ok(p) => p,
+            Err(e) => {
+                g.last_error = format!("lifecycle.prepare_submit failed: {:?}", e);
+                return NM_V2_ERR_PLAN;
+            }
+        };
+
         // Emit A740 PM4 IB segments via C++ `pm4-a740` on macOS (or NOP IB in Linux host CI mock).
         #[cfg(target_os = "macos")]
         let fence = {
@@ -4151,19 +4442,19 @@ pub extern "C" fn nm_v2_batch_commit(
             }
         };
 
-        let track_res = {
+        // Infallibly bind pre-validated leases & inflight slot to the live kernel fence.
+        {
             let DeviceInner {
                 ref mut registry,
                 ref mut lifecycle,
                 ..
             } = *g;
-            lifecycle.track_submitted(registry, &frozen, fence)
-        };
-        if let Err(e) = track_res {
-            g.last_error = format!("lifecycle.track_submitted failed: {:?}", e);
-            return NM_V2_ERR_PLAN;
+            lifecycle.commit_prepared(registry, prepared_submit, fence);
         }
         g.last_submitted_fence = g.last_submitted_fence.max(fence.value);
+        unsafe {
+            *out_fence_value = fence.value;
+        }
         g.telemetry.gmem_pass_count = g
             .telemetry
             .gmem_pass_count
@@ -4190,9 +4481,6 @@ pub extern "C" fn nm_v2_batch_commit(
             .saturating_add(frozen.telemetry.cache_clean_bytes);
         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
-        unsafe {
-            *out_fence_value = fence.value;
-        }
         NM_V2_OK
     })
 }
@@ -4277,6 +4565,7 @@ pub extern "C" fn nm_v2_wait_fence(
                         let _ = g.backend.free_bo(tok);
                     }
                 }
+                g.last_completed_fence = g.last_completed_fence.max(fence.value);
                 g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
                 g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
                 return NM_V2_OK;
@@ -4317,6 +4606,7 @@ pub extern "C" fn nm_v2_wait_fence(
                                 let _ = g.backend.free_bo(tok);
                             }
                         }
+                        g.last_completed_fence = g.last_completed_fence.max(fence.value);
                         g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
                         g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
                         return NM_V2_OK;
@@ -4377,6 +4667,7 @@ pub extern "C" fn nm_v2_wait_fence(
                     let _ = g.backend.free_bo(tok);
                 }
             }
+            g.last_completed_fence = g.last_completed_fence.max(fence.value);
             g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
             g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
             NM_V2_OK
@@ -7186,6 +7477,272 @@ mod tests {
         let _ = nm_v2_resource_destroy(dev, ro_fb.token_id, ro_fb.token_generation, ro_fb.token_kind, ro_fb.token_flags);
         let _ = nm_v2_resource_destroy(dev, rw_root.token_id, rw_root.token_generation, rw_root.token_kind, rw_root.token_flags);
         let _ = nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn phase5_arena_ffi_bindless_vbo_and_ro_compute_access() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+
+        let mut desc_arena = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::DescriptorPool as u16,
+                1024 * 1024,
+                4096,
+                PixelFormat::None as u16,
+                1024 * 1024,
+                1,
+                1024 * 1024,
+                0,
+                &mut desc_arena,
+            ),
+            NM_V2_OK
+        );
+        let mut data_arena = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                256 * 1024,
+                4096,
+                PixelFormat::None as u16,
+                256 * 1024,
+                1,
+                256 * 1024,
+                0,
+                &mut data_arena,
+            ),
+            NM_V2_OK
+        );
+        let mut ssbo = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                4096,
+                1,
+                4096,
+                0,
+                &mut ssbo,
+            ),
+            NM_V2_OK
+        );
+        let mut ind_buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                4096,
+                1,
+                4096,
+                0,
+                &mut ind_buf,
+            ),
+            NM_V2_OK
+        );
+        let mut cs_shader = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::ShaderBinary as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                4096,
+                1,
+                4096,
+                0,
+                &mut cs_shader,
+            ),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_bind_compute_pipeline(
+                batch,
+                cs_shader.token_id,
+                cs_shader.token_generation,
+                cs_shader.token_kind,
+                cs_shader.token_flags,
+                0,
+                4,
+                4,
+                0,
+                0,
+            ),
+            NM_V2_OK
+        );
+
+        let ref_ids = [data_arena.token_id, ssbo.token_id];
+        let ref_gens = [data_arena.token_generation, ssbo.token_generation];
+        let ref_kinds = [data_arena.token_kind, ssbo.token_kind];
+        let ref_flags = [data_arena.token_flags, ssbo.token_flags];
+        let ref_writes = [0u8, 1u8];
+        let bound_offs = [64u64, 0u64];
+        let bound_slots = [0u32, 1u32];
+
+        assert_eq!(
+            nm_v2_batch_set_compute_bindless_at(
+                batch,
+                0,
+                desc_arena.token_id,
+                desc_arena.token_generation,
+                desc_arena.token_kind,
+                desc_arena.token_flags,
+                16384,
+                16384,
+                ref_ids.as_ptr(),
+                ref_gens.as_ptr(),
+                ref_kinds.as_ptr(),
+                ref_flags.as_ptr(),
+                ref_writes.as_ptr(),
+                2,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_dispatch_compute_ex(
+                batch,
+                1,
+                1,
+                1,
+                64,
+                1,
+                1,
+                ref_ids.as_ptr(),
+                ref_gens.as_ptr(),
+                ref_kinds.as_ptr(),
+                bound_offs.as_ptr(),
+                bound_slots.as_ptr(),
+                ref_writes.as_ptr(),
+                2,
+                core::ptr::null(),
+                0,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_dispatch_compute_indirect_ex2(
+                batch,
+                ind_buf.token_id,
+                ind_buf.token_generation,
+                ind_buf.token_kind,
+                ind_buf.token_flags,
+                0,
+                64,
+                1,
+                1,
+                0xFC,
+                ref_ids.as_ptr(),
+                ref_gens.as_ptr(),
+                ref_kinds.as_ptr(),
+                bound_offs.as_ptr(),
+                bound_slots.as_ptr(),
+                ref_writes.as_ptr(),
+                2,
+                core::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ),
+            NM_V2_OK
+        );
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+
+        // Verify `data_arena` (bound with is_write=0) stayed Clean (NOT GpuDirty), while `ssbo`
+        // (is_write=1) became GpuDirty!
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            let da_tok = token_from_raw(
+                data_arena.token_id,
+                data_arena.token_generation,
+                data_arena.token_kind,
+                data_arena.token_flags,
+            );
+            let ssbo_tok = token_from_raw(
+                ssbo.token_id,
+                ssbo.token_generation,
+                ssbo.token_kind,
+                ssbo.token_flags,
+            );
+            assert_eq!(g.cache.owner(da_tok), metal_plan::CacheOwner::Clean);
+            assert_eq!(g.cache.owner(ssbo_tok), metal_plan::CacheOwner::GpuDirty);
+        }
+
+        // Verify tiny (<16 KiB) explicit bindless slice is rejected cleanly.
+        assert_eq!(
+            nm_v2_batch_set_compute_bindless_at(
+                batch,
+                0,
+                desc_arena.token_id,
+                desc_arena.token_generation,
+                desc_arena.token_kind,
+                desc_arena.token_flags,
+                1024 * 1024 - 4096,
+                1,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+            ),
+            NM_V2_ERR_PLAN
+        );
+
+        // Verify P0 pre-submit inflight validation: filling all 256 inflight slots rejects the
+        // 257th commit BEFORE issuing any untracked kernel fence (out_fence stays 0!).
+        let mut last_ok_fence = 0u64;
+        for _ in 0..DESKTOP_MAX_INFLIGHT_BATCHES {
+            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+            assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
+            let mut f = 0u64;
+            assert_eq!(nm_v2_batch_commit(dev, b, &mut f), NM_V2_OK);
+            assert!(f > last_ok_fence);
+            last_ok_fence = f;
+            nm_v2_batch_destroy(b);
+        }
+        {
+            let mut overflow_b: *mut NmV2CommandBatch = core::ptr::null_mut();
+            assert_eq!(nm_v2_batch_create(dev, &mut overflow_b), NM_V2_OK);
+            let mut overflow_f = 0u64;
+            assert_eq!(nm_v2_batch_commit(dev, overflow_b, &mut overflow_f), NM_V2_ERR_PLAN);
+            assert_eq!(overflow_f, 0, "must fail BEFORE kernel submit_ibs issues a live fence");
+            nm_v2_batch_destroy(overflow_b);
+        }
+        assert_eq!(nm_v2_device_wait_idle(dev, 1_000_000_000), NM_V2_OK);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.lifecycle.inflight_count(), 0);
+            assert!(g.last_completed_fence >= last_ok_fence);
+        }
+
+        nm_v2_batch_destroy(batch);
+        let _ = nm_v2_resource_destroy(dev, cs_shader.token_id, cs_shader.token_generation, cs_shader.token_kind, cs_shader.token_flags);
+        let _ = nm_v2_resource_destroy(dev, ind_buf.token_id, ind_buf.token_generation, ind_buf.token_kind, ind_buf.token_flags);
+        let _ = nm_v2_resource_destroy(dev, ssbo.token_id, ssbo.token_generation, ssbo.token_kind, ssbo.token_flags);
+        let _ = nm_v2_resource_destroy(dev, data_arena.token_id, data_arena.token_generation, data_arena.token_kind, data_arena.token_flags);
+        let _ = nm_v2_resource_destroy(dev, desc_arena.token_id, desc_arena.token_generation, desc_arena.token_kind, desc_arena.token_flags);
         nm_v2_device_destroy(dev);
     }
 }

@@ -462,10 +462,9 @@ impl ResourceRegistry {
 
     /// Acquire leases for a batch, automatically retaining the full ancestor chain
     /// (`View -> Texture -> Heap`) (Rule 3).
-    pub fn acquire_leases(
-        &mut self,
+    pub fn prepare_leases(
+        &self,
         requested: &ResourceLeaseSet,
-        submit_fence: NmFenceToken,
     ) -> Result<ResourceLeaseSet, ResourceError> {
         let mut expanded = ResourceLeaseSet::default();
         for (token, access) in requested.iter() {
@@ -476,26 +475,48 @@ impl ResourceRegistry {
                 expanded.add(anc, access);
             }
         }
-        let dkey = Self::fence_domain_key(&submit_fence);
         for (token, _) in expanded.iter() {
             let entry = self
                 .resources
-                .get_mut(&token.id)
+                .get(&token.id)
                 .ok_or(ResourceError::InvalidToken)?;
-            entry.active_leases = entry
+            entry
                 .active_leases
                 .checked_add(1)
                 .ok_or(ResourceError::QuotaExceeded("active_leases overflow"))?;
-            entry
-                .last_use_fences
-                .entry(dkey)
-                .and_modify(|existing| {
-                    if submit_fence.value > existing.value {
-                        *existing = submit_fence;
-                    }
-                })
-                .or_insert(submit_fence);
         }
+        Ok(expanded)
+    }
+
+    pub fn commit_prepared_leases(
+        &mut self,
+        expanded: &ResourceLeaseSet,
+        submit_fence: NmFenceToken,
+    ) {
+        let dkey = Self::fence_domain_key(&submit_fence);
+        for (token, _) in expanded.iter() {
+            if let Some(entry) = self.resources.get_mut(&token.id) {
+                entry.active_leases = entry.active_leases.saturating_add(1);
+                entry
+                    .last_use_fences
+                    .entry(dkey)
+                    .and_modify(|existing| {
+                        if submit_fence.value > existing.value {
+                            *existing = submit_fence;
+                        }
+                    })
+                    .or_insert(submit_fence);
+            }
+        }
+    }
+
+    pub fn acquire_leases(
+        &mut self,
+        requested: &ResourceLeaseSet,
+        submit_fence: NmFenceToken,
+    ) -> Result<ResourceLeaseSet, ResourceError> {
+        let expanded = self.prepare_leases(requested)?;
+        self.commit_prepared_leases(&expanded, submit_fence);
         Ok(expanded)
     }
 

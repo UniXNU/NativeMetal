@@ -3457,4 +3457,261 @@ mod tests {
         let frozen_ro_read = ok_ro_read.freeze_to_batch(&reg, &mut cache, 6).unwrap();
         assert!(validate_command_batch(&frozen_ro_read.batch_bytes, as_gen).is_ok());
     }
+
+    #[test]
+    fn phase5_arena_bindless_offset_and_vbo_clamp() {
+        use native_metal_schema::{
+            CommandOpcode, LoadAction, NmCommandRecord, NmRelocEntry, NmVertexInputPayload,
+            VertexFormat,
+        };
+
+        let mut reg = ResourceRegistry::new(77, MemoryLimits::default());
+        let as_gen = reg.address_space_generation();
+        let mut cache = CacheOwnershipTracker::default();
+
+        let rt = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 9901,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x2000000,
+                        address_space_generation: as_gen,
+                        size_bytes: 256 * 256 * 4,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: 0,
+                    },
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    width: 256,
+                    height: 256,
+                    stride_bytes: 1024,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let desc_arena = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 9902,
+                        generation: 1,
+                        kind: ResourceKind::DescriptorPool as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x2200000,
+                        address_space_generation: as_gen,
+                        size_bytes: 1024 * 1024,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: 0,
+                    },
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::None as u16,
+                    width: 1024 * 1024,
+                    height: 1,
+                    stride_bytes: 1024 * 1024,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let data_arena = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 9903,
+                        generation: 1,
+                        kind: ResourceKind::Buffer as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x2400000,
+                        address_space_generation: as_gen,
+                        size_bytes: 256 * 1024,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: 0,
+                    },
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::None as u16,
+                    width: 256 * 1024,
+                    height: 1,
+                    stride_bytes: 256 * 1024,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        // 1. Valid non-zero 4K desc arena offsets (graphics + compute) & clamped VBO slice!
+        let mut plan = CommandPlan::new(9910, BackendKind::XnuAdreno, 0, 0);
+        plan.set_compute_bindless_at(0, desc_arena, 81920, 81920, vec![(data_arena, ACCESS_READ)])
+            .unwrap();
+        let rp = RenderPassDescriptor::sysmem_single_color(rt, 256, 256, LoadAction::Clear, [0; 4]);
+        plan.begin_render_pass_with_desc(rp, true).unwrap();
+        plan.set_vertex_buffers_with_sizes(
+            vec![VertexBufferBindingSpec {
+                buffer: data_arena,
+                offset: 64,
+                stride: 16,
+                per_instance: false,
+            }],
+            vec![128],
+            vec![VertexAttributeSpec {
+                buffer_index: 0,
+                offset: 0,
+                format: VertexFormat::Float4,
+                dst_regid: 0,
+            }],
+        )
+        .unwrap();
+        plan.set_graphics_bindless_at(0, desc_arena, 16384, 16384, vec![(data_arena, ACCESS_READ)])
+            .unwrap();
+        plan.end_render_pass().unwrap();
+
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        let hdr = validate_command_batch(&frozen.batch_bytes, as_gen).unwrap();
+        let bytes = &frozen.batch_bytes;
+        let cmds: &[NmCommandRecord] = unsafe {
+            core::slice::from_raw_parts(
+                bytes.as_ptr().add(hdr.commands_offset as usize).cast(),
+                hdr.command_count as usize,
+            )
+        };
+        let relocs: &[NmRelocEntry] = unsafe {
+            core::slice::from_raw_parts(
+                bytes.as_ptr().add(hdr.relocs_offset as usize).cast(),
+                hdr.reloc_count as usize,
+            )
+        };
+        let payload = &bytes[hdr.payload_offset as usize..(hdr.payload_offset + hdr.payload_bytes) as usize];
+        let desc_va = ADRENO740_VA_START + 0x2200000;
+        let data_va = ADRENO740_VA_START + 0x2400000;
+
+        let mut saw_cs_bl = false;
+        let mut saw_gfx_bl = false;
+        let mut saw_vbo = false;
+        for (ci, cmd) in cmds.iter().enumerate() {
+            if cmd.opcode == CommandOpcode::SetComputeBindless as u16 {
+                assert_eq!(cmd.inline_args[1], desc_va + 81920);
+                assert!(relocs.iter().any(|r| {
+                    r.command_index == ci as u32
+                        && r.offset_in_resource == 81920
+                        && r.expected_va == desc_va + 81920
+                }));
+                saw_cs_bl = true;
+            } else if cmd.opcode == CommandOpcode::SetGraphicsBindless as u16 {
+                assert_eq!(cmd.inline_args[1], desc_va + 16384);
+                assert!(relocs.iter().any(|r| {
+                    r.command_index == ci as u32
+                        && r.offset_in_resource == 16384
+                        && r.expected_va == desc_va + 16384
+                }));
+                saw_gfx_bl = true;
+            } else if cmd.opcode == CommandOpcode::SetVertexBuffers as u16 {
+                let start = cmd.payload_offset as usize;
+                let end = start + cmd.payload_bytes as usize;
+                let mut pl = NmVertexInputPayload::default();
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        payload[start..end].as_ptr(),
+                        (&mut pl as *mut NmVertexInputPayload).cast::<u8>(),
+                        core::mem::size_of::<NmVertexInputPayload>(),
+                    );
+                }
+                assert_eq!(pl.bindings[0].va, data_va + 64);
+                assert_eq!(pl.bindings[0].size_bytes, 128);
+                saw_vbo = true;
+            }
+        }
+        assert!(saw_cs_bl && saw_gfx_bl && saw_vbo);
+
+        // 2. Reject unaligned bindless offset (64B != 4K).
+        let mut bad_align = CommandPlan::new(9911, BackendKind::XnuAdreno, 0, 0);
+        assert!(bad_align
+            .set_compute_bindless_at(0, desc_arena, 64, 16384, vec![])
+            .is_err());
+
+        // 3. Reject tiny (<16 KiB) or out-of-bounds bindless slice.
+        let mut tiny_slice = CommandPlan::new(99120, BackendKind::XnuAdreno, 0, 0);
+        assert!(tiny_slice
+            .set_compute_bindless_at(0, desc_arena, 1024 * 1024 - 4096, 1, vec![])
+            .is_err());
+
+        let mut bad_slice = CommandPlan::new(9912, BackendKind::XnuAdreno, 0, 0);
+        bad_slice
+            .set_compute_bindless_at(0, desc_arena, 1024 * 1024 - 4096, 16384, vec![])
+            .unwrap();
+        assert!(bad_slice.freeze_to_batch(&reg, &mut cache, 2).is_err());
+
+        // 4. Reject explicit zero-length or out-of-bounds VBO size.
+        let mut zero_vbo = CommandPlan::new(99130, BackendKind::XnuAdreno, 0, 0);
+        let rp_zero = RenderPassDescriptor::sysmem_single_color(rt, 256, 256, LoadAction::Clear, [0; 4]);
+        zero_vbo.begin_render_pass_with_desc(rp_zero, true).unwrap();
+        zero_vbo
+            .set_vertex_buffers_with_sizes(
+                vec![VertexBufferBindingSpec {
+                    buffer: data_arena,
+                    offset: 64,
+                    stride: 16,
+                    per_instance: false,
+                }],
+                vec![0],
+                vec![VertexAttributeSpec {
+                    buffer_index: 0,
+                    offset: 0,
+                    format: VertexFormat::Float4,
+                    dst_regid: 0,
+                }],
+            )
+            .unwrap();
+        zero_vbo.end_render_pass().unwrap();
+        assert!(zero_vbo.freeze_to_batch(&reg, &mut cache, 3).is_err());
+
+        let mut bad_vbo = CommandPlan::new(9913, BackendKind::XnuAdreno, 0, 0);
+        let rp2 = RenderPassDescriptor::sysmem_single_color(rt, 256, 256, LoadAction::Clear, [0; 4]);
+        bad_vbo.begin_render_pass_with_desc(rp2, true).unwrap();
+        bad_vbo
+            .set_vertex_buffers_with_sizes(
+                vec![VertexBufferBindingSpec {
+                    buffer: data_arena,
+                    offset: 64,
+                    stride: 16,
+                    per_instance: false,
+                }],
+                vec![256 * 1024],
+                vec![VertexAttributeSpec {
+                    buffer_index: 0,
+                    offset: 0,
+                    format: VertexFormat::Float4,
+                    dst_regid: 0,
+                }],
+            )
+            .unwrap();
+        bad_vbo.end_render_pass().unwrap();
+        assert!(bad_vbo.freeze_to_batch(&reg, &mut cache, 4).is_err());
+    }
 }

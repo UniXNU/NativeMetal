@@ -128,6 +128,7 @@ enum PlannedOp {
     },
     SetVertexBuffers {
         bindings: Vec<VertexBufferBindingSpec>,
+        binding_sizes: Vec<u64>,
         attrs: Vec<VertexAttributeSpec>,
     },
     SetDepthStencilState {
@@ -151,11 +152,15 @@ enum PlannedOp {
     SetGraphicsBindless {
         slot: u32,
         pool: NmResourceToken,
+        offset: u64,
+        slice_bytes: u64,
         referenced_resources: Vec<(NmResourceToken, u32)>,
     },
     SetComputeBindless {
         slot: u32,
         pool: NmResourceToken,
+        offset: u64,
+        slice_bytes: u64,
         referenced_resources: Vec<(NmResourceToken, u32)>,
     },
     SetShaderUbo {
@@ -527,16 +532,32 @@ impl CommandPlan {
         bindings: Vec<VertexBufferBindingSpec>,
         attrs: Vec<VertexAttributeSpec>,
     ) -> Result<(), PlanError> {
+        self.set_vertex_buffers_with_sizes(bindings, Vec::new(), attrs)
+    }
+
+    pub fn set_vertex_buffers_with_sizes(
+        &mut self,
+        bindings: Vec<VertexBufferBindingSpec>,
+        binding_sizes: Vec<u64>,
+        attrs: Vec<VertexAttributeSpec>,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
         if bindings.len() > 8 || attrs.len() > 8 {
             return Err(EmitStatus::InvalidArgument.into());
         }
+        if !binding_sizes.is_empty() && binding_sizes.len() != bindings.len() {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
         for b in &bindings {
             self.explicit_leases.add(b.buffer, ACCESS_READ);
         }
-        self.ops.push(PlannedOp::SetVertexBuffers { bindings, attrs });
+        self.ops.push(PlannedOp::SetVertexBuffers {
+            bindings,
+            binding_sizes,
+            attrs,
+        });
         Ok(())
     }
 
@@ -603,6 +624,40 @@ impl CommandPlan {
         self.ops.push(PlannedOp::SetGraphicsBindless {
             slot,
             pool,
+            offset: 0,
+            slice_bytes: 0,
+            referenced_resources,
+        });
+        Ok(())
+    }
+
+    pub fn set_graphics_bindless_at(
+        &mut self,
+        slot: u32,
+        pool: NmResourceToken,
+        offset: u64,
+        slice_bytes: u64,
+        referenced_resources: Vec<(NmResourceToken, u32)>,
+    ) -> Result<(), PlanError> {
+        const MIN_BINDLESS_SLICE_BYTES: u64 = 16384; // NM_A740_BINDLESS_TABLE_BYTES
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if slot >= 8 || slice_bytes < MIN_BINDLESS_SLICE_BYTES {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        if (offset & 0xFFFu64) != 0 {
+            return Err(EmitStatus::InvalidAlignment.into());
+        }
+        self.explicit_leases.add(pool, ACCESS_READ);
+        for &(tok, access) in &referenced_resources {
+            self.explicit_leases.add(tok, access);
+        }
+        self.ops.push(PlannedOp::SetGraphicsBindless {
+            slot,
+            pool,
+            offset,
+            slice_bytes,
             referenced_resources,
         });
         Ok(())
@@ -634,9 +689,51 @@ impl CommandPlan {
         self.ops.push(PlannedOp::SetComputeBindless {
             slot,
             pool,
+            offset: 0,
+            slice_bytes: 0,
             referenced_resources,
         });
         Ok(())
+    }
+
+    pub fn set_compute_bindless_at(
+        &mut self,
+        slot: u32,
+        pool: NmResourceToken,
+        offset: u64,
+        slice_bytes: u64,
+        referenced_resources: Vec<(NmResourceToken, u32)>,
+    ) -> Result<(), PlanError> {
+        const MIN_BINDLESS_SLICE_BYTES: u64 = 16384; // NM_A740_BINDLESS_TABLE_BYTES
+        if slot >= 8 || slice_bytes < MIN_BINDLESS_SLICE_BYTES {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        if (offset & 0xFFFu64) != 0 {
+            return Err(EmitStatus::InvalidAlignment.into());
+        }
+        self.explicit_leases.add(pool, ACCESS_READ);
+        for &(tok, access) in &referenced_resources {
+            self.explicit_leases.add(tok, access);
+        }
+        self.ops.push(PlannedOp::SetComputeBindless {
+            slot,
+            pool,
+            offset,
+            slice_bytes,
+            referenced_resources,
+        });
+        Ok(())
+    }
+
+    /// Returns true if any previously recorded op in this plan has declared a GPU write lease
+    /// matching `predicate` (allowing callers to resolve aliased view tokens to root BOs).
+    pub fn has_write_matching<F>(&self, mut predicate: F) -> bool
+    where
+        F: FnMut(NmResourceToken) -> bool,
+    {
+        self.explicit_leases
+            .iter()
+            .any(|(tok, acc)| (acc & ACCESS_WRITE) != 0 && predicate(tok))
     }
 
     pub fn set_shader_ubo(
@@ -2209,7 +2306,11 @@ impl CommandPlan {
                         inline_args: [0, u64::from(count), 0, 0, 0],
                     });
                 }
-                PlannedOp::SetVertexBuffers { bindings, attrs } => {
+                PlannedOp::SetVertexBuffers {
+                    bindings,
+                    binding_sizes,
+                    attrs,
+                } => {
                     let mut pl = NmVertexInputPayload {
                         binding_count: bindings.len() as u32,
                         attr_count: attrs.len() as u32,
@@ -2237,9 +2338,18 @@ impl CommandPlan {
                         );
                         let va = rdesc.gpu_addr.va.checked_add(b.offset).ok_or(EmitStatus::BoundsOverflow)?;
                         let rem = rdesc.gpu_addr.size_bytes - b.offset;
+                        let clamped_sz = if !binding_sizes.is_empty() {
+                            let explicit_sz = binding_sizes.get(i).copied().unwrap_or(0);
+                            if explicit_sz == 0 || explicit_sz > rem {
+                                return Err(EmitStatus::BoundsOverflow.into());
+                            }
+                            explicit_sz
+                        } else {
+                            rem
+                        };
                         pl.bindings[i] = NmVertexBufferBinding {
                             va,
-                            size_bytes: rem,
+                            size_bytes: clamped_sz,
                             stride: b.stride,
                             step_function: u32::from(b.per_instance),
                         };
@@ -2380,10 +2490,30 @@ impl CommandPlan {
                 PlannedOp::SetGraphicsBindless {
                     slot,
                     pool,
+                    offset,
+                    slice_bytes,
                     referenced_resources,
                 } => {
+                    if (offset & 0xFFFu64) != 0 {
+                        return Err(EmitStatus::InvalidAlignment.into());
+                    }
                     let ridx = ensure_res(pool, &mut resources, &mut res_index_by_id)?;
-                    let va = resources[ridx as usize].gpu_addr.va;
+                    let rdesc = resources[ridx as usize];
+                    let req_bytes = if slice_bytes > 0 { slice_bytes } else { 64 };
+                    let slice_end = offset
+                        .checked_add(req_bytes)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    if offset >= rdesc.gpu_addr.size_bytes || slice_end > rdesc.gpu_addr.size_bytes {
+                        return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    let va = rdesc
+                        .gpu_addr
+                        .va
+                        .checked_add(offset)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    if (va & 0xFFFu64) != 0 {
+                        return Err(EmitStatus::InvalidAlignment.into());
+                    }
                     emit_barrier_if_needed(
                         &mut hazards,
                         &mut commands,
@@ -2421,7 +2551,7 @@ impl CommandPlan {
                     relocs.push(NmRelocEntry {
                         command_index: cmd_idx,
                         resource_index: ridx,
-                        offset_in_resource: 0,
+                        offset_in_resource: offset,
                         expected_va: va,
                         access_flags: ACCESS_READ,
                         reserved: 0,
@@ -2440,10 +2570,30 @@ impl CommandPlan {
                 PlannedOp::SetComputeBindless {
                     slot,
                     pool,
+                    offset,
+                    slice_bytes,
                     referenced_resources,
                 } => {
+                    if (offset & 0xFFFu64) != 0 {
+                        return Err(EmitStatus::InvalidAlignment.into());
+                    }
                     let ridx = ensure_res(pool, &mut resources, &mut res_index_by_id)?;
-                    let va = resources[ridx as usize].gpu_addr.va;
+                    let rdesc = resources[ridx as usize];
+                    let req_bytes = if slice_bytes > 0 { slice_bytes } else { 64 };
+                    let slice_end = offset
+                        .checked_add(req_bytes)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    if offset >= rdesc.gpu_addr.size_bytes || slice_end > rdesc.gpu_addr.size_bytes {
+                        return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    let va = rdesc
+                        .gpu_addr
+                        .va
+                        .checked_add(offset)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    if (va & 0xFFFu64) != 0 {
+                        return Err(EmitStatus::InvalidAlignment.into());
+                    }
                     emit_barrier_if_needed(
                         &mut hazards,
                         &mut commands,
@@ -2481,7 +2631,7 @@ impl CommandPlan {
                     relocs.push(NmRelocEntry {
                         command_index: cmd_idx,
                         resource_index: ridx,
-                        offset_in_resource: 0,
+                        offset_in_resource: offset,
                         expected_va: va,
                         access_flags: ACCESS_READ,
                         reserved: 0,
@@ -4940,6 +5090,12 @@ pub struct BatchLifecycleManager {
     discarded_on_reset: u64,
 }
 
+#[derive(Debug)]
+pub struct PreparedSubmit {
+    batch_id: u64,
+    leases: ResourceLeaseSet,
+}
+
 impl BatchLifecycleManager {
     pub fn new(max_inflight: usize) -> Self {
         Self {
@@ -4949,21 +5105,46 @@ impl BatchLifecycleManager {
         }
     }
 
+    /// Pre-validate inflight slot capacity and resource lease liveness/ancestors BEFORE kernel
+    /// `submit_ibs`, so post-submit tracking can never fail once a live fence is issued.
+    pub fn prepare_submit(
+        &self,
+        registry: &ResourceRegistry,
+        frozen: &FrozenBatch,
+    ) -> Result<PreparedSubmit, PlanError> {
+        if self.inflight.len() >= self.max_inflight {
+            return Err(PlanError::InflightLimitExceeded(self.max_inflight));
+        }
+        let expanded = registry.prepare_leases(&frozen.leases)?;
+        Ok(PreparedSubmit {
+            batch_id: frozen.batch_id,
+            leases: expanded,
+        })
+    }
+
+    /// Infallibly bind a pre-validated submission to its kernel fence token.
+    pub fn commit_prepared(
+        &mut self,
+        registry: &mut ResourceRegistry,
+        prepared: PreparedSubmit,
+        fence: NmFenceToken,
+    ) {
+        registry.commit_prepared_leases(&prepared.leases, fence);
+        self.inflight.push_back(InflightBatch {
+            batch_id: prepared.batch_id,
+            fence,
+            leases: prepared.leases,
+        });
+    }
+
     pub fn track_submitted(
         &mut self,
         registry: &mut ResourceRegistry,
         frozen: &FrozenBatch,
         fence: NmFenceToken,
     ) -> Result<(), PlanError> {
-        if self.inflight.len() >= self.max_inflight {
-            return Err(PlanError::InflightLimitExceeded(self.max_inflight));
-        }
-        let expanded = registry.acquire_leases(&frozen.leases, fence)?;
-        self.inflight.push_back(InflightBatch {
-            batch_id: frozen.batch_id,
-            fence,
-            leases: expanded,
-        });
+        let prepared = self.prepare_submit(registry, frozen)?;
+        self.commit_prepared(registry, prepared, fence);
         Ok(())
     }
 
