@@ -800,9 +800,16 @@ private:
                     av.ssa = &tex->def;
                     break;
                 }
-                case AirArgKind::ThreadPosInGrid:
-                    av.ssa = cast_sysval_to_type(nir_load_global_invocation_id(&b_, 32), tid);
+                case AirArgKind::ThreadPosInGrid: {
+                    // Lower Metal [[thread_position_in_grid]] directly as workgroup_id * workgroup_size + local_id
+                    // (never via nir_load_global_invocation_id + base_workgroup_id, because NativeMetal uses
+                    // IR3_DP_CS(base_group_x..z) for non-uniform dispatchThreads [[threads_per_grid]]!).
+                    nir_def *gid = nir_iadd(&b_,
+                                            nir_imul(&b_, nir_load_workgroup_id(&b_), nir_load_workgroup_size(&b_)),
+                                            nir_load_local_invocation_id(&b_));
+                    av.ssa = cast_sysval_to_type(gid, tid);
                     break;
+                }
                 case AirArgKind::ThreadPosInThreadgroup:
                     av.ssa = cast_sysval_to_type(nir_load_local_invocation_id(&b_), tid);
                     break;
@@ -835,9 +842,15 @@ private:
                     av.ssa = cast_sysval_to_type(nir_load_num_subgroups(&b_), tid);
                     break;
                 case AirArgKind::GridSize: {
+                    // NativeAdrenoMetalV2 passes exact non-uniform dispatchThreads (W,H,D) in
+                    // IR3_DP_CS(base_group_x..z) (dpWords[4..6] = c1.xyz), and (0,0,0) for uniform
+                    // dispatchThreadgroups:. Select per-component: (bg != 0) ? bg : (nwg * wgs).
+                    nir_def *bg = nir_load_base_workgroup_id(&b_, 32);
                     nir_def *nwg = nir_load_num_workgroups(&b_);
                     nir_def *wgs = nir_load_workgroup_size(&b_);
-                    av.ssa = cast_sysval_to_type(nir_imul(&b_, nwg, wgs), tid);
+                    nir_def *uniform_grid = nir_imul(&b_, nwg, wgs);
+                    nir_def *grid_sz = nir_bcsel(&b_, nir_ine_imm(&b_, bg, 0), bg, uniform_grid);
+                    av.ssa = cast_sysval_to_type(grid_sz, tid);
                     break;
                 }
                 case AirArgKind::VertexInput: {

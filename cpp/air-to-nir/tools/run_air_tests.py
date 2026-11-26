@@ -190,7 +190,10 @@ def main():
             if "fp16_fma_bench" in bf:
                 mad_f16 = res.stdout.count("mad.f16")
                 mad_f32 = res.stdout.count("mad.f32")
-                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: mad.f16={mad_f16}, mad.f32={mad_f32}")
+                # Also verify gid-only compute shader does NOT read c1.x (base_group_x reserved for [[threads_per_grid]])
+                assert "c1.x" not in res.stdout and "c1.y" not in res.stdout, \
+                    f"gid-only compute shader must not read base_group c1.xy!\n{res.stdout}"
+                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: mad.f16={mad_f16}, mad.f32={mad_f32} (gid clean of c1.xy)")
                 assert mad_f16 > 0, f"Expected mad.f16 in {bf}!\n{res.stdout}"
             elif "stage2_tex_ops_fs" in bf:
                 for tok in ("sam.o", "gather4g.o", "samgq.o", "sam.s"):
@@ -216,9 +219,9 @@ def main():
                     assert tok in res.stdout, f"Expected {tok} in {bf}!\n{res.stdout}"
                 print(f"[PASS] ir3-disasm -c 43050a01 {bf}: verified texturecube_array + depthcube_array ISA ({os.path.getsize(full)}B)")
             elif "browser_texbuf_nonuniform_cs" in bf:
-                for tok in ("getbuf", "stib.b.typed.1d", "stib.b.typed.3d", "c2.x"):
+                for tok in ("getbuf", "stib.b.typed.1d", "stib.b.typed.3d", "c0.x", "c1.x", "c2.x", "sel.b32"):
                     assert tok in res.stdout, f"Expected {tok} in {bf}!\n{res.stdout}"
-                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: verified texture_buffer + 2d_array write + dynamic local_group_size c2.x ({os.path.getsize(full)}B)")
+                print(f"[PASS] ir3-disasm -c 43050a01 {bf}: verified texture_buffer + 2d_array write + non-uniform [[threads_per_grid]] c1.xyz sel.b32 + c2.x ({os.path.getsize(full)}B)")
             else:
                 print(f"[PASS] ir3-disasm -c 43050a01 {bf} ({os.path.getsize(full)}B)")
 

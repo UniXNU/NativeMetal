@@ -43,6 +43,10 @@ void run_frontend_nir_passes(nir_shader *nir) {
     nir_lower_system_values(nir);
     if (nir->info.stage == MESA_SHADER_COMPUTE) {
         nir_lower_compute_system_values_options cs_opts{};
+        // Preserve nir_intrinsic_load_base_workgroup_id (IR3_DP_CS(base_group_x..z) = c1.xyz),
+        // which NativeMetal uses to pass exact non-uniform dispatchThreads (W,H,D) for [[threads_per_grid]].
+        // Note: AirArgKind::ThreadPosInGrid lowers directly to wgid * wgs + lid so gid never adds base_group!
+        cs_opts.has_base_workgroup_id = true;
         nir_lower_compute_system_values(nir, &cs_opts);
     }
 
