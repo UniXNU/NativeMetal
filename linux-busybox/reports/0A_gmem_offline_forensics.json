@@ -1,0 +1,64 @@
+{
+  "schema": "sheng-m0a-gmem-forensics/v1",
+  "milestone": "0A",
+  "live_hw_status": "not_tested",
+  "live_hw_blocker": "sheng (29d9c0be) disconnected from USB at 2026-11-26T05:02:22+09:00; awaiting physical Fastboot reconnect to execute turnip-runner --bench-0a on Linux BusyBox",
+  "offline_root_cause_verified": true,
+  "boot1_baseline_evidence": {
+    "source": "sheng-gpu-golden-capture/05_baseline_perf/counters/boot1_shlog_decoded/gpu-cap-b1-38a9842f/latest.txt",
+    "rm_gmem_passes": 0,
+    "rm_gmem_mpx": 0,
+    "rm_sysmem_auto_passes": 34316,
+    "rm_sysmem_auto_mpx": 31260,
+    "rm_sysmem_other_passes": 306061,
+    "rm_sysmem_other_mpx": 702299,
+    "sysmem_other_pixel_share_pct": 95.74,
+    "cffdump_02_03_rm6_direct_render_count": 3848,
+    "cffdump_02_03_rm6_bin_render_count": 0
+  },
+  "m2v_state_diff": {
+    "primary_gmem_blocker": "VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT unconditionally set on every graphics pipeline created by metal2vulkan-runtime when VK_EXT_attachment_feedback_loop_layout is enabled",
+    "evidence_citations": [
+      "metal2vulkan-runtime/src/render_encoder.rs:38 (Every render pipeline is made with VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)",
+      "metal2vulkan-runtime/src/tests/draw.rs:3038 (Every render pipeline takes the feedback loop colour flag even when fragment shader reads no textures)",
+      "mesa-work/src/freedreno/vulkan/tu_pipeline.cc:4659 (gfx_pipeline->feedback_loop_may_involve_textures = builder->graphics_state.feedback_loop_not_input_only)",
+      "mesa-work/src/freedreno/vulkan/tu_cmd_buffer.cc:5784 (cmd->state.pipeline_disable_gmem = gfx_pipeline->feedback_loop_may_involve_textures)",
+      "mesa-work/src/freedreno/vulkan/tu_cmd_buffer.cc:5720 (cmd_state->rp.disable_gmem = true; reason='VK_EXT_attachment_feedback_loop_layout may involve textures')",
+      "mesa-work/src/freedreno/vulkan/tu_cmd_buffer.cc:1433 (if (cmd->state.rp.disable_gmem) return true; evaluated BEFORE TU_DEBUG(GMEM) at :1458)"
+    ],
+    "secondary_sysmem_cause": "Remaining 34,316 sys_auto passes (4.26% of pixels) are clear-only or low-draw-count passes where tu_autotune selects SYSMEM (tu_cmd_buffer.cc:1491)",
+    "dominant_02_window_drag_passes": [
+      {"count": 2317, "format": "BGRA8Unorm(80)", "storage_mode": "Managed/IOSurface(1)", "load": "Load(1)", "store": "Store(1)", "samples": 1, "extent": "3048x2032", "iosurface": true},
+      {"count": 1879, "format": "BGRA8Unorm(80)", "storage_mode": "Private(2)", "load": "Clear(2)", "store": "Store(1)", "samples": 1, "extent": "64x64", "iosurface": false},
+      {"count": 840, "format": "BGRA8Unorm(80)", "storage_mode": "Private(2)", "load": "Clear(2)", "store": "Store(1)", "samples": 1, "extent": "640x192", "iosurface": false},
+      {"count": 581, "format": "BGRA8Unorm(80)", "storage_mode": "Private(2)", "load": "Clear(2)", "store": "Store(1)", "samples": 1, "extent": "576x640", "iosurface": false}
+    ],
+    "dominant_03_liquid_glass_passes": [
+      {"count": 2073, "format": "BGRA8Unorm(80)", "storage_mode": "Managed/IOSurface(1)", "load": "Load(1)", "store": "Store(1)", "samples": 1, "extent": "3048x2032", "iosurface": true},
+      {"count": 1695, "format": "BGRA8Unorm(80)", "storage_mode": "Private(2)", "load": "Clear(2)", "store": "Store(1)", "samples": 1, "extent": "64x64", "iosurface": false},
+      {"count": 1252, "format": "BGRA8Unorm(80)", "storage_mode": "Private(2)", "load": "Clear(2)", "store": "Store(1)", "samples": 1, "extent": "192x64", "iosurface": false},
+      {"count": 797, "format": "BGRA8Unorm(80)", "storage_mode": "Private(2)", "load": "Clear(2)", "store": "Store(1)", "samples": 1, "extent": "256x192", "iosurface": false}
+    ]
+  },
+  "turnip_heuristic_result": {
+    "status": "not_tested",
+    "predicted_live_outcome": "Direct clean Vulkan (no feedback-loop flag) enters GMEM on multi-draw overdraw passes; m2v-reproduced state (with VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) is forced to SYSMEM even under TU_DEBUG=gmem"
+  },
+  "gmem_eligibility": {
+    "direct_clean_vulkan_eligible": true,
+    "m2v_feedback_loop_eligible": false,
+    "native_metal_implication": "NativeMetal omits unconditional feedback-loop flags, unlocking A740 3 MiB GMEM binning + UBWC on all ordinary render passes"
+  },
+  "pixel_result": {
+    "status": "not_tested",
+    "command": "/opt/turnip/run-turnip.sh /opt/turnip/bin/turnip-runner --bench-0a --out /run/0A_gmem_report.json"
+  },
+  "bandwidth_result": {
+    "status": "not_tested",
+    "boot1_ceiling_reference": {
+      "bgra8_private_gmem_dontcare_32x_gpix_s": 17.76,
+      "bgra8_private_resolve_store_32x_gpix_s": 17.66,
+      "bgra8_iosurface_linear_store_32x_gpix_s": 4.22
+    }
+  }
+}

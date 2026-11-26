@@ -1,0 +1,33 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// Milestone 0B high-ILP native FP16: 8 independent f16vec4 accumulators to isolate
+// true Adreno 740 peak FP16 ALU throughput from RAW dependency latency.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer OutBuf { f16vec4 data[]; } out_buf;
+layout(push_constant) uniform PC { uint iters; } pc;
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    float16_t seed = float16_t(gid & 63u) * float16_t(0.0001);
+    f16vec4 k0 = f16vec4(float16_t(0.999), float16_t(0.998), float16_t(0.997), float16_t(0.996));
+    f16vec4 k1 = f16vec4(float16_t(0.001), float16_t(0.002), float16_t(0.003), float16_t(0.004));
+    f16vec4 r0 = f16vec4(float16_t(1.001) + seed, float16_t(1.002), float16_t(1.003), float16_t(1.004));
+    f16vec4 r1 = f16vec4(float16_t(1.005) + seed, float16_t(1.006), float16_t(1.007), float16_t(1.008));
+    f16vec4 r2 = f16vec4(float16_t(1.009) + seed, float16_t(1.010), float16_t(1.011), float16_t(1.012));
+    f16vec4 r3 = f16vec4(float16_t(1.013) + seed, float16_t(1.014), float16_t(1.015), float16_t(1.016));
+    f16vec4 r4 = f16vec4(float16_t(1.017) + seed, float16_t(1.018), float16_t(1.019), float16_t(1.020));
+    f16vec4 r5 = f16vec4(float16_t(1.021) + seed, float16_t(1.022), float16_t(1.023), float16_t(1.024));
+    f16vec4 r6 = f16vec4(float16_t(1.025) + seed, float16_t(1.026), float16_t(1.027), float16_t(1.028));
+    f16vec4 r7 = f16vec4(float16_t(1.029) + seed, float16_t(1.030), float16_t(1.031), float16_t(1.032));
+    for (uint i = 0u; i < pc.iters; i++) {
+        r0 = fma(r0, k0, k1);
+        r1 = fma(r1, k0, k1);
+        r2 = fma(r2, k0, k1);
+        r3 = fma(r3, k0, k1);
+        r4 = fma(r4, k0, k1);
+        r5 = fma(r5, k0, k1);
+        r6 = fma(r6, k0, k1);
+        r7 = fma(r7, k0, k1);
+    }
+    if (gid < 1024u) out_buf.data[gid] = (r0 + r1) + (r2 + r3) + (r4 + r5) + (r6 + r7);
+}

@@ -1,0 +1,27 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// Milestone 0B control: reproduces m2v's Route::Native SPIR-V lowering of air.fma.v4f16
+// (FP32 FMA followed by OpFConvert f32->f16->f32 round-trip on every FMA step).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer OutBuf { f16vec4 data[]; } out_buf;
+layout(push_constant) uniform PC { uint iters; } pc;
+vec4 q16(vec4 v) { return vec4(f16vec4(v)); }
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    vec4 a = q16(vec4(1.001 + float(gid & 63u) * 0.0001, 1.002, 1.003, 1.004));
+    vec4 b = q16(vec4(0.999, 0.998, 0.997, 0.996));
+    vec4 c = q16(vec4(0.1, 0.2, 0.3, 0.4));
+    vec4 d = q16(vec4(0.5, 0.6, 0.7, 0.8));
+    for (uint i = 0u; i < pc.iters; i++) {
+        a = q16(fma(a, b, c));
+        b = q16(fma(b, c, d));
+        c = q16(fma(c, d, a));
+        d = q16(fma(d, a, b));
+        a = q16(fma(a, b, c));
+        b = q16(fma(b, c, d));
+        c = q16(fma(c, d, a));
+        d = q16(fma(d, a, b));
+    }
+    if (gid < 1024u) out_buf.data[gid] = ((f16vec4(a) + f16vec4(b)) + f16vec4(c)) + f16vec4(d);
+}

@@ -1,0 +1,167 @@
+#!/bin/sh
+# Minimal 4-step PID 1 init for Xiaomi Pad 6S Pro (sheng / SM8550 / Adreno 740).
+# Implements Blueprint Contract 5 & Contract 6 and schema/rpc_protocol.schema defaults.
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+umask 022
+
+log() {
+    echo "[sheng-init] $*"
+    [ -c /dev/kmsg ] && echo "<6>[sheng-init] $*" > /dev/kmsg 2>/dev/null || true
+}
+
+cmdline_param() {
+    key="$1"
+    default="$2"
+    val="$default"
+    for tok in $(cat /proc/cmdline 2>/dev/null); do
+        case "$tok" in
+            "${key}="*) val="${tok#*=}" ;;
+        esac
+    done
+    printf '%s' "$val"
+}
+
+# ==============================================================================
+# STEP 1: Mount core virtual filesystems + bring up USB Gadget control & rescue
+# ==============================================================================
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /tmp /run /var/run /sys/kernel/debug /sys/kernel/config
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /var/run
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+
+hostname sheng-lab
+ip link set lo up 2>/dev/null || true
+
+# Redirect stdout/stderr to framebuffer console if available (visible via webcam)
+if [ -c /dev/tty0 ]; then
+    exec > /dev/tty0 2>&1
+    printf '\033[2J\033[H'
+fi
+
+log "=== sheng NativeMetal BusyBox Linux Lab (PID 1) ==="
+log "Kernel: $(uname -r) $(uname -m)"
+
+USB_MODE="$(cmdline_param sheng.usb_mode ecm)"
+USB_MTU="$(cmdline_param sheng.mtu 1500)"
+USB_IP="$(cmdline_param sheng.ip 10.42.74.2/24)"
+RPC_PORT="$(cmdline_param sheng.rpc_port 7400)"
+TABLET_IP="${USB_IP%/*}"
+
+if /usr/libexec/usb-gadget.sh "$USB_MODE" "$USB_IP" "$USB_MTU"; then
+    log "USB Gadget ready (mode=$(cat /run/usb-gadget-mode 2>/dev/null) ip=$USB_IP mtu=$USB_MTU)"
+else
+    log "WARN: USB Gadget bringup returned non-zero (check /run/usb-gadget.log)"
+fi
+
+# Start USB CDC-ACM serial rescue shell (/dev/ttyGS0) if available
+if [ -c /dev/ttyGS0 ]; then
+    (
+        while true; do
+            setsid cttyhack /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1 || sleep 1
+        done
+    ) &
+    log "USB serial rescue shell armed on /dev/ttyGS0"
+fi
+
+# Load nvmem-reboot-mode.ko if staged so reboot("bootloader") returns cleanly to Fastboot
+if [ -f /lib/modules/nvmem-reboot-mode.ko ]; then
+    insmod /lib/modules/nvmem-reboot-mode.ko 2>/dev/null && \
+        log "Loaded nvmem-reboot-mode.ko (Fastboot reboot-reason active)" || \
+        log "WARN: insmod nvmem-reboot-mode.ko failed"
+fi
+
+# Start diagnostic rescue shell on usb0 port 2323 (separate from binary RPC port 7400)
+if command -v nc >/dev/null 2>&1; then
+    (
+        while true; do
+            nc -lk -s "$TABLET_IP" -p 2323 -e /bin/sh 2>/dev/null || sleep 1
+        done
+    ) &
+    log "Rescue shell armed on ${TABLET_IP}:2323 (nc)"
+elif command -v telnetd >/dev/null 2>&1; then
+    telnetd -l /bin/sh -b "$TABLET_IP" -p 2323 2>/dev/null || true
+    log "Rescue shell armed on ${TABLET_IP}:2323 (telnetd)"
+fi
+
+# Configurable auto-return-to-Fastboot safety watchdog (default 600s; cancel with `echo off > /run/watchdog.ctl` or refresh `/run/watchdog.keepalive`)
+WATCHDOG_SEC="$(cmdline_param sheng.watchdog_sec 600)"
+if [ -n "$WATCHDOG_SEC" ] && [ "$WATCHDOG_SEC" -gt 0 ] 2>/dev/null; then
+    touch /run/watchdog.keepalive
+    (
+        elapsed=0
+        while true; do
+            sleep 5
+            if [ -f /run/watchdog.ctl ] && grep -qx "off" /run/watchdog.ctl 2>/dev/null; then
+                elapsed=0
+                continue
+            fi
+            if [ /run/watchdog.keepalive -nt /run/watchdog.stamp ] 2>/dev/null; then
+                elapsed=0
+                touch /run/watchdog.stamp
+                continue
+            fi
+            [ -f /run/watchdog.stamp ] || touch /run/watchdog.stamp
+            elapsed=$((elapsed + 5))
+            if [ "$elapsed" -ge "$WATCHDOG_SEC" ]; then
+                log "WATCHDOG: ${WATCHDOG_SEC}s idle reached -> rebooting to bootloader (Fastboot)"
+                /bin/pm4-runner --reboot-bootloader || reboot -f
+                sleep 10
+            fi
+        done
+    ) &
+    log "Safety watchdog armed (${WATCHDOG_SEC}s -> Fastboot)"
+fi
+
+# ==============================================================================
+# STEP 2: Self-check DRM/MSM, chip_id=0x43050a01, A740 firmware & GMU status
+# ==============================================================================
+/usr/libexec/selftest.sh
+SELFTEST_RC=$?
+log "Self-test exited rc=$SELFTEST_RC (report: /run/boot-selftest.json)"
+
+# ==============================================================================
+# STEP 3: Record / optionally lock Adreno devfreq OPP & thermal baseline
+# ==============================================================================
+GPU_OPP_HZ="$(cmdline_param sheng.gpu_opp_hz "")"
+/usr/libexec/devfreq-thermal.sh "$GPU_OPP_HZ"
+log "devfreq/thermal baseline saved to /run/devfreq-thermal.json"
+
+# Print high-contrast visual summary to /dev/tty0 for webcam inspection
+log "--------------------------------------------------"
+cat /run/boot-selftest.summary 2>/dev/null || true
+log "RPC endpoint: ${TABLET_IP}:${RPC_PORT} (schema v1 NMRP) | Rescue: ttyGS0 / ${TABLET_IP}:2323"
+log "Isolated Turnip: /opt/turnip/run-turnip.sh (separate process only)"
+log "--------------------------------------------------"
+
+# ==============================================================================
+# STEP 4: Launch static musl pm4-runner (isolated from /opt/turnip)
+# ==============================================================================
+if [ -x /bin/pm4-runner ]; then
+    (
+        while true; do
+            log "Starting /bin/pm4-runner --serve 0.0.0.0:${RPC_PORT}"
+            /bin/pm4-runner --serve "0.0.0.0:${RPC_PORT}" >> /run/pm4-runner.log 2>&1
+            rc=$?
+            log "WARN: pm4-runner exited rc=$rc; respawning in 1s"
+            sleep 1
+        done
+    ) &
+else
+    log "ERROR: /bin/pm4-runner missing or not executable"
+fi
+
+# Keep PID 1 alive with an interactive console fallback on tty0
+while true; do
+    if [ -c /dev/tty0 ]; then
+        setsid cttyhack /bin/sh </dev/tty0 >/dev/tty0 2>&1 || sleep 2
+    else
+        sleep 60
+    fi
+done

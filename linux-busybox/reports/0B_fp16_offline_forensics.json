@@ -1,0 +1,53 @@
+{
+  "schema": "sheng-m0b-fp16-forensics/v1",
+  "milestone": "0B",
+  "live_hw_status": "not_tested",
+  "live_hw_blocker": "sheng (29d9c0be) disconnected from USB at 2026-11-26T05:02:22+09:00; awaiting physical Fastboot reconnect to execute turnip-runner --bench-0b on Linux BusyBox",
+  "offline_root_cause_verified": true,
+  "attribution": "compiler_chain_m2v_air_to_spirv_f16_promotion",
+  "boot1_ceiling_evidence": {
+    "source": "sheng-gpu-golden-capture/05_baseline_perf/ceilings/hardware_ceilings.json",
+    "alu_fp32_fma_gflops_median": 743.22,
+    "alu_fp32_fma_gpu_ms_median": 2.889427,
+    "alu_fp32_fma_work_gflop": 2.147483648,
+    "alu_fp16_fma_gflops_median": 745.93,
+    "alu_fp16_fma_gpu_ms_median": 5.757864,
+    "alu_fp16_fma_work_gflop": 4.294967296,
+    "fp16_to_fp32_throughput_ratio": 1.0036
+  },
+  "compiler_pipeline_forensics": {
+    "stage1_apple_msl_to_air": {
+      "cached_artifact": "shader_caches_boot1_baseline.tar.gz :: Users/rinnrei/Library/Caches/org.unixnu.metal/native-metal-shaders/0ac9e1f1cf5ea570b02c2196d7167dc0c71ebf85f844f6dffee5fe4ea73c57ba.reply",
+      "native_f16_preserved": true,
+      "observed_intrinsic": "air.fma.v4f16"
+    },
+    "stage2_m2v_air_to_spirv": {
+      "cached_artifact": "shader_caches_boot1_baseline.tar.gz :: Users/rinnrei/Library/Caches/org.unixnu.metal/runtime-afa5ca2beffc7c17e8b9d1628f5e0b42/g1/translations/8102207dc199af860abfd1ba79549347eccb51853f575dbf363bfa702e0de032",
+      "op_capability_float16_present": true,
+      "emitted_fma_count": 8,
+      "emitted_fma_type": "v4f32",
+      "emitted_op_fconvert_count": 27,
+      "exact_source_cause": [
+        "metal2vulkan/src/lower/arith/fma.rs:58 (half_route selects Route::F16Native ONLY when narrow::half_controls(p) is true; otherwise falls back to Route::Native f32 Fma + OpFConvert f32->f16->f32)",
+        "metal2vulkan/src/lower/arith/narrow.rs:215 (half_controls requires p.fields().leaf.float16 && controlled_modes(p).is_some(), i.e. 16-bit RoundingModeRTE + SignedZeroInfNanPreserve float controls which Turnip does not expose)"
+      ]
+    },
+    "stage3_ir3_corpus_audit": {
+      "source": "sheng-gpu-golden-capture/04_turnip_pm4_ir3/ir3/*.ir3.asm",
+      "total_captured_shaders": 213,
+      "total_mad_f16": 0,
+      "total_mad_f32": 8222,
+      "total_cov_f16f32": 3499,
+      "total_cov_f32f16": 435,
+      "mesa_ir3_support_16bit_alu": true
+    }
+  },
+  "gate_recommendation": {
+    "compiler_chain_confirmed_primary_cause": true,
+    "immediate_mitigation": "Override/bypass m2v narrow::half_controls gate (or emit native v4f16 FMA under fast-math) before deciding full AIR->NIR->IR3 rewrite; confirm 2x A740 FP16 speedup on hardware via turnip-runner --bench-0b"
+  },
+  "live_microbench_result": {
+    "status": "not_tested",
+    "command": "/opt/turnip/run-turnip.sh /opt/turnip/bin/turnip-runner --bench-0b --out /run/0B_fp16_report.json"
+  }
+}

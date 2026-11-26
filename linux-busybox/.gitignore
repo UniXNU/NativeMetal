@@ -1,0 +1,7 @@
+cache/
+out/
+work/
+*.img
+*.cpio.gz
+*.dtb
+*.apk

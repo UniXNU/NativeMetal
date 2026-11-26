@@ -1,0 +1,27 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// Milestone 0B native FP16: pure f16vec4 FMA (OpCapability Float16, ZERO OpFConvert).
+// Identical algorithm/ILP to ShengCeilingBench.mm bench_fp16_fma.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer OutBuf { f16vec4 data[]; } out_buf;
+layout(push_constant) uniform PC { uint iters; } pc;
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    f16vec4 a = f16vec4(float16_t(1.001) + float16_t(gid & 63u) * float16_t(0.0001),
+                        float16_t(1.002), float16_t(1.003), float16_t(1.004));
+    f16vec4 b = f16vec4(float16_t(0.999), float16_t(0.998), float16_t(0.997), float16_t(0.996));
+    f16vec4 c = f16vec4(float16_t(0.1), float16_t(0.2), float16_t(0.3), float16_t(0.4));
+    f16vec4 d = f16vec4(float16_t(0.5), float16_t(0.6), float16_t(0.7), float16_t(0.8));
+    for (uint i = 0u; i < pc.iters; i++) {
+        a = fma(a, b, c);
+        b = fma(b, c, d);
+        c = fma(c, d, a);
+        d = fma(d, a, b);
+        a = fma(a, b, c);
+        b = fma(b, c, d);
+        c = fma(c, d, a);
+        d = fma(d, a, b);
+    }
+    if (gid < 1024u) out_buf.data[gid] = a + b + c + d;
+}

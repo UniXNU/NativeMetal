@@ -1,0 +1,257 @@
+{
+  "schema_version": 1,
+  "target_device": "xiaomi-sheng",
+  "chip_id": "0x43050a01",
+  "kernel": {
+    "repository": "https://github.com/ianchb/sm8550-mainline",
+    "release": "7.3.4",
+    "bootimg_filename": "boot_sheng_singleboot.img",
+    "bootimg_url": "https://github.com/ianchb/sm8550-mainline/releases/download/7.3.4/boot_sheng_singleboot.img",
+    "bootimg_bytes": 16904192,
+    "bootimg_sha256": "13d45dc0c31aab989df8a7c551c1801241e244539f0ae65378811496e7e32d12",
+    "config_sha256": "cdb60fdfa86c8a16f0d146c961c8acf81be0a5d371e4c46c75526af055b92482"
+  },
+  "firmware": {
+    "repository": "https://github.com/ianchb/sheng-firmware",
+    "tree_sha": "2c1e2729a085c7f0470c855d236e49455c4601f0",
+    "files": {
+      "qcom/a740_sqe.fw": {
+        "url": "https://raw.githubusercontent.com/ianchb/sheng-firmware/2c1e2729a085c7f0470c855d236e49455c4601f0/qcom/a740_sqe.fw",
+        "bytes": 75380,
+        "sha256": "6d38046654333a6a5a4ee77ab67abc24e3c0c5c68237513afe98e94da8fc9fcc"
+      },
+      "qcom/gmu_gen70200.bin": {
+        "url": "https://raw.githubusercontent.com/ianchb/sheng-firmware/2c1e2729a085c7f0470c855d236e49455c4601f0/qcom/gmu_gen70200.bin",
+        "bytes": 66844,
+        "sha256": "1a2a419c39046d3141fc5fed5aa7f971de2db40cc7a1d89693c3e26fad64dd98"
+      },
+      "qcom/sm8550/sheng/a740_zap.mbn": {
+        "url": "https://raw.githubusercontent.com/ianchb/sheng-firmware/2c1e2729a085c7f0470c855d236e49455c4601f0/qcom/sm8550/sheng/a740_zap.mbn",
+        "bytes": 12088,
+        "sha256": "4fd56fefa82c82a677b6ce09f24368cba47ed1b110d38860196787fb85cc17b4"
+      }
+    }
+  },
+  "alpine": {
+    "branch": "edge",
+    "arch": "aarch64",
+    "packages": {
+      "busybox-static": {
+        "version": "1.38.0-r8",
+        "repo": "main",
+        "role": "busybox",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/busybox-static-1.38.0-r8.apk",
+        "bytes": 666018,
+        "sha256": "5af651137b4279d641612bfd0ed00b4f276c824f9d70037c0c576bffa1f613ff"
+      },
+      "eudev-libs": {
+        "version": "3.2.14-r8",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/eudev-libs-3.2.14-r8.apk",
+        "bytes": 26471,
+        "sha256": "accc2534393cc2e04cdf341dbbf2fa7946c45c9322a8d2c46f2dd12e042c98bf"
+      },
+      "libbsd": {
+        "version": "0.12.2-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libbsd-0.12.2-r0.apk",
+        "bytes": 31592,
+        "sha256": "2cf4afa2b9da7d16227ec1d2d70d73a5ba45a67e8fb4f5c6f3f61210e491ddb8"
+      },
+      "libdisplay-info": {
+        "version": "0.3.0-r1",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libdisplay-info-0.3.0-r1.apk",
+        "bytes": 80147,
+        "sha256": "cc792a5b9331272ee66362366ec4960c50232a2fe017f5265129b72f19b6ee78"
+      },
+      "libdrm": {
+        "version": "2.4.134-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libdrm-2.4.134-r0.apk",
+        "bytes": 206163,
+        "sha256": "77e7650d76142f616a5fa74a9c71d1e2d5ad14bcddaecf1c48d7072d600eed47"
+      },
+      "libexpat": {
+        "version": "2.11.0-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libexpat-2.11.0-r0.apk",
+        "bytes": 65817,
+        "sha256": "f2f93bbbb48ed88a697c96856e3928f63aea75638b2a68ba2fffdb5c03ca9fd5"
+      },
+      "libffi": {
+        "version": "3.8.1-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libffi-3.8.1-r0.apk",
+        "bytes": 18821,
+        "sha256": "6f52dca2bf7ebae2baaca30d20a8d895d4f9d5a734906097dd6d39cb258fa781"
+      },
+      "libgcc": {
+        "version": "15.2.0-r9",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libgcc-15.2.0-r9.apk",
+        "bytes": 66331,
+        "sha256": "23653103b2adf85dab73e4e35047f64b8671cd654e2d0291f44bec549084afd1"
+      },
+      "libmd": {
+        "version": "1.3.0-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libmd-1.3.0-r0.apk",
+        "bytes": 26887,
+        "sha256": "6b6bc0ed0ec2a2a6f1e189eab6cbaa9544951f65cba4bb2c0dbef70280979f17"
+      },
+      "libstdc++": {
+        "version": "15.2.0-r9",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libstdc++-15.2.0-r9.apk",
+        "bytes": 908720,
+        "sha256": "36e8a2cee1ee14df5180c1f5737f0ffb59004ef92dd4f0bedff425968c4855ae"
+      },
+      "libx11": {
+        "version": "1.8.14-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libx11-1.8.14-r0.apk",
+        "bytes": 869459,
+        "sha256": "ef3636ac63a5151ec4d7a0d8af732b30a098aab64b9b38c93da137fa2e0251f5"
+      },
+      "libxau": {
+        "version": "1.0.12-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libxau-1.0.12-r0.apk",
+        "bytes": 6164,
+        "sha256": "46f4de5b7f47eb2271b4b1b3e2a514dee81255dae470061bb5f2a2449cd29f72"
+      },
+      "libxcb": {
+        "version": "1.17.0-r2",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libxcb-1.17.0-r2.apk",
+        "bytes": 261275,
+        "sha256": "a7c15a9808e6158505ef3484b7371854b49ef9da6cb18d208e70f28d1261422b"
+      },
+      "libxdmcp": {
+        "version": "1.1.5-r1",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libxdmcp-1.1.5-r1.apk",
+        "bytes": 9931,
+        "sha256": "f9693ef39d6cb985cfb6bc1135173c61acc2bbc7cc444d24bcdaa5ddd9b8cf51"
+      },
+      "libxshmfence": {
+        "version": "1.3.3-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libxshmfence-1.3.3-r0.apk",
+        "bytes": 4281,
+        "sha256": "5c6cf151457d89bc396bb23e7d174c5da1d164d23042fd223c23fdf2f0498102"
+      },
+      "linux-headers": {
+        "version": "7.2.1-r0",
+        "repo": "main",
+        "role": "turnip_dev",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/linux-headers-7.2.1-r0.apk",
+        "bytes": 1981326,
+        "sha256": "d4db4bdb66a54ef86500bb8ea834e3769ff5502f22d1ab40b360edc1566a0e92"
+      },
+      "mesa-vulkan-freedreno": {
+        "version": "26.3.1-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/mesa-vulkan-freedreno-26.3.1-r0.apk",
+        "bytes": 2712418,
+        "sha256": "c9d99f7b3477f1957bf6353519ab5636c1eff3bf09438d29834524443bee4901"
+      },
+      "musl": {
+        "version": "1.2.6-r6",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/musl-1.2.6-r6.apk",
+        "bytes": 417747,
+        "sha256": "180b2e52dbd452919c3271ed9dddf06826cee9a387650c81c00c7ac393031c5b"
+      },
+      "musl-dev": {
+        "version": "1.2.6-r6",
+        "repo": "main",
+        "role": "turnip_dev",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/musl-dev-1.2.6-r6.apk",
+        "bytes": 2540242,
+        "sha256": "867ed4f6c22c905980a06d17a55d8396120b737085e83486496b18360302323d"
+      },
+      "spirv-tools": {
+        "version": "1.4.357.0-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/spirv-tools-1.4.357.0-r0.apk",
+        "bytes": 1928924,
+        "sha256": "e43ca5cd475f20d420fffcc8c066bbd8eee36adfe7a397210fad2064f6995990"
+      },
+      "vulkan-headers": {
+        "version": "1.4.360-r0",
+        "repo": "main",
+        "role": "turnip_dev",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/vulkan-headers-1.4.360-r0.apk",
+        "bytes": 3312532,
+        "sha256": "a851cf2c5ea3c3612957dea5f1b62338f0f1a28387178cf7a831f62416d3b9da"
+      },
+      "vulkan-loader": {
+        "version": "1.4.360-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/vulkan-loader-1.4.360-r0.apk",
+        "bytes": 220408,
+        "sha256": "7dd23f3055b9b747380c4c629c3a0bc3b163def64df4df97e1b1bee9d7e641f2"
+      },
+      "vulkan-loader-dev": {
+        "version": "1.4.360-r0",
+        "repo": "main",
+        "role": "turnip_dev",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/vulkan-loader-dev-1.4.360-r0.apk",
+        "bytes": 4533,
+        "sha256": "fcecc052b51df93370c98da217a2f463a99032d05e16f8661dbdee5896c9756a"
+      },
+      "vulkan-tools": {
+        "version": "1.4.360-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/vulkan-tools-1.4.360-r0.apk",
+        "bytes": 355061,
+        "sha256": "ebda713d608424bce32019d7990242420a7e5e69aa150a7fc702e1449a762818"
+      },
+      "wayland-libs-client": {
+        "version": "1.26.0-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/wayland-libs-client-1.26.0-r0.apk",
+        "bytes": 23616,
+        "sha256": "8a31a094b379198ca621ff6f62be2faba0d000b715e5b634154e3ff326d4114a"
+      },
+      "zlib": {
+        "version": "1.4-r0",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/zlib-1.4-r0.apk",
+        "bytes": 55065,
+        "sha256": "64c790260fc28ba0296d78550908f19cf11eabbd3e2f6ec9c7109a166912d216"
+      },
+      "zstd-libs": {
+        "version": "1.6.0-r1",
+        "repo": "main",
+        "role": "turnip_runtime",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/zstd-libs-1.6.0-r1.apk",
+        "bytes": 336907,
+        "sha256": "de0cec0533363bb53f3b225de8aeb31466c107e993490b1fc3ad0a7dcd84e416"
+      }
+    }
+  }
+}

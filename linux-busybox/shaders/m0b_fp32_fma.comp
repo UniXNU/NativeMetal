@@ -1,0 +1,23 @@
+#version 460
+// Milestone 0B baseline: native FP32 vec4 FMA (matches ShengCeilingBench.mm bench_fp32_fma).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer OutBuf { vec4 data[]; } out_buf;
+layout(push_constant) uniform PC { uint iters; } pc;
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    vec4 a = vec4(1.0001 + float(gid & 255u) * 1e-5, 1.0002, 1.0003, 1.0004);
+    vec4 b = vec4(0.9999, 0.9998, 0.9997, 0.9996);
+    vec4 c = vec4(0.1, 0.2, 0.3, 0.4);
+    vec4 d = vec4(0.5, 0.6, 0.7, 0.8);
+    for (uint i = 0u; i < pc.iters; i++) {
+        a = fma(a, b, c);
+        b = fma(b, c, d);
+        c = fma(c, d, a);
+        d = fma(d, a, b);
+        a = fma(a, b, c);
+        b = fma(b, c, d);
+        c = fma(c, d, a);
+        d = fma(d, a, b);
+    }
+    if (gid < 1024u) out_buf.data[gid] = a + b + c + d;
+}
