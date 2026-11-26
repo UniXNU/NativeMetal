@@ -1,0 +1,868 @@
+// SPDX-License-Identifier: MIT
+#include "air_to_nir/air_cache_cabi.h"
+#include "air_to_nir/mtlb_parser.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+constexpr uint32_t kCacheMagic = 0x43414D4Eu; // "NMAC" LE
+constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
+constexpr uint32_t kSemanticCompileFlagsMask =
+    NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+
+std::atomic<uint64_t> g_tmp_seq{1};
+
+void put_u8(std::vector<uint8_t> &b, uint8_t v) { b.push_back(v); }
+
+void put_u16(std::vector<uint8_t> &b, uint16_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
+void put_u32(std::vector<uint8_t> &b, uint32_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+void put_i32(std::vector<uint8_t> &b, int32_t v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    put_u32(b, u);
+}
+
+void put_u64(std::vector<uint8_t> &b, uint64_t v) {
+    put_u32(b, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+    put_u32(b, static_cast<uint32_t>(v >> 32));
+}
+
+void put_f32(std::vector<uint8_t> &b, float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    put_u32(b, u);
+}
+
+void put_bytes(std::vector<uint8_t> &b, const void *p, size_t n) {
+    if (n == 0) return;
+    const auto *s = static_cast<const uint8_t *>(p);
+    b.insert(b.end(), s, s + n);
+}
+
+void put_lstr(std::vector<uint8_t> &b, const std::string &s) {
+    put_u32(b, static_cast<uint32_t>(s.size()));
+    put_bytes(b, s.data(), s.size());
+}
+
+void put_fixed_str(std::vector<uint8_t> &b, const char *s, size_t cap) {
+    uint8_t tmp[256]{};
+    const size_t n = std::min(cap, sizeof(tmp));
+    const size_t len = strnlen(s, n > 0 ? n - 1 : 0);
+    if (len > 0) std::memcpy(tmp, s, len);
+    put_bytes(b, tmp, n);
+}
+
+struct Reader {
+    const uint8_t *data = nullptr;
+    size_t size = 0;
+    size_t pos = 0;
+
+    bool need(size_t n) const { return n <= size && pos <= size - n; }
+    bool get_u8(uint8_t &v) {
+        if (!need(1)) return false;
+        v = data[pos++];
+        return true;
+    }
+    bool get_u16(uint16_t &v) {
+        if (!need(2)) return false;
+        v = static_cast<uint16_t>(data[pos]) | (static_cast<uint16_t>(data[pos + 1]) << 8);
+        pos += 2;
+        return true;
+    }
+    bool get_u32(uint32_t &v) {
+        if (!need(4)) return false;
+        v = static_cast<uint32_t>(data[pos]) |
+            (static_cast<uint32_t>(data[pos + 1]) << 8) |
+            (static_cast<uint32_t>(data[pos + 2]) << 16) |
+            (static_cast<uint32_t>(data[pos + 3]) << 24);
+        pos += 4;
+        return true;
+    }
+    bool get_i32(int32_t &v) {
+        uint32_t u = 0;
+        if (!get_u32(u)) return false;
+        std::memcpy(&v, &u, 4);
+        return true;
+    }
+    bool get_u64(uint64_t &v) {
+        uint32_t lo = 0, hi = 0;
+        if (!get_u32(lo) || !get_u32(hi)) return false;
+        v = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+        return true;
+    }
+    bool get_f32(float &v) {
+        uint32_t u = 0;
+        if (!get_u32(u)) return false;
+        std::memcpy(&v, &u, 4);
+        return true;
+    }
+    bool get_bytes(void *dst, size_t n) {
+        if (!need(n)) return false;
+        if (n > 0) std::memcpy(dst, data + pos, n);
+        pos += n;
+        return true;
+    }
+    bool get_fixed_str(char *dst, size_t cap) {
+        if (!get_bytes(dst, cap)) return false;
+        if (cap > 0) dst[cap - 1] = '\0';
+        return true;
+    }
+};
+
+void hash_linked_func(const NmAirLinkedFunction &lf, uint8_t out_hash[32], std::string &out_entry) {
+    std::memset(out_hash, 0, 32);
+    std::string sym = lf.symbol_name ? lf.symbol_name : "";
+    out_entry = (lf.entry_name && lf.entry_name[0]) ? lf.entry_name : sym;
+    const std::string kVis = ".MTL_VISIBLE_FN_REF";
+    if (out_entry.size() > kVis.size() &&
+        out_entry.compare(out_entry.size() - kVis.size(), kVis.size(), kVis) == 0) {
+        out_entry.resize(out_entry.size() - kVis.size());
+    }
+    if (lf.metallib_bytes && lf.metallib_size > 0) {
+        nm::air::MtlbArchive arc;
+        std::string err;
+        if (nm::air::parse_mtlb(lf.metallib_bytes, lf.metallib_size, false, arc, err)) {
+            const nm::air::MtlbFunctionEntry *fe = out_entry.empty() ? nullptr : arc.find_function(out_entry);
+            if (!fe && arc.functions.size() == 1) {
+                fe = &arc.functions[0];
+                out_entry = fe->name;
+            }
+            if (fe && fe->has_bitcode && fe->bitcode_ptr && fe->bitcode_size > 0) {
+                nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, out_hash);
+                return;
+            }
+        }
+        nm::air::sha256_bytes(lf.metallib_bytes, lf.metallib_size, out_hash);
+    } else if (lf.bitcode_bytes && lf.bitcode_size > 0) {
+        nm::air::sha256_bytes(lf.bitcode_bytes, lf.bitcode_size, out_hash);
+    }
+}
+
+bool mkdir_p(const std::string &path) {
+    if (path.empty()) return false;
+    std::string cur;
+    size_t start = 0;
+    if (path[0] == '/') {
+        cur = "/";
+        start = 1;
+    }
+    while (start <= path.size()) {
+        size_t slash = path.find('/', start);
+        if (slash == std::string::npos) slash = path.size();
+        if (slash > start) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur.append(path, start, slash - start);
+            if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+                struct stat st{};
+                if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+            }
+        }
+        start = slash + 1;
+    }
+    return true;
+}
+
+bool write_all(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = ::write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void fsync_fd(int fd) {
+#ifdef F_FULLFSYNC
+    if (::fcntl(fd, F_FULLFSYNC) == 0) return;
+#endif
+    (void)::fsync(fd);
+}
+
+std::string cache_subdir_path(const char *cache_dir, const NmAirCacheKey &key) {
+    std::string dir(cache_dir);
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    dir.push_back('/');
+    dir.append(key.hex, 2);
+    dir.push_back('/');
+    dir.append(key.hex + 2, 2);
+    return dir;
+}
+
+std::string cache_entry_path(const char *cache_dir, const NmAirCacheKey &key) {
+    std::string p = cache_subdir_path(cache_dir, key);
+    p.push_back('/');
+    p.append(key.hex, 64);
+    p.append(".nmir3");
+    return p;
+}
+
+bool valid_hex_key(const NmAirCacheKey *key) {
+    if (!key) return false;
+    for (int i = 0; i < 64; ++i) {
+        const char c = key->hex[i];
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!ok) return false;
+    }
+    return key->hex[64] == '\0';
+}
+
+void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection &r) {
+    put_u32(b, r.chip_id);
+    put_u32(b, r.stage);
+    put_u32(b, r.sizedwords);
+    put_u32(b, r.binary_bytes);
+    put_u32(b, r.constlen_vec4s);
+    put_u32(b, r.instrlen_blocks);
+    put_i32(b, r.max_full_reg);
+    put_i32(b, r.max_half_reg);
+    put_u32(b, r.full_reg_footprint);
+    put_u32(b, r.half_reg_footprint);
+    put_u32(b, r.branchstack);
+    put_u32(b, r.shared_size_bytes);
+    put_u32(b, r.pvtmem_size_bytes);
+    put_u32(b, r.subgroup_size);
+    for (int i = 0; i < 3; ++i) put_u32(b, r.local_size[i]);
+    put_u32(b, r.flags);
+    put_bytes(b, r.binary_sha256, 32);
+
+    put_u32(b, r.total_in);
+    put_u32(b, r.sysval_in);
+    put_u32(b, r.varying_in);
+    put_u32(b, r.attr_in);
+    put_u32(b, r.num_uavs);
+    put_u32(b, r.num_samp);
+    put_u32(b, r.fb_fetch_mask);
+
+    put_i32(b, r.consts_ubo_idx);
+    put_u32(b, r.constant_data_offset);
+    put_u32(b, r.constant_data_size);
+
+    put_u32(b, r.cs_local_id_regid);
+    put_u32(b, r.cs_wgid_constid);
+    put_u32(b, r.cs_wgsize_constid);
+    put_u32(b, r.cs_num_workgroups_constid);
+
+    put_u32(b, r.vs_vertex_id_regid);
+    put_u32(b, r.vs_instance_id_regid);
+    put_u32(b, r.vs_pos_regid);
+    put_u32(b, r.vs_psize_regid);
+    put_u32(b, r.vs_layer_regid);
+    put_u32(b, r.vs_viewport_regid);
+
+    put_u32(b, r.fs_sysval_regs_count);
+    put_u32(b, r.fs_fragcoord_compmask);
+    put_u32(b, r.fs_face_regid);
+    put_u32(b, r.fs_sample_id_regid);
+    put_u32(b, r.fs_sample_mask_in_regid);
+    put_u32(b, r.fs_coord_xy_regid);
+    put_u32(b, r.fs_coord_zw_regid);
+    for (int i = 0; i < 7; ++i) put_u32(b, r.fs_ij_regid[i]);
+    put_u32(b, r.fs_depth_regid);
+    put_u32(b, r.fs_smask_out_regid);
+    put_u32(b, r.fs_stencilref_regid);
+    for (int i = 0; i < 8; ++i) put_u32(b, r.fs_mrt_regid[i]);
+    put_u32(b, r.fs_mrt_half_mask);
+    put_u32(b, r.fs_mrt_written_mask);
+    for (int i = 0; i < 4; ++i) put_u32(b, r.fs_varmask[i]);
+    put_u32(b, r.fs_primid_loc);
+    put_u32(b, r.fs_viewid_loc);
+
+    put_u32(b, r.num_sampler_prefetch);
+    put_u32(b, r.prefetch_bary_type);
+    put_u32(b, r.prefetch_end_of_quad);
+    for (uint32_t i = 0; i < NM_AIR_MAX_SAMPLER_PREFETCH; ++i) {
+        const auto &sp = r.sampler_prefetch[i];
+        put_u8(b, sp.src);
+        put_u8(b, sp.bindless);
+        put_u8(b, sp.samp_id);
+        put_u8(b, sp.tex_id);
+        put_u16(b, sp.samp_bindless_id);
+        put_u16(b, sp.tex_bindless_id);
+        put_u8(b, sp.dst);
+        put_u8(b, sp.wrmask);
+        put_u8(b, sp.half_precision);
+        put_u8(b, sp.tex_opc);
+    }
+    put_u32(b, r.imm_const_offset_vec4);
+}
+
+bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
+    bool ok = rd.get_u32(r.chip_id) && rd.get_u32(r.stage) && rd.get_u32(r.sizedwords) &&
+              rd.get_u32(r.binary_bytes) && rd.get_u32(r.constlen_vec4s) && rd.get_u32(r.instrlen_blocks) &&
+              rd.get_i32(r.max_full_reg) && rd.get_i32(r.max_half_reg) &&
+              rd.get_u32(r.full_reg_footprint) && rd.get_u32(r.half_reg_footprint) &&
+              rd.get_u32(r.branchstack) && rd.get_u32(r.shared_size_bytes) &&
+              rd.get_u32(r.pvtmem_size_bytes) && rd.get_u32(r.subgroup_size);
+    for (int i = 0; i < 3 && ok; ++i) ok = rd.get_u32(r.local_size[i]);
+    ok = ok && rd.get_u32(r.flags) && rd.get_bytes(r.binary_sha256, 32);
+
+    ok = ok && rd.get_u32(r.total_in) && rd.get_u32(r.sysval_in) && rd.get_u32(r.varying_in) &&
+         rd.get_u32(r.attr_in) && rd.get_u32(r.num_uavs) && rd.get_u32(r.num_samp) &&
+         rd.get_u32(r.fb_fetch_mask);
+
+    ok = ok && rd.get_i32(r.consts_ubo_idx) && rd.get_u32(r.constant_data_offset) &&
+         rd.get_u32(r.constant_data_size);
+
+    ok = ok && rd.get_u32(r.cs_local_id_regid) && rd.get_u32(r.cs_wgid_constid) &&
+         rd.get_u32(r.cs_wgsize_constid) && rd.get_u32(r.cs_num_workgroups_constid);
+
+    ok = ok && rd.get_u32(r.vs_vertex_id_regid) && rd.get_u32(r.vs_instance_id_regid) &&
+         rd.get_u32(r.vs_pos_regid) && rd.get_u32(r.vs_psize_regid) &&
+         rd.get_u32(r.vs_layer_regid) && rd.get_u32(r.vs_viewport_regid);
+
+    ok = ok && rd.get_u32(r.fs_sysval_regs_count) && rd.get_u32(r.fs_fragcoord_compmask) &&
+         rd.get_u32(r.fs_face_regid) && rd.get_u32(r.fs_sample_id_regid) &&
+         rd.get_u32(r.fs_sample_mask_in_regid) && rd.get_u32(r.fs_coord_xy_regid) &&
+         rd.get_u32(r.fs_coord_zw_regid);
+    for (int i = 0; i < 7 && ok; ++i) ok = rd.get_u32(r.fs_ij_regid[i]);
+    ok = ok && rd.get_u32(r.fs_depth_regid) && rd.get_u32(r.fs_smask_out_regid) &&
+         rd.get_u32(r.fs_stencilref_regid);
+    for (int i = 0; i < 8 && ok; ++i) ok = rd.get_u32(r.fs_mrt_regid[i]);
+    ok = ok && rd.get_u32(r.fs_mrt_half_mask) && rd.get_u32(r.fs_mrt_written_mask);
+    for (int i = 0; i < 4 && ok; ++i) ok = rd.get_u32(r.fs_varmask[i]);
+    ok = ok && rd.get_u32(r.fs_primid_loc) && rd.get_u32(r.fs_viewid_loc);
+
+    ok = ok && rd.get_u32(r.num_sampler_prefetch) && rd.get_u32(r.prefetch_bary_type) &&
+         rd.get_u32(r.prefetch_end_of_quad);
+    if (r.num_sampler_prefetch > NM_AIR_MAX_SAMPLER_PREFETCH) return false;
+    for (uint32_t i = 0; i < NM_AIR_MAX_SAMPLER_PREFETCH && ok; ++i) {
+        auto &sp = r.sampler_prefetch[i];
+        ok = rd.get_u8(sp.src) && rd.get_u8(sp.bindless) && rd.get_u8(sp.samp_id) &&
+             rd.get_u8(sp.tex_id) && rd.get_u16(sp.samp_bindless_id) && rd.get_u16(sp.tex_bindless_id) &&
+             rd.get_u8(sp.dst) && rd.get_u8(sp.wrmask) && rd.get_u8(sp.half_precision) &&
+             rd.get_u8(sp.tex_opc);
+    }
+    ok = ok && rd.get_u32(r.imm_const_offset_vec4);
+    return ok;
+}
+
+} // namespace
+
+extern "C" {
+
+NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+                                     const NmAirCompileRequest *req,
+                                     NmAirCacheKey *out_key) {
+    if (!req || !out_key) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_key, 0, sizeof(*out_key));
+
+    std::string target_fn = req->function_name ? req->function_name : "";
+    uint8_t payload_hash[32]{};
+    if (req->metallib_bytes && req->metallib_size > 0) {
+        nm::air::MtlbArchive arc;
+        std::string err;
+        if (!nm::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, arc, err)) {
+            return NM_AIR_ERR_INVALID_MTLB;
+        }
+        const nm::air::MtlbFunctionEntry *fe = nullptr;
+        if (!target_fn.empty()) fe = arc.find_function(target_fn);
+        else if (arc.functions.size() == 1) {
+            fe = &arc.functions[0];
+            target_fn = fe->name;
+        }
+        if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+        if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
+            return NM_AIR_ERR_INVALID_BITCODE;
+        }
+        nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, payload_hash);
+    } else if (req->bitcode_bytes && req->bitcode_size > 0) {
+        nm::air::sha256_bytes(req->bitcode_bytes, req->bitcode_size, payload_hash);
+    } else {
+        return NM_AIR_ERR_INVALID_ARGUMENT;
+    }
+
+    std::vector<uint8_t> buf;
+    buf.reserve(512);
+    static constexpr char kDomain[] = "NMAIRCACHE-V1";
+    put_bytes(buf, kDomain, sizeof(kDomain));
+    put_u32(buf, NM_AIR_CACHE_FORMAT_VERSION);
+    put_u32(buf, NM_AIR_CABI_VERSION);
+    put_u32(buf, chip_id);
+    put_lstr(buf, nm_air_compiler_revision());
+    put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+    for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
+    put_lstr(buf, target_fn);
+    put_bytes(buf, payload_hash, 32);
+
+    // Canonicalize function constants (sorted by index)
+    std::vector<NmAirFuncConstValue> fcs;
+    if (req->func_constants && req->func_constant_count > 0) {
+        fcs.assign(req->func_constants, req->func_constants + req->func_constant_count);
+        std::sort(fcs.begin(), fcs.end(),
+                  [](const NmAirFuncConstValue &a, const NmAirFuncConstValue &b) { return a.index < b.index; });
+    }
+    put_u32(buf, static_cast<uint32_t>(fcs.size()));
+    for (const auto &fc : fcs) {
+        const uint32_t sz = std::min<uint32_t>(fc.size, 16u);
+        put_u32(buf, fc.index);
+        put_u32(buf, fc.type);
+        put_u32(buf, sz);
+        put_bytes(buf, fc.data, sz);
+    }
+
+    // Canonicalize linked functions (sorted by symbol_name)
+    struct LinkedCanon {
+        std::string sym;
+        std::string entry;
+        uint8_t hash[32]{};
+    };
+    std::vector<LinkedCanon> lfs;
+    if (req->linked_functions && req->linked_function_count > 0) {
+        lfs.reserve(req->linked_function_count);
+        for (uint32_t i = 0; i < req->linked_function_count; ++i) {
+            LinkedCanon lc;
+            lc.sym = req->linked_functions[i].symbol_name ? req->linked_functions[i].symbol_name : "";
+            hash_linked_func(req->linked_functions[i], lc.hash, lc.entry);
+            lfs.push_back(std::move(lc));
+        }
+        std::sort(lfs.begin(), lfs.end(),
+                  [](const LinkedCanon &a, const LinkedCanon &b) { return a.sym < b.sym; });
+    }
+    put_u32(buf, static_cast<uint32_t>(lfs.size()));
+    for (const auto &lc : lfs) {
+        put_lstr(buf, lc.sym);
+        put_lstr(buf, lc.entry);
+        put_bytes(buf, lc.hash, 32);
+    }
+
+    // Canonicalize visible function tables (sorted by location_index; slot order preserved!)
+    std::vector<uint32_t> vft_order;
+    if (req->visible_function_tables && req->visible_function_table_count > 0) {
+        vft_order.resize(req->visible_function_table_count);
+        for (uint32_t i = 0; i < req->visible_function_table_count; ++i) vft_order[i] = i;
+        std::sort(vft_order.begin(), vft_order.end(), [&](uint32_t a, uint32_t b) {
+            return req->visible_function_tables[a].location_index < req->visible_function_tables[b].location_index;
+        });
+    }
+    put_u32(buf, static_cast<uint32_t>(vft_order.size()));
+    for (uint32_t ti : vft_order) {
+        const auto &vft = req->visible_function_tables[ti];
+        put_u32(buf, vft.location_index);
+        put_u32(buf, vft.entry_count);
+        for (uint32_t ei = 0; ei < vft.entry_count; ++ei) {
+            uint8_t eh[32]{};
+            std::string en;
+            if (vft.entries) hash_linked_func(vft.entries[ei], eh, en);
+            put_lstr(buf, en);
+            put_bytes(buf, eh, 32);
+        }
+    }
+
+    nm::air::sha256_bytes(buf.data(), buf.size(), out_key->bytes);
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32; ++i) {
+        out_key->hex[i * 2] = kHex[(out_key->bytes[i] >> 4) & 0xFu];
+        out_key->hex[i * 2 + 1] = kHex[out_key->bytes[i] & 0xFu];
+    }
+    out_key->hex[64] = '\0';
+    return NM_AIR_OK;
+}
+
+NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+                                    const NmAirCacheKey *key,
+                                    const NmAirCompiledShader *shader) {
+    if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !shader ||
+        !shader->ir3_bytes || shader->ir3_byte_count == 0) {
+        return NM_AIR_CACHE_ERR_INVALID;
+    }
+
+    const NmAirReflection &r = shader->reflection;
+    const std::string rev = nm_air_compiler_revision();
+
+    // Build payload first so we can SHA-256 checksum it cleanly
+    std::vector<uint8_t> payload;
+    payload.reserve(shader->ir3_byte_count + 1024);
+    put_bytes(payload, rev.data(), rev.size());
+    serialize_reflection_scalars(payload, r);
+    put_bytes(payload, shader->ir3_bytes, shader->ir3_byte_count);
+
+    for (uint32_t i = 0; i < r.binding_count; ++i) {
+        const auto &x = r.bindings[i];
+        put_u32(payload, x.kind);
+        put_u32(payload, x.metal_index);
+        put_u32(payload, x.desc_set);
+        put_u32(payload, x.desc_slot);
+        put_u32(payload, x.access);
+        put_u32(payload, x.address_space);
+        put_u32(payload, x.tex_dim);
+        put_u32(payload, x.tex_array);
+        put_u32(payload, x.type_size);
+        put_u32(payload, x.buffer_size);
+        put_fixed_str(payload, x.name, sizeof(x.name));
+    }
+    for (uint32_t i = 0; i < r.input_count; ++i) {
+        const auto &x = r.inputs[i];
+        put_u32(payload, x.location);
+        put_u32(payload, x.slot);
+        put_u32(payload, x.regid);
+        put_u32(payload, x.inloc);
+        put_u32(payload, x.compmask);
+        put_u32(payload, x.half);
+        put_u32(payload, x.sysval);
+        put_u32(payload, x.interp_mode);
+        put_u32(payload, x.bary);
+        put_u32(payload, x.flat);
+        put_u32(payload, x.aliased_components);
+        put_fixed_str(payload, x.name, sizeof(x.name));
+    }
+    for (uint32_t i = 0; i < r.output_count; ++i) {
+        const auto &x = r.outputs[i];
+        put_u32(payload, x.location);
+        put_u32(payload, x.slot);
+        put_u32(payload, x.regid);
+        put_u32(payload, x.inloc);
+        put_u32(payload, x.compmask);
+        put_u32(payload, x.half);
+        put_u32(payload, x.sysval);
+        put_u32(payload, x.interp_mode);
+        put_u32(payload, x.bary);
+        put_u32(payload, x.flat);
+        put_u32(payload, x.aliased_components);
+        put_fixed_str(payload, x.name, sizeof(x.name));
+    }
+    for (uint32_t i = 0; i < r.func_constant_count; ++i) {
+        const auto &x = r.func_constants[i];
+        put_u32(payload, x.index);
+        put_u32(payload, x.type);
+        put_u32(payload, x.required);
+        put_u32(payload, x.specialized);
+        put_fixed_str(payload, x.name, sizeof(x.name));
+    }
+    for (uint32_t i = 0; i < r.ubo_range_count; ++i) {
+        const auto &x = r.ubo_ranges[i];
+        put_u32(payload, x.binding);
+        put_u32(payload, x.desc_set);
+        put_u32(payload, x.bindless);
+        put_u32(payload, x.start_bytes);
+        put_u32(payload, x.end_bytes);
+        put_u32(payload, x.dst_offset_bytes);
+    }
+    for (uint32_t i = 0; i < r.inline_sampler_count; ++i) {
+        const auto &x = r.inline_samplers[i];
+        put_u32(payload, x.desc_slot);
+        put_u32(payload, x.desc_set);
+        put_u32(payload, x.address_s);
+        put_u32(payload, x.address_t);
+        put_u32(payload, x.address_r);
+        put_u32(payload, x.mag_filter);
+        put_u32(payload, x.min_filter);
+        put_u32(payload, x.mip_filter);
+        put_u32(payload, x.unnormalized_coords);
+        put_u32(payload, x.compare_func);
+        put_u32(payload, x.max_anisotropy);
+        put_u32(payload, x.border_color);
+        put_f32(payload, x.lod_min);
+        put_f32(payload, x.lod_max);
+        put_u64(payload, x.raw_state[0]);
+        put_u64(payload, x.raw_state[1]);
+        put_fixed_str(payload, x.global_name, sizeof(x.global_name));
+    }
+    for (uint32_t i = 0; i < r.imm_word_count; ++i) {
+        put_u32(payload, r.imm_words[i]);
+    }
+
+    uint8_t payload_sha[32]{};
+    nm::air::sha256_bytes(payload.data(), payload.size(), payload_sha);
+
+    // Build fixed 128-byte header
+    std::vector<uint8_t> file_buf;
+    file_buf.reserve(128 + payload.size());
+    put_u32(file_buf, kCacheMagic);
+    put_u32(file_buf, NM_AIR_CACHE_FORMAT_VERSION);
+    put_u32(file_buf, NM_AIR_CABI_VERSION);
+    put_u32(file_buf, r.chip_id);
+    put_u32(file_buf, static_cast<uint32_t>(payload.size()));
+    put_u32(file_buf, static_cast<uint32_t>(rev.size()));
+    put_u32(file_buf, static_cast<uint32_t>(shader->ir3_byte_count));
+    put_u32(file_buf, r.binding_count);
+    put_u32(file_buf, r.input_count);
+    put_u32(file_buf, r.output_count);
+    put_u32(file_buf, r.func_constant_count);
+    put_u32(file_buf, r.ubo_range_count);
+    put_u32(file_buf, r.inline_sampler_count);
+    put_u32(file_buf, r.imm_word_count);
+    put_u32(file_buf, 0u); // reserved0
+    put_u32(file_buf, 0u); // reserved1
+    put_bytes(file_buf, key->bytes, 32);
+    put_bytes(file_buf, payload_sha, 32);
+    // Header must be exactly 128 bytes
+    if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
+    put_bytes(file_buf, payload.data(), payload.size());
+
+    const std::string sub = cache_subdir_path(cache_dir, *key);
+    if (!mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
+
+    const std::string final_path = cache_entry_path(cache_dir, *key);
+    char suffix[64];
+    std::snprintf(suffix, sizeof(suffix), ".%ld.%llu.tmp",
+                  static_cast<long>(::getpid()),
+                  static_cast<unsigned long long>(g_tmp_seq.fetch_add(1, std::memory_order_relaxed)));
+    const std::string tmp_path = sub + "/." + std::string(key->hex, 16) + suffix;
+
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) return NM_AIR_CACHE_ERR_IO;
+
+    const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
+    if (wrote) fsync_fd(fd);
+    const bool closed = (::close(fd) == 0);
+    if (!wrote || !closed) {
+        (void)::unlink(tmp_path.c_str());
+        return NM_AIR_CACHE_ERR_IO;
+    }
+
+    if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        (void)::unlink(tmp_path.c_str());
+        return NM_AIR_CACHE_ERR_IO;
+    }
+
+    // Best-effort parent directory fsync for crash durability
+    const int dfd = ::open(sub.c_str(), O_RDONLY);
+    if (dfd >= 0) {
+        (void)::fsync(dfd);
+        (void)::close(dfd);
+    }
+    return NM_AIR_CACHE_STORED;
+}
+
+NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
+                                   uint32_t chip_id,
+                                   const NmAirCacheKey *key,
+                                   NmAirCompiledShader *out_shader) {
+    if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !out_shader) {
+        return NM_AIR_CACHE_ERR_INVALID;
+    }
+    std::memset(out_shader, 0, sizeof(*out_shader));
+
+    const std::string final_path = cache_entry_path(cache_dir, *key);
+    const int fd = ::open(final_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        (void)::close(fd);
+        return NM_AIR_CACHE_ERR_IO;
+    }
+    if (st.st_size < 128 || static_cast<size_t>(st.st_size) > kMaxCacheFileBytes) {
+        (void)::close(fd);
+        return NM_AIR_CACHE_ERR_CORRUPT;
+    }
+    std::vector<uint8_t> raw(static_cast<size_t>(st.st_size));
+    size_t got = 0;
+    while (got < raw.size()) {
+        ssize_t n = ::read(fd, raw.data() + got, raw.size() - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            (void)::close(fd);
+            return NM_AIR_CACHE_ERR_IO;
+        }
+        if (n == 0) break;
+        got += static_cast<size_t>(n);
+    }
+    (void)::close(fd);
+    if (got != raw.size()) return NM_AIR_CACHE_ERR_CORRUPT;
+
+    Reader rd{raw.data(), raw.size(), 0};
+    uint32_t magic = 0, fmt_ver = 0, cabi_ver = 0, file_chip = 0;
+    uint32_t payload_bytes = 0, rev_len = 0, ir3_len = 0;
+    uint32_t n_bind = 0, n_in = 0, n_out = 0, n_fc = 0, n_ubo = 0, n_ismp = 0, n_imm = 0;
+    uint32_t rsv0 = 0, rsv1 = 0;
+    uint8_t file_key[32]{}, file_sha[32]{};
+    const bool hdr_ok =
+        rd.get_u32(magic) && rd.get_u32(fmt_ver) && rd.get_u32(cabi_ver) && rd.get_u32(file_chip) &&
+        rd.get_u32(payload_bytes) && rd.get_u32(rev_len) && rd.get_u32(ir3_len) &&
+        rd.get_u32(n_bind) && rd.get_u32(n_in) && rd.get_u32(n_out) && rd.get_u32(n_fc) &&
+        rd.get_u32(n_ubo) && rd.get_u32(n_ismp) && rd.get_u32(n_imm) &&
+        rd.get_u32(rsv0) && rd.get_u32(rsv1) &&
+        rd.get_bytes(file_key, 32) && rd.get_bytes(file_sha, 32);
+    if (!hdr_ok || magic != kCacheMagic || rd.pos != 128) return NM_AIR_CACHE_ERR_CORRUPT;
+    if (fmt_ver != NM_AIR_CACHE_FORMAT_VERSION || cabi_ver != NM_AIR_CABI_VERSION || file_chip != chip_id) {
+        return NM_AIR_CACHE_ERR_MISMATCH;
+    }
+    if (std::memcmp(file_key, key->bytes, 32) != 0) return NM_AIR_CACHE_ERR_MISMATCH;
+    if (payload_bytes != raw.size() - 128u || ir3_len == 0 || ir3_len > payload_bytes || rev_len > 256u) {
+        return NM_AIR_CACHE_ERR_CORRUPT;
+    }
+
+    uint8_t calc_sha[32]{};
+    nm::air::sha256_bytes(raw.data() + 128, payload_bytes, calc_sha);
+    if (std::memcmp(calc_sha, file_sha, 32) != 0) return NM_AIR_CACHE_ERR_CORRUPT;
+
+    const std::string expected_rev = nm_air_compiler_revision();
+    std::string file_rev(rev_len, '\0');
+    if (!rd.get_bytes(file_rev.data(), rev_len)) return NM_AIR_CACHE_ERR_CORRUPT;
+    if (file_rev != expected_rev) return NM_AIR_CACHE_ERR_MISMATCH;
+
+    NmAirReflection &r = out_shader->reflection;
+    if (!deserialize_reflection_scalars(rd, r) || r.binary_bytes != ir3_len || r.chip_id != chip_id) {
+        nm_air_shader_free(out_shader);
+        return NM_AIR_CACHE_ERR_CORRUPT;
+    }
+
+    out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(ir3_len));
+    if (!out_shader->ir3_bytes) {
+        nm_air_shader_free(out_shader);
+        return NM_AIR_CACHE_ERR_OOM;
+    }
+    out_shader->ir3_byte_count = ir3_len;
+    if (!rd.get_bytes(out_shader->ir3_bytes, ir3_len)) {
+        nm_air_shader_free(out_shader);
+        return NM_AIR_CACHE_ERR_CORRUPT;
+    }
+
+    auto alloc_arr = [&]<typename T>(T *&ptr, uint32_t cnt, uint32_t max_cnt) -> NmAirCacheStatus {
+        if (cnt > max_cnt) return NM_AIR_CACHE_ERR_CORRUPT;
+        if (cnt == 0) { ptr = nullptr; return NM_AIR_CACHE_HIT; }
+        ptr = static_cast<T *>(std::calloc(cnt, sizeof(T)));
+        return ptr ? NM_AIR_CACHE_HIT : NM_AIR_CACHE_ERR_OOM;
+    };
+
+    auto fail_load = [&](NmAirCacheStatus st_code) -> NmAirCacheStatus {
+        nm_air_shader_free(out_shader);
+        return st_code;
+    };
+
+    NmAirCacheStatus ast = NM_AIR_CACHE_HIT;
+    if ((ast = alloc_arr(r.bindings, n_bind, 4096u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    r.binding_count = n_bind;
+    for (uint32_t i = 0; i < n_bind; ++i) {
+        auto &x = r.bindings[i];
+        if (!(rd.get_u32(x.kind) && rd.get_u32(x.metal_index) && rd.get_u32(x.desc_set) &&
+              rd.get_u32(x.desc_slot) && rd.get_u32(x.access) && rd.get_u32(x.address_space) &&
+              rd.get_u32(x.tex_dim) && rd.get_u32(x.tex_array) && rd.get_u32(x.type_size) &&
+              rd.get_u32(x.buffer_size) && rd.get_fixed_str(x.name, sizeof(x.name)))) {
+            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+        }
+    }
+
+    if ((ast = alloc_arr(r.inputs, n_in, 1024u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    r.input_count = n_in;
+    for (uint32_t i = 0; i < n_in; ++i) {
+        auto &x = r.inputs[i];
+        if (!(rd.get_u32(x.location) && rd.get_u32(x.slot) && rd.get_u32(x.regid) &&
+              rd.get_u32(x.inloc) && rd.get_u32(x.compmask) && rd.get_u32(x.half) &&
+              rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
+              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
+              rd.get_fixed_str(x.name, sizeof(x.name)))) {
+            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+        }
+    }
+
+    if ((ast = alloc_arr(r.outputs, n_out, 1024u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    r.output_count = n_out;
+    for (uint32_t i = 0; i < n_out; ++i) {
+        auto &x = r.outputs[i];
+        if (!(rd.get_u32(x.location) && rd.get_u32(x.slot) && rd.get_u32(x.regid) &&
+              rd.get_u32(x.inloc) && rd.get_u32(x.compmask) && rd.get_u32(x.half) &&
+              rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
+              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
+              rd.get_fixed_str(x.name, sizeof(x.name)))) {
+            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+        }
+    }
+
+    if ((ast = alloc_arr(r.func_constants, n_fc, 4096u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    r.func_constant_count = n_fc;
+    for (uint32_t i = 0; i < n_fc; ++i) {
+        auto &x = r.func_constants[i];
+        if (!(rd.get_u32(x.index) && rd.get_u32(x.type) && rd.get_u32(x.required) &&
+              rd.get_u32(x.specialized) && rd.get_fixed_str(x.name, sizeof(x.name)))) {
+            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+        }
+    }
+
+    if ((ast = alloc_arr(r.ubo_ranges, n_ubo, 4096u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    r.ubo_range_count = n_ubo;
+    for (uint32_t i = 0; i < n_ubo; ++i) {
+        auto &x = r.ubo_ranges[i];
+        if (!(rd.get_u32(x.binding) && rd.get_u32(x.desc_set) && rd.get_u32(x.bindless) &&
+              rd.get_u32(x.start_bytes) && rd.get_u32(x.end_bytes) && rd.get_u32(x.dst_offset_bytes))) {
+            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+        }
+    }
+
+    if ((ast = alloc_arr(r.inline_samplers, n_ismp, 256u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    r.inline_sampler_count = n_ismp;
+    for (uint32_t i = 0; i < n_ismp; ++i) {
+        auto &x = r.inline_samplers[i];
+        if (!(rd.get_u32(x.desc_slot) && rd.get_u32(x.desc_set) && rd.get_u32(x.address_s) &&
+              rd.get_u32(x.address_t) && rd.get_u32(x.address_r) && rd.get_u32(x.mag_filter) &&
+              rd.get_u32(x.min_filter) && rd.get_u32(x.mip_filter) &&
+              rd.get_u32(x.unnormalized_coords) && rd.get_u32(x.compare_func) &&
+              rd.get_u32(x.max_anisotropy) && rd.get_u32(x.border_color) &&
+              rd.get_f32(x.lod_min) && rd.get_f32(x.lod_max) &&
+              rd.get_u64(x.raw_state[0]) && rd.get_u64(x.raw_state[1]) &&
+              rd.get_fixed_str(x.global_name, sizeof(x.global_name)))) {
+            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+        }
+    }
+
+    if ((ast = alloc_arr(r.imm_words, n_imm, 65536u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    r.imm_word_count = n_imm;
+    for (uint32_t i = 0; i < n_imm; ++i) {
+        if (!rd.get_u32(r.imm_words[i])) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+    }
+
+    if (rd.pos != raw.size()) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+    return NM_AIR_CACHE_HIT;
+}
+
+NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
+                                  const char *cache_dir,
+                                  const NmAirCompileRequest *req,
+                                  NmAirCompiledShader *out_shader,
+                                  int *out_cache_hit) {
+    if (out_cache_hit) *out_cache_hit = 0;
+    if (!compiler || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+
+    const bool can_use_cache = (cache_dir && cache_dir[0] != '\0') &&
+                               (req->missing_linked_function_count == 0);
+    const bool want_debug_text = (req->flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0;
+
+    NmAirCacheKey key{};
+    bool have_key = false;
+    if (can_use_cache) {
+        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, req, &key) == NM_AIR_OK) {
+            have_key = true;
+            if (!want_debug_text) {
+                if (nm_air_cache_load(cache_dir, NM_AIR_CHIP_ADRENO_740, &key, out_shader) == NM_AIR_CACHE_HIT) {
+                    if (out_cache_hit) *out_cache_hit = 1;
+                    return NM_AIR_OK;
+                }
+            }
+        }
+    }
+
+    NmAirStatus st = nm_air_compile(compiler, req, out_shader);
+    if (st == NM_AIR_OK && have_key) {
+        (void)nm_air_cache_store(cache_dir, &key, out_shader);
+    }
+    return st;
+}
+
+} // extern "C"

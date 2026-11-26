@@ -35,6 +35,10 @@ MTLB / FAT32 (.metallib)
                                fs_mrt_regid[0..7], fs_varmask[0..3], inline constexpr sampler decoding, nm_air_link_vs_fs)
   └─ air_to_nir_cabi.cpp   : Pure C ABI v2 (`include/air_to_nir/air_to_nir_cabi.h`) + `nm_air_link_vs_fs()`
                              + `NmAirLinkedFunction` / `NmAirVisibleFunctionTable` + opt-in `NM_AIR_FLAG_FS_DESC_SET_1`
+  └─ air_cache.cpp         : Atomic POSIX Binary Pipeline Cache (`include/air_to_nir/air_cache_cabi.h`):
+                             canonical SHA-256 keys (chip_id + compiler rev + AIR bitcode SHA-256 + semantic flags
+                             + sorted FCs/linked funcs/VFTs), sharded `<dir>/<h01>/<h23>/<sha256>.nmir3`,
+                             128B LE header + full SHA-256 payload verification, temp + fsync/F_FULLFSYNC + atomic rename
 ```
 
 ## Deterministic A740 Bindless Descriptor Slot Map (`desc_set = 0`, or `desc_set = 1` for FS with `NM_AIR_FLAG_FS_DESC_SET_1`)
@@ -48,16 +52,21 @@ MTLB / FAT32 (.metallib)
 | `192 .. 199` | Framebuffer fetch `[[color(0..7)]]` inputs (`NM_AIR_BIND_FRAMEBUFFER_FETCH`) |
 | `256 + B*32 + F` | Argument buffer `[[buffer(B)]]` resource field `[[id(F)]]` (device/constant buffer, texture, sampler, VFT) |
 
-## macOS 27.3 `26C5035r` Corpus Audit & Stage 2 Coverage
+## macOS 27.3 `26C5035r` Corpus Audit & Phase 4 Precompile Coverage
 
 - **Static corpus (`02_shaders/static_metallibs/`)**: 308 unique blobs → 269/269 `MTLB` slices parsed (`0` errors; 243 direct + 26 FAT32 AIR slices alongside AGX Mach-O) → **45,832 functions** (43,900 bitcode, 1,932 symbol-only).
-- **Live AIR → NIR → A740 IR3 benchmark (427 entry shaders across 5 core macOS 27.3 desktop frameworks, full ASan + UBSan, `0` crashes, `0` UB)**:
+- **Phase 4 Full-OS Offline Precompile (`tools/precompile_corpus.py`, all 308 unique blobs, `0` crashes, `0` exceptions)**:
+  - **267 valid MTLB blobs completed** (`40` non-MTLB archives, `1` per-blob timeout on giant `GESS/mlx.metallib` after atomically caching `4,232` valid kernels):
+  - **15,638 entry shaders** (`15,375` visible helpers, `1,932` symbol-only) → **`11,353` PASS (`72.6%`)** / `4,285` strict Contract-7 rejections (`patchCoord` tessellation, LLVM `bfloat16` type code 23, raytracing `acceleration_structure`, MPS required function constants > 63, Apple TBDR `imageblock`, unbound VFTs).
+  - **`86.22 MiB` Adreno 740 IR3 emitted** (`4,798` native FP16 shaders, `882` subgroup shaders, `3,646` inline-sampler shaders).
+  - **Atomic Pipeline Cache**: `15,387` `.nmir3` binary cache entries populated (`265 MiB`), **`0` orphaned `.tmp` files**, and **100% warm cache hits** (`615/615` hits, `0` stores in `0.0s–0.2s` per framework across `SkyLight`, `QuartzCore`, `RenderBox`, `CoreImage`, `MediaCoreUI`).
+- **Core Desktop Frameworks (ASan + UBSan, `0` crashes, `0` UB)**:
   - `SkyLight` (`SkyLightShaders.air64.metallib`): **33 / 33 (`100.0%`)**
   - `MediaCoreUI` (`default.metallib`): **12 / 12 (`100.0%`)**
+  - `SpriteKit` (`default.metallib`): **19 / 19 (`100.0%`)** (via `VARYING_SLOT_PNTC` point-sprite lowering)
   - `CoreImage` (`default.metallib`): **60 / 60 (`100.0%`)**
   - `RenderBox` (`default.metallib`): **74 / 74 (`100.0%`)** of standard + VFT-gated shaders including `uber_fragment` & `accumulator_color_fragment` (`74 / 82` total; `8 / 8` custom-effect shaders strictly return `NM_AIR_ERR_MISSING_LINKED_FUNCTION` for `custom_fn.MTL_VISIBLE_FN_REF` when unlinked!)
   - `QuartzCore` (`default.metallib`): **194 / 194 (`100.0%`)** of non-imageblock shaders including 754-block `fixed_frag_lph_cph` & `fixed_vert_lph_spc` (`194 / 240` total; `46` honestly rejected as Apple TBDR `imageblock` tile shaders)
-  - **Combined**: **373 / 373 (`100.0%`)** of non-imageblock/non-custom-effect Metal shaders across all 5 desktop frameworks.
 
 ## Critical Mesa ABI Note (`HAVE_FUNC_ATTRIBUTE_PACKED`)
 
@@ -65,16 +74,25 @@ Mesa `85fda3b36405` release builds of `libnir.a` compile with `-DHAVE_FUNC_ATTRI
 
 ## Build & Verification
 
-### 1. Linux Host (ASan/UBSan + Live `ir3-disasm -c 43050a01`)
+### 1. Linux Host (ASan/UBSan + Live `ir3-disasm -c 43050a01` + Atomic Cache Tests)
 ```bash
 python3 cpp/air-to-nir/tools/run_air_tests.py \
   --mesa-src /tmp/mesa-host-85fda3b36405/src \
   --mesa-build /tmp/mesa-host-85fda3b36405/build \
   --boundary-metallib <path/to/boundary.metallib> \
-  --suite-metallib <path/to/tier1_suite.metallib>
+  --suite-metallib <path/to/tier1_suite.metallib> \
+  --stage2-metallib <path/to/stage2_probe.metallib> \
+  --wgpu-metallib <path/to/wgpu_probe.metallib>
 ```
 
 ### 2. macOS Build VM (`arm64e-apple-macos27.0` + Real `MH_BUNDLE` Link & `otool -L`/`nm -u` Hygiene)
 ```bash
 python3 cpp/air-to-nir/tools/check_arm64e_vm.py
+```
+
+### 3. Phase 4 Offline Corpus Precompiler & Atomic Cache Builder
+```bash
+python3 cpp/air-to-nir/tools/precompile_corpus.py \
+  --cache-dir <output_cache_dir> \
+  --report-json <output_report.json>
 ```

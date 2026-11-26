@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: MIT
+#include "air_to_nir/air_cache_cabi.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fstream>
+#include <string>
+#include <sys/stat.h>
+#include <vector>
+
+namespace {
+
+bool read_file(const std::string &path, std::vector<uint8_t> &out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    const auto sz = f.tellg();
+    if (sz < 0) return false;
+    out.resize(static_cast<size_t>(sz));
+    f.seekg(0);
+    return static_cast<bool>(f.read(reinterpret_cast<char *>(out.data()), sz));
+}
+
+bool compare_shaders_exact(const NmAirCompiledShader &a, const NmAirCompiledShader &b, const char *tag) {
+    if (a.ir3_byte_count != b.ir3_byte_count ||
+        std::memcmp(a.ir3_bytes, b.ir3_bytes, a.ir3_byte_count) != 0) {
+        std::fprintf(stderr, "[FAIL] %s: ir3_bytes mismatch (%zu vs %zu)\n",
+                     tag, a.ir3_byte_count, b.ir3_byte_count);
+        return false;
+    }
+    const auto &ra = a.reflection;
+    const auto &rb = b.reflection;
+    if (ra.chip_id != rb.chip_id || ra.stage != rb.stage || ra.sizedwords != rb.sizedwords ||
+        ra.binary_bytes != rb.binary_bytes || ra.constlen_vec4s != rb.constlen_vec4s ||
+        ra.instrlen_blocks != rb.instrlen_blocks || ra.max_full_reg != rb.max_full_reg ||
+        ra.max_half_reg != rb.max_half_reg || ra.full_reg_footprint != rb.full_reg_footprint ||
+        ra.half_reg_footprint != rb.half_reg_footprint || ra.branchstack != rb.branchstack ||
+        ra.shared_size_bytes != rb.shared_size_bytes || ra.pvtmem_size_bytes != rb.pvtmem_size_bytes ||
+        ra.subgroup_size != rb.subgroup_size || ra.flags != rb.flags ||
+        std::memcmp(ra.local_size, rb.local_size, sizeof(ra.local_size)) != 0 ||
+        std::memcmp(ra.binary_sha256, rb.binary_sha256, 32) != 0 ||
+        ra.total_in != rb.total_in || ra.sysval_in != rb.sysval_in || ra.varying_in != rb.varying_in ||
+        ra.attr_in != rb.attr_in || ra.num_uavs != rb.num_uavs || ra.num_samp != rb.num_samp ||
+        ra.fb_fetch_mask != rb.fb_fetch_mask || ra.consts_ubo_idx != rb.consts_ubo_idx ||
+        ra.constant_data_offset != rb.constant_data_offset || ra.constant_data_size != rb.constant_data_size ||
+        ra.cs_local_id_regid != rb.cs_local_id_regid || ra.cs_wgid_constid != rb.cs_wgid_constid ||
+        ra.vs_vertex_id_regid != rb.vs_vertex_id_regid || ra.vs_pos_regid != rb.vs_pos_regid ||
+        ra.fs_sysval_regs_count != rb.fs_sysval_regs_count ||
+        ra.fs_fragcoord_compmask != rb.fs_fragcoord_compmask ||
+        std::memcmp(ra.fs_ij_regid, rb.fs_ij_regid, sizeof(ra.fs_ij_regid)) != 0 ||
+        std::memcmp(ra.fs_mrt_regid, rb.fs_mrt_regid, sizeof(ra.fs_mrt_regid)) != 0 ||
+        std::memcmp(ra.fs_varmask, rb.fs_varmask, sizeof(ra.fs_varmask)) != 0 ||
+        ra.num_sampler_prefetch != rb.num_sampler_prefetch ||
+        ra.prefetch_bary_type != rb.prefetch_bary_type ||
+        ra.prefetch_end_of_quad != rb.prefetch_end_of_quad ||
+        ra.imm_const_offset_vec4 != rb.imm_const_offset_vec4) {
+        std::fprintf(stderr, "[FAIL] %s: reflection scalar mismatch!\n", tag);
+        return false;
+    }
+    for (uint32_t i = 0; i < ra.num_sampler_prefetch; ++i) {
+        if (std::memcmp(&ra.sampler_prefetch[i], &rb.sampler_prefetch[i], sizeof(NmAirSamplerPrefetch)) != 0) {
+            std::fprintf(stderr, "[FAIL] %s: sampler_prefetch[%u] mismatch!\n", tag, i);
+            return false;
+        }
+    }
+    if (ra.binding_count != rb.binding_count || ra.input_count != rb.input_count ||
+        ra.output_count != rb.output_count || ra.func_constant_count != rb.func_constant_count ||
+        ra.ubo_range_count != rb.ubo_range_count || ra.inline_sampler_count != rb.inline_sampler_count ||
+        ra.imm_word_count != rb.imm_word_count) {
+        std::fprintf(stderr, "[FAIL] %s: reflection array count mismatch!\n", tag);
+        return false;
+    }
+    for (uint32_t i = 0; i < ra.binding_count; ++i) {
+        if (std::memcmp(&ra.bindings[i], &rb.bindings[i], sizeof(NmAirBinding)) != 0) {
+            std::fprintf(stderr, "[FAIL] %s: binding[%u] mismatch!\n", tag, i);
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < ra.input_count; ++i) {
+        if (std::memcmp(&ra.inputs[i], &rb.inputs[i], sizeof(NmAirIoSlot)) != 0) {
+            std::fprintf(stderr, "[FAIL] %s: input[%u] mismatch!\n", tag, i);
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < ra.output_count; ++i) {
+        if (std::memcmp(&ra.outputs[i], &rb.outputs[i], sizeof(NmAirIoSlot)) != 0) {
+            std::fprintf(stderr, "[FAIL] %s: output[%u] mismatch!\n", tag, i);
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < ra.ubo_range_count; ++i) {
+        if (std::memcmp(&ra.ubo_ranges[i], &rb.ubo_ranges[i], sizeof(NmAirUboRange)) != 0) {
+            std::fprintf(stderr, "[FAIL] %s: ubo_range[%u] mismatch!\n", tag, i);
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < ra.inline_sampler_count; ++i) {
+        if (std::memcmp(&ra.inline_samplers[i], &rb.inline_samplers[i], sizeof(NmAirInlineSamplerInfo)) != 0) {
+            std::fprintf(stderr, "[FAIL] %s: inline_sampler[%u] mismatch!\n", tag, i);
+            return false;
+        }
+    }
+    if (ra.imm_word_count > 0 &&
+        std::memcmp(ra.imm_words, rb.imm_words, ra.imm_word_count * sizeof(uint32_t)) != 0) {
+        std::fprintf(stderr, "[FAIL] %s: imm_words mismatch!\n", tag);
+        return false;
+    }
+    return true;
+}
+
+uint32_t count_tmp_files_recursive(const std::string &dir) {
+    DIR *d = ::opendir(dir.c_str());
+    if (!d) return 0;
+    uint32_t found = 0;
+    while (struct dirent *ent = ::readdir(d)) {
+        std::string n = ent->d_name;
+        if (n == "." || n == "..") continue;
+        std::string full = dir + "/" + n;
+        struct stat st{};
+        if (::stat(full.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            found += count_tmp_files_recursive(full);
+        } else if (n.size() >= 4 && n.compare(n.size() - 4, 4, ".tmp") == 0) {
+            ++found;
+        }
+    }
+    ::closedir(d);
+    return found;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc < 4) {
+        std::fprintf(stderr, "Usage: %s <boundary.metallib> <tier1_suite.metallib> <cache_dir>\n", argv[0]);
+        return 2;
+    }
+    std::vector<uint8_t> bnd, suite;
+    if (!read_file(argv[1], bnd) || !read_file(argv[2], suite)) {
+        std::fprintf(stderr, "FAIL: could not read metallibs\n");
+        return 1;
+    }
+    const std::string cache_dir = argv[3];
+
+    NmAirCompiler *comp = nullptr;
+    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK) return 1;
+
+    // 1. Key determinism & invariance checks
+    {
+        NmAirFuncConstValue fc_ab[2]{};
+        fc_ab[0].index = 0; fc_ab[0].type = NM_AIR_FC_UINT32; fc_ab[0].size = 4; fc_ab[0].data[0] = 1;
+        fc_ab[1].index = 1; fc_ab[1].type = NM_AIR_FC_FLOAT;  fc_ab[1].size = 4; fc_ab[1].data[0] = 2;
+        NmAirFuncConstValue fc_ba[2] = {fc_ab[1], fc_ab[0]};
+
+        NmAirCompileRequest r1{};
+        r1.metallib_bytes = bnd.data(); r1.metallib_size = bnd.size();
+        r1.function_name = "solid_fs";
+        r1.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        r1.func_constants = fc_ab; r1.func_constant_count = 2;
+
+        NmAirCompileRequest r2 = r1;
+        r2.flags |= NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR; // non-semantic flags
+        r2.func_constants = fc_ba; // reversed FC order
+
+        NmAirCompileRequest r3 = r1;
+        r3.flags |= NM_AIR_FLAG_FS_DESC_SET_1; // semantic flag -> MUST change key!
+
+        NmAirCacheKey k1{}, k2{}, k3{};
+        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r1, &k1) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r2, &k2) != NM_AIR_OK ||
+            nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r3, &k3) != NM_AIR_OK) {
+            std::fprintf(stderr, "FAIL: nm_air_cache_compute_key failed\n");
+            return 1;
+        }
+        if (std::strcmp(k1.hex, k2.hex) != 0) {
+            std::fprintf(stderr, "FAIL: non-semantic flags or FC order changed cache key!\n");
+            return 1;
+        }
+        if (std::strcmp(k1.hex, k3.hex) == 0) {
+            std::fprintf(stderr, "FAIL: semantic flag NM_AIR_FLAG_FS_DESC_SET_1 did not change cache key!\n");
+            return 1;
+        }
+        std::printf("[PASS] Cache key canonicalization & semantic isolation (%s != %s)\n", k1.hex, k3.hex);
+    }
+
+    // 2. Round-trip cached compile across VS (constubo), FS (prefetch), CS (FP16 mad.f16 + imm_words)
+    struct Case { const std::vector<uint8_t> *blob; const char *fn; };
+    const Case cases[] = {
+        {&bnd,   "tri_vs"},
+        {&bnd,   "ycbcr_fs"},
+        {&suite, "fp16_fma_bench_cs"},
+        {&suite, "shared_atomic_loop_cs"},
+    };
+    for (const auto &cs : cases) {
+        NmAirCompileRequest req{};
+        req.metallib_bytes = cs.blob->data();
+        req.metallib_size = cs.blob->size();
+        req.function_name = cs.fn;
+        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+
+        NmAirCompiledShader sh_miss{}, sh_hit{};
+        int hit1 = -1, hit2 = -1;
+        if (nm_air_compile_cached(comp, cache_dir.c_str(), &req, &sh_miss, &hit1) != NM_AIR_OK || hit1 != 0) {
+            std::fprintf(stderr, "FAIL: %s cold compile failed (hit1=%d)\n", cs.fn, hit1);
+            return 1;
+        }
+        if (nm_air_compile_cached(comp, cache_dir.c_str(), &req, &sh_hit, &hit2) != NM_AIR_OK || hit2 != 1) {
+            std::fprintf(stderr, "FAIL: %s warm cache hit failed (hit2=%d)\n", cs.fn, hit2);
+            return 1;
+        }
+        if (!compare_shaders_exact(sh_miss, sh_hit, cs.fn)) return 1;
+        std::printf("[PASS] Atomic cache round-trip exact match: %-22s (ir3=%zuB, binds=%u, ubo=%d, prefetch=%u, imm=%u)\n",
+                    cs.fn, sh_hit.ir3_byte_count, sh_hit.reflection.binding_count,
+                    sh_hit.reflection.consts_ubo_idx, sh_hit.reflection.num_sampler_prefetch,
+                    sh_hit.reflection.imm_word_count);
+        nm_air_shader_free(&sh_miss);
+        nm_air_shader_free(&sh_hit);
+    }
+
+    // 3. Verify zero orphaned .tmp files
+    const uint32_t leftover_tmps = count_tmp_files_recursive(cache_dir);
+    if (leftover_tmps != 0) {
+        std::fprintf(stderr, "FAIL: found %u orphaned .tmp files in cache_dir!\n", leftover_tmps);
+        return 1;
+    }
+    std::printf("[PASS] Zero orphaned .tmp files in atomic cache directory\n");
+
+    // 4. Corruption & truncation detection (SHA-256 payload check)
+    {
+        NmAirCompileRequest req{};
+        req.metallib_bytes = bnd.data();
+        req.metallib_size = bnd.size();
+        req.function_name = "tri_vs";
+        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        NmAirCacheKey key{};
+        nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &req, &key);
+
+        std::string fpath = cache_dir + "/" + std::string(key.hex, 2) + "/" +
+                            std::string(key.hex + 2, 2) + "/" + std::string(key.hex, 64) + ".nmir3";
+        std::vector<uint8_t> raw;
+        if (!read_file(fpath, raw) || raw.size() < 200) {
+            std::fprintf(stderr, "FAIL: cache file missing at %s\n", fpath.c_str());
+            return 1;
+        }
+        // Flip 1 bit in IR3 payload
+        raw[raw.size() - 17] ^= 0x01u;
+        {
+            std::ofstream ofs(fpath, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char *>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        }
+        NmAirCompiledShader bad{};
+        NmAirCacheStatus cst = nm_air_cache_load(cache_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &key, &bad);
+        if (cst != NM_AIR_CACHE_ERR_CORRUPT || bad.ir3_bytes != nullptr) {
+            std::fprintf(stderr, "FAIL: bit-flipped cache file was not rejected as CORRUPT (st=%d)\n", cst);
+            return 1;
+        }
+        // Verify nm_air_compile_cached self-heals on corrupt file (recompiles + atomically replaces!)
+        int healed_hit = -1;
+        if (nm_air_compile_cached(comp, cache_dir.c_str(), &req, &bad, &healed_hit) != NM_AIR_OK || healed_hit != 0) {
+            std::fprintf(stderr, "FAIL: compile_cached did not self-heal corrupt entry (hit=%d)\n", healed_hit);
+            return 1;
+        }
+        nm_air_shader_free(&bad);
+        // Next load MUST succeed cleanly!
+        if (nm_air_cache_load(cache_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &key, &bad) != NM_AIR_CACHE_HIT) {
+            std::fprintf(stderr, "FAIL: self-healed cache entry failed reload!\n");
+            return 1;
+        }
+        nm_air_shader_free(&bad);
+        std::printf("[PASS] Bit-flip corruption rejected (NM_AIR_CACHE_ERR_CORRUPT) + atomic self-heal verified\n");
+    }
+
+    nm_air_compiler_destroy(comp);
+    std::printf("ALL ATOMIC PIPELINE CACHE TESTS PASSED!\n");
+    return 0;
+}

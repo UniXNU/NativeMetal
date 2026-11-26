@@ -1,0 +1,66 @@
+/* SPDX-License-Identifier: MIT */
+/* Atomic on-disk binary pipeline cache for Zero-m2v Apple AIR -> A740 IR3 compiler.
+ * Safe for C11, C++20, ObjC++, and Rust FFI. POSIX atomic write-temp + fsync + rename. */
+#ifndef NATIVE_METAL_AIR_CACHE_CABI_H
+#define NATIVE_METAL_AIR_CACHE_CABI_H
+
+#include "air_to_nir/air_to_nir_cabi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(1)
+#define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
+#define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
+
+typedef enum NmAirCacheStatus {
+    NM_AIR_CACHE_HIT          = 0,
+    NM_AIR_CACHE_MISS         = 1,
+    NM_AIR_CACHE_STORED       = 2,
+    NM_AIR_CACHE_ERR_INVALID  = -1,
+    NM_AIR_CACHE_ERR_IO       = -2,
+    NM_AIR_CACHE_ERR_CORRUPT  = -3,
+    NM_AIR_CACHE_ERR_MISMATCH = -4,
+    NM_AIR_CACHE_ERR_OOM      = -5,
+} NmAirCacheStatus;
+
+typedef struct NmAirCacheKey {
+    uint8_t bytes[NM_AIR_CACHE_KEY_BYTES];
+    char    hex[NM_AIR_CACHE_KEY_HEX_LEN];
+} NmAirCacheKey;
+
+/* Compute deterministic 256-bit cache key for a compile request (chip_id, compiler revision,
+ * C ABI version, semantic compile flags, local_size_override, function name, target AIR payload
+ * hash, sorted function constants, sorted linked functions, and sorted visible function tables). */
+NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+                                     const NmAirCompileRequest *req,
+                                     NmAirCacheKey *out_key);
+
+/* Load and SHA-256-validate a cached IR3 shader + full A740 hardware reflection.
+ * On NM_AIR_CACHE_HIT, caller owns out_shader and frees it with nm_air_shader_free(). */
+NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
+                                   uint32_t chip_id,
+                                   const NmAirCacheKey *key,
+                                   NmAirCompiledShader *out_shader);
+
+/* Atomically persist a compiled IR3 shader + reflection to `<cache_dir>/<h01>/<h23>/<hex>.nmir3`
+ * via unique temp file + fsync + POSIX atomic rename (never leaves partial/torn cache files). */
+NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+                                    const NmAirCacheKey *key,
+                                    const NmAirCompiledShader *shader);
+
+/* Convenience helper: check cache_dir first (unless NM_AIR_FLAG_CAPTURE_DISASM or
+ * NM_AIR_FLAG_CAPTURE_NIR is set), compile via nm_air_compile() on miss, and atomically store
+ * on NM_AIR_OK. Never caches Contract 7 errors. */
+NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
+                                  const char *cache_dir,
+                                  const NmAirCompileRequest *req,
+                                  NmAirCompiledShader *out_shader,
+                                  int *out_cache_hit);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NATIVE_METAL_AIR_CACHE_CABI_H */

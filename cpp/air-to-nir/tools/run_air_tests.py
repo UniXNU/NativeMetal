@@ -62,7 +62,15 @@ def main():
             os.path.join(AIR_DIR, "src", "air_to_nir_cabi.cpp"),
             "-o", cabi_nomesa,
         ])
-        print("[PASS] Zero-Mesa C ABI build check")
+        cache_nomesa = os.path.join(tmp, "libair_cache_nomesa.o")
+        subprocess.check_call([
+            "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-c",
+            "-I", os.path.join(AIR_DIR, "include"),
+            "-I", os.path.join(AIR_DIR, "src"),
+            os.path.join(AIR_DIR, "src", "air_cache.cpp"),
+            "-o", cache_nomesa,
+        ])
+        print("[PASS] Zero-Mesa C ABI + Atomic Cache build check")
 
         if not mesa_src:
             print("[SKIP] Live Mesa NIR->IR3 test (pass --mesa-src/--mesa-build to enable)")
@@ -185,6 +193,56 @@ def main():
                 print(f"[PASS] ir3-disasm -c 43050a01 {bf}: verified argbuf slots 256/257/258 + VFT inlining ({os.path.getsize(full)}B)")
             else:
                 print(f"[PASS] ir3-disasm -c 43050a01 {bf} ({os.path.getsize(full)}B)")
+
+        # 5. Atomic binary pipeline cache ASan/UBSan tests (key determinism, bit-exact round-trip, tamper/self-heal)
+        cache_bin = os.path.join(tmp, "test_air_cache")
+        cache_dir = os.path.join(tmp, "nm_cache")
+        cache_cmd = [
+            "g++", "-std=c++20", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined",
+            "-DNM_AIR_HAS_MESA=1", "-DNDEBUG",
+            "-DUTIL_ARCH_LITTLE_ENDIAN=1", "-DUTIL_ARCH_BIG_ENDIAN=0",
+            "-DHAVE_PTHREAD=1", "-DHAVE_TIMESPEC_GET=1", "-DHAVE_STRUCT_TIMESPEC=1",
+            "-I", os.path.join(AIR_DIR, "include"),
+            "-I", os.path.join(AIR_DIR, "src"),
+            "-isystem", os.path.join(mesa_src, "include"),
+            "-isystem", os.path.join(mesa_src, "src"),
+            "-isystem", os.path.join(mesa_src, "src/compiler"),
+            "-isystem", os.path.join(mesa_src, "src/compiler/nir"),
+            "-isystem", os.path.join(mesa_src, "src/freedreno"),
+            "-isystem", os.path.join(mesa_src, "src/freedreno/common"),
+            "-isystem", os.path.join(mesa_src, "src/freedreno/ir3"),
+            "-isystem", os.path.join(mesa_bld, "src"),
+            "-isystem", os.path.join(mesa_bld, "src/compiler"),
+            "-isystem", os.path.join(mesa_bld, "src/compiler/nir"),
+            "-isystem", os.path.join(mesa_bld, "src/freedreno/ir3"),
+            "-isystem", os.path.join(mesa_bld, "src/freedreno/isa"),
+            os.path.join(AIR_DIR, "src", "mtlb_parser.cpp"),
+            os.path.join(AIR_DIR, "src", "bitcode_reader.cpp"),
+            os.path.join(AIR_DIR, "src", "air_metadata.cpp"),
+            os.path.join(AIR_DIR, "src", "air_to_nir.cpp"),
+            os.path.join(AIR_DIR, "src", "ir3_pipeline.cpp"),
+            os.path.join(AIR_DIR, "src", "air_to_nir_cabi.cpp"),
+            os.path.join(AIR_DIR, "src", "air_cache.cpp"),
+            os.path.join(AIR_DIR, "tests", "test_air_cache.cpp"),
+            "-Wl,--start-group",
+            os.path.join(mesa_bld, "src/freedreno/ir3/libfreedreno_ir3.a"),
+            os.path.join(mesa_bld, "src/freedreno/isa/libir3encode.a"),
+            os.path.join(mesa_bld, "src/freedreno/isa/libir3decode.a"),
+            os.path.join(mesa_bld, "src/freedreno/common/libfreedreno_common.a"),
+            os.path.join(mesa_bld, "src/compiler/nir/libnir.a"),
+            os.path.join(mesa_bld, "src/compiler/isaspec/libisaspec.a"),
+            os.path.join(mesa_bld, "src/compiler/libcompiler.a"),
+            os.path.join(mesa_bld, "src/util/libmesa_util.a"),
+            os.path.join(mesa_bld, "src/c11/impl/libmesa_util_c11.a"),
+            os.path.join(mesa_bld, "src/util/libmesa_util_simd.a"),
+            os.path.join(mesa_bld, "src/util/blake3/libblake3.a"),
+            "-Wl,--end-group",
+            "-lpthread", "-lm", "-ldl", "-lz",
+            "-o", cache_bin,
+        ]
+        subprocess.check_call(cache_cmd)
+        subprocess.check_call([cache_bin, args.boundary_metallib, args.suite_metallib, cache_dir])
 
     print("\nALL AIR -> NIR -> ADRENO 740 IR3 TESTS PASSED!")
     return 0
