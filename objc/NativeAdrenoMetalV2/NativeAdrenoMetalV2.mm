@@ -12,9 +12,11 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -522,21 +524,125 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
 }
 @end
 
+static inline double nm_v2_uptime_sec(void) {
+    return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+}
+
+static inline uint64_t nm_v2_next_trace_id(void) {
+    static std::atomic<uint64_t> sNextId{1};
+    return sNextId.fetch_add(1, std::memory_order_relaxed);
+}
+
+// P0-3: ARM64e ABI-safe dynamic SPI fallback resolver shared by NMV2MetalDevice and NMV2Object.
+// Inspects the exact ObjC method encoding on the matching macOS IOGPUMetal*/_MTL* reference class
+// so methods returning structs/unions/arrays (passed via x8 / HFA / x0+x1) are NEVER bound to a
+// scalar-zero stub. Declines init*/alloc*/dealloc/targetDeviceInfo to avoid bogus object/null traps.
+static uint64_t nm_v2_iogpu_zero_stub(id, SEL) { return 0; }
+static float nm_v2_iogpu_float_zero_stub(id, SEL) { return 0.0f; }
+static double nm_v2_iogpu_double_zero_stub(id, SEL) { return 0.0; }
+
+static BOOL nm_v2_resolve_ref_instance_method(Class cls, SEL selector, const char *refClassName) {
+    if (!cls || !selector || !refClassName) return NO;
+    const char *sname = sel_getName(selector);
+    if (!sname || sname[0] == '\0') return NO;
+    if (strcmp(sname, "targetDeviceInfo") == 0 ||
+        strcmp(sname, "dealloc") == 0 ||
+        strncmp(sname, "init", 4) == 0 ||
+        strncmp(sname, "alloc", 5) == 0) {
+        return NO;
+    }
+    Class ref = objc_getClass(refClassName);
+    Method m = ref ? class_getInstanceMethod(ref, selector) : nullptr;
+    if (!m) return NO;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc || enc[0] == '\0') return NO;
+    const char *ret = enc;
+    while (*ret == 'r' || *ret == 'n' || *ret == 'N' || *ret == 'o' ||
+           *ret == 'O' || *ret == 'R' || *ret == 'V' || *ret == 'A') {
+        ++ret;
+    }
+    IMP stub = nullptr;
+    switch (*ret) {
+        case 'v':
+        case 'c':
+        case 'i':
+        case 's':
+        case 'l':
+        case 'q':
+        case 'C':
+        case 'I':
+        case 'S':
+        case 'L':
+        case 'Q':
+        case 'B':
+        case '@':
+        case '#':
+        case ':':
+        case '^':
+        case '*':
+            stub = (IMP)nm_v2_iogpu_zero_stub;
+            break;
+        case 'f':
+            stub = (IMP)nm_v2_iogpu_float_zero_stub;
+            break;
+        case 'd':
+            stub = (IMP)nm_v2_iogpu_double_zero_stub;
+            break;
+        default:
+            fprintf(stderr,
+                    "[NativeAdrenoMetalV2] SPI resolver declined non-scalar -[%s %s] (ref=%s enc=%s)\n",
+                    class_getName(cls), sname, refClassName, enc);
+            return NO;
+    }
+    const BOOL added = class_addMethod(cls, selector, stub, enc);
+    if (added) {
+        fprintf(stderr,
+                "[NativeAdrenoMetalV2] SPI fallback stub installed: -[%s %s] (ref=%s enc=%s)\n",
+                class_getName(cls), sname, refClassName, enc);
+    }
+    return added;
+}
+
+static void nm_v2_register_spi_protocols(void);
+
+// ============================================================================
+// Common Base Object (globalTraceObjectID + P0-3 ARM64e ABI-Safe SPI Resolver)
+// ============================================================================
+@interface NMV2Object : NSObject {
+@public
+    uint64_t _globalTraceObjectID;
+}
+- (uint64_t)globalTraceObjectID;
++ (const char *)nmV2ReferenceIOGPUClassName;
+@end
+
+@interface NMV2ResourceGroup : NMV2Object {
+@public
+    NSArray *_resources;
+}
+- (BOOL)containsResource:(id<MTLResource>)resource;
+@end
+
 // ============================================================================
 // Resource Objects: Buffer, Texture (Linear / Aliased Buffer / IOSurface), Heap
 // ============================================================================
 @class NMV2Heap;
 
-@interface NMV2Buffer : NSObject <MTLBuffer> {
+@interface NMV2Buffer : NMV2Object <MTLBuffer> {
 @public
     __weak id<MTLDevice> _device;
     NmV2ResourceInfo _res;
+    NmV2ResourceInfo _rootRes;
+    IOSurfaceRef _iosurface;
     NSUInteger _length;
     MTLResourceOptions _options;
     NMV2Heap *_heap;
     NSUInteger _heapOffset;
     uint64_t _heapAllocSize;
     BOOL _aliasable;
+    pid_t _responsiblePid;
+    uint64_t _parentGPUAddress;
+    uint64_t _parentGPUSize;
     void (^_deallocator)(void *pointer, NSUInteger length);
     void *_noCopyPtr;
     NSUInteger _noCopyLen;
@@ -545,7 +651,7 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
 @property(copy, nullable) NSString *label;
 @end
 
-@interface NMV2Texture : NSObject <MTLTexture> {
+@interface NMV2Texture : NMV2Object <MTLTexture> {
 @public
     __weak id<MTLDevice> _device;
     NmV2ResourceInfo _res;
@@ -577,12 +683,13 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
     uint16_t _nmPixelFormat;
     uint16_t _layout;
     BOOL _aliasable;
+    pid_t _responsiblePid;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
 @end
 
-@interface NMV2Heap : NSObject <MTLHeap> {
+@interface NMV2Heap : NMV2Object <MTLHeap> {
 @public
     __weak id<MTLDevice> _device;
     NmV2ResourceInfo _res;
@@ -609,7 +716,7 @@ struct NMV2InlineSamplerSlot {
     uint32_t dwords[16];    // Pre-packed A740 64B sampler descriptor
 };
 
-@interface NMV2Function : NSObject <MTLFunction> {
+@interface NMV2Function : NMV2Object <MTLFunction> {
 @public
     __weak id<MTLDevice> _device;
     NSString *_name;
@@ -685,7 +792,7 @@ struct NMV2InlineSamplerSlot {
 - (const void *)bitCodeHash;
 @end
 
-@interface NMV2FunctionHandle : NSObject <MTLFunctionHandle> {
+@interface NMV2FunctionHandle : NMV2Object <MTLFunctionHandle> {
 @public
     __weak id<MTLDevice> _device;
     NMV2Function *_function;
@@ -694,7 +801,7 @@ struct NMV2InlineSamplerSlot {
 }
 @end
 
-@interface NMV2VisibleFunctionTable : NSObject <MTLVisibleFunctionTable> {
+@interface NMV2VisibleFunctionTable : NMV2Object <MTLVisibleFunctionTable> {
 @public
     __weak id<MTLDevice> _device;
     NSUInteger _functionCount;
@@ -703,16 +810,18 @@ struct NMV2InlineSamplerSlot {
 @property(copy, nullable) NSString *label;
 @end
 
-@interface NMV2Library : NSObject <MTLLibrary> {
+@interface NMV2Library : NMV2Object <MTLLibrary> {
 @public
     __weak id<MTLDevice> _device;
     NSData *_metallibData;
     NSMutableDictionary<NSString *, NMV2Function *> *_functions;
+    BOOL _shaderValidationEnabled;
+    NSString *_overrideTriple;
 }
 @property(copy, nullable) NSString *label;
 @end
 
-@interface NMV2ComputePipelineState : NSObject <MTLComputePipelineState> {
+@interface NMV2ComputePipelineState : NMV2Object <MTLComputePipelineState> {
 @public
     __weak id<MTLDevice> _device;
     NMV2Function *_function;
@@ -752,7 +861,7 @@ struct NMV2InlineSamplerSlot {
 static constexpr uint32_t kNMV2MaxVertexBindings = 8;
 static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
 
-@interface NMV2RenderPipelineState : NSObject <MTLRenderPipelineState> {
+@interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
 @public
     __weak id<MTLDevice> _device;
     NMV2Function *_vertexFunction;
@@ -814,7 +923,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
 @property(readonly, nullable) NSString *label;
 @end
 
-@interface NMV2SamplerState : NSObject <MTLSamplerState> {
+@interface NMV2SamplerState : NMV2Object <MTLSamplerState> {
 @public
     __weak id<MTLDevice> _device;
     uint32_t _a740Descriptor[16];
@@ -823,7 +932,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
 @property(readonly, nullable) NSString *label;
 @end
 
-@interface NMV2DepthStencilState : NSObject <MTLDepthStencilState> {
+@interface NMV2DepthStencilState : NMV2Object <MTLDepthStencilState> {
 @public
     __weak id<MTLDevice> _device;
     uint32_t _depthTestEnable;
@@ -841,12 +950,13 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
 @property(readonly, nullable) NSString *label;
 @end
 
-@interface NMV2Event : NSObject <MTLEvent> {
+@interface NMV2Event : NMV2Object <MTLEvent> {
 @public
     __weak id<MTLDevice> _device;
     NSCondition *_cond;
     uint64_t _signaledValue;
     NmV2ResourceInfo _eventRes;
+    BOOL _enableBarrier;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_waitForValue:(uint64_t)targetValue timeoutSeconds:(double)timeoutSec;
@@ -870,14 +980,14 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
 @property uint64_t signaledValue;
 @end
 
-@interface NMV2Fence : NSObject <MTLFence> {
+@interface NMV2Fence : NMV2Object <MTLFence> {
 @public
     __weak id<MTLDevice> _device;
 }
 @property(copy, nullable) NSString *label;
 @end
 
-@interface NMV2BinaryArchive : NSObject <MTLBinaryArchive> {
+@interface NMV2BinaryArchive : NMV2Object <MTLBinaryArchive> {
 @public
     __weak id<MTLDevice> _device;
 }
@@ -887,13 +997,26 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
 // ============================================================================
 // Queue, CommandBuffer, Blit & Compute Encoders
 // ============================================================================
-@interface NMV2CommandQueue : NSObject <MTLCommandQueue> {
+@interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
 @public
     __weak id<MTLDevice> _device;
     dispatch_queue_t _submitQueue;
+    dispatch_queue_t _completionQueue;
+    dispatch_queue_t _submissionQueue;
+    NSUInteger _maxCommandBufferCount;
     NSUInteger _gpuPriority;
     NSUInteger _bgPriority;
     pid_t _responsiblePid;
+    int _backgroundTrackingPID;
+    BOOL _profilingEnabled;
+    BOOL _statEnabled;
+    BOOL _executionEnabled;
+    BOOL _skipRender;
+    uint64_t _statOptions;
+    uint64_t _statLocations;
+    NSUInteger _numInternalSampleCounters;
+    NSUInteger _numRequestedCounters;
+    id _counterInfo;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)setGPUPriority:(NSUInteger)priority;
@@ -904,6 +1027,10 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
 - (NSUInteger)getBackgroundGPUPriority;
 - (BOOL)_setGPUPriority:(NSUInteger)priority backgroundPriority:(NSUInteger)bgPriority;
 - (void)setResponsibleProcess:(pid_t)pid;
+- (void)setCompletionQueue:(dispatch_queue_t)queue;
+- (dispatch_queue_t)completionQueue;
+- (void)setSubmissionQueue:(dispatch_queue_t)queue;
+- (dispatch_queue_t)commitQueue;
 @end
 
 @interface NMV2PendingEventOp : NSObject {
@@ -932,7 +1059,7 @@ enum : uint32_t {
 @implementation NMV2PendingPresent
 @end
 
-@interface NMV2CommandBuffer : NSObject <MTLCommandBuffer> {
+@interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
 @public
     __weak id<MTLDevice> _device;
     NMV2CommandQueue *_queue;
@@ -952,14 +1079,28 @@ enum : uint32_t {
     BOOL _completing;
     BOOL _finished;
     BOOL _hasGpuCommands;
+    BOOL _retainedReferences;
+    MTLCommandBufferErrorOption _errorOptions;
+    BOOL _profilingEnabled;
+    BOOL _sharedIndirectionTable;
+    uint64_t _protectionOptions;
+    id _logs;
+    id _privateData;
+    NSUInteger _privateDataOffset;
+    id _privateLoggingBuffer;
+    CFTimeInterval _kernelStartTime;
+    CFTimeInterval _kernelEndTime;
+    CFTimeInterval _gpuStartTime;
+    CFTimeInterval _gpuEndTime;
 }
 @property(copy, nullable) NSString *label;
 - (NSMutableDictionary *)userDictionary;
+- (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
 - (BOOL)_flushPendingGpuCommandsForCpuSync;
 - (void)_completeWithWaitCode:(int32_t)wrc;
 @end
 
-@interface NMV2BlitCommandEncoder : NSObject <MTLBlitCommandEncoder> {
+@interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
 @public
     NMV2CommandBuffer *_cmdBuf;
 }
@@ -971,9 +1112,10 @@ static constexpr uint32_t kNMV2MaxTextureSlots = 128;
 static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
 static constexpr uint32_t kNMV2MaxViewports = 16;
 
-@interface NMV2ComputeCommandEncoder : NSObject <MTLComputeCommandEncoder> {
+@interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
 @public
     NMV2CommandBuffer *_cmdBuf;
+    MTLDispatchType _dispatchType;
     NMV2ComputePipelineState *_pipeline;
     NMV2Buffer *_boundBuffers[kNMV2MaxComputeBufferSlots];
     NMV2TransientBO *_boundTransientBuffers[kNMV2MaxComputeBufferSlots];
@@ -987,7 +1129,7 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 @property(copy, nullable) NSString *label;
 @end
 
-@interface NMV2RenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
+@interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
 @public
     NMV2CommandBuffer *_cmdBuf;
     NMV2RenderPipelineState *_pipeline;
@@ -1053,19 +1195,110 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 #pragma clang diagnostic ignored "-Wprotocol"
 #pragma clang diagnostic ignored "-Wobjc-protocol-property-synthesis"
 
+@implementation NMV2Object
++ (void)initialize {
+    if (self == [NMV2Object class]) {
+        nm_v2_register_spi_protocols();
+    }
+}
+- (instancetype)init {
+    self = [super init];
+    if (!self) return nil;
+    _globalTraceObjectID = nm_v2_next_trace_id();
+    return self;
+}
+- (uint64_t)globalTraceObjectID {
+    return _globalTraceObjectID;
+}
++ (const char *)nmV2ReferenceIOGPUClassName {
+    return nullptr;
+}
++ (BOOL)resolveInstanceMethod:(SEL)sel {
+    const char *refName = [self nmV2ReferenceIOGPUClassName];
+    if (refName && nm_v2_resolve_ref_instance_method(self, sel, refName)) {
+        return YES;
+    }
+    return [super resolveInstanceMethod:sel];
+}
+@end
+
+@implementation NMV2ResourceGroup
+- (BOOL)containsResource:(id<MTLResource>)resource {
+    if (!resource || !_resources) return NO;
+    return [_resources containsObject:resource];
+}
+@end
+
 @implementation NMV2Buffer
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalBuffer"; }
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)length { return _length; }
 - (void *)contents { return _res.cpu_ptr; }
 - (uint64_t)gpuAddress { return _res.gpu_va; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_res.gpu_va}; }
+- (uint64_t)allocationID { return _res.token_id; }
 - (NSUInteger)allocatedSize { return (NSUInteger)_res.size_bytes; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
 - (MTLStorageMode)storageMode { return MTLStorageModeShared; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
 - (MTLResourceOptions)resourceOptions { return _options; }
+- (MTLResourceOptions)unfilteredResourceOptions { return _options; }
+- (NSUInteger)protectionOptions { return 0; }
+- (NSUInteger)resourceIndex { return 0; }
+- (MTLBufferSparseTier)sparseBufferTier { return MTLBufferSparseTierNone; }
+- (IOSurfaceRef)iosurface { return _iosurface; }
+- (IOSurfaceRef)_aneIOSurface { return _iosurface; }
+- (uint64_t)parentGPUAddress { return _parentGPUAddress ? _parentGPUAddress : _res.gpu_va; }
+- (void)setParentGPUAddress:(uint64_t)addr { _parentGPUAddress = addr; }
+- (uint64_t)parentGPUSize { return _parentGPUSize ? _parentGPUSize : (uint64_t)_length; }
+- (void)setParentGPUSize:(uint64_t)sz { _parentGPUSize = sz; }
+- (BOOL)detachBacking { return NO; }
+- (void)addDebugMarker:(NSString *)marker range:(NSRange)range { (void)marker; (void)range; }
+- (void)removeAllDebugMarkers {}
 - (id<MTLHeap>)heap { return _heap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return state; }
+- (BOOL)isPurgeable { return NO; }
+- (BOOL)isComplete { return YES; }
+- (BOOL)isWriteComplete { return YES; }
+- (void)waitUntilComplete {
+    NMV2DeviceState *st = nm_v2_state(_device);
+    if (st && st->_dev) {
+        (void)nm_v2_device_wait_idle(st->_dev, 5000000000ULL);
+    }
+}
+- (BOOL)doesAliasResource:(id<MTLResource>)resource {
+    if (!resource) return NO;
+    if (resource == self) return YES;
+    if (_heap && [resource isKindOfClass:[NMV2Buffer class]]) {
+        NMV2Buffer *o = (NMV2Buffer *)resource;
+        if (o->_heap == _heap && _heapAllocSize > 0 && o->_heapAllocSize > 0) {
+            return (_heapOffset < o->_heapOffset + o->_heapAllocSize) &&
+                   (o->_heapOffset < _heapOffset + _heapAllocSize);
+        }
+    } else if (_heap && [resource isKindOfClass:[NMV2Texture class]]) {
+        NMV2Texture *o = (NMV2Texture *)resource;
+        if (o->_heap == _heap && _heapAllocSize > 0 && o->_heapAllocSize > 0) {
+            return (_heapOffset < o->_heapOffset + o->_heapAllocSize) &&
+                   (o->_heapOffset < _heapOffset + _heapAllocSize);
+        }
+    }
+    return NO;
+}
+- (BOOL)doesAliasAnyResources:(const id<MTLResource> __nonnull [__nonnull])resources count:(NSUInteger)count {
+    if (!resources) return NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if ([self doesAliasResource:resources[i]]) return YES;
+    }
+    return NO;
+}
+- (BOOL)doesAliasAllResources:(const id<MTLResource> __nonnull [__nonnull])resources count:(NSUInteger)count {
+    if (!resources || count == 0) return NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (![self doesAliasResource:resources[i]]) return NO;
+    }
+    return YES;
+}
 - (void)makeAliasable {
     if (!_heap || _aliasable) return;
     _aliasable = YES;
@@ -1077,7 +1310,9 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     [_heap _reclaimAliasableRangeOffset:_heapOffset size:_heapAllocSize];
 }
 - (BOOL)isAliasable { return _aliasable; }
-- (void)setResponsibleProcess:(pid_t)pid { (void)pid; }
+- (pid_t)responsibleProcess { return _responsiblePid; }
+- (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
+- (int)setOwnerWithIdentity:(uint32_t)identity { (void)identity; return 46 /* KERN_NOT_SUPPORTED */; }
 - (void)didModifyRange:(NSRange)range {
     (void)range;
     NMV2DeviceState *st = nm_v2_state(_device);
@@ -1085,6 +1320,18 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
         nm_v2_resource_mark_cpu_written(st->_dev, _res.token_id, _res.token_generation,
                                         _res.token_kind, _res.token_flags);
     }
+}
+- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                          offset:(NSUInteger)offset
+                                     bytesPerRow:(NSUInteger)bytesPerRow
+                                   bytesPerImage:(NSUInteger)bytesPerImage {
+    (void)bytesPerImage;
+    return [self newTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow];
+}
+- (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                         offset:(NSUInteger)offset
+                                    bytesPerRow:(NSUInteger)bytesPerRow {
+    return [self newTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                     offset:(NSUInteger)offset
@@ -1130,12 +1377,22 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 }
 - (void)dealloc {
     NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev && _res.token_id != 0) {
-        nm_v2_resource_destroy(st->_dev, _res.token_id, _res.token_generation,
-                               _res.token_kind, _res.token_flags);
+    if (st && st->_dev) {
+        if (_res.token_id != 0) {
+            nm_v2_resource_destroy(st->_dev, _res.token_id, _res.token_generation,
+                                   _res.token_kind, _res.token_flags);
+        }
+        if (_rootRes.token_id != 0 && _rootRes.token_id != _res.token_id) {
+            nm_v2_resource_destroy(st->_dev, _rootRes.token_id, _rootRes.token_generation,
+                                   _rootRes.token_kind, _rootRes.token_flags);
+        }
     }
     if (_heap && !_aliasable && _heapAllocSize > 0) {
         [_heap _reclaimAliasableRangeOffset:_heapOffset size:_heapAllocSize];
+    }
+    if (_iosurface) {
+        CFRelease(_iosurface);
+        _iosurface = nullptr;
     }
     if (_deallocator) {
         BOOL safeToReleaseHostPages = YES;
@@ -1160,6 +1417,7 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 @end
 
 @implementation NMV2Texture
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalTexture"; }
 - (instancetype)init {
     self = [super init];
     if (!self) return nil;
@@ -1172,6 +1430,14 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 - (id<MTLDevice>)device { return _device; }
 - (id<MTLBuffer>)buffer { return _parentBuffer; }
 - (id<MTLTexture>)parentTexture { return _parentTexture; }
+- (id<MTLResource>)rootResource {
+    NMV2Texture *cur = self;
+    while (cur->_parentTexture) {
+        cur = cur->_parentTexture;
+    }
+    if (cur->_parentBuffer) return cur->_parentBuffer;
+    return cur;
+}
 - (NSUInteger)parentRelativeLevel { return _baseMipLevel; }
 - (NSUInteger)parentRelativeSlice { return _baseArrayLayer; }
 - (MTLTextureSwizzleChannels)swizzle {
@@ -1191,10 +1457,36 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 - (NSUInteger)arrayLength { return _desc.arrayLength; }
 - (MTLTextureUsage)usage { return _desc.usage; }
 - (BOOL)isFramebufferOnly { return NO; }
+- (BOOL)isDrawable { return (_iosurface != nullptr); }
+- (BOOL)isShareable { return (_iosurface != nullptr); }
+- (BOOL)allowGPUOptimizedContents { return YES; }
+- (BOOL)isCompressed { return NO; }
+- (BOOL)isSparse { return NO; }
+- (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
+- (NSInteger)compressionFeedback { return 0; }
+- (NSUInteger)compressionFootprint { return 0; }
+- (NSUInteger)rotation { return 0; }
+- (NSUInteger)numFaces {
+    return (_desc && (_desc.textureType == MTLTextureTypeCube || _desc.textureType == MTLTextureTypeCubeArray))
+        ? 6 : 1;
+}
+- (NSUInteger)firstMipmapInTail { return 0; }
+- (NSUInteger)tailSizeInBytes { return 0; }
+- (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
+- (NSUInteger)sparseSurfaceDefaultValue { return 0; }
+- (NSUInteger)colorSpaceConversionMatrix { return 0; }
+- (uint32_t)swizzleKey { return 0; }
+- (NSInteger)writeAccessPattern { return 0; }
 - (IOSurfaceRef)iosurface { return _iosurface; }
 - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
 - (NSUInteger)bufferOffset { return _bufferOffset; }
 - (NSUInteger)bufferBytesPerRow { return _bytesPerRow; }
+- (uint64_t)gpuAddress { return _res.gpu_va; }
+- (uint64_t)gpuHandle { return _res.gpu_va; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_res.gpu_va}; }
+- (uint64_t)allocationID { return _res.token_id; }
+- (uint64_t)uniqueIdentifier { return _res.token_id ? _res.token_id : _globalTraceObjectID; }
+- (NSUInteger)resourceIndex { return 0; }
 - (NSUInteger)allocatedSize { return (NSUInteger)_res.size_bytes; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
 - (MTLStorageMode)storageMode {
@@ -1210,9 +1502,52 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
         ? MTLResourceStorageModePrivate
         : MTLResourceStorageModeShared;
 }
+- (MTLResourceOptions)unfilteredResourceOptions { return [self resourceOptions]; }
+- (NSUInteger)protectionOptions { return 0; }
 - (id<MTLHeap>)heap { return _heap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return state; }
+- (BOOL)isPurgeable { return NO; }
+- (BOOL)isComplete { return YES; }
+- (BOOL)isWriteComplete { return YES; }
+- (void)waitUntilComplete {
+    NMV2DeviceState *st = nm_v2_state(_device);
+    if (st && st->_dev) {
+        (void)nm_v2_device_wait_idle(st->_dev, 5000000000ULL);
+    }
+}
+- (BOOL)doesAliasResource:(id<MTLResource>)resource {
+    if (!resource) return NO;
+    if (resource == self) return YES;
+    if (_heap && [resource isKindOfClass:[NMV2Texture class]]) {
+        NMV2Texture *o = (NMV2Texture *)resource;
+        if (o->_heap == _heap && _heapAllocSize > 0 && o->_heapAllocSize > 0) {
+            return (_heapOffset < o->_heapOffset + o->_heapAllocSize) &&
+                   (o->_heapOffset < _heapOffset + _heapAllocSize);
+        }
+    } else if (_heap && [resource isKindOfClass:[NMV2Buffer class]]) {
+        NMV2Buffer *o = (NMV2Buffer *)resource;
+        if (o->_heap == _heap && _heapAllocSize > 0 && o->_heapAllocSize > 0) {
+            return (_heapOffset < o->_heapOffset + o->_heapAllocSize) &&
+                   (o->_heapOffset < _heapOffset + _heapAllocSize);
+        }
+    }
+    return NO;
+}
+- (BOOL)doesAliasAnyResources:(const id<MTLResource> __nonnull [__nonnull])resources count:(NSUInteger)count {
+    if (!resources) return NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if ([self doesAliasResource:resources[i]]) return YES;
+    }
+    return NO;
+}
+- (BOOL)doesAliasAllResources:(const id<MTLResource> __nonnull [__nonnull])resources count:(NSUInteger)count {
+    if (!resources || count == 0) return NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (![self doesAliasResource:resources[i]]) return NO;
+    }
+    return YES;
+}
 - (void)makeAliasable {
     if (!_heap || _aliasable) return;
     _aliasable = YES;
@@ -1224,7 +1559,22 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     [_heap _reclaimAliasableRangeOffset:_heapOffset size:_heapAllocSize];
 }
 - (BOOL)isAliasable { return _aliasable; }
-- (void)setResponsibleProcess:(pid_t)pid { (void)pid; }
+- (pid_t)responsibleProcess { return _responsiblePid; }
+- (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
+- (int)setOwnerWithIdentity:(uint32_t)identity { (void)identity; return 46 /* KERN_NOT_SUPPORTED */; }
+- (void)didModifyData {
+    NMV2DeviceState *st = nm_v2_state(_device);
+    if (st && st->_dev && _res.token_id != 0) {
+        nm_v2_resource_mark_cpu_written(st->_dev, _res.token_id, _res.token_generation,
+                                        _res.token_kind, _res.token_flags);
+    }
+}
+- (BOOL)canGenerateMipmapLevels {
+    const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
+    return (mips > 1 && _layout == NM_LAYOUT_LINEAR && _hasMipLayout &&
+            !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
+            (!_desc || _desc.sampleCount <= 1));
+}
 - (BOOL)_resolveMipLevel:(NSUInteger)level
                    slice:(NSUInteger)slice
                outOffset:(uint64_t *)outOffset
@@ -1514,6 +1864,65 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
                                         slices:NSMakeRange(0, slices)
                                        swizzle:MTLTextureSwizzleChannelsDefault];
 }
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                  resourceIndex:(NSUInteger)resourceIndex {
+    (void)resourceIndex;
+    return [self newTextureViewWithPixelFormat:pixelFormat];
+}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                    textureType:(MTLTextureType)textureType
+                                         levels:(NSRange)levelRange
+                                         slices:(NSRange)sliceRange
+                                  resourceIndex:(NSUInteger)resourceIndex {
+    (void)resourceIndex;
+    return [self newTextureViewWithPixelFormat:pixelFormat
+                                   textureType:textureType
+                                        levels:levelRange
+                                        slices:sliceRange];
+}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                    textureType:(MTLTextureType)textureType
+                                         levels:(NSRange)levelRange
+                                         slices:(NSRange)sliceRange
+                                        swizzle:(MTLTextureSwizzleChannels)swizzle
+                                  resourceIndex:(NSUInteger)resourceIndex {
+    (void)resourceIndex;
+    return [self newTextureViewWithPixelFormat:pixelFormat
+                                   textureType:textureType
+                                        levels:levelRange
+                                        slices:sliceRange
+                                       swizzle:swizzle];
+}
+- (id<MTLTexture>)newTextureViewWithDescriptor:(id)descriptor {
+    if (!descriptor) return nil;
+    MTLPixelFormat pf = _desc.pixelFormat;
+    MTLTextureType tt = _desc.textureType;
+    const NSUInteger mips = _desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1;
+    const NSUInteger slices = nm_v2_total_slices_for_desc(_desc);
+    NSRange lvlRange = NSMakeRange(0, mips);
+    NSRange slcRange = NSMakeRange(0, slices);
+    MTLTextureSwizzleChannels swiz = MTLTextureSwizzleChannelsDefault;
+    if ([descriptor respondsToSelector:@selector(pixelFormat)]) {
+        pf = ((MTLPixelFormat (*)(id, SEL))objc_msgSend)(descriptor, @selector(pixelFormat));
+    }
+    if ([descriptor respondsToSelector:@selector(textureType)]) {
+        tt = ((MTLTextureType (*)(id, SEL))objc_msgSend)(descriptor, @selector(textureType));
+    }
+    if ([descriptor respondsToSelector:@selector(levelRange)]) {
+        lvlRange = ((NSRange (*)(id, SEL))objc_msgSend)(descriptor, @selector(levelRange));
+    }
+    if ([descriptor respondsToSelector:@selector(sliceRange)]) {
+        slcRange = ((NSRange (*)(id, SEL))objc_msgSend)(descriptor, @selector(sliceRange));
+    }
+    if ([descriptor respondsToSelector:@selector(swizzle)]) {
+        swiz = ((MTLTextureSwizzleChannels (*)(id, SEL))objc_msgSend)(descriptor, @selector(swizzle));
+    }
+    return [self newTextureViewWithPixelFormat:pf
+                                   textureType:tt
+                                        levels:lvlRange
+                                        slices:slcRange
+                                       swizzle:swiz];
+}
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
     if (!outDwords || !_desc || _res.gpu_va == 0) return NO;
     NmA740TextureDescParams p{};
@@ -1564,12 +1973,24 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 @end
 
 @implementation NMV2Heap
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalHeap"; }
 - (id<MTLDevice>)device { return _device; }
 - (MTLHeapType)type { return _desc ? _desc.type : MTLHeapTypeAutomatic; }
 - (MTLStorageMode)storageMode { return _desc.storageMode; }
 - (MTLCPUCacheMode)cpuCacheMode { return _desc.cpuCacheMode; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return _desc.hazardTrackingMode; }
 - (MTLResourceOptions)resourceOptions { return _desc.resourceOptions; }
+- (MTLResourceOptions)unfilteredResourceOptions { return _desc.resourceOptions; }
+- (NSUInteger)protectionOptions { return 0; }
+- (NSUInteger)memoryPoolId { return 0; }
+- (uint64_t)gpuAddress { return _res.gpu_va; }
+- (BOOL)detachBacking { return NO; }
+- (NSString *)formattedDescription:(NSUInteger)indent {
+    (void)indent;
+    return [NSString stringWithFormat:@"<NMV2Heap %p size=%llu used=%llu>",
+                                      self, (unsigned long long)_res.size_bytes,
+                                      (unsigned long long)[self usedSize]];
+}
 - (NSUInteger)size { return (NSUInteger)_res.size_bytes; }
 - (NSUInteger)usedSize {
     @synchronized(self) {
@@ -2268,6 +2689,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 #endif
 
 @implementation NMV2Function
++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLFunction"; }
 - (instancetype)init {
     self = [super init];
     if (!self) return nil;
@@ -2300,6 +2722,25 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 - (id<MTLDevice>)device { return _device; }
 - (NSString *)name { return _name; }
 - (MTLFunctionType)functionType { return _functionType; }
+- (MTLFunctionOptions)options { return MTLFunctionOptionNone; }
+- (MTLPatchType)patchType { return MTLPatchTypeNone; }
+- (NSInteger)patchControlPointCount { return 0; }
+- (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
+- (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
+- (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary { return @{}; }
+- (NSData *)bitcodeData { return _metallibData; }
+- (NSUInteger)renderTargetArrayIndexType { return 0; }
+- (NSArray *)arguments { return @[]; }
+- (NSArray *)bindings { return @[]; }
+- (NSArray *)importedLibraries { return @[]; }
+- (NSArray *)importedSymbols { return @[]; }
+- (NSArray *)relocations { return @[]; }
+- (void)setRelocations:(NSArray *)relocations { (void)relocations; }
+- (NSString *)filePath { return nil; }
+- (NSString *)unpackedFilePath { return nil; }
+- (NSInteger)lineNumber { return 0; }
+- (id)returnType { return nil; }
+- (id)debugInstrumentationData { return nil; }
 - (const void *)bitCodeHash { return _bitCodeHash; }
 - (void)dealloc {
 #if NM_V2_HAS_AIR_COMPILER
@@ -2312,8 +2753,21 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 @end
 
 @implementation NMV2Library
++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLLibrary"; }
 - (id<MTLDevice>)device { return _device; }
+- (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
+- (NSString *)installName { return nil; }
 - (NSArray<NSString *> *)functionNames { return _functions.allKeys ?: @[]; }
+- (NSArray<NSString *> *)externFunctionNames { return @[]; }
+- (NSData *)bitcodeData { return _metallibData; }
+- (BOOL)shaderValidationEnabled { return _shaderValidationEnabled; }
+- (void)setShaderValidationEnabled:(BOOL)enabled { _shaderValidationEnabled = enabled; }
+- (NSString *)overrideTriple { return _overrideTriple; }
+- (void)setOverrideTriple:(NSString *)triple { _overrideTriple = [triple copy]; }
+- (id)libraryIdentifier { return nil; }
+- (id<MTLFunction>)newExternFunctionWithName:(NSString *)name {
+    return [self newFunctionWithName:name];
+}
 - (id<MTLFunction>)newFunctionWithName:(NSString *)functionName {
     // Contract 7 strict honesty: NEVER fabricate dummy functions (#179.4).
     if (!functionName) return nil;
@@ -2368,6 +2822,56 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     return nil;
 #endif
 }
+- (void)newFunctionWithName:(NSString *)name
+             constantValues:(MTLFunctionConstantValues *)constantValues
+          completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        id<MTLFunction> fn = constantValues
+            ? [self newFunctionWithName:name constantValues:constantValues error:&err]
+            : [self newFunctionWithName:name];
+        if (!fn && !err) {
+            err = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                [NSString stringWithFormat:@"function '%@' not found", name ?: @""]);
+        }
+        if (completionHandler) completionHandler(fn, err);
+    });
+}
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name
+                        constantValues:(MTLFunctionConstantValues *)constantValues
+                       pipelineLibrary:(id)pipelineLibrary
+                                 error:(NSError **)error {
+    (void)pipelineLibrary;
+    if (constantValues) {
+        return [self newFunctionWithName:name constantValues:constantValues error:error];
+    }
+    id<MTLFunction> fn = [self newFunctionWithName:name];
+    if (!fn && error) {
+        *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                               [NSString stringWithFormat:@"function '%@' not found", name ?: @""]);
+    }
+    return fn;
+}
+- (void)newFunctionWithName:(NSString *)name
+             constantValues:(MTLFunctionConstantValues *)constantValues
+            pipelineLibrary:(id)pipelineLibrary
+          completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        id<MTLFunction> fn = [self newFunctionWithName:name
+                                        constantValues:constantValues
+                                       pipelineLibrary:pipelineLibrary
+                                                 error:&err];
+        if (completionHandler) completionHandler(fn, err);
+    });
+}
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name
+                        constantValues:(MTLFunctionConstantValues *)constantValues
+                         functionCache:(id)functionCache
+                                 error:(NSError **)error {
+    (void)functionCache;
+    return [self newFunctionWithName:name constantValues:constantValues pipelineLibrary:nil error:error];
+}
 - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                                        error:(NSError **)error {
     if (!descriptor || !descriptor.name) {
@@ -2386,20 +2890,47 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
     return fn;
 }
+- (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
+                completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        id<MTLFunction> fn = [self newFunctionWithDescriptor:descriptor error:&err];
+        if (completionHandler) completionHandler(fn, err);
+    });
+}
+- (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
+                          destinationArchive:(id)archive
+                                       error:(NSError **)error {
+    (void)archive;
+    return [self newFunctionWithDescriptor:descriptor error:error];
+}
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+    if (!url || !_metallibData) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"serializeToURL: missing URL or metallib data");
+        return NO;
+    }
+    return [_metallibData writeToURL:url options:NSDataWritingAtomic error:error];
+}
 @end
 
 @implementation NMV2FunctionHandle
++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLFunctionHandle"; }
 - (id<MTLDevice>)device { return _device; }
 - (MTLFunctionType)functionType { return _functionType; }
 - (NSString *)name { return _name; }
 @end
 
 @implementation NMV2VisibleFunctionTable
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalVisibleFunctionTable"; }
 - (id<MTLDevice>)device { return _device; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
 - (MTLStorageMode)storageMode { return MTLStorageModeShared; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
 - (MTLResourceOptions)resourceOptions { return MTLResourceStorageModeShared; }
+- (MTLResourceOptions)unfilteredResourceOptions { return MTLResourceStorageModeShared; }
+- (NSUInteger)protectionOptions { return 0; }
+- (uint64_t)allocationID { return _globalTraceObjectID; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_globalTraceObjectID}; }
 - (NSUInteger)allocatedSize { return _functionCount * 8u; }
 - (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index {
     if (index >= _functionCount || !_entries) return;
@@ -2414,10 +2945,38 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 @end
 
 @implementation NMV2ComputePipelineState
++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLComputePipelineState"; }
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
 - (NSUInteger)threadExecutionWidth { return _threadsizeMode ? 128 : 64; }
 - (NSUInteger)staticThreadgroupMemoryLength { return _sharedSizeBytes; }
+- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+- (NSInteger)shaderValidationState { return 0; }
+- (NSInteger)textureWriteRoundingMode { return 0; }
+- (NSUInteger)allocatedSize { return (NSUInteger)_shaderRes.size_bytes; }
+- (uint64_t)uniqueIdentifier { return _shaderRes.token_id ? _shaderRes.token_id : _globalTraceObjectID; }
+- (uint64_t)gpuHandle { return _shaderRes.gpu_va; }
+- (uint64_t)gpuAddress { return _shaderRes.gpu_va; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_shaderRes.gpu_va}; }
+- (NSUInteger)resourceIndex { return 0; }
+- (id)reflection { return nil; }
+- (id)debugInstrumentationData { return nil; }
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTLFunction>)function {
+    return [self functionHandleWithFunction:function];
+}
+- (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name {
+    if (!name) return nil;
+    if (_function && _function->_name && [_function->_name isEqualToString:name]) {
+        return [self functionHandleWithFunction:_function];
+    }
+    for (NMV2Function *lf in _linkedFunctions) {
+        if (lf->_name && [lf->_name isEqualToString:name]) {
+            return [self functionHandleWithFunction:lf];
+        }
+    }
+    return nil;
+}
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
     if (![function isKindOfClass:[NMV2Function class]]) return nil;
     NMV2Function *fn = (NMV2Function *)function;
@@ -2459,7 +3018,41 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 @end
 
 @implementation NMV2RenderPipelineState
++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLRenderPipelineState"; }
 - (id<MTLDevice>)device { return _device; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
+- (BOOL)threadgroupSizeMatchesTileSize { return NO; }
+- (NSUInteger)imageblockSampleLength { return 0; }
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)imageblockDimensions {
+    (void)imageblockDimensions;
+    return 0;
+}
+- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+- (NSInteger)shaderValidationState { return 0; }
+- (NSInteger)textureWriteRoundingMode { return 0; }
+- (NSUInteger)allocatedSize { return (NSUInteger)(_vsRes.size_bytes + _fsRes.size_bytes); }
+- (uint64_t)uniqueIdentifier { return _vsRes.token_id ? _vsRes.token_id : _globalTraceObjectID; }
+- (uint64_t)gpuHandle { return _vsRes.gpu_va; }
+- (uint64_t)gpuAddress { return _vsRes.gpu_va; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_vsRes.gpu_va}; }
+- (NSUInteger)resourceIndex { return 0; }
+- (id)reflection { return nil; }
+- (BOOL)usesMeshShaderEmulation { return NO; }
+- (id)vertexDebugInstrumentationData { return nil; }
+- (id)fragmentDebugInstrumentationData { return nil; }
+- (id<MTLFunctionHandle>)vertexFunctionHandleWithFunction:(id<MTLFunction>)function {
+    return [self functionHandleWithFunction:function stage:MTLRenderStageVertex];
+}
+- (id<MTLFunctionHandle>)fragmentFunctionHandleWithFunction:(id<MTLFunction>)function {
+    return [self functionHandleWithFunction:function stage:MTLRenderStageFragment];
+}
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableFromVertexStageWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
+    return [self newVisibleFunctionTableWithDescriptor:descriptor stage:MTLRenderStageVertex];
+}
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableFromFragmentStageWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
+    return [self newVisibleFunctionTableWithDescriptor:descriptor stage:MTLRenderStageFragment];
+}
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
                                               stage:(MTLRenderStages)stage {
     if (![function isKindOfClass:[NMV2Function class]]) return nil;
@@ -2513,22 +3106,44 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 @end
 
 @implementation NMV2SamplerState
++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLSamplerState"; }
 - (id<MTLDevice>)device { return _device; }
+- (MTLPixelFormat)pixelFormat { return MTLPixelFormatInvalid; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_globalTraceObjectID}; }
+- (uint64_t)gpuHandle { return _globalTraceObjectID; }
+- (uint64_t)gpuAddress { return 0; }
+- (NSUInteger)resourceIndex { return 0; }
+- (uint64_t)uniqueIdentifier { return _globalTraceObjectID; }
 @end
 
 @implementation NMV2DepthStencilState
++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLDepthStencilState"; }
 - (id<MTLDevice>)device { return _device; }
+- (BOOL)readsDepth { return (_depthTestEnable != 0); }
+- (BOOL)writesDepth { return (_depthWriteEnable != 0); }
+- (BOOL)readsStencil { return (_stencilEnable != 0); }
+- (BOOL)writesStencil {
+    return (_stencilEnable != 0 && (_stencilFrontWriteMask != 0 || _stencilBackWriteMask != 0));
+}
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_globalTraceObjectID}; }
+- (NSUInteger)resourceIndex { return 0; }
+- (uint64_t)uniqueIdentifier { return _globalTraceObjectID; }
 @end
 
 @implementation NMV2Event
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalEvent"; }
 - (instancetype)init {
     self = [super init];
     if (!self) return nil;
     _cond = [[NSCondition alloc] init];
     _signaledValue = 0;
+    _enableBarrier = YES;
     return self;
 }
 - (id<MTLDevice>)device { return _device; }
+- (BOOL)enableBarrier { return _enableBarrier; }
+- (void)setEnableBarrier:(BOOL)enable { _enableBarrier = enable; }
+- (BOOL)supportsRollback { return NO; }
 - (BOOL)_waitForValue:(uint64_t)targetValue timeoutSeconds:(double)timeoutSec {
     NSDate *deadline = (timeoutSec > 0.0) ? [NSDate dateWithTimeIntervalSinceNow:timeoutSec] : nil;
     [_cond lock];
@@ -2573,12 +3188,16 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 @end
 
 @implementation NMV2SharedEvent
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalSharedEvent"; }
 - (instancetype)init {
     self = [super init];
     if (!self) return nil;
     _listeners = [[NSMutableArray alloc] init];
     return self;
 }
+- (MTLSharedEventHandle *)newSharedEventHandle { return nil; }
+- (id)IOSurfaceSharedEvent { return nil; }
+- (BOOL)supportsRollback { return NO; }
 - (uint64_t)signaledValue {
     [_cond lock];
     const uint64_t v = _signaledValue;
@@ -2664,15 +3283,134 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 @end
 
 @implementation NMV2Fence
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalFence"; }
 - (id<MTLDevice>)device { return _device; }
 @end
 
 @implementation NMV2BinaryArchive
++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLBinaryArchive"; }
 - (id<MTLDevice>)device { return _device; }
+- (NSUInteger)options { return 0; }
+- (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                            error:(NSError **)error {
+    (void)descriptor; (void)error;
+    return YES;
+}
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                           error:(NSError **)error {
+    (void)descriptor; (void)error;
+    return YES;
+}
+- (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
+                          library:(id<MTLLibrary>)library
+                            error:(NSError **)error {
+    (void)descriptor; (void)library; (void)error;
+    return YES;
+}
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+    if (!url) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"binary archive URL is nil");
+        return NO;
+    }
+    return [[NSData data] writeToURL:url options:NSDataWritingAtomic error:error];
+}
 @end
 
+static char kNMV2SubmitQueueKey = 0;
+
 @implementation NMV2CommandQueue
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandQueue"; }
+- (instancetype)init {
+    self = [super init];
+    if (!self) return nil;
+    _maxCommandBufferCount = 64;
+    _executionEnabled = YES;
+    return self;
+}
 - (id<MTLDevice>)device { return _device; }
+- (NSUInteger)maxCommandBufferCount { return _maxCommandBufferCount ? _maxCommandBufferCount : 64; }
+- (int)backgroundTrackingPID { return _backgroundTrackingPID; }
+- (void)setBackgroundTrackingPID:(int)pid { _backgroundTrackingPID = pid; }
+- (BOOL)isOpenGLQueue { return NO; }
+- (BOOL)isProfilingEnabled { return _profilingEnabled; }
+- (void)setProfilingEnabled:(BOOL)enabled { _profilingEnabled = enabled; }
+- (BOOL)isStatEnabled { return _statEnabled; }
+- (void)setStatEnabled:(BOOL)enabled { _statEnabled = enabled; }
+- (uint64_t)getStatOptions { return _statOptions; }
+- (uint64_t)StatOptions { return _statOptions; }
+- (void)setStatOptions:(uint64_t)opts { _statOptions = opts; }
+- (uint64_t)getStatLocations { return _statLocations; }
+- (uint64_t)StatLocations { return _statLocations; }
+- (void)setStatLocations:(uint64_t)locs { _statLocations = locs; }
+- (NSUInteger)numInternalSampleCounters { return _numInternalSampleCounters; }
+- (void)setNumInternalSampleCounters:(NSUInteger)n { _numInternalSampleCounters = n; }
+- (NSUInteger)numRequestedCounters { return _numRequestedCounters; }
+- (void)setNumRequestedCounters:(NSUInteger)n { _numRequestedCounters = n; }
+- (id)counterInfo { return _counterInfo; }
+- (void)setCounterInfo:(id)info { _counterInfo = info; }
+- (NSArray *)availableCounters { return @[]; }
+- (NSArray *)availableCountersAndDict { return @[]; }
+- (NSArray *)getRequestedCounters { return @[]; }
+- (NSArray *)subdivideCounterList:(NSArray *)list { (void)list; return @[]; }
+- (int)requestCounters:(NSArray *)counters { (void)counters; return 0; }
+- (int)requestCounters:(NSArray *)counters withIndex:(NSUInteger)idx { (void)counters; (void)idx; return 0; }
+- (void)addPerfSampleHandler:(id)handler { (void)handler; }
+- (BOOL)executionEnabled { return _executionEnabled; }
+- (void)setExecutionEnabled:(BOOL)enabled { _executionEnabled = enabled; }
+- (BOOL)skipRender { return _skipRender; }
+- (void)setSkipRender:(BOOL)skip { _skipRender = skip; }
+- (BOOL)commitSynchronously { return NO; }
+- (BOOL)commitsWithQoS { return NO; }
+- (BOOL)disableCrossQueueHazardTracking { return NO; }
+- (NSUInteger)qosLevel { return 0; }
+- (BOOL)supportsBackgroundAppRole { return NO; }
+- (void)setCompletionQueue:(dispatch_queue_t)queue {
+    @synchronized(self) {
+        _completionQueue = queue;
+    }
+}
+- (dispatch_queue_t)completionQueue {
+    @synchronized(self) {
+        return _completionQueue;
+    }
+}
+- (void)setSubmissionQueue:(dispatch_queue_t)queue {
+    @synchronized(self) {
+        _submissionQueue = queue;
+    }
+}
+- (dispatch_queue_t)commitQueue {
+    @synchronized(self) {
+        return _submissionQueue ? _submissionQueue : _submitQueue;
+    }
+}
+- (void)finish {
+    if (_submitQueue && dispatch_get_specific(&kNMV2SubmitQueueKey) != (__bridge void *)self) {
+        dispatch_sync(_submitQueue, ^{});
+    }
+    NMV2DeviceState *st = nm_v2_state(_device);
+    if (st && st->_dev) {
+        (void)nm_v2_device_wait_idle(st->_dev, 5000000000ULL);
+    }
+}
+- (void)insertDebugCaptureBoundary {}
+- (void)dispatchAvailableCompletionNotifications {}
+- (void)addResidencySet:(id<MTLResidencySet>)residencySet { (void)residencySet; }
+- (void)addResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
+    (void)residencySets; (void)count;
+}
+- (void)removeResidencySet:(id<MTLResidencySet>)residencySet { (void)residencySet; }
+- (void)removeResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
+    (void)residencySets; (void)count;
+}
+- (void)addInternalResidencySet:(id<MTLResidencySet>)residencySet { (void)residencySet; }
+- (void)addInternalResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
+    (void)residencySets; (void)count;
+}
+- (void)removeInternalResidencySet:(id<MTLResidencySet>)residencySet { (void)residencySet; }
+- (void)removeInternalResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
+    (void)residencySets; (void)count;
+}
 - (BOOL)setGPUPriority:(NSUInteger)priority {
     return [self setGPUPriority:priority offset:0];
 }
@@ -2711,6 +3449,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
     return YES;
 }
+- (pid_t)responsibleProcess { return _responsiblePid; }
 - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
 - (id<MTLCommandBuffer>)commandBuffer {
     NMV2DeviceState *st = nm_v2_state(_device);
@@ -2719,6 +3458,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     cb->_device = _device;
     cb->_queue = self;
     cb->_status = MTLCommandBufferStatusNotEnqueued;
+    cb->_retainedReferences = YES;
     cb->_userDictionary = [[NSMutableDictionary alloc] init];
     cb->_scheduledHandlers = [[NSMutableArray alloc] init];
     cb->_completedHandlers = [[NSMutableArray alloc] init];
@@ -2734,11 +3474,22 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     return cb;
 }
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
-    return [self commandBuffer];
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)[self commandBuffer];
+    if (cb) cb->_retainedReferences = NO;
+    return cb;
+}
+- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor {
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)[self commandBuffer];
+    if (!cb) return nil;
+    if (descriptor) {
+        [cb configWithCommandBufferDescriptor:descriptor];
+    }
+    return cb;
 }
 @end
 
 @implementation NMV2CommandBuffer
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
 - (id<MTLDevice>)device { return _device; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
 - (MTLCommandBufferStatus)status {
@@ -2747,7 +3498,65 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 - (NSError *)error {
     @synchronized(self) { return _error; }
 }
-- (BOOL)retainedReferences { return YES; }
+- (BOOL)retainedReferences { return _retainedReferences; }
+- (MTLCommandBufferErrorOption)errorOptions { return _errorOptions; }
+- (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor {
+    if (!descriptor) return;
+    _retainedReferences = descriptor.retainedReferences;
+    _errorOptions = descriptor.errorOptions;
+}
+- (id)logs { return _logs ? _logs : @[]; }
+- (void)setLogs:(id)logs { _logs = logs; }
+- (BOOL)isProfilingEnabled { return _profilingEnabled; }
+- (void)setProfilingEnabled:(BOOL)enabled { _profilingEnabled = enabled; }
+- (NSDictionary *)profilingResults { return @{}; }
+- (id)deadlineProfile { return nil; }
+- (BOOL)sharedIndirectionTable { return _sharedIndirectionTable; }
+- (void)setSharedIndirectionTable:(BOOL)flag { _sharedIndirectionTable = flag; }
+- (NSUInteger)protectionOptions { return (NSUInteger)_protectionOptions; }
+- (void)setProtectionOptions:(NSUInteger)opts { _protectionOptions = (uint64_t)opts; }
+- (id)privateData { return _privateData; }
+- (void)setPrivateData:(id)data { _privateData = data; }
+- (NSUInteger)privateDataOffset { return _privateDataOffset; }
+- (void)setPrivateDataOffset:(NSUInteger)offset { _privateDataOffset = offset; }
+- (id)privateLoggingBuffer { return _privateLoggingBuffer; }
+- (void)setPrivateLoggingBuffer:(id)buf { _privateLoggingBuffer = buf; }
+- (NSUInteger)getListIndex { return 0; }
+- (CFTimeInterval)kernelStartTime { @synchronized(self) { return _kernelStartTime; } }
+- (CFTimeInterval)kernelEndTime { @synchronized(self) { return _kernelEndTime; } }
+- (CFTimeInterval)GPUStartTime { @synchronized(self) { return _gpuStartTime; } }
+- (CFTimeInterval)GPUEndTime { @synchronized(self) { return _gpuEndTime; } }
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+- (void)setResponsibleTaskIDs:(const uint32_t *)taskIDs count:(uint32_t)count {
+    (void)taskIDs; (void)count;
+}
+- (void)addPurgedResource:(id<MTLResource>)resource { (void)resource; }
+- (void)addPurgedHeap:(id<MTLHeap>)heap { (void)heap; }
+- (void)encodeCacheHintTag:(NSUInteger)tag resourceGroups:(const id __nonnull [__nonnull])groups count:(NSUInteger)count {
+    (void)tag; (void)groups; (void)count;
+}
+- (void)encodeCacheHintFinalize:(NSUInteger)tag resourceGroups:(const id __nonnull [__nonnull])groups count:(NSUInteger)count {
+    (void)tag; (void)groups; (void)count;
+}
+- (void)setResourceGroups:(const id __nonnull [__nonnull])groups count:(NSUInteger)count {
+    (void)groups; (void)count;
+}
+- (void)dropResourceGroups:(const id __nonnull [__nonnull])groups count:(NSUInteger)count {
+    (void)groups; (void)count;
+}
+- (void)encodeDashboardTagForResourceGroup:(id)group { (void)group; }
+- (void)encodeDashboardFinalizeForResourceGroup:(id)group dashboard:(NSUInteger)dashboard value:(NSUInteger)value forIndex:(NSUInteger)index {
+    (void)group; (void)dashboard; (void)value; (void)index;
+}
+- (void)encodeDashboardFinalizeForResourceGroup:(id)group dashboard:(NSUInteger)dashboard values:(const NSUInteger *)values indices:(const NSUInteger *)indices count:(NSUInteger)count {
+    (void)group; (void)dashboard; (void)values; (void)indices; (void)count;
+}
+- (void)encodeConditionalAbortEvent:(id<MTLEvent>)event { (void)event; }
+- (void)useResidencySet:(id<MTLResidencySet>)residencySet { (void)residencySet; }
+- (void)useResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
+    (void)residencySets; (void)count;
+}
 - (NSMutableDictionary *)userDictionary {
     @synchronized(self) {
         if (!_userDictionary) {
@@ -2775,7 +3584,12 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         }
     }
     if (alreadyScheduled) {
-        copied(self);
+        dispatch_queue_t compQ = _queue ? [_queue completionQueue] : nil;
+        if (compQ) {
+            dispatch_async(compQ, ^{ copied(self); });
+        } else {
+            copied(self);
+        }
     }
 }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {
@@ -2790,8 +3604,19 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         }
     }
     if (alreadyFinished) {
-        copied(self);
+        dispatch_queue_t compQ = _queue ? [_queue completionQueue] : nil;
+        if (compQ) {
+            dispatch_async(compQ, ^{ copied(self); });
+        } else {
+            copied(self);
+        }
     }
+}
+- (void)__waitUntilScheduledAsync:(MTLCommandBufferHandler)handler {
+    [self addScheduledHandler:handler];
+}
+- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)handler {
+    [self addCompletedHandler:handler];
 }
 - (void)_enqueuePresentDrawable:(id<MTLDrawable>)drawable mode:(uint32_t)mode param:(double)param {
     if (!drawable) return;
@@ -2844,6 +3669,10 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
     [self _enqueuePresentDrawable:drawable mode:kNMV2PresentAfterMinDuration param:(double)duration];
 }
+- (void)presentDrawable:(id<MTLDrawable>)drawable options:(NSDictionary *)options {
+    (void)options;
+    [self presentDrawable:drawable];
+}
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
     @synchronized(self) {
@@ -2867,6 +3696,13 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         [_retainedObjects addObject:ev];
     }
     _hasGpuCommands = YES;
+}
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value agentMask:(uint64_t)agentMask {
+    (void)agentMask;
+    [self encodeSignalEvent:event value:value];
+}
+- (void)encodeSignalEventScheduled:(id<MTLEvent>)event value:(uint64_t)value {
+    [self encodeSignalEvent:event value:value];
 }
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
@@ -2909,14 +3745,23 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
     _hasGpuCommands = YES;
 }
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(uint32_t)timeout {
+    (void)timeout;
+    [self encodeWaitForEvent:event value:value];
+}
 - (void)_completeWithWaitCode:(int32_t)wrc {
     NSArray<MTLCommandBufferHandler> *handlers = nil;
     NSArray<NMV2PendingPresent *> *presents = nil;
     NSArray<NMV2PendingEventOp *> *signals = nil;
     BOOL shouldPresent = NO;
+    const double nowSec = nm_v2_uptime_sec();
     @synchronized(self) {
         if (_completing || _finished) return;
         _completing = YES;
+        _gpuEndTime = nowSec;
+        if (_gpuStartTime == 0.0) _gpuStartTime = nowSec;
+        if (_kernelEndTime == 0.0) _kernelEndTime = nowSec;
+        if (_kernelStartTime == 0.0) _kernelStartTime = nowSec;
         if (wrc != NM_V2_OK) {
             _status = MTLCommandBufferStatusError;
             if (!_error) {
@@ -2976,11 +3821,24 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             [_completedHandlers removeAllObjects];
             handlers = merged;
         }
+        // Signal semaphores BEFORE dispatching to caller's custom completionQueue so code running
+        // ON completionQueue calling waitUntilCompleted can NEVER deadlock!
         dispatch_semaphore_signal(_schedSem);
         dispatch_semaphore_signal(_doneSem);
     }
-    for (MTLCommandBufferHandler h in handlers) {
-        h(self);
+    if (handlers.count > 0) {
+        dispatch_queue_t compQ = _queue ? [_queue completionQueue] : nil;
+        if (compQ) {
+            dispatch_async(compQ, ^{
+                for (MTLCommandBufferHandler h in handlers) {
+                    h(self);
+                }
+            });
+        } else {
+            for (MTLCommandBufferHandler h in handlers) {
+                h(self);
+            }
+        }
     }
 }
 - (BOOL)_flushPendingGpuCommandsForCpuSync {
@@ -3018,6 +3876,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     BOOL hasExistingError = NO;
 
     @synchronized(self) {
+        _kernelStartTime = nm_v2_uptime_sec();
         hasExistingError = (_error != nil);
         waits = [_pendingEventWaits copy];
     }
@@ -3040,6 +3899,8 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     if (hasExistingError) {
         if (commitRc == NM_V2_OK) commitRc = NM_V2_ERR_UNSUPPORTED;
         @synchronized(self) {
+            _kernelEndTime = nm_v2_uptime_sec();
+            _gpuStartTime = _kernelEndTime;
             _status = MTLCommandBufferStatusError;
             schedHandlers = [_scheduledHandlers copy];
             [_scheduledHandlers removeAllObjects];
@@ -3047,6 +3908,8 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     } else if (!st || !st->_dev || !_batch) {
         commitRc = NM_V2_ERR_BACKEND;
         @synchronized(self) {
+            _kernelEndTime = nm_v2_uptime_sec();
+            _gpuStartTime = _kernelEndTime;
             _status = MTLCommandBufferStatusError;
             _error = nm_make_error(NM_V2_ERR_BACKEND, @"device or batch unavailable");
             schedHandlers = [_scheduledHandlers copy];
@@ -3054,7 +3917,10 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         }
     } else {
         commitRc = nm_v2_batch_commit(st->_dev, _batch, &submittedFence);
+        const double tSched = nm_v2_uptime_sec();
         @synchronized(self) {
+            _kernelEndTime = tSched;
+            _gpuStartTime = tSched;
             if (commitRc != NM_V2_OK) {
                 _status = MTLCommandBufferStatusError;
                 _error = nm_make_error(commitRc, @"nm_v2_batch_commit failed");
@@ -3068,8 +3934,19 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
 
     dispatch_semaphore_signal(_schedSem);
-    for (MTLCommandBufferHandler h in schedHandlers) {
-        h(self);
+    if (schedHandlers.count > 0) {
+        dispatch_queue_t compQ = _queue ? [_queue completionQueue] : nil;
+        if (compQ) {
+            dispatch_async(compQ, ^{
+                for (MTLCommandBufferHandler h in schedHandlers) {
+                    h(self);
+                }
+            });
+        } else {
+            for (MTLCommandBufferHandler h in schedHandlers) {
+                h(self);
+            }
+        }
     }
 
     // Drive fence retirement & completedHandlers asynchronously on the device's serial
@@ -3098,6 +3975,22 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         [self _executeCommitOnSubmitQueue];
     }
 }
+- (void)commitAndHold {
+    [self commit];
+}
+- (void)commitWithDeadline:(uint64_t)deadline {
+    (void)deadline;
+    [self commit];
+}
+- (BOOL)commitAndWaitUntilSubmitted {
+    [self commit];
+    [self waitUntilScheduled];
+    return ([self status] != MTLCommandBufferStatusError);
+}
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline {
+    (void)deadline;
+    return [self commitAndWaitUntilSubmitted];
+}
 - (void)waitUntilScheduled {
     if ([self status] < MTLCommandBufferStatusCommitted) [self commit];
     dispatch_semaphore_wait(_schedSem, DISPATCH_TIME_FOREVER);
@@ -3113,10 +4006,60 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     enc->_cmdBuf = self;
     return enc;
 }
+- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor {
+    (void)descriptor;
+    return [self blitCommandEncoder];
+}
+- (id<MTLBlitCommandEncoder>)sampledBlitCommandEncoder:(void *)programInfoBuffer capacity:(NSUInteger)capacity {
+    (void)programInfoBuffer; (void)capacity;
+    return [self blitCommandEncoder];
+}
+- (id<MTLBlitCommandEncoder>)sampledBlitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor
+                                                   programInfoBuffer:(void *)programInfoBuffer
+                                                            capacity:(NSUInteger)capacity {
+    (void)descriptor; (void)programInfoBuffer; (void)capacity;
+    return [self blitCommandEncoder];
+}
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+}
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
     NMV2ComputeCommandEncoder *enc = [[NMV2ComputeCommandEncoder alloc] init];
     enc->_cmdBuf = self;
+    enc->_dispatchType = dispatchType;
     return enc;
+}
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType
+                                                       substreamCount:(uint32_t)substreamCount {
+    (void)substreamCount;
+    return [self computeCommandEncoderWithDispatchType:dispatchType];
+}
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor {
+    const MTLDispatchType dt = descriptor ? descriptor.dispatchType : MTLDispatchTypeSerial;
+    return [self computeCommandEncoderWithDispatchType:dt];
+}
+- (id<MTLComputeCommandEncoder>)sampledComputeCommandEncoderWithProgramInfoBuffer:(void *)programInfoBuffer
+                                                                         capacity:(NSUInteger)capacity {
+    (void)programInfoBuffer; (void)capacity;
+    return [self computeCommandEncoder];
+}
+- (id<MTLComputeCommandEncoder>)sampledComputeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType
+                                                           programInfoBuffer:(void *)programInfoBuffer
+                                                                    capacity:(NSUInteger)capacity {
+    (void)programInfoBuffer; (void)capacity;
+    return [self computeCommandEncoderWithDispatchType:dispatchType];
+}
+- (id<MTLComputeCommandEncoder>)sampledComputeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor
+                                                         programInfoBuffer:(void *)programInfoBuffer
+                                                                  capacity:(NSUInteger)capacity {
+    (void)programInfoBuffer; (void)capacity;
+    return [self computeCommandEncoderWithDescriptor:descriptor];
+}
+- (id<MTLRenderCommandEncoder>)sampledRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
+                                                       programInfoBuffer:(void *)programInfoBuffer
+                                                                capacity:(NSUInteger)capacity {
+    (void)programInfoBuffer; (void)capacity;
+    return [self renderCommandEncoderWithDescriptor:descriptor];
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
     if (!desc || !_batch) {
@@ -3200,7 +4143,11 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
         }
         passSampleCount = cSamples;
         uint32_t cStore = 0;
-        if (!nm_v2_map_store_action(att.storeAction, &cStore)) {
+        if (att.storeAction == MTLStoreActionUnknown) {
+            cStore = (tex->_desc && tex->_desc.storageMode == MTLStorageModeMemoryless)
+                ? NM_STORE_ACTION_DONT_CARE
+                : NM_STORE_ACTION_STORE;
+        } else if (!nm_v2_map_store_action(att.storeAction, &cStore)) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                        @"unsupported color attachment MTLStoreAction");
@@ -3354,9 +4301,14 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             return nil;
         }
         uint32_t dStore = 0;
-        if (!nm_v2_map_store_action(depthAtt.storeAction, &dStore) ||
-            dStore == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
-            dStore == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
+        if (depthAtt.storeAction == MTLStoreActionUnknown) {
+            dStore = ((dtex->_desc && dtex->_desc.storageMode == MTLStorageModeMemoryless) ||
+                      dtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8)
+                ? NM_STORE_ACTION_DONT_CARE
+                : NM_STORE_ACTION_STORE;
+        } else if (!nm_v2_map_store_action(depthAtt.storeAction, &dStore) ||
+                   dStore == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+                   dStore == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                        @"unsupported depth attachment MTLStoreAction (e.g. MultisampleResolve)");
@@ -3418,9 +4370,11 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
             return nil;
         }
         uint32_t sStore = 0;
-        if (!nm_v2_map_store_action(stencilAtt.storeAction, &sStore) ||
-            sStore == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
-            sStore == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
+        if (stencilAtt.storeAction == MTLStoreActionUnknown) {
+            sStore = NM_STORE_ACTION_DONT_CARE;
+        } else if (!nm_v2_map_store_action(stencilAtt.storeAction, &sStore) ||
+                   sStore == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+                   sStore == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
             @synchronized(self) {
                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                        @"unsupported stencil attachment MTLStoreAction");
@@ -3526,7 +4480,127 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 @end
 
 @implementation NMV2BlitCommandEncoder
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalBlitCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+- (void)insertDebugSignpost:(NSString *)string { (void)string; }
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+- (void)useResidencySet:(id<MTLResidencySet>)residencySet { (void)residencySet; }
+- (void)useResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
+    (void)residencySets; (void)count;
+}
+- (void)synchronizeResource:(id<MTLResource>)resource {
+    (void)resource;
+    if (_cmdBuf && _cmdBuf->_batch && _cmdBuf->_hasGpuCommands) {
+        nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
+    }
+}
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
+    (void)slice; (void)level;
+    [self synchronizeResource:texture];
+}
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture { (void)texture; }
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
+    (void)texture; (void)slice; (void)level;
+}
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {
+    [self synchronizeResource:texture];
+}
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
+    [self synchronizeTexture:texture slice:slice level:level];
+}
+- (void)optimizeContentsForTexture:(id<MTLTexture>)texture readAccessPattern:(NSInteger)pattern readAccessor:(NSInteger)accessor {
+    (void)texture; (void)pattern; (void)accessor;
+}
+- (void)optimizeContentsForTexture:(id<MTLTexture>)texture readAccessPattern:(NSInteger)pattern readAccessor:(NSInteger)accessor slice:(NSUInteger)slice level:(NSUInteger)level {
+    (void)texture; (void)pattern; (void)accessor; (void)slice; (void)level;
+}
+- (void)invalidateCompressedTexture:(id<MTLTexture>)texture { (void)texture; }
+- (void)invalidateCompressedTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
+    (void)texture; (void)slice; (void)level;
+}
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t)pattern4 {
+    if (![buffer isKindOfClass:[NMV2Buffer class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+    NMV2Buffer *b = (NMV2Buffer *)buffer;
+    if (range.length == 0 || range.location > b->_length ||
+        range.length > b->_length - range.location) {
+        return;
+    }
+    if (((range.location & 3u) != 0) || ((range.length & 3u) != 0)) {
+        @synchronized(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: requires 4-byte aligned range");
+        }
+        return;
+    }
+    [_cmdBuf->_retainedObjects addObject:b];
+    nm_v2_batch_blit_fill_buffer(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
+                                 b->_res.token_kind, b->_res.token_flags,
+                                 (uint64_t)range.location, (uint64_t)range.length, pattern4);
+    _cmdBuf->_hasGpuCommands = YES;
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id<MTLTexture>)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin
+                options:(MTLBlitOption)options {
+    if (options != MTLBlitOptionNone) {
+        if (_cmdBuf) {
+            @synchronized(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromTexture:toTexture: non-default MTLBlitOption is unsupported");
+            }
+        }
+        return;
+    }
+    [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel
+             sourceOrigin:sourceOrigin sourceSize:sourceSize toTexture:destinationTexture
+         destinationSlice:destinationSlice destinationLevel:destinationLevel
+        destinationOrigin:destinationOrigin];
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+              toTexture:(id<MTLTexture>)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+             sliceCount:(NSUInteger)sliceCount
+             levelCount:(NSUInteger)levelCount {
+    if (!sourceTexture || !destinationTexture || sliceCount == 0 || levelCount == 0) return;
+    for (NSUInteger s = 0; s < sliceCount; ++s) {
+        for (NSUInteger l = 0; l < levelCount; ++l) {
+            const NSUInteger srcLvl = sourceLevel + l;
+            const NSUInteger dstLvl = destinationLevel + l;
+            const NSUInteger lw = (sourceTexture.width >> srcLvl) ? (sourceTexture.width >> srcLvl) : 1;
+            const NSUInteger lh = (sourceTexture.height >> srcLvl) ? (sourceTexture.height >> srcLvl) : 1;
+            [self copyFromTexture:sourceTexture
+                      sourceSlice:(sourceSlice + s)
+                      sourceLevel:srcLvl
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(lw, lh, 1)
+                        toTexture:destinationTexture
+                 destinationSlice:(destinationSlice + s)
+                 destinationLevel:dstLvl
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+    }
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture {
+    if (!sourceTexture || !destinationTexture) return;
+    const NSUInteger sLevels = sourceTexture.mipmapLevelCount ? sourceTexture.mipmapLevelCount : 1;
+    const NSUInteger dLevels = destinationTexture.mipmapLevelCount ? destinationTexture.mipmapLevelCount : 1;
+    const NSUInteger levels = (sLevels < dLevels) ? sLevels : dLevels;
+    const NSUInteger sSlices = sourceTexture.arrayLength ? sourceTexture.arrayLength : 1;
+    const NSUInteger dSlices = destinationTexture.arrayLength ? destinationTexture.arrayLength : 1;
+    const NSUInteger slices = (sSlices < dSlices) ? sSlices : dSlices;
+    [self copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0
+                toTexture:destinationTexture destinationSlice:0 destinationLevel:0
+               sliceCount:slices levelCount:levels];
+}
 - (void)endEncoding {}
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     if (![buffer isKindOfClass:[NMV2Buffer class]] || !_cmdBuf || !_cmdBuf->_batch) return;
@@ -4084,7 +5158,64 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 @end
 
 @implementation NMV2ComputeCommandEncoder
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalComputeCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+- (MTLDispatchType)dispatchType { return _dispatchType; }
+- (void)insertDebugSignpost:(NSString *)string { (void)string; }
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+- (void)useResidencySet:(id<MTLResidencySet>)residencySet { (void)residencySet; }
+- (void)useResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
+    (void)residencySets; (void)count;
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    (void)length; (void)index;
+}
+- (void)setStageInRegion:(MTLRegion)region { (void)region; }
+- (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)offset {
+    (void)indirectBuffer; (void)offset;
+}
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { (void)width; (void)height; }
+- (void)setSamplerState:(id<MTLSamplerState>)sampler
+            lodMinClamp:(float)lodMinClamp
+            lodMaxClamp:(float)lodMaxClamp
+                atIndex:(NSUInteger)index {
+    (void)lodMinClamp; (void)lodMaxClamp;
+    [self setSamplerState:sampler atIndex:index];
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
+            lodMinClamps:(const float [__nonnull])lodMinClamps
+            lodMaxClamps:(const float [__nonnull])lodMaxClamps
+               withRange:(NSRange)range {
+    (void)lodMinClamps; (void)lodMaxClamps;
+    [self setSamplerStates:samplers withRange:range];
+}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    (void)scope;
+    if (_cmdBuf && _cmdBuf->_batch) {
+        nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
+        _cmdBuf->_hasGpuCommands = YES;
+    }
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull [__nonnull])resources count:(NSUInteger)count {
+    (void)resources; (void)count;
+    [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+- (void)setThreadgroupDistributionMode:(NSInteger)mode { (void)mode; }
+- (void)setThreadgroupDistributionModeWithClusterGroupIndex:(uint32_t)clusterGroupIndex { (void)clusterGroupIndex; }
+- (void)setThreadgroupPackingDisabled:(BOOL)disabled { (void)disabled; }
+- (void)enableNullBufferBinds:(BOOL)enable { (void)enable; }
+- (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index { (void)buffer; (void)index; }
+- (id)newKernelDebugInfo { return nil; }
+- (void)useResourceGroup:(id)group usage:(MTLResourceUsage)usage {
+    if (![group isKindOfClass:[NMV2ResourceGroup class]]) return;
+    NMV2ResourceGroup *rg = (NMV2ResourceGroup *)group;
+    for (id res in rg->_resources) {
+        [self useResource:res usage:usage];
+    }
+}
+- (void)insertCompressedTextureReinterpretationFlush {}
+- (void)insertUncompressedToCompressedFlush {}
 - (void)endEncoding {}
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
     if (![state isKindOfClass:[NMV2ComputePipelineState class]] || !_cmdBuf || !_cmdBuf->_batch) {
@@ -4646,7 +5777,127 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 @end
 
 @implementation NMV2RenderCommandEncoder
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+- (NSUInteger)tileWidth { return 32; }
+- (NSUInteger)tileHeight { return 32; }
+- (BOOL)isMemorylessRender { return NO; }
+- (void)insertDebugSignpost:(NSString *)string { (void)string; }
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+- (void)useResidencySet:(id<MTLResidencySet>)residencySet { (void)residencySet; }
+- (void)useResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
+    (void)residencySets; (void)count;
+}
+- (void)setFragmentTexture:(id<MTLTexture>)texture
+            atTextureIndex:(NSUInteger)textureIndex
+              samplerState:(id<MTLSamplerState>)sampler
+            atSamplerIndex:(NSUInteger)samplerIndex {
+    [self setFragmentTexture:texture atIndex:textureIndex];
+    [self setFragmentSamplerState:sampler atIndex:samplerIndex];
+}
+- (void)setDepthClipModeSPI:(NSUInteger)mode {
+    [self setDepthClipMode:(MTLDepthClipMode)mode];
+}
+- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode { (void)fillMode; }
+- (void)setTriangleFrontFillMode:(MTLTriangleFillMode)frontFillMode backFillMode:(MTLTriangleFillMode)backFillMode {
+    (void)frontFillMode; (void)backFillMode;
+}
+- (void)setLineWidth:(float)width { (void)width; }
+- (void)setPointSize:(float)size { (void)size; }
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+    (void)mode; (void)offset;
+}
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler
+                  lodMinClamp:(float)lodMinClamp
+                  lodMaxClamp:(float)lodMaxClamp
+                      atIndex:(NSUInteger)index {
+    (void)lodMinClamp; (void)lodMaxClamp;
+    [self setVertexSamplerState:sampler atIndex:index];
+}
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler
+                  lodMinClamp:(float)lodMinClamp
+                  lodMaxClamp:(float)lodMaxClamp
+                      lodBias:(float)lodBias
+                      atIndex:(NSUInteger)index {
+    (void)lodMinClamp; (void)lodMaxClamp; (void)lodBias;
+    [self setVertexSamplerState:sampler atIndex:index];
+}
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
+                  lodMinClamps:(const float [__nonnull])lodMinClamps
+                  lodMaxClamps:(const float [__nonnull])lodMaxClamps
+                     withRange:(NSRange)range {
+    (void)lodMinClamps; (void)lodMaxClamps;
+    [self setVertexSamplerStates:samplers withRange:range];
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler
+                    lodMinClamp:(float)lodMinClamp
+                    lodMaxClamp:(float)lodMaxClamp
+                        atIndex:(NSUInteger)index {
+    (void)lodMinClamp; (void)lodMaxClamp;
+    [self setFragmentSamplerState:sampler atIndex:index];
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler
+                    lodMinClamp:(float)lodMinClamp
+                    lodMaxClamp:(float)lodMaxClamp
+                        lodBias:(float)lodBias
+                        atIndex:(NSUInteger)index {
+    (void)lodMinClamp; (void)lodMaxClamp; (void)lodBias;
+    [self setFragmentSamplerState:sampler atIndex:index];
+}
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
+                    lodMinClamps:(const float [__nonnull])lodMinClamps
+                    lodMaxClamps:(const float [__nonnull])lodMaxClamps
+                       withRange:(NSRange)range {
+    (void)lodMinClamps; (void)lodMaxClamps;
+    [self setFragmentSamplerStates:samplers withRange:range];
+}
+- (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
+    (void)storeAction; (void)colorAttachmentIndex;
+}
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions atIndex:(NSUInteger)colorAttachmentIndex {
+    (void)storeActionOptions; (void)colorAttachmentIndex;
+}
+- (void)setDepthStoreAction:(MTLStoreAction)storeAction { (void)storeAction; }
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
+- (void)setStencilStoreAction:(MTLStoreAction)storeAction { (void)storeAction; }
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+    (void)scope; (void)after; (void)before;
+    if (!_ended && _cmdBuf && _cmdBuf->_batch) {
+        nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
+        _cmdBuf->_hasGpuCommands = YES;
+    }
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull [__nonnull])resources
+                             count:(NSUInteger)count
+                       afterStages:(MTLRenderStages)after
+                      beforeStages:(MTLRenderStages)before {
+    (void)resources; (void)count;
+    [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
+}
+- (void)useResourceGroup:(id)group usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+    if (![group isKindOfClass:[NMV2ResourceGroup class]]) return;
+    NMV2ResourceGroup *rg = (NMV2ResourceGroup *)group;
+    for (id res in rg->_resources) {
+        [self useResource:res usage:usage stages:stages];
+    }
+}
+- (void)enableNullBufferBinds:(BOOL)enable { (void)enable; }
+- (void)addSplitHandler:(id)handler { (void)handler; }
+- (void)setDepthCleared {}
+- (void)setStencilCleared {}
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled { (void)enabled; }
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index { (void)enabled; (void)index; }
+- (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
+- (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; }
+- (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
+    (void)count; (void)viewMappings;
+}
+- (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value { (void)mode; (void)value; }
+- (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages {
+    (void)buffer; (void)index; (void)stages;
+}
 
 - (void)_recordError:(int32_t)code message:(NSString *)msg {
     if (_cmdBuf) {
@@ -5710,58 +6961,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 // ============================================================================
 // Dynamic _MTLDevice Subclass Methods (WindowServer / CoreAnimation / MPS SPIs)
 // ============================================================================
-static uint64_t nm_v2_iogpu_zero_stub(id, SEL) { return 0; }
-static float nm_v2_iogpu_float_zero_stub(id, SEL) { return 0.0f; }
-static double nm_v2_iogpu_double_zero_stub(id, SEL) { return 0.0; }
-
-// P0-3: ARM64e ABI-safe dynamic resolver. Inspect Objective-C return type encoding before binding
-// a stub IMP so methods returning complex structs (passed via x8 / HFA / x0+x1) are never given an
-// integer-zero stub that leaves caller return registers uninitialized.
 static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
-    Class ref = objc_getClass("IOGPUMetalDevice");
-    Method m = ref ? class_getInstanceMethod(ref, selector) : nullptr;
-    if (!m) return NO;
-    const char *enc = method_getTypeEncoding(m);
-    if (!enc || enc[0] == '\0') return NO;
-    const char *ret = enc;
-    while (*ret == 'r' || *ret == 'n' || *ret == 'N' || *ret == 'o' ||
-           *ret == 'O' || *ret == 'R' || *ret == 'V' || *ret == 'A') {
-        ++ret;
-    }
-    IMP stub = nullptr;
-    switch (*ret) {
-        case 'v':
-        case 'c':
-        case 'i':
-        case 's':
-        case 'l':
-        case 'q':
-        case 'C':
-        case 'I':
-        case 'S':
-        case 'L':
-        case 'Q':
-        case 'B':
-        case '@':
-        case '#':
-        case ':':
-        case '^':
-        case '*':
-            stub = (IMP)nm_v2_iogpu_zero_stub;
-            break;
-        case 'f':
-            stub = (IMP)nm_v2_iogpu_float_zero_stub;
-            break;
-        case 'd':
-            stub = (IMP)nm_v2_iogpu_double_zero_stub;
-            break;
-        default:
-            return NO;
-    }
-    return class_addMethod((Class)cls, selector, stub, enc);
+    return nm_v2_resolve_ref_instance_method((Class)cls, selector, "IOGPUMetalDevice");
 }
 
 @implementation NMV2DeviceMethods
+
+- (BOOL)respondsToSelector:(SEL)selector {
+    if (selector == sel_registerName("targetDeviceInfo")) return NO;
+    Class superCls = class_getSuperclass(object_getClass(self));
+    struct objc_super sup = { self, superCls };
+    return ((BOOL (*)(struct objc_super *, SEL, SEL))objc_msgSendSuper)(
+        &sup, @selector(respondsToSelector:), selector);
+}
 
 - (io_service_t)acceleratorPort {
     NMV2DeviceState *st = nm_v2_state(self);
@@ -5787,6 +6999,7 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     return st ? st->_registryID : 0x43050a01ULL;
 }
 - (BOOL)isBuiltIn { return YES; }
+- (BOOL)isSystemDefaultDevice { return YES; }
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isHeadless { return NO; }
 - (BOOL)isRemovable { return NO; }
@@ -5815,6 +7028,210 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
     return (featureSet >= 10000 && featureSet <= 10005);
 }
+- (BOOL)deviceSupportsFeatureSet:(NSUInteger)featureSet {
+    return [self supportsFeatureSet:featureSet];
+}
+- (BOOL)deviceOrFeatureProfileSupportsFeatureSet:(NSUInteger)featureSet {
+    return [self supportsFeatureSet:featureSet];
+}
+- (BOOL)supportsSampleCount:(NSUInteger)sampleCount {
+    return [self supportsTextureSampleCount:sampleCount];
+}
+- (BOOL)supportsPrimitiveType:(MTLPrimitiveType)primitiveType {
+    return (primitiveType <= MTLPrimitiveTypeTriangleStrip);
+}
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint {
+    (void)samplingPoint;
+    return NO;
+}
+- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount {
+    (void)layerCount;
+    return NO;
+}
+- (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count {
+    if (!positions || count == 0) return;
+    if (count == 1) {
+        positions[0] = MTLSamplePositionMake(0.5f, 0.5f);
+    } else if (count == 2) {
+        positions[0] = MTLSamplePositionMake(0.75f, 0.75f);
+        positions[1] = MTLSamplePositionMake(0.25f, 0.25f);
+    } else if (count == 4) {
+        positions[0] = MTLSamplePositionMake(0.375f, 0.125f);
+        positions[1] = MTLSamplePositionMake(0.875f, 0.375f);
+        positions[2] = MTLSamplePositionMake(0.125f, 0.625f);
+        positions[3] = MTLSamplePositionMake(0.625f, 0.875f);
+    } else {
+        for (NSUInteger i = 0; i < count; ++i) {
+            positions[i] = MTLSamplePositionMake(0.5f, 0.5f);
+        }
+    }
+}
+- (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp {
+    const uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (cpuTimestamp) *cpuTimestamp = (MTLTimestamp)ns;
+    if (gpuTimestamp) *gpuTimestamp = (MTLTimestamp)ns;
+}
+// CRITICAL non-zero linear/IOSurface alignment SPIs: SkyLight/QuartzCore/CoreImage divide by
+// iosurfaceReadOnlyTextureAlignmentBytes (0 causes SIGFPE crash).
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 64; }
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return 64; }
+- (NSUInteger)linearTextureAlignmentBytes { return 64; }
+- (NSUInteger)deviceLinearTextureAlignmentBytes { return 64; }
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return 64; }
+- (NSUInteger)linearTextureArrayAlignmentBytes { return 64; }
+- (NSUInteger)linearTextureArrayAlignmentSlice { return 64; }
+- (NSUInteger)minBufferNoCopyAlignmentBytes { return 4096; }
+- (NSUInteger)minConstantBufferAlignmentBytes { return 64; }
+- (NSUInteger)minLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
+    return [self minimumLinearTextureAlignmentForPixelFormat:format];
+}
+- (NSUInteger)minLinearTextureBaseAddressAlignmentForDescriptor:(MTLTextureDescriptor *)desc {
+    (void)desc;
+    return 64;
+}
+- (NSUInteger)minLinearTexturePitchAlignmentForDescriptor:(MTLTextureDescriptor *)desc
+                                         mustMatchExactly:(NSUInteger *)mustMatchExactly {
+    (void)desc;
+    if (mustMatchExactly) *mustMatchExactly = 0;
+    return 64;
+}
+// Explicit A740 hardware limits & honest capabilities (Contract 7).
+- (NSUInteger)maxColorAttachments { return 8; }
+- (NSUInteger)maxVertexBuffers { return kNMV2MaxComputeBufferSlots; }
+- (NSUInteger)maxFragmentBuffers { return kNMV2MaxComputeBufferSlots; }
+- (NSUInteger)maxComputeBuffers { return kNMV2MaxComputeBufferSlots; }
+- (NSUInteger)maxVertexTextures { return kNMV2MaxTextureSlots; }
+- (NSUInteger)maxFragmentTextures { return kNMV2MaxTextureSlots; }
+- (NSUInteger)maxComputeTextures { return kNMV2MaxTextureSlots; }
+- (NSUInteger)maxVertexSamplers { return kNMV2MaxSamplerSlots; }
+- (NSUInteger)maxFragmentSamplers { return kNMV2MaxSamplerSlots; }
+- (NSUInteger)maxComputeSamplers { return kNMV2MaxSamplerSlots; }
+- (NSUInteger)maxVertexInlineDataSize { return 4096; }
+- (NSUInteger)maxFragmentInlineDataSize { return 4096; }
+- (NSUInteger)maxComputeInlineDataSize { return 4096; }
+- (NSUInteger)maxVertexAttributes { return 31; }
+- (NSUInteger)maxInterpolants { return 32; }
+- (NSUInteger)maxInterpolatedComponents { return 128; }
+- (NSUInteger)maxViewportCount { return kNMV2MaxViewports; }
+- (NSUInteger)maxTextureWidth1D { return 16384; }
+- (NSUInteger)maxTextureWidth2D { return 16384; }
+- (NSUInteger)maxTextureHeight2D { return 16384; }
+- (NSUInteger)maxTextureDimensionCube { return 16384; }
+- (NSUInteger)maxTextureWidth3D { return 2048; }
+- (NSUInteger)maxTextureHeight3D { return 2048; }
+- (NSUInteger)maxTextureDepth3D { return 2048; }
+- (NSUInteger)maxTextureLayers { return 2048; }
+- (NSUInteger)maxTextureBufferWidth { return 65536; }
+- (NSUInteger)maxTotalComputeThreadsPerThreadgroup { return 1024; }
+- (NSUInteger)maxComputeThreadgroupMemory { return 32768; }
+- (NSUInteger)maxComputeThreadgroupMemoryAlignmentBytes { return 16; }
+- (NSUInteger)maxConstantBufferArguments { return kNMV2MaxComputeBufferSlots; }
+- (NSUInteger)maxFunctionConstantIndices { return 65536; }
+- (NSUInteger)maxVertexAmplificationCount { return 1; }
+- (NSUInteger)maxVertexAmplificationFactor { return 1; }
+- (NSUInteger)maxTessellationFactor { return 0; }
+- (NSUInteger)maxCustomSamplePositions { return 0; }
+- (float)maxLineWidth { return 1.0f; }
+- (float)maxPointSize { return 511.0f; }
+- (NSUInteger)commandQueueLimit { return 64; }
+- (NSUInteger)currentCommandQueueCount { return 1; }
+- (NSInteger)defaultTextureWriteRoundingMode { return 0; }
+- (NSUInteger)bufferRobustnessSupport { return 0; }
+- (NSUInteger)sparseTexturesSupport { return 0; }
+- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
+- (BOOL)areRasterOrderGroupsSupported { return NO; }
+- (BOOL)areBarycentricCoordsSupported { return YES; }
+- (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+- (BOOL)supportsPullModelInterpolation { return NO; }
+- (BOOL)supportsDynamicLibraries { return NO; }
+- (BOOL)supportsRenderDynamicLibraries { return NO; }
+- (BOOL)supportsRaytracing { return NO; }
+- (BOOL)supportsRaytracingFromRender { return NO; }
+- (BOOL)supportsFunctionPointers { return NO; }
+- (BOOL)supportsFunctionPointersFromRender { return NO; }
+- (BOOL)supportsPrimitiveMotionBlur { return NO; }
+- (BOOL)supports32BitFloatFiltering { return YES; }
+- (BOOL)isFloat32FilteringSupported { return YES; }
+- (BOOL)supports32BitMSAA { return YES; }
+- (BOOL)isMsaa32bSupported { return YES; }
+- (BOOL)supportsQueryTextureLOD { return YES; }
+- (BOOL)supportsBCTextureCompression { return NO; }
+- (BOOL)isBCTextureCompressionSupported { return NO; }
+- (BOOL)supportsASTCTextureCompression { return NO; }
+- (BOOL)isASTCPixelFormatsSupported { return NO; }
+- (BOOL)supportsMeshShaders { return NO; }
+- (BOOL)supportsTileShaders { return NO; }
+- (BOOL)supportsImageBlocks { return NO; }
+- (BOOL)supportsProgrammableBlending { return NO; }
+- (BOOL)isFramebufferReadSupported { return YES; }
+- (BOOL)supportsMemorylessRenderTargets { return YES; }
+- (BOOL)supportsPlacementHeaps { return YES; }
+- (BOOL)isPlacementHeapSupported { return YES; }
+- (BOOL)supportsResourceHeaps { return YES; }
+- (BOOL)supportsSharedStorageHeapResources { return YES; }
+- (BOOL)supportsSharedStorageTextures { return YES; }
+- (BOOL)supportsRenderToLinearTextures { return YES; }
+- (BOOL)supportsLinearTextureFromSharedBuffer { return YES; }
+- (BOOL)supportsLinearTexture2DArray { return YES; }
+- (BOOL)supports2DLinearTexArraySPI { return YES; }
+- (BOOL)supportsTextureSwizzle { return YES; }
+- (BOOL)supportsSRGBwrites { return YES; }
+- (BOOL)supportsBGR10A2 { return YES; }
+- (BOOL)supportsNonUniformThreadgroupSize { return YES; }
+- (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
+- (BOOL)supportsIndirectDrawAndDispatch { return YES; }
+- (BOOL)supportsDepthClipMode { return YES; }
+- (BOOL)supportsSamplerCompareFunction { return YES; }
+- (BOOL)supportsBlackOrWhiteSamplerBorderColors { return YES; }
+- (BOOL)supportsReadWriteBufferArguments { return YES; }
+- (BOOL)supportsReadWriteTextureArguments { return YES; }
+- (BOOL)supportsReadWriteTextureArgumentsTier2 { return YES; }
+- (BOOL)supportsFragmentBufferWrites { return YES; }
+- (BOOL)supportsRenderMemoryBarrier { return YES; }
+- (BOOL)supportsComputeMemoryBarrier { return YES; }
+- (BOOL)supportsConcurrentComputeDispatch { return YES; }
+- (BOOL)supportsCombinedMSAAStoreAndResolveAction { return YES; }
+- (BOOL)supportsViewportAndScissorArray { return YES; }
+- (BOOL)supportsArrayOfTextures { return YES; }
+- (BOOL)supportsArrayOfSamplers { return YES; }
+- (BOOL)supportsArgumentBuffers { return YES; }
+- (BOOL)supportsArgumentBuffersTier2 { return YES; }
+- (BOOL)supportsNativeHardwareFP16 { return YES; }
+- (BOOL)supportsSIMDGroup { return YES; }
+- (BOOL)supportsSIMDShufflesAndBroadcast { return YES; }
+- (BOOL)supportsSIMDReduction { return YES; }
+- (BOOL)supportsQuadGroup { return YES; }
+- (BOOL)supportsQuadShufflesAndBroadcast { return YES; }
+- (BOOL)supportsQuadReduction { return YES; }
+- (BOOL)supportsInt64 { return YES; }
+- (BOOL)supportsYCBCRFormats { return YES; }
+- (BOOL)supportsBufferWithIOSurface { return YES; }
+- (BOOL)supportsBinaryArchives { return YES; }
+- (BOOL)supportsPipelineLibraries { return NO; }
+- (BOOL)supportsLargeFramebufferConfigs { return YES; }
+- (BOOL)isLargeMRTSupported { return YES; }
+- (BOOL)supportsRenderPassWithoutRenderTarget { return NO; }
+- (BOOL)supportsLayeredRendering { return YES; }
+- (BOOL)supportsFragmentOnlyEncoders { return NO; }
+- (BOOL)supportsDepthBoundsTesting { return NO; }
+- (BOOL)supportsSparseTextures { return NO; }
+- (BOOL)supportsSparseHeaps { return NO; }
+- (BOOL)supportsVariableRateRasterization { return NO; }
+- (BOOL)areWritableHeapsEnabled { return NO; }
+- (BOOL)areGPUAssertionsEnabled { return NO; }
+- (BOOL)metalAssertionsEnabled { return NO; }
+- (BOOL)requiresBFloat16Emulation { return YES; }
+- (BOOL)requiresMeshShaderEmulation { return NO; }
+- (BOOL)requiresRaytracingEmulation { return NO; }
+- (BOOL)supportsMTL4CommandQueue { return NO; }
+- (BOOL)supportsMTL4CommandAllocator { return NO; }
+- (BOOL)supportsMTL4Compiler { return NO; }
+- (BOOL)supportsMTL4ComputeCommandEncoder { return NO; }
+- (BOOL)supportsMTL4RenderCommandEncoder { return NO; }
+- (BOOL)supportsMTL4Counters { return NO; }
+- (BOOL)supportsTensors { return NO; }
+- (void)unloadShaderCaches {}
 - (void)kickCleanupQueue {}
 - (void)updateGPUSelectionProperties {}
 - (void)updateResourcePoolPurgeability {}
@@ -5978,6 +7395,83 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     buf->_noCopyPtr = pointer;
     buf->_noCopyLen = length;
     buf->_isHostImport = YES;
+    return buf;
+}
+
+- (id<MTLBuffer>)newBufferWithDescriptor:(id)descriptor {
+    if (!descriptor) return nil;
+    NSUInteger length = 0;
+    MTLResourceOptions options = MTLResourceStorageModeShared;
+    void *contents = nullptr;
+    BOOL noCopy = NO;
+    void (^deallocator)(void *, NSUInteger) = nil;
+    if ([descriptor respondsToSelector:@selector(length)]) {
+        length = ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, @selector(length));
+    }
+    if ([descriptor respondsToSelector:@selector(resourceOptions)]) {
+        options = ((MTLResourceOptions (*)(id, SEL))objc_msgSend)(descriptor, @selector(resourceOptions));
+    }
+    if ([descriptor respondsToSelector:@selector(contents)]) {
+        contents = ((void *(*)(id, SEL))objc_msgSend)(descriptor, @selector(contents));
+    }
+    if ([descriptor respondsToSelector:@selector(noCopy)]) {
+        noCopy = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, @selector(noCopy));
+    }
+    if ([descriptor respondsToSelector:@selector(deallocator)]) {
+        deallocator = ((void (^(*)(id, SEL))(void *, NSUInteger))objc_msgSend)(descriptor, @selector(deallocator));
+    }
+    if (length == 0) return nil;
+    if (contents) {
+        if (noCopy) {
+            return [self newBufferWithBytesNoCopy:contents length:length options:options deallocator:deallocator];
+        }
+        return [self newBufferWithBytes:contents length:length options:options];
+    }
+    return [self newBufferWithLength:length options:options];
+}
+
+- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)iosurface {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st || !st->_dev || !iosurface) return nil;
+    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+        return nil;
+    }
+    void *surfBase = IOSurfaceGetBaseAddress(iosurface);
+    const size_t allocSize = IOSurfaceGetAllocSize(iosurface);
+    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+    if (!surfBase || allocSize == 0) return nil;
+
+    const uintptr_t surfAddr = (uintptr_t)surfBase;
+    const uint64_t pageAlignedBase = ((uint64_t)surfAddr) & ~4095ULL;
+    const uint64_t headSlack = (uint64_t)surfAddr - pageAlignedBase;
+    const uint64_t totalPinBytes = (headSlack + (uint64_t)allocSize + 4095ULL) & ~4095ULL;
+
+    NmV2ResourceInfo rootInfo{};
+    if (nm_v2_resource_alloc(st->_dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, NM_FMT_NONE,
+                             (uint32_t)allocSize, 1, (uint32_t)allocSize,
+                             pageAlignedBase, &rootInfo) != NM_V2_OK) {
+        return nil;
+    }
+    NmV2ResourceInfo activeInfo = rootInfo;
+    if (headSlack > 0 || (uint64_t)allocSize < totalPinBytes) {
+        if (nm_v2_resource_create_view(st->_dev, rootInfo.token_id, rootInfo.token_generation,
+                                       rootInfo.token_kind, rootInfo.token_flags,
+                                       NM_RES_EXTERNAL_IOSURFACE, headSlack, (uint64_t)allocSize,
+                                       NM_FMT_NONE, (uint32_t)allocSize, 1, (uint32_t)allocSize,
+                                       &activeInfo) != NM_V2_OK) {
+            nm_v2_resource_destroy(st->_dev, rootInfo.token_id, rootInfo.token_generation,
+                                   rootInfo.token_kind, rootInfo.token_flags);
+            return nil;
+        }
+    }
+    NMV2Buffer *buf = [[NMV2Buffer alloc] init];
+    buf->_device = (id<MTLDevice>)self;
+    buf->_res = activeInfo;
+    buf->_rootRes = rootInfo;
+    CFRetain(iosurface);
+    buf->_iosurface = iosurface;
+    buf->_length = (NSUInteger)allocSize;
+    buf->_options = MTLResourceStorageModeShared;
     return buf;
 }
 
@@ -6265,6 +7759,93 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     return tex;
 }
 
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                 iosurface:(IOSurfaceRef)iosurface
+                                     plane:(NSUInteger)plane
+                                     slice:(NSUInteger)slice {
+    if (slice == 0) {
+        return [self newTextureWithDescriptor:desc iosurface:iosurface plane:plane];
+    }
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) {
+        return nil;
+    }
+    const size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
+    if ((planeCount == 0 && plane != 0) || (planeCount > 0 && plane >= planeCount)) return nil;
+    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return nil;
+    void *surfBase = IOSurfaceGetBaseAddress(iosurface);
+    void *planeBase = (planeCount > 0) ? IOSurfaceGetBaseAddressOfPlane(iosurface, plane) : surfBase;
+    const size_t bpr = (planeCount > 0) ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane)
+                                        : IOSurfaceGetBytesPerRow(iosurface);
+    const size_t planeHeight = (planeCount > 0) ? IOSurfaceGetHeightOfPlane(iosurface, plane)
+                                                : IOSurfaceGetHeight(iosurface);
+    const size_t allocSize = IOSurfaceGetAllocSize(iosurface);
+    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+    if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeHeight == 0) return nil;
+
+    const uintptr_t surfAddr = (uintptr_t)surfBase;
+    const uintptr_t planeAddr = (uintptr_t)planeBase;
+    if (planeAddr < surfAddr) return nil;
+    const uint64_t sliceBytes = (uint64_t)bpr * (uint64_t)planeHeight;
+    if (sliceBytes == 0 || slice > (NSUInteger)(UINT64_MAX / sliceBytes)) return nil;
+    const uint64_t sliceOff = (uint64_t)slice * sliceBytes;
+    const uint64_t relBase = (uint64_t)(planeAddr - surfAddr) + sliceOff;
+    if (relBase >= (uint64_t)allocSize || sliceBytes > (uint64_t)allocSize - relBase) return nil;
+
+    const uint64_t pageAlignedBase = ((uint64_t)surfAddr) & ~4095ULL;
+    const uint64_t headSlack = (uint64_t)surfAddr - pageAlignedBase;
+    const uint64_t totalPinBytes = (headSlack + (uint64_t)allocSize + 4095ULL) & ~4095ULL;
+    const uint64_t sliceOffsetFromPage = headSlack + relBase;
+    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+
+    NmV2ResourceInfo rootInfo{};
+    if (nm_v2_resource_alloc(st->_dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt,
+                             (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr,
+                             pageAlignedBase, &rootInfo) != NM_V2_OK) {
+        return nil;
+    }
+    NmV2ResourceInfo activeInfo{};
+    if (nm_v2_resource_create_view(st->_dev, rootInfo.token_id, rootInfo.token_generation,
+                                   rootInfo.token_kind, rootInfo.token_flags,
+                                   NM_RES_EXTERNAL_IOSURFACE, sliceOffsetFromPage, sliceBytes,
+                                   fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+                                   (uint32_t)bpr, &activeInfo) != NM_V2_OK) {
+        nm_v2_resource_destroy(st->_dev, rootInfo.token_id, rootInfo.token_generation,
+                               rootInfo.token_kind, rootInfo.token_flags);
+        return nil;
+    }
+    NMV2Texture *tex = [[NMV2Texture alloc] init];
+    tex->_device = (id<MTLDevice>)self;
+    tex->_res = activeInfo;
+    tex->_rootRes = rootInfo;
+    tex->_desc = [desc copy];
+    CFRetain(iosurface);
+    tex->_iosurface = iosurface;
+    tex->_iosurfacePlane = plane;
+    tex->_bytesPerRow = bpr;
+    tex->_bytesPerImage = (NSUInteger)sliceBytes;
+    tex->_bufferOffset = (NSUInteger)sliceOffsetFromPage;
+    tex->_nmPixelFormat = fmt;
+    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+    return tex;
+}
+
+- (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes
+                                     length:(NSUInteger)length
+                                 descriptor:(MTLTextureDescriptor *)desc
+                                deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
+    if (!bytes || length == 0 || !desc || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) {
+        return nil;
+    }
+    id<MTLBuffer> buf = [self newBufferWithBytesNoCopy:bytes
+                                                length:length
+                                               options:MTLResourceStorageModeShared
+                                           deallocator:deallocator];
+    if (!buf) return nil;
+    const NSUInteger bpr = [self requiredLinearTextureBytesPerRowForDescriptor:desc];
+    return [buf newTextureWithDescriptor:desc offset:0 bytesPerRow:bpr];
+}
+
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length
                                             options:(MTLResourceOptions)options {
     (void)options;
@@ -6327,14 +7908,50 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     q->_device = (id<MTLDevice>)self;
     q->_submitQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.submit",
                                             DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_set_specific(q->_submitQueue, &kNMV2SubmitQueueKey, (__bridge void *)q, nullptr);
+    q->_maxCommandBufferCount = 64;
     q->_gpuPriority = 1;
     q->_bgPriority = 2;
     return q;
 }
 
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCount {
-    (void)maxCount;
-    return [self newCommandQueue];
+    NMV2CommandQueue *q = (NMV2CommandQueue *)[self newCommandQueue];
+    if (q && maxCount > 0) q->_maxCommandBufferCount = maxCount;
+    return q;
+}
+
+- (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(id)descriptor {
+    NSUInteger maxCount = 64;
+    if (descriptor && [descriptor respondsToSelector:@selector(maxCommandBufferCount)]) {
+        const NSUInteger mc = ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, @selector(maxCommandBufferCount));
+        if (mc > 0) maxCount = mc;
+    }
+    return [self newCommandQueueWithMaxCommandBufferCount:maxCount];
+}
+
+- (id)newResourceGroupFromResources:(const id<MTLResource> __nonnull [__nonnull])resources
+                              count:(NSUInteger)count {
+    NMV2ResourceGroup *rg = [[NMV2ResourceGroup alloc] init];
+    NSMutableArray *held = [[NSMutableArray alloc] initWithCapacity:count];
+    if (resources) {
+        for (NSUInteger i = 0; i < count; ++i) {
+            if (resources[i]) [held addObject:resources[i]];
+        }
+    }
+    rg->_resources = [held copy];
+    return rg;
+}
+
+- (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)error {
+    // RenderBox/CoreAnimation look up precompiled Apple-GPU `.pipelinelib` binaries here.
+    // Returning nil + NSError cleanly triggers RenderBox's AIR metallib compilation path!
+    if (error) {
+        *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                               [NSString stringWithFormat:@"precompiled Apple pipeline library unsupported (%@)",
+                                                          filepath ?: @""]);
+    }
+    return nil;
 }
 
 - (id<MTLLibrary>)_newLibraryFromMetallibNSData:(NSData *)data error:(NSError **)error {
@@ -6467,6 +8084,12 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
         mtlbData = ((id (*)(id, SEL))objc_msgSend)(mtlLib, selContents);
     }
     if (![mtlbData isKindOfClass:[NSData class]] || mtlbData.length < 4) {
+        SEL selBitcode = NSSelectorFromString(@"bitcodeData");
+        if ([mtlLib respondsToSelector:selBitcode]) {
+            mtlbData = ((id (*)(id, SEL))objc_msgSend)(mtlLib, selBitcode);
+        }
+    }
+    if (![mtlbData isKindOfClass:[NSData class]] || mtlbData.length < 4) {
         if (error) {
             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                    @"MTLCompilerService returned library without extractable MTLB bytes");
@@ -6482,6 +8105,87 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     }
     return nil;
 #endif
+}
+
+- (void)newLibraryWithSource:(NSString *)source
+                     options:(MTLCompileOptions *)options
+           completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&err];
+        if (completionHandler) completionHandler(lib, err);
+    });
+}
+
+- (void)newLibraryWithData:(dispatch_data_t)data
+         completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        id<MTLLibrary> lib = [self newLibraryWithData:data error:&err];
+        if (completionHandler) completionHandler(lib, err);
+    });
+}
+
+- (id<MTLLibrary>)newLibraryWithDescriptor:(id)descriptor error:(NSError **)error {
+    if (!descriptor) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"library descriptor is nil");
+        return nil;
+    }
+    SEL sSource = NSSelectorFromString(@"source");
+    if ([descriptor respondsToSelector:sSource]) {
+        NSString *src = ((id (*)(id, SEL))objc_msgSend)(descriptor, sSource);
+        if ([src isKindOfClass:[NSString class]] && src.length > 0) {
+            MTLCompileOptions *opts = nil;
+            SEL sOpts = NSSelectorFromString(@"compileOptions");
+            if ([descriptor respondsToSelector:sOpts]) {
+                opts = ((id (*)(id, SEL))objc_msgSend)(descriptor, sOpts);
+            } else if ([descriptor respondsToSelector:@selector(options)]) {
+                opts = ((id (*)(id, SEL))objc_msgSend)(descriptor, @selector(options));
+            }
+            return [self newLibraryWithSource:src options:opts error:error];
+        }
+    }
+    SEL sData = NSSelectorFromString(@"data");
+    if ([descriptor respondsToSelector:sData]) {
+        id d = ((id (*)(id, SEL))objc_msgSend)(descriptor, sData);
+        if ([d isKindOfClass:[NSData class]]) {
+            return [self _newLibraryFromMetallibNSData:(NSData *)d error:error];
+        }
+        if (d) {
+            return [self newLibraryWithData:(dispatch_data_t)d error:error];
+        }
+    }
+    SEL sUrl = NSSelectorFromString(@"URL");
+    if ([descriptor respondsToSelector:sUrl]) {
+        NSURL *u = ((id (*)(id, SEL))objc_msgSend)(descriptor, sUrl);
+        if ([u isKindOfClass:[NSURL class]]) {
+            return [self newLibraryWithURL:u error:error];
+        }
+    }
+    SEL sPath = NSSelectorFromString(@"filePath");
+    if ([descriptor respondsToSelector:sPath]) {
+        NSString *fp = ((id (*)(id, SEL))objc_msgSend)(descriptor, sPath);
+        if ([fp isKindOfClass:[NSString class]] && fp.length > 0) {
+            return [self newLibraryWithFile:fp error:error];
+        }
+    }
+    if (error) {
+        *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported MTLLibraryDescriptor variant");
+    }
+    return nil;
+}
+
+- (id<MTLLibrary>)newLibraryWithDescriptorSPI:(id)descriptor error:(NSError **)error {
+    return [self newLibraryWithDescriptor:descriptor error:error];
+}
+
+- (void)newLibraryWithDescriptor:(id)descriptor
+               completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        id<MTLLibrary> lib = [self newLibraryWithDescriptor:descriptor error:&err];
+        if (completionHandler) completionHandler(lib, err);
+    });
 }
 
 static const char *nm_v2_compiler_rev_str(void) {
@@ -6678,6 +8382,46 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     return [self _newComputePipelineStateWithFunction:computeFunction linkedFunctions:nil label:nil error:error];
 }
 
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                           options:(MTLPipelineOption)options
+                                                        reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
+                                                             error:(NSError **)error {
+    (void)options;
+    if (reflection) *reflection = nil;
+    return [self newComputePipelineStateWithFunction:computeFunction error:error];
+}
+
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                          completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:&err];
+        if (completionHandler) completionHandler(pso, err);
+    });
+}
+
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                    options:(MTLPipelineOption)options
+                          completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        MTLComputePipelineReflection *refl = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction
+                                                                            options:options
+                                                                         reflection:&refl
+                                                                              error:&err];
+        if (completionHandler) completionHandler(pso, refl, err);
+    });
+}
+
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                                               error:(NSError **)error {
+    return [self newComputePipelineStateWithDescriptor:descriptor
+                                               options:MTLPipelineOptionNone
+                                            reflection:nil
+                                                 error:error];
+}
+
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                                                              options:(MTLPipelineOption)options
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
@@ -6692,6 +8436,29 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                       linkedFunctions:descriptor.linkedFunctions
                                                 label:descriptor.label
                                                 error:error];
+}
+
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                            completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor error:&err];
+        if (completionHandler) completionHandler(pso, err);
+    });
+}
+
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                      options:(MTLPipelineOption)options
+                            completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        MTLComputePipelineReflection *refl = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor
+                                                                              options:options
+                                                                           reflection:&refl
+                                                                                error:&err];
+        if (completionHandler) completionHandler(pso, refl, err);
+    });
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
@@ -7248,6 +9015,29 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
 }
 
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                           completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
+        if (completionHandler) completionHandler(pso, err);
+    });
+}
+
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                     options:(MTLPipelineOption)options
+                           completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        MTLRenderPipelineReflection *refl = nil;
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor
+                                                                            options:options
+                                                                         reflection:&refl
+                                                                              error:&err];
+        if (completionHandler) completionHandler(pso, refl, err);
+    });
+}
+
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {
     NMV2SamplerState *s = [[NMV2SamplerState alloc] init];
     s->_device = (id<MTLDevice>)self;
@@ -7332,6 +9122,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     return ev;
 }
 
+- (id<MTLEvent>)newEventWithOptions:(NSInteger)options {
+    (void)options;
+    return [self newEvent];
+}
+
 - (id<MTLSharedEvent>)newSharedEvent {
     NMV2SharedEvent *ev = [[NMV2SharedEvent alloc] init];
     ev->_device = (id<MTLDevice>)self;
@@ -7351,6 +9146,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     return ev;
 }
 
+- (id<MTLSharedEvent>)newSharedEventWithOptions:(NSInteger)options {
+    (void)options;
+    return [self newSharedEvent];
+}
+
 - (id<MTLFence>)newFence {
     NMV2Fence *f = [[NMV2Fence alloc] init];
     f->_device = (id<MTLDevice>)self;
@@ -7367,10 +9167,53 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 @end
 
+static void nm_v2_register_spi_protocols(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        struct Entry {
+            const char *className;
+            const char *protoName;
+        };
+        const Entry entries[] = {
+            {"NMV2CommandQueue", "MTLCommandQueueSPI"},
+            {"NMV2CommandBuffer", "MTLCommandBufferSPI"},
+            {"NMV2Buffer", "MTLResourceSPI"},
+            {"NMV2Buffer", "MTLBufferSPI"},
+            {"NMV2Texture", "MTLResourceSPI"},
+            {"NMV2Texture", "MTLTextureSPI"},
+            {"NMV2Heap", "MTLHeapSPI"},
+            {"NMV2RenderCommandEncoder", "MTLRenderCommandEncoderSPI"},
+            {"NMV2ComputeCommandEncoder", "MTLComputeCommandEncoderSPI"},
+            {"NMV2BlitCommandEncoder", "MTLBlitCommandEncoderSPI"},
+            {"NMV2RenderPipelineState", "MTLRenderPipelineStateSPI"},
+            {"NMV2ComputePipelineState", "MTLComputePipelineStateSPI"},
+            {"NMV2SamplerState", "MTLSamplerStateSPI"},
+            {"NMV2DepthStencilState", "MTLDepthStencilStateSPI"},
+            {"NMV2Fence", "MTLFenceSPI"},
+            {"NMV2Event", "MTLEventSPI"},
+            {"NMV2SharedEvent", "MTLEventSPI"},
+            {"NMV2SharedEvent", "MTLSharedEventSPI"},
+            {"NMV2Library", "MTLLibrarySPI"},
+            {"NMV2Function", "MTLFunctionSPI"},
+            {"NMV2ResourceGroup", "MTLResourceGroupSPI"},
+            {"NMV2VisibleFunctionTable", "MTLResourceSPI"},
+            {"NMV2VisibleFunctionTable", "MTLVisibleFunctionTableSPI"},
+        };
+        for (const Entry &e : entries) {
+            Class c = objc_getClass(e.className);
+            Protocol *p = objc_getProtocol(e.protoName);
+            if (c && p) {
+                class_addProtocol(c, p);
+            }
+        }
+    });
+}
+
 static Class nm_v2_metal_device_class(void) {
     static Class deviceCls = Nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        nm_v2_register_spi_protocols();
         Class base = objc_getClass("_MTLDevice");
         if (!base) base = [NSObject class];
         Class cls = objc_allocateClassPair(base, "NMV2MetalDevice", 0);
