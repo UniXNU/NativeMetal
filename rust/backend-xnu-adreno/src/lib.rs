@@ -362,9 +362,26 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.retired_ib_bytes
     }
 
+    fn retry_quarantined_ibs(&mut self) {
+        if self.quarantined_ibs.is_empty() {
+            return;
+        }
+        let pending: Vec<PooledIbBo> = self.quarantined_ibs.drain(..).collect();
+        for b in pending {
+            if !self.cleanup_raw_bo(
+                b.handle,
+                None,
+                None,
+                Some((b.iova, b.size_bytes)),
+            ) {
+                self.quarantined_ibs.push(b);
+            }
+        }
+    }
+
     pub fn purge_ib_pool(&mut self) {
-        let mut to_free: Vec<PooledIbBo> = self.retired_ib_bos.drain(..).collect();
-        to_free.extend(self.quarantined_ibs.drain(..));
+        self.retry_quarantined_ibs();
+        let to_free: Vec<PooledIbBo> = self.retired_ib_bos.drain(..).collect();
         self.retired_ib_bytes = 0;
         for b in to_free {
             if !self.cleanup_raw_bo(
@@ -406,11 +423,34 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
     }
 
+    fn release_or_quarantine_ib(
+        &mut self,
+        handle: u64,
+        cpu_token: Option<u32>,
+        cpu_ptr: Option<*mut u8>,
+        iova: u64,
+        size_bytes: u64,
+        as_generation: u64,
+    ) {
+        if !self.cleanup_raw_bo(handle, cpu_token, cpu_ptr, Some((iova, size_bytes))) {
+            self.quarantined_ibs.push(PooledIbBo {
+                handle,
+                iova,
+                size_bytes,
+                as_generation,
+                cpu_token: 0,
+                cpu_ptr: core::ptr::null_mut(),
+            });
+        }
+    }
+
     fn alloc_iova(&mut self, size: u64, align: u64) -> Result<u64, XnuAdrenoError> {
         match self.iova_alloc.alloc(size, align) {
             Ok(va) => Ok(va),
-            Err(XnuAdrenoError::VaSpaceExhausted) if !self.retired_ib_bos.is_empty() => {
-                // Reclaim pooled IB IOVA ranges before reporting VaSpaceExhausted!
+            Err(XnuAdrenoError::VaSpaceExhausted)
+                if !self.retired_ib_bos.is_empty() || !self.quarantined_ibs.is_empty() =>
+            {
+                // Reclaim pooled & retry quarantined IB IOVA ranges before reporting VaSpaceExhausted!
                 self.purge_ib_pool();
                 self.iova_alloc.alloc(size, align)
             }
@@ -680,8 +720,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     as_bytes(&alloc_req),
                     as_bytes_mut(&mut alloc_rep),
                 );
-                let alloc_res = if alloc_res.is_err() && !self.retired_ib_bos.is_empty() {
-                    // Reclaim cached IB BOs under memory pressure and retry BO_ALLOC once!
+                let alloc_res = if alloc_res.is_err()
+                    && (!self.retired_ib_bos.is_empty() || !self.quarantined_ibs.is_empty())
+                {
+                    // Reclaim cached/quarantined IB BOs under memory pressure and retry BO_ALLOC once!
                     self.purge_ib_pool();
                     self.transport.call_tunnel(
                         method::BO_ALLOC,
@@ -692,8 +734,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     alloc_res
                 };
                 if let Err(e) = alloc_res {
+                    let g = self.address_space_generation;
                     for (h, tok, ptr, va, sz) in uploaded {
-                        self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, g);
                     }
                     return Err(e);
                 }
@@ -791,8 +834,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .transport
             .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
         {
+            let g = self.address_space_generation;
             for (h, tok, ptr, va, sz) in uploaded {
-                self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                self.release_or_quarantine_ib(h, tok, ptr, va, sz, g);
             }
             return Err(e);
         }
@@ -1237,16 +1281,19 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
     }
 
     fn retire(&mut self, completed_fence: NmFenceToken) -> Result<Vec<NmResourceToken>, Self::Error> {
+        self.retry_quarantined_ibs();
         let mut remaining = VecDeque::with_capacity(self.pending_ibs.len());
         let pressure = (self.params.flags & params_flags::MEMORY_PRESSURE) != 0;
         while let Some(ib) = self.pending_ibs.pop_front() {
             if ib.as_generation < self.address_space_generation {
                 // Stale-generation IB from before a GPU fault/suspend: retire without pooling.
-                self.cleanup_raw_bo(
+                self.release_or_quarantine_ib(
                     ib.handle,
                     ib.cpu_token,
                     ib.cpu_ptr,
-                    Some((ib.iova, ib.size_bytes)),
+                    ib.iova,
+                    ib.size_bytes,
+                    ib.as_generation,
                 );
             } else if ib.fence.is_reached_by(&completed_fence) {
                 let can_pool = !pressure
@@ -1268,11 +1315,13 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                         continue;
                     }
                 }
-                self.cleanup_raw_bo(
+                self.release_or_quarantine_ib(
                     ib.handle,
                     ib.cpu_token,
                     ib.cpu_ptr,
-                    Some((ib.iova, ib.size_bytes)),
+                    ib.iova,
+                    ib.size_bytes,
+                    ib.as_generation,
                 );
             } else {
                 remaining.push_back(ib);
@@ -1623,6 +1672,20 @@ mod tests {
         backend.transport_mut().params_flags |= params_flags::MEMORY_PRESSURE;
         assert!(backend.has_memory_pressure().unwrap());
         assert_eq!(backend.pooled_ib_count(), 0);
+        assert_eq!(backend.transport().live_bo_count(), 0);
+
+        // 5. #412: Failed BO_FREE during non-pooled IB retire quarantines the IB BO and
+        //    reclaims it cleanly once BO_FREE succeeds again!
+        let f4 = backend.submit_ibs(&[&ib], None, 1_000_000).unwrap();
+        assert!(backend.wait(f4, 1_000_000).unwrap());
+        backend.transport_mut().fail_method = Some(method::BO_FREE);
+        let _ = backend.retire(f4).unwrap();
+        assert_eq!(backend.pooled_ib_count(), 0);
+        assert_eq!(backend.quarantined_ibs.len(), 1);
+        assert_eq!(backend.transport().live_bo_count(), 1);
+        backend.transport_mut().fail_method = None;
+        let _ = backend.retire(f4).unwrap();
+        assert_eq!(backend.quarantined_ibs.len(), 0);
         assert_eq!(backend.transport().live_bo_count(), 0);
     }
 }

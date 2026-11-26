@@ -206,6 +206,8 @@ struct DeviceInner {
     telemetry: DeviceTelemetry,
     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
     view_to_root: BTreeMap<u64, NmResourceToken>,
+    /// Tracks explicit MSAA sample count for tiled resources (default 1 when absent).
+    tiled_sample_counts: BTreeMap<u64, u32>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
     last_error: String,
 }
@@ -298,6 +300,7 @@ pub extern "C" fn nm_v2_device_create(
                 start_time: std::time::Instant::now(),
                 telemetry: DeviceTelemetry::default(),
                 view_to_root: BTreeMap::new(),
+                tiled_sample_counts: BTreeMap::new(),
                 last_error: String::new(),
             }),
         });
@@ -731,20 +734,29 @@ fn resource_create_view_impl(
     {
         let parent_bpp = metal_plan::bytes_per_pixel(parent_desc.pixel_format);
         let view_bpp = metal_plan::bytes_per_pixel(pixel_format);
+        let parent_samples = g
+            .tiled_sample_counts
+            .get(&parent_desc.token.id)
+            .copied()
+            .unwrap_or(1u32);
         let full_surface_ok = byte_offset == 0 && view_size_bytes == parent_desc.gpu_addr.size_bytes;
         let tiled63_slice_ok = parent_desc.layout == ImageLayout::Tiled6_3 as u16
             && view_size_bytes > 0
             && (byte_offset & 4095) == 0
-            && [1u32, 2u32, 4u32].into_iter().any(|s| {
-                metal_plan::compute_tiled63_layout(width, height, parent_desc.pixel_format, s, 1)
-                    .is_some_and(|t| {
-                        let ls = u64::from(t.layer_size);
-                        t.pixel_pitch == parent_desc.stride_bytes
-                            && ls > 0
-                            && (byte_offset % ls) == 0
-                            && view_size_bytes >= ls
-                            && (view_size_bytes % ls) == 0
-                    })
+            && metal_plan::compute_tiled63_layout(
+                width,
+                height,
+                parent_desc.pixel_format,
+                parent_samples,
+                1,
+            )
+            .is_some_and(|t| {
+                let ls = u64::from(t.layer_size);
+                t.pixel_pitch == parent_desc.stride_bytes
+                    && ls > 0
+                    && (byte_offset % ls) == 0
+                    && view_size_bytes >= ls
+                    && (view_size_bytes % ls) == 0
             });
         if view_layout != parent_desc.layout
             || (!full_surface_ok && !tiled63_slice_ok)
@@ -835,6 +847,9 @@ fn resource_create_view_impl(
         return NM_V2_ERR_PLAN;
     }
     g.view_to_root.insert(view_tok.id, root_tok);
+    if let Some(&parent_samples) = g.tiled_sample_counts.get(&parent_desc.token.id) {
+        g.tiled_sample_counts.insert(view_tok.id, parent_samples);
+    }
     unsafe {
         *out_res = NmV2ResourceInfo {
             token_id: view_tok.id,
@@ -1113,6 +1128,29 @@ pub extern "C" fn nm_v2_resource_is_aliasable(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_set_sample_count(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    sample_count: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || token_id == 0 || !matches!(sample_count, 1 | 2 | 4) {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        if sample_count > 1 {
+            g.tiled_sample_counts.insert(token_id, sample_count);
+        } else {
+            g.tiled_sample_counts.remove(&token_id);
+        }
+        NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_resource_destroy(
     dev: *mut NmV2Device,
     token_id: u64,
@@ -1136,9 +1174,12 @@ pub extern "C" fn nm_v2_resource_destroy(
                 // Views never free the parent's kernel BO.
                 if is_view {
                     g.view_to_root.remove(&token_id);
+                    g.tiled_sample_counts.remove(&token_id);
                 } else if g.backend.free_bo(tok).is_err() {
                     // C2-P0.4: Propagate kernel BO_FREE failure instead of swallowing it.
                     return NM_V2_ERR_BACKEND;
+                } else {
+                    g.tiled_sample_counts.remove(&token_id);
                 }
                 NM_V2_OK
             }
@@ -1196,15 +1237,16 @@ pub extern "C" fn nm_v2_resource_prepare_cpu_read(
             Err(_) => return NM_V2_ERR_PLAN,
         };
         let root_tok = g.root_bo_token(tok);
-        let mut need_inv = g.cache.prepare_for_cpu_read(&desc) == CacheAction::MakeCpuVisible(tok);
-        if !need_inv && root_tok != tok {
-            if let Ok(root_managed) = g.registry.get_live(root_tok) {
-                let root_desc = root_managed.descriptor;
-                need_inv =
-                    g.cache.prepare_for_cpu_read(&root_desc) == CacheAction::MakeCpuVisible(root_tok);
-            }
-        }
-        if need_inv {
+        let tok_inv = g.cache.prepare_for_cpu_read(&desc) == CacheAction::MakeCpuVisible(tok);
+        let root_inv = if root_tok != tok {
+            let root_desc = g.registry.get_live(root_tok).ok().map(|m| m.descriptor);
+            root_desc.is_some_and(|rd| {
+                g.cache.prepare_for_cpu_read(&rd) == CacheAction::MakeCpuVisible(root_tok)
+            })
+        } else {
+            false
+        };
+        if tok_inv || root_inv {
             if g.backend.make_cpu_visible(root_tok).is_err() {
                 return NM_V2_ERR_BACKEND;
             }
@@ -3834,16 +3876,61 @@ pub extern "C" fn nm_v2_batch_commit(
             }
         };
 
-        // Perform explicit cache cleans BEFORE submit ONLY for resources whose contract requires it.
+        // Mirror view cache transitions onto their owning root BO token so:
+        // (1) CPU writes via parent or sibling view are cleaned before GPU reads/writes of a view, and
+        // (2) GPU writes via a view mark the root BO `GpuDirty` so parent or sibling-view CPU
+        //     `getBytes:` readbacks always run `make_cpu_visible(root_tok)`.
+        let mut clean_roots: Vec<NmResourceToken> = Vec::new();
         for action in &frozen.required_cache_actions {
             if let CacheAction::MakeGpuVisible(tok) = *action {
                 let root_tok = g.root_bo_token(tok);
-                if let Err(e) = g.backend.make_gpu_visible(root_tok) {
-                    g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
-                    return NM_V2_ERR_BACKEND;
+                if !clean_roots.iter().any(|r| r.id == root_tok.id) {
+                    clean_roots.push(root_tok);
                 }
             }
         }
+        let mut extra_clean_calls = 0u64;
+        let mut extra_clean_bytes = 0u64;
+        for (tok, access) in frozen.leases.iter() {
+            let root_tok = g.root_bo_token(tok);
+            if root_tok != tok {
+                let root_desc = g.registry.get_live(root_tok).ok().map(|m| m.descriptor);
+                let root_action = root_desc
+                    .as_ref()
+                    .map(|d| g.cache.prepare_for_gpu(d, access));
+                match root_action {
+                    Some(CacheAction::MakeGpuVisible(r)) => {
+                        if !clean_roots.iter().any(|x| x.id == r.id) {
+                            clean_roots.push(r);
+                            extra_clean_calls = extra_clean_calls.saturating_add(1);
+                            extra_clean_bytes = extra_clean_bytes.saturating_add(
+                                root_desc.map_or(0, |d| d.gpu_addr.size_bytes),
+                            );
+                        }
+                    }
+                    None if (access & metal_plan::ACCESS_WRITE) != 0 => {
+                        g.cache.mark_gpu_written(root_tok);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Perform explicit cache cleans BEFORE submit ONLY for resources whose contract requires it.
+        for root_tok in clean_roots {
+            if let Err(e) = g.backend.make_gpu_visible(root_tok) {
+                g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
+                return NM_V2_ERR_BACKEND;
+            }
+        }
+        g.telemetry.cache_clean_calls = g
+            .telemetry
+            .cache_clean_calls
+            .saturating_add(extra_clean_calls);
+        g.telemetry.cache_clean_bytes = g
+            .telemetry
+            .cache_clean_bytes
+            .saturating_add(extra_clean_bytes);
 
         // Emit A740 PM4 IB segments via C++ `pm4-a740` on macOS (or NOP IB in Linux host CI mock).
         #[cfg(target_os = "macos")]
@@ -4075,6 +4162,7 @@ pub extern "C" fn nm_v2_wait_fence(
                     lifecycle.on_gpu_completion(registry, fence)
                 };
                 for tok in retired_tokens {
+                    g.tiled_sample_counts.remove(&tok.id);
                     if g.is_view_token(tok.id) {
                         g.view_to_root.remove(&tok.id);
                     } else {
@@ -4113,6 +4201,7 @@ pub extern "C" fn nm_v2_wait_fence(
                             lifecycle.on_gpu_completion(registry, fence)
                         };
                         for tok in retired_tokens {
+                            g.tiled_sample_counts.remove(&tok.id);
                             if g.is_view_token(tok.id) {
                                 g.view_to_root.remove(&tok.id);
                             } else {
@@ -4134,9 +4223,7 @@ pub extern "C" fn nm_v2_wait_fence(
                         std::thread::sleep(rem.min(std::time::Duration::from_micros(500)));
                     }
                     Err(_) => {
-                        if let Ok(mut g) = d.inner.lock() {
-                            let _ = g.backend.poll_status();
-                        }
+                        let _ = g.backend.poll_status();
                         return NM_V2_ERR_FAULT;
                     }
                 }
@@ -4173,6 +4260,7 @@ pub extern "C" fn nm_v2_wait_fence(
                 lifecycle.on_gpu_completion(registry, fence)
             };
             for tok in retired_tokens {
+                g.tiled_sample_counts.remove(&tok.id);
                 if g.is_view_token(tok.id) {
                     g.view_to_root.remove(&tok.id);
                 } else {
@@ -6441,6 +6529,343 @@ mod tests {
             nm_v2_resource_destroy(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags),
             NM_V2_OK
         );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn stage_b_run9_followup_regressions() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+
+        // 1) Exact parent sample_count validation for TILE6_3 slice views:
+        //    (a) A 64x1 1x Stencil8 surface with padded stride=256 (size=8192) MUST reject
+        //        offset=4096, size=4096 even though 2x Stencil8 has pixel_pitch=256, layer_size=4096.
+        //    (b) A 2-slice 256x256 2x Stencil8 surface MUST reject slice-1 views until its true
+        //        sample_count=2 is registered via `nm_v2_resource_set_sample_count`, and then accept
+        //        slice-1 at `layer_size` while rejecting half-slice / 1x-stride offsets!
+        let s8_2x_small = metal_plan::layout::compute_tiled63_layout(
+            64,
+            1,
+            PixelFormat::Stencil8 as u16,
+            2,
+            1,
+        )
+        .unwrap();
+        assert_eq!(s8_2x_small.pixel_pitch, 256);
+        assert_eq!(s8_2x_small.layer_size, 4096);
+
+        let mut p1x = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                8192,
+                4096,
+                PixelFormat::Stencil8 as u16,
+                ImageLayout::Tiled6_3 as u16,
+                64,
+                1,
+                256,
+                0,
+                &mut p1x,
+            ),
+            NM_V2_OK
+        );
+        let mut bad_half = NmV2ResourceInfo::default();
+        assert_ne!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                p1x.token_id,
+                p1x.token_generation,
+                p1x.token_kind,
+                p1x.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                4096,
+                4096,
+                PixelFormat::Stencil8 as u16,
+                64,
+                1,
+                256,
+                &mut bad_half,
+            ),
+            NM_V2_OK
+        );
+
+        let s8_2x = metal_plan::layout::compute_tiled63_layout(
+            256,
+            256,
+            PixelFormat::Stencil8 as u16,
+            2,
+            2,
+        )
+        .unwrap();
+        let mut p2x = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                s8_2x.total_bo_bytes,
+                4096,
+                PixelFormat::Stencil8 as u16,
+                ImageLayout::Tiled6_3 as u16,
+                256,
+                256,
+                s8_2x.pixel_pitch,
+                0,
+                &mut p2x,
+            ),
+            NM_V2_OK
+        );
+        // Before registering sample_count=2, parent defaults to 1x -> slice-1 MUST fail!
+        let mut unreg_slice = NmV2ResourceInfo::default();
+        assert_ne!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                p2x.token_id,
+                p2x.token_generation,
+                p2x.token_kind,
+                p2x.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                u64::from(s8_2x.layer_size),
+                u64::from(s8_2x.layer_size),
+                PixelFormat::Stencil8 as u16,
+                256,
+                256,
+                s8_2x.pixel_pitch,
+                &mut unreg_slice,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_resource_set_sample_count(dev, p2x.token_id, 2), NM_V2_OK);
+        let mut ok_slice1 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                p2x.token_id,
+                p2x.token_generation,
+                p2x.token_kind,
+                p2x.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                u64::from(s8_2x.layer_size),
+                u64::from(s8_2x.layer_size),
+                PixelFormat::Stencil8 as u16,
+                256,
+                256,
+                s8_2x.pixel_pitch,
+                &mut ok_slice1,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(ok_slice1.gpu_va, p2x.gpu_va + u64::from(s8_2x.layer_size));
+        // Misaligned half-slice offset (1x layer_size) MUST still be rejected on 2x parent!
+        assert_ne!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                p2x.token_id,
+                p2x.token_generation,
+                p2x.token_kind,
+                p2x.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                u64::from(s8_2x.layer_size) / 2,
+                u64::from(s8_2x.layer_size),
+                PixelFormat::Stencil8 as u16,
+                256,
+                256,
+                s8_2x.pixel_pitch,
+                &mut unreg_slice,
+            ),
+            NM_V2_OK
+        );
+
+        // 2) Aliased HostImport view cache maintenance in BOTH directions:
+        //    - GPU write to view `v1` -> CPU read of parent `parent` invalidates `parent`
+        //    - GPU write to view `v1` -> CPU read of sibling view `v2` invalidates `parent`
+        //    - CPU write to `parent` -> GPU read via view `v2` cleans `parent`
+        let mut backing = vec![0u8; 16384];
+        let aligned_backing = (backing.as_mut_ptr() as usize + 4095) & !4095;
+        let mut parent = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                8192,
+                4096,
+                0,
+                0,
+                0,
+                0,
+                aligned_backing as u64,
+                &mut parent,
+            ),
+            NM_V2_OK
+        );
+        let mut v1 = NmV2ResourceInfo::default();
+        let mut v2 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                parent.token_id,
+                parent.token_generation,
+                parent.token_kind,
+                parent.token_flags,
+                ResourceKind::Buffer as u16,
+                0,
+                4096,
+                0,
+                0,
+                0,
+                0,
+                &mut v1,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                parent.token_id,
+                parent.token_generation,
+                parent.token_kind,
+                parent.token_flags,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                0,
+                0,
+                0,
+                &mut v2,
+            ),
+            NM_V2_OK
+        );
+
+        let mut dst = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 0, 0, 0, 0, &mut dst),
+            NM_V2_OK
+        );
+
+        // (a) GPU write via `v1`, then CPU read via `parent` -> cache_invalidate_calls increments!
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_fill_buffer(
+                batch,
+                v1.token_id,
+                v1.token_generation,
+                v1.token_kind,
+                v1.token_flags,
+                0,
+                64,
+                0xDEADBEEF,
+            ),
+            NM_V2_OK
+        );
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+
+        let mut t0 = NmV2TelemetrySnapshot::default();
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut t0), NM_V2_OK);
+        assert_eq!(
+            nm_v2_resource_prepare_cpu_read(
+                dev,
+                parent.token_id,
+                parent.token_generation,
+                parent.token_kind,
+                parent.token_flags,
+            ),
+            NM_V2_OK
+        );
+        let mut t1 = NmV2TelemetrySnapshot::default();
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut t1), NM_V2_OK);
+        assert_eq!(t1.cache_invalidate_calls, t0.cache_invalidate_calls + 1);
+
+        // (b) GPU write via `v1`, then CPU read via sibling view `v2` -> cache_invalidate_calls increments!
+        let mut batch2: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch2), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_fill_buffer(
+                batch2,
+                v1.token_id,
+                v1.token_generation,
+                v1.token_kind,
+                v1.token_flags,
+                0,
+                64,
+                0xCAFEBABE,
+            ),
+            NM_V2_OK
+        );
+        let mut fence2 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch2, &mut fence2), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence2, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch2);
+
+        assert_eq!(
+            nm_v2_resource_prepare_cpu_read(
+                dev,
+                v2.token_id,
+                v2.token_generation,
+                v2.token_kind,
+                v2.token_flags,
+            ),
+            NM_V2_OK
+        );
+        let mut t2 = NmV2TelemetrySnapshot::default();
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut t2), NM_V2_OK);
+        assert_eq!(t2.cache_invalidate_calls, t1.cache_invalidate_calls + 1);
+
+        // (c) CPU write via `parent`, then GPU read via view `v2` -> cache_clean_calls increments!
+        assert_eq!(
+            nm_v2_resource_mark_cpu_written(
+                dev,
+                parent.token_id,
+                parent.token_generation,
+                parent.token_kind,
+                parent.token_flags,
+            ),
+            NM_V2_OK
+        );
+        let mut batch3: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch3), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                batch3,
+                v2.token_id,
+                v2.token_generation,
+                v2.token_kind,
+                v2.token_flags,
+                0,
+                dst.token_id,
+                dst.token_generation,
+                dst.token_kind,
+                dst.token_flags,
+                0,
+                64,
+            ),
+            NM_V2_OK
+        );
+        let mut fence3 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch3, &mut fence3), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence3, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch3);
+
+        let mut t3 = NmV2TelemetrySnapshot::default();
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut t3), NM_V2_OK);
+        assert_eq!(t3.cache_clean_calls, t2.cache_clean_calls + 1);
+
+        let _ = nm_v2_resource_destroy(dev, ok_slice1.token_id, ok_slice1.token_generation, ok_slice1.token_kind, ok_slice1.token_flags);
+        let _ = nm_v2_resource_destroy(dev, p2x.token_id, p2x.token_generation, p2x.token_kind, p2x.token_flags);
+        let _ = nm_v2_resource_destroy(dev, p1x.token_id, p1x.token_generation, p1x.token_kind, p1x.token_flags);
+        let _ = nm_v2_resource_destroy(dev, v2.token_id, v2.token_generation, v2.token_kind, v2.token_flags);
+        let _ = nm_v2_resource_destroy(dev, v1.token_id, v1.token_generation, v1.token_kind, v1.token_flags);
+        let _ = nm_v2_resource_destroy(dev, parent.token_id, parent.token_generation, parent.token_kind, parent.token_flags);
+        let _ = nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags);
         nm_v2_device_destroy(dev);
     }
 }

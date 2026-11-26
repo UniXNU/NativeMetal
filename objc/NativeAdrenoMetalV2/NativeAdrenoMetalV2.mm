@@ -593,6 +593,7 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     BOOL _poolEligible;
     BOOL _checkedOut;
     uint64_t _poolEpoch;
+    size_t _highWaterBytes;
 }
 @end
 
@@ -2727,6 +2728,9 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
         [self _reclaimAliasableRangeOffset:off size:totalBytes];
         return nil;
     }
+    if (isDepthStencil && sampleCount > 1) {
+        nm_v2_resource_set_sample_count(dev, info.token_id, (uint32_t)sampleCount);
+    }
 
     NMV2Texture *tex = [[NMV2Texture alloc] init];
     tex->_device = _device;
@@ -2786,6 +2790,7 @@ static NMV2TransientBO *nm_v2_alloc_transient_bo_ex(id<MTLDevice> device, uint16
         bo->_res = info;
         bo->_poolEligible = (poolable && info.size_bytes <= kNMV2TransientPoolMaxBoBytes);
         bo->_checkedOut = bo->_poolEligible;
+        bo->_highWaterBytes = 0;
         if (bo->_poolEligible) {
             @synchronized(st) {
                 bo->_poolEpoch = st->_transientBoPoolEpoch;
@@ -2794,17 +2799,30 @@ static NMV2TransientBO *nm_v2_alloc_transient_bo_ex(id<MTLDevice> device, uint16
     } else {
         bo->_device = device;
     }
+    const size_t boCap = (size_t)bo->_res.size_bytes;
+    const size_t clampedAlloc = (allocBytes < boCap) ? allocBytes : boCap;
+    const size_t prevHighWater = bo->_highWaterBytes;
+    const size_t zeroEnd = (prevHighWater > clampedAlloc)
+        ? ((prevHighWater < boCap) ? prevHighWater : boCap)
+        : clampedAlloc;
     if (initBytes && byteLen > 0) {
-        const size_t n = (byteLen < allocBytes) ? byteLen : allocBytes;
+        const size_t n = (byteLen < clampedAlloc) ? byteLen : clampedAlloc;
         memcpy(bo->_res.cpu_ptr, initBytes, n);
-        if (n < allocBytes) {
-            memset((uint8_t *)bo->_res.cpu_ptr + n, 0, allocBytes - n);
+        if (n < zeroEnd) {
+            memset((uint8_t *)bo->_res.cpu_ptr + n, 0, zeroEnd - n);
         }
         nm_v2_resource_mark_cpu_written(st->_dev, bo->_res.token_id, bo->_res.token_generation,
                                         bo->_res.token_kind, bo->_res.token_flags);
     } else {
-        memset(bo->_res.cpu_ptr, 0, allocBytes);
+        if (zeroEnd > 0) {
+            memset(bo->_res.cpu_ptr, 0, zeroEnd);
+        }
+        if (prevHighWater > 0) {
+            nm_v2_resource_mark_cpu_written(st->_dev, bo->_res.token_id, bo->_res.token_generation,
+                                            bo->_res.token_kind, bo->_res.token_flags);
+        }
     }
+    bo->_highWaterBytes = clampedAlloc;
     return bo;
 }
 
@@ -9547,6 +9565,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             nm_v2_log_nil_tex("newTextureWithDescriptor:", "depth_alloc_err", desc, fmt, arc, st->_dev);
             return nil;
         }
+        if (sampleCount > 1) {
+            nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
+        }
         NMV2Texture *tex = [[NMV2Texture alloc] init];
         tex->_device = (id<MTLDevice>)self;
         tex->_backendBox = st->_backendBox;
@@ -11125,17 +11146,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             CC_SHA256_Update(&ctx, fsFn->_inlineSamplers, (CC_LONG)(fsIsCnt * sizeof(NMV2InlineSamplerSlot)));
         }
         CC_SHA256_Update(&ctx, &fsFn->_fsPrefetch, (CC_LONG)sizeof(fsFn->_fsPrefetch));
-        const uint32_t linkMetaWords[28] = {
+        const uint32_t linkMetaWords[34] = {
             vsFn->_vpcStride, vsFn->_posLoc, vsFn->_psizeLoc, vsFn->_numNonposVar,
             vsFn->_vsOutCount, vsFn->_vfdVertexRegid, vsFn->_vfdInstanceRegid,
             vsFn->_immConstOffsetVec4, vsFn->_uboSlotMask, vsFn->_rwBufSlotMask,
             vsFn->_usesArgbufSlots ? 1u : 0u, vsFn->_hasBindingReflection ? 1u : 0u,
+            (uint32_t)vsFn->_constsUboIdx, vsFn->_constantDataOffset, vsFn->_constantDataSize,
             fsFn->_fsLinkFlags, fsFn->_fsFragcoordCompmask, fsFn->_fsFaceRegid,
             fsFn->_fsSampleIdRegid, fsFn->_fsSampleMaskInRegid, fsFn->_fsCoordXyRegid,
             fsFn->_fsCoordZwRegid, fsFn->_fsDepthRegid, fsFn->_fsSmaskOutRegid,
             fsFn->_fsStencilrefRegid, fsFn->_immConstOffsetVec4, fsFn->_fbFetchMask,
             fsFn->_uboSlotMask, fsFn->_rwBufSlotMask,
             fsFn->_usesArgbufSlots ? 1u : 0u, fsFn->_hasBindingReflection ? 1u : 0u,
+            (uint32_t)fsFn->_constsUboIdx, fsFn->_constantDataOffset, fsFn->_constantDataSize,
         };
         CC_SHA256_Update(&ctx, linkMetaWords, (CC_LONG)sizeof(linkMetaWords));
         const uint64_t gfxRwTexMasks[4] = {

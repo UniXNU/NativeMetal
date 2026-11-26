@@ -39,6 +39,10 @@ impl CacheOwnershipTracker {
         self.owners.insert(token.id, CacheOwner::CpuDirty);
     }
 
+    pub fn mark_gpu_written(&mut self, token: NmResourceToken) {
+        self.owners.insert(token.id, CacheOwner::GpuDirty);
+    }
+
     pub fn prepare_for_gpu(&mut self, desc: &NmResourceDescriptor, gpu_access: u32) -> CacheAction {
         let owner = self.owners.get(&desc.token.id).copied().unwrap_or(CacheOwner::Clean);
         let needs_clean = (desc.visibility.capability_flags

@@ -1723,7 +1723,9 @@ impl CommandPlan {
                                 pass_has_uav_writes.get(&pass_id).copied().unwrap_or(false);
                             let has_midpass_barrier =
                                 pass_has_midpass_barrier.get(&pass_id).copied().unwrap_or(false);
-                            // Check if SYSMEM can legally execute this pass (A2D cannot clear MSAA > 1x).
+                            // Check if SYSMEM can legally execute this pass (mirroring emitter.cpp
+                            // `can_fallback_to_sysmem`: no MSAA clear, no Linear depth/stencil, and no
+                            // UBWC4 stencil or unsupported depth format).
                             let any_msaa_clear = samples > 1
                                 && (rp.color_attachments.iter().any(|a| {
                                     a.texture.id != 0 && a.load_action == LoadAction::Clear
@@ -1737,6 +1739,21 @@ impl CommandPlan {
                                                 & native_metal_schema::attachment_flags::STENCIL_LOAD_MASK)
                                                 == LoadAction::Clear as u32)
                                 }));
+                            let sysmem_illegal_ds = rp.depth_stencil_attachment.is_some_and(|ds| {
+                                registry.get_live(ds.texture).map_or(true, |m| {
+                                    let d = m.descriptor;
+                                    let fmt = d.pixel_format;
+                                    let is_s8 = fmt == PixelFormat::Stencil8 as u16;
+                                    let has_st =
+                                        is_s8 || fmt == PixelFormat::Depth32FloatStencil8 as u16;
+                                    let fmt_ok = fmt == PixelFormat::Depth32Float as u16
+                                        || fmt == PixelFormat::Depth16Unorm as u16
+                                        || has_st;
+                                    !fmt_ok
+                                        || d.layout == ImageLayout::Linear as u16
+                                        || (has_st && d.layout == ImageLayout::Ubwc4 as u16)
+                                })
+                            });
                             pl.render_mode = match decision {
                                 RenderModeDecision::Gmem {
                                     bin_width,
@@ -1746,7 +1763,9 @@ impl CommandPlan {
                                     let tiles = rp.render_width.div_ceil(bin_width.max(1))
                                         * rp.render_height.div_ceil(bin_height.max(1));
                                     if (tiles > 1 && has_uav_write)
-                                        || (has_midpass_barrier && !any_msaa_clear)
+                                        || (has_midpass_barrier
+                                            && !any_msaa_clear
+                                            && !sysmem_illegal_ds)
                                     {
                                         RenderMode::Sysmem as u32
                                     } else {

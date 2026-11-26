@@ -3334,5 +3334,81 @@ mod tests {
             frozen_bar.telemetry.gmem_pass_count, 0,
             "mid-pass explicit_barrier must downgrade GMEM pass to SYSMEM"
         );
+
+        // Stage B Run #9 #412: mid-pass explicit_barrier with a Linear transient depth attachment
+        // MUST stay GMEM (Sysmem rejects Linear depth with NM_EMIT_ERR_UNSUPPORTED_FEATURE)!
+        let lin_depth = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 9804,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x1600000,
+                        address_space_generation: as_gen,
+                        size_bytes: 256 * 256 * 4,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                    },
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::Depth32Float as u16,
+                    width: 256,
+                    height: 256,
+                    stride_bytes: 1024,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let mut bar_lin_depth = CommandPlan::new(
+            9804,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::ALLOW_GMEM_BINNING,
+        );
+        bar_lin_depth
+            .begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: rt,
+                        resolve_texture: None,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    }],
+                    depth_stencil_attachment: Some(RenderPassAttachment {
+                        texture: lin_depth,
+                        resolve_texture: None,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::DontCare,
+                        clear_value: [0x3F80_0000, 0, 0, 0],
+                    }),
+                    render_width: 256,
+                    render_height: 256,
+                    sample_count: 1,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                false,
+            )
+            .unwrap();
+        bar_lin_depth.explicit_barrier(true, true);
+        bar_lin_depth.end_render_pass().unwrap();
+        let frozen_lin_depth = bar_lin_depth.freeze_to_batch(&reg, &mut cache, 4).unwrap();
+        assert!(validate_command_batch(&frozen_lin_depth.batch_bytes, as_gen).is_ok());
+        assert_eq!(
+            frozen_lin_depth.telemetry.gmem_pass_count, 1,
+            "mid-pass barrier with Linear depth must stay GMEM instead of downgrading to illegal Sysmem"
+        );
     }
 }
