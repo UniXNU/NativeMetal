@@ -89,7 +89,8 @@ int main(int argc, char **argv) {
     }
 
     uint32_t total_entries = 0, skipped_visible = 0, skipped_nobc = 0;
-    uint32_t pass = 0, fail = 0, cache_hits = 0, cache_stores = 0;
+    uint32_t pass = 0, pass_fc0 = 0, pass_synthetic_fc = 0, fail = 0;
+    uint32_t cache_hits = 0, cache_stores = 0;
     uint64_t total_ir3_bytes = 0;
     uint32_t fp16_count = 0, subgroup_count = 0, inline_smp_count = 0;
     std::map<int, uint32_t> status_hist;
@@ -105,6 +106,8 @@ int main(int argc, char **argv) {
         }
         ++total_entries;
 
+        // Always compile first with func_constant_count=0 so cached entries match real
+        // NativeAdrenoMetalV2 runtime keys (`newFunctionWithName:` without FCs)!
         NmAirCompileRequest req{};
         req.metallib_bytes = blob.data();
         req.metallib_size = blob.size();
@@ -113,18 +116,35 @@ int main(int argc, char **argv) {
         if (fs_desc_set_1 && fns[i].stage == NM_AIR_STAGE_FRAGMENT) {
             req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
         }
-        req.func_constants = default_fcs;
-        req.func_constant_count = 64u;
+        req.func_constants = nullptr;
+        req.func_constant_count = 0u;
 
         NmAirCompiledShader sh{};
         int hit = 0;
         NmAirStatus st = cache_dir ? nm_air_compile_cached(comp, cache_dir, &req, &sh, &hit)
                                    : nm_air_compile(comp, &req, &sh);
+        bool used_synthetic_fc = false;
+        if (st == NM_AIR_ERR_MISSING_REQUIRED_FC) {
+            // Coverage probe with synthetic zero FCs ONLY when required FCs are absent;
+            // never store synthetic probe keys into the runtime binary cache.
+            nm_air_shader_free(&sh);
+            std::memset(&sh, 0, sizeof(sh));
+            hit = 0;
+            req.func_constants = default_fcs;
+            req.func_constant_count = 64u;
+            st = nm_air_compile(comp, &req, &sh);
+            used_synthetic_fc = true;
+        }
         status_hist[static_cast<int>(st)]++;
         if (st == NM_AIR_OK) {
             ++pass;
-            if (hit) ++cache_hits;
-            else if (cache_dir) ++cache_stores;
+            if (used_synthetic_fc) {
+                ++pass_synthetic_fc;
+            } else {
+                ++pass_fc0;
+                if (hit) ++cache_hits;
+                else if (cache_dir) ++cache_stores;
+            }
             total_ir3_bytes += sh.ir3_byte_count;
             if (sh.reflection.flags & NM_AIR_REFL_USES_FP16) ++fp16_count;
             if (sh.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) ++subgroup_count;
@@ -139,10 +159,11 @@ int main(int argc, char **argv) {
     }
 
     std::printf("{\"fcnt\":%u,\"entries\":%u,\"skipped_vis\":%u,\"skipped_nobc\":%u,"
-                "\"pass\":%u,\"fail\":%u,\"cache_hits\":%u,\"cache_stores\":%u,"
+                "\"pass\":%u,\"pass_fc0\":%u,\"pass_synthetic_fc\":%u,\"fail\":%u,"
+                "\"cache_hits\":%u,\"cache_stores\":%u,"
                 "\"ir3_bytes\":%llu,\"fp16\":%u,\"sg\":%u,\"ismp\":%u,\"statuses\":{",
                 fcnt, total_entries, skipped_visible, skipped_nobc,
-                pass, fail, cache_hits, cache_stores,
+                pass, pass_fc0, pass_synthetic_fc, fail, cache_hits, cache_stores,
                 static_cast<unsigned long long>(total_ir3_bytes),
                 fp16_count, subgroup_count, inline_smp_count);
     bool first = true;

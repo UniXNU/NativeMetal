@@ -492,6 +492,16 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     }
 
     const NmAirReflection &r = shader->reflection;
+    if (r.binary_bytes != shader->ir3_byte_count ||
+        (r.binding_count > 0 && !r.bindings) ||
+        (r.input_count > 0 && !r.inputs) ||
+        (r.output_count > 0 && !r.outputs) ||
+        (r.func_constant_count > 0 && !r.func_constants) ||
+        (r.ubo_range_count > 0 && !r.ubo_ranges) ||
+        (r.inline_sampler_count > 0 && !r.inline_samplers) ||
+        (r.imm_word_count > 0 && !r.imm_words)) {
+        return NM_AIR_CACHE_ERR_INVALID;
+    }
     const std::string rev = nm_air_compiler_revision();
 
     // Build payload first so we can SHA-256 checksum it cleanly
@@ -586,10 +596,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         put_u32(payload, r.imm_words[i]);
     }
 
-    uint8_t payload_sha[32]{};
-    nm::air::sha256_bytes(payload.data(), payload.size(), payload_sha);
-
-    // Build fixed 128-byte header
+    // Build fixed 128-byte header; v2 authenticates header[0..96) || payload under file_sha
     std::vector<uint8_t> file_buf;
     file_buf.reserve(128 + payload.size());
     put_u32(file_buf, kCacheMagic);
@@ -609,7 +616,16 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     put_u32(file_buf, 0u); // reserved0
     put_u32(file_buf, 0u); // reserved1
     put_bytes(file_buf, key->bytes, 32);
-    put_bytes(file_buf, payload_sha, 32);
+    if (file_buf.size() != 96) return NM_AIR_CACHE_ERR_INVALID;
+
+    std::vector<uint8_t> auth_buf;
+    auth_buf.reserve(96 + payload.size());
+    put_bytes(auth_buf, file_buf.data(), 96);
+    put_bytes(auth_buf, payload.data(), payload.size());
+    uint8_t file_sha[32]{};
+    nm::air::sha256_bytes(auth_buf.data(), auth_buf.size(), file_sha);
+
+    put_bytes(file_buf, file_sha, 32);
     // Header must be exactly 128 bytes
     if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
     put_bytes(file_buf, payload.data(), payload.size());
@@ -705,12 +721,17 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
         return NM_AIR_CACHE_ERR_MISMATCH;
     }
     if (std::memcmp(file_key, key->bytes, 32) != 0) return NM_AIR_CACHE_ERR_MISMATCH;
+    if (rsv0 != 0u || rsv1 != 0u) return NM_AIR_CACHE_ERR_CORRUPT;
     if (payload_bytes != raw.size() - 128u || ir3_len == 0 || ir3_len > payload_bytes || rev_len > 256u) {
         return NM_AIR_CACHE_ERR_CORRUPT;
     }
 
+    std::vector<uint8_t> auth_buf;
+    auth_buf.reserve(96 + payload_bytes);
+    put_bytes(auth_buf, raw.data(), 96);
+    put_bytes(auth_buf, raw.data() + 128, payload_bytes);
     uint8_t calc_sha[32]{};
-    nm::air::sha256_bytes(raw.data() + 128, payload_bytes, calc_sha);
+    nm::air::sha256_bytes(auth_buf.data(), auth_buf.size(), calc_sha);
     if (std::memcmp(calc_sha, file_sha, 32) != 0) return NM_AIR_CACHE_ERR_CORRUPT;
 
     const std::string expected_rev = nm_air_compiler_revision();

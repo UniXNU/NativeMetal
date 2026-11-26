@@ -35,10 +35,11 @@ MTLB / FAT32 (.metallib)
                                fs_mrt_regid[0..7], fs_varmask[0..3], inline constexpr sampler decoding, nm_air_link_vs_fs)
   └─ air_to_nir_cabi.cpp   : Pure C ABI v2 (`include/air_to_nir/air_to_nir_cabi.h`) + `nm_air_link_vs_fs()`
                              + `NmAirLinkedFunction` / `NmAirVisibleFunctionTable` + opt-in `NM_AIR_FLAG_FS_DESC_SET_1`
-  └─ air_cache.cpp         : Atomic POSIX Binary Pipeline Cache (`include/air_to_nir/air_cache_cabi.h`):
+  └─ air_cache.cpp         : Atomic POSIX Binary Pipeline Cache v2 (`include/air_to_nir/air_cache_cabi.h`):
                              canonical SHA-256 keys (chip_id + compiler rev + AIR bitcode SHA-256 + semantic flags
                              + sorted FCs/linked funcs/VFTs), sharded `<dir>/<h01>/<h23>/<sha256>.nmir3`,
-                             128B LE header + full SHA-256 payload verification, temp + fsync/F_FULLFSYNC + atomic rename
+                             128B LE header + full SHA-256(header[0..96) || payload) authentication,
+                             temp + fsync/F_FULLFSYNC + atomic rename
 ```
 
 ## Deterministic A740 Bindless Descriptor Slot Map (`desc_set = 0`, or `desc_set = 1` for FS with `NM_AIR_FLAG_FS_DESC_SET_1`)
@@ -56,10 +57,10 @@ MTLB / FAT32 (.metallib)
 
 - **Static corpus (`02_shaders/static_metallibs/`)**: 308 unique blobs → 269/269 `MTLB` slices parsed (`0` errors; 243 direct + 26 FAT32 AIR slices alongside AGX Mach-O) → **45,832 functions** (43,900 bitcode, 1,932 symbol-only).
 - **Phase 4 Full-OS Offline Precompile (`tools/precompile_corpus.py`, all 308 unique blobs, `0` crashes, `0` exceptions)**:
-  - **267 valid MTLB blobs completed** (`40` non-MTLB archives, `1` per-blob timeout on giant `GESS/mlx.metallib` after atomically caching `4,232` valid kernels):
+  - **267 valid MTLB blobs completed** (`40` non-MTLB archives, `1` per-blob timeout on giant `GESS/mlx.metallib`):
   - **15,638 entry shaders** (`15,375` visible helpers, `1,932` symbol-only) → **`11,353` PASS (`72.6%`)** / `4,285` strict Contract-7 rejections (`patchCoord` tessellation, LLVM `bfloat16` type code 23, raytracing `acceleration_structure`, MPS required function constants > 63, Apple TBDR `imageblock`, unbound VFTs).
   - **`86.22 MiB` Adreno 740 IR3 emitted** (`4,798` native FP16 shaders, `882` subgroup shaders, `3,646` inline-sampler shaders).
-  - **Atomic Pipeline Cache**: `15,387` `.nmir3` binary cache entries populated (`265 MiB`), **`0` orphaned `.tmp` files**, and **100% warm cache hits** (`615/615` hits, `0` stores in `0.0s–0.2s` per framework across `SkyLight`, `QuartzCore`, `RenderBox`, `CoreImage`, `MediaCoreUI`).
+  - **Atomic Pipeline Cache v2 (`fc=0` real runtime keys)**: compiles first with `func_constant_count=0` so cached keys match real `NativeAdrenoMetalV2` runtime calls (retries with synthetic zero FCs only on `NM_AIR_ERR_MISSING_REQUIRED_FC` without polluting the cache, reporting `pass_fc0` vs `pass_synthetic_fc` separately). Across the 5 core desktop frameworks (`SkyLight`, `QuartzCore`, `RenderBox`, `CoreImage`, `MediaCoreUI`): **531 / 531 (`100.0%`) warm runtime `fc=0` cache hits**, `0` stores, `0` `.tmp` orphans (`344` unique deduplicated `.nmir3` v2 entries).
 - **Core Desktop Frameworks (ASan + UBSan, `0` crashes, `0` UB)**:
   - `SkyLight` (`SkyLightShaders.air64.metallib`): **33 / 33 (`100.0%`)**
   - `MediaCoreUI` (`default.metallib`): **12 / 12 (`100.0%`)**

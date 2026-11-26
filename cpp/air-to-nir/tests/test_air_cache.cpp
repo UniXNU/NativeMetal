@@ -226,7 +226,7 @@ int main(int argc, char **argv) {
     }
     std::printf("[PASS] Zero orphaned .tmp files in atomic cache directory\n");
 
-    // 4. Corruption & truncation detection (SHA-256 payload check)
+    // 4. Adversarial header & payload tamper detection + store guards + atomic self-heal
     {
         NmAirCompileRequest req{};
         req.metallib_bytes = bnd.data();
@@ -236,39 +236,111 @@ int main(int argc, char **argv) {
         NmAirCacheKey key{};
         nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &req, &key);
 
+        // 4a. Guard nm_air_cache_store against null pointers with non-zero counts & binary_bytes mismatch
+        {
+            NmAirCompiledShader orig{};
+            if (nm_air_cache_load(cache_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &key, &orig) != NM_AIR_CACHE_HIT) {
+                std::fprintf(stderr, "FAIL: expected HIT before store guard tests\n");
+                return 1;
+            }
+            NmAirCompiledShader bad_sz = orig;
+            bad_sz.reflection.binary_bytes = static_cast<uint32_t>(orig.ir3_byte_count + 4);
+            if (nm_air_cache_store(cache_dir.c_str(), &key, &bad_sz) != NM_AIR_CACHE_ERR_INVALID) {
+                std::fprintf(stderr, "FAIL: store did not reject binary_bytes mismatch!\n");
+                return 1;
+            }
+            NmAirCompiledShader bad_null = orig;
+            bad_null.reflection.binding_count = 1;
+            bad_null.reflection.bindings = nullptr;
+            if (nm_air_cache_store(cache_dir.c_str(), &key, &bad_null) != NM_AIR_CACHE_ERR_INVALID) {
+                std::fprintf(stderr, "FAIL: store did not reject null bindings with count=1!\n");
+                return 1;
+            }
+            nm_air_shader_free(&orig);
+        }
+
         std::string fpath = cache_dir + "/" + std::string(key.hex, 2) + "/" +
                             std::string(key.hex + 2, 2) + "/" + std::string(key.hex, 64) + ".nmir3";
-        std::vector<uint8_t> raw;
-        if (!read_file(fpath, raw) || raw.size() < 200) {
+        std::vector<uint8_t> good_raw;
+        if (!read_file(fpath, good_raw) || good_raw.size() < 200) {
             std::fprintf(stderr, "FAIL: cache file missing at %s\n", fpath.c_str());
             return 1;
         }
-        // Flip 1 bit in IR3 payload
-        raw[raw.size() - 17] ^= 0x01u;
-        {
+
+        auto write_raw = [&](const std::vector<uint8_t> &buf) {
             std::ofstream ofs(fpath, std::ios::binary | std::ios::trunc);
-            ofs.write(reinterpret_cast<const char *>(raw.data()), static_cast<std::streamsize>(raw.size()));
+            if (!buf.empty()) {
+                ofs.write(reinterpret_cast<const char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            }
+        };
+        auto expect_corrupt = [&](const char *label, const std::vector<uint8_t> &mut) -> bool {
+            write_raw(mut);
+            NmAirCompiledShader bad{};
+            NmAirCacheStatus cst = nm_air_cache_load(cache_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &key, &bad);
+            if (cst != NM_AIR_CACHE_ERR_CORRUPT || bad.ir3_bytes != nullptr) {
+                std::fprintf(stderr, "FAIL: tamper '%s' was not rejected as CORRUPT (st=%d)\n", label, cst);
+                nm_air_shader_free(&bad);
+                return false;
+            }
+            return true;
+        };
+
+        // 4b. flip_reserved0 (offset 56) — must be rejected by header+payload SHA-256 AND rsv0==0 check!
+        {
+            std::vector<uint8_t> m = good_raw;
+            m[56] ^= 0x01u;
+            if (!expect_corrupt("flip_reserved0", m)) return 1;
         }
-        NmAirCompiledShader bad{};
-        NmAirCacheStatus cst = nm_air_cache_load(cache_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &key, &bad);
-        if (cst != NM_AIR_CACHE_ERR_CORRUPT || bad.ir3_bytes != nullptr) {
-            std::fprintf(stderr, "FAIL: bit-flipped cache file was not rejected as CORRUPT (st=%d)\n", cst);
-            return 1;
+        // 4c. swap_nin_nout (offset 32 n_in 2->3, offset 36 n_out 3->2) — must be rejected!
+        {
+            std::vector<uint8_t> m = good_raw;
+            uint32_t nin = 0, nout = 0;
+            std::memcpy(&nin, &m[32], 4);
+            std::memcpy(&nout, &m[36], 4);
+            if (nin < 1 || nout < 1) {
+                std::fprintf(stderr, "FAIL: tri_vs expected non-zero in/out (%u/%u)\n", nin, nout);
+                return 1;
+            }
+            nin += 1; nout -= 1;
+            std::memcpy(&m[32], &nin, 4);
+            std::memcpy(&m[36], &nout, 4);
+            if (!expect_corrupt("swap_nin_nout", m)) return 1;
         }
-        // Verify nm_air_compile_cached self-heals on corrupt file (recompiles + atomically replaces!)
+        // 4d. zero_bytes (0-byte file)
+        if (!expect_corrupt("zero_bytes", {})) return 1;
+        // 4e. trunc_hdr (64-byte truncated header)
+        {
+            std::vector<uint8_t> m(good_raw.begin(), good_raw.begin() + 64);
+            if (!expect_corrupt("trunc_hdr", m)) return 1;
+        }
+        // 4f. trailing_byte (1 extra byte appended)
+        {
+            std::vector<uint8_t> m = good_raw;
+            m.push_back(0xAAu);
+            if (!expect_corrupt("trailing_byte", m)) return 1;
+        }
+        // 4g. flip_payload (1 bit in IR3 payload)
+        {
+            std::vector<uint8_t> m = good_raw;
+            m[m.size() - 17] ^= 0x01u;
+            if (!expect_corrupt("flip_payload", m)) return 1;
+        }
+
+        // 4h. Verify nm_air_compile_cached self-heals on corrupt file (recompiles + atomically replaces!)
+        NmAirCompiledShader healed{};
         int healed_hit = -1;
-        if (nm_air_compile_cached(comp, cache_dir.c_str(), &req, &bad, &healed_hit) != NM_AIR_OK || healed_hit != 0) {
+        if (nm_air_compile_cached(comp, cache_dir.c_str(), &req, &healed, &healed_hit) != NM_AIR_OK || healed_hit != 0) {
             std::fprintf(stderr, "FAIL: compile_cached did not self-heal corrupt entry (hit=%d)\n", healed_hit);
             return 1;
         }
-        nm_air_shader_free(&bad);
+        nm_air_shader_free(&healed);
         // Next load MUST succeed cleanly!
-        if (nm_air_cache_load(cache_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &key, &bad) != NM_AIR_CACHE_HIT) {
+        if (nm_air_cache_load(cache_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &key, &healed) != NM_AIR_CACHE_HIT) {
             std::fprintf(stderr, "FAIL: self-healed cache entry failed reload!\n");
             return 1;
         }
-        nm_air_shader_free(&bad);
-        std::printf("[PASS] Bit-flip corruption rejected (NM_AIR_CACHE_ERR_CORRUPT) + atomic self-heal verified\n");
+        nm_air_shader_free(&healed);
+        std::printf("[PASS] Adversarial tamper suite (store_guards, flip_reserved0, swap_nin_nout, zero_bytes, trunc_hdr, trailing_byte, flip_payload) + atomic self-heal verified\n");
     }
 
     nm_air_compiler_destroy(comp);

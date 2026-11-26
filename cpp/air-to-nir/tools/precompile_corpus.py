@@ -148,7 +148,7 @@ def main():
 
     valid_blobs = non_mtlb = 0
     crashes, timeouts, exceptions = [], [], []
-    tot_entries = tot_pass = tot_fail = tot_vis = tot_nobc = 0
+    tot_entries = tot_pass = tot_pass_fc0 = tot_pass_synth = tot_fail = tot_vis = tot_nobc = 0
     tot_hits = tot_stores = tot_ir3 = tot_fp16 = tot_sg = tot_ismp = 0
     status_hist, err_hist = {}, {}
     per_blob = []
@@ -169,6 +169,8 @@ def main():
         valid_blobs += 1
         tot_entries += r["entries"]
         tot_pass += r["pass"]
+        tot_pass_fc0 += r.get("pass_fc0", r["pass"])
+        tot_pass_synth += r.get("pass_synthetic_fc", 0)
         tot_fail += r["fail"]
         tot_vis += r["skipped_vis"]
         tot_nobc += r["skipped_nobc"]
@@ -186,6 +188,8 @@ def main():
             "path": item["path"],
             "entries": r["entries"],
             "pass": r["pass"],
+            "pass_fc0": r.get("pass_fc0", r["pass"]),
+            "pass_synthetic_fc": r.get("pass_synthetic_fc", 0),
             "fail": r["fail"],
             "ir3_bytes": r["ir3_bytes"],
         })
@@ -200,6 +204,8 @@ def main():
         "exceptions": exceptions,
         "entries": tot_entries,
         "pass": tot_pass,
+        "pass_fc0": tot_pass_fc0,
+        "pass_synthetic_fc": tot_pass_synth,
         "fail": tot_fail,
         "pass_rate_pct": round(100.0 * tot_pass / max(1, tot_entries), 2),
         "skipped_visible": tot_vis,
@@ -225,7 +231,7 @@ def main():
     print(f"Blobs: {len(results)} unique ({valid_blobs} valid MTLB, {non_mtlb} non-MTLB) | "
           f"Crashes={len(crashes)} Timeouts={len(timeouts)} Exceptions={len(exceptions)}")
     print(f"Shaders: {tot_entries} entries (visible={tot_vis}, no_bc={tot_nobc}) | "
-          f"PASS={tot_pass} ({report['pass_rate_pct']}%) | FAIL={tot_fail}")
+          f"PASS={tot_pass} ({report['pass_rate_pct']}%, fc0={tot_pass_fc0} synthetic_fc={tot_pass_synth}) | FAIL={tot_fail}")
     print(f"IR3={tot_ir3/1024/1024:.2f} MiB | Cache: hits={tot_hits} stores={tot_stores} | "
           f"FP16={tot_fp16} Subgroups={tot_sg} InlineSamplers={tot_ismp}")
     print(f"Status histogram: {status_hist}")
