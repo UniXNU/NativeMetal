@@ -27,6 +27,20 @@
 //!                                                   + `A-P0.5` misaligned 12B indirect CS tail staging.
 //!  10. `f2_case10_display_3048x2032_gmem_bottom_row` — `A-P1` `3048x2032` fullscreen GMEM verifying
 //!                                                   `BINH <= 2016 && BINH % 32 == 0` + bottom row `y=2024`.
+//!  11. `f2_case11_half4_vs_io_color`             — `air-to-nir-v8` `half4` VS input/output + flat FS.
+//!  12. `f2_case12_tristrip_prim_restart_u16`     — `#546` Bug 1a: U16 indexed `TRIANGLE_STRIP` with
+//!                                                   `0xFFFF` HW primitive restart (`PC_RESTART_INDEX`,
+//!                                                   `PC_CNTL/VPC_PC_CNTL.PRIMITIVE_RESTART`) separating
+//!                                                   two disjoint quads with zero diagonal stitch.
+//!  13. `f2_case13_gmem_multitile_stencil_reset`  — `#546` Bug 2: multi-tile `1536x1536` `BGRA8` +
+//!                                                   `TILE6_3` `Stencil8` GMEM pass where Draw #1 relies on
+//!                                                   Metal default disabled stencil and Draw #2 enables
+//!                                                   `STENCIL_ENABLE | NOTEQUAL | REF=0`, proving Tile `ty>=1`
+//!                                                   resets default stencil before replaying Draw #1.
+//!  14. `f2_case14_cs_ssbo_8bit_v9`               — `#546` Bug 3 (`air-to-nir-v9`): live compute dispatch
+//!                                                   of 8-bit/align-1 SSBO load+store on an odd 63-byte
+//!                                                   buffer (`ldib.b.untyped.1d.u16` + `atomic.b.{and,or}`),
+//!                                                   verifying all 63 bytes + untouched byte 63 sentinel.
 //!
 //! All shaders were compiled from Metal source (`xcrun -sdk macosx metal`) through
 //! `NativeMetal/cpp/air-to-nir` (`--fs-desc-set-1`) + Mesa `85fda3b36405` `ir3` and verified with
@@ -35,16 +49,18 @@
 use std::time::Duration;
 
 use metal_plan::{
-    CacheOwnershipTracker, CommandPlan, ComputePipelineReflectionPayload, MemoryLimits,
-    RenderPassAttachment, RenderPassDescriptor, RenderPipelineState, ResourceRegistry, ScissorRect,
-    VertexAttributeSpec, VertexBufferBindingSpec, ViewportRect,
+    compute_tiled63_layout, CacheOwnershipTracker, CommandPlan, ComputePipelineReflectionPayload,
+    DepthStencilState, MemoryLimits, RenderPassAttachment, RenderPassDescriptor,
+    RenderPipelineState, ResourceRegistry, ScissorRect, VertexAttributeSpec,
+    VertexBufferBindingSpec, ViewportRect,
 };
 use native_metal_schema::{
-    batch_flags, linkage_flags, visibility_flags, BackendKind, BlendFactor, BlendOp, CoherencyMode,
-    CullMode, ImageLayout, IndexType, LoadAction, NmFsPrefetchCmd, NmFsPrefetchPayload,
-    NmGpuAddress, NmRenderPipelineExt2Payload, NmRenderPipelineLinkageExtPayload,
-    NmResourceDescriptor, NmResourceToken, NmVisibilityContract, PixelFormat, PrimitiveType,
-    RenderMode, StoreAction, TestResultClass, VertexFormat, ADRENO740_CHIP_ID,
+    attachment_flags, batch_flags, linkage_flags, visibility_flags, BackendKind, BlendFactor,
+    BlendOp, CoherencyMode, CompareFunc, CullMode, ImageLayout, IndexType, LoadAction,
+    NmFsPrefetchCmd, NmFsPrefetchPayload, NmGpuAddress, NmRenderPipelineExt2Payload,
+    NmRenderPipelineLinkageExtPayload, NmResourceDescriptor, NmResourceToken, NmVisibilityContract,
+    PixelFormat, PrimitiveType, RenderMode, StoreAction, TestResultClass, VertexFormat,
+    ADRENO740_CHIP_ID,
 };
 
 use crate::rpc_client::NmrpClient;
@@ -65,6 +81,7 @@ const OFF_F2_FS_PVTMEM_SPILL: u64 = 0x0C00;
 const OFF_F2_CS_LONG_GT127: u64 = 0x1400;
 const OFF_F2_V8_VS_HALF4_IO: u64 = 0x7800;
 const OFF_F2_V8_FS_HALF4_IO: u64 = 0x7900;
+const OFF_F2_V9_CS_SSBO8: u64 = 0x7A00;
 
 const F2_V6_VS_PNTC_IR3: &[u8] = include_bytes!("../assets/frame2_v6/f2_v6_vs_pntc.ir3.bin");
 const F2_V6_FS_PNTC_IR3: &[u8] = include_bytes!("../assets/frame2_v6/f2_v6_fs_pntc.ir3.bin");
@@ -78,10 +95,13 @@ const F2_V8_VS_HALF4_IO_IR3: &[u8] =
     include_bytes!("../assets/frame2_v8/f2_v8_vs_half4_io.ir3.bin");
 const F2_V8_FS_HALF4_IO_IR3: &[u8] =
     include_bytes!("../assets/frame2_v8/f2_v8_fs_half4_io.ir3.bin");
+const F2_V9_CS_SSBO8_IR3: &[u8] =
+    include_bytes!("../assets/frame2_v9/f2_v9_cs_ssbo8.ir3.bin");
 
 const F2_VTX_BO_BYTES: u64 = 4096;
 const F2_IDX_BO_BYTES: u64 = 4096;
 const F2_IDX_ACTIVE_BYTES: u64 = 12; // 6 * u16 -> MAX_INDICES = 6
+const F2_IDX_TRISTRIP_RESTART_BYTES: u64 = 18; // 9 * u16 -> MAX_INDICES = 9 (4 + 0xFFFF + 4)
 const F2_UBO_BO_BYTES: u64 = 4096;
 const F2_TEX_W: u32 = 64;
 const F2_TEX_H: u32 = 64;
@@ -93,14 +113,22 @@ const F2_PVTMEM_PER_SP: u32 = 4 * 1024 * 1024; // align_up(1024 * 4096, 4096)
 const F2_PVTMEM_BO_BYTES: u64 = 6 * (F2_PVTMEM_PER_SP as u64); // 24 MiB across 6 SPs
 const F2_CS_ELEMS: usize = 64;
 const F2_CS_INDIRECT_TAIL_OFF: u64 = 4084; // 12B tail at end of 4096B BO, misaligned for SS6_INDIRECT!
+const F2_SSBO8_BYTES: usize = 63; // odd non-4B-multiple byte buffer for air-to-nir-v9 8-bit SSBO RMW test
+const F2_SSBO8_SENTINEL: u8 = 0xEE;
 
 const DISPLAY_W: u32 = 3048;
 const DISPLAY_H: u32 = 2032;
 const DISPLAY_STRIDE: u32 = 12288; // 256B-aligned sheng IOSurface scanout pitch
 const DISPLAY_BYTES: u64 = (DISPLAY_STRIDE as u64) * (DISPLAY_H as u64); // 24,969,216 B
 
+const STENCIL_GMEM_W: u32 = 1536;
+const STENCIL_GMEM_H: u32 = 1536;
+const STENCIL_GMEM_STRIDE: u32 = STENCIL_GMEM_W * 4; // 6144B (256B-aligned)
+const STENCIL_GMEM_BYTES: u64 = (STENCIL_GMEM_STRIDE as u64) * (STENCIL_GMEM_H as u64); // 9,437,184 B
+
 const BGRA_BLUE: [u8; 4] = [255, 0, 0, 255];
 const BGRA_VARYING_GREEN: [u8; 4] = [64, 255, 0, 255]; // RGBA(0.0, 1.0, 0.25, 1.0)
+const BGRA_ORANGE: [u8; 4] = [0, 128, 255, 255]; // RGBA(1.0, 0.5, 0.0, 1.0)
 const BGRA_TEX_TINTED: [u8; 4] = [51, 128, 128, 255]; // tex(1.0,0.5,0.8,1.0) * tint(0.5,1.0,0.25,1.0)
 const BGRA_FULL16_OUT: [u8; 4] = [64, 230, 191, 255]; // RGBA(15/20=0.75, 18/20=0.90, 0.25, 1.0)
 const BGRA_PVTMEM_OUT: [u8; 4] = [64, 223, 191, 255]; // RGBA(48/64=0.75, 56/64=0.875, 0.25, 1.0)
@@ -240,6 +268,9 @@ pub enum Frame2CaseKind {
     LongCsInstrlenGt127IndirectTail,
     Display3kGmemBottomRow,
     Half4VsIoColorV8,
+    TriStripPrimRestartU16,
+    GmemMultitileStencilReset,
+    CsSsbo8BitV9,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -260,6 +291,8 @@ pub struct Frame2Bos {
     pub rt_va: u64,
     pub pvtmem_tok: Option<NmResourceToken>,
     pub pvtmem_va: u64,
+    pub stencil_tok: Option<NmResourceToken>,
+    pub stencil_va: u64,
 }
 
 fn pack_f2_shader_bo_image() -> Vec<u8> {
@@ -291,15 +324,20 @@ fn pack_f2_shader_bo_image() -> Vec<u8> {
     img[OFF_F2_V8_FS_HALF4_IO as usize
         ..OFF_F2_V8_FS_HALF4_IO as usize + F2_V8_FS_HALF4_IO_IR3.len()]
         .copy_from_slice(F2_V8_FS_HALF4_IO_IR3);
+    img[OFF_F2_V9_CS_SSBO8 as usize..OFF_F2_V9_CS_SSBO8 as usize + F2_V9_CS_SSBO8_IR3.len()]
+        .copy_from_slice(F2_V9_CS_SSBO8_IR3);
     img
 }
 
 fn pack_f2_vertex_bo_image() -> Vec<u8> {
-    // 9 vertices * 10 floats (40B stride): pos(float4), col(float4), uv(float2)
-    //   0..3: NDC [-0.5..+0.5] quad covering screen [W/4..3W/4, H/4..3H/4].
-    //   4:    PointList center at NDC (-0.75, +0.75) -> screen (32, 32) on 256x256 (psize=32).
-    //   5..8: Fullscreen NDC [-1.0..+1.0] quad covering [0..W, 0..H] including bottom tile row!
-    let verts: [[f32; 10]; 9] = [
+    // 21 vertices * 10 floats (40B stride): pos(float4), col(float4), uv(float2)
+    //   0..3:   NDC [-0.5..+0.5] quad covering screen [W/4..3W/4, H/4..3H/4].
+    //   4:      PointList center at NDC (-0.75, +0.75) -> screen (32, 32) on 256x256 (psize=32).
+    //   5..8:   Fullscreen NDC [-1.0..+1.0] quad covering [0..W, 0..H] including bottom tile row!
+    //   9..12:  TriStrip left quad NDC [-0.85..-0.35, -0.6..+0.6] in BGRA_VARYING_GREEN.
+    //   13..16: TriStrip right quad NDC [+0.35..+0.85, -0.6..+0.6] in BGRA_ORANGE.
+    //   17..20: Center NDC [-0.25..+0.25] quad in BGRA_ORANGE (culled by stencil NOTEQUAL ref=0).
+    let verts: [[f32; 10]; 21] = [
         [-0.5, 0.5, 0.0, 1.0, 0.0, 1.0, 0.25, 1.0, 0.0, 0.0], // 0: quad top-left
         [-0.5, -0.5, 0.0, 1.0, 0.0, 1.0, 0.25, 1.0, 0.0, 1.0], // 1: quad bottom-left
         [0.5, -0.5, 0.0, 1.0, 0.0, 1.0, 0.25, 1.0, 1.0, 1.0], // 2: quad bottom-right
@@ -309,6 +347,18 @@ fn pack_f2_vertex_bo_image() -> Vec<u8> {
         [-1.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.25, 1.0, 0.0, 1.0], // 6: fullscreen bottom-left
         [1.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.25, 1.0, 1.0, 1.0], // 7: fullscreen bottom-right
         [1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.25, 1.0, 1.0, 0.0],  // 8: fullscreen top-right
+        [-0.85, 0.6, 0.0, 1.0, 0.0, 1.0, 0.25, 1.0, 0.0, 0.0], // 9: left strip TL
+        [-0.85, -0.6, 0.0, 1.0, 0.0, 1.0, 0.25, 1.0, 0.0, 1.0], // 10: left strip BL
+        [-0.35, 0.6, 0.0, 1.0, 0.0, 1.0, 0.25, 1.0, 1.0, 0.0], // 11: left strip TR
+        [-0.35, -0.6, 0.0, 1.0, 0.0, 1.0, 0.25, 1.0, 1.0, 1.0], // 12: left strip BR
+        [0.35, 0.6, 0.0, 1.0, 1.0, 0.5, 0.0, 1.0, 0.0, 0.0],  // 13: right strip TL
+        [0.35, -0.6, 0.0, 1.0, 1.0, 0.5, 0.0, 1.0, 0.0, 1.0], // 14: right strip BL
+        [0.85, 0.6, 0.0, 1.0, 1.0, 0.5, 0.0, 1.0, 1.0, 0.0],  // 15: right strip TR
+        [0.85, -0.6, 0.0, 1.0, 1.0, 0.5, 0.0, 1.0, 1.0, 1.0], // 16: right strip BR
+        [-0.25, 0.25, 0.0, 1.0, 1.0, 0.5, 0.0, 1.0, 0.0, 0.0], // 17: center orange TL
+        [-0.25, -0.25, 0.0, 1.0, 1.0, 0.5, 0.0, 1.0, 0.0, 1.0], // 18: center orange BL
+        [0.25, -0.25, 0.0, 1.0, 1.0, 0.5, 0.0, 1.0, 1.0, 1.0], // 19: center orange BR
+        [0.25, 0.25, 0.0, 1.0, 1.0, 0.5, 0.0, 1.0, 1.0, 0.0], // 20: center orange TR
     ];
     let mut img = vec![0u8; F2_VTX_BO_BYTES as usize];
     let mut off = 0usize;
@@ -333,11 +383,30 @@ fn pack_f2_index_bo_image(kind: Frame2CaseKind) -> Vec<u8> {
         }
         return img;
     }
+    if kind == Frame2CaseKind::TriStripPrimRestartU16 {
+        // Two disjoint triangle-strip quads separated by Metal default U16 primitive restart 0xFFFF.
+        let indices: [u16; 9] = [9, 10, 11, 12, 0xFFFF, 13, 14, 15, 16];
+        for (i, &idx) in indices.iter().enumerate() {
+            img[i * 2..i * 2 + 2].copy_from_slice(&idx.to_le_bytes());
+        }
+        return img;
+    }
     let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
     for (i, &idx) in indices.iter().enumerate() {
         img[i * 2..i * 2 + 2].copy_from_slice(&idx.to_le_bytes());
     }
     img
+}
+
+fn expected_ssbo8_src(i: usize) -> u8 {
+    ((i * 37 + 11) & 0xFF) as u8
+}
+
+fn expected_ssbo8_dst(i: usize) -> u8 {
+    let a = expected_ssbo8_src(i) as u32;
+    let b = expected_ssbo8_src((i + 1) % F2_SSBO8_BYTES) as u32;
+    let c = expected_ssbo8_src(F2_SSBO8_BYTES - 1 - i) as u32;
+    ((a * 3 + b + c + (i as u32)) & 0xFF) as u8
 }
 
 fn expected_long_cs_word(input: u32) -> u32 {
@@ -383,6 +452,15 @@ fn pack_f2_ubo_bo_image(kind: Frame2CaseKind) -> Vec<u8> {
             for i in 0..F2_CS_ELEMS {
                 let w = 0xA5A5_0000u32 | (i as u32);
                 img[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        Frame2CaseKind::CsSsbo8BitV9 => {
+            // 63 deterministic non-zero bytes for air-to-nir-v9 8-bit SSBO read + 0xCC canary past end.
+            for i in 0..F2_SSBO8_BYTES {
+                img[i] = expected_ssbo8_src(i);
+            }
+            for b in &mut img[F2_SSBO8_BYTES..] {
+                *b = 0xCC;
             }
         }
         _ => {
@@ -433,6 +511,28 @@ fn pack_f2_bindless_table(
             return Err(format!("nm_a740_pack_buffer_descriptor(out_buf) failed: {rc1}"));
         }
         write_slot(&mut table, 1, &out_dw);
+        return Ok(table);
+    }
+
+    if kind == Frame2CaseKind::CsSsbo8BitV9 {
+        // Odd 63-byte SSBO descriptors: exercises air-to-nir-v9 ldib.b.untyped.1d.u16 +
+        // 32-bit atomic.b.{and,or} tail RMW with 4B-rounded even 16-bit element count!
+        let mut src_dw = [0u32; 16];
+        let rc0 = unsafe {
+            nm_a740_pack_buffer_descriptor(ubo_va, F2_SSBO8_BYTES as u64, src_dw.as_mut_ptr())
+        };
+        if rc0 != 0 {
+            return Err(format!("nm_a740_pack_buffer_descriptor(src63) failed: {rc0}"));
+        }
+        write_slot(&mut table, 0, &src_dw);
+        let mut dst_dw = [0u32; 16];
+        let rc1 = unsafe {
+            nm_a740_pack_buffer_descriptor(rt_va, F2_SSBO8_BYTES as u64, dst_dw.as_mut_ptr())
+        };
+        if rc1 != 0 {
+            return Err(format!("nm_a740_pack_buffer_descriptor(dst63) failed: {rc1}"));
+        }
+        write_slot(&mut table, 1, &dst_dw);
         return Ok(table);
     }
 
@@ -693,6 +793,93 @@ pub fn build_frame2_batch(
         return Ok(frozen.batch_bytes);
     }
 
+    // Case 14: Live air-to-nir-v9 8-bit/align-1 SSBO load+store compute regression on an odd
+    // 63-byte buffer (`ldib.b.untyped.1d.u16` + `atomic.b.{and,or}.untyped.1d.u32`).
+    if kind == Frame2CaseKind::CsSsbo8BitV9 {
+        let reg_buf_rw = |r: &mut ResourceRegistry,
+                          tok: NmResourceToken,
+                          va: u64,
+                          size_bytes: u64|
+         -> Result<(), String> {
+            let desc = NmResourceDescriptor {
+                token: tok,
+                gpu_addr: NmGpuAddress {
+                    va,
+                    address_space_generation: as_gen,
+                    size_bytes,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::NonCoherent as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: 3,
+                    capability_flags: 0,
+                },
+                layout: ImageLayout::Linear as u16,
+                pixel_format: PixelFormat::None as u16,
+                width: size_bytes as u32,
+                height: 1,
+                stride_bytes: size_bytes as u32,
+            };
+            r.register_resource(desc, None, None)
+                .map(|_| ())
+                .map_err(|e| format!("register rw buf {:?} failed: {e:?}", tok.id))
+        };
+
+        reg_buf(&mut reg, as_gen, bos.shader_tok, bos.shader_va, F2_SHADER_BO_BYTES)?;
+        reg_buf(&mut reg, as_gen, bos.ubo_tok, bos.ubo_va, F2_UBO_BO_BYTES)?; // src (63B active)
+        reg_buf(
+            &mut reg,
+            as_gen,
+            bos.bindless_tok,
+            bos.bindless_va,
+            F2_BINDLESS_BO_BYTES,
+        )?;
+        reg_buf_rw(&mut reg, bos.rt_tok, bos.rt_va, 4096)?; // dst (63B active + byte 63 sentinel)
+
+        let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, 0);
+        let refl = ComputePipelineReflectionPayload {
+            instrlen: 5,
+            shared_size_bytes: 0,
+            threadsize_mode: 0, // THREAD64 (air-to-nir-v9 double_threadsize=0, full=7)
+            flags: 0x1F,        // EARLY_PREAMBLE | BINDLESS_{TEX,SAMP,UAV,UBO}
+            local_id_regid: 0x0,
+            linear_local_id_regid: 0xFC,
+            wgid_constid: 0xC0, // r48.x
+            wgsize_constid: 0xFC,
+            wgoffset_constid: 0xFC,
+            wg_tile_width: 4,
+            wg_tile_height: 4,
+            ntex_nsamp_nuav: 0,
+            pvtmem_va: 0,
+            pvtmem_size_per_item: 0,
+            pvtmem_hw_stack_size: 0,
+            pvtmem_total_size: 0,
+            pvtmem_stack_offset: 0,
+        };
+        plan.bind_compute_pipeline_with_reflection(
+            bos.shader_tok,
+            OFF_F2_V9_CS_SSBO8,
+            0,
+            7,
+            0,
+            2,
+            Some(refl),
+        );
+        plan.dispatch_compute(
+            [1, 1, 1],
+            [64, 1, 1],
+            Some(bos.bindless_tok),
+            vec![(bos.ubo_tok, 1), (bos.rt_tok, 2)],
+            Vec::new(),
+        );
+        let frozen = plan
+            .freeze_to_batch(&reg, &mut cache, 0)
+            .map_err(|e| format!("freeze_to_batch(cs_ssbo8): {e:?}"))?;
+        return Ok(frozen.batch_bytes);
+    }
+
     let (rt_w, rt_h, rt_stride, render_mode) = match kind {
         Frame2CaseKind::Display3kSysmemPrefetch => {
             (DISPLAY_W, DISPLAY_H, DISPLAY_STRIDE, RenderMode::Sysmem)
@@ -700,13 +887,24 @@ pub fn build_frame2_batch(
         Frame2CaseKind::Display3kGmemPrefetch | Frame2CaseKind::Display3kGmemBottomRow => {
             (DISPLAY_W, DISPLAY_H, DISPLAY_STRIDE, RenderMode::Gmem)
         }
+        Frame2CaseKind::GmemMultitileStencilReset => (
+            STENCIL_GMEM_W,
+            STENCIL_GMEM_H,
+            STENCIL_GMEM_STRIDE,
+            RenderMode::Gmem,
+        ),
         _ => (256u32, 256u32, 256u32 * 4, RenderMode::Sysmem),
     };
     let allow_gmem = render_mode == RenderMode::Gmem;
+    let idx_active_bytes = if kind == Frame2CaseKind::TriStripPrimRestartU16 {
+        F2_IDX_TRISTRIP_RESTART_BYTES
+    } else {
+        F2_IDX_ACTIVE_BYTES
+    };
 
     reg_buf(&mut reg, as_gen, bos.shader_tok, bos.shader_va, F2_SHADER_BO_BYTES)?;
     reg_buf(&mut reg, as_gen, bos.vtx_tok, bos.vtx_va, F2_VTX_BO_BYTES)?;
-    reg_buf(&mut reg, as_gen, bos.idx_tok, bos.idx_va, F2_IDX_ACTIVE_BYTES)?;
+    reg_buf(&mut reg, as_gen, bos.idx_tok, bos.idx_va, idx_active_bytes)?;
     reg_buf(&mut reg, as_gen, bos.ubo_tok, bos.ubo_va, F2_UBO_BO_BYTES)?;
     reg_tex2d(
         &mut reg,
@@ -766,6 +964,43 @@ pub fn build_frame2_batch(
             .map_err(|e| format!("register pvtmem BO failed: {e:?}"))?;
     }
 
+    if kind == Frame2CaseKind::GmemMultitileStencilReset {
+        let s8_tok = bos
+            .stencil_tok
+            .ok_or_else(|| "GmemMultitileStencilReset requires stencil_tok".to_string())?;
+        let s8_layout = compute_tiled63_layout(
+            STENCIL_GMEM_W,
+            STENCIL_GMEM_H,
+            PixelFormat::Stencil8 as u16,
+            1,
+            1,
+        )
+        .ok_or_else(|| "compute_tiled63_layout(1536x1536 Stencil8) failed".to_string())?;
+        let s8_desc = NmResourceDescriptor {
+            token: s8_tok,
+            gpu_addr: NmGpuAddress {
+                va: bos.stencil_va,
+                address_space_generation: as_gen,
+                size_bytes: s8_layout.total_bo_bytes,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::NonCoherent as u32,
+                cpu_access_mask: 0,
+                gpu_access_mask: 3,
+                capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+            },
+            layout: ImageLayout::Tiled6_3 as u16,
+            pixel_format: PixelFormat::Stencil8 as u16,
+            width: STENCIL_GMEM_W,
+            height: STENCIL_GMEM_H,
+            stride_bytes: s8_layout.pixel_pitch,
+        };
+        reg.register_resource(s8_desc, None, None)
+            .map_err(|e| format!("register stencil BO failed: {e:?}"))?;
+    }
+
     let bflags = if allow_gmem {
         batch_flags::ALLOW_GMEM_BINNING
     } else {
@@ -779,6 +1014,24 @@ pub fn build_frame2_batch(
         1.0f32.to_bits(),
         1.0f32.to_bits(),
     ];
+    let (ds_att, stencil_flags) = if kind == Frame2CaseKind::GmemMultitileStencilReset {
+        let s8_tok = bos.stencil_tok.unwrap();
+        let sf = attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::DontCare as u32) << attachment_flags::STENCIL_STORE_SHIFT);
+        (
+            Some(RenderPassAttachment {
+                texture: s8_tok,
+                resolve_texture: None,
+                load_action: LoadAction::DontCare,
+                store_action: StoreAction::DontCare,
+                clear_value: [0; 4],
+            }),
+            sf,
+        )
+    } else {
+        (None, 0)
+    };
     let rp = RenderPassDescriptor {
         color_attachments: vec![RenderPassAttachment {
             texture: bos.rt_tok,
@@ -787,13 +1040,13 @@ pub fn build_frame2_batch(
             store_action: StoreAction::Store,
             clear_value: clear_blue,
         }],
-        depth_stencil_attachment: None,
+        depth_stencil_attachment: ds_att,
         render_width: rt_w,
         render_height: rt_h,
         sample_count: 1,
         render_mode,
         stencil_clear_value: 0,
-        stencil_flags: 0,
+        stencil_flags,
     };
     plan.begin_render_pass_with_desc(rp, false)
         .map_err(|e| format!("begin_render_pass_with_desc: {e:?}"))?;
@@ -818,7 +1071,9 @@ pub fn build_frame2_batch(
 
     let (fs_off, fs_full_regs, fs_bstack, fs_flags, ps_out_regid, num_nonpos_var, varmask0, lx_flags, uses_bindless_prefetch) =
         match kind {
-            Frame2CaseKind::VfdDmaIndexedVarying => (
+            Frame2CaseKind::VfdDmaIndexedVarying
+            | Frame2CaseKind::TriStripPrimRestartU16
+            | Frame2CaseKind::GmemMultitileStencilReset => (
                 OFF_F2_FS_VAR_BARY,
                 2u32,
                 0u32,
@@ -956,7 +1211,9 @@ pub fn build_frame2_batch(
                     false,
                 )
             }
-            Frame2CaseKind::LongCsInstrlenGt127IndirectTail => unreachable!(),
+            Frame2CaseKind::LongCsInstrlenGt127IndirectTail | Frame2CaseKind::CsSsbo8BitV9 => {
+                unreachable!()
+            }
         };
 
     let pso = RenderPipelineState {
@@ -1049,8 +1306,11 @@ pub fn build_frame2_batch(
     .map_err(|e| format!("set_viewport_and_scissor: {e:?}"))?;
 
     // VFD vertex input: 1 binding (stride 40B) + 3 attributes (pos, col, uv).
-    // For Display3kGmemBottomRow, start at vertex 5 (byte offset 200) -> fullscreen [-1..+1] quad!
-    let vtx_offset = if kind == Frame2CaseKind::Display3kGmemBottomRow {
+    // For Display3kGmemBottomRow & GmemMultitileStencilReset Draw #1, start at vertex 5 (byte offset 200) -> fullscreen [-1..+1] quad!
+    let vtx_offset = if matches!(
+        kind,
+        Frame2CaseKind::Display3kGmemBottomRow | Frame2CaseKind::GmemMultitileStencilReset
+    ) {
         5 * 40
     } else {
         0
@@ -1162,17 +1422,89 @@ pub fn build_frame2_batch(
             .map_err(|e| format!("set_fs_prefetch(count=0,eoq=1): {e:?}"))?;
     }
 
+    let (prim_type, index_count) = if kind == Frame2CaseKind::TriStripPrimRestartU16 {
+        (PrimitiveType::TriangleStrip, 9)
+    } else {
+        (PrimitiveType::TriangleList, 6)
+    };
     plan.draw_indexed_primitives(
-        PrimitiveType::TriangleList,
+        prim_type,
         bos.idx_tok,
         0,
         IndexType::UInt16,
-        6,
+        index_count,
         1,
         0,
         0,
     )
     .map_err(|e| format!("draw_indexed_primitives: {e:?}"))?;
+
+    if kind == Frame2CaseKind::GmemMultitileStencilReset {
+        // Draw #2: enable STENCIL_ENABLE | NOTEQUAL | REF=0 (culled everywhere against cleared 0 stencil!).
+        // On multi-tile GMEM (1536x1536, >=4 tiles, tile_count_y>=2), Tile k>=1 MUST reset Metal's
+        // default disabled stencil state before replaying Draw #1 — otherwise Draw #1 would inherit
+        // this Draw #2 stencil state and be culled across every tile after Tile (0,0)!
+        let not_equal_keep = (1u32 << 16) | (CompareFunc::NotEqual as u32);
+        plan.set_depth_stencil_state(DepthStencilState {
+            depth_test_enable: false,
+            depth_write_enable: false,
+            depth_compare_func: CompareFunc::Always,
+            stencil_enable: true,
+            stencil_front_word: not_equal_keep,
+            stencil_back_word: not_equal_keep,
+            stencil_read_mask: 0xFF,
+            stencil_back_read_mask: 0xFF,
+            stencil_write_mask: 0x00,
+            stencil_back_write_mask: 0x00,
+            stencil_ref: 0,
+            stencil_back_ref: 0,
+        })
+        .map_err(|e| format!("set_depth_stencil_state(stencil_reset): {e:?}"))?;
+
+        // Rebind vertex buffer at vertex 17 (center orange quad) so a broken stencil test visibly
+        // fails by painting BGRA_ORANGE at center (768, 768).
+        plan.set_vertex_buffers(
+            vec![VertexBufferBindingSpec {
+                buffer: bos.vtx_tok,
+                offset: 17 * 40,
+                stride: 40,
+                per_instance: false,
+            }],
+            vec![
+                VertexAttributeSpec {
+                    buffer_index: 0,
+                    offset: 0,
+                    format: VertexFormat::Float4,
+                    dst_regid: 0x0,
+                },
+                VertexAttributeSpec {
+                    buffer_index: 0,
+                    offset: 16,
+                    format: VertexFormat::Float4,
+                    dst_regid: 0x4,
+                },
+                VertexAttributeSpec {
+                    buffer_index: 0,
+                    offset: 32,
+                    format: VertexFormat::Float2,
+                    dst_regid: 0x8,
+                },
+            ],
+        )
+        .map_err(|e| format!("set_vertex_buffers(draw2): {e:?}"))?;
+
+        plan.draw_indexed_primitives(
+            PrimitiveType::TriangleList,
+            bos.idx_tok,
+            0,
+            IndexType::UInt16,
+            6,
+            1,
+            0,
+            0,
+        )
+        .map_err(|e| format!("draw_indexed_primitives(draw2): {e:?}"))?;
+    }
 
     if kind == Frame2CaseKind::QuartzCorePntcBaryV6 {
         // Also draw a 32x32 PointList sprite at vertex 4 -> screen (32, 32) to prove
@@ -1279,7 +1611,7 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
         }
     }
 
-    let cases: [(&str, Frame2CaseKind); 11] = [
+    let cases: [(&str, Frame2CaseKind); 14] = [
         (
             "f2_case1_vfd_dma_indexed_varying",
             Frame2CaseKind::VfdDmaIndexedVarying,
@@ -1321,6 +1653,15 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
             "f2_case11_half4_vs_io_color",
             Frame2CaseKind::Half4VsIoColorV8,
         ),
+        (
+            "f2_case12_tristrip_prim_restart_u16",
+            Frame2CaseKind::TriStripPrimRestartU16,
+        ),
+        (
+            "f2_case13_gmem_multitile_stencil_reset",
+            Frame2CaseKind::GmemMultitileStencilReset,
+        ),
+        ("f2_case14_cs_ssbo_8bit_v9", Frame2CaseKind::CsSsbo8BitV9),
     ];
 
     for (idx, (name, kind)) in cases.into_iter().enumerate() {
@@ -1348,15 +1689,28 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
                 | Frame2CaseKind::Display3kGmemPrefetch
                 | Frame2CaseKind::Display3kGmemBottomRow
         );
-        let is_cs = kind == Frame2CaseKind::LongCsInstrlenGt127IndirectTail;
+        let is_stencil_gmem = kind == Frame2CaseKind::GmemMultitileStencilReset;
+        let is_sampled_rt = is_3k || is_stencil_gmem;
+        let is_cs = matches!(
+            kind,
+            Frame2CaseKind::LongCsInstrlenGt127IndirectTail | Frame2CaseKind::CsSsbo8BitV9
+        );
         let rt_bytes = if is_3k {
             DISPLAY_BYTES
+        } else if is_stencil_gmem {
+            STENCIL_GMEM_BYTES
         } else if is_cs {
             4096
         } else {
             256 * 256 * 4
         };
-        let rt_stride = if is_3k { DISPLAY_STRIDE } else { 256 * 4 };
+        let rt_stride = if is_3k {
+            DISPLAY_STRIDE
+        } else if is_stencil_gmem {
+            STENCIL_GMEM_STRIDE
+        } else {
+            256 * 4
+        };
         let coh = CoherencyMode::NonCoherent as u32;
 
         let allocs = (|| {
@@ -1371,6 +1725,20 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
             let (pvtmem_tok, pvtmem_va) = if kind == Frame2CaseKind::PvtMemSpill {
                 let (ptok, paddr) = client.bo_alloc(F2_PVTMEM_BO_BYTES, 4096, 0, coh)?;
                 (Some(ptok), paddr.va)
+            } else {
+                (None, 0)
+            };
+            let (stencil_tok, stencil_va) = if is_stencil_gmem {
+                let s8 = compute_tiled63_layout(
+                    STENCIL_GMEM_W,
+                    STENCIL_GMEM_H,
+                    PixelFormat::Stencil8 as u16,
+                    1,
+                    1,
+                )
+                .expect("1536x1536 Stencil8 TILE6_3 layout");
+                let (stok, saddr) = client.bo_alloc(s8.total_bo_bytes, 4096, 0, coh)?;
+                (Some(stok), saddr.va)
             } else {
                 (None, 0)
             };
@@ -1391,6 +1759,8 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
                 rt_va: rt_addr.va,
                 pvtmem_tok,
                 pvtmem_va,
+                stencil_tok,
+                stencil_va,
             })
         })();
 
@@ -1436,7 +1806,9 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
             client.bo_write(bos.ubo_tok.id, 0, &pack_f2_ubo_bo_image(kind))?;
             client.bo_write(bos.tex_tok.id, 0, &pack_f2_tex_bo_image())?;
             client.bo_write(bos.bindless_tok.id, 0, &table_bytes)?;
-            if is_cs {
+            if kind == Frame2CaseKind::CsSsbo8BitV9 {
+                client.bo_write(bos.rt_tok.id, 0, &vec![F2_SSBO8_SENTINEL; 4096])?;
+            } else if is_cs {
                 client.bo_write(bos.rt_tok.id, 0, &vec![0u8; 4096])?;
             }
             Ok(())
@@ -1503,6 +1875,9 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
         if let Some(ptok) = bos.pvtmem_tok {
             bo_refs.push(ptok.id);
         }
+        if let Some(stok) = bos.stencil_tok {
+            bo_refs.push(stok.id);
+        }
 
         match client.submit_ibs(&slices, &bo_refs, 5000) {
             Err(e) => {
@@ -1526,7 +1901,33 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
             Ok(sub) => {
                 let mut mismatches: Vec<String> = Vec::new();
                 let mut sha = String::new();
-                if is_cs {
+                if kind == Frame2CaseKind::CsSsbo8BitV9 {
+                    match client.bo_read(bos.rt_tok.id, 0, F2_SSBO8_BYTES + 1) {
+                        Ok(raw) => {
+                            sha = sha256_hex(&raw);
+                            for i in 0..F2_SSBO8_BYTES {
+                                let got = raw[i];
+                                let exp = expected_ssbo8_dst(i);
+                                if got != exp {
+                                    mismatches.push(format!(
+                                        "ssbo8_dst[{i}] got=0x{got:02x} exp=0x{exp:02x}"
+                                    ));
+                                    if mismatches.len() >= 6 {
+                                        break;
+                                    }
+                                }
+                            }
+                            let sentinel = raw[F2_SSBO8_BYTES];
+                            if sentinel != F2_SSBO8_SENTINEL {
+                                mismatches.push(format!(
+                                    "ssbo8_sentinel[{}] got=0x{sentinel:02x} exp=0x{:02x}",
+                                    F2_SSBO8_BYTES, F2_SSBO8_SENTINEL
+                                ));
+                            }
+                        }
+                        Err(e) => mismatches.push(format!("bo_read(ssbo8_dst) failed: {e:?}")),
+                    }
+                } else if is_cs {
                     match client.bo_read(bos.rt_tok.id, 0, F2_CS_ELEMS * 4) {
                         Ok(raw) => {
                             sha = sha256_hex(&raw);
@@ -1550,7 +1951,7 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
                         }
                         Err(e) => mismatches.push(format!("bo_read(cs_out) failed: {e:?}")),
                     }
-                } else if !is_3k {
+                } else if !is_sampled_rt {
                     match client.bo_read(bos.rt_tok.id, 0, rt_bytes as usize) {
                         Ok(fb) => {
                             sha = sha256_hex(&fb);
@@ -1563,6 +1964,16 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
                                     ("outside_tl", 16, 16, BGRA_BLUE, 0),
                                     ("inside_center", 128, 128, BGRA_VARYING_GREEN, 1),
                                     ("inside_br", 170, 170, BGRA_VARYING_GREEN, 1),
+                                ],
+                                Frame2CaseKind::TriStripPrimRestartU16 => vec![
+                                    ("outside_tl", 16, 16, BGRA_BLUE, 0),
+                                    ("left_quad", 50, 128, BGRA_VARYING_GREEN, 1),
+                                    ("right_quad", 204, 128, BGRA_ORANGE, 1),
+                                    ("gap_left", 110, 128, BGRA_BLUE, 0),
+                                    ("gap_top", 128, 80, BGRA_BLUE, 0),
+                                    ("gap_center", 128, 128, BGRA_BLUE, 0),
+                                    ("gap_bottom", 128, 176, BGRA_BLUE, 0),
+                                    ("gap_right", 146, 128, BGRA_BLUE, 0),
                                 ],
                                 Frame2CaseKind::BindlessUboTexPrefetch => vec![
                                     ("outside_tl", 16, 16, BGRA_BLUE, 0),
@@ -1632,9 +2043,19 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
                         Err(e) => mismatches.push(format!("bo_read failed: {e:?}")),
                     }
                 } else {
-                    // Sample strategic coordinates across 3048x2032 (padded stride=12288)
+                    // Sample strategic coordinates across 3048x2032 or 1536x1536 multi-tile GMEM targets
                     let pts: Vec<(&str, u32, u32, [u8; 4], u8)> =
-                        if kind == Frame2CaseKind::Display3kGmemBottomRow {
+                        if kind == Frame2CaseKind::GmemMultitileStencilReset {
+                            vec![
+                                ("top_tile_left", 64u32, 64u32, BGRA_VARYING_GREEN, 1u8),
+                                ("top_tile_mid", 768u32, 64u32, BGRA_VARYING_GREEN, 1u8),
+                                ("top_tile_right", 1472u32, 64u32, BGRA_VARYING_GREEN, 1u8),
+                                ("center_draw2_culled", 768u32, 768u32, BGRA_VARYING_GREEN, 1u8),
+                                ("bot_tile_left", 64u32, 1472u32, BGRA_VARYING_GREEN, 1u8),
+                                ("bot_tile_mid", 768u32, 1472u32, BGRA_VARYING_GREEN, 1u8),
+                                ("bot_tile_right", 1472u32, 1472u32, BGRA_VARYING_GREEN, 1u8),
+                            ]
+                        } else if kind == Frame2CaseKind::Display3kGmemBottomRow {
                             vec![
                                 ("top_tl", 16u32, 16u32, BGRA_TEX_TINTED, 2u8),
                                 ("center", 1524u32, 1016u32, BGRA_TEX_TINTED, 2u8),
@@ -1734,6 +2155,8 @@ mod tests {
             rt_va: 0x1_0100_0000,
             pvtmem_tok: Some(mk(8, ResourceKind::Buffer)),
             pvtmem_va: 0x1_0400_0000,
+            stencil_tok: Some(mk(9, ResourceKind::Texture2D)),
+            stencil_va: 0x1_0600_0000,
         };
 
         let table = pack_f2_bindless_table(
@@ -1757,6 +2180,15 @@ mod tests {
         .unwrap();
         assert!(cs_table[0..64].iter().any(|&b| b != 0));
         assert!(cs_table[64..128].iter().any(|&b| b != 0));
+        let cs8_table = pack_f2_bindless_table(
+            Frame2CaseKind::CsSsbo8BitV9,
+            bos.ubo_va,
+            bos.tex_va,
+            bos.rt_va,
+        )
+        .unwrap();
+        assert!(cs8_table[0..64].iter().any(|&b| b != 0));
+        assert!(cs8_table[64..128].iter().any(|&b| b != 0));
 
         let td = std::env::temp_dir().join(format!("nm_smoke_f2_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&td);
@@ -1775,6 +2207,9 @@ mod tests {
             ("f2_case9", Frame2CaseKind::LongCsInstrlenGt127IndirectTail),
             ("f2_case10", Frame2CaseKind::Display3kGmemBottomRow),
             ("f2_case11", Frame2CaseKind::Half4VsIoColorV8),
+            ("f2_case12", Frame2CaseKind::TriStripPrimRestartU16),
+            ("f2_case13", Frame2CaseKind::GmemMultitileStencilReset),
+            ("f2_case14", Frame2CaseKind::CsSsbo8BitV9),
         ];
 
         for (i, (name, kind)) in cases.into_iter().enumerate() {
@@ -1813,10 +2248,30 @@ mod tests {
                     );
                     continue;
                 }
+                if kind == Frame2CaseKind::CsSsbo8BitV9 {
+                    assert!(
+                        text.contains("CP_SET_THREAD_BOTH")
+                            && text.contains("CONCURRENT_BIN_DISABLE"),
+                        "{name}: missing compute-first CP_THREAD_CONTROL"
+                    );
+                    assert!(
+                        text.contains("CP_EXEC_CS")
+                            && text.contains("SP_CS_CNTL_0:")
+                            && text.contains("THREADSIZE = THREAD64")
+                            && text.contains("SP_CS_BINDLESS_BASE[0]"),
+                        "{name}: missing air-to-nir-v9 compute dispatch registers"
+                    );
+                    continue;
+                }
                 assert!(text.contains("UNK30"), "{name}: VFD_FETCH_INSTR missing UNK30");
+                let exp_max_indices = if kind == Frame2CaseKind::TriStripPrimRestartU16 {
+                    "MAX_INDICES = 0x9"
+                } else {
+                    "MAX_INDICES = 0x6"
+                };
                 assert!(
-                    text.contains("MAX_INDICES = 0x6"),
-                    "{name}: CP_DRAW_INDX_OFFSET must encode element count MAX_INDICES = 0x6"
+                    text.contains(exp_max_indices),
+                    "{name}: CP_DRAW_INDX_OFFSET must encode element count {exp_max_indices}"
                 );
                 match kind {
                     Frame2CaseKind::BindlessUboTexPrefetch
@@ -1894,17 +2349,66 @@ mod tests {
                             "{name}: v8 half4 VS IO + flat FS must emit non-colliding 32-bit r1.x/r2.x/r0.x outputs and FLAT interp mode (0x5500)"
                         );
                     }
+                    Frame2CaseKind::TriStripPrimRestartU16 => {
+                        assert!(
+                            text.contains("DI_PT_TRISTRIP"),
+                            "{name}: missing DI_PT_TRISTRIP primitive type"
+                        );
+                        assert!(
+                            text.contains("PC_RESTART_INDEX: 65535")
+                                || text.contains("PC_RESTART_INDEX: 0xffff"),
+                            "{name}: missing PC_RESTART_INDEX = 0xFFFF"
+                        );
+                        assert!(
+                            text.lines()
+                                .any(|l| l.contains("PC_CNTL:") && l.contains("PRIMITIVE_RESTART"))
+                                && text.lines().any(|l| {
+                                    l.contains("VPC_PC_CNTL:") && l.contains("PRIMITIVE_RESTART")
+                                }),
+                            "{name}: missing PRIMITIVE_RESTART enable in both PC_CNTL and VPC_PC_CNTL"
+                        );
+                    }
+                    Frame2CaseKind::GmemMultitileStencilReset => {
+                        let tiles = text.matches("MODE = RM6_BIN_RENDER_START").count();
+                        assert!(
+                            tiles >= 4,
+                            "{name}: 1536x1536 BGRA8+Stencil8 GMEM must emit >=4 tiles, got {tiles}"
+                        );
+                        let stencil_en = text
+                            .lines()
+                            .filter(|l| {
+                                l.contains("RB_STENCIL_CNTL:") && l.contains("STENCIL_ENABLE")
+                            })
+                            .count();
+                        let stencil_dis = text
+                            .lines()
+                            .filter(|l| {
+                                l.contains("RB_STENCIL_CNTL:") && !l.contains("STENCIL_ENABLE")
+                            })
+                            .count();
+                        assert!(
+                            stencil_en >= tiles * 2 && stencil_dis >= tiles * 2,
+                            "{name}: expected per-tile disabled reset + enabled Draw #2 RB_STENCIL_CNTL across all {tiles} tiles, got dis={stencil_dis} en={stencil_en}"
+                        );
+                        assert!(
+                            text.contains("Z_CLAMP_ENABLE"),
+                            "{name}: missing Z_CLAMP_ENABLE in default RB_DEPTH_CNTL reset"
+                        );
+                    }
                     Frame2CaseKind::VfdDmaIndexedVarying
-                    | Frame2CaseKind::LongCsInstrlenGt127IndirectTail => {}
+                    | Frame2CaseKind::LongCsInstrlenGt127IndirectTail
+                    | Frame2CaseKind::CsSsbo8BitV9 => {}
                 }
                 if matches!(
                     kind,
-                    Frame2CaseKind::Display3kGmemPrefetch | Frame2CaseKind::Display3kGmemBottomRow
+                    Frame2CaseKind::Display3kGmemPrefetch
+                        | Frame2CaseKind::Display3kGmemBottomRow
+                        | Frame2CaseKind::GmemMultitileStencilReset
                 ) {
                     let tiles = text.matches("RM6_BIN_RENDER_START").count();
                     assert!(
                         tiles >= 4,
-                        "{name}: 3048x2032 GMEM must emit >=4 tiles, got {tiles}"
+                        "{name}: multi-tile GMEM must emit >=4 tiles, got {tiles}"
                     );
                     // A-P1: verify EVERY active (BINW != 0) BINH programmed in GRAS/RB_BIN_CNTL is <= 2016 and % 32 == 0!
                     let mut checked_binh = 0usize;
@@ -1927,6 +2431,12 @@ mod tests {
                                 binh > 0 && binh <= 2016 && (binh % 32) == 0,
                                 "{name}: A-P1 invalid BINH={binh} (must be <=2016 and 32-aligned) in line: {line}"
                             );
+                            if kind == Frame2CaseKind::GmemMultitileStencilReset {
+                                assert!(
+                                    binh < STENCIL_GMEM_H,
+                                    "{name}: expected >=2 tile rows (BINH < 1536), got BINH={binh}"
+                                );
+                            }
                             checked_binh += 1;
                         }
                     }
