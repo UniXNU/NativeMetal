@@ -6592,6 +6592,121 @@ void test_inprocess_emit_parity_and_validation() {
     nm_pm4_a740_result_free(&g_inp);
 }
 
+void test_rg11b10_float_gmem_clear_rounding() {
+    auto f32_bits = [](float v) -> uint32_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, sizeof(u));
+        return u;
+    };
+    auto emit_clear_dw0 = [&](uint32_t r_bits, uint32_t g_bits, uint32_t b_bits) -> uint32_t {
+        const uint64_t as_gen = 0x510u;
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_TEXTURE_2D, 0x000000010F000000ULL, 256ULL * 64ULL, as_gen,
+                     NM_FMT_RG11B10_FLOAT, 64, 64, 256, NM_LAYOUT_LINEAR),
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = 64;
+        rp.render_height = 64;
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.color_count = 1;
+        rp.sample_count = 1;
+        rp.colors[0].va = ress[0].gpu_addr.va;
+        rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+        rp.colors[0].width = 64;
+        rp.colors[0].height = 64;
+        rp.colors[0].stride_bytes = 256;
+        rp.colors[0].pixel_format = NM_FMT_RG11B10_FLOAT;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].clear_value[0] = r_bits;
+        rp.colors[0].clear_value[1] = g_bits;
+        rp.colors[0].clear_value[2] = b_bits;
+        rp.colors[0].clear_value[3] = f32_bits(1.0f);
+        std::vector<uint8_t> pl(sizeof(rp));
+        std::memcpy(pl.data(), &rp, sizeof(rp));
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1;
+        bp.resource_start = 0;
+        bp.resource_count = 1;
+        bp.payload_offset = 0;
+        bp.payload_bytes = sizeof(rp);
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1;
+        ep.inline_args[0] = 1;
+        auto batch = build_batch(as_gen, {bp, ep}, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        NmPm4EmitConfig cfg{16384, 256, 1024, 128};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+        bool saw = false;
+        uint32_t clear_dw0 = 0;
+        for (uint32_t i = 0; i < res.word_count;) {
+            const uint32_t hdr = res.words[i];
+            const uint32_t type = hdr >> 28u;
+            const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+            if (type == 4u) {
+                const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    if (reg + k == REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0) {
+                        clear_dw0 = res.words[i + 1u + k];
+                        saw = true;
+                    }
+                }
+            }
+            i += 1u + cnt;
+        }
+        nm_pm4_a740_result_free(&res);
+        assert(saw);
+        return clear_dw0;
+    };
+
+    // 1. Round-to-nearest-even (normal):
+    //    R = 1.01171875f -> 1.015625f (UF11(15, 1) = 0x3C1)
+    //    G = 1.0078125f  -> 1.0f      (exact tie -> even UF11(15, 0) = 0x3C0)
+    //    B = 1.0234375f  -> 1.03125f  (UF10(15, 1) = 0x1E1)
+    const uint32_t dw_rne = emit_clear_dw0(f32_bits(1.01171875f), f32_bits(1.0078125f), f32_bits(1.0234375f));
+    assert((dw_rne & 0x7FFu) == 0x3C1u);
+    assert(((dw_rne >> 11u) & 0x7FFu) == 0x3C0u);
+    assert(((dw_rne >> 22u) & 0x3FFu) == 0x1E1u);
+
+    // 2. Finite overflow clamps to max finite (0x7BF / 0x3DF), while +Inf stays +Inf (0x7C0 / 0x3E0),
+    //    and negative / -Inf clamp to 0 while NaN maps to NaN.
+    const uint32_t dw_clamp = emit_clear_dw0(f32_bits(100000.0f), 0x7F800000u /* +Inf */, f32_bits(100000.0f));
+    assert((dw_clamp & 0x7FFu) == 0x7BFu);
+    assert(((dw_clamp >> 11u) & 0x7FFu) == 0x7C0u);
+    assert(((dw_clamp >> 22u) & 0x3FFu) == 0x3DFu);
+
+    const uint32_t dw_edge = emit_clear_dw0(0xFF800000u /* -Inf */, 0xFFC00001u /* -NaN */, f32_bits(-2.5f));
+    assert((dw_edge & 0x7FFu) == 0u);
+    assert((((dw_edge >> 11u) & 0x7C0u) == 0x7C0u) && (((dw_edge >> 11u) & 0x3Fu) != 0u));
+    assert(((dw_edge >> 22u) & 0x3FFu) == 0u);
+
+    // 3. Subnormal tie-to-even & round-up into smallest normal:
+    //    UF11 min subnormal = 2^-20, halfway = 2^-21 (exact tie -> 0); > 2^-21 -> 1.
+    //    UF10 min subnormal = 2^-19, halfway = 2^-20 (exact tie -> 0); > 2^-20 -> 1.
+    const uint32_t dw_sub = emit_clear_dw0(f32_bits(1.0f / 2097152.0f) /* 2^-21 exact tie */,
+                                           f32_bits(1.5f / 2097152.0f) /* > 2^-21 -> 1 */,
+                                           f32_bits(1.5f / 1048576.0f) /* > 2^-20 -> 1 */);
+    assert((dw_sub & 0x7FFu) == 0u);
+    assert(((dw_sub >> 11u) & 0x7FFu) == 1u);
+    assert(((dw_sub >> 22u) & 0x3FFu) == 1u);
+
+    //    Carry-up across max subnormal -> smallest normal (tie-to-even -> exp=1, mant=0):
+    //    UF11: 63.5 * 2^-20 = 127 / 2^21 -> 0x040; UF10: 31.5 * 2^-19 = 63 / 2^20 -> 0x020.
+    const uint32_t dw_carry = emit_clear_dw0(f32_bits(127.0f / 2097152.0f),
+                                             f32_bits(127.0f / 2097152.0f),
+                                             f32_bits(63.0f / 1048576.0f));
+    assert((dw_carry & 0x7FFu) == 0x040u);
+    assert(((dw_carry >> 11u) & 0x7FFu) == 0x040u);
+    assert(((dw_carry >> 22u) & 0x3FFu) == 0x020u);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6629,6 +6744,7 @@ int main(int argc, char **argv) {
     test_stage_b_run7_high_draw_and_pass_split_regressions();
     test_stage_b_run8_stencil8_d32s8_and_backface_stencil();
     test_inprocess_emit_parity_and_validation();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
+    test_rg11b10_float_gmem_clear_rounding();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
     return 0;
 }

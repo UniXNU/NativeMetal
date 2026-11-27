@@ -235,33 +235,73 @@ uint16_t float32_to_fp16(float f) {
 }
 
 uint32_t float32_to_uf11(float f) {
-    if (std::isnan(f)) return 0x7FFu;
-    if (f <= 0.0f) return 0u;
+    // IEEE round-to-nearest-even matching Mesa util/format_r11g11b10f.h (f32_to_uf11):
+    // negative/zero -> 0, NaN (any sign) -> NaN, +Inf -> +Inf, finite > 65024 -> max finite 0x7BF.
     const uint32_t x = std::bit_cast<uint32_t>(f);
-    const int32_t exp = static_cast<int32_t>((x >> 23u) & 0xFFu) - 127 + 15;
-    uint32_t mant = x & 0x007FFFFFu;
-    if (exp <= 0) {
-        if (exp < -6) return 0u;
-        mant |= 0x00800000u;
-        return mant >> static_cast<uint32_t>(18 - exp);
+    const uint32_t sign = x >> 31u;
+    const int32_t raw_exp = static_cast<int32_t>((x >> 23u) & 0xFFu);
+    const uint32_t mant = x & 0x007FFFFFu;
+    if (raw_exp == 255) {
+        if (mant != 0u) return 0x7C1u;
+        return sign ? 0u : 0x7C0u;
     }
-    if (exp >= 31) return 0x7C0u;
-    return (static_cast<uint32_t>(exp) << 6u) | (mant >> 17u);
+    if (sign != 0u || f <= 0.0f) return 0u;
+    if (f >= 65024.0f) return 0x7BFu;
+    const int32_t exp = raw_exp - 127 + 15;
+    if (exp <= 0) {
+        const uint32_t shift = static_cast<uint32_t>(18 - exp);
+        if (shift > 24u) return 0u;
+        const uint32_t full = 0x00800000u | mant;
+        uint32_t out = full >> shift;
+        const uint32_t half = 1u << (shift - 1u);
+        const uint32_t rem = full & ((1u << shift) - 1u);
+        if (rem > half || (rem == half && (out & 1u) != 0u)) {
+            out += 1u;
+        }
+        return out;
+    }
+    uint32_t out = (static_cast<uint32_t>(exp) << 6u) | (mant >> 17u);
+    const uint32_t rem = mant & 0x1FFFFu;
+    if (rem > 0x10000u || (rem == 0x10000u && (out & 1u) != 0u)) {
+        out += 1u;
+    }
+    if (out > 0x7BFu) out = 0x7BFu;
+    return out;
 }
 
 uint32_t float32_to_uf10(float f) {
-    if (std::isnan(f)) return 0x3FFu;
-    if (f <= 0.0f) return 0u;
+    // IEEE round-to-nearest-even matching Mesa util/format_r11g11b10f.h (f32_to_uf10):
+    // negative/zero -> 0, NaN (any sign) -> NaN, +Inf -> +Inf, finite > 64512 -> max finite 0x3DF.
     const uint32_t x = std::bit_cast<uint32_t>(f);
-    const int32_t exp = static_cast<int32_t>((x >> 23u) & 0xFFu) - 127 + 15;
-    uint32_t mant = x & 0x007FFFFFu;
-    if (exp <= 0) {
-        if (exp < -5) return 0u;
-        mant |= 0x00800000u;
-        return mant >> static_cast<uint32_t>(19 - exp);
+    const uint32_t sign = x >> 31u;
+    const int32_t raw_exp = static_cast<int32_t>((x >> 23u) & 0xFFu);
+    const uint32_t mant = x & 0x007FFFFFu;
+    if (raw_exp == 255) {
+        if (mant != 0u) return 0x3E1u;
+        return sign ? 0u : 0x3E0u;
     }
-    if (exp >= 31) return 0x3E0u;
-    return (static_cast<uint32_t>(exp) << 5u) | (mant >> 18u);
+    if (sign != 0u || f <= 0.0f) return 0u;
+    if (f >= 64512.0f) return 0x3DFu;
+    const int32_t exp = raw_exp - 127 + 15;
+    if (exp <= 0) {
+        const uint32_t shift = static_cast<uint32_t>(19 - exp);
+        if (shift > 24u) return 0u;
+        const uint32_t full = 0x00800000u | mant;
+        uint32_t out = full >> shift;
+        const uint32_t half = 1u << (shift - 1u);
+        const uint32_t rem = full & ((1u << shift) - 1u);
+        if (rem > half || (rem == half && (out & 1u) != 0u)) {
+            out += 1u;
+        }
+        return out;
+    }
+    uint32_t out = (static_cast<uint32_t>(exp) << 5u) | (mant >> 18u);
+    const uint32_t rem = mant & 0x3FFFFu;
+    if (rem > 0x20000u || (rem == 0x20000u && (out & 1u) != 0u)) {
+        out += 1u;
+    }
+    if (out > 0x3DFu) out = 0x3DFu;
+    return out;
 }
 
 // Match Mesa 85fda3b36405 tu_clear_blit.cc:2313-2400 pack_blit_event_clear_value:
