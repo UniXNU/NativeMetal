@@ -806,9 +806,9 @@ static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
 static constexpr uint64_t kNMV2TransientPoolMaxTotalBytes = 32ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kNMV2DataArenaChunkBytes = 256ULL * 1024ULL;
 static constexpr uint64_t kNMV2DescArenaChunkBytes = 1024ULL * 1024ULL;
-static constexpr NSUInteger kNMV2IoSurfaceIdleMaxCount = 24u;
-static constexpr uint64_t kNMV2IoSurfaceIdleMaxBytes = 64ULL * 1024ULL * 1024ULL;
-static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
+static constexpr NSUInteger kNMV2IoSurfaceIdleMaxCount = 32u;
+static constexpr uint64_t kNMV2IoSurfaceIdleMaxBytes = 128ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
 
 @implementation NMV2DeviceState
