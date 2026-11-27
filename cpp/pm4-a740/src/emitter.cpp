@@ -313,7 +313,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     struct PassInnerState {
         bool pipe_bound = false;
         uint32_t cull_mode = NM_CULL_NONE;
-        bool front_cw = false;
+        bool front_cw = true;
         uint32_t vs_dp_offset = 0u;
         uint32_t vs_dp_dwords = 0u;
         uint32_t rt_w = 0u;
@@ -409,10 +409,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_SET_GRAPHICS_BINDLESS: return 8u;
             case NM_CMD_SET_SHADER_UBO: return 8u;
             case NM_CMD_SET_FS_PREFETCH: return 16u;
-            case NM_CMD_DRAW_PRIMITIVES: return 20u;
-            case NM_CMD_DRAW_INDEXED_PRIMITIVES: return 24u;
-            case NM_CMD_DRAW_PRIMITIVES_INDIRECT: return 12u;
-            case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 16u;
+            case NM_CMD_DRAW_PRIMITIVES: return 24u;
+            case NM_CMD_DRAW_INDEXED_PRIMITIVES: return 32u;
+            case NM_CMD_DRAW_PRIMITIVES_INDIRECT: return 18u;
+            case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 24u;
             case NM_CMD_WAIT_FENCE:
             case NM_CMD_SIGNAL_FENCE:
             case NM_CMD_BARRIER: return 16u;
@@ -652,7 +652,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t icount = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[2] >> 32);
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(20, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(24, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -670,15 +670,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const int32_t voff = static_cast<int32_t>(c.inline_args[3] & 0xFFFFFFFFu);
                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[3] >> 32);
                 const uint64_t idx_bytes = c.inline_args[4];
+                bool pr_enable = true;
+                bool pr_has_custom = false;
+                uint32_t pr_custom_idx = 0u;
+                if (c.payload_bytes > 0u) {
+                    if (c.payload_bytes < 8u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    uint32_t pr_words[2]{};
+                    std::memcpy(pr_words, batch_bytes + hdr.payload_offset + c.payload_offset, 8u);
+                    pr_enable = (pr_words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
+                    pr_has_custom = (pr_words[0] & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
+                    pr_custom_idx = pr_words[1];
+                }
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(24, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(32, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
                 return emit_draw_indexed_primitives(dst_writer, prim_type, idx_va, idx_type,
                                                     icount, inst_cnt, voff, binst, idx_bytes,
-                                                    pstate.vs_dp_offset, pstate.vs_dp_dwords);
+                                                    pstate.vs_dp_offset, pstate.vs_dp_dwords,
+                                                    pr_enable, pr_has_custom, pr_custom_idx);
             }
             case NM_CMD_DRAW_PRIMITIVES_INDIRECT: {
                 if (!dst_writer.in_pass() || !pstate.pipe_bound) return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -687,7 +699,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t draw_count = static_cast<uint32_t>(c.inline_args[1] >> 32);
                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(12, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(18, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -704,15 +716,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t max_indices = static_cast<uint32_t>(c.inline_args[3] & 0xFFFFFFFFu);
                 const uint32_t draw_count = static_cast<uint32_t>(c.inline_args[3] >> 32);
                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[4] & 0xFFFFFFFFu);
+                bool pr_enable = true;
+                bool pr_has_custom = false;
+                uint32_t pr_custom_idx = 0u;
+                if (c.payload_bytes > 0u) {
+                    if (c.payload_bytes < 8u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    uint32_t pr_words[2]{};
+                    std::memcpy(pr_words, batch_bytes + hdr.payload_offset + c.payload_offset, 8u);
+                    pr_enable = (pr_words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
+                    pr_has_custom = (pr_words[0] & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
+                    pr_custom_idx = pr_words[1];
+                }
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(16, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(24, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
                 const uint32_t dst_off = pstate.vs_dp_dwords > 0u ? pstate.vs_dp_offset : 0u;
                 return emit_draw_indexed_primitives_indirect(
-                    dst_writer, prim_type, idx_va, idx_type, max_indices, indirect_va, draw_count, stride, dst_off);
+                    dst_writer, prim_type, idx_va, idx_type, max_indices, indirect_va, draw_count, stride, dst_off,
+                    pr_enable, pr_has_custom, pr_custom_idx);
             }
             case NM_CMD_WAIT_FENCE:
             case NM_CMD_SIGNAL_FENCE: {
@@ -935,38 +959,143 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                         }
 
-                        // Exact safe upper-bound word budget helper for a GMEM pass (1..8 MRTs + store_cp_blit).
-                        auto compute_gmem_total_words = [](const NmRenderPassBeginPayload &r,
-                                                           const NmA740GmemTilePlan &p,
-                                                           size_t preamble_words,
-                                                           size_t body_words) -> uint64_t {
-                            uint64_t tile_ctrl_words = 96ULL;
+                        // Exact dynamic-state categories mutated inside the GMEM pass body (across all
+                        // fused spans) that MUST be reset to Metal defaults before replaying body_batch
+                        // on tiles k >= 1 (Tile 0 is already covered by NM_DYN_RESET_ALL in preamble).
+                        auto compute_tile_reset_mask = [&](const std::vector<std::pair<uint32_t, uint32_t>> &spans,
+                                                           const std::pair<uint32_t, uint32_t> *extra_span) -> uint32_t {
+                            uint32_t mask = 0u;
+                            bool any_vp = false;
+                            bool vp0_before_first_draw = false;
+                            bool seen_first_draw = false;
+                            auto scan_span = [&](uint32_t b_ci, uint32_t e_ci, bool is_first_span) {
+                                for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
+                                    const auto &c = commands[j];
+                                    switch (c.opcode) {
+                                        case NM_CMD_SET_DEPTH_STENCIL_STATE:
+                                            mask |= NM_DYN_RESET_DEPTH_STENCIL;
+                                            break;
+                                        case NM_CMD_SET_BLEND_COLOR:
+                                            mask |= NM_DYN_RESET_BLEND_COLOR;
+                                            break;
+                                        case NM_CMD_SET_DEPTH_BIAS:
+                                            mask |= NM_DYN_RESET_DEPTH_BIAS;
+                                            break;
+                                        case NM_CMD_SET_FS_PREFETCH:
+                                            mask |= NM_DYN_RESET_FS_PREFETCH;
+                                            break;
+                                        case NM_CMD_SET_VIEWPORT_SCISSOR: {
+                                            any_vp = true;
+                                            if (is_first_span && !seen_first_draw &&
+                                                c.payload_bytes >= sizeof(NmViewportScissorPayload)) {
+                                                const uint32_t n_vp =
+                                                    c.payload_bytes / static_cast<uint32_t>(sizeof(NmViewportScissorPayload));
+                                                for (uint32_t vi = 0u; vi < n_vp; ++vi) {
+                                                    NmViewportScissorPayload vp{};
+                                                    std::memcpy(
+                                                        &vp,
+                                                        batch_bytes + hdr.payload_offset + c.payload_offset +
+                                                            vi * sizeof(NmViewportScissorPayload),
+                                                        sizeof(vp));
+                                                    if (vp.viewport_index == 0u) {
+                                                        vp0_before_first_draw = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        case NM_CMD_DRAW_PRIMITIVES:
+                                        case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+                                        case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
+                                        case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
+                                            seen_first_draw = true;
+                                            break;
+                                        default:
+                                            break;
+                                    }
+                                }
+                            };
+                            for (size_t si = 0; si < spans.size(); ++si) {
+                                scan_span(spans[si].first, spans[si].second, si == 0u);
+                            }
+                            if (extra_span) {
+                                scan_span(extra_span->first, extra_span->second, spans.empty());
+                            }
+                            if (any_vp && !vp0_before_first_draw) {
+                                mask |= NM_DYN_RESET_VIEWPORT;
+                            }
+                            return mask;
+                        };
+                        auto tile_reset_dwords = [](uint32_t mask) -> uint64_t {
+                            uint64_t dw = 0ULL;
+                            if (mask & NM_DYN_RESET_DEPTH_STENCIL) dw += 12ULL;
+                            if (mask & NM_DYN_RESET_BLEND_COLOR)   dw += 5ULL;
+                            if (mask & NM_DYN_RESET_DEPTH_BIAS)    dw += 10ULL;
+                            if (mask & NM_DYN_RESET_VIEWPORT)      dw += 30ULL;
+                            if (mask & NM_DYN_RESET_FS_PREFETCH)   dw += 2ULL;
+                            if (mask & NM_DYN_RESET_PRIM_RESTART)  dw += 4ULL;
+                            return dw;
+                        };
+
+                        // Exact safe upper-bound word budget helper for a GMEM pass (1..8 MRTs + store_cp_blit
+                        // + per-aspect depth/stencil load/store + per-tile mutated dynamic-state reset on tiles k >= 1).
+                        auto compute_gmem_total_words = [&](const NmRenderPassBeginPayload &r,
+                                                            const NmA740GmemTilePlan &p,
+                                                            size_t preamble_words,
+                                                            size_t body_words,
+                                                            uint32_t reset_mask) -> uint64_t {
+                            // Fixed emit_gmem_tile_begin (35) + emit_gmem_tile_end_mrt (12) = 47 dwords (+17 headroom).
+                            uint64_t tile_ctrl_words = 64ULL;
                             for (uint32_t k = 0; k < r.color_count; ++k) {
                                 const auto &att = r.colors[k];
                                 if (att.pixel_format == NM_FMT_NONE) continue;
                                 if (att.load_action != NM_LOAD_ACTION_DONT_CARE) tile_ctrl_words += 28ULL;
                                 if (att.store_action == NM_STORE_ACTION_STORE ||
                                     att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
-                                    tile_ctrl_words += 32ULL;
+                                    tile_ctrl_words += 28ULL;
                                 }
                                 if (att.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
                                     att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
-                                    tile_ctrl_words += 64ULL;
+                                    tile_ctrl_words +=
+                                        nm_a740_gmem_blit_can_resolve(att.pixel_format) ? 28ULL : 64ULL;
                                 }
                             }
                             if (r.has_depth_stencil) {
-                                tile_ctrl_words += 64ULL;
+                                const auto &ds = r.depth_stencil;
+                                const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+                                if (!is_s8_only) {
+                                    if (ds.load_action != NM_LOAD_ACTION_DONT_CARE) tile_ctrl_words += 28ULL;
+                                    if (ds.store_action == NM_STORE_ACTION_STORE) tile_ctrl_words += 28ULL;
+                                }
+                                if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                                    const uint32_t s_load = (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
+                                        ? ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & 0x3u)
+                                        : ds.load_action;
+                                    const uint32_t s_store = (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
+                                        ? ((ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & 0x3u)
+                                        : ds.store_action;
+                                    if (s_load != NM_LOAD_ACTION_DONT_CARE) tile_ctrl_words += 28ULL;
+                                    if (s_store == NM_STORE_ACTION_STORE) tile_ctrl_words += 28ULL;
+                                }
                             }
                             const uint64_t per_tile_words =
                                 tile_ctrl_words + static_cast<uint64_t>(body_words);
+                            const uint64_t extra_reset_words =
+                                (p.total_tiles > 1u)
+                                    ? static_cast<uint64_t>(p.total_tiles - 1u) * tile_reset_dwords(reset_mask)
+                                    : 0ULL;
                             // Static A740 init is emitted in open_segment() and already accounted
                             // for by IbWriter::kIb1PreambleDwords inside ensure_budget().
                             return static_cast<uint64_t>(preamble_words) +
-                                   static_cast<uint64_t>(p.total_tiles) * per_tile_words + 64ULL;
+                                   static_cast<uint64_t>(p.total_tiles) * per_tile_words +
+                                   extra_reset_words + 64ULL;
                         };
 
+                        std::vector<std::pair<uint32_t, uint32_t>> fused_spans = {{ci, end_ci}};
+                        uint32_t tile_reset_mask = compute_tile_reset_mask(fused_spans, nullptr);
                         uint64_t total_gmem_words = compute_gmem_total_words(
-                            rp, plan, preamble_batch.words.size(), body_batch.words.size());
+                            rp, plan, preamble_batch.words.size(), body_batch.words.size(), tile_reset_mask);
 
                         // Phase 5A: Legal Intra-CB GMEM Pass Fusion (Emitter-level lookahead).
                         // Fuse immediately consecutive GMEM passes targeting identical attachments,
@@ -1242,7 +1371,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         };
 
                         // Record fused pass command spans [begin_ci, end_ci] (initial span is P1).
-                        std::vector<std::pair<uint32_t, uint32_t>> fused_spans = {{ci, end_ci}};
                         uint32_t cur_end_ci = end_ci;
                         bool cur_unsplittable = unsplittable;
                         if (total_gmem_words + 64ULL <= eff_dw_limit &&
@@ -1371,28 +1499,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         cand_seam_p2_w.begin_pass(next_pid, true) != NM_EMIT_OK) {
                                         break;
                                     }
-                                    // Seam reset: exact Metal default render-encoder dynamic state!
-                                    NmDepthStencilPayload def_ds{};
-                                    def_ds.depth_compare_func = NM_COMPARE_ALWAYS;
-                                    def_ds.stencil_read_write_mask = 0xFFFFu;
-                                    NmViewportScissorPayload def_vp{};
-                                    def_vp.width = static_cast<float>(cand_rp.render_width);
-                                    def_vp.height = static_cast<float>(cand_rp.render_height);
-                                    def_vp.zfar = 1.0f;
-                                    def_vp.scissor_w = cand_rp.render_width;
-                                    def_vp.scissor_h = cand_rp.render_height;
-                                    def_vp.viewport_count = 1u;
-                                    NmFsPrefetchPayload def_pf{};
-                                    NmEmitStatus s_st = emit_depth_stencil_state(cand_seam_p2_w, def_ds);
-                                    if (s_st == NM_EMIT_OK) s_st = emit_blend_color_state(cand_seam_p2_w, 0.0f, 0.0f, 0.0f, 0.0f);
-                                    if (s_st == NM_EMIT_OK) {
-                                        s_st = emit_depth_bias_state(
-                                            cand_seam_p2_w, 0.0f, 0.0f, 0.0f, 0u,
-                                            NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE | NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE,
-                                            NM_CULL_NONE, false);
-                                    }
-                                    if (s_st == NM_EMIT_OK) s_st = emit_viewport_scissor_state(cand_seam_p2_w, def_vp);
-                                    if (s_st == NM_EMIT_OK) s_st = emit_fs_prefetch_state(cand_seam_p2_w, def_pf);
+                                    // Seam reset: exact Metal default render-encoder dynamic state (incl. FRONT_CW=true & PC_CNTL=0)!
+                                    NmEmitStatus s_st = emit_metal_default_dynamic_state(
+                                        cand_seam_p2_w, cand_rp.render_width, cand_rp.render_height);
 
                                     PassInnerState p2_pstate{};
                                     p2_pstate.rt_w = rp2.render_width;
@@ -1431,8 +1540,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         }
                                     }
                                     const size_t cand_body_len = body_batch.words.size() + cand_p2_batch.words.size();
+                                    const std::pair<uint32_t, uint32_t> cand_extra_span{next_ci, end2};
+                                    const uint32_t cand_reset_mask =
+                                        compute_tile_reset_mask(fused_spans, &cand_extra_span);
                                     const uint64_t cand_total_words = compute_gmem_total_words(
-                                        cand_rp, cand_plan, cand_pre_batch.words.size(), cand_body_len);
+                                        cand_rp, cand_plan, cand_pre_batch.words.size(), cand_body_len,
+                                        cand_reset_mask);
                                     if (cand_total_words > UINT32_MAX ||
                                         cand_total_words + 64ULL > eff_dw_limit ||
                                         cand_bos.size() > limits.max_bo_refs_per_ib ||
@@ -1454,6 +1567,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                             cand_p2_batch.words.end());
                                     unique_bos = std::move(cand_bos);
                                     total_pass_relocs = cand_relocs;
+                                    tile_reset_mask = cand_reset_mask;
                                     total_gmem_words = cand_total_words;
                                     cur_unsplittable = cur_unsplittable || next_unspl;
                                     fused_spans.push_back({next_ci, end2});
@@ -1472,7 +1586,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // framebuffer-fetch coherency) require CCU flush to DDR before TPL1 reads;
                         // GMEM defers attachment writes until tile store, so fall back to SYSMEM!
                         bool has_midpass_barrier = false;
-                        for (uint32_t j = ci + 1u; j < end_ci; ++j) {
+                        for (uint32_t j = ci + 1u; j < cur_end_ci; ++j) {
                             if (commands[j].opcode == NM_CMD_BARRIER) {
                                 has_midpass_barrier = true;
                                 break;
@@ -1484,7 +1598,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // cannot execute e.g. MSAA clear).
                         if (has_midpass_barrier && can_fallback_to_sysmem(rp)) {
                             fallback_sysmem = true;
-                        } else if (plan.total_tiles > 1u && pass_body_unsafe_for_multitile_gmem(ci, end_ci)) {
+                        } else if (plan.total_tiles > 1u && pass_body_unsafe_for_multitile_gmem(ci, cur_end_ci)) {
                             if (can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
                             } else {
@@ -1544,10 +1658,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                        static_cast<uint32_t>(preamble_batch.words.size()));
                             if (st != NM_EMIT_OK) return st;
 
+                            bool is_first_tile = true;
                             for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
                                 for (uint32_t ix = 0; ix < plan.tile_count_x; ++ix) {
                                     const uint32_t tx = (ty & 1u) ? (plan.tile_count_x - 1u - ix) : ix;
-                                    st = emit_gmem_tile_begin(writer, rp, plan, tx, ty);
+                                    st = emit_gmem_tile_begin(writer, rp, plan, tx, ty,
+                                                              is_first_tile ? 0u : tile_reset_mask);
+                                    is_first_tile = false;
                                     if (st != NM_EMIT_OK) return st;
                                     if (!body_batch.words.empty()) {
                                         st = writer.emit_raw_words(body_batch.words.data(),
@@ -1586,7 +1703,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                         }
                         if (sys_end < hdr.command_count) {
-                            uint64_t est_dw = 1680ULL + 20ULL +
+                            uint64_t est_dw = 1760ULL + 20ULL +
                                 100ULL * static_cast<uint64_t>(std::popcount(resolve_mask));
                             std::vector<std::pair<uint64_t, uint32_t>> unseen_bos;
                             uint32_t pass_relocs = 0u;
@@ -1621,7 +1738,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                     }
 
-                    st = writer.ensure_budget(1680, count_new_bos_for(writer, ci), n_relocs,
+                    st = writer.ensure_budget(1760, count_new_bos_for(writer, ci), n_relocs,
                                               NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (st != NM_EMIT_OK) return st;
                     st = writer.begin_pass(pass_id, unsplittable);

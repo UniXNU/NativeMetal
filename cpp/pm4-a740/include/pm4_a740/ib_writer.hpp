@@ -201,6 +201,16 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
                                       uint32_t render_w, uint32_t render_h,
                                       uint32_t sample_count);
 
+// Dynamic render-encoder state category bitmask for emit_metal_default_dynamic_state()
+// and per-tile GMEM dynamic state reset (avoids re-emitting untouched categories on tiles k >= 1).
+constexpr uint32_t NM_DYN_RESET_DEPTH_STENCIL = 1u << 0; // 12 dwords
+constexpr uint32_t NM_DYN_RESET_BLEND_COLOR   = 1u << 1; //  5 dwords
+constexpr uint32_t NM_DYN_RESET_DEPTH_BIAS    = 1u << 2; // 10 dwords
+constexpr uint32_t NM_DYN_RESET_VIEWPORT      = 1u << 3; // 30 dwords
+constexpr uint32_t NM_DYN_RESET_FS_PREFETCH   = 1u << 4; //  2 dwords
+constexpr uint32_t NM_DYN_RESET_PRIM_RESTART  = 1u << 5; //  4 dwords
+constexpr uint32_t NM_DYN_RESET_ALL           = 0x3Fu;   // 63 dwords
+
 // Phase 3 Layer 2 + Layer 5 + Layer 7: A740 GMEM Binning & Resolve emission helpers (gmem_a740.cpp),
 // cross-checked against Mesa 85fda3b36405 and golden capture 05_ycbcr_video__pid661__sub1.
 NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
@@ -210,7 +220,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   const NmRenderPassBeginPayload &rp,
                                   const NmA740GmemTilePlan &plan,
                                   uint32_t tx,
-                                  uint32_t ty);
+                                  uint32_t ty,
+                                  uint32_t dynamic_reset_mask = NM_DYN_RESET_ALL);
 NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
                                 const NmRenderPassBeginPayload &rp,
                                 const NmA740GmemTilePlan &plan,
@@ -234,6 +245,8 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
                                    uint32_t fallback_cull_mode, bool fallback_front_cw);
 NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);
+NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_w, uint32_t render_h,
+                                              uint32_t reset_mask = NM_DYN_RESET_ALL);
 NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
                                      const uint8_t *data, uint32_t byte_len);
 NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va);
@@ -241,6 +254,13 @@ NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bin
 NmEmitStatus emit_shader_ubo_state(IbWriter &writer, uint32_t stage, uint32_t ubo_idx,
                                    uint64_t va, uint64_t size_bytes);
 NmEmitStatus emit_fs_prefetch_state(IbWriter &writer, const NmFsPrefetchPayload &pl);
+
+// Optional 8-byte payload flags for NM_CMD_DRAW_INDEXED_PRIMITIVES[_INDIRECT] SPI overrides.
+// When payload_bytes == 0 (default Metal behavior), primitive restart is ENABLED with
+// index 0xFFFF (UInt16) or 0xFFFFFFFF (UInt32).
+constexpr uint32_t NM_PRIM_RESTART_FLAG_DISABLE      = 1u << 0;
+constexpr uint32_t NM_PRIM_RESTART_FLAG_CUSTOM_INDEX = 1u << 1;
+
 NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t vertex_start,
                                   uint32_t vertex_count, uint32_t instance_count,
                                   uint32_t base_instance, uint32_t vs_dp_offset_vec4 = 0,
@@ -250,7 +270,10 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
                                           uint32_t instance_count, int32_t vertex_offset,
                                           uint32_t base_instance, uint64_t idx_bytes,
                                           uint32_t vs_dp_offset_vec4 = 0,
-                                          uint32_t vs_dp_dwords = 0);
+                                          uint32_t vs_dp_dwords = 0,
+                                          bool prim_restart_enable = true,
+                                          bool has_custom_restart_index = false,
+                                          uint32_t custom_restart_index = 0);
 NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
                                            uint64_t indirect_va, uint32_t draw_count,
                                            uint32_t stride, uint32_t vs_dp_dst_off = 0);
@@ -258,7 +281,10 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
                                                    uint64_t idx_va, uint32_t index_type,
                                                    uint32_t max_indices, uint64_t indirect_va,
                                                    uint32_t draw_count, uint32_t stride,
-                                                   uint32_t vs_dp_dst_off = 0);
+                                                   uint32_t vs_dp_dst_off = 0,
+                                                   bool prim_restart_enable = true,
+                                                   bool has_custom_restart_index = false,
+                                                   uint32_t custom_restart_index = 0);
 
 // Serialize a SegmentedBatch to a standard Mesa .rd file (chip_id = 0x43050a01)
 // so every unit test can cross-check emitted PM4 with cffdump.

@@ -3508,7 +3508,8 @@ pub extern "C" fn nm_v2_batch_draw_primitives(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nm_v2_batch_draw_indexed_primitives(
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_draw_indexed_primitives_ex(
     batch: *mut NmV2CommandBatch,
     prim_type: u32,
     idx_id: u64,
@@ -3521,6 +3522,8 @@ pub extern "C" fn nm_v2_batch_draw_indexed_primitives(
     instance_count: u32,
     vertex_offset: i32,
     base_instance: u32,
+    prim_restart_flags: u32,
+    prim_restart_index: u32,
 ) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || idx_id == 0 {
@@ -3538,7 +3541,7 @@ pub extern "C" fn nm_v2_batch_draw_indexed_primitives(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.draw_indexed_primitives(
+        match p.draw_indexed_primitives_ex(
             pt,
             token_from_raw(idx_id, idx_gen, idx_kind, idx_flags),
             idx_offset,
@@ -3547,11 +3550,46 @@ pub extern "C" fn nm_v2_batch_draw_indexed_primitives(
             instance_count,
             vertex_offset,
             base_instance,
+            prim_restart_flags,
+            prim_restart_index,
         ) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_draw_indexed_primitives(
+    batch: *mut NmV2CommandBatch,
+    prim_type: u32,
+    idx_id: u64,
+    idx_gen: u32,
+    idx_kind: u16,
+    idx_flags: u16,
+    idx_offset: u64,
+    index_type: u32,
+    index_count: u32,
+    instance_count: u32,
+    vertex_offset: i32,
+    base_instance: u32,
+) -> i32 {
+    nm_v2_batch_draw_indexed_primitives_ex(
+        batch,
+        prim_type,
+        idx_id,
+        idx_gen,
+        idx_kind,
+        idx_flags,
+        idx_offset,
+        index_type,
+        index_count,
+        instance_count,
+        vertex_offset,
+        base_instance,
+        0,
+        0,
+    )
 }
 
 #[repr(C)]
@@ -3970,7 +4008,7 @@ pub extern "C" fn nm_v2_batch_draw_primitives_indirect(
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn nm_v2_batch_draw_indexed_primitives_indirect(
+pub extern "C" fn nm_v2_batch_draw_indexed_primitives_indirect_ex(
     batch: *mut NmV2CommandBatch,
     prim_type: u32,
     idx_id: u64,
@@ -3986,6 +4024,8 @@ pub extern "C" fn nm_v2_batch_draw_indexed_primitives_indirect(
     ind_offset: u64,
     draw_count: u32,
     stride: u32,
+    prim_restart_flags: u32,
+    prim_restart_index: u32,
 ) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || idx_id == 0 || ind_id == 0 {
@@ -4003,7 +4043,7 @@ pub extern "C" fn nm_v2_batch_draw_indexed_primitives_indirect(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.draw_indexed_primitives_indirect(
+        match p.draw_indexed_primitives_indirect_ex(
             pt,
             token_from_raw(idx_id, idx_gen, idx_kind, idx_flags),
             idx_offset,
@@ -4012,11 +4052,53 @@ pub extern "C" fn nm_v2_batch_draw_indexed_primitives_indirect(
             ind_offset,
             draw_count,
             stride,
+            prim_restart_flags,
+            prim_restart_index,
         ) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
     })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_draw_indexed_primitives_indirect(
+    batch: *mut NmV2CommandBatch,
+    prim_type: u32,
+    idx_id: u64,
+    idx_gen: u32,
+    idx_kind: u16,
+    idx_flags: u16,
+    idx_offset: u64,
+    index_type: u32,
+    ind_id: u64,
+    ind_gen: u32,
+    ind_kind: u16,
+    ind_flags: u16,
+    ind_offset: u64,
+    draw_count: u32,
+    stride: u32,
+) -> i32 {
+    nm_v2_batch_draw_indexed_primitives_indirect_ex(
+        batch,
+        prim_type,
+        idx_id,
+        idx_gen,
+        idx_kind,
+        idx_flags,
+        idx_offset,
+        index_type,
+        ind_id,
+        ind_gen,
+        ind_kind,
+        ind_flags,
+        ind_offset,
+        draw_count,
+        stride,
+        0,
+        0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -8420,6 +8502,278 @@ mod tests {
         assert_eq!(g_status, NM_V2_DESTROY_FREED);
 
         let _ = nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_draw_indexed_prim_restart_ex_payload_serialization() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+
+        let mut rt = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                128 * 128 * 4,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                128,
+                128,
+                512,
+                0,
+                &mut rt,
+            ),
+            NM_V2_OK
+        );
+        let mut idx_buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                4096,
+                1,
+                4096,
+                0,
+                &mut idx_buf,
+            ),
+            NM_V2_OK
+        );
+        let mut ind_buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                4096,
+                1,
+                4096,
+                0,
+                &mut ind_buf,
+            ),
+            NM_V2_OK
+        );
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::ShaderBinary as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                4096,
+                1,
+                4096,
+                0,
+                &mut vs,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::ShaderBinary as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                4096,
+                1,
+                4096,
+                0,
+                &mut fs,
+            ),
+            NM_V2_OK
+        );
+
+        let record_draws = |batch: *mut NmV2CommandBatch| {
+            let mut rp = NmV2RenderPassDesc::default();
+            rp.color_count = 1;
+            rp.render_width = 128;
+            rp.render_height = 128;
+            rp.sample_count = 1;
+            rp.colors[0] = NmV2RenderAttachmentDesc {
+                token_id: rt.token_id,
+                token_generation: rt.token_generation,
+                token_kind: rt.token_kind,
+                token_flags: rt.token_flags,
+                load_action: 1, // CLEAR
+                store_action: 1, // STORE
+                clear_value: [0, 0, 0, 0x3F80_0000],
+            };
+            assert_eq!(nm_v2_batch_begin_render_pass(batch, &rp), NM_V2_OK);
+            let pso = NmV2RenderPipelineDesc {
+                vs_token_id: vs.token_id,
+                vs_token_generation: vs.token_generation,
+                vs_token_kind: vs.token_kind,
+                vs_token_flags: vs.token_flags,
+                vs_instrlen: 2,
+                vs_full_regs: 2,
+                fs_token_id: fs.token_id,
+                fs_token_generation: fs.token_generation,
+                fs_token_kind: fs.token_kind,
+                fs_token_flags: fs.token_flags,
+                fs_instrlen: 2,
+                fs_full_regs: 2,
+                vpc_stride: 4,
+                pos_loc: 0,
+                psize_loc: 255,
+                vs_out_count: 1,
+                vfd_vertex_regid: 0xFC,
+                vfd_instance_regid: 0xFC,
+                ps_ij_persp_pixel_regid: 0xFC,
+                front_facing_cw: 1,
+                sample_count: 1,
+                color_write_mask: 0xF,
+                mrt0_format: PixelFormat::Bgra8Unorm as u32,
+                ..Default::default()
+            };
+            assert_eq!(
+                nm_v2_batch_bind_render_pipeline_mrt(batch, &pso, core::ptr::null()),
+                NM_V2_OK
+            );
+
+            // 1. Default direct indexed draw (flags=0 -> payload_bytes == 0).
+            assert_eq!(
+                nm_v2_batch_draw_indexed_primitives_ex(
+                    batch,
+                    4, // TRIANGLE_STRIP
+                    idx_buf.token_id,
+                    idx_buf.token_generation,
+                    idx_buf.token_kind,
+                    idx_buf.token_flags,
+                    0,
+                    0, // UINT16
+                    16,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+                NM_V2_OK
+            );
+            // 2. Direct indexed draw with SPI disable (flags=1 -> 8-byte payload).
+            assert_eq!(
+                nm_v2_batch_draw_indexed_primitives_ex(
+                    batch,
+                    4,
+                    idx_buf.token_id,
+                    idx_buf.token_generation,
+                    idx_buf.token_kind,
+                    idx_buf.token_flags,
+                    0,
+                    0,
+                    16,
+                    1,
+                    0,
+                    0,
+                    1, // DISABLE
+                    0,
+                ),
+                NM_V2_OK
+            );
+            // 3. Indirect indexed draw with SPI custom restart index (flags=2, idx=0x4321 -> 8-byte payload).
+            assert_eq!(
+                nm_v2_batch_draw_indexed_primitives_indirect_ex(
+                    batch,
+                    4,
+                    idx_buf.token_id,
+                    idx_buf.token_generation,
+                    idx_buf.token_kind,
+                    idx_buf.token_flags,
+                    0,
+                    0,
+                    ind_buf.token_id,
+                    ind_buf.token_generation,
+                    ind_buf.token_kind,
+                    ind_buf.token_flags,
+                    0,
+                    1,
+                    20,
+                    2, // CUSTOM_INDEX
+                    0x4321,
+                ),
+                NM_V2_OK
+            );
+            assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+        };
+
+        // Batch 1: freeze directly to verify exact CommandBatch wire encoding!
+        let mut batch1: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch1), NM_V2_OK);
+        record_draws(batch1);
+        let frozen = {
+            let d = unsafe { &*dev };
+            let b = unsafe { &*batch1 };
+            let mut g = d.inner.lock().unwrap();
+            let mut p = b.plan.lock().unwrap();
+            let as_gen = g.backend.address_space_generation();
+            let taken = core::mem::replace(
+                &mut *p,
+                CommandPlan::new(999, BackendKind::XnuAdreno, 0, 0),
+            );
+            let DeviceInner { ref registry, ref mut cache, .. } = *g;
+            taken.freeze_to_batch_inprocess(registry, cache, as_gen).unwrap()
+        };
+        nm_v2_batch_destroy(batch1);
+
+        let hdr = unsafe {
+            &*(frozen.batch_bytes.as_ptr() as *const native_metal_schema::NmCommandBatchHeader)
+        };
+        let cmds = unsafe {
+            core::slice::from_raw_parts(
+                frozen.batch_bytes.as_ptr().add(hdr.commands_offset as usize)
+                    as *const native_metal_schema::NmCommandRecord,
+                hdr.command_count as usize,
+            )
+        };
+        let payload = &frozen.batch_bytes
+            [hdr.payload_offset as usize..(hdr.payload_offset + hdr.payload_bytes) as usize];
+        let idx_cmds: Vec<_> = cmds
+            .iter()
+            .filter(|c| {
+                c.opcode == native_metal_schema::CommandOpcode::DrawIndexedPrimitives as u16
+                    || c.opcode
+                        == native_metal_schema::CommandOpcode::DrawIndexedPrimitivesIndirect as u16
+            })
+            .collect();
+        assert_eq!(idx_cmds.len(), 3);
+        assert_eq!(idx_cmds[0].payload_bytes, 0);
+        assert_eq!(idx_cmds[1].payload_bytes, 8);
+        let p1 = &payload
+            [idx_cmds[1].payload_offset as usize..idx_cmds[1].payload_offset as usize + 8];
+        assert_eq!(u32::from_le_bytes(p1[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(p1[4..8].try_into().unwrap()), 0);
+        assert_eq!(idx_cmds[2].payload_bytes, 8);
+        let p2 = &payload
+            [idx_cmds[2].payload_offset as usize..idx_cmds[2].payload_offset as usize + 8];
+        assert_eq!(u32::from_le_bytes(p2[0..4].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(p2[4..8].try_into().unwrap()), 0x4321);
+
+        // Batch 2: verify full nm_v2_batch_commit + wait_fence roundtrip!
+        let mut batch2: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch2), NM_V2_OK);
+        record_draws(batch2);
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch2, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch2);
+
+        for r in [rt, idx_buf, ind_buf, vs, fs] {
+            let _ = nm_v2_resource_destroy(
+                dev,
+                r.token_id,
+                r.token_generation,
+                r.token_kind,
+                r.token_flags,
+            );
+        }
         nm_v2_device_destroy(dev);
     }
 }

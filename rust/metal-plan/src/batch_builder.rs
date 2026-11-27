@@ -190,6 +190,8 @@ enum PlannedOp {
         instance_count: u32,
         vertex_offset: i32,
         base_instance: u32,
+        prim_restart_flags: u32,
+        prim_restart_index: u32,
     },
     DrawPrimitivesIndirect {
         prim_type: PrimitiveType,
@@ -207,6 +209,8 @@ enum PlannedOp {
         indirect_offset: u64,
         draw_count: u32,
         stride: u32,
+        prim_restart_flags: u32,
+        prim_restart_index: u32,
     },
     BindComputePipeline {
         shader_token: NmResourceToken,
@@ -827,6 +831,34 @@ impl CommandPlan {
         vertex_offset: i32,
         base_instance: u32,
     ) -> Result<(), PlanError> {
+        self.draw_indexed_primitives_ex(
+            prim_type,
+            index_buffer,
+            index_offset,
+            index_type,
+            index_count,
+            instance_count,
+            vertex_offset,
+            base_instance,
+            0,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed_primitives_ex(
+        &mut self,
+        prim_type: PrimitiveType,
+        index_buffer: NmResourceToken,
+        index_offset: u64,
+        index_type: IndexType,
+        index_count: u32,
+        instance_count: u32,
+        vertex_offset: i32,
+        base_instance: u32,
+        prim_restart_flags: u32,
+        prim_restart_index: u32,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
@@ -840,6 +872,8 @@ impl CommandPlan {
             instance_count,
             vertex_offset,
             base_instance,
+            prim_restart_flags,
+            prim_restart_index,
         });
         Ok(())
     }
@@ -883,6 +917,34 @@ impl CommandPlan {
         draw_count: u32,
         stride: u32,
     ) -> Result<(), PlanError> {
+        self.draw_indexed_primitives_indirect_ex(
+            prim_type,
+            index_buffer,
+            index_offset,
+            index_type,
+            indirect_buffer,
+            indirect_offset,
+            draw_count,
+            stride,
+            0,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed_primitives_indirect_ex(
+        &mut self,
+        prim_type: PrimitiveType,
+        index_buffer: NmResourceToken,
+        index_offset: u64,
+        index_type: IndexType,
+        indirect_buffer: NmResourceToken,
+        indirect_offset: u64,
+        draw_count: u32,
+        stride: u32,
+        prim_restart_flags: u32,
+        prim_restart_index: u32,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
@@ -900,6 +962,8 @@ impl CommandPlan {
             indirect_offset,
             draw_count,
             stride,
+            prim_restart_flags,
+            prim_restart_index,
         });
         Ok(())
     }
@@ -2777,6 +2841,8 @@ impl CommandPlan {
                     instance_count,
                     vertex_offset,
                     base_instance,
+                    prim_restart_flags,
+                    prim_restart_index,
                 } => {
                     let ridx = ensure_res(index_buffer, &mut resources, &mut res_index_by_id)?;
                     let rdesc = resources[ridx as usize];
@@ -2812,6 +2878,17 @@ impl CommandPlan {
                         stage_mask::VERTEX,
                         ACCESS_READ,
                     );
+                    let (pay_off, pay_len) = if prim_restart_flags != 0 {
+                        while payload.len() % 4 != 0 {
+                            payload.push(0);
+                        }
+                        let off = payload.len() as u32;
+                        payload.extend_from_slice(&prim_restart_flags.to_le_bytes());
+                        payload.extend_from_slice(&prim_restart_index.to_le_bytes());
+                        (off, 8u32)
+                    } else {
+                        (0u32, 0u32)
+                    };
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::DrawIndexedPrimitives as u16,
@@ -2819,8 +2896,8 @@ impl CommandPlan {
                         pass_id: cur_pass_id,
                         resource_start: ridx,
                         resource_count: 1,
-                        payload_offset: 0,
-                        payload_bytes: 0,
+                        payload_offset: pay_off,
+                        payload_bytes: pay_len,
                         inline_args: [
                             idx_va,
                             u64::from(prim_type as u32) | (u64::from(index_type as u32) << 32),
@@ -2913,6 +2990,8 @@ impl CommandPlan {
                     indirect_offset,
                     draw_count,
                     stride,
+                    prim_restart_flags,
+                    prim_restart_index,
                 } => {
                     let ib_idx = ensure_res(index_buffer, &mut resources, &mut res_index_by_id)?;
                     let ind_idx = ensure_res(indirect_buffer, &mut resources, &mut res_index_by_id)?;
@@ -2975,6 +3054,17 @@ impl CommandPlan {
                         stage_mask::VERTEX,
                         ACCESS_READ,
                     );
+                    let (pay_off, pay_len) = if prim_restart_flags != 0 {
+                        while payload.len() % 4 != 0 {
+                            payload.push(0);
+                        }
+                        let off = payload.len() as u32;
+                        payload.extend_from_slice(&prim_restart_flags.to_le_bytes());
+                        payload.extend_from_slice(&prim_restart_index.to_le_bytes());
+                        (off, 8u32)
+                    } else {
+                        (0u32, 0u32)
+                    };
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::DrawIndexedPrimitivesIndirect as u16,
@@ -2982,8 +3072,8 @@ impl CommandPlan {
                         pass_id: cur_pass_id,
                         resource_start: 0,
                         resource_count: 0,
-                        payload_offset: 0,
-                        payload_bytes: 0,
+                        payload_offset: pay_off,
+                        payload_bytes: pay_len,
                         inline_args: [
                             idx_va,
                             ind_va,
@@ -4701,7 +4791,8 @@ fn estimate_fused_gmem_ib_budget(
     bin_w: u32,
     bin_h: u32,
 ) -> (u64, u64, usize, u32) {
-    let mut tile_ctrl_words: u64 = 96;
+    // Fixed emit_gmem_tile_begin (35) + emit_gmem_tile_end_mrt (12) = 47 dwords (+17 headroom).
+    let mut tile_ctrl_words: u64 = 64;
     let mut bos: BTreeSet<u64> = BTreeSet::new();
     let mut relocs: u32 = 0;
 
@@ -4718,7 +4809,7 @@ fn estimate_fused_gmem_ib_budget(
             att.store_action,
             StoreAction::Store | StoreAction::StoreAndMultisampleResolve
         ) {
-            tile_ctrl_words += 32;
+            tile_ctrl_words += 28;
         }
         if matches!(
             att.store_action,
@@ -4732,13 +4823,38 @@ fn estimate_fused_gmem_ib_budget(
         }
     }
     if let Some(ds) = desc.depth_stencil_attachment {
-        tile_ctrl_words += 64;
+        if ds.load_action != LoadAction::DontCare {
+            tile_ctrl_words += 28;
+        }
+        if ds.store_action == StoreAction::Store {
+            tile_ctrl_words += 28;
+        }
+        // Conservative stencil plane allowance (covers D32S8 load+store when both aspects active).
+        if (desc.stencil_flags & native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+            let s_load = (desc.stencil_flags >> native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT) & 0x3;
+            let s_store = (desc.stencil_flags >> native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT) & 0x3;
+            if s_load != LoadAction::DontCare as u32 {
+                tile_ctrl_words += 28;
+            }
+            if s_store == StoreAction::Store as u32 {
+                tile_ctrl_words += 28;
+            }
+        } else {
+            tile_ctrl_words += 56;
+        }
         bos.insert(ds.texture.id);
         relocs = relocs.saturating_add(1);
     }
 
-    let mut body_words: u64 = seam_count.saturating_mul(108); // 5 seam resets (24+8+16+44+16)
-    let mut account_op = |op: &PlannedOp| {
+    let mut body_words: u64 = seam_count.saturating_mul(116); // emit_metal_default_dynamic_state (63 dwords + headroom)
+    let mut reset_ds = false;
+    let mut reset_blend = false;
+    let mut reset_bias = false;
+    let mut reset_prefetch = false;
+    let mut any_vp = false;
+    let mut vp0_before_first_draw = false;
+    let mut seen_first_draw = false;
+    let mut account_op = |op: &PlannedOp, in_first_span: bool| {
         match op {
             PlannedOp::BindRenderPipeline { pso, ext2_bos, .. } => {
                 body_words = body_words.saturating_add(380);
@@ -4752,11 +4868,19 @@ fn estimate_fused_gmem_ib_budget(
                     }
                 }
             }
-            PlannedOp::SetViewportScissor { .. } => {
+            PlannedOp::SetViewportScissor { viewport_index, .. } => {
                 body_words = body_words.saturating_add(44);
+                any_vp = true;
+                if in_first_span && !seen_first_draw && *viewport_index == 0 {
+                    vp0_before_first_draw = true;
+                }
             }
             PlannedOp::SetViewportsScissors { entries } => {
                 body_words = body_words.saturating_add(28u64 * (entries.len() as u64) + 16);
+                any_vp = true;
+                if in_first_span && !seen_first_draw && entries.iter().any(|&(_, _, idx)| idx == 0) {
+                    vp0_before_first_draw = true;
+                }
             }
             PlannedOp::SetVertexBuffers { bindings, .. } => {
                 body_words = body_words.saturating_add(140);
@@ -4767,12 +4891,15 @@ fn estimate_fused_gmem_ib_budget(
             }
             PlannedOp::SetDepthStencilState { .. } => {
                 body_words = body_words.saturating_add(24);
+                reset_ds = true;
             }
             PlannedOp::SetDepthBias { .. } => {
                 body_words = body_words.saturating_add(16);
+                reset_bias = true;
             }
             PlannedOp::SetBlendColor { .. } => {
                 body_words = body_words.saturating_add(8);
+                reset_blend = true;
             }
             PlannedOp::SetGraphicsConstants { bytes, .. } => {
                 let vec4s = (bytes.len() as u64 + 15) / 16;
@@ -4798,31 +4925,36 @@ fn estimate_fused_gmem_ib_budget(
             }
             PlannedOp::SetFsPrefetch { .. } => {
                 body_words = body_words.saturating_add(16);
+                reset_prefetch = true;
             }
             PlannedOp::DrawPrimitives { .. } => {
-                body_words = body_words.saturating_add(12);
+                body_words = body_words.saturating_add(24);
+                seen_first_draw = true;
             }
             PlannedOp::DrawIndexedPrimitives { index_buffer, .. } => {
-                body_words = body_words.saturating_add(16);
+                body_words = body_words.saturating_add(32);
                 bos.insert(index_buffer.id);
                 relocs = relocs.saturating_add(1);
+                seen_first_draw = true;
             }
             PlannedOp::DrawPrimitivesIndirect {
                 indirect_buffer, ..
             } => {
-                body_words = body_words.saturating_add(12);
+                body_words = body_words.saturating_add(18);
                 bos.insert(indirect_buffer.id);
                 relocs = relocs.saturating_add(1);
+                seen_first_draw = true;
             }
             PlannedOp::DrawIndexedPrimitivesIndirect {
                 index_buffer,
                 indirect_buffer,
                 ..
             } => {
-                body_words = body_words.saturating_add(16);
+                body_words = body_words.saturating_add(24);
                 bos.insert(index_buffer.id);
                 bos.insert(indirect_buffer.id);
                 relocs = relocs.saturating_add(2);
+                seen_first_draw = true;
             }
             _ => {
                 body_words = body_words.saturating_add(16);
@@ -4830,10 +4962,10 @@ fn estimate_fused_gmem_ib_budget(
         }
     };
     for op in body_ops {
-        account_op(op);
+        account_op(op, true);
     }
     for op in extra_ops {
-        account_op(op);
+        account_op(op, body_ops.is_empty());
     }
     for pid in fused_pass_ids {
         if let Some(used) = pass_use_resources.get(pid) {
@@ -4846,10 +4978,16 @@ fn estimate_fused_gmem_ib_budget(
     let tile_x = u64::from(desc.render_width.div_ceil(bin_w.max(1)));
     let tile_y = u64::from(desc.render_height.div_ceil(bin_h.max(1)));
     let total_tiles = tile_x.saturating_mul(tile_y);
+    let tile_reset_words = (if reset_ds { 12u64 } else { 0 })
+        + (if reset_blend { 5u64 } else { 0 })
+        + (if reset_bias { 10u64 } else { 0 })
+        + (if any_vp && !vp0_before_first_draw { 30u64 } else { 0 })
+        + (if reset_prefetch { 2u64 } else { 0 });
     let per_tile = tile_ctrl_words.saturating_add(body_words);
-    // 640 (preamble) + tiles * per_tile + 64 (epilogue) + 64 (fresh IB restore) + 6 (post barrier)
+    // 640 (preamble incl. full dynamic reset) + tiles * per_tile + (tiles-1) * tile_reset + 134 (epilogue/restore)
     let total_dwords = 640u64
         .saturating_add(total_tiles.saturating_mul(per_tile))
+        .saturating_add(total_tiles.saturating_sub(1).saturating_mul(tile_reset_words))
         .saturating_add(134u64);
     (body_words, total_dwords, bos.len(), relocs)
 }
@@ -5051,7 +5189,8 @@ fn fuse_legal_intra_cb_gmem_passes(
                 clamp: 0.0,
                 depth_clip_clamp: false,
                 flags: native_metal_schema::depth_bias_flags::APPLY_CLIP_MODE
-                    | native_metal_schema::depth_bias_flags::HAS_CULL_STATE,
+                    | native_metal_schema::depth_bias_flags::HAS_CULL_STATE
+                    | native_metal_schema::depth_bias_flags::FRONT_CW,
             });
             merged_body.push(PlannedOp::SetViewportScissor {
                 viewport: ViewportRect {

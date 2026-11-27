@@ -1490,15 +1490,9 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const auto gmem_init_z_mode = gmem_s8_only ? A6XX_LATE_Z : A6XX_EARLY_Z;
     const auto rb_z_plane = A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = gmem_init_z_mode);
     const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = gmem_init_z_mode);
-    // Reset depth/stencil enable registers to Metal default (disabled) at pass begin so an S8-only
-    // or color-only pass using default MTLDepthStencilState never inherits prior depth writes!
-    st = writer.emit_reg32(A6XX_RB_DEPTH_CNTL(.dword = 0u));
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(GRAS_SU_DEPTH_CNTL(A7XX, .dword = 0u));
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_RB_STENCIL_CNTL(.dword = 0u));
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(GRAS_SU_STENCIL_CNTL(A7XX, .dword = 0u));
+    // Reset complete Metal default dynamic render-encoder state once at pass begin (covers Tile 0
+    // against any prior pass in the IB; subsequent tiles k >= 1 reset only categories mutated by the pass).
+    st = emit_metal_default_dynamic_state(writer, rp.render_width, rp.render_height, NM_DYN_RESET_ALL);
     if (st != NM_EMIT_OK) return st;
     const auto rb_dither = A6XX_RB_DITHER_CNTL(.dword = 0u);
     const auto sp_dither = SP_DITHER_CNTL(A7XX, .dword = 0u);
@@ -1789,7 +1783,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   const NmRenderPassBeginPayload &rp,
                                   const NmA740GmemTilePlan &plan,
                                   uint32_t tx,
-                                  uint32_t ty) {
+                                  uint32_t ty,
+                                  uint32_t dynamic_reset_mask) {
     // 1. RM6_BIN_RENDER_START | USES_GMEM (tu6_emit_tile_select:1601).
     const uint32_t m_start = pack_marker(RM6_BIN_RENDER_START, true);
     NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_start, 1);
@@ -1942,6 +1937,14 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     if (emitted_resolve) {
         st = emit_event_write7(writer, CCU_END_RESOLVE_GROUP);
         if (st != NM_EMIT_OK) return st;
+    }
+
+    // Reset mutated Metal default dynamic render-encoder state before replaying body_batch on
+    // GMEM tiles k >= 1 so late-pass stencil/depth/blend-color/depth-bias/cull/winding/viewport/
+    // scissor/prefetch state NEVER leaks into Draw #1 of subsequent tiles (fixes Bug 2 horizontal
+    // translucency split on multi-tile GMEM windows such as System Settings).
+    if (dynamic_reset_mask != 0u) {
+        return emit_metal_default_dynamic_state(writer, rp.render_width, rp.render_height, dynamic_reset_mask);
     }
     return NM_EMIT_OK;
 }

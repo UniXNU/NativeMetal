@@ -1128,16 +1128,6 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     const auto init_z_mode = ds_is_s8_only ? A6XX_LATE_Z : A6XX_EARLY_Z;
     const auto rb_z_plane = A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = init_z_mode);
     const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = init_z_mode);
-    // Reset depth/stencil enable registers to Metal default (disabled) at pass begin so an S8-only
-    // or color-only pass using default MTLDepthStencilState never inherits prior depth writes!
-    st = writer.emit_reg32(A6XX_RB_DEPTH_CNTL(.dword = 0u));
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(GRAS_SU_DEPTH_CNTL(A7XX, .dword = 0u));
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_RB_STENCIL_CNTL(.dword = 0u));
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(GRAS_SU_STENCIL_CNTL(A7XX, .dword = 0u));
-    if (st != NM_EMIT_OK) return st;
     // Explicitly reset bin/window/resolve/clear-mode state to SYSMEM so a Sysmem pass
     // following a Layer 2 GMEM pass never inherits stale tile BINW/BINH or window offsets.
     const auto clear_tgt = RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_SYSMEM);
@@ -1391,7 +1381,13 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     const auto lrz_mrt0 = GRAS_LRZ_MRT_BUFFER_INFO_0(A7XX, .color_format = mrt0_hw_fmt);
     bunch.push_back({lrz_mrt0.reg, static_cast<uint32_t>(lrz_mrt0.value)});
 
-    return writer.emit_context_reg_bunch(bunch);
+    st = writer.emit_context_reg_bunch(bunch);
+    if (st != NM_EMIT_OK) return st;
+
+    // Reset full Metal default dynamic render-encoder state at every Sysmem pass begin
+    // so zero depth/stencil/blend-color/depth-bias/cull/winding/clip/viewport/prefetch/restart
+    // state can ever leak from a preceding pass in the same command buffer.
+    return emit_metal_default_dynamic_state(writer, pl.render_width, pl.render_height);
 }
 
 NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {
@@ -2719,6 +2715,7 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
         .z_test_enable = ztest,
         .z_write_enable = zwrite,
         .zfunc = map_compare_func(pl.depth_compare_func),
+        .z_clamp_enable = true,
         .z_read_enable = ztest,
     );
     const auto gras_dc = GRAS_SU_DEPTH_CNTL(A7XX, .z_test_enable = ztest);
@@ -2847,6 +2844,57 @@ NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b,
         std::bit_cast<uint32_t>(a),
     };
     return writer.emit_pkt4(r_reg.reg, rgba, 4);
+}
+
+// Restore Metal default dynamic render-encoder state for the requested categories (`reset_mask`).
+// Called with NM_DYN_RESET_ALL at Sysmem pass begin, GMEM pass preamble, and fused GMEM pass seams,
+// and with the exact per-pass dirty mask before replaying body_batch on GMEM tiles k >= 1 so
+// late-pass stencil/depth/blend-color/depth-bias/cull/winding/viewport/scissor/prefetch state
+// NEVER leaks into Draw #1 of subsequent tiles while adding 0 dwords/tile for untouched categories.
+NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_w, uint32_t render_h,
+                                              uint32_t reset_mask) {
+    NmEmitStatus st = NM_EMIT_OK;
+    if ((reset_mask & NM_DYN_RESET_DEPTH_STENCIL) != 0u) {
+        NmDepthStencilPayload def_ds{};
+        def_ds.depth_compare_func = NM_COMPARE_ALWAYS;
+        def_ds.stencil_read_write_mask = 0xFFFFFFFFu;
+        st = emit_depth_stencil_state(writer, def_ds);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if ((reset_mask & NM_DYN_RESET_BLEND_COLOR) != 0u) {
+        st = emit_blend_color_state(writer, 0.0f, 0.0f, 0.0f, 0.0f);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if ((reset_mask & NM_DYN_RESET_DEPTH_BIAS) != 0u) {
+        st = emit_depth_bias_state(
+            writer, 0.0f, 0.0f, 0.0f, 0u,
+            NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE | NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE | NM_DEPTH_BIAS_FLAG_FRONT_CW,
+            NM_CULL_NONE, true);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if ((reset_mask & NM_DYN_RESET_VIEWPORT) != 0u && render_w > 0u && render_h > 0u) {
+        NmViewportScissorPayload def_vp{};
+        def_vp.width = static_cast<float>(render_w);
+        def_vp.height = static_cast<float>(render_h);
+        def_vp.zfar = 1.0f;
+        def_vp.scissor_w = render_w;
+        def_vp.scissor_h = render_h;
+        def_vp.viewport_count = 1u;
+        st = emit_viewport_scissor_state(writer, def_vp);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if ((reset_mask & NM_DYN_RESET_FS_PREFETCH) != 0u) {
+        NmFsPrefetchPayload def_pf{};
+        st = emit_fs_prefetch_state(writer, def_pf);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if ((reset_mask & NM_DYN_RESET_PRIM_RESTART) != 0u) {
+        st = writer.emit_reg32(PC_CNTL(A7XX, .primitive_restart = false));
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(VPC_PC_CNTL(A7XX, .primitive_restart = false));
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
 }
 
 NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
@@ -3050,6 +3098,12 @@ NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t
     if (st != NM_EMIT_OK) return st;
     st = emit_vs_driver_params(writer, vs_dp_offset_vec4, vs_dp_dwords, 0u, vertex_start, base_instance);
     if (st != NM_EMIT_OK) return st;
+    // Non-indexed draws (DI_SRC_SEL_AUTO_INDEX): disable primitive restart so auto-index >= 65535
+    // never spuriously cuts primitives if a prior indexed draw left PC_CNTL.PRIMITIVE_RESTART = 1.
+    st = writer.emit_reg32(PC_CNTL(A7XX, .primitive_restart = false));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(VPC_PC_CNTL(A7XX, .primitive_restart = false));
+    if (st != NM_EMIT_OK) return st;
 
     const auto d0 = CP_DRAW_INDX_OFFSET_0(
         .prim_type = pt,
@@ -3068,7 +3122,10 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
                                           uint32_t index_type, uint32_t index_count,
                                           uint32_t instance_count, int32_t vertex_offset,
                                           uint32_t base_instance, uint64_t idx_bytes,
-                                          uint32_t vs_dp_offset_vec4, uint32_t vs_dp_dwords) {
+                                          uint32_t vs_dp_offset_vec4, uint32_t vs_dp_dwords,
+                                          bool prim_restart_enable,
+                                          bool has_custom_restart_index,
+                                          uint32_t custom_restart_index) {
     if (index_count == 0 || instance_count == 0 || idx_va == 0 || idx_bytes == 0 ||
         idx_bytes > UINT32_MAX) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -3097,6 +3154,21 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
     if (st != NM_EMIT_OK) return st;
     st = emit_vs_driver_params(writer, vs_dp_offset_vec4, vs_dp_dwords, 0u,
                                static_cast<uint32_t>(vertex_offset), base_instance);
+    if (st != NM_EMIT_OK) return st;
+
+    // Adreno 740 HW Primitive Restart (golden 04_system_apps__pid417__sub2.txt:2799-2807):
+    // Metal enables primitive restart by default for all indexed draws (0xFFFF for U16, 0xFFFFFFFF
+    // for U32) with optional SPI override via setPrimitiveRestartEnabled[:index:].
+    if (prim_restart_enable) {
+        const uint32_t restart_idx = has_custom_restart_index
+            ? (is_u32 ? custom_restart_index : (custom_restart_index & 0xFFFFu))
+            : (is_u32 ? 0xFFFFFFFFu : 0xFFFFu);
+        st = writer.emit_reg32(PC_RESTART_INDEX(A7XX, .pc_restart_index = restart_idx));
+        if (st != NM_EMIT_OK) return st;
+    }
+    st = writer.emit_reg32(PC_CNTL(A7XX, .primitive_restart = prim_restart_enable));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(VPC_PC_CNTL(A7XX, .primitive_restart = prim_restart_enable));
     if (st != NM_EMIT_OK) return st;
 
     const auto d0 = CP_DRAW_INDX_OFFSET_0(
@@ -3138,6 +3210,10 @@ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
     // Wait for ME writes so compute-generated indirect args are visible to CP PFP.
     NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(PC_CNTL(A7XX, .primitive_restart = false));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(VPC_PC_CNTL(A7XX, .primitive_restart = false));
+    if (st != NM_EMIT_OK) return st;
 
     const uint32_t w0 =
         A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(pt) |
@@ -3165,7 +3241,10 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
                                                    uint64_t idx_va, uint32_t index_type,
                                                    uint32_t max_indices, uint64_t indirect_va,
                                                    uint32_t draw_count, uint32_t stride,
-                                                   uint32_t vs_dp_dst_off) {
+                                                   uint32_t vs_dp_dst_off,
+                                                   bool prim_restart_enable,
+                                                   bool has_custom_restart_index,
+                                                   uint32_t custom_restart_index) {
     if (idx_va == 0 || max_indices == 0 || indirect_va == 0 || draw_count == 0 || stride < 20u ||
         vs_dp_dst_off >= 512u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -3184,6 +3263,17 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    if (prim_restart_enable) {
+        const uint32_t restart_idx = has_custom_restart_index
+            ? (is_u32 ? custom_restart_index : (custom_restart_index & 0xFFFFu))
+            : (is_u32 ? 0xFFFFFFFFu : 0xFFFFu);
+        st = writer.emit_reg32(PC_RESTART_INDEX(A7XX, .pc_restart_index = restart_idx));
+        if (st != NM_EMIT_OK) return st;
+    }
+    st = writer.emit_reg32(PC_CNTL(A7XX, .primitive_restart = prim_restart_enable));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(VPC_PC_CNTL(A7XX, .primitive_restart = prim_restart_enable));
     if (st != NM_EMIT_OK) return st;
 
     const uint32_t w0 =

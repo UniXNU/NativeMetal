@@ -6707,6 +6707,640 @@ void test_rg11b10_float_gmem_clear_rounding() {
     assert(((dw_carry >> 22u) & 0x3FFu) == 0x020u);
 }
 
+void test_run18_prim_restart_gmem_tile_reset_and_desc_fixes() {
+    const uint64_t as_gen = 0x546u;
+
+    const uint32_t reg_pc_restart = PC_RESTART_INDEX(A7XX, .pc_restart_index = 0u).reg;
+    const uint32_t reg_pc_cntl = PC_CNTL(A7XX, .primitive_restart = false).reg;
+    const uint32_t reg_vpc_pc_cntl = VPC_PC_CNTL(A7XX, .primitive_restart = false).reg;
+    const uint32_t reg_gras_su_cntl = GRAS_SU_CNTL(A7XX, .front_cw = true).reg;
+    const uint32_t reg_gras_cl_cntl = GRAS_CL_CNTL(A7XX, .z_clamp_enable = true).reg;
+    const uint32_t val_pc_restart_on = static_cast<uint32_t>(PC_CNTL(A7XX, .primitive_restart = true).value);
+    const uint32_t val_vpc_restart_on = static_cast<uint32_t>(VPC_PC_CNTL(A7XX, .primitive_restart = true).value);
+    const uint32_t mask_rb_z_clamp = static_cast<uint32_t>(A6XX_RB_DEPTH_CNTL(.z_clamp_enable = true).value);
+    const uint32_t mask_rb_z_test = static_cast<uint32_t>(A6XX_RB_DEPTH_CNTL(.z_test_enable = true).value);
+    const uint32_t mask_rb_z_write = static_cast<uint32_t>(A6XX_RB_DEPTH_CNTL(.z_write_enable = true).value);
+    const uint32_t mask_rb_sten_en = static_cast<uint32_t>(A6XX_RB_STENCIL_CNTL(.stencil_enable = true).value);
+    const uint32_t mask_su_front_cw = static_cast<uint32_t>(GRAS_SU_CNTL(A7XX, .front_cw = true).value);
+    const uint32_t mask_su_poly_off = static_cast<uint32_t>(GRAS_SU_CNTL(A7XX, .poly_offset = true).value);
+    const uint32_t mask_cl_znear_dis = static_cast<uint32_t>(GRAS_CL_CNTL(A7XX, .znear_clip_disable = true).value);
+    const uint32_t mask_cl_zfar_dis = static_cast<uint32_t>(GRAS_CL_CNTL(A7XX, .zfar_clip_disable = true).value);
+
+    // ------------------------------------------------------------------------
+    // 1. Primitive Restart (Bug 1a): Direct + Indirect Indexed & Non-Indexed
+    // ------------------------------------------------------------------------
+    {
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_SHADER_BINARY, 0x0000000160000000ULL, 4096, as_gen),
+            make_res(2, NM_RES_SHADER_BINARY, 0x0000000160010000ULL, 4096, as_gen),
+            make_res(3, NM_RES_TEXTURE_2D, 0x0000000160100000ULL, 128ULL * 128ULL * 4ULL, as_gen,
+                     NM_FMT_BGRA8_UNORM, 128, 128, 512, NM_LAYOUT_LINEAR),
+            make_res(4, NM_RES_BUFFER, 0x0000000160200000ULL, 4096, as_gen), // index buffer
+            make_res(5, NM_RES_BUFFER, 0x0000000160210000ULL, 4096, as_gen), // indirect args buffer
+        };
+
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.color_count = 1;
+        rp.sample_count = 1;
+        rp.render_width = 128;
+        rp.render_height = 128;
+        rp.colors[0].va = ress[2].gpu_addr.va;
+        rp.colors[0].size_bytes = ress[2].gpu_addr.size_bytes;
+        rp.colors[0].width = 128;
+        rp.colors[0].height = 128;
+        rp.colors[0].stride_bytes = 512;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+        NmRenderPipelinePayload pso{};
+        pso.vs_va = ress[0].gpu_addr.va;
+        pso.fs_va = ress[1].gpu_addr.va;
+        pso.vs_constlen_vec4s = 4;
+        pso.fs_constlen_vec4s = 4;
+        pso.vs_instrlen = 2;
+        pso.fs_instrlen = 2;
+        pso.vs_full_regs = 2;
+        pso.fs_full_regs = 2;
+        pso.vpc_stride = 4;
+        pso.pos_loc = 0;
+        pso.psize_loc = 255;
+        pso.vs_out_count = 1;
+        pso.ps_ij_persp_pixel_regid = 0xFC;
+        pso.sample_count = 1;
+        pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+        pso.color_write_mask = 0xFu;
+        pso.front_facing_cw = 1;
+
+        std::vector<uint8_t> pl;
+        auto push_b = [&](const void *p, size_t n) -> uint32_t {
+            while (pl.size() % 8 != 0) pl.push_back(0);
+            uint32_t o = static_cast<uint32_t>(pl.size());
+            pl.resize(o + n);
+            std::memcpy(pl.data() + o, p, n);
+            return o;
+        };
+        const uint32_t rp_off = push_b(&rp, sizeof(rp));
+        const uint32_t pso_off = push_b(&pso, sizeof(pso));
+        const uint32_t pr_disable[2] = {nm::pm4::NM_PRIM_RESTART_FLAG_DISABLE, 0u};
+        const uint32_t pr_custom_u16[2] = {nm::pm4::NM_PRIM_RESTART_FLAG_CUSTOM_INDEX, 0x1234u};
+        const uint32_t pr_custom_u32[2] = {nm::pm4::NM_PRIM_RESTART_FLAG_CUSTOM_INDEX, 0xCAFEBABEu};
+        const uint32_t pr_dis_off = push_b(pr_disable, sizeof(pr_disable));
+        const uint32_t pr_c16_off = push_b(pr_custom_u16, sizeof(pr_custom_u16));
+        const uint32_t pr_c32_off = push_b(pr_custom_u32, sizeof(pr_custom_u32));
+
+        std::vector<NmCommandRecord> cmds;
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BEGIN_PASS;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 2;
+            c.resource_count = 1;
+            c.payload_offset = rp_off;
+            c.payload_bytes = sizeof(rp);
+            c.inline_args[0] = 1;
+            c.inline_args[1] = 1;
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 0;
+            c.resource_count = 2;
+            c.payload_offset = pso_off;
+            c.payload_bytes = sizeof(pso);
+            cmds.push_back(c);
+        }
+        auto add_draw_idx = [&](uint32_t index_type, uint32_t pl_off, uint32_t pl_sz) {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DRAW_INDEXED_PRIMITIVES;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 3;
+            c.resource_count = 1;
+            c.payload_offset = pl_off;
+            c.payload_bytes = pl_sz;
+            c.inline_args[0] = ress[3].gpu_addr.va;
+            c.inline_args[1] = (static_cast<uint64_t>(NM_PRIM_TRIANGLE_STRIP) & 0xFFFFFFFFULL) |
+                               (static_cast<uint64_t>(index_type) << 32);
+            c.inline_args[2] = (16ULL) | (1ULL << 32);
+            c.inline_args[3] = 0ULL;
+            c.inline_args[4] = 256ULL;
+            cmds.push_back(c);
+        };
+        auto add_draw_nonidx = [&]() {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DRAW_PRIMITIVES;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            c.inline_args[1] = 0ULL | (3ULL << 32);
+            c.inline_args[2] = 1ULL | (0ULL << 32);
+            cmds.push_back(c);
+        };
+        auto add_draw_idx_ind = [&](uint32_t index_type, uint32_t pl_off, uint32_t pl_sz) {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 3;
+            c.resource_count = 2;
+            c.payload_offset = pl_off;
+            c.payload_bytes = pl_sz;
+            c.inline_args[0] = ress[3].gpu_addr.va;
+            c.inline_args[1] = ress[4].gpu_addr.va;
+            c.inline_args[2] = (static_cast<uint64_t>(NM_PRIM_TRIANGLE_STRIP) & 0xFFFFFFFFULL) |
+                               (static_cast<uint64_t>(index_type) << 32);
+            c.inline_args[3] = 64ULL | (1ULL << 32); // max_indices=64, draw_count=1
+            c.inline_args[4] = 20ULL;                // stride=20
+            cmds.push_back(c);
+        };
+        auto add_draw_ind = [&]() {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DRAW_PRIMITIVES_INDIRECT;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 4;
+            c.resource_count = 1;
+            c.inline_args[0] = ress[4].gpu_addr.va;
+            c.inline_args[1] = static_cast<uint64_t>(NM_PRIM_TRIANGLE_LIST) | (1ULL << 32);
+            c.inline_args[2] = 16ULL;
+            cmds.push_back(c);
+        };
+
+        // 8 draws covering default U16/U32, SPI disable, SPI custom, non-indexed, indirect indexed/non-indexed.
+        add_draw_idx(NM_INDEX_TYPE_UINT16, 0, 0);               // Draw 0: restart=1, idx=0xFFFF
+        add_draw_idx(NM_INDEX_TYPE_UINT32, 0, 0);               // Draw 1: restart=1, idx=0xFFFFFFFF
+        add_draw_idx(NM_INDEX_TYPE_UINT16, pr_dis_off, 8);      // Draw 2: restart=0
+        add_draw_idx(NM_INDEX_TYPE_UINT16, pr_c16_off, 8);      // Draw 3: restart=1, idx=0x1234
+        add_draw_nonidx();                                      // Draw 4: restart=0
+        add_draw_idx_ind(NM_INDEX_TYPE_UINT16, 0, 0);           // Draw 5: restart=1, idx=0xFFFF
+        add_draw_idx_ind(NM_INDEX_TYPE_UINT32, pr_c32_off, 8);  // Draw 6: restart=1, idx=0xCAFEBABE
+        add_draw_ind();                                         // Draw 7: restart=0
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_END_PASS;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.pass_id = 1;
+            c.inline_args[0] = 1;
+            cmds.push_back(c);
+        }
+
+        auto batch = build_batch(as_gen, cmds, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        NmPm4EmitConfig cfg{16384, 256, 1024, 128};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+        assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+
+        struct DrawSnap { uint32_t pc_cntl; uint32_t vpc_pc_cntl; uint32_t restart_idx; };
+        std::vector<DrawSnap> snaps;
+        uint32_t cur_pc = 0xDEADBEEFu, cur_vpc = 0xDEADBEEFu, cur_ridx = 0xDEADBEEFu;
+        for (uint32_t i = 0; i < res.word_count;) {
+            const uint32_t hdr = res.words[i];
+            const uint32_t type = hdr >> 28u;
+            const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+            if (type == 4u) {
+                const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const uint32_t r = reg + k;
+                    const uint32_t v = res.words[i + 1u + k];
+                    if (r == reg_pc_cntl) cur_pc = v;
+                    else if (r == reg_vpc_pc_cntl) cur_vpc = v;
+                    else if (r == reg_pc_restart) cur_ridx = v;
+                }
+            } else if (type == 7u) {
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                if (op == CP_DRAW_INDX_OFFSET || op == CP_DRAW_INDIRECT_MULTI) {
+                    snaps.push_back({cur_pc, cur_vpc, cur_ridx});
+                }
+            }
+            i += 1u + cnt;
+        }
+        nm_pm4_a740_result_free(&res);
+
+        assert(snaps.size() == 8u);
+        assert(snaps[0].pc_cntl == val_pc_restart_on && snaps[0].vpc_pc_cntl == val_vpc_restart_on && snaps[0].restart_idx == 0xFFFFu);
+        assert(snaps[1].pc_cntl == val_pc_restart_on && snaps[1].vpc_pc_cntl == val_vpc_restart_on && snaps[1].restart_idx == 0xFFFFFFFFu);
+        assert(snaps[2].pc_cntl == 0u && snaps[2].vpc_pc_cntl == 0u);
+        assert(snaps[3].pc_cntl == val_pc_restart_on && snaps[3].vpc_pc_cntl == val_vpc_restart_on && snaps[3].restart_idx == 0x1234u);
+        assert(snaps[4].pc_cntl == 0u && snaps[4].vpc_pc_cntl == 0u);
+        assert(snaps[5].pc_cntl == val_pc_restart_on && snaps[5].vpc_pc_cntl == val_vpc_restart_on && snaps[5].restart_idx == 0xFFFFu);
+        assert(snaps[6].pc_cntl == val_pc_restart_on && snaps[6].vpc_pc_cntl == val_vpc_restart_on && snaps[6].restart_idx == 0xCAFEBABEu);
+        assert(snaps[7].pc_cntl == 0u && snaps[7].vpc_pc_cntl == 0u);
+
+        // Negative: malformed 4-byte payload on DRAW_INDEXED_PRIMITIVES must be rejected.
+        auto bad_cmds = cmds;
+        bad_cmds[2].payload_offset = pr_dis_off;
+        bad_cmds[2].payload_bytes = 4u;
+        auto bad_batch = build_batch(as_gen, bad_cmds, ress, {}, {}, pl);
+        NmPm4SegmentedResult bad_res{};
+        assert(nm_pm4_a740_emit_batch(bad_batch.data(), bad_batch.size(), as_gen, &cfg, &bad_res) != NM_EMIT_OK);
+        nm_pm4_a740_result_free(&bad_res);
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Multi-tile GMEM Dynamic State Reset (Bug 2) + Z_CLAMP_ENABLE + Seam FRONT_CW
+    // ------------------------------------------------------------------------
+    {
+        const uint32_t W = 1536u, H = 1536u;
+        NmA740Tiled63Layout ds_tiled{};
+        assert(nm_a740_compute_tiled63_layout(W, H, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1, 1, &ds_tiled) == NM_EMIT_OK);
+
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(10, NM_RES_SHADER_BINARY, 0x0000000170000000ULL, 4096, as_gen),
+            make_res(11, NM_RES_SHADER_BINARY, 0x0000000170010000ULL, 4096, as_gen),
+            make_res(12, NM_RES_TEXTURE_2D, 0x0000000170100000ULL, static_cast<uint64_t>(W) * H * 4ULL, as_gen,
+                     NM_FMT_BGRA8_UNORM, W, H, W * 4u, NM_LAYOUT_LINEAR),
+            make_res(13, NM_RES_TEXTURE_2D, 0x0000000172000000ULL, ds_tiled.total_bo_bytes, as_gen,
+                     NM_FMT_DEPTH32_FLOAT_STENCIL8, W, H, ds_tiled.pixel_pitch, NM_LAYOUT_TILED_6_3),
+            make_res(14, NM_RES_BUFFER, 0x0000000173000000ULL, 4096, as_gen),
+        };
+
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.color_count = 1;
+        rp.has_depth_stencil = 1;
+        rp.sample_count = 1;
+        rp.render_width = W;
+        rp.render_height = H;
+        rp.colors[0].va = ress[2].gpu_addr.va;
+        rp.colors[0].size_bytes = ress[2].gpu_addr.size_bytes;
+        rp.colors[0].width = W;
+        rp.colors[0].height = H;
+        rp.colors[0].stride_bytes = W * 4u;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.va = ress[3].gpu_addr.va;
+        rp.depth_stencil.size_bytes = ds_tiled.total_bo_bytes;
+        rp.depth_stencil.width = W;
+        rp.depth_stencil.height = H;
+        rp.depth_stencil.stride_bytes = ds_tiled.pixel_pitch;
+        rp.depth_stencil.array_pitch_bytes = ds_tiled.layer_size;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp.depth_stencil.clear_value[0] = 0x3F800000u;
+        rp.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
+            (NM_LOAD_ACTION_CLEAR << NM_ATT_FLAG_STENCIL_LOAD_SHIFT) |
+            (NM_STORE_ACTION_DONT_CARE << NM_ATT_FLAG_STENCIL_STORE_SHIFT);
+
+        NmA740GmemTilePlan plan{};
+        assert(nm_a740_plan_gmem_tiles(&rp, &plan) == NM_EMIT_OK);
+        assert(plan.total_tiles >= 4u && plan.tile_count_y >= 2u);
+
+        NmRenderPipelinePayload pso{};
+        pso.vs_va = ress[0].gpu_addr.va;
+        pso.fs_va = ress[1].gpu_addr.va;
+        pso.vs_constlen_vec4s = 4;
+        pso.fs_constlen_vec4s = 4;
+        pso.vs_instrlen = 2;
+        pso.fs_instrlen = 2;
+        pso.vs_full_regs = 2;
+        pso.fs_full_regs = 2;
+        pso.vpc_stride = 4;
+        pso.pos_loc = 0;
+        pso.psize_loc = 255;
+        pso.vs_out_count = 1;
+        pso.ps_ij_persp_pixel_regid = 0xFC;
+        pso.sample_count = 1;
+        pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+        pso.color_write_mask = 0xFu;
+        pso.front_facing_cw = 1;
+
+        NmDepthStencilPayload ds_sten{};
+        ds_sten.depth_test_enable = 1;
+        ds_sten.depth_write_enable = 1;
+        ds_sten.depth_compare_func = NM_COMPARE_LESS;
+        ds_sten.stencil_enable = 1;
+        ds_sten.stencil_front_word = (1u << 16) | NM_COMPARE_NOT_EQUAL;
+        ds_sten.stencil_back_word = 0u;
+        ds_sten.stencil_read_write_mask = 0xFFFFFFFFu;
+        ds_sten.stencil_ref = 0x0101u;
+
+        std::vector<uint8_t> pl;
+        auto push_b = [&](const void *p, size_t n) -> uint32_t {
+            while (pl.size() % 8 != 0) pl.push_back(0);
+            uint32_t o = static_cast<uint32_t>(pl.size());
+            pl.resize(o + n);
+            std::memcpy(pl.data() + o, p, n);
+            return o;
+        };
+        const uint32_t rp_off = push_b(&rp, sizeof(rp));
+        const uint32_t pso_off = push_b(&pso, sizeof(pso));
+        const uint32_t ds_off = push_b(&ds_sten, sizeof(ds_sten));
+
+        std::vector<NmCommandRecord> cmds;
+        // Pass 1: Draw #1 relies on Metal defaults; Draw #2 mutates stencil/depth/blend-color/depth-bias/winding/prim-restart.
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BEGIN_PASS;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 2;
+            c.resource_count = 2;
+            c.payload_offset = rp_off;
+            c.payload_bytes = sizeof(rp);
+            c.inline_args[0] = 1;
+            c.inline_args[1] = 1;
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 0;
+            c.resource_count = 2;
+            c.payload_offset = pso_off;
+            c.payload_bytes = sizeof(pso);
+            cmds.push_back(c);
+        }
+        {
+            // Draw #1 (background fill with Metal default dynamic state)
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DRAW_PRIMITIVES;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            c.inline_args[1] = 0ULL | (3ULL << 32);
+            c.inline_args[2] = 1ULL | (0ULL << 32);
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_SET_DEPTH_STENCIL_STATE;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.payload_offset = ds_off;
+            c.payload_bytes = sizeof(ds_sten);
+            cmds.push_back(c);
+        }
+        {
+            auto fbits = [](float f) -> uint32_t { uint32_t u = 0; std::memcpy(&u, &f, 4); return u; };
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_SET_BLEND_COLOR;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.inline_args[0] = static_cast<uint64_t>(fbits(0.25f)) | (static_cast<uint64_t>(fbits(0.5f)) << 32);
+            c.inline_args[1] = static_cast<uint64_t>(fbits(0.75f)) | (static_cast<uint64_t>(fbits(1.0f)) << 32);
+            cmds.push_back(c);
+        }
+        {
+            auto fbits = [](float f) -> uint32_t { uint32_t u = 0; std::memcpy(&u, &f, 4); return u; };
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_SET_DEPTH_BIAS;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.inline_args[0] = static_cast<uint64_t>(fbits(1.0f)) | (static_cast<uint64_t>(fbits(2.0f)) << 32);
+            c.inline_args[1] = static_cast<uint64_t>(fbits(0.0f)) | (1ULL << 32); // depth_clip_clamp=1
+            // Explicitly sets POLY_OFFSET_EN, APPLY_CLIP_MODE, HAS_CULL_STATE with FRONT_CW=0!
+            c.inline_args[2] = NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN |
+                               NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE |
+                               NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE;
+            cmds.push_back(c);
+        }
+        {
+            // Draw #2 (late-pass stencil-masked indexed draw)
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DRAW_INDEXED_PRIMITIVES;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 4;
+            c.resource_count = 1;
+            c.inline_args[0] = ress[4].gpu_addr.va;
+            c.inline_args[1] = static_cast<uint64_t>(NM_PRIM_TRIANGLE_STRIP) |
+                               (static_cast<uint64_t>(NM_INDEX_TYPE_UINT16) << 32);
+            c.inline_args[2] = 16ULL | (1ULL << 32);
+            c.inline_args[3] = 0ULL;
+            c.inline_args[4] = 256ULL;
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_END_PASS;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.pass_id = 1;
+            c.inline_args[0] = 1;
+            cmds.push_back(c);
+        }
+
+        // Also append a fusible Pass 2 (LOAD color, DONT_CARE depth/stencil) to verify fused seam reset!
+        NmRenderPassBeginPayload rp2 = rp;
+        rp2.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        rp2.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
+        rp2.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
+            (NM_LOAD_ACTION_DONT_CARE << NM_ATT_FLAG_STENCIL_LOAD_SHIFT) |
+            (NM_STORE_ACTION_DONT_CARE << NM_ATT_FLAG_STENCIL_STORE_SHIFT);
+        const uint32_t rp2_off = push_b(&rp2, sizeof(rp2));
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BEGIN_PASS;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 2;
+            c.resource_start = 2;
+            c.resource_count = 2;
+            c.payload_offset = rp2_off;
+            c.payload_bytes = sizeof(rp2);
+            c.inline_args[0] = 2;
+            c.inline_args[1] = 1;
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 2;
+            c.resource_start = 0;
+            c.resource_count = 2;
+            c.payload_offset = pso_off;
+            c.payload_bytes = sizeof(pso);
+            cmds.push_back(c);
+        }
+        {
+            // Draw #3 in fused Pass 2 without calling SetDepthStencilState/SetBlendColor/SetDepthBias -> verifies seam reset!
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DRAW_PRIMITIVES;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 2;
+            c.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            c.inline_args[1] = 0ULL | (3ULL << 32);
+            c.inline_args[2] = 1ULL | (0ULL << 32);
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_END_PASS;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.pass_id = 2;
+            c.inline_args[0] = 2;
+            cmds.push_back(c);
+        }
+
+        auto batch = build_batch(as_gen, cmds, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        NmPm4EmitConfig cfg{16384, 256, 1024, 128};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+        assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+
+        struct TileDrawState {
+            uint32_t rb_depth_cntl;
+            uint32_t rb_stencil_cntl;
+            uint32_t rb_blend_r;
+            uint32_t gras_su_cntl;
+            uint32_t gras_cl_cntl;
+            uint32_t pc_cntl;
+            uint32_t vpc_pc_cntl;
+            uint32_t first_gras_su_since_prev_draw;
+        };
+        std::vector<TileDrawState> draws;
+        uint32_t s_dc = 0, s_sc = 0, s_br = 0xDEADBEEFu, s_su = 0, s_cl = 0, s_pc = 0, s_vpc = 0;
+        bool saw_su_since_draw = false;
+        uint32_t first_su_since_draw = 0u;
+        for (uint32_t i = 0; i < res.word_count;) {
+            const uint32_t hdr = res.words[i];
+            const uint32_t type = hdr >> 28u;
+            const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+            if (type == 4u) {
+                const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const uint32_t r = reg + k;
+                    const uint32_t v = res.words[i + 1u + k];
+                    if (r == REG_A6XX_RB_DEPTH_CNTL) s_dc = v;
+                    else if (r == REG_A6XX_RB_STENCIL_CNTL) s_sc = v;
+                    else if (r == REG_A6XX_RB_BLEND_CONSTANT_RED_FP32) s_br = v;
+                    else if (r == reg_gras_su_cntl) {
+                        s_su = v;
+                        if (!saw_su_since_draw) {
+                            saw_su_since_draw = true;
+                            first_su_since_draw = v;
+                        }
+                    } else if (r == reg_gras_cl_cntl) s_cl = v;
+                    else if (r == reg_pc_cntl) s_pc = v;
+                    else if (r == reg_vpc_pc_cntl) s_vpc = v;
+                }
+            } else if (type == 7u) {
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                if (op == CP_DRAW_INDX_OFFSET) {
+                    draws.push_back({s_dc, s_sc, s_br, s_su, s_cl, s_pc, s_vpc, first_su_since_draw});
+                    saw_su_since_draw = false;
+                    first_su_since_draw = 0u;
+                }
+            }
+            i += 1u + cnt;
+        }
+        nm_pm4_a740_result_free(&res);
+
+        // Pass 1 + Pass 2 fused into 1 GMEM pass => 3 draws per tile across all `plan.total_tiles` tiles!
+        assert(draws.size() == static_cast<size_t>(plan.total_tiles) * 3u);
+        for (uint32_t t = 0; t < plan.total_tiles; ++t) {
+            const auto &d1 = draws[t * 3u + 0u]; // Pass 1 Draw #1 (fresh tile begin!)
+            const auto &d2 = draws[t * 3u + 1u]; // Pass 1 Draw #2 (stencil/depth/bias/indexed)
+            const auto &d3 = draws[t * 3u + 2u]; // Pass 2 Draw #3 (fresh fused pass seam!)
+
+            // Tile k Draw #1: zero leaked stencil/depth/blend-color/bias/clip/restart!
+            assert((d1.rb_stencil_cntl & mask_rb_sten_en) == 0u);
+            assert((d1.rb_depth_cntl & (mask_rb_z_test | mask_rb_z_write)) == 0u);
+            assert((d1.rb_depth_cntl & mask_rb_z_clamp) == mask_rb_z_clamp);
+            assert(d1.rb_blend_r == 0u);
+            assert((d1.gras_su_cntl & mask_su_front_cw) == mask_su_front_cw);
+            assert((d1.gras_su_cntl & mask_su_poly_off) == 0u);
+            assert((d1.gras_cl_cntl & (mask_cl_znear_dis | mask_cl_zfar_dis)) == 0u);
+            assert(d1.pc_cntl == 0u && d1.vpc_pc_cntl == 0u);
+            // First GRAS_SU_CNTL write at tile begin (before Pass 1 PSO bind) must already have FRONT_CW=1!
+            assert((d1.first_gras_su_since_prev_draw & mask_su_front_cw) == mask_su_front_cw);
+            assert((d1.first_gras_su_since_prev_draw & mask_su_poly_off) == 0u);
+
+            // Tile k Draw #2: depth/stencil active WITH Z_CLAMP_ENABLE=1 + PRIMITIVE_RESTART=1!
+            assert((d2.rb_stencil_cntl & mask_rb_sten_en) == mask_rb_sten_en);
+            assert((d2.rb_depth_cntl & (mask_rb_z_test | mask_rb_z_write | mask_rb_z_clamp)) ==
+                   (mask_rb_z_test | mask_rb_z_write | mask_rb_z_clamp));
+            assert(d2.rb_blend_r != 0u);
+            assert((d2.gras_su_cntl & mask_su_front_cw) == 0u);
+            assert((d2.gras_su_cntl & mask_su_poly_off) == mask_su_poly_off);
+            assert(d2.pc_cntl == val_pc_restart_on && d2.vpc_pc_cntl == val_vpc_restart_on);
+
+            // Tile k Draw #3 (fused seam): seam reset emitted FRONT_CW=1 BEFORE Pass 2 PSO bind,
+            // plus stencil/depth/blend/bias/restart are all back to Metal defaults!
+            assert((d3.first_gras_su_since_prev_draw & mask_su_front_cw) == mask_su_front_cw);
+            assert((d3.first_gras_su_since_prev_draw & mask_su_poly_off) == 0u);
+            assert((d3.rb_stencil_cntl & mask_rb_sten_en) == 0u);
+            assert((d3.rb_depth_cntl & (mask_rb_z_test | mask_rb_z_write)) == 0u);
+            assert((d3.rb_depth_cntl & mask_rb_z_clamp) == mask_rb_z_clamp);
+            assert(d3.rb_blend_r == 0u);
+            assert((d3.gras_su_cntl & mask_su_front_cw) == mask_su_front_cw);
+            assert((d3.gras_su_cntl & mask_su_poly_off) == 0u);
+            assert((d3.gras_cl_cntl & (mask_cl_znear_dis | mask_cl_zfar_dis)) == 0u);
+            assert(d3.pc_cntl == 0u && d3.vpc_pc_cntl == 0u);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. TPL1 Missing-Channel Swizzles & 4B-Aligned Small SSBO Tail Rounding
+    // ------------------------------------------------------------------------
+    {
+        auto check_swiz = [](uint16_t fmt, uint8_t tex_type, const uint8_t *swiz_in,
+                             uint32_t sx, uint32_t sy, uint32_t sz, uint32_t sw) {
+            NmA740TextureDescParams p{};
+            p.gpu_va = 0x0000000180000000ULL;
+            p.width = 64;
+            p.height = (tex_type == NM_A740_TEX_BUFFER) ? 1 : 64;
+            p.depth_or_layers = 1;
+            p.stride_bytes = 256;
+            p.array_pitch_bytes = 256u * 64u;
+            p.mip_levels = 1;
+            p.sample_count = 1;
+            p.pixel_format = fmt;
+            p.layout = NM_LAYOUT_LINEAR;
+            p.tex_type = tex_type;
+            uint32_t dw[16]{};
+            assert(nm_a740_pack_texture_descriptor_ex(&p, swiz_in, 0.0f, dw) == NM_EMIT_OK);
+            assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWIZ_X__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_X__SHIFT) == sx);
+            assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWIZ_Y__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_Y__SHIFT) == sy);
+            assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWIZ_Z__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_Z__SHIFT) == sz);
+            assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWIZ_W__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_W__SHIFT) == sw);
+        };
+        check_swiz(NM_FMT_R8_UNORM, NM_A740_TEX_2D, nullptr, A6XX_TEX_X, A6XX_TEX_Y, A6XX_TEX_Z, A6XX_TEX_ONE);
+        check_swiz(NM_FMT_R16_FLOAT, NM_A740_TEX_2D, nullptr, A6XX_TEX_X, A6XX_TEX_Y, A6XX_TEX_Z, A6XX_TEX_ONE);
+        check_swiz(NM_FMT_R32_FLOAT, NM_A740_TEX_2D, nullptr, A6XX_TEX_X, A6XX_TEX_Y, A6XX_TEX_Z, A6XX_TEX_ONE);
+        check_swiz(NM_FMT_RG8_UNORM, NM_A740_TEX_2D, nullptr, A6XX_TEX_X, A6XX_TEX_Y, A6XX_TEX_Z, A6XX_TEX_ONE);
+        check_swiz(NM_FMT_RG16_FLOAT, NM_A740_TEX_2D, nullptr, A6XX_TEX_X, A6XX_TEX_Y, A6XX_TEX_Z, A6XX_TEX_ONE);
+        check_swiz(NM_FMT_RG11B10_FLOAT, NM_A740_TEX_2D, nullptr, A6XX_TEX_X, A6XX_TEX_Y, A6XX_TEX_Z, A6XX_TEX_ONE);
+        check_swiz(NM_FMT_A8_UNORM, NM_A740_TEX_2D, nullptr, A6XX_TEX_X, A6XX_TEX_Y, A6XX_TEX_Z, A6XX_TEX_W);
+        check_swiz(NM_FMT_BGRA8_UNORM, NM_A740_TEX_2D, nullptr, A6XX_TEX_X, A6XX_TEX_Y, A6XX_TEX_Z, A6XX_TEX_W);
+        check_swiz(NM_FMT_R8_UNORM, NM_A740_TEX_BUFFER, nullptr, A6XX_TEX_X, A6XX_TEX_Y, A6XX_TEX_Z, A6XX_TEX_ONE);
+        // Custom view swizzle on R8_UNORM: (R, R, R, G) -> (X, X, X, Y); (R, R, R, A) -> (X, X, X, ONE).
+        const uint8_t sw_rrrg[4] = {NM_A740_SWIZ_RED, NM_A740_SWIZ_RED, NM_A740_SWIZ_RED, NM_A740_SWIZ_GREEN};
+        const uint8_t sw_rrra[4] = {NM_A740_SWIZ_RED, NM_A740_SWIZ_RED, NM_A740_SWIZ_RED, NM_A740_SWIZ_ALPHA};
+        check_swiz(NM_FMT_R8_UNORM, NM_A740_TEX_2D, sw_rrrg, A6XX_TEX_X, A6XX_TEX_X, A6XX_TEX_X, A6XX_TEX_Y);
+        check_swiz(NM_FMT_R8_UNORM, NM_A740_TEX_2D, sw_rrra, A6XX_TEX_X, A6XX_TEX_X, A6XX_TEX_X, A6XX_TEX_ONE);
+
+        // 4B-aligned SSBO descriptors round 16-bit elements up to even count for 32-bit atomic RMW tails.
+        uint32_t bdesc[16]{};
+        for (uint64_t sz : {1ULL, 2ULL, 3ULL, 4ULL}) {
+            assert(nm_a740_pack_buffer_descriptor(0x0000000180000000ULL, sz, bdesc) == NM_EMIT_OK);
+            assert((bdesc[1] & 0x7FFFu) == 2u);
+        }
+        for (uint64_t sz : {5ULL, 6ULL, 7ULL, 8ULL}) {
+            assert(nm_a740_pack_buffer_descriptor(0x0000000180000000ULL, sz, bdesc) == NM_EMIT_OK);
+            assert((bdesc[1] & 0x7FFFu) == 4u);
+        }
+        // Page-boundary 4B-aligned tail (0xFFC + 1 byte -> rounds to 4 bytes ending exactly at 0x1000).
+        assert(nm_a740_pack_buffer_descriptor(0x0000000180000FFCULL, 1ULL, bdesc) == NM_EMIT_OK);
+        assert((bdesc[1] & 0x7FFFu) == 2u);
+        // 2B-aligned (non-4B-aligned) VA keeps exact 16-bit element count without rounding past tail.
+        assert(nm_a740_pack_buffer_descriptor(0x0000000180000002ULL, 2ULL, bdesc) == NM_EMIT_OK);
+        assert((bdesc[1] & 0x7FFFu) == 1u);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6745,6 +7379,7 @@ int main(int argc, char **argv) {
     test_stage_b_run8_stencil8_d32s8_and_backface_stencil();
     test_inprocess_emit_parity_and_validation();
     test_rg11b10_float_gmem_clear_rounding();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
+    test_run18_prim_restart_gmem_tile_reset_and_desc_fixes();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

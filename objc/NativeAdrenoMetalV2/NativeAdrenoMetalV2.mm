@@ -4659,6 +4659,9 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     BOOL _depthStencilDirty;
     BOOL _vertexBuffersDirty;
     BOOL _bindlessDirty;
+    BOOL _primitiveRestartEnabled;
+    BOOL _hasCustomPrimitiveRestartIndex;
+    uint32_t _primitiveRestartIndex;
     BOOL _hasDrawnInPass;
     BOOL _ended;
     // Phase 3 Layer 8A: Stage-isolated bindless tables:
@@ -11749,6 +11752,11 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     enc->_depthStencilDirty = NO;
     enc->_vertexBuffersDirty = NO;
     enc->_bindlessDirty = YES;
+    // Metal Spec Section 5.6.3: Primitive restart is enabled by default for all indexed draws
+    // (0xFFFF for UInt16, 0xFFFFFFFF for UInt32), overridable via private SPI below.
+    enc->_primitiveRestartEnabled = YES;
+    enc->_hasCustomPrimitiveRestartIndex = NO;
+    enc->_primitiveRestartIndex = 0u;
     enc->_hasDrawnInPass = NO;
     enc->_ended = NO;
 
@@ -14433,8 +14441,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)addSplitHandler:(id)handler { (void)handler; }
 - (void)setDepthCleared {}
 - (void)setStencilCleared {}
-- (void)setPrimitiveRestartEnabled:(BOOL)enabled { (void)enabled; }
-- (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index { (void)enabled; (void)index; }
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled {
+    if (_ended) return;
+    _primitiveRestartEnabled = enabled;
+    _hasCustomPrimitiveRestartIndex = NO;
+    _primitiveRestartIndex = 0u;
+}
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index {
+    if (_ended) return;
+    _primitiveRestartEnabled = enabled;
+    _hasCustomPrimitiveRestartIndex = YES;
+    _primitiveRestartIndex = (uint32_t)index;
+}
 - (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
 - (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
@@ -15428,12 +15446,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (![_cmdBuf _recordCommandAccesses:ibAcc allowSplit:NO outDidSplit:nullptr]) return;
     }
     [_cmdBuf->_retainedObjects addObject:ib];
-    const int32_t rc = nm_v2_batch_draw_indexed_primitives(
+    uint32_t prFlags = 0u;
+    if (!_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
+    if (_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
+    const int32_t rc = nm_v2_batch_draw_indexed_primitives_ex(
         _cmdBuf->_batch, pt,
         ib->_res.token_id, ib->_res.token_generation, ib->_res.token_kind, ib->_res.token_flags,
         (uint64_t)indexBufferOffset, it,
         (uint32_t)indexCount, (uint32_t)instanceCount,
-        (int32_t)baseVertex, (uint32_t)baseInstance);
+        (int32_t)baseVertex, (uint32_t)baseInstance,
+        prFlags, _primitiveRestartIndex);
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"nm_v2_batch_draw_indexed_primitives failed"];
         return;
@@ -15554,12 +15576,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     [_cmdBuf->_retainedObjects addObject:ib];
     [_cmdBuf->_retainedObjects addObject:ind];
-    const int32_t rc = nm_v2_batch_draw_indexed_primitives_indirect(
+    uint32_t prFlags = 0u;
+    if (!_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
+    if (_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
+    const int32_t rc = nm_v2_batch_draw_indexed_primitives_indirect_ex(
         _cmdBuf->_batch, pt,
         ib->_res.token_id, ib->_res.token_generation, ib->_res.token_kind, ib->_res.token_flags,
         (uint64_t)indexBufferOffset, it,
         ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
-        (uint64_t)indirectBufferOffset, 1u, 20u);
+        (uint64_t)indirectBufferOffset, 1u, 20u,
+        prFlags, _primitiveRestartIndex);
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"nm_v2_batch_draw_indexed_primitives_indirect failed"];
         return;

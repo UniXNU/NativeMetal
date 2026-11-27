@@ -244,15 +244,62 @@ uint32_t tex_format_cpp(uint16_t fmt) {
     }
 }
 
-bool map_swizzle_channel(uint8_t swiz, enum a6xx_tex_swiz default_ch, enum a6xx_tex_swiz &out) {
+void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
+    // Exact match to Mesa 85fda3b36405 fdl6_format_swiz() (fd6_view.cc:31-118) & golden A740
+    // captures (3,138/3,138 R/RG descriptors set SWIZ_X=X, SWIZ_Y=Y, SWIZ_Z=Z, SWIZ_W=ONE):
+    // Adreno TPL1 natively fills missing G/B channels with 0 on in-bounds R*/RG* fetches while
+    // keeping Y/Z untouched for border-color sampling, and forces SWIZ_W = A6XX_TEX_ONE on all
+    // non-alpha formats (R*, RG*, RG11B10_FLOAT, Depth/Stencil) while leaving A8_UNORM (native
+    // FMT6_A8_UNORM) and RGBA/BGRA/YCbCr at (X, Y, Z, W).
+    base[0] = A6XX_TEX_X;
+    base[1] = A6XX_TEX_Y;
+    base[2] = A6XX_TEX_Z;
+    base[3] = A6XX_TEX_W;
+    switch (fmt) {
+        case NM_FMT_R8_UNORM:
+        case NM_FMT_R8_SNORM:
+        case NM_FMT_R8_UINT:
+        case NM_FMT_R8_SINT:
+        case NM_FMT_STENCIL8:
+        case NM_FMT_R16_UNORM:
+        case NM_FMT_DEPTH16_UNORM:
+        case NM_FMT_R16_UINT:
+        case NM_FMT_R16_SINT:
+        case NM_FMT_R16_FLOAT:
+        case NM_FMT_R32_UINT:
+        case NM_FMT_R32_SINT:
+        case NM_FMT_R32_FLOAT:
+        case NM_FMT_DEPTH32_FLOAT:
+        case NM_FMT_DEPTH32_FLOAT_STENCIL8:
+        case NM_FMT_RG8_UNORM:
+        case NM_FMT_RG8_SNORM:
+        case NM_FMT_RG8_UINT:
+        case NM_FMT_RG8_SINT:
+        case NM_FMT_RG16_UNORM:
+        case NM_FMT_RG16_UINT:
+        case NM_FMT_RG16_SINT:
+        case NM_FMT_RG16_FLOAT:
+        case NM_FMT_RG32_UINT:
+        case NM_FMT_RG32_SINT:
+        case NM_FMT_RG32_FLOAT:
+        case NM_FMT_RG11B10_FLOAT:
+            base[3] = A6XX_TEX_ONE;
+            break;
+        default:
+            break;
+    }
+}
+
+bool map_swizzle_channel(uint8_t swiz, const enum a6xx_tex_swiz base[4], int ch_idx,
+                         enum a6xx_tex_swiz &out) {
     switch (swiz) {
-        case NM_A740_SWIZ_DEFAULT: out = default_ch; return true;
+        case NM_A740_SWIZ_DEFAULT: out = base[ch_idx]; return true;
         case NM_A740_SWIZ_ZERO:    out = A6XX_TEX_ZERO; return true;
         case NM_A740_SWIZ_ONE:     out = A6XX_TEX_ONE; return true;
-        case NM_A740_SWIZ_RED:     out = A6XX_TEX_X; return true;
-        case NM_A740_SWIZ_GREEN:   out = A6XX_TEX_Y; return true;
-        case NM_A740_SWIZ_BLUE:    out = A6XX_TEX_Z; return true;
-        case NM_A740_SWIZ_ALPHA:   out = A6XX_TEX_W; return true;
+        case NM_A740_SWIZ_RED:     out = base[0]; return true;
+        case NM_A740_SWIZ_GREEN:   out = base[1]; return true;
+        case NM_A740_SWIZ_BLUE:    out = base[2]; return true;
+        case NM_A740_SWIZ_ALPHA:   out = base[3]; return true;
         default:                   return false;
     }
 }
@@ -355,7 +402,15 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
     constexpr uint32_t kElemSize = 2u;
     const uint64_t base_iova = gpu_va & ~0x3FULL;
     const uint32_t texel_offset = static_cast<uint32_t>((gpu_va & 0x3FULL) / kElemSize);
-    const uint32_t elements = std::max<uint32_t>(1u, static_cast<uint32_t>((size_bytes + 1ULL) / kElemSize));
+    // For 4B-aligned VAs (all page-aligned MTLBuffers & aligned slices), round 16-bit element count
+    // up to an even count (4B granularity) so 8-bit/align-1 SSBO stores lowered by air-to-nir-v9 to
+    // 32-bit ssbo_atomic RMW on 1..3B / non-4B-multiple tail buffers never fail TPL1 bounds checks.
+    // Because gpu_va % 4 == 0 and GPU BOs are 4 KiB page-aligned, rounding up to 4B never crosses a page.
+    const uint64_t raw_elems = ((gpu_va & 3ULL) == 0ULL)
+        ? (((size_bytes + 3ULL) / 4ULL) * 2ULL)
+        : ((size_bytes + 1ULL) / kElemSize);
+    const uint32_t elements = std::max<uint32_t>(
+        1u, static_cast<uint32_t>(std::min<uint64_t>(raw_elems, UINT32_MAX)));
 
     out_dwords[0] =
         A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
@@ -421,15 +476,17 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     if (!params || !out_dwords || params->gpu_va == 0 || params->width == 0 || params->height == 0) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    enum a6xx_tex_swiz swiz_x = A6XX_TEX_X;
-    enum a6xx_tex_swiz swiz_y = A6XX_TEX_Y;
-    enum a6xx_tex_swiz swiz_z = A6XX_TEX_Z;
-    enum a6xx_tex_swiz swiz_w = A6XX_TEX_W;
+    enum a6xx_tex_swiz base_swiz[4];
+    format_default_swizzle(params->pixel_format, base_swiz);
+    enum a6xx_tex_swiz swiz_x = base_swiz[0];
+    enum a6xx_tex_swiz swiz_y = base_swiz[1];
+    enum a6xx_tex_swiz swiz_z = base_swiz[2];
+    enum a6xx_tex_swiz swiz_w = base_swiz[3];
     if (swizzle_rgba) {
-        if (!map_swizzle_channel(swizzle_rgba[0], A6XX_TEX_X, swiz_x) ||
-            !map_swizzle_channel(swizzle_rgba[1], A6XX_TEX_Y, swiz_y) ||
-            !map_swizzle_channel(swizzle_rgba[2], A6XX_TEX_Z, swiz_z) ||
-            !map_swizzle_channel(swizzle_rgba[3], A6XX_TEX_W, swiz_w)) {
+        if (!map_swizzle_channel(swizzle_rgba[0], base_swiz, 0, swiz_x) ||
+            !map_swizzle_channel(swizzle_rgba[1], base_swiz, 1, swiz_y) ||
+            !map_swizzle_channel(swizzle_rgba[2], base_swiz, 2, swiz_z) ||
+            !map_swizzle_channel(swizzle_rgba[3], base_swiz, 3, swiz_w)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
     }
