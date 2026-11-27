@@ -256,6 +256,8 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     pending_ibs: VecDeque<PendingIbBo>,
     retired_ib_bos: Vec<PooledIbBo>,
     quarantined_ibs: Vec<PooledIbBo>,
+    quarantined_raw_bos: BTreeMap<u64, (NmResourceToken, u64, Option<(u64, u64)>)>,
+    last_failed_rollback_token: Option<NmResourceToken>,
     retired_ib_bytes: u64,
     pub ib_pool_hits: u64,
     pub ib_pool_misses: u64,
@@ -311,6 +313,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             pending_ibs: VecDeque::new(),
             retired_ib_bos: Vec::new(),
             quarantined_ibs: Vec::new(),
+            quarantined_raw_bos: BTreeMap::new(),
+            last_failed_rollback_token: None,
             retired_ib_bytes: 0,
             ib_pool_hits: 0,
             ib_pool_misses: 0,
@@ -500,6 +504,56 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
     }
 
+    /// Rollback helper strictly for mid-`allocate_or_import` failures (NEVER called for IB retirement,
+    /// which tracks failures exclusively in `quarantined_ibs`). If kernel `BO_FREE` fails, mints a
+    /// pollable token in `quarantined_raw_bos` so FFI & ObjC retain IOSurface backing until freed.
+    fn cleanup_or_quarantine_alloc_bo(
+        &mut self,
+        kind: u16,
+        handle: u64,
+        cpu_token: Option<u32>,
+        cpu_ptr: Option<*mut u8>,
+        iova_range: Option<(u64, u64)>,
+    ) {
+        if !self.cleanup_raw_bo(handle, cpu_token, cpu_ptr, iova_range) {
+            let id = self.next_token_id;
+            self.next_token_id += 1;
+            let tok = NmResourceToken {
+                id,
+                generation: self.address_space_generation as u32,
+                kind,
+                flags: 0,
+            };
+            self.quarantined_raw_bos.insert(id, (tok, handle, iova_range));
+            self.last_failed_rollback_token = Some(tok);
+        }
+    }
+
+    pub fn take_last_failed_rollback_token(&mut self) -> Option<NmResourceToken> {
+        self.last_failed_rollback_token.take()
+    }
+
+    pub fn retry_quarantined_raw_bos(&mut self) {
+        if self.quarantined_raw_bos.is_empty() {
+            return;
+        }
+        let entries = core::mem::take(&mut self.quarantined_raw_bos);
+        for (id, (tok, handle, iova_range)) in entries {
+            let free_req = NativeAdrenoAbiBoFree { handle };
+            if self
+                .transport
+                .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut [])
+                .is_ok()
+            {
+                if let Some((va, sz)) = iova_range {
+                    self.iova_alloc.free(va, sz);
+                }
+            } else {
+                self.quarantined_raw_bos.insert(id, (tok, handle, iova_range));
+            }
+        }
+    }
+
     pub fn poll_status(&mut self) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
         let mut st = NativeAdrenoAbiStatus::default();
         self.transport
@@ -604,6 +658,23 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn free_bo(&mut self, token: NmResourceToken) -> Result<(), XnuAdrenoError> {
+        // Also support retrying a quarantined mid-alloc rollback BO via its minted token!
+        if let Some((q_tok, q_handle, q_iova)) = self
+            .quarantined_raw_bos
+            .get(&token.id)
+            .copied()
+            .filter(|(t, _, _)| *t == token)
+        {
+            let _ = q_tok;
+            let free_req = NativeAdrenoAbiBoFree { handle: q_handle };
+            self.transport
+                .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut [])?;
+            self.quarantined_raw_bos.remove(&token.id);
+            if let Some((va, sz)) = q_iova {
+                self.iova_alloc.free(va, sz);
+            }
+            return Ok(());
+        }
         // C2-P0.4: Validate & keep BO handle in `self.bos` until kernel BO_FREE succeeds so a
         // transient kernel error can be retried and never drops the handle silently.
         let (handle, cpu_token, cpu_ptr, iova, size_bytes) = {
@@ -935,6 +1006,7 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
             self.cleanup_raw_bo(ib.handle, ib.cpu_token, ib.cpu_ptr, Some((ib.iova, ib.size_bytes)));
         }
         self.purge_ib_pool();
+        self.retry_quarantined_raw_bos();
     }
 }
 
@@ -953,6 +1025,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         &mut self,
         req: &ResourceAllocRequest,
     ) -> Result<NmResourceDescriptor, Self::Error> {
+        self.last_failed_rollback_token = None;
         let page_sz = u64::from(ADRENO740_PAGE_BYTES);
         let align = u64::from(req.align_bytes.max(ADRENO740_PAGE_BYTES));
         if !align.is_power_of_two() {
@@ -1080,18 +1153,25 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     as_bytes(&cmap_req),
                     as_bytes_mut(&mut cmap_rep),
                 ) {
-                    self.cleanup_raw_bo(alloc_rep.handle, None, None, None);
+                    self.cleanup_or_quarantine_alloc_bo(req.kind, alloc_rep.handle, None, None, None);
                     return Err(e);
                 }
                 let (ptr, mapped_len) = match self.transport.map_cpu_view(cmap_rep.token) {
                     Ok(v) => v,
                     Err(e) => {
-                        self.cleanup_raw_bo(alloc_rep.handle, Some(cmap_rep.token), None, None);
+                        self.cleanup_or_quarantine_alloc_bo(
+                            req.kind,
+                            alloc_rep.handle,
+                            Some(cmap_rep.token),
+                            None,
+                            None,
+                        );
                         return Err(e);
                     }
                 };
                 if ptr.is_null() || (mapped_len as u64) < aligned_sz {
-                    self.cleanup_raw_bo(
+                    self.cleanup_or_quarantine_alloc_bo(
+                        req.kind,
                         alloc_rep.handle,
                         Some(cmap_rep.token),
                         if ptr.is_null() { None } else { Some(ptr) },
@@ -1139,7 +1219,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         let iova = match self.alloc_iova(aligned_sz, align) {
             Ok(va) => va,
             Err(e) => {
-                self.cleanup_raw_bo(handle, cpu_token, cpu_ptr, None);
+                self.cleanup_or_quarantine_alloc_bo(req.kind, handle, cpu_token, cpu_ptr, None);
                 return Err(e);
             }
         };
@@ -1186,7 +1266,13 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
         }
         if let Err(e) = map_res {
-            self.cleanup_raw_bo(handle, cpu_token, cpu_ptr, Some((iova, aligned_sz)));
+            self.cleanup_or_quarantine_alloc_bo(
+                req.kind,
+                handle,
+                cpu_token,
+                cpu_ptr,
+                Some((iova, aligned_sz)),
+            );
             return Err(e);
         }
 

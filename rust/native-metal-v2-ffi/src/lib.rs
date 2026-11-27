@@ -5,7 +5,7 @@
 //! - EVERY `extern "C"` entry point wraps its body in `std::panic::catch_unwind` (never unwinds across C/ObjC).
 //! - ZERO `metal2vulkan`, Vulkan, or Turnip runtime references.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -191,7 +191,18 @@ struct DeviceTelemetry {
     last_complete_ns: u64,
 }
 
+/// Status codes returned via `out_status` of `nm_v2_resource_destroy_ex`.
+pub const NM_V2_DESTROY_FREED: u32 = 0;
+pub const NM_V2_DESTROY_PENDING: u32 = 1;
+pub const NM_V2_DESTROY_FAILED: u32 = 2;
+
 const VIEW_TOKEN_TAG: u64 = 1u64 << 62;
+
+type ExRootKey = (u64, u32, u16, u16);
+
+fn ex_root_key(tok: NmResourceToken) -> ExRootKey {
+    (tok.id, tok.generation, tok.kind, tok.flags)
+}
 
 struct DeviceInner {
     device_id: u64,
@@ -209,6 +220,15 @@ struct DeviceInner {
     view_to_root: BTreeMap<u64, NmResourceToken>,
     /// Tracks explicit MSAA sample count for tiled resources (default 1 when absent).
     tiled_sample_counts: BTreeMap<u64, u32>,
+    /// Exact submitted fence tokens keyed by fence value so address-space generation bumps never
+    /// strand older-generation leases or `pending_ex_roots` receipts on subsequent waits.
+    submitted_fences: BTreeMap<u64, NmFenceToken>,
+    /// Root BO tokens whose `free_bo()` returned an error and must be retried until freed.
+    pending_bo_free_retries: Vec<NmResourceToken>,
+    /// Root BOs that returned `NM_V2_DESTROY_PENDING` or `FAILED` from `nm_v2_resource_destroy_ex`.
+    pending_ex_roots: BTreeSet<ExRootKey>,
+    /// Root BOs from `pending_ex_roots` whose kernel `BO_FREE` subsequently succeeded on retire/retry.
+    retired_freed_ex_roots: BTreeSet<ExRootKey>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
     last_error: String,
 }
@@ -220,6 +240,90 @@ impl DeviceInner {
 
     fn is_view_token(&self, id: u64) -> bool {
         (id & VIEW_TOKEN_TAG) != 0 || self.view_to_root.contains_key(&id)
+    }
+
+    fn queue_failed_bo_free(&mut self, tok: NmResourceToken) {
+        if !self.pending_bo_free_retries.contains(&tok) {
+            self.pending_bo_free_retries.push(tok);
+        }
+    }
+
+    fn retry_pending_bo_frees(&mut self) {
+        if self.pending_bo_free_retries.is_empty() {
+            return;
+        }
+        let retries = core::mem::take(&mut self.pending_bo_free_retries);
+        for tok in retries {
+            if self.backend.free_bo(tok).is_ok() {
+                self.tiled_sample_counts.remove(&tok.id);
+                self.cache.remove(tok);
+                let key = ex_root_key(tok);
+                if self.pending_ex_roots.remove(&key) {
+                    self.retired_freed_ex_roots.insert(key);
+                }
+            } else {
+                self.pending_bo_free_retries.push(tok);
+            }
+        }
+    }
+
+    fn finish_retired_tokens(&mut self, retired_tokens: Vec<NmResourceToken>) {
+        self.retry_pending_bo_frees();
+        for tok in retired_tokens {
+            if self.is_view_token(tok.id) {
+                self.view_to_root.remove(&tok.id);
+                self.tiled_sample_counts.remove(&tok.id);
+                self.cache.remove(tok);
+            } else if self.backend.free_bo(tok).is_ok() {
+                self.tiled_sample_counts.remove(&tok.id);
+                self.cache.remove(tok);
+                let key = ex_root_key(tok);
+                if self.pending_ex_roots.remove(&key) {
+                    self.retired_freed_ex_roots.insert(key);
+                }
+            } else {
+                self.queue_failed_bo_free(tok);
+            }
+        }
+    }
+
+    fn retire_completed_fences_up_to(&mut self, fence_value: u64, fallback_fence: NmFenceToken) {
+        let mut max_per_gen: BTreeMap<(u32, u32, u64), NmFenceToken> = BTreeMap::new();
+        let keys_to_drain: Vec<u64> = self
+            .submitted_fences
+            .range(..=fence_value)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in keys_to_drain {
+            if let Some(f) = self.submitted_fences.remove(&k) {
+                let gk = (f.backend_kind, f.ctx_id, f.generation);
+                max_per_gen
+                    .entry(gk)
+                    .and_modify(|cur| {
+                        if f.value > cur.value {
+                            *cur = f;
+                        }
+                    })
+                    .or_insert(f);
+            }
+        }
+        if max_per_gen.is_empty() {
+            max_per_gen.insert(
+                (
+                    fallback_fence.backend_kind,
+                    fallback_fence.ctx_id,
+                    fallback_fence.generation,
+                ),
+                fallback_fence,
+            );
+        }
+        let mut all_retired = Vec::new();
+        for (_, f) in max_per_gen {
+            let _ = self.backend.retire(f);
+            let mut retired = self.lifecycle.on_gpu_completion(&mut self.registry, f);
+            all_retired.append(&mut retired);
+        }
+        self.finish_retired_tokens(all_retired);
     }
 }
 
@@ -303,6 +407,10 @@ pub extern "C" fn nm_v2_device_create(
                 telemetry: DeviceTelemetry::default(),
                 view_to_root: BTreeMap::new(),
                 tiled_sample_counts: BTreeMap::new(),
+                submitted_fences: BTreeMap::new(),
+                pending_bo_free_retries: Vec::new(),
+                pending_ex_roots: BTreeSet::new(),
+                retired_freed_ex_roots: BTreeSet::new(),
                 last_error: String::new(),
             }),
         });
@@ -486,9 +594,10 @@ pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64) 
         }
         let target_fence = {
             let d = unsafe { &*dev };
-            let Ok(g) = d.inner.lock() else {
+            let Ok(mut g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
             };
+            g.retry_pending_bo_frees();
             if g.lifecycle.inflight_count() == 0 && g.last_completed_fence >= g.last_submitted_fence
             {
                 0
@@ -542,6 +651,9 @@ fn resource_alloc_impl(
     if dev.is_null() || out_res.is_null() || size_bytes == 0 {
         return NM_V2_ERR_INVALID_ARG;
     }
+    unsafe {
+        *out_res = NmV2ResourceInfo::default();
+    }
     if layout != ImageLayout::Linear as u16
         && layout != ImageLayout::Tiled6_3 as u16
         && layout != ImageLayout::Ubwc4 as u16
@@ -591,6 +703,24 @@ fn resource_alloc_impl(
         match g.backend.allocate_or_import(&req) {
             Ok(desc) => (g, desc),
             Err(e) => {
+                if let Some(tok) = g.backend.take_last_failed_rollback_token() {
+                    g.queue_failed_bo_free(tok);
+                    g.pending_ex_roots.insert(ex_root_key(tok));
+                    unsafe {
+                        *out_res = NmV2ResourceInfo {
+                            token_id: tok.id,
+                            token_generation: tok.generation,
+                            token_kind: tok.kind,
+                            token_flags: tok.flags,
+                            ..NmV2ResourceInfo::default()
+                        };
+                    }
+                    g.last_error = format!(
+                        "allocate_or_import failed and rollback BO_FREE failed (tok={}): {:?}",
+                        tok.id, e
+                    );
+                    return NM_V2_ERR_BACKEND;
+                }
                 let should_drain = matches!(
                     e,
                     backend_xnu_adreno::XnuAdrenoError::IoKitError {
@@ -632,6 +762,19 @@ fn resource_alloc_impl(
                 match g2.backend.allocate_or_import(&req) {
                     Ok(desc) => (g2, desc),
                     Err(e2) => {
+                        if let Some(tok) = g2.backend.take_last_failed_rollback_token() {
+                            g2.queue_failed_bo_free(tok);
+                            g2.pending_ex_roots.insert(ex_root_key(tok));
+                            unsafe {
+                                *out_res = NmV2ResourceInfo {
+                                    token_id: tok.id,
+                                    token_generation: tok.generation,
+                                    token_kind: tok.kind,
+                                    token_flags: tok.flags,
+                                    ..NmV2ResourceInfo::default()
+                                };
+                            }
+                        }
                         g2.last_error = format!(
                             "allocate_or_import failed after deferred drain: {:?} (kind={} layout={} fmt={} {}x{} stride={} bytes={} ext={})",
                             e2, req.kind, req.layout, req.pixel_format, req.width, req.height,
@@ -650,7 +793,25 @@ fn resource_alloc_impl(
             e, acct.resident_bytes, desc.gpu_addr.size_bytes,
             acct.active_resource_count, acct.external_iosurface_count
         );
-        let _ = g.backend.free_bo(desc.token);
+        if g.backend.free_bo(desc.token).is_err() {
+            // P1 #2: Keep the mapped BO trackable & pollable via `nm_v2_resource_destroy_ex` so
+            // callers retain IOSurface/host backing until kernel BO_FREE succeeds.
+            g.queue_failed_bo_free(desc.token);
+            g.pending_ex_roots.insert(ex_root_key(desc.token));
+            unsafe {
+                *out_res = NmV2ResourceInfo {
+                    token_id: desc.token.id,
+                    token_generation: desc.token.generation,
+                    token_kind: desc.token.kind,
+                    token_flags: desc.token.flags,
+                    gpu_va: 0,
+                    size_bytes: desc.gpu_addr.size_bytes,
+                    cpu_ptr: core::ptr::null_mut(),
+                    coherency_mode: desc.visibility.coherency_mode,
+                    stride_bytes: desc.stride_bytes,
+                };
+            }
+        }
         return NM_V2_ERR_PLAN;
     }
     if layout == ImageLayout::Ubwc4 as u16 {
@@ -833,6 +994,14 @@ fn resource_create_view_impl(
             return NM_V2_ERR_PLAN;
         }
     };
+    if parent_desc.gpu_addr.address_space_generation != g.backend.address_space_generation() {
+        g.last_error = format!(
+            "view parent stale address_space_generation={} current={}",
+            parent_desc.gpu_addr.address_space_generation,
+            g.backend.address_space_generation()
+        );
+        return NM_V2_ERR_FAULT;
+    }
     // Contract 7: UBWC_4 parents only allow full-surface same-layout views (format/swizzle
     // reinterpret); TILE6_3 parents allow full-surface views OR level-0 slice views aligned to
     // the A740 macrotile `layer_size` (e.g. RenderBox/QuartzCore multi-slice Stencil8/D32S8).
@@ -901,17 +1070,23 @@ fn resource_create_view_impl(
         return NM_V2_ERR_INVALID_ARG;
     };
     let root_tok = g.root_bo_token(parent_tok);
+    let Some(root_desc) = g.backend.bo_descriptor(root_tok) else {
+        g.last_error = format!("view root BO unavailable (root_id={})", root_tok.id);
+        return NM_V2_ERR_PLAN;
+    };
+    let root_va = root_desc.gpu_addr.va;
+    let Some(total_off_u64) = view_va.checked_sub(root_va) else {
+        g.last_error = format!("view VA below root VA (view_va={} root_va={})", view_va, root_va);
+        return NM_V2_ERR_PLAN;
+    };
     let root_cpu_ptr = g
         .backend
         .bo_cpu_ptr(root_tok)
         .map(|(p, sz)| {
-            let root_va = g
-                .backend
-                .bo_descriptor(root_tok)
-                .map(|d| d.gpu_addr.va)
-                .unwrap_or(view_va);
-            let total_off = view_va.saturating_sub(root_va) as usize;
-            if total_off.saturating_add(view_size_bytes as usize) <= sz {
+            let total_off = total_off_u64 as usize;
+            if (total_off as u64) == total_off_u64
+                && total_off.saturating_add(view_size_bytes as usize) <= sz
+            {
                 unsafe { p.add(total_off).cast::<c_void>() }
             } else {
                 core::ptr::null_mut()
@@ -1258,6 +1433,118 @@ pub extern "C" fn nm_v2_resource_set_sample_count(
     })
 }
 
+fn resource_destroy_impl(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    token_generation: u32,
+    token_kind: u16,
+    token_flags: u16,
+    track_ex_status: bool,
+) -> (i32, u32) {
+    if dev.is_null() || token_id == 0 {
+        return (NM_V2_ERR_INVALID_ARG, NM_V2_DESTROY_FAILED);
+    }
+    let d = unsafe { &*dev };
+    let Ok(mut g) = d.inner.lock() else {
+        return (NM_V2_ERR_FAULT, NM_V2_DESTROY_FAILED);
+    };
+    let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+    let key = ex_root_key(tok);
+    let is_view = g.is_view_token(token_id);
+
+    // P2 #2: Physical BO retirement tracking is strictly for root BO tokens (views do not own
+    // kernel BOs). Reject view tokens BEFORE mutating view state.
+    if track_ex_status && is_view {
+        return (NM_V2_ERR_INVALID_ARG, NM_V2_DESTROY_FAILED);
+    }
+
+    // 1. If a previous kernel BO_FREE failed for this exact token, retry `free_bo()` directly.
+    if let Some(pos) = g.pending_bo_free_retries.iter().position(|t| *t == tok) {
+        if g.backend.free_bo(tok).is_ok() {
+            g.pending_bo_free_retries.remove(pos);
+            g.tiled_sample_counts.remove(&token_id);
+            g.cache.remove(tok);
+            if track_ex_status {
+                g.pending_ex_roots.remove(&key);
+                g.retired_freed_ex_roots.remove(&key);
+            } else if g.pending_ex_roots.remove(&key) {
+                // P2 #3: Legacy destroy succeeded on retry -> preserve receipt for any `_ex` waiter!
+                g.retired_freed_ex_roots.insert(key);
+            }
+            return (NM_V2_OK, NM_V2_DESTROY_FREED);
+        }
+        if track_ex_status {
+            g.pending_ex_roots.insert(key);
+        }
+        return (NM_V2_ERR_BACKEND, NM_V2_DESTROY_FAILED);
+    }
+
+    // 2. If this exact root token was previously deferred/failed via `nm_v2_resource_destroy_ex`
+    //    and its kernel `BO_FREE` subsequently succeeded on retire/retry, confirm FREED once!
+    if track_ex_status && g.retired_freed_ex_roots.remove(&key) {
+        return (NM_V2_OK, NM_V2_DESTROY_FREED);
+    }
+
+    match g.registry.request_destroy(tok) {
+        Ok(true) => {
+            // Zero active GPU leases -> immediately safe to retire!
+            // Views never free the parent's kernel BO.
+            if is_view {
+                g.view_to_root.remove(&token_id);
+                g.tiled_sample_counts.remove(&token_id);
+                g.cache.remove(tok);
+                (NM_V2_OK, NM_V2_DESTROY_FREED)
+            } else if g.backend.free_bo(tok).is_err() {
+                // C2-P0.4: Retain token in retry queue and propagate kernel BO_FREE failure.
+                g.queue_failed_bo_free(tok);
+                if track_ex_status {
+                    g.pending_ex_roots.insert(key);
+                }
+                (NM_V2_ERR_BACKEND, NM_V2_DESTROY_FAILED)
+            } else {
+                if track_ex_status {
+                    g.pending_ex_roots.remove(&key);
+                    g.retired_freed_ex_roots.remove(&key);
+                } else if g.pending_ex_roots.remove(&key) {
+                    g.retired_freed_ex_roots.insert(key);
+                }
+                g.tiled_sample_counts.remove(&token_id);
+                g.cache.remove(tok);
+                (NM_V2_OK, NM_V2_DESTROY_FREED)
+            }
+        }
+        Ok(false) => {
+            // Deferred until GPU completion retires its active leases.
+            if track_ex_status {
+                g.pending_ex_roots.insert(key);
+            }
+            (NM_V2_OK, NM_V2_DESTROY_PENDING)
+        }
+        Err(_) => {
+            // If a prior `BO_FREE` left the BO in the backend without a retry record, retry now.
+            if !is_view && g.backend.bo_descriptor(tok).is_some() {
+                if g.backend.free_bo(tok).is_ok() {
+                    if track_ex_status {
+                        g.pending_ex_roots.remove(&key);
+                        g.retired_freed_ex_roots.remove(&key);
+                    } else if g.pending_ex_roots.remove(&key) {
+                        g.retired_freed_ex_roots.insert(key);
+                    }
+                    g.tiled_sample_counts.remove(&token_id);
+                    g.cache.remove(tok);
+                    return (NM_V2_OK, NM_V2_DESTROY_FREED);
+                }
+                g.queue_failed_bo_free(tok);
+                if track_ex_status {
+                    g.pending_ex_roots.insert(key);
+                }
+                return (NM_V2_ERR_BACKEND, NM_V2_DESTROY_FAILED);
+            }
+            (NM_V2_ERR_PLAN, NM_V2_DESTROY_FAILED)
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_resource_destroy(
     dev: *mut NmV2Device,
@@ -1267,35 +1554,51 @@ pub extern "C" fn nm_v2_resource_destroy(
     token_flags: u16,
 ) -> i32 {
     guard_ffi(|| {
-        if dev.is_null() || token_id == 0 {
+        let (rc, _) = resource_destroy_impl(
+            dev,
+            token_id,
+            token_generation,
+            token_kind,
+            token_flags,
+            false,
+        );
+        rc
+    })
+}
+
+/// Phase 5 P0: Destroy a root BO resource (or poll/retry a deferred/failed root BO destroy) with
+/// explicit physical retirement receipt via non-null `out_status`:
+/// - `NM_V2_DESTROY_FREED (0)`: kernel `BO_FREE` confirmed succeeded (pages unwired & unmapped).
+/// - `NM_V2_DESTROY_PENDING (1)`: deferred in `metal-plan` due to active GPU lease (BO still mapped).
+/// - `NM_V2_DESTROY_FAILED (2)`: kernel `BO_FREE` failed or token invalid (BO still retained for retry).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_destroy_ex(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    token_generation: u32,
+    token_kind: u16,
+    token_flags: u16,
+    out_status: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if out_status.is_null() {
             return NM_V2_ERR_INVALID_ARG;
         }
-        let d = unsafe { &*dev };
-        let Ok(mut g) = d.inner.lock() else {
-            return NM_V2_ERR_FAULT;
-        };
-        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
-        let is_view = g.is_view_token(token_id);
-        match g.registry.request_destroy(tok) {
-            Ok(true) => {
-                // Zero active GPU leases -> immediately safe to retire!
-                // Views never free the parent's kernel BO.
-                if is_view {
-                    g.view_to_root.remove(&token_id);
-                    g.tiled_sample_counts.remove(&token_id);
-                    g.cache.remove(tok);
-                } else if g.backend.free_bo(tok).is_err() {
-                    // C2-P0.4: Propagate kernel BO_FREE failure instead of swallowing it.
-                    return NM_V2_ERR_BACKEND;
-                } else {
-                    g.tiled_sample_counts.remove(&token_id);
-                    g.cache.remove(tok);
-                }
-                NM_V2_OK
-            }
-            Ok(false) => NM_V2_OK, // Deferred until GPU completion retires its fence!
-            Err(_) => NM_V2_ERR_PLAN,
+        unsafe {
+            *out_status = NM_V2_DESTROY_FAILED;
         }
+        let (rc, status) = resource_destroy_impl(
+            dev,
+            token_id,
+            token_generation,
+            token_kind,
+            token_flags,
+            true,
+        );
+        unsafe {
+            *out_status = status;
+        }
+        rc
     })
 }
 
@@ -4454,6 +4757,7 @@ pub extern "C" fn nm_v2_batch_commit(
             } = *g;
             lifecycle.commit_prepared(registry, prepared_submit, fence);
         }
+        g.submitted_fences.insert(fence.value, fence);
         g.last_submitted_fence = g.last_submitted_fence.max(fence.value);
         unsafe {
             *out_fence_value = fence.value;
@@ -4541,34 +4845,21 @@ pub extern "C" fn nm_v2_wait_fence(
                 let Ok(mut g) = d.inner.lock() else {
                     return NM_V2_ERR_FAULT;
                 };
-                if g.backend.poll_status().is_err() {
-                    return NM_V2_ERR_FAULT;
-                }
+                // `wait_fence_tunnel_raw` already succeeded (kernel confirmed `fence_value` completed!).
+                // Retire completed fences BEFORE returning a newly observed `poll_status()` fault/suspend
+                // so completed fence leases & `pending_ex_roots` are never stranded across generation bumps.
+                let poll_err = g.backend.poll_status().is_err();
                 let fence = NmFenceToken::new(
                     BackendKind::XnuAdreno as u32,
                     queue_id,
                     as_gen,
                     fence_value,
                 );
-                let _ = g.backend.retire(fence);
-                let retired_tokens = {
-                    let DeviceInner {
-                        ref mut registry,
-                        ref mut lifecycle,
-                        ..
-                    } = *g;
-                    lifecycle.on_gpu_completion(registry, fence)
-                };
-                for tok in retired_tokens {
-                    g.tiled_sample_counts.remove(&tok.id);
-                    g.cache.remove(tok);
-                    if g.is_view_token(tok.id) {
-                        g.view_to_root.remove(&tok.id);
-                    } else {
-                        let _ = g.backend.free_bo(tok);
-                    }
-                }
+                g.retire_completed_fences_up_to(fence_value, fence);
                 g.last_completed_fence = g.last_completed_fence.max(fence.value);
+                if poll_err {
+                    return NM_V2_ERR_FAULT;
+                }
                 g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
                 g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
                 return NM_V2_OK;
@@ -4591,24 +4882,7 @@ pub extern "C" fn nm_v2_wait_fence(
                 let slice_ns = (remaining.as_nanos().min(2_000_000)) as u64;
                 match g.backend.wait(fence, slice_ns) {
                     Ok(_) => {
-                        let _ = g.backend.retire(fence);
-                        let retired_tokens = {
-                            let DeviceInner {
-                                ref mut registry,
-                                ref mut lifecycle,
-                                ..
-                            } = *g;
-                            lifecycle.on_gpu_completion(registry, fence)
-                        };
-                        for tok in retired_tokens {
-                            g.tiled_sample_counts.remove(&tok.id);
-                            g.cache.remove(tok);
-                            if g.is_view_token(tok.id) {
-                                g.view_to_root.remove(&tok.id);
-                            } else {
-                                let _ = g.backend.free_bo(tok);
-                            }
-                        }
+                        g.retire_completed_fences_up_to(fence_value, fence);
                         g.last_completed_fence = g.last_completed_fence.max(fence.value);
                         g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
                         g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
@@ -4623,6 +4897,16 @@ pub extern "C" fn nm_v2_wait_fence(
                         }
                         drop(g);
                         std::thread::sleep(rem.min(std::time::Duration::from_micros(500)));
+                    }
+                    Err(
+                        backend_xnu_adreno::XnuAdrenoError::GpuFault { .. }
+                        | backend_xnu_adreno::XnuAdrenoError::GpuSuspended { .. },
+                    ) => {
+                        // `backend.wait()` only returns GpuFault/GpuSuspended AFTER kernel WAIT_FENCE
+                        // succeeded and subsequent poll_status() observed the fault/suspend.
+                        g.retire_completed_fences_up_to(fence_value, fence);
+                        g.last_completed_fence = g.last_completed_fence.max(fence.value);
+                        return NM_V2_ERR_FAULT;
                     }
                     Err(_) => {
                         let _ = g.backend.poll_status();
@@ -4650,26 +4934,17 @@ pub extern "C" fn nm_v2_wait_fence(
                 {
                     return NM_V2_ERR_TIMEOUT;
                 }
+                Err(
+                    backend_xnu_adreno::XnuAdrenoError::GpuFault { .. }
+                    | backend_xnu_adreno::XnuAdrenoError::GpuSuspended { .. },
+                ) => {
+                    g.retire_completed_fences_up_to(fence_value, fence);
+                    g.last_completed_fence = g.last_completed_fence.max(fence.value);
+                    return NM_V2_ERR_FAULT;
+                }
                 Err(_) => return NM_V2_ERR_FAULT,
             }
-            let _ = g.backend.retire(fence);
-            let retired_tokens = {
-                let DeviceInner {
-                    ref mut registry,
-                    ref mut lifecycle,
-                    ..
-                } = *g;
-                lifecycle.on_gpu_completion(registry, fence)
-            };
-            for tok in retired_tokens {
-                g.tiled_sample_counts.remove(&tok.id);
-                g.cache.remove(tok);
-                if g.is_view_token(tok.id) {
-                    g.view_to_root.remove(&tok.id);
-                } else {
-                    let _ = g.backend.free_bo(tok);
-                }
-            }
+            g.retire_completed_fences_up_to(fence_value, fence);
             g.last_completed_fence = g.last_completed_fence.max(fence.value);
             g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
             g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
@@ -7746,6 +8021,405 @@ mod tests {
         let _ = nm_v2_resource_destroy(dev, ssbo.token_id, ssbo.token_generation, ssbo.token_kind, ssbo.token_flags);
         let _ = nm_v2_resource_destroy(dev, data_arena.token_id, data_arena.token_generation, data_arena.token_kind, data_arena.token_flags);
         let _ = nm_v2_resource_destroy(dev, desc_arena.token_id, desc_arena.token_generation, desc_arena.token_kind, desc_arena.token_flags);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn phase5_resource_destroy_ex_tracks_freed_pending_and_retry() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(1, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        // 1. Unleased imported RO root -> immediate NM_V2_DESTROY_FREED.
+        let mut host_page = vec![0u8; 4096 * 4];
+        let host_addr = ((host_page.as_mut_ptr() as usize + 4095) & !4095) as u64;
+        let mut ro_root = NmV2ResourceInfo::default();
+        let mut eff_mask = 0u32;
+        assert_eq!(
+            nm_v2_resource_alloc_ex(
+                dev,
+                ResourceKind::ExternalIoSurface as u16,
+                4096,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Linear as u16,
+                32,
+                32,
+                128,
+                host_addr,
+                1,
+                &mut eff_mask,
+                &mut ro_root,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(eff_mask, 1);
+        let mut status = 99u32;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                ro_root.token_id,
+                ro_root.token_generation,
+                ro_root.token_kind,
+                ro_root.token_flags,
+                &mut status,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(status, NM_V2_DESTROY_FREED);
+
+        // 2. Leased imported RO root -> NM_V2_DESTROY_PENDING until wait_fence retires it,
+        //    then polling nm_v2_resource_destroy_ex confirms NM_V2_DESTROY_FREED exactly once.
+        let mut ro_leased = NmV2ResourceInfo::default();
+        let mut eff2 = 0u32;
+        assert_eq!(
+            nm_v2_resource_alloc_ex(
+                dev,
+                ResourceKind::ExternalIoSurface as u16,
+                4096,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Linear as u16,
+                32,
+                32,
+                128,
+                host_addr,
+                1,
+                &mut eff2,
+                &mut ro_leased,
+            ),
+            NM_V2_OK
+        );
+        let mut ro_view = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                ro_leased.token_id,
+                ro_leased.token_generation,
+                ro_leased.token_kind,
+                ro_leased.token_flags,
+                ResourceKind::ExternalIoSurface as u16,
+                0,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                32,
+                32,
+                128,
+                &mut ro_view,
+            ),
+            NM_V2_OK
+        );
+        let mut dst = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                4096,
+                1,
+                4096,
+                0,
+                &mut dst,
+            ),
+            NM_V2_OK
+        );
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                batch,
+                ro_view.token_id,
+                ro_view.token_generation,
+                ro_view.token_kind,
+                ro_view.token_flags,
+                0,
+                dst.token_id,
+                dst.token_generation,
+                dst.token_kind,
+                dst.token_flags,
+                0,
+                256,
+            ),
+            NM_V2_OK
+        );
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        nm_v2_batch_destroy(batch);
+
+        // Destroy view via nm_v2_resource_destroy_ex MUST be rejected (views have no kernel BO)
+        // WITHOUT mutating the view's live state; null out_status MUST also be rejected!
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                ro_leased.token_id,
+                ro_leased.token_generation,
+                ro_leased.token_kind,
+                ro_leased.token_flags,
+                core::ptr::null_mut(),
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+        let mut v_status = 99u32;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                ro_view.token_id,
+                ro_view.token_generation,
+                ro_view.token_kind,
+                ro_view.token_flags,
+                &mut v_status,
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+        assert_eq!(v_status, NM_V2_DESTROY_FAILED);
+
+        // Destroy view via regular destroy + root via destroy_ex BEFORE waiting -> root PENDING.
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                ro_view.token_id,
+                ro_view.token_generation,
+                ro_view.token_kind,
+                ro_view.token_flags,
+            ),
+            NM_V2_OK
+        );
+
+        let mut r_status = 99u32;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                ro_leased.token_id,
+                ro_leased.token_generation,
+                ro_leased.token_kind,
+                ro_leased.token_flags,
+                &mut r_status,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(r_status, NM_V2_DESTROY_PENDING);
+
+        // Re-polling while fence still in flight continues to report PENDING.
+        r_status = 99u32;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                ro_leased.token_id,
+                ro_leased.token_generation,
+                ro_leased.token_kind,
+                ro_leased.token_flags,
+                &mut r_status,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(r_status, NM_V2_DESTROY_PENDING);
+
+        // Retire fence -> backend frees BO!
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+
+        // P2 #1: Wrong flags/kind MUST NOT steal the valid root token's one-shot receipt!
+        let mut bad_status = 0u32;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                ro_leased.token_id,
+                ro_leased.token_generation,
+                ro_leased.token_kind,
+                ro_leased.token_flags ^ 1,
+                &mut bad_status,
+            ),
+            NM_V2_ERR_PLAN
+        );
+        assert_eq!(bad_status, NM_V2_DESTROY_FAILED);
+
+        // Exact token still receives FREED receipt!
+        r_status = 99u32;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                ro_leased.token_id,
+                ro_leased.token_generation,
+                ro_leased.token_kind,
+                ro_leased.token_flags,
+                &mut r_status,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(r_status, NM_V2_DESTROY_FREED);
+
+        // Re-polling after already reaped returns NM_V2_ERR_PLAN + FAILED (unknown token).
+        r_status = 0u32;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                ro_leased.token_id,
+                ro_leased.token_generation,
+                ro_leased.token_kind,
+                ro_leased.token_flags,
+                &mut r_status,
+            ),
+            NM_V2_ERR_PLAN
+        );
+        assert_eq!(r_status, NM_V2_DESTROY_FAILED);
+
+        // 3. Simulate a queued failed BO_FREE retry -> legacy destroy retry preserves receipt for _ex!
+        let mut retry_bo = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                4096,
+                1,
+                4096,
+                0,
+                &mut retry_bo,
+            ),
+            NM_V2_OK
+        );
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            let tok = token_from_raw(
+                retry_bo.token_id,
+                retry_bo.token_generation,
+                retry_bo.token_kind,
+                retry_bo.token_flags,
+            );
+            assert_eq!(g.registry.request_destroy(tok).unwrap(), true);
+            g.queue_failed_bo_free(tok);
+            g.pending_ex_roots.insert(ex_root_key(tok));
+        }
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                retry_bo.token_id,
+                retry_bo.token_generation,
+                retry_bo.token_kind,
+                retry_bo.token_flags,
+            ),
+            NM_V2_OK
+        );
+        let mut retry_status = 99u32;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                retry_bo.token_id,
+                retry_bo.token_generation,
+                retry_bo.token_kind,
+                retry_bo.token_flags,
+                &mut retry_status,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(retry_status, NM_V2_DESTROY_FREED);
+
+        // 4. P1 #4: Address-space generation bump between submit and wait MUST NOT strand
+        //    older-generation leases or pending_ex_roots, and stale-generation view creation fails.
+        let mut gen_root = NmV2ResourceInfo::default();
+        let mut gen_mask = 0u32;
+        assert_eq!(
+            nm_v2_resource_alloc_ex(
+                dev,
+                ResourceKind::ExternalIoSurface as u16,
+                4096,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Linear as u16,
+                32,
+                32,
+                128,
+                host_addr,
+                1,
+                &mut gen_mask,
+                &mut gen_root,
+            ),
+            NM_V2_OK
+        );
+        let mut b2: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b2), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                b2,
+                gen_root.token_id,
+                gen_root.token_generation,
+                gen_root.token_kind,
+                gen_root.token_flags,
+                0,
+                dst.token_id,
+                dst.token_generation,
+                dst.token_kind,
+                dst.token_flags,
+                0,
+                128,
+            ),
+            NM_V2_OK
+        );
+        let mut fence2 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b2, &mut fence2), NM_V2_OK);
+        nm_v2_batch_destroy(b2);
+        // Simulate a GPU fault bumping address_space_generation before wait completes!
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().faults += 1;
+            assert!(g.backend.poll_status().is_err());
+        }
+        // Creating a view over a stale-generation parent MUST fail with NM_V2_ERR_FAULT!
+        let mut stale_view = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                gen_root.token_id,
+                gen_root.token_generation,
+                gen_root.token_kind,
+                gen_root.token_flags,
+                ResourceKind::ExternalIoSurface as u16,
+                0,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                32,
+                32,
+                128,
+                &mut stale_view,
+            ),
+            NM_V2_ERR_FAULT
+        );
+        let mut g_status = 99u32;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                gen_root.token_id,
+                gen_root.token_generation,
+                gen_root.token_kind,
+                gen_root.token_flags,
+                &mut g_status,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(g_status, NM_V2_DESTROY_PENDING);
+        // Waiting for fence2 after generation bump still retires gen-1 lease & frees BO!
+        assert_eq!(nm_v2_wait_fence(dev, fence2, 1_000_000_000), NM_V2_OK);
+        g_status = 99u32;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                gen_root.token_id,
+                gen_root.token_generation,
+                gen_root.token_kind,
+                gen_root.token_flags,
+                &mut g_status,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(g_status, NM_V2_DESTROY_FREED);
+
+        let _ = nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags);
         nm_v2_device_destroy(dev);
     }
 }
