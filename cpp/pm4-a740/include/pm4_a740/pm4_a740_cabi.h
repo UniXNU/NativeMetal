@@ -40,6 +40,14 @@ NmEmitStatus nm_pm4_a740_emit_batch(const uint8_t *batch_bytes, size_t batch_len
                                     const NmPm4EmitConfig *config,
                                     NmPm4SegmentedResult *out_result);
 
+/* Trusted in-process entry point strictly for batches freshly serialized in the same synchronous
+ * commit call (`nm_v2_batch_commit`): runs all structural, ABI, bounds, overlap, generation,
+ * resource, command, reloc, and fence validations while skipping redundant CRC32 re-hashing. */
+NmEmitStatus nm_pm4_a740_emit_batch_inprocess(const uint8_t *batch_bytes, size_t batch_len,
+                                              uint64_t expected_as_generation,
+                                              const NmPm4EmitConfig *config,
+                                              NmPm4SegmentedResult *out_result);
+
 /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
 void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
 

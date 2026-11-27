@@ -814,8 +814,9 @@ fn read_struct_copy<T: Copy>(bytes: &[u8], offset: usize) -> Result<T, EmitStatu
     }
 }
 
-/// Serialize a flat, zero-raw-pointer, checksummed `CommandBatch` binary blob.
-pub fn serialize_command_batch(
+/// Internal serializer shared by `serialize_command_batch` and `serialize_command_batch_inprocess`.
+#[allow(clippy::too_many_arguments)]
+fn serialize_command_batch_opts(
     backend_kind: BackendKind,
     feature_bits: u64,
     flags: u32,
@@ -826,6 +827,7 @@ pub fn serialize_command_batch(
     relocs: &[NmRelocEntry],
     fences: &[NmFenceDependency],
     payload: &[u8],
+    verify_checksum: bool,
 ) -> Result<Vec<u8>, EmitStatus> {
     if backend_kind == BackendKind::Invalid {
         return Err(EmitStatus::InvalidArgument);
@@ -939,8 +941,68 @@ pub fn serialize_command_batch(
     let csum_off = offset_of!(NmCommandBatchHeader, checksum);
     out[csum_off..csum_off + 4].copy_from_slice(&crc.to_le_bytes());
 
-    validate_command_batch(&out, address_space_generation)?;
+    validate_command_batch_opts(&out, address_space_generation, verify_checksum)?;
     Ok(out)
+}
+
+/// Serialize and strictly validate (including CRC32 re-verification) an immutable `CommandBatch`.
+#[allow(clippy::too_many_arguments)]
+pub fn serialize_command_batch(
+    backend_kind: BackendKind,
+    feature_bits: u64,
+    flags: u32,
+    address_space_generation: u64,
+    batch_id: u64,
+    commands: &[NmCommandRecord],
+    resources: &[NmResourceDescriptor],
+    relocs: &[NmRelocEntry],
+    fences: &[NmFenceDependency],
+    payload: &[u8],
+) -> Result<Vec<u8>, EmitStatus> {
+    serialize_command_batch_opts(
+        backend_kind,
+        feature_bits,
+        flags,
+        address_space_generation,
+        batch_id,
+        commands,
+        resources,
+        relocs,
+        fences,
+        payload,
+        true,
+    )
+}
+
+/// Serialize a wire-valid `CommandBatch` (writing the real CRC32) for immediate in-process
+/// emission, running all structural/bounds/generation/reloc/fence checks while avoiding the
+/// redundant second CRC32 scan immediately after computing the checksum.
+#[allow(clippy::too_many_arguments)]
+pub fn serialize_command_batch_inprocess(
+    backend_kind: BackendKind,
+    feature_bits: u64,
+    flags: u32,
+    address_space_generation: u64,
+    batch_id: u64,
+    commands: &[NmCommandRecord],
+    resources: &[NmResourceDescriptor],
+    relocs: &[NmRelocEntry],
+    fences: &[NmFenceDependency],
+    payload: &[u8],
+) -> Result<Vec<u8>, EmitStatus> {
+    serialize_command_batch_opts(
+        backend_kind,
+        feature_bits,
+        flags,
+        address_space_generation,
+        batch_id,
+        commands,
+        resources,
+        relocs,
+        fences,
+        payload,
+        false,
+    )
 }
 
 fn range_valid(offset: u32, bytes: u32, header_bytes: u32, total_bytes: u32, align: u32) -> bool {
@@ -962,6 +1024,18 @@ fn range_valid(offset: u32, bytes: u32, header_bytes: u32, total_bytes: u32, ali
 pub fn validate_command_batch(
     bytes: &[u8],
     expected_as_generation: u64,
+) -> Result<NmCommandBatchHeader, EmitStatus> {
+    validate_command_batch_opts(bytes, expected_as_generation, true)
+}
+
+/// Internal overflow-safe validation shared by strict wire validation (`verify_checksum = true`)
+/// and freshly-serialized in-process validation (`verify_checksum = false`).
+/// All magic/ABI/bounds/overflow/alignment/overlap/generation/resource/command/reloc/fence checks
+/// always execute regardless of `verify_checksum`.
+fn validate_command_batch_opts(
+    bytes: &[u8],
+    expected_as_generation: u64,
+    verify_checksum: bool,
 ) -> Result<NmCommandBatchHeader, EmitStatus> {
     if bytes.len() < size_of::<NmCommandBatchHeader>() {
         return Err(EmitStatus::BoundsOverflow);
@@ -1033,7 +1107,7 @@ pub fn validate_command_batch(
         }
     }
 
-    if compute_batch_checksum(bytes) != hdr.checksum {
+    if verify_checksum && compute_batch_checksum(bytes) != hdr.checksum {
         return Err(EmitStatus::ChecksumMismatch);
     }
 

@@ -85,7 +85,7 @@ struct NmPm4SegmentedResult {
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
-    fn nm_pm4_a740_emit_batch(
+    fn nm_pm4_a740_emit_batch_inprocess(
         batch_bytes: *const u8,
         batch_len: usize,
         expected_as_generation: u64,
@@ -4561,10 +4561,10 @@ pub extern "C" fn nm_v2_batch_commit(
                 ref mut last_error,
                 ..
             } = *g;
-            match taken_plan.freeze_to_batch(registry, cache, as_gen) {
+            match taken_plan.freeze_to_batch_inprocess(registry, cache, as_gen) {
                 Ok(f) => f,
                 Err(e) => {
-                    *last_error = format!("freeze_to_batch failed: {:?}", e);
+                    *last_error = format!("freeze_to_batch_inprocess failed: {:?}", e);
                     return NM_V2_ERR_PLAN;
                 }
             }
@@ -4663,7 +4663,7 @@ pub extern "C" fn nm_v2_batch_commit(
                 _pad4: 0,
             };
             let rc = unsafe {
-                nm_pm4_a740_emit_batch(
+                nm_pm4_a740_emit_batch_inprocess(
                     frozen.batch_bytes.as_ptr(),
                     frozen.batch_bytes.len(),
                     as_gen,
@@ -4673,7 +4673,7 @@ pub extern "C" fn nm_v2_batch_commit(
             };
             if rc != 0 {
                 g.last_error = format!(
-                    "nm_pm4_a740_emit_batch status={} batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
+                    "nm_pm4_a740_emit_batch_inprocess status={} batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
                     rc,
                     frozen.batch_bytes.len(),
                     frozen.command_count,

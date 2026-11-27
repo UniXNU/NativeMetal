@@ -6509,6 +6509,89 @@ void test_stage_b_run8_stencil8_d32s8_and_backface_stencil() {
     }
 }
 
+void test_inprocess_emit_parity_and_validation() {
+    const uint64_t as_gen = 99;
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(1, NM_RES_SHADER_BINARY, 0x0000000100100000ULL, 4096, as_gen),
+        make_res(2, NM_RES_BUFFER, 0x0000000100200000ULL, 8192, as_gen),
+    };
+    NmCommandRecord c_pipe{};
+    c_pipe.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+    c_pipe.resource_start = 0;
+    c_pipe.resource_count = 1;
+    c_pipe.inline_args[0] = 64;
+    c_pipe.inline_args[1] = 16;
+
+    NmCommandRecord c_disp{};
+    c_disp.opcode = NM_CMD_DISPATCH_COMPUTE;
+    c_disp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+    c_disp.resource_start = 1;
+    c_disp.resource_count = 1;
+    c_disp.inline_args[0] = 4ULL | (2ULL << 32);
+    c_disp.inline_args[1] = 1ULL;
+    c_disp.inline_args[2] = 64ULL | (1ULL << 32);
+    c_disp.inline_args[3] = 1ULL;
+
+    auto batch = build_batch(as_gen, {c_pipe, c_disp}, ress, {}, {}, {});
+
+    // 1. Exact output parity between public checksum-verified and trusted in-process emitters.
+    NmPm4SegmentedResult pub_res{}, inp_res{};
+    assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &pub_res) == NM_EMIT_OK);
+    assert(nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), as_gen, nullptr, &inp_res) == NM_EMIT_OK);
+    assert(pub_res.word_count == inp_res.word_count && pub_res.word_count > 0);
+    assert(std::memcmp(pub_res.words, inp_res.words, pub_res.word_count * sizeof(uint32_t)) == 0);
+    assert(pub_res.segment_count == inp_res.segment_count);
+    assert(std::memcmp(pub_res.segments, inp_res.segments, pub_res.segment_count * sizeof(NmIbSegmentDesc)) == 0);
+    assert(pub_res.bo_ref_count == inp_res.bo_ref_count);
+    if (pub_res.bo_ref_count > 0) {
+        assert(std::memcmp(pub_res.bo_refs, inp_res.bo_refs, pub_res.bo_ref_count * sizeof(NmResourceToken)) == 0);
+    }
+    assert(pub_res.reloc_count == inp_res.reloc_count);
+    if (pub_res.reloc_count > 0) {
+        assert(std::memcmp(pub_res.relocs, inp_res.relocs, pub_res.reloc_count * sizeof(NmRelocEntry)) == 0);
+    }
+    assert(pub_res.fence_count == inp_res.fence_count);
+    if (pub_res.fence_count > 0) {
+        assert(std::memcmp(pub_res.fences, inp_res.fences, pub_res.fence_count * sizeof(NmFenceDependency)) == 0);
+    }
+    nm_pm4_a740_result_free(&pub_res);
+    nm_pm4_a740_result_free(&inp_res);
+
+    // 2. Corrupting ONLY checksum: public emitter MUST reject with NM_EMIT_ERR_CHECKSUM_MISMATCH.
+    auto bad_crc = batch;
+    bad_crc[offsetof(NmCommandBatchHeader, checksum)] ^= 0xFFu;
+    NmPm4SegmentedResult bad_crc_res{};
+    assert(nm_pm4_a740_emit_batch(bad_crc.data(), bad_crc.size(), as_gen, nullptr, &bad_crc_res) ==
+           NM_EMIT_ERR_CHECKSUM_MISMATCH);
+    nm_pm4_a740_result_free(&bad_crc_res);
+
+    // 3. Corrupting structure (OOB command resource slice) even WITH recomputed valid CRC:
+    //    BOTH public and in-process emitters MUST reject with NM_EMIT_ERR_BOUNDS_OVERFLOW!
+    auto bad_struct = batch;
+    NmCommandBatchHeader hdr{};
+    std::memcpy(&hdr, bad_struct.data(), sizeof(hdr));
+    NmCommandRecord bad_cmd{};
+    std::memcpy(&bad_cmd, bad_struct.data() + hdr.commands_offset, sizeof(bad_cmd));
+    bad_cmd.resource_count = 999u;
+    std::memcpy(bad_struct.data() + hdr.commands_offset, &bad_cmd, sizeof(bad_cmd));
+    const uint32_t new_crc = nm_command_batch_compute_checksum(bad_struct.data(), bad_struct.size());
+    std::memcpy(bad_struct.data() + offsetof(NmCommandBatchHeader, checksum), &new_crc, sizeof(new_crc));
+
+    NmPm4SegmentedResult s_pub{}, s_inp{};
+    assert(nm_pm4_a740_emit_batch(bad_struct.data(), bad_struct.size(), as_gen, nullptr, &s_pub) ==
+           NM_EMIT_ERR_BOUNDS_OVERFLOW);
+    assert(nm_pm4_a740_emit_batch_inprocess(bad_struct.data(), bad_struct.size(), as_gen, nullptr, &s_inp) ==
+           NM_EMIT_ERR_BOUNDS_OVERFLOW);
+    nm_pm4_a740_result_free(&s_pub);
+    nm_pm4_a740_result_free(&s_inp);
+
+    // 4. Address-space generation mismatch MUST still be rejected by both!
+    NmPm4SegmentedResult g_inp{};
+    assert(nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), as_gen + 1, nullptr, &g_inp) ==
+           NM_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH);
+    nm_pm4_a740_result_free(&g_inp);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6545,6 +6628,7 @@ int main(int argc, char **argv) {
     test_audit_v6_pass_a_regressions();
     test_stage_b_run7_high_draw_and_pass_split_regressions();
     test_stage_b_run8_stencil8_d32s8_and_backface_stencil();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
+    test_inprocess_emit_parity_and_validation();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/#164+#179+#199+#214+#225+#228+#237+#240, ASan/UBSan clean)\n");
     return 0;
 }

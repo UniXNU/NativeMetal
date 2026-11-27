@@ -91,9 +91,20 @@ struct PooledIbBo {
 
 unsafe impl Send for PooledIbBo {}
 
-const MAX_POOLED_IB_BOS: usize = 16;
-const MAX_POOLED_IB_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_SINGLE_POOLED_IB_BYTES: u64 = 512 * 1024;
+#[derive(Debug, Clone, Copy)]
+struct QuarantinedRawBo {
+    token: NmResourceToken,
+    handle: u64,
+    iova_range: Option<(u64, u64)>,
+    cpu_token: u32,
+    cpu_ptr: *mut u8,
+}
+
+unsafe impl Send for QuarantinedRawBo {}
+
+const MAX_POOLED_IB_BOS: usize = 24;
+const MAX_POOLED_IB_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_SINGLE_POOLED_IB_BYTES: u64 = 1024 * 1024;
 
 /// Coalescing free-list IOVA allocator preventing VA exhaustion across 1000x/desktop loops (#179.3).
 #[derive(Debug, Clone)]
@@ -256,7 +267,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     pending_ibs: VecDeque<PendingIbBo>,
     retired_ib_bos: Vec<PooledIbBo>,
     quarantined_ibs: Vec<PooledIbBo>,
-    quarantined_raw_bos: BTreeMap<u64, (NmResourceToken, u64, Option<(u64, u64)>)>,
+    quarantined_raw_bos: BTreeMap<u64, QuarantinedRawBo>,
     last_failed_rollback_token: Option<NmResourceToken>,
     retired_ib_bytes: u64,
     pub ib_pool_hits: u64,
@@ -372,13 +383,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         let pending: Vec<PooledIbBo> = self.quarantined_ibs.drain(..).collect();
         for b in pending {
-            if !self.cleanup_raw_bo(
-                b.handle,
-                None,
-                None,
-                Some((b.iova, b.size_bytes)),
-            ) {
-                self.quarantined_ibs.push(b);
+            let range = if b.size_bytes > 0 { Some((b.iova, b.size_bytes)) } else { None };
+            let tok = if b.cpu_token != 0 { Some(b.cpu_token) } else { None };
+            let ptr = if !b.cpu_ptr.is_null() { Some(b.cpu_ptr) } else { None };
+            if let Some((rem_tok, rem_ptr)) = self.cleanup_raw_bo_step(b.handle, tok, ptr, range) {
+                self.quarantined_ibs.push(PooledIbBo {
+                    cpu_token: rem_tok,
+                    cpu_ptr: rem_ptr,
+                    ..b
+                });
             }
         }
     }
@@ -388,16 +401,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let to_free: Vec<PooledIbBo> = self.retired_ib_bos.drain(..).collect();
         self.retired_ib_bytes = 0;
         for b in to_free {
-            if !self.cleanup_raw_bo(
+            if let Some((rem_tok, rem_ptr)) = self.cleanup_raw_bo_step(
                 b.handle,
                 Some(b.cpu_token),
                 Some(b.cpu_ptr),
                 Some((b.iova, b.size_bytes)),
             ) {
-                // Retain handle for future retry (CPU view is already unmapped; mark token=0).
                 self.quarantined_ibs.push(PooledIbBo {
-                    cpu_token: 0,
-                    cpu_ptr: core::ptr::null_mut(),
+                    cpu_token: rem_tok,
+                    cpu_ptr: rem_ptr,
                     ..b
                 });
             }
@@ -436,14 +448,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         size_bytes: u64,
         as_generation: u64,
     ) {
-        if !self.cleanup_raw_bo(handle, cpu_token, cpu_ptr, Some((iova, size_bytes))) {
+        let range = if size_bytes > 0 { Some((iova, size_bytes)) } else { None };
+        if let Some((rem_tok, rem_ptr)) = self.cleanup_raw_bo_step(handle, cpu_token, cpu_ptr, range) {
             self.quarantined_ibs.push(PooledIbBo {
                 handle,
                 iova,
                 size_bytes,
                 as_generation,
-                cpu_token: 0,
-                cpu_ptr: core::ptr::null_mut(),
+                cpu_token: rem_tok,
+                cpu_ptr: rem_ptr,
             });
         }
     }
@@ -466,27 +479,34 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.iova_alloc.free_bytes()
     }
 
-    /// Leak-free rollback helper for mid-call error paths and retirement (#179.3).
-    /// Returns `true` iff kernel `BO_FREE` succeeded (so IOVA was reclaimed).
-    fn cleanup_raw_bo(
+    /// Stepped rollback helper: unmaps CPU view -> `BO_CPU_UNMAP` -> `BO_FREE` in strict order,
+    /// returning `None` when completely freed (and IOVA reclaimed) or `Some((rem_tok, rem_ptr))`
+    /// capturing the exact remaining cleanup step for future quarantine retry.
+    fn cleanup_raw_bo_step(
         &mut self,
         handle: u64,
         cpu_token: Option<u32>,
         cpu_ptr: Option<*mut u8>,
         iova_range: Option<(u64, u64)>,
-    ) -> bool {
+    ) -> Option<(u32, *mut u8)> {
         if let Some(tok) = cpu_token.filter(|&t| t != 0) {
             if let Some(ptr) = cpu_ptr.filter(|p| !p.is_null()) {
-                let _ = self.transport.unmap_cpu_view(tok, ptr);
+                if self.transport.unmap_cpu_view(tok, ptr).is_err() {
+                    return Some((tok, ptr));
+                }
             }
             let unmap_req = NativeAdrenoAbiBoCpuUnmap {
                 handle,
                 token: tok,
                 reserved: 0,
             };
-            let _ = self
+            if self
                 .transport
-                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
+                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut [])
+                .is_err()
+            {
+                return Some((tok, core::ptr::null_mut()));
+            }
         }
         let free_req = NativeAdrenoAbiBoFree { handle };
         let free_res = self
@@ -498,10 +518,23 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             if let Some((va, sz)) = iova_range {
                 self.iova_alloc.free(va, sz);
             }
-            true
+            None
         } else {
-            false
+            Some((0, core::ptr::null_mut()))
         }
+    }
+
+    /// Leak-free rollback helper for mid-call error paths and Drop (#179.3).
+    /// Returns `true` iff kernel `BO_FREE` succeeded (so IOVA was reclaimed).
+    fn cleanup_raw_bo(
+        &mut self,
+        handle: u64,
+        cpu_token: Option<u32>,
+        cpu_ptr: Option<*mut u8>,
+        iova_range: Option<(u64, u64)>,
+    ) -> bool {
+        self.cleanup_raw_bo_step(handle, cpu_token, cpu_ptr, iova_range)
+            .is_none()
     }
 
     /// Rollback helper strictly for mid-`allocate_or_import` failures (NEVER called for IB retirement,
@@ -515,7 +548,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         cpu_ptr: Option<*mut u8>,
         iova_range: Option<(u64, u64)>,
     ) {
-        if !self.cleanup_raw_bo(handle, cpu_token, cpu_ptr, iova_range) {
+        if let Some((rem_tok, rem_ptr)) =
+            self.cleanup_raw_bo_step(handle, cpu_token, cpu_ptr, iova_range)
+        {
             let id = self.next_token_id;
             self.next_token_id += 1;
             let tok = NmResourceToken {
@@ -524,7 +559,16 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 kind,
                 flags: 0,
             };
-            self.quarantined_raw_bos.insert(id, (tok, handle, iova_range));
+            self.quarantined_raw_bos.insert(
+                id,
+                QuarantinedRawBo {
+                    token: tok,
+                    handle,
+                    iova_range,
+                    cpu_token: rem_tok,
+                    cpu_ptr: rem_ptr,
+                },
+            );
             self.last_failed_rollback_token = Some(tok);
         }
     }
@@ -538,18 +582,20 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             return;
         }
         let entries = core::mem::take(&mut self.quarantined_raw_bos);
-        for (id, (tok, handle, iova_range)) in entries {
-            let free_req = NativeAdrenoAbiBoFree { handle };
-            if self
-                .transport
-                .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut [])
-                .is_ok()
+        for (id, q) in entries {
+            let tok = if q.cpu_token != 0 { Some(q.cpu_token) } else { None };
+            let ptr = if !q.cpu_ptr.is_null() { Some(q.cpu_ptr) } else { None };
+            if let Some((rem_tok, rem_ptr)) =
+                self.cleanup_raw_bo_step(q.handle, tok, ptr, q.iova_range)
             {
-                if let Some((va, sz)) = iova_range {
-                    self.iova_alloc.free(va, sz);
-                }
-            } else {
-                self.quarantined_raw_bos.insert(id, (tok, handle, iova_range));
+                self.quarantined_raw_bos.insert(
+                    id,
+                    QuarantinedRawBo {
+                        cpu_token: rem_tok,
+                        cpu_ptr: rem_ptr,
+                        ..q
+                    },
+                );
             }
         }
     }
@@ -659,20 +705,27 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn free_bo(&mut self, token: NmResourceToken) -> Result<(), XnuAdrenoError> {
         // Also support retrying a quarantined mid-alloc rollback BO via its minted token!
-        if let Some((q_tok, q_handle, q_iova)) = self
+        if let Some(q) = self
             .quarantined_raw_bos
             .get(&token.id)
             .copied()
-            .filter(|(t, _, _)| *t == token)
+            .filter(|q| q.token == token)
         {
-            let _ = q_tok;
-            let free_req = NativeAdrenoAbiBoFree { handle: q_handle };
-            self.transport
-                .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut [])?;
-            self.quarantined_raw_bos.remove(&token.id);
-            if let Some((va, sz)) = q_iova {
-                self.iova_alloc.free(va, sz);
+            let tok = if q.cpu_token != 0 { Some(q.cpu_token) } else { None };
+            let ptr = if !q.cpu_ptr.is_null() { Some(q.cpu_ptr) } else { None };
+            if let Some((rem_tok, rem_ptr)) =
+                self.cleanup_raw_bo_step(q.handle, tok, ptr, q.iova_range)
+            {
+                if let Some(entry) = self.quarantined_raw_bos.get_mut(&token.id) {
+                    entry.cpu_token = rem_tok;
+                    entry.cpu_ptr = rem_ptr;
+                }
+                return Err(XnuAdrenoError::IoKitError {
+                    method: if rem_tok != 0 { method::BO_CPU_UNMAP } else { method::BO_FREE },
+                    status: -1,
+                });
             }
+            self.quarantined_raw_bos.remove(&token.id);
             return Ok(());
         }
         // C2-P0.4: Validate & keep BO handle in `self.bos` until kernel BO_FREE succeeds so a
@@ -759,11 +812,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
             Vec::with_capacity(ibs.len());
         let coherent = self.owned_is_coherent();
+        let rollback_gen = self.address_space_generation;
         for (idx, words) in ibs.iter().enumerate() {
             let byte_len = words.len() * 4;
             if byte_len == 0 {
                 for (h, tok, ptr, va, sz) in uploaded {
-                    self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                    self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
                 }
                 return Err(XnuAdrenoError::EmptySubmission);
             }
@@ -805,9 +859,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     alloc_res
                 };
                 if let Err(e) = alloc_res {
-                    let g = self.address_space_generation;
                     for (h, tok, ptr, va, sz) in uploaded {
-                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, g);
+                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
                     }
                     return Err(e);
                 }
@@ -816,9 +869,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 let iova = match self.alloc_iova(aligned_sz, page_sz) {
                     Ok(va) => va,
                     Err(e) => {
-                        self.cleanup_raw_bo(handle, None, None, None);
+                        self.release_or_quarantine_ib(handle, None, None, 0, 0, rollback_gen);
                         for (h, tok, ptr, va, sz) in uploaded {
-                            self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                            self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
                         }
                         return Err(e);
                     }
@@ -838,9 +891,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     as_bytes(&map_req),
                     as_bytes_mut(&mut map_rep),
                 ) {
-                    self.cleanup_raw_bo(handle, None, None, Some((iova, aligned_sz)));
+                    self.release_or_quarantine_ib(handle, None, None, iova, aligned_sz, rollback_gen);
                     for (h, tok, ptr, va, sz) in uploaded {
-                        self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
                     }
                     return Err(e);
                 }
@@ -852,9 +905,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     as_bytes(&cmap_req),
                     as_bytes_mut(&mut cmap_rep),
                 ) {
-                    self.cleanup_raw_bo(handle, None, None, Some((iova, aligned_sz)));
+                    self.release_or_quarantine_ib(handle, None, None, iova, aligned_sz, rollback_gen);
                     for (h, tok, ptr, va, sz) in uploaded {
-                        self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
                     }
                     return Err(e);
                 }
@@ -862,22 +915,31 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 let (ptr, mapped_len) = match self.transport.map_cpu_view(cmap_rep.token) {
                     Ok(v) => v,
                     Err(e) => {
-                        self.cleanup_raw_bo(handle, Some(cmap_rep.token), None, Some((iova, aligned_sz)));
+                        self.release_or_quarantine_ib(
+                            handle,
+                            Some(cmap_rep.token),
+                            None,
+                            iova,
+                            aligned_sz,
+                            rollback_gen,
+                        );
                         for (h, tok, ptr, va, sz) in uploaded {
-                            self.cleanup_raw_bo(h, tok, ptr, Some((va, sz)));
+                            self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
                         }
                         return Err(e);
                     }
                 };
                 if ptr.is_null() || (mapped_len as u64) < aligned_sz {
-                    self.cleanup_raw_bo(
+                    self.release_or_quarantine_ib(
                         handle,
                         Some(cmap_rep.token),
                         if ptr.is_null() { None } else { Some(ptr) },
-                        Some((iova, aligned_sz)),
+                        iova,
+                        aligned_sz,
+                        rollback_gen,
                     );
                     for (h, tok, p, va, sz) in uploaded {
-                        self.cleanup_raw_bo(h, tok, p, Some((va, sz)));
+                        self.release_or_quarantine_ib(h, tok, p, va, sz, rollback_gen);
                     }
                     return Err(XnuAdrenoError::InvalidArgument(
                         "map_cpu_view returned mapping smaller than IB aligned_sz",
@@ -1784,9 +1846,9 @@ mod tests {
         let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
         let ib = [0x7010_0001u32, 0u32];
 
-        // 1. Submit 24 IBs in flight simultaneously -> exceeds MAX_POOLED_IB_BOS (16) on retire.
+        // 1. Submit MAX_POOLED_IB_BOS + 8 IBs in flight simultaneously -> caps at MAX_POOLED_IB_BOS on retire.
         let mut last_fence = None;
-        for _ in 0..24 {
+        for _ in 0..(MAX_POOLED_IB_BOS + 8) {
             last_fence = Some(backend.submit_ibs(&[&ib], None, 1_000_000).unwrap());
         }
         let f = last_fence.unwrap();
@@ -1833,6 +1895,54 @@ mod tests {
         assert_eq!(backend.transport().live_bo_count(), 1);
         backend.transport_mut().fail_method = None;
         let _ = backend.retire(f4).unwrap();
+        assert_eq!(backend.quarantined_ibs.len(), 0);
+        assert_eq!(backend.transport().live_bo_count(), 0);
+
+        // 6. Phase 5 120Hz IB pool caps: 632 KiB & 1 MiB IBs pool & reuse, while 1 MiB + 4 KiB
+        //    does NOT pool, and total pooled bytes cap strictly at 8 MiB!
+        backend.transport_mut().params_flags &= !params_flags::MEMORY_PRESSURE;
+        assert!(!backend.has_memory_pressure().unwrap());
+        let ib_632k = vec![0x7010_0001u32; (632 * 1024) / 4];
+        let f632_1 = backend.submit_ibs(&[&ib_632k], None, 1_000_000).unwrap();
+        assert!(backend.wait(f632_1, 1_000_000).unwrap());
+        let _ = backend.retire(f632_1).unwrap();
+        assert_eq!(backend.pooled_ib_count(), 1);
+        let hits_before = backend.ib_pool_hits;
+        let f632_2 = backend.submit_ibs(&[&ib_632k], None, 1_000_000).unwrap();
+        assert_eq!(backend.ib_pool_hits, hits_before + 1);
+        assert!(backend.wait(f632_2, 1_000_000).unwrap());
+        let _ = backend.retire(f632_2).unwrap();
+        backend.purge_ib_pool();
+
+        // Exact 1 MiB boundary pools; 10 × 1 MiB in flight caps at 8 MiB on retire.
+        let ib_1m = vec![0x7010_0001u32; (1024 * 1024) / 4];
+        let mut last_1m = None;
+        for _ in 0..10 {
+            last_1m = Some(backend.submit_ibs(&[&ib_1m], None, 1_000_000).unwrap());
+        }
+        let f1m = last_1m.unwrap();
+        assert!(backend.wait(f1m, 1_000_000).unwrap());
+        let _ = backend.retire(f1m).unwrap();
+        assert_eq!(backend.pooled_ib_bytes(), MAX_POOLED_IB_BYTES);
+        assert_eq!(backend.pooled_ib_count(), 8);
+        backend.purge_ib_pool();
+
+        // 1 MiB + 4 KiB exceeds MAX_SINGLE_POOLED_IB_BYTES -> never enters pool.
+        let ib_over = vec![0x7010_0001u32; (1024 * 1024 + 4096) / 4];
+        let f_over = backend.submit_ibs(&[&ib_over], None, 1_000_000).unwrap();
+        assert!(backend.wait(f_over, 1_000_000).unwrap());
+        let _ = backend.retire(f_over).unwrap();
+        assert_eq!(backend.pooled_ib_count(), 0);
+        assert_eq!(backend.transport().live_bo_count(), 0);
+
+        // 7. Mid-submit_ibs rollback quarantine: if 2nd IB fails (empty slice) AND BO_FREE fails
+        //    on rolling back the 1st uploaded IB, 1st IB is quarantined and reclaimed later!
+        backend.transport_mut().fail_method = Some(method::BO_FREE);
+        assert!(backend.submit_ibs(&[&ib_632k, &[]], None, 1_000_000).is_err());
+        assert_eq!(backend.quarantined_ibs.len(), 1);
+        assert_eq!(backend.transport().live_bo_count(), 1);
+        backend.transport_mut().fail_method = None;
+        backend.purge_ib_pool();
         assert_eq!(backend.quarantined_ibs.len(), 0);
         assert_eq!(backend.transport().live_bo_count(), 0);
     }

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace nm::pm4 {
@@ -270,10 +271,11 @@ void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *dat
 
 } // namespace
 
-NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
-                                uint64_t expected_as_generation, const IbLimits &limits,
-                                SegmentedBatch &out) {
-    NmEmitStatus st = nm_command_batch_validate(batch_bytes, batch_len, expected_as_generation);
+static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
+                                            uint64_t expected_as_generation, const IbLimits &limits,
+                                            int verify_checksum, SegmentedBatch &out) {
+    NmEmitStatus st = nm_command_batch_validate_opts(batch_bytes, batch_len, expected_as_generation,
+                                                     verify_checksum);
     if (st != NM_EMIT_OK) {
         return st;
     }
@@ -3204,7 +3206,74 @@ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
     return NM_EMIT_OK;
 }
 
+NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
+                                uint64_t expected_as_generation, const IbLimits &limits,
+                                SegmentedBatch &out) {
+    return emit_command_batch_opts(batch_bytes, batch_len, expected_as_generation, limits, 1, out);
+}
+
 } // namespace nm::pm4
+
+namespace {
+
+NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
+                                  uint64_t expected_as_generation,
+                                  const NmPm4EmitConfig *config,
+                                  int verify_checksum,
+                                  NmPm4SegmentedResult *out_result) {
+    if (!out_result) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+
+    try {
+        nm::pm4::IbLimits limits{};
+        if (config) {
+            if (config->max_dwords_per_ib > 0) limits.max_dwords_per_ib = config->max_dwords_per_ib;
+            if (config->max_bo_refs_per_ib > 0) limits.max_bo_refs_per_ib = config->max_bo_refs_per_ib;
+            if (config->max_relocs_per_ib > 0) limits.max_relocs_per_ib = config->max_relocs_per_ib;
+            if (config->max_segments > 0) limits.max_segments = config->max_segments;
+        }
+
+        nm::pm4::SegmentedBatch batch;
+        NmEmitStatus st = nm::pm4::emit_command_batch_opts(
+            batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, batch);
+        if (st != NM_EMIT_OK) {
+            return st;
+        }
+
+        auto alloc_copy = [](auto &vec, auto *&ptr, uint32_t &cnt) -> bool {
+            cnt = static_cast<uint32_t>(vec.size());
+            if (vec.empty()) {
+                ptr = nullptr;
+                return true;
+            }
+            using T = typename std::decay_t<decltype(vec)>::value_type;
+            ptr = static_cast<T *>(std::malloc(vec.size() * sizeof(T)));
+            if (!ptr) return false;
+            std::memcpy(ptr, vec.data(), vec.size() * sizeof(T));
+            return true;
+        };
+
+        if (!alloc_copy(batch.words, out_result->words, out_result->word_count) ||
+            !alloc_copy(batch.segments, out_result->segments, out_result->segment_count) ||
+            !alloc_copy(batch.bo_refs, out_result->bo_refs, out_result->bo_ref_count) ||
+            !alloc_copy(batch.relocs, out_result->relocs, out_result->reloc_count) ||
+            !alloc_copy(batch.fences, out_result->fences, out_result->fence_count)) {
+            nm_pm4_a740_result_free(out_result);
+            return NM_EMIT_ERR_OUT_OF_CAPACITY;
+        }
+        return NM_EMIT_OK;
+    } catch (const std::bad_alloc &) {
+        nm_pm4_a740_result_free(out_result);
+        return NM_EMIT_ERR_OUT_OF_CAPACITY;
+    } catch (...) {
+        nm_pm4_a740_result_free(out_result);
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+}
+
+} // namespace
 
 extern "C" {
 
@@ -3212,48 +3281,16 @@ NmEmitStatus nm_pm4_a740_emit_batch(const uint8_t *batch_bytes, size_t batch_len
                                     uint64_t expected_as_generation,
                                     const NmPm4EmitConfig *config,
                                     NmPm4SegmentedResult *out_result) {
-    if (!out_result) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
-    }
-    std::memset(out_result, 0, sizeof(*out_result));
+    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, 1,
+                                out_result);
+}
 
-    nm::pm4::IbLimits limits{};
-    if (config) {
-        if (config->max_dwords_per_ib > 0) limits.max_dwords_per_ib = config->max_dwords_per_ib;
-        if (config->max_bo_refs_per_ib > 0) limits.max_bo_refs_per_ib = config->max_bo_refs_per_ib;
-        if (config->max_relocs_per_ib > 0) limits.max_relocs_per_ib = config->max_relocs_per_ib;
-        if (config->max_segments > 0) limits.max_segments = config->max_segments;
-    }
-
-    nm::pm4::SegmentedBatch batch;
-    NmEmitStatus st = nm::pm4::emit_command_batch(batch_bytes, batch_len, expected_as_generation,
-                                                  limits, batch);
-    if (st != NM_EMIT_OK) {
-        return st;
-    }
-
-    auto alloc_copy = [](auto &vec, auto *&ptr, uint32_t &cnt) -> bool {
-        cnt = static_cast<uint32_t>(vec.size());
-        if (vec.empty()) {
-            ptr = nullptr;
-            return true;
-        }
-        using T = typename std::decay_t<decltype(vec)>::value_type;
-        ptr = static_cast<T *>(std::malloc(vec.size() * sizeof(T)));
-        if (!ptr) return false;
-        std::memcpy(ptr, vec.data(), vec.size() * sizeof(T));
-        return true;
-    };
-
-    if (!alloc_copy(batch.words, out_result->words, out_result->word_count) ||
-        !alloc_copy(batch.segments, out_result->segments, out_result->segment_count) ||
-        !alloc_copy(batch.bo_refs, out_result->bo_refs, out_result->bo_ref_count) ||
-        !alloc_copy(batch.relocs, out_result->relocs, out_result->reloc_count) ||
-        !alloc_copy(batch.fences, out_result->fences, out_result->fence_count)) {
-        nm_pm4_a740_result_free(out_result);
-        return NM_EMIT_ERR_OUT_OF_CAPACITY;
-    }
-    return NM_EMIT_OK;
+NmEmitStatus nm_pm4_a740_emit_batch_inprocess(const uint8_t *batch_bytes, size_t batch_len,
+                                              uint64_t expected_as_generation,
+                                              const NmPm4EmitConfig *config,
+                                              NmPm4SegmentedResult *out_result) {
+    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, 0,
+                                out_result);
 }
 
 void nm_pm4_a740_result_free(NmPm4SegmentedResult *result) {

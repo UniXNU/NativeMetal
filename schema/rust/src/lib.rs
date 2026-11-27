@@ -16,16 +16,33 @@ pub use fence::*;
 pub use resource::*;
 pub use rpc::*;
 
+/// Compile-time IEEE 802.3 CRC32 lookup table (reflected polynomial `0xEDB8_8320`).
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut b = 0;
+        while b < 8 {
+            c = if (c & 1) != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+            b += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
 /// IEEE 802.3 CRC32 (reflected polynomial `0xEDB8_8320`), bit-exact with `nm_crc32_update` in C.
 #[must_use]
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
     for &byte in data {
-        c ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (c & 1).wrapping_neg();
-            c = (c >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        c = CRC32_TABLE[((c ^ u32::from(byte)) & 0xFF) as usize] ^ (c >> 8);
     }
     !c
 }
@@ -38,5 +55,9 @@ mod tests {
     fn crc32_matches_standard_vector() {
         assert_eq!(crc32_update(0, b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32_update(0, b""), 0x0000_0000);
+        // Verify incremental chaining matches one-shot across split boundaries.
+        let part1 = crc32_update(0, b"1234");
+        let part2 = crc32_update(part1, b"56789");
+        assert_eq!(part2, 0xCBF4_3926);
     }
 }

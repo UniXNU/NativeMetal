@@ -743,6 +743,7 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
     dispatch_queue_t _completionQueue;
     dispatch_queue_t _ioSurfaceMaintQueue;
     dispatch_source_t _ioSurfaceSweepTimer;
+    dispatch_source_t _ioSurfaceMemPressureSource;
     NSObject *_ioSurfaceTimerLock;
     NSMutableDictionary<NSString *, id> *_pipelineCache;
     NMV2TransientBO *_wavePvtMemBO;
@@ -806,8 +807,8 @@ static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
 static constexpr uint64_t kNMV2TransientPoolMaxTotalBytes = 32ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kNMV2DataArenaChunkBytes = 256ULL * 1024ULL;
 static constexpr uint64_t kNMV2DescArenaChunkBytes = 1024ULL * 1024ULL;
-static constexpr NSUInteger kNMV2IoSurfaceIdleMaxCount = 32u;
-static constexpr uint64_t kNMV2IoSurfaceIdleMaxBytes = 128ULL * 1024ULL * 1024ULL;
+static constexpr NSUInteger kNMV2IoSurfaceIdleMaxCount = 48u;
+static constexpr uint64_t kNMV2IoSurfaceIdleMaxBytes = 256ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
 
@@ -824,8 +825,10 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
         _registryID = 0x43050a01ULL;
     }
     nm_v2_device_get_info(_dev, &_devInfo);
-    _completionQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.completion",
-                                             DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t compAttr = dispatch_queue_attr_make_with_autorelease_frequency(
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0),
+        DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+    _completionQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.completion", compAttr);
     _ioSurfaceMaintQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.iosurface-maint",
                                                  DISPATCH_QUEUE_SERIAL);
     _ioSurfaceTimerLock = [[NSObject alloc] init];
@@ -857,6 +860,21 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
                                       25ULL * 1000ULL * 1000ULL);
             // Resume immediately so dealloc can always safely dispatch_source_cancel without trapping.
             dispatch_resume(_ioSurfaceSweepTimer);
+        }
+        _ioSurfaceMemPressureSource = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            _ioSurfaceMaintQueue);
+        if (_ioSurfaceMemPressureSource) {
+            __weak NMV2DeviceState *weakSelf = self;
+            dispatch_source_set_event_handler(_ioSurfaceMemPressureSource, ^{
+                NMV2DeviceState *strongSelf = weakSelf;
+                if (strongSelf) {
+                    [strongSelf _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO];
+                    [strongSelf _purgeTransientBoPool];
+                }
+            });
+            dispatch_resume(_ioSurfaceMemPressureSource);
         }
     }
 #if NM_V2_HAS_AIR_COMPILER
@@ -1782,6 +1800,10 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
                 dispatch_source_cancel(_ioSurfaceSweepTimer);
                 _ioSurfaceSweepTimer = nil;
             }
+            if (_ioSurfaceMemPressureSource) {
+                dispatch_source_cancel(_ioSurfaceMemPressureSource);
+                _ioSurfaceMemPressureSource = nil;
+            }
             _ioSurfaceTimerArmedDeadlineNs = 0ULL;
         }
     }
@@ -2410,17 +2432,40 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 8;
 // Queue, CommandBuffer, Blit & Compute Encoders
 // ============================================================================
 static char kNMV2SubmitQueueKey = 0;
+static char kNMV2CustomCompQueueKey = 0;
+static thread_local const void *tNMV2ActiveSubmitQueue = nullptr;
+static thread_local const void *tNMV2ActiveCallbackQueue = nullptr;
+static thread_local const void *tNMV2ActiveScheduledCB = nullptr;
+static thread_local const void *tNMV2ActiveCompletedCB = nullptr;
+
+struct NMV2ThreadPtrScope {
+    const void **slot;
+    const void *prev;
+    NMV2ThreadPtrScope(const void **s, const void *v) : slot(s), prev(*s) { *slot = v; }
+    ~NMV2ThreadPtrScope() { *slot = prev; }
+};
+
+@class NMV2CommandBuffer;
 
 @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
 @public
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     dispatch_queue_t _submitQueue;
+    dispatch_queue_t _callbackQueue;
     dispatch_queue_t _completionQueue;
     dispatch_queue_t _submissionQueue;
-    std::atomic<uint32_t> _pendingSubmitCount;
-    std::atomic<uint32_t> _pendingEventWaitSubmitCount;
-    NSMutableArray *_enqueuedOrder; // D2-P0.3: preserves strict Metal enqueue() submission order
+    NSCondition *_queueCond;
+    NSMutableArray<NMV2CommandBuffer *> *_enqueuedOrder; // D2-P0.3: preserves strict Metal enqueue() order
+    NSMutableArray<NMV2CommandBuffer *> *_readyToSubmit; // Strict FIFO ready prefix awaiting single submitter
+    NSMutableSet<NMV2CommandBuffer *> *_inFlightCommitted; // Committed CBs whose submit has not yet finished
+    NMV2CommandBuffer *_currentExecutingCB;              // Single CB currently inside _executeCommitOnSubmitQueue
+    BOOL _submitExecuting;                               // YES strictly while a thread is inside _executeCommitOnSubmitQueue
+    BOOL _submitWorkerDispatched;                        // YES while a _drainSubmitWorker block is queued/running on _submitQueue
+    uint64_t _issuedSubmitSeq;                           // Monotonic seq assigned on entering _readyToSubmit
+    uint64_t _finishedSubmitSeq;                         // Highest seq whose _executeCommitOnSubmitQueue returned
+    uint32_t _pendingSubmitCount;                        // Ready + running CB count (protected by _queueCond)
+    uint32_t _pendingEventWaitSubmitCount;               // Ready + running CBs with _waitFlagAtCommit (protected by _queueCond)
     NSUInteger _maxCommandBufferCount;
     NSUInteger _gpuPriority;
     NSUInteger _bgPriority;
@@ -2449,7 +2494,9 @@ static char kNMV2SubmitQueueKey = 0;
 - (dispatch_queue_t)completionQueue;
 - (void)setSubmissionQueue:(dispatch_queue_t)queue;
 - (dispatch_queue_t)commitQueue;
-- (void)_drainCommittedBuffers;
+- (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline;
+- (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
+- (void)_drainSubmitWorker;
 @end
 
 @interface NMV2PendingEventOp : NSObject {
@@ -2531,10 +2578,26 @@ enum : uint32_t {
     NMV2TransientBO *_descArenaChunk;
     uint64_t _descArenaOffset;
     BOOL _descArenaMarkedForBatch;
-    dispatch_semaphore_t _schedSem;
-    dispatch_semaphore_t _doneSem;
+    NSCondition *_waitCond;
+    dispatch_queue_t _resolvedCallbackQueue;
+    const void *_resolvedCallbackQueuePtr;
+    BOOL _submitDone;
+    BOOL _completionStatePublished;
+    BOOL _scheduledHandlersDone;
+    BOOL _completedHandlersDone;
+    BOOL _schedHandlersSealed;
+    BOOL _compHandlersSealed;
+    BOOL _schedDrainerActive;
+    BOOL _compDrainerActive;
+    BOOL _schedDispatchInFlight;
+    BOOL _completePendingAfterSched;
+    BOOL _committingTailBatch;
     BOOL _enqueuedInQueue;
     BOOL _committedFlag;
+    BOOL _queuedForSubmit;
+    BOOL _waitFlagAtCommit;
+    BOOL _hasSegmentsAtCommit;
+    uint64_t _submitSeq;
     BOOL _completing;
     BOOL _finished;
     BOOL _hasGpuCommands;
@@ -4014,6 +4077,39 @@ static inline uint64_t nm_v2_texture_root_token(NMV2Texture *tex) {
     return cur ? cur->_res.token_id : 0ULL;
 }
 
+static BOOL nm_v2_cb_has_write_to_buffer(NMV2DeviceState *st,
+                                         NMV2CommandBuffer *cb,
+                                         NMV2Buffer *buf) {
+    if (!st || !st->_dev || !cb || !buf || buf->_res.token_id == 0ULL) return NO;
+    const uint64_t bufRootTok = nm_v2_buffer_root_token(buf);
+    const uint32_t bufSurfId = buf->_iosurface ? IOSurfaceGetID(buf->_iosurface) : 0u;
+    // Hold `@synchronized(cb)` across both `_batch` and `_segments` so concurrent
+    // `_sealCurrentBatchSegment` / `_executeCommitOnSubmitQueue` can never destroy a raw
+    // `NmV2CommandBatch *` while we inspect it!
+    @synchronized(cb) {
+        if (cb->_committingTailBatch) {
+            return YES;
+        }
+        if (cb->_batch && nm_v2_batch_has_write_to(st->_dev, cb->_batch, buf->_res.token_id) != 0) {
+            return YES;
+        }
+        for (NMV2CmdSegment *seg in cb->_segments) {
+            if (seg->_kind == kNMV2SegCpuBlit) {
+                if (seg->_cpuWriteRootToken == 0ULL ||
+                    seg->_cpuWriteRootToken == bufRootTok ||
+                    seg->_cpuWriteRootToken == buf->_res.token_id ||
+                    (bufSurfId != 0u && seg->_cpuWriteIosurfaceId == bufSurfId)) {
+                    return YES;
+                }
+            } else if (seg->_kind == kNMV2SegGpuBatch && seg->_batch &&
+                       nm_v2_batch_has_write_to(st->_dev, seg->_batch, buf->_res.token_id) != 0) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
 // D2-P0.2 / #354 #1: Metal allows 4B/8B-aligned constant buffer offsets (e.g. QuartzCore/AppKit
 // sub-allocated uniform rings), while Adreno 740 bindless UBO descriptors require 16B alignment.
 // When `(va & 15) != 0` and the buffer is CPU-mapped, stage into a 16B-aligned CB data arena slice!
@@ -4039,36 +4135,97 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
     const size_t copyBytes = (size_t)std::min<uint64_t>(sz, 262144ULL);
     const size_t allocBytes = (copyBytes + 63u) & ~((size_t)63u);
     NMV2DeviceState *st = nm_v2_state(device);
-    BOOL writtenInSameCB = NO;
-    if (st && st->_dev && cmdBuf && buf->_res.token_id != 0) {
-        if (cmdBuf->_batch && nm_v2_batch_has_write_to(st->_dev, cmdBuf->_batch, buf->_res.token_id) != 0) {
-            writtenInSameCB = YES;
-        }
-        if (!writtenInSameCB) {
-            const uint64_t bufRootTok = nm_v2_buffer_root_token(buf);
-            const uint32_t bufSurfId = buf->_iosurface ? IOSurfaceGetID(buf->_iosurface) : 0u;
-            @synchronized(cmdBuf) {
-                for (NMV2CmdSegment *seg in cmdBuf->_segments) {
-                    if (seg->_kind == kNMV2SegCpuBlit) {
-                        if (seg->_cpuWriteRootToken == 0ULL ||
-                            seg->_cpuWriteRootToken == bufRootTok ||
-                            seg->_cpuWriteRootToken == buf->_res.token_id ||
-                            (bufSurfId != 0u && seg->_cpuWriteIosurfaceId == bufSurfId)) {
-                            writtenInSameCB = YES;
-                            break;
-                        }
-                    } else if (seg->_kind == kNMV2SegGpuBatch && seg->_batch &&
-                               nm_v2_batch_has_write_to(st->_dev, seg->_batch, buf->_res.token_id) != 0) {
-                        writtenInSameCB = YES;
-                        break;
-                    }
+    const BOOL writtenInSameCB = nm_v2_cb_has_write_to_buffer(st, cmdBuf, buf);
+    BOOL needsDeferredGpuStage = NO;
+    if (!writtenInSameCB && st && st->_dev && buf->_res.token_id != 0 && cmdBuf && cmdBuf->_queue) {
+        // Collect strictly EARLIER CBs in exact Metal queue order:
+        //   _currentExecutingCB -> _readyToSubmit (stopping at cmdBuf) -> _enqueuedOrder (stopping at cmdBuf).
+        // This never falsely includes CBs enqueued AFTER `cmdBuf` (even if committed early!).
+        NMV2CommandQueue *q = cmdBuf->_queue;
+        NSMutableArray<NMV2CommandBuffer *> *candidates = nil;
+        [q->_queueCond lock];
+        if (q->_currentExecutingCB || q->_readyToSubmit.count > 0 || q->_enqueuedOrder.count > 0) {
+            candidates = [[NSMutableArray alloc] init];
+            BOOL reachedSelf = NO;
+            if (q->_currentExecutingCB) {
+                if (q->_currentExecutingCB == cmdBuf) {
+                    reachedSelf = YES;
+                } else {
+                    [candidates addObject:q->_currentExecutingCB];
+                }
+            }
+            if (!reachedSelf) {
+                for (NMV2CommandBuffer *other in q->_readyToSubmit) {
+                    if (!other) continue;
+                    if (other == cmdBuf) { reachedSelf = YES; break; }
+                    [candidates addObject:other];
+                }
+            }
+            if (!reachedSelf) {
+                for (NMV2CommandBuffer *other in q->_enqueuedOrder) {
+                    if (!other) continue;
+                    if (other == cmdBuf) break;
+                    [candidates addObject:other];
                 }
             }
         }
+        [q->_queueCond unlock];
+
+        NSMutableArray<NMV2CommandBuffer *> *writers = nil;
+        for (NMV2CommandBuffer *other in candidates) {
+            if (nm_v2_cb_has_write_to_buffer(st, other, buf)) {
+                if (!writers) writers = [[NSMutableArray alloc] init];
+                [writers addObject:other];
+            }
+        }
+        if (writers.count > 0) {
+            const BOOL onActiveSubmit = (tNMV2ActiveSubmitQueue == (__bridge const void *)q);
+            const BOOL onSubmitQ = (dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)q);
+            for (;;) {
+                NMV2CommandBuffer *takeOverTarget = nil;
+                BOOL allDone = YES;
+                BOOL canWait = !onActiveSubmit && !onSubmitQ && (q->_pendingEventWaitSubmitCount == 0u);
+                [q->_queueCond lock];
+                canWait = !onActiveSubmit && !onSubmitQ && (q->_pendingEventWaitSubmitCount == 0u);
+                for (NMV2CommandBuffer *w in writers) {
+                    const BOOL stillPending = (q->_currentExecutingCB == w) ||
+                                              [q->_readyToSubmit containsObject:w] ||
+                                              [q->_enqueuedOrder containsObject:w];
+                    if (stillPending) {
+                        allDone = NO;
+                        if (!w->_committedFlag || !w->_queuedForSubmit) {
+                            canWait = NO;
+                        } else if (onSubmitQ && !onActiveSubmit && q->_pendingEventWaitSubmitCount == 0u &&
+                                   [q->_readyToSubmit containsObject:w]) {
+                            takeOverTarget = w;
+                        }
+                    }
+                }
+                if (allDone) {
+                    [q->_queueCond unlock];
+                    break;
+                }
+                if (takeOverTarget) {
+                    // Caller on `commitQueue` (`_submitQueue`) can safely take over ready non-wait
+                    // predecessor writers inline rather than failing valid UBO staging!
+                    [q->_queueCond unlock];
+                    [q _takeOverReadyOnSubmitQueueUpTo:takeOverTarget];
+                    continue;
+                }
+                if (!canWait) {
+                    [q->_queueCond unlock];
+                    needsDeferredGpuStage = YES;
+                    break;
+                }
+                [q->_queueCond wait];
+                [q->_queueCond unlock];
+            }
+        }
     }
-    if (writtenInSameCB) {
+    if (writtenInSameCB || needsDeferredGpuStage) {
         // If outside a render pass and dword-aligned, stage via ordered GPU buffer blit so
-        // earlier writes/segments in this CB are observed in strict GPU program order.
+        // earlier writes/segments in this CB (or pending event-wait producers on this queue)
+        // are observed in strict GPU program order without host-side deadlocks or stale reads.
         if (!inRenderPass && cmdBuf && cmdBuf->_batch &&
             (offset & 3ULL) == 0ULL && (copyBytes & 3u) == 0u) {
             NMV2TransientBO *gpuStage = nm_v2_alloc_transient_bo_ex(
@@ -4101,18 +4258,10 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
             return nm_a740_pack_ubo_descriptor(gpuStage->_res.gpu_va, (uint64_t)copyBytes, outSlotDwords);
         }
         // Inside an open render pass we cannot safely CPU-read bytes not yet written by earlier
-        // GPU commands or deferred segments in the same unsubmitted CB.
+        // GPU commands or blocked behind an uncommitted/event-wait producer on this queue.
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     if (st && st->_dev && buf->_res.token_id != 0) {
-        // Drain pending async submissions on this command queue before checking GPU-dirty state so
-        // earlier committed producer CBs on the same queue are observed before host CPU staging.
-        if (cmdBuf && cmdBuf->_queue && cmdBuf->_queue->_submitQueue &&
-            dispatch_get_specific(&kNMV2SubmitQueueKey) != (__bridge void *)cmdBuf->_queue &&
-            cmdBuf->_queue->_pendingSubmitCount.load(std::memory_order_acquire) > 0u &&
-            cmdBuf->_queue->_pendingEventWaitSubmitCount.load(std::memory_order_acquire) == 0u) {
-            dispatch_sync(cmdBuf->_queue->_submitQueue, ^{});
-        }
         if (nm_v2_resource_is_gpu_dirty(st->_dev, buf->_res.token_id, buf->_res.token_generation,
                                         buf->_res.token_kind, buf->_res.token_flags) != 0) {
             if (nm_v2_device_wait_idle(st->_dev, 5000000000ULL) != NM_V2_OK) {
@@ -5753,7 +5902,10 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     if (!self) return nil;
     _maxCommandBufferCount = 64;
     _executionEnabled = YES;
+    _queueCond = [[NSCondition alloc] init];
     _enqueuedOrder = [[NSMutableArray alloc] init];
+    _readyToSubmit = [[NSMutableArray alloc] init];
+    _inFlightCommitted = [[NSMutableSet alloc] init];
     return self;
 }
 - (id<MTLDevice>)device { return _device; }
@@ -5794,6 +5946,11 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (NSUInteger)qosLevel { return 0; }
 - (BOOL)supportsBackgroundAppRole { return NO; }
 - (void)setCompletionQueue:(dispatch_queue_t)queue {
+    if (queue) {
+        // Tag custom completion queues with our private key so `waitUntilScheduled` /
+        // `waitUntilCompleted` can detect callers directly occupying a custom serial queue!
+        dispatch_queue_set_specific(queue, &kNMV2CustomCompQueueKey, (__bridge void *)queue, nullptr);
+    }
     @synchronized(self) {
         _completionQueue = queue;
     }
@@ -5813,9 +5970,113 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         return _submissionQueue ? _submissionQueue : _submitQueue;
     }
 }
+- (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb {
+    if (dispatch_get_specific(&kNMV2SubmitQueueKey) != (__bridge void *)self ||
+        tNMV2ActiveSubmitQueue == (__bridge const void *)self) {
+        return;
+    }
+    for (;;) {
+        NSMutableArray<NMV2CommandBuffer *> *drainNow = nil;
+        [_queueCond lock];
+        // Wait if an external inline thread is actively executing; otherwise take over
+        // pending FIFO work directly on `_submitQueue` so queued `_drainSubmitWorker` blocks
+        // behind us on `_submitQueue` can never deadlock us.
+        while (_submitExecuting) {
+            [_queueCond wait];
+        }
+        if (_readyToSubmit.count == 0) {
+            [_queueCond unlock];
+            return;
+        }
+        NSUInteger takeCount = _readyToSubmit.count;
+        if (targetCb) {
+            const NSUInteger idx = [_readyToSubmit indexOfObjectIdenticalTo:targetCb];
+            if (idx == NSNotFound) {
+                [_queueCond unlock];
+                return;
+            }
+            takeCount = idx + 1;
+        }
+        const NSRange range = NSMakeRange(0, takeCount);
+        drainNow = [[_readyToSubmit subarrayWithRange:range] mutableCopy];
+        [_readyToSubmit removeObjectsInRange:range];
+        _submitExecuting = YES;
+        [_queueCond unlock];
+
+        {
+            NMV2ThreadPtrScope submitScope(&tNMV2ActiveSubmitQueue, (__bridge const void *)self);
+            for (NMV2CommandBuffer *item in drainNow) {
+                [_queueCond lock];
+                _currentExecutingCB = item;
+                [_queueCond unlock];
+                [item _executeCommitOnSubmitQueue];
+                [_queueCond lock];
+                _currentExecutingCB = nil;
+                [_inFlightCommitted removeObject:item];
+                if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
+                if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
+                    _pendingEventWaitSubmitCount -= 1u;
+                }
+                if (item->_submitSeq > _finishedSubmitSeq) {
+                    _finishedSubmitSeq = item->_submitSeq;
+                }
+                [_queueCond broadcast];
+                [_queueCond unlock];
+            }
+        }
+
+        [_queueCond lock];
+        _submitExecuting = NO;
+        if (_readyToSubmit.count > 0 && !_submitWorkerDispatched) {
+            _submitWorkerDispatched = YES;
+            dispatch_async(_submitQueue, ^{
+                [self _drainSubmitWorker];
+            });
+        }
+        [_queueCond broadcast];
+        [_queueCond unlock];
+        if (targetCb) return;
+    }
+}
 - (void)finish {
-    if (_submitQueue && dispatch_get_specific(&kNMV2SubmitQueueKey) != (__bridge void *)self) {
-        dispatch_sync(_submitQueue, ^{});
+    if (tNMV2ActiveSubmitQueue != (__bridge const void *)self) {
+        const BOOL onSubmitQ = (dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)self);
+        [_queueCond lock];
+        NSSet<NMV2CommandBuffer *> *snapshotSet = [_inFlightCommitted copy];
+        [_queueCond unlock];
+        for (;;) {
+            NMV2CommandBuffer *takeOverTarget = nil;
+            [_queueCond lock];
+            BOOL anyLeft = NO;
+            for (NMV2CommandBuffer *cb in snapshotSet) {
+                if ([_inFlightCommitted containsObject:cb]) {
+                    anyLeft = YES;
+                    break;
+                }
+            }
+            if (!anyLeft) {
+                [_queueCond unlock];
+                break;
+            }
+            if (onSubmitQ) {
+                // Only take over ready CBs up to the LAST CB belonging to `snapshotSet` so
+                // CBs committed AFTER `finish` was called are never executed/waited on by `finish`!
+                for (NSInteger i = (NSInteger)_readyToSubmit.count - 1; i >= 0; --i) {
+                    NMV2CommandBuffer *cand = _readyToSubmit[(NSUInteger)i];
+                    if ([snapshotSet containsObject:cand]) {
+                        takeOverTarget = cand;
+                        break;
+                    }
+                }
+            }
+            if (takeOverTarget) {
+                [_queueCond unlock];
+                [self _takeOverReadyOnSubmitQueueUpTo:takeOverTarget];
+                continue;
+            }
+            [_queueCond wait];
+            [_queueCond unlock];
+        }
     }
     NMV2DeviceState *st = nm_v2_state(_device);
     if (st && st->_dev) {
@@ -5880,41 +6141,161 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 }
 - (pid_t)responsibleProcess { return _responsiblePid; }
 - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
-- (void)_drainCommittedBuffers {
-    NSMutableArray *ready = nil;
-    @synchronized(self) {
-        while (_enqueuedOrder.count > 0) {
-            NMV2CommandBuffer *head = _enqueuedOrder[0];
-            BOOL isCommitted = NO;
-            @synchronized(head) {
-                isCommitted = head->_committedFlag;
+- (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+    if (!cb) return;
+    NSMutableArray<NMV2CommandBuffer *> *inlinePrefix = nil;
+    BOOL runInline = NO;
+
+    [_queueCond lock];
+    if (!cb->_enqueuedInQueue) {
+        cb->_enqueuedInQueue = YES;
+        [_enqueuedOrder addObject:cb];
+    }
+    if (!cb->_committedFlag) {
+        @synchronized(cb) {
+            if (cb->_status < MTLCommandBufferStatusCommitted) {
+                cb->_status = MTLCommandBufferStatusCommitted;
             }
-            if (!isCommitted) break;
-            if (!ready) ready = [[NSMutableArray alloc] init];
-            [ready addObject:head];
-            [_enqueuedOrder removeObjectAtIndex:0];
+            cb->_waitFlagAtCommit = cb->_hasEventWaits;
+            cb->_hasSegmentsAtCommit = (cb->_segments.count > 0);
+        }
+        cb->_committedFlag = YES;
+        [_inFlightCommitted addObject:cb];
+    }
+
+    // Move continuous committed prefix from `_enqueuedOrder` into `_readyToSubmit`
+    // in strict Metal enqueue order while holding `_queueCond`.
+    BOOL movedAnyToReady = NO;
+    while (_enqueuedOrder.count > 0) {
+        NMV2CommandBuffer *head = _enqueuedOrder[0];
+        if (!head->_committedFlag) break;
+        [_enqueuedOrder removeObjectAtIndex:0];
+        if (!head->_queuedForSubmit) {
+            head->_queuedForSubmit = YES;
+            head->_submitSeq = ++_issuedSubmitSeq;
+            [_readyToSubmit addObject:head];
+            _pendingSubmitCount += 1u;
+            if (head->_waitFlagAtCommit) {
+                _pendingEventWaitSubmitCount += 1u;
+            }
+            movedAnyToReady = YES;
         }
     }
-    for (NMV2CommandBuffer *cb in ready) {
-        if (_submitQueue) {
-            BOOL hasWaits = NO;
-            @synchronized(cb) {
-                hasWaits = cb->_hasEventWaits;
-            }
-            _pendingSubmitCount.fetch_add(1u, std::memory_order_acq_rel);
-            if (hasWaits) {
-                _pendingEventWaitSubmitCount.fetch_add(1u, std::memory_order_acq_rel);
-            }
-            dispatch_async(_submitQueue, ^{
-                [cb _executeCommitOnSubmitQueue];
-                if (hasWaits) {
-                    self->_pendingEventWaitSubmitCount.fetch_sub(1u, std::memory_order_acq_rel);
+
+    // Inline caller-thread fast-path for `commitAndWaitUntilSubmitted` (eliminates the
+    // 48-level XNU priority inversion between pri-79 WindowServer and background submit workers!):
+    // Claim the single `_submitExecuting` token and pop ONLY the prefix `[0..idx(cb)]`
+    // when no active submitter holds the token, caller is not re-entering `_executeCommitOnSubmitQueue`,
+    // and `cb` reached `_readyToSubmit`.
+    // Also allow callers already executing directly on `commitQueue` (`_submitQueue`) to take over
+    // `[0..idx(cb)]` inline (even with waits/segments) so they never deadlock waiting behind themselves!
+    const BOOL onSubmitQ = (dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)self);
+    if (preferInline && !_submitExecuting &&
+        tNMV2ActiveSubmitQueue != (__bridge const void *)self) {
+        const NSUInteger idx = [_readyToSubmit indexOfObjectIdenticalTo:cb];
+        if (idx != NSNotFound) {
+            BOOL prefixAllowed = YES;
+            if (!onSubmitQ) {
+                for (NSUInteger i = 0; i <= idx; ++i) {
+                    NMV2CommandBuffer *item = _readyToSubmit[i];
+                    if (item->_waitFlagAtCommit || item->_hasSegmentsAtCommit) {
+                        prefixAllowed = NO;
+                        break;
+                    }
                 }
-                self->_pendingSubmitCount.fetch_sub(1u, std::memory_order_acq_rel);
-            });
-        } else {
-            [cb _executeCommitOnSubmitQueue];
+            }
+            if (prefixAllowed) {
+                const NSRange range = NSMakeRange(0, idx + 1);
+                inlinePrefix = [[_readyToSubmit subarrayWithRange:range] mutableCopy];
+                [_readyToSubmit removeObjectsInRange:range];
+                _submitExecuting = YES;
+                runInline = YES;
+            }
         }
+    }
+
+    // Schedule `_submitQueue` INSIDE `_queueCond` so no two threads can race dispatch order.
+    if (!runInline && !_submitExecuting && !_submitWorkerDispatched && _readyToSubmit.count > 0) {
+        _submitWorkerDispatched = YES;
+        dispatch_async(_submitQueue, ^{
+            [self _drainSubmitWorker];
+        });
+    }
+    if (movedAnyToReady) {
+        // Wake any waiter on `_queueCond` (e.g. `finish` or `commitQueue` waiting for a blocked CB).
+        [_queueCond broadcast];
+    }
+    [_queueCond unlock];
+
+    if (runInline) {
+        NMV2ThreadPtrScope submitScope(&tNMV2ActiveSubmitQueue, (__bridge const void *)self);
+        for (NMV2CommandBuffer *item in inlinePrefix) {
+            [_queueCond lock];
+            _currentExecutingCB = item;
+            [_queueCond unlock];
+            [item _executeCommitOnSubmitQueue];
+            [_queueCond lock];
+            _currentExecutingCB = nil;
+            [_inFlightCommitted removeObject:item];
+            if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
+            if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
+                _pendingEventWaitSubmitCount -= 1u;
+            }
+            if (item->_submitSeq > _finishedSubmitSeq) {
+                _finishedSubmitSeq = item->_submitSeq;
+            }
+            [_queueCond broadcast];
+            [_queueCond unlock];
+        }
+        // Release `_submitExecuting`, and schedule `_submitQueue` if new CBs arrived behind us.
+        [_queueCond lock];
+        _submitExecuting = NO;
+        if (_readyToSubmit.count > 0 && !_submitWorkerDispatched) {
+            _submitWorkerDispatched = YES;
+            dispatch_async(_submitQueue, ^{
+                [self _drainSubmitWorker];
+            });
+        }
+        [_queueCond broadcast];
+        [_queueCond unlock];
+    }
+}
+- (void)_drainSubmitWorker {
+    NMV2ThreadPtrScope submitScope(&tNMV2ActiveSubmitQueue, (__bridge const void *)self);
+    for (;;) {
+        NMV2CommandBuffer *item = nil;
+        [_queueCond lock];
+        while (_submitExecuting) {
+            [_queueCond wait];
+        }
+        if (_readyToSubmit.count > 0) {
+            item = _readyToSubmit[0];
+            [_readyToSubmit removeObjectAtIndex:0];
+            _submitExecuting = YES;
+            _currentExecutingCB = item;
+        } else {
+            _submitWorkerDispatched = NO;
+            [_queueCond broadcast];
+            [_queueCond unlock];
+            return;
+        }
+        [_queueCond unlock];
+
+        [item _executeCommitOnSubmitQueue];
+
+        [_queueCond lock];
+        _currentExecutingCB = nil;
+        _submitExecuting = NO;
+        [_inFlightCommitted removeObject:item];
+        if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
+        if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
+            _pendingEventWaitSubmitCount -= 1u;
+        }
+        if (item->_submitSeq > _finishedSubmitSeq) {
+            _finishedSubmitSeq = item->_submitSeq;
+        }
+        [_queueCond broadcast];
+        [_queueCond unlock];
     }
 }
 - (id<MTLCommandBuffer>)commandBuffer {
@@ -5934,8 +6315,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     cb->_pendingEventSignals = [[NSMutableArray alloc] init];
     cb->_segments = [[NSMutableArray alloc] init];
     cb->_retainedObjects = [[NSMutableArray alloc] init];
-    cb->_schedSem = dispatch_semaphore_create(0);
-    cb->_doneSem = dispatch_semaphore_create(0);
+    cb->_waitCond = [[NSCondition alloc] init];
     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
         return nil;
     }
@@ -6034,58 +6414,174 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     }
 }
 - (void)enqueue {
-    @synchronized(self) {
-        if (_status == MTLCommandBufferStatusNotEnqueued) {
-            _status = MTLCommandBufferStatusEnqueued;
-        }
-    }
-    if (_queue) {
-        @synchronized(_queue) {
-            if (!_enqueuedInQueue) {
-                _enqueuedInQueue = YES;
-                [_queue->_enqueuedOrder addObject:self];
+    NMV2CommandQueue *q = _queue;
+    if (q) {
+        [q->_queueCond lock];
+        @synchronized(self) {
+            if (_status == MTLCommandBufferStatusNotEnqueued) {
+                _status = MTLCommandBufferStatusEnqueued;
             }
         }
+        if (!_enqueuedInQueue) {
+            _enqueuedInQueue = YES;
+            [q->_enqueuedOrder addObject:self];
+        }
+        [q->_queueCond unlock];
+    } else {
+        @synchronized(self) {
+            if (_status == MTLCommandBufferStatusNotEnqueued) {
+                _status = MTLCommandBufferStatusEnqueued;
+            }
+        }
+    }
+}
+- (void)_markSubmitDoneWithQueue:(dispatch_queue_t)cbQ {
+    [_waitCond lock];
+    _resolvedCallbackQueuePtr = (__bridge const void *)cbQ;
+    _submitDone = YES;
+    [_waitCond broadcast];
+    [_waitCond unlock];
+}
+- (void)_markCompletionStatePublished {
+    [_waitCond lock];
+    _completionStatePublished = YES;
+    [_waitCond broadcast];
+    [_waitCond unlock];
+}
+- (void)_markScheduledHandlersDoneWithQueue:(dispatch_queue_t)cbQ {
+    [_waitCond lock];
+    _resolvedCallbackQueuePtr = (__bridge const void *)cbQ;
+    _submitDone = YES;
+    _scheduledHandlersDone = YES;
+    [_waitCond broadcast];
+    [_waitCond unlock];
+}
+- (void)_markCompletedHandlersDone {
+    [_waitCond lock];
+    _completionStatePublished = YES;
+    _completedHandlersDone = YES;
+    [_waitCond broadcast];
+    [_waitCond unlock];
+}
+- (void)_runCompletedDrainerOnQueue:(dispatch_queue_t)cbQ {
+    void (^runBlock)(void) = ^{
+        NMV2ThreadPtrScope qScope(&tNMV2ActiveCallbackQueue, cbQ ? (__bridge const void *)cbQ : tNMV2ActiveCallbackQueue);
+        NMV2ThreadPtrScope cbScope(&tNMV2ActiveCompletedCB, (__bridge const void *)self);
+        for (;;) {
+            NSArray<MTLCommandBufferHandler> *batch = nil;
+            @synchronized(self) {
+                if (_completedHandlers.count > 0) {
+                    batch = [_completedHandlers copy];
+                    [_completedHandlers removeAllObjects];
+                } else {
+                    _compHandlersSealed = YES;
+                    _compDrainerActive = NO;
+                    break;
+                }
+            }
+            for (MTLCommandBufferHandler h in batch) {
+                h(self);
+            }
+        }
+        [self _markCompletedHandlersDone];
+    };
+    if (cbQ) {
+        dispatch_async(cbQ, runBlock);
+    } else {
+        runBlock();
+    }
+}
+- (void)_startCompletedDeliveryOnQueue:(dispatch_queue_t)cbQ {
+    BOOL emptyFastPath = NO;
+    BOOL shouldLaunch = NO;
+    @synchronized(self) {
+        if (_completedHandlers.count == 0) {
+            _compHandlersSealed = YES;
+            emptyFastPath = YES;
+        } else if (!_compDrainerActive) {
+            _compDrainerActive = YES;
+            shouldLaunch = YES;
+        }
+    }
+    if (emptyFastPath) {
+        [self _markCompletedHandlersDone];
+        return;
+    }
+    if (shouldLaunch) {
+        [self _runCompletedDrainerOnQueue:cbQ];
+    }
+}
+- (void)_runScheduledDrainerOnQueue:(dispatch_queue_t)cbQ {
+    void (^runBlock)(void) = ^{
+        NMV2ThreadPtrScope qScope(&tNMV2ActiveCallbackQueue, cbQ ? (__bridge const void *)cbQ : tNMV2ActiveCallbackQueue);
+        NMV2ThreadPtrScope cbScope(&tNMV2ActiveScheduledCB, (__bridge const void *)self);
+        BOOL triggerComp = NO;
+        for (;;) {
+            NSArray<MTLCommandBufferHandler> *batch = nil;
+            @synchronized(self) {
+                if (_scheduledHandlers.count > 0) {
+                    batch = [_scheduledHandlers copy];
+                    [_scheduledHandlers removeAllObjects];
+                } else {
+                    _schedHandlersSealed = YES;
+                    _schedDrainerActive = NO;
+                    _schedDispatchInFlight = NO;
+                    if (_completePendingAfterSched) {
+                        _completePendingAfterSched = NO;
+                        triggerComp = YES;
+                    }
+                    break;
+                }
+            }
+            for (MTLCommandBufferHandler h in batch) {
+                h(self);
+            }
+        }
+        [self _markScheduledHandlersDoneWithQueue:cbQ];
+        if (triggerComp) {
+            [self _startCompletedDeliveryOnQueue:cbQ];
+        }
+    };
+    if (cbQ) {
+        dispatch_async(cbQ, runBlock);
+    } else {
+        runBlock();
     }
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
     if (!block) return;
     MTLCommandBufferHandler copied = [block copy];
-    BOOL alreadyScheduled = NO;
+    BOOL launchDrainer = NO;
+    dispatch_queue_t cbQ = nil;
     @synchronized(self) {
-        if (_status >= MTLCommandBufferStatusScheduled) {
-            alreadyScheduled = YES;
-        } else {
-            [_scheduledHandlers addObject:copied];
+        [_scheduledHandlers addObject:copied];
+        if (_schedHandlersSealed && !_schedDrainerActive) {
+            // Post-seal late handler: keep strict per-CB FIFO even on concurrent custom `compQ`
+            // by routing through the single active drainer loop on `_resolvedCallbackQueue`!
+            _schedDrainerActive = YES;
+            launchDrainer = YES;
+            cbQ = _resolvedCallbackQueue;
         }
     }
-    if (alreadyScheduled) {
-        dispatch_queue_t compQ = _queue ? [_queue completionQueue] : nil;
-        if (compQ) {
-            dispatch_async(compQ, ^{ copied(self); });
-        } else {
-            copied(self);
-        }
+    if (launchDrainer) {
+        [self _runScheduledDrainerOnQueue:cbQ];
     }
 }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {
     if (!block) return;
     MTLCommandBufferHandler copied = [block copy];
-    BOOL alreadyFinished = NO;
+    BOOL launchDrainer = NO;
+    dispatch_queue_t cbQ = nil;
     @synchronized(self) {
-        if (_finished) {
-            alreadyFinished = YES;
-        } else {
-            [_completedHandlers addObject:copied];
+        [_completedHandlers addObject:copied];
+        if (_compHandlersSealed && !_compDrainerActive) {
+            _compDrainerActive = YES;
+            launchDrainer = YES;
+            cbQ = _resolvedCallbackQueue;
         }
     }
-    if (alreadyFinished) {
-        dispatch_queue_t compQ = _queue ? [_queue completionQueue] : nil;
-        if (compQ) {
-            dispatch_async(compQ, ^{ copied(self); });
-        } else {
-            copied(self);
-        }
+    if (launchDrainer) {
+        [self _runCompletedDrainerOnQueue:cbQ];
     }
 }
 - (void)__waitUntilScheduledAsync:(MTLCommandBufferHandler)handler {
@@ -6192,19 +6688,19 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     }
     NMV2CmdSegment *seg = [[NMV2CmdSegment alloc] init];
     seg->_kind = kNMV2SegGpuBatch;
-    seg->_batch = _batch;
     @synchronized(self) {
+        seg->_batch = _batch;
         if (_pendingEventSignals.count > 0) {
             seg->_signals = [_pendingEventSignals mutableCopy];
             [_pendingEventSignals removeAllObjects];
         }
         [_segments addObject:seg];
+        _batch = fresh;
         // A later GPU batch segment writing new slices into the same arena chunk must
         // re-mark the chunk CPU-dirty before the later segment commits.
         _dataArenaMarkedForBatch = NO;
         _descArenaMarkedForBatch = NO;
     }
-    _batch = fresh;
     _hasGpuCommands = NO;
     return YES;
 }
@@ -6456,7 +6952,6 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (void)_completeWithWaitCode:(int32_t)wrc
                  fenceRetired:(BOOL)fenceRetired
                   deviceState:(NMV2DeviceState *)capturedState {
-    NSArray<MTLCommandBufferHandler> *handlers = nil;
     NSArray<NMV2PendingPresent *> *presents = nil;
     NSArray<NMV2PendingEventOp *> *signals = nil;
     BOOL shouldPresent = NO;
@@ -6482,8 +6977,6 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         signals = [_pendingEventSignals copy];
         [_pendingEventSignals removeAllObjects];
         [_pendingEventWaits removeAllObjects];
-        handlers = [_completedHandlers copy];
-        [_completedHandlers removeAllObjects];
     }
     if (shouldPresent && signals.count > 0) {
         for (NMV2PendingEventOp *sig in signals) {
@@ -6562,12 +7055,6 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
             droppedRetained = [_retainedObjects copy];
         }
         [_retainedObjects removeAllObjects];
-        if (_completedHandlers.count > 0) {
-            NSMutableArray<MTLCommandBufferHandler> *merged = [NSMutableArray arrayWithArray:handlers];
-            [merged addObjectsFromArray:_completedHandlers];
-            [_completedHandlers removeAllObjects];
-            handlers = merged;
-        }
     }
     if (toQuarantine.count > 0 && recycleSt) {
         @synchronized(recycleSt) {
@@ -6598,27 +7085,24 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         [recycleSt _reapPendingDestroyIoSurfaceRoots];
     }
     retiredToRecycle = nil;
-    // Pass D1/D2 P1: Run inline completedHandlers BEFORE signaling _doneSem so callers of
-    // waitUntilCompleted observe handler side-effects. When a custom completionQueue is set,
-    // signal before dispatch_async to avoid deadlocking handlers that call waitUntilCompleted.
-    dispatch_queue_t compQ = _queue ? [_queue completionQueue] : nil;
-    if (handlers.count > 0 && !compQ) {
-        for (MTLCommandBufferHandler h in handlers) {
-            h(self);
+    // Publish completion state BEFORE delivering completedHandlers (for normal retirement this
+    // happens strictly after `nm_v2_wait_fence == NM_V2_OK`; on 5s timeout/error, resources are
+    // quarantined above and callers observe `MTLCommandBufferStatusError`).
+    [self _markCompletionStatePublished];
+    BOOL deferUntilSchedFinishes = NO;
+    dispatch_queue_t cbQ = nil;
+    @synchronized(self) {
+        cbQ = _resolvedCallbackQueue;
+        if (_schedDispatchInFlight) {
+            _completePendingAfterSched = YES;
+            deferUntilSchedFinishes = YES;
         }
     }
-    dispatch_semaphore_signal(_schedSem);
-    dispatch_semaphore_signal(_doneSem);
-    if (handlers.count > 0 && compQ) {
-        dispatch_async(compQ, ^{
-            for (MTLCommandBufferHandler h in handlers) {
-                h(self);
-            }
-        });
+    if (!deferUntilSchedFinishes) {
+        [self _startCompletedDeliveryOnQueue:cbQ];
     }
 }
 - (void)_executeCommitOnSubmitQueue {
-    NSArray<MTLCommandBufferHandler> *schedHandlers = nil;
     NSArray<NMV2PendingEventOp *> *waits = nil;
     NSArray<NMV2CmdSegment *> *segs = nil;
     NMV2DeviceState *st = nm_v2_state(_device);
@@ -6631,8 +7115,9 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         _kernelStartTime = nm_v2_uptime_sec();
         hasExistingError = (_error != nil);
         waits = [_pendingEventWaits copy];
+        // Keep `_segments` attached on `self` until after waits and commit finish so concurrent
+        // `nm_v2_cb_has_write_to_buffer` checks remain safe and observe CPU-blit/split writes!
         segs = [_segments copy];
-        [_segments removeAllObjects];
         // Seal per-CB arenas on commit; chunks remain retained in `_retainedObjects` until all
         // submitted segments finish (or are quarantined on timeout).
         _dataArenaChunk = nil;
@@ -6753,8 +7238,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
             _kernelEndTime = nm_v2_uptime_sec();
             _gpuStartTime = _kernelEndTime;
             _status = MTLCommandBufferStatusError;
-            schedHandlers = [_scheduledHandlers copy];
-            [_scheduledHandlers removeAllObjects];
+            [_segments removeAllObjects];
         }
     } else if (!st || !st->_dev || !_batch) {
         commitRc = NM_V2_ERR_BACKEND;
@@ -6763,10 +7247,12 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
             _gpuStartTime = _kernelEndTime;
             _status = MTLCommandBufferStatusError;
             _error = nm_make_error(NM_V2_ERR_BACKEND, @"device or batch unavailable");
-            schedHandlers = [_scheduledHandlers copy];
-            [_scheduledHandlers removeAllObjects];
+            [_segments removeAllObjects];
         }
     } else {
+        @synchronized(self) {
+            _committingTailBatch = YES;
+        }
         commitRc = nm_v2_batch_commit(st->_dev, _batch, &submittedFence);
         const double tSched = nm_v2_uptime_sec();
         uint64_t subNo = 0;
@@ -6785,6 +7271,8 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
                             _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count);
         }
         @synchronized(self) {
+            _committingTailBatch = NO;
+            [_segments removeAllObjects];
             _kernelEndTime = tSched;
             _gpuStartTime = tSched;
             if (commitRc != NM_V2_OK) {
@@ -6794,24 +7282,31 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
                 _fenceValue = submittedFence;
                 _status = MTLCommandBufferStatusScheduled;
             }
-            schedHandlers = [_scheduledHandlers copy];
-            [_scheduledHandlers removeAllObjects];
         }
     }
 
-    dispatch_queue_t compQ = _queue ? [_queue completionQueue] : nil;
-    if (schedHandlers.count > 0 && !compQ) {
-        for (MTLCommandBufferHandler h in schedHandlers) {
-            h(self);
+    // Fix one immutable callback queue per CB for both scheduled and completed phases so
+    // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
+    dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
+    BOOL needSchedDrainer = NO;
+    @synchronized(self) {
+        _resolvedCallbackQueue = cbQ;
+        if (_scheduledHandlers.count == 0) {
+            _schedHandlersSealed = YES;
+            _schedDrainerActive = NO;
+            _schedDispatchInFlight = NO;
+        } else {
+            _schedDrainerActive = YES;
+            _schedDispatchInFlight = YES;
+            needSchedDrainer = YES;
         }
     }
-    dispatch_semaphore_signal(_schedSem);
-    if (schedHandlers.count > 0 && compQ) {
-        dispatch_async(compQ, ^{
-            for (MTLCommandBufferHandler h in schedHandlers) {
-                h(self);
-            }
-        });
+    if (needSchedDrainer) {
+        [self _markSubmitDoneWithQueue:cbQ];
+        [self _runScheduledDrainerOnQueue:cbQ];
+    } else {
+        // Fast path (99.9% of WindowServer/CA frames): zero scheduledHandlers -> mark done inline!
+        [self _markScheduledHandlersDoneWithQueue:cbQ];
     }
 
     // Drive fence retirement & completedHandlers asynchronously on the device's serial
@@ -6846,23 +7341,19 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     }
 }
 - (void)commit {
-    BOOL shouldDrain = NO;
-    @synchronized(self) {
-        if (_status >= MTLCommandBufferStatusCommitted) return;
-        _status = MTLCommandBufferStatusCommitted;
-        _committedFlag = YES;
-        shouldDrain = YES;
-    }
-    if (!shouldDrain) return;
     if (_queue) {
-        @synchronized(_queue) {
-            if (!_enqueuedInQueue) {
-                _enqueuedInQueue = YES;
-                [_queue->_enqueuedOrder addObject:self];
-            }
+        [_queue _commitBuffer:self preferInline:NO];
+        return;
+    }
+    BOOL shouldRun = NO;
+    @synchronized(self) {
+        if (_status < MTLCommandBufferStatusCommitted) {
+            _status = MTLCommandBufferStatusCommitted;
+            _committedFlag = YES;
+            shouldRun = YES;
         }
-        [_queue _drainCommittedBuffers];
-    } else {
+    }
+    if (shouldRun) {
         [self _executeCommitOnSubmitQueue];
     }
 }
@@ -6874,7 +7365,11 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     [self commit];
 }
 - (BOOL)commitAndWaitUntilSubmitted {
-    [self commit];
+    if (_queue) {
+        [_queue _commitBuffer:self preferInline:YES];
+    } else {
+        [self commit];
+    }
     [self waitUntilScheduled];
     return ([self status] != MTLCommandBufferStatusError);
 }
@@ -6882,15 +7377,100 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     (void)deadline;
     return [self commitAndWaitUntilSubmitted];
 }
+- (BOOL)_isOccupyingCallbackQueueLocked {
+    // Caller MUST hold `_waitCond`. Uses only leaf checks (TLS, dispatch_get_specific,
+    // pthread_main_np, and `_resolvedCallbackQueuePtr` protected by `_waitCond`).
+    if (tNMV2ActiveScheduledCB == (__bridge const void *)self ||
+        tNMV2ActiveCompletedCB == (__bridge const void *)self) {
+        return YES;
+    }
+    const void *resolvedPtr = _resolvedCallbackQueuePtr;
+    if (resolvedPtr) {
+        if (tNMV2ActiveCallbackQueue == resolvedPtr) return YES;
+        if (dispatch_get_specific(&kNMV2CustomCompQueueKey) == resolvedPtr) return YES;
+        if (resolvedPtr == (__bridge const void *)dispatch_get_main_queue() && pthread_main_np() != 0) {
+            return YES;
+        }
+        if (_queue && resolvedPtr == (__bridge const void *)_queue->_submitQueue &&
+            dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)_queue) {
+            return YES;
+        }
+    }
+    if (_queue && _queue->_callbackQueue &&
+        tNMV2ActiveCallbackQueue == (__bridge const void *)_queue->_callbackQueue) {
+        return YES;
+    }
+    return NO;
+}
+- (void)_ensureSubmittedIfOnSubmitQueue {
+    NMV2CommandQueue *q = _queue;
+    if (!q ||
+        dispatch_get_specific(&kNMV2SubmitQueueKey) != (__bridge void *)q ||
+        tNMV2ActiveSubmitQueue == (__bridge const void *)q) {
+        return;
+    }
+    for (;;) {
+        [_waitCond lock];
+        const BOOL done = _submitDone;
+        [_waitCond unlock];
+        if (done) return;
+
+        [q->_queueCond lock];
+        if ([q->_readyToSubmit containsObject:self]) {
+            [q->_queueCond unlock];
+            [q _takeOverReadyOnSubmitQueueUpTo:self];
+            continue;
+        }
+        // Check again if another thread finished submitting `self` (or `self` is still behind
+        // an uncommitted predecessor in `_enqueuedOrder`, waiting for another thread to commit).
+        const BOOL stillTracked = (q->_currentExecutingCB == self) ||
+                                  [q->_enqueuedOrder containsObject:self] ||
+                                  [q->_inFlightCommitted containsObject:self];
+        if (!stillTracked) {
+            [q->_queueCond unlock];
+            return;
+        }
+        [q->_queueCond wait];
+        [q->_queueCond unlock];
+    }
+}
 - (void)waitUntilScheduled {
-    if ([self status] < MTLCommandBufferStatusCommitted) [self commit];
-    dispatch_semaphore_wait(_schedSem, DISPATCH_TIME_FOREVER);
-    dispatch_semaphore_signal(_schedSem);
+    if ([self status] < MTLCommandBufferStatusCommitted) {
+        if (_queue) {
+            [_queue _commitBuffer:self preferInline:YES];
+        } else {
+            [self commit];
+        }
+    }
+    [self _ensureSubmittedIfOnSubmitQueue];
+    [_waitCond lock];
+    for (;;) {
+        const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
+        if (reentrant ? _submitDone : _scheduledHandlersDone) {
+            break;
+        }
+        [_waitCond wait];
+    }
+    [_waitCond unlock];
 }
 - (void)waitUntilCompleted {
-    if ([self status] < MTLCommandBufferStatusCommitted) [self commit];
-    dispatch_semaphore_wait(_doneSem, DISPATCH_TIME_FOREVER);
-    dispatch_semaphore_signal(_doneSem);
+    if ([self status] < MTLCommandBufferStatusCommitted) {
+        if (_queue) {
+            [_queue _commitBuffer:self preferInline:YES];
+        } else {
+            [self commit];
+        }
+    }
+    [self _ensureSubmittedIfOnSubmitQueue];
+    [_waitCond lock];
+    for (;;) {
+        const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
+        if (reentrant ? _completionStatePublished : _completedHandlersDone) {
+            break;
+        }
+        [_waitCond wait];
+    }
+    [_waitCond unlock];
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
@@ -11888,13 +12468,18 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
 - (id<MTLCommandQueue>)newCommandQueue {
     NMV2DeviceState *st = nm_v2_state(self);
     NMV2CommandQueue *q = [[NMV2CommandQueue alloc] init];
+    if (!q) return nil;
     q->_device = (id<MTLDevice>)self;
     q->_backendBox = st ? st->_backendBox : nil;
-    q->_submitQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.submit",
-                                            DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t qAttr = dispatch_queue_attr_make_with_autorelease_frequency(
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0),
+        DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+    q->_submitQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.submit", qAttr);
+    q->_callbackQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.callback", qAttr);
+    if (!q->_submitQueue || !q->_callbackQueue) {
+        return nil;
+    }
     dispatch_queue_set_specific(q->_submitQueue, &kNMV2SubmitQueueKey, (__bridge void *)q, nullptr);
-    q->_pendingSubmitCount.store(0u, std::memory_order_relaxed);
-    q->_pendingEventWaitSubmitCount.store(0u, std::memory_order_relaxed);
     q->_maxCommandBufferCount = 64;
     q->_gpuPriority = 1;
     q->_bgPriority = 2;

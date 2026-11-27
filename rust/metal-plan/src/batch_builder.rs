@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use native_metal_schema::{
-    batch_flags, command_flags, serialize_command_batch, stage_mask, BackendKind, CommandOpcode,
+    batch_flags, command_flags, serialize_command_batch, serialize_command_batch_inprocess,
+    stage_mask, BackendKind, CommandOpcode,
     EmitStatus, ImageLayout, IndexType, LoadAction, NmBufferTextureCopyPayload, NmCommandRecord,
     NmFenceDependency, NmFenceToken, NmFsPrefetchPayload, NmMipmapGenPayload, NmRelocEntry,
     NmRenderPassAttachmentDesc, NmRenderPassBeginPayload, NmRenderPipelineExt2Payload,
@@ -1309,12 +1310,35 @@ impl CommandPlan {
         self.ops.push(PlannedOp::PresentDrawable { target });
     }
 
-    /// Freeze plan, resolve resources/hazards/cache actions, and build a validated binary `CommandBatch`.
+    /// Freeze plan, resolve resources/hazards/cache actions, and build a strictly validated
+    /// binary `CommandBatch` (including CRC32 re-verification).
     pub fn freeze_to_batch(
+        self,
+        registry: &ResourceRegistry,
+        cache_tracker: &mut CacheOwnershipTracker,
+        min_fence_generation: u64,
+    ) -> Result<FrozenBatch, PlanError> {
+        self.freeze_to_batch_opts(registry, cache_tracker, min_fence_generation, false)
+    }
+
+    /// Freeze plan for immediate synchronous in-process emission: writes the real wire CRC32 and
+    /// runs all structural/bounds/generation/reloc/fence validations before mutating cache state,
+    /// skipping only the redundant second CRC32 re-scan.
+    pub fn freeze_to_batch_inprocess(
+        self,
+        registry: &ResourceRegistry,
+        cache_tracker: &mut CacheOwnershipTracker,
+        min_fence_generation: u64,
+    ) -> Result<FrozenBatch, PlanError> {
+        self.freeze_to_batch_opts(registry, cache_tracker, min_fence_generation, true)
+    }
+
+    fn freeze_to_batch_opts(
         mut self,
         registry: &ResourceRegistry,
         cache_tracker: &mut CacheOwnershipTracker,
         min_fence_generation: u64,
+        inprocess: bool,
     ) -> Result<FrozenBatch, PlanError> {
         if self.committed {
             return Err(PlanError::BatchAlreadyCommitted);
@@ -4202,18 +4226,33 @@ impl CommandPlan {
             }
         }
 
-        let batch_bytes = serialize_command_batch(
-            self.backend_kind,
-            self.feature_bits,
-            self.batch_flags,
-            as_gen,
-            self.batch_id,
-            &commands,
-            &resources,
-            &relocs,
-            &fences,
-            &payload,
-        )?;
+        let batch_bytes = if inprocess {
+            serialize_command_batch_inprocess(
+                self.backend_kind,
+                self.feature_bits,
+                self.batch_flags,
+                as_gen,
+                self.batch_id,
+                &commands,
+                &resources,
+                &relocs,
+                &fences,
+                &payload,
+            )?
+        } else {
+            serialize_command_batch(
+                self.backend_kind,
+                self.feature_bits,
+                self.batch_flags,
+                as_gen,
+                self.batch_id,
+                &commands,
+                &resources,
+                &relocs,
+                &fences,
+                &payload,
+            )?
+        };
 
         // C1-P1.2: Mutate cache ownership ONLY after batch validation & serialization succeed!
         for (desc, access) in pending_cache_prep {
