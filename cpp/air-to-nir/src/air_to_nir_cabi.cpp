@@ -11,7 +11,7 @@
 
 namespace {
 
-constexpr const char *kRevision = "air-to-nir-v8+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevision = "air-to-nir-v9+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -86,7 +86,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     opts.bindless_fb_read_descriptor = -1;
     opts.bindless_fb_read_slot = -1;
     opts.storage_16bit = info->props.storage_16bit;
-    opts.storage_8bit = info->props.storage_8bit;
+    // NativeMetal packs a single FMT6_16_UINT descriptor per SSBO (no dedicated FMT6_8_UINT slot+1
+    // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
+    opts.storage_8bit = false;
     opts.uche_trap_base = 0x0001fffffffff000ull;
     ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, info, &opts);
     if (!ctx->ir3) {

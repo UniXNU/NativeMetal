@@ -85,6 +85,99 @@ void run_frontend_nir_passes(nir_shader *nir) {
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
 
+// NativeMetal packs a single FMT6_16_UINT SSBO descriptor (kElemSize=2, 2B-aligned gpu_va,
+// no dedicated FMT6_8_UINT slot+1 descriptor). Mesa ir3_a6xx.c emits ldib/stib.b.typed.1d.u16
+// (shift=0) for any 8-bit SSBO, which indexes 2-byte elements by byte offset (2x wrong offset,
+// OOB zero for the second half of the buffer). Lower all 8-bit and sub-2B-aligned SSBO accesses
+// before ir3_finalize_nir so every SSBO intrinsic reaching ir3 has bit_size >= 16 and align >= 2.
+nir_mem_access_size_align nm_ssbo_no8bit_size_align(nir_intrinsic_op intrin,
+                                                    uint8_t bytes,
+                                                    uint8_t bit_size,
+                                                    uint32_t align_mul,
+                                                    uint32_t align_offset,
+                                                    bool offset_is_const,
+                                                    enum gl_access_qualifier access,
+                                                    const void *cb_data) {
+    (void)offset_is_const;
+    (void)access;
+    (void)cb_data;
+    const uint32_t combined = nir_combined_align(align_mul, align_offset);
+
+    if (bit_size == 16u && combined >= 2u && (bytes & 1u) == 0u) {
+        const uint8_t nc = static_cast<uint8_t>(std::max<uint32_t>(1u, std::min<uint32_t>(bytes / 2u, 4u)));
+        return nir_mem_access_size_align{nc, 16u, 2u, nir_mem_access_shift_method_scalar};
+    }
+
+    if (bytes >= 4u && combined >= 4u) {
+        const uint8_t nc = static_cast<uint8_t>(std::max<uint32_t>(1u, std::min<uint32_t>(bytes / 4u, 4u)));
+        return nir_mem_access_size_align{nc, 32u, 4u, nir_mem_access_shift_method_scalar};
+    }
+
+    if (bytes >= 2u && combined >= 2u) {
+        const uint8_t nc = static_cast<uint8_t>(std::max<uint32_t>(1u, std::min<uint32_t>(bytes / 2u, 4u)));
+        return nir_mem_access_size_align{nc, 16u, 2u, nir_mem_access_shift_method_scalar};
+    }
+
+    if (intrin == nir_intrinsic_load_ssbo) {
+        // Odd/1B or align==1 load: align down to 2B (FMT6_16_UINT elem) and extract byte(s).
+        // Because descriptors_a740.cpp uses elements=(size_bytes+1)/2, (byte_off>>1) < elements
+        // is guaranteed in-bounds for every valid byte of any buffer with size_bytes >= 1.
+        return nir_mem_access_size_align{1u, 16u, 2u, nir_mem_access_shift_method_scalar};
+    }
+
+    // Sub-16-bit (1B) or align==1 store: lower via 32-bit ssbo_atomic AND+OR so adjacent bytes
+    // are preserved atomically and no stib.b.typed.1d.u16 is ever emitted.
+    return nir_mem_access_size_align{1u, 32u, 4u, nir_mem_access_shift_method_scalar};
+}
+
+void lower_ssbo_sub16_and_unaligned(nir_shader *nir) {
+    nir_lower_mem_access_bit_sizes_options opts{};
+    opts.callback = nm_ssbo_no8bit_size_align;
+    opts.modes = nir_var_mem_ssbo;
+    opts.may_lower_unaligned_stores_to_atomics = true;
+    opts.cb_data = nullptr;
+    if (nir_lower_mem_access_bit_sizes(nir, &opts)) {
+        nir_opt_copy_prop(nir);
+        nir_opt_constant_folding(nir);
+        nir_opt_algebraic(nir);
+        nir_opt_dce(nir);
+        nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    }
+}
+
+bool has_illegal_8bit_or_unaligned_ssbo(const nir_shader *nir, std::string &detail) {
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic == nir_intrinsic_load_ssbo) {
+                    const uint32_t bs = intr->def.bit_size;
+                    const uint32_t bytes = intr->def.num_components * (bs / 8u);
+                    const uint32_t al = nir_intrinsic_align(intr);
+                    if (bs < 16u || (bytes & 1u) != 0u || al < 2u) {
+                        detail = "internal compiler error: illegal sub-16-bit or align-1 load_ssbo survived lowering (bs=" +
+                                 std::to_string(bs) + ", bytes=" + std::to_string(bytes) +
+                                 ", align=" + std::to_string(al) + ")";
+                        return true;
+                    }
+                } else if (intr->intrinsic == nir_intrinsic_store_ssbo) {
+                    const uint32_t bs = intr->src[0].ssa->bit_size;
+                    const uint32_t bytes = intr->num_components * (bs / 8u);
+                    const uint32_t al = nir_intrinsic_align(intr);
+                    if (bs < 16u || (bytes & 1u) != 0u || al < 2u) {
+                        detail = "internal compiler error: illegal sub-16-bit or align-1 store_ssbo survived lowering (bs=" +
+                                 std::to_string(bs) + ", bytes=" + std::to_string(bytes) +
+                                 ", align=" + std::to_string(al) + ")";
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 #endif
 
@@ -126,12 +219,24 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     nir_validate_shader(nir, "air-to-nir raw");
 #endif
     run_frontend_nir_passes(nir);
+    lower_ssbo_sub16_and_unaligned(nir);
 #ifndef NDEBUG
     nir_validate_shader(nir, "air-to-nir post-frontend");
 #endif
 
     struct ir3_shader_nir_options ir3_nir_opts{};
     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
+
+    // Hard compile-time safety invariant (v9): ensure no 8-bit or align-1 SSBO intrinsic reaches
+    // ir3_shader_from_nir / ir3_mem_access_size_align (which would emit ldib/stib.b.typed.1d.u16
+    // expecting a dedicated FMT6_8_UINT descriptor that NativeMetal does not pack).
+    std::string ssbo_err;
+    if (has_illegal_8bit_or_unaligned_ssbo(nir, ssbo_err)) {
+        ralloc_free(nir);
+        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.error_detail = std::move(ssbo_err);
+        return res;
+    }
 
     const bool nir_uses_fp16 = (nir->info.bit_sizes_float & 16u) != 0;
 

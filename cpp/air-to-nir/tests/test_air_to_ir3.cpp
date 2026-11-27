@@ -982,6 +982,29 @@ int main(int argc, char **argv) {
                     }
                     nm_air_shader_free(&ls);
                 }
+
+                // v9 (#555): QuartzCore buffer_image_blit_frag_{lph,lpf} read uchar* A8 masks via SSBO;
+                // must emit ldib.b.untyped.1d.u16 (never ldib.b.typed.1d.u16 against FMT6_16_UINT).
+                for (const char *bfn : {"buffer_image_blit_frag_lph", "buffer_image_blit_frag_lpf"}) {
+                    NmAirCompileRequest br{};
+                    br.metallib_bytes = mblob.data(); br.metallib_size = mblob.size();
+                    br.function_name = bfn;
+                    br.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 | NM_AIR_FLAG_CAPTURE_DISASM;
+                    NmAirCompiledShader bs{};
+                    const NmAirStatus bst = nm_air_compile(compiler, &br, &bs);
+                    const std::string d = bs.disasm_utf8 ? bs.disasm_utf8 : "";
+                    if (bst != NM_AIR_OK ||
+                        d.find("ldib.b.untyped.1d.u16") == std::string::npos ||
+                        d.find("ldib.b.typed.1d") != std::string::npos ||
+                        d.find("stib.b.typed.1d") != std::string::npos) {
+                        std::fprintf(stderr, "[FAIL] v9 QuartzCore %s emitted typed.1d or failed (st=%d)\n", bfn, bst);
+                        ++failures;
+                    } else {
+                        std::printf("[PASS] v9 QuartzCore FS %-28s ir3=%uB (ldib.b.untyped.1d.u16, 0 typed.1d)\n",
+                                    bfn, static_cast<unsigned>(bs.ir3_byte_count));
+                    }
+                    nm_air_shader_free(&bs);
+                }
             }
         }
 
@@ -1181,6 +1204,55 @@ int main(int argc, char **argv) {
                                 esh.ir3_byte_count, esh.reflection.binding_count, esh.reflection.fs_mrt_written_mask);
                 }
                 nm_air_shader_free(&esh);
+            }
+
+            // v9 (#555): RenderBox mask_* + uber_fragment read uchar* coverage masks from buffer(2);
+            // verify ALL 10 compile cleanly with ldib.b.untyped.1d.u16 and ZERO ldib/stib.b.typed.1d!
+            {
+                const char *v9_rb_fns[10] = {
+                    "mask_accumulate_fragment",
+                    "mask_coverage_fragment", "mask_coverage_fragment_depth",
+                    "mask_color_fragment", "mask_color_fragment_depth",
+                    "mask_gradient_fragment", "mask_gradient_fragment_depth",
+                    "mask_image_fragment", "mask_image_fragment_depth",
+                    "uber_fragment",
+                };
+                int v9_rb_ok = 0;
+                for (int ri = 0; ri < 10; ++ri) {
+                    NmAirFuncConstInfo *rfcs = nullptr;
+                    uint32_t rfc_cnt = 0;
+                    nm_air_metallib_list_function_constants(mblob.data(), mblob.size(), v9_rb_fns[ri], &rfcs, &rfc_cnt);
+                    std::vector<NmAirFuncConstValue> rfc_vals(rfc_cnt);
+                    for (uint32_t k = 0; k < rfc_cnt; ++k) {
+                        rfc_vals[k].index = rfcs[k].index;
+                        rfc_vals[k].type = rfcs[k].type;
+                        rfc_vals[k].size = NM_AIR_FC_TYPE_COMPONENTS(rfcs[k].type) * 4u;
+                    }
+                    nm_air_metallib_free_function_constants(rfcs);
+                    NmAirCompileRequest mr{};
+                    mr.metallib_bytes = mblob.data(); mr.metallib_size = mblob.size();
+                    mr.function_name = v9_rb_fns[ri];
+                    mr.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 | NM_AIR_FLAG_CAPTURE_DISASM;
+                    mr.func_constants = rfc_vals.empty() ? nullptr : rfc_vals.data();
+                    mr.func_constant_count = rfc_cnt;
+                    NmAirCompiledShader ms{};
+                    const NmAirStatus mst = nm_air_compile(compiler, &mr, &ms);
+                    const std::string d = ms.disasm_utf8 ? ms.disasm_utf8 : "";
+                    if (mst != NM_AIR_OK ||
+                        d.find("ldib.b.untyped.1d.u16") == std::string::npos ||
+                        d.find("ldib.b.typed.1d") != std::string::npos ||
+                        d.find("stib.b.typed.1d") != std::string::npos) {
+                        std::fprintf(stderr, "[FAIL] v9 RenderBox %s emitted typed.1d or failed (st=%d err=%s)\n",
+                                     v9_rb_fns[ri], mst, ms.error_detail_utf8 ? ms.error_detail_utf8 : "");
+                        ++failures;
+                    } else {
+                        ++v9_rb_ok;
+                    }
+                    nm_air_shader_free(&ms);
+                }
+                if (v9_rb_ok == 10) {
+                    std::printf("[PASS] v9 RenderBox mask_* + uber_fragment (10/10): ldib.b.untyped.1d.u16, 0 typed.1d\n");
+                }
             }
         }
     }

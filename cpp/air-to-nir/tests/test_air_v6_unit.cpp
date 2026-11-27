@@ -1317,6 +1317,128 @@ bool test_v8_branch_local_ptr_and_cond_ctor_fc(struct ir3_compiler *ir3) {
     return true;
 }
 
+// 13. v9 (#555): 8-bit & align-1 SSBO loads/stores MUST NOT emit ldib/stib.b.typed.1d.u16
+//     (NativeMetal packs a single FMT6_16_UINT SSBO descriptor with no dedicated FMT6_8_UINT slot+1).
+//     Verify scalar i8 load/store, vec4 i8 align-4 load/store, and align-1 i32 load / i16 store.
+bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3) {
+    auto compile_ssbo_cs = [&](const char *name, uint32_t elem_bits, uint32_t vec_n,
+                               uint32_t ld_align, uint32_t st_align,
+                               bool use_byte_gep, LoweringResult &out_res) -> bool {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti8 = mb.t_int(8);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t telem = (elem_bits == 8u) ? ti8 : mb.t_int(elem_bits);
+        const uint32_t tval = (vec_n > 1u) ? mb.t_vec(telem, vec_n) : telem;
+        const uint32_t tp_src = mb.t_ptr(use_byte_gep ? ti8 : tval, 1);
+        const uint32_t tp_dst = mb.t_ptr(use_byte_gep ? ti8 : tval, 1);
+        const uint32_t tp_val = mb.t_ptr(tval, 1);
+        const uint32_t tf = mb.t_fn(tv, {tp_src, tp_dst, ti32});
+        const uint32_t fidx = mb.add_func(name, tf, false);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst gep_s{}; gep_s.kind = InstKind::Gep; gep_s.type_id = tp_src;
+        gep_s.aux_type_id = use_byte_gep ? ti8 : tval;
+        gep_s.operands = {args[0], args[2]};
+        uint32_t ps = mb.emit(fidx, 0, gep_s);
+        if (use_byte_gep && tp_src != tp_val) {
+            AirInst bc{}; bc.kind = InstKind::Cast; bc.opcode = 11; // BitCast
+            bc.type_id = tp_val; bc.operands = {ps};
+            ps = mb.emit(fidx, 0, bc);
+        }
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tval; ld.alignment = ld_align;
+        ld.operands = {ps};
+        const uint32_t lv = mb.emit(fidx, 0, ld);
+
+        AirInst gep_d{}; gep_d.kind = InstKind::Gep; gep_d.type_id = tp_dst;
+        gep_d.aux_type_id = use_byte_gep ? ti8 : tval;
+        gep_d.operands = {args[1], args[2]};
+        uint32_t pd = mb.emit(fidx, 0, gep_d);
+        if (use_byte_gep && tp_dst != tp_val) {
+            AirInst bc{}; bc.kind = InstKind::Cast; bc.opcode = 11; // BitCast
+            bc.type_id = tp_val; bc.operands = {pd};
+            pd = mb.emit(fidx, 0, bc);
+        }
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.alignment = st_align;
+        st.operands = {pd, lv};
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = name;
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+            make_buf_arg(1, 1, 1),
+            make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        out_res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        return out_res.status == NM_AIR_OK &&
+               out_res.disasm_text.find("ldib.b.typed.1d") == std::string::npos &&
+               out_res.disasm_text.find("stib.b.typed.1d") == std::string::npos;
+    };
+
+    // 13a. Scalar uchar (i8, align=1) load + store -> ldib.b.untyped.1d.u16 + atomic.b.and/or
+    {
+        LoweringResult r;
+        if (!compile_ssbo_cs("v9_u8_scalar_cs", 8, 1, 1, 1, false, r) ||
+            r.disasm_text.find("ldib.b.untyped.1d.u16") == std::string::npos ||
+            r.disasm_text.find("atomic.b.and") == std::string::npos ||
+            r.disasm_text.find("atomic.b.or") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v9_u8_scalar_cs bad IR3 (st=%d err=%s)\n%s\n",
+                         r.status, r.error_detail.c_str(), r.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // 13b. Aligned uchar4 (<4 x i8>, align=4) load + store -> ldib/stib.b.untyped.1d.u32
+    {
+        LoweringResult r;
+        if (!compile_ssbo_cs("v9_u8x4_align4_cs", 8, 4, 4, 4, false, r) ||
+            r.disasm_text.find("ldib.b.untyped.1d.u32") == std::string::npos ||
+            r.disasm_text.find("stib.b.untyped.1d.u32") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v9_u8x4_align4_cs bad IR3 (st=%d err=%s)\n%s\n",
+                         r.status, r.error_detail.c_str(), r.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // 13c. Unaligned i32 (align=1) load + store -> ldib.b.untyped.1d.u16 + atomic.b.and/or
+    {
+        LoweringResult r;
+        if (!compile_ssbo_cs("v9_u32_align1_cs", 32, 1, 1, 1, true, r) ||
+            r.disasm_text.find("ldib.b.untyped.1d.u16") == std::string::npos ||
+            r.disasm_text.find("atomic.b.and") == std::string::npos ||
+            r.disasm_text.find("atomic.b.or") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v9_u32_align1_cs bad IR3 (st=%d err=%s)\n%s\n",
+                         r.status, r.error_detail.c_str(), r.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // 13d. Unaligned i16 (align=1) load + store -> ldib.b.untyped.1d.u16 + atomic.b.and/or
+    {
+        LoweringResult r;
+        if (!compile_ssbo_cs("v9_u16_align1_cs", 16, 1, 1, 1, true, r) ||
+            r.disasm_text.find("ldib.b.untyped.1d.u16") == std::string::npos ||
+            r.disasm_text.find("atomic.b.and") == std::string::npos ||
+            r.disasm_text.find("atomic.b.or") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v9_u16_align1_cs bad IR3 (st=%d err=%s)\n%s\n",
+                         r.status, r.error_detail.c_str(), r.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    std::printf("[PASS] v9 (#555) 8-bit & align-1 SSBO lowering: u8 scalar/vec4 + align-1 u16/u32 emit untyped u16/u32 + atomic RMW (0 typed.1d)\n");
+    return true;
+}
+
 #endif
 
 } // namespace
@@ -1336,7 +1458,7 @@ int main() {
     opts.bindless_fb_read_descriptor = -1;
     opts.bindless_fb_read_slot = -1;
     opts.storage_16bit = info->props.storage_16bit;
-    opts.storage_8bit = info->props.storage_8bit;
+    opts.storage_8bit = false;
     opts.uche_trap_base = 0x0001fffffffff000ull;
     struct ir3_compiler *ir3 = ir3_compiler_create(nullptr, &dev_id, info, &opts);
     if (!ir3) return 1;
@@ -1355,6 +1477,7 @@ int main() {
     if (!test_v8_half_vs_io_and_flat_fs(ir3)) ++failures;
     if (!test_v8_sample_lod_bias_and_inline_smp_dedup(ir3)) ++failures;
     if (!test_v8_branch_local_ptr_and_cond_ctor_fc(ir3)) ++failures;
+    if (!test_v9_ssbo_no8bit_and_unaligned(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
