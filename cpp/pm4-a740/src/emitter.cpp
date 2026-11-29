@@ -1057,8 +1057,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                                 if (att.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
                                     att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
-                                    tile_ctrl_words +=
-                                        nm_a740_gmem_blit_can_resolve(att.pixel_format) ? 28ULL : 64ULL;
+                                    // Resolve targets are not known here and may need store_cp_blit (64 dwords).
+                                    tile_ctrl_words += 64ULL;
                                 }
                             }
                             if (r.has_depth_stencil) {

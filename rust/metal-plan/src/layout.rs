@@ -784,15 +784,16 @@ pub fn decide_render_mode_for_pass_mrt(
         // Formats with blit_can_resolve use fast BLIT_EVENT_STORE resolve; other formats (e.g.
         // EDR RGBA16_FLOAT, RG8_UNORM) stay in GMEM via Mesa store_cp_blit (TILE6_2 -> 1x, #228.1)
         // so MSAA CLEAR uses BLIT_EVENT_CLEAR and A2D never writes dst.samples > 1.
-        let resolve_ok = if (res_desc.visibility.capability_flags
-            & visibility_flags::GMEM_APPROVED_BY_BACKEND)
-            == 0
-        {
+        // Linear targets also take store_cp_blit (exact render rectangle) when they are not padded to the 16x4 fast
+        // store grid, e.g. a 300x150 WebGL canvas IOSurface; the backend's GMEM approval only covers that padding.
+        let approved = (res_desc.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND) != 0;
+        let fast_ok = approved
+            && (blit_can_resolve(res_desc.pixel_format) || res_desc.layout != ImageLayout::Linear as u16)
+            && attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true);
+        let resolve_ok = if fast_ok {
+            true
+        } else if res_desc.layout != ImageLayout::Linear as u16 {
             false
-        } else if blit_can_resolve(res_desc.pixel_format)
-            || res_desc.layout != ImageLayout::Linear as u16
-        {
-            attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true)
         } else {
             let cpp = bytes_per_pixel_gmem(res_desc.pixel_format);
             cpp > 0

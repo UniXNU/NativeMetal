@@ -1330,6 +1330,40 @@ mod tests {
     }
 
     #[test]
+    fn msaa_resolve_into_unpadded_linear_target_stays_in_gmem() {
+        // WebGL's default 300x150 canvas: the IOSurface is 1216-byte rows, 150 rows, 4 KiB-rounded (184320 bytes),
+        // not padded to the 16x4 fast-store grid and so not GMEM-approved by the backend. store_cp_blit writes the
+        // exact rectangle, so the pass stays in GMEM (in SYSMEM its MSAA clear would be refused).
+        let mk = |id: u64, va: u64, size: u64, stride: u32, approved: bool| NmResourceDescriptor {
+            token: NmResourceToken { id, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 },
+            gpu_addr: NmGpuAddress { va, address_space_generation: 1, size_bytes: size, align_bytes: 4096, flags: 0 },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 0,
+                gpu_access_mask: 3,
+                capability_flags: if approved { visibility_flags::GMEM_APPROVED_BY_BACKEND } else { 0 },
+            },
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: 300,
+            height: 150,
+            stride_bytes: stride,
+        };
+        let msaa = mk(701, ADRENO740_VA_START + 0x4000_0000, 4864 * 152, 4864, true);
+        let canvas = mk(702, ADRENO740_VA_START + 0x4100_0000, 184_320, 1216, false);
+        let short = mk(703, ADRENO740_VA_START + 0x4200_0000, 1216 * 149, 1216, false);
+        let decide = |res: &NmResourceDescriptor| {
+            decide_render_mode_for_pass_mrt(&[(&msaa, false)], &[res], 300, 150, 4, true, false)
+        };
+        assert!(matches!(decide(&canvas), RenderModeDecision::Gmem { .. }), "{:?}", decide(&canvas));
+        assert!(
+            matches!(decide(&short), RenderModeDecision::Sysmem { reason: "resolve_target_unsafe_for_gmem" }),
+            "{:?}",
+            decide(&short)
+        );
+    }
+
+    #[test]
     fn phase3_layer4_and_layer5_msaa4x_resolve_vp16_present_edr() {
         use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
 

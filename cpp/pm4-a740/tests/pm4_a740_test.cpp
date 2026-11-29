@@ -2457,6 +2457,48 @@ void test_phase3_layer5_msaa4x_resolve_and_16_viewports(const char *rd_msaa_vp16
     rp_bad_msaa.sample_count = 8;
     assert(nm_a740_plan_gmem_tiles_ex(&rp_bad_msaa, &resolve_ubwc_att, &bad_plan) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
 
+    // WebGL's default 300x150 canvas: a linear 1x resolve target with 1216-byte rows and a 4 KiB-rounded allocation
+    // (184320 bytes) that is not padded to the 16x4 fast-store grid. It must plan in GMEM and resolve with
+    // store_cp_blit (CP_BLIT, exact rectangle), never with BLIT_EVENT_STORE, which would write past the allocation.
+    {
+        NmRenderPassBeginPayload rp_canvas = rp_gmem_msaa;
+        rp_canvas.has_depth_stencil = 0;
+        rp_canvas.render_width = 300;
+        rp_canvas.render_height = 150;
+        rp_canvas.colors[0].width = 300;
+        rp_canvas.colors[0].height = 150;
+        NmRenderPassAttachmentDesc canvas{};
+        canvas.va = 0x0000000121000000ULL;
+        canvas.size_bytes = 184320u;
+        canvas.width = 300;
+        canvas.height = 150;
+        canvas.stride_bytes = 1216u;
+        canvas.pixel_format = NM_FMT_BGRA8_UNORM;
+        canvas.layout = NM_LAYOUT_LINEAR;
+        canvas.sample_count = 1;
+        NmA740GmemTilePlan cplan{};
+        assert(nm_a740_plan_gmem_tiles_ex(&rp_canvas, &canvas, &cplan) == NM_EMIT_OK);
+        NmRenderPassAttachmentDesc short_canvas = canvas;
+        short_canvas.size_bytes = 1216u * 149u;
+        NmA740GmemTilePlan splan{};
+        assert(nm_a740_plan_gmem_tiles_ex(&rp_canvas, &short_canvas, &splan) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+        nm::pm4::IbWriter tw(nm::pm4::IbLimits{8192, 64, 128, 16});
+        assert(tw.ensure_budget(2048, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(nm::pm4::emit_gmem_tile_end_mrt(tw, rp_canvas, cplan, &canvas, 1u) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch tsb{};
+        assert(tw.finish(tsb) == NM_EMIT_OK);
+        uint32_t cp_blits = 0;
+        for (size_t i = 0; i < tsb.words.size();) {
+            const uint32_t hdr = tsb.words[i];
+            const uint32_t type = hdr >> 28u;
+            const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+            if (type == 7u && ((hdr >> 16u) & 0x7Fu) == CP_BLIT) cp_blits += 1u;
+            i += 1u + cnt;
+        }
+        assert(cp_blits >= 1u);
+    }
+
     // 3. Emit full Layer 5 .rd containing:
     //    Pass 1: GMEM 4x MSAA (memoryless 4x color+depth -> 1x UBWC 4.0 resolve target) + 16 Viewports & 16 Scissors!
     //    Pass 2: EDR RGBA16F 4x MSAA (auto-routes GMEM -> Sysmem A2D MSAA resolve to 1x Linear RGBA16F)!
