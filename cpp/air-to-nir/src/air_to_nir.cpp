@@ -1244,7 +1244,8 @@ private:
                 nir_def *fc = nir_load_frag_coord(&b_);
                 nir_def *px = nir_f2i32(&b_, nir_channels(&b_, fc, 0x3));
                 const bool is_ms_fb = (arg.tex_dim == 6u || arg.sample_interp ||
-                                       (entry_.stage == AirStage::Fragment && opts_.local_size_override[0] > 1u));
+                                       (entry_.stage == AirStage::Fragment &&
+                                        (opts_.raster_sample_count > 1u || opts_.local_size_override[0] > 1u)));
                 const unsigned nsrcs = opts_.bindless ? 3u : 2u;
                 nir_tex_instr *tex = nir_tex_instr_create(b_.shader, nsrcs);
                 tex->op = is_ms_fb ? nir_texop_txf_ms : nir_texop_txf;
@@ -3824,13 +3825,18 @@ private:
             return true;
         }
 
-        // Fragment rasterization sample count: i32 @air.get_num_samples.i32(...)
-        if (name == "air.get_num_samples.i32" || name == "air.get_num_samples") {
-            const uint32_t samples =
-                (entry_.stage == AirStage::Fragment && opts_.local_size_override[0] > 0u)
-                    ? opts_.local_size_override[0]
-                    : 1u;
-            out.ssa = nir_imm_int(&b_, static_cast<int>(samples));
+        // Render-target raster sample count query (MSL get_num_samples() -> air.get_num_samples{.i32,.i16})
+        if (name == "air.get_num_samples.i32" || name == "air.get_num_samples.i16" ||
+            name == "air.get_num_samples") {
+            const uint32_t raw_ns = (opts_.raster_sample_count > 1u)
+                ? opts_.raster_sample_count
+                : ((entry_.stage == AirStage::Fragment && opts_.local_size_override[0] > 1u)
+                       ? opts_.local_size_override[0]
+                       : 1u);
+            const uint32_t ns = (raw_ns == 2u || raw_ns == 4u) ? raw_ns : 1u;
+            out.ssa = (name == "air.get_num_samples.i16")
+                ? nir_imm_intN_t(&b_, ns, 16)
+                : nir_imm_int(&b_, static_cast<int>(ns));
             return true;
         }
 

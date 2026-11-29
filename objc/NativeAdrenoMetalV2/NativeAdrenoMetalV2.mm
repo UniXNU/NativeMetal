@@ -7960,7 +7960,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           BOOL forceFsDescSet1,
                                           BOOL *outDeferred,
                                           NSError **error,
-                                          uint32_t fsSampleCount = 0u) {
+                                          uint32_t rasterSampleCount = 1u) {
     if (outDeferred) *outDeferred = NO;
     const BOOL hasBitcode = (fn && fn->_metallibData && fn->_metallibData.length > 0);
     const BOOL hasStitch = (fn && fn->_isStitched && fn->_stitchData != nil &&
@@ -7988,7 +7988,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
     NMV2_LOCK(fn) {
         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
-        if (!constantValues && resolvedLinked.count == 0 && fsSampleCount <= 1u &&
+        if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u &&
             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
             return YES;
         }
@@ -8035,8 +8035,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             // Phase 3 Layer 8A: Isolate Fragment bindless descriptors in desc_set=1 (SP_GFX_BINDLESS_BASE[1])
             // so VS [[buffer(0)]]/[[texture(0)]] and FS [[buffer(0)]]/[[texture(0)]] NEVER collide!
             req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
-            if (fsSampleCount > 1u) {
-                req.local_size_override[0] = fsSampleCount;
+            if (rasterSampleCount == 2u) {
+                req.flags |= NM_AIR_FLAG_RASTER_SAMPLES_2;
+            } else if (rasterSampleCount == 4u) {
+                req.flags |= NM_AIR_FLAG_RASTER_SAMPLES_4;
             }
         }
         req.func_constants = fcBuf.empty() ? nullptr : fcBuf.data();
@@ -19882,20 +19884,21 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const BOOL fsHasAirSource =
             (fsFn->_metallibData && fsFn->_metallibData.length > 0) ||
             (fsFn->_isStitched && fsFn->_stitchData != nil && !fsFn->_stitchData->_nodes.empty());
-        const uint32_t earlySampleCount = descriptor.rasterSampleCount ? (uint32_t)descriptor.rasterSampleCount : 1u;
-        if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || earlySampleCount > 1u) && fsHasAirSource) {
-            NMV2Function *linkedFs = nm_v2_clone_function_for_compile(fsFn);
-            if (!nm_v2_compile_air_function_ex(st, linkedFs, nil, descriptor.fragmentLinkedFunctions,
-                                               NO, YES, nullptr, error, earlySampleCount)) {
+        const uint32_t pipelineSamples = descriptor.rasterSampleCount ? (uint32_t)descriptor.rasterSampleCount : 1u;
+        const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
+        if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
+            NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
+            if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
+                                               NO, YES, nullptr, error, pipelineSamples)) {
                 nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
-                                fsFn->_name.UTF8String ?: "", earlySampleCount,
+                                fsFn->_name.UTF8String ?: "", pipelineSamples,
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
                 return nil;
             }
-            fsFn = linkedFs;
+            fsFn = specializedFs;
         } else if (fsHasAirSource) {
             if (!nm_v2_compile_air_function_ex(st, fsFn, nil, descriptor.fragmentLinkedFunctions,
-                                               NO, YES, nullptr, error)) {
+                                               NO, YES, nullptr, error, 1u)) {
                 nm_v2_oslog_err("newRenderPSO -> nil (fs compile failed fs=%s err=%s)",
                                 fsFn->_name.UTF8String ?: "",
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");

@@ -296,6 +296,9 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
+    lopts.raster_sample_count = (req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
+        ? 4u
+        : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u);
     for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
     if (req->func_constants && req->func_constant_count > 0) {
         for (uint32_t i = 0; i < req->func_constant_count; ++i) {
