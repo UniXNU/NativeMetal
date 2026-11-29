@@ -4393,10 +4393,34 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
 @public
     __weak id<MTLDevice> _device;
     uint32_t _a740Descriptor[16];
+    NmA740SamplerDescParams _params; // what _a740Descriptor was packed from (for per-draw LOD overrides)
+    BOOL _hasParams;
     NSString *_label;
 }
 @property(readonly, nullable) NSString *label;
 @end
+
+// Metal's set*SamplerState:lodMinClamp:lodMaxClamp:[lodBias:] override the sampler's LOD range for this
+// binding only. Returns `sampler` itself when nothing changes, otherwise a re-packed copy to bind instead.
+static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, float lodMin, float lodMax,
+                                                  const float *lodBias) {
+    if (![(id)sampler isKindOfClass:[NMV2SamplerState class]]) return sampler;
+    NMV2SamplerState *src = (NMV2SamplerState *)sampler;
+    if (!src->_hasParams) return sampler;
+    NmA740SamplerDescParams sp = src->_params;
+    const float bias = lodBias ? *lodBias : sp.lod_bias;
+    if (sp.lod_min_clamp == lodMin && sp.lod_max_clamp == lodMax && sp.lod_bias == bias) return sampler;
+    sp.lod_min_clamp = lodMin;
+    sp.lod_max_clamp = lodMax;
+    sp.lod_bias = bias;
+    NMV2SamplerState *o = [[NMV2SamplerState alloc] init];
+    if (nm_a740_pack_sampler_descriptor(&sp, o->_a740Descriptor) != NM_EMIT_OK) return sampler;
+    o->_device = src->_device;
+    o->_params = sp;
+    o->_hasParams = YES;
+    o->_label = src->_label;
+    return o;
+}
 
 @interface NMV2DepthStencilState : NMV2Object <MTLDepthStencilState> {
 @public
@@ -14204,15 +14228,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             lodMinClamp:(float)lodMinClamp
             lodMaxClamp:(float)lodMaxClamp
                 atIndex:(NSUInteger)index {
-    (void)lodMinClamp; (void)lodMaxClamp;
-    [self setSamplerState:sampler atIndex:index];
+    [self setSamplerState:nm_v2_sampler_with_lod(sampler, lodMinClamp, lodMaxClamp, nullptr) atIndex:index];
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
             lodMinClamps:(const float [__nonnull])lodMinClamps
             lodMaxClamps:(const float [__nonnull])lodMaxClamps
                withRange:(NSRange)range {
-    (void)lodMinClamps; (void)lodMaxClamps;
-    [self setSamplerStates:samplers withRange:range];
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setSamplerState:nm_v2_sampler_with_lod(samplers ? samplers[i] : nil,
+                                              lodMinClamps[i], lodMaxClamps[i], nullptr)
+                 atIndex:range.location + i];
+    }
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
     (void)scope;
@@ -15187,45 +15213,47 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                   lodMinClamp:(float)lodMinClamp
                   lodMaxClamp:(float)lodMaxClamp
                       atIndex:(NSUInteger)index {
-    (void)lodMinClamp; (void)lodMaxClamp;
-    [self setVertexSamplerState:sampler atIndex:index];
+    [self setVertexSamplerState:nm_v2_sampler_with_lod(sampler, lodMinClamp, lodMaxClamp, nullptr) atIndex:index];
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler
                   lodMinClamp:(float)lodMinClamp
                   lodMaxClamp:(float)lodMaxClamp
                       lodBias:(float)lodBias
                       atIndex:(NSUInteger)index {
-    (void)lodMinClamp; (void)lodMaxClamp; (void)lodBias;
-    [self setVertexSamplerState:sampler atIndex:index];
+    [self setVertexSamplerState:nm_v2_sampler_with_lod(sampler, lodMinClamp, lodMaxClamp, &lodBias) atIndex:index];
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
                   lodMinClamps:(const float [__nonnull])lodMinClamps
                   lodMaxClamps:(const float [__nonnull])lodMaxClamps
                      withRange:(NSRange)range {
-    (void)lodMinClamps; (void)lodMaxClamps;
-    [self setVertexSamplerStates:samplers withRange:range];
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setVertexSamplerState:nm_v2_sampler_with_lod(samplers ? samplers[i] : nil,
+                                              lodMinClamps[i], lodMaxClamps[i], nullptr)
+                 atIndex:range.location + i];
+    }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler
                     lodMinClamp:(float)lodMinClamp
                     lodMaxClamp:(float)lodMaxClamp
                         atIndex:(NSUInteger)index {
-    (void)lodMinClamp; (void)lodMaxClamp;
-    [self setFragmentSamplerState:sampler atIndex:index];
+    [self setFragmentSamplerState:nm_v2_sampler_with_lod(sampler, lodMinClamp, lodMaxClamp, nullptr) atIndex:index];
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler
                     lodMinClamp:(float)lodMinClamp
                     lodMaxClamp:(float)lodMaxClamp
                         lodBias:(float)lodBias
                         atIndex:(NSUInteger)index {
-    (void)lodMinClamp; (void)lodMaxClamp; (void)lodBias;
-    [self setFragmentSamplerState:sampler atIndex:index];
+    [self setFragmentSamplerState:nm_v2_sampler_with_lod(sampler, lodMinClamp, lodMaxClamp, &lodBias) atIndex:index];
 }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
                     lodMinClamps:(const float [__nonnull])lodMinClamps
                     lodMaxClamps:(const float [__nonnull])lodMaxClamps
                        withRange:(NSRange)range {
-    (void)lodMinClamps; (void)lodMaxClamps;
-    [self setFragmentSamplerStates:samplers withRange:range];
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentSamplerState:nm_v2_sampler_with_lod(samplers ? samplers[i] : nil,
+                                              lodMinClamps[i], lodMaxClamps[i], nullptr)
+                 atIndex:range.location + i];
+    }
 }
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
     (void)storeAction; (void)colorAttachmentIndex;
@@ -20653,6 +20681,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (nm_a740_pack_sampler_descriptor(&sp, s->_a740Descriptor) != NM_EMIT_OK) {
         return nil;
     }
+    s->_params = sp;
+    s->_hasParams = YES;
     return s;
 }
 
