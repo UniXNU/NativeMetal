@@ -4521,27 +4521,64 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
 @property(readonly, nullable) NSString *label;
 @end
 
+static inline BOOL nm_v2_f32_bits_eq(float a, float b) {
+    uint32_t ua = 0u, ub = 0u;
+    memcpy(&ua, &a, sizeof(ua));
+    memcpy(&ub, &b, sizeof(ub));
+    return ua == ub;
+}
+
+static constexpr uint32_t kNMV2SamplerLodCacheSize = 4u;
+
 @interface NMV2SamplerState : NMV2Object <MTLSamplerState> {
 @public
     __weak id<MTLDevice> _device;
     uint32_t _a740Descriptor[16];
     NmA740SamplerDescParams _params; // what _a740Descriptor was packed from (for per-draw LOD overrides)
     BOOL _hasParams;
+    NMV2Lock _lodCacheLock;
+    float _lodCacheMin[kNMV2SamplerLodCacheSize];
+    float _lodCacheMax[kNMV2SamplerLodCacheSize];
+    float _lodCacheBias[kNMV2SamplerLodCacheSize];
+    NMV2SamplerState *_lodCacheState[kNMV2SamplerLodCacheSize];
+    uint32_t _lodCacheCount;
+    uint32_t _lodCacheNext;
     NSString *_label;
 }
 @property(readonly, nullable) NSString *label;
 @end
 
 // Metal's set*SamplerState:lodMinClamp:lodMaxClamp:[lodBias:] override the sampler's LOD range for this
-// binding only. Returns `sampler` itself when nothing changes, otherwise a re-packed copy to bind instead.
+// binding only. Returns `sampler` itself when nothing changes, otherwise caches a re-packed clone in a
+// 4-slot inline cache on the source sampler (inspired by ios-on-switch-lmao clampedSampler cache).
 static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, float lodMin, float lodMax,
                                                   const float *lodBias) {
-    if (![(id)sampler isKindOfClass:[NMV2SamplerState class]]) return sampler;
+    if (!sampler) return nil;
+    static Class sSamplerCls = nil;
+    if (__builtin_expect(!sSamplerCls, 0)) sSamplerCls = [NMV2SamplerState class];
+    if (__builtin_expect(object_getClass(sampler) != sSamplerCls, 0) &&
+        ![(id)sampler isKindOfClass:sSamplerCls]) {
+        return sampler;
+    }
     NMV2SamplerState *src = (NMV2SamplerState *)sampler;
     if (!src->_hasParams) return sampler;
     NmA740SamplerDescParams sp = src->_params;
     const float bias = lodBias ? *lodBias : sp.lod_bias;
-    if (sp.lod_min_clamp == lodMin && sp.lod_max_clamp == lodMax && sp.lod_bias == bias) return sampler;
+    if (nm_v2_f32_bits_eq(sp.lod_min_clamp, lodMin) &&
+        nm_v2_f32_bits_eq(sp.lod_max_clamp, lodMax) &&
+        nm_v2_f32_bits_eq(sp.lod_bias, bias)) {
+        return sampler;
+    }
+    NMV2_LOCK_RAW(src->_lodCacheLock) {
+        const uint32_t n = src->_lodCacheCount;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (nm_v2_f32_bits_eq(src->_lodCacheMin[i], lodMin) &&
+                nm_v2_f32_bits_eq(src->_lodCacheMax[i], lodMax) &&
+                nm_v2_f32_bits_eq(src->_lodCacheBias[i], bias)) {
+                return src->_lodCacheState[i];
+            }
+        }
+    }
     sp.lod_min_clamp = lodMin;
     sp.lod_max_clamp = lodMax;
     sp.lod_bias = bias;
@@ -4551,6 +4588,23 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
     o->_params = sp;
     o->_hasParams = YES;
     o->_label = src->_label;
+    NMV2_LOCK_RAW(src->_lodCacheLock) {
+        const uint32_t n = src->_lodCacheCount;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (nm_v2_f32_bits_eq(src->_lodCacheMin[i], lodMin) &&
+                nm_v2_f32_bits_eq(src->_lodCacheMax[i], lodMax) &&
+                nm_v2_f32_bits_eq(src->_lodCacheBias[i], bias)) {
+                return src->_lodCacheState[i];
+            }
+        }
+        const uint32_t slot = (n < kNMV2SamplerLodCacheSize)
+                                  ? src->_lodCacheCount++
+                                  : (src->_lodCacheNext++ & (kNMV2SamplerLodCacheSize - 1u));
+        src->_lodCacheMin[slot] = lodMin;
+        src->_lodCacheMax[slot] = lodMax;
+        src->_lodCacheBias[slot] = bias;
+        src->_lodCacheState[slot] = o;
+    }
     return o;
 }
 
@@ -4766,6 +4820,37 @@ enum : uint32_t {
 }
 @end
 
+static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
+static constexpr uint32_t kNMV2MaxTextureSlots = 128;
+static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
+static constexpr uint32_t kNMV2MaxViewports = 16;
+
+// Reusable CB-owned render-encoder binding table (~5.2 KiB), shrinking per-pass
+// `NMV2RenderCommandEncoder` allocations to ~256 bytes and avoiding per-pass full-table bzero
+// (O(popcount) dirty-slot reset on endEncoding, inspired by ios-on-switch-lmao RenderEncoder slimming).
+struct NMV2RenderSlotTable {
+    MTLViewport viewports[kNMV2MaxViewports];
+    MTLScissorRect scissors[kNMV2MaxViewports];
+    // Phase 3 Layer 8A: Stage-isolated bindless tables:
+    // VS -> SP_GFX_BINDLESS_BASE[0] (desc_set=0), FS -> SP_GFX_BINDLESS_BASE[1] (desc_set=1)
+    // (fallback to unified desc_set=0 for synthetic non-AIR pipelines).
+    __unsafe_unretained NMV2Buffer *vertexBuffers[kNMV2MaxComputeBufferSlots];
+    __unsafe_unretained NMV2TransientBO *vertexTransientBuffers[kNMV2MaxComputeBufferSlots];
+    uint64_t vertexOffsets[kNMV2MaxComputeBufferSlots];
+    uint64_t vertexSizes[kNMV2MaxComputeBufferSlots];
+    uint32_t vertexAttributeStrides[kNMV2MaxComputeBufferSlots]; // attributeStride: for dynamic-stride layouts
+    __unsafe_unretained NMV2Texture *vertexTextures[kNMV2MaxTextureSlots];
+    __unsafe_unretained NMV2SamplerState *vertexSamplers[kNMV2MaxSamplerSlots];
+    __unsafe_unretained NMV2VisibleFunctionTable *vertexVFTs[kNMV2MaxComputeBufferSlots];
+    __unsafe_unretained NMV2Buffer *fragmentBuffers[kNMV2MaxComputeBufferSlots];
+    __unsafe_unretained NMV2TransientBO *fragmentTransientBuffers[kNMV2MaxComputeBufferSlots];
+    uint64_t fragmentOffsets[kNMV2MaxComputeBufferSlots];
+    uint64_t fragmentSizes[kNMV2MaxComputeBufferSlots];
+    __unsafe_unretained NMV2Texture *fragmentTextures[kNMV2MaxTextureSlots];
+    __unsafe_unretained NMV2SamplerState *fragmentSamplers[kNMV2MaxSamplerSlots];
+    __unsafe_unretained NMV2VisibleFunctionTable *fragmentVFTs[kNMV2MaxComputeBufferSlots];
+};
+
 @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
 @public
     NMV2Lock _lock;
@@ -4773,6 +4858,8 @@ enum : uint32_t {
     NMV2BackendBox *_backendBox;
     NMV2CommandQueue *_queue;
     NmV2CommandBatch *_batch;
+    NMV2RenderSlotTable *_renderSlotTable; // Lazily allocated once per CB, reused across render passes
+    BOOL _renderSlotTableInUse;
     uint64_t _fenceValue;
     MTLCommandBufferStatus _status;
     NSError *_error;
@@ -4899,11 +4986,6 @@ enum : uint32_t {
 @implementation NMV2DeclaredResourceEntry
 @end
 
-static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
-static constexpr uint32_t kNMV2MaxTextureSlots = 128;
-static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
-static constexpr uint32_t kNMV2MaxViewports = 16;
-
 @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
 @public
     NMV2CommandBuffer *_cmdBuf;
@@ -4937,10 +5019,11 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     __unsafe_unretained NMV2Texture *_resolveAttachments[8];
     __unsafe_unretained NMV2Texture *_depthAttachment;
     __unsafe_unretained NMV2Texture *_stencilAttachment;
-    MTLViewport _viewports[kNMV2MaxViewports];
-    MTLScissorRect _scissors[kNMV2MaxViewports];
+    NMV2RenderSlotTable *_slots;
+    BOOL _ownsSlots;
     uint32_t _viewportCount;
     uint32_t _scissorCount;
+    BOOL _viewportScissorDirty;
     uint32_t _renderWidth;
     uint32_t _renderHeight;
     uint32_t _cullMode;
@@ -4948,6 +5031,8 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     uint32_t _fillMode;
     uint8_t _stencilFrontRef;
     uint8_t _stencilBackRef;
+    float _blendColor[4];
+    BOOL _blendColorDirty;
     float _depthBias;
     float _depthSlopeScale;
     float _depthBiasClamp;
@@ -4963,7 +5048,10 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     __unsafe_unretained NMV2RenderPipelineState *_lastVsBindlessPso;
     __unsafe_unretained NMV2RenderPipelineState *_lastFsBindlessPso;
     uint32_t _vsBufMask;
+    uint32_t _vsStrideMask;
+    uint32_t _vsVftMask;
     uint32_t _fsBufMask;
+    uint32_t _fsVftMask;
     uint64_t _vsTexMaskLo;
     uint64_t _vsTexMaskHi;
     uint64_t _fsTexMaskLo;
@@ -4975,24 +5063,6 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     uint32_t _primitiveRestartIndex;
     BOOL _hasDrawnInPass;
     BOOL _ended;
-    // Phase 3 Layer 8A: Stage-isolated bindless tables:
-    // VS -> SP_GFX_BINDLESS_BASE[0] (desc_set=0), FS -> SP_GFX_BINDLESS_BASE[1] (desc_set=1)
-    // (fallback to unified desc_set=0 for synthetic non-AIR pipelines).
-    __unsafe_unretained NMV2Buffer *_vertexBuffers[kNMV2MaxComputeBufferSlots];
-    __unsafe_unretained NMV2TransientBO *_vertexTransientBuffers[kNMV2MaxComputeBufferSlots];
-    uint64_t _vertexOffsets[kNMV2MaxComputeBufferSlots];
-    uint64_t _vertexSizes[kNMV2MaxComputeBufferSlots];
-    uint32_t _vertexAttributeStrides[kNMV2MaxComputeBufferSlots]; // attributeStride: for dynamic-stride layouts
-    __unsafe_unretained NMV2Texture *_vertexTextures[kNMV2MaxTextureSlots];
-    __unsafe_unretained NMV2SamplerState *_vertexSamplers[kNMV2MaxSamplerSlots];
-    __unsafe_unretained NMV2VisibleFunctionTable *_vertexVFTs[kNMV2MaxComputeBufferSlots];
-    __unsafe_unretained NMV2Buffer *_fragmentBuffers[kNMV2MaxComputeBufferSlots];
-    __unsafe_unretained NMV2TransientBO *_fragmentTransientBuffers[kNMV2MaxComputeBufferSlots];
-    uint64_t _fragmentOffsets[kNMV2MaxComputeBufferSlots];
-    uint64_t _fragmentSizes[kNMV2MaxComputeBufferSlots];
-    __unsafe_unretained NMV2Texture *_fragmentTextures[kNMV2MaxTextureSlots];
-    __unsafe_unretained NMV2SamplerState *_fragmentSamplers[kNMV2MaxSamplerSlots];
-    __unsafe_unretained NMV2VisibleFunctionTable *_fragmentVFTs[kNMV2MaxComputeBufferSlots];
 }
 @property(copy, nullable) NSString *label;
 - (void)_flushViewportsAndScissors;
@@ -5030,6 +5100,14 @@ static inline NMV2SamplerState *nm_v2_as_sampler(__unsafe_unretained id obj) {
     if (__builtin_expect(!sCls, 0)) sCls = [NMV2SamplerState class];
     if (__builtin_expect(object_getClass(obj) == sCls, 1)) return (NMV2SamplerState *)obj;
     return [obj isKindOfClass:sCls] ? (NMV2SamplerState *)obj : nil;
+}
+
+static inline NMV2DepthStencilState *nm_v2_as_depth_stencil(__unsafe_unretained id obj) {
+    if (!obj) return nil;
+    static Class sCls = nil;
+    if (__builtin_expect(!sCls, 0)) sCls = [NMV2DepthStencilState class];
+    if (__builtin_expect(object_getClass(obj) == sCls, 1)) return (NMV2DepthStencilState *)obj;
+    return [obj isKindOfClass:sCls] ? (NMV2DepthStencilState *)obj : nil;
 }
 
 static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained id obj) {
@@ -11343,8 +11421,10 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
                                           bumpEpoch:YES];
     } else if (recycleSt) {
         if (retiredToRecycle) {
+            static Class sTransientBoCls = nil;
+            if (__builtin_expect(!sTransientBoCls, 0)) sTransientBoCls = [NMV2TransientBO class];
             for (id obj in retiredToRecycle) {
-                if ([obj isKindOfClass:[NMV2TransientBO class]]) {
+                if (__builtin_expect(object_getClass(obj) == sTransientBoCls, 0)) {
                     NMV2TransientBO *tbo = (NMV2TransientBO *)obj;
                     if (tbo->_poolEligible) {
                         [recycleSt _recycleTransientBO:tbo];
@@ -12702,6 +12782,17 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 
     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
     enc->_cmdBuf = self;
+    if (!_renderSlotTableInUse) {
+        if (!_renderSlotTable) {
+            _renderSlotTable = new NMV2RenderSlotTable{};
+        }
+        enc->_slots = _renderSlotTable;
+        enc->_ownsSlots = NO;
+        _renderSlotTableInUse = YES;
+    } else {
+        enc->_slots = new NMV2RenderSlotTable{};
+        enc->_ownsSlots = YES;
+    }
     for (int i = 0; i < 8; ++i) {
         enc->_colorAttachments[i] = colorTextures[i];
         enc->_resolveAttachments[i] = candidateResolveTextures[i];
@@ -12710,16 +12801,25 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     enc->_stencilAttachment = stencil0Tex;
     enc->_renderWidth = derivedWidth;
     enc->_renderHeight = derivedHeight;
-    enc->_viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
-    enc->_scissors[0] = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
+    enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
+    enc->_slots->scissors[0] = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
     enc->_viewportCount = 1u;
     enc->_scissorCount = 1u;
+    // pm4-a740 `emit_metal_default_dynamic_state` already emits exact (0,0,W,H,0,1) default
+    // viewport/scissor and (0,0,0,0) blend color on pass begin; leave dirty=NO so passes using
+    // default dynamic state skip redundant FFI calls and avoid per-tile GMEM viewport resets!
+    enc->_viewportScissorDirty = NO;
     enc->_cullMode = NM_CULL_NONE;
     // Pass D1/D2 P1: Metal default front-facing winding is MTLWindingClockwise (1), NOT CCW (0)!
     enc->_frontFacingCw = 1u;
     enc->_fillMode = 0u;
     enc->_stencilFrontRef = 0;
     enc->_stencilBackRef = 0;
+    enc->_blendColor[0] = 0.0f;
+    enc->_blendColor[1] = 0.0f;
+    enc->_blendColor[2] = 0.0f;
+    enc->_blendColor[3] = 0.0f;
+    enc->_blendColorDirty = NO;
     enc->_depthBias = 0.0f;
     enc->_depthSlopeScale = 0.0f;
     enc->_depthBiasClamp = 0.0f;
@@ -12737,9 +12837,6 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     enc->_primitiveRestartIndex = 0u;
     enc->_hasDrawnInPass = NO;
     enc->_ended = NO;
-
-    // Emit Metal spec default viewport & scissor matching attachment dimensions.
-    [enc _flushViewportsAndScissors];
     return enc;
 }
 - (void)dealloc {
@@ -12751,6 +12848,10 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         }
         _committedShadowWriteRoots = nil;
         _committedDirectWriteId = 0ULL;
+    }
+    if (_renderSlotTable) {
+        delete _renderSlotTable;
+        _renderSlotTable = nullptr;
     }
     if (_batch) {
         nm_v2_batch_destroy(_batch);
@@ -15782,14 +15883,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)_flushViewportsAndScissors {
-    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
     const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
     const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
     const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
     NmV2ViewportScissorEntry entries[kNMV2MaxViewports]{};
     for (uint32_t i = 0; i < count; ++i) {
-        const MTLViewport &vp = _viewports[(i < vpCount) ? i : (vpCount - 1u)];
-        const MTLScissorRect &sc = _scissors[(i < scCount) ? i : (scCount - 1u)];
+        const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
+        const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
         entries[i].origin_x = (float)vp.originX;
         entries[i].origin_y = (float)vp.originY;
         entries[i].width = (float)vp.width;
@@ -15807,47 +15908,60 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"setViewports/setScissorRects failed"];
     }
+    _viewportScissorDirty = NO;
     _cmdBuf->_hasGpuCommands = YES;
 }
 
 - (void)setViewport:(MTLViewport)viewport {
-    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
-    _viewports[0] = viewport;
+    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (_viewportCount == 1u &&
+        memcmp(&_slots->viewports[0], &viewport, sizeof(MTLViewport)) == 0) {
+        return;
+    }
+    _slots->viewports[0] = viewport;
     _viewportCount = 1u;
-    [self _flushViewportsAndScissors];
+    _viewportScissorDirty = YES;
 }
 
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
-    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
     if (!viewports || count == 0 || count > kNMV2MaxViewports) {
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setViewports:count: requires count in 1..16"];
         return;
     }
-    for (NSUInteger i = 0; i < count; ++i) {
-        _viewports[i] = viewports[i];
+    if (_viewportCount == (uint32_t)count &&
+        memcmp(_slots->viewports, viewports, sizeof(MTLViewport) * count) == 0) {
+        return;
     }
+    memcpy(_slots->viewports, viewports, sizeof(MTLViewport) * count);
     _viewportCount = (uint32_t)count;
-    [self _flushViewportsAndScissors];
+    _viewportScissorDirty = YES;
 }
 
 - (void)setScissorRect:(MTLScissorRect)rect {
-    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
-    _scissors[0] = rect;
+    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (_scissorCount == 1u &&
+        memcmp(&_slots->scissors[0], &rect, sizeof(MTLScissorRect)) == 0) {
+        return;
+    }
+    _slots->scissors[0] = rect;
     _scissorCount = 1u;
-    [self _flushViewportsAndScissors];
+    _viewportScissorDirty = YES;
 }
 
 - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count {
-    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
     if (!scissorRects || count == 0 || count > kNMV2MaxViewports) {
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setScissorRects:count: requires count in 1..16"];
         return;
     }
-    for (NSUInteger i = 0; i < count; ++i) {
-        _scissors[i] = scissorRects[i];
+    if (_scissorCount == (uint32_t)count &&
+        memcmp(_slots->scissors, scissorRects, sizeof(MTLScissorRect) * count) == 0) {
+        return;
     }
+    memcpy(_slots->scissors, scissorRects, sizeof(MTLScissorRect) * count);
     _scissorCount = (uint32_t)count;
-    [self _flushViewportsAndScissors];
+    _viewportScissorDirty = YES;
 }
 
 - (void)setCullMode:(MTLCullMode)cullMode {
@@ -15870,6 +15984,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
     if (_ended) return;
+    if (nm_v2_f32_bits_eq(_depthBias, depthBias) &&
+        nm_v2_f32_bits_eq(_depthSlopeScale, slopeScale) &&
+        nm_v2_f32_bits_eq(_depthBiasClamp, clamp)) {
+        return;
+    }
     _depthBias = depthBias;
     _depthSlopeScale = slopeScale;
     _depthBiasClamp = clamp;
@@ -15878,59 +15997,75 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
 - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {
     if (_ended) return;
-    _depthClipClamp = (depthClipMode == MTLDepthClipModeClamp) ? 1u : 0u;
+    const uint32_t clamped = (depthClipMode == MTLDepthClipModeClamp) ? 1u : 0u;
+    if (_depthClipClamp == clamped) return;
+    _depthClipClamp = clamped;
     _depthBiasDirty = YES;
 }
 
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {
     if (_ended) return;
     if (!depthStencilState) {
+        if (!_depthStencil) return;
         _depthStencil = nil;
         _depthStencilDirty = YES;
         return;
     }
-    if (![depthStencilState isKindOfClass:[NMV2DepthStencilState class]]) {
+    __unsafe_unretained NMV2DepthStencilState *ds = nm_v2_as_depth_stencil(depthStencilState);
+    if (!ds) {
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid depth-stencil state"];
         return;
     }
-    _depthStencil = (NMV2DepthStencilState *)depthStencilState;
-    if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:_depthStencil];
+    if (_depthStencil == ds) return;
+    _depthStencil = ds;
+    nm_v2_cb_retain_fast(_cmdBuf, ds);
     _depthStencilDirty = YES;
 }
 
 - (void)setStencilReferenceValue:(uint32_t)referenceValue {
     if (_ended) return;
-    _stencilFrontRef = (uint8_t)(referenceValue & 0xFFu);
-    _stencilBackRef = (uint8_t)(referenceValue & 0xFFu);
+    const uint8_t r = (uint8_t)(referenceValue & 0xFFu);
+    if (_stencilFrontRef == r && _stencilBackRef == r) return;
+    _stencilFrontRef = r;
+    _stencilBackRef = r;
     _depthStencilDirty = YES;
 }
 
 - (void)setStencilFrontReferenceValue:(uint32_t)frontReferenceValue
                    backReferenceValue:(uint32_t)backReferenceValue {
     if (_ended) return;
-    _stencilFrontRef = (uint8_t)(frontReferenceValue & 0xFFu);
-    _stencilBackRef = (uint8_t)(backReferenceValue & 0xFFu);
+    const uint8_t fr = (uint8_t)(frontReferenceValue & 0xFFu);
+    const uint8_t br = (uint8_t)(backReferenceValue & 0xFFu);
+    if (_stencilFrontRef == fr && _stencilBackRef == br) return;
+    _stencilFrontRef = fr;
+    _stencilBackRef = br;
     _depthStencilDirty = YES;
 }
 
 - (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha {
     if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
-    const int32_t rc = nm_v2_batch_set_blend_color(_cmdBuf->_batch, red, green, blue, alpha);
-    if (rc != NM_V2_OK) {
-        [self _recordError:rc message:@"setBlendColor failed"];
+    if (nm_v2_f32_bits_eq(_blendColor[0], red) &&
+        nm_v2_f32_bits_eq(_blendColor[1], green) &&
+        nm_v2_f32_bits_eq(_blendColor[2], blue) &&
+        nm_v2_f32_bits_eq(_blendColor[3], alpha)) {
+        return;
     }
-    _cmdBuf->_hasGpuCommands = YES;
+    _blendColor[0] = red;
+    _blendColor[1] = green;
+    _blendColor[2] = blue;
+    _blendColor[3] = alpha;
+    _blendColorDirty = YES;
 }
 
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (_ended || index >= kNMV2MaxComputeBufferSlots) return;
+    if (_ended || !_slots || index >= kNMV2MaxComputeBufferSlots) return;
     const uint32_t bit = 1u << (uint32_t)index;
     if (!buffer) {
-        if (!_vertexBuffers[index] && !_vertexTransientBuffers[index]) return;
-        _vertexTransientBuffers[index] = nil;
-        _vertexBuffers[index] = nil;
-        _vertexOffsets[index] = 0;
-        _vertexSizes[index] = 0;
+        if (!_slots->vertexBuffers[index] && !_slots->vertexTransientBuffers[index]) return;
+        _slots->vertexTransientBuffers[index] = nil;
+        _slots->vertexBuffers[index] = nil;
+        _slots->vertexOffsets[index] = 0;
+        _slots->vertexSizes[index] = 0;
         _vsBufMask &= ~bit;
         _vertexBuffersDirty = YES;
         _vsBindlessDirty = YES;
@@ -15940,14 +16075,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!b) return;
     if (offset > b->_length) return;
     const uint64_t newSize = (uint64_t)(b->_length - offset);
-    if (_vertexBuffers[index] == b && !_vertexTransientBuffers[index] &&
-        _vertexOffsets[index] == (uint64_t)offset && _vertexSizes[index] == newSize) {
+    if (_slots->vertexBuffers[index] == b && !_slots->vertexTransientBuffers[index] &&
+        _slots->vertexOffsets[index] == (uint64_t)offset && _slots->vertexSizes[index] == newSize) {
         return;
     }
-    _vertexTransientBuffers[index] = nil;
-    _vertexBuffers[index] = b;
-    _vertexOffsets[index] = (uint64_t)offset;
-    _vertexSizes[index] = newSize;
+    _slots->vertexTransientBuffers[index] = nil;
+    _slots->vertexBuffers[index] = b;
+    _slots->vertexOffsets[index] = (uint64_t)offset;
+    _slots->vertexSizes[index] = newSize;
     _vsBufMask |= bit;
     nm_v2_cb_retain_fast(_cmdBuf, b);
     _vertexBuffersDirty = YES;
@@ -15955,13 +16090,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (_ended || index >= kNMV2MaxComputeBufferSlots) return;
-    NMV2Buffer *b = _vertexBuffers[index];
+    if (_ended || !_slots || index >= kNMV2MaxComputeBufferSlots) return;
+    __unsafe_unretained NMV2Buffer *b = _slots->vertexBuffers[index];
     if (b && offset <= b->_length) {
         const uint64_t newSize = (uint64_t)(b->_length - offset);
-        if (_vertexOffsets[index] == (uint64_t)offset && _vertexSizes[index] == newSize) return;
-        _vertexOffsets[index] = (uint64_t)offset;
-        _vertexSizes[index] = newSize;
+        if (_slots->vertexOffsets[index] == (uint64_t)offset && _slots->vertexSizes[index] == newSize) return;
+        _slots->vertexOffsets[index] = (uint64_t)offset;
+        _slots->vertexSizes[index] = newSize;
         _vertexBuffersDirty = YES;
         _vsBindlessDirty = YES;
     }
@@ -15978,12 +16113,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
-    if (_ended || !_cmdBuf || !_cmdBuf->_batch || index >= kNMV2MaxComputeBufferSlots) return;
+    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || index >= kNMV2MaxComputeBufferSlots) return;
     const uint32_t bit = 1u << (uint32_t)index;
-    _vertexBuffers[index] = nil;
-    _vertexTransientBuffers[index] = nil;
-    _vertexOffsets[index] = 0;
-    _vertexSizes[index] = 0;
+    _slots->vertexBuffers[index] = nil;
+    _slots->vertexTransientBuffers[index] = nil;
+    _slots->vertexOffsets[index] = 0;
+    _slots->vertexSizes[index] = 0;
     if (!bytes || length == 0) {
         _vsBufMask &= ~bit;
         _vertexBuffersDirty = YES;
@@ -16008,19 +16143,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         [self _recordError:NM_V2_ERR_BACKEND message:@"setVertexBytes transient arena alloc failed"];
         return;
     }
-    _vertexTransientBuffers[index] = tbo;
-    _vertexOffsets[index] = sliceOff;
-    _vertexSizes[index] = (uint64_t)length;
+    _slots->vertexTransientBuffers[index] = tbo;
+    _slots->vertexOffsets[index] = sliceOff;
+    _slots->vertexSizes[index] = (uint64_t)length;
     _vsBufMask |= bit;
     _vertexBuffersDirty = YES;
     _vsBindlessDirty = YES;
 }
 
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
-    if (_ended || index >= kNMV2MaxTextureSlots) return;
+    if (_ended || !_slots || index >= kNMV2MaxTextureSlots) return;
     if (!texture) {
-        if (!_vertexTextures[index]) return;
-        _vertexTextures[index] = nil;
+        if (!_slots->vertexTextures[index]) return;
+        _slots->vertexTextures[index] = nil;
         if (index < 64u) _vsTexMaskLo &= ~(1ULL << index);
         else _vsTexMaskHi &= ~(1ULL << (index - 64u));
         _vsBindlessDirty = YES;
@@ -16028,8 +16163,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
-    if (_vertexTextures[index] == t) return;
-    _vertexTextures[index] = t;
+    if (_slots->vertexTextures[index] == t) return;
+    _slots->vertexTextures[index] = t;
     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
     else _vsTexMaskHi |= (1ULL << (index - 64u));
     nm_v2_cb_retain_fast(_cmdBuf, t);
@@ -16043,19 +16178,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
-    if (_ended || index >= kNMV2MaxSamplerSlots) return;
+    if (_ended || !_slots || index >= kNMV2MaxSamplerSlots) return;
     const uint16_t bit = (uint16_t)(1u << (uint32_t)index);
     if (!sampler) {
-        if (!_vertexSamplers[index]) return;
-        _vertexSamplers[index] = nil;
+        if (!_slots->vertexSamplers[index]) return;
+        _slots->vertexSamplers[index] = nil;
         _vsSampMask &= (uint16_t)~bit;
         _vsBindlessDirty = YES;
         return;
     }
     __unsafe_unretained NMV2SamplerState *s = nm_v2_as_sampler(sampler);
     if (!s) return;
-    if (_vertexSamplers[index] == s) return;
-    _vertexSamplers[index] = s;
+    if (_slots->vertexSamplers[index] == s) return;
+    _slots->vertexSamplers[index] = s;
     _vsSampMask |= bit;
     nm_v2_cb_retain_fast(_cmdBuf, s);
     _vsBindlessDirty = YES;
@@ -16069,14 +16204,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
 - (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable
                         atBufferIndex:(NSUInteger)bufferIndex {
-    if (_ended || bufferIndex >= kNMV2MaxComputeBufferSlots) return;
+    if (_ended || !_slots || bufferIndex >= kNMV2MaxComputeBufferSlots) return;
+    const uint32_t bit = 1u << (uint32_t)bufferIndex;
     if (!functionTable) {
-        _vertexVFTs[bufferIndex] = nil;
+        _slots->vertexVFTs[bufferIndex] = nil;
+        _vsVftMask &= ~bit;
         return;
     }
     if (![functionTable isKindOfClass:[NMV2VisibleFunctionTable class]]) return;
-    _vertexVFTs[bufferIndex] = (NMV2VisibleFunctionTable *)functionTable;
-    if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:functionTable];
+    _slots->vertexVFTs[bufferIndex] = (NMV2VisibleFunctionTable *)functionTable;
+    _vsVftMask |= bit;
+    nm_v2_cb_retain_fast(_cmdBuf, functionTable);
 }
 
 - (void)setVertexVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])functionTables
@@ -16088,14 +16226,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (_ended || index >= kNMV2MaxComputeBufferSlots) return;
+    if (_ended || !_slots || index >= kNMV2MaxComputeBufferSlots) return;
     const uint32_t bit = 1u << (uint32_t)index;
     if (!buffer) {
-        if (!_fragmentBuffers[index] && !_fragmentTransientBuffers[index]) return;
-        _fragmentTransientBuffers[index] = nil;
-        _fragmentBuffers[index] = nil;
-        _fragmentOffsets[index] = 0;
-        _fragmentSizes[index] = 0;
+        if (!_slots->fragmentBuffers[index] && !_slots->fragmentTransientBuffers[index]) return;
+        _slots->fragmentTransientBuffers[index] = nil;
+        _slots->fragmentBuffers[index] = nil;
+        _slots->fragmentOffsets[index] = 0;
+        _slots->fragmentSizes[index] = 0;
         _fsBufMask &= ~bit;
         _fsBindlessDirty = YES;
         return;
@@ -16104,27 +16242,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!b) return;
     if (offset > b->_length) return;
     const uint64_t newSize = (uint64_t)(b->_length - offset);
-    if (_fragmentBuffers[index] == b && !_fragmentTransientBuffers[index] &&
-        _fragmentOffsets[index] == (uint64_t)offset && _fragmentSizes[index] == newSize) {
+    if (_slots->fragmentBuffers[index] == b && !_slots->fragmentTransientBuffers[index] &&
+        _slots->fragmentOffsets[index] == (uint64_t)offset && _slots->fragmentSizes[index] == newSize) {
         return;
     }
-    _fragmentTransientBuffers[index] = nil;
-    _fragmentBuffers[index] = b;
-    _fragmentOffsets[index] = (uint64_t)offset;
-    _fragmentSizes[index] = newSize;
+    _slots->fragmentTransientBuffers[index] = nil;
+    _slots->fragmentBuffers[index] = b;
+    _slots->fragmentOffsets[index] = (uint64_t)offset;
+    _slots->fragmentSizes[index] = newSize;
     _fsBufMask |= bit;
     nm_v2_cb_retain_fast(_cmdBuf, b);
     _fsBindlessDirty = YES;
 }
 
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (_ended || index >= kNMV2MaxComputeBufferSlots) return;
-    NMV2Buffer *b = _fragmentBuffers[index];
+    if (_ended || !_slots || index >= kNMV2MaxComputeBufferSlots) return;
+    __unsafe_unretained NMV2Buffer *b = _slots->fragmentBuffers[index];
     if (b && offset <= b->_length) {
         const uint64_t newSize = (uint64_t)(b->_length - offset);
-        if (_fragmentOffsets[index] == (uint64_t)offset && _fragmentSizes[index] == newSize) return;
-        _fragmentOffsets[index] = (uint64_t)offset;
-        _fragmentSizes[index] = newSize;
+        if (_slots->fragmentOffsets[index] == (uint64_t)offset && _slots->fragmentSizes[index] == newSize) return;
+        _slots->fragmentOffsets[index] = (uint64_t)offset;
+        _slots->fragmentSizes[index] = newSize;
         _fsBindlessDirty = YES;
     }
 }
@@ -16140,12 +16278,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
-    if (_ended || !_cmdBuf || !_cmdBuf->_batch || index >= kNMV2MaxComputeBufferSlots) return;
+    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || index >= kNMV2MaxComputeBufferSlots) return;
     const uint32_t bit = 1u << (uint32_t)index;
-    _fragmentBuffers[index] = nil;
-    _fragmentTransientBuffers[index] = nil;
-    _fragmentOffsets[index] = 0;
-    _fragmentSizes[index] = 0;
+    _slots->fragmentBuffers[index] = nil;
+    _slots->fragmentTransientBuffers[index] = nil;
+    _slots->fragmentOffsets[index] = 0;
+    _slots->fragmentSizes[index] = 0;
     if (!bytes || length == 0) {
         _fsBufMask &= ~bit;
         _fsBindlessDirty = YES;
@@ -16169,18 +16307,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         [self _recordError:NM_V2_ERR_BACKEND message:@"setFragmentBytes transient arena alloc failed"];
         return;
     }
-    _fragmentTransientBuffers[index] = tbo;
-    _fragmentOffsets[index] = sliceOff;
-    _fragmentSizes[index] = (uint64_t)length;
+    _slots->fragmentTransientBuffers[index] = tbo;
+    _slots->fragmentOffsets[index] = sliceOff;
+    _slots->fragmentSizes[index] = (uint64_t)length;
     _fsBufMask |= bit;
     _fsBindlessDirty = YES;
 }
 
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
-    if (_ended || index >= kNMV2MaxTextureSlots) return;
+    if (_ended || !_slots || index >= kNMV2MaxTextureSlots) return;
     if (!texture) {
-        if (!_fragmentTextures[index]) return;
-        _fragmentTextures[index] = nil;
+        if (!_slots->fragmentTextures[index]) return;
+        _slots->fragmentTextures[index] = nil;
         if (index < 64u) _fsTexMaskLo &= ~(1ULL << index);
         else _fsTexMaskHi &= ~(1ULL << (index - 64u));
         _fsBindlessDirty = YES;
@@ -16188,8 +16326,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
-    if (_fragmentTextures[index] == t) return;
-    _fragmentTextures[index] = t;
+    if (_slots->fragmentTextures[index] == t) return;
+    _slots->fragmentTextures[index] = t;
     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
     else _fsTexMaskHi |= (1ULL << (index - 64u));
     nm_v2_cb_retain_fast(_cmdBuf, t);
@@ -16203,19 +16341,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
-    if (_ended || index >= kNMV2MaxSamplerSlots) return;
+    if (_ended || !_slots || index >= kNMV2MaxSamplerSlots) return;
     const uint16_t bit = (uint16_t)(1u << (uint32_t)index);
     if (!sampler) {
-        if (!_fragmentSamplers[index]) return;
-        _fragmentSamplers[index] = nil;
+        if (!_slots->fragmentSamplers[index]) return;
+        _slots->fragmentSamplers[index] = nil;
         _fsSampMask &= (uint16_t)~bit;
         _fsBindlessDirty = YES;
         return;
     }
     __unsafe_unretained NMV2SamplerState *s = nm_v2_as_sampler(sampler);
     if (!s) return;
-    if (_fragmentSamplers[index] == s) return;
-    _fragmentSamplers[index] = s;
+    if (_slots->fragmentSamplers[index] == s) return;
+    _slots->fragmentSamplers[index] = s;
     _fsSampMask |= bit;
     nm_v2_cb_retain_fast(_cmdBuf, s);
     _fsBindlessDirty = YES;
@@ -16229,14 +16367,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
 - (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable
                           atBufferIndex:(NSUInteger)bufferIndex {
-    if (_ended || bufferIndex >= kNMV2MaxComputeBufferSlots) return;
+    if (_ended || !_slots || bufferIndex >= kNMV2MaxComputeBufferSlots) return;
+    const uint32_t bit = 1u << (uint32_t)bufferIndex;
     if (!functionTable) {
-        _fragmentVFTs[bufferIndex] = nil;
+        _slots->fragmentVFTs[bufferIndex] = nil;
+        _fsVftMask &= ~bit;
         return;
     }
     if (![functionTable isKindOfClass:[NMV2VisibleFunctionTable class]]) return;
-    _fragmentVFTs[bufferIndex] = (NMV2VisibleFunctionTable *)functionTable;
-    if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:functionTable];
+    _slots->fragmentVFTs[bufferIndex] = (NMV2VisibleFunctionTable *)functionTable;
+    _fsVftMask |= bit;
+    nm_v2_cb_retain_fast(_cmdBuf, functionTable);
 }
 
 - (void)setFragmentVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])functionTables
@@ -16248,19 +16389,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (BOOL)_flushDrawState {
-    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return NO;
+    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
     if (!_pipeline || _pipeline->_vsRes.token_id == 0 || _pipeline->_fsRes.token_id == 0) {
         [self _recordError:NM_V2_ERR_UNSUPPORTED
                    message:@"draw issued without valid compiled render pipeline state"];
         return NO;
     }
 
+    const BOOL pipelineJustChanged = _pipelineStateDirty;
     if (_pipelineStateDirty) {
         NmV2RenderPipelineDesc d = _pipeline->_descTemplate;
         d.cull_mode = _cullMode;
         d.front_facing_cw = _frontFacingCw;
-        if (_pipeline->_vsPvtMemBO) [_cmdBuf->_retainedObjects addObject:_pipeline->_vsPvtMemBO];
-        if (_pipeline->_fsPvtMemBO) [_cmdBuf->_retainedObjects addObject:_pipeline->_fsPvtMemBO];
+        if (_pipeline->_vsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_vsPvtMemBO);
+        if (_pipeline->_fsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_fsPvtMemBO);
         const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
         const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
         const int32_t rc = nm_v2_batch_bind_render_pipeline_full_ext2(
@@ -16286,6 +16428,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u) {
             _depthBiasDirty = YES;
         }
+    }
+
+    if (_viewportScissorDirty) {
+        [self _flushViewportsAndScissors];
+    }
+
+    if (_blendColorDirty) {
+        const int32_t brc = nm_v2_batch_set_blend_color(
+            _cmdBuf->_batch, _blendColor[0], _blendColor[1], _blendColor[2], _blendColor[3]);
+        if (brc != NM_V2_OK) {
+            [self _recordError:brc message:@"setBlendColor failed"];
+            return NO;
+        }
+        _blendColorDirty = NO;
+        _cmdBuf->_hasGpuCommands = YES;
     }
 
     if (_depthBiasDirty) {
@@ -16516,11 +16673,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                             if (usedFallbackTbuf) {
                                 fallbackTbufs[slot] = rwBo;
                                 if (fallbackOffs) fallbackOffs[slot] = 0ULL;
-                                if (fallbackTbufs == _vertexTransientBuffers) _vertexBuffersDirty = YES;
+                                if (fallbackTbufs == _slots->vertexTransientBuffers) _vertexBuffersDirty = YES;
                             } else {
                                 tbufs[slot] = rwBo;
                                 if (offs) offs[slot] = 0ULL;
-                                if (tbufs == _vertexTransientBuffers) _vertexBuffersDirty = YES;
+                                if (tbufs == _slots->vertexTransientBuffers) _vertexBuffersDirty = YES;
                             }
                             chosenTbuf = rwBo;
                             chosenOff = 0ULL;
@@ -16668,10 +16825,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                        _pipeline->_vsUboSlotMask, _pipeline->_vsRwBufSlotMask,
                                        _pipeline->_vsRwTexSlotMaskLo, _pipeline->_vsRwTexSlotMaskHi,
                                        _vsBufMask, _vsTexMaskLo, _vsTexMaskHi, _vsSampMask,
-                                       _vertexBuffers, _vertexTransientBuffers, _vertexOffsets, _vertexSizes,
+                                       _slots->vertexBuffers, _slots->vertexTransientBuffers,
+                                       _slots->vertexOffsets, _slots->vertexSizes,
                                        nullptr, nullptr, nullptr, nullptr,
-                                       _vertexTextures, nullptr,
-                                       _vertexSamplers, nullptr,
+                                       _slots->vertexTextures, nullptr,
+                                       _slots->vertexSamplers, nullptr,
                                        _pipeline->_vsInlineSamplers, _pipeline->_vsInlineSamplerCount,
                                        0u)) {
                     return NO;
@@ -16685,10 +16843,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                        _pipeline->_fsUboSlotMask, _pipeline->_fsRwBufSlotMask,
                                        _pipeline->_fsRwTexSlotMaskLo, _pipeline->_fsRwTexSlotMaskHi,
                                        _fsBufMask, _fsTexMaskLo, _fsTexMaskHi, _fsSampMask,
-                                       _fragmentBuffers, _fragmentTransientBuffers, _fragmentOffsets, _fragmentSizes,
+                                       _slots->fragmentBuffers, _slots->fragmentTransientBuffers,
+                                       _slots->fragmentOffsets, _slots->fragmentSizes,
                                        nullptr, nullptr, nullptr, nullptr,
-                                       _fragmentTextures, nullptr,
-                                       _fragmentSamplers, nullptr,
+                                       _slots->fragmentTextures, nullptr,
+                                       _slots->fragmentSamplers, nullptr,
                                        _pipeline->_fsInlineSamplers, _pipeline->_fsInlineSamplerCount,
                                        _pipeline->_fsFbFetchMask)) {
                     return NO;
@@ -16704,10 +16863,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                    _pipeline->_rwTexSlotMaskLo, _pipeline->_rwTexSlotMaskHi,
                                    (_fsBufMask | _vsBufMask), (_fsTexMaskLo | _vsTexMaskLo),
                                    (_fsTexMaskHi | _vsTexMaskHi), (uint16_t)(_fsSampMask | _vsSampMask),
-                                   _fragmentBuffers, _fragmentTransientBuffers, _fragmentOffsets, _fragmentSizes,
-                                   _vertexBuffers, _vertexTransientBuffers, _vertexOffsets, _vertexSizes,
-                                   _fragmentTextures, _vertexTextures,
-                                   _fragmentSamplers, _vertexSamplers,
+                                   _slots->fragmentBuffers, _slots->fragmentTransientBuffers,
+                                   _slots->fragmentOffsets, _slots->fragmentSizes,
+                                   _slots->vertexBuffers, _slots->vertexTransientBuffers,
+                                   _slots->vertexOffsets, _slots->vertexSizes,
+                                   _slots->fragmentTextures, _slots->vertexTextures,
+                                   _slots->fragmentSamplers, _slots->vertexSamplers,
                                    _pipeline->_inlineSamplers, _pipeline->_inlineSamplerCount,
                                    _pipeline->_fsFbFetchMask)) {
                 return NO;
@@ -16721,49 +16882,55 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
     }
 
-    // Adreno 750 (a7xx_gen3) drops CP_LOAD_STATE6 ST6_CONSTANTS / ST6_UBO across consecutive draws
-    // of the same pipeline after SP_UPDATE_CNTL(.gfx_bindless=0xff). Re-emit non-empty VS/FS
-    // immediate constants and embedded constant-data UBOs AFTER bindless on every draw.
-    if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
-        const int32_t urc = nm_v2_batch_set_shader_ubo(
-            _cmdBuf->_batch, 0u /* SB6_VS_SHADER */, (uint32_t)_pipeline->_vsConstsUboIdx,
-            _pipeline->_vsRes.token_id, _pipeline->_vsRes.token_generation,
-            _pipeline->_vsRes.token_kind, _pipeline->_vsRes.token_flags,
-            (uint64_t)_pipeline->_vsConstantDataOffset, (uint64_t)_pipeline->_vsConstantDataSize);
-        if (urc != NM_V2_OK) {
-            [self _recordError:urc message:@"VS embedded constant-data UBO bind failed"];
-            return NO;
+    // Upload non-empty VS/FS embedded constant-data UBOs & immediate constants on pipeline change;
+    // on Adreno 750 (a7xx_gen3), also re-emit after SP_UPDATE_CNTL(.gfx_bindless=0xff) because
+    // a7xx_gen3 drops ST6_CONSTANTS / ST6_UBO across bindless updates. On Adreno 740 (a7xx_gen2),
+    // skip redundant per-draw re-emission for consecutive draws of the same pipeline.
+    const BOOL emittedBindless = needVsBindless || needFsBindless;
+    NMV2DeviceState *constDevSt = emittedBindless ? nm_v2_state(_cmdBuf->_device) : nil;
+    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
+    if (pipelineJustChanged || (isA750 && emittedBindless)) {
+        if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
+            const int32_t urc = nm_v2_batch_set_shader_ubo(
+                _cmdBuf->_batch, 0u /* SB6_VS_SHADER */, (uint32_t)_pipeline->_vsConstsUboIdx,
+                _pipeline->_vsRes.token_id, _pipeline->_vsRes.token_generation,
+                _pipeline->_vsRes.token_kind, _pipeline->_vsRes.token_flags,
+                (uint64_t)_pipeline->_vsConstantDataOffset, (uint64_t)_pipeline->_vsConstantDataSize);
+            if (urc != NM_V2_OK) {
+                [self _recordError:urc message:@"VS embedded constant-data UBO bind failed"];
+                return NO;
+            }
         }
-    }
-    if (_pipeline->_fsConstsUboIdx >= 0 && _pipeline->_fsConstantDataSize > 0) {
-        const int32_t urc = nm_v2_batch_set_shader_ubo(
-            _cmdBuf->_batch, 4u /* SB6_FS_SHADER */, (uint32_t)_pipeline->_fsConstsUboIdx,
-            _pipeline->_fsRes.token_id, _pipeline->_fsRes.token_generation,
-            _pipeline->_fsRes.token_kind, _pipeline->_fsRes.token_flags,
-            (uint64_t)_pipeline->_fsConstantDataOffset, (uint64_t)_pipeline->_fsConstantDataSize);
-        if (urc != NM_V2_OK) {
-            [self _recordError:urc message:@"FS embedded constant-data UBO bind failed"];
-            return NO;
+        if (_pipeline->_fsConstsUboIdx >= 0 && _pipeline->_fsConstantDataSize > 0) {
+            const int32_t urc = nm_v2_batch_set_shader_ubo(
+                _cmdBuf->_batch, 4u /* SB6_FS_SHADER */, (uint32_t)_pipeline->_fsConstsUboIdx,
+                _pipeline->_fsRes.token_id, _pipeline->_fsRes.token_generation,
+                _pipeline->_fsRes.token_kind, _pipeline->_fsRes.token_flags,
+                (uint64_t)_pipeline->_fsConstantDataOffset, (uint64_t)_pipeline->_fsConstantDataSize);
+            if (urc != NM_V2_OK) {
+                [self _recordError:urc message:@"FS embedded constant-data UBO bind failed"];
+                return NO;
+            }
         }
-    }
-    if (_pipeline->_vsImmWords.length > 0) {
-        const int32_t irc = nm_v2_batch_set_graphics_constants(
-            _cmdBuf->_batch, 0u, _pipeline->_vsImmConstOffsetVec4,
-            (const uint8_t *)_pipeline->_vsImmWords.bytes,
-            (uint32_t)_pipeline->_vsImmWords.length);
-        if (irc != NM_V2_OK) {
-            [self _recordError:irc message:@"VS immediate constants upload failed"];
-            return NO;
+        if (_pipeline->_vsImmWords.length > 0) {
+            const int32_t irc = nm_v2_batch_set_graphics_constants(
+                _cmdBuf->_batch, 0u, _pipeline->_vsImmConstOffsetVec4,
+                (const uint8_t *)_pipeline->_vsImmWords.bytes,
+                (uint32_t)_pipeline->_vsImmWords.length);
+            if (irc != NM_V2_OK) {
+                [self _recordError:irc message:@"VS immediate constants upload failed"];
+                return NO;
+            }
         }
-    }
-    if (_pipeline->_fsImmWords.length > 0) {
-        const int32_t irc = nm_v2_batch_set_graphics_constants(
-            _cmdBuf->_batch, 4u, _pipeline->_fsImmConstOffsetVec4,
-            (const uint8_t *)_pipeline->_fsImmWords.bytes,
-            (uint32_t)_pipeline->_fsImmWords.length);
-        if (irc != NM_V2_OK) {
-            [self _recordError:irc message:@"FS immediate constants upload failed"];
-            return NO;
+        if (_pipeline->_fsImmWords.length > 0) {
+            const int32_t irc = nm_v2_batch_set_graphics_constants(
+                _cmdBuf->_batch, 4u, _pipeline->_fsImmConstOffsetVec4,
+                (const uint8_t *)_pipeline->_fsImmWords.bytes,
+                (uint32_t)_pipeline->_fsImmWords.length);
+            if (irc != NM_V2_OK) {
+                [self _recordError:irc message:@"FS immediate constants upload failed"];
+                return NO;
+            }
         }
     }
 
@@ -16774,18 +16941,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         uint64_t bindingSizes[kNMV2MaxVertexBindings]{};
         for (uint32_t i = 0; i < _pipeline->_vertexBindingCount; ++i) {
             const uint32_t slot = _pipeline->_vertexBindingSlotMap[i];
-            NMV2Buffer *buf = (slot < kNMV2MaxComputeBufferSlots) ? _vertexBuffers[slot] : nil;
-            NMV2TransientBO *tbuf =
-                (!buf && slot < kNMV2MaxComputeBufferSlots) ? _vertexTransientBuffers[slot] : nil;
+            __unsafe_unretained NMV2Buffer *buf = (slot < kNMV2MaxComputeBufferSlots) ? _slots->vertexBuffers[slot] : nil;
+            __unsafe_unretained NMV2TransientBO *tbuf =
+                (!buf && slot < kNMV2MaxComputeBufferSlots) ? _slots->vertexTransientBuffers[slot] : nil;
             const NmV2ResourceInfo *res = buf ? &buf->_res : (tbuf ? &tbuf->_res : nullptr);
             if (!res || res->token_id == 0) {
                 [self _recordError:NM_V2_ERR_INVALID_ARG
                            message:@"required vertex buffer slot is unbound before draw"];
                 return NO;
             }
-            if (buf) {
+            if (buf && buf->_physRange.byteExtent != 0ULL) {
                 std::vector<NMV2CmdPhysAccess> vbAcc;
-                nm_v2_append_buffer_subrange_access(vbAcc, buf, _vertexOffsets[slot], _vertexSizes[slot], NO);
+                nm_v2_append_buffer_subrange_access(vbAcc, buf, _slots->vertexOffsets[slot], _slots->vertexSizes[slot], NO);
                 if (![_cmdBuf _recordCommandAccesses:vbAcc allowSplit:NO outDidSplit:nullptr]) {
                     return NO;
                 }
@@ -16794,12 +16961,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bindings[i].token_generation = res->token_generation;
             bindings[i].token_kind = res->token_kind;
             bindings[i].token_flags = res->token_flags;
-            bindings[i].offset = (buf || tbuf) ? _vertexOffsets[slot] : 0u;
+            bindings[i].offset = (buf || tbuf) ? _slots->vertexOffsets[slot] : 0u;
             bindings[i].stride = ((_pipeline->_vertexBindingDynamicStrideMask >> i) & 1u) != 0u
-                                     ? _vertexAttributeStrides[slot]
+                                     ? _slots->vertexAttributeStrides[slot]
                                      : _pipeline->_vertexBindingStrides[i];
             bindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
-            bindingSizes[i] = _vertexSizes[slot];
+            bindingSizes[i] = _slots->vertexSizes[slot];
         }
         const int32_t rc = nm_v2_batch_set_vertex_buffers_ex(
             _cmdBuf->_batch, bindings, bindingSizes, _pipeline->_vertexBindingCount,
@@ -16879,11 +17046,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                  baseInstance:(NSUInteger)baseInstance {
     if (indexCount == 0 || instanceCount == 0) return;
     if (![self _flushDrawState]) return;
-    if (![indexBuffer isKindOfClass:[NMV2Buffer class]]) {
+    __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
+    if (!ib) {
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indexBuffer is not a NativeAdrenoMetalV2 buffer"];
         return;
     }
-    NMV2Buffer *ib = (NMV2Buffer *)indexBuffer;
     const uint32_t it = (indexType == MTLIndexTypeUInt32) ? NM_INDEX_TYPE_UINT32 : NM_INDEX_TYPE_UINT16;
     const uint64_t elemBytes = (it == NM_INDEX_TYPE_UINT32) ? 4ULL : 2ULL;
     // Pass D2 P2: Check alignment and multiplication overflow on direct indexed draw!
@@ -16903,12 +17070,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
         return;
     }
-    {
+    if (ib->_physRange.byteExtent != 0ULL) {
         std::vector<NMV2CmdPhysAccess> ibAcc;
         nm_v2_append_buffer_subrange_access(ibAcc, ib, (uint64_t)indexBufferOffset, reqBytes, NO);
         if (![_cmdBuf _recordCommandAccesses:ibAcc allowSplit:NO outDidSplit:nullptr]) return;
     }
-    [_cmdBuf->_retainedObjects addObject:ib];
+    nm_v2_cb_retain_fast(_cmdBuf, ib);
     uint32_t prFlags = 0u;
     if (!_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
     if (_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
@@ -16963,11 +17130,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         indirectBuffer:(id<MTLBuffer>)indirectBuffer
   indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     if (![self _flushDrawState]) return;
-    if (![indirectBuffer isKindOfClass:[NMV2Buffer class]]) {
+    __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
+    if (!ind) {
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indirectBuffer is not a NativeAdrenoMetalV2 buffer"];
         return;
     }
-    NMV2Buffer *ind = (NMV2Buffer *)indirectBuffer;
     if (ind->_res.token_id == 0 || (indirectBufferOffset & 3u) != 0 ||
         indirectBufferOffset > ind->_length || 16u > ind->_length - indirectBufferOffset) {
         [self _recordError:NM_V2_ERR_INVALID_ARG
@@ -16979,12 +17146,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
         return;
     }
-    {
+    if (ind->_physRange.byteExtent != 0ULL) {
         std::vector<NMV2CmdPhysAccess> indAcc;
         nm_v2_append_buffer_subrange_access(indAcc, ind, (uint64_t)indirectBufferOffset, 16ULL, NO);
         if (![_cmdBuf _recordCommandAccesses:indAcc allowSplit:NO outDidSplit:nullptr]) return;
     }
-    [_cmdBuf->_retainedObjects addObject:ind];
+    nm_v2_cb_retain_fast(_cmdBuf, ind);
     const int32_t rc = nm_v2_batch_draw_primitives_indirect(
         _cmdBuf->_batch, pt,
         ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
@@ -17005,14 +17172,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                indirectBuffer:(id<MTLBuffer>)indirectBuffer
          indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     if (![self _flushDrawState]) return;
-    if (![indexBuffer isKindOfClass:[NMV2Buffer class]] ||
-        ![indirectBuffer isKindOfClass:[NMV2Buffer class]]) {
+    __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
+    __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
+    if (!ib || !ind) {
         [self _recordError:NM_V2_ERR_INVALID_ARG
                    message:@"indexBuffer or indirectBuffer is not a NativeAdrenoMetalV2 buffer"];
         return;
     }
-    NMV2Buffer *ib = (NMV2Buffer *)indexBuffer;
-    NMV2Buffer *ind = (NMV2Buffer *)indirectBuffer;
     const uint32_t it = (indexType == MTLIndexTypeUInt32) ? NM_INDEX_TYPE_UINT32 : NM_INDEX_TYPE_UINT16;
     const uint64_t idxAlignMask = (it == NM_INDEX_TYPE_UINT32) ? 3ULL : 1ULL;
     if (ib->_res.token_id == 0 || (indexBufferOffset & idxAlignMask) != 0 ||
@@ -17031,14 +17197,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
         return;
     }
-    {
+    if (ib->_physRange.byteExtent != 0ULL || ind->_physRange.byteExtent != 0ULL) {
         std::vector<NMV2CmdPhysAccess> indAcc;
-        nm_v2_append_buffer_subrange_access(indAcc, ib, (uint64_t)indexBufferOffset, (uint64_t)(ib->_length - indexBufferOffset), NO);
-        nm_v2_append_buffer_subrange_access(indAcc, ind, (uint64_t)indirectBufferOffset, 20ULL, NO);
+        if (ib->_physRange.byteExtent != 0ULL) {
+            nm_v2_append_buffer_subrange_access(indAcc, ib, (uint64_t)indexBufferOffset, (uint64_t)(ib->_length - indexBufferOffset), NO);
+        }
+        if (ind->_physRange.byteExtent != 0ULL) {
+            nm_v2_append_buffer_subrange_access(indAcc, ind, (uint64_t)indirectBufferOffset, 20ULL, NO);
+        }
         if (![_cmdBuf _recordCommandAccesses:indAcc allowSplit:NO outDidSplit:nullptr]) return;
     }
-    [_cmdBuf->_retainedObjects addObject:ib];
-    [_cmdBuf->_retainedObjects addObject:ind];
+    nm_v2_cb_retain_fast(_cmdBuf, ib);
+    nm_v2_cb_retain_fast(_cmdBuf, ind);
     uint32_t prFlags = 0u;
     if (!_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
     if (_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
@@ -17164,7 +17334,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 // Metal 3 dynamic vertex stride: for a pipeline whose layout stride is MTLBufferLayoutStrideDynamic the stride
 // passed here is the one the vertex fetch must use (MTLAttributeStrideStatic leaves the slot's stride unset).
 - (void)_setVertexAttributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
-    if (_ended || index >= kNMV2MaxComputeBufferSlots) return;
+    if (_ended || !_slots || index >= kNMV2MaxComputeBufferSlots) return;
     uint32_t value = 0u;
     if (stride != kNMV2BufferLayoutStrideDynamic) {
         if (stride > kNMV2MaxVertexStride) {
@@ -17173,8 +17343,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
         value = (uint32_t)stride;
     }
-    if (_vertexAttributeStrides[index] != value) {
-        _vertexAttributeStrides[index] = value;
+    if (_slots->vertexAttributeStrides[index] != value) {
+        _slots->vertexAttributeStrides[index] = value;
+        const uint32_t bit = 1u << (uint32_t)index;
+        if (value != 0u) _vsStrideMask |= bit;
+        else _vsStrideMask &= ~bit;
         _vertexBuffersDirty = YES;
     }
 }
@@ -17210,9 +17383,91 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
-    for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
-        _vertexTransientBuffers[i] = nil;
-        _fragmentTransientBuffers[i] = nil;
+    if (_slots) {
+        if (_ownsSlots) {
+            delete _slots;
+        } else {
+            // O(popcount) dirty-slot reset so the CB-owned slot table returns 100% zeroed
+            // without a 5.2 KiB bzero between render passes.
+            NMV2RenderSlotTable *stbl = _slots;
+            uint32_t m = _vsBufMask;
+            while (m != 0u) {
+                const uint32_t i = (uint32_t)__builtin_ctz(m);
+                m &= (m - 1u);
+                stbl->vertexBuffers[i] = nil;
+                stbl->vertexTransientBuffers[i] = nil;
+                stbl->vertexOffsets[i] = 0ULL;
+                stbl->vertexSizes[i] = 0ULL;
+            }
+            m = _vsStrideMask;
+            while (m != 0u) {
+                const uint32_t i = (uint32_t)__builtin_ctz(m);
+                m &= (m - 1u);
+                stbl->vertexAttributeStrides[i] = 0u;
+            }
+            m = _vsVftMask;
+            while (m != 0u) {
+                const uint32_t i = (uint32_t)__builtin_ctz(m);
+                m &= (m - 1u);
+                stbl->vertexVFTs[i] = nil;
+            }
+            uint64_t m64 = _vsTexMaskLo;
+            while (m64 != 0ULL) {
+                const uint32_t i = (uint32_t)__builtin_ctzll(m64);
+                m64 &= (m64 - 1ULL);
+                stbl->vertexTextures[i] = nil;
+            }
+            m64 = _vsTexMaskHi;
+            while (m64 != 0ULL) {
+                const uint32_t i = 64u + (uint32_t)__builtin_ctzll(m64);
+                m64 &= (m64 - 1ULL);
+                stbl->vertexTextures[i] = nil;
+            }
+            m = (uint32_t)_vsSampMask;
+            while (m != 0u) {
+                const uint32_t i = (uint32_t)__builtin_ctz(m);
+                m &= (m - 1u);
+                stbl->vertexSamplers[i] = nil;
+            }
+            m = _fsBufMask;
+            while (m != 0u) {
+                const uint32_t i = (uint32_t)__builtin_ctz(m);
+                m &= (m - 1u);
+                stbl->fragmentBuffers[i] = nil;
+                stbl->fragmentTransientBuffers[i] = nil;
+                stbl->fragmentOffsets[i] = 0ULL;
+                stbl->fragmentSizes[i] = 0ULL;
+            }
+            m = _fsVftMask;
+            while (m != 0u) {
+                const uint32_t i = (uint32_t)__builtin_ctz(m);
+                m &= (m - 1u);
+                stbl->fragmentVFTs[i] = nil;
+            }
+            m64 = _fsTexMaskLo;
+            while (m64 != 0ULL) {
+                const uint32_t i = (uint32_t)__builtin_ctzll(m64);
+                m64 &= (m64 - 1ULL);
+                stbl->fragmentTextures[i] = nil;
+            }
+            m64 = _fsTexMaskHi;
+            while (m64 != 0ULL) {
+                const uint32_t i = 64u + (uint32_t)__builtin_ctzll(m64);
+                m64 &= (m64 - 1ULL);
+                stbl->fragmentTextures[i] = nil;
+            }
+            m = (uint32_t)_fsSampMask;
+            while (m != 0u) {
+                const uint32_t i = (uint32_t)__builtin_ctz(m);
+                m &= (m - 1u);
+                stbl->fragmentSamplers[i] = nil;
+            }
+            if (_cmdBuf && _cmdBuf->_renderSlotTable == stbl) {
+                _cmdBuf->_renderSlotTableInUse = NO;
+            }
+        }
+        _slots = nullptr;
+        _ownsSlots = NO;
     }
     if (_cmdBuf && _cmdBuf->_batch) {
         const int32_t rc = nm_v2_batch_end_render_pass(_cmdBuf->_batch);
@@ -17228,6 +17483,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)dealloc {
     if (!_ended) {
         [self endEncoding];
+    }
+    if (_slots && _ownsSlots) {
+        delete _slots;
+        _slots = nullptr;
     }
 }
 @end
