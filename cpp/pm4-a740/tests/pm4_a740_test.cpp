@@ -7341,6 +7341,58 @@ void test_run18_prim_restart_gmem_tile_reset_and_desc_fixes() {
     }
 }
 
+void test_vfd_dest_cntl_shader_compmask() {
+    auto emit_vfd = [&](const NmVertexInputPayload &vi, NmEmitStatus expected_st,
+                        uint32_t expected_dest0, uint32_t expected_dest1, uint32_t expected_dest2) {
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{});
+        assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(w.begin_pass(1, true) == NM_EMIT_OK);
+        const NmEmitStatus st = nm::pm4::emit_vertex_input_state(w, vi);
+        assert(st == expected_st);
+        if (expected_st != NM_EMIT_OK) {
+            return;
+        }
+        assert(w.end_pass(1) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch batch{};
+        assert(w.finish(batch) == NM_EMIT_OK);
+        auto writes = extract_reg_writes(batch.words.data(), static_cast<uint32_t>(batch.words.size()));
+        uint32_t got[3] = {0, 0, 0};
+        uint32_t seen = 0;
+        for (const auto &[reg, val] : writes) {
+            if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(0)) { got[0] = val; seen |= 1u; }
+            if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(1)) { got[1] = val; seen |= 2u; }
+            if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(2)) { got[2] = val; seen |= 4u; }
+        }
+        assert(seen == 7u);
+        assert(got[0] == expected_dest0);
+        assert(got[1] == expected_dest1);
+        assert(got[2] == expected_dest2);
+    };
+
+    NmVertexInputPayload vi{};
+    vi.binding_count = 1;
+    vi.attr_count = 3;
+    vi.bindings[0].va = NM_ADRENO740_VA_START + 0x320000ULL;
+    vi.bindings[0].size_bytes = 4096;
+    vi.bindings[0].stride = 32;
+    // Attr 0: Float2 stream -> float4 shader input (compmask 0xF encoded in bits [11:8]):
+    // must emit writemask=0xF, regid=0 so VFD hardware (0.0, 1.0) defaults reach r0.z/r0.w!
+    vi.attrs[0] = {0u, 0u, NM_VTX_FMT_FLOAT2, (0xFu << 8u) | 0u};
+    // Attr 1: Float4 stream -> float2 shader input (compmask 0x3): must clamp writemask=0x3, regid=4!
+    vi.attrs[1] = {0u, 8u, NM_VTX_FMT_FLOAT4, (0x3u << 8u) | 4u};
+    // Attr 2: Legacy caller (bits [11:8] == 0): Float3 -> fallback to format width 0x7, regid=8!
+    vi.attrs[2] = {0u, 20u, NM_VTX_FMT_FLOAT3, 8u};
+    emit_vfd(
+        vi, NM_EMIT_OK,
+        static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(0, .writemask = 0xFu, .regid = 0u).value),
+        static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(1, .writemask = 0x3u, .regid = 4u).value),
+        static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(2, .writemask = 0x7u, .regid = 8u).value));
+
+    // Negative: bits above [11:8] must still be rejected.
+    NmVertexInputPayload bad_vi = vi;
+    bad_vi.attrs[0].dst_regid = 0x1000u;
+    emit_vfd(bad_vi, NM_EMIT_ERR_INVALID_ARGUMENT, 0u, 0u, 0u);
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -7380,6 +7432,7 @@ int main(int argc, char **argv) {
     test_inprocess_emit_parity_and_validation();
     test_rg11b10_float_gmem_clear_rounding();
     test_run18_prim_restart_gmem_tile_reset_and_desc_fixes();
+    test_vfd_dest_cntl_shader_compmask();
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

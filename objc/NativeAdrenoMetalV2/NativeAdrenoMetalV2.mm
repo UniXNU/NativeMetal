@@ -18285,7 +18285,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 BOOL foundAttr = NO;
                 for (uint32_t k = 0; k < vr.input_count && vr.inputs != nullptr; ++k) {
                     if (!vr.inputs[k].sysval && vr.inputs[k].location == (uint32_t)a) {
-                        attrDstRegid = vr.inputs[k].regid & 0xFFu;
+                        // Encode the VS input's allocated component mask in bits [11:8] so
+                        // pm4-a740 programs VFD_DEST_CNTL_INSTR.WRITEMASK from the shader
+                        // input width rather than the vertex buffer format width. Adreno 740
+                        // VFD decodes missing channels to (0, 0, 1) (float or int), so
+                        // clamping WRITEMASK to the format width drops z=0/w=1 and leaves
+                        // SP register garbage in float4 inputs fed by Float2/Float3 streams
+                        // (and conversely avoids clobbering adjacent regs on Float4->float2).
+                        const uint32_t cm = vr.inputs[k].compmask & 0xFu;
+                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cm << 8u);
                         foundAttr = YES;
                         break;
                     }

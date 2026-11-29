@@ -2639,9 +2639,13 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
     } attrs[8]{};
     for (uint32_t i = 0; i < pl.attr_count; ++i) {
         const auto &a = pl.attrs[i];
-        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || a.dst_regid > 0xFFu) {
+        // Bits [7:0] carry the IR3 destination scalar regid; bits [11:8] optionally carry the
+        // shader input's allocated component writemask (0 = legacy fallback to format width).
+        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
+        const uint32_t dst_reg = a.dst_regid & 0xFFu;
+        const uint32_t explicit_wm = (a.dst_regid >> 8u) & 0xFu;
         bool is_float = true;
         uint32_t writemask = 0xFu;
         enum a3xx_color_swap vswap = WZYX;
@@ -2649,6 +2653,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         if (hw_vfmt == FMT6_NONE) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
+        const uint32_t eff_writemask = explicit_wm ? explicit_wm : writemask;
         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
         // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).
@@ -2663,7 +2668,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
             ._float = is_float,
         );
         const auto fstep = A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = 1u);
-        const auto fdest = A6XX_VFD_DEST_CNTL_INSTR(i, .writemask = writemask, .regid = a.dst_regid);
+        const auto fdest = A6XX_VFD_DEST_CNTL_INSTR(i, .writemask = eff_writemask, .regid = dst_reg);
         attrs[i] = {
             finstr.reg,
             static_cast<uint32_t>(finstr.value),
