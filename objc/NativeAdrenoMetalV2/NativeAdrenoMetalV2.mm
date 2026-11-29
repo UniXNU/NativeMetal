@@ -15932,11 +15932,14 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (BOOL)supportsMeshShaders { return NO; }
 - (BOOL)supportsTileShaders { return NO; }
 - (BOOL)supportsImageBlocks { return NO; }
-- (BOOL)supportsProgrammableBlending { return NO; }
-// Contract 7 honest reporting (Stage B Run #8): RenderBox checks isFramebufferReadSupported to set
-// bit 0x4000 in its UInt4 FC and drop MTLTextureUsageShaderRead; since framebuffer fetch bindings
-// (slots 192..199) are not wired yet, report NO so RenderBox uses standard texture sampling cleanly!
-- (BOOL)isFramebufferReadSupported { return NO; }
+// Framebuffer fetch ([[color(n)]] fragment inputs) is wired: the attachment is bound into bindless slots
+// 192..199 (_flushDrawState) behind a CCU-flush/UCHE-invalidate barrier, and the planner keeps such passes in
+// SYSMEM. It is exact on hardware for R16F MRT2 accumulation + fetch resolve, memoryless and RenderTarget-only
+// (no ShaderRead, as RenderBox allocates once bit 0x4000 is set) masks, in GMEM and SYSMEM.
+// Reporting NO sent CoreAnimation down a masking path that misrenders here (cornerRadius + masksToBounds never
+// clipped; correct 3/3 once these report YES).
+- (BOOL)supportsProgrammableBlending { return YES; }
+- (BOOL)isFramebufferReadSupported { return YES; }
 // Contract 7 honest reporting (Stage B Run #7): Adreno 740 Sysmem fallback requires DDR backing,
 // so we do not claim zero-DDR Apple-TBDR memoryless render targets (matches Mac2 GPUs &
 // isMemorylessRender == NO, prevents SkyLight MetalContext::StartComposite AddMemorylessTarget
