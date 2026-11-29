@@ -7365,6 +7365,245 @@ void test_run18_prim_restart_gmem_tile_reset_and_desc_fixes() {
     }
 }
 
+static bool last_reg_value(const std::vector<uint32_t> &words, uint32_t reg, uint32_t *out) {
+    bool found = false;
+    for (size_t i = 0; i < words.size();) {
+        const uint32_t hdr = words[i];
+        const uint32_t type = hdr >> 28u;
+        if (type == 4u) {
+            const uint32_t base = (hdr >> 8u) & 0x3FFFFu;
+            const uint32_t cnt = hdr & 0x7Fu;
+            for (uint32_t k = 0; k < cnt; ++k) {
+                if (base + k == reg) { *out = words[i + 1u + k]; found = true; }
+            }
+            i += 1u + cnt;
+        } else if (type == 7u) {
+            const uint32_t op = (hdr >> 16u) & 0x7Fu;
+            const uint32_t cnt = hdr & 0x7FFFu;
+            if (op == CP_CONTEXT_REG_BUNCH) {
+                for (uint32_t k = 0; k + 1u < cnt; k += 2u) {
+                    if (words[i + 1u + k] == reg) { *out = words[i + 2u + k]; found = true; }
+                }
+            }
+            i += 1u + cnt;
+        } else {
+            return found;
+        }
+    }
+    return found;
+}
+
+void test_dynamic_guardband_and_a8_unorm_sysmem_clear() {
+    const uint32_t reg_gb = GRAS_CL_GUARDBAND_CLIP_ADJ(A7XX, .horz = 0, .vert = 0).reg;
+    const uint32_t exp_gb_panel =
+        static_cast<uint32_t>(GRAS_CL_GUARDBAND_CLIP_ADJ(A7XX, .horz = 274u, .vert = 317u).value);
+    const uint32_t exp_gb_512 =
+        static_cast<uint32_t>(GRAS_CL_GUARDBAND_CLIP_ADJ(A7XX, .horz = 446u, .vert = 446u).value);
+
+    // 1. Initial Sysmem render pass default viewport (3048x2032, no dynamic SET_VIEWPORT_SCISSOR):
+    //    must dynamically compute guardband (274, 317) instead of hardcoding 446.
+    {
+        const uint64_t as_gen = 0x780u;
+        const uint32_t w = 3048u, h = 2032u, stride = (w * 4u + 63u) & ~63u;
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_TEXTURE_2D, NM_ADRENO740_VA_START + 0x100000ULL,
+                     static_cast<uint64_t>(stride) * h, as_gen, NM_FMT_BGRA8_UNORM, w, h, stride, NM_LAYOUT_LINEAR),
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = w;
+        rp.render_height = h;
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.color_count = 1;
+        rp.sample_count = 1;
+        rp.colors[0].va = ress[0].gpu_addr.va;
+        rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+        rp.colors[0].width = w;
+        rp.colors[0].height = h;
+        rp.colors[0].stride_bytes = stride;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        std::vector<uint8_t> pl(sizeof(rp));
+        std::memcpy(pl.data(), &rp, sizeof(rp));
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1;
+        bp.resource_start = 0;
+        bp.resource_count = 1;
+        bp.payload_offset = 0;
+        bp.payload_bytes = sizeof(rp);
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1;
+        ep.inline_args[0] = 1;
+        auto batch = build_batch(as_gen, {bp, ep}, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        NmPm4EmitConfig cfg{16384, 256, 1024, 128};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+        std::vector<uint32_t> words(res.words, res.words + res.word_count);
+        nm_pm4_a740_result_free(&res);
+        uint32_t gb_val = 0;
+        assert(last_reg_value(words, reg_gb, &gb_val));
+        assert(gb_val == exp_gb_panel);
+    }
+
+    // 2. Dynamic single-viewport and multi-viewport emit_viewports_scissors_state:
+    //    (a) 3048x2032 with 0 or stale 446 guardband -> (274, 317)
+    //    (b) 512x512 with 0 guardband -> (446, 446)
+    //    (c) Multi-viewport {512x512, 3048x512, 512x2032} -> min per axis (274, 317)
+    {
+        auto emit_and_get_gb = [&](const NmViewportScissorPayload *vps, uint32_t count) -> uint32_t {
+            nm::pm4::IbWriter w(nm::pm4::IbLimits{});
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.begin_pass(1, true) == NM_EMIT_OK);
+            assert(nm::pm4::emit_viewports_scissors_state(w, vps, count) == NM_EMIT_OK);
+            assert(w.end_pass(1) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch batch{};
+            assert(w.finish(batch) == NM_EMIT_OK);
+            uint32_t gb_val = 0;
+            assert(last_reg_value(batch.words, reg_gb, &gb_val));
+            return gb_val;
+        };
+
+        NmViewportScissorPayload vp_panel{};
+        vp_panel.width = 3048.0f;
+        vp_panel.height = 2032.0f;
+        vp_panel.zfar = 1.0f;
+        vp_panel.scissor_w = 3048u;
+        vp_panel.scissor_h = 2032u;
+        vp_panel.viewport_count = 1u;
+        assert(emit_and_get_gb(&vp_panel, 1u) == exp_gb_panel);
+
+        // Even if a caller passes stale hardcoded 446, emitter clamps to safe Mesa guardband.
+        vp_panel.guardband_horz = 446u;
+        vp_panel.guardband_vert = 446u;
+        assert(emit_and_get_gb(&vp_panel, 1u) == exp_gb_panel);
+
+        NmViewportScissorPayload vp_512{};
+        vp_512.width = 512.0f;
+        vp_512.height = 512.0f;
+        vp_512.zfar = 1.0f;
+        vp_512.scissor_w = 512u;
+        vp_512.scissor_h = 512u;
+        vp_512.viewport_count = 1u;
+        assert(emit_and_get_gb(&vp_512, 1u) == exp_gb_512);
+
+        NmViewportScissorPayload vps[3]{};
+        vps[0].width = 512.0f;
+        vps[0].height = 512.0f;
+        vps[0].zfar = 1.0f;
+        vps[0].scissor_w = 512u;
+        vps[0].scissor_h = 512u;
+        vps[0].viewport_index = 0u;
+        vps[0].viewport_count = 3u;
+
+        vps[1].width = 3048.0f;
+        vps[1].height = 512.0f;
+        vps[1].zfar = 1.0f;
+        vps[1].scissor_w = 3048u;
+        vps[1].scissor_h = 512u;
+        vps[1].viewport_index = 1u;
+        vps[1].viewport_count = 3u;
+
+        vps[2].width = 512.0f;
+        vps[2].height = 2032.0f;
+        vps[2].zfar = 1.0f;
+        vps[2].scissor_w = 512u;
+        vps[2].scissor_h = 2032u;
+        vps[2].viewport_index = 2u;
+        vps[2].viewport_count = 3u;
+
+        assert(emit_and_get_gb(vps, 3u) == exp_gb_panel);
+    }
+
+    // 3. NM_FMT_A8_UNORM Sysmem A2D clear packing (Mesa tu_clear_blit.cc:415-430):
+    //    DW0..2 MUST be 0 (ignoring RGB clear channels) and DW3 carries unorm8(alpha).
+    {
+        auto check_a8_clear = [&](float r, float g, float b, float a, uint32_t expected_dw3) {
+            const uint64_t as_gen = 0x781u;
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_TEXTURE_2D, NM_ADRENO740_VA_START + 0x700000ULL,
+                         64ULL * 64ULL, as_gen, NM_FMT_A8_UNORM, 64, 64, 64, NM_LAYOUT_LINEAR),
+            };
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = 64;
+            rp.render_height = 64;
+            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+            rp.color_count = 1;
+            rp.sample_count = 1;
+            rp.colors[0].va = ress[0].gpu_addr.va;
+            rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+            rp.colors[0].width = 64;
+            rp.colors[0].height = 64;
+            rp.colors[0].stride_bytes = 64;
+            rp.colors[0].pixel_format = NM_FMT_A8_UNORM;
+            rp.colors[0].layout = NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            rp.colors[0].clear_value[0] = std::bit_cast<uint32_t>(r);
+            rp.colors[0].clear_value[1] = std::bit_cast<uint32_t>(g);
+            rp.colors[0].clear_value[2] = std::bit_cast<uint32_t>(b);
+            rp.colors[0].clear_value[3] = std::bit_cast<uint32_t>(a);
+
+            std::vector<uint8_t> pl(sizeof(rp));
+            std::memcpy(pl.data(), &rp, sizeof(rp));
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1;
+            bp.resource_start = 0;
+            bp.resource_count = 1;
+            bp.payload_offset = 0;
+            bp.payload_bytes = sizeof(rp);
+            bp.inline_args[0] = 1;
+            bp.inline_args[1] = 1;
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = 1;
+            ep.inline_args[0] = 1;
+            auto batch = build_batch(as_gen, {bp, ep}, ress, {}, {}, pl);
+            NmPm4SegmentedResult res{};
+            NmPm4EmitConfig cfg{16384, 256, 1024, 128};
+            assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+
+            const uint32_t reg_clr0 = A6XX_RB_A2D_CLEAR_COLOR_DW0({}).reg;
+            uint32_t dw[4] = {0xDEADu, 0xDEADu, 0xDEADu, 0xDEADu};
+            bool saw_clr = false;
+            for (uint32_t i = 0; i < res.word_count;) {
+                const uint32_t hdr = res.words[i];
+                const uint32_t type = hdr >> 28u;
+                const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+                if (type == 4u) {
+                    const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                    for (uint32_t k = 0; k < cnt; ++k) {
+                        const uint32_t rr = reg + k;
+                        if (rr >= reg_clr0 && rr < reg_clr0 + 4u) {
+                            dw[rr - reg_clr0] = res.words[i + 1u + k];
+                            saw_clr = true;
+                        }
+                    }
+                }
+                i += 1u + cnt;
+            }
+            nm_pm4_a740_result_free(&res);
+            assert(saw_clr);
+            assert(dw[0] == 0u);
+            assert(dw[1] == 0u);
+            assert(dw[2] == 0u);
+            assert(dw[3] == expected_dw3);
+        };
+
+        check_a8_clear(1.0f, 0.75f, 0.25f, 0.5f, 128u);
+        check_a8_clear(1.0f, 1.0f, 1.0f, 0.0f, 0u);
+        check_a8_clear(0.0f, 0.0f, 0.0f, 1.0f, 255u);
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -7404,6 +7643,7 @@ int main(int argc, char **argv) {
     test_inprocess_emit_parity_and_validation();
     test_rg11b10_float_gmem_clear_rounding();
     test_run18_prim_restart_gmem_tile_reset_and_desc_fixes();
+    test_dynamic_guardband_and_a8_unorm_sysmem_clear();
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

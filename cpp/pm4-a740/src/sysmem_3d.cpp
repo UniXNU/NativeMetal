@@ -151,6 +151,15 @@ enum a6xx_format a2d_sp_fmt(enum a6xx_format hw_fmt) {
 // into A740 RB_A2D_CLEAR_COLOR_DW0..3 matching Mesa 85fda3b36405 tu_clear_blit.cc:421-445.
 void pack_a2d_clear_color(uint16_t fmt, const uint32_t clear_bits[4], enum a6xx_2d_ifmt clear_ifmt,
                           bool is_srgb, uint32_t out_dw[4]) {
+    if (fmt == NM_FMT_A8_UNORM) {
+        // Mesa tu_clear_blit.cc:415-430: PIPE_FORMAT_A8_UNORM swizzle is {0, 0, 0, X},
+        // so DW0..2 stay 0 and only DW3 carries the alpha unorm8 value.
+        out_dw[0] = 0u;
+        out_dw[1] = 0u;
+        out_dw[2] = 0u;
+        out_dw[3] = f32_to_unorm8(std::bit_cast<float>(clear_bits[3]));
+        return;
+    }
     const bool is_unorm16 = is_16bit_unorm_format(fmt);
     const bool is_snorm8 = is_snorm8_format(fmt);
     for (int i = 0; i < 4; ++i) {
@@ -2465,6 +2474,38 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     return writer.emit_pkt4(repl0_reg, repl_vals, 8);
 }
 
+namespace {
+
+// Exact Mesa freedreno_guardband.h: fd_calc_guardband(offset, scale, false) for A4xx+/A740.
+// Computes the largest 3.6 floating-point GRAS_CL_GUARDBAND_CLIP_ADJ field (0..511) whose
+// NDC range [-gb_adj, +gb_adj] maps within Adreno's 16-bit signed GRAS bounds [-32768, 32767].
+uint32_t calc_guardband_a740(float offset, float scale) {
+    constexpr uint32_t kMaxGb = 0x1ffu;
+    constexpr float kGbMin = -32768.0f;
+    constexpr float kGbMax = 32767.0f;
+
+    const float abs_scale = std::fabs(scale);
+    const float gb_min_ndc = (kGbMin - offset) / abs_scale;
+    const float gb_max_ndc = (kGbMax - offset) / abs_scale;
+    const float gb_adj = std::fmin(-gb_min_ndc, gb_max_ndc);
+
+    if (!(gb_adj >= 1.0f) || std::isinf(gb_adj)) {
+        return kMaxGb;
+    }
+
+    int gb_adj_exp = 0;
+    const float gb_adj_mantissa = std::frexp(gb_adj, &gb_adj_exp);
+    if (gb_adj_exp <= 0 || gb_adj_exp > 8) {
+        return kMaxGb;
+    }
+
+    const uint32_t exp_bits = static_cast<uint32_t>(gb_adj_exp - 1);
+    const uint32_t mant_bits = static_cast<uint32_t>(std::trunc(gb_adj_mantissa * 128.0f)) - 64u;
+    return (exp_bits << 6u) | mant_bits;
+}
+
+} // namespace
+
 // Phase 3 Layer 5: Multi-Viewport + Multi-Scissor (1..16) matching golden silicon capture
 // `07_api_boundary__pid2909__sub3.txt:3340-3545` and Mesa `tu6_emit_viewport` + `tu6_emit_scissor`:
 //   1. Single CP_CONTEXT_REG_BUNCH: GRAS_CL_VIEWPORT[idx] + GRAS_SC_VIEWPORT_SCISSOR[idx]
@@ -2503,8 +2544,16 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         if (pl.viewport_index != i) {
             contiguous_from_zero = false;
         }
-        const uint32_t cur_h = (pl.guardband_horz && pl.guardband_horz <= 511u) ? pl.guardband_horz : 446u;
-        const uint32_t cur_v = (pl.guardband_vert && pl.guardband_vert <= 511u) ? pl.guardband_vert : 446u;
+        const float xscale = pl.width * 0.5f;
+        const float xoffset = pl.origin_x + xscale;
+        const float yscale = -pl.height * 0.5f;
+        const float yoffset = pl.origin_y + pl.height * 0.5f;
+        const uint32_t safe_h = calc_guardband_a740(xoffset, xscale);
+        const uint32_t safe_v = calc_guardband_a740(yoffset, yscale);
+        const uint32_t cur_h =
+            (pl.guardband_horz && pl.guardband_horz <= 511u) ? std::min(pl.guardband_horz, safe_h) : safe_h;
+        const uint32_t cur_v =
+            (pl.guardband_vert && pl.guardband_vert <= 511u) ? std::min(pl.guardband_vert, safe_v) : safe_v;
         gbh = std::min(gbh, cur_h);
         gbv = std::min(gbv, cur_v);
         const float zmin = std::min(pl.znear, pl.zfar);

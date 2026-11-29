@@ -251,8 +251,46 @@ pub struct ScissorRect {
     pub height: u32,
 }
 
+/// Exact Mesa `fd_calc_guardband(offset, scale, false)` for Adreno A4xx+/A740
+/// (`src/freedreno/common/freedreno_guardband.h`).
+///
+/// Computes the largest 3.6 floating-point `GRAS_CL_GUARDBAND_CLIP_ADJ` field (`0..=511`)
+/// whose NDC range `[-gb_adj, +gb_adj]` maps within Adreno's 16-bit signed GRAS triangle
+/// setup bounds `[-32768, 32767]`.
+pub fn calc_guardband_a740(offset: f32, scale: f32) -> u32 {
+    const MAX_GB: u32 = 0x1ff;
+    const GB_MIN: f32 = -32768.0;
+    const GB_MAX: f32 = 32767.0;
+
+    let abs_scale = scale.abs();
+    let gb_min_ndc = (GB_MIN - offset) / abs_scale;
+    let gb_max_ndc = (GB_MAX - offset) / abs_scale;
+    let gb_adj = (-gb_min_ndc).min(gb_max_ndc);
+
+    if !(gb_adj >= 1.0) || !gb_adj.is_finite() {
+        return MAX_GB;
+    }
+
+    // Exact IEEE-754 frexpf(gb_adj, &gb_adj_exp) for finite gb_adj >= 1.0 (positive normal):
+    // gb_adj = gb_adj_mantissa * 2^gb_adj_exp with gb_adj_mantissa in [0.5, 1.0).
+    let bits = gb_adj.to_bits();
+    let biased_exp = ((bits >> 23) & 0xff) as i32;
+    let gb_adj_exp = biased_exp - 126;
+    if gb_adj_exp <= 0 || gb_adj_exp > 8 {
+        return MAX_GB;
+    }
+    let gb_adj_mantissa = f32::from_bits((bits & 0x007f_ffff) | 0x3f00_0000);
+    let exp_bits = (gb_adj_exp - 1) as u32;
+    let mant_bits = ((gb_adj_mantissa * 128.0).trunc() as u32) - 64;
+    (exp_bits << 6) | mant_bits
+}
+
 impl ViewportRect {
     pub fn to_payload(self, scissor: ScissorRect, viewport_index: u32) -> NmViewportScissorPayload {
+        let xscale = self.width * 0.5;
+        let xoffset = self.origin_x + xscale;
+        let yscale = -self.height * 0.5;
+        let yoffset = self.origin_y + self.height * 0.5;
         NmViewportScissorPayload {
             origin_x: self.origin_x,
             origin_y: self.origin_y,
@@ -266,8 +304,8 @@ impl ViewportRect {
             scissor_h: scissor.height,
             viewport_index,
             viewport_count: 1,
-            guardband_horz: 446,
-            guardband_vert: 446,
+            guardband_horz: calc_guardband_a740(xoffset, xscale),
+            guardband_vert: calc_guardband_a740(yoffset, yscale),
             flags: 0,
             reserved: 0,
         }
@@ -343,5 +381,95 @@ impl DepthStencilState {
             stencil_read_write_mask: rm | (brm << 8) | (wm << 16) | (bwm << 24),
             stencil_ref: rf | (brf << 8),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_gb_3_6(gb: u32) -> f32 {
+        let exp = (gb >> 6) as i32;
+        let mant = (gb & 0x3f) as f32;
+        (1.0 + mant / 64.0) * (1u32 << exp) as f32
+    }
+
+    #[test]
+    fn guardband_matches_mesa_fd_calc_guardband() {
+        // 512x512 -> offset=256, scale=256 -> gb_adj=126.996 -> 126.0 -> 446
+        let vp_512 = ViewportRect {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 512.0,
+            height: 512.0,
+            znear: 0.0,
+            zfar: 1.0,
+        };
+        let pl_512 = vp_512.to_payload(ScissorRect { x: 0, y: 0, width: 512, height: 512 }, 0);
+        assert_eq!(pl_512.guardband_horz, 446);
+        assert_eq!(pl_512.guardband_vert, 446);
+
+        // 3048x2032 -> x: offset=1524, scale=1524 -> (32767-1524)/1524 = 20.500656 -> 20.5 -> 274
+        //              y: offset=1016, scale=-1016 -> (32767-1016)/1016 = 31.250984 -> 31.25 -> 317
+        let vp_panel = ViewportRect {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 3048.0,
+            height: 2032.0,
+            znear: 0.0,
+            zfar: 1.0,
+        };
+        let pl_panel = vp_panel.to_payload(ScissorRect { x: 0, y: 0, width: 3048, height: 2032 }, 0);
+        assert_eq!(pl_panel.guardband_horz, 274);
+        assert_eq!(pl_panel.guardband_vert, 317);
+
+        // Verify decoded 3.6 guardband keeps screen coordinates strictly inside [-32768, 32767].
+        let gb_x = decode_gb_3_6(pl_panel.guardband_horz);
+        let gb_y = decode_gb_3_6(pl_panel.guardband_vert);
+        assert!(1524.0 + gb_x * 1524.0 <= 32767.0);
+        assert!(1524.0 - gb_x * 1524.0 >= -32768.0);
+        assert!(1016.0 + gb_y * 1016.0 <= 32767.0);
+        assert!(1016.0 - gb_y * 1016.0 >= -32768.0);
+
+        // 1024x768 -> 381 x 404, 128x128 -> MAX_GB (511)
+        assert_eq!(calc_guardband_a740(512.0, 512.0), 381);
+        assert_eq!(calc_guardband_a740(384.0, -384.0), 404);
+        assert_eq!(calc_guardband_a740(64.0, 64.0), 511);
+
+        // Shifted sub-viewport reduces guardband due to larger offset toward +32767.
+        assert_eq!(calc_guardband_a740(1524.0 + 762.0, 762.0), 336);
+        assert_eq!(calc_guardband_a740(762.0, 762.0), 340);
+
+        // Edge cases: zero scale, out-of-range offset, and gb_adj == 1.0 (full 16-bit span).
+        assert_eq!(calc_guardband_a740(0.0, 0.0), 511);
+        assert_eq!(calc_guardband_a740(40000.0, 100.0), 511);
+        assert_eq!(calc_guardband_a740(16383.5, 16383.5), 0);
+
+        // Multi-viewport min reduction selects the smallest safe guardband on each axis.
+        let vps = [
+            vp_512.to_payload(ScissorRect { x: 0, y: 0, width: 512, height: 512 }, 0),
+            ViewportRect {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: 3048.0,
+                height: 512.0,
+                znear: 0.0,
+                zfar: 1.0,
+            }
+            .to_payload(ScissorRect { x: 0, y: 0, width: 3048, height: 512 }, 1),
+            ViewportRect {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: 512.0,
+                height: 2032.0,
+                znear: 0.0,
+                zfar: 1.0,
+            }
+            .to_payload(ScissorRect { x: 0, y: 0, width: 512, height: 2032 }, 2),
+        ];
+        let min_h = vps.iter().map(|v| v.guardband_horz).min().unwrap();
+        let min_v = vps.iter().map(|v| v.guardband_vert).min().unwrap();
+        assert_eq!(min_h, 274);
+        assert_eq!(min_v, 317);
     }
 }
