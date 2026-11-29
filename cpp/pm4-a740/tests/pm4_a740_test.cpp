@@ -8384,6 +8384,470 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         }
     }
 }
+
+void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sds_path) {
+    const uint64_t as_gen = 404;
+
+    // 1. Pillar 1a: Unaligned 31x29 UBWC4 Clear+Store into 64x64 attachment MUST emit
+    //    BLIT_EVENT_LOAD (aligned 32x32) -> CCU_END_RESOLVE_GROUP -> BLIT_EVENT_CLEAR (31x29)
+    //    -> CCU_END_RESOLVE_GROUP before draws, and chained GMEM pass sync MUST emit
+    //    CCU_CLEAN_COLOR + CCU_CLEAN_DEPTH + CCU_INVALIDATE_COLOR + CCU_INVALIDATE_DEPTH!
+    {
+        NmA740Ubwc4Layout ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(64, 64, NM_FMT_BGRA8_UNORM, 1, 1, 1, &ubwc) == NM_EMIT_OK);
+        NmA740Ubwc4Layout d_ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(64, 64, NM_FMT_DEPTH32_FLOAT, 1, 1, 1, &d_ubwc) == NM_EMIT_OK);
+
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_SHADER_BINARY, 0x0000000180000000ULL, 4096, as_gen),
+            make_res(2, NM_RES_SHADER_BINARY, 0x0000000180010000ULL, 4096, as_gen),
+            make_res(3, NM_RES_TEXTURE_2D, 0x0000000180100000ULL, ubwc.total_bo_bytes, as_gen,
+                     NM_FMT_BGRA8_UNORM, 64, 64, ubwc.pixel_pitch, NM_LAYOUT_UBWC_4),
+            make_res(4, NM_RES_TEXTURE_2D, 0x0000000180200000ULL, d_ubwc.total_bo_bytes, as_gen,
+                     NM_FMT_DEPTH32_FLOAT, 64, 64, d_ubwc.pixel_pitch, NM_LAYOUT_UBWC_4),
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.color_count = 1;
+        rp.has_depth_stencil = 1;
+        rp.sample_count = 1;
+        rp.render_width = 31;
+        rp.render_height = 29;
+        rp.colors[0].va = ress[2].gpu_addr.va;
+        rp.colors[0].size_bytes = ubwc.total_bo_bytes;
+        rp.colors[0].width = 64;
+        rp.colors[0].height = 64;
+        rp.colors[0].stride_bytes = ubwc.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.va = ress[3].gpu_addr.va;
+        rp.depth_stencil.size_bytes = d_ubwc.total_bo_bytes;
+        rp.depth_stencil.width = 64;
+        rp.depth_stencil.height = 64;
+        rp.depth_stencil.stride_bytes = d_ubwc.pixel_pitch;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+        rp.depth_stencil.layout = NM_LAYOUT_UBWC_4;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+
+        // Second chained GMEM pass with different load_action (CLEAR -> prevents fusion, triggers inter_pass_sync).
+        NmRenderPassBeginPayload rp2 = rp;
+        rp2.has_depth_stencil = 0;
+
+        std::vector<uint8_t> pl;
+        auto push_pod = [&](const auto &v) -> uint32_t {
+            while (pl.size() % 8 != 0) pl.push_back(0);
+            uint32_t off = static_cast<uint32_t>(pl.size());
+            pl.resize(off + sizeof(v));
+            std::memcpy(pl.data() + off, &v, sizeof(v));
+            return off;
+        };
+        uint32_t rp1_off = push_pod(rp);
+        uint32_t rp2_off = push_pod(rp2);
+
+        std::vector<NmCommandRecord> cmds;
+        NmCommandRecord bp1{};
+        bp1.opcode = NM_CMD_BEGIN_PASS;
+        bp1.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp1.pass_id = 1;
+        bp1.resource_start = 2;
+        bp1.resource_count = 2;
+        bp1.payload_offset = rp1_off;
+        bp1.payload_bytes = sizeof(rp);
+        bp1.inline_args[0] = 1;
+        bp1.inline_args[1] = 1;
+        cmds.push_back(bp1);
+        NmCommandRecord ep1{};
+        ep1.opcode = NM_CMD_END_PASS;
+        ep1.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep1.pass_id = 1;
+        ep1.inline_args[0] = 1;
+        cmds.push_back(ep1);
+
+        NmCommandRecord bp2{};
+        bp2.opcode = NM_CMD_BEGIN_PASS;
+        bp2.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp2.pass_id = 2;
+        bp2.resource_start = 2;
+        bp2.resource_count = 1;
+        bp2.payload_offset = rp2_off;
+        bp2.payload_bytes = sizeof(rp2);
+        bp2.inline_args[0] = 2;
+        bp2.inline_args[1] = 1;
+        cmds.push_back(bp2);
+        NmCommandRecord ep2{};
+        ep2.opcode = NM_CMD_END_PASS;
+        ep2.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep2.pass_id = 2;
+        ep2.inline_args[0] = 2;
+        cmds.push_back(ep2);
+
+        auto bytes = build_batch(as_gen, cmds, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(bytes.data(), bytes.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+
+        // Verify order in Pass 1: LOAD(color) + LOAD(depth) -> CCU_END_RESOLVE_GROUP -> CLEAR(color) -> CCU_END_RESOLVE_GROUP!
+        // And verify inter-pass sync emits CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CCU_INVALIDATE_COLOR, CCU_INVALIDATE_DEPTH.
+        uint32_t load_cnt = 0, clear_cnt = 0, store_cnt = 0;
+        uint32_t ccu_clean_c = 0, ccu_clean_d = 0, ccu_inv_c = 0, ccu_inv_d = 0;
+        bool saw_load_before_clear = false;
+        bool saw_end_group_between_load_and_clear = false;
+        uint32_t i = 0;
+        while (i < res.word_count) {
+            uint32_t w = res.words[i];
+            uint32_t ty = (w >> 28u) & 0xFu;
+            if (ty == 4u) {
+                uint32_t reg = (w >> 8u) & 0x3FFFFu;
+                uint32_t cnt = w & 0x7Fu;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    if (reg + k == REG_A6XX_RB_RESOLVE_OPERATION) {
+                        uint32_t op = (res.words[i + 1u + k] & A6XX_RB_RESOLVE_OPERATION_TYPE__MASK) >>
+                                      A6XX_RB_RESOLVE_OPERATION_TYPE__SHIFT;
+                        if (op == BLIT_EVENT_LOAD) ++load_cnt;
+                        else if (op == BLIT_EVENT_CLEAR) {
+                            if (load_cnt > 0u) saw_load_before_clear = true;
+                            ++clear_cnt;
+                        } else if (op == BLIT_EVENT_STORE) ++store_cnt;
+                    }
+                }
+                i += 1u + cnt;
+            } else if (ty == 7u) {
+                uint32_t op = (w >> 16u) & 0x7Fu;
+                uint32_t cnt = w & 0x7FFFu;
+                if (op == CP_EVENT_WRITE7 && cnt >= 1u) {
+                    uint32_t ev = res.words[i + 1u] & 0xFFu;
+                    if (ev == CCU_END_RESOLVE_GROUP && load_cnt > 0u && clear_cnt == 0u) {
+                        saw_end_group_between_load_and_clear = true;
+                    }
+                    if (ev == CCU_CLEAN_COLOR) ++ccu_clean_c;
+                    if (ev == CCU_CLEAN_DEPTH) ++ccu_clean_d;
+                    if (ev == CCU_INVALIDATE_COLOR) ++ccu_inv_c;
+                    if (ev == CCU_INVALIDATE_DEPTH) ++ccu_inv_d;
+                }
+                i += 1u + cnt;
+            } else {
+                assert(false);
+            }
+        }
+        // Pass 1 loads color + depth (DONT_CARE+STORE unaligned!) + clears color; Pass 2 loads color + clears color.
+        assert(load_cnt == 3u);
+        assert(clear_cnt == 2u);
+        assert(store_cnt == 3u);
+        assert(saw_load_before_clear && saw_end_group_between_load_and_clear);
+        // Preamble (1) + inter_pass_sync (1) + epilogue (1) = >= 3 each!
+        assert(ccu_clean_c >= 3u && ccu_clean_d >= 3u && ccu_inv_c >= 3u && ccu_inv_d >= 3u);
+        nm_pm4_a740_result_free(&res);
+    }
+
+    // 2. Pillar 2 + Pillar 4: CP_SET_DRAW_STATE compilation, zero register overlap with inline
+    //    dynamic regs, deduplication across SET_DEPTH_BIAS, DISABLE_ALL_GROUPS before compute/blit,
+    //    NM_PM4_EMIT_FLAG_NO_RELOC_TABLES parity, and optional .rd export for cffdump!
+    {
+        NmRenderPipelinePayload pso{};
+        pso.vs_va = 0x0000000181000000ULL;
+        pso.fs_va = 0x0000000181010000ULL;
+        pso.vs_constlen_vec4s = 12;
+        pso.fs_constlen_vec4s = 8;
+        pso.vs_instrlen = 4;
+        pso.fs_instrlen = 6;
+        pso.vs_full_regs = 4;
+        pso.fs_full_regs = 6;
+        pso.vpc_stride = 8;
+        pso.pos_loc = 0;
+        pso.psize_loc = 255;
+        pso.vs_out_count = 2;
+        pso.ps_ij_persp_pixel_regid = 0;
+        pso.sample_count = 1;
+        pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+        pso.color_write_mask = 0xFu;
+
+        uint32_t sds_words[512]{};
+        uint32_t sds_cnt = 0u;
+        assert(nm_pm4_a740_compile_pso_draw_state(&pso, nullptr, nullptr, nullptr,
+                                                  sds_words, 512u, &sds_cnt) == NM_EMIT_OK);
+        assert(sds_cnt >= 100u && sds_cnt <= 320u);
+
+        // Verify ZERO forbidden/dynamic registers appear in the compiled SDS segment!
+        auto sds_writes = extract_reg_writes(sds_words, sds_cnt);
+        const uint32_t forbidden_regs[] = {
+            SP_UPDATE_CNTL(A7XX, .vs_state = true).reg,
+            A6XX_SP_MODE_CNTL(.constant_demotion_enable = true).reg,
+            SP_VS_CONST_CONFIG(A7XX, .constlen = 8, .enabled = true).reg,
+            SP_PS_CONST_CONFIG(A7XX, .constlen = 4, .enabled = true).reg,
+            REG_A6XX_VFD_CNTL_0,
+            REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
+            GRAS_SU_CNTL(A7XX, .linehalfwidth = 0.5f).reg,
+            GRAS_CL_CNTL(A7XX, .z_clamp_enable = true).reg,
+            VPC_RAST_CNTL(A7XX, .mode = POLYMODE6_TRIANGLES).reg,
+            VPC_PS_RAST_CNTL(A7XX, .mode = POLYMODE6_TRIANGLES).reg,
+            PC_DGEN_RAST_CNTL(A7XX, .mode = POLYMODE6_TRIANGLES).reg,
+            REG_A6XX_RB_DEPTH_PLANE_CNTL,
+            GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_EARLY_Z).reg,
+        };
+        for (const auto &[reg, val] : sds_writes) {
+            (void)val;
+            for (uint32_t f : forbidden_regs) {
+                assert(reg != f);
+            }
+        }
+
+        // Verify compile + emit inline + SDS matches full batch cleanly and shrinks IB1 significantly!
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_SHADER_BINARY, pso.vs_va, 4096, as_gen),
+            make_res(2, NM_RES_SHADER_BINARY, pso.fs_va, 4096, as_gen),
+            make_res(3, NM_RES_TEXTURE_2D, 0x0000000181100000ULL, 64 * 64 * 4, as_gen,
+                     NM_FMT_BGRA8_UNORM, 64, 64, 256, NM_LAYOUT_LINEAR),
+            make_res(4, NM_RES_BUFFER, 0x0000000181200000ULL, 65536, as_gen), // SDS slab BO
+            make_res(5, NM_RES_SHADER_BINARY, 0x0000000181300000ULL, 4096, as_gen), // CS
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.color_count = 1;
+        rp.sample_count = 1;
+        rp.render_width = 64;
+        rp.render_height = 64;
+        rp.colors[0].va = ress[2].gpu_addr.va;
+        rp.colors[0].size_bytes = ress[2].gpu_addr.size_bytes;
+        rp.colors[0].width = 64;
+        rp.colors[0].height = 64;
+        rp.colors[0].stride_bytes = 256;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+        std::vector<uint8_t> pl;
+        auto push_pod = [&](const auto &v) -> uint32_t {
+            while (pl.size() % 8 != 0) pl.push_back(0);
+            uint32_t off = static_cast<uint32_t>(pl.size());
+            pl.resize(off + sizeof(v));
+            std::memcpy(pl.data() + off, &v, sizeof(v));
+            return off;
+        };
+        uint32_t rp_off = push_pod(rp);
+        uint32_t pso_off = push_pod(pso);
+
+        auto build_sds_batch = [&](uint64_t sds_va, uint32_t sds_dw) {
+            std::vector<NmCommandRecord> cmds;
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1;
+            bp.resource_start = 2;
+            bp.resource_count = 1;
+            bp.payload_offset = rp_off;
+            bp.payload_bytes = sizeof(rp);
+            bp.inline_args[0] = 1;
+            bp.inline_args[1] = 1;
+            cmds.push_back(bp);
+
+            NmCommandRecord bind{};
+            bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bind.pass_id = 1;
+            bind.resource_start = 0;
+            bind.resource_count = sds_va ? 4u : 2u;
+            bind.payload_offset = pso_off;
+            bind.payload_bytes = sizeof(pso);
+            bind.inline_args[0] = pso.vs_va;
+            bind.inline_args[1] = pso.fs_va;
+            bind.inline_args[2] = sds_va;
+            bind.inline_args[3] = sds_dw;
+            cmds.push_back(bind);
+
+            NmCommandRecord draw{};
+            draw.opcode = NM_CMD_DRAW_PRIMITIVES;
+            draw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            draw.pass_id = 1;
+            draw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            draw.inline_args[1] = 0ULL | (3ULL << 32u);
+            draw.inline_args[2] = 1ULL | (0ULL << 32u);
+            cmds.push_back(draw);
+
+            // SET_DEPTH_BIAS followed by re-bind of same PSO: SDS must NOT re-emit CP_SET_DRAW_STATE!
+            NmCommandRecord db{};
+            db.opcode = NM_CMD_SET_DEPTH_BIAS;
+            db.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            db.pass_id = 1;
+            db.inline_args[2] = NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
+            cmds.push_back(db);
+            cmds.push_back(bind);
+            cmds.push_back(draw);
+
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = 1;
+            ep.inline_args[0] = 1;
+            cmds.push_back(ep);
+
+            // Followed by compute + A2D clear to verify DISABLE_ALL_GROUPS before compute & blit!
+            NmCommandRecord bcs{};
+            bcs.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+            bcs.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            bcs.resource_start = 4;
+            bcs.resource_count = 1;
+            bcs.inline_args[0] = ress[4].gpu_addr.va;
+            bcs.inline_args[1] = 4;
+            bcs.inline_args[2] = 4;
+            cmds.push_back(bcs);
+            NmCommandRecord dcs{};
+            dcs.opcode = NM_CMD_DISPATCH_COMPUTE;
+            dcs.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            dcs.inline_args[0] = 1ULL | (1ULL << 32u);
+            dcs.inline_args[1] = 1ULL;
+            dcs.inline_args[2] = 1ULL | (1ULL << 32u);
+            dcs.inline_args[3] = 1ULL;
+            cmds.push_back(dcs);
+            NmCommandRecord clr{};
+            clr.opcode = NM_CMD_BLIT_CLEAR_TEXTURE;
+            clr.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            clr.resource_start = 2;
+            clr.resource_count = 1;
+            clr.inline_args[0] = ress[2].gpu_addr.va;
+            clr.inline_args[1] = 64ULL | (64ULL << 32u);
+            clr.inline_args[2] = 256ULL | (static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) << 32u) |
+                                 (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 48u);
+            cmds.push_back(clr);
+
+            return build_batch(as_gen, cmds, ress, {}, {}, pl);
+        };
+
+        auto legacy_bytes = build_sds_batch(0ULL, 0u);
+        auto sds_bytes = build_sds_batch(ress[3].gpu_addr.va, sds_cnt);
+
+        NmPm4EmitConfig cfg{};
+        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2;
+        NmPm4SegmentedResult res_legacy{}, res_sds{}, res_no_reloc{};
+        assert(nm_pm4_a740_emit_batch(legacy_bytes.data(), legacy_bytes.size(), as_gen, &cfg, &res_legacy) == NM_EMIT_OK);
+        assert(nm_pm4_a740_emit_batch(sds_bytes.data(), sds_bytes.size(), as_gen, &cfg, &res_sds) == NM_EMIT_OK);
+
+        // SDS shrinks IB1 dramatically (>= 300 dwords saved across 2 binds)!
+        assert(res_sds.word_count + 300u < res_legacy.word_count);
+
+        // Count CP_SET_DRAW_STATE packets: 1 enable (group 0, deduplicated on 2nd bind!) +
+        // >= 4 disable_all_groups (static_init + pass_end + compute + blit)!
+        uint32_t sds_enable_cnt = 0, sds_disable_all_cnt = 0;
+        for (uint32_t i = 0; i < res_sds.word_count;) {
+            uint32_t w = res_sds.words[i];
+            uint32_t ty = (w >> 28u) & 0xFu;
+            if (ty == 4u) {
+                i += 1u + (w & 0x7Fu);
+            } else if (ty == 7u) {
+                uint32_t op = (w >> 16u) & 0x7Fu;
+                uint32_t cnt = w & 0x7FFFu;
+                if (op == CP_SET_DRAW_STATE && cnt == 3u) {
+                    uint32_t d0 = res_sds.words[i + 1u];
+                    if ((d0 & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) != 0u) {
+                        ++sds_disable_all_cnt;
+                    } else {
+                        assert((d0 & CP_SET_DRAW_STATE__0_COUNT__MASK) == sds_cnt);
+                        assert((d0 & CP_SET_DRAW_STATE__0_DIRTY) != 0u);
+                        assert((d0 & CP_SET_DRAW_STATE__0_GMEM) != 0u);
+                        assert((d0 & CP_SET_DRAW_STATE__0_SYSMEM) != 0u);
+                        assert((d0 & CP_SET_DRAW_STATE__0_BINNING) != 0u);
+                        uint64_t got_va = static_cast<uint64_t>(res_sds.words[i + 2u]) |
+                                          (static_cast<uint64_t>(res_sds.words[i + 3u]) << 32u);
+                        assert(got_va == ress[3].gpu_addr.va);
+                        ++sds_enable_cnt;
+                    }
+                }
+                i += 1u + cnt;
+            } else {
+                assert(false);
+            }
+        }
+        assert(sds_enable_cnt == 1u);
+        assert(sds_disable_all_cnt >= 4u);
+
+        // NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: byte-identical PM4 words + segments, zero output reloc/bo_ref/fence arrays!
+        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        assert(nm_pm4_a740_emit_batch_inprocess(sds_bytes.data(), sds_bytes.size(), as_gen, &cfg, &res_no_reloc) == NM_EMIT_OK);
+        assert(res_no_reloc.word_count == res_sds.word_count);
+        assert(std::memcmp(res_no_reloc.words, res_sds.words, res_sds.word_count * sizeof(uint32_t)) == 0);
+        assert(res_no_reloc.segment_count == res_sds.segment_count);
+        assert(res_no_reloc.bo_ref_count == 0u && res_no_reloc.bo_refs == nullptr);
+        assert(res_no_reloc.reloc_count == 0u && res_no_reloc.relocs == nullptr);
+        assert(res_no_reloc.fence_count == 0u && res_no_reloc.fences == nullptr);
+
+        if (rd_sds_path && rd_sds_path[0] != '\0') {
+            assert(nm_pm4_a740_write_rd(&res_sds, 0x0000000190000000ULL, rd_sds_path) == NM_EMIT_OK);
+        }
+
+        nm_pm4_a740_result_free(&res_legacy);
+        nm_pm4_a740_result_free(&res_sds);
+        nm_pm4_a740_result_free(&res_no_reloc);
+    }
+
+    // 4. #912 P0-3: Unaligned 4x MSAA GMEM resolve (renderArea 31x29 into 64x64 1x UBWC4 resolve
+    //    target) MUST force exact-rect `CP_BLIT` resolve instead of 16x4-aligned fast
+    //    `BLIT_EVENT_STORE` resolve so valid edge pixels of `resolve_colors[0]` are never clobbered!
+    {
+        NmA740Ubwc4Layout msaa_ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(64, 64, NM_FMT_BGRA8_UNORM, 4, 1, 1, &msaa_ubwc) == NM_EMIT_OK);
+        NmA740Ubwc4Layout res_ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(64, 64, NM_FMT_BGRA8_UNORM, 1, 1, 1, &res_ubwc) == NM_EMIT_OK);
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.render_width = 31;
+        rp.render_height = 29;
+        rp.sample_count = 4;
+        rp.color_count = 1;
+        rp.colors[0].va = 0x0000000182000000ULL;
+        rp.colors[0].size_bytes = msaa_ubwc.total_bo_bytes;
+        rp.colors[0].width = 64;
+        rp.colors[0].height = 64;
+        rp.colors[0].stride_bytes = msaa_ubwc.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
+
+        NmRenderPassAttachmentDesc res_att{};
+        res_att.va = 0x0000000182400000ULL;
+        res_att.size_bytes = res_ubwc.total_bo_bytes;
+        res_att.width = 64;
+        res_att.height = 64;
+        res_att.stride_bytes = res_ubwc.pixel_pitch;
+        res_att.pixel_format = NM_FMT_BGRA8_UNORM;
+        res_att.layout = NM_LAYOUT_UBWC_4;
+        res_att.load_action = NM_LOAD_ACTION_DONT_CARE;
+        res_att.store_action = NM_STORE_ACTION_STORE;
+
+        NmA740GmemTilePlan plan{};
+        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO740_CHIP_ID, &rp, &res_att, 1u, &plan) == NM_EMIT_OK);
+        assert(plan.resolve_w_aligned > rp.render_width && plan.resolve_h_aligned > rp.render_height);
+        nm::pm4::IbWriter w;
+        assert(w.ensure_budget(256u, 0u, 0u, 0u) == NM_EMIT_OK);
+        assert(nm::pm4::emit_gmem_tile_end_mrt(w, rp, plan, &res_att, 1u) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch sb;
+        assert(w.finish(sb) == NM_EMIT_OK);
+        bool saw_cp_blit = false;
+        bool saw_fast_store_event = false;
+        const auto &words = sb.words;
+        for (size_t i = 0; i < words.size();) {
+            const uint32_t hdr = words[i];
+            if ((hdr >> 28) == 0x7u) {
+                const uint32_t op = (hdr >> 16) & 0x7Fu;
+                const uint32_t cnt = hdr & 0x7FFFu;
+                if (op == CP_BLIT) saw_cp_blit = true;
+                if (op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < words.size()) {
+                    const uint32_t ev = words[i + 1u] & 0xFFu;
+                    if (ev == CCU_RESOLVE) saw_fast_store_event = true;
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28) == 0x4u) {
+                i += 1u + (hdr & 0x7Fu);
+            } else {
+                ++i;
+            }
+        }
+        assert(saw_cp_blit && "unaligned MSAA resolve MUST use exact-rect CP_BLIT to protect resolve target edge pixels");
+        assert(!saw_fast_store_event && "unaligned MSAA resolve MUST NOT emit 16x4-aligned fast BLIT_EVENT_STORE");
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -8427,6 +8891,8 @@ int main(int argc, char **argv) {
     test_vfd_dest_cntl_shader_compmask();
     test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order();
     test_nm02_gmem_ib2_outlining_and_guardrails();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
+    const char *rd_sds = (argc >= 12) ? argv[11] : nullptr;
+    test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(rd_sds);
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

@@ -58,6 +58,8 @@ type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
 // `NativeAdrenoMetal.bundle` on macOS (`bl _nm_pm4_a740_emit_batch` — zero indirect PAC hazards).
 #[allow(dead_code)]
 const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
+#[allow(dead_code)]
+const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
 
 #[cfg(all(target_os = "macos", not(test)))]
 #[repr(C)]
@@ -115,6 +117,15 @@ unsafe extern "C" {
         out_result: *mut NmPm4SegmentedResult,
     ) -> i32;
     fn nm_pm4_a740_result_free(result: *mut NmPm4SegmentedResult);
+    fn nm_pm4_a740_compile_pso_draw_state(
+        pl: *const native_metal_schema::NmRenderPipelinePayload,
+        mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
+        link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
+        ext2: *const native_metal_schema::NmRenderPipelineExt2Payload,
+        out_words: *mut u32,
+        out_capacity_words: u32,
+        out_word_count: *mut u32,
+    ) -> i32;
 }
 
 pub const NM_V2_OK: i32 = 0;
@@ -1733,6 +1744,186 @@ pub extern "C" fn nm_v2_resource_destroy_ex(
             *out_status = status;
         }
         rc
+    })
+}
+
+/// 0-trap reuse gate for `nm04a` bounded `64K..2M` owned BO pool:
+/// Polls the coherent status page to retire completed batches, then sets `*out_reusable = 1`
+/// strictly iff `token` is a live non-view owned BO on the current `address_space_generation`
+/// with `active_leases == 0` and no pending destroy/BO_FREE retry.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_try_retire_for_reuse(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    token_gen: u32,
+    token_kind: u16,
+    token_flags: u16,
+    out_reusable: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_reusable.is_null() || token_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        unsafe {
+            *out_reusable = 0;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        g.poll_status_page_retire();
+        if g.is_view_token(token_id) {
+            return NM_V2_OK;
+        }
+        let tok = token_from_raw(token_id, token_gen, token_kind, token_flags);
+        if g.pending_bo_free_retries.iter().any(|t| *t == tok) {
+            return NM_V2_OK;
+        }
+        let cur_gen = g.backend.address_space_generation();
+        let reusable = match g.registry.get_live(tok) {
+            Ok(entry) => {
+                entry.descriptor.gpu_addr.address_space_generation == cur_gen
+                    && entry.active_leases == 0
+                    && entry.state == metal_plan::ResourceLifecycleState::Live
+            }
+            Err(_) => false,
+        };
+        unsafe {
+            *out_reusable = u32::from(reusable);
+        }
+        NM_V2_OK
+    })
+}
+
+/// Pre-compile immutable A740 PSO state (`CP_SET_DRAW_STATE` group 0) at PSO creation time
+/// using the exact same Rust `build_render_pipeline_args` schema conversion as inline draws.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_compile_pso_draw_state(
+    dev: *mut NmV2Device,
+    desc: *const NmV2RenderPipelineDesc,
+    mrt_ext: *const NmV2RenderPipelineMrtExt,
+    linkage_ext: *const NmV2RenderPipelineLinkageExt,
+    ext2: *const NmV2RenderPipelineExt2,
+    out_dwords: *mut u32,
+    max_dwords: u32,
+    out_written_dwords: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null()
+            || desc.is_null()
+            || out_dwords.is_null()
+            || max_dwords == 0
+            || out_written_dwords.is_null()
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        unsafe {
+            *out_written_dwords = 0;
+        }
+        let (pso, ext, link, ext2_opt, _ext2_bos) = match build_render_pipeline_args(
+            desc, mrt_ext, linkage_ext, ext2, 0, 0, 0, 0, 0, 0, 0, 0,
+        ) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let cur_gen = g.backend.address_space_generation();
+        let vs_desc = match g.registry.get_live(pso.vs_shader) {
+            Ok(r) if r.descriptor.gpu_addr.address_space_generation == cur_gen => r.descriptor,
+            _ => return NM_V2_ERR_PLAN,
+        };
+        let fs_desc = match g.registry.get_live(pso.fs_shader) {
+            Ok(r) if r.descriptor.gpu_addr.address_space_generation == cur_gen => r.descriptor,
+            _ => return NM_V2_ERR_PLAN,
+        };
+        let vs_va = vs_desc.gpu_addr.va;
+        let fs_va = fs_desc.gpu_addr.va;
+        let pso_pl = pso.to_payload(vs_va, fs_va);
+        let mrt_pl = ext.map(|e| e.to_payload());
+        drop(g);
+
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            let st = unsafe {
+                nm_pm4_a740_compile_pso_draw_state(
+                    &pso_pl,
+                    mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                    link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+                    ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
+                    out_dwords,
+                    max_dwords,
+                    out_written_dwords,
+                )
+            };
+            if st == 0 {
+                NM_V2_OK
+            } else {
+                NM_V2_ERR_EMIT
+            }
+        }
+        #[cfg(not(all(target_os = "macos", not(test))))]
+        {
+            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
+            // Non-macOS / `cargo test` deterministic mock (real C++ compiler is verified by
+            // `pm4_a740_test` + macOS ObjC++ host test linking `libpm4_a740.a`).
+            if max_dwords < 4 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            unsafe {
+                *out_dwords.add(0) = 0x7010_0001;
+                *out_dwords.add(1) = vs_va as u32;
+                *out_dwords.add(2) = fs_va as u32;
+                *out_dwords.add(3) = 0x0000_A740;
+                *out_written_dwords = 4;
+            }
+            NM_V2_OK
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_reset_ubwc_flags(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    token_gen: u32,
+    token_kind: u16,
+    token_flags: u16,
+    width: u32,
+    height: u32,
+    pixel_format: u16,
+    sample_count: u32,
+    stride_bytes: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || token_id == 0 || width == 0 || height == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let tok = token_from_raw(token_id, token_gen, token_kind, token_flags);
+        let root_tok = g.root_bo_token(tok);
+        if let Err(e) = g.backend.reset_ubwc_flag_plane(
+            root_tok,
+            width,
+            height,
+            pixel_format,
+            sample_count,
+            stride_bytes,
+        ) {
+            g.last_error = format!("reset_ubwc_flag_plane(tok={}) failed: {:?}", root_tok.id, e);
+            return NM_V2_ERR_BACKEND;
+        }
+        g.cache.mark_cpu_written(tok);
+        if root_tok != tok {
+            g.cache.mark_cpu_written(root_tok);
+        }
+        NM_V2_OK
     })
 }
 
@@ -4538,6 +4729,134 @@ pub extern "C" fn nm_v2_batch_bind_render_pipeline_full(
     )
 }
 
+fn build_render_pipeline_args(
+    desc: *const NmV2RenderPipelineDesc,
+    mrt_ext: *const NmV2RenderPipelineMrtExt,
+    linkage_ext: *const NmV2RenderPipelineLinkageExt,
+    ext2: *const NmV2RenderPipelineExt2,
+    vs_pvt_id: u64,
+    vs_pvt_gen: u32,
+    vs_pvt_kind: u16,
+    vs_pvt_flags: u16,
+    fs_pvt_id: u64,
+    fs_pvt_gen: u32,
+    fs_pvt_kind: u16,
+    fs_pvt_flags: u16,
+) -> Result<
+    (
+        RenderPipelineState,
+        Option<RenderPipelineMrtExt>,
+        Option<NmRenderPipelineLinkageExtPayload>,
+        Option<NmRenderPipelineExt2Payload>,
+        Vec<NmResourceToken>,
+    ),
+    i32,
+> {
+    if desc.is_null() {
+        return Err(NM_V2_ERR_INVALID_ARG);
+    }
+    let d = unsafe { &*desc };
+    if d.vs_token_id == 0 || d.fs_token_id == 0 {
+        return Err(NM_V2_ERR_INVALID_ARG);
+    }
+    let pso = RenderPipelineState {
+        vs_shader: token_from_raw(d.vs_token_id, d.vs_token_generation, d.vs_token_kind, d.vs_token_flags),
+        vs_offset: d.vs_offset,
+        vs_constlen_vec4s: d.vs_constlen_vec4s,
+        vs_instrlen: d.vs_instrlen.max(1),
+        vs_full_regs: d.vs_full_regs,
+        vs_half_regs: d.vs_half_regs,
+        vs_branchstack: d.vs_branchstack,
+        vs_flags: d.vs_flags,
+        fs_shader: token_from_raw(d.fs_token_id, d.fs_token_generation, d.fs_token_kind, d.fs_token_flags),
+        fs_offset: d.fs_offset,
+        fs_constlen_vec4s: d.fs_constlen_vec4s,
+        fs_instrlen: d.fs_instrlen.max(1),
+        fs_full_regs: d.fs_full_regs,
+        fs_half_regs: d.fs_half_regs,
+        fs_branchstack: d.fs_branchstack,
+        fs_flags: d.fs_flags,
+        vpc_stride: d.vpc_stride.max(4),
+        pos_loc: d.pos_loc,
+        psize_loc: d.psize_loc,
+        num_nonpos_var: d.num_nonpos_var,
+        vs_out_count: d.vs_out_count.max(1),
+        vfd_vertex_regid: d.vfd_vertex_regid,
+        vfd_instance_regid: d.vfd_instance_regid,
+        ps_ij_persp_pixel_regid: d.ps_ij_persp_pixel_regid,
+        vs_out_reg: d.vs_out_reg,
+        vs_vpc_dst: d.vs_vpc_dst,
+        cull_mode: map_cull_mode(d.cull_mode),
+        front_facing_cw: d.front_facing_cw != 0,
+        sample_count: d.sample_count.max(1),
+        color_write_mask: d.color_write_mask & 0xF,
+        blend_enable: d.blend_enable != 0,
+        src_rgb_factor: map_blend_factor(d.src_rgb_factor),
+        dst_rgb_factor: map_blend_factor(d.dst_rgb_factor),
+        rgb_blend_op: map_blend_op(d.rgb_blend_op),
+        src_alpha_factor: map_blend_factor(d.src_alpha_factor),
+        dst_alpha_factor: map_blend_factor(d.dst_alpha_factor),
+        alpha_blend_op: map_blend_op(d.alpha_blend_op),
+        mrt0_format: d.mrt0_format as u16,
+        ps_output_regid: d.ps_output_regid,
+        ps_sysval_regs: d.ps_sysval_regs,
+    };
+    let ext = if !mrt_ext.is_null() {
+        let e = unsafe { &*mrt_ext };
+        if e.mrt_count > 8 {
+            return Err(NM_V2_ERR_INVALID_ARG);
+        }
+        let mut mrts = [RenderPipelineMrtState::default(); 8];
+        for (i, m) in e.mrts.iter().enumerate() {
+            mrts[i] = RenderPipelineMrtState {
+                pixel_format: m.pixel_format,
+                color_write_mask: m.color_write_mask & 0xF,
+                blend_enable: m.blend_enable != 0,
+                src_rgb_factor: map_blend_factor(u32::from(m.src_rgb_factor)),
+                dst_rgb_factor: map_blend_factor(u32::from(m.dst_rgb_factor)),
+                rgb_blend_op: map_blend_op(u32::from(m.rgb_blend_op)),
+                src_alpha_factor: map_blend_factor(u32::from(m.src_alpha_factor)),
+                dst_alpha_factor: map_blend_factor(u32::from(m.dst_alpha_factor)),
+                alpha_blend_op: map_blend_op(u32::from(m.alpha_blend_op)),
+                ps_output_regid: m.ps_output_regid,
+                ps_output_half: m.ps_output_half != 0,
+            };
+        }
+        Some(RenderPipelineMrtExt {
+            mrt_count: e.mrt_count,
+            fs_depth_regid: e.fs_depth_regid,
+            fs_smask_regid: e.fs_smask_regid,
+            flags: e.flags,
+            mrts,
+        })
+    } else {
+        None
+    };
+    let link = if !linkage_ext.is_null() {
+        let l = unsafe { *linkage_ext };
+        if l.sp_out_reg_count > 16 || l.sp_vpc_dst_count > 8 || l.fs_fragcoord_compmask > 0xF {
+            return Err(NM_V2_ERR_INVALID_ARG);
+        }
+        Some(l.to_schema())
+    } else {
+        None
+    };
+    let ext2_opt = if !ext2.is_null() {
+        let e2 = unsafe { *ext2 };
+        Some(e2.to_schema())
+    } else {
+        None
+    };
+    let mut ext2_bos = Vec::new();
+    if vs_pvt_id != 0 {
+        ext2_bos.push(token_from_raw(vs_pvt_id, vs_pvt_gen, vs_pvt_kind, vs_pvt_flags));
+    }
+    if fs_pvt_id != 0 && (fs_pvt_id != vs_pvt_id || fs_pvt_gen != vs_pvt_gen) {
+        ext2_bos.push(token_from_raw(fs_pvt_id, fs_pvt_gen, fs_pvt_kind, fs_pvt_flags));
+    }
+    Ok((pso, ext, link, ext2_opt, ext2_bos))
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nm_v2_batch_bind_render_pipeline_full_ext2(
@@ -4556,116 +4875,666 @@ pub extern "C" fn nm_v2_batch_bind_render_pipeline_full_ext2(
     fs_pvt_flags: u16,
     fill_mode: u32,
 ) -> i32 {
+    nm_v2_batch_bind_render_pipeline_full_ext2_sds(
+        batch,
+        desc,
+        mrt_ext,
+        linkage_ext,
+        ext2,
+        vs_pvt_id,
+        vs_pvt_gen,
+        vs_pvt_kind,
+        vs_pvt_flags,
+        fs_pvt_id,
+        fs_pvt_gen,
+        fs_pvt_kind,
+        fs_pvt_flags,
+        fill_mode,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_bind_render_pipeline_full_ext2_sds(
+    batch: *mut NmV2CommandBatch,
+    desc: *const NmV2RenderPipelineDesc,
+    mrt_ext: *const NmV2RenderPipelineMrtExt,
+    linkage_ext: *const NmV2RenderPipelineLinkageExt,
+    ext2: *const NmV2RenderPipelineExt2,
+    vs_pvt_id: u64,
+    vs_pvt_gen: u32,
+    vs_pvt_kind: u16,
+    vs_pvt_flags: u16,
+    fs_pvt_id: u64,
+    fs_pvt_gen: u32,
+    fs_pvt_kind: u16,
+    fs_pvt_flags: u16,
+    fill_mode: u32,
+    sds_va: u64,
+    sds_dwords: u32,
+    sds_bo_id: u64,
+    sds_bo_gen: u32,
+    sds_bo_kind: u16,
+    sds_bo_flags: u16,
+) -> i32 {
     guard_ffi(|| {
-        if batch.is_null() || desc.is_null() {
+        if batch.is_null() {
             return NM_V2_ERR_INVALID_ARG;
         }
-        let d = unsafe { &*desc };
-        if d.vs_token_id == 0 || d.fs_token_id == 0 {
-            return NM_V2_ERR_INVALID_ARG;
-        }
-        let pso = RenderPipelineState {
-            vs_shader: token_from_raw(d.vs_token_id, d.vs_token_generation, d.vs_token_kind, d.vs_token_flags),
-            vs_offset: d.vs_offset,
-            vs_constlen_vec4s: d.vs_constlen_vec4s,
-            vs_instrlen: d.vs_instrlen.max(1),
-            vs_full_regs: d.vs_full_regs,
-            vs_half_regs: d.vs_half_regs,
-            vs_branchstack: d.vs_branchstack,
-            vs_flags: d.vs_flags,
-            fs_shader: token_from_raw(d.fs_token_id, d.fs_token_generation, d.fs_token_kind, d.fs_token_flags),
-            fs_offset: d.fs_offset,
-            fs_constlen_vec4s: d.fs_constlen_vec4s,
-            fs_instrlen: d.fs_instrlen.max(1),
-            fs_full_regs: d.fs_full_regs,
-            fs_half_regs: d.fs_half_regs,
-            fs_branchstack: d.fs_branchstack,
-            fs_flags: d.fs_flags,
-            vpc_stride: d.vpc_stride.max(4),
-            pos_loc: d.pos_loc,
-            psize_loc: d.psize_loc,
-            num_nonpos_var: d.num_nonpos_var,
-            vs_out_count: d.vs_out_count.max(1),
-            vfd_vertex_regid: d.vfd_vertex_regid,
-            vfd_instance_regid: d.vfd_instance_regid,
-            ps_ij_persp_pixel_regid: d.ps_ij_persp_pixel_regid,
-            vs_out_reg: d.vs_out_reg,
-            vs_vpc_dst: d.vs_vpc_dst,
-            cull_mode: map_cull_mode(d.cull_mode),
-            front_facing_cw: d.front_facing_cw != 0,
-            sample_count: d.sample_count.max(1),
-            color_write_mask: d.color_write_mask & 0xF,
-            blend_enable: d.blend_enable != 0,
-            src_rgb_factor: map_blend_factor(d.src_rgb_factor),
-            dst_rgb_factor: map_blend_factor(d.dst_rgb_factor),
-            rgb_blend_op: map_blend_op(d.rgb_blend_op),
-            src_alpha_factor: map_blend_factor(d.src_alpha_factor),
-            dst_alpha_factor: map_blend_factor(d.dst_alpha_factor),
-            alpha_blend_op: map_blend_op(d.alpha_blend_op),
-            mrt0_format: d.mrt0_format as u16,
-            ps_output_regid: d.ps_output_regid,
-            ps_sysval_regs: d.ps_sysval_regs,
+        let (pso, ext, link, ext2_opt, ext2_bos) = match build_render_pipeline_args(
+            desc,
+            mrt_ext,
+            linkage_ext,
+            ext2,
+            vs_pvt_id,
+            vs_pvt_gen,
+            vs_pvt_kind,
+            vs_pvt_flags,
+            fs_pvt_id,
+            fs_pvt_gen,
+            fs_pvt_kind,
+            fs_pvt_flags,
+        ) {
+            Ok(v) => v,
+            Err(rc) => return rc,
         };
-        let ext = if !mrt_ext.is_null() {
-            let e = unsafe { &*mrt_ext };
-            if e.mrt_count > 8 {
-                return NM_V2_ERR_INVALID_ARG;
-            }
-            let mut mrts = [RenderPipelineMrtState::default(); 8];
-            for (i, m) in e.mrts.iter().enumerate() {
-                mrts[i] = RenderPipelineMrtState {
-                    pixel_format: m.pixel_format,
-                    color_write_mask: m.color_write_mask & 0xF,
-                    blend_enable: m.blend_enable != 0,
-                    src_rgb_factor: map_blend_factor(u32::from(m.src_rgb_factor)),
-                    dst_rgb_factor: map_blend_factor(u32::from(m.dst_rgb_factor)),
-                    rgb_blend_op: map_blend_op(u32::from(m.rgb_blend_op)),
-                    src_alpha_factor: map_blend_factor(u32::from(m.src_alpha_factor)),
-                    dst_alpha_factor: map_blend_factor(u32::from(m.dst_alpha_factor)),
-                    alpha_blend_op: map_blend_op(u32::from(m.alpha_blend_op)),
-                    ps_output_regid: m.ps_output_regid,
-                    ps_output_half: m.ps_output_half != 0,
-                };
-            }
-            Some(RenderPipelineMrtExt {
-                mrt_count: e.mrt_count,
-                fs_depth_regid: e.fs_depth_regid,
-                fs_smask_regid: e.fs_smask_regid,
-                flags: e.flags,
-                mrts,
-            })
+        let sds_bo = if sds_bo_id != 0 {
+            Some(token_from_raw(sds_bo_id, sds_bo_gen, sds_bo_kind, sds_bo_flags))
         } else {
             None
         };
-        let link = if !linkage_ext.is_null() {
-            let l = unsafe { *linkage_ext };
-            if l.sp_out_reg_count > 16 || l.sp_vpc_dst_count > 8 || l.fs_fragcoord_compmask > 0xF {
-                return NM_V2_ERR_INVALID_ARG;
-            }
-            Some(l.to_schema())
-        } else {
-            None
-        };
-        let ext2_opt = if !ext2.is_null() {
-            let e2 = unsafe { *ext2 };
-            Some(e2.to_schema())
-        } else {
-            None
-        };
-        let mut ext2_bos = Vec::new();
-        if vs_pvt_id != 0 {
-            ext2_bos.push(token_from_raw(vs_pvt_id, vs_pvt_gen, vs_pvt_kind, vs_pvt_flags));
-        }
-        if fs_pvt_id != 0 && (fs_pvt_id != vs_pvt_id || fs_pvt_gen != vs_pvt_gen) {
-            ext2_bos.push(token_from_raw(fs_pvt_id, fs_pvt_gen, fs_pvt_kind, fs_pvt_flags));
-        }
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.bind_render_pipeline_full_ext2(pso, ext, link, ext2_opt, ext2_bos, fill_mode) {
+        match p.bind_render_pipeline_full_ext2_sds(
+            pso, ext, link, ext2_opt, ext2_bos, fill_mode, sds_va, sds_dwords, sds_bo,
+        ) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+pub const NM_V2_DRAW_BUNDLE_BIND_PIPELINE: u32 = 1 << 0;
+pub const NM_V2_DRAW_BUNDLE_FS_PREFETCH: u32 = 1 << 1;
+pub const NM_V2_DRAW_BUNDLE_VIEWPORTS: u32 = 1 << 2;
+pub const NM_V2_DRAW_BUNDLE_BLEND_COLOR: u32 = 1 << 3;
+pub const NM_V2_DRAW_BUNDLE_DEPTH_BIAS: u32 = 1 << 4;
+pub const NM_V2_DRAW_BUNDLE_DEPTH_STENCIL: u32 = 1 << 5;
+pub const NM_V2_DRAW_BUNDLE_BINDLESS_0: u32 = 1 << 6;
+pub const NM_V2_DRAW_BUNDLE_BINDLESS_1: u32 = 1 << 7;
+pub const NM_V2_DRAW_BUNDLE_VS_UBO: u32 = 1 << 8;
+pub const NM_V2_DRAW_BUNDLE_FS_UBO: u32 = 1 << 9;
+pub const NM_V2_DRAW_BUNDLE_VS_CONSTS: u32 = 1 << 10;
+pub const NM_V2_DRAW_BUNDLE_FS_CONSTS: u32 = 1 << 11;
+pub const NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS: u32 = 1 << 12;
+pub const NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER: u32 = 1 << 13;
+pub const NM_V2_DRAW_BUNDLE_DRAW_DIRECT: u32 = 1 << 14;
+pub const NM_V2_DRAW_BUNDLE_DRAW_INDEXED: u32 = 1 << 15;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NmV2BindlessBundleSlot {
+    pub slot: u32,
+    pub ref_count: u32,
+    pub pool_id: u64,
+    pub pool_gen: u32,
+    pub pool_kind: u16,
+    pub pool_flags: u16,
+    pub pool_offset: u64,
+    pub pool_slice_bytes: u64,
+    pub ref_ids: *const u64,
+    pub ref_gens: *const u32,
+    pub ref_kinds: *const u16,
+    pub ref_flags: *const u16,
+    pub ref_is_write: *const u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NmV2DrawBundle {
+    pub flags: u32,
+    pub fill_mode: u32,
+    // Pipeline + optional SDS
+    pub pipe_desc: *const NmV2RenderPipelineDesc,
+    pub mrt_ext: *const NmV2RenderPipelineMrtExt,
+    pub linkage_ext: *const NmV2RenderPipelineLinkageExt,
+    pub ext2: *const NmV2RenderPipelineExt2,
+    pub vs_pvt_id: u64,
+    pub vs_pvt_gen: u32,
+    pub vs_pvt_kind: u16,
+    pub vs_pvt_flags: u16,
+    pub fs_pvt_id: u64,
+    pub fs_pvt_gen: u32,
+    pub fs_pvt_kind: u16,
+    pub fs_pvt_flags: u16,
+    pub sds_va: u64,
+    pub sds_dwords: u32,
+    pub _pad_sds: u32,
+    pub sds_bo_id: u64,
+    pub sds_bo_gen: u32,
+    pub sds_bo_kind: u16,
+    pub sds_bo_flags: u16,
+    // FS prefetch
+    pub fs_prefetch: *const NmV2FsPrefetchDesc,
+    // Viewports & scissors (1..16)
+    pub viewports: *const NmV2ViewportScissorEntry,
+    pub viewport_count: u32,
+    // Depth bias
+    pub depth_clip_clamp: u32,
+    pub depth_bias: f32,
+    pub depth_slope_scale: f32,
+    pub depth_bias_clamp: f32,
+    pub depth_bias_flags: u32,
+    // Blend color
+    pub blend_color: [f32; 4],
+    // Depth-stencil
+    pub depth_test_enable: u32,
+    pub depth_write_enable: u32,
+    pub depth_compare_func: u32,
+    pub stencil_enable: u32,
+    pub stencil_front_word: u32,
+    pub stencil_back_word: u32,
+    pub stencil_front_read_mask: u8,
+    pub stencil_back_read_mask: u8,
+    pub stencil_front_write_mask: u8,
+    pub stencil_back_write_mask: u8,
+    pub stencil_front_ref: u8,
+    pub stencil_back_ref: u8,
+    pub _pad_ds: [u8; 2],
+    // Graphics bindless slots (up to 2: set 0 + set 1)
+    pub bindless: [NmV2BindlessBundleSlot; 2],
+    // Embedded VS / FS constant UBOs
+    pub vs_ubo_idx: u32,
+    pub fs_ubo_idx: u32,
+    pub vs_ubo_id: u64,
+    pub vs_ubo_gen: u32,
+    pub vs_ubo_kind: u16,
+    pub vs_ubo_flags: u16,
+    pub vs_ubo_offset: u64,
+    pub vs_ubo_size: u64,
+    pub fs_ubo_id: u64,
+    pub fs_ubo_gen: u32,
+    pub fs_ubo_kind: u16,
+    pub fs_ubo_flags: u16,
+    pub fs_ubo_offset: u64,
+    pub fs_ubo_size: u64,
+    // Immediate VS / FS constants
+    pub vs_consts_dst_off_vec4s: u32,
+    pub vs_consts_byte_len: u32,
+    pub vs_consts_data: *const u8,
+    pub fs_consts_dst_off_vec4s: u32,
+    pub fs_consts_byte_len: u32,
+    pub fs_consts_data: *const u8,
+    // Vertex buffers
+    pub vertex_bindings: *const NmV2VertexBindingDesc,
+    pub vertex_binding_sizes: *const u64,
+    pub vertex_attrs: *const NmV2VertexAttrDesc,
+    pub vertex_binding_count: u32,
+    pub vertex_attr_count: u32,
+    // Optional direct or indexed draw
+    pub draw_prim_type: u32,
+    pub draw_vertex_start: u32,
+    pub draw_count: u32,
+    pub draw_instance_count: u32,
+    pub draw_base_instance: u32,
+    pub draw_vertex_offset: i32,
+    pub draw_index_type: u32,
+    pub draw_idx_id: u64,
+    pub draw_idx_gen: u32,
+    pub draw_idx_kind: u16,
+    pub draw_idx_flags: u16,
+    pub draw_idx_offset: u64,
+    pub draw_prim_restart_flags: u32,
+    pub draw_prim_restart_index: u32,
+}
+
+fn parse_bindless_slot(
+    slot: &NmV2BindlessBundleSlot,
+) -> Result<(u32, NmResourceToken, u64, u64, Vec<(NmResourceToken, u32)>), i32> {
+    if slot.pool_id == 0 || slot.ref_count > MAX_BINDLESS_REFS {
+        return Err(NM_V2_ERR_INVALID_ARG);
+    }
+    let mut refs = Vec::with_capacity(slot.ref_count as usize);
+    if slot.ref_count > 0 {
+        if slot.ref_ids.is_null()
+            || slot.ref_gens.is_null()
+            || slot.ref_kinds.is_null()
+            || slot.ref_flags.is_null()
+        {
+            return Err(NM_V2_ERR_INVALID_ARG);
+        }
+        let ids = unsafe { std::slice::from_raw_parts(slot.ref_ids, slot.ref_count as usize) };
+        let gens = unsafe { std::slice::from_raw_parts(slot.ref_gens, slot.ref_count as usize) };
+        let kinds = unsafe { std::slice::from_raw_parts(slot.ref_kinds, slot.ref_count as usize) };
+        let flags = unsafe { std::slice::from_raw_parts(slot.ref_flags, slot.ref_count as usize) };
+        let writes = if slot.ref_is_write.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(slot.ref_is_write, slot.ref_count as usize) })
+        };
+        for i in 0..(slot.ref_count as usize) {
+            if ids[i] == 0 {
+                continue;
+            }
+            let access = if writes.map(|w| w[i] != 0).unwrap_or(false) {
+                ACCESS_READ | ACCESS_WRITE
+            } else {
+                ACCESS_READ
+            };
+            refs.push((token_from_raw(ids[i], gens[i], kinds[i], flags[i]), access));
+        }
+    }
+    Ok((
+        slot.slot,
+        token_from_raw(slot.pool_id, slot.pool_gen, slot.pool_kind, slot.pool_flags),
+        slot.pool_offset,
+        slot.pool_slice_bytes,
+        refs,
+    ))
+}
+
+/// Collapses all per-draw state updates + draw call into a single FFI boundary & `CommandPlan`
+/// lock acquisition (`nm04a` Pillar 4), producing a byte-identical `CommandBatch` to unbundled calls.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_commit_draw_bundle(
+    batch: *mut NmV2CommandBatch,
+    bundle: *const NmV2DrawBundle,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || bundle.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let bnd = unsafe { &*bundle };
+        let f = bnd.flags;
+        if (f & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) != 0 && (f & NM_V2_DRAW_BUNDLE_DRAW_INDEXED) != 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+
+        // Pre-validate & unpack all optional sections BEFORE acquiring `b.plan` lock.
+        let pipe_args = if (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0 {
+            match build_render_pipeline_args(
+                bnd.pipe_desc,
+                bnd.mrt_ext,
+                bnd.linkage_ext,
+                bnd.ext2,
+                bnd.vs_pvt_id,
+                bnd.vs_pvt_gen,
+                bnd.vs_pvt_kind,
+                bnd.vs_pvt_flags,
+                bnd.fs_pvt_id,
+                bnd.fs_pvt_gen,
+                bnd.fs_pvt_kind,
+                bnd.fs_pvt_flags,
+            ) {
+                Ok(v) => Some(v),
+                Err(rc) => return rc,
+            }
+        } else {
+            None
+        };
+
+        let prefetch_pl = if (f & NM_V2_DRAW_BUNDLE_FS_PREFETCH) != 0 {
+            if bnd.fs_prefetch.is_null() {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let d = unsafe { &*bnd.fs_prefetch };
+            if d.count > 4 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let mut pl = NmFsPrefetchPayload {
+                count: d.count,
+                ij_write_disable: d.ij_write_disable,
+                end_of_quad: d.end_of_quad,
+                reserved: 0,
+                cmds: [NmFsPrefetchCmd::default(); 4],
+            };
+            for i in 0..d.count as usize {
+                let c = d.cmds[i];
+                pl.cmds[i] = NmFsPrefetchCmd {
+                    samp_bindless_id: c.samp_bindless_id,
+                    tex_bindless_id: c.tex_bindless_id,
+                    src: c.src,
+                    samp_id: c.samp_id,
+                    tex_id: c.tex_id,
+                    dst: c.dst,
+                    wrmask: c.wrmask,
+                    half_precision: c.half_precision,
+                    bindless: c.bindless,
+                    cmd: c.cmd,
+                    reserved: 0,
+                };
+            }
+            Some(pl)
+        } else {
+            None
+        };
+
+        let vp_mapped = if (f & NM_V2_DRAW_BUNDLE_VIEWPORTS) != 0 {
+            if bnd.viewports.is_null() || bnd.viewport_count == 0 || bnd.viewport_count > 16 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let slice = unsafe { core::slice::from_raw_parts(bnd.viewports, bnd.viewport_count as usize) };
+            let mut mapped = Vec::with_capacity(slice.len());
+            for e in slice {
+                if e.viewport_index >= 16 {
+                    return NM_V2_ERR_INVALID_ARG;
+                }
+                mapped.push((
+                    ViewportRect {
+                        origin_x: e.origin_x,
+                        origin_y: e.origin_y,
+                        width: e.width,
+                        height: e.height,
+                        znear: e.znear,
+                        zfar: e.zfar,
+                    },
+                    ScissorRect {
+                        x: e.scissor_x,
+                        y: e.scissor_y,
+                        width: e.scissor_w,
+                        height: e.scissor_h,
+                    },
+                    e.viewport_index,
+                ));
+            }
+            Some(mapped)
+        } else {
+            None
+        };
+
+        let bl0 = if (f & NM_V2_DRAW_BUNDLE_BINDLESS_0) != 0 {
+            match parse_bindless_slot(&bnd.bindless[0]) {
+                Ok(v) => Some(v),
+                Err(rc) => return rc,
+            }
+        } else {
+            None
+        };
+        let bl1 = if (f & NM_V2_DRAW_BUNDLE_BINDLESS_1) != 0 {
+            match parse_bindless_slot(&bnd.bindless[1]) {
+                Ok(v) => Some(v),
+                Err(rc) => return rc,
+            }
+        } else {
+            None
+        };
+
+        if (f & NM_V2_DRAW_BUNDLE_VS_UBO) != 0 && (bnd.vs_ubo_id == 0 || bnd.vs_ubo_size == 0) {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if (f & NM_V2_DRAW_BUNDLE_FS_UBO) != 0 && (bnd.fs_ubo_id == 0 || bnd.fs_ubo_size == 0) {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let vs_consts = if (f & NM_V2_DRAW_BUNDLE_VS_CONSTS) != 0 {
+            if bnd.vs_consts_byte_len == 0 || bnd.vs_consts_data.is_null() {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            Some(unsafe {
+                core::slice::from_raw_parts(bnd.vs_consts_data, bnd.vs_consts_byte_len as usize).to_vec()
+            })
+        } else {
+            None
+        };
+        let fs_consts = if (f & NM_V2_DRAW_BUNDLE_FS_CONSTS) != 0 {
+            if bnd.fs_consts_byte_len == 0 || bnd.fs_consts_data.is_null() {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            Some(unsafe {
+                core::slice::from_raw_parts(bnd.fs_consts_data, bnd.fs_consts_byte_len as usize).to_vec()
+            })
+        } else {
+            None
+        };
+
+        let vb_args = if (f & NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS) != 0 {
+            if bnd.vertex_binding_count > 16
+                || bnd.vertex_attr_count > 16
+                || (bnd.vertex_binding_count > 0 && bnd.vertex_bindings.is_null())
+                || (bnd.vertex_attr_count > 0 && bnd.vertex_attrs.is_null())
+            {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let mut vb_specs = Vec::with_capacity(bnd.vertex_binding_count as usize);
+            let mut vb_sizes = if !bnd.vertex_binding_sizes.is_null() {
+                Vec::with_capacity(bnd.vertex_binding_count as usize)
+            } else {
+                Vec::new()
+            };
+            for i in 0..bnd.vertex_binding_count as usize {
+                let v = unsafe { *bnd.vertex_bindings.add(i) };
+                if v.token_id == 0 {
+                    return NM_V2_ERR_INVALID_ARG;
+                }
+                vb_specs.push(VertexBufferBindingSpec {
+                    buffer: token_from_raw(v.token_id, v.token_generation, v.token_kind, v.token_flags),
+                    offset: v.offset,
+                    stride: v.stride,
+                    per_instance: v.per_instance != 0,
+                });
+                if !bnd.vertex_binding_sizes.is_null() {
+                    vb_sizes.push(unsafe { *bnd.vertex_binding_sizes.add(i) });
+                }
+            }
+            let mut va_specs = Vec::with_capacity(bnd.vertex_attr_count as usize);
+            for i in 0..bnd.vertex_attr_count as usize {
+                let a = unsafe { *bnd.vertex_attrs.add(i) };
+                let Some(fmt) = map_vertex_format(a.vertex_format) else {
+                    return NM_V2_ERR_UNSUPPORTED;
+                };
+                va_specs.push(VertexAttributeSpec {
+                    buffer_index: a.buffer_index,
+                    offset: a.offset,
+                    format: fmt,
+                    dst_regid: a.dst_regid,
+                });
+            }
+            Some((vb_specs, vb_sizes, va_specs))
+        } else {
+            None
+        };
+
+        let draw_pt = if (f & (NM_V2_DRAW_BUNDLE_DRAW_DIRECT | NM_V2_DRAW_BUNDLE_DRAW_INDEXED)) != 0 {
+            let Some(pt) = map_prim_type(bnd.draw_prim_type) else {
+                return NM_V2_ERR_INVALID_ARG;
+            };
+            Some(pt)
+        } else {
+            None
+        };
+        let draw_it = if (f & NM_V2_DRAW_BUNDLE_DRAW_INDEXED) != 0 {
+            if bnd.draw_idx_id == 0 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            match bnd.draw_index_type {
+                0 => Some(IndexType::UInt16),
+                1 => Some(IndexType::UInt32),
+                _ => return NM_V2_ERR_INVALID_ARG,
+            }
+        } else {
+            None
+        };
+
+        // Single Mutex lock acquisition + atomic transactional rollback (`#912` P1-5): if any
+        // sub-op fails, `CommandPlan::run_transactional` reverts both `ops` and `explicit_leases`.
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+
+        let tx_res: Result<(), i32> = p.run_transactional(|p| {
+            if let Some((pso, ext, link, ext2_opt, ext2_bos)) = pipe_args {
+                let sds_bo = if bnd.sds_bo_id != 0 {
+                    Some(token_from_raw(
+                        bnd.sds_bo_id,
+                        bnd.sds_bo_gen,
+                        bnd.sds_bo_kind,
+                        bnd.sds_bo_flags,
+                    ))
+                } else {
+                    None
+                };
+                if p.bind_render_pipeline_full_ext2_sds(
+                    pso,
+                    ext,
+                    link,
+                    ext2_opt,
+                    ext2_bos,
+                    bnd.fill_mode,
+                    bnd.sds_va,
+                    bnd.sds_dwords,
+                    sds_bo,
+                )
+                .is_err()
+                {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            }
+            if let Some(pf) = prefetch_pl {
+                if p.set_fs_prefetch(pf).is_err() {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            }
+            if let Some(vps) = vp_mapped {
+                if vps.len() == 1 {
+                    let (vp, sc, idx) = vps[0];
+                    if p.set_viewport_and_scissor(vp, sc, idx).is_err() {
+                        return Err(NM_V2_ERR_PLAN);
+                    }
+                } else if p.set_viewports_and_scissors(vps).is_err() {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            }
+            if (f & NM_V2_DRAW_BUNDLE_BLEND_COLOR) != 0
+                && p.set_blend_color(bnd.blend_color).is_err()
+            {
+                return Err(NM_V2_ERR_PLAN);
+            }
+            if (f & NM_V2_DRAW_BUNDLE_DEPTH_BIAS) != 0
+                && p.set_depth_bias(
+                    bnd.depth_bias,
+                    bnd.depth_slope_scale,
+                    bnd.depth_bias_clamp,
+                    bnd.depth_clip_clamp != 0,
+                    bnd.depth_bias_flags,
+                )
+                .is_err()
+            {
+                return Err(NM_V2_ERR_PLAN);
+            }
+            if (f & NM_V2_DRAW_BUNDLE_DEPTH_STENCIL) != 0 {
+                let ds = DepthStencilState {
+                    depth_test_enable: bnd.depth_test_enable != 0,
+                    depth_write_enable: bnd.depth_write_enable != 0,
+                    depth_compare_func: map_compare_func(bnd.depth_compare_func),
+                    stencil_enable: bnd.stencil_enable != 0,
+                    stencil_front_word: bnd.stencil_front_word,
+                    stencil_back_word: bnd.stencil_back_word,
+                    stencil_read_mask: bnd.stencil_front_read_mask,
+                    stencil_back_read_mask: bnd.stencil_back_read_mask,
+                    stencil_write_mask: bnd.stencil_front_write_mask,
+                    stencil_back_write_mask: bnd.stencil_back_write_mask,
+                    stencil_ref: bnd.stencil_front_ref,
+                    stencil_back_ref: bnd.stencil_back_ref,
+                };
+                if p.set_depth_stencil_state(ds).is_err() {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            }
+            if let Some((slot, pool_tok, off, sz, refs)) = bl0 {
+                if p.set_graphics_bindless_at(slot, pool_tok, off, sz, refs).is_err() {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            }
+            if let Some((slot, pool_tok, off, sz, refs)) = bl1 {
+                if p.set_graphics_bindless_at(slot, pool_tok, off, sz, refs).is_err() {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            }
+            if (f & NM_V2_DRAW_BUNDLE_VS_UBO) != 0
+                && p.set_shader_ubo(
+                    0,
+                    bnd.vs_ubo_idx,
+                    token_from_raw(bnd.vs_ubo_id, bnd.vs_ubo_gen, bnd.vs_ubo_kind, bnd.vs_ubo_flags),
+                    bnd.vs_ubo_offset,
+                    bnd.vs_ubo_size,
+                )
+                .is_err()
+            {
+                return Err(NM_V2_ERR_PLAN);
+            }
+            if (f & NM_V2_DRAW_BUNDLE_FS_UBO) != 0
+                && p.set_shader_ubo(
+                    4,
+                    bnd.fs_ubo_idx,
+                    token_from_raw(bnd.fs_ubo_id, bnd.fs_ubo_gen, bnd.fs_ubo_kind, bnd.fs_ubo_flags),
+                    bnd.fs_ubo_offset,
+                    bnd.fs_ubo_size,
+                )
+                .is_err()
+            {
+                return Err(NM_V2_ERR_PLAN);
+            }
+            if let Some(data) = vs_consts {
+                if p.set_graphics_constants(0, bnd.vs_consts_dst_off_vec4s, data).is_err() {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            }
+            if let Some(data) = fs_consts {
+                if p.set_graphics_constants(4, bnd.fs_consts_dst_off_vec4s, data).is_err() {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            }
+            if let Some((vb_specs, vb_sizes, va_specs)) = vb_args {
+                if p.set_vertex_buffers_with_sizes(vb_specs, vb_sizes, va_specs).is_err() {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            }
+            if (f & NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER) != 0 {
+                p.explicit_barrier_ex(true, true, true);
+            }
+            if (f & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) != 0 {
+                if p.draw_primitives(
+                    draw_pt.unwrap(),
+                    bnd.draw_vertex_start,
+                    bnd.draw_count,
+                    bnd.draw_instance_count,
+                    bnd.draw_base_instance,
+                )
+                .is_err()
+                {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            } else if (f & NM_V2_DRAW_BUNDLE_DRAW_INDEXED) != 0 {
+                if p.draw_indexed_primitives_ex(
+                    draw_pt.unwrap(),
+                    token_from_raw(bnd.draw_idx_id, bnd.draw_idx_gen, bnd.draw_idx_kind, bnd.draw_idx_flags),
+                    bnd.draw_idx_offset,
+                    draw_it.unwrap(),
+                    bnd.draw_count,
+                    bnd.draw_instance_count,
+                    bnd.draw_vertex_offset,
+                    bnd.draw_base_instance,
+                    bnd.draw_prim_restart_flags,
+                    bnd.draw_prim_restart_index,
+                )
+                .is_err()
+                {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            }
+            Ok(())
+        });
+        match tx_res {
+            Ok(()) => NM_V2_OK,
+            Err(rc) => rc,
         }
     })
 }
@@ -5095,7 +5964,8 @@ fn batch_commit_impl(
                 max_relocs_per_ib: DESKTOP_MAX_RELOCS_PER_IB,
                 max_segments: DESKTOP_MAX_SEGMENTS,
                 chip_id: g.backend.device_info().chip_id,
-                flags: if enable_ib2 { NM_PM4_EMIT_FLAG_GMEM_IB2 } else { 0 },
+                flags: (if enable_ib2 { NM_PM4_EMIT_FLAG_GMEM_IB2 } else { 0 })
+                    | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES,
             };
             let mut seg_res = NmPm4SegmentedResult {
                 words: core::ptr::null_mut(),
@@ -9645,7 +10515,7 @@ mod tests {
             let d = unsafe { &*dev };
             let g = d.inner.lock().unwrap();
             assert_eq!(g.backend.transport().wait_fence_calls, wait_calls_before);
-            assert!(g.backend.pooled_ib_count() >= 1);
+            assert!(g.backend.pm4_ring_active() || g.backend.pooled_ib_count() >= 1);
         }
 
         // In-process CPU write on imp_a must bump root_cpu_write_gen so cpu_tag changes even if
@@ -9717,7 +10587,7 @@ mod tests {
         {
             let d = unsafe { &*dev };
             let mut g = d.inner.lock().unwrap();
-            assert!(g.backend.pooled_ib_count() >= 1);
+            assert!(g.backend.pm4_ring_active() || g.backend.pooled_ib_count() >= 1);
             g.backend.transport_mut().params_flags |=
                 backend_xnu_adreno::abi::params_flags::MEMORY_PRESSURE;
         }
@@ -9729,6 +10599,7 @@ mod tests {
         {
             let d = unsafe { &*dev };
             let g = d.inner.lock().unwrap();
+            assert!(!g.backend.pm4_ring_active());
             assert_eq!(g.backend.pooled_ib_count(), 0);
         }
         assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
@@ -10076,6 +10947,383 @@ mod tests {
         assert_eq!(nm_v2_resource_destroy(dev, color1x.token_id, color1x.token_generation, color1x.token_kind, color1x.token_flags), NM_V2_OK);
         assert_eq!(nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags), NM_V2_OK);
         assert_eq!(nm_v2_resource_destroy(dev, slab.token_id, slab.token_generation, slab.token_kind, slab.token_flags), NM_V2_OK);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn nm04a_draw_bundle_byte_identical_to_unbundled_and_sds_and_reuse_retire() {
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.params_flags |= backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST
+            | backend_xnu_adreno::abi::params_flags::STATUS_PAGE;
+        mock.auto_retire_status_page = false;
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+
+        let mut rt = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                256 * 256 * 4 + 16384,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                256,
+                256,
+                256 * 4,
+                0,
+                &mut rt,
+            ),
+            NM_V2_OK
+        );
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        let mut sds_bo = NmV2ResourceInfo::default();
+        let mut pool_bo = NmV2ResourceInfo::default();
+        let mut vb_bo = NmV2ResourceInfo::default();
+        let mut ubo_bo = NmV2ResourceInfo::default();
+        let mut idx_bo = NmV2ResourceInfo::default();
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 65536, 4096, 0, 65536, 1, 65536, 0, &mut sds_bo), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::DescriptorPool as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut pool_bo), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vb_bo), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut ubo_bo), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut idx_bo), NM_V2_OK);
+
+        // 1. Pre-compile PSO SDS draw state via FFI.
+        let mut pso = NmV2RenderPipelineDesc::default();
+        pso.vs_token_id = vs.token_id;
+        pso.vs_token_generation = vs.token_generation;
+        pso.vs_token_kind = vs.token_kind;
+        pso.vs_token_flags = vs.token_flags;
+        pso.vs_instrlen = 1;
+        pso.fs_token_id = fs.token_id;
+        pso.fs_token_generation = fs.token_generation;
+        pso.fs_token_kind = fs.token_kind;
+        pso.fs_token_flags = fs.token_flags;
+        pso.fs_instrlen = 1;
+        pso.sample_count = 1;
+        pso.color_write_mask = 0xF;
+        pso.mrt0_format = PixelFormat::Bgra8Unorm as u32;
+
+        let mut sds_words = [0u32; 512];
+        let mut sds_written = 0u32;
+        assert_eq!(
+            nm_v2_compile_pso_draw_state(
+                dev,
+                &pso,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                sds_words.as_mut_ptr(),
+                sds_words.len() as u32,
+                &mut sds_written,
+            ),
+            NM_V2_OK
+        );
+        assert!(sds_written > 0);
+        let sds_va = sds_bo.gpu_va + 64;
+
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.render_width = 256;
+        rp.render_height = 256;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Gmem as u32;
+        rp.colors[0].token_id = rt.token_id;
+        rp.colors[0].token_generation = rt.token_generation;
+        rp.colors[0].token_kind = rt.token_kind;
+        rp.colors[0].token_flags = rt.token_flags;
+        rp.colors[0].load_action = LoadAction::Clear as u32;
+        rp.colors[0].store_action = StoreAction::Store as u32;
+
+        let vp = NmV2ViewportScissorEntry {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 256.0,
+            height: 256.0,
+            znear: 0.0,
+            zfar: 1.0,
+            scissor_x: 0,
+            scissor_y: 0,
+            scissor_w: 256,
+            scissor_h: 256,
+            viewport_index: 0,
+            reserved: 0,
+        };
+        let vs_consts = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let fs_consts = [16u8, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+        let vb_desc = NmV2VertexBindingDesc {
+            token_id: vb_bo.token_id,
+            token_generation: vb_bo.token_generation,
+            token_kind: vb_bo.token_kind,
+            token_flags: vb_bo.token_flags,
+            offset: 0,
+            stride: 16,
+            per_instance: 0,
+        };
+        let vb_sizes = [4096u64];
+        let vattr = NmV2VertexAttrDesc {
+            buffer_index: 0,
+            vertex_format: VertexFormat::Float4 as u32,
+            offset: 0,
+            dst_regid: 0,
+        };
+        let bl_ref_ids = [ubo_bo.token_id];
+        let bl_ref_gens = [ubo_bo.token_generation];
+        let bl_ref_kinds = [ubo_bo.token_kind];
+        let bl_ref_flags = [ubo_bo.token_flags];
+        let bl_ref_w = [0u8];
+
+        // 2. Build batch A via individual unbundled FFI calls.
+        let mut b_unbundled: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b_unbundled), NM_V2_OK);
+        assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(b_unbundled, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_bind_render_pipeline_full_ext2_sds(
+                b_unbundled, &pso, core::ptr::null(), core::ptr::null(), core::ptr::null(),
+                0, 0, 0, 0, 0, 0, 0, 0, 0,
+                sds_va, sds_written, sds_bo.token_id, sds_bo.token_generation, sds_bo.token_kind, sds_bo.token_flags,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_set_viewport_scissor(b_unbundled, 0.0, 0.0, 256.0, 256.0, 0.0, 1.0, 0, 0, 256, 256, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_blend_color(b_unbundled, 0.25, 0.5, 0.75, 1.0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_depth_bias(b_unbundled, 1.0, 2.0, 0.5, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_depth_stencil_ex(b_unbundled, 1, 1, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_set_graphics_bindless_at(
+                b_unbundled, 0, pool_bo.token_id, pool_bo.token_generation, pool_bo.token_kind, pool_bo.token_flags,
+                0, 4096, bl_ref_ids.as_ptr(), bl_ref_gens.as_ptr(), bl_ref_kinds.as_ptr(), bl_ref_flags.as_ptr(), bl_ref_w.as_ptr(), 1,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_set_shader_ubo(b_unbundled, 0, 0, ubo_bo.token_id, ubo_bo.token_generation, ubo_bo.token_kind, ubo_bo.token_flags, 0, 256), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_shader_ubo(b_unbundled, 4, 1, ubo_bo.token_id, ubo_bo.token_generation, ubo_bo.token_kind, ubo_bo.token_flags, 256, 256), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_graphics_constants(b_unbundled, 0, 0, vs_consts.as_ptr(), vs_consts.len() as u32), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_graphics_constants(b_unbundled, 4, 2, fs_consts.as_ptr(), fs_consts.len() as u32), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_vertex_buffers_ex(b_unbundled, &vb_desc, vb_sizes.as_ptr(), 1, &vattr, 1), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_draw_indexed_primitives_ex(
+                b_unbundled, 0, idx_bo.token_id, idx_bo.token_generation, idx_bo.token_kind, idx_bo.token_flags,
+                0, 0, 6, 1, 0, 0, 0, 0,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_end_render_pass(b_unbundled), NM_V2_OK);
+
+        // 3. Build batch B via single `nm_v2_batch_commit_draw_bundle` FFI call!
+        let mut b_bundled: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b_bundled), NM_V2_OK);
+        assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(b_bundled, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
+        let bundle = NmV2DrawBundle {
+            flags: NM_V2_DRAW_BUNDLE_BIND_PIPELINE
+                | NM_V2_DRAW_BUNDLE_VIEWPORTS
+                | NM_V2_DRAW_BUNDLE_BLEND_COLOR
+                | NM_V2_DRAW_BUNDLE_DEPTH_BIAS
+                | NM_V2_DRAW_BUNDLE_DEPTH_STENCIL
+                | NM_V2_DRAW_BUNDLE_BINDLESS_0
+                | NM_V2_DRAW_BUNDLE_VS_UBO
+                | NM_V2_DRAW_BUNDLE_FS_UBO
+                | NM_V2_DRAW_BUNDLE_VS_CONSTS
+                | NM_V2_DRAW_BUNDLE_FS_CONSTS
+                | NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS
+                | NM_V2_DRAW_BUNDLE_DRAW_INDEXED,
+            fill_mode: 0,
+            pipe_desc: &pso,
+            mrt_ext: core::ptr::null(),
+            linkage_ext: core::ptr::null(),
+            ext2: core::ptr::null(),
+            vs_pvt_id: 0, vs_pvt_gen: 0, vs_pvt_kind: 0, vs_pvt_flags: 0,
+            fs_pvt_id: 0, fs_pvt_gen: 0, fs_pvt_kind: 0, fs_pvt_flags: 0,
+            sds_va,
+            sds_dwords: sds_written,
+            _pad_sds: 0,
+            sds_bo_id: sds_bo.token_id,
+            sds_bo_gen: sds_bo.token_generation,
+            sds_bo_kind: sds_bo.token_kind,
+            sds_bo_flags: sds_bo.token_flags,
+            fs_prefetch: core::ptr::null(),
+            viewports: &vp,
+            viewport_count: 1,
+            depth_clip_clamp: 1,
+            depth_bias: 1.0,
+            depth_slope_scale: 2.0,
+            depth_bias_clamp: 0.5,
+            depth_bias_flags: 0,
+            blend_color: [0.25, 0.5, 0.75, 1.0],
+            depth_test_enable: 1,
+            depth_write_enable: 1,
+            depth_compare_func: 1,
+            stencil_enable: 0,
+            stencil_front_word: 0,
+            stencil_back_word: 0,
+            stencil_front_read_mask: 0xFF,
+            stencil_back_read_mask: 0xFF,
+            stencil_front_write_mask: 0xFF,
+            stencil_back_write_mask: 0xFF,
+            stencil_front_ref: 0,
+            stencil_back_ref: 0,
+            _pad_ds: [0, 0],
+            bindless: [
+                NmV2BindlessBundleSlot {
+                    slot: 0,
+                    ref_count: 1,
+                    pool_id: pool_bo.token_id,
+                    pool_gen: pool_bo.token_generation,
+                    pool_kind: pool_bo.token_kind,
+                    pool_flags: pool_bo.token_flags,
+                    pool_offset: 0,
+                    pool_slice_bytes: 4096,
+                    ref_ids: bl_ref_ids.as_ptr(),
+                    ref_gens: bl_ref_gens.as_ptr(),
+                    ref_kinds: bl_ref_kinds.as_ptr(),
+                    ref_flags: bl_ref_flags.as_ptr(),
+                    ref_is_write: bl_ref_w.as_ptr(),
+                },
+                NmV2BindlessBundleSlot {
+                    slot: 0, ref_count: 0, pool_id: 0, pool_gen: 0, pool_kind: 0, pool_flags: 0,
+                    pool_offset: 0, pool_slice_bytes: 0,
+                    ref_ids: core::ptr::null(), ref_gens: core::ptr::null(),
+                    ref_kinds: core::ptr::null(), ref_flags: core::ptr::null(), ref_is_write: core::ptr::null(),
+                },
+            ],
+            vs_ubo_idx: 0,
+            fs_ubo_idx: 1,
+            vs_ubo_id: ubo_bo.token_id, vs_ubo_gen: ubo_bo.token_generation, vs_ubo_kind: ubo_bo.token_kind, vs_ubo_flags: ubo_bo.token_flags,
+            vs_ubo_offset: 0, vs_ubo_size: 256,
+            fs_ubo_id: ubo_bo.token_id, fs_ubo_gen: ubo_bo.token_generation, fs_ubo_kind: ubo_bo.token_kind, fs_ubo_flags: ubo_bo.token_flags,
+            fs_ubo_offset: 256, fs_ubo_size: 256,
+            vs_consts_dst_off_vec4s: 0,
+            vs_consts_byte_len: vs_consts.len() as u32,
+            vs_consts_data: vs_consts.as_ptr(),
+            fs_consts_dst_off_vec4s: 2,
+            fs_consts_byte_len: fs_consts.len() as u32,
+            fs_consts_data: fs_consts.as_ptr(),
+            vertex_bindings: &vb_desc,
+            vertex_binding_sizes: vb_sizes.as_ptr(),
+            vertex_attrs: &vattr,
+            vertex_binding_count: 1,
+            vertex_attr_count: 1,
+            draw_prim_type: 0,
+            draw_vertex_start: 0,
+            draw_count: 6,
+            draw_instance_count: 1,
+            draw_base_instance: 0,
+            draw_vertex_offset: 0,
+            draw_index_type: 0,
+            draw_idx_id: idx_bo.token_id, draw_idx_gen: idx_bo.token_generation, draw_idx_kind: idx_bo.token_kind, draw_idx_flags: idx_bo.token_flags,
+            draw_idx_offset: 0,
+            draw_prim_restart_flags: 0,
+            draw_prim_restart_index: 0,
+        };
+        assert_eq!(nm_v2_batch_commit_draw_bundle(b_bundled, &bundle), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(b_bundled), NM_V2_OK);
+
+        // 4. Freeze both plans & verify EXACT byte-identical CommandBatch (ignoring batch_id)!
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            let as_gen = g.backend.address_space_generation();
+            let mut p_a = unsafe { &*b_unbundled }.plan.lock().unwrap();
+            let mut p_b = unsafe { &*b_bundled }.plan.lock().unwrap();
+            let plan_a = core::mem::replace(&mut *p_a, CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0));
+            let plan_b = core::mem::replace(&mut *p_b, CommandPlan::new(2, BackendKind::XnuAdreno, 0, 0));
+            let mut cache_a = CacheOwnershipTracker::default();
+            let mut cache_b = CacheOwnershipTracker::default();
+            let frozen_a = plan_a.freeze_to_batch_inprocess(&g.registry, &mut cache_a, as_gen).unwrap();
+            let frozen_b = plan_b.freeze_to_batch_inprocess(&g.registry, &mut cache_b, as_gen).unwrap();
+            assert_eq!(frozen_a.batch_bytes.len(), frozen_b.batch_bytes.len());
+            assert_eq!(&frozen_a.batch_bytes[..40], &frozen_b.batch_bytes[..40]);
+            assert_eq!(
+                &frozen_a.batch_bytes[48..],
+                &frozen_b.batch_bytes[48..],
+                "nm_v2_batch_commit_draw_bundle MUST produce byte-identical CommandBatch!"
+            );
+        }
+
+        // 5b. #912 P1-5: Verify transactional rollback on mid-bundle error leaves ops & leases untouched!
+        let mut b_tx: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b_tx), NM_V2_OK);
+        assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(b_tx, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
+        let mut bad_bundle = bundle;
+        // Valid pipeline + bindless + UBOs, followed by invalid misaligned bindless slot in `bindless[1]`!
+        bad_bundle.flags |= NM_V2_DRAW_BUNDLE_BINDLESS_1;
+        bad_bundle.bindless[1] = NmV2BindlessBundleSlot {
+            slot: 1,
+            ref_count: 0,
+            pool_id: pool_bo.token_id,
+            pool_gen: pool_bo.token_generation,
+            pool_kind: pool_bo.token_kind,
+            pool_flags: pool_bo.token_flags,
+            pool_offset: 64, // misaligned (< 4096 aligned) -> fails mid-bundle!
+            pool_slice_bytes: 4096,
+            ref_ids: core::ptr::null(),
+            ref_gens: core::ptr::null(),
+            ref_kinds: core::ptr::null(),
+            ref_flags: core::ptr::null(),
+            ref_is_write: core::ptr::null(),
+        };
+        assert_eq!(nm_v2_batch_commit_draw_bundle(b_tx, &bad_bundle), NM_V2_ERR_PLAN);
+        // Batch MUST only contain BeginPass (zero partial BindPipeline/Viewport/Bindless0 ops or leases)!
+        assert_eq!(nm_v2_batch_end_render_pass(b_tx), NM_V2_OK);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            let mut p_tx = unsafe { &*b_tx }.plan.lock().unwrap();
+            let plan_tx = core::mem::replace(&mut *p_tx, CommandPlan::new(99, BackendKind::XnuAdreno, 0, 0));
+            let mut c_tx = CacheOwnershipTracker::default();
+            let f_tx = plan_tx.freeze_to_batch_inprocess(&g.registry, &mut c_tx, g.backend.address_space_generation()).unwrap();
+            assert_eq!(f_tx.leases.len(), 1, "rollback MUST drop vs/fs/sds/pool/ubo leases added before mid-bundle error");
+        }
+        nm_v2_batch_destroy(b_tx);
+
+        // 5. Commit a bundled batch and verify 0-trap `nm_v2_resource_try_retire_for_reuse` + `reset_ubwc_flags`!
+        let mut b_commit: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b_commit), NM_V2_OK);
+        assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(b_commit, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_commit_draw_bundle(b_commit, &bundle), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(b_commit), NM_V2_OK);
+        let mut fence = 0u64;
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().auto_retire_status_page = false;
+        }
+        assert_eq!(nm_v2_batch_commit(dev, b_commit, &mut fence), NM_V2_OK);
+        nm_v2_batch_destroy(b_commit);
+        let mut reusable = 99u32;
+        assert_eq!(nm_v2_resource_try_retire_for_reuse(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags, &mut reusable), NM_V2_OK);
+        assert_eq!(reusable, 0, "in-flight RT must NOT be reusable while GPU lease is active");
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().publish_mock_status_page(
+                backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
+                fence as u32,
+                fence as u32,
+                [fence as u32, 0],
+                0,
+                0,
+            );
+        }
+        assert_eq!(nm_v2_resource_try_retire_for_reuse(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags, &mut reusable), NM_V2_OK);
+        assert_eq!(reusable, 1, "retired RT MUST become reusable in 0 kernel traps via status page");
+        assert_eq!(
+            nm_v2_resource_reset_ubwc_flags(
+                dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags,
+                256, 256, PixelFormat::Bgra8Unorm as u16, 1, 256 * 4,
+            ),
+            NM_V2_OK
+        );
+
+        nm_v2_batch_destroy(b_unbundled);
+        nm_v2_batch_destroy(b_bundled);
+        for r in [idx_bo, ubo_bo, vb_bo, pool_bo, sds_bo, fs, vs, rt] {
+            assert_eq!(nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags), NM_V2_OK);
+        }
         nm_v2_device_destroy(dev);
     }
 

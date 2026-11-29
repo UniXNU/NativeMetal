@@ -209,14 +209,45 @@ impl BindlessDescriptorPool {
 #[derive(Debug, Default, Clone)]
 pub struct ResourceLeaseSet {
     leases: BTreeMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
+    tx_active: bool,
+    tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
 }
 
 impl ResourceLeaseSet {
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
+        let key = (token.id, token.generation);
+        if self.tx_active {
+            let prev = self.leases.get(&key).copied();
+            self.tx_undo.push((key, prev));
+        }
         self.leases
-            .entry((token.id, token.generation))
+            .entry(key)
             .and_modify(|(_, mask)| *mask |= access_mask)
             .or_insert((token, access_mask));
+    }
+
+    pub fn begin_tx(&mut self) {
+        self.tx_undo.clear();
+        self.tx_active = true;
+    }
+
+    pub fn commit_tx(&mut self) {
+        self.tx_active = false;
+        self.tx_undo.clear();
+    }
+
+    pub fn rollback_tx(&mut self) {
+        self.tx_active = false;
+        for (key, prev) in self.tx_undo.drain(..).rev() {
+            match prev {
+                Some(v) => {
+                    self.leases.insert(key, v);
+                }
+                None => {
+                    self.leases.remove(&key);
+                }
+            }
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (NmResourceToken, u32)> + '_ {

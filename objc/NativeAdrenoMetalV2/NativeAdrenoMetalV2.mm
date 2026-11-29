@@ -960,14 +960,17 @@ static constexpr size_t kNMV2MaxVmSubranges = 16u;
 
 static inline BOOL nm_v2_query_vm_range_identity(uint64_t startVa,
                                                  uint64_t byteLen,
-                                                 std::vector<NMV2VmSubrange> *outSubranges) {
+                                                 std::vector<NMV2VmSubrange> *outSubranges,
+                                                 BOOL *outImmutableRo = nullptr) {
     if (outSubranges) outSubranges->clear();
+    if (outImmutableRo) *outImmutableRo = NO;
     if (startVa == 0ULL || byteLen == 0ULL || byteLen > UINT64_MAX - startVa || !outSubranges) {
         return NO;
     }
     const uint64_t endVa = startVa + byteLen;
     uint64_t cursor = startVa;
     uint32_t totalSteps = 0u;
+    BOOL allImmutableRo = YES;
     while (cursor < endVa) {
         if (++totalSteps > 64u) {
             outSubranges->clear();
@@ -998,6 +1001,9 @@ static inline BOOL nm_v2_query_vm_range_identity(uint64_t startVa,
             outSubranges->clear();
             return NO;
         }
+        if ((info.protection & VM_PROT_WRITE) != 0 || (info.max_protection & VM_PROT_WRITE) != 0) {
+            allImmutableRo = NO;
+        }
         const uint64_t rel = cursor - (uint64_t)addr;
         if (rel >= (uint64_t)size) {
             outSubranges->clear();
@@ -1027,6 +1033,9 @@ static inline BOOL nm_v2_query_vm_range_identity(uint64_t startVa,
         }
         outSubranges->push_back(NMV2VmSubrange{cursor, take, objId, objOff});
         cursor += take;
+    }
+    if (outImmutableRo) {
+        *outImmutableRo = (!outSubranges->empty() && allImmutableRo);
     }
     return !outSubranges->empty();
 }
@@ -1210,6 +1219,74 @@ static constexpr uint64_t kNMV2ShaderSlabMaxAllocBytes = 64ULL * 1024ULL;
     }
 }
 @end
+
+// nm04a Pillar 2: 64 KiB append-only BO slab for pre-compiled A740 `CP_SET_DRAW_STATE` group 0
+// immutable PSO state segments (16B aligned, FNV-1a + byte-equal deduplicated).
+static constexpr uint64_t kNMV2SdsSlabBytes = 64ULL * 1024ULL;
+static constexpr uint64_t kNMV2SdsAlign = 16ULL;
+static constexpr size_t kNMV2SdsMaxDedupEntries = 2048u;
+
+@interface NMV2StateSegmentSlab : NSObject {
+@public
+    NMV2BackendBox *_backendBox;
+    NmV2ResourceInfo _res;
+    uint64_t _epoch;
+    uint64_t _cursor;
+}
+@end
+
+@implementation NMV2StateSegmentSlab
+- (void)dealloc {
+    if (_res.token_id != 0) {
+        NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
+        if (dev) {
+            nm_v2_resource_destroy(dev, _res.token_id, _res.token_generation,
+                                   _res.token_kind, _res.token_flags);
+        }
+        _res.token_id = 0;
+    }
+}
+@end
+
+struct NMV2SdsCacheEntry {
+    NMV2StateSegmentSlab *slab;
+    uint64_t offset;
+    uint64_t gpuVa;
+    uint32_t dwords;
+};
+
+// nm04a Pillar 3: Bounded 64 KiB..2 MiB owned BO reuse pool (cap 16 MiB / 24 idle BOs) with
+// dual-gate 0-trap status-page retirement, zero-init on buffer reuse, and UBWC4 0xFF flag reset.
+static constexpr uint64_t kNMV2OwnedPoolMinBytes = 64ULL * 1024ULL;
+static constexpr uint64_t kNMV2OwnedPoolBufBucketAlign = 64ULL * 1024ULL;
+static constexpr uint64_t kNMV2OwnedPoolMaxSingleBytes = 2ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kNMV2OwnedPoolMaxTotalBytes = 16ULL * 1024ULL * 1024ULL;
+static constexpr size_t kNMV2OwnedPoolMaxCount = 24u;
+static constexpr size_t kNMV2OwnedPoolMaxPending = 16u;
+
+struct NMV2PooledOwnedBo {
+    NmV2ResourceInfo res;
+    uint64_t allocBytes;
+    uint64_t epoch;
+    uint16_t kind;
+    uint16_t layout;
+    uint16_t pixelFormat;
+    uint32_t width;
+    uint32_t height;
+    uint32_t strideBytes;
+    uint32_t sampleCount;
+};
+
+static inline uint64_t nm_v2_fnv1a_u32(const uint32_t *words, uint32_t count) {
+    uint64_t h = 14695981039346656037ULL;
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(words);
+    const size_t n = (size_t)count * sizeof(uint32_t);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 struct NMV2PhysRange {
     uint32_t iosurfaceId;     // IOSurfaceGetID(surf), or 0 for anonymous / bytesNoCopy host buffer
@@ -1470,8 +1547,19 @@ struct NMV2CmdPhysAccess {
     std::vector<NMV2PendingSmallSlice> _pendingSmallBufSlices;
     std::atomic<bool> _hasPendingSmallSlices;
     NMV2ShaderBinarySlab *_curShaderSlab;
+    NMV2StateSegmentSlab *_curSdsSlab; // nm04a Pillar 2: protected by _smallBufLock
+    std::unordered_multimap<uint64_t, NMV2SdsCacheEntry> _sdsDedup;
     uint64_t _smallBufEpoch;
+    std::atomic<uint64_t> _smallBufEpochAtomic; // #912 P1-4: lock-free PSO SDS fault-epoch check
     BOOL _smallBufClosing;
+    // nm04a Pillar 3: Bounded 64K..2M owned BO pool (16 MiB / 24 BO cap, protected by _ownedBoPoolLock).
+    NMV2Lock _ownedBoPoolLock;
+    std::deque<NMV2PooledOwnedBo> _idleOwnedBos;
+    std::vector<NMV2PooledOwnedBo> _pendingOwnedBos;
+    uint64_t _idleOwnedBoBytes;
+    uint64_t _ownedBoPoolEpoch;
+    BOOL _ownedBoPoolClosing;
+    std::atomic<bool> _hasPendingOwnedBos;
     std::atomic<uint64_t> _diagNoCopyRootHits;
     std::atomic<uint64_t> _diagNoCopyRootMisses;
     std::atomic<uint64_t> _diagSmallBufSlabAllocs;
@@ -1479,6 +1567,10 @@ struct NMV2CmdPhysAccess {
     std::atomic<uint64_t> _diagSmallBufDeferredFrees;
     std::atomic<uint64_t> _diagShaderSlabAllocs;
     std::atomic<uint64_t> _diagShaderSliceAllocs;
+    std::atomic<uint64_t> _diagSdsCompiled;
+    std::atomic<uint64_t> _diagSdsDedupHits;
+    std::atomic<uint64_t> _diagOwnedPoolHits;
+    std::atomic<uint64_t> _diagOwnedPoolMisses;
     NSMutableArray<NMV2IoSurfaceRoot *> *_idleIoSurfaceLru;
     NSMutableArray<NMV2IoSurfaceRoot *> *_pendingDestroyIoSurfaceRoots;
     uint64_t _idleAndEvictingIoSurfaceBytes;
@@ -1566,6 +1658,24 @@ struct NMV2CmdPhysAccess {
                         outSlab:(NMV2ShaderBinarySlab *__autoreleasing *)outSlab
                         outInfo:(NmV2ResourceInfo *)outInfo
                           outRc:(int32_t *)outRc;
+- (BOOL)_uploadPsoDrawStateWords:(const uint32_t *)words
+                           count:(uint32_t)dwords
+                         outSlab:(NMV2StateSegmentSlab *__autoreleasing *)outSlab
+                           outVa:(uint64_t *)outVa;
+- (void)_reapPendingOwnedBos;
+- (BOOL)_popOwnedBoForKind:(uint16_t)kind
+                allocBytes:(uint64_t)allocBytes
+                    layout:(uint16_t)layout
+               pixelFormat:(uint16_t)pixelFormat
+                     width:(uint32_t)width
+                    height:(uint32_t)height
+               strideBytes:(uint32_t)strideBytes
+               sampleCount:(uint32_t)sampleCount
+                   outInfo:(NmV2ResourceInfo *)outInfo
+                  outEpoch:(uint64_t *)outEpoch;
+- (uint64_t)_currentOwnedBoPoolEpoch;
+- (BOOL)_tryRecycleOwnedBo:(const NMV2PooledOwnedBo &)entry;
+- (void)_purgeOwnedBoPoolForFault:(BOOL)faulted;
 - (NMV2IoSurfaceRoot *)_acquireIoSurfaceRootForDevice:(id<MTLDevice>)device
                                             iosurface:(IOSurfaceRef)iosurface
                                       pageAlignedBase:(uint64_t)pageAlignedBase
@@ -1692,8 +1802,14 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
     _idleSmallBufSlabs = [[NSMutableArray alloc] init];
     _hasPendingSmallSlices.store(false, std::memory_order_relaxed);
     _curShaderSlab = nil;
+    _curSdsSlab = nil;
     _smallBufEpoch = 1ULL;
+    _smallBufEpochAtomic.store(1ULL, std::memory_order_relaxed);
     _smallBufClosing = NO;
+    _idleOwnedBoBytes = 0ULL;
+    _ownedBoPoolEpoch = 1ULL;
+    _ownedBoPoolClosing = NO;
+    _hasPendingOwnedBos.store(false, std::memory_order_relaxed);
     _diagNoCopyRootHits.store(0ULL, std::memory_order_relaxed);
     _diagNoCopyRootMisses.store(0ULL, std::memory_order_relaxed);
     _diagSmallBufSlabAllocs.store(0ULL, std::memory_order_relaxed);
@@ -1701,6 +1817,10 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
     _diagSmallBufDeferredFrees.store(0ULL, std::memory_order_relaxed);
     _diagShaderSlabAllocs.store(0ULL, std::memory_order_relaxed);
     _diagShaderSliceAllocs.store(0ULL, std::memory_order_relaxed);
+    _diagSdsCompiled.store(0ULL, std::memory_order_relaxed);
+    _diagSdsDedupHits.store(0ULL, std::memory_order_relaxed);
+    _diagOwnedPoolHits.store(0ULL, std::memory_order_relaxed);
+    _diagOwnedPoolMisses.store(0ULL, std::memory_order_relaxed);
     _idleIoSurfaceLru = [[NSMutableArray alloc] init];
     _pendingDestroyIoSurfaceRoots = [[NSMutableArray alloc] init];
     _idleAndEvictingIoSurfaceBytes = 0ULL;
@@ -1755,6 +1875,7 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
                     [strongSelf _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO];
                     [strongSelf _purgeTransientBoPool];
                     [strongSelf _purgeSmallBufferSlabsForFault:NO];
+                    [strongSelf _purgeOwnedBoPoolForFault:NO];
                     if (strongSelf->_dev) {
                         nm_v2_device_purge_pools(strongSelf->_dev);
                     }
@@ -2251,7 +2372,9 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
     }
     const uint64_t reqEnd = pageBase + pinBytes;
     std::vector<NMV2VmSubrange> reqSubranges;
-    BOOL reqVerified = nm_v2_query_vm_range_identity(pageBase, pinBytes, &reqSubranges);
+    BOOL reqImmutableRo = NO;
+    BOOL reqVerified = nm_v2_query_vm_range_identity(pageBase, pinBytes, &reqSubranges, &reqImmutableRo);
+    BOOL effectiveWantRo = wantRo || (reqVerified && reqImmutableRo);
     NMV2NoCopyImportRoot *pending = nil;
 
     [_ioSurfaceRootCond lock];
@@ -2261,13 +2384,19 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
             if (outRc) *outRc = NM_V2_ERR_FAULT;
             return nil;
         }
+        BOOL overlapsLiveRwRoot = NO;
         if (reqVerified) {
             BOOL waitedImporting = NO;
             for (NMV2NoCopyImportRoot *r in _liveNoCopyRoots) {
                 if (!r || !r->_vmVerified || r->_retiringForDealloc) continue;
                 const uint64_t rEnd = r->_pageBase + r->_pinBytes;
+                if (r->_pageBase < reqEnd && pageBase < rEnd && r->_gpuAccessMask == 3u) {
+                    overlapsLiveRwRoot = YES;
+                }
                 if (r->_pageBase > pageBase || reqEnd > rEnd) continue;
-                if (!wantRo && r->_gpuAccessMask != 3u) continue;
+                // nm04a Pillar 3: RW request MUST NEVER reuse an RO root; RO request MAY reuse
+                // an existing enclosing RW root to keep kernel SMMU `aliasClass` consistent.
+                if (!effectiveWantRo && r->_gpuAccessMask != 3u) continue;
                 if (!nm_v2_vm_subranges_covered_by(reqSubranges, r->_vmSubranges)) continue;
                 if (r->_state == NMV2NoCopyRootStateActive) {
                     r->_refCount.fetch_add(1u, std::memory_order_relaxed);
@@ -2282,21 +2411,27 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
             }
             if (waitedImporting) {
                 [_ioSurfaceRootCond wait];
-                // nm03 P1-1: Re-query VM identity outside lock after sleeping so a concurrent
-                // munmap/mmap remap can never reuse an unrelated root.
+                // nm03 P1-1: Re-query VM identity & immutable-RO protection outside lock after sleeping
+                // so a concurrent munmap/mmap remap can never reuse an unrelated root.
                 [_ioSurfaceRootCond unlock];
                 reqSubranges.clear();
-                reqVerified = nm_v2_query_vm_range_identity(pageBase, pinBytes, &reqSubranges);
+                reqImmutableRo = NO;
+                reqVerified = nm_v2_query_vm_range_identity(pageBase, pinBytes, &reqSubranges, &reqImmutableRo);
+                effectiveWantRo = wantRo || (reqVerified && reqImmutableRo);
                 [_ioSurfaceRootCond lock];
                 continue;
             }
+        }
+        // Keep RO request overlapping an existing RW root as RW to avoid kernel `aliasClass` thrash.
+        if (effectiveWantRo && overlapsLiveRwRoot) {
+            effectiveWantRo = NO;
         }
         pending = [[NMV2NoCopyImportRoot alloc] init];
         pending->_device = device;
         pending->_backendBox = _backendBox;
         pending->_pageBase = pageBase;
         pending->_pinBytes = pinBytes;
-        pending->_gpuAccessMask = wantRo ? 1u : 3u;
+        pending->_gpuAccessMask = effectiveWantRo ? 1u : 3u;
         pending->_refCount.store(1u, std::memory_order_relaxed);
         pending->_state = NMV2NoCopyRootStateImporting;
         pending->_vmVerified = reqVerified;
@@ -2324,7 +2459,7 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
     }
 
     const BOOL hadIdleBeforeNoCopy = [self _hasIdleOrPendingIoSurfaceRoots];
-    uint32_t effGpuAccess = wantRo ? 1u : 3u;
+    uint32_t effGpuAccess = effectiveWantRo ? 1u : 3u;
     NmV2ResourceInfo rootInfo{};
     int32_t allocRc = nm_v2_resource_alloc_ex(_dev, NM_RES_BUFFER, pinBytes, 4096,
                                               NM_FMT_NONE, NM_LAYOUT_LINEAR,
@@ -2334,7 +2469,7 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
         (allocRc == NM_V2_ERR_BACKEND || allocRc == NM_V2_ERR_PLAN)) {
         const BOOL purged = [self _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:YES];
         if (purged || hadIdleBeforeNoCopy) {
-            effGpuAccess = wantRo ? 1u : 3u;
+            effGpuAccess = effectiveWantRo ? 1u : 3u;
             rootInfo = NmV2ResourceInfo{};
             allocRc = nm_v2_resource_alloc_ex(_dev, NM_RES_BUFFER, pinBytes, 4096,
                                               NM_FMT_NONE, NM_LAYOUT_LINEAR,
@@ -2368,15 +2503,57 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
         return nil;
     }
 
-    // nm03 P1-1: Re-verify VM identity strictly after kernel BO_IMPORT before publishing `pending`
-    // as reusable Active in `_liveNoCopyRoots`; if remapped in-flight, keep this root private.
+    // nm03 P1-1 + #912 P1-6: Re-verify VM identity & immutable-RO protection strictly after kernel
+    // BO_IMPORT before publishing `pending` as reusable Active. If an auto-upgraded RO import's
+    // pages ceased to be immutable RO in-flight, destroy the RO BO and re-import as private RW!
     BOOL postVmMatches = NO;
+    BOOL postImmutableRo = NO;
     if (reqVerified) {
         std::vector<NMV2VmSubrange> postSubranges;
-        if (nm_v2_query_vm_range_identity(pageBase, pinBytes, &postSubranges) &&
+        if (nm_v2_query_vm_range_identity(pageBase, pinBytes, &postSubranges, &postImmutableRo) &&
             nm_v2_vm_subranges_covered_by(reqSubranges, postSubranges) &&
             nm_v2_vm_subranges_covered_by(postSubranges, reqSubranges)) {
             postVmMatches = YES;
+        }
+    }
+    if (effGpuAccess == 1u && !wantRo && !(postVmMatches && postImmutableRo)) {
+        nm_v2_resource_destroy(_dev, rootInfo.token_id, rootInfo.token_generation,
+                               rootInfo.token_kind, rootInfo.token_flags);
+        rootInfo = NmV2ResourceInfo{};
+        postVmMatches = NO;
+        int32_t rwResRc = NM_V2_OK;
+        NMV2IoSurfaceRoot *rwRes = [self _beginNoCopyHostImportRangeBase:pageBase
+                                                                   bytes:pinBytes
+                                                                   outRc:&rwResRc];
+        int32_t rwAllocRc = rwResRc;
+        if (rwRes) {
+            effGpuAccess = 3u;
+            rwAllocRc = nm_v2_resource_alloc_ex(_dev, NM_RES_BUFFER, pinBytes, 4096,
+                                                NM_FMT_NONE, NM_LAYOUT_LINEAR,
+                                                (uint32_t)pinBytes, 1, (uint32_t)pinBytes,
+                                                pageBase, 3u, &effGpuAccess, &rootInfo);
+            [self _endNoCopyHostImportReservation:rwRes
+                               failedRollbackInfo:(rwAllocRc != NM_V2_OK && rootInfo.token_id != 0) ? &rootInfo : nullptr];
+            if (rwAllocRc == NM_V2_OK) {
+                if (!rootInfo.cpu_ptr) {
+                    rootInfo.cpu_ptr = pageBasePtr;
+                } else if (rootInfo.cpu_ptr != pageBasePtr) {
+                    nm_v2_resource_destroy(_dev, rootInfo.token_id, rootInfo.token_generation,
+                                           rootInfo.token_kind, rootInfo.token_flags);
+                    rootInfo.token_id = 0;
+                    rwAllocRc = NM_V2_ERR_BACKEND;
+                }
+            }
+        }
+        if (rwAllocRc != NM_V2_OK || rootInfo.token_id == 0) {
+            if (reqVerified) {
+                [_ioSurfaceRootCond lock];
+                [_liveNoCopyRoots removeObjectIdenticalTo:pending];
+                [_ioSurfaceRootCond broadcast];
+                [_ioSurfaceRootCond unlock];
+            }
+            if (outRc) *outRc = (rwAllocRc != NM_V2_OK) ? rwAllocRc : NM_V2_ERR_BACKEND;
+            return nil;
         }
     }
 
@@ -2639,17 +2816,25 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
 - (void)_purgeSmallBufferSlabsForFault:(BOOL)faulted {
     __attribute__((objc_precise_lifetime)) NSArray<NMV2SmallBufferSlab *> *evicted = nil;
     __attribute__((objc_precise_lifetime)) NMV2ShaderBinarySlab *oldShaderSlab = nil;
+    __attribute__((objc_precise_lifetime)) NMV2StateSegmentSlab *oldSdsSlab = nil;
+    std::unordered_multimap<uint64_t, NMV2SdsCacheEntry> oldSdsDedup;
     NMV2_LOCK_RAW(_smallBufLock) {
         if (faulted) {
             _smallBufEpoch += 1ULL;
+            _smallBufEpochAtomic.store(_smallBufEpoch, std::memory_order_release);
             oldShaderSlab = _curShaderSlab;
             _curShaderSlab = nil;
+            oldSdsSlab = _curSdsSlab;
+            _curSdsSlab = nil;
+            oldSdsDedup.swap(_sdsDedup);
         }
         if (_idleSmallBufSlabs.count > 0) {
             evicted = [_idleSmallBufSlabs copy];
             [_idleSmallBufSlabs removeAllObjects];
         }
     }
+    oldSdsDedup.clear();
+    oldSdsSlab = nil;
     evicted = nil;
     oldShaderSlab = nil;
 }
@@ -2780,6 +2965,364 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
     if (outSlab) *outSlab = chosen;
     *outInfo = viewInfo;
     return YES;
+}
+
+- (BOOL)_uploadPsoDrawStateWords:(const uint32_t *)words
+                           count:(uint32_t)dwords
+                         outSlab:(NMV2StateSegmentSlab *__autoreleasing *)outSlab
+                           outVa:(uint64_t *)outVa {
+    if (outSlab) *outSlab = nil;
+    if (outVa) *outVa = 0ULL;
+    if (!_dev || !words || dwords == 0u || !outSlab || !outVa) return NO;
+    const uint64_t rawBytes = (uint64_t)dwords * sizeof(uint32_t);
+    const uint64_t alignedBytes = (rawBytes + (kNMV2SdsAlign - 1ULL)) & ~(kNMV2SdsAlign - 1ULL);
+    if (alignedBytes == 0ULL || alignedBytes > kNMV2SdsSlabBytes) return NO;
+    const uint64_t hash = nm_v2_fnv1a_u32(words, dwords);
+
+    NMV2StateSegmentSlab *chosen = nil;
+    uint64_t sliceOff = 0ULL;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        uint64_t allocEpoch = 0ULL;
+        NMV2_LOCK_RAW(_smallBufLock) {
+            if (_smallBufClosing) return NO;
+            allocEpoch = _smallBufEpoch;
+            // FNV-1a + exact byte-equal dedup across cached immutable PSO draw states!
+            auto range = _sdsDedup.equal_range(hash);
+            for (auto it = range.first; it != range.second; ++it) {
+                const NMV2SdsCacheEntry &e = it->second;
+                if (e.slab && e.slab->_epoch == _smallBufEpoch && e.dwords == dwords &&
+                    e.slab->_res.cpu_ptr && e.offset + rawBytes <= e.slab->_res.size_bytes &&
+                    memcmp((const uint8_t *)e.slab->_res.cpu_ptr + e.offset, words, (size_t)rawBytes) == 0) {
+                    _diagSdsDedupHits.fetch_add(1ULL, std::memory_order_relaxed);
+                    *outSlab = e.slab;
+                    *outVa = e.gpuVa;
+                    return YES;
+                }
+            }
+            if (_curSdsSlab && _curSdsSlab->_epoch == _smallBufEpoch &&
+                _curSdsSlab->_cursor <= kNMV2SdsSlabBytes &&
+                kNMV2SdsSlabBytes - _curSdsSlab->_cursor >= alignedBytes) {
+                chosen = _curSdsSlab;
+                sliceOff = chosen->_cursor;
+                chosen->_cursor += alignedBytes;
+                memcpy((uint8_t *)chosen->_res.cpu_ptr + sliceOff, words, (size_t)rawBytes);
+                if (alignedBytes > rawBytes) {
+                    memset((uint8_t *)chosen->_res.cpu_ptr + sliceOff + rawBytes, 0, (size_t)(alignedBytes - rawBytes));
+                }
+            }
+        }
+        if (chosen) {
+            // #912 P0-2: Mark CPU-written + Release barrier strictly BEFORE publishing into `_sdsDedup`
+            // so no concurrent thread can observe & submit a dedup hit before cache visibility finishes!
+            nm_v2_resource_mark_cpu_written(_dev, chosen->_res.token_id, chosen->_res.token_generation,
+                                            chosen->_res.token_kind, chosen->_res.token_flags);
+            std::atomic_thread_fence(std::memory_order_release);
+            const uint64_t va = chosen->_res.gpu_va + sliceOff;
+            NMV2_LOCK_RAW(_smallBufLock) {
+                if (!_smallBufClosing && allocEpoch == _smallBufEpoch &&
+                    _sdsDedup.size() < kNMV2SdsMaxDedupEntries) {
+                    _sdsDedup.emplace(hash, NMV2SdsCacheEntry{chosen, sliceOff, va, dwords});
+                }
+            }
+            _diagSdsCompiled.fetch_add(1ULL, std::memory_order_relaxed);
+            *outSlab = chosen;
+            *outVa = va;
+            return YES;
+        }
+
+        NmV2ResourceInfo slabBo{};
+        const int32_t arc = nm_v2_resource_alloc(_dev, NM_RES_BUFFER, kNMV2SdsSlabBytes, 4096,
+                                                 NM_FMT_NONE, (uint32_t)kNMV2SdsSlabBytes, 1u,
+                                                 (uint32_t)kNMV2SdsSlabBytes, 0ULL, &slabBo);
+        if (arc != NM_V2_OK || slabBo.token_id == 0 || !slabBo.cpu_ptr || (slabBo.gpu_va & 15ULL) != 0ULL) {
+            if (arc == NM_V2_OK && slabBo.token_id != 0) {
+                nm_v2_resource_destroy(_dev, slabBo.token_id, slabBo.token_generation,
+                                       slabBo.token_kind, slabBo.token_flags);
+            }
+            return NO;
+        }
+        NMV2StateSegmentSlab *fresh = [[NMV2StateSegmentSlab alloc] init];
+        fresh->_backendBox = _backendBox;
+        fresh->_res = slabBo;
+        fresh->_cursor = alignedBytes;
+        memcpy(fresh->_res.cpu_ptr, words, (size_t)rawBytes);
+        if (alignedBytes > rawBytes) {
+            memset((uint8_t *)fresh->_res.cpu_ptr + rawBytes, 0, (size_t)(alignedBytes - rawBytes));
+        }
+
+        __attribute__((objc_precise_lifetime)) NMV2StateSegmentSlab *discard = nil;
+        BOOL epochChanged = NO;
+        BOOL closing = NO;
+        NMV2_LOCK_RAW(_smallBufLock) {
+            if (_smallBufClosing) {
+                closing = YES;
+                discard = fresh;
+                fresh = nil;
+            } else if (allocEpoch != _smallBufEpoch) {
+                epochChanged = YES;
+                discard = fresh;
+                fresh = nil;
+            } else {
+                // Re-check dedup in case a concurrent thread published identical SDS while we allocated.
+                auto range = _sdsDedup.equal_range(hash);
+                for (auto it = range.first; it != range.second; ++it) {
+                    const NMV2SdsCacheEntry &e = it->second;
+                    if (e.slab && e.slab->_epoch == _smallBufEpoch && e.dwords == dwords &&
+                        e.slab->_res.cpu_ptr && e.offset + rawBytes <= e.slab->_res.size_bytes &&
+                        memcmp((const uint8_t *)e.slab->_res.cpu_ptr + e.offset, words, (size_t)rawBytes) == 0) {
+                        discard = fresh;
+                        fresh = nil;
+                        _diagSdsDedupHits.fetch_add(1ULL, std::memory_order_relaxed);
+                        *outSlab = e.slab;
+                        *outVa = e.gpuVa;
+                        break;
+                    }
+                }
+                if (!*outSlab) {
+                    if (_curSdsSlab && _curSdsSlab->_epoch == _smallBufEpoch &&
+                        kNMV2SdsSlabBytes - _curSdsSlab->_cursor >= alignedBytes) {
+                        chosen = _curSdsSlab;
+                        sliceOff = chosen->_cursor;
+                        chosen->_cursor += alignedBytes;
+                        memcpy((uint8_t *)chosen->_res.cpu_ptr + sliceOff, words, (size_t)rawBytes);
+                        if (alignedBytes > rawBytes) {
+                            memset((uint8_t *)chosen->_res.cpu_ptr + sliceOff + rawBytes, 0, (size_t)(alignedBytes - rawBytes));
+                        }
+                        discard = fresh;
+                        fresh = nil;
+                    } else {
+                        fresh->_epoch = allocEpoch;
+                        discard = _curSdsSlab;
+                        _curSdsSlab = fresh;
+                        chosen = fresh;
+                        sliceOff = 0ULL;
+                    }
+                }
+            }
+        }
+        discard = nil;
+        if (*outSlab) return YES;
+        if (closing) return NO;
+        if (chosen) {
+            // #912 P0-2: Publish to `_sdsDedup` strictly AFTER `mark_cpu_written` + Release fence!
+            nm_v2_resource_mark_cpu_written(_dev, chosen->_res.token_id, chosen->_res.token_generation,
+                                            chosen->_res.token_kind, chosen->_res.token_flags);
+            std::atomic_thread_fence(std::memory_order_release);
+            const uint64_t va = chosen->_res.gpu_va + sliceOff;
+            NMV2_LOCK_RAW(_smallBufLock) {
+                if (!_smallBufClosing && allocEpoch == _smallBufEpoch &&
+                    _sdsDedup.size() < kNMV2SdsMaxDedupEntries) {
+                    _sdsDedup.emplace(hash, NMV2SdsCacheEntry{chosen, sliceOff, va, dwords});
+                }
+            }
+            _diagSdsCompiled.fetch_add(1ULL, std::memory_order_relaxed);
+            *outSlab = chosen;
+            *outVa = va;
+            return YES;
+        }
+        if (!epochChanged) break;
+    }
+    return NO;
+}
+
+- (uint64_t)_currentOwnedBoPoolEpoch {
+    uint64_t ep = 0ULL;
+    NMV2_LOCK_RAW(_ownedBoPoolLock) {
+        ep = _ownedBoPoolClosing ? 0ULL : _ownedBoPoolEpoch;
+    }
+    return ep;
+}
+
+- (void)_reapPendingOwnedBos {
+    if (!_dev) return;
+    std::vector<NMV2PooledOwnedBo> batch;
+    NMV2_LOCK_RAW(_ownedBoPoolLock) {
+        if (_pendingOwnedBos.empty()) {
+            _hasPendingOwnedBos.store(false, std::memory_order_release);
+            return;
+        }
+        batch.swap(_pendingOwnedBos);
+        _hasPendingOwnedBos.store(false, std::memory_order_release);
+    }
+    std::vector<NMV2PooledOwnedBo> ready;
+    std::vector<NMV2PooledOwnedBo> stillBusy;
+    std::vector<NmV2ResourceInfo> toDestroy;
+    ready.reserve(batch.size());
+    for (const NMV2PooledOwnedBo &item : batch) {
+        uint32_t reusable = 0u;
+        const int32_t rc = nm_v2_resource_try_retire_for_reuse(
+            _dev, item.res.token_id, item.res.token_generation,
+            item.res.token_kind, item.res.token_flags, &reusable);
+        if (rc == NM_V2_OK && reusable != 0u) {
+            ready.push_back(item);
+        } else if (rc == NM_V2_OK) {
+            stillBusy.push_back(item);
+        } else {
+            toDestroy.push_back(item.res);
+        }
+    }
+    NMV2_LOCK_RAW(_ownedBoPoolLock) {
+        for (const NMV2PooledOwnedBo &item : ready) {
+            if (_ownedBoPoolClosing || item.epoch != _ownedBoPoolEpoch) {
+                toDestroy.push_back(item.res);
+                continue;
+            }
+            while (!_idleOwnedBos.empty() &&
+                   (_idleOwnedBos.size() >= kNMV2OwnedPoolMaxCount ||
+                    _idleOwnedBoBytes + item.allocBytes > kNMV2OwnedPoolMaxTotalBytes)) {
+                const NMV2PooledOwnedBo victim = _idleOwnedBos.front();
+                _idleOwnedBos.pop_front();
+                _idleOwnedBoBytes = (_idleOwnedBoBytes >= victim.allocBytes)
+                    ? (_idleOwnedBoBytes - victim.allocBytes) : 0ULL;
+                toDestroy.push_back(victim.res);
+            }
+            if (_idleOwnedBos.size() < kNMV2OwnedPoolMaxCount &&
+                _idleOwnedBoBytes + item.allocBytes <= kNMV2OwnedPoolMaxTotalBytes) {
+                _idleOwnedBos.push_back(item);
+                _idleOwnedBoBytes += item.allocBytes;
+            } else {
+                toDestroy.push_back(item.res);
+            }
+        }
+        for (const NMV2PooledOwnedBo &item : stillBusy) {
+            if (_ownedBoPoolClosing || item.epoch != _ownedBoPoolEpoch ||
+                _pendingOwnedBos.size() >= kNMV2OwnedPoolMaxPending) {
+                toDestroy.push_back(item.res);
+            } else {
+                _pendingOwnedBos.push_back(item);
+            }
+        }
+        if (!_pendingOwnedBos.empty()) {
+            _hasPendingOwnedBos.store(true, std::memory_order_release);
+        }
+    }
+    for (const NmV2ResourceInfo &r : toDestroy) {
+        if (r.token_id != 0) {
+            nm_v2_resource_destroy(_dev, r.token_id, r.token_generation, r.token_kind, r.token_flags);
+        }
+    }
+}
+
+- (BOOL)_popOwnedBoForKind:(uint16_t)kind
+                allocBytes:(uint64_t)allocBytes
+                    layout:(uint16_t)layout
+               pixelFormat:(uint16_t)pixelFormat
+                     width:(uint32_t)width
+                    height:(uint32_t)height
+               strideBytes:(uint32_t)strideBytes
+               sampleCount:(uint32_t)sampleCount
+                   outInfo:(NmV2ResourceInfo *)outInfo
+                  outEpoch:(uint64_t *)outEpoch {
+    if (outInfo) *outInfo = NmV2ResourceInfo{};
+    if (outEpoch) *outEpoch = 0ULL;
+    if (!_dev || !outInfo || allocBytes < kNMV2OwnedPoolMinBytes || allocBytes > kNMV2OwnedPoolMaxSingleBytes) {
+        return NO;
+    }
+    if (_hasPendingOwnedBos.load(std::memory_order_acquire)) {
+        [self _reapPendingOwnedBos];
+    }
+    BOOL found = NO;
+    NMV2_LOCK_RAW(_ownedBoPoolLock) {
+        if (_ownedBoPoolClosing) return NO;
+        for (auto it = _idleOwnedBos.rbegin(); it != _idleOwnedBos.rend(); ++it) {
+            const NMV2PooledOwnedBo &e = *it;
+            if (e.epoch != _ownedBoPoolEpoch || e.kind != kind || e.allocBytes != allocBytes ||
+                e.layout != layout) {
+                continue;
+            }
+            if (kind == NM_RES_TEXTURE_2D &&
+                (e.pixelFormat != pixelFormat || e.width != width || e.height != height ||
+                 e.strideBytes != strideBytes || e.sampleCount != sampleCount)) {
+                continue;
+            }
+            *outInfo = e.res;
+            if (outEpoch) *outEpoch = e.epoch;
+            _idleOwnedBoBytes = (_idleOwnedBoBytes >= e.allocBytes)
+                ? (_idleOwnedBoBytes - e.allocBytes) : 0ULL;
+            _idleOwnedBos.erase(std::next(it).base());
+            found = YES;
+            break;
+        }
+    }
+    if (found) {
+        _diagOwnedPoolHits.fetch_add(1ULL, std::memory_order_relaxed);
+    } else {
+        _diagOwnedPoolMisses.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+    return found;
+}
+
+- (BOOL)_tryRecycleOwnedBo:(const NMV2PooledOwnedBo &)entry {
+    if (!_dev || entry.res.token_id == 0 || entry.epoch == 0ULL ||
+        entry.allocBytes < kNMV2OwnedPoolMinBytes || entry.allocBytes > kNMV2OwnedPoolMaxSingleBytes) {
+        return NO;
+    }
+    // 0-trap status-page lease check strictly OUTSIDE `_ownedBoPoolLock`!
+    uint32_t reusable = 0u;
+    const int32_t rc = nm_v2_resource_try_retire_for_reuse(
+        _dev, entry.res.token_id, entry.res.token_generation,
+        entry.res.token_kind, entry.res.token_flags, &reusable);
+    if (rc != NM_V2_OK) return NO;
+
+    std::vector<NmV2ResourceInfo> evicted;
+    BOOL accepted = NO;
+    NMV2_LOCK_RAW(_ownedBoPoolLock) {
+        if (!_ownedBoPoolClosing && entry.epoch == _ownedBoPoolEpoch) {
+            if (reusable != 0u) {
+                while (!_idleOwnedBos.empty() &&
+                       (_idleOwnedBos.size() >= kNMV2OwnedPoolMaxCount ||
+                        _idleOwnedBoBytes + entry.allocBytes > kNMV2OwnedPoolMaxTotalBytes)) {
+                    const NMV2PooledOwnedBo victim = _idleOwnedBos.front();
+                    _idleOwnedBos.pop_front();
+                    _idleOwnedBoBytes = (_idleOwnedBoBytes >= victim.allocBytes)
+                        ? (_idleOwnedBoBytes - victim.allocBytes) : 0ULL;
+                    evicted.push_back(victim.res);
+                }
+                if (_idleOwnedBos.size() < kNMV2OwnedPoolMaxCount &&
+                    _idleOwnedBoBytes + entry.allocBytes <= kNMV2OwnedPoolMaxTotalBytes) {
+                    _idleOwnedBos.push_back(entry);
+                    _idleOwnedBoBytes += entry.allocBytes;
+                    accepted = YES;
+                }
+            } else if (_pendingOwnedBos.size() < kNMV2OwnedPoolMaxPending) {
+                _pendingOwnedBos.push_back(entry);
+                _hasPendingOwnedBos.store(true, std::memory_order_release);
+                accepted = YES;
+            }
+        }
+    }
+    for (const NmV2ResourceInfo &r : evicted) {
+        if (r.token_id != 0) {
+            nm_v2_resource_destroy(_dev, r.token_id, r.token_generation, r.token_kind, r.token_flags);
+        }
+    }
+    return accepted;
+}
+
+- (void)_purgeOwnedBoPoolForFault:(BOOL)faulted {
+    std::deque<NMV2PooledOwnedBo> idleDrop;
+    std::vector<NMV2PooledOwnedBo> pendingDrop;
+    NMV2_LOCK_RAW(_ownedBoPoolLock) {
+        if (faulted) {
+            _ownedBoPoolEpoch += 1ULL;
+        }
+        idleDrop.swap(_idleOwnedBos);
+        pendingDrop.swap(_pendingOwnedBos);
+        _idleOwnedBoBytes = 0ULL;
+        _hasPendingOwnedBos.store(false, std::memory_order_release);
+    }
+    if (_dev) {
+        for (const NMV2PooledOwnedBo &e : idleDrop) {
+            if (e.res.token_id != 0) {
+                nm_v2_resource_destroy(_dev, e.res.token_id, e.res.token_generation, e.res.token_kind, e.res.token_flags);
+            }
+        }
+        for (const NMV2PooledOwnedBo &e : pendingDrop) {
+            if (e.res.token_id != 0) {
+                nm_v2_resource_destroy(_dev, e.res.token_id, e.res.token_generation, e.res.token_kind, e.res.token_flags);
+            }
+        }
+    }
 }
 
 - (NMV2IoSurfaceRoot *)_acquireIoSurfaceRootForDevice:(id<MTLDevice>)device
@@ -4335,6 +4878,7 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
     if (nm_v2_device_trim_on_pressure(_dev, &underPressure) == NM_V2_OK && underPressure != 0u) {
         [self _purgeTransientBoPool];
         [self _purgeSmallBufferSlabsForFault:NO];
+        [self _purgeOwnedBoPoolForFault:NO];
         if (_ioSurfaceMaintQueue) {
             __weak NMV2DeviceState *weakSelf = self;
             dispatch_async(_ioSurfaceMaintQueue, ^{
@@ -4818,9 +5362,12 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
     __attribute__((objc_precise_lifetime)) NSArray<NMV2SmallBufferSlab *> *droppedActiveSlabs = nil;
     __attribute__((objc_precise_lifetime)) NSArray<NMV2SmallBufferSlab *> *droppedIdleSlabs = nil;
     __attribute__((objc_precise_lifetime)) NMV2ShaderBinarySlab *droppedShaderSlab = nil;
+    __attribute__((objc_precise_lifetime)) NMV2StateSegmentSlab *droppedSdsSlab = nil;
+    std::unordered_multimap<uint64_t, NMV2SdsCacheEntry> droppedSdsDedup;
     NMV2_LOCK_RAW(_smallBufLock) {
         _smallBufClosing = YES;
         _smallBufEpoch += 1ULL;
+        _smallBufEpochAtomic.store(_smallBufEpoch, std::memory_order_release);
         pendingSmall.swap(_pendingSmallBufSlices);
         _hasPendingSmallSlices.store(false, std::memory_order_release);
         droppedActiveSlabs = [_activeSmallBufSlabs copy];
@@ -4829,6 +5376,9 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
         [_idleSmallBufSlabs removeAllObjects];
         droppedShaderSlab = _curShaderSlab;
         _curShaderSlab = nil;
+        droppedSdsSlab = _curSdsSlab;
+        _curSdsSlab = nil;
+        droppedSdsDedup.swap(_sdsDedup);
     }
     if (_dev) {
         for (const NMV2PendingSmallSlice &item : pendingSmall) {
@@ -4840,11 +5390,19 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
         }
     }
     pendingSmall.clear();
+    droppedSdsDedup.clear();
+    droppedSdsSlab = nil;
     droppedActiveSlabs = nil;
     droppedIdleSlabs = nil;
     droppedShaderSlab = nil;
     _activeSmallBufSlabs = nil;
     _idleSmallBufSlabs = nil;
+
+    // nm04a Pillar 3: Drain bounded 64K..2M owned BO pool strictly OUTSIDE `_ownedBoPoolLock`.
+    NMV2_LOCK_RAW(_ownedBoPoolLock) {
+        _ownedBoPoolClosing = YES;
+    }
+    [self _purgeOwnedBoPoolForFault:YES];
 
     if (_ioSurfaceTimerLock) {
         NMV2_LOCK_RAW(_ioSurfaceTimerUnfairLock) {
@@ -5097,6 +5655,9 @@ static void nm_v2_register_spi_protocols(void);
     void *_noCopyPtr;
     NSUInteger _noCopyLen;
     BOOL _isHostImport;
+    BOOL _isGpuRo;               // nm04a Pillar 3: YES iff mapped RO (gpu_access_mask == 1)
+    uint64_t _ownedPoolEpoch;    // nm04a Pillar 3: non-zero when eligible for 64K..2M owned BO pool
+    uint64_t _ownedPoolBucketBytes;
     NMV2PhysRange _physRange; // #510: populated for IOSurface / bytesNoCopy host buffers
 }
 @property(copy, nullable) NSString *label;
@@ -5108,6 +5669,8 @@ static void nm_v2_register_spi_protocols(void);
     NMV2BackendBox *_backendBox;
     NmV2ResourceInfo _res;
     NmV2ResourceInfo _rootRes; // Non-zero only when _res is a sub-view of an owned root IOSurface BO
+    uint64_t _ownedPoolEpoch;    // nm04a Pillar 3: non-zero when eligible for 64K..2M owned BO pool
+    uint64_t _ownedPoolAllocBytes;
     NMV2IoSurfaceRoot *_iosurfaceRoot; // Live refcounted direct IOSurface root BO holder
     NMV2IoSurfaceShadowRoot *_iosurfaceShadowRoot; // #510: non-nil when plane 0 is 64B-pitched shadow BO
     NMV2IoSurfaceShadowRoot *_plane1ShadowRoot;    // #510: non-nil when bi-planar plane 1 is shadow BO
@@ -5143,6 +5706,7 @@ static void nm_v2_register_spi_protocols(void);
     uint16_t _nmPixelFormat;
     uint16_t _layout;
     BOOL _gpuReadOnly;
+    BOOL _isImmutableGpuRo; // #912 P0-1: inherited from immutable-RO parent buffer (blocks BOTH GPU & CPU writes)
     BOOL _aliasable;
     BOOL _iosurfaceUseCounted;
     BOOL _isBufferShadow;
@@ -5406,6 +5970,10 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     NmV2ResourceInfo _fsRes;
     NMV2ShaderBinarySlab *_vsShaderSlab; // nm03 P0-3: retains parent VS shader slab
     NMV2ShaderBinarySlab *_fsShaderSlab; // nm03 P0-3: retains parent FS shader slab
+    NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+    uint64_t _sdsVa;
+    uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
+    uint32_t _sdsDwords;
     NMV2TransientBO *_vsPvtMemBO;
     NMV2TransientBO *_fsPvtMemBO;
     NmV2RenderPipelineDesc _descTemplate;
@@ -6755,6 +7323,8 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         tex->_layerSizeBytes = (multiLayer && shadowSliceStride <= UINT32_MAX) ? (uint32_t)shadowSliceStride : 0u;
         tex->_bufferOffset = offset;
         tex->_nmPixelFormat = fmt;
+        tex->_gpuReadOnly = _isGpuRo;
+        tex->_isImmutableGpuRo = _isGpuRo;
         tex->_isBufferShadow = YES;
         tex->_bufShadowOrigBpr = bpr;
         tex->_bufShadowLastRowBytes = (NSUInteger)rowPixelsBytes;
@@ -6792,6 +7362,8 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     tex->_layerSizeBytes = (multiLayer && sliceStride <= UINT32_MAX) ? (uint32_t)sliceStride : 0u;
     tex->_bufferOffset = offset;
     tex->_nmPixelFormat = fmt;
+    tex->_gpuReadOnly = _isGpuRo;
+    tex->_isImmutableGpuRo = _isGpuRo;
     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
     return tex;
 }
@@ -6938,8 +7510,21 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
                                                     &hostDestroyStatus);
                 }
             } else {
-                nm_v2_resource_destroy(dev, hostRes.token_id, hostRes.token_generation,
-                                       hostRes.token_kind, hostRes.token_flags);
+                BOOL recycled = NO;
+                if (_ownedPoolBucketBytes > 0ULL && _ownedPoolEpoch != 0ULL && st &&
+                    !_heap && !_iosurface && !_isHostImport && _rootRes.token_id == 0) {
+                    NMV2PooledOwnedBo pooled{};
+                    pooled.res = hostRes;
+                    pooled.allocBytes = _ownedPoolBucketBytes;
+                    pooled.epoch = _ownedPoolEpoch;
+                    pooled.kind = NM_RES_BUFFER;
+                    pooled.layout = NM_LAYOUT_LINEAR;
+                    recycled = [st _tryRecycleOwnedBo:pooled];
+                }
+                if (!recycled) {
+                    nm_v2_resource_destroy(dev, hostRes.token_id, hostRes.token_generation,
+                                           hostRes.token_kind, hostRes.token_flags);
+                }
             }
         }
         if (!hostView && _rootRes.token_id != 0 && _rootRes.token_id != _res.token_id) {
@@ -7335,7 +7920,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
             withBytes:(const void *)pixelBytes
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage {
-    if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3 || (_desc && _desc.sampleCount > 1)) {
+    if (_isImmutableGpuRo || _layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3 || (_desc && _desc.sampleCount > 1)) {
         return;
     }
     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
@@ -7797,6 +8382,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     view->_nmPixelFormat = viewFmt;
     view->_layout = _layout;
     view->_gpuReadOnly = _gpuReadOnly;
+    view->_isImmutableGpuRo = _isImmutableGpuRo;
 
     uint8_t childSwiz[4]{};
     nm_v2_init_swizzle_from_channels(swizzle, childSwiz);
@@ -7927,8 +8513,31 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
                                    _plane1Res.token_kind, _plane1Res.token_flags);
         }
         if (_res.token_id != 0) {
-            nm_v2_resource_destroy(dev, _res.token_id, _res.token_generation,
-                                   _res.token_kind, _res.token_flags);
+            BOOL recycled = NO;
+            if (_ownedPoolAllocBytes > 0ULL && _ownedPoolEpoch != 0ULL &&
+                !_heap && !_iosurface && !_parentBuffer && !_parentTexture &&
+                !_iosurfaceRoot && !_iosurfaceShadowRoot && !_plane1ShadowRoot &&
+                _plane1Res.token_id == 0 && _rootRes.token_id == 0) {
+                NMV2DeviceState *poolSt = nm_v2_state(_device);
+                if (poolSt) {
+                    NMV2PooledOwnedBo pooled{};
+                    pooled.res = _res;
+                    pooled.allocBytes = _ownedPoolAllocBytes;
+                    pooled.epoch = _ownedPoolEpoch;
+                    pooled.kind = NM_RES_TEXTURE_2D;
+                    pooled.layout = _layout;
+                    pooled.pixelFormat = _nmPixelFormat;
+                    pooled.width = _desc ? (uint32_t)_desc.width : 0u;
+                    pooled.height = _desc ? (uint32_t)_desc.height : 0u;
+                    pooled.strideBytes = (uint32_t)_bytesPerRow;
+                    pooled.sampleCount = (_desc && _desc.sampleCount) ? (uint32_t)_desc.sampleCount : 1u;
+                    recycled = [poolSt _tryRecycleOwnedBo:pooled];
+                }
+            }
+            if (!recycled) {
+                nm_v2_resource_destroy(dev, _res.token_id, _res.token_generation,
+                                       _res.token_kind, _res.token_flags);
+            }
         }
         if (_rootRes.token_id != 0 && _rootRes.token_id != _res.token_id) {
             nm_v2_resource_destroy(dev, _rootRes.token_id, _rootRes.token_generation,
@@ -12469,8 +13078,10 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     toQuarantine = nil;
     droppedRetained = nil;
     if (wrc != NM_V2_OK && recycleSt) {
+        const BOOL isFaulted = (wrc == NM_V2_ERR_FAULT || !fenceRetired);
         [recycleSt _purgeTransientBoPool];
-        [recycleSt _purgeSmallBufferSlabsForFault:(wrc == NM_V2_ERR_FAULT || !fenceRetired)];
+        [recycleSt _purgeSmallBufferSlabsForFault:isFaulted];
+        [recycleSt _purgeOwnedBoPoolForFault:isFaulted];
         // Bump epoch and purge idle RO roots (never touches quarantined objects!). Disable future
         // idle admission only on an actual GPU fault or unretired fence (not a CPU event wait timeout).
         [recycleSt _purgeIdleIoSurfaceRootsForFault:(wrc == NM_V2_ERR_FAULT || !fenceRetired)
@@ -13322,7 +13933,8 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     uint32_t passSampleCount = 0;
     uint32_t resolveMask = 0u;
     NmV2RenderAttachmentDesc resolveColors[8]{};
-    NSMutableArray *passTextures = [[NSMutableArray alloc] init];
+    __unsafe_unretained id passTextures[18] = {};
+    NSUInteger passTextureCount = 0u;
 
     const BOOL explicitWidth = (desc.renderTargetWidth > 0);
     const BOOL explicitHeight = (desc.renderTargetHeight > 0);
@@ -13369,6 +13981,12 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         if (tex->_res.token_id == 0) {
             NMV2_LOCK(self) {
                 _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"color attachment texture lacks backing BO");
+            }
+            return nil;
+        }
+        if (tex->_gpuReadOnly || tex->_isImmutableGpuRo) {
+            NMV2_LOCK(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"color attachment texture is GPU read-only");
             }
             return nil;
         }
@@ -13453,6 +14071,12 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
                         return nil;
                     }
                     rtex = nil;
+                } else if (rtex->_gpuReadOnly || rtex->_isImmutableGpuRo) {
+                    if (strictResolveCheck) {
+                        NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"resolveTexture is GPU read-only"); }
+                        return nil;
+                    }
+                    rtex = nil;
                 } else if (rtex == tex || rtex->_res.token_id == tex->_res.token_id) {
                     if (strictResolveCheck) {
                         NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"resolveTexture must not alias multisample color attachment"); }
@@ -13475,7 +14099,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
             }
             if (rtex) {
                 candidateResolveTextures[i] = rtex;
-                [passTextures addObject:rtex];
+                if (passTextureCount < 18u) passTextures[passTextureCount++] = rtex;
                 if (wantsResolve) {
                     resolveColors[i].token_id = rtex->_res.token_id;
                     resolveColors[i].token_generation = rtex->_res.token_generation;
@@ -13513,7 +14137,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         rp.color_count = (uint32_t)(i + 1u);
         activeColorCount += 1u;
         colorTextures[i] = tex;
-        [passTextures addObject:tex];
+        if (passTextureCount < 18u) passTextures[passTextureCount++] = tex;
     }
 
     MTLRenderPassDepthAttachmentDescriptor *depthAtt = desc.depthAttachment;
@@ -13546,6 +14170,12 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         if (dtex->_res.token_id == 0) {
             NMV2_LOCK(self) {
                 _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"depth attachment texture lacks backing BO");
+            }
+            return nil;
+        }
+        if (dtex->_gpuReadOnly || dtex->_isImmutableGpuRo) {
+            NMV2_LOCK(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"depth attachment texture is GPU read-only");
             }
             return nil;
         }
@@ -13609,7 +14239,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         rp.depth_stencil.store_action = dStore;
         rp.depth_stencil.clear_value[0] = nm_v2_f32_bits(depthAtt.clearDepth);
         depth0Tex = dtex;
-        [passTextures addObject:dtex];
+        if (passTextureCount < 18u) passTextures[passTextureCount++] = dtex;
     }
 
     // Stage B Run #8: Support BOTH standalone MTLPixelFormatStencil8 (253) (RenderBox / WidgetKit /
@@ -13643,6 +14273,12 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         if (stex->_res.token_id == 0) {
             NMV2_LOCK(self) {
                 _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"stencil attachment texture lacks backing BO");
+            }
+            return nil;
+        }
+        if (stex->_gpuReadOnly || stex->_isImmutableGpuRo) {
+            NMV2_LOCK(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"stencil attachment texture is GPU read-only");
             }
             return nil;
         }
@@ -13758,7 +14394,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
             rp.depth_stencil.clear_value[0] = nm_v2_f32_bits(1.0);
             stencil0Tex = stex;
             stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
-            [passTextures addObject:stex];
+            if (passTextureCount < 18u) passTextures[passTextureCount++] = stex;
         }
         rp.stencil_clear_value = (uint32_t)(stencilAtt.clearStencil & 0xFFu);
         rp.stencil_flags = NM_V2_STENCIL_FLAG_HAS_ACTIONS |
@@ -13841,7 +14477,9 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         return nil;
     }
 
-    [_retainedObjects addObjectsFromArray:passTextures];
+    for (NSUInteger pi = 0; pi < passTextureCount; ++pi) {
+        nm_v2_cb_retain_fast(self, passTextures[pi]);
+    }
     _hasGpuCommands = YES;
     _inRenderPass = YES;
 
@@ -14028,6 +14666,12 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t)pattern4 {
     if (![buffer isKindOfClass:[NMV2Buffer class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     NMV2Buffer *b = (NMV2Buffer *)buffer;
+    if (b->_isGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: cannot write GPU read-only buffer");
+        }
+        return;
+    }
     if (range.length == 0 || range.location > b->_length ||
         range.length > b->_length - range.location) {
         return;
@@ -14129,6 +14773,12 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     if (![buffer isKindOfClass:[NMV2Buffer class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     NMV2Buffer *b = (NMV2Buffer *)buffer;
+    if (b->_isGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:value: cannot write GPU read-only buffer");
+        }
+        return;
+    }
     if (range.length == 0 || range.location > b->_length ||
         range.length > b->_length - range.location) {
         return;
@@ -14219,6 +14869,12 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     }
     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
+    if (d->_isGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toBuffer: cannot write GPU read-only destination buffer");
+        }
+        return;
+    }
     if (sourceOffset > s->_length || size > s->_length - sourceOffset ||
         destinationOffset > d->_length || size > d->_length - destinationOffset) {
         return;
@@ -14361,6 +15017,13 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     NMV2Texture *s = (NMV2Texture *)sourceTexture;
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+    if (d->_isImmutableGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                            @"copyFromTexture:toTexture: cannot write immutable read-only destination texture");
+        }
+        return;
+    }
     if (s->_plane1Res.token_id != 0 || d->_plane1Res.token_id != 0) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -14841,6 +15504,13 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+    if (d->_isImmutableGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                            @"copyFromBuffer:toTexture: cannot write immutable read-only destination texture");
+        }
+        return;
+    }
     if ((d->_desc && d->_desc.sampleCount > 1) || nm_v2_is_depth_stencil_format(d->_nmPixelFormat)) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -15242,6 +15912,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     }
     NMV2Texture *s = (NMV2Texture *)sourceTexture;
     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
+    if (d->_isGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
+        }
+        return;
+    }
     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
     if ((s->_desc && s->_desc.sampleCount > 1) || nm_v2_is_depth_stencil_format(s->_nmPixelFormat)) {
         NMV2_LOCK(_cmdBuf) {
@@ -15605,6 +16281,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
     if (![texture isKindOfClass:[NMV2Texture class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     NMV2Texture *tex = (NMV2Texture *)texture;
+    if (tex->_gpuReadOnly || tex->_isImmutableGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                            @"generateMipmapsForTexture: cannot write GPU read-only texture");
+        }
+        return;
+    }
     const NSUInteger mips = tex->_desc ? (tex->_desc.mipmapLevelCount ? tex->_desc.mipmapLevelCount : 1) : 1;
     if (mips <= 1) return;
     const BOOL isDepth = nm_v2_is_depth_stencil_format(tex->_nmPixelFormat);
@@ -15982,10 +16665,28 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if ([resource isKindOfClass:[NMV2Buffer class]]) {
         NMV2Buffer *b = (NMV2Buffer *)resource;
         if (b->_res.token_id == 0) return;
+        if (b->_isGpuRo && isWriteBool) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error) {
+                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                                    @"compute useResource: cannot declare write usage on GPU read-only buffer");
+                }
+            }
+            return;
+        }
         nm_v2_append_buffer_subrange_access(resAcc, b, 0ULL, (uint64_t)b->_length, isWriteBool);
     } else if ([resource isKindOfClass:[NMV2Texture class]]) {
         NMV2Texture *t = (NMV2Texture *)resource;
         if (t->_res.token_id == 0) return;
+        if ((t->_gpuReadOnly || t->_isImmutableGpuRo) && isWriteBool) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error) {
+                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                                    @"compute useResource: cannot declare write usage on GPU read-only texture");
+                }
+            }
+            return;
+        }
         nm_v2_append_texture_accesses(resAcc, t, isWriteBool);
     } else {
         return;
@@ -16254,6 +16955,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             isUbo ? 0u
                   : ((!_pipeline->_hasBindingReflection || (_pipeline->_rwBufSlotMask & (1u << slot))) ? 1u : 0u);
         if (b && b->_res.token_id != 0) {
+            if (b->_isGpuRo && isWrite != 0u) {
+                NMV2_LOCK(_cmdBuf) {
+                    _cmdBuf->_error = nm_make_error(
+                        NM_V2_ERR_INVALID_ARG,
+                        [NSString stringWithFormat:@"compute shader attempts GPU write to read-only buffer at slot %u", slot]);
+                }
+                return;
+            }
+            const uint8_t effWrite = isWrite;
             const uint64_t va = b->_res.gpu_va + _boundOffsets[slot];
             const uint64_t sz = _boundSizes[slot] ? _boundSizes[slot] : (b->_length - _boundOffsets[slot]);
             NmV2ResourceInfo boundRes = b->_res;
@@ -16273,13 +16983,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     return;
                 }
             }
-            pushRef(boundRes, isWrite);
+            pushRef(boundRes, effWrite);
             ids[boundCount] = boundRes.token_id;
             gens[boundCount] = boundRes.token_generation;
             kinds[boundCount] = boundRes.token_kind;
             offsets[boundCount] = boundOff;
             slots[boundCount] = slot;
-            boundIsWrite[boundCount] = isWrite;
+            boundIsWrite[boundCount] = effWrite;
             boundCount += 1;
         } else if (tb && tb->_res.token_id != 0) {
             uint64_t tbOff = _boundOffsets[slot];
@@ -16390,6 +17100,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                    ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0))
                 : ((t < 64u) ? ((_pipeline->_rwTexSlotMaskLo & (1ULL << t)) != 0ULL)
                              : ((_pipeline->_rwTexSlotMaskHi & (1ULL << (t - 64u))) != 0ULL));
+            if (texWritable && (tex->_gpuReadOnly || tex->_isImmutableGpuRo)) {
+                NMV2_LOCK(_cmdBuf) {
+                    _cmdBuf->_error = nm_make_error(
+                        NM_V2_ERR_INVALID_ARG,
+                        [NSString stringWithFormat:@"compute shader attempts GPU write to read-only texture at slot %u", t]);
+                }
+                return;
+            }
             const uint8_t tw = texWritable ? 1u : 0u;
             pushRef(tex->_res, tw);
             if (tex->_plane1Res.token_id != 0) pushRef(tex->_plane1Res, tw);
@@ -17458,7 +18176,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 }
 
-- (BOOL)_flushDrawState {
+- (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
     if (!_pipeline || _pipeline->_vsRes.token_id == 0 || _pipeline->_fsRes.token_id == 0) {
         [self _recordError:NM_V2_ERR_UNSUPPORTED
@@ -17466,120 +18184,168 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return NO;
     }
 
+    NmV2DrawBundle bnd{};
+    NmV2RenderPipelineDesc pipeDesc{};
+    NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports]{};
+    NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings]{};
+    uint64_t vbSizes[kNMV2MaxVertexBindings]{};
+    struct NMV2BindlessRefStorage {
+        uint64_t stackIds[64];
+        uint32_t stackGens[64];
+        uint16_t stackKinds[64];
+        uint16_t stackFlags[64];
+        uint8_t stackWrites[64];
+        uint32_t stackCount = 0u;
+        std::vector<uint64_t> heapIds;
+        std::vector<uint32_t> heapGens;
+        std::vector<uint16_t> heapKinds;
+        std::vector<uint16_t> heapFlags;
+        std::vector<uint8_t> heapWrites;
+    };
+    NMV2BindlessRefStorage blRefs[2];
+    uint32_t blCount = 0u;
+
     const BOOL pipelineJustChanged = _pipelineStateDirty;
+    BOOL needDepthBias = _depthBiasDirty;
     if (_pipelineStateDirty) {
-        NmV2RenderPipelineDesc d = _pipeline->_descTemplate;
-        d.cull_mode = _cullMode;
-        d.front_facing_cw = _frontFacingCw;
+        pipeDesc = _pipeline->_descTemplate;
+        pipeDesc.cull_mode = _cullMode;
+        pipeDesc.front_facing_cw = _frontFacingCw;
         if (_pipeline->_vsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_vsPvtMemBO);
         if (_pipeline->_fsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_fsPvtMemBO);
         const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
         const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
-        const int32_t rc = nm_v2_batch_bind_render_pipeline_full_ext2(
-            _cmdBuf->_batch, &d,
-            _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr,
-            _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr,
-            _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr,
-            vsPvt.token_id, vsPvt.token_generation, vsPvt.token_kind, vsPvt.token_flags,
-            fsPvt.token_id, fsPvt.token_generation, fsPvt.token_kind, fsPvt.token_flags,
-            _fillMode);
-        if (rc != NM_V2_OK) {
-            [self _recordError:rc message:@"nm_v2_batch_bind_render_pipeline_full_ext2 failed"];
-            return NO;
-        }
-        if (_pipeline->_fsPrefetch.count > 0 || _pipeline->_fsPrefetch.end_of_quad != 0) {
-            const int32_t prc = nm_v2_batch_set_fs_prefetch(_cmdBuf->_batch, &_pipeline->_fsPrefetch);
-            if (prc != NM_V2_OK) {
-                [self _recordError:prc message:@"nm_v2_batch_set_fs_prefetch failed"];
-                return NO;
+        bnd.flags |= NM_V2_DRAW_BUNDLE_BIND_PIPELINE;
+        bnd.fill_mode = _fillMode;
+        bnd.pipe_desc = &pipeDesc;
+        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+        bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
+        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        bnd.vs_pvt_id = vsPvt.token_id;
+        bnd.vs_pvt_gen = vsPvt.token_generation;
+        bnd.vs_pvt_kind = vsPvt.token_kind;
+        bnd.vs_pvt_flags = vsPvt.token_flags;
+        bnd.fs_pvt_id = fsPvt.token_id;
+        bnd.fs_pvt_gen = fsPvt.token_generation;
+        bnd.fs_pvt_kind = fsPvt.token_kind;
+        bnd.fs_pvt_flags = fsPvt.token_flags;
+        if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+            NMV2DeviceState *sdsDevSt = nm_v2_state(_cmdBuf->_device);
+            if (sdsDevSt != nil &&
+                _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
+                nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
+                bnd.sds_va = _pipeline->_sdsVa;
+                bnd.sds_dwords = _pipeline->_sdsDwords;
+                bnd.sds_bo_id = _pipeline->_sdsSlab->_res.token_id;
+                bnd.sds_bo_gen = _pipeline->_sdsSlab->_res.token_generation;
+                bnd.sds_bo_kind = _pipeline->_sdsSlab->_res.token_kind;
+                bnd.sds_bo_flags = _pipeline->_sdsSlab->_res.token_flags;
             }
         }
-        _pipelineStateDirty = NO;
+        if (_pipeline->_fsPrefetch.count > 0 || _pipeline->_fsPrefetch.end_of_quad != 0) {
+            bnd.flags |= NM_V2_DRAW_BUNDLE_FS_PREFETCH;
+            bnd.fs_prefetch = &_pipeline->_fsPrefetch;
+        }
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u) {
-            _depthBiasDirty = YES;
+            needDepthBias = YES;
         }
     }
 
     if (_viewportScissorDirty) {
-        [self _flushViewportsAndScissors];
+        const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
+        const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
+        const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
+        for (uint32_t i = 0; i < count; ++i) {
+            const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
+            const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
+            vpEntries[i].origin_x = (float)vp.originX;
+            vpEntries[i].origin_y = (float)vp.originY;
+            vpEntries[i].width = (float)vp.width;
+            vpEntries[i].height = (float)vp.height;
+            vpEntries[i].znear = (float)vp.znear;
+            vpEntries[i].zfar = (float)vp.zfar;
+            vpEntries[i].scissor_x = (uint32_t)sc.x;
+            vpEntries[i].scissor_y = (uint32_t)sc.y;
+            vpEntries[i].scissor_w = (uint32_t)sc.width;
+            vpEntries[i].scissor_h = (uint32_t)sc.height;
+            vpEntries[i].viewport_index = i;
+            vpEntries[i].reserved = 0u;
+        }
+        bnd.flags |= NM_V2_DRAW_BUNDLE_VIEWPORTS;
+        bnd.viewports = vpEntries;
+        bnd.viewport_count = count;
     }
 
     if (_blendColorDirty) {
-        const int32_t brc = nm_v2_batch_set_blend_color(
-            _cmdBuf->_batch, _blendColor[0], _blendColor[1], _blendColor[2], _blendColor[3]);
-        if (brc != NM_V2_OK) {
-            [self _recordError:brc message:@"setBlendColor failed"];
-            return NO;
-        }
-        _blendColorDirty = NO;
-        _cmdBuf->_hasGpuCommands = YES;
+        bnd.flags |= NM_V2_DRAW_BUNDLE_BLEND_COLOR;
+        bnd.blend_color[0] = _blendColor[0];
+        bnd.blend_color[1] = _blendColor[1];
+        bnd.blend_color[2] = _blendColor[2];
+        bnd.blend_color[3] = _blendColor[3];
     }
 
-    if (_depthBiasDirty) {
+    if (needDepthBias) {
         uint32_t dbFlags = NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE;
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
             dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
         }
-        const int32_t rc = nm_v2_batch_set_depth_bias(
-            _cmdBuf->_batch, _depthBias, _depthSlopeScale, _depthBiasClamp,
-            _depthClipClamp, dbFlags);
-        if (rc != NM_V2_OK) {
-            [self _recordError:rc message:@"nm_v2_batch_set_depth_bias failed"];
-            return NO;
-        }
-        _depthBiasDirty = NO;
+        bnd.flags |= NM_V2_DRAW_BUNDLE_DEPTH_BIAS;
+        bnd.depth_bias = _depthBias;
+        bnd.depth_slope_scale = _depthSlopeScale;
+        bnd.depth_bias_clamp = _depthBiasClamp;
+        bnd.depth_clip_clamp = _depthClipClamp;
+        bnd.depth_bias_flags = dbFlags;
     }
 
     if (_depthStencilDirty) {
-        const uint32_t dt = _depthStencil ? _depthStencil->_depthTestEnable : 0u;
-        const uint32_t dw = _depthStencil ? _depthStencil->_depthWriteEnable : 0u;
-        const uint32_t df = _depthStencil ? _depthStencil->_depthCompareFunc : NM_COMPARE_ALWAYS;
-        const uint32_t se = _depthStencil ? _depthStencil->_stencilEnable : 0u;
-        const uint32_t sfw = _depthStencil ? _depthStencil->_stencilFrontWord : 0u;
-        const uint32_t sbw = _depthStencil ? _depthStencil->_stencilBackWord : 0u;
-        const uint8_t sfrm = _depthStencil ? _depthStencil->_stencilFrontReadMask : 0xFFu;
-        const uint8_t sbrm = _depthStencil ? _depthStencil->_stencilBackReadMask : 0xFFu;
-        const uint8_t sfwm = _depthStencil ? _depthStencil->_stencilFrontWriteMask : 0xFFu;
-        const uint8_t sbwm = _depthStencil ? _depthStencil->_stencilBackWriteMask : 0xFFu;
-        const int32_t rc = nm_v2_batch_set_depth_stencil_ex(
-            _cmdBuf->_batch, dt, dw, df, se, sfw, sbw,
-            sfrm, sbrm, sfwm, sbwm, _stencilFrontRef, _stencilBackRef);
-        if (rc != NM_V2_OK) {
-            [self _recordError:rc message:@"nm_v2_batch_set_depth_stencil_ex failed"];
-            return NO;
-        }
-        _depthStencilDirty = NO;
+        bnd.flags |= NM_V2_DRAW_BUNDLE_DEPTH_STENCIL;
+        bnd.depth_test_enable = _depthStencil ? _depthStencil->_depthTestEnable : 0u;
+        bnd.depth_write_enable = _depthStencil ? _depthStencil->_depthWriteEnable : 0u;
+        bnd.depth_compare_func = _depthStencil ? _depthStencil->_depthCompareFunc : NM_COMPARE_ALWAYS;
+        bnd.stencil_enable = _depthStencil ? _depthStencil->_stencilEnable : 0u;
+        bnd.stencil_front_word = _depthStencil ? _depthStencil->_stencilFrontWord : 0u;
+        bnd.stencil_back_word = _depthStencil ? _depthStencil->_stencilBackWord : 0u;
+        bnd.stencil_front_read_mask = _depthStencil ? _depthStencil->_stencilFrontReadMask : 0xFFu;
+        bnd.stencil_back_read_mask = _depthStencil ? _depthStencil->_stencilBackReadMask : 0xFFu;
+        bnd.stencil_front_write_mask = _depthStencil ? _depthStencil->_stencilFrontWriteMask : 0xFFu;
+        bnd.stencil_back_write_mask = _depthStencil ? _depthStencil->_stencilBackWriteMask : 0xFFu;
+        bnd.stencil_front_ref = _stencilFrontRef;
+        bnd.stencil_back_ref = _stencilBackRef;
     }
 
     const BOOL needVsBindless = _vsBindlessDirty || !_hasEmittedVsBindless;
     const BOOL needFsBindless = _fsBindlessDirty || !_hasEmittedFsBindless;
+    BOOL preparedVsBindless = NO;
+    BOOL preparedFsBindless = NO;
     if (needVsBindless || needFsBindless) {
-        auto emitStageBindless = [&](uint32_t bindlessSlot,
-                                     BOOL usesArgbuf,
-                                     BOOL hasRefl,
-                                     uint32_t uboMask,
-                                     uint32_t rwBufMask,
-                                     uint64_t rwTexLo,
-                                     uint64_t rwTexHi,
-                                     uint32_t activeBufMask,
-                                     uint64_t activeTexMaskLo,
-                                     uint64_t activeTexMaskHi,
-                                     uint16_t activeSampMask,
-                                     __unsafe_unretained NMV2Buffer *const *bufs,
-                                     __unsafe_unretained NMV2TransientBO **tbufs,
-                                     uint64_t *offs,
-                                     const uint64_t *szs,
-                                     __unsafe_unretained NMV2Buffer *const *fallbackBufs,
-                                     __unsafe_unretained NMV2TransientBO **fallbackTbufs,
-                                     uint64_t *fallbackOffs,
-                                     const uint64_t *fallbackSzs,
-                                     __unsafe_unretained NMV2Texture *const *texs,
-                                     __unsafe_unretained NMV2Texture *const *fallbackTexs,
-                                     __unsafe_unretained NMV2SamplerState *const *samps,
-                                     __unsafe_unretained NMV2SamplerState *const *fallbackSamps,
-                                     const NMV2InlineSamplerSlot *inlineSamps,
-                                     uint32_t inlineSampCount,
-                                     uint32_t fbFetchMask) -> BOOL {
+        auto prepareStageBindless = [&](uint32_t bindlessSlot,
+                                        BOOL usesArgbuf,
+                                        BOOL hasRefl,
+                                        uint32_t uboMask,
+                                        uint32_t rwBufMask,
+                                        uint64_t rwTexLo,
+                                        uint64_t rwTexHi,
+                                        uint32_t activeBufMask,
+                                        uint64_t activeTexMaskLo,
+                                        uint64_t activeTexMaskHi,
+                                        uint16_t activeSampMask,
+                                        __unsafe_unretained NMV2Buffer *const *bufs,
+                                        __unsafe_unretained NMV2TransientBO **tbufs,
+                                        uint64_t *offs,
+                                        const uint64_t *szs,
+                                        __unsafe_unretained NMV2Buffer *const *fallbackBufs,
+                                        __unsafe_unretained NMV2TransientBO **fallbackTbufs,
+                                        uint64_t *fallbackOffs,
+                                        const uint64_t *fallbackSzs,
+                                        __unsafe_unretained NMV2Texture *const *texs,
+                                        __unsafe_unretained NMV2Texture *const *fallbackTexs,
+                                        __unsafe_unretained NMV2SamplerState *const *samps,
+                                        __unsafe_unretained NMV2SamplerState *const *fallbackSamps,
+                                        const NMV2InlineSamplerSlot *inlineSamps,
+                                        uint32_t inlineSampCount,
+                                        uint32_t fbFetchMask) -> BOOL {
+            if (blCount >= 2u) return NO;
+            NMV2BindlessRefStorage &rs = blRefs[blCount];
             uint32_t maxSlot = 0u;
             if (activeBufMask != 0u) {
                 const uint32_t hiBuf = 31u - (uint32_t)__builtin_clz(activeBufMask);
@@ -17624,42 +18390,29 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             auto slotPtr = [&](uint32_t slot) -> uint32_t * {
                 return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES);
             };
-
-            static constexpr uint32_t kStackRefs = 64u;
-            uint64_t stackRefIds[kStackRefs];
-            uint32_t stackRefGens[kStackRefs];
-            uint16_t stackRefKinds[kStackRefs];
-            uint16_t stackRefFlags[kStackRefs];
-            uint8_t stackRefWrites[kStackRefs];
-            uint32_t stackRefCount = 0u;
-            std::vector<uint64_t> heapRefIds;
-            std::vector<uint32_t> heapRefGens;
-            std::vector<uint16_t> heapRefKinds;
-            std::vector<uint16_t> heapRefFlags;
-            std::vector<uint8_t> heapRefWrites;
             auto pushRef = [&](const NmV2ResourceInfo &r, uint8_t isWrite) {
                 if (r.token_id == 0) return;
-                if (heapRefIds.empty() && stackRefCount < kStackRefs) {
-                    stackRefIds[stackRefCount] = r.token_id;
-                    stackRefGens[stackRefCount] = r.token_generation;
-                    stackRefKinds[stackRefCount] = r.token_kind;
-                    stackRefFlags[stackRefCount] = r.token_flags;
-                    stackRefWrites[stackRefCount] = isWrite;
-                    ++stackRefCount;
+                if (rs.heapIds.empty() && rs.stackCount < 64u) {
+                    rs.stackIds[rs.stackCount] = r.token_id;
+                    rs.stackGens[rs.stackCount] = r.token_generation;
+                    rs.stackKinds[rs.stackCount] = r.token_kind;
+                    rs.stackFlags[rs.stackCount] = r.token_flags;
+                    rs.stackWrites[rs.stackCount] = isWrite;
+                    ++rs.stackCount;
                     return;
                 }
-                if (heapRefIds.empty()) {
-                    heapRefIds.assign(stackRefIds, stackRefIds + stackRefCount);
-                    heapRefGens.assign(stackRefGens, stackRefGens + stackRefCount);
-                    heapRefKinds.assign(stackRefKinds, stackRefKinds + stackRefCount);
-                    heapRefFlags.assign(stackRefFlags, stackRefFlags + stackRefCount);
-                    heapRefWrites.assign(stackRefWrites, stackRefWrites + stackRefCount);
+                if (rs.heapIds.empty()) {
+                    rs.heapIds.assign(rs.stackIds, rs.stackIds + rs.stackCount);
+                    rs.heapGens.assign(rs.stackGens, rs.stackGens + rs.stackCount);
+                    rs.heapKinds.assign(rs.stackKinds, rs.stackKinds + rs.stackCount);
+                    rs.heapFlags.assign(rs.stackFlags, rs.stackFlags + rs.stackCount);
+                    rs.heapWrites.assign(rs.stackWrites, rs.stackWrites + rs.stackCount);
                 }
-                heapRefIds.push_back(r.token_id);
-                heapRefGens.push_back(r.token_generation);
-                heapRefKinds.push_back(r.token_kind);
-                heapRefFlags.push_back(r.token_flags);
-                heapRefWrites.push_back(isWrite);
+                rs.heapIds.push_back(r.token_id);
+                rs.heapGens.push_back(r.token_generation);
+                rs.heapKinds.push_back(r.token_kind);
+                rs.heapFlags.push_back(r.token_flags);
+                rs.heapWrites.push_back(isWrite);
             };
             std::vector<NMV2CmdPhysAccess> stageAcc;
 
@@ -17710,9 +18463,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 }
                 if (va != 0 && sz > 0) {
                     const BOOL isUbo = (uboMask & (1u << slot)) != 0u;
-                    const uint8_t slotIsWrite = isUbo
+                    uint8_t slotIsWrite = isUbo
                         ? 0u
                         : ((!hasRefl || (rwBufMask & (1u << slot))) ? 1u : 0u);
+                    // nm04a Pillar 3 (#910 invariant 4 / #912 P0-1): Fail-closed on GPU writes to RO buffers
+                    // (even when !hasRefl, since non-reflected shaders may issue buffer writes).
+                    if (chosenBuf && chosenBuf->_isGpuRo && slotIsWrite != 0u) {
+                        [self _recordError:NM_V2_ERR_INVALID_ARG
+                                   message:[NSString stringWithFormat:@"graphics set %u shader attempts GPU write to read-only buffer at slot %u",
+                                                                      bindlessSlot, slot]];
+                        return NO;
+                    }
                     if (isTransient && slotIsWrite != 0u && chosenTbuf) {
                         if (!chosenTbuf->_isStandaloneWritable) {
                             if (sz > (uint64_t)(SIZE_MAX - 63u)) {
@@ -17800,6 +18561,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                  : ((rwTexHi & (1ULL << (t - 64u))) != 0ULL))
                     : ((tex->_desc.usage == MTLTextureUsageUnknown) ||
                        ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0));
+                if (texWritable && (tex->_gpuReadOnly || tex->_isImmutableGpuRo)) {
+                    [self _recordError:NM_V2_ERR_INVALID_ARG
+                               message:[NSString stringWithFormat:@"graphics set %u shader attempts GPU write to read-only texture at slot %u",
+                                                                  bindlessSlot, t]];
+                    return NO;
+                }
                 if (tex->_isBufferShadow || tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot ||
                     tex->_iosurfaceRoot || tex->_parentBuffer || tex->_parentTexture) {
                     nm_v2_append_texture_accesses(stageAcc, tex, texWritable);
@@ -17839,157 +18606,126 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     memcpy(slotPtr(is.slot), is.dwords, NM_A740_BINDLESS_DESC_BYTES);
                 }
             }
-            // nm03 OPT-NM1: Framebuffer fetch color attachments are bound directly via non-bindless
-            // SB6_FS_TEX 0..7 in pm4-a740 (keeping 1x color passes in GMEM + IB2 with zero self-feedback
-            // SYSMEM demotion); _colorAttachments accesses are already registered at BeginPass.
             if (!stageAcc.empty()) {
                 if (![_cmdBuf _recordCommandAccesses:stageAcc allowSplit:NO outDidSplit:nullptr]) {
                     return NO;
                 }
             }
 
-            const uint32_t finalRefCount = heapRefIds.empty() ? stackRefCount : (uint32_t)heapRefIds.size();
-            const uint64_t *finalIds = finalRefCount ? (heapRefIds.empty() ? stackRefIds : heapRefIds.data()) : nullptr;
-            const uint32_t *finalGens = finalRefCount ? (heapRefIds.empty() ? stackRefGens : heapRefGens.data()) : nullptr;
-            const uint16_t *finalKinds = finalRefCount ? (heapRefIds.empty() ? stackRefKinds : heapRefKinds.data()) : nullptr;
-            const uint16_t *finalFlags = finalRefCount ? (heapRefIds.empty() ? stackRefFlags : heapRefFlags.data()) : nullptr;
-            const uint8_t *finalWrites = finalRefCount ? (heapRefIds.empty() ? stackRefWrites : heapRefWrites.data()) : nullptr;
-
-            const int32_t brc = nm_v2_batch_set_graphics_bindless_at(
-                _cmdBuf->_batch, bindlessSlot, descPool->_res.token_id, descPool->_res.token_generation,
-                descPool->_res.token_kind, descPool->_res.token_flags,
-                descPoolOff, (uint64_t)poolBytes,
-                finalIds, finalGens, finalKinds, finalFlags, finalWrites, finalRefCount);
-            if (brc != NM_V2_OK) {
-                [self _recordError:brc message:@"nm_v2_batch_set_graphics_bindless_at failed"];
-                return NO;
-            }
+            const uint32_t finalRefCount = rs.heapIds.empty() ? rs.stackCount : (uint32_t)rs.heapIds.size();
+            NmV2BindlessBundleSlot &bs = bnd.bindless[blCount];
+            bs.slot = bindlessSlot;
+            bs.ref_count = finalRefCount;
+            bs.pool_id = descPool->_res.token_id;
+            bs.pool_gen = descPool->_res.token_generation;
+            bs.pool_kind = descPool->_res.token_kind;
+            bs.pool_flags = descPool->_res.token_flags;
+            bs.pool_offset = descPoolOff;
+            bs.pool_slice_bytes = (uint64_t)poolBytes;
+            bs.ref_ids = finalRefCount ? (rs.heapIds.empty() ? rs.stackIds : rs.heapIds.data()) : nullptr;
+            bs.ref_gens = finalRefCount ? (rs.heapIds.empty() ? rs.stackGens : rs.heapGens.data()) : nullptr;
+            bs.ref_kinds = finalRefCount ? (rs.heapIds.empty() ? rs.stackKinds : rs.heapKinds.data()) : nullptr;
+            bs.ref_flags = finalRefCount ? (rs.heapIds.empty() ? rs.stackFlags : rs.heapFlags.data()) : nullptr;
+            bs.ref_is_write = finalRefCount ? (rs.heapIds.empty() ? rs.stackWrites : rs.heapWrites.data()) : nullptr;
+            bnd.flags |= (blCount == 0u) ? NM_V2_DRAW_BUNDLE_BINDLESS_0 : NM_V2_DRAW_BUNDLE_BINDLESS_1;
+            blCount += 1u;
             return YES;
         };
 
         if (_pipeline->_fsUsesDescSet1) {
-            // Phase 3 Layer 8A: Full VS/FS bindless isolation:
-            //   desc_set=0 (SP_GFX_BINDLESS_BASE[0]) = Vertex stage ONLY
-            //   desc_set=1 (SP_GFX_BINDLESS_BASE[1]) = Fragment stage ONLY (+ FB fetch)
             if (needVsBindless) {
-                if (!emitStageBindless(0u, _pipeline->_vsUsesArgbufSlots, _pipeline->_vsHasBindingReflection,
-                                       _pipeline->_vsUboSlotMask, _pipeline->_vsRwBufSlotMask,
-                                       _pipeline->_vsRwTexSlotMaskLo, _pipeline->_vsRwTexSlotMaskHi,
-                                       _vsBufMask, _vsTexMaskLo, _vsTexMaskHi, _vsSampMask,
-                                       _slots->vertexBuffers, _slots->vertexTransientBuffers,
-                                       _slots->vertexOffsets, _slots->vertexSizes,
-                                       nullptr, nullptr, nullptr, nullptr,
-                                       _slots->vertexTextures, nullptr,
-                                       _slots->vertexSamplers, nullptr,
-                                       _pipeline->_vsInlineSamplers, _pipeline->_vsInlineSamplerCount,
-                                       0u)) {
+                if (!prepareStageBindless(0u, _pipeline->_vsUsesArgbufSlots, _pipeline->_vsHasBindingReflection,
+                                          _pipeline->_vsUboSlotMask, _pipeline->_vsRwBufSlotMask,
+                                          _pipeline->_vsRwTexSlotMaskLo, _pipeline->_vsRwTexSlotMaskHi,
+                                          _vsBufMask, _vsTexMaskLo, _vsTexMaskHi, _vsSampMask,
+                                          _slots->vertexBuffers, _slots->vertexTransientBuffers,
+                                          _slots->vertexOffsets, _slots->vertexSizes,
+                                          nullptr, nullptr, nullptr, nullptr,
+                                          _slots->vertexTextures, nullptr,
+                                          _slots->vertexSamplers, nullptr,
+                                          _pipeline->_vsInlineSamplers, _pipeline->_vsInlineSamplerCount,
+                                          0u)) {
                     return NO;
                 }
-                _vsBindlessDirty = NO;
-                _hasEmittedVsBindless = YES;
-                _lastVsBindlessPso = _pipeline;
+                preparedVsBindless = YES;
             }
             if (needFsBindless) {
-                if (!emitStageBindless(1u, _pipeline->_fsUsesArgbufSlots, _pipeline->_fsHasBindingReflection,
-                                       _pipeline->_fsUboSlotMask, _pipeline->_fsRwBufSlotMask,
-                                       _pipeline->_fsRwTexSlotMaskLo, _pipeline->_fsRwTexSlotMaskHi,
-                                       _fsBufMask, _fsTexMaskLo, _fsTexMaskHi, _fsSampMask,
-                                       _slots->fragmentBuffers, _slots->fragmentTransientBuffers,
-                                       _slots->fragmentOffsets, _slots->fragmentSizes,
-                                       nullptr, nullptr, nullptr, nullptr,
-                                       _slots->fragmentTextures, nullptr,
-                                       _slots->fragmentSamplers, nullptr,
-                                       _pipeline->_fsInlineSamplers, _pipeline->_fsInlineSamplerCount,
-                                       _pipeline->_fsFbFetchMask)) {
+                if (!prepareStageBindless(1u, _pipeline->_fsUsesArgbufSlots, _pipeline->_fsHasBindingReflection,
+                                          _pipeline->_fsUboSlotMask, _pipeline->_fsRwBufSlotMask,
+                                          _pipeline->_fsRwTexSlotMaskLo, _pipeline->_fsRwTexSlotMaskHi,
+                                          _fsBufMask, _fsTexMaskLo, _fsTexMaskHi, _fsSampMask,
+                                          _slots->fragmentBuffers, _slots->fragmentTransientBuffers,
+                                          _slots->fragmentOffsets, _slots->fragmentSizes,
+                                          nullptr, nullptr, nullptr, nullptr,
+                                          _slots->fragmentTextures, nullptr,
+                                          _slots->fragmentSamplers, nullptr,
+                                          _pipeline->_fsInlineSamplers, _pipeline->_fsInlineSamplerCount,
+                                          _pipeline->_fsFbFetchMask)) {
                     return NO;
                 }
-                _fsBindlessDirty = NO;
-                _hasEmittedFsBindless = YES;
-                _lastFsBindlessPso = _pipeline;
+                preparedFsBindless = YES;
             }
         } else {
-            // Legacy/synthetic non-AIR fallback: unified desc_set=0 merging FS over VS.
-            if (!emitStageBindless(0u, _pipeline->_usesArgbufSlots, _pipeline->_hasBindingReflection,
-                                   _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
-                                   _pipeline->_rwTexSlotMaskLo, _pipeline->_rwTexSlotMaskHi,
-                                   (_fsBufMask | _vsBufMask), (_fsTexMaskLo | _vsTexMaskLo),
-                                   (_fsTexMaskHi | _vsTexMaskHi), (uint16_t)(_fsSampMask | _vsSampMask),
-                                   _slots->fragmentBuffers, _slots->fragmentTransientBuffers,
-                                   _slots->fragmentOffsets, _slots->fragmentSizes,
-                                   _slots->vertexBuffers, _slots->vertexTransientBuffers,
-                                   _slots->vertexOffsets, _slots->vertexSizes,
-                                   _slots->fragmentTextures, _slots->vertexTextures,
-                                   _slots->fragmentSamplers, _slots->vertexSamplers,
-                                   _pipeline->_inlineSamplers, _pipeline->_inlineSamplerCount,
-                                   _pipeline->_fsFbFetchMask)) {
+            if (!prepareStageBindless(0u, _pipeline->_usesArgbufSlots, _pipeline->_hasBindingReflection,
+                                      _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
+                                      _pipeline->_rwTexSlotMaskLo, _pipeline->_rwTexSlotMaskHi,
+                                      (_fsBufMask | _vsBufMask), (_fsTexMaskLo | _vsTexMaskLo),
+                                      (_fsTexMaskHi | _vsTexMaskHi), (uint16_t)(_fsSampMask | _vsSampMask),
+                                      _slots->fragmentBuffers, _slots->fragmentTransientBuffers,
+                                      _slots->fragmentOffsets, _slots->fragmentSizes,
+                                      _slots->vertexBuffers, _slots->vertexTransientBuffers,
+                                      _slots->vertexOffsets, _slots->vertexSizes,
+                                      _slots->fragmentTextures, _slots->vertexTextures,
+                                      _slots->fragmentSamplers, _slots->vertexSamplers,
+                                      _pipeline->_inlineSamplers, _pipeline->_inlineSamplerCount,
+                                      _pipeline->_fsFbFetchMask)) {
                 return NO;
             }
-            _vsBindlessDirty = NO;
-            _fsBindlessDirty = NO;
-            _hasEmittedVsBindless = YES;
-            _hasEmittedFsBindless = YES;
-            _lastVsBindlessPso = _pipeline;
-            _lastFsBindlessPso = _pipeline;
+            preparedVsBindless = YES;
+            preparedFsBindless = YES;
         }
     }
 
-    // Upload non-empty VS/FS embedded constant-data UBOs & immediate constants on pipeline change;
-    // on Adreno 750 (a7xx_gen3), also re-emit after SP_UPDATE_CNTL(.gfx_bindless=0xff) because
-    // a7xx_gen3 drops ST6_CONSTANTS / ST6_UBO across bindless updates. On Adreno 740 (a7xx_gen2),
-    // skip redundant per-draw re-emission for consecutive draws of the same pipeline.
     const BOOL emittedBindless = needVsBindless || needFsBindless;
     NMV2DeviceState *constDevSt = emittedBindless ? nm_v2_state(_cmdBuf->_device) : nil;
     const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
     if (pipelineJustChanged || (isA750 && emittedBindless)) {
         if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
-            const int32_t urc = nm_v2_batch_set_shader_ubo(
-                _cmdBuf->_batch, 0u /* SB6_VS_SHADER */, (uint32_t)_pipeline->_vsConstsUboIdx,
-                _pipeline->_vsRes.token_id, _pipeline->_vsRes.token_generation,
-                _pipeline->_vsRes.token_kind, _pipeline->_vsRes.token_flags,
-                (uint64_t)_pipeline->_vsConstantDataOffset, (uint64_t)_pipeline->_vsConstantDataSize);
-            if (urc != NM_V2_OK) {
-                [self _recordError:urc message:@"VS embedded constant-data UBO bind failed"];
-                return NO;
-            }
+            bnd.flags |= NM_V2_DRAW_BUNDLE_VS_UBO;
+            bnd.vs_ubo_idx = (uint32_t)_pipeline->_vsConstsUboIdx;
+            bnd.vs_ubo_id = _pipeline->_vsRes.token_id;
+            bnd.vs_ubo_gen = _pipeline->_vsRes.token_generation;
+            bnd.vs_ubo_kind = _pipeline->_vsRes.token_kind;
+            bnd.vs_ubo_flags = _pipeline->_vsRes.token_flags;
+            bnd.vs_ubo_offset = (uint64_t)_pipeline->_vsConstantDataOffset;
+            bnd.vs_ubo_size = (uint64_t)_pipeline->_vsConstantDataSize;
         }
         if (_pipeline->_fsConstsUboIdx >= 0 && _pipeline->_fsConstantDataSize > 0) {
-            const int32_t urc = nm_v2_batch_set_shader_ubo(
-                _cmdBuf->_batch, 4u /* SB6_FS_SHADER */, (uint32_t)_pipeline->_fsConstsUboIdx,
-                _pipeline->_fsRes.token_id, _pipeline->_fsRes.token_generation,
-                _pipeline->_fsRes.token_kind, _pipeline->_fsRes.token_flags,
-                (uint64_t)_pipeline->_fsConstantDataOffset, (uint64_t)_pipeline->_fsConstantDataSize);
-            if (urc != NM_V2_OK) {
-                [self _recordError:urc message:@"FS embedded constant-data UBO bind failed"];
-                return NO;
-            }
+            bnd.flags |= NM_V2_DRAW_BUNDLE_FS_UBO;
+            bnd.fs_ubo_idx = (uint32_t)_pipeline->_fsConstsUboIdx;
+            bnd.fs_ubo_id = _pipeline->_fsRes.token_id;
+            bnd.fs_ubo_gen = _pipeline->_fsRes.token_generation;
+            bnd.fs_ubo_kind = _pipeline->_fsRes.token_kind;
+            bnd.fs_ubo_flags = _pipeline->_fsRes.token_flags;
+            bnd.fs_ubo_offset = (uint64_t)_pipeline->_fsConstantDataOffset;
+            bnd.fs_ubo_size = (uint64_t)_pipeline->_fsConstantDataSize;
         }
         if (_pipeline->_vsImmWords.length > 0) {
-            const int32_t irc = nm_v2_batch_set_graphics_constants(
-                _cmdBuf->_batch, 0u, _pipeline->_vsImmConstOffsetVec4,
-                (const uint8_t *)_pipeline->_vsImmWords.bytes,
-                (uint32_t)_pipeline->_vsImmWords.length);
-            if (irc != NM_V2_OK) {
-                [self _recordError:irc message:@"VS immediate constants upload failed"];
-                return NO;
-            }
+            bnd.flags |= NM_V2_DRAW_BUNDLE_VS_CONSTS;
+            bnd.vs_consts_dst_off_vec4s = _pipeline->_vsImmConstOffsetVec4;
+            bnd.vs_consts_byte_len = (uint32_t)_pipeline->_vsImmWords.length;
+            bnd.vs_consts_data = (const uint8_t *)_pipeline->_vsImmWords.bytes;
         }
         if (_pipeline->_fsImmWords.length > 0) {
-            const int32_t irc = nm_v2_batch_set_graphics_constants(
-                _cmdBuf->_batch, 4u, _pipeline->_fsImmConstOffsetVec4,
-                (const uint8_t *)_pipeline->_fsImmWords.bytes,
-                (uint32_t)_pipeline->_fsImmWords.length);
-            if (irc != NM_V2_OK) {
-                [self _recordError:irc message:@"FS immediate constants upload failed"];
-                return NO;
-            }
+            bnd.flags |= NM_V2_DRAW_BUNDLE_FS_CONSTS;
+            bnd.fs_consts_dst_off_vec4s = _pipeline->_fsImmConstOffsetVec4;
+            bnd.fs_consts_byte_len = (uint32_t)_pipeline->_fsImmWords.length;
+            bnd.fs_consts_data = (const uint8_t *)_pipeline->_fsImmWords.bytes;
         }
     }
 
-    // Emit VFD vertex buffers AFTER bindless so any writable setVertexBytes: slot promoted from
-    // the RO data arena into a standalone writable BO is bound with its updated BO & offset!
+    BOOL preparedVertexBuffers = NO;
     if (_vertexBuffersDirty && _pipeline->_vertexAttrCount > 0 && _pipeline->_vertexBindingCount > 0) {
-        NmV2VertexBindingDesc bindings[kNMV2MaxVertexBindings]{};
-        uint64_t bindingSizes[kNMV2MaxVertexBindings]{};
         for (uint32_t i = 0; i < _pipeline->_vertexBindingCount; ++i) {
             const uint32_t slot = _pipeline->_vertexBindingSlotMap[i];
             __unsafe_unretained NMV2Buffer *buf = (slot < kNMV2MaxComputeBufferSlots) ? _slots->vertexBuffers[slot] : nil;
@@ -18008,37 +18744,78 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     return NO;
                 }
             }
-            bindings[i].token_id = res->token_id;
-            bindings[i].token_generation = res->token_generation;
-            bindings[i].token_kind = res->token_kind;
-            bindings[i].token_flags = res->token_flags;
-            bindings[i].offset = (buf || tbuf) ? _slots->vertexOffsets[slot] : 0u;
-            bindings[i].stride = ((_pipeline->_vertexBindingDynamicStrideMask >> i) & 1u) != 0u
+            vbBindings[i].token_id = res->token_id;
+            vbBindings[i].token_generation = res->token_generation;
+            vbBindings[i].token_kind = res->token_kind;
+            vbBindings[i].token_flags = res->token_flags;
+            vbBindings[i].offset = (buf || tbuf) ? _slots->vertexOffsets[slot] : 0u;
+            vbBindings[i].stride = ((_pipeline->_vertexBindingDynamicStrideMask >> i) & 1u) != 0u
                                      ? _slots->vertexAttributeStrides[slot]
                                      : _pipeline->_vertexBindingStrides[i];
-            bindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
-            bindingSizes[i] = _slots->vertexSizes[slot];
+            vbBindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
+            vbSizes[i] = _slots->vertexSizes[slot];
         }
-        const int32_t rc = nm_v2_batch_set_vertex_buffers_ex(
-            _cmdBuf->_batch, bindings, bindingSizes, _pipeline->_vertexBindingCount,
-            _pipeline->_vertexAttrs, _pipeline->_vertexAttrCount);
-        if (rc != NM_V2_OK) {
-            [self _recordError:rc message:@"nm_v2_batch_set_vertex_buffers_ex failed"];
-            return NO;
-        }
-        _vertexBuffersDirty = NO;
+        bnd.flags |= NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS;
+        bnd.vertex_bindings = vbBindings;
+        bnd.vertex_binding_sizes = vbSizes;
+        bnd.vertex_attrs = _pipeline->_vertexAttrs;
+        bnd.vertex_binding_count = _pipeline->_vertexBindingCount;
+        bnd.vertex_attr_count = _pipeline->_vertexAttrCount;
+        preparedVertexBuffers = YES;
     }
-    // #354 #5: When the fragment shader uses framebuffer fetch [[color(i)]], always flush color
-    // CCU/A2D + invalidate UCHE via the lightweight FB-fetch barrier (even on draw #0 after Clear/Load
-    // so Sysmem A2D clears in CCU/UBWC are visible to TPL1).
+
     if (_pipeline->_fsFbFetchMask != 0u) {
-        const int32_t fbrc = nm_v2_batch_barrier(_cmdBuf->_batch, 2u, 1u);
-        if (fbrc != NM_V2_OK) {
-            [self _recordError:fbrc message:@"framebuffer fetch coherency barrier failed"];
+        bnd.flags |= NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER;
+    }
+
+    if (drawTail && (drawTail->flags & (NM_V2_DRAW_BUNDLE_DRAW_DIRECT | NM_V2_DRAW_BUNDLE_DRAW_INDEXED))) {
+        bnd.flags |= (drawTail->flags & (NM_V2_DRAW_BUNDLE_DRAW_DIRECT | NM_V2_DRAW_BUNDLE_DRAW_INDEXED));
+        bnd.draw_prim_type = drawTail->draw_prim_type;
+        bnd.draw_vertex_start = drawTail->draw_vertex_start;
+        bnd.draw_count = drawTail->draw_count;
+        bnd.draw_instance_count = drawTail->draw_instance_count;
+        bnd.draw_base_instance = drawTail->draw_base_instance;
+        bnd.draw_vertex_offset = drawTail->draw_vertex_offset;
+        bnd.draw_index_type = drawTail->draw_index_type;
+        bnd.draw_idx_id = drawTail->draw_idx_id;
+        bnd.draw_idx_gen = drawTail->draw_idx_gen;
+        bnd.draw_idx_kind = drawTail->draw_idx_kind;
+        bnd.draw_idx_flags = drawTail->draw_idx_flags;
+        bnd.draw_idx_offset = drawTail->draw_idx_offset;
+        bnd.draw_prim_restart_flags = drawTail->draw_prim_restart_flags;
+        bnd.draw_prim_restart_index = drawTail->draw_prim_restart_index;
+    }
+
+    if (bnd.flags != 0u) {
+        const int32_t rc = nm_v2_batch_commit_draw_bundle(_cmdBuf->_batch, &bnd);
+        if (rc != NM_V2_OK) {
+            [self _recordError:rc message:@"nm_v2_batch_commit_draw_bundle failed"];
             return NO;
         }
+        _cmdBuf->_hasGpuCommands = YES;
     }
+
+    if (pipelineJustChanged) _pipelineStateDirty = NO;
+    if (_viewportScissorDirty) _viewportScissorDirty = NO;
+    if (_blendColorDirty) _blendColorDirty = NO;
+    if (needDepthBias) _depthBiasDirty = NO;
+    if (_depthStencilDirty) _depthStencilDirty = NO;
+    if (preparedVsBindless) {
+        _vsBindlessDirty = NO;
+        _hasEmittedVsBindless = YES;
+        _lastVsBindlessPso = _pipeline;
+    }
+    if (preparedFsBindless) {
+        _fsBindlessDirty = NO;
+        _hasEmittedFsBindless = YES;
+        _lastFsBindlessPso = _pipeline;
+    }
+    if (preparedVertexBuffers) _vertexBuffersDirty = NO;
     return YES;
+}
+
+- (BOOL)_flushDrawState {
+    return [self _flushDrawStateAndCommitDraw:nullptr];
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -18047,20 +18824,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          instanceCount:(NSUInteger)instanceCount
           baseInstance:(NSUInteger)baseInstance {
     if (vertexCount == 0 || instanceCount == 0) return;
-    if (![self _flushDrawState]) return;
     uint32_t pt = NM_PRIM_TRIANGLE_LIST;
     if (!nm_v2_map_prim_type(primitiveType, &pt)) {
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
         return;
     }
-    const int32_t rc = nm_v2_batch_draw_primitives(
-        _cmdBuf->_batch, pt,
-        (uint32_t)vertexStart, (uint32_t)vertexCount,
-        (uint32_t)instanceCount, (uint32_t)baseInstance);
-    if (rc != NM_V2_OK) {
-        [self _recordError:rc message:@"nm_v2_batch_draw_primitives failed"];
-        return;
-    }
+    NmV2DrawBundle drawTail{};
+    drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
+    drawTail.draw_prim_type = pt;
+    drawTail.draw_vertex_start = (uint32_t)vertexStart;
+    drawTail.draw_count = (uint32_t)vertexCount;
+    drawTail.draw_instance_count = (uint32_t)instanceCount;
+    drawTail.draw_base_instance = (uint32_t)baseInstance;
+    if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
     _cmdBuf->_hasGpuCommands = YES;
@@ -18096,7 +18872,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
     if (indexCount == 0 || instanceCount == 0) return;
-    if (![self _flushDrawState]) return;
     __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
     if (!ib) {
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indexBuffer is not a NativeAdrenoMetalV2 buffer"];
@@ -18130,17 +18905,22 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     uint32_t prFlags = 0u;
     if (!_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
     if (_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
-    const int32_t rc = nm_v2_batch_draw_indexed_primitives_ex(
-        _cmdBuf->_batch, pt,
-        ib->_res.token_id, ib->_res.token_generation, ib->_res.token_kind, ib->_res.token_flags,
-        (uint64_t)indexBufferOffset, it,
-        (uint32_t)indexCount, (uint32_t)instanceCount,
-        (int32_t)baseVertex, (uint32_t)baseInstance,
-        prFlags, _primitiveRestartIndex);
-    if (rc != NM_V2_OK) {
-        [self _recordError:rc message:@"nm_v2_batch_draw_indexed_primitives failed"];
-        return;
-    }
+    NmV2DrawBundle drawTail{};
+    drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
+    drawTail.draw_prim_type = pt;
+    drawTail.draw_count = (uint32_t)indexCount;
+    drawTail.draw_instance_count = (uint32_t)instanceCount;
+    drawTail.draw_base_instance = (uint32_t)baseInstance;
+    drawTail.draw_vertex_offset = (int32_t)baseVertex;
+    drawTail.draw_index_type = it;
+    drawTail.draw_idx_id = ib->_res.token_id;
+    drawTail.draw_idx_gen = ib->_res.token_generation;
+    drawTail.draw_idx_kind = ib->_res.token_kind;
+    drawTail.draw_idx_flags = ib->_res.token_flags;
+    drawTail.draw_idx_offset = (uint64_t)indexBufferOffset;
+    drawTail.draw_prim_restart_flags = prFlags;
+    drawTail.draw_prim_restart_index = _primitiveRestartIndex;
+    if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
     _cmdBuf->_hasGpuCommands = YES;
@@ -18293,6 +19073,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     if (NMV2Buffer *b = nm_v2_as_buffer(resource)) {
         if (b->_res.token_id != 0) {
+            if (b->_isGpuRo && isWriteBool) {
+                NMV2_LOCK(_cmdBuf) {
+                    if (!_cmdBuf->_error) {
+                        _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                                        @"render useResource: cannot declare write usage on GPU read-only buffer");
+                    }
+                }
+                return;
+            }
             if (b->_physRange.byteExtent != 0ULL) {
                 std::vector<NMV2CmdPhysAccess> acc;
                 nm_v2_append_buffer_subrange_access(acc, b, 0ULL, (uint64_t)b->_length, isWriteBool);
@@ -18314,6 +19103,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
     } else if (NMV2Texture *t = nm_v2_as_texture(resource)) {
         if (t->_res.token_id != 0) {
+            if ((t->_gpuReadOnly || t->_isImmutableGpuRo) && isWriteBool) {
+                NMV2_LOCK(_cmdBuf) {
+                    if (!_cmdBuf->_error) {
+                        _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                                        @"render useResource: cannot declare write usage on GPU read-only texture");
+                    }
+                }
+                return;
+            }
             if (t->_isBufferShadow || t->_iosurfaceShadowRoot || t->_plane1ShadowRoot ||
                 t->_iosurfaceRoot || t->_parentBuffer || t->_parentTexture) {
                 std::vector<NMV2CmdPhysAccess> acc;
@@ -19075,6 +19873,52 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
         }
     }
 
+    // nm04a Pillar 3: Bounded 64K..2M owned buffer BO pool (64 KiB buckets, 0-trap reuse gate,
+    // strict zero-init + mark_cpu_written on reuse).
+    if ((uint64_t)length > kNMV2OwnedPoolMinBytes && (uint64_t)length <= kNMV2OwnedPoolMaxSingleBytes) {
+        const uint64_t bucketBytes =
+            ((uint64_t)length + (kNMV2OwnedPoolBufBucketAlign - 1ULL)) & ~(kNMV2OwnedPoolBufBucketAlign - 1ULL);
+        NmV2ResourceInfo info{};
+        uint64_t poolEpoch = 0ULL;
+        BOOL fromPool = [st _popOwnedBoForKind:NM_RES_BUFFER
+                                    allocBytes:bucketBytes
+                                        layout:NM_LAYOUT_LINEAR
+                                   pixelFormat:NM_FMT_NONE
+                                         width:0u
+                                        height:0u
+                                   strideBytes:0u
+                                   sampleCount:1u
+                                       outInfo:&info
+                                      outEpoch:&poolEpoch];
+        if (!fromPool) {
+            poolEpoch = [st _currentOwnedBoPoolEpoch];
+            if (nm_v2_resource_alloc(st->_dev, NM_RES_BUFFER, bucketBytes, 4096, NM_FMT_NONE,
+                                     (uint32_t)bucketBytes, 1, (uint32_t)bucketBytes, 0, &info) != NM_V2_OK) {
+                return nil;
+            }
+        }
+        if (info.cpu_ptr) {
+            if (pointer) {
+                memcpy(info.cpu_ptr, pointer, length);
+                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                info.token_kind, info.token_flags);
+            } else if (fromPool) {
+                memset(info.cpu_ptr, 0, length);
+                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                info.token_kind, info.token_flags);
+            }
+        }
+        NMV2Buffer *buf = [[NMV2Buffer alloc] init];
+        buf->_device = (id<MTLDevice>)self;
+        buf->_backendBox = st->_backendBox;
+        buf->_res = info;
+        buf->_length = length;
+        buf->_options = options;
+        buf->_ownedPoolEpoch = poolEpoch;
+        buf->_ownedPoolBucketBytes = bucketBytes;
+        return buf;
+    }
+
     NmV2ResourceInfo info{};
     if (nm_v2_resource_alloc(st->_dev, NM_RES_BUFFER, (uint64_t)length, 4096, NM_FMT_NONE,
                              (uint32_t)length, 1, (uint32_t)length, 0, &info) != NM_V2_OK) {
@@ -19183,6 +20027,7 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     buf->_noCopyPtr = pointer;
     buf->_noCopyLen = length;
     buf->_isHostImport = YES;
+    buf->_isGpuRo = (root->_gpuAccessMask == 1u);
     buf->_physRange = nm_v2_make_phys_range(0u, 0ULL, (uint64_t)(uintptr_t)pointer, 0ULL, (uint64_t)length);
     // #510 P1 #9 / P2 #15 / P2 #16 / F6 / F8: Register weak lease anchor so shadow uploads/writebacks/CPU
     // writes maintain full bidirectional cache coherence with `bytesNoCopy` host buffers without extending
@@ -19423,10 +20268,44 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                      (uint32_t)sampleCount, 1, 1, &ubwc) == NM_EMIT_OK) {
         NmV2ResourceInfo info{};
-        if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, ubwc.total_bo_bytes, 4096,
-                                             fmt, NM_LAYOUT_UBWC_4,
-                                             (uint32_t)desc.width, (uint32_t)desc.height,
-                                             ubwc.pixel_pitch, 0, &info) == NM_V2_OK) {
+        uint64_t poolEpoch = 0ULL;
+        const BOOL poolEligible =
+            (ubwc.total_bo_bytes >= kNMV2OwnedPoolMinBytes && ubwc.total_bo_bytes <= kNMV2OwnedPoolMaxSingleBytes);
+        BOOL gotBo = NO;
+        if (poolEligible &&
+            [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                        allocBytes:ubwc.total_bo_bytes
+                            layout:NM_LAYOUT_UBWC_4
+                       pixelFormat:fmt
+                             width:(uint32_t)desc.width
+                            height:(uint32_t)desc.height
+                       strideBytes:ubwc.pixel_pitch
+                       sampleCount:(uint32_t)sampleCount
+                           outInfo:&info
+                          outEpoch:&poolEpoch]) {
+            // #910 invariant: Re-init UBWC 4.0 flag plane to 0xFF before reusing a pooled UBWC BO!
+            if (nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation,
+                                                info.token_kind, info.token_flags,
+                                                (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                (uint32_t)sampleCount, ubwc.pixel_pitch) == NM_V2_OK) {
+                gotBo = YES;
+            } else {
+                nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                       info.token_kind, info.token_flags);
+                info = NmV2ResourceInfo{};
+                poolEpoch = 0ULL;
+            }
+        }
+        if (!gotBo) {
+            poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+            if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, ubwc.total_bo_bytes, 4096,
+                                                 fmt, NM_LAYOUT_UBWC_4,
+                                                 (uint32_t)desc.width, (uint32_t)desc.height,
+                                                 ubwc.pixel_pitch, 0, &info) == NM_V2_OK) {
+                gotBo = YES;
+            }
+        }
+        if (gotBo) {
             if (sampleCount > 1) {
                 nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
             }
@@ -19440,6 +20319,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             tex->_bufferOffset = 0;
             tex->_nmPixelFormat = fmt;
             tex->_layout = NM_LAYOUT_UBWC_4;
+            if (poolEligible && poolEpoch != 0ULL) {
+                tex->_ownedPoolEpoch = poolEpoch;
+                tex->_ownedPoolAllocBytes = ubwc.total_bo_bytes;
+            }
             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
             return tex;
         }
@@ -19459,13 +20342,29 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             return nil;
         }
         NmV2ResourceInfo info{};
-        const int32_t arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
-                                                             fmt, NM_LAYOUT_TILED_6_3,
-                                                             (uint32_t)desc.width, (uint32_t)desc.height,
-                                                             tiled.pixel_pitch, 0, &info);
-        if (arc != NM_V2_OK) {
-            nm_v2_log_nil_tex("newTextureWithDescriptor:", "depth_alloc_err", desc, fmt, arc, st->_dev);
-            return nil;
+        uint64_t poolEpoch = 0ULL;
+        const BOOL poolEligible = (layers == 1 &&
+            tiled.total_bo_bytes >= kNMV2OwnedPoolMinBytes && tiled.total_bo_bytes <= kNMV2OwnedPoolMaxSingleBytes);
+        BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                                                 allocBytes:tiled.total_bo_bytes
+                                                     layout:NM_LAYOUT_TILED_6_3
+                                                pixelFormat:fmt
+                                                      width:(uint32_t)desc.width
+                                                     height:(uint32_t)desc.height
+                                                strideBytes:tiled.pixel_pitch
+                                                sampleCount:(uint32_t)sampleCount
+                                                    outInfo:&info
+                                                   outEpoch:&poolEpoch];
+        if (!gotBo) {
+            poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+            const int32_t arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
+                                                                 fmt, NM_LAYOUT_TILED_6_3,
+                                                                 (uint32_t)desc.width, (uint32_t)desc.height,
+                                                                 tiled.pixel_pitch, 0, &info);
+            if (arc != NM_V2_OK) {
+                nm_v2_log_nil_tex("newTextureWithDescriptor:", "depth_alloc_err", desc, fmt, arc, st->_dev);
+                return nil;
+            }
         }
         if (sampleCount > 1) {
             nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
@@ -19481,6 +20380,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         tex->_bufferOffset = 0;
         tex->_nmPixelFormat = fmt;
         tex->_layout = NM_LAYOUT_TILED_6_3;
+        if (poolEligible && poolEpoch != 0ULL) {
+            tex->_ownedPoolEpoch = poolEpoch;
+            tex->_ownedPoolAllocBytes = tiled.total_bo_bytes;
+        }
         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
         return tex;
     }
@@ -19570,13 +20473,30 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     }
     // D1-P0.3: Allocate ALL Z-slices for 3D textures and ALL layers for MSAA arrays!
     const uint64_t totalBytes = sliceStride * (uint64_t)zOrLayers;
+    const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+    const BOOL poolEligible = (!is3D && zOrLayers == 1 && mips == 1 && offset == 0 &&
+        totalBytes >= kNMV2OwnedPoolMinBytes && totalBytes <= kNMV2OwnedPoolMaxSingleBytes);
     NmV2ResourceInfo info{};
-    const int32_t arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, totalBytes, 4096, fmt,
-                                             (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr,
-                                             0, &info);
-    if (arc != NM_V2_OK) {
-        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "resource_alloc_err", desc, fmt, arc, st->_dev);
-        return nil;
+    uint64_t poolEpoch = 0ULL;
+    BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                                             allocBytes:totalBytes
+                                                 layout:NM_LAYOUT_LINEAR
+                                            pixelFormat:fmt
+                                                  width:(uint32_t)desc.width
+                                                 height:(uint32_t)desc.height
+                                            strideBytes:(uint32_t)bpr
+                                            sampleCount:(uint32_t)sampleCount
+                                                outInfo:&info
+                                               outEpoch:&poolEpoch];
+    if (!gotBo) {
+        poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+        const int32_t arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, totalBytes, 4096, fmt,
+                                                 (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr,
+                                                 0, &info);
+        if (arc != NM_V2_OK) {
+            nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "resource_alloc_err", desc, fmt, arc, st->_dev);
+            return nil;
+        }
     }
     NMV2Texture *tex = [[NMV2Texture alloc] init];
     tex->_device = (id<MTLDevice>)self;
@@ -19588,6 +20508,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     tex->_layerSizeBytes = (zOrLayers > 1 && sliceStride <= UINT32_MAX) ? (uint32_t)sliceStride : 0u;
     tex->_bufferOffset = offset;
     tex->_nmPixelFormat = fmt;
+    if (poolEligible && poolEpoch != 0ULL) {
+        tex->_ownedPoolEpoch = poolEpoch;
+        tex->_ownedPoolAllocBytes = totalBytes;
+    }
     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
     return tex;
 }
@@ -22452,6 +23376,38 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         pso->_vertexAttrs[i] = parsedAttrs[i];
     }
     pso->_label = [descriptor.label copy];
+
+    // nm04a Pillar 2: Pre-compile immutable A740 PSO state into a deduplicated `CP_SET_DRAW_STATE`
+    // group 0 segment (kill switch: NM_DISABLE_SDS=1). Falls back cleanly to inline emit if skipped.
+    static BOOL sDisableSds = NO;
+    static dispatch_once_t sDisableSdsOnce;
+    dispatch_once(&sDisableSdsOnce, ^{
+        const char *env = getenv("NM_DISABLE_SDS");
+        sDisableSds = (env != nullptr && env[0] == '1');
+    });
+    if (!sDisableSds) {
+        uint32_t sdsWords[512];
+        uint32_t sdsWritten = 0u;
+        if (nm_v2_compile_pso_draw_state(
+                st->_dev, &pso->_descTemplate,
+                pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
+                pso->_hasLinkageExt ? &pso->_linkageExt : nullptr,
+                pso->_hasExt2 ? &pso->_ext2 : nullptr,
+                sdsWords, (uint32_t)(sizeof(sdsWords) / sizeof(sdsWords[0])),
+                &sdsWritten) == NM_V2_OK &&
+            sdsWritten > 0u) {
+            NMV2StateSegmentSlab *sdsSlab = nil;
+            uint64_t sdsVa = 0ULL;
+            if ([st _uploadPsoDrawStateWords:sdsWords count:sdsWritten outSlab:&sdsSlab outVa:&sdsVa] &&
+                sdsSlab && sdsVa != 0ULL) {
+                pso->_sdsSlab = sdsSlab;
+                pso->_sdsVa = sdsVa;
+                pso->_sdsDwords = sdsWritten;
+                pso->_sdsEpoch = sdsSlab->_epoch;
+            }
+        }
+    }
+
     NMV2_LOCK(st) {
         st->_pipelineCache[cacheKey] = pso;
     }

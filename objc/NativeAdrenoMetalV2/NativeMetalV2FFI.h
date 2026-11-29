@@ -655,6 +655,161 @@ int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch,
                                                    uint64_t fs_pvt_id, uint32_t fs_pvt_gen,
                                                    uint16_t fs_pvt_kind, uint16_t fs_pvt_flags,
                                                    uint32_t fill_mode);
+int32_t nm_v2_batch_bind_render_pipeline_full_ext2_sds(NmV2CommandBatch *batch,
+                                                       const NmV2RenderPipelineDesc *desc,
+                                                       const NmV2RenderPipelineMrtExt *mrt_ext,
+                                                       const NmV2RenderPipelineLinkageExt *linkage_ext,
+                                                       const NmV2RenderPipelineExt2 *ext2,
+                                                       uint64_t vs_pvt_id, uint32_t vs_pvt_gen,
+                                                       uint16_t vs_pvt_kind, uint16_t vs_pvt_flags,
+                                                       uint64_t fs_pvt_id, uint32_t fs_pvt_gen,
+                                                       uint16_t fs_pvt_kind, uint16_t fs_pvt_flags,
+                                                       uint32_t fill_mode,
+                                                       uint64_t sds_va, uint32_t sds_dwords,
+                                                       uint64_t sds_bo_id, uint32_t sds_bo_gen,
+                                                       uint16_t sds_bo_kind, uint16_t sds_bo_flags);
+
+/* nm04a: Re-init UBWC 4.0 flag plane (0xFF uncompressed) on pooled UBWC texture reuse. */
+int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
+                                        uint64_t token_id, uint32_t token_gen,
+                                        uint16_t token_kind, uint16_t token_flags,
+                                        uint32_t width, uint32_t height,
+                                        uint16_t pixel_format, uint32_t sample_count,
+                                        uint32_t stride_bytes);
+
+/* nm04a: Single-lock batched draw-state + draw FFI call. */
+#define NM_V2_DRAW_BUNDLE_BIND_PIPELINE    (1u << 0)
+#define NM_V2_DRAW_BUNDLE_FS_PREFETCH      (1u << 1)
+#define NM_V2_DRAW_BUNDLE_VIEWPORTS        (1u << 2)
+#define NM_V2_DRAW_BUNDLE_BLEND_COLOR      (1u << 3)
+#define NM_V2_DRAW_BUNDLE_DEPTH_BIAS       (1u << 4)
+#define NM_V2_DRAW_BUNDLE_DEPTH_STENCIL    (1u << 5)
+#define NM_V2_DRAW_BUNDLE_BINDLESS_0       (1u << 6)
+#define NM_V2_DRAW_BUNDLE_BINDLESS_1       (1u << 7)
+#define NM_V2_DRAW_BUNDLE_VS_UBO           (1u << 8)
+#define NM_V2_DRAW_BUNDLE_FS_UBO           (1u << 9)
+#define NM_V2_DRAW_BUNDLE_VS_CONSTS        (1u << 10)
+#define NM_V2_DRAW_BUNDLE_FS_CONSTS        (1u << 11)
+#define NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS   (1u << 12)
+#define NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER (1u << 13)
+#define NM_V2_DRAW_BUNDLE_DRAW_DIRECT      (1u << 14)
+#define NM_V2_DRAW_BUNDLE_DRAW_INDEXED     (1u << 15)
+
+typedef struct NmV2BindlessBundleSlot {
+    uint32_t slot;
+    uint32_t ref_count;
+    uint64_t pool_id;
+    uint32_t pool_gen;
+    uint16_t pool_kind;
+    uint16_t pool_flags;
+    uint64_t pool_offset;
+    uint64_t pool_slice_bytes;
+    const uint64_t *ref_ids;
+    const uint32_t *ref_gens;
+    const uint16_t *ref_kinds;
+    const uint16_t *ref_flags;
+    const uint8_t *ref_is_write;
+} NmV2BindlessBundleSlot;
+
+typedef struct NmV2DrawBundle {
+    uint32_t flags;
+    uint32_t fill_mode;
+    const NmV2RenderPipelineDesc *pipe_desc;
+    const NmV2RenderPipelineMrtExt *mrt_ext;
+    const NmV2RenderPipelineLinkageExt *linkage_ext;
+    const NmV2RenderPipelineExt2 *ext2;
+    uint64_t vs_pvt_id;
+    uint32_t vs_pvt_gen;
+    uint16_t vs_pvt_kind;
+    uint16_t vs_pvt_flags;
+    uint64_t fs_pvt_id;
+    uint32_t fs_pvt_gen;
+    uint16_t fs_pvt_kind;
+    uint16_t fs_pvt_flags;
+    uint64_t sds_va;
+    uint32_t sds_dwords;
+    uint32_t _pad_sds;
+    uint64_t sds_bo_id;
+    uint32_t sds_bo_gen;
+    uint16_t sds_bo_kind;
+    uint16_t sds_bo_flags;
+    const NmV2FsPrefetchDesc *fs_prefetch;
+    const NmV2ViewportScissorEntry *viewports;
+    uint32_t viewport_count;
+    uint32_t depth_clip_clamp;
+    float depth_bias;
+    float depth_slope_scale;
+    float depth_bias_clamp;
+    uint32_t depth_bias_flags;
+    float blend_color[4];
+    uint32_t depth_test_enable;
+    uint32_t depth_write_enable;
+    uint32_t depth_compare_func;
+    uint32_t stencil_enable;
+    uint32_t stencil_front_word;
+    uint32_t stencil_back_word;
+    uint8_t stencil_front_read_mask;
+    uint8_t stencil_back_read_mask;
+    uint8_t stencil_front_write_mask;
+    uint8_t stencil_back_write_mask;
+    uint8_t stencil_front_ref;
+    uint8_t stencil_back_ref;
+    uint8_t _pad_ds[2];
+    NmV2BindlessBundleSlot bindless[2];
+    uint32_t vs_ubo_idx;
+    uint32_t fs_ubo_idx;
+    uint64_t vs_ubo_id;
+    uint32_t vs_ubo_gen;
+    uint16_t vs_ubo_kind;
+    uint16_t vs_ubo_flags;
+    uint64_t vs_ubo_offset;
+    uint64_t vs_ubo_size;
+    uint64_t fs_ubo_id;
+    uint32_t fs_ubo_gen;
+    uint16_t fs_ubo_kind;
+    uint16_t fs_ubo_flags;
+    uint64_t fs_ubo_offset;
+    uint64_t fs_ubo_size;
+    uint32_t vs_consts_dst_off_vec4s;
+    uint32_t vs_consts_byte_len;
+    const uint8_t *vs_consts_data;
+    uint32_t fs_consts_dst_off_vec4s;
+    uint32_t fs_consts_byte_len;
+    const uint8_t *fs_consts_data;
+    const NmV2VertexBindingDesc *vertex_bindings;
+    const uint64_t *vertex_binding_sizes;
+    const NmV2VertexAttrDesc *vertex_attrs;
+    uint32_t vertex_binding_count;
+    uint32_t vertex_attr_count;
+    uint32_t draw_prim_type;
+    uint32_t draw_vertex_start;
+    uint32_t draw_count;
+    uint32_t draw_instance_count;
+    uint32_t draw_base_instance;
+    int32_t draw_vertex_offset;
+    uint32_t draw_index_type;
+    uint64_t draw_idx_id;
+    uint32_t draw_idx_gen;
+    uint16_t draw_idx_kind;
+    uint16_t draw_idx_flags;
+    uint64_t draw_idx_offset;
+    uint32_t draw_prim_restart_flags;
+    uint32_t draw_prim_restart_index;
+} NmV2DrawBundle;
+
+int32_t nm_v2_resource_try_retire_for_reuse(NmV2Device *dev,
+                                            uint64_t token_id, uint32_t token_gen,
+                                            uint16_t token_kind, uint16_t token_flags,
+                                            uint32_t *out_reusable);
+int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev,
+                                     const NmV2RenderPipelineDesc *desc,
+                                     const NmV2RenderPipelineMrtExt *mrt_ext,
+                                     const NmV2RenderPipelineLinkageExt *linkage_ext,
+                                     const NmV2RenderPipelineExt2 *ext2,
+                                     uint32_t *out_dwords,
+                                     uint32_t max_dwords,
+                                     uint32_t *out_written_dwords);
+int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle);
 int32_t nm_v2_batch_dispatch_compute_indirect_ex(NmV2CommandBatch *batch,
                                                  uint64_t ind_id, uint32_t ind_gen,
                                                  uint16_t ind_kind, uint16_t ind_flags,

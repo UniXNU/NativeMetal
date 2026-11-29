@@ -140,6 +140,11 @@ public:
                                   uint32_t *out_ib2_word_offset);
     NmEmitStatus emit_ib2_call(uint32_t ib2_word_offset, uint32_t ib2_word_count);
     NmEmitStatus emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, uint32_t num_tex);
+    // Emit A740 CP_SET_DRAW_STATE for a precompiled immutable state segment (group_id 0..31)
+    // enabled for BINNING|GMEM|SYSMEM with DIRTY=1 so CP always executes on bind.
+    NmEmitStatus emit_draw_state_group(uint32_t group_id, uint64_t va, uint32_t dwords);
+    // Emit A740 CP_SET_DRAW_STATE(.disable_all_groups = true) to cleanly clear active SDS groups.
+    NmEmitStatus emit_disable_all_draw_states();
 
     // Query whether a BO token is already deduplicated on the current open segment.
     [[nodiscard]] bool has_bo_ref(const NmResourceToken &token) const;
@@ -297,6 +302,23 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
                                         const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
                                         const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
                                         const NmRenderPipelineExt2Payload *ext2 = nullptr);
+// Split pipeline emission for A740 CP_SET_DRAW_STATE (`nm04a`):
+// - `emit_render_pipeline_state_immutable`: precompilable static PSO registers (100% disjoint from
+//   all dynamic/bindless/VFD0/depth-bias/prefetch/const-load inline writers).
+// - `emit_render_pipeline_state_dynamic`: inline-only registers (`prog_cfg_crb` incl. SP_UPDATE_CNTL
+//   & SP_*_CONST_CONFIG so subsequent CP_LOAD_STATE6 constants/UBOs see the new constlen immediately,
+//   plus VFD_CNTL_0, SP_PS_INITIAL_TEX_LOAD_CNTL, GRAS_SU_CNTL, GRAS_CL_CNTL, VPC/PC RAST_CNTL,
+//   RB/GRAS DEPTH_PLANE_CNTL).
+NmEmitStatus emit_render_pipeline_state_immutable(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+    const NmRenderPipelineExt2Payload *ext2 = nullptr);
+NmEmitStatus emit_render_pipeline_state_dynamic(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+    const NmRenderPipelineExt2Payload *ext2 = nullptr);
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                            uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);

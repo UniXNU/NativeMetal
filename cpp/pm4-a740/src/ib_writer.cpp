@@ -373,6 +373,39 @@ NmEmitStatus IbWriter::emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, 
     return emit_reg32(A6XX_SP_PS_TSIZE(.sp_ps_tsize = num_tex));
 }
 
+NmEmitStatus IbWriter::emit_draw_state_group(uint32_t group_id, uint64_t va, uint32_t dwords) {
+    if (group_id >= 32u || va == 0ULL || (va & 0x3ULL) != 0ULL ||
+        dwords == 0u || dwords > 0xFFFFu) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t payload[3] = {
+        static_cast<uint32_t>(CP_SET_DRAW_STATE__0(
+            0,
+            .count = dwords,
+            .dirty = true,
+            .disable = false,
+            .disable_all_groups = false,
+            .load_immed = false,
+            .binning = true,
+            .gmem = true,
+            .sysmem = true,
+            .group_id = group_id).value),
+        static_cast<uint32_t>(va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((va >> 32u) & 0xFFFFFFFFu),
+    };
+    return emit_pkt7(CP_SET_DRAW_STATE, payload, 3u);
+}
+
+NmEmitStatus IbWriter::emit_disable_all_draw_states() {
+    const uint32_t dis_ds[3] = {
+        static_cast<uint32_t>(CP_SET_DRAW_STATE__0(
+            0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
+        0u,
+        0u,
+    };
+    return emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3u);
+}
+
 bool IbWriter::has_bo_ref(const NmResourceToken &token) const {
     if (!segment_open_ || batch_.segments.empty() || token.id == 0) {
         return false;

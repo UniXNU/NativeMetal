@@ -132,6 +132,9 @@ enum PlannedOp {
         ext2: Option<NmRenderPipelineExt2Payload>,
         ext2_bos: Vec<NmResourceToken>,
         fill_mode: u32,
+        sds_va: u64,
+        sds_dwords: u32,
+        sds_bo: Option<NmResourceToken>,
     },
     SetViewportScissor {
         viewport: ViewportRect,
@@ -400,6 +403,27 @@ impl CommandPlan {
         self.max_ib_relocs = max_relocs;
     }
 
+    /// Execute a multi-op draw-bundle update atomically (`#912` P1-5): if any sub-op returns
+    /// `Err`, both `ops` and `explicit_leases` roll back completely with zero hot-path allocations.
+    pub fn run_transactional<R, E, F>(&mut self, f: F) -> Result<R, E>
+    where
+        F: FnOnce(&mut Self) -> Result<R, E>,
+    {
+        let ops_len = self.ops.len();
+        self.explicit_leases.begin_tx();
+        match f(self) {
+            Ok(v) => {
+                self.explicit_leases.commit_tx();
+                Ok(v)
+            }
+            Err(e) => {
+                self.ops.truncate(ops_len);
+                self.explicit_leases.rollback_tx();
+                Err(e)
+            }
+        }
+    }
+
     /// Rule 3: Explicit `useResource` / `useHeap` residency declaration.
     pub fn use_resource(&mut self, token: NmResourceToken, access_mask: u32) {
         self.explicit_leases.add(token, access_mask);
@@ -612,14 +636,42 @@ impl CommandPlan {
         ext2_bos: Vec<NmResourceToken>,
         fill_mode: u32,
     ) -> Result<(), PlanError> {
+        self.bind_render_pipeline_full_ext2_sds(
+            pso, mrt_ext, linkage_ext, ext2, ext2_bos, fill_mode, 0, 0, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_render_pipeline_full_ext2_sds(
+        &mut self,
+        pso: RenderPipelineState,
+        mrt_ext: Option<RenderPipelineMrtExt>,
+        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+        ext2: Option<NmRenderPipelineExt2Payload>,
+        ext2_bos: Vec<NmResourceToken>,
+        fill_mode: u32,
+        sds_va: u64,
+        sds_dwords: u32,
+        sds_bo: Option<NmResourceToken>,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
+        }
+        if (sds_va != 0 || sds_dwords != 0)
+            && (sds_va == 0 || (sds_va & 0xF) != 0 || sds_dwords == 0 || sds_dwords > 0xFFFF)
+        {
+            return Err(EmitStatus::InvalidArgument.into());
         }
         self.explicit_leases.add(pso.vs_shader, ACCESS_EXEC);
         self.explicit_leases.add(pso.fs_shader, ACCESS_EXEC);
         for &tok in &ext2_bos {
             if tok.id != 0 {
                 self.explicit_leases.add(tok, ACCESS_READ | ACCESS_WRITE);
+            }
+        }
+        if let Some(tok) = sds_bo {
+            if tok.id != 0 {
+                self.explicit_leases.add(tok, ACCESS_READ);
             }
         }
         self.ops.push(PlannedOp::BindRenderPipeline {
@@ -629,6 +681,9 @@ impl CommandPlan {
             ext2,
             ext2_bos,
             fill_mode,
+            sds_va,
+            sds_dwords,
+            sds_bo,
         });
         Ok(())
     }
@@ -2425,6 +2480,9 @@ impl CommandPlan {
                     ext2,
                     ext2_bos,
                     fill_mode,
+                    sds_va,
+                    sds_dwords,
+                    sds_bo,
                 } => {
                     let vs_idx = ensure_res(pso.vs_shader, &mut resources, &mut res_index_by_id)?;
                     let fs_idx = ensure_res(pso.fs_shader, &mut resources, &mut res_index_by_id)?;
@@ -2434,6 +2492,22 @@ impl CommandPlan {
                     let fs_va = fs_desc.gpu_addr.va.checked_add(pso.fs_offset).ok_or(EmitStatus::BoundsOverflow)?;
                     if pso.vs_offset > vs_desc.gpu_addr.size_bytes || pso.fs_offset > fs_desc.gpu_addr.size_bytes {
                         return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    let mut sds_reloc: Option<(u32, u64, u64)> = None;
+                    if sds_va != 0 {
+                        let sds_bytes = u64::from(sds_dwords) * 4;
+                        let Some(tok) = sds_bo.filter(|t| t.id != 0) else {
+                            return Err(EmitStatus::InvalidArgument.into());
+                        };
+                        let sidx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+                        let sdesc = resources[sidx as usize];
+                        let Some(off) = sds_va.checked_sub(sdesc.gpu_addr.va) else {
+                            return Err(EmitStatus::BoundsOverflow.into());
+                        };
+                        if off.checked_add(sds_bytes).is_none_or(|end| end > sdesc.gpu_addr.size_bytes) {
+                            return Err(EmitStatus::BoundsOverflow.into());
+                        }
+                        sds_reloc = Some((sidx, off, sds_va));
                     }
                     let mut ext2_relocs: Vec<(u32, u64)> = Vec::new();
                     for tok in ext2_bos {
@@ -2527,7 +2601,7 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: pay_off,
                         payload_bytes: pay_len,
-                        inline_args: [vs_va, fs_va, 0, 0, 0],
+                        inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), 0],
                     });
                     relocs.push(NmRelocEntry {
                         command_index: cmd_idx,
@@ -2545,6 +2619,16 @@ impl CommandPlan {
                         access_flags: ACCESS_EXEC,
                         reserved: 0,
                     });
+                    if let Some((sidx, soff, sva)) = sds_reloc {
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: sidx,
+                            offset_in_resource: soff,
+                            expected_va: sva,
+                            access_flags: ACCESS_READ,
+                            reserved: 0,
+                        });
+                    }
                     for (ridx, rva) in ext2_relocs {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,

@@ -1960,8 +1960,105 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     st = writer.emit_pkt7(CP_SET_MODE, &mode0, 1);
     if (st != NM_EMIT_OK) return st;
 
-    // 4. Per-tile GMEM Load or Clear via A7XX CCU_RESOLVE + CCU_END_RESOLVE_GROUP (all active MRTs 0..7).
-    bool emitted_resolve = false;
+    // 4. Per-tile GMEM Load / Unaligned Pre-load / Clear via A7XX CCU_RESOLVE + CCU_END_RESOLVE_GROUP.
+    //    Turnip force_load rule (tu_cmd_buffer.cc / tu_clear_blit.cc): BLIT_EVENT_STORE writes whole
+    //    16x4 aligned blocks (`resolve_w_aligned x resolve_h_aligned`), whereas BLIT_EVENT_CLEAR only
+    //    clears `render_width x render_height`. Whenever a stored attachment has valid pixels outside
+    //    `(render_width, render_height)` inside the aligned store rect (checked independently on X & Y),
+    //    pre-load the aligned rect into GMEM via BLIT_EVENT_LOAD strictly BEFORE BLIT_EVENT_CLEAR
+    //    (separated by CCU_END_RESOLVE_GROUP) so edge pixels outside renderArea are preserved!
+    auto needs_unaligned_gmem_preload = [&](const NmRenderPassAttachmentDesc &att,
+                                            uint32_t load_act,
+                                            uint32_t store_act) -> bool {
+        if (att.va == 0ULL) return false;
+        const bool stores_att =
+            (store_act == NM_STORE_ACTION_STORE ||
+             store_act == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+        if (!stores_att || load_act == NM_LOAD_ACTION_LOAD) return false;
+        const bool x_spills = (plan.resolve_w_aligned > rp.render_width) && (att.width > rp.render_width);
+        const bool y_spills = (plan.resolve_h_aligned > rp.render_height) && (att.height > rp.render_height);
+        return x_spills || y_spills;
+    };
+
+    bool any_preload_clear_conflict = false;
+    bool color_preload[8]{};
+    bool depth_preload = false;
+    bool stencil_preload = false;
+    bool has_any_clear = false;
+    for (uint32_t i = 0; i < rp.color_count; ++i) {
+        const auto &ci = rp.colors[i];
+        if (ci.pixel_format == NM_FMT_NONE) continue;
+        color_preload[i] = needs_unaligned_gmem_preload(ci, ci.load_action, ci.store_action);
+        if (ci.load_action == NM_LOAD_ACTION_CLEAR) {
+            has_any_clear = true;
+            if (color_preload[i]) any_preload_clear_conflict = true;
+        }
+    }
+    if (rp.has_depth_stencil) {
+        const auto &ds = rp.depth_stencil;
+        const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+        if (!is_s8_only) {
+            depth_preload = needs_unaligned_gmem_preload(ds, ds.load_action, ds.store_action);
+            if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
+                has_any_clear = true;
+                if (depth_preload) any_preload_clear_conflict = true;
+            }
+        }
+        if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            uint32_t s_load = 0u, s_store = 0u;
+            extract_stencil_actions(ds, s_load, s_store);
+            stencil_preload = needs_unaligned_gmem_preload(ds, s_load, s_store);
+            if (s_load == NM_LOAD_ACTION_CLEAR) {
+                has_any_clear = true;
+                if (stencil_preload) any_preload_clear_conflict = true;
+            }
+        }
+    }
+
+    // 4a. Emit all BLIT_EVENT_LOAD operations first (regular LOAD + unaligned force_load preloads).
+    bool emitted_load_group = false;
+    for (uint32_t i = 0; i < rp.color_count; ++i) {
+        const auto &ci = rp.colors[i];
+        if (ci.pixel_format == NM_FMT_NONE) continue;
+        if (ci.load_action == NM_LOAD_ACTION_LOAD || color_preload[i]) {
+            st = emit_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
+                                       rp.sample_count, i /* color buffer_id 0..7 */, ResolveClearAspect::Color, BLIT_EVENT_LOAD,
+                                       plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+            if (st != NM_EMIT_OK) return st;
+            emitted_load_group = true;
+        }
+    }
+    if (rp.has_depth_stencil) {
+        const auto &ds = rp.depth_stencil;
+        const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+        if (!is_s8_only && (ds.load_action == NM_LOAD_ACTION_LOAD || depth_preload)) {
+            st = emit_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
+                                       rp.sample_count, 0x8u /* depth buffer_id 0x8 */, ResolveClearAspect::Depth, BLIT_EVENT_LOAD,
+                                       plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+            if (st != NM_EMIT_OK) return st;
+            emitted_load_group = true;
+        }
+        if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            uint32_t s_load = 0u, s_store = 0u;
+            extract_stencil_actions(ds, s_load, s_store);
+            (void)s_store;
+            if (s_load == NM_LOAD_ACTION_LOAD || stencil_preload) {
+                st = emit_resolve_mem_blit(writer, ds, plan.stencil_gmem_offset, rp.sample_count,
+                                           rp.sample_count, 0x9u /* stencil buffer_id 0x9 */, ResolveClearAspect::Stencil,
+                                           BLIT_EVENT_LOAD, plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+                if (st != NM_EMIT_OK) return st;
+                emitted_load_group = true;
+            }
+        }
+    }
+    // Serialize LOAD group before CLEAR group whenever any buffer_id needs both LOAD and CLEAR.
+    if (emitted_load_group && any_preload_clear_conflict && has_any_clear) {
+        st = emit_event_write7(writer, CCU_END_RESOLVE_GROUP);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // 4b. Emit all BLIT_EVENT_CLEAR operations on the exact unaligned render area.
+    bool emitted_clear_group = false;
     for (uint32_t i = 0; i < rp.color_count; ++i) {
         const auto &ci = rp.colors[i];
         if (ci.pixel_format == NM_FMT_NONE) continue;
@@ -1972,34 +2069,20 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                     i /* color buffer_id 0..7 */, ResolveClearAspect::Color, cvals,
                                     rp.render_width, rp.render_height);
             if (st != NM_EMIT_OK) return st;
-            emitted_resolve = true;
-        } else if (ci.load_action == NM_LOAD_ACTION_LOAD) {
-            st = emit_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
-                                       rp.sample_count, i /* color buffer_id 0..7 */, ResolveClearAspect::Color, BLIT_EVENT_LOAD,
-                                       plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
-            if (st != NM_EMIT_OK) return st;
-            emitted_resolve = true;
+            emitted_clear_group = true;
         }
     }
     if (rp.has_depth_stencil) {
         const auto &ds = rp.depth_stencil;
         const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
-        if (!is_s8_only) {
-            if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
-                uint32_t dvals[4]{};
-                pack_resolve_clear_color(ds.pixel_format, ds.clear_value, dvals);
-                st = emit_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-                                        0x8u /* depth buffer_id 0x8 */, ResolveClearAspect::Depth, dvals,
-                                        rp.render_width, rp.render_height);
-                if (st != NM_EMIT_OK) return st;
-                emitted_resolve = true;
-            } else if (ds.load_action == NM_LOAD_ACTION_LOAD) {
-                st = emit_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-                                           rp.sample_count, 0x8u /* depth buffer_id 0x8 */, ResolveClearAspect::Depth, BLIT_EVENT_LOAD,
-                                           plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
-                if (st != NM_EMIT_OK) return st;
-                emitted_resolve = true;
-            }
+        if (!is_s8_only && ds.load_action == NM_LOAD_ACTION_CLEAR) {
+            uint32_t dvals[4]{};
+            pack_resolve_clear_color(ds.pixel_format, ds.clear_value, dvals);
+            st = emit_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
+                                    0x8u /* depth buffer_id 0x8 */, ResolveClearAspect::Depth, dvals,
+                                    rp.render_width, rp.render_height);
+            if (st != NM_EMIT_OK) return st;
+            emitted_clear_group = true;
         }
         if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
             uint32_t s_load = 0u, s_store = 0u;
@@ -2011,17 +2094,12 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                         0x9u /* stencil buffer_id 0x9 */, ResolveClearAspect::Stencil,
                                         svals, rp.render_width, rp.render_height);
                 if (st != NM_EMIT_OK) return st;
-                emitted_resolve = true;
-            } else if (s_load == NM_LOAD_ACTION_LOAD) {
-                st = emit_resolve_mem_blit(writer, ds, plan.stencil_gmem_offset, rp.sample_count,
-                                           rp.sample_count, 0x9u /* stencil buffer_id 0x9 */, ResolveClearAspect::Stencil,
-                                           BLIT_EVENT_LOAD, plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
-                if (st != NM_EMIT_OK) return st;
-                emitted_resolve = true;
+                emitted_clear_group = true;
             }
         }
     }
-    if (emitted_resolve) {
+    const bool emitted_resolve = emitted_load_group || emitted_clear_group;
+    if (emitted_clear_group || (emitted_load_group && !(any_preload_clear_conflict && has_any_clear))) {
         st = emit_event_write7(writer, CCU_END_RESOLVE_GROUP);
         if (st != NM_EMIT_OK) return st;
     }
@@ -2106,7 +2184,15 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                 return NM_EMIT_ERR_INVALID_ARGUMENT;
             }
             const uint32_t base_cpp = pixel_format_cpp(ci.pixel_format);
+            // #912 P0-3: Fast BLIT_EVENT_STORE resolve writes whole 16x4 aligned blocks and would
+            // overwrite valid edge pixels of `resolve_colors[i]` outside `(render_width, render_height)`.
+            // Force exact-rect `emit_gmem_store_cp_blit_resolve` whenever the aligned resolve rect
+            // spills past renderArea into valid pixels of `resolve_colors[i]` (both UBWC and linear).
+            const bool resolve_unaligned_spill =
+                ((plan.resolve_w_aligned > rp.render_width) && (resolve_colors[i].width > rp.render_width)) ||
+                ((plan.resolve_h_aligned > rp.render_height) && (resolve_colors[i].height > rp.render_height));
             const bool can_fast_resolve =
+                !resolve_unaligned_spill &&
                 !resolve_needs_cp_blit(resolve_colors[i], rp.render_width, rp.render_height) &&
                 attachment_safe_for_fast_gmem_resolve(resolve_colors[i], rp.render_width, rp.render_height,
                                                       base_cpp, 1u, true, true);
@@ -2209,17 +2295,28 @@ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
 }
 
 NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
-    // Phase A (Mesa tu_cmd_buffer.cc:717): Transition directly from GMEM pass #k to GMEM pass #(k+1)
-    // without switching RB_CCU_CACHE_CNTL back to SYSMEM and immediately back to GMEM.
-    // Clean A7XX resolve/store path + drain writes + invalidate UCHE so pass #(k+1)'s TPL1 reads
-    // see every tile stored by pass #k's BLIT_EVENT_STORE.
-    NmEmitStatus st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
+    // Phase A + nm04a (Mesa tu_cmd_buffer.cc:350-420, 717): Transition directly from GMEM pass #k
+    // to GMEM pass #(k+1) without bouncing RB_CCU_CACHE_CNTL back to SYSMEM and immediately back
+    // to GMEM. Clean CCU color/depth + A7XX resolve/blit cache (+ A750 CACHE_CLEAN) -> drain ->
+    // WFI -> invalidate CCU color/depth + UCHE -> WFI so chained GMEM passes on UBWC4 attachments
+    // never observe stale CCU color/depth or flag cache lines.
+    NmEmitStatus st = emit_event_write7(writer, CCU_CLEAN_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
     if (st != NM_EMIT_OK) return st;
     if (writer.is_a750()) {
         st = emit_event_write7(writer, CACHE_CLEAN);
         if (st != NM_EMIT_OK) return st;
     }
     st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_INVALIDATE_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
     if (st != NM_EMIT_OK) return st;
     st = emit_event_write7(writer, CACHE_INVALIDATE7);
     if (st != NM_EMIT_OK) return st;
