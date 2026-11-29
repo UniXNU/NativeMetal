@@ -4443,6 +4443,7 @@ enum : uint32_t {
     NMV2Buffer *_srcBuf;
     uint64_t _srcOff;
     NMV2TransientBO *_dstBo;
+    uint64_t _dstOff; // byte offset of the staging slice inside _dstBo (data-arena slices)
     size_t _copyBytes;
 }
 @end
@@ -4497,6 +4498,7 @@ enum : uint32_t {
     NSMutableArray<NMV2ShadowSyncEntry *> *_curBatchShadowSyncs; // #510: explicit shadow entries for unsealed batch
     std::vector<NMV2DirectAccessRecord> _curBatchDirectAccesses; // #510 P1 #4/#5: direct accesses for unsealed batch
     NSMutableArray<NMV2DeferredUboCopy *> *_curBatchDeferredUboCopies; // #510 P1 #4/#5: submit-time UBO copies
+    NSMutableArray<NMV2DeferredUboCopy *> *_commitTimeUboCopies; // unaligned UBO slices filled at -commit
     NSArray<NMV2IoSurfaceShadowRoot *> *_committedShadowWriteRoots; // #510 P1 #6: commit-time pending write roots
     uint64_t _committedDirectWriteId; // #510 P1 #6: commit-time direct write tracker ID
     uint8_t _commitRegState;          // #510 F7: 0=NotStarted, 1=Registering, 2=Registered (guarded by _waitCond)
@@ -4577,6 +4579,7 @@ enum : uint32_t {
 - (NMV2TransientBO *)_allocDescArenaSliceBytes:(size_t)poolBytes
                                      outOffset:(uint64_t *)outOffset;
 - (void)_executeCommitOnSubmitQueue;
+- (void)_runCommitTimeUboCopies;
 - (void)_completeWithWaitCode:(int32_t)wrc
                  fenceRetired:(BOOL)fenceRetired
                   deviceState:(NMV2DeviceState *)capturedState
@@ -7074,25 +7077,35 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
     }
     // #510 P5-11: All aliasable (`_physRange.byteExtent > 0`) buffers already took the deferred
     // path above (`cmdBuf != nil`), so this fast path only runs for non-aliasable Metal uniform buffers!
-    if (st && st->_dev && buf->_res.token_id != 0) {
-        if (nm_v2_resource_is_gpu_dirty(st->_dev, buf->_res.token_id, buf->_res.token_generation,
-                                        buf->_res.token_kind, buf->_res.token_flags) != 0) {
-            if (nm_v2_device_wait_idle(st->_dev, 5000000000ULL) != NM_V2_OK) {
-                return NM_EMIT_ERR_INVALID_ARGUMENT;
-            }
-        }
-        if (nm_v2_resource_prepare_cpu_read(st->_dev, buf->_res.token_id, buf->_res.token_generation,
-                                            buf->_res.token_kind, buf->_res.token_flags) != NM_V2_OK) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
-        }
+    // Metal makes CPU writes to a shared buffer that happen before -commit visible to the GPU, and UI
+    // batchers fill vertex/uniform data after encoding the draw. So only reserve the staging slice here
+    // and copy the bytes at -commit (`-_runCommitTimeUboCopies`, which also waits out GPU-dirty sources).
+    static std::atomic<uint32_t> sUnalignedUboLogs{0};
+    if (sUnalignedUboLogs.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+        nm_v2_diag_logf("unaligned constant buffer staged at commit: offset=%llu bound=%llu copy=%zu%s",
+                        (unsigned long long)offset, (unsigned long long)sz, copyBytes,
+                        (uint64_t)copyBytes < sz ? " (truncated to 256 KiB)" : "");
     }
     uint64_t stageOff = 0ULL;
-    NMV2TransientBO *staged = [cmdBuf _allocDataArenaSlice:(const uint8_t *)buf->_res.cpu_ptr + offset
-                                                   byteLen:copyBytes
+    NMV2TransientBO *staged = [cmdBuf _allocDataArenaSlice:nullptr
+                                                   byteLen:0
                                                 allocBytes:allocBytes
                                                  outOffset:&stageOff];
-    if (!staged || staged->_res.gpu_va == 0ULL) {
+    if (!staged || staged->_res.gpu_va == 0ULL || !staged->_res.cpu_ptr) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    NMV2DeferredUboCopy *commitCopy = [[NMV2DeferredUboCopy alloc] init];
+    commitCopy->_srcBuf = buf;
+    commitCopy->_srcOff = offset;
+    commitCopy->_dstBo = staged;
+    commitCopy->_dstOff = stageOff;
+    commitCopy->_copyBytes = copyBytes;
+    @synchronized(cmdBuf) {
+        if (!cmdBuf->_commitTimeUboCopies) {
+            cmdBuf->_commitTimeUboCopies = [[NSMutableArray alloc] init];
+        }
+        [cmdBuf->_commitTimeUboCopies addObject:commitCopy];
+        [cmdBuf->_retainedObjects addObject:buf];
     }
     *outBoundRes = staged->_res;
     if (outBoundOffset) *outBoundOffset = stageOff;
@@ -8952,6 +8965,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
 - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
     if (!cb) return;
+    [cb _runCommitTimeUboCopies];
     // #510 P1 #6: Register committed shadow write counts BEFORE returning from `commit`
     // (and outside `_queueCond` to maintain strict lock hierarchy!).
     [cb _registerCommittedShadowWritesIfNeeded];
@@ -9845,6 +9859,11 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
             if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"deferred UBO staging buffer unavailable");
             return NO;
         }
+        if (dc->_dstOff > dc->_dstBo->_res.size_bytes ||
+            (uint64_t)dc->_copyBytes > dc->_dstBo->_res.size_bytes - dc->_dstOff) {
+            if (outErr) *outErr = nm_make_error(NM_V2_ERR_INVALID_ARG, @"deferred UBO staging slice out of bounds");
+            return NO;
+        }
         NMV2Buffer *buf = dc->_srcBuf;
         if (dc->_srcOff > buf->_length || dc->_copyBytes > (size_t)(buf->_length - dc->_srcOff)) {
             if (outErr) *outErr = nm_make_error(NM_V2_ERR_INVALID_ARG, @"deferred UBO staging range out of bounds");
@@ -9892,7 +9911,8 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
             if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"IOSurfaceLock(RO) failed during deferred UBO copy");
             return NO;
         }
-        memcpy(dc->_dstBo->_res.cpu_ptr, (const uint8_t *)buf->_res.cpu_ptr + dc->_srcOff, dc->_copyBytes);
+        memcpy((uint8_t *)dc->_dstBo->_res.cpu_ptr + dc->_dstOff,
+               (const uint8_t *)buf->_res.cpu_ptr + dc->_srcOff, dc->_copyBytes);
         if (buf->_iosurface) IOSurfaceUnlock(buf->_iosurface, kIOSurfaceLockReadOnly, nullptr);
         if (hasSubPr) {
             [st _endDirectCpuCacheScope:uboScope writeRanges:{} writeExtraTokens:{}];
@@ -10998,11 +11018,30 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
                   tailDirectLeaseId:tailDirectLeaseId];
     }
 }
+// Fill the unaligned-UBO staging slices reserved while encoding with the source bytes as they are now,
+// so CPU writes made after the draw was encoded but before -commit reach the GPU (Metal shared-storage
+// semantics). Runs on the committing thread before the command buffer can be submitted.
+- (void)_runCommitTimeUboCopies {
+    NSArray<NMV2DeferredUboCopy *> *copies = nil;
+    @synchronized(self) {
+        if (_committedFlag) return;
+        copies = _commitTimeUboCopies;
+        _commitTimeUboCopies = nil;
+    }
+    if (copies.count == 0) return;
+    NSError *err = nil;
+    if (![self _executeDeferredUboCopies:copies deviceState:nm_v2_state(_device) selfDirectLeaseId:0ULL outError:&err]) {
+        @synchronized(self) {
+            if (!_error) _error = err ?: nm_make_error(NM_V2_ERR_BACKEND, @"commit-time UBO staging failed");
+        }
+    }
+}
 - (void)commit {
     if (_queue) {
         [_queue _commitBuffer:self preferInline:NO];
         return;
     }
+    [self _runCommitTimeUboCopies];
     [self _registerCommittedShadowWritesIfNeeded];
     BOOL shouldRun = NO;
     @synchronized(self) {
