@@ -5,6 +5,9 @@ use core::mem::size_of;
 
 pub const NATIVE_ADRENO_ABI_VERSION: u32 = 2;
 pub const NATIVE_ADRENO_ABI_MAX_BUFFERS: usize = 128;
+pub const NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS: usize = 160;
+pub const NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS: u32 = 0x8000_0000;
+pub const NATIVE_ADRENO_SUBMIT_SCOPED_IMPORT_MASK: u32 = 0x0000_FFFF;
 pub const NATIVE_ADRENO_ABI_METADATA_BYTES: usize = 64;
 pub const NATIVE_ADRENO_NOTE_WORDS: usize = 30;
 
@@ -138,6 +141,39 @@ impl Default for NativeAdrenoAbiSubmit {
         }
     }
 }
+
+/// Optional scoped-import submit wire struct (3872 bytes, max 160 entries). Trailing entries
+/// `buffers[buffer_count .. buffer_count + import_count]` list only touched host-imported BOs
+/// with `iova = 0` and `bytes = 1 (read) | 3 (read+write)` so kernels supporting scoped
+/// maintenance skip full-VM sweeps (older kernels return kIOReturnBadArgument and fall back
+/// automatically to the legacy 3104-byte NativeAdrenoAbiSubmit).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiSubmitScoped {
+    pub buffer_count: u32,
+    pub reserved: u32,
+    pub queue: u64,
+    pub wait_fence: u64,
+    pub wait_timeout_ns: u64,
+    pub buffers: [NativeAdrenoAbiSubmitBuffer; NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS],
+}
+
+impl Default for NativeAdrenoAbiSubmitScoped {
+    fn default() -> Self {
+        Self {
+            buffer_count: 0,
+            reserved: 0,
+            queue: 0,
+            wait_fence: 0,
+            wait_timeout_ns: 0,
+            buffers: [NativeAdrenoAbiSubmitBuffer::default(); NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS],
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<NativeAdrenoAbiSubmitScoped>() == 3872);
+};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,6 +397,7 @@ unsafe impl AbiWirePod for NativeAdrenoAbiBoCpuUnmap {}
 unsafe impl AbiWirePod for NativeAdrenoAbiBoFree {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitBuffer {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmit {}
+unsafe impl AbiWirePod for NativeAdrenoAbiSubmitScoped {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitReply {}
 unsafe impl AbiWirePod for NativeAdrenoAbiWaitFence {}
 unsafe impl AbiWirePod for NativeAdrenoAbiMetadata {}

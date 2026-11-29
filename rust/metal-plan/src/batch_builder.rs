@@ -15,8 +15,8 @@ use native_metal_schema::{
 };
 
 use crate::layout::{
-    bytes_per_pixel, compute_linear_mip_layout_with_pitch0, decide_render_mode_for_pass_mrt,
-    validate_tiled63_surface, RenderModeDecision,
+    bytes_per_pixel, compute_linear_mip_layout_with_pitch0,
+    decide_render_mode_for_pass_mrt_for_chip, validate_tiled63_surface, RenderModeDecision,
 };
 use crate::render_pass::{
     DepthStencilState, RenderPassAttachment, RenderPassDescriptor, RenderPipelineMrtExt,
@@ -312,6 +312,7 @@ enum PlannedOp {
     ExplicitBarrier {
         flush_cache: bool,
         invalidate_cache: bool,
+        fb_fetch_only: bool,
     },
     WriteTimestamp {
         dst: NmResourceToken,
@@ -345,6 +346,7 @@ pub struct CommandPlan {
     max_ib_dwords: u32,
     max_ib_bo_refs: u32,
     max_ib_relocs: u32,
+    chip_id: u32,
     committed: bool,
 }
 
@@ -363,7 +365,16 @@ impl CommandPlan {
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
+            chip_id: native_metal_schema::ADRENO740_CHIP_ID,
             committed: false,
+        }
+    }
+
+    /// Configure target GPU chip ID (e.g. `ADRENO750_CHIP_ID = 0x43051401`) so GMEM tile
+    /// budgeting matches hardware VPC attr-buf + CCU carveouts.
+    pub fn set_chip_id(&mut self, chip_id: u32) {
+        if chip_id != 0 {
+            self.chip_id = chip_id;
         }
     }
 
@@ -549,7 +560,7 @@ impl CommandPlan {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
-        if bindings.len() > 8 || attrs.len() > 8 {
+        if bindings.len() > 16 || attrs.len() > 16 {
             return Err(EmitStatus::InvalidArgument.into());
         }
         if !binding_sizes.is_empty() && binding_sizes.len() != bindings.len() {
@@ -1349,9 +1360,19 @@ impl CommandPlan {
     }
 
     pub fn explicit_barrier(&mut self, flush_cache: bool, invalidate_cache: bool) {
+        self.explicit_barrier_ex(flush_cache, invalidate_cache, false);
+    }
+
+    pub fn explicit_barrier_ex(
+        &mut self,
+        flush_cache: bool,
+        invalidate_cache: bool,
+        fb_fetch_only: bool,
+    ) {
         self.ops.push(PlannedOp::ExplicitBarrier {
             flush_cache,
             invalidate_cache,
+            fb_fetch_only,
         });
     }
 
@@ -1637,6 +1658,7 @@ impl CommandPlan {
             telemetry.gmem_fused_pass_count = fuse_legal_intra_cb_gmem_passes(
                 &mut self.ops,
                 registry,
+                self.chip_id,
                 allow_gmem_batch,
                 allow_ubwc_batch,
                 &pass_has_self_feedback,
@@ -1904,7 +1926,8 @@ impl CommandPlan {
                                 gmem_checks.iter().map(|(d, io)| (d, *io)).collect();
                             let res_refs: Vec<&NmResourceDescriptor> =
                                 resolve_descs.iter().collect();
-                            let decision = decide_render_mode_for_pass_mrt(
+                            let decision = decide_render_mode_for_pass_mrt_for_chip(
+                                self.chip_id,
                                 &check_refs,
                                 &res_refs,
                                 rp.render_width,
@@ -1917,22 +1940,6 @@ impl CommandPlan {
                                 pass_has_uav_writes.get(&pass_id).copied().unwrap_or(false);
                             let has_midpass_barrier =
                                 pass_has_midpass_barrier.get(&pass_id).copied().unwrap_or(false);
-                            // Check if SYSMEM can legally execute this pass (mirroring emitter.cpp
-                            // `can_fallback_to_sysmem`: no MSAA clear, no Linear depth/stencil, and no
-                            // UBWC4 stencil or unsupported depth format).
-                            let any_msaa_clear = samples > 1
-                                && (rp.color_attachments.iter().any(|a| {
-                                    a.texture.id != 0 && a.load_action == LoadAction::Clear
-                                }) || rp.depth_stencil_attachment.is_some_and(|ds| {
-                                    ds.load_action == LoadAction::Clear
-                                        || ((rp.stencil_flags
-                                            & native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS)
-                                            != 0
-                                            && ((rp.stencil_flags
-                                                >> native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
-                                                & native_metal_schema::attachment_flags::STENCIL_LOAD_MASK)
-                                                == LoadAction::Clear as u32)
-                                }));
                             let sysmem_illegal_ds = rp.depth_stencil_attachment.is_some_and(|ds| {
                                 registry.get_live(ds.texture).map_or(true, |m| {
                                     let d = m.descriptor;
@@ -1957,9 +1964,7 @@ impl CommandPlan {
                                     let tiles = rp.render_width.div_ceil(bin_width.max(1))
                                         * rp.render_height.div_ceil(bin_height.max(1));
                                     if (tiles > 1 && has_uav_write)
-                                        || (has_midpass_barrier
-                                            && !any_msaa_clear
-                                            && !sysmem_illegal_ds)
+                                        || (has_midpass_barrier && !sysmem_illegal_ds)
                                     {
                                         RenderMode::Sysmem as u32
                                     } else {
@@ -2044,7 +2049,24 @@ impl CommandPlan {
                                     && pl.depth_stencil.load_action == LoadAction::Clear as u16)
                                 || ds_stencil_clears;
                             if samples > 1 && has_clear {
-                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                // A740/A750 A2D cannot clear MSAA directly, so pm4-a740 runs an
+                                // empty-body GMEM Clear+Store pre-pass before Sysmem draws whenever
+                                // the MSAA attachments satisfy GMEM tiling rules.
+                                let clear_checks: Vec<(&NmResourceDescriptor, bool)> =
+                                    gmem_checks.iter().map(|(d, _)| (d, true)).collect();
+                                let clear_dec = decide_render_mode_for_pass_mrt_for_chip(
+                                    self.chip_id,
+                                    &clear_checks,
+                                    &[],
+                                    rp.render_width,
+                                    rp.render_height,
+                                    samples,
+                                    true,
+                                    false,
+                                );
+                                if !matches!(clear_dec, RenderModeDecision::Gmem { .. }) {
+                                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                }
                             }
                             if pl.has_depth_stencil != 0 {
                                 let ds_fmt = pl.depth_stencil.pixel_format;
@@ -4153,6 +4175,7 @@ impl CommandPlan {
                 PlannedOp::ExplicitBarrier {
                     flush_cache,
                     invalidate_cache,
+                    fb_fetch_only,
                 } => {
                     let mut bflags = base_flags;
                     if flush_cache {
@@ -4169,7 +4192,7 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: 0,
                         payload_bytes: 0,
-                        inline_args: [0, 0, 0, 0, 0],
+                        inline_args: [u64::from(fb_fetch_only), 0, 0, 0, 0],
                     });
                 }
                 PlannedOp::WriteTimestamp { dst, dst_offset } => {
@@ -4404,6 +4427,7 @@ fn is_draw_op(op: &PlannedOp) -> bool {
 fn eval_gmem_eligible_for_fusion(
     rp: &RenderPassDescriptor,
     registry: &ResourceRegistry,
+    chip_id: u32,
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
     has_feedback: bool,
@@ -4519,7 +4543,8 @@ fn eval_gmem_eligible_for_fusion(
     let check_refs: Vec<(&NmResourceDescriptor, bool)> =
         gmem_checks.iter().map(|(d, io)| (d, *io)).collect();
     let res_refs: Vec<&NmResourceDescriptor> = resolve_descs.iter().collect();
-    match decide_render_mode_for_pass_mrt(
+    match decide_render_mode_for_pass_mrt_for_chip(
+        chip_id,
         &check_refs,
         &res_refs,
         rp.render_width,
@@ -4541,6 +4566,7 @@ fn try_merge_gmem_pass_descs(
     d1: &RenderPassDescriptor,
     d2: &RenderPassDescriptor,
     registry: &ResourceRegistry,
+    chip_id: u32,
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
 ) -> Option<(RenderPassDescriptor, u32, u32)> {
@@ -4671,6 +4697,7 @@ fn try_merge_gmem_pass_descs(
     let (bin_w, bin_h) = eval_gmem_eligible_for_fusion(
         &merged,
         registry,
+        chip_id,
         allow_gmem_batch,
         allow_ubwc_batch,
         false,
@@ -4885,7 +4912,7 @@ fn estimate_fused_gmem_ib_budget(
                 }
             }
             PlannedOp::SetVertexBuffers { bindings, .. } => {
-                body_words = body_words.saturating_add(140);
+                body_words = body_words.saturating_add(200);
                 for b in bindings {
                     bos.insert(b.buffer.id);
                     relocs = relocs.saturating_add(1);
@@ -4998,6 +5025,7 @@ fn estimate_fused_gmem_ib_budget(
 fn fuse_legal_intra_cb_gmem_passes(
     ops: &mut Vec<PlannedOp>,
     registry: &ResourceRegistry,
+    chip_id: u32,
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
     pass_has_self_feedback: &BTreeMap<u32, bool>,
@@ -5051,7 +5079,7 @@ fn fuse_legal_intra_cb_gmem_passes(
         if p1_has_sync
             || p1_has_uav_write
             || p1_multi_vp
-            || eval_gmem_eligible_for_fusion(d1, registry, allow_gmem_batch, allow_ubwc_batch, fb1)
+            || eval_gmem_eligible_for_fusion(d1, registry, chip_id, allow_gmem_batch, allow_ubwc_batch, fb1)
                 .is_none()
         {
             out.extend_from_slice(&orig[idx..=end1]);
@@ -5107,6 +5135,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                 || eval_gmem_eligible_for_fusion(
                     d2,
                     registry,
+                    chip_id,
                     allow_gmem_batch,
                     allow_ubwc_batch,
                     fb2,
@@ -5145,6 +5174,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                 &merged_desc,
                 d2,
                 registry,
+                chip_id,
                 allow_gmem_batch,
                 allow_ubwc_batch,
             ) else {

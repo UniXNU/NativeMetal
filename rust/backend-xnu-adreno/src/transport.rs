@@ -729,22 +729,65 @@ impl XnuAdrenoTransport for MockXnuTransport {
             }
             method::CLOSE_QUEUE => Ok(0),
             method::SUBMIT => {
-                if input.len() != size_of::<NativeAdrenoAbiSubmit>() {
-                    return Err(XnuAdrenoError::AbiMismatch("bad SUBMIT size"));
-                }
-                let mut req = NativeAdrenoAbiSubmit::default();
-                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
-                if req.buffer_count == 0 || req.buffer_count as usize > crate::abi::NATIVE_ADRENO_ABI_MAX_BUFFERS {
-                    return Err(XnuAdrenoError::InvalidArgument("SUBMIT buffer_count out of range"));
-                }
-                for i in 0..req.buffer_count as usize {
-                    let sb = req.buffers[i];
-                    if !self.bos.contains_key(&sb.handle) {
-                        return Err(XnuAdrenoError::InvalidBoHandle);
-                    }
-                    self.submitted_words_total += (sb.bytes / 4) as usize;
-                }
-                self.submitted_ib_count += req.buffer_count as usize;
+                let buffer_count: usize =
+                    if input.len() == size_of::<NativeAdrenoAbiSubmit>() {
+                        let mut req = NativeAdrenoAbiSubmit::default();
+                        crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                        if req.buffer_count == 0
+                            || req.buffer_count as usize > crate::abi::NATIVE_ADRENO_ABI_MAX_BUFFERS
+                        {
+                            return Err(XnuAdrenoError::InvalidArgument(
+                                "SUBMIT buffer_count out of range",
+                            ));
+                        }
+                        for i in 0..req.buffer_count as usize {
+                            let sb = req.buffers[i];
+                            if !self.bos.contains_key(&sb.handle) {
+                                return Err(XnuAdrenoError::InvalidBoHandle);
+                            }
+                            self.submitted_words_total += (sb.bytes / 4) as usize;
+                        }
+                        req.buffer_count as usize
+                    } else if input.len() == size_of::<crate::abi::NativeAdrenoAbiSubmitScoped>() {
+                        let mut req = crate::abi::NativeAdrenoAbiSubmitScoped::default();
+                        crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                        let scoped = (req.reserved & crate::abi::NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS) != 0;
+                        let import_count = if scoped {
+                            (req.reserved & crate::abi::NATIVE_ADRENO_SUBMIT_SCOPED_IMPORT_MASK) as usize
+                        } else {
+                            0
+                        };
+                        if req.buffer_count == 0
+                            || req.buffer_count as usize + import_count
+                                > crate::abi::NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS
+                        {
+                            return Err(XnuAdrenoError::InvalidArgument(
+                                "scoped SUBMIT counts out of range",
+                            ));
+                        }
+                        for i in 0..req.buffer_count as usize {
+                            let sb = req.buffers[i];
+                            if !self.bos.contains_key(&sb.handle) {
+                                return Err(XnuAdrenoError::InvalidBoHandle);
+                            }
+                            self.submitted_words_total += (sb.bytes / 4) as usize;
+                        }
+                        for i in 0..import_count {
+                            let sb = req.buffers[req.buffer_count as usize + i];
+                            if sb.iova != 0 || (sb.bytes != 1 && sb.bytes != 3) {
+                                return Err(XnuAdrenoError::InvalidArgument(
+                                    "invalid scoped import entry",
+                                ));
+                            }
+                            if !self.bos.contains_key(&sb.handle) {
+                                return Err(XnuAdrenoError::InvalidBoHandle);
+                            }
+                        }
+                        req.buffer_count as usize
+                    } else {
+                        return Err(XnuAdrenoError::AbiMismatch("bad SUBMIT size"));
+                    };
+                self.submitted_ib_count += buffer_count;
                 let f = self.next_fence;
                 self.next_fence += 1;
                 self.timestamp_ticks += 1000;
