@@ -815,6 +815,52 @@ mod tests {
     }
 
     #[test]
+    fn msaa_clear_in_sysmem_refusal_names_its_reason() {
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let mut d = make_buffer_desc(501, ADRENO740_VA_START + 0x0A00_0000, 4 * 256 * 4 * 256, 1, CoherencyMode::OwnedCoherent);
+        d.token.kind = ResourceKind::Texture2D as u16;
+        d.width = 256;
+        d.height = 256;
+        d.stride_bytes = 256 * 4 * 4;
+        d.pixel_format = PixelFormat::Bgra8Unorm as u16;
+        let rt = reg.register_resource(d, None, None).unwrap();
+        let mut p = CommandPlan::new(501, BackendKind::XnuAdreno, 0, batch_flags::RELEASE_NO_SAMPLING);
+        p.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt,
+                    resolve_texture: None,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 256,
+                render_height: 256,
+                sample_count: 4,
+                render_mode: RenderMode::Sysmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            },
+            true,
+        )
+        .unwrap();
+        p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        p.end_render_pass().unwrap();
+        let _ = take_last_reject_detail();
+        assert!(matches!(
+            p.freeze_to_batch(&reg, &mut cache, 1),
+            Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+        ));
+        let detail = take_last_reject_detail().expect("refusal detail recorded");
+        assert!(detail.contains("4x MSAA attachment cleared in a sysmem pass"), "{detail}");
+        assert!(detail.contains("sysmem requested by the encoder"), "{detail}");
+        assert!(take_last_reject_detail().is_none());
+    }
+
+    #[test]
     fn phase3_layer2_gmem_selection_feedback_and_unpadded_fallback() {
         use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
         let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
@@ -1319,6 +1365,40 @@ mod tests {
         let mut p_scan = CommandPlan::new(505, BackendKind::XnuAdreno, 0, flags_all);
         p_scan.present_scanout(ubwc_ok);
         assert!(p_scan.freeze_to_batch(&reg, &mut cache, 1).is_err());
+    }
+
+    #[test]
+    fn msaa_resolve_into_unpadded_linear_target_stays_in_gmem() {
+        // WebGL's default 300x150 canvas: the IOSurface is 1216-byte rows, 150 rows, 4 KiB-rounded (184320 bytes),
+        // not padded to the 16x4 fast-store grid and so not GMEM-approved by the backend. store_cp_blit writes the
+        // exact rectangle, so the pass stays in GMEM (in SYSMEM its MSAA clear would be refused).
+        let mk = |id: u64, va: u64, size: u64, stride: u32, approved: bool| NmResourceDescriptor {
+            token: NmResourceToken { id, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 },
+            gpu_addr: NmGpuAddress { va, address_space_generation: 1, size_bytes: size, align_bytes: 4096, flags: 0 },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 0,
+                gpu_access_mask: 3,
+                capability_flags: if approved { visibility_flags::GMEM_APPROVED_BY_BACKEND } else { 0 },
+            },
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: 300,
+            height: 150,
+            stride_bytes: stride,
+        };
+        let msaa = mk(701, ADRENO740_VA_START + 0x4000_0000, 4864 * 152, 4864, true);
+        let canvas = mk(702, ADRENO740_VA_START + 0x4100_0000, 184_320, 1216, false);
+        let short = mk(703, ADRENO740_VA_START + 0x4200_0000, 1216 * 149, 1216, false);
+        let decide = |res: &NmResourceDescriptor| {
+            decide_render_mode_for_pass_mrt(&[(&msaa, false)], &[res], 300, 150, 4, true, false)
+        };
+        assert!(matches!(decide(&canvas), RenderModeDecision::Gmem { .. }), "{:?}", decide(&canvas));
+        assert!(
+            matches!(decide(&short), RenderModeDecision::Sysmem { reason: "resolve_target_unsafe_for_gmem" }),
+            "{:?}",
+            decide(&short)
+        );
     }
 
     #[test]

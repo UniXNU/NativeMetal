@@ -492,6 +492,20 @@ void extract_stencil_actions(const NmRenderPassAttachmentDesc &ds,
     }
 }
 
+// A 1x resolve target is written with Mesa's store_cp_blit (A2D CP_BLIT, exact render rectangle) instead of the fast
+// BLIT_EVENT_STORE when BLIT_EVENT_STORE cannot average its format, or when it is a linear surface that is not padded
+// to the 16x4 store grid (for example a 300x150 WebGL canvas IOSurface): BLIT_EVENT_STORE writes whole 16x4 blocks and
+// would run past the end of such a surface.
+static bool resolve_needs_cp_blit(const NmRenderPassAttachmentDesc &dst, uint32_t render_w, uint32_t render_h) {
+    if (!nm_a740_gmem_blit_can_resolve(dst.pixel_format)) return true;
+    if (dst.layout != NM_LAYOUT_LINEAR) return false;
+    const uint64_t cpp = pixel_format_cpp(dst.pixel_format);
+    const uint64_t aligned_w = align_up_u32(render_w, NM_A740_GMEM_ALIGN_W);
+    const uint64_t aligned_h = align_up_u32(render_h, NM_A740_GMEM_ALIGN_H);
+    return !(dst.stride_bytes >= aligned_w * cpp &&
+             dst.size_bytes >= static_cast<uint64_t>(dst.stride_bytes) * aligned_h);
+}
+
 bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att,
                                            uint32_t render_w, uint32_t render_h,
                                            uint32_t cpp, uint32_t samples,
@@ -638,6 +652,8 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
 
     // For GMEM store_cp_blit resolve targets (formats where !blit_can_resolve, e.g. RGBA16F),
     // CP_BLIT clips cleanly to the exact render area without 16x4 over-fetch padding.
+    // Unpadded linear resolve targets are accepted via cp_blit_ok in nm_a740_plan_gmem_tiles_mrt_for_chip
+    // and routed to store_cp_blit via resolve_needs_cp_blit in emit_gmem_tile_end_mrt.
     if (is_resolve_target && !nm_a740_gmem_blit_can_resolve(att.pixel_format)) {
         const uint64_t min_row = static_cast<uint64_t>(render_w) * static_cast<uint64_t>(cpp);
         const uint64_t min_bytes = static_cast<uint64_t>(att.stride_bytes) * static_cast<uint64_t>(render_h);
@@ -2060,7 +2076,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
             }
             const uint32_t base_cpp = pixel_format_cpp(ci.pixel_format);
             const bool can_fast_resolve =
-                nm_a740_gmem_blit_can_resolve(ci.pixel_format) &&
+                !resolve_needs_cp_blit(resolve_colors[i], rp.render_width, rp.render_height) &&
                 attachment_safe_for_fast_gmem_resolve(resolve_colors[i], rp.render_width, rp.render_height,
                                                       base_cpp, 1u, true, true);
             if (!can_fast_resolve) {
@@ -2117,8 +2133,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
             const auto &ci = rp.colors[i];
             if (ci.pixel_format == NM_FMT_NONE) continue;
             if (ci.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE &&
-                (cp_blit_resolve_mask & (1u << i)) == 0u &&
-                nm_a740_gmem_blit_can_resolve(ci.pixel_format)) {
+                (cp_blit_resolve_mask & (1u << i)) == 0u) {
                 st = emit_resolve_mem_blit(writer, resolve_colors[i], plan.color_gmem_offset[i],
                                            rp.sample_count, 1u /* resolve to MSAA_ONE */,
                                            i, ResolveClearAspect::Color, BLIT_EVENT_STORE,

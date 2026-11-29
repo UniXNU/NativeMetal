@@ -3,6 +3,20 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+std::thread_local! {
+    static LAST_REJECT_DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Records why the current freeze refused a command (read back with `take_last_reject_detail`).
+fn note_reject_detail(detail: String) {
+    LAST_REJECT_DETAIL.with(|d| *d.borrow_mut() = Some(detail));
+}
+
+/// Detail of the last planning refusal on this thread, if one was recorded; clears it.
+pub fn take_last_reject_detail() -> Option<String> {
+    LAST_REJECT_DETAIL.with(|d| d.borrow_mut().take())
+}
+
 use native_metal_schema::{
     batch_flags, command_flags, serialize_command_batch, serialize_command_batch_inprocess,
     stage_mask, BackendKind, CommandOpcode,
@@ -1919,6 +1933,8 @@ impl CommandPlan {
                         // 16x4 fast-resolve padding safety, optional per-MRT MSAA resolve targets
                         // (BLIT_EVENT_STORE or Mesa store_cp_blit), and absence of real self-feedback;
                         // cleanly auto-downgrade to SYSMEM when GMEM budget overflows.
+                        // Why this pass ends up in SYSMEM, for refusal messages further down.
+                        let mut sysmem_reason: &'static str = "sysmem requested by the encoder";
                         if rp.render_mode == RenderMode::Gmem {
                             let has_feedback =
                                 pass_has_self_feedback.get(&pass_id).copied().unwrap_or(false);
@@ -1966,12 +1982,20 @@ impl CommandPlan {
                                     if (tiles > 1 && has_uav_write)
                                         || (has_midpass_barrier && !sysmem_illegal_ds)
                                     {
+                                        sysmem_reason = if tiles > 1 && has_uav_write {
+                                            "gmem downgraded: several bins with storage writes"
+                                        } else {
+                                            "gmem downgraded: mid-pass barrier"
+                                        };
                                         RenderMode::Sysmem as u32
                                     } else {
                                         RenderMode::Gmem as u32
                                     }
                                 }
-                                RenderModeDecision::Sysmem { .. } => RenderMode::Sysmem as u32,
+                                RenderModeDecision::Sysmem { reason } => {
+                                    sysmem_reason = reason;
+                                    RenderMode::Sysmem as u32
+                                }
                             };
                         }
                         // Contract 7 (#228.1 & #228.2 & C1-P0.1) strict Adreno 740 HW guards:
@@ -2064,7 +2088,25 @@ impl CommandPlan {
                                     true,
                                     false,
                                 );
-                                if !matches!(clear_dec, RenderModeDecision::Gmem { .. }) {
+                                if let RenderModeDecision::Sysmem {
+                                    reason: prepass_reason,
+                                } = clear_dec
+                                {
+                                    note_reject_detail(format!(
+                                        "pass {}: {}x MSAA attachment cleared in a sysmem pass ({}; clear pre-pass: {}); {}x{}, colour {:?}, depth/stencil fmt {} layout {}",
+                                        pass_id,
+                                        samples,
+                                        sysmem_reason,
+                                        prepass_reason,
+                                        rp.render_width,
+                                        rp.render_height,
+                                        pl.colors[..(pl.color_count as usize).min(8)]
+                                            .iter()
+                                            .map(|c| (c.pixel_format, c.layout, c.load_action))
+                                            .collect::<Vec<_>>(),
+                                        if pl.has_depth_stencil != 0 { pl.depth_stencil.pixel_format } else { 0 },
+                                        if pl.has_depth_stencil != 0 { pl.depth_stencil.layout } else { 0 },
+                                    ));
                                     return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                                 }
                             }

@@ -824,9 +824,12 @@ pub fn decide_render_mode_for_pass_mrt_for_chip(
         // other formats or unpadded / imported IOSurface 1x targets stay in GMEM via Mesa
         // store_cp_blit (TILE6_2 -> 1x with GRAS_A2D_SCISSOR clamped to render_w x render_h, #228.1)
         // so MSAA CLEAR uses BLIT_EVENT_CLEAR and A2D never writes dst.samples > 1.
+        // Linear targets also take store_cp_blit (exact render rectangle) when they are not padded to the 16x4 fast
+        // store grid, e.g. a 300x150 WebGL canvas IOSurface; the backend's GMEM approval only covers that padding.
+        let approved = (res_desc.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND) != 0;
         let resolve_ok = if res_desc.width < render_w || res_desc.height < render_h {
             false
-        } else if attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true) {
+        } else if approved && attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true) {
             true
         } else if res_desc.layout == ImageLayout::Linear as u16 {
             let cpp = bytes_per_pixel_gmem(res_desc.pixel_format);
