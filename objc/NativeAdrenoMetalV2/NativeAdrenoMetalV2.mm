@@ -5626,67 +5626,52 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     uint32_t hostDestroyStatus = NM_V2_DESTROY_FREED;
     if (dev) {
-        const BOOL hasSeparateRoot = (_rootRes.token_id != 0 && _rootRes.token_id != _res.token_id);
-        if (_res.token_id != 0) {
-            if (_isHostImport && !hasSeparateRoot) {
-                if (nm_v2_resource_is_gpu_dirty(dev, _res.token_id, _res.token_generation,
-                                                _res.token_kind, _res.token_flags) != 0) {
+        // An unaligned bytesNoCopy buffer is a linear view (_res) of a page-rounded host import (_rootRes):
+        // drop the view first, then run the careful host-import teardown on the root that owns the pages.
+        const BOOL hostView = _isHostImport && _rootRes.token_id != 0 && _rootRes.token_id != _res.token_id;
+        if (hostView && _res.token_id != 0) {
+            if (nm_v2_resource_is_gpu_dirty(dev, _res.token_id, _res.token_generation,
+                                            _res.token_kind, _res.token_flags) != 0 ||
+                nm_v2_resource_is_gpu_dirty(dev, _rootRes.token_id, _rootRes.token_generation,
+                                            _rootRes.token_kind, _rootRes.token_flags) != 0) {
+                (void)nm_v2_device_wait_idle(dev, 5000000000ULL);
+                (void)nm_v2_resource_prepare_cpu_read(dev, _res.token_id, _res.token_generation,
+                                                      _res.token_kind, _res.token_flags);
+            }
+            nm_v2_resource_destroy(dev, _res.token_id, _res.token_generation,
+                                   _res.token_kind, _res.token_flags);
+        }
+        const NmV2ResourceInfo hostRes = hostView ? _rootRes : _res;
+        if (hostRes.token_id != 0) {
+            if (_isHostImport) {
+                if (nm_v2_resource_is_gpu_dirty(dev, hostRes.token_id, hostRes.token_generation,
+                                                hostRes.token_kind, hostRes.token_flags) != 0) {
                     (void)nm_v2_device_wait_idle(dev, 5000000000ULL);
-                    (void)nm_v2_resource_prepare_cpu_read(dev, _res.token_id, _res.token_generation,
-                                                          _res.token_kind, _res.token_flags);
+                    (void)nm_v2_resource_prepare_cpu_read(dev, hostRes.token_id, hostRes.token_generation,
+                                                          hostRes.token_kind, hostRes.token_flags);
                 }
-                (void)nm_v2_resource_destroy_ex(dev, _res.token_id, _res.token_generation,
-                                                _res.token_kind, _res.token_flags,
+                (void)nm_v2_resource_destroy_ex(dev, hostRes.token_id, hostRes.token_generation,
+                                                hostRes.token_kind, hostRes.token_flags,
                                                 &hostDestroyStatus);
                 if (hostDestroyStatus == NM_V2_DESTROY_PENDING) {
                     if (nm_v2_device_wait_idle(dev, 5000000000ULL) == NM_V2_OK) {
-                        (void)nm_v2_resource_destroy_ex(dev, _res.token_id, _res.token_generation,
-                                                        _res.token_kind, _res.token_flags,
+                        (void)nm_v2_resource_destroy_ex(dev, hostRes.token_id, hostRes.token_generation,
+                                                        hostRes.token_kind, hostRes.token_flags,
                                                         &hostDestroyStatus);
                     }
                 } else if (hostDestroyStatus == NM_V2_DESTROY_FAILED) {
-                    (void)nm_v2_resource_destroy_ex(dev, _res.token_id, _res.token_generation,
-                                                    _res.token_kind, _res.token_flags,
+                    (void)nm_v2_resource_destroy_ex(dev, hostRes.token_id, hostRes.token_generation,
+                                                    hostRes.token_kind, hostRes.token_flags,
                                                     &hostDestroyStatus);
                 }
             } else {
-                if (_isHostImport &&
-                    nm_v2_resource_is_gpu_dirty(dev, _res.token_id, _res.token_generation,
-                                                _res.token_kind, _res.token_flags) != 0) {
-                    (void)nm_v2_device_wait_idle(dev, 5000000000ULL);
-                    (void)nm_v2_resource_prepare_cpu_read(dev, _res.token_id, _res.token_generation,
-                                                          _res.token_kind, _res.token_flags);
-                }
-                nm_v2_resource_destroy(dev, _res.token_id, _res.token_generation,
-                                       _res.token_kind, _res.token_flags);
+                nm_v2_resource_destroy(dev, hostRes.token_id, hostRes.token_generation,
+                                       hostRes.token_kind, hostRes.token_flags);
             }
         }
-        if (hasSeparateRoot) {
-            if (_isHostImport) {
-                if (nm_v2_resource_is_gpu_dirty(dev, _rootRes.token_id, _rootRes.token_generation,
-                                                _rootRes.token_kind, _rootRes.token_flags) != 0) {
-                    (void)nm_v2_device_wait_idle(dev, 5000000000ULL);
-                    (void)nm_v2_resource_prepare_cpu_read(dev, _rootRes.token_id, _rootRes.token_generation,
-                                                          _rootRes.token_kind, _rootRes.token_flags);
-                }
-                (void)nm_v2_resource_destroy_ex(dev, _rootRes.token_id, _rootRes.token_generation,
-                                                _rootRes.token_kind, _rootRes.token_flags,
-                                                &hostDestroyStatus);
-                if (hostDestroyStatus == NM_V2_DESTROY_PENDING) {
-                    if (nm_v2_device_wait_idle(dev, 5000000000ULL) == NM_V2_OK) {
-                        (void)nm_v2_resource_destroy_ex(dev, _rootRes.token_id, _rootRes.token_generation,
-                                                        _rootRes.token_kind, _rootRes.token_flags,
-                                                        &hostDestroyStatus);
-                    }
-                } else if (hostDestroyStatus == NM_V2_DESTROY_FAILED) {
-                    (void)nm_v2_resource_destroy_ex(dev, _rootRes.token_id, _rootRes.token_generation,
-                                                    _rootRes.token_kind, _rootRes.token_flags,
-                                                    &hostDestroyStatus);
-                }
-            } else {
-                nm_v2_resource_destroy(dev, _rootRes.token_id, _rootRes.token_generation,
-                                       _rootRes.token_kind, _rootRes.token_flags);
-            }
+        if (!hostView && _rootRes.token_id != 0 && _rootRes.token_id != _res.token_id) {
+            nm_v2_resource_destroy(dev, _rootRes.token_id, _rootRes.token_generation,
+                                   _rootRes.token_kind, _rootRes.token_flags);
         }
     }
     if (_iosurfaceRoot) {
@@ -17219,22 +17204,23 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
         nm_v2_oslog_err("newBufferNoCopy -> nil (null_or_zero ptr=%p len=%lu)", pointer, (unsigned long)length);
         return nil;
     }
-    // Pin the enclosing 4 KiB-aligned host page range and create a zero-copy sub-page buffer view
-    // when pointer has a sub-page offset (e.g. RenderBox/iconservicesagent passing 2 KiB-aligned
-    // pointers like 0x...800), preserving exact Metal buffer length and deallocator arguments.
+    // Pin the enclosing 4 KiB-aligned host page range and expose the caller's exact bytes as a
+    // zero-copy linear buffer view when pointer or length is not 4 KiB aligned (e.g. RenderBox /
+    // IconRendering passing unaligned malloc blocks or non-page-multiple lengths).
     const uintptr_t addr = (uintptr_t)pointer;
-    const uint64_t pageAlignedBase = ((uint64_t)addr) & ~4095ULL;
-    const uint64_t headSlack = (uint64_t)addr - pageAlignedBase;
-    if ((uint64_t)length > UINT64_MAX - headSlack - 4095ULL) {
+    const uint64_t pageBase = ((uint64_t)addr) & ~4095ULL;
+    const uint64_t headSlack = (uint64_t)addr - pageBase;
+    if ((uint64_t)length > UINT32_MAX - headSlack - 4095ULL) {
         return nil;
     }
-    const uint64_t importLen = (headSlack + (uint64_t)length + 4095ULL) & ~4095ULL;
-    if (importLen < (uint64_t)length || importLen == 0ULL || importLen > UINT64_MAX - pageAlignedBase) {
+    const uint64_t pinBytes = (headSlack + (uint64_t)length + 4095ULL) & ~4095ULL;
+    if (pinBytes < (uint64_t)length || pinBytes == 0ULL || pinBytes > UINT64_MAX - pageBase) {
         return nil;
     }
+    const BOOL needsView = (headSlack != 0ULL || pinBytes != (uint64_t)length);
     int32_t resRc = NM_V2_OK;
-    NMV2IoSurfaceRoot *noCopyRes = [st _beginNoCopyHostImportRangeBase:pageAlignedBase
-                                                                 bytes:importLen
+    NMV2IoSurfaceRoot *noCopyRes = [st _beginNoCopyHostImportRangeBase:pageBase
+                                                                 bytes:pinBytes
                                                                  outRc:&resRc];
     if (!noCopyRes) {
         nm_v2_oslog_err("newBufferNoCopy -> nil (reservation rc=%d addr=0x%llx len=%lu)",
@@ -17245,20 +17231,20 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     const BOOL wantRo = ((options & (1UL << 24)) != 0);
     uint32_t effGpuAccess = wantRo ? 1u : 3u;
     NmV2ResourceInfo rootInfo{};
-    int32_t allocRc = nm_v2_resource_alloc_ex(st->_dev, NM_RES_BUFFER, importLen, 4096,
+    int32_t allocRc = nm_v2_resource_alloc_ex(st->_dev, NM_RES_BUFFER, pinBytes, 4096,
                                               NM_FMT_NONE, NM_LAYOUT_LINEAR,
-                                              (uint32_t)importLen, 1, (uint32_t)importLen,
-                                              pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
+                                              (uint32_t)pinBytes, 1, (uint32_t)pinBytes,
+                                              pageBase, effGpuAccess, &effGpuAccess, &rootInfo);
     if (allocRc != NM_V2_OK && rootInfo.token_id == 0 &&
         (allocRc == NM_V2_ERR_BACKEND || allocRc == NM_V2_ERR_PLAN)) {
         const BOOL purged = [st _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:YES];
         if (purged || hadIdleBeforeNoCopy) {
             effGpuAccess = wantRo ? 1u : 3u;
             rootInfo = NmV2ResourceInfo{};
-            allocRc = nm_v2_resource_alloc_ex(st->_dev, NM_RES_BUFFER, importLen, 4096,
+            allocRc = nm_v2_resource_alloc_ex(st->_dev, NM_RES_BUFFER, pinBytes, 4096,
                                               NM_FMT_NONE, NM_LAYOUT_LINEAR,
-                                              (uint32_t)importLen, 1, (uint32_t)importLen,
-                                              pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
+                                              (uint32_t)pinBytes, 1, (uint32_t)pinBytes,
+                                              pageBase, effGpuAccess, &effGpuAccess, &rootInfo);
         }
     }
     [st _endNoCopyHostImportReservation:noCopyRes
@@ -17271,15 +17257,16 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
         // Metal API contract: returning nil MUST NEVER invoke or retain the caller's deallocator.
         return nil;
     }
+    void *const pageBasePtr = (void *)(uintptr_t)pageBase;
     if (!rootInfo.cpu_ptr) {
-        rootInfo.cpu_ptr = (void *)(uintptr_t)pageAlignedBase;
-    } else if ((uintptr_t)rootInfo.cpu_ptr != (uintptr_t)pageAlignedBase) {
+        rootInfo.cpu_ptr = pageBasePtr;
+    } else if (rootInfo.cpu_ptr != pageBasePtr) {
         nm_v2_resource_destroy(st->_dev, rootInfo.token_id, rootInfo.token_generation,
                                rootInfo.token_kind, rootInfo.token_flags);
         return nil;
     }
-    NmV2ResourceInfo activeInfo = rootInfo;
-    if (headSlack != 0ULL) {
+    NmV2ResourceInfo info = rootInfo;
+    if (needsView) {
         NmV2ResourceInfo viewInfo{};
         const int32_t vrc = nm_v2_resource_create_view(
             st->_dev, rootInfo.token_id, rootInfo.token_generation,
@@ -17298,16 +17285,24 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
         }
         if (!viewInfo.cpu_ptr) {
             viewInfo.cpu_ptr = pointer;
+        } else if (viewInfo.cpu_ptr != pointer) {
+            nm_v2_resource_destroy(st->_dev, viewInfo.token_id, viewInfo.token_generation,
+                                   viewInfo.token_kind, viewInfo.token_flags);
+            nm_v2_resource_destroy(st->_dev, rootInfo.token_id, rootInfo.token_generation,
+                                   rootInfo.token_kind, rootInfo.token_flags);
+            return nil;
         }
-        activeInfo = viewInfo;
+        info = viewInfo;
+        nm_v2_resource_mark_cpu_written(st->_dev, rootInfo.token_id, rootInfo.token_generation,
+                                        rootInfo.token_kind, rootInfo.token_flags);
     }
-    nm_v2_resource_mark_cpu_written(st->_dev, rootInfo.token_id, rootInfo.token_generation,
-                                    rootInfo.token_kind, rootInfo.token_flags);
+    nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                    info.token_kind, info.token_flags);
     NMV2Buffer *buf = [[NMV2Buffer alloc] init];
     buf->_device = (id<MTLDevice>)self;
     buf->_backendBox = st->_backendBox;
-    buf->_res = activeInfo;
-    if (headSlack != 0ULL) {
+    buf->_res = info;
+    if (needsView) {
         buf->_rootRes = rootInfo;
     }
     buf->_length = length;
