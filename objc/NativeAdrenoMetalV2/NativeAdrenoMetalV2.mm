@@ -7554,7 +7554,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
     commitCopy->_dstBo = staged;
     commitCopy->_dstOff = stageOff;
     commitCopy->_copyBytes = copyBytes;
-    @synchronized(cmdBuf) {
+    NMV2_LOCK(cmdBuf) {
         if (!cmdBuf->_commitTimeUboCopies) {
             cmdBuf->_commitTimeUboCopies = [[NSMutableArray alloc] init];
         }
@@ -11564,7 +11564,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     // (signals only ever raise the value, so segments that already signalled are unaffected). Otherwise a
     // later encodeWaitForEvent: or another client's waitUntilSignaledValue: blocks until it times out.
     if (hasExistingError && segs.count > 0) {
-        @synchronized(self) {
+        NMV2_LOCK(self) {
             if (!_pendingEventSignals) _pendingEventSignals = [[NSMutableArray alloc] init];
             for (NMV2CmdSegment *seg in segs) {
                 if (seg->_kind == kNMV2SegGpuBatch && seg->_signals.count > 0) {
@@ -11863,7 +11863,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 // semantics). Runs on the committing thread before the command buffer can be submitted.
 - (void)_runCommitTimeUboCopies {
     NSArray<NMV2DeferredUboCopy *> *copies = nil;
-    @synchronized(self) {
+    NMV2_LOCK(self) {
         if (_committedFlag) return;
         copies = _commitTimeUboCopies;
         _commitTimeUboCopies = nil;
@@ -11871,7 +11871,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     if (copies.count == 0) return;
     NSError *err = nil;
     if (![self _executeDeferredUboCopies:copies deviceState:nm_v2_state(_device) selfDirectLeaseId:0ULL outError:&err]) {
-        @synchronized(self) {
+        NMV2_LOCK(self) {
             if (!_error) _error = err ?: nm_make_error(NM_V2_ERR_BACKEND, @"commit-time UBO staging failed");
         }
     }
@@ -13052,7 +13052,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         sourceOrigin.y > sh || sourceSize.height > sh - sourceOrigin.y ||
         destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
         destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y) {
-        @synchronized(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds"); }
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds"); }
         return YES;
     }
     const uint64_t rowBytes = (uint64_t)sourceSize.width * (uint64_t)bpp;
@@ -13062,7 +13062,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     NMV2TransientBO *stage = nm_v2_alloc_transient_bo_ex(_cmdBuf->_device, NM_RES_BUFFER,
                                                          nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || stage->_res.token_id == 0) {
-        @synchronized(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled texture copy"); }
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled texture copy"); }
         return YES;
     }
     {
@@ -13093,7 +13093,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             (uint32_t)sourceSize.width, (uint32_t)sourceSize.height);
     }
     if (rc != NM_V2_OK) {
-        @synchronized(_cmdBuf) { _cmdBuf->_error = nm_make_error(rc, @"staged tiled copyFromTexture blit failed"); }
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(rc, @"staged tiled copyFromTexture blit failed"); }
         return YES;
     }
     _cmdBuf->_hasGpuCommands = YES;
