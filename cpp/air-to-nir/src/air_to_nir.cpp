@@ -57,6 +57,7 @@ struct PointerRef {
     bool local_is_typed_array = false;
     bool local_is_scalar_or_vec = false;
     bool is_null_tex = false;
+    bool is_null_or_dead_const = false;
     nir_def *null_tex_cond = nullptr; // optional i1: true when texture is null
     nir_def *sel_cond = nullptr;      // i1 condition for PtrKind::Selected
     std::shared_ptr<PointerRef> sel_true;
@@ -1062,7 +1063,8 @@ private:
                 record_binding(NM_AIR_BIND_FRAMEBUFFER_FETCH, arg, fb_slot);
                 nir_def *fc = nir_load_frag_coord(&b_);
                 nir_def *px = nir_f2i32(&b_, nir_channels(&b_, fc, 0x3));
-                const bool is_ms_fb = (arg.tex_dim == 6u || arg.sample_interp);
+                const bool is_ms_fb = (arg.tex_dim == 6u || arg.sample_interp ||
+                                       (entry_.stage == AirStage::Fragment && opts_.local_size_override[0] > 1u));
                 const unsigned nsrcs = opts_.bindless ? 3u : 2u;
                 nir_tex_instr *tex = nir_tex_instr_create(b_.shader, nsrcs);
                 tex->op = is_ms_fb ? nir_texop_txf_ms : nir_texop_txf;
@@ -1379,11 +1381,17 @@ private:
     AirVal materialize_constant(const AirFunction &fn, const AirConstant &c) {
         AirVal av;
         av.type_id = c.type_id;
-        if (c.kind == ValueKind::ConstNull) return make_zero_val(c.type_id);
+        if (c.kind == ValueKind::ConstNull) {
+            AirVal zv = make_zero_val(c.type_id);
+            if (zv.is_ptr) zv.ptr.is_null_or_dead_const = true;
+            return zv;
+        }
         if (c.kind == ValueKind::ConstUndef || c.kind == ValueKind::ConstPoison) {
             const AirType &t = cur_mod_->types[c.type_id];
             if (t.kind == TypeKind::Struct || t.kind == TypeKind::Array || t.kind == TypeKind::Pointer) {
-                return make_zero_val(c.type_id);
+                AirVal zv = make_zero_val(c.type_id);
+                if (zv.is_ptr) zv.ptr.is_null_or_dead_const = true;
+                return zv;
             }
             uint32_t nc = 1, bs = 32;
             bool fp = false;
@@ -1450,6 +1458,14 @@ private:
             return av;
         }
         if (c.kind == ValueKind::ConstExprCast && !c.elems.empty()) {
+            // Apple AIR folds GEP off a null constant/device pointer in dead/FC-guarded branches
+            // (e.g. VideoToolbox VTMTSComputeFunction) into `inttoptr (i64 offset to ptr addrspace(2))`.
+            if (c.opcode == 10u && c.type_id < cur_mod_->types.size() &&
+                cur_mod_->types[c.type_id].kind == TypeKind::Pointer) {
+                AirVal zv = make_zero_val(c.type_id);
+                zv.ptr.is_null_or_dead_const = true;
+                return zv;
+            }
             AirVal src = get_val(fn, empty_map_, c.elems[0]);
             if (src.is_ptr) {
                 src.type_id = c.type_id;
@@ -1992,7 +2008,8 @@ private:
 
     bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out) {
         out.type_id = res_tid;
-        if (ptr.kind == PtrKind::PredicatedOff) {
+        if (ptr.kind == PtrKind::PredicatedOff ||
+            (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
             out = make_zero_val(res_tid);
             return true;
         }
@@ -2220,7 +2237,8 @@ private:
     }
 
     bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align) {
-        if (ptr.kind == PtrKind::PredicatedOff) {
+        if (ptr.kind == PtrKind::PredicatedOff ||
+            (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
             return true;
         }
         if (val.is_agg && val.type_id < cur_mod_->types.size() && cur_mod_->types[val.type_id].kind == TypeKind::Struct) {
@@ -3570,6 +3588,16 @@ private:
             return true;
         }
 
+        // Fragment rasterization sample count: i32 @air.get_num_samples.i32(...)
+        if (name == "air.get_num_samples.i32" || name == "air.get_num_samples") {
+            const uint32_t samples =
+                (entry_.stage == AirStage::Fragment && opts_.local_size_override[0] > 0u)
+                    ? opts_.local_size_override[0]
+                    : 1u;
+            out.ssa = nir_imm_int(&b_, static_cast<int>(samples));
+            return true;
+        }
+
         // Texture, depth-texture & image operations
         if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
             starts_with(name, "air.sample_compare_") ||
@@ -3794,6 +3822,12 @@ private:
         }
         if (starts_with(op, "air.fmin3.") && a0() && a1() && a2()) {
             out.ssa = nir_fmin(&b_, nir_fmin(&b_, a0(), a1()), a2());
+            return true;
+        }
+        if (starts_with(op, "air.fmedian3.") && a0() && a1() && a2()) {
+            nir_def *mn = nir_fmin(&b_, a0(), a1());
+            nir_def *mx = nir_fmax(&b_, a0(), a1());
+            out.ssa = nir_fmax(&b_, mn, nir_fmin(&b_, mx, a2()));
             return true;
         }
         if (starts_with(op, "air.clamp.") && a0() && a1() && a2()) {
@@ -6647,6 +6681,7 @@ private:
             uint32_t bit_size = 32;
         };
         std::unordered_map<uint32_t, ConstScalar> xbb_const_scalar;
+        std::unordered_map<uint32_t, ConstScalar> finalized_const_phis;
         std::unordered_map<uint32_t, PhiConstState> phi_const_state;
 
         auto emit_edge_copies = [&](uint32_t from_bb, uint32_t to_bb,
@@ -6673,6 +6708,8 @@ private:
                     } else {
                         st.dynamic = true;
                     }
+                } else {
+                    phi_const_state[phi_vid].dynamic = true;
                 }
             }
             return true;
@@ -6772,6 +6809,17 @@ private:
                               bool irr_loop_mode) -> bool {
             // Start block local value map from root args + hoisted allocas + ONLY live spills/PHIs for `bi`.
             std::unordered_map<uint32_t, AirVal> bb_vals = vals;
+            if (dag_mode) {
+                // At top-level DAG (outside all loops), all predecessors of `bi` have already been emitted,
+                // so any constant PHI defined in `bi` is permanently invariant across all dominated loops!
+                for (const auto &inst : fn.blocks[bi].insts) {
+                    if (inst.kind != InstKind::Phi) break;
+                    auto pit = phi_const_state.find(inst.value_id);
+                    if (pit != phi_const_state.end() && pit->second.has_val && !pit->second.dynamic) {
+                        finalized_const_phis[inst.value_id] = ConstScalar{pit->second.val, pit->second.bit_size};
+                    }
+                }
+            }
             for (uint32_t vid : bb_needed_phis[bi]) {
                 if (dag_mode) {
                     auto pit = phi_const_state.find(vid);
@@ -6784,12 +6832,23 @@ private:
                         bb_vals[vid] = std::move(av);
                         continue;
                     }
+                } else if (!irr_loop_mode) {
+                    auto fit = finalized_const_phis.find(vid);
+                    if (fit != finalized_const_phis.end()) {
+                        AirVal av;
+                        av.type_id = phi_slots[vid].type_id;
+                        av.ssa = (fit->second.bit_size == 1)
+                                     ? nir_imm_bool(&b_, (fit->second.val & 1u) != 0)
+                                     : nir_imm_intN_t(&b_, fit->second.val, fit->second.bit_size);
+                        bb_vals[vid] = std::move(av);
+                        continue;
+                    }
                 }
                 AirVal av;
                 if (load_from_slot(vid, phi_slots[vid], av)) bb_vals[vid] = std::move(av);
             }
             for (uint32_t vid : bb_needed_spills[bi]) {
-                if (dag_mode) {
+                if (!irr_loop_mode) {
                     auto xit = xbb_const_scalar.find(vid);
                     if (xit != xbb_const_scalar.end()) {
                         AirVal av;
@@ -6857,13 +6916,13 @@ private:
                         AirVal cond = get_val(fn, bb_vals, inst.br_cond_val);
                         nir_def *c1 = cond.ssa ? cond.ssa : nir_imm_false(&b_);
                         bool const_cond = false;
-                        if (dag_mode && eval_const_bool(c1, const_cond)) {
+                        if (eval_const_bool(c1, const_cond)) {
                             const uint32_t target = const_cond ? inst.br_true_bb : inst.br_false_bb;
                             if (target < nbb) {
                                 live_bb[target] = 1;
                                 if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
                             }
-                            if (!emit_edge_transition(target, true)) return false;
+                            if (!emit_edge_transition(target, dag_mode)) return false;
                         } else {
                             if (inst.br_true_bb < nbb) {
                                 live_bb[inst.br_true_bb] = 1;
@@ -6888,7 +6947,7 @@ private:
                     AirVal sv = get_val(fn, bb_vals, inst.operands[0]);
                     nir_def *sval = sv.ssa ? sv.ssa : nir_imm_int(&b_, 0);
                     uint64_t const_sv = 0;
-                    if (dag_mode && eval_const_u64(sval, const_sv)) {
+                    if (eval_const_u64(sval, const_sv)) {
                         uint32_t target = inst.br_false_bb;
                         const uint64_t sm = mask_for_bits(sval->bit_size);
                         for (const auto &sc : inst.sw_cases) {
@@ -6901,7 +6960,7 @@ private:
                             live_bb[target] = 1;
                             if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
                         }
-                        if (!emit_edge_transition(target, true)) return false;
+                        if (!emit_edge_transition(target, dag_mode)) return false;
                     } else {
                         std::vector<nir_if *> sw_ifs;
                         bool ok = true;
@@ -6936,12 +6995,16 @@ private:
                     if (auto sit = cross_bb_spills.find(inst.value_id); sit != cross_bb_spills.end()) {
                         const AirVal &dv = bb_vals[inst.value_id];
                         if (!store_to_slot(inst.value_id, sit->second, dv)) return false;
-                        if (dag_mode && !sit->second.is_ptr_offset && !sit->second.is_agg && sit->second.var &&
+                        if (!irr_loop_mode && !sit->second.is_ptr_offset && !sit->second.is_agg && sit->second.var &&
                             dv.ssa && dv.ssa->num_components == 1) {
                             uint64_t cv = 0;
                             if (eval_const_u64(dv.ssa, cv)) {
                                 xbb_const_scalar[inst.value_id] = ConstScalar{cv, dv.ssa->bit_size};
+                            } else {
+                                xbb_const_scalar.erase(inst.value_id);
                             }
+                        } else {
+                            xbb_const_scalar.erase(inst.value_id);
                         }
                     }
                 }
@@ -7268,19 +7331,27 @@ private:
                     if (!irreducible) {
                         // Emit reducible region in topological order — every child loop reconverges at
                         // its nir_pop_loop before any subsequent supernode (including barriers/sam)!
+                        // Because backedges to loop_hdr are excluded from sn_succs, sn_topo is a strict
+                        // DAG starting at region_entry BOTH at top level and inside every reducible loop:
+                        // fold compile-time function-constant branches/switches and skip unreachable
+                        // supernodes/loops inside loops too (prevents 4000+ dead FC blocks inside
+                        // VTMTSComputeFunction's tile loops from exploding IR3 size and PVT_MEM spills).
+                        const bool top_level_dag = (loop_hdr == UINT32_MAX);
+                        live_bb[region_entry] = 1;
                         for (size_t idx = 0; idx < sn_topo.size(); ++idx) {
                             const SuperNode &sn = snodes[sn_topo[idx]];
+                            if (!live_bb[sn.entry]) continue;
                             const bool uncond_first = (idx == 0 && sn.entry == region_entry);
                             if (!sn.is_loop) {
                                 if (uncond_first) {
-                                    if (!emit_block(sn.entry, false, loop_hdr,
+                                    if (!emit_block(sn.entry, top_level_dag, loop_hdr,
                                                     (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false)) {
                                         return false;
                                     }
                                 } else {
                                     nir_if *nif = nir_push_if(
                                         &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
-                                    const bool ok = emit_block(sn.entry, false, loop_hdr,
+                                    const bool ok = emit_block(sn.entry, top_level_dag, loop_hdr,
                                                                (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false);
                                     nir_pop_if(&b_, nif);
                                     if (!ok) return false;

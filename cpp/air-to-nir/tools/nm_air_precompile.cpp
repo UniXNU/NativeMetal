@@ -67,8 +67,8 @@ int main(int argc, char **argv) {
     }
 
     NmAirCompiler *comp = nullptr;
-    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
-        std::fprintf(stderr, "ERROR: nm_air_compiler_create(A740) failed\n");
+    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_750, &comp) != NM_AIR_OK || !comp) {
+        std::fprintf(stderr, "ERROR: nm_air_compiler_create(A750) failed\n");
         return 4;
     }
 

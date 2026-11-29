@@ -11,7 +11,7 @@
 
 namespace {
 
-constexpr const char *kRevision = "air-to-nir-v9+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevision = "air-to-nir-v12-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -58,6 +58,7 @@ struct NmAirCompiler {
     uint32_t chip_id = 0;
 #ifdef NM_AIR_HAS_MESA
     struct fd_dev_id dev_id{};
+    struct fd_dev_info dev_info{};
     struct ir3_compiler *ir3 = nullptr;
 #endif
 };
@@ -67,7 +68,9 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740) return NM_AIR_ERR_UNSUPPORTED_CHIP;
+    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+        return NM_AIR_ERR_UNSUPPORTED_CHIP;
+    }
 
     auto *ctx = static_cast<NmAirCompiler *>(std::calloc(1, sizeof(NmAirCompiler)));
     if (!ctx) return NM_AIR_ERR_OUT_OF_MEMORY;
@@ -80,17 +83,30 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
+    ctx->dev_info = *info;
+    // NativeMetal PM4 uploads compute/VS driver params & immediates via ST6_CONSTANTS and
+    // keeps SP_PS_OUTPUT_CONST_CNTL/MASK = 0. Disable the two A750-only compiler lowerings
+    // (driver_params_ubo & alias.rt) so emitted IR3 matches NativeMetal's PM4 state contract
+    // while keeping all other FD750 ISA/hardware properties intact.
+    ctx->dev_info.props.load_shader_consts_via_preamble = false;
+    ctx->dev_info.props.has_alias_rt = false;
+    if (chip_id == NM_AIR_CHIP_ADRENO_750) {
+        // On Adreno 750 (a7xx_gen3), Mesa pairs early_preamble with load_shader_consts_via_preamble
+        // (zero ST6_CONSTANTS). Because NativeMetal uploads immediates/driver-params via ST6_CONSTANTS
+        // and updates SP_GFX_BINDLESS_BASE across draws of the same PSO, use standard wave-0 preambles.
+        ctx->dev_info.props.has_early_preamble = false;
+    }
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;
     opts.push_ubo_with_preamble = true;
     opts.bindless_fb_read_descriptor = -1;
     opts.bindless_fb_read_slot = -1;
-    opts.storage_16bit = info->props.storage_16bit;
+    opts.storage_16bit = ctx->dev_info.props.storage_16bit;
     // NativeMetal packs a single FMT6_16_UINT descriptor per SSBO (no dedicated FMT6_8_UINT slot+1
     // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
     opts.storage_8bit = false;
     opts.uche_trap_base = 0x0001fffffffff000ull;
-    ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, info, &opts);
+    ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
     if (!ctx->ir3) {
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
@@ -122,6 +138,10 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
 
 const char *nm_air_compiler_revision(void) {
     return kRevision;
+}
+
+uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler) {
+    return compiler ? compiler->chip_id : 0u;
 }
 
 NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
