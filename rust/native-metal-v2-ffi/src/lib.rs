@@ -4643,10 +4643,14 @@ pub extern "C" fn nm_v2_batch_commit(
                 ref mut last_error,
                 ..
             } = *g;
+            let _ = metal_plan::take_last_reject_detail();
             match taken_plan.freeze_to_batch_inprocess(registry, cache, as_gen) {
                 Ok(f) => f,
                 Err(e) => {
-                    *last_error = format!("freeze_to_batch_inprocess failed: {:?}", e);
+                    *last_error = match metal_plan::take_last_reject_detail() {
+                        Some(detail) => format!("freeze_to_batch_inprocess failed: {:?} ({})", e, detail),
+                        None => format!("freeze_to_batch_inprocess failed: {:?}", e),
+                    };
                     return NM_V2_ERR_PLAN;
                 }
             }
