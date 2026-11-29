@@ -352,6 +352,11 @@ typedef struct NmV2ViewportScissorEntry {
 int32_t nm_v2_batch_begin_render_pass(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc);
 int32_t nm_v2_batch_begin_render_pass_ex(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
                                          const NmV2RenderAttachmentDesc *resolve_color0);
+int32_t nm_v2_batch_set_color_store_action(NmV2CommandBatch *batch, uint32_t color_index,
+                                           uint32_t store_action,
+                                           const NmV2RenderAttachmentDesc *resolve_desc);
+int32_t nm_v2_batch_set_depth_store_action(NmV2CommandBatch *batch, uint32_t store_action);
+int32_t nm_v2_batch_set_stencil_store_action(NmV2CommandBatch *batch, uint32_t store_action);
 int32_t nm_v2_batch_end_render_pass(NmV2CommandBatch *batch);
 int32_t nm_v2_batch_bind_render_pipeline(NmV2CommandBatch *batch, const NmV2RenderPipelineDesc *desc);
 int32_t nm_v2_batch_set_viewport_scissor(NmV2CommandBatch *batch, float origin_x, float origin_y,
