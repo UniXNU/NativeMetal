@@ -1439,6 +1439,779 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3) {
     return true;
 }
 
+// 14. v10: Unbounded (buffer_size==0) & large (buffer_size>65536) constant buffers (address_space==2)
+//     lower to read-only DeviceBuffer (load_ssbo), while bounded small constant buffers (0 < sz <= 65536)
+//     stay ConstantBuffer (load_ubo) — for both direct entry args AND argument buffer fields!
+bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
+    // 14a. Direct entry arguments
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_const = mb.t_ptr(tf32, 2);
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_const, tp_const, tp_const, tp_const, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("v10_const_buf_routing_cs", fn_t, false);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        auto load_at = [&](uint32_t arg_i) -> uint32_t {
+            AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tp_const; gep.aux_type_id = tf32;
+            gep.operands = {args[arg_i], args[5]};
+            const uint32_t p = mb.emit(fidx, 0, gep);
+            AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {p}; ld.alignment = 4;
+            return mb.emit(fidx, 0, ld);
+        };
+        const uint32_t v0 = load_at(0);
+        const uint32_t v1 = load_at(1);
+        const uint32_t v2 = load_at(2);
+        const uint32_t v3 = load_at(3);
+        AirInst add0{}; add0.kind = InstKind::BinOp; add0.type_id = tf32; add0.opcode = 0; add0.operands = {v0, v1};
+        const uint32_t s0 = mb.emit(fidx, 0, add0);
+        AirInst add1{}; add1.kind = InstKind::BinOp; add1.type_id = tf32; add1.opcode = 0; add1.operands = {v2, v3};
+        const uint32_t s1 = mb.emit(fidx, 0, add1);
+        AirInst add2{}; add2.kind = InstKind::BinOp; add2.type_id = tf32; add2.opcode = 0; add2.operands = {s0, s1};
+        const uint32_t tot = mb.emit(fidx, 0, add2);
+        AirInst gepo{}; gepo.kind = InstKind::Gep; gepo.type_id = tp_dev; gepo.aux_type_id = tf32;
+        gepo.operands = {args[4], args[5]};
+        const uint32_t po = mb.emit(fidx, 0, gepo);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, tot}; st.alignment = 4;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        auto make_ro_const_arg = [](uint32_t idx, uint32_t loc, uint32_t buf_sz) {
+            AirArgMeta a = make_buf_arg(idx, loc, 2, buf_sz, 4);
+            a.access = NM_AIR_ACCESS_READ;
+            return a;
+        };
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v10_const_buf_routing_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_ro_const_arg(0, 0, 256u),     // small bounded -> ConstantBuffer (UBO)
+            make_ro_const_arg(1, 1, 65536u),   // exact 64KiB boundary -> ConstantBuffer (UBO)
+            make_ro_const_arg(2, 2, 0u),       // unbounded -> read-only DeviceBuffer (SSBO)
+            make_ro_const_arg(3, 3, 65540u),   // > 64KiB -> read-only DeviceBuffer (SSBO)
+            make_buf_arg(4, 4, 1, 0u, 4),      // writable output DeviceBuffer
+            make_sys_arg(5, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts;
+        opts.capture_nir = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] v10 const-buf #1a entry args compile failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        auto find_bind = [&](uint32_t slot) -> const NmAirBinding * {
+            for (const auto &b : res.meta.bindings) {
+                if (b.desc_slot == slot) return &b;
+            }
+            return nullptr;
+        };
+        const NmAirBinding *b0 = find_bind(0);
+        const NmAirBinding *b1 = find_bind(1);
+        const NmAirBinding *b2 = find_bind(2);
+        const NmAirBinding *b3 = find_bind(3);
+        if (!b0 || b0->kind != NM_AIR_BIND_BUFFER_CONSTANT ||
+            !b1 || b1->kind != NM_AIR_BIND_BUFFER_CONSTANT ||
+            !b2 || b2->kind != NM_AIR_BIND_BUFFER_DEVICE || (b2->access & NM_AIR_ACCESS_WRITE) != 0u ||
+            !b3 || b3->kind != NM_AIR_BIND_BUFFER_DEVICE || (b3->access & NM_AIR_ACCESS_WRITE) != 0u) {
+            std::fprintf(stderr, "[FAIL] v10 const-buf #1a binding kinds mismatch: b0=%u b1=%u b2=%u(acc=%u) b3=%u(acc=%u)\n",
+                         b0 ? b0->kind : 0, b1 ? b1->kind : 0,
+                         b2 ? b2->kind : 0, b2 ? b2->access : 0,
+                         b3 ? b3->kind : 0, b3 ? b3->access : 0);
+            return false;
+        }
+        if (res.nir_text.find("load_ubo") == std::string::npos ||
+            res.nir_text.find("load_ssbo") == std::string::npos ||
+            res.disasm_text.find("ldc") == std::string::npos ||
+            res.disasm_text.find("ldib") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v10 const-buf #1a expected both load_ubo/ldc and load_ssbo/ldib\nNIR:\n%s\nIR3:\n%s\n",
+                         res.nir_text.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // 14b. Argument-buffer fields with address_space == 2
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_const = mb.t_ptr(tf32, 2);
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t t_ab = mb.t_struct({tp_const, tp_const, tp_const}, "ConstArgBuf");
+        const uint32_t tp_ab = mb.t_ptr(t_ab, 2);
+        const uint32_t tp_pconst = mb.t_ptr(tp_const, 2);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_ab, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("v10_argbuf_const_routing_cs", fn_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        auto load_ab_field = [&](uint32_t field_c) -> uint32_t {
+            AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = tp_pconst; gp.aux_type_id = t_ab;
+            gp.operands = {args[0], c0, field_c};
+            const uint32_t fp = mb.emit(fidx, 0, gp);
+            AirInst ldp{}; ldp.kind = InstKind::Load; ldp.type_id = tp_const; ldp.operands = {fp};
+            const uint32_t bp = mb.emit(fidx, 0, ldp);
+            AirInst ge{}; ge.kind = InstKind::Gep; ge.type_id = tp_const; ge.aux_type_id = tf32;
+            ge.operands = {bp, args[2]};
+            const uint32_t ep = mb.emit(fidx, 0, ge);
+            AirInst ldv{}; ldv.kind = InstKind::Load; ldv.type_id = tf32; ldv.operands = {ep}; ldv.alignment = 4;
+            return mb.emit(fidx, 0, ldv);
+        };
+        const uint32_t v0 = load_ab_field(c0);
+        const uint32_t v1 = load_ab_field(c1);
+        const uint32_t v2 = load_ab_field(c2);
+        AirInst a0{}; a0.kind = InstKind::BinOp; a0.type_id = tf32; a0.opcode = 0; a0.operands = {v0, v1};
+        const uint32_t s0 = mb.emit(fidx, 0, a0);
+        AirInst a1{}; a1.kind = InstKind::BinOp; a1.type_id = tf32; a1.opcode = 0; a1.operands = {s0, v2};
+        const uint32_t tot = mb.emit(fidx, 0, a1);
+        AirInst gepo{}; gepo.kind = InstKind::Gep; gepo.type_id = tp_dev; gepo.aux_type_id = tf32;
+        gepo.operands = {args[1], args[2]};
+        const uint32_t po = mb.emit(fidx, 0, gepo);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, tot}; st.alignment = 4;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirArgMeta ab{};
+        ab.arg_index = 0;
+        ab.kind = AirArgKind::ArgumentBuffer;
+        ab.location_index = 0;
+        ab.has_location_index = true;
+        ab.address_space = 2;
+        ab.access = NM_AIR_ACCESS_READ;
+        ab.arg_name = "ab";
+        AirArgBufField f0{}; f0.byte_offset = 0; f0.byte_size = 8; f0.location_index = 0; f0.kind = AirArgKind::Buffer;
+        f0.address_space = 2; f0.access = NM_AIR_ACCESS_READ; f0.buffer_size = 64u; f0.field_name = "small_c";
+        AirArgBufField f1 = f0; f1.byte_offset = 8; f1.location_index = 1; f1.buffer_size = 0u; f1.field_name = "unbounded_c";
+        AirArgBufField f2 = f0; f2.byte_offset = 16; f2.location_index = 2; f2.buffer_size = 131072u; f2.field_name = "large_c";
+        ab.argbuf_fields = {f0, f1, f2};
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v10_argbuf_const_routing_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {ab, make_buf_arg(1, 1, 1), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts;
+        opts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] v10 const-buf #1b argbuf compile failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        auto find_slot = [&](uint32_t slot) -> const NmAirBinding * {
+            for (const auto &b : res.meta.bindings) {
+                if (b.desc_slot == slot) return &b;
+            }
+            return nullptr;
+        };
+        const NmAirBinding *bf0 = find_slot(256u);
+        const NmAirBinding *bf1 = find_slot(257u);
+        const NmAirBinding *bf2 = find_slot(258u);
+        if (!bf0 || bf0->kind != NM_AIR_BIND_BUFFER_CONSTANT ||
+            !bf1 || bf1->kind != NM_AIR_BIND_BUFFER_DEVICE || (bf1->access & NM_AIR_ACCESS_WRITE) != 0u ||
+            !bf2 || bf2->kind != NM_AIR_BIND_BUFFER_DEVICE || (bf2->access & NM_AIR_ACCESS_WRITE) != 0u) {
+            std::fprintf(stderr, "[FAIL] v10 const-buf #1b argbuf bindings mismatch: s256=%u s257=%u s258=%u\n",
+                         bf0 ? bf0->kind : 0, bf1 ? bf1->kind : 0, bf2 ? bf2->kind : 0);
+            return false;
+        }
+    }
+
+    if (std::strcmp(nm_air_compiler_revision(),
+                    "air-to-nir-v10+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v10 compiler revision for cache invalidation, got '%s'\n",
+                     nm_air_compiler_revision());
+        return false;
+    }
+
+    std::printf("[PASS] v10 const-buf constant buffer routing: 0<sz<=65536 -> ConstantBuffer(UBO), sz==0||>65536 -> read-only DeviceBuffer(SSBO) (direct + argbuf, rev=%s)\n",
+                nm_air_compiler_revision());
+    return true;
+}
+
+// 15. v10: air.fast_fmedian3.f32 / air.fmedian3.f16 / air.median3.s.i32 / air.median3.u.i32
+bool test_v10_median3_intrinsics(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tf16 = mb.t_half();
+    const uint32_t tp_f32 = mb.t_ptr(tf32, 1);
+    const uint32_t tp_f16 = mb.t_ptr(tf16, 1);
+    const uint32_t tp_i32 = mb.t_ptr(ti32, 1);
+
+    const uint32_t fmed_f32_t = mb.t_fn(tf32, {tf32, tf32, tf32});
+    const uint32_t fmed_f16_t = mb.t_fn(tf16, {tf16, tf16, tf16});
+    const uint32_t imed_t = mb.t_fn(ti32, {ti32, ti32, ti32});
+    const uint32_t fn_fast_fmed = mb.add_func("air.fast_fmedian3.f32", fmed_f32_t, true);
+    const uint32_t fn_fmed16 = mb.add_func("air.fmedian3.f16", fmed_f16_t, true);
+    const uint32_t fn_smed = mb.add_func("air.median3.s.i32", imed_t, true);
+    const uint32_t fn_umed = mb.add_func("air.median3.u.i32", imed_t, true);
+
+    const uint32_t main_t = mb.t_fn(tv, {tp_f32, tp_f16, tp_i32, ti32});
+    const uint32_t fidx = mb.add_func("v10_median3_cs", main_t, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+    const uint32_t c2 = mb.add_const_int(ti32, 2);
+    const uint32_t c3 = mb.add_const_int(ti32, 3);
+    const uint32_t c4 = mb.add_const_int(ti32, 4);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    auto ld_elem = [&](uint32_t base, uint32_t ptr_t, uint32_t elem_t, uint32_t idx_v) -> uint32_t {
+        AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = ptr_t; gp.aux_type_id = elem_t;
+        gp.operands = {base, idx_v};
+        const uint32_t p = mb.emit(fidx, 0, gp);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = elem_t; ld.operands = {p};
+        return mb.emit(fidx, 0, ld);
+    };
+    auto st_elem = [&](uint32_t base, uint32_t ptr_t, uint32_t elem_t, uint32_t idx_v, uint32_t val_v) {
+        AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = ptr_t; gp.aux_type_id = elem_t;
+        gp.operands = {base, idx_v};
+        const uint32_t p = mb.emit(fidx, 0, gp);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {p, val_v};
+        mb.emit(fidx, 0, st, false);
+    };
+
+    // f32 fast_fmedian3
+    const uint32_t fa = ld_elem(args[0], tp_f32, tf32, c0);
+    const uint32_t fb = ld_elem(args[0], tp_f32, tf32, c1);
+    const uint32_t fc = ld_elem(args[0], tp_f32, tf32, c2);
+    AirInst cf32{}; cf32.kind = InstKind::Call; cf32.type_id = tf32;
+    cf32.callee_val_id = mb.mod.functions[fn_fast_fmed].value_id;
+    cf32.operands = {fa, fb, fc};
+    st_elem(args[0], tp_f32, tf32, c3, mb.emit(fidx, 0, cf32));
+
+    // f16 fmedian3
+    const uint32_t ha = ld_elem(args[1], tp_f16, tf16, c0);
+    const uint32_t hb = ld_elem(args[1], tp_f16, tf16, c1);
+    const uint32_t hc = ld_elem(args[1], tp_f16, tf16, c2);
+    AirInst cf16{}; cf16.kind = InstKind::Call; cf16.type_id = tf16;
+    cf16.callee_val_id = mb.mod.functions[fn_fmed16].value_id;
+    cf16.operands = {ha, hb, hc};
+    st_elem(args[1], tp_f16, tf16, c3, mb.emit(fidx, 0, cf16));
+
+    // s32 & u32 median3
+    const uint32_t ia = ld_elem(args[2], tp_i32, ti32, c0);
+    const uint32_t ib = ld_elem(args[2], tp_i32, ti32, c1);
+    const uint32_t ic = ld_elem(args[2], tp_i32, ti32, c2);
+    AirInst cs32{}; cs32.kind = InstKind::Call; cs32.type_id = ti32;
+    cs32.callee_val_id = mb.mod.functions[fn_smed].value_id;
+    cs32.operands = {ia, ib, ic};
+    st_elem(args[2], tp_i32, ti32, c3, mb.emit(fidx, 0, cs32));
+
+    AirInst cu32{}; cu32.kind = InstKind::Call; cu32.type_id = ti32;
+    cu32.callee_val_id = mb.mod.functions[fn_umed].value_id;
+    cu32.operands = {ia, ib, ic};
+    st_elem(args[2], tp_i32, ti32, c4, mb.emit(fidx, 0, cu32));
+
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "v10_median3_cs";
+    ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {
+        make_buf_arg(0, 0, 1, 0, 4),
+        make_buf_arg(1, 1, 1, 0, 2),
+        make_buf_arg(2, 2, 1, 0, 4),
+        make_sys_arg(3, AirArgKind::ThreadPosInGrid),
+    };
+    LoweringOptions opts;
+    opts.allow_fp16 = true;
+    opts.capture_nir = true;
+    opts.capture_disasm = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+        res.nir_text.find("fmin") == std::string::npos ||
+        res.nir_text.find("fmax") == std::string::npos ||
+        res.nir_text.find("imin") == std::string::npos ||
+        res.nir_text.find("imax") == std::string::npos ||
+        res.nir_text.find("umin") == std::string::npos ||
+        res.nir_text.find("umax") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] v10 median3 median3 failed: st=%d err=%s\nNIR:\n%s\n",
+                     res.status, res.error_detail.c_str(), res.nir_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] v10 median3 air.fast_fmedian3.f32 + air.fmedian3.f16 + air.median3.{s,u}.i32 lowered cleanly (ir3=%zuB)\n",
+                res.ir3_bytes.size());
+    return true;
+}
+
+// 16. v10: LocalAlloca dynamic-offset pointer loads & stores (stack array of buffer/texture pointers)
+//     + honest diagnostic hint on PtrKind::Invalid load.
+bool test_v10_local_alloca_dyn_ptr_load_and_store(struct ir3_compiler *ir3) {
+    // 16a. Stack array of 3 distinct DeviceBuffer pointers with distinct offsets, dynamically indexed
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t t_arr3 = mb.t_arr(tp_dev, 3);
+        const uint32_t tp_arr3 = mb.t_ptr(t_arr3, 0);
+        const uint32_t tpp_dev = mb.t_ptr(tp_dev, 0);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev, tp_dev, tp_dev, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("v10_alloca_dyn_ptr_load_cs", fn_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+        const uint32_t c3 = mb.add_const_int(ti32, 3);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_arr3; al.aux_type_id = t_arr3; al.operands = {c1};
+        const uint32_t arr = mb.emit(fidx, 0, al);
+
+        auto store_slot = [&](uint32_t idx_c, uint32_t buf_arg, uint32_t elem_off_c) {
+            AirInst gb{}; gb.kind = InstKind::Gep; gb.type_id = tp_dev; gb.aux_type_id = tf32;
+            gb.operands = {buf_arg, elem_off_c};
+            const uint32_t bp = mb.emit(fidx, 0, gb);
+            AirInst ga{}; ga.kind = InstKind::Gep; ga.type_id = tpp_dev; ga.aux_type_id = t_arr3;
+            ga.operands = {arr, c0, idx_c};
+            const uint32_t slot = mb.emit(fidx, 0, ga);
+            AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {slot, bp};
+            mb.emit(fidx, 0, st, false);
+        };
+        store_slot(c0, args[0], c1);
+        store_slot(c1, args[1], c2);
+        store_slot(c2, args[2], c3);
+
+        // Dynamic index: arr[tid] -> load pointer -> load float -> store out[tid]
+        AirInst gd{}; gd.kind = InstKind::Gep; gd.type_id = tpp_dev; gd.aux_type_id = t_arr3;
+        gd.operands = {arr, c0, args[4]};
+        const uint32_t dyn_slot = mb.emit(fidx, 0, gd);
+        AirInst ldp{}; ldp.kind = InstKind::Load; ldp.type_id = tp_dev; ldp.operands = {dyn_slot};
+        const uint32_t loaded_ptr = mb.emit(fidx, 0, ldp);
+        AirInst ldv{}; ldv.kind = InstKind::Load; ldv.type_id = tf32; ldv.operands = {loaded_ptr}; ldv.alignment = 4;
+        const uint32_t val = mb.emit(fidx, 0, ldv);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32;
+        go.operands = {args[3], args[4]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst sto{}; sto.kind = InstKind::Store; sto.type_id = tv; sto.operands = {po, val}; sto.alignment = 4;
+        mb.emit(fidx, 0, sto, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v10_alloca_dyn_ptr_load_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+            make_buf_arg(1, 1, 1),
+            make_buf_arg(2, 2, 1),
+            make_buf_arg(3, 3, 1),
+            make_sys_arg(4, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        size_t ldib_n = 0, p = 0;
+        while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
+        if (res.status != NM_AIR_OK || ldib_n < 3u) {
+            std::fprintf(stderr, "[FAIL] v10 alloca-ptr #3a dynamic LocalAlloca ptr load: st=%d ldib=%zu err=%s\n%s\n",
+                         res.status, ldib_n, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // 16b. Dynamic-offset pointer store into LocalAlloca + dynamic-offset load
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t t_arr2 = mb.t_arr(tp_dev, 2);
+        const uint32_t tp_arr2 = mb.t_ptr(t_arr2, 0);
+        const uint32_t tpp_dev = mb.t_ptr(tp_dev, 0);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev, tp_dev, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("v10_alloca_dyn_ptr_store_cs", fn_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_arr2; al.aux_type_id = t_arr2; al.operands = {c1};
+        const uint32_t arr = mb.emit(fidx, 0, al);
+
+        // arr[0] = buf0; arr[tid] = buf1; val = *arr[tid ^ 1]
+        AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = tpp_dev; g0.aux_type_id = t_arr2;
+        g0.operands = {arr, c0, c0};
+        const uint32_t s0 = mb.emit(fidx, 0, g0);
+        AirInst st0{}; st0.kind = InstKind::Store; st0.type_id = tv; st0.operands = {s0, args[0]};
+        mb.emit(fidx, 0, st0, false);
+
+        AirInst gw{}; gw.kind = InstKind::Gep; gw.type_id = tpp_dev; gw.aux_type_id = t_arr2;
+        gw.operands = {arr, c0, args[3]};
+        const uint32_t sw = mb.emit(fidx, 0, gw);
+        AirInst stw{}; stw.kind = InstKind::Store; stw.type_id = tv; stw.operands = {sw, args[1]};
+        mb.emit(fidx, 0, stw, false);
+
+        AirInst xr{}; xr.kind = InstKind::BinOp; xr.type_id = ti32; xr.opcode = 11; // xor
+        xr.operands = {args[3], c1};
+        const uint32_t ridx = mb.emit(fidx, 0, xr);
+        AirInst gr{}; gr.kind = InstKind::Gep; gr.type_id = tpp_dev; gr.aux_type_id = t_arr2;
+        gr.operands = {arr, c0, ridx};
+        const uint32_t sr = mb.emit(fidx, 0, gr);
+        AirInst ldp{}; ldp.kind = InstKind::Load; ldp.type_id = tp_dev; ldp.operands = {sr};
+        const uint32_t lp = mb.emit(fidx, 0, ldp);
+        AirInst ldv{}; ldv.kind = InstKind::Load; ldv.type_id = tf32; ldv.operands = {lp}; ldv.alignment = 4;
+        const uint32_t val = mb.emit(fidx, 0, ldv);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32;
+        go.operands = {args[2], args[3]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst sto{}; sto.kind = InstKind::Store; sto.type_id = tv; sto.operands = {po, val}; sto.alignment = 4;
+        mb.emit(fidx, 0, sto, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v10_alloca_dyn_ptr_store_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+            make_buf_arg(1, 1, 1),
+            make_buf_arg(2, 2, 1),
+            make_sys_arg(3, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        size_t ldib_n = 0, p = 0;
+        while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
+        if (res.status != NM_AIR_OK || ldib_n < 2u) {
+            std::fprintf(stderr, "[FAIL] v10 alloca-ptr #3b dynamic LocalAlloca ptr store+load: st=%d ldib=%zu err=%s\n%s\n",
+                         res.status, ldib_n, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // 16c. Honest error reporting when loading from PtrKind::Invalid (null pointer)
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev});
+        const uint32_t fidx = mb.add_func("v10_invalid_ptr_err_cs", fn_t, false);
+        const uint32_t null_p = mb.add_const_null(tp_dev);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {null_p}; ld.alignment = 4;
+        const uint32_t v = mb.emit(fidx, 0, ld);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[0], v}; st.alignment = 4;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v10_invalid_ptr_err_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {make_buf_arg(0, 0, 1)};
+        LoweringOptions opts;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_ERR_UNSUPPORTED_OPCODE ||
+            res.error_detail.find("load from invalid/untracked pointer origin") == std::string::npos ||
+            res.error_detail.find("ptr_kind=Invalid") == std::string::npos ||
+            res.error_detail.find("v10_invalid_ptr_err_cs") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v10 alloca-ptr #3c expected honest PtrKind::Invalid diagnostic, got st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+    }
+
+    std::printf("[PASS] v10 alloca-ptr LocalAlloca dynamic-offset ptr load (3-way) + dynamic store + honest Invalid diagnostic\n");
+    return true;
+}
+
+// 17. v10: Pointer template pre-pass propagation across:
+//     (a) internal helper Call returning multi-base pointer into PHI,
+//     (b) LocalAlloca Store/Load + BitCast(Gep(ArgumentBuffer)) Load into PHI,
+//     (c) InsertValue -> ExtractValue struct pointer chains across PHI.
+bool test_v10_ptr_prepass_extensions(struct ir3_compiler *ir3) {
+    // 17a. Internal helper Call returning multi-base pointer -> PHI with 3rd buffer
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t h_t = mb.t_fn(tp_dev, {ti1, tp_dev, tp_dev});
+        const uint32_t main_t = mb.t_fn(tv, {tp_dev, tp_dev, tp_dev, tp_dev, ti32});
+        const uint32_t hidx = mb.add_func("v10_pick_two_helper", h_t, false);
+        const uint32_t fidx = mb.add_func("v10_prepass_call_phi_cs", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        // Helper: ret cond ? a : b
+        mb.begin_func_body(hidx, 1);
+        const auto &hargs = mb.mod.functions[hidx].arg_value_ids;
+        AirInst hsel{}; hsel.kind = InstKind::Select; hsel.type_id = tp_dev;
+        hsel.operands = {hargs[0], hargs[1], hargs[2]};
+        const uint32_t hp = mb.emit(hidx, 0, hsel);
+        AirInst hret{}; hret.kind = InstKind::Ret; hret.type_id = tp_dev; hret.operands = {hp};
+        mb.emit(hidx, 0, hret, false);
+
+        // Entry: BB0 br (tid==0) ? BB1 : BB2; BB1 calls helper(tid==1, b0, b1); BB2 uses b2; BB3 phi + load
+        mb.begin_func_body(fidx, 4);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst cmp0{}; cmp0.kind = InstKind::Cmp; cmp0.type_id = ti1; cmp0.opcode = 32; cmp0.operands = {args[4], c0};
+        const uint32_t cond0 = mb.emit(fidx, 0, cmp0);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true; br0.br_cond_val = cond0; br0.br_true_bb = 1; br0.br_false_bb = 2;
+        mb.emit(fidx, 0, br0, false);
+
+        AirInst cmp1{}; cmp1.kind = InstKind::Cmp; cmp1.type_id = ti1; cmp1.opcode = 32; cmp1.operands = {args[4], c1};
+        const uint32_t cond1 = mb.emit(fidx, 1, cmp1);
+        AirInst call{}; call.kind = InstKind::Call; call.type_id = tp_dev;
+        call.callee_val_id = mb.mod.functions[hidx].value_id;
+        call.operands = {cond1, args[0], args[1]};
+        const uint32_t p_call = mb.emit(fidx, 1, call);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_true_bb = 3;
+        mb.emit(fidx, 1, br1, false);
+
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_true_bb = 3;
+        mb.emit(fidx, 2, br2, false);
+
+        AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = tp_dev;
+        phi.phi = {{p_call, 1}, {args[2], 2}};
+        const uint32_t p_phi = mb.emit(fidx, 3, phi);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {p_phi}; ld.alignment = 4;
+        const uint32_t v = mb.emit(fidx, 3, ld);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32; go.operands = {args[3], args[4]};
+        const uint32_t po = mb.emit(fidx, 3, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, v}; st.alignment = 4;
+        mb.emit(fidx, 3, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 3, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v10_prepass_call_phi_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+            make_buf_arg(1, 1, 1),
+            make_buf_arg(2, 2, 1),
+            make_buf_arg(3, 3, 1),
+            make_sys_arg(4, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        size_t ldib_n = 0, p = 0;
+        while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
+        if (res.status != NM_AIR_OK || ldib_n < 3u) {
+            std::fprintf(stderr, "[FAIL] v10 ptr-prepass #4a internal call->PHI pre-pass: st=%d ldib=%zu err=%s\n%s\n",
+                         res.status, ldib_n, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // 17b. LocalAlloca Store/Load + BitCast(Gep(ArgumentBuffer)) Load -> PHI
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti8 = mb.t_int(8);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t tpp_dev = mb.t_ptr(tp_dev, 0);
+        const uint32_t t_ab = mb.t_struct({tp_dev, tp_dev}, "AbCastTest");
+        const uint32_t tp_ab = mb.t_ptr(t_ab, 2);
+        const uint32_t tp_i8_c = mb.t_ptr(ti8, 2);
+        const uint32_t tpp_dev_c = mb.t_ptr(tp_dev, 2);
+        const uint32_t main_t = mb.t_fn(tv, {tp_dev, tp_ab, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("v10_prepass_alloca_argbuf_phi_cs", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c8 = mb.add_const_int(ti32, 8);
+
+        mb.begin_func_body(fidx, 4);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tpp_dev; al.aux_type_id = tp_dev; al.operands = {c1};
+        const uint32_t slot = mb.emit(fidx, 0, al);
+        AirInst st0{}; st0.kind = InstKind::Store; st0.type_id = tv; st0.operands = {slot, args[0]};
+        mb.emit(fidx, 0, st0, false);
+        AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.type_id = ti1; cmp.opcode = 32; cmp.operands = {args[3], c0};
+        const uint32_t cond = mb.emit(fidx, 0, cmp);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true; br0.br_cond_val = cond; br0.br_true_bb = 1; br0.br_false_bb = 2;
+        mb.emit(fidx, 0, br0, false);
+
+        // BB1: load pointer from LocalAlloca
+        AirInst lla{}; lla.kind = InstKind::Load; lla.type_id = tp_dev; lla.operands = {slot};
+        const uint32_t p1 = mb.emit(fidx, 1, lla);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_true_bb = 3;
+        mb.emit(fidx, 1, br1, false);
+
+        // BB2: bitcast argbuf -> i8*, gep +8, bitcast -> float addrspace(1)**, load field 1
+        AirInst bc0{}; bc0.kind = InstKind::Cast; bc0.type_id = tp_i8_c; bc0.opcode = 11; bc0.operands = {args[1]};
+        const uint32_t raw_ab = mb.emit(fidx, 2, bc0);
+        AirInst gp8{}; gp8.kind = InstKind::Gep; gp8.type_id = tp_i8_c; gp8.aux_type_id = ti8; gp8.operands = {raw_ab, c8};
+        const uint32_t raw_f1 = mb.emit(fidx, 2, gp8);
+        AirInst bc1{}; bc1.kind = InstKind::Cast; bc1.type_id = tpp_dev_c; bc1.opcode = 11; bc1.operands = {raw_f1};
+        const uint32_t f1_ptr = mb.emit(fidx, 2, bc1);
+        AirInst lab{}; lab.kind = InstKind::Load; lab.type_id = tp_dev; lab.operands = {f1_ptr};
+        const uint32_t p2 = mb.emit(fidx, 2, lab);
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_true_bb = 3;
+        mb.emit(fidx, 2, br2, false);
+
+        // BB3: phi(p1, p2) -> load float -> store out[tid]
+        AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = tp_dev;
+        phi.phi = {{p1, 1}, {p2, 2}};
+        const uint32_t pp = mb.emit(fidx, 3, phi);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {pp}; ld.alignment = 4;
+        const uint32_t v = mb.emit(fidx, 3, ld);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32; go.operands = {args[2], args[3]};
+        const uint32_t po = mb.emit(fidx, 3, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, v}; st.alignment = 4;
+        mb.emit(fidx, 3, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 3, ret, false);
+
+        AirArgMeta ab{};
+        ab.arg_index = 1; ab.kind = AirArgKind::ArgumentBuffer; ab.location_index = 1; ab.has_location_index = true;
+        ab.address_space = 2; ab.access = NM_AIR_ACCESS_READ; ab.arg_name = "ab";
+        AirArgBufField f0{}; f0.byte_offset = 0; f0.byte_size = 8; f0.location_index = 0; f0.kind = AirArgKind::Buffer;
+        f0.address_space = 1; f0.access = NM_AIR_ACCESS_READ; f0.field_name = "b0";
+        AirArgBufField f1 = f0; f1.byte_offset = 8; f1.location_index = 1; f1.field_name = "b1";
+        ab.argbuf_fields = {f0, f1};
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v10_prepass_alloca_argbuf_phi_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+            ab,
+            make_buf_arg(2, 2, 1),
+            make_sys_arg(3, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        size_t ldib_n = 0, p = 0;
+        while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
+        // Argbuf at buffer(1), field id(1) -> desc_slot = 256 + 1*32 + 1 = 289 (0x121)
+        if (res.status != NM_AIR_OK || ldib_n < 2u) {
+            std::fprintf(stderr, "[FAIL] v10 ptr-prepass #4b alloca+argbuf cast/gep->PHI pre-pass: st=%d ldib=%zu err=%s\n%s\n",
+                         res.status, ldib_n, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // 17c. InsertValue -> ExtractValue struct pointer chain across PHI (both extracted ptr PHI & struct PHI)
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t t_pair = mb.t_struct({tp_dev, ti32}, "PtrPair");
+        const uint32_t main_t = mb.t_fn(tv, {tp_dev, tp_dev, tp_dev, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("v10_prepass_insert_extract_phi_cs", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t undef_pair = mb.add_const_undef(t_pair);
+
+        mb.begin_func_body(fidx, 4);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.type_id = ti1; cmp.opcode = 32; cmp.operands = {args[4], c0};
+        const uint32_t cond = mb.emit(fidx, 0, cmp);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true; br0.br_cond_val = cond; br0.br_true_bb = 1; br0.br_false_bb = 2;
+        mb.emit(fidx, 0, br0, false);
+
+        // BB1: s1 = {b0, 0}; p1 = extractvalue s1, 0
+        AirInst iv1{}; iv1.kind = InstKind::InsertValue; iv1.type_id = t_pair; iv1.operands = {undef_pair, args[0]}; iv1.indices = {0};
+        const uint32_t s1 = mb.emit(fidx, 1, iv1);
+        AirInst ev1{}; ev1.kind = InstKind::ExtractValue; ev1.type_id = tp_dev; ev1.operands = {s1}; ev1.indices = {0};
+        const uint32_t p1 = mb.emit(fidx, 1, ev1);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_true_bb = 3;
+        mb.emit(fidx, 1, br1, false);
+
+        // BB2: s2 = {b1, 0}
+        AirInst iv2{}; iv2.kind = InstKind::InsertValue; iv2.type_id = t_pair; iv2.operands = {undef_pair, args[1]}; iv2.indices = {0};
+        const uint32_t s2 = mb.emit(fidx, 2, iv2);
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_true_bb = 3;
+        mb.emit(fidx, 2, br2, false);
+
+        // BB3: s_phi = phi [s1, 1], [s2, 2]; p_ext = extractvalue s_phi, 0;
+        //      p_phi = phi [p1, 1], [b2, 2]; out[tid] = *p_ext + *p_phi
+        AirInst sphi{}; sphi.kind = InstKind::Phi; sphi.type_id = t_pair; sphi.phi = {{s1, 1}, {s2, 2}};
+        const uint32_t sp = mb.emit(fidx, 3, sphi);
+        AirInst evp{}; evp.kind = InstKind::ExtractValue; evp.type_id = tp_dev; evp.operands = {sp}; evp.indices = {0};
+        const uint32_t p_ext = mb.emit(fidx, 3, evp);
+        AirInst pphi{}; pphi.kind = InstKind::Phi; pphi.type_id = tp_dev; pphi.phi = {{p1, 1}, {args[2], 2}};
+        const uint32_t pp = mb.emit(fidx, 3, pphi);
+        AirInst ld0{}; ld0.kind = InstKind::Load; ld0.type_id = tf32; ld0.operands = {p_ext}; ld0.alignment = 4;
+        const uint32_t v0 = mb.emit(fidx, 3, ld0);
+        AirInst ld1{}; ld1.kind = InstKind::Load; ld1.type_id = tf32; ld1.operands = {pp}; ld1.alignment = 4;
+        const uint32_t v1 = mb.emit(fidx, 3, ld1);
+        AirInst add{}; add.kind = InstKind::BinOp; add.type_id = tf32; add.opcode = 0; add.operands = {v0, v1};
+        const uint32_t sum = mb.emit(fidx, 3, add);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32; go.operands = {args[3], args[4]};
+        const uint32_t po = mb.emit(fidx, 3, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, sum}; st.alignment = 4;
+        mb.emit(fidx, 3, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 3, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v10_prepass_insert_extract_phi_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+            make_buf_arg(1, 1, 1),
+            make_buf_arg(2, 2, 1),
+            make_buf_arg(3, 3, 1),
+            make_sys_arg(4, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        size_t ldib_n = 0, p = 0;
+        while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
+        if (res.status != NM_AIR_OK || ldib_n < 3u) {
+            std::fprintf(stderr, "[FAIL] v10 ptr-prepass #4c InsertValue/ExtractValue->PHI pre-pass: st=%d ldib=%zu err=%s\n%s\n",
+                         res.status, ldib_n, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    std::printf("[PASS] v10 ptr-prepass pointer pre-pass: internal Call->PHI + LocalAlloca/ArgBuf Cast+Gep->PHI + InsertValue/ExtractValue->PHI\n");
+    return true;
+}
+
 #endif
 
 } // namespace
@@ -1478,6 +2251,10 @@ int main() {
     if (!test_v8_sample_lod_bias_and_inline_smp_dedup(ir3)) ++failures;
     if (!test_v8_branch_local_ptr_and_cond_ctor_fc(ir3)) ++failures;
     if (!test_v9_ssbo_no8bit_and_unaligned(ir3)) ++failures;
+    if (!test_v10_constant_buffer_size_routing(ir3)) ++failures;
+    if (!test_v10_median3_intrinsics(ir3)) ++failures;
+    if (!test_v10_local_alloca_dyn_ptr_load_and_store(ir3)) ++failures;
+    if (!test_v10_ptr_prepass_extensions(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
