@@ -2193,7 +2193,15 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: pay_off,
                         payload_bytes: pay_len,
-                        inline_args: [u64::from(pass_id), u64::from(unsplittable), 0, 0, 0],
+                        // inline_args[2] bit 0: the pass reads its own attachments (framebuffer fetch), so the
+                        // emitter serializes overlapping primitives (GRAS_SC_CNTL single_prim_mode).
+                        inline_args: [
+                            u64::from(pass_id),
+                            u64::from(unsplittable),
+                            u64::from(pass_has_self_feedback.get(&pass_id).copied().unwrap_or(false)),
+                            0,
+                            0,
+                        ],
                     });
                     for (ridx, va) in att_relocs {
                         relocs.push(NmRelocEntry {

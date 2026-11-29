@@ -879,6 +879,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t pass_id = static_cast<uint32_t>(cmd.inline_args[0]);
                 const bool unsplittable = (cmd.inline_args[1] != 0) ||
                                           ((cmd.flags & NM_CMD_FLAG_IN_UNSPLITTABLE_PASS) != 0);
+                // inline_args[2] bit 0: the pass reads its own attachments (framebuffer fetch).
+                const bool raster_order_feedback = (cmd.inline_args[2] & 1ULL) != 0;
                 cur_pass_state = PassInnerState{};
                 active_sysmem_resolve_mask = 0u;
                 if (cmd.payload_bytes > 0) {
@@ -1959,7 +1961,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                         }
                     }
-                    st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask);
+                    st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask, raster_order_feedback);
                     if (st != NM_EMIT_OK) return st;
                     active_sysmem_w = rp.render_width;
                     active_sysmem_h = rp.render_height;

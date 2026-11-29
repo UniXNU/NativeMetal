@@ -892,6 +892,17 @@ mod tests {
             };
             pl.render_mode
         };
+        // BeginPass inline_args[2] bit 0 = the pass reads its own attachments (raster-ordered feedback).
+        let extract_feedback_arg = |batch_bytes: &[u8]| -> u64 {
+            let hdr = validate_command_batch(batch_bytes, 1).unwrap();
+            let cmd0 = unsafe {
+                core::ptr::read_unaligned(
+                    batch_bytes[hdr.commands_offset as usize..].as_ptr().cast::<native_metal_schema::NmCommandRecord>(),
+                )
+            };
+            assert_eq!(cmd0.opcode, native_metal_schema::CommandOpcode::BeginPass as u16);
+            cmd0.inline_args[2]
+        };
 
         let flags_gmem = batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING;
 
@@ -928,6 +939,7 @@ mod tests {
         p1.end_render_pass().unwrap();
         let f1 = p1.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         assert_eq!(extract_render_mode(&f1.batch_bytes), RenderMode::Gmem as u32);
+        assert_eq!(extract_feedback_arg(&f1.batch_bytes), 0);
 
         // 2. Real self-feedback loop (shader binds active color attachment rt_ok for read) -> SYSMEM!
         let mut p2 = CommandPlan::new(402, BackendKind::XnuAdreno, 0, flags_gmem);
@@ -956,6 +968,7 @@ mod tests {
         p2.end_render_pass().unwrap();
         let f2 = p2.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         assert_eq!(extract_render_mode(&f2.batch_bytes), RenderMode::Sysmem as u32);
+        assert_eq!(extract_feedback_arg(&f2.batch_bytes), 1);
 
         // 3. Tight unpadded 3048x2030 IOSurface (64B-aligned stride=12224, unpadded height) -> auto-downgrade to SYSMEM!
         let mut p3 = CommandPlan::new(403, BackendKind::XnuAdreno, 0, flags_gmem);
@@ -983,6 +996,7 @@ mod tests {
         p3.end_render_pass().unwrap();
         let f3 = p3.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         assert_eq!(extract_render_mode(&f3.batch_bytes), RenderMode::Sysmem as u32);
+        assert_eq!(extract_feedback_arg(&f3.batch_bytes), 0);
 
         // 4. Padded 3048x2032 Metal texture (stride=12224 = 3056*4) -> GMEM!
         let mut p4 = CommandPlan::new(404, BackendKind::XnuAdreno, 0, flags_gmem);
