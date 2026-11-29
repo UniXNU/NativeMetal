@@ -1439,6 +1439,53 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3) {
     return true;
 }
 
+// 14. air.get_num_samples.i32 lowers to pipeline raster_sample_count (1 / 2 / 4)
+bool test_get_num_samples(struct ir3_compiler *ir3) {
+    for (uint32_t sc : {1u, 2u, 4u}) {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tp_dev = mb.t_ptr(ti32, 1);
+        const uint32_t get_ns_t = mb.t_fn(ti32, {});
+        const uint32_t main_t = mb.t_fn(tv, {tp_dev});
+        const uint32_t gidx = mb.add_func("air.get_num_samples.i32", get_ns_t, true);
+        const uint32_t fidx = mb.add_func("get_num_samples_fs", main_t, false);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst call{}; call.kind = InstKind::Call; call.type_id = ti32;
+        call.callee_val_id = mb.mod.functions[gidx].value_id;
+        const uint32_t ns = mb.emit(fidx, 0, call);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv;
+        st.operands = {args[0], ns}; st.alignment = 4;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "get_num_samples_fs";
+        ep.inputs = {make_buf_arg(0, 0, 1)};
+
+        LoweringOptions opts;
+        opts.raster_sample_count = sc;
+        opts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        const std::string needle = "load_const (" + std::to_string(sc);
+        const std::string hex_needle = "0x" + std::to_string(sc) + ")";
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            (res.nir_text.find(needle) == std::string::npos &&
+             res.nir_text.find(hex_needle) == std::string::npos)) {
+            std::fprintf(stderr, "[FAIL] get_num_samples(%u): st=%d err=%s\n%s\n",
+                         sc, res.status, res.error_detail.c_str(), res.nir_text.c_str());
+            return false;
+        }
+    }
+    std::printf("[PASS] get_num_samples: air.get_num_samples.i32 -> 1 / 2 / 4\n");
+    return true;
+}
+
 #endif
 
 } // namespace
@@ -1478,6 +1525,7 @@ int main() {
     if (!test_v8_sample_lod_bias_and_inline_smp_dedup(ir3)) ++failures;
     if (!test_v8_branch_local_ptr_and_cond_ctor_fc(ir3)) ++failures;
     if (!test_v9_ssbo_no8bit_and_unaligned(ir3)) ++failures;
+    if (!test_get_num_samples(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

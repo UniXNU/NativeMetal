@@ -3570,6 +3570,17 @@ private:
             return true;
         }
 
+        // Render-target raster sample count query (MSL get_num_samples() -> air.get_num_samples.i32)
+        if (name == "air.get_num_samples.i32" || name == "air.get_num_samples.i16") {
+            const uint32_t ns = (opts_.raster_sample_count == 2u || opts_.raster_sample_count == 4u)
+                ? opts_.raster_sample_count
+                : 1u;
+            out.ssa = (name == "air.get_num_samples.i16")
+                ? nir_imm_intN_t(&b_, ns, 16)
+                : nir_imm_int(&b_, static_cast<int>(ns));
+            return true;
+        }
+
         // Texture, depth-texture & image operations
         if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
             starts_with(name, "air.sample_compare_") ||

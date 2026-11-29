@@ -49,6 +49,7 @@ struct LoweringOptions {
     bool fs_desc_set_1 = false;
     bool capture_nir = false;
     bool capture_disasm = false;
+    uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
