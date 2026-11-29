@@ -52,8 +52,14 @@ void format_io_tag(const std::string &tag, char dst[64]) {
 
 void run_frontend_nir_passes(nir_shader *nir) {
     nir_lower_global_vars_to_local(nir);
+    nir_opt_deref(nir);
+    nir_opt_find_array_copies(nir);
+    nir_opt_copy_prop_vars(nir);
+    nir_opt_dead_write_vars(nir);
     nir_split_var_copies(nir);
     nir_lower_var_copies(nir);
+    nir_opt_copy_prop_vars(nir);
+    nir_opt_combine_stores(nir, nir_var_all);
     nir_lower_vars_to_ssa(nir);
     nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
 
@@ -67,11 +73,19 @@ void run_frontend_nir_passes(nir_shader *nir) {
         nir_lower_compute_system_values(nir, &cs_opts);
     }
 
+    nir_opt_peephole_select_options peephole_opts{};
+    peephole_opts.limit = 16;
+    peephole_opts.indirect_load_ok = true;
+    peephole_opts.expensive_alu_ok = true;
+
     for (int iter = 0; iter < 6; ++iter) {
         bool progress = false;
         progress |= nir_opt_copy_prop(nir);
         progress |= nir_opt_constant_folding(nir);
         progress |= nir_opt_algebraic(nir);
+        progress |= nir_opt_peephole_select(nir, &peephole_opts);
+        progress |= nir_opt_intrinsics(nir);
+        progress |= nir_opt_shrink_vectors(nir, false);
         progress |= nir_opt_dce(nir);
         progress |= nir_opt_cse(nir);
         progress |= nir_opt_dead_cf(nir);
@@ -81,6 +95,11 @@ void run_frontend_nir_passes(nir_shader *nir) {
         progress |= nir_opt_undef(nir);
         if (!progress) break;
     }
+
+    // Sink constants, copies, and UBO loads into their consuming basic blocks to shorten live
+    // ranges and skip cold-branch loads before SSBO sub-16 lowering and ir3_finalize_nir.
+    nir_opt_sink(nir, static_cast<nir_move_options>(
+                          nir_move_const_undef | nir_move_copies | nir_move_load_ubo));
 
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
