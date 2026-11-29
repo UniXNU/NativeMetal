@@ -191,9 +191,13 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
 // and 02_window_drag__pid487__sub1 (Multi-MRT).
 NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl,
                                            const NmRenderPassAttachmentDesc *resolve_color0 = nullptr);
+// raster_order_feedback: fragment shaders of this pass read the pass's own attachments (Metal framebuffer fetch /
+// programmable blending). GRAS_SC_CNTL then serializes overlapping primitives so each fragment sees the previous
+// primitive's write (FLUSH_PER_OVERLAP_AND_OVERWRITE, Mesa turnip's sysmem feedback-loop setting).
 NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderPassBeginPayload &pl,
                                                const NmRenderPassAttachmentDesc *resolve_colors,
-                                               uint32_t resolve_mask);
+                                               uint32_t resolve_mask,
+                                               bool raster_order_feedback = false);
 NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer);
 NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
                                       const NmRenderPassAttachmentDesc &src_msaa,

@@ -20,6 +20,35 @@
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
 
+// Last value written to `reg` by PKT4 or CP_CONTEXT_REG_BUNCH in a PM4 word stream.
+static bool last_reg_value(const std::vector<uint32_t> &words, uint32_t reg, uint32_t *out) {
+    bool found = false;
+    for (size_t i = 0; i < words.size();) {
+        const uint32_t hdr = words[i];
+        const uint32_t type = hdr >> 28u;
+        if (type == 4u) {
+            const uint32_t base = (hdr >> 8u) & 0x3FFFFu;
+            const uint32_t cnt = hdr & 0x7Fu;
+            for (uint32_t k = 0; k < cnt; ++k) {
+                if (base + k == reg) { *out = words[i + 1u + k]; found = true; }
+            }
+            i += 1u + cnt;
+        } else if (type == 7u) {
+            const uint32_t op = (hdr >> 16u) & 0x7Fu;
+            const uint32_t cnt = hdr & 0x7FFFu;
+            if (op == CP_CONTEXT_REG_BUNCH) {
+                for (uint32_t k = 0; k + 1u < cnt; k += 2u) {
+                    if (words[i + 1u + k] == reg) { *out = words[i + 2u + k]; found = true; }
+                }
+            }
+            i += 1u + cnt;
+        } else {
+            return found;
+        }
+    }
+    return found;
+}
+
 namespace {
 
 void assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(const uint32_t *words, uint32_t word_count,
@@ -729,6 +758,21 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         bad_msaa_clr.colors[0].size_bytes = static_cast<uint64_t>(bad_msaa_clr.colors[0].stride_bytes) * 512ULL;
         bad_msaa_clr.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
         assert(nm::pm4::emit_sysmem_render_pass_begin(neg_w, bad_msaa_clr) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+
+    // A pass whose fragment shaders read its own attachments (framebuffer fetch) must serialize overlapping
+    // primitives: GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE (1) in sysmem, NO_FLUSH otherwise.
+    for (const bool fb : {false, true}) {
+        nm::pm4::IbWriter fw(nm::pm4::IbLimits{4096, 64, 128, 16});
+        assert(fw.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        NmRenderPassBeginPayload sys_rp = rp;
+        sys_rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(fw, sys_rp, nullptr, 0u, fb) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch fsb{};
+        assert(fw.finish(fsb) == NM_EMIT_OK);
+        uint32_t sc = 0;
+        assert(last_reg_value(fsb.words, 0x80a0u /* GRAS_SC_CNTL */, &sc));
+        assert(((sc >> 3u) & 3u) == (fb ? 1u : 0u));
     }
 
     NmRenderPipelinePayload pso{};
