@@ -308,6 +308,30 @@ mod tests {
     }
 
     #[test]
+    fn a740_has_no_8bpp_single_plane_ubwc() {
+        // Mesa 85fda3b: the A740 (a7xx_base + a7xx_gen2) leaves has_8bpp_ubwc = false, so Turnip and
+        // freedreno never UBWC-compress 8-bpp single-plane formats on it. On hardware, UBWC
+        // A8/R8 textures sampled back as all zeros while RG8 / 16-bit UBWC formats were correct.
+        for fmt in [
+            PixelFormat::A8Unorm,
+            PixelFormat::R8Unorm,
+            PixelFormat::R8Uint,
+            PixelFormat::R8Sint,
+        ] {
+            assert!(compute_ubwc4_layout(256, 256, fmt as u16, 1, 1, 1).is_none(), "{fmt:?}");
+            let mut tex = make_buffer_desc(30, ADRENO740_VA_START, 65536, 1, CoherencyMode::OwnedCoherent);
+            tex.pixel_format = fmt as u16;
+            tex.width = 256;
+            tex.height = 256;
+            tex.stride_bytes = 256;
+            tex.visibility.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+            assert!(!ubwc_eligible(&tex, true), "{fmt:?}");
+        }
+        // 16-bpp two-channel 8-bit RG8 keeps UBWC (verified correct on hardware).
+        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Rg8Unorm as u16, 1, 1, 1).is_some());
+    }
+
+    #[test]
     fn rule6_9_gmem_ubwc_backend_gate_scanout_and_pipeline_key() {
         let mut tex = make_buffer_desc(
             20,
