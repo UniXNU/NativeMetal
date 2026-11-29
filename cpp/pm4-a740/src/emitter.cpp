@@ -591,13 +591,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (count == 0u || count > 16u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                std::vector<NmViewportScissorPayload> vps(count);
-                std::memcpy(vps.data(), batch_bytes + hdr.payload_offset + c.payload_offset, c.payload_bytes);
+                NmViewportScissorPayload vps[16]{};
+                std::memcpy(vps, batch_bytes + hdr.payload_offset + c.payload_offset, c.payload_bytes);
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(28u * count + 16u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                return emit_viewports_scissors_state(dst_writer, vps.data(), count, pstate.rt_w, pstate.rt_h);
+                return emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h);
             }
             case NM_CMD_SET_VERTEX_BUFFERS: {
                 if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmVertexInputPayload)) {
@@ -2189,15 +2189,22 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         .state_block = SB6_CS_SHADER,
                         .num_unit = const_vec4s,
                     );
-                    std::vector<uint32_t> load_pkt(3 + const_dwords, 0);
-                    load_pkt[0] = static_cast<uint32_t>(ls0.value);
-                    load_pkt[1] = 0; // EXT_SRC_ADDR lo (direct)
-                    load_pkt[2] = 0; // EXT_SRC_ADDR hi (direct)
-                    std::memcpy(load_pkt.data() + 3,
-                                batch_bytes + hdr.payload_offset + cmd.payload_offset,
-                                cmd.payload_bytes);
-                    st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, load_pkt.data(),
-                                          static_cast<uint32_t>(load_pkt.size()));
+                    const uint32_t pkt_words = 3u + const_dwords;
+                    if (pkt_words <= 64u) {
+                        uint32_t stack_pkt[64]{};
+                        stack_pkt[0] = static_cast<uint32_t>(ls0.value);
+                        std::memcpy(stack_pkt + 3,
+                                    batch_bytes + hdr.payload_offset + cmd.payload_offset,
+                                    cmd.payload_bytes);
+                        st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, stack_pkt, pkt_words);
+                    } else {
+                        std::vector<uint32_t> load_pkt(pkt_words, 0);
+                        load_pkt[0] = static_cast<uint32_t>(ls0.value);
+                        std::memcpy(load_pkt.data() + 3,
+                                    batch_bytes + hdr.payload_offset + cmd.payload_offset,
+                                    cmd.payload_bytes);
+                        st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, load_pkt.data(), pkt_words);
+                    }
                     if (st != NM_EMIT_OK) return st;
                 }
 
@@ -2365,13 +2372,22 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         .state_block = SB6_CS_SHADER,
                         .num_unit = const_vec4s,
                     );
-                    std::vector<uint32_t> load_pkt(3 + const_dwords, 0);
-                    load_pkt[0] = static_cast<uint32_t>(ls0.value);
-                    std::memcpy(load_pkt.data() + 3,
-                                batch_bytes + hdr.payload_offset + cmd.payload_offset,
-                                cmd.payload_bytes);
-                    st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, load_pkt.data(),
-                                          static_cast<uint32_t>(load_pkt.size()));
+                    const uint32_t pkt_words = 3u + const_dwords;
+                    if (pkt_words <= 64u) {
+                        uint32_t stack_pkt[64]{};
+                        stack_pkt[0] = static_cast<uint32_t>(ls0.value);
+                        std::memcpy(stack_pkt + 3,
+                                    batch_bytes + hdr.payload_offset + cmd.payload_offset,
+                                    cmd.payload_bytes);
+                        st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, stack_pkt, pkt_words);
+                    } else {
+                        std::vector<uint32_t> load_pkt(pkt_words, 0);
+                        load_pkt[0] = static_cast<uint32_t>(ls0.value);
+                        std::memcpy(load_pkt.data() + 3,
+                                    batch_bytes + hdr.payload_offset + cmd.payload_offset,
+                                    cmd.payload_bytes);
+                        st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, load_pkt.data(), pkt_words);
+                    }
                     if (st != NM_EMIT_OK) return st;
                 }
 

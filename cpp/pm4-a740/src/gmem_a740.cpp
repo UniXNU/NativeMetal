@@ -1931,14 +1931,14 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
 
     // tu6_emit_window_offset (tu_cmd_buffer.cc:1150-1158): 5-reg CRB for window offsets only.
-    const std::vector<std::pair<uint32_t, uint32_t>> win_offsets = {
+    const std::pair<uint32_t, uint32_t> win_offsets[5] = {
         {rb_wo.reg, static_cast<uint32_t>(rb_wo.value)},
         {rbr_wo.reg, static_cast<uint32_t>(rbr_wo.value)},
         {sp_wo.reg, static_cast<uint32_t>(sp_wo.value)},
         {tpl_wo.reg, static_cast<uint32_t>(tpl_wo.value)},
         {tpla_wo.reg, static_cast<uint32_t>(tpla_wo.value)},
     };
-    st = writer.emit_context_reg_bunch(win_offsets);
+    st = writer.emit_context_reg_bunch(win_offsets, 5);
     if (st != NM_EMIT_OK) return st;
 
     // 3. Software tiling visibility override + CP_SET_MODE(0) (tu6_emit_tile_select:1713-1717).
@@ -2178,35 +2178,32 @@ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
 }
 
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
-    // 1. Clean A7XX blit/resolve cache (+ A750 CACHE_CLEAN for ubwc_coherency_quirk) so
-    //    GMEM->SYSMEM stores are 100% visible to UCHE/TPL1/CPU
-    //    (tu6_tile_render_end:3809 FD_CCU_CLEAN_BLIT_CACHE -> CCU_RESOLVE_CLEAN).
-    NmEmitStatus st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
+    // 1. Clean all dirty caches first (Mesa tu6_emit_flushes: tu_cmd_buffer.cc:350-420):
+    //    CCU color/depth cleans + A7XX resolve/blit clean (+ A750 CACHE_CLEAN for
+    //    ubwc_coherency_quirk) drain in parallel before a single CP_WAIT_MEM_WRITES + WFI.
+    NmEmitStatus st = emit_event_write7(writer, CCU_CLEAN_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
     if (st != NM_EMIT_OK) return st;
     if (writer.is_a750()) {
         st = emit_event_write7(writer, CACHE_CLEAN);
         if (st != NM_EMIT_OK) return st;
-        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
     }
-    st = emit_event_write7(writer, CACHE_INVALIDATE7);
-    if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
 
-    // 2. Clean, WFI, then invalidate CCU BEFORE changing RB_CCU_CACHE_CNTL back to SYSMEM (0x180000)
-    //    so live CCU lines are never dropped mid-drain or orphaned at the old 0x2F4000 GMEM offset.
-    st = emit_event_write7(writer, CCU_CLEAN_COLOR);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
+    // 2. Invalidate CCU & UCHE strictly AFTER CP_WAIT_MEM_WRITES + WFI (fixes PERF-7 ordering
+    //    and ensures live CCU/resolve lines drain before invalidation), followed by a single WFI
+    //    before restoring RB_CCU_CACHE_CNTL back to SYSMEM (0x180000).
     st = emit_event_write7(writer, CCU_INVALIDATE_COLOR);
     if (st != NM_EMIT_OK) return st;
     st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CACHE_INVALIDATE7);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
@@ -2279,14 +2276,14 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
     st = writer.emit_reg32(res_cntl3_sys);
     if (st != NM_EMIT_OK) return st;
 
-    const std::vector<std::pair<uint32_t, uint32_t>> restore_wo = {
+    const std::pair<uint32_t, uint32_t> restore_wo[5] = {
         {rb_wo.reg, static_cast<uint32_t>(rb_wo.value)},
         {rbr_wo.reg, static_cast<uint32_t>(rbr_wo.value)},
         {sp_wo.reg, static_cast<uint32_t>(sp_wo.value)},
         {tpl_wo.reg, static_cast<uint32_t>(tpl_wo.value)},
         {tpla_wo.reg, static_cast<uint32_t>(tpla_wo.value)},
     };
-    return writer.emit_context_reg_bunch(restore_wo);
+    return writer.emit_context_reg_bunch(restore_wo, 5);
 }
 
 } // namespace nm::pm4

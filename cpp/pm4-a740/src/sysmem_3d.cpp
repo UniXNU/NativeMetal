@@ -1200,14 +1200,14 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     st = writer.emit_pkt4(a2d_tl.reg, a2d_sc, 2);
     if (st != NM_EMIT_OK) return st;
 
-    const std::vector<std::pair<uint32_t, uint32_t>> wo_bunch = {
+    const std::pair<uint32_t, uint32_t> wo_bunch[5] = {
         {rb_wo_sys.reg, static_cast<uint32_t>(rb_wo_sys.value)},
         {rbr_wo_sys.reg, static_cast<uint32_t>(rbr_wo_sys.value)},
         {sp_wo_sys.reg, static_cast<uint32_t>(sp_wo_sys.value)},
         {tpl_wo_sys.reg, static_cast<uint32_t>(tpl_wo_sys.value)},
         {tpla_wo_sys.reg, static_cast<uint32_t>(tpla_wo_sys.value)},
     };
-    st = writer.emit_context_reg_bunch(wo_bunch);
+    st = writer.emit_context_reg_bunch(wo_bunch, 5);
     if (st != NM_EMIT_OK) return st;
 
     st = writer.emit_reg32(gras_bin_sys);
@@ -3006,12 +3006,17 @@ NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t 
         .state_block = blk,
         .num_unit = num_vec4s,
     );
-    std::vector<uint32_t> pkt(3 + dwords, 0);
+    const uint32_t pkt_words = 3u + dwords;
+    if (pkt_words <= 64u) {
+        uint32_t stack_pkt[64]{};
+        stack_pkt[0] = static_cast<uint32_t>(ls0.value);
+        std::memcpy(stack_pkt + 3, data, byte_len);
+        return writer.emit_pkt7(pkt_op, stack_pkt, pkt_words);
+    }
+    std::vector<uint32_t> pkt(pkt_words, 0);
     pkt[0] = static_cast<uint32_t>(ls0.value);
-    pkt[1] = 0;
-    pkt[2] = 0;
     std::memcpy(pkt.data() + 3, data, byte_len);
-    return writer.emit_pkt7(pkt_op, pkt.data(), static_cast<uint32_t>(pkt.size()));
+    return writer.emit_pkt7(pkt_op, pkt.data(), pkt_words);
 }
 
 NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va) {

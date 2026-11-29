@@ -7743,6 +7743,114 @@ void test_vfd_dest_cntl_shader_compmask() {
     bad_vi.attrs[0].dst_regid = 0x1000u;
     emit_vfd(bad_vi, NM_EMIT_ERR_INVALID_ARGUMENT, 0u, 0u, 0u);
 }
+
+void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
+    struct TraceOp {
+        uint32_t opcode;
+        uint32_t event;
+    };
+    auto decode_ops = [](const std::vector<uint32_t> &words) -> std::vector<TraceOp> {
+        std::vector<TraceOp> ops;
+        for (size_t i = 0; i < words.size();) {
+            const uint32_t hdr = words[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                i += 1u + (hdr & 0x7Fu);
+            } else if (type == 7u) {
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                const uint32_t cnt = hdr & 0x7FFFu;
+                const uint32_t ev = (op == CP_EVENT_WRITE7 && cnt >= 1u) ? (words[i + 1u] & 0xFFu) : 0u;
+                ops.push_back({op, ev});
+                i += 1u + cnt;
+            } else {
+                assert(false && "Unexpected packet type");
+            }
+        }
+        return ops;
+    };
+    auto find_event = [](const std::vector<TraceOp> &ops, uint32_t ev) -> int {
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (ops[i].opcode == CP_EVENT_WRITE7 && ops[i].event == ev) return static_cast<int>(i);
+        }
+        return -1;
+    };
+    auto find_op = [](const std::vector<TraceOp> &ops, uint32_t opcode, int start = 0) -> int {
+        for (size_t i = static_cast<size_t>(start); i < ops.size(); ++i) {
+            if (ops[i].opcode == opcode) return static_cast<int>(i);
+        }
+        return -1;
+    };
+
+    for (const uint32_t chip_id : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+        const bool is_a750 = (chip_id == NM_ADRENO750_CHIP_ID);
+        nm::pm4::IbLimits lim{};
+        lim.emit_ib1_preamble = false;
+        lim.chip_id = chip_id;
+
+        // 1. GMEM pass epilogue: cleans -> CP_WAIT_MEM_WRITES -> WFI#1 -> invalidates -> WFI#2.
+        {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(nm::pm4::emit_gmem_pass_epilogue(w) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch batch{};
+            assert(w.finish(batch) == NM_EMIT_OK);
+            auto ops = decode_ops(batch.words);
+            const int ccu_cc = find_event(ops, static_cast<uint32_t>(CCU_CLEAN_COLOR));
+            const int ccu_cd = find_event(ops, static_cast<uint32_t>(CCU_CLEAN_DEPTH));
+            const int res_cl = find_event(ops, static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
+            const int uche_cl = find_event(ops, static_cast<uint32_t>(CACHE_CLEAN));
+            const int wmw = find_op(ops, CP_WAIT_MEM_WRITES);
+            const int wfi1 = find_op(ops, CP_WAIT_FOR_IDLE, 0);
+            const int ccu_ic = find_event(ops, static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
+            const int ccu_id = find_event(ops, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH));
+            const int uche_inv = find_event(ops, static_cast<uint32_t>(CACHE_INVALIDATE7));
+            const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
+            const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
+
+            assert(ccu_cc >= 0 && ccu_cd >= 0 && res_cl >= 0);
+            assert(is_a750 ? (uche_cl >= 0 && uche_cl < wmw) : (uche_cl < 0));
+            assert(wmw > ccu_cc && wmw > ccu_cd && wmw > res_cl);
+            assert(wfi1 == wmw + 1);
+            assert(ccu_ic > wfi1 && ccu_id > wfi1 && uche_inv > wfi1);
+            assert(wfi2 > ccu_ic && wfi2 > ccu_id && wfi2 > uche_inv);
+            assert(wfi3 < 0 && "GMEM epilogue must use at most 2 WFIs (Mesa tu6_emit_flushes)");
+        }
+
+        // 2. Full barrier (flush + invalidate + clean_ccu): cleans -> WMW -> WFI#1 -> inv -> WFI#2.
+        {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch batch{};
+            assert(w.finish(batch) == NM_EMIT_OK);
+            auto ops = decode_ops(batch.words);
+            const int wmw = find_op(ops, CP_WAIT_MEM_WRITES);
+            const int wfi1 = find_op(ops, CP_WAIT_FOR_IDLE, 0);
+            const int uche_inv = find_event(ops, static_cast<uint32_t>(CACHE_INVALIDATE7));
+            const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
+            const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
+            assert(wmw > 0 && wfi1 == wmw + 1);
+            assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+        }
+
+        // 3. FB-fetch barrier: cleans -> WMW -> WFI#1 -> inv -> WFI#2 (2 WFIs even on A750).
+        {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.emit_a740_fb_fetch_barrier() == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch batch{};
+            assert(w.finish(batch) == NM_EMIT_OK);
+            auto ops = decode_ops(batch.words);
+            const int wmw = find_op(ops, CP_WAIT_MEM_WRITES);
+            const int wfi1 = find_op(ops, CP_WAIT_FOR_IDLE, 0);
+            const int uche_inv = find_event(ops, static_cast<uint32_t>(CACHE_INVALIDATE7));
+            const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
+            const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
+            assert(wmw > 0 && wfi1 == wmw + 1);
+            assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+        }
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -7784,6 +7892,7 @@ int main(int argc, char **argv) {
     test_run18_prim_restart_gmem_tile_reset_and_desc_fixes();
     test_dynamic_guardband_and_a8_unorm_sysmem_clear();
     test_vfd_dest_cntl_shader_compmask();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
+    test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

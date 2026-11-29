@@ -423,183 +423,112 @@ NmEmitStatus IbWriter::emit_raw_words(const uint32_t *words, uint32_t count) {
 }
 
 NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
+    // Mesa tu6_emit_flushes (tu_cmd_buffer.cc:350-420):
+    // Phase 1: Issue all dirty-cache cleans/flushes first so they drain in parallel.
+    const auto emit_ev = [&](enum vgt_event_type ev) -> NmEmitStatus {
+        const auto ev0 = CP_EVENT_WRITE7_0(
+            .event = ev,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t w0 = static_cast<uint32_t>(ev0.value);
+        return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+    };
+
     if (clean_ccu) {
-        const auto ev_color = CP_EVENT_WRITE7_0(
-            .event = CCU_CLEAN_COLOR,
-            .write_src = EV_WRITE_USER_32B,
-            .write_dst = EV_DST_RAM,
-        );
-        const uint32_t w0 = static_cast<uint32_t>(ev_color.value);
-        NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+        NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
         if (st != NM_EMIT_OK) return st;
-
         // Also flush depth CCU so UBWC/Sysmem Depth32F writes land before TPL1/A2D reads (#225).
-        const auto ev_depth = CP_EVENT_WRITE7_0(
-            .event = CCU_CLEAN_DEPTH,
-            .write_src = EV_WRITE_USER_32B,
-            .write_dst = EV_DST_RAM,
-        );
-        const uint32_t wd = static_cast<uint32_t>(ev_depth.value);
-        st = emit_pkt7(CP_EVENT_WRITE7, &wd, 1);
+        st = emit_ev(CCU_CLEAN_DEPTH);
         if (st != NM_EMIT_OK) return st;
-
-        // On A7XX, clean blit/resolve cache (Mesa tu_cmd_buffer.cc:394-398 FD_CCU_CLEAN_BLIT_CACHE)
-        // so A2D clear/copy/resolve writes are visible via UCHE/TPL1.
-        const auto ev_blit = CP_EVENT_WRITE7_0(
-            .event = CCU_RESOLVE_CLEAN,
-            .write_src = EV_WRITE_USER_32B,
-            .write_dst = EV_DST_RAM,
-        );
-        const uint32_t wb = static_cast<uint32_t>(ev_blit.value);
-        st = emit_pkt7(CP_EVENT_WRITE7, &wb, 1);
+        // On A7XX, clean blit/resolve cache (FD_CCU_CLEAN_BLIT_CACHE) so A2D clear/copy/resolve
+        // writes are visible via UCHE/TPL1.
+        st = emit_ev(CCU_RESOLVE_CLEAN);
         if (st != NM_EMIT_OK) return st;
-
-        // Mesa tu_cmd_buffer.cc:374-383: wait for CCU clean before invalidating CCU so dirty
-        // lines are never discarded mid-drain, preventing stale CCU lines on subsequent draws.
-        if (invalidate_reads) {
-            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-            if (st != NM_EMIT_OK) return st;
-
-            const auto ev_inv_color = CP_EVENT_WRITE7_0(
-                .event = CCU_INVALIDATE_COLOR,
-                .write_src = EV_WRITE_USER_32B,
-                .write_dst = EV_DST_RAM,
-            );
-            const uint32_t wic = static_cast<uint32_t>(ev_inv_color.value);
-            st = emit_pkt7(CP_EVENT_WRITE7, &wic, 1);
-            if (st != NM_EMIT_OK) return st;
-
-            const auto ev_inv_depth = CP_EVENT_WRITE7_0(
-                .event = CCU_INVALIDATE_DEPTH,
-                .write_src = EV_WRITE_USER_32B,
-                .write_dst = EV_DST_RAM,
-            );
-            const uint32_t wid = static_cast<uint32_t>(ev_inv_depth.value);
-            st = emit_pkt7(CP_EVENT_WRITE7, &wid, 1);
-            if (st != NM_EMIT_OK) return st;
-        }
     }
     if (flush_writes) {
         if (!clean_ccu) {
-            const auto ev_blit = CP_EVENT_WRITE7_0(
-                .event = CCU_RESOLVE_CLEAN,
-                .write_src = EV_WRITE_USER_32B,
-                .write_dst = EV_DST_RAM,
-            );
-            const uint32_t wb = static_cast<uint32_t>(ev_blit.value);
-            NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &wb, 1);
+            NmEmitStatus st = emit_ev(CCU_RESOLVE_CLEAN);
             if (st != NM_EMIT_OK) return st;
         }
         if (is_a750()) {
             // Adreno 750 ubwc_coherency_quirk (Mesa tu_cmd_buffer.cc:10298):
-            // CACHE_FLUSH7 alone does not flush+invalidate UBWC reliably; emit CACHE_CLEAN +
-            // WFI + CACHE_INVALIDATE7 explicitly.
-            const auto ev_clean = CP_EVENT_WRITE7_0(
-                .event = CACHE_CLEAN,
-                .write_src = EV_WRITE_USER_32B,
-                .write_dst = EV_DST_RAM,
-            );
-            const uint32_t wc = static_cast<uint32_t>(ev_clean.value);
-            NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &wc, 1);
-            if (st != NM_EMIT_OK) return st;
-
-            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-            if (st != NM_EMIT_OK) return st;
-
-            const auto ev_inv7 = CP_EVENT_WRITE7_0(
-                .event = CACHE_INVALIDATE7,
-                .write_src = EV_WRITE_USER_32B,
-                .write_dst = EV_DST_RAM,
-            );
-            const uint32_t wi = static_cast<uint32_t>(ev_inv7.value);
-            st = emit_pkt7(CP_EVENT_WRITE7, &wi, 1);
+            // emit CACHE_CLEAN before WFI + CACHE_INVALIDATE7.
+            NmEmitStatus st = emit_ev(CACHE_CLEAN);
             if (st != NM_EMIT_OK) return st;
         } else {
-            const auto ev_flush = CP_EVENT_WRITE7_0(
-                .event = CACHE_FLUSH7,
-                .write_src = EV_WRITE_USER_32B,
-                .write_dst = EV_DST_RAM,
-            );
-            const uint32_t w0 = static_cast<uint32_t>(ev_flush.value);
-            NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+            NmEmitStatus st = emit_ev(CACHE_FLUSH7);
             if (st != NM_EMIT_OK) return st;
         }
     }
-    if (invalidate_reads && !(is_a750() && flush_writes)) {
-        const auto ev_inv = CP_EVENT_WRITE7_0(
-            .event = CACHE_INVALIDATE7,
-            .write_src = EV_WRITE_USER_32B,
-            .write_dst = EV_DST_RAM,
-        );
-        const uint32_t w0 = static_cast<uint32_t>(ev_inv.value);
-        NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+
+    // Phase 2: Wait for cleans/flushes to land in RAM before any invalidation (fixes PERF-7).
+    const bool did_clean = clean_ccu || flush_writes;
+    const bool need_inv = invalidate_reads || (is_a750() && flush_writes);
+    if (did_clean) {
+        NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
-    }
-    NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-    return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-}
-
-NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
-    // SYSMEM RB-color -> TPL1 framebuffer-fetch barrier (Mesa tu_cmd_buffer.cc:374-398, 10283-10310):
-    // 1. Clean color CCU + A7XX blit/resolve cache, wait idle, then invalidate color CCU so partial
-    //    or masked writes never merge stale CCU lines with DDR.
-    // 2. On Adreno 750 (`ubwc_coherency_quirk`), emit CACHE_CLEAN + WFI before CACHE_INVALIDATE7 so
-    //    UBWC fast-clear/flag lines written after clears/draws are never misread as fast-clear color.
-    const auto ev_color = CP_EVENT_WRITE7_0(
-        .event = CCU_CLEAN_COLOR,
-        .write_src = EV_WRITE_USER_32B,
-        .write_dst = EV_DST_RAM,
-    );
-    const uint32_t wc = static_cast<uint32_t>(ev_color.value);
-    NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &wc, 1);
-    if (st != NM_EMIT_OK) return st;
-
-    const auto ev_blit = CP_EVENT_WRITE7_0(
-        .event = CCU_RESOLVE_CLEAN,
-        .write_src = EV_WRITE_USER_32B,
-        .write_dst = EV_DST_RAM,
-    );
-    const uint32_t wb = static_cast<uint32_t>(ev_blit.value);
-    st = emit_pkt7(CP_EVENT_WRITE7, &wb, 1);
-    if (st != NM_EMIT_OK) return st;
-
-    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-
-    const auto ev_inv_color = CP_EVENT_WRITE7_0(
-        .event = CCU_INVALIDATE_COLOR,
-        .write_src = EV_WRITE_USER_32B,
-        .write_dst = EV_DST_RAM,
-    );
-    const uint32_t wic = static_cast<uint32_t>(ev_inv_color.value);
-    st = emit_pkt7(CP_EVENT_WRITE7, &wic, 1);
-    if (st != NM_EMIT_OK) return st;
-
-    if (is_a750()) {
-        const auto ev_clean = CP_EVENT_WRITE7_0(
-            .event = CACHE_CLEAN,
-            .write_src = EV_WRITE_USER_32B,
-            .write_dst = EV_DST_RAM,
-        );
-        const uint32_t wcl = static_cast<uint32_t>(ev_clean.value);
-        st = emit_pkt7(CP_EVENT_WRITE7, &wcl, 1);
-        if (st != NM_EMIT_OK) return st;
-
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
     }
 
-    const auto ev_inv = CP_EVENT_WRITE7_0(
-        .event = CACHE_INVALIDATE7,
-        .write_src = EV_WRITE_USER_32B,
-        .write_dst = EV_DST_RAM,
-    );
-    const uint32_t wi = static_cast<uint32_t>(ev_inv.value);
-    st = emit_pkt7(CP_EVENT_WRITE7, &wi, 1);
+    // Phase 3: Invalidate CCU & UCHE strictly AFTER CP_WAIT_MEM_WRITES + WFI.
+    if (need_inv) {
+        if (clean_ccu && invalidate_reads) {
+            NmEmitStatus st = emit_ev(CCU_INVALIDATE_COLOR);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_ev(CCU_INVALIDATE_DEPTH);
+            if (st != NM_EMIT_OK) return st;
+        }
+        NmEmitStatus st = emit_ev(CACHE_INVALIDATE7);
+        if (st != NM_EMIT_OK) return st;
+        if (!did_clean) {
+            st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
+        return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    }
+
+    if (!did_clean) {
+        NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+        return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
+    // SYSMEM RB-color -> TPL1 framebuffer-fetch barrier (Mesa tu_cmd_buffer.cc:374-398, 10283-10310):
+    // 1. Clean color CCU + A7XX blit/resolve cache (+ A750 CACHE_CLEAN for ubwc_coherency_quirk).
+    // 2. Drain via CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE before any invalidation.
+    // 3. Invalidate color CCU + CACHE_INVALIDATE7 + CP_WAIT_FOR_IDLE.
+    const auto emit_ev = [&](enum vgt_event_type ev) -> NmEmitStatus {
+        const auto ev0 = CP_EVENT_WRITE7_0(
+            .event = ev,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t w0 = static_cast<uint32_t>(ev0.value);
+        return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+    };
+
+    NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
     if (st != NM_EMIT_OK) return st;
+    st = emit_ev(CCU_RESOLVE_CLEAN);
+    if (st != NM_EMIT_OK) return st;
+    if (is_a750()) {
+        st = emit_ev(CACHE_CLEAN);
+        if (st != NM_EMIT_OK) return st;
+    }
 
     st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    st = emit_ev(CCU_INVALIDATE_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_ev(CACHE_INVALIDATE7);
     if (st != NM_EMIT_OK) return st;
 
     return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
@@ -887,12 +816,12 @@ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threa
     const auto r_vpc_sz = VPC_ATTR_BUF_GMEM_SIZE(A7XX, .vpc_attr_buf_gmem_size = sz);
     const auto r_vpc_base = VPC_ATTR_BUF_GMEM_BASE(A7XX, .vpc_attr_buf_gmem_base = base);
     const auto r_pc_sz = PC_ATTR_BUF_GMEM_SIZE(A7XX, .pc_attr_buf_gmem_size = sz);
-    const std::vector<std::pair<uint32_t, uint32_t>> bunch = {
+    const std::pair<uint32_t, uint32_t> bunch[3] = {
         {r_vpc_sz.reg, static_cast<uint32_t>(r_vpc_sz.value)},
         {r_vpc_base.reg, static_cast<uint32_t>(r_vpc_base.value)},
         {r_pc_sz.reg, static_cast<uint32_t>(r_pc_sz.value)},
     };
-    st = emit_context_reg_bunch(bunch);
+    st = emit_context_reg_bunch(bunch, 3);
     if (st != NM_EMIT_OK) return st;
     if (!already_both_threads) {
         const uint32_t br_only =
@@ -1034,7 +963,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         .varyings = false,
     );
 
-    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
+    const std::pair<uint32_t, uint32_t> bunch[19] = {
         {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
         {sp_update.reg, static_cast<uint32_t>(sp_update.value)},
         {cs_const_cfg.reg, static_cast<uint32_t>(cs_const_cfg.value)},
@@ -1055,7 +984,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         {cs_wie_0.reg, static_cast<uint32_t>(cs_wie_0.value)},
         {cs_wie_1.reg, static_cast<uint32_t>(cs_wie_1.value)},
     };
-    NmEmitStatus st = emit_context_reg_bunch(bunch);
+    NmEmitStatus st = emit_context_reg_bunch(bunch, 19);
     if (st != NM_EMIT_OK) return st;
     return emit_reg32(ps_wave_cs);
 }
