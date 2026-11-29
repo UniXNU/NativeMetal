@@ -237,6 +237,21 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
     return NM_EMIT_OK;
 }
 
+bool IbWriter::would_exceed_current_segment(uint32_t est_dwords, uint32_t new_bo_refs,
+                                            uint32_t pass_relocs,
+                                            uint32_t extra_ib2_dwords) const {
+    if (!segment_open_ || batch_.segments.empty()) {
+        return false;
+    }
+    const uint64_t extra_ib2_pad = ib2_padded_dwords(extra_ib2_dwords);
+    const uint64_t next_bo_dw = segment_bo_dwords(
+        static_cast<uint64_t>(current_segment_dwords()) + est_dwords + kPostBarrierReserveDwords,
+        static_cast<uint64_t>(current_segment_ib2_dwords()) + extra_ib2_pad);
+    return (next_bo_dw > limits_.max_dwords_per_ib) ||
+           (static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs > limits_.max_bo_refs_per_ib) ||
+           (static_cast<uint64_t>(current_segment_relocs()) + pass_relocs > limits_.max_relocs_per_ib);
+}
+
 NmEmitStatus IbWriter::prepare_segment_for_pass(uint32_t est_dwords, uint32_t new_bo_refs,
                                                 uint32_t pass_relocs, uint32_t segment_kind_flag,
                                                 uint32_t extra_ib2_dwords) {
@@ -312,6 +327,50 @@ NmEmitStatus IbWriter::emit_ib2_call(uint32_t ib2_word_offset, uint32_t ib2_word
     patch.ib2_word_count = ib2_word_count;
     batch_.ib2_patches.push_back(patch);
     return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, uint32_t num_tex) {
+    if (!segment_open_ || batch_.segments.empty() || num_tex == 0u || num_tex > 8u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t desc_words = num_tex * 16u;
+    if (static_cast<uint64_t>(ib2_desc_word_offset) + desc_words > batch_.ib2_words.size()) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t seg_idx = batch_.segments.back().ib_index;
+    const uint32_t state0 =
+        CP_LOAD_STATE6_0_DST_OFF(0u) |
+        CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+        CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
+        CP_LOAD_STATE6_0_STATE_BLOCK(SB6_FS_TEX) |
+        CP_LOAD_STATE6_0_NUM_UNIT(num_tex);
+    const uint32_t load_patch_off = batch_.segments.back().word_count + 2u;
+    const uint32_t load_payload[3] = {state0, 0u, 0u};
+    NmEmitStatus st = emit_pkt7(CP_LOAD_STATE6_FRAG, load_payload, 3u);
+    if (st != NM_EMIT_OK) {
+        return st;
+    }
+    NmPm4Ib2Patch load_patch{};
+    load_patch.segment_index = seg_idx;
+    load_patch.ib1_word_offset = load_patch_off;
+    load_patch.ib2_word_offset = ib2_desc_word_offset;
+    load_patch.ib2_word_count = desc_words;
+    batch_.ib2_patches.push_back(load_patch);
+
+    const uint32_t base_patch_off = batch_.segments.back().word_count + 1u;
+    const uint32_t zero_qw[2] = {0u, 0u};
+    st = emit_pkt4(REG_A6XX_SP_PS_TEXMEMOBJ_BASE, zero_qw, 2u);
+    if (st != NM_EMIT_OK) {
+        return st;
+    }
+    NmPm4Ib2Patch base_patch{};
+    base_patch.segment_index = seg_idx;
+    base_patch.ib1_word_offset = base_patch_off;
+    base_patch.ib2_word_offset = ib2_desc_word_offset;
+    base_patch.ib2_word_count = desc_words;
+    batch_.ib2_patches.push_back(base_patch);
+
+    return emit_reg32(A6XX_SP_PS_TSIZE(.sp_ps_tsize = num_tex));
 }
 
 bool IbWriter::has_bo_ref(const NmResourceToken &token) const {
@@ -595,6 +654,23 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
     st = emit_ev(CACHE_INVALIDATE7);
     if (st != NM_EMIT_OK) return st;
 
+    return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+}
+
+NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
+    // OPT-NM1: On-chip GMEM RB -> TPL1/UCHE framebuffer-fetch coherency barrier
+    // (Mesa tu_cmd_buffer.cc:5908-5960, 6182-6215): RB writes GMEM directly through CCU in GMEM
+    // mode, so TPL1 reading TILE6_2 @ GMEM_BASE needs only WFI + UCHE invalidate + WFI (zero DDR flush!).
+    NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    const auto ev0 = CP_EVENT_WRITE7_0(
+        .event = CACHE_INVALIDATE7,
+        .write_src = EV_WRITE_USER_32B,
+        .write_dst = EV_DST_RAM,
+    );
+    const uint32_t w0 = static_cast<uint32_t>(ev0.value);
+    st = emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+    if (st != NM_EMIT_OK) return st;
     return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
 }
 

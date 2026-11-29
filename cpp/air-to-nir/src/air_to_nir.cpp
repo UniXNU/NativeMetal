@@ -1238,27 +1238,39 @@ private:
                 uint32_t nc = 4, bs = 32;
                 bool fp = true;
                 get_vec_info(tid, nc, bs, fp);
+                const uint32_t rt_idx = arg.location_index & 7u;
                 const uint32_t fb_slot = 192u + arg.location_index;
-                meta_.fb_fetch_mask |= (1u << (arg.location_index & 7u));
+                meta_.fb_fetch_mask |= (1u << rt_idx);
                 record_binding(NM_AIR_BIND_FRAMEBUFFER_FETCH, arg, fb_slot);
                 nir_def *fc = nir_load_frag_coord(&b_);
                 nir_def *px = nir_f2i32(&b_, nir_channels(&b_, fc, 0x3));
                 const bool is_ms_fb = (arg.tex_dim == 6u || arg.sample_interp ||
                                        (entry_.stage == AirStage::Fragment &&
                                         (opts_.raster_sample_count > 1u || opts_.local_size_override[0] > 1u)));
-                const unsigned nsrcs = opts_.bindless ? 3u : 2u;
-                nir_tex_instr *tex = nir_tex_instr_create(b_.shader, nsrcs);
+                // OPT-NM1 (Mesa Turnip tu_shader.cc:536): When bindless is active (all normal textures
+                // use bindless handles), lower [[color(i)]] framebuffer fetch to non-bindless
+                // SB6_FS_TEX slot i (0..7) so pm4-a740 can bind TILE6_2 @ GMEM_BASE in GMEM passes
+                // (or Sysmem descriptors in Sysmem passes) via CP_LOAD_STATE6_FRAG +
+                // SP_PS_TEXMEMOBJ_BASE without forcing SYSMEM or mutating bindless tables.
+                nir_tex_instr *tex = nir_tex_instr_create(b_.shader, 2u);
                 tex->op = is_ms_fb ? nir_texop_txf_ms : nir_texop_txf;
                 tex->sampler_dim = is_ms_fb ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
                 tex->coord_components = 2;
                 tex->dest_type = fp ? static_cast<nir_alu_type>(nir_type_float | bs)
                                     : static_cast<nir_alu_type>(nir_type_uint | bs);
-                unsigned si = 0;
                 if (opts_.bindless) {
-                    tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_bindless_handle(stage_desc_set(), fb_slot));
+                    tex->texture_index = rt_idx;
+                    tex->sampler_index = 0u;
+                    BITSET_SET(b_.shader->info.textures_used, rt_idx);
+                    BITSET_SET(b_.shader->info.textures_used_by_txf, rt_idx);
+                    if (b_.shader->info.num_textures < rt_idx + 1u) {
+                        b_.shader->info.num_textures = rt_idx + 1u;
+                    }
                 } else {
                     tex->texture_index = fb_slot;
+                    tex->sampler_index = 0u;
                 }
+                unsigned si = 0;
                 tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, px);
                 if (is_ms_fb) {
                     tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_ms_index, nir_load_sample_id(&b_));

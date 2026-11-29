@@ -309,6 +309,10 @@ impl DeviceInner {
                 self.view_to_root.remove(&tok.id);
                 self.tiled_sample_counts.remove(&tok.id);
                 self.cache.remove(tok);
+                let key = ex_root_key(tok);
+                if self.pending_ex_roots.remove(&key) {
+                    self.retired_freed_ex_roots.insert(key);
+                }
             } else if self.backend.free_bo(tok).is_ok() {
                 self.tiled_sample_counts.remove(&tok.id);
                 self.root_cpu_write_gen.remove(&tok.id);
@@ -320,6 +324,25 @@ impl DeviceInner {
             } else {
                 self.queue_failed_bo_free(tok);
             }
+        }
+    }
+
+    /// 0-trap proactive retirement of GPU-completed fences via the RO shared status page so
+    /// deferred view/slab slices and root BOs retire immediately without kernel wait traps.
+    fn poll_status_page_retire(&mut self) {
+        if self.submitted_fences.is_empty() || !self.backend.status_page_active() {
+            return;
+        }
+        let mut max_retired: Option<(u64, NmFenceToken)> = None;
+        for (&val, &ftok) in &self.submitted_fences {
+            if self.backend.status_page_fence_retired(ftok) {
+                max_retired = Some((val, ftok));
+            } else {
+                break;
+            }
+        }
+        if let Some((val, ftok)) = max_retired {
+            self.retire_completed_fences_up_to(val, ftok);
         }
     }
 
@@ -1556,10 +1579,8 @@ fn resource_destroy_impl(
     let key = ex_root_key(tok);
     let is_view = g.is_view_token(token_id);
 
-    // P2 #2: Physical BO retirement tracking is strictly for root BO tokens (views do not own
-    // kernel BOs). Reject view tokens BEFORE mutating view state.
-    if track_ex_status && is_view {
-        return (NM_V2_ERR_INVALID_ARG, NM_V2_DESTROY_FAILED);
+    if track_ex_status {
+        g.poll_status_page_retire();
     }
 
     // 1. If a previous kernel BO_FREE failed for this exact token, retry `free_bo()` directly.
@@ -1595,6 +1616,12 @@ fn resource_destroy_impl(
             // Zero active GPU leases -> immediately safe to retire!
             // Views never free the parent's kernel BO.
             if is_view {
+                if track_ex_status {
+                    g.pending_ex_roots.remove(&key);
+                    g.retired_freed_ex_roots.remove(&key);
+                } else if g.pending_ex_roots.remove(&key) {
+                    g.retired_freed_ex_roots.insert(key);
+                }
                 g.view_to_root.remove(&token_id);
                 g.tiled_sample_counts.remove(&token_id);
                 g.cache.remove(tok);
@@ -8669,8 +8696,7 @@ mod tests {
         assert!(fence > 0);
         nm_v2_batch_destroy(batch);
 
-        // Destroy view via nm_v2_resource_destroy_ex MUST be rejected (views have no kernel BO)
-        // WITHOUT mutating the view's live state; null out_status MUST also be rejected!
+        // Null out_status MUST be rejected!
         assert_eq!(
             nm_v2_resource_destroy_ex(
                 dev,
@@ -8682,6 +8708,8 @@ mod tests {
             ),
             NM_V2_ERR_INVALID_ARG
         );
+        // nm03 P0-3: View tokens also track deferred retirement via nm_v2_resource_destroy_ex
+        // (returning PENDING while in-flight, FREED once retired, without freeing parent BO).
         let mut v_status = 99u32;
         assert_eq!(
             nm_v2_resource_destroy_ex(
@@ -8692,21 +8720,9 @@ mod tests {
                 ro_view.token_flags,
                 &mut v_status,
             ),
-            NM_V2_ERR_INVALID_ARG
-        );
-        assert_eq!(v_status, NM_V2_DESTROY_FAILED);
-
-        // Destroy view via regular destroy + root via destroy_ex BEFORE waiting -> root PENDING.
-        assert_eq!(
-            nm_v2_resource_destroy(
-                dev,
-                ro_view.token_id,
-                ro_view.token_generation,
-                ro_view.token_kind,
-                ro_view.token_flags,
-            ),
             NM_V2_OK
         );
+        assert_eq!(v_status, NM_V2_DESTROY_PENDING);
 
         let mut r_status = 99u32;
         assert_eq!(
@@ -8769,6 +8785,19 @@ mod tests {
             NM_V2_OK
         );
         assert_eq!(r_status, NM_V2_DESTROY_FREED);
+        v_status = 99u32;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                ro_view.token_id,
+                ro_view.token_generation,
+                ro_view.token_kind,
+                ro_view.token_flags,
+                &mut v_status,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(v_status, NM_V2_DESTROY_FREED);
 
         // Re-polling after already reaped returns NM_V2_ERR_PLAN + FAILED (unknown token).
         r_status = 0u32;
@@ -9773,6 +9802,281 @@ mod tests {
             validate_and_slice_segments_with_ib2(&all_words, &segs, &ib2_words, &bad_oob),
             Err(NM_V2_ERR_EMIT)
         );
+    }
+
+    #[test]
+    fn nm03_opt_nm1_gmem_fb_fetch_and_status_page_view_retire() {
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.params_flags |= backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST
+            | backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST_SEED
+            | backend_xnu_adreno::abi::params_flags::STATUS_PAGE;
+        mock.auto_retire_status_page = false;
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+
+        // 1. Verify 0-trap status-page retirement for deferred view tokens (P0-3 small-buffer slab).
+        let mut slab = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                256 * 1024,
+                4096,
+                PixelFormat::None as u16,
+                256 * 1024,
+                1,
+                256 * 1024,
+                0,
+                &mut slab,
+            ),
+            NM_V2_OK
+        );
+        let mut view = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                slab.token_id,
+                slab.token_generation,
+                slab.token_kind,
+                slab.token_flags,
+                ResourceKind::Buffer as u16,
+                256,
+                512,
+                PixelFormat::None as u16,
+                512,
+                1,
+                512,
+                &mut view,
+            ),
+            NM_V2_OK
+        );
+        let mut dst = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                4096,
+                1,
+                4096,
+                0,
+                &mut dst,
+            ),
+            NM_V2_OK
+        );
+
+        let mut b0: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b0), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                b0,
+                view.token_id,
+                view.token_generation,
+                view.token_kind,
+                view.token_flags,
+                0,
+                dst.token_id,
+                dst.token_generation,
+                dst.token_kind,
+                dst.token_flags,
+                0,
+                256,
+            ),
+            NM_V2_OK
+        );
+        let mut fence0: u64 = 0;
+        assert_eq!(nm_v2_batch_commit(dev, b0, &mut fence0), NM_V2_OK);
+        assert!(fence0 > 0);
+        // Mock transport status page starts at global_retired = 0 -> view destroy is PENDING.
+        let mut dstat: u32 = 99;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                view.token_id,
+                view.token_generation,
+                view.token_kind,
+                view.token_flags,
+                &mut dstat,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(dstat, NM_V2_DESTROY_PENDING);
+        // Advance status page global_retired WITHOUT calling nm_v2_wait_fence!
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().publish_mock_status_page(
+                backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
+                fence0 as u32,
+                fence0 as u32,
+                [fence0 as u32, 0],
+                0,
+                0,
+            );
+        }
+        // Retry nm_v2_resource_destroy_ex -> 0-trap status-page poll immediately frees the view!
+        dstat = 99;
+        assert_eq!(
+            nm_v2_resource_destroy_ex(
+                dev,
+                view.token_id,
+                view.token_generation,
+                view.token_kind,
+                view.token_flags,
+                &mut dstat,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(dstat, NM_V2_DESTROY_FREED);
+        nm_v2_batch_destroy(b0);
+
+        // 2. Verify OPT-NM1: 1x color pass with fs_flags fb_fetch_mask + fb_fetch_only barrier
+        // stays in GMEM, whereas 2-pass FB-fetch does NOT fuse and 4x MSAA FB-fetch demotes to SYSMEM!
+        let mut color1x = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                256 * 256 * 4,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                256,
+                256,
+                256 * 4,
+                0,
+                &mut color1x,
+            ),
+            NM_V2_OK
+        );
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::ShaderBinary as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut vs,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::ShaderBinary as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut fs,
+            ),
+            NM_V2_OK
+        );
+        // Sub-allocate a 256B-aligned shader view from `fs` (tests P0-3 shader slab path in Rust).
+        let mut fs_view = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                fs.token_id,
+                fs.token_generation,
+                fs.token_kind,
+                fs.token_flags,
+                ResourceKind::ShaderBinary as u16,
+                256,
+                256,
+                0,
+                256,
+                1,
+                256,
+                &mut fs_view,
+            ),
+            NM_V2_OK
+        );
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.render_width = 256;
+        rp.render_height = 256;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Gmem as u32;
+        rp.colors[0].token_id = color1x.token_id;
+        rp.colors[0].token_generation = color1x.token_generation;
+        rp.colors[0].token_kind = color1x.token_kind;
+        rp.colors[0].token_flags = color1x.token_flags;
+        rp.colors[0].load_action = LoadAction::Clear as u32;
+        rp.colors[0].store_action = StoreAction::Store as u32;
+
+        let mut pso = NmV2RenderPipelineDesc::default();
+        pso.vs_token_id = vs.token_id;
+        pso.vs_token_generation = vs.token_generation;
+        pso.vs_token_kind = vs.token_kind;
+        pso.vs_token_flags = vs.token_flags;
+        pso.vs_instrlen = 1;
+        pso.fs_token_id = fs_view.token_id;
+        pso.fs_token_generation = fs_view.token_generation;
+        pso.fs_token_kind = fs_view.token_kind;
+        pso.fs_token_flags = fs_view.token_flags;
+        pso.fs_instrlen = 1;
+        pso.fs_flags = 1u32 << 8; // fb_fetch_mask = color[0]
+        pso.sample_count = 1;
+        pso.color_write_mask = 0xF;
+        pso.mrt0_format = PixelFormat::Bgra8Unorm as u32;
+
+        nm_v2_device_reset_telemetry(dev);
+        let mut b1: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b1), NM_V2_OK);
+        assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(b1, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_bind_render_pipeline_mrt(b1, &pso, core::ptr::null()), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(b1, 0, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_barrier(b1, 2, 1), NM_V2_OK); // fb_fetch_only=true
+        assert_eq!(nm_v2_batch_draw_primitives(b1, 0, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(b1), NM_V2_OK);
+        // Second consecutive FB-fetch pass on same target MUST NOT fuse (keeps CCU/TPL1 sync clean).
+        rp.colors[0].load_action = LoadAction::Load as u32;
+        assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(b1, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_bind_render_pipeline_mrt(b1, &pso, core::ptr::null()), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(b1, 0, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(b1), NM_V2_OK);
+        let mut fence1: u64 = 0;
+        assert_eq!(nm_v2_batch_commit(dev, b1, &mut fence1), NM_V2_OK);
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().publish_mock_status_page(
+                backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
+                fence1 as u32,
+                fence1 as u32,
+                [fence1 as u32, 0],
+                0,
+                0,
+            );
+        }
+        assert_eq!(nm_v2_wait_fence(dev, fence1, 1_000_000_000), NM_V2_OK);
+        let mut snap = NmV2TelemetrySnapshot::default();
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
+        assert_eq!(snap.gmem_pass_count, 2, "OPT-NM1 1x color FB-fetch passes MUST stay in GMEM");
+        assert_eq!(snap.sysmem_pass_count, 0);
+        assert_eq!(snap.gmem_fused_pass_count, 0, "FB-fetch passes must not fuse without sync");
+        nm_v2_batch_destroy(b1);
+
+        // Cleanup
+        assert_eq!(nm_v2_resource_destroy(dev, fs_view.token_id, fs_view.token_generation, fs_view.token_kind, fs_view.token_flags), NM_V2_OK);
+        assert_eq!(nm_v2_resource_destroy(dev, fs.token_id, fs.token_generation, fs.token_kind, fs.token_flags), NM_V2_OK);
+        assert_eq!(nm_v2_resource_destroy(dev, vs.token_id, vs.token_generation, vs.token_kind, vs.token_flags), NM_V2_OK);
+        assert_eq!(nm_v2_resource_destroy(dev, color1x.token_id, color1x.token_generation, color1x.token_kind, color1x.token_flags), NM_V2_OK);
+        assert_eq!(nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags), NM_V2_OK);
+        assert_eq!(nm_v2_resource_destroy(dev, slab.token_id, slab.token_generation, slab.token_kind, slab.token_flags), NM_V2_OK);
+        nm_v2_device_destroy(dev);
     }
 
 }

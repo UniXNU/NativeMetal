@@ -1644,6 +1644,7 @@ impl CommandPlan {
         let mut pass_has_self_feedback: BTreeMap<u32, bool> = BTreeMap::new();
         let mut pass_has_uav_writes: BTreeMap<u32, bool> = BTreeMap::new();
         let mut pass_has_midpass_barrier: BTreeMap<u32, bool> = BTreeMap::new();
+        let mut pass_has_fb_fetch_barrier: BTreeMap<u32, bool> = BTreeMap::new();
         {
             let mut scan_pid: u32 = 0;
             // Each entry: (token_id, backing_va_start, backing_va_end)
@@ -1758,10 +1759,20 @@ impl CommandPlan {
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
                     }
-                    PlannedOp::ExplicitBarrier { .. } if scan_pid != 0 => {
-                        // Mid-pass memoryBarrierWithScope: / textureBarrier / FB-fetch barrier
-                        // requires CCU flush to DDR before TPL1 reads -> downgrade to SYSMEM when legal.
-                        pass_has_midpass_barrier.insert(scan_pid, true);
+                    PlannedOp::BindRenderPipeline { pso, .. } if scan_pid != 0 => {
+                        if ((pso.fs_flags >> 8) & 0xFF) != 0 {
+                            pass_has_fb_fetch_barrier.insert(scan_pid, true);
+                        }
+                    }
+                    PlannedOp::ExplicitBarrier { fb_fetch_only, .. } if scan_pid != 0 => {
+                        // OPT-NM1: General mid-pass barriers (memoryBarrierWithScope: /
+                        // textureBarrier) require SYSMEM CCU flush; FB-fetch-only barriers
+                        // ([[color(0..7)]]) can remain in GMEM + IB2 on 1x color passes!
+                        if *fb_fetch_only {
+                            pass_has_fb_fetch_barrier.insert(scan_pid, true);
+                        } else {
+                            pass_has_midpass_barrier.insert(scan_pid, true);
+                        }
                     }
                     _ => {}
                 }
@@ -1783,6 +1794,7 @@ impl CommandPlan {
                 allow_gmem_batch,
                 allow_ubwc_batch,
                 &pass_has_self_feedback,
+                &pass_has_fb_fetch_barrier,
                 &self.pass_use_resources,
                 self.max_ib_dwords,
                 self.max_ib_bo_refs,
@@ -2043,6 +2055,15 @@ impl CommandPlan {
                             };
                             att_relocs.push((ridx, rdesc.gpu_addr.va));
                         }
+                        let has_fb_fetch_barrier =
+                            pass_has_fb_fetch_barrier.get(&pass_id).copied().unwrap_or(false);
+                        if has_fb_fetch_barrier && array_len > 1 {
+                            note_reject_detail(format!(
+                                "pass {}: layered framebuffer fetch (array_len={}) is unsupported",
+                                pass_id, array_len
+                            ));
+                            return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                        }
                         // Layer 2/5/7 GMEM policy: validate Multi-MRT (1..=8), backend approval,
                         // 16x4 fast-resolve padding safety, optional per-MRT MSAA resolve targets
                         // (BLIT_EVENT_STORE or Mesa store_cp_blit), and absence of real self-feedback;
@@ -2070,6 +2091,9 @@ impl CommandPlan {
                                 pass_has_uav_writes.get(&pass_id).copied().unwrap_or(false);
                             let has_midpass_barrier =
                                 pass_has_midpass_barrier.get(&pass_id).copied().unwrap_or(false);
+                            let fb_fetch_gmem_unsupported = has_fb_fetch_barrier
+                                && (samples > 1
+                                    || !rp.color_attachments.iter().any(|a| a.texture.id != 0));
                             let sysmem_illegal_ds = rp.depth_stencil_attachment.is_some_and(|ds| {
                                 registry.get_live(ds.texture).map_or(true, |m| {
                                     let d = m.descriptor;
@@ -2085,6 +2109,13 @@ impl CommandPlan {
                                         || (has_st && d.layout == ImageLayout::Ubwc4 as u16)
                                 })
                             });
+                            if fb_fetch_gmem_unsupported && sysmem_illegal_ds {
+                                note_reject_detail(format!(
+                                    "pass {}: unsupported GMEM framebuffer fetch without legal SYSMEM fallback (samples={}, color_count={})",
+                                    pass_id, samples, pl.color_count
+                                ));
+                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                            }
                             pl.render_mode = match decision {
                                 RenderModeDecision::Gmem {
                                     bin_width,
@@ -2094,10 +2125,13 @@ impl CommandPlan {
                                     let tiles = rp.render_width.div_ceil(bin_width.max(1))
                                         * rp.render_height.div_ceil(bin_height.max(1));
                                     if (tiles > 1 && has_uav_write)
-                                        || (has_midpass_barrier && !sysmem_illegal_ds)
+                                        || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
+                                            && !sysmem_illegal_ds)
                                     {
                                         sysmem_reason = if tiles > 1 && has_uav_write {
                                             "gmem downgraded: several bins with storage writes"
+                                        } else if fb_fetch_gmem_unsupported {
+                                            "gmem downgraded: msaa or depth-only fb-fetch"
                                         } else {
                                             "gmem downgraded: mid-pass barrier"
                                         };
@@ -5193,6 +5227,7 @@ fn fuse_legal_intra_cb_gmem_passes(
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
     pass_has_self_feedback: &BTreeMap<u32, bool>,
+    pass_uses_fb_fetch: &BTreeMap<u32, bool>,
     pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
     max_ib_dwords: u32,
     max_ib_bo_refs: u32,
@@ -5233,7 +5268,8 @@ fn fuse_legal_intra_cb_gmem_passes(
             break;
         }
 
-        let fb1 = pass_has_self_feedback.get(&pid1).copied().unwrap_or(false);
+        let fb1 = pass_has_self_feedback.get(&pid1).copied().unwrap_or(false)
+            || pass_uses_fb_fetch.get(&pid1).copied().unwrap_or(false);
         let p1_body = &orig[(idx + 1)..end1];
         let p1_has_sync = pass_has_sync_or_non_render_op(p1_body);
         let p1_has_uav_write =
@@ -5291,7 +5327,8 @@ fn fuse_legal_intra_cb_gmem_passes(
                 pass_has_uav_write(p2_body, pass_use_resources.get(&pid2).map(|v| v.as_slice()));
             let p2_multi_vp = pass_uses_multi_viewport(p2_body);
             let p2_draws = p2_body.iter().filter(|o| is_draw_op(o)).count();
-            let fb2 = pass_has_self_feedback.get(&pid2).copied().unwrap_or(false);
+            let fb2 = pass_has_self_feedback.get(&pid2).copied().unwrap_or(false)
+                || pass_uses_fb_fetch.get(&pid2).copied().unwrap_or(false);
             if p2_has_sync
                 || p2_has_uav_write
                 || merged_body.len() + 5 + p2_body.len() > MAX_FUSED_PASS_OPS
@@ -5873,5 +5910,185 @@ mod deferred_store_action_tests {
             & attachment_flags::STENCIL_STORE_MASK;
         assert_eq!(s_load, LoadAction::Clear as u32);
         assert_eq!(s_store, StoreAction::Store as u32);
+    }
+
+    #[test]
+    fn nm03_layered_fb_fetch_rejected_and_msaa_demoted() {
+        use native_metal_schema::{BlendFactor, BlendOp, CullMode};
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+
+        let make_shader_desc = |id: u64, va: u64| NmResourceDescriptor {
+            token: NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::ShaderBinary as u16,
+                flags: 0,
+            },
+            gpu_addr: native_metal_schema::NmGpuAddress {
+                va,
+                size_bytes: 4096,
+                align_bytes: 4096,
+                address_space_generation: 1,
+                flags: 0,
+            },
+            visibility: ResourceRegistry::default_visibility_for(
+                CoherencyMode::OwnedCoherent,
+                false,
+            ),
+            pixel_format: 0,
+            layout: 0,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+        };
+        let vs_tok = reg
+            .register_resource(make_shader_desc(1, ADRENO740_VA_START + 0x10_0000), None, None)
+            .unwrap();
+        let fs_tok = reg
+            .register_resource(make_shader_desc(2, ADRENO740_VA_START + 0x11_0000), None, None)
+            .unwrap();
+        let rt_tok = reg
+            .register_resource(
+                make_tex_desc(
+                    3,
+                    ADRENO740_VA_START + 0x20_0000,
+                    2 * 64 * 256,
+                    PixelFormat::Bgra8Unorm,
+                    ImageLayout::Linear,
+                    64,
+                    64,
+                    256,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let pso = RenderPipelineState {
+            vs_shader: vs_tok,
+            vs_offset: 0,
+            vs_constlen_vec4s: 4,
+            vs_instrlen: 1,
+            vs_full_regs: 4,
+            vs_half_regs: 0,
+            vs_branchstack: 0,
+            vs_flags: 0,
+            fs_shader: fs_tok,
+            fs_offset: 0,
+            fs_constlen_vec4s: 4,
+            fs_instrlen: 1,
+            fs_full_regs: 4,
+            fs_half_regs: 0,
+            fs_branchstack: 0,
+            fs_flags: 1u32 << 8, // [[color(0)]] framebuffer fetch
+            vpc_stride: 4,
+            pos_loc: 0,
+            psize_loc: 0xFC,
+            num_nonpos_var: 0,
+            vs_out_count: 1,
+            vfd_vertex_regid: 0xFC,
+            vfd_instance_regid: 0xFC,
+            ps_ij_persp_pixel_regid: 0xFC,
+            vs_out_reg: [0; 4],
+            vs_vpc_dst: [0; 4],
+            cull_mode: CullMode::None,
+            front_facing_cw: false,
+            sample_count: 1,
+            color_write_mask: 0xF,
+            blend_enable: false,
+            src_rgb_factor: BlendFactor::One,
+            dst_rgb_factor: BlendFactor::Zero,
+            rgb_blend_op: BlendOp::Add,
+            src_alpha_factor: BlendFactor::One,
+            dst_alpha_factor: BlendFactor::Zero,
+            alpha_blend_op: BlendOp::Add,
+            mrt0_format: PixelFormat::Bgra8Unorm as u16,
+            ps_output_regid: 0,
+            ps_sysval_regs: 0,
+        };
+
+        // 1. Layered FB-fetch (array_len = 2) rejected in BOTH GMEM and SYSMEM!
+        for mode in [RenderMode::Gmem, RenderMode::Sysmem] {
+            let mut plan = CommandPlan::new(
+                10,
+                BackendKind::XnuAdreno,
+                0,
+                batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+            );
+            let rp = RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt_tok,
+                    resolve_texture: None,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 64,
+                render_height: 64,
+                sample_count: 1,
+                render_mode: mode,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            };
+            plan.begin_render_pass_with_desc_array_len(rp, true, 2).unwrap();
+            plan.bind_render_pipeline(pso).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            assert!(matches!(
+                plan.freeze_to_batch(&reg, &mut cache, 1),
+                Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+            ));
+        }
+
+        // 2. Non-layered MSAA 4x FB-fetch demotes cleanly from GMEM to SYSMEM!
+        let msaa_tok = reg
+            .register_resource(
+                make_tex_desc(
+                    4,
+                    ADRENO740_VA_START + 0x30_0000,
+                    64 * 1024,
+                    PixelFormat::Bgra8Unorm,
+                    ImageLayout::Linear,
+                    64,
+                    64,
+                    1024,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let mut msaa_pso = pso;
+        msaa_pso.sample_count = 4;
+        let mut plan = CommandPlan::new(
+            11,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        let rp = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: msaa_tok,
+                resolve_texture: None,
+                load_action: LoadAction::Load,
+                store_action: StoreAction::Store,
+                clear_value: [0; 4],
+            }],
+            depth_stencil_attachment: None,
+            render_width: 64,
+            render_height: 64,
+            sample_count: 4,
+            render_mode: RenderMode::Gmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        plan.begin_render_pass_with_desc(rp, true).unwrap();
+        plan.bind_render_pipeline(msaa_pso).unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.end_render_pass().unwrap();
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        let pl = extract_begin_pass_payload(&frozen.batch_bytes);
+        assert_eq!(pl.render_mode, RenderMode::Sysmem as u32);
     }
 }

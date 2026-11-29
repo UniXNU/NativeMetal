@@ -67,6 +67,12 @@ pub struct IbSubmitSegment<'a> {
 
 /// Exact A7XX PM4 Type-7 packet header for `CP_INDIRECT_BUFFER` (opcode `0x3f`, count `3`).
 pub const CP_INDIRECT_BUFFER_PKT7_HDR_3: u32 = 0x70bf_8003;
+/// Exact A7XX PM4 Type-7 packet header for `CP_LOAD_STATE6_FRAG` (opcode `0x34`, count `3`).
+pub const CP_LOAD_STATE6_FRAG_PKT7_HDR_3: u32 = 0x7034_8003;
+/// Exact A7XX PM4 Type-4 packet header for `REG_A6XX_SP_PS_TEXMEMOBJ_BASE` (`0xa9e4`, count `2`).
+pub const SP_PS_TEXMEMOBJ_BASE_PKT4_HDR_2: u32 = 0x48a9_e402;
+const CP_LOAD_STATE6_FS_TEX_INDIRECT_MASK: u32 = 0x003F_C000;
+const CP_LOAD_STATE6_FS_TEX_INDIRECT_VAL: u32 = 0x0012_4000;
 const IB2_BLOCK_ALIGN_BYTES: usize = 64;
 const IB2_MAX_DWORDS: u32 = 0x000F_FFFF;
 const MIN_POOLED_IB_BUCKET_BYTES: u64 = 16 * 1024;
@@ -479,6 +485,30 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn status_page_active(&self) -> bool {
         self.status_page.is_some() && self.status_epoch_valid
+    }
+
+    /// 0-trap cross-ring retired check for a submitted fence using the RO shared status page.
+    /// Returns `false` conservatively if status page is unavailable, poisoned, or epoch/gen mismatched.
+    pub fn status_page_fence_retired(&self, fence: NmFenceToken) -> bool {
+        if !self.status_epoch_valid
+            || fence.generation != self.address_space_generation
+            || fence.value == 0
+            || fence.value > u64::from(u32::MAX)
+        {
+            return false;
+        }
+        let Some(s) = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0)) else {
+            return false;
+        };
+        if (s.flags & status_page::FLAG_POISONED) != 0
+            || s.fault_epoch != self.cached_fault_epoch
+            || s.suspends != self.cached_suspends
+        {
+            return false;
+        }
+        let f32v = fence.value as u32;
+        (s.submitted.wrapping_sub(f32v) as i32) >= 0
+            && (s.global_retired.wrapping_sub(f32v) as i32) >= 0
     }
 
     pub fn manifest_submit_active(&self) -> bool {
@@ -1304,7 +1334,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 }
             };
 
-            // G2-2: Validate every intra-BO IB2 patch and compute 64B-aligned tail placement
+            // G2-2 + OPT-NM1 + P2 #1: Validate every intra-BO tail patch (`CP_INDIRECT_BUFFER`,
+            // `CP_LOAD_STATE6_FRAG` for `SB6_FS_TEX`, or `SP_PS_TEXMEMOBJ_BASE`), reject duplicate
+            // or overlapping IB1 patch packet spans, and compute 64B-aligned tail placement
             // strictly BEFORE allocating or writing into any IB BO!
             // Entry: (src_word_offset, word_count, bo_byte_offset).
             let mut placed_ib2: Vec<(u32, u32, usize)> = Vec::new();
@@ -1312,6 +1344,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             if !seg.ib2_patches.is_empty() {
                 let mut cursor = ib1_byte_len;
                 let mut patch_err: Option<XnuAdrenoError> = None;
+                let mut used_spans: Vec<(usize, usize)> = Vec::with_capacity(seg.ib2_patches.len());
                 for p in seg.ib2_patches {
                     let ib1_off = p.ib1_word_offset as usize;
                     let ib2_off = p.ib2_word_offset as usize;
@@ -1319,16 +1352,50 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     if p.ib2_word_count == 0
                         || p.ib2_word_count > IB2_MAX_DWORDS
                         || ib1_off == 0
-                        || ib1_off.checked_add(3).is_none_or(|e| e > ib1_words.len())
+                        || ib1_off.checked_add(2).is_none_or(|e| e > ib1_words.len())
                         || ib2_off.checked_add(ib2_cnt).is_none_or(|e| e > seg.ib2_words.len())
-                        || ib1_words[ib1_off - 1] != CP_INDIRECT_BUFFER_PKT7_HDR_3
-                        || ib1_words[ib1_off + 2] != p.ib2_word_count
                     {
                         patch_err = Some(XnuAdrenoError::InvalidArgument(
                             "malformed or out-of-bounds IB2 patch",
                         ));
                         break;
                     }
+                    let pkt_span = if ib1_off.checked_add(3).is_some_and(|e| e <= ib1_words.len())
+                        && ib1_words[ib1_off - 1] == CP_INDIRECT_BUFFER_PKT7_HDR_3
+                        && ib1_words[ib1_off + 2] == p.ib2_word_count
+                    {
+                        Some((ib1_off - 1, ib1_off + 3))
+                    } else if ib1_off >= 2
+                        && ib1_words[ib1_off - 2] == CP_LOAD_STATE6_FRAG_PKT7_HDR_3
+                        && (ib1_words[ib1_off - 1] & CP_LOAD_STATE6_FS_TEX_INDIRECT_MASK)
+                            == CP_LOAD_STATE6_FS_TEX_INDIRECT_VAL
+                        && ((ib1_words[ib1_off - 1] >> 22) * 16) == p.ib2_word_count
+                    {
+                        Some((ib1_off - 2, ib1_off + 2))
+                    } else if ib1_words[ib1_off - 1] == SP_PS_TEXMEMOBJ_BASE_PKT4_HDR_2
+                        && (p.ib2_word_count % 16) == 0
+                        && p.ib2_word_count <= 128
+                    {
+                        Some((ib1_off - 1, ib1_off + 2))
+                    } else {
+                        None
+                    };
+                    let Some((pkt_start, pkt_end)) = pkt_span else {
+                        patch_err = Some(XnuAdrenoError::InvalidArgument(
+                            "malformed or out-of-bounds IB2 patch",
+                        ));
+                        break;
+                    };
+                    if used_spans
+                        .iter()
+                        .any(|&(s, e)| pkt_start < e && s < pkt_end)
+                    {
+                        patch_err = Some(XnuAdrenoError::InvalidArgument(
+                            "duplicate or overlapping IB1 patch destination",
+                        ));
+                        break;
+                    }
+                    used_spans.push((pkt_start, pkt_end));
                     if !placed_ib2
                         .iter()
                         .any(|&(o, c, _)| o == p.ib2_word_offset && c == p.ib2_word_count)
@@ -3122,6 +3189,57 @@ mod tests {
                 5_000_000_000,
             )
             .is_err());
+
+        // Codex P2 #1: duplicate / overlapping IB1 patch destinations MUST be rejected!
+        let dup_patches = [
+            Ib2Patch { ib1_word_offset: 3, ib2_word_offset: 0, ib2_word_count: 10 },
+            Ib2Patch { ib1_word_offset: 3, ib2_word_offset: 0, ib2_word_count: 10 },
+        ];
+        assert!(backend
+            .submit_ib_segments_with_manifest(
+                &[IbSubmitSegment { ib1_words: &ib1, ib2_words: &ib2_words, ib2_patches: &dup_patches }],
+                &[],
+                None,
+                5_000_000_000,
+            )
+            .is_err());
+
+        // OPT-NM1: CP_LOAD_STATE6_FRAG(SB6_FS_TEX, SS6_INDIRECT) + SP_PS_TEXMEMOBJ_BASE sharing
+        // one 64B-aligned 16-dword descriptor tail block must patch to the exact same GPU IOVA.
+        let state0_1tex: u32 = (1u32 << 22) | CP_LOAD_STATE6_FS_TEX_INDIRECT_VAL;
+        let ib1_tex = [
+            CP_LOAD_STATE6_FRAG_PKT7_HDR_3, state0_1tex, 0u32, 0u32, // patch @ off 2
+            SP_PS_TEXMEMOBJ_BASE_PKT4_HDR_2, 0u32, 0u32,             // patch @ off 5
+            0x7010_0001u32, 0u32,
+        ];
+        let mut tex_desc = vec![0u32; 16];
+        for i in 0..16u32 { tex_desc[i as usize] = 0xCC00_0000 | i; }
+        let tex_patches = [
+            Ib2Patch { ib1_word_offset: 2, ib2_word_offset: 0, ib2_word_count: 16 },
+            Ib2Patch { ib1_word_offset: 5, ib2_word_offset: 0, ib2_word_count: 16 },
+        ];
+        let f2 = backend
+            .submit_ib_segments_with_manifest(
+                &[IbSubmitSegment { ib1_words: &ib1_tex, ib2_words: &tex_desc, ib2_patches: &tex_patches }],
+                &[],
+                None,
+                5_000_000_000,
+            )
+            .unwrap();
+        let sb2 = backend.transport().last_submitted_buffers[0];
+        let bo2 = backend.transport().bo_bytes(sb2.handle).unwrap();
+        let read_u32_2 = |byte_off: usize| -> u32 {
+            u32::from_le_bytes(bo2[byte_off..byte_off + 4].try_into().unwrap())
+        };
+        let off_desc = (ib1_tex.len() * 4 + 63) & !63;
+        let va_desc = sb2.iova + off_desc as u64;
+        assert_eq!(read_u32_2(2 * 4), va_desc as u32);
+        assert_eq!(read_u32_2(3 * 4), (va_desc >> 32) as u32);
+        assert_eq!(read_u32_2(5 * 4), va_desc as u32);
+        assert_eq!(read_u32_2(6 * 4), (va_desc >> 32) as u32);
+        assert_eq!(read_u32_2(off_desc), 0xCC00_0000);
+        assert_eq!(read_u32_2(off_desc + 15 * 4), 0xCC00_000F);
+        let _ = backend.retire(f2).unwrap();
     }
 
     #[test]

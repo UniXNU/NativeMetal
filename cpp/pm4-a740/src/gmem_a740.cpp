@@ -1462,16 +1462,21 @@ namespace nm::pm4 {
 
 NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      const NmRenderPassBeginPayload &rp,
-                                     const NmA740GmemTilePlan &plan) {
-    // 1. Clean & invalidate CCU before switching RB_CCU_CACHE_CNTL to GMEM layout (tu_cmd_buffer.cc:717-740).
-    NmEmitStatus st = emit_event_write7(writer, CCU_CLEAN_COLOR);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_INVALIDATE_COLOR);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
-    if (st != NM_EMIT_OK) return st;
+                                     const NmA740GmemTilePlan &plan,
+                                     bool raster_order_feedback,
+                                     bool skip_ccu_setup) {
+    NmEmitStatus st = NM_EMIT_OK;
+    if (!skip_ccu_setup) {
+        // 1. Clean & invalidate CCU before switching RB_CCU_CACHE_CNTL to GMEM layout (tu_cmd_buffer.cc:717-740).
+        st = emit_event_write7(writer, CCU_CLEAN_COLOR);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_event_write7(writer, CCU_INVALIDATE_COLOR);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
+        if (st != NM_EMIT_OK) return st;
+    }
 
     const uint32_t skip_ib2_off = 0u;
     st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
@@ -1482,48 +1487,50 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     bool msaa_disable = true;
     const auto hw_samples = map_gmem_samples(rp.sample_count ? rp.sample_count : 1u, msaa_disable);
 
-    const auto ccu_cntl = RB_CCU_CNTL(
-        A7XX,
-        .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
-        .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
-    );
-    // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
-    // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(ccu_cntl);
-    if (st != NM_EMIT_OK) return st;
+    if (!skip_ccu_setup) {
+        const auto ccu_cntl = RB_CCU_CNTL(
+            A7XX,
+            .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
+            .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
+        );
+        // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
+        // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
+        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(ccu_cntl);
+        if (st != NM_EMIT_OK) return st;
 
-    // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
-    // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits these via PKT4, never CRB.
-    const uint32_t gmem_ccu_offset =
-        writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
-    const auto ccu_cache = RB_CCU_CACHE_CNTL(
-        A7XX,
-        .depth_offset_hi = 0,
-        .color_offset_hi = gmem_ccu_offset >> 21u,
-        .depth_cache_size = CCU_CACHE_SIZE_FULL,
-        .depth_offset = 0,
-        .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
-        .color_offset = gmem_ccu_offset & 0x1FFFFFu,
-    );
-    // tu7_emit_tile_render_begin_regs (tu_cmd_buffer.cc:1562-1566): ALL targets in GMEM!
-    const auto buf_cntl = RB_BUFFER_CNTL(A7XX, .dword = 0u);
-    const auto clear_tgt = RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_GMEM);
-    const auto gras_fov = GRAS_BIN_FOVEAT(A7XX, .dword = 0u);
-    const auto rb_fov = RB_BIN_FOVEAT(A7XX, .dword = 0u);
-    st = writer.emit_reg32(ccu_cache);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_a750_vpc_attr_buf(true);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(buf_cntl);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(clear_tgt);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(gras_fov);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(rb_fov);
-    if (st != NM_EMIT_OK) return st;
+        // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
+        // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits these via PKT4, never CRB.
+        const uint32_t gmem_ccu_offset =
+            writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
+        const auto ccu_cache = RB_CCU_CACHE_CNTL(
+            A7XX,
+            .depth_offset_hi = 0,
+            .color_offset_hi = gmem_ccu_offset >> 21u,
+            .depth_cache_size = CCU_CACHE_SIZE_FULL,
+            .depth_offset = 0,
+            .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
+            .color_offset = gmem_ccu_offset & 0x1FFFFFu,
+        );
+        // tu7_emit_tile_render_begin_regs (tu_cmd_buffer.cc:1562-1566): ALL targets in GMEM!
+        const auto buf_cntl = RB_BUFFER_CNTL(A7XX, .dword = 0u);
+        const auto clear_tgt = RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_GMEM);
+        const auto gras_fov = GRAS_BIN_FOVEAT(A7XX, .dword = 0u);
+        const auto rb_fov = RB_BIN_FOVEAT(A7XX, .dword = 0u);
+        st = writer.emit_reg32(ccu_cache);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_a750_vpc_attr_buf(true);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(buf_cntl);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(clear_tgt);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(gras_fov);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(rb_fov);
+        if (st != NM_EMIT_OK) return st;
+    }
 
     const auto rb_render = RB_RENDER_CNTL(
         A7XX,
@@ -1532,7 +1539,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     );
     const auto gras_sc = GRAS_SC_CNTL(
         A7XX,
-        .single_prim_mode = NO_FLUSH,
+        .single_prim_mode = raster_order_feedback ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
         .sequenced_thread_distribution = DIST_SCREEN_COORD,
@@ -1862,7 +1869,9 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   const NmA740GmemTilePlan &plan,
                                   uint32_t tx,
                                   uint32_t ty,
-                                  uint32_t dynamic_reset_mask) {
+                                  uint32_t dynamic_reset_mask,
+                                  uint32_t fb_fetch_desc_off,
+                                  uint32_t fb_fetch_tex_count) {
     // 1. RM6_BIN_RENDER_START | USES_GMEM (tu6_emit_tile_select:1601).
     const uint32_t m_start = pack_marker(RM6_BIN_RENDER_START, true);
     NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_start, 1);
@@ -2014,6 +2023,26 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     }
     if (emitted_resolve) {
         st = emit_event_write7(writer, CCU_END_RESOLVE_GROUP);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // OPT-NM1 Turnip Guards #1 & #2 (tu_cmd_buffer.cc:2977-2988, 7297-7301):
+    // 1. After GMEM BLIT_EVENT_LOAD/CLEAR and before draw #0 on every tile, flush blit cache
+    //    and invalidate UCHE so TPL1 never sees stale lines from the previous tile's GMEM_BASE!
+    // 2. Reload SB6_FS_TEX (CP_LOAD_STATE6_FRAG + SP_PS_TEXMEMOBJ_BASE + SP_PS_TSIZE) per tile
+    //    so Level-1 preemption between bins never drops non-bindless input attachment state.
+    if (fb_fetch_tex_count > 0u) {
+        if (emitted_resolve) {
+            st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
+            if (st != NM_EMIT_OK) return st;
+            st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
+        st = emit_event_write7(writer, CACHE_INVALIDATE7);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_fs_tex_indirect_load(fb_fetch_desc_off, fb_fetch_tex_count);
         if (st != NM_EMIT_OK) return st;
     }
 
@@ -2177,6 +2206,24 @@ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
         mask = 1u;
     }
     return emit_gmem_tile_end_mrt(writer, rp, plan, mask ? resolves : nullptr, mask);
+}
+
+NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
+    // Phase A (Mesa tu_cmd_buffer.cc:717): Transition directly from GMEM pass #k to GMEM pass #(k+1)
+    // without switching RB_CCU_CACHE_CNTL back to SYSMEM and immediately back to GMEM.
+    // Clean A7XX resolve/store path + drain writes + invalidate UCHE so pass #(k+1)'s TPL1 reads
+    // see every tile stored by pass #k's BLIT_EVENT_STORE.
+    NmEmitStatus st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
+    if (st != NM_EMIT_OK) return st;
+    if (writer.is_a750()) {
+        st = emit_event_write7(writer, CACHE_CLEAN);
+        if (st != NM_EMIT_OK) return st;
+    }
+    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CACHE_INVALIDATE7);
+    if (st != NM_EMIT_OK) return st;
+    return writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
 }
 
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {

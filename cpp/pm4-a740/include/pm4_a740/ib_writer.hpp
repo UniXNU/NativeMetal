@@ -129,12 +129,17 @@ public:
     NmEmitStatus prepare_segment_for_pass(uint32_t est_dwords, uint32_t new_bo_refs,
                                           uint32_t pass_relocs, uint32_t segment_kind_flag,
                                           uint32_t extra_ib2_dwords = 0u);
+    [[nodiscard]] bool would_exceed_current_segment(uint32_t est_dwords, uint32_t new_bo_refs,
+                                                    uint32_t pass_relocs,
+                                                    uint32_t extra_ib2_dwords = 0u) const;
 
-    // Append an immutable IB2 body bound to the currently open segment (G2-1: only call after
-    // committing the pass to its final segment) and emit a 4-dword `CP_INDIRECT_BUFFER` call.
+    // Append an immutable IB2 body or 64B-aligned descriptor tail block bound to the currently
+    // open segment (G2-1: only call after committing the pass to its final segment) and emit
+    // patched intra-BO calls/loads (`CP_INDIRECT_BUFFER` or `SB6_FS_TEX` indirect load).
     NmEmitStatus append_ib2_block(const uint32_t *words, uint32_t count,
                                   uint32_t *out_ib2_word_offset);
     NmEmitStatus emit_ib2_call(uint32_t ib2_word_offset, uint32_t ib2_word_count);
+    NmEmitStatus emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, uint32_t num_tex);
 
     // Query whether a BO token is already deduplicated on the current open segment.
     [[nodiscard]] bool has_bo_ref(const NmResourceToken &token) const;
@@ -166,6 +171,11 @@ public:
     // CCU_CLEAN_COLOR + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE + CACHE_INVALIDATE7
     // (keeps CCU color/depth lines hot without CCU_INVALIDATE or CACHE_CLEAN).
     NmEmitStatus emit_a740_fb_fetch_barrier();
+
+    // OPT-NM1: Emit on-chip GMEM RB -> TPL1/UCHE framebuffer-fetch barrier inside a GMEM tile
+    // (Mesa tu_cmd_buffer.cc:5908-5960, 6182-6215): WFI + CACHE_INVALIDATE7 + WFI
+    // (zero CCU_CLEAN_COLOR, zero DDR flush).
+    NmEmitStatus emit_a740_gmem_fb_fetch_barrier();
 
     // Emit mandatory Adreno 740/750 static non-context + context init
     // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
@@ -257,17 +267,21 @@ constexpr uint32_t NM_DYN_RESET_FS_PREFETCH   = 1u << 4; //  2 dwords
 constexpr uint32_t NM_DYN_RESET_PRIM_RESTART  = 1u << 5; //  4 dwords
 constexpr uint32_t NM_DYN_RESET_ALL           = 0x3Fu;   // 63 dwords
 
-// Phase 3 Layer 2 + Layer 5 + Layer 7: A740 GMEM Binning & Resolve emission helpers (gmem_a740.cpp),
-// cross-checked against Mesa 85fda3b36405 and golden capture 05_ycbcr_video__pid661__sub1.
+// Phase 3 Layer 2 + Layer 5 + Layer 7 + OPT-NM1: A740 GMEM Binning & Resolve emission helpers
+// (gmem_a740.cpp), cross-checked against Mesa 85fda3b36405 and golden capture 05_ycbcr_video__pid661__sub1.
 NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      const NmRenderPassBeginPayload &rp,
-                                     const NmA740GmemTilePlan &plan);
+                                     const NmA740GmemTilePlan &plan,
+                                     bool raster_order_feedback = false,
+                                     bool skip_ccu_setup = false);
 NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   const NmRenderPassBeginPayload &rp,
                                   const NmA740GmemTilePlan &plan,
                                   uint32_t tx,
                                   uint32_t ty,
-                                  uint32_t dynamic_reset_mask = NM_DYN_RESET_ALL);
+                                  uint32_t dynamic_reset_mask = NM_DYN_RESET_ALL,
+                                  uint32_t fb_fetch_desc_off = 0u,
+                                  uint32_t fb_fetch_tex_count = 0u);
 NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
                                 const NmRenderPassBeginPayload &rp,
                                 const NmA740GmemTilePlan &plan,
@@ -277,6 +291,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     const NmA740GmemTilePlan &plan,
                                     const NmRenderPassAttachmentDesc *resolve_colors,
                                     uint32_t resolve_mask);
+NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer);
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
                                         const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,

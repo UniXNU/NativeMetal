@@ -1937,12 +1937,22 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
     );
     const auto ps_wave = SP_PS_WAVE_CNTL(
         A7XX, .threadsize = ps_ts, .varyings = enable_varyings);
+    const uint32_t fb_fetch_mask = (pl.fs_flags >> 8u) & 0xFFu;
+    uint32_t ps_ntex = 0u;
+    if (fb_fetch_mask != 0u) {
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            if ((fb_fetch_mask & (1u << b)) != 0u) {
+                ps_ntex = b + 1u;
+            }
+        }
+    }
     const auto ps_cfg = A6XX_SP_PS_CONFIG(
         .bindless_tex = true,
         .bindless_samp = true,
         .bindless_uav = true,
         .bindless_ubo = true,
         .enabled = true,
+        .ntex = ps_ntex,
     );
     const uint32_t aligned_fs_cl = (pl.fs_constlen_vec4s + 3u) & ~3u;
     const uint32_t eff_fs_constlen = (aligned_fs_cl < 4u) ? 4u : aligned_fs_cl;

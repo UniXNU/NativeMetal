@@ -7,7 +7,11 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-GOLDEN_CFFDUMP = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump")
+_CFFDUMP_CANDIDATES = (
+    Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump"),
+    Path("/home/rinnrei/Project/23-Temp/Archive/sheng-gpu-golden-capture/tools/cffdump"),
+)
+GOLDEN_CFFDUMP = next((p for p in _CFFDUMP_CANDIDATES if p.exists()), _CFFDUMP_CANDIDATES[0])
 
 
 def main() -> int:
