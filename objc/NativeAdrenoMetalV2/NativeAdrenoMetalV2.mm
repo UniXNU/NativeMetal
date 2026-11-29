@@ -18176,27 +18176,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
 
-    BOOL hasAnyColorAttachment = NO;
-    for (NSUInteger i = 0; i < 8; ++i) {
-        MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
-        if (ca && ca.pixelFormat != MTLPixelFormatInvalid) {
-            hasAnyColorAttachment = YES;
-            break;
-        }
-    }
-
     NMV2Function *vsFn = (NMV2Function *)descriptor.vertexFunction;
     NMV2Function *fsFn = nil;
     BOOL synthesizedEmptyDepthFs = NO;
     if (!descriptor.fragmentFunction) {
-        // #237.2: Metal allows fragmentFunction == nil for depth-only / shadow-map pipelines!
-        if (hasAnyColorAttachment) {
-            if (error) {
-                *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                       @"render pipeline with color attachments requires a fragment function");
-            }
-            return nil;
-        }
+        // #237.2: Metal allows fragmentFunction == nil for depth-only / shadow-map pipelines, and also with colour
+        // attachments: nothing is written to colour. RenderBox's stencil-then-cover path rendering relies on it for
+        // the stencil-only triangle-fan pass (refusing it left icon artwork undrawn). The colour attachments get a
+        // zero write mask below.
         fsFn = nm_v2_make_empty_depth_only_fs((id<MTLDevice>)self);
         synthesizedEmptyDepthFs = YES;
     } else if (![descriptor.fragmentFunction isKindOfClass:[NMV2Function class]]) {
@@ -18379,8 +18366,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         NmV2RenderPipelineMrtState &ms = mrtExt.mrts[i];
         ms.pixel_format = mapped;
-        ms.color_write_mask = (uint8_t)nm_v2_map_color_write_mask(ca.writeMask);
-        ms.blend_enable = ca.isBlendingEnabled ? 1u : 0u;
+        // No fragment function: the synthesized empty shader has no outputs, so colour must stay untouched.
+        ms.color_write_mask = synthesizedEmptyDepthFs ? 0u : (uint8_t)nm_v2_map_color_write_mask(ca.writeMask);
+        ms.blend_enable = (!synthesizedEmptyDepthFs && ca.isBlendingEnabled) ? 1u : 0u;
         ms.src_rgb_factor = (uint8_t)nm_v2_map_blend_factor(ca.sourceRGBBlendFactor);
         ms.dst_rgb_factor = (uint8_t)nm_v2_map_blend_factor(ca.destinationRGBBlendFactor);
         ms.rgb_blend_op = (uint8_t)nm_v2_map_blend_op(ca.rgbBlendOperation);
