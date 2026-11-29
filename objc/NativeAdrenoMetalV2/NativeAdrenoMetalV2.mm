@@ -16977,11 +16977,11 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (BOOL)supportsMeshShaders { return NO; }
 - (BOOL)supportsTileShaders { return NO; }
 - (BOOL)supportsImageBlocks { return NO; }
-- (BOOL)supportsProgrammableBlending { return NO; }
 // Framebuffer fetch ([[color(0..7)]] -> bindless slots 192..199 + pass_has_self_feedback SYSMEM
-// demotion + A750 CCU/UCHE coherency barrier) is wired in NativeAdrenoMetalV2. macOS 27.3
-// QuartzCore relies on isFramebufferReadSupported == YES so its generic fallback uber-shader
-// (PBGRA_Xghfc) fetches dst instead of folding dst to half(+qnan) -> solid black squares.
+// demotion + FLUSH_PER_OVERLAP_AND_OVERWRITE + CCU/UCHE coherency barrier) is wired in NativeAdrenoMetalV2.
+// macOS 27.3 QuartzCore and RenderBox rely on both supportsProgrammableBlending and isFramebufferReadSupported
+// returning YES for continuous-corner masks and generic fallback blending.
+- (BOOL)supportsProgrammableBlending { return YES; }
 - (BOOL)isFramebufferReadSupported { return YES; }
 // Contract 7 honest reporting (Stage B Run #7): Adreno 740 Sysmem fallback requires DDR backing,
 // so we do not claim zero-DDR Apple-TBDR memoryless render targets (matches Mac2 GPUs &
