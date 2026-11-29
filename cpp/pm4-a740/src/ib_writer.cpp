@@ -10,6 +10,9 @@ IbWriter::IbWriter(IbLimits limits) : limits_(limits) {
     if (limits_.max_segments == 0 || limits_.max_segments > NM_MAX_IB_SEGMENTS_PER_SUBMIT) {
         limits_.max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
     }
+    batch_.words.reserve(4096);
+    batch_.bo_refs.reserve(64);
+    batch_.relocs.reserve(128);
 }
 
 uint32_t IbWriter::current_segment_dwords() const {
@@ -364,24 +367,43 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
     return NM_EMIT_OK;
 }
 
-NmEmitStatus IbWriter::emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals) {
-    if (reg_vals.empty() || reg_vals.size() * 2 > 0x3FFFu) {
+NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count) {
+    if (!reg_vals || count == 0 || count * 2 > 0x3FFFu) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    std::vector<uint32_t> payload;
-    payload.reserve(reg_vals.size() * 2);
-    for (const auto &[reg, val] : reg_vals) {
+    if (!segment_open_ || batch_.segments.empty()) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t total_dwords = 1u + static_cast<uint32_t>(count * 2u);
+    auto &seg = batch_.segments.back();
+    if (seg.word_count > limits_.max_dwords_per_ib ||
+        limits_.max_dwords_per_ib - seg.word_count < total_dwords) {
+        return NM_EMIT_ERR_OUT_OF_CAPACITY;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t reg = reg_vals[i].first;
         // A6xx/A7xx CP_CONTEXT_REG_BUNCH strictly forbids non-context & A2D registers:
-        // hardware context register banks are exclusively 0x8000..0xBFFF with bit 10 (0x0400) == 0
-        // (verified across all 288 unique CRB regs in all 170 golden A740 captures & live silicon
-        // where 0x840A GRAS_A2D_SCISSOR_TL triggered CP protected mode error WRITE).
+        // hardware context register banks are exclusively 0x8000..0xBFFF with bit 10 (0x0400) == 0.
         if (reg < 0x8000u || reg >= 0xC000u || (reg & 0x0400u) != 0u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
-        payload.push_back(reg);
-        payload.push_back(val);
     }
-    return emit_pkt7(CP_CONTEXT_REG_BUNCH, payload.data(), static_cast<uint32_t>(payload.size()));
+    const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
+                                      static_cast<uint16_t>(count * 2u));
+    const size_t base = batch_.words.size();
+    batch_.words.resize(base + total_dwords);
+    uint32_t *dst = batch_.words.data() + base;
+    *dst++ = hdr;
+    for (size_t i = 0; i < count; ++i) {
+        *dst++ = reg_vals[i].first;
+        *dst++ = reg_vals[i].second;
+    }
+    seg.word_count += total_dwords;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals) {
+    return emit_context_reg_bunch(reg_vals.data(), reg_vals.size());
 }
 
 NmEmitStatus IbWriter::emit_raw_words(const uint32_t *words, uint32_t count) {
