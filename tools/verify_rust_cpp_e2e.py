@@ -3,20 +3,38 @@
 Rust (metal-plan) -> binary CommandBatch -> C++ (pm4-a740 under ASan/UBSan) -> Mesa cffdump."""
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-_CFFDUMP_CANDIDATES = (
-    Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump"),
-    Path("/home/rinnrei/Project/23-Temp/Archive/sheng-gpu-golden-capture/tools/cffdump"),
-)
-GOLDEN_CFFDUMP = next((p for p in _CFFDUMP_CANDIDATES if p.exists()), _CFFDUMP_CANDIDATES[0])
+
+def _find_cffdump() -> Path:
+    for env_key in ("NM_CFFDUMP", "CFFDUMP"):
+        val = os.environ.get(env_key)
+        if val:
+            return Path(val)
+    on_path = shutil.which("cffdump")
+    if on_path:
+        return Path(on_path)
+    repo_root = Path(__file__).resolve().parents[1]
+    candidates = [
+        parent / "sheng-gpu-golden-capture/tools/cffdump"
+        for parent in repo_root.parents[:4]
+    ]
+    return next((p for p in candidates if p.is_file()), Path("cffdump"))
+
+
+GOLDEN_CFFDUMP = _find_cffdump()
 
 
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
     pm4_dir = repo_root / "cpp/pm4-a740"
+    rnn_xml_dir = pm4_dir / "third_party/mesa-registers/xml"
+    if rnn_xml_dir.is_dir():
+        os.environ.setdefault("RNN_PATH", str(rnn_xml_dir))
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)

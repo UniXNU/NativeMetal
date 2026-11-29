@@ -1816,7 +1816,16 @@ mod tests {
 
         let td = std::env::temp_dir().join(format!("nm_smoke3d_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&td);
-        let cffdump = Path::new("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump");
+        let cffdump: Option<std::path::PathBuf> = std::env::var_os("NM_CFFDUMP")
+            .or_else(|| std::env::var_os("CFFDUMP"))
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .ancestors()
+                    .take(6)
+                    .map(|p| p.join("sheng-gpu-golden-capture/tools/cffdump"))
+                    .find(|p| p.is_file())
+            });
 
         let cases = [
             ("case1_sysmem_256", b1, 100usize, Some("RM6_DIRECT_RENDER")),
@@ -1852,8 +1861,16 @@ mod tests {
                 seg.contains(&0x0800_0001),
                 "{name}: static init must emit CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE (0x08000001)"
             );
-            if cffdump.is_file() {
-                let out = Command::new(cffdump)
+            if let Some(cffdump) = cffdump.as_deref().filter(|p| p.is_file()) {
+                let mut cmd = Command::new(cffdump);
+                if std::env::var_os("RNN_PATH").is_none() {
+                    let rnn_xml = Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../cpp/pm4-a740/third_party/mesa-registers/xml");
+                    if rnn_xml.is_dir() {
+                        cmd.env("RNN_PATH", rnn_xml);
+                    }
+                }
+                let out = cmd
                     .args(["--no-color", rd.to_str().unwrap()])
                     .output()
                     .expect("invoke cffdump");
