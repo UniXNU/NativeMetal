@@ -2174,7 +2174,7 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
 
     // 1. CRB #1: Exact Mesa Turnip tu6_emit_program_config (tu_pipeline.cc:1370-1383):
     //    SP_MODE_CNTL -> SP_UPDATE_CNTL(0x9f, gfx_bindless=0) -> CONST_CONFIGs -> CONFIGs.
-    const std::vector<std::pair<uint32_t, uint32_t>> prog_cfg_crb = {
+    const std::pair<uint32_t, uint32_t> prog_cfg_crb[] = {
         {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
         {sp_upd.reg, static_cast<uint32_t>(sp_upd.value)},
         {vs_ccfg.reg, static_cast<uint32_t>(vs_ccfg.value)},
@@ -2188,11 +2188,11 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         {gs_cfg.reg, static_cast<uint32_t>(gs_cfg.value)},
         {ps_cfg.reg, static_cast<uint32_t>(ps_cfg.value)},
     };
-    NmEmitStatus st = writer.emit_context_reg_bunch(prog_cfg_crb);
+    NmEmitStatus st = writer.emit_context_reg_bunch(prog_cfg_crb, sizeof(prog_cfg_crb) / sizeof(prog_cfg_crb[0]));
     if (st != NM_EMIT_OK) return st;
 
     // 2. CRB #2: Exact Mesa Turnip tu6_emit_xs (VS) (tu_shader.cc:1899-1916).
-    const std::vector<std::pair<uint32_t, uint32_t>> xs_vs_crb = {
+    const std::pair<uint32_t, uint32_t> xs_vs_crb[] = {
         {vs_cntl0.reg, static_cast<uint32_t>(vs_cntl0.value)},
         {vs_isz.reg, static_cast<uint32_t>(vs_isz.value)},
         {vs_pc.reg, static_cast<uint32_t>(vs_pc.value)},
@@ -2205,11 +2205,11 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         {vs_pvt_off.reg, static_cast<uint32_t>(vs_pvt_off.value)},
         {vs_vgs.reg, static_cast<uint32_t>(vs_vgs.value)},
     };
-    st = writer.emit_context_reg_bunch(xs_vs_crb);
+    st = writer.emit_context_reg_bunch(xs_vs_crb, sizeof(xs_vs_crb) / sizeof(xs_vs_crb[0]));
     if (st != NM_EMIT_OK) return st;
 
     // 3. CRB #3: Exact Mesa Turnip tu6_emit_xs (FS) (tu_shader.cc:1899-1916).
-    const std::vector<std::pair<uint32_t, uint32_t>> xs_ps_crb = {
+    const std::pair<uint32_t, uint32_t> xs_ps_crb[] = {
         {ps_cntl0.reg, static_cast<uint32_t>(ps_cntl0.value)},
         {ps_isz.reg, static_cast<uint32_t>(ps_isz.value)},
         {ps_pc.reg, static_cast<uint32_t>(ps_pc.value)},
@@ -2222,24 +2222,24 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
         {ps_pvt_off.reg, static_cast<uint32_t>(ps_pvt_off.value)},
         {ps_vgs.reg, static_cast<uint32_t>(ps_vgs.value)},
     };
-    st = writer.emit_context_reg_bunch(xs_ps_crb);
+    st = writer.emit_context_reg_bunch(xs_ps_crb, sizeof(xs_ps_crb) / sizeof(xs_ps_crb[0]));
     if (st != NM_EMIT_OK) return st;
 
     // 4. CRB #4: Strictly CRB-proven VS/VPC linkage, sRGB twins, and SP_PS_MRT_REG[0..7]
-    //    (100% CRB in golden A740 Turnip captures).
-    std::vector<std::pair<uint32_t, uint32_t>> vpc_crb = {
-        {vs_out_cntl.reg, static_cast<uint32_t>(vs_out_cntl.value)},
-        {vpc_vs.reg, static_cast<uint32_t>(vpc_vs.value)},
-        {vpc_clip.reg, static_cast<uint32_t>(vpc_clip.value)},
-        {vpc_clip2.reg, static_cast<uint32_t>(vpc_clip2.value)},
-        {gras_clip.reg, static_cast<uint32_t>(gras_clip.value)},
-        {vpc_siv.reg, static_cast<uint32_t>(vpc_siv.value)},
-        {vpc_siv2.reg, static_cast<uint32_t>(vpc_siv2.value)},
-        {gras_siv.reg, static_cast<uint32_t>(gras_siv.value)},
-        {pc_vs.reg, static_cast<uint32_t>(pc_vs.value)},
-        {sp_srgb.reg, static_cast<uint32_t>(sp_srgb.value)},
-        {rb_srgb.reg, static_cast<uint32_t>(rb_srgb.value)},
-    };
+    //    (100% CRB in golden A740 Turnip captures). Max 11 + 16 + 8 + 8 = 43 entries (stack-allocated).
+    std::pair<uint32_t, uint32_t> vpc_crb[48];
+    size_t vpc_crb_n = 0;
+    vpc_crb[vpc_crb_n++] = {vs_out_cntl.reg, static_cast<uint32_t>(vs_out_cntl.value)};
+    vpc_crb[vpc_crb_n++] = {vpc_vs.reg, static_cast<uint32_t>(vpc_vs.value)};
+    vpc_crb[vpc_crb_n++] = {vpc_clip.reg, static_cast<uint32_t>(vpc_clip.value)};
+    vpc_crb[vpc_crb_n++] = {vpc_clip2.reg, static_cast<uint32_t>(vpc_clip2.value)};
+    vpc_crb[vpc_crb_n++] = {gras_clip.reg, static_cast<uint32_t>(gras_clip.value)};
+    vpc_crb[vpc_crb_n++] = {vpc_siv.reg, static_cast<uint32_t>(vpc_siv.value)};
+    vpc_crb[vpc_crb_n++] = {vpc_siv2.reg, static_cast<uint32_t>(vpc_siv2.value)};
+    vpc_crb[vpc_crb_n++] = {gras_siv.reg, static_cast<uint32_t>(gras_siv.value)};
+    vpc_crb[vpc_crb_n++] = {pc_vs.reg, static_cast<uint32_t>(pc_vs.value)};
+    vpc_crb[vpc_crb_n++] = {sp_srgb.reg, static_cast<uint32_t>(sp_srgb.value)};
+    vpc_crb[vpc_crb_n++] = {rb_srgb.reg, static_cast<uint32_t>(rb_srgb.value)};
     // Full VS -> VPC linkage (tu_pipeline.cc:910-935, P0-1): emit up to 16 SP_VS_OUTPUT_REG & 8 SP_VS_VPC_DEST_REG
     // so pipelines with >8 VS outputs never truncate trailing outputs (such as [[position]]).
     if (link_ext) {
@@ -2252,21 +2252,21 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
             : ((eff_vs_out_cnt + 3u) / 4u);
         for (uint32_t i = 0; i < sp_out_cnt; ++i) {
             const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = link_ext->vs_out_reg[i]);
-            vpc_crb.push_back({out_r.reg, static_cast<uint32_t>(out_r.value)});
+            vpc_crb[vpc_crb_n++] = {out_r.reg, static_cast<uint32_t>(out_r.value)};
         }
         for (uint32_t i = 0; i < sp_vpc_cnt; ++i) {
             const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = link_ext->vs_vpc_dst[i]);
-            vpc_crb.push_back({dst_r.reg, static_cast<uint32_t>(dst_r.value)});
+            vpc_crb[vpc_crb_n++] = {dst_r.reg, static_cast<uint32_t>(dst_r.value)};
         }
     } else {
         for (uint32_t i = 0; i < 4u; ++i) {
             if (pl.vs_out_reg[i] != 0 || i == 0) {
                 const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = pl.vs_out_reg[i]);
-                vpc_crb.push_back({out_r.reg, static_cast<uint32_t>(out_r.value)});
+                vpc_crb[vpc_crb_n++] = {out_r.reg, static_cast<uint32_t>(out_r.value)};
             }
             if (pl.vs_vpc_dst[i] != 0 || i == 0) {
                 const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = pl.vs_vpc_dst[i]);
-                vpc_crb.push_back({dst_r.reg, static_cast<uint32_t>(dst_r.value)});
+                vpc_crb[vpc_crb_n++] = {dst_r.reg, static_cast<uint32_t>(dst_r.value)};
             }
         }
     }
@@ -2279,9 +2279,9 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
             .color_sint = mrt_active[i] && is_pure_sint_format(mrts[i].pixel_format),
             .color_uint = mrt_active[i] && is_pure_uint_format(mrts[i].pixel_format),
         );
-        vpc_crb.push_back({sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)});
+        vpc_crb[vpc_crb_n++] = {sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)};
     }
-    st = writer.emit_context_reg_bunch(vpc_crb);
+    st = writer.emit_context_reg_bunch(vpc_crb, vpc_crb_n);
     if (st != NM_EMIT_OK) return st;
 
     // 5. PKT4: All remaining pipeline registers (100% PKT4 in golden A740 Turnip captures).
@@ -2499,8 +2499,8 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         }
     }
 
-    std::vector<std::pair<uint32_t, uint32_t>> bunch;
-    bunch.reserve(static_cast<size_t>(count) * 10u + 3u);
+    std::pair<uint32_t, uint32_t> bunch[164];
+    size_t bunch_n = 0;
 
     // 1. GRAS_CL_VIEWPORT[idx] (XOFFSET, XSCALE, YOFFSET, YSCALE, ZOFFSET, ZSCALE)
     for (uint32_t i = 0; i < count; ++i) {
@@ -2520,12 +2520,12 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         const auto vysc = GRAS_CL_VIEWPORT_YSCALE(A7XX, idx, .gras_cl_viewport_yscale = yscale);
         const auto vzoff = GRAS_CL_VIEWPORT_ZOFFSET(A7XX, idx, .gras_cl_viewport_zoffset = zoffset);
         const auto vzsc = GRAS_CL_VIEWPORT_ZSCALE(A7XX, idx, .gras_cl_viewport_zscale = zscale);
-        bunch.push_back({vxoff.reg, static_cast<uint32_t>(vxoff.value)});
-        bunch.push_back({vxsc.reg, static_cast<uint32_t>(vxsc.value)});
-        bunch.push_back({vyoff.reg, static_cast<uint32_t>(vyoff.value)});
-        bunch.push_back({vysc.reg, static_cast<uint32_t>(vysc.value)});
-        bunch.push_back({vzoff.reg, static_cast<uint32_t>(vzoff.value)});
-        bunch.push_back({vzsc.reg, static_cast<uint32_t>(vzsc.value)});
+        bunch[bunch_n++] = {vxoff.reg, static_cast<uint32_t>(vxoff.value)};
+        bunch[bunch_n++] = {vxsc.reg, static_cast<uint32_t>(vxsc.value)};
+        bunch[bunch_n++] = {vyoff.reg, static_cast<uint32_t>(vyoff.value)};
+        bunch[bunch_n++] = {vysc.reg, static_cast<uint32_t>(vysc.value)};
+        bunch[bunch_n++] = {vzoff.reg, static_cast<uint32_t>(vzoff.value)};
+        bunch[bunch_n++] = {vzsc.reg, static_cast<uint32_t>(vzsc.value)};
     }
 
     // 2. GRAS_SC_VIEWPORT_SCISSOR[idx].{TL,BR} — derived from viewport bounds [origin, origin + size],
@@ -2561,8 +2561,8 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
             A7XX, idx, .x = static_cast<uint32_t>(min_x), .y = static_cast<uint32_t>(min_y));
         const auto vp_br = GRAS_SC_VIEWPORT_SCISSOR_BR(
             A7XX, idx, .x = static_cast<uint32_t>(max_x - 1), .y = static_cast<uint32_t>(max_y - 1));
-        bunch.push_back({vp_tl.reg, static_cast<uint32_t>(vp_tl.value)});
-        bunch.push_back({vp_br.reg, static_cast<uint32_t>(vp_br.value)});
+        bunch[bunch_n++] = {vp_tl.reg, static_cast<uint32_t>(vp_tl.value)};
+        bunch[bunch_n++] = {vp_br.reg, static_cast<uint32_t>(vp_br.value)};
     }
 
     // 3. GRAS_CL_VIEWPORT_ZCLAMP[idx].{MIN,MAX} + RB_VIEWPORT_ZCLAMP_{MIN,MAX} + GUARDBAND
@@ -2573,17 +2573,17 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         const float zmax = std::max(pl.znear, pl.zfar);
         const auto vzmin = GRAS_CL_VIEWPORT_ZCLAMP_MIN(A7XX, idx, .gras_cl_viewport_zclamp_min = zmin);
         const auto vzmax = GRAS_CL_VIEWPORT_ZCLAMP_MAX(A7XX, idx, .gras_cl_viewport_zclamp_max = zmax);
-        bunch.push_back({vzmin.reg, static_cast<uint32_t>(vzmin.value)});
-        bunch.push_back({vzmax.reg, static_cast<uint32_t>(vzmax.value)});
+        bunch[bunch_n++] = {vzmin.reg, static_cast<uint32_t>(vzmin.value)};
+        bunch[bunch_n++] = {vzmax.reg, static_cast<uint32_t>(vzmax.value)};
     }
     const auto rbzmin = RB_VIEWPORT_ZCLAMP_MIN(A7XX, .rb_viewport_zclamp_min = rb_zmin);
     const auto rbzmax = RB_VIEWPORT_ZCLAMP_MAX(A7XX, .rb_viewport_zclamp_max = rb_zmax);
     const auto gb = GRAS_CL_GUARDBAND_CLIP_ADJ(A7XX, .horz = gbh, .vert = gbv);
-    bunch.push_back({rbzmin.reg, static_cast<uint32_t>(rbzmin.value)});
-    bunch.push_back({rbzmax.reg, static_cast<uint32_t>(rbzmax.value)});
-    bunch.push_back({gb.reg, static_cast<uint32_t>(gb.value)});
+    bunch[bunch_n++] = {rbzmin.reg, static_cast<uint32_t>(rbzmin.value)};
+    bunch[bunch_n++] = {rbzmax.reg, static_cast<uint32_t>(rbzmax.value)};
+    bunch[bunch_n++] = {gb.reg, static_cast<uint32_t>(gb.value)};
 
-    NmEmitStatus st = writer.emit_context_reg_bunch(bunch);
+    NmEmitStatus st = writer.emit_context_reg_bunch(bunch, bunch_n);
     if (st != NM_EMIT_OK) return st;
 
     // 4. GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR} via PKT4 (matching golden sub3.txt:3511).

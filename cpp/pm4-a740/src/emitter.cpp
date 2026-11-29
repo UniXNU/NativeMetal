@@ -283,32 +283,80 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     NmCommandBatchHeader hdr{};
     std::memcpy(&hdr, batch_bytes, sizeof(hdr));
 
-    std::vector<NmCommandRecord> commands(hdr.command_count);
-    if (hdr.command_count > 0) {
-        std::memcpy(commands.data(), batch_bytes + hdr.commands_offset, hdr.commands_bytes);
-    }
-    std::vector<NmResourceDescriptor> resources(hdr.resource_count);
-    if (hdr.resource_count > 0) {
-        std::memcpy(resources.data(), batch_bytes + hdr.resources_offset, hdr.resources_bytes);
-    }
-    std::vector<NmRelocEntry> relocs(hdr.reloc_count);
-    if (hdr.reloc_count > 0) {
-        std::memcpy(relocs.data(), batch_bytes + hdr.relocs_offset, hdr.relocs_bytes);
-    }
-    std::vector<NmFenceDependency> fences(hdr.fence_count);
-    if (hdr.fence_count > 0) {
-        std::memcpy(fences.data(), batch_bytes + hdr.fences_offset, hdr.fences_bytes);
-    }
+    // Zero-copy aligned span view into validated `batch_bytes` (falls back to vector copy only if unaligned).
+    auto make_aligned_view = []<typename T>(const uint8_t *base, uint32_t offset, uint32_t count,
+                                            uint32_t bytes, std::vector<T> &storage) -> const T * {
+        if (count == 0) return nullptr;
+        const uint8_t *ptr = base + offset;
+        if ((reinterpret_cast<uintptr_t>(ptr) % alignof(T)) == 0u) {
+            return reinterpret_cast<const T *>(ptr);
+        }
+        storage.resize(count);
+        std::memcpy(storage.data(), ptr, bytes);
+        return storage.data();
+    };
+    std::vector<NmCommandRecord> commands_storage;
+    std::vector<NmResourceDescriptor> resources_storage;
+    std::vector<NmRelocEntry> relocs_storage;
+    std::vector<NmFenceDependency> fences_storage;
+    const NmCommandRecord *commands =
+        make_aligned_view.template operator()<NmCommandRecord>(
+            batch_bytes, hdr.commands_offset, hdr.command_count, hdr.commands_bytes, commands_storage);
+    const NmResourceDescriptor *resources =
+        make_aligned_view.template operator()<NmResourceDescriptor>(
+            batch_bytes, hdr.resources_offset, hdr.resource_count, hdr.resources_bytes, resources_storage);
+    const NmRelocEntry *relocs =
+        make_aligned_view.template operator()<NmRelocEntry>(
+            batch_bytes, hdr.relocs_offset, hdr.reloc_count, hdr.relocs_bytes, relocs_storage);
+    const NmFenceDependency *fences =
+        make_aligned_view.template operator()<NmFenceDependency>(
+            batch_bytes, hdr.fences_offset, hdr.fence_count, hdr.fences_bytes, fences_storage);
 
-    // Group relocs by command_index for deterministic per-segment attachment.
-    std::vector<std::vector<NmRelocEntry>> relocs_by_cmd(hdr.command_count);
-    for (const auto &rel : relocs) {
-        relocs_by_cmd[rel.command_index].push_back(rel);
+    // Flat CSR index for relocs grouped by command_index (eliminates N per-command heap vectors).
+    struct RelocSpan {
+        const NmRelocEntry *ptr;
+        uint32_t len;
+        const NmRelocEntry *begin() const { return ptr; }
+        const NmRelocEntry *end() const { return ptr + len; }
+        size_t size() const { return len; }
+        bool empty() const { return len == 0; }
+    };
+    std::vector<uint32_t> reloc_offsets(hdr.command_count + 1u, 0u);
+    std::vector<NmRelocEntry> reloc_sorted;
+    const NmRelocEntry *reloc_base = relocs;
+    bool relocs_monotonic = true;
+    for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
+        const uint32_t ci = relocs[i].command_index;
+        reloc_offsets[ci + 1u] += 1u;
+        if (i > 0 && ci < relocs[i - 1u].command_index) {
+            relocs_monotonic = false;
+        }
     }
+    for (uint32_t c = 0; c < hdr.command_count; ++c) {
+        reloc_offsets[c + 1u] += reloc_offsets[c];
+    }
+    if (!relocs_monotonic && hdr.reloc_count > 0) {
+        reloc_sorted.resize(hdr.reloc_count);
+        std::vector<uint32_t> cursor(reloc_offsets.begin(), reloc_offsets.begin() + hdr.command_count);
+        for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
+            const uint32_t ci = relocs[i].command_index;
+            reloc_sorted[cursor[ci]++] = relocs[i];
+        }
+        reloc_base = reloc_sorted.data();
+    }
+    struct RelocsByCmd {
+        const NmRelocEntry *base;
+        const uint32_t *offsets;
+        RelocSpan operator[](uint32_t idx) const {
+            const uint32_t start = offsets[idx];
+            const uint32_t end = offsets[idx + 1u];
+            return RelocSpan{base ? (base + start) : nullptr, end - start};
+        }
+    } relocs_by_cmd{reloc_base, reloc_offsets.data()};
 
     IbWriter writer(limits);
-    for (const auto &f : fences) {
-        writer.add_fence(f);
+    for (uint32_t fi = 0; fi < hdr.fence_count; ++fi) {
+        writer.add_fence(fences[fi]);
     }
     struct PassInnerState {
         bool pipe_bound = false;
@@ -371,15 +419,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     // and already-present BOs in ensure_budget inside high-draw render passes).
     auto count_new_bos_for = [&](const IbWriter &dst_writer, uint32_t idx) -> uint32_t {
         const auto &c = commands[idx];
-        const auto &c_relocs = relocs_by_cmd[idx];
-        std::vector<std::pair<uint64_t, uint32_t>> added;
-        added.reserve(c.resource_count + c_relocs.size());
+        const auto c_relocs = relocs_by_cmd[idx];
+        std::pair<uint64_t, uint32_t> stack_added[32];
+        uint32_t stack_n = 0u;
+        std::vector<std::pair<uint64_t, uint32_t>> heap_added;
         auto note = [&](const NmResourceToken &tok) {
             if (tok.id == 0 || dst_writer.has_bo_ref(tok)) return;
-            for (const auto &p : added) {
+            for (uint32_t i = 0; i < stack_n; ++i) {
+                if (stack_added[i].first == tok.id && stack_added[i].second == tok.generation) return;
+            }
+            for (const auto &p : heap_added) {
                 if (p.first == tok.id && p.second == tok.generation) return;
             }
-            added.push_back({tok.id, tok.generation});
+            if (stack_n < 32u) {
+                stack_added[stack_n++] = {tok.id, tok.generation};
+            } else {
+                heap_added.push_back({tok.id, tok.generation});
+            }
         };
         for (uint32_t r = 0; r < c.resource_count; ++r) {
             note(resources[c.resource_start + r].token);
@@ -387,7 +443,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         for (const auto &rel : c_relocs) {
             note(resources[rel.resource_index].token);
         }
-        return static_cast<uint32_t>(added.size());
+        return stack_n + static_cast<uint32_t>(heap_added.size());
     };
 
     auto estimate_inner_cmd_dwords = [&](uint32_t idx) -> uint32_t {

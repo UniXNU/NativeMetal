@@ -142,6 +142,7 @@ public:
     NmEmitStatus emit_reg32(struct fd_reg_pair reg);
     NmEmitStatus emit_reg64(struct fd_reg_pair reg_lo, uint64_t value);
     NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count);
+    NmEmitStatus emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
     NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
     NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count);
 

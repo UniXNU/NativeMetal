@@ -937,9 +937,11 @@ fn serialize_command_batch_opts(
     out.resize(payload_offset, 0);
     out.extend_from_slice(payload);
 
-    let crc = compute_batch_checksum(&out);
-    let csum_off = offset_of!(NmCommandBatchHeader, checksum);
-    out[csum_off..csum_off + 4].copy_from_slice(&crc.to_le_bytes());
+    if verify_checksum {
+        let crc = compute_batch_checksum(&out);
+        let csum_off = offset_of!(NmCommandBatchHeader, checksum);
+        out[csum_off..csum_off + 4].copy_from_slice(&crc.to_le_bytes());
+    }
 
     validate_command_batch_opts(&out, address_space_generation, verify_checksum)?;
     Ok(out)

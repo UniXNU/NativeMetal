@@ -1,7 +1,7 @@
 //! Contracts 2 & 4: Arena-buffered `CommandPlan` encoding (zero per-draw FFI),
 //! frozen `CommandBatch` serialization, and completion-driven `BatchLifecycleManager`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use native_metal_schema::{
     batch_flags, command_flags, serialize_command_batch, serialize_command_batch_inprocess,
@@ -644,14 +644,14 @@ impl CommandPlan {
         slice_bytes: u64,
         referenced_resources: Vec<(NmResourceToken, u32)>,
     ) -> Result<(), PlanError> {
-        const MIN_BINDLESS_SLICE_BYTES: u64 = 16384; // NM_A740_BINDLESS_TABLE_BYTES
+        const MIN_BINDLESS_SLICE_BYTES: u64 = 4096; // A740 4 KiB page-aligned minimal bindless table
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
         if slot >= 8 || slice_bytes < MIN_BINDLESS_SLICE_BYTES {
             return Err(EmitStatus::InvalidArgument.into());
         }
-        if (offset & 0xFFFu64) != 0 {
+        if ((offset | slice_bytes) & 0xFFFu64) != 0 {
             return Err(EmitStatus::InvalidAlignment.into());
         }
         self.explicit_leases.add(pool, ACCESS_READ);
@@ -709,11 +709,11 @@ impl CommandPlan {
         slice_bytes: u64,
         referenced_resources: Vec<(NmResourceToken, u32)>,
     ) -> Result<(), PlanError> {
-        const MIN_BINDLESS_SLICE_BYTES: u64 = 16384; // NM_A740_BINDLESS_TABLE_BYTES
+        const MIN_BINDLESS_SLICE_BYTES: u64 = 4096; // A740 4 KiB page-aligned minimal bindless table
         if slot >= 8 || slice_bytes < MIN_BINDLESS_SLICE_BYTES {
             return Err(EmitStatus::InvalidArgument.into());
         }
-        if (offset & 0xFFFu64) != 0 {
+        if ((offset | slice_bytes) & 0xFFFu64) != 0 {
             return Err(EmitStatus::InvalidAlignment.into());
         }
         self.explicit_leases.add(pool, ACCESS_READ);
@@ -1413,15 +1413,17 @@ impl CommandPlan {
         self.committed = true;
 
         let as_gen = registry.address_space_generation();
-        let mut resources: Vec<NmResourceDescriptor> = Vec::new();
+        let est_res = self.explicit_leases.len().max(16);
+        let est_ops = self.ops.len().max(16);
+        let mut resources: Vec<NmResourceDescriptor> = Vec::with_capacity(est_res);
         // C1-P0.4: Key by (token.id, token.generation) so stale-generation tokens never alias live BOs.
-        let mut res_index_by_id: BTreeMap<(u64, u32), u32> = BTreeMap::new();
+        let mut res_index_by_id: HashMap<(u64, u32), u32> = HashMap::with_capacity(est_res);
         let mut cache_actions: Vec<CacheAction> = Vec::new();
-        let mut pending_cache_prep: Vec<(NmResourceDescriptor, u32)> = Vec::new();
-        let mut commands: Vec<NmCommandRecord> = Vec::new();
-        let mut relocs: Vec<NmRelocEntry> = Vec::new();
+        let mut pending_cache_prep: Vec<(NmResourceDescriptor, u32)> = Vec::with_capacity(est_res);
+        let mut commands: Vec<NmCommandRecord> = Vec::with_capacity(est_ops);
+        let mut relocs: Vec<NmRelocEntry> = Vec::with_capacity(est_ops);
         let mut fences: Vec<NmFenceDependency> = Vec::new();
-        let mut payload: Vec<u8> = Vec::new();
+        let mut payload: Vec<u8> = Vec::with_capacity(est_ops * 64);
         let mut hazards = HazardTracker::default();
         let mut telemetry = BatchTelemetryStats::default();
 
@@ -1450,7 +1452,7 @@ impl CommandPlan {
 
         let ensure_res = |tok: NmResourceToken,
                           resources: &mut Vec<NmResourceDescriptor>,
-                          map: &mut BTreeMap<(u64, u32), u32>|
+                          map: &mut HashMap<(u64, u32), u32>|
          -> Result<u32, PlanError> {
             if let Some(&idx) = map.get(&(tok.id, tok.generation)) {
                 return Ok(idx);
