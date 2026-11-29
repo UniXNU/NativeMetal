@@ -12098,6 +12098,104 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     }
     _cmdBuf->_hasGpuCommands = YES;
 }
+// Geometry of one 2D level/slice of `t` as the A2D texture<->buffer blits address it. Tiled/UBWC textures
+// are handled at level 0 (slices by layer stride for sources, slice 0 for destinations) like the
+// copyFromBuffer:toTexture: upload path; linear levels must have the 64B pitch the blit engine needs.
+static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteger slice, BOOL isDestination,
+                                      uint64_t *outOff, NSUInteger *outPitch, NSUInteger *outW, NSUInteger *outH) {
+    if (!t || !t->_desc) return NO;
+    if (t->_layout == NM_LAYOUT_UBWC_4 || t->_layout == NM_LAYOUT_TILED_6_3) {
+        if (level != 0 || (isDestination && slice != 0) || (slice != 0 && t->_layerSizeBytes == 0u)) return NO;
+        const uint64_t off = (uint64_t)slice * (uint64_t)t->_layerSizeBytes;
+        if (off >= t->_res.size_bytes) return NO;
+        *outOff = off;
+        *outPitch = t->_bytesPerRow;
+        *outW = t->_desc.width;
+        *outH = t->_desc.height;
+        return (*outPitch != 0);
+    }
+    if (t->_layout != NM_LAYOUT_LINEAR || t->_iosurfaceShadowRoot) return NO;
+    if (![t _resolveMipLevel:level slice:slice outOffset:outOff outPitch:outPitch outWidth:outW outHeight:outH]) return NO;
+    return (((uint64_t)*outPitch & 63ULL) == 0ULL) && (((t->_res.gpu_va + *outOff) & 63ULL) == 0ULL);
+}
+- (BOOL)_stagedTiledCopyFromTexture:(NMV2Texture *)s
+                        sourceSlice:(NSUInteger)sourceSlice
+                        sourceLevel:(NSUInteger)sourceLevel
+                       sourceOrigin:(MTLOrigin)sourceOrigin
+                         sourceSize:(MTLSize)sourceSize
+                          toTexture:(NMV2Texture *)d
+                   destinationSlice:(NSUInteger)destinationSlice
+                   destinationLevel:(NSUInteger)destinationLevel
+                  destinationOrigin:(MTLOrigin)destinationOrigin {
+    if (d->_gpuReadOnly || sourceSize.depth != 1 || sourceOrigin.z != 0 || destinationOrigin.z != 0 ||
+        (s->_desc && (s->_desc.sampleCount > 1 || s->_desc.textureType == MTLTextureType3D)) ||
+        (d->_desc && (d->_desc.sampleCount > 1 || d->_desc.textureType == MTLTextureType3D))) {
+        return NO;
+    }
+    const uint16_t sFmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+    const uint16_t dFmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+    const uint32_t bpp = nm_v2_bytes_per_pixel(sFmt);
+    if (bpp == 0 || bpp != nm_v2_bytes_per_pixel(dFmt) ||
+        nm_v2_is_depth_stencil_format(sFmt) || nm_v2_is_depth_stencil_format(dFmt)) {
+        return NO;
+    }
+    uint64_t srcOff = 0, dstOff = 0;
+    NSUInteger srcPitch = 0, sw = 0, sh = 0, dstPitch = 0, dw = 0, dh = 0;
+    if (!nm_v2_blit_level_geometry(s, sourceLevel, sourceSlice, NO, &srcOff, &srcPitch, &sw, &sh) ||
+        !nm_v2_blit_level_geometry(d, destinationLevel, destinationSlice, YES, &dstOff, &dstPitch, &dw, &dh)) {
+        return NO;
+    }
+    if (sourceOrigin.x > sw || sourceSize.width > sw - sourceOrigin.x ||
+        sourceOrigin.y > sh || sourceSize.height > sh - sourceOrigin.y ||
+        destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
+        destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y) {
+        @synchronized(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds"); }
+        return YES;
+    }
+    const uint64_t rowBytes = (uint64_t)sourceSize.width * (uint64_t)bpp;
+    const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
+    const uint64_t stageBytes = ((stagePitch * (uint64_t)sourceSize.height) + 4095ULL) & ~4095ULL;
+    if (stagePitch > UINT32_MAX) return NO;
+    NMV2TransientBO *stage = nm_v2_alloc_transient_bo_ex(_cmdBuf->_device, NM_RES_BUFFER,
+                                                         nullptr, 0, (size_t)stageBytes, NO);
+    if (!stage || stage->_res.token_id == 0) {
+        @synchronized(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled texture copy"); }
+        return YES;
+    }
+    {
+        std::vector<NMV2CmdPhysAccess> acc;
+        nm_v2_append_texture_accesses(acc, s, NO);
+        nm_v2_append_texture_accesses(acc, d, YES);
+        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return YES;
+    }
+    [_cmdBuf->_retainedObjects addObject:s];
+    [_cmdBuf->_retainedObjects addObject:d];
+    [_cmdBuf->_retainedObjects addObject:stage];
+    int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(
+        _cmdBuf->_batch,
+        s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
+        srcOff, (uint32_t)sw, (uint32_t)sh, (uint32_t)srcPitch,
+        (uint32_t)sourceOrigin.x, (uint32_t)sourceOrigin.y,
+        (uint32_t)sourceSize.width, (uint32_t)sourceSize.height,
+        stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
+        0ULL, (uint32_t)stagePitch);
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_blit_copy_buffer_to_texture(
+            _cmdBuf->_batch,
+            stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
+            0ULL, (uint32_t)stagePitch,
+            d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
+            dstOff, (uint32_t)dw, (uint32_t)dh, (uint32_t)dstPitch,
+            (uint32_t)destinationOrigin.x, (uint32_t)destinationOrigin.y,
+            (uint32_t)sourceSize.width, (uint32_t)sourceSize.height);
+    }
+    if (rc != NM_V2_OK) {
+        @synchronized(_cmdBuf) { _cmdBuf->_error = nm_make_error(rc, @"staged tiled copyFromTexture blit failed"); }
+        return YES;
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+    return YES;
+}
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
             sourceSlice:(NSUInteger)sourceSlice
             sourceLevel:(NSUInteger)sourceLevel
@@ -12302,6 +12400,17 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
             [st _endDirectCpuCacheScope:cpuScope writeRanges:dstRanges writeExtraTokens:dstTokens];
             return YES;
         }];
+        return;
+    }
+
+    // Sub-rect copy where either side is tiled/UBWC (glyph/image atlas updates, canvas blits): detile the
+    // source region into a 64B-pitched staging BO with the A2D blit, then blit the staging BO into the
+    // destination region. The planner orders the two blits through the staging BO's write->read hazard.
+    if ((s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR) &&
+        [self _stagedTiledCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
+                             sourceOrigin:sourceOrigin sourceSize:sourceSize
+                                toTexture:d destinationSlice:destinationSlice
+                         destinationLevel:destinationLevel destinationOrigin:destinationOrigin]) {
         return;
     }
 
