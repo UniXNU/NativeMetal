@@ -11,14 +11,17 @@ use native_metal_schema::{
 };
 
 use crate::abi::{
-    as_bytes, device_flags, method, params_flags, NativeAdrenoAbiBoAlloc,
-    NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap, NativeAdrenoAbiBoCpuMapReply,
-    NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree, NativeAdrenoAbiBoImport,
-    NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply, NativeAdrenoAbiDeviceInfo,
-    NativeAdrenoAbiParams, NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus,
-    NativeAdrenoAbiSubmit, NativeAdrenoAbiSubmitReply, NativeAdrenoAbiTimestamp,
-    NativeAdrenoAbiWaitFence, NgpMode, NATIVE_ADRENO_ABI_VERSION, NATIVE_ADRENO_HANDOFF_BASE,
-    NGP_BGRX8888, NGP_METHOD_MODE, NGP_VERSION,
+    access_flags, as_bytes, device_flags, manifest_flags, method, params_flags, status_page,
+    NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
+    NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
+    NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
+    NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiQueueReply,
+    NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit, NativeAdrenoAbiSubmitAccessLegacy,
+    NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitReply, NativeAdrenoAbiSurfaceGenQuery,
+    NativeAdrenoAbiSurfaceGenReply, NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence,
+    NativeAdrenoSharedStatus, NgpMode, NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES,
+    NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES, NATIVE_ADRENO_ABI_VERSION,
+    NATIVE_ADRENO_HANDOFF_BASE, NGP_BGRX8888, NGP_METHOD_MODE, NGP_VERSION,
 };
 use crate::XnuAdrenoError;
 
@@ -63,6 +66,15 @@ pub trait XnuAdrenoTransport: Send {
     fn supports_submit(&self) -> bool {
         true
     }
+
+    /// Maps the read-only shared fence/status page (`NativeAdrenoStatusPageType = 'STAT'`) when
+    /// advertised via `params_flags::STATUS_PAGE` (`M4.9 R2-1`).
+    fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {
+        None
+    }
+
+    /// Unmaps a previously mapped shared status page.
+    fn unmap_status_page(&mut self, _ptr: *const NativeAdrenoSharedStatus) {}
 }
 
 // ============================================================================
@@ -394,10 +406,23 @@ pub mod iokit {
                     Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
                 }
                 TransportChannel::Tunnel { selector } => {
-                    let mut buf = Vec::with_capacity(8 + input.len());
-                    buf.extend_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
-                    buf.extend_from_slice(&abi_method.to_le_bytes());
-                    buf.extend_from_slice(input);
+                    let total_len = 8 + input.len();
+                    let mut stack_buf = [0u8; 4096];
+                    let mut heap_buf: Vec<u8>;
+                    let send_slice: &[u8] = if total_len <= stack_buf.len() {
+                        stack_buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+                        stack_buf[4..8].copy_from_slice(&abi_method.to_le_bytes());
+                        if !input.is_empty() {
+                            stack_buf[8..total_len].copy_from_slice(input);
+                        }
+                        &stack_buf[..total_len]
+                    } else {
+                        heap_buf = Vec::with_capacity(total_len);
+                        heap_buf.extend_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+                        heap_buf.extend_from_slice(&abi_method.to_le_bytes());
+                        heap_buf.extend_from_slice(input);
+                        &heap_buf
+                    };
 
                     let mut out_len = output.len();
                     let (out_ptr, out_len_ptr) = if out_len == 0 {
@@ -409,8 +434,8 @@ pub mod iokit {
                         IOConnectCallStructMethod(
                             self.connect,
                             *selector,
-                            buf.as_ptr(),
-                            buf.len(),
+                            send_slice.as_ptr(),
+                            send_slice.len(),
                             out_ptr,
                             out_len_ptr,
                         )
@@ -460,6 +485,67 @@ pub mod iokit {
             }
             Ok(())
         }
+
+        fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {
+            let mut addr: MachVmAddress = 0;
+            let mut size: MachVmSize = 0;
+            let kr = unsafe {
+                IOConnectMapMemory64(
+                    self.connect,
+                    status_page::MEMORY_TYPE,
+                    mach_task_self(),
+                    &mut addr,
+                    &mut size,
+                    K_IO_MAP_ANYWHERE,
+                )
+            };
+            if kr != KERN_SUCCESS || addr == 0 {
+                return None;
+            }
+            if (size as usize) < size_of::<NativeAdrenoSharedStatus>() {
+                unsafe {
+                    let _ = IOConnectUnmapMemory64(
+                        self.connect,
+                        status_page::MEMORY_TYPE,
+                        mach_task_self(),
+                        addr,
+                    );
+                }
+                return None;
+            }
+            let ptr = addr as *const NativeAdrenoSharedStatus;
+            let (magic, version) = unsafe {
+                (
+                    core::ptr::read_volatile(&(*ptr).magic),
+                    core::ptr::read_volatile(&(*ptr).version),
+                )
+            };
+            if magic != status_page::MAGIC || version != status_page::VERSION {
+                unsafe {
+                    let _ = IOConnectUnmapMemory64(
+                        self.connect,
+                        status_page::MEMORY_TYPE,
+                        mach_task_self(),
+                        addr,
+                    );
+                }
+                return None;
+            }
+            Some(ptr)
+        }
+
+        fn unmap_status_page(&mut self, ptr: *const NativeAdrenoSharedStatus) {
+            if !ptr.is_null() && self.connect != 0 {
+                unsafe {
+                    let _ = IOConnectUnmapMemory64(
+                        self.connect,
+                        status_page::MEMORY_TYPE,
+                        mach_task_self(),
+                        ptr as MachVmAddress,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -501,10 +587,30 @@ pub struct MockXnuTransport {
     pub submitted_ib_count: usize,
     pub submitted_words_total: usize,
     pub last_priority: Option<(u32, u32)>,
+    pub get_status_calls: u64,
+    pub wait_fence_calls: u64,
+    pub manifest_submit_calls: u64,
+    pub last_manifest_flags: u32,
+    pub last_manifest_accesses: Vec<(u64, u32, u32, u64)>,
+    pub status_page_box: Box<NativeAdrenoSharedStatus>,
+    pub auto_retire_status_page: bool,
 }
 
 impl Default for MockXnuTransport {
     fn default() -> Self {
+        let sp = Box::new(NativeAdrenoSharedStatus {
+            magic: status_page::MAGIC,
+            version: status_page::VERSION,
+            seq: 2,
+            flags: status_page::FLAG_IRQ_RETIRE,
+            submitted: 0,
+            global_retired: 0,
+            ring_retired: [0, 0],
+            fault_epoch: 0,
+            suspends: 0,
+            recovery_epoch: 0,
+            reserved: [0; 5],
+        });
         Self {
             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
             va_size_override: None,
@@ -524,6 +630,13 @@ impl Default for MockXnuTransport {
             submitted_ib_count: 0,
             submitted_words_total: 0,
             last_priority: None,
+            get_status_calls: 0,
+            wait_fence_calls: 0,
+            manifest_submit_calls: 0,
+            last_manifest_flags: 0,
+            last_manifest_accesses: Vec::new(),
+            status_page_box: sp,
+            auto_retire_status_page: true,
         }
     }
 }
@@ -535,6 +648,26 @@ impl MockXnuTransport {
 
     pub fn live_cpu_token_count(&self) -> usize {
         self.tokens.len()
+    }
+
+    pub fn publish_mock_status_page(
+        &mut self,
+        flags: u32,
+        submitted: u32,
+        global_retired: u32,
+        ring_retired: [u32; 2],
+        fault_epoch: u32,
+        suspends: u32,
+    ) {
+        let next_even = self.status_page_box.seq.wrapping_add(2);
+        self.status_page_box.seq = next_even.wrapping_sub(1);
+        self.status_page_box.flags = flags;
+        self.status_page_box.submitted = submitted;
+        self.status_page_box.global_retired = global_retired;
+        self.status_page_box.ring_retired = ring_retired;
+        self.status_page_box.fault_epoch = fault_epoch;
+        self.status_page_box.suspends = suspends;
+        self.status_page_box.seq = next_even;
     }
 }
 
@@ -791,12 +924,132 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 let f = self.next_fence;
                 self.next_fence += 1;
                 self.timestamp_ticks += 1000;
+                {
+                    let f32v = f as u32;
+                    let flags = self.status_page_box.flags;
+                    let fe = self.status_page_box.fault_epoch;
+                    let su = self.status_page_box.suspends;
+                    if self.auto_retire_status_page {
+                        self.publish_mock_status_page(flags, f32v, f32v, [f32v, 0], fe, su);
+                    } else {
+                        let gr = self.status_page_box.global_retired;
+                        let rr = self.status_page_box.ring_retired;
+                        self.publish_mock_status_page(flags, f32v, gr, rr, fe, su);
+                    }
+                }
                 let rep = NativeAdrenoAbiSubmitReply { fence: f };
                 let b = as_bytes(&rep);
                 output[..b.len()].copy_from_slice(b);
                 Ok(b.len())
             }
+            method::SUBMIT_MANIFEST => {
+                if input.len() != size_of::<NativeAdrenoAbiSubmitManifest>() {
+                    return Err(XnuAdrenoError::AbiMismatch("bad SUBMIT_MANIFEST size"));
+                }
+                let mut req = NativeAdrenoAbiSubmitManifest::default();
+                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                if req.base.buffer_count == 0
+                    || req.base.buffer_count as usize > crate::abi::NATIVE_ADRENO_ABI_MAX_BUFFERS
+                    || req.base.reserved != 0
+                    || (req.manifest_flags & !manifest_flags::KNOWN_MASK) != 0
+                {
+                    return Err(XnuAdrenoError::InvalidArgument("invalid SUBMIT_MANIFEST header"));
+                }
+                let has_cpu_tags = (req.manifest_flags & manifest_flags::HAS_CPU_TAGS) != 0;
+                let max_entries = if has_cpu_tags {
+                    NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES
+                } else {
+                    NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES
+                };
+                if req.access_count as usize > max_entries {
+                    return Err(XnuAdrenoError::InvalidArgument(
+                        "SUBMIT_MANIFEST access_count out of range",
+                    ));
+                }
+                for i in 0..req.base.buffer_count as usize {
+                    let sb = req.base.buffers[i];
+                    if !self.bos.contains_key(&sb.handle) {
+                        return Err(XnuAdrenoError::InvalidBoHandle);
+                    }
+                    self.submitted_words_total += (sb.bytes / 4) as usize;
+                }
+                let mut parsed_accesses = Vec::with_capacity(req.access_count as usize);
+                let raw_access_bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        req.accesses.as_ptr().cast::<u8>(),
+                        size_of::<NativeAdrenoAbiSubmitAccessLegacy>()
+                            * NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES,
+                    )
+                };
+                for i in 0..req.access_count as usize {
+                    let (handle, offset_pages, pages_and_flags, cpu_tag) = if has_cpu_tags {
+                        let a = req.accesses[i];
+                        (a.handle, a.offset_pages, a.pages_and_flags, a.cpu_tag)
+                    } else {
+                        let mut leg = NativeAdrenoAbiSubmitAccessLegacy::default();
+                        let off = i * size_of::<NativeAdrenoAbiSubmitAccessLegacy>();
+                        crate::abi::as_bytes_mut(&mut leg).copy_from_slice(
+                            &raw_access_bytes[off..off + size_of::<NativeAdrenoAbiSubmitAccessLegacy>()],
+                        );
+                        (leg.handle, leg.offset_pages, leg.pages_and_flags, 0u64)
+                    };
+                    let pages = pages_and_flags & access_flags::PAGE_COUNT_MASK;
+                    let acc = (pages_and_flags >> 30) & 3u32;
+                    let bo = self.bos.get(&handle).ok_or(XnuAdrenoError::InvalidBoHandle)?;
+                    let off_bytes = (offset_pages as u64) << 12;
+                    let len_bytes = (pages as u64) << 12;
+                    if pages == 0
+                        || acc == 0
+                        || off_bytes > bo.bytes as u64
+                        || len_bytes > (bo.bytes as u64).saturating_sub(off_bytes)
+                    {
+                        return Err(XnuAdrenoError::InvalidArgument(
+                            "SUBMIT_MANIFEST access out of BO bounds",
+                        ));
+                    }
+                    parsed_accesses.push((handle, offset_pages, pages_and_flags, cpu_tag));
+                }
+                self.manifest_submit_calls += 1;
+                self.last_manifest_flags = req.manifest_flags;
+                self.last_manifest_accesses = parsed_accesses;
+                self.submitted_ib_count += req.base.buffer_count as usize;
+                let f = self.next_fence;
+                self.next_fence += 1;
+                self.timestamp_ticks += 1000;
+                {
+                    let f32v = f as u32;
+                    let flags = self.status_page_box.flags;
+                    let fe = self.status_page_box.fault_epoch;
+                    let su = self.status_page_box.suspends;
+                    if self.auto_retire_status_page {
+                        self.publish_mock_status_page(flags, f32v, f32v, [f32v, 0], fe, su);
+                    } else {
+                        let gr = self.status_page_box.global_retired;
+                        let rr = self.status_page_box.ring_retired;
+                        self.publish_mock_status_page(flags, f32v, gr, rr, fe, su);
+                    }
+                }
+                let rep = NativeAdrenoAbiSubmitReply { fence: f };
+                let b = as_bytes(&rep);
+                output[..b.len()].copy_from_slice(b);
+                Ok(b.len())
+            }
+            method::GET_SURFACE_GEN => {
+                if input.len() != size_of::<NativeAdrenoAbiSurfaceGenQuery>() {
+                    return Err(XnuAdrenoError::AbiMismatch("bad GET_SURFACE_GEN size"));
+                }
+                let mut req = NativeAdrenoAbiSurfaceGenQuery::default();
+                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                if !self.bos.contains_key(&req.handle) {
+                    return Err(XnuAdrenoError::InvalidBoHandle);
+                }
+                let rep = NativeAdrenoAbiSurfaceGenReply { surface_gen: 1 };
+                let b = as_bytes(&rep);
+                output[..b.len()].copy_from_slice(b);
+                Ok(b.len())
+            }
             method::WAIT_FENCE => {
+                self.wait_fence_calls += 1;
                 let mut req = NativeAdrenoAbiWaitFence::default();
                 crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
                 if req.fence >= self.next_fence {
@@ -814,6 +1067,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 Ok(b.len())
             }
             method::GET_STATUS => {
+                self.get_status_calls += 1;
                 let rep = NativeAdrenoAbiStatus {
                     faults: self.faults,
                     suspends: self.suspends,
@@ -862,5 +1116,13 @@ impl XnuAdrenoTransport for MockXnuTransport {
 
     fn unmap_cpu_view(&mut self, _token: u32, _addr: *mut u8) -> Result<(), XnuAdrenoError> {
         Ok(())
+    }
+
+    fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {
+        if (self.params_flags & params_flags::STATUS_PAGE) != 0 {
+            Some(&*self.status_page_box as *const NativeAdrenoSharedStatus)
+        } else {
+            None
+        }
     }
 }

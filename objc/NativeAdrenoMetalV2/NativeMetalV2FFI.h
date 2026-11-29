@@ -58,6 +58,12 @@ typedef struct NmV2MemoryStats {
     uint32_t inflight_batches;
 } NmV2MemoryStats;
 
+typedef struct NmV2ImportSeed {
+    uint64_t token_id;
+    uint32_t seed;
+    uint32_t reserved;
+} NmV2ImportSeed;
+
 typedef struct NmV2TelemetrySnapshot {
     uint64_t gmem_pass_count;
     uint64_t sysmem_pass_count;
@@ -90,6 +96,8 @@ int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_s
 int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
 int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
 int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
+int32_t nm_v2_device_purge_pools(NmV2Device *dev);
+int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
@@ -712,6 +720,10 @@ int32_t nm_v2_batch_blit_copy_texture_to_buffer(NmV2CommandBatch *batch,
                                                 uint64_t dst_offset, uint32_t dst_bpr);
 
 int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *out_fence_value);
+int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
+                                      const NmV2ImportSeed *import_seeds,
+                                      uint32_t import_seed_count,
+                                      uint64_t *out_fence_value);
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
 
 uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width);

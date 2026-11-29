@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use backend_xnu_adreno::XnuAdrenoBackend;
+use backend_xnu_adreno::{ScopedImportAccess, XnuAdrenoBackend};
 use metal_plan::{
     compute_linear_mip_layout, BatchLifecycleManager, CacheAction, CacheOwnershipTracker,
     CommandPlan, ComputePipelineReflectionPayload, DepthStencilState, GpuBackendPrimitives,
@@ -37,7 +37,7 @@ const MAX_CACHE_LINKED_HASHES: u32 = 4096;
 const DESKTOP_MAX_DWORDS_PER_IB: u32 = 262_144; // 1 MiB per IB segment (fits high-draw 3048x2032 passes)
 const DESKTOP_MAX_BO_REFS_PER_IB: u32 = 4096;
 const DESKTOP_MAX_RELOCS_PER_IB: u32 = 32_768;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 const DESKTOP_MAX_SEGMENTS: u32 = 128;
 
 /// Desktop macOS resident memory quota for `ResourceRegistry` (`sheng` has 7.5 GiB unified RAM;
@@ -47,14 +47,14 @@ const DESKTOP_MAX_INFLIGHT_BATCHES: usize = 256;
 const DESKTOP_MAX_RECLAIMABLE_POOL_BYTES: u64 = 256 * 1024 * 1024;
 const DESKTOP_MAX_BINDLESS_DESCRIPTORS: u32 = 65_536;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 type ActiveTransport = backend_xnu_adreno::transport::iokit::IoKitAdrenoTransport;
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
 
 // Direct C ABI symbols provided by `libpm4_a740.a` and `libcompiler_shim.a` when linked into
 // `NativeAdrenoMetal.bundle` on macOS (`bl _nm_pm4_a740_emit_batch` — zero indirect PAC hazards).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 #[repr(C)]
 struct NmPm4EmitConfig {
     max_dwords_per_ib: u32,
@@ -64,7 +64,7 @@ struct NmPm4EmitConfig {
     chip_id: u32,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 #[repr(C)]
 struct NmPm4SegmentedResult {
     words: *mut u32,
@@ -84,7 +84,7 @@ struct NmPm4SegmentedResult {
     _pad4: u32,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 unsafe extern "C" {
     fn nm_pm4_a740_emit_batch_inprocess(
         batch_bytes: *const u8,
@@ -146,6 +146,16 @@ pub struct NmV2MemoryStats {
     pub retired_count: u64,
     pub active_resources: u32,
     pub inflight_batches: u32,
+}
+
+/// Commit-time `IOSurfaceGetSeed()` snapshot for upstream `UniXNU/Adreno740` Method 19 `P0-B1`
+/// (`NativeAdrenoAbiSubmitManifest` `cpu_tag` `impw` cache-clean skip).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NmV2ImportSeed {
+    pub token_id: u64,
+    pub seed: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -230,6 +240,8 @@ struct DeviceInner {
     pending_ex_roots: BTreeSet<ExRootKey>,
     /// Root BOs from `pending_ex_roots` whose kernel `BO_FREE` subsequently succeeded on retire/retry.
     retired_freed_ex_roots: BTreeSet<ExRootKey>,
+    /// Per-root-BO monotonic in-process CPU write generation for `P0-B1` `cpu_tag` construction.
+    root_cpu_write_gen: BTreeMap<u64, u32>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
     last_error: String,
 }
@@ -257,6 +269,7 @@ impl DeviceInner {
         for tok in retries {
             if self.backend.free_bo(tok).is_ok() {
                 self.tiled_sample_counts.remove(&tok.id);
+                self.root_cpu_write_gen.remove(&tok.id);
                 self.cache.remove(tok);
                 let key = ex_root_key(tok);
                 if self.pending_ex_roots.remove(&key) {
@@ -277,6 +290,7 @@ impl DeviceInner {
                 self.cache.remove(tok);
             } else if self.backend.free_bo(tok).is_ok() {
                 self.tiled_sample_counts.remove(&tok.id);
+                self.root_cpu_write_gen.remove(&tok.id);
                 self.cache.remove(tok);
                 let key = ex_root_key(tok);
                 if self.pending_ex_roots.remove(&key) {
@@ -364,6 +378,40 @@ fn token_from_raw(id: u64, generation: u32, kind: u16, flags: u16) -> NmResource
     }
 }
 
+fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mut NmV2Device {
+    let limits = MemoryLimits {
+        max_resident_bytes: DESKTOP_MAX_RESIDENT_BYTES,
+        max_inflight_batches: DESKTOP_MAX_INFLIGHT_BATCHES,
+        max_reclaimable_pool_bytes: DESKTOP_MAX_RECLAIMABLE_POOL_BYTES,
+        max_bindless_descriptors: DESKTOP_MAX_BINDLESS_DESCRIPTORS,
+    };
+    let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
+    let dev = Box::new(NmV2Device {
+        inner: Mutex::new(DeviceInner {
+            device_id: NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed),
+            backend,
+            registry,
+            lifecycle: BatchLifecycleManager::new(DESKTOP_MAX_INFLIGHT_BATCHES),
+            cache: CacheOwnershipTracker::default(),
+            next_batch_id: 1,
+            next_view_seq: 1,
+            last_submitted_fence: 0,
+            last_completed_fence: 0,
+            start_time: std::time::Instant::now(),
+            telemetry: DeviceTelemetry::default(),
+            view_to_root: BTreeMap::new(),
+            tiled_sample_counts: BTreeMap::new(),
+            submitted_fences: BTreeMap::new(),
+            pending_bo_free_retries: Vec::new(),
+            pending_ex_roots: BTreeSet::new(),
+            retired_freed_ex_roots: BTreeSet::new(),
+            root_cpu_write_gen: BTreeMap::new(),
+            last_error: String::new(),
+        }),
+    });
+    Box::into_raw(dev)
+}
+
 /// Create a NativeAdrenoMetalV2 device bound to XNU `AGXAccelerator` `io_service_t`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_device_create(
@@ -377,14 +425,14 @@ pub extern "C" fn nm_v2_device_create(
         unsafe {
             *out_dev = core::ptr::null_mut();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(test)))]
         let transport = match backend_xnu_adreno::transport::iokit::IoKitAdrenoTransport::open(
             accelerator_port,
         ) {
             Ok(t) => t,
             Err(_) => return NM_V2_ERR_BACKEND,
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(not(target_os = "macos"), test))]
         let transport = {
             let _ = accelerator_port;
             backend_xnu_adreno::transport::MockXnuTransport::default()
@@ -394,37 +442,8 @@ pub extern "C" fn nm_v2_device_create(
             Ok(b) => b,
             Err(_) => return NM_V2_ERR_BACKEND,
         };
-        let limits = MemoryLimits {
-            max_resident_bytes: DESKTOP_MAX_RESIDENT_BYTES,
-            max_inflight_batches: DESKTOP_MAX_INFLIGHT_BATCHES,
-            max_reclaimable_pool_bytes: DESKTOP_MAX_RECLAIMABLE_POOL_BYTES,
-            max_bindless_descriptors: DESKTOP_MAX_BINDLESS_DESCRIPTORS,
-        };
-        let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
-        let dev = Box::new(NmV2Device {
-            inner: Mutex::new(DeviceInner {
-                device_id: NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed),
-                backend,
-                registry,
-                lifecycle: BatchLifecycleManager::new(DESKTOP_MAX_INFLIGHT_BATCHES),
-                cache: CacheOwnershipTracker::default(),
-                next_batch_id: 1,
-                next_view_seq: 1,
-                last_submitted_fence: 0,
-                last_completed_fence: 0,
-                start_time: std::time::Instant::now(),
-                telemetry: DeviceTelemetry::default(),
-                view_to_root: BTreeMap::new(),
-                tiled_sample_counts: BTreeMap::new(),
-                submitted_fences: BTreeMap::new(),
-                pending_bo_free_retries: Vec::new(),
-                pending_ex_roots: BTreeSet::new(),
-                retired_freed_ex_roots: BTreeSet::new(),
-                last_error: String::new(),
-            }),
-        });
         unsafe {
-            *out_dev = Box::into_raw(dev);
+            *out_dev = device_create_with_backend(backend);
         }
         NM_V2_OK
     })
@@ -637,6 +656,60 @@ pub extern "C" fn nm_v2_device_set_priority(
         };
         match g.backend.set_priority(foreground, background) {
             Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_BACKEND,
+        }
+    })
+}
+
+/// Immediately purges cached/retired IB BOs in the backend pool (e.g. on macOS memory pressure).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        g.backend.purge_ib_pool();
+        g.retry_pending_bo_frees();
+        NM_V2_OK
+    })
+}
+
+/// Queries `Adreno740` kernel `NativeAdrenoParamsMemoryPressure`; if set, purges backend IB BO
+/// caches immediately and sets `*out_under_pressure = 1` so ObjC++ can trim its pools too.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_trim_on_pressure(
+    dev: *mut NmV2Device,
+    out_under_pressure: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if !out_under_pressure.is_null() {
+            unsafe {
+                *out_under_pressure = 0;
+            }
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.has_memory_pressure() {
+            Ok(pressure) => {
+                if pressure {
+                    g.retry_pending_bo_frees();
+                    if !out_under_pressure.is_null() {
+                        unsafe {
+                            *out_under_pressure = 1;
+                        }
+                    }
+                }
+                NM_V2_OK
+            }
             Err(_) => NM_V2_ERR_BACKEND,
         }
     })
@@ -1473,6 +1546,7 @@ fn resource_destroy_impl(
         if g.backend.free_bo(tok).is_ok() {
             g.pending_bo_free_retries.remove(pos);
             g.tiled_sample_counts.remove(&token_id);
+            g.root_cpu_write_gen.remove(&token_id);
             g.cache.remove(tok);
             if track_ex_status {
                 g.pending_ex_roots.remove(&key);
@@ -1519,6 +1593,7 @@ fn resource_destroy_impl(
                     g.retired_freed_ex_roots.insert(key);
                 }
                 g.tiled_sample_counts.remove(&token_id);
+                g.root_cpu_write_gen.remove(&token_id);
                 g.cache.remove(tok);
                 (NM_V2_OK, NM_V2_DESTROY_FREED)
             }
@@ -1541,6 +1616,7 @@ fn resource_destroy_impl(
                         g.retired_freed_ex_roots.insert(key);
                     }
                     g.tiled_sample_counts.remove(&token_id);
+                    g.root_cpu_write_gen.remove(&token_id);
                     g.cache.remove(tok);
                     return (NM_V2_OK, NM_V2_DESTROY_FREED);
                 }
@@ -1630,6 +1706,8 @@ pub extern "C" fn nm_v2_resource_mark_cpu_written(
         };
         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
         let root_tok = g.root_bo_token(tok);
+        let entry = g.root_cpu_write_gen.entry(root_tok.id).or_insert(0);
+        *entry = entry.wrapping_add(1);
         g.cache.mark_cpu_written(tok);
         if root_tok != tok {
             g.cache.mark_cpu_written(root_tok);
@@ -4702,6 +4780,40 @@ pub extern "C" fn nm_v2_batch_commit(
     batch: *mut NmV2CommandBatch,
     out_fence_value: *mut u64,
 ) -> i32 {
+    batch_commit_impl(dev, batch, &[], out_fence_value)
+}
+
+/// Commit variant carrying commit-time `IOSurfaceGetSeed()` snapshots for `UniXNU/Adreno740`
+/// Method 19 `SubmitManifest` `P0-B1` `cpu_tag` `impw` cache-clean skipping.
+/// Non-IOSurface imports (or any token absent from `import_seeds`) conservatively receive
+/// `cpu_tag = 0`, forcing full kernel cache maintenance.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_commit_with_seeds(
+    dev: *mut NmV2Device,
+    batch: *mut NmV2CommandBatch,
+    import_seeds: *const NmV2ImportSeed,
+    import_seed_count: u32,
+    out_fence_value: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if import_seed_count > 0 && import_seeds.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let seeds = if import_seed_count == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(import_seeds, import_seed_count as usize) }
+        };
+        batch_commit_impl(dev, batch, seeds, out_fence_value)
+    })
+}
+
+fn batch_commit_impl(
+    dev: *mut NmV2Device,
+    batch: *mut NmV2CommandBatch,
+    import_seeds: &[NmV2ImportSeed],
+    out_fence_value: *mut u64,
+) -> i32 {
     guard_ffi(|| {
         if dev.is_null() || batch.is_null() || out_fence_value.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -4827,18 +4939,48 @@ pub extern "C" fn nm_v2_batch_commit(
             }
         };
 
-        // Collect deduplicated root BO leases (token, is_write) for kernel scoped import maintenance.
-        let mut scoped_imports: Vec<(NmResourceToken, bool)> =
+        // Helper: build non-zero `P0-B1` `cpu_tag` strictly from commit-time `IOSurfaceGetSeed()`
+        // combined with per-root-BO in-process CPU write generation. Any non-IOSurface import
+        // (absent from `import_seeds`) or conflicting duplicate seed conservatively gets `0`.
+        let compute_cpu_tag = |root_id: u64, root_gens: &BTreeMap<u64, u32>| -> u64 {
+            if import_seeds.is_empty() {
+                return 0;
+            }
+            let mut matched_seed: Option<u32> = None;
+            for entry in import_seeds {
+                if entry.token_id == root_id {
+                    match matched_seed {
+                        None => matched_seed = Some(entry.seed),
+                        Some(prev) if prev == entry.seed => {}
+                        Some(_) => return 0,
+                    }
+                }
+            }
+            let Some(seed) = matched_seed else {
+                return 0;
+            };
+            let cpu_gen = root_gens.get(&root_id).copied().unwrap_or(0);
+            (1u64 << 63) | (u64::from(cpu_gen & 0x7fff_ffff) << 32) | u64::from(seed)
+        };
+
+        // Collect deduplicated root BO leases (`ScopedImportAccess`) for kernel Method 19
+        // `SubmitManifest` (`OPT-A1` + `P0-B1`) / A750 scoped-import maintenance.
+        let mut scoped_imports: Vec<ScopedImportAccess> =
             Vec::with_capacity(frozen.leases.len().min(64));
         if frozen.leases.len() <= 16 {
             for (tok, access) in frozen.leases.iter() {
                 let root_tok = g.root_bo_token(tok);
                 let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
-                if let Some(existing) = scoped_imports.iter_mut().find(|(t, _)| t.id == root_tok.id)
+                if let Some(existing) = scoped_imports.iter_mut().find(|e| e.token.id == root_tok.id)
                 {
-                    existing.1 |= is_write;
+                    existing.is_write |= is_write;
                 } else {
-                    scoped_imports.push((root_tok, is_write));
+                    let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
+                    scoped_imports.push(ScopedImportAccess {
+                        token: root_tok,
+                        is_write,
+                        cpu_tag,
+                    });
                 }
             }
         } else {
@@ -4848,16 +4990,21 @@ pub extern "C" fn nm_v2_batch_commit(
                 let root_tok = g.root_bo_token(tok);
                 let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
                 if let Some(&idx) = idx_by_id.get(&root_tok.id) {
-                    scoped_imports[idx].1 |= is_write;
+                    scoped_imports[idx].is_write |= is_write;
                 } else {
                     idx_by_id.insert(root_tok.id, scoped_imports.len());
-                    scoped_imports.push((root_tok, is_write));
+                    let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
+                    scoped_imports.push(ScopedImportAccess {
+                        token: root_tok,
+                        is_write,
+                        cpu_tag,
+                    });
                 }
             }
         }
 
-        // Emit A740/A750 PM4 IB segments via C++ `pm4-a740` on macOS (or NOP IB in Linux host CI mock).
-        #[cfg(target_os = "macos")]
+        // Emit A740/A750 PM4 IB segments via C++ `pm4-a740` on macOS (or NOP IB in host CI tests).
+        #[cfg(all(target_os = "macos", not(test)))]
         let fence = {
             let cfg = NmPm4EmitConfig {
                 max_dwords_per_ib: DESKTOP_MAX_DWORDS_PER_IB,
@@ -4907,7 +5054,8 @@ pub extern "C" fn nm_v2_batch_commit(
             let submit_res = if seg_res.segment_count == 0 {
                 // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
                 let nop = [0x7010_0001u32, 0u32];
-                g.backend.submit_ibs_scoped(&[&nop], &scoped_imports, None, 5_000_000_000)
+                g.backend
+                    .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
             } else {
                 // P1-2: Validate C++ emitter pointers and every segment [start..end] range before
                 // constructing Rust slices so malformed/corrupt FFI output can never UB or panic.
@@ -4940,9 +5088,11 @@ pub extern "C" fn nm_v2_batch_commit(
                 };
                 if slices.is_empty() {
                     let nop = [0x7010_0001u32, 0u32];
-                    g.backend.submit_ibs_scoped(&[&nop], &scoped_imports, None, 5_000_000_000)
+                    g.backend
+                        .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
                 } else {
-                    g.backend.submit_ibs_scoped(&slices, &scoped_imports, None, 5_000_000_000)
+                    g.backend
+                        .submit_ibs_with_manifest(&slices, &scoped_imports, None, 5_000_000_000)
                 }
             };
             unsafe {
@@ -4957,10 +5107,13 @@ pub extern "C" fn nm_v2_batch_commit(
             }
         };
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(not(target_os = "macos"), test))]
         let fence = {
             let nop = [0x7010_0001u32, 0u32];
-            match g.backend.submit_ibs(&[&nop], None, 5_000_000_000) {
+            match g
+                .backend
+                .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
+            {
                 Ok(f) => f,
                 Err(e) => {
                     g.last_error = format!("submit_ibs failed: {:?}", e);
@@ -5028,14 +5181,32 @@ pub extern "C" fn nm_v2_wait_fence(
         }
         let d = unsafe { &*dev };
 
-        // On macOS Tunnel mode, sleep inside kernel WAIT_FENCE WITHOUT holding `d.inner`
-        // so background completion threads never starve main-thread alloc/commit calls (#179.4).
-        #[cfg(target_os = "macos")]
+        // On macOS Tunnel mode, check R2-1 0-trap RO shared status page first; if still pending,
+        // sleep inside kernel WAIT_FENCE WITHOUT holding `d.inner` so background completion
+        // threads never starve main-thread alloc/commit calls (#179.4).
+        #[cfg(all(target_os = "macos", not(test)))]
         {
             let wait_info = {
-                let Ok(g) = d.inner.lock() else {
+                let Ok(mut g) = d.inner.lock() else {
                     return NM_V2_ERR_FAULT;
                 };
+                if let Some(done) = g.backend.try_fast_wait_fence(fence_value, timeout_ns == 0) {
+                    if done {
+                        let fence = NmFenceToken::new(
+                            BackendKind::XnuAdreno as u32,
+                            g.backend.queue_id() as u32,
+                            g.backend.address_space_generation(),
+                            fence_value,
+                        );
+                        g.retire_completed_fences_up_to(fence_value, fence);
+                        g.last_completed_fence = g.last_completed_fence.max(fence.value);
+                        g.telemetry.completed_count =
+                            g.telemetry.completed_count.saturating_add(1);
+                        g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
+                        return NM_V2_OK;
+                    }
+                    return NM_V2_ERR_TIMEOUT;
+                }
                 (
                     g.backend.transport().wait_fence_handle(),
                     g.backend.queue_id() as u32,
@@ -5103,12 +5274,20 @@ pub extern "C" fn nm_v2_wait_fence(
                 let remaining = deadline.saturating_sub(start.elapsed());
                 let slice_ns = (remaining.as_nanos().min(2_000_000)) as u64;
                 match g.backend.wait(fence, slice_ns) {
-                    Ok(_) => {
+                    Ok(true) => {
                         g.retire_completed_fences_up_to(fence_value, fence);
                         g.last_completed_fence = g.last_completed_fence.max(fence.value);
                         g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
                         g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
                         return NM_V2_OK;
+                    }
+                    Ok(false) => {
+                        let rem = deadline.saturating_sub(start.elapsed());
+                        if rem.is_zero() {
+                            return NM_V2_ERR_TIMEOUT;
+                        }
+                        drop(g);
+                        std::thread::sleep(rem.min(std::time::Duration::from_micros(500)));
                     }
                     Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
                         if status == K_IORETURN_TIMEOUT =>
@@ -5139,7 +5318,7 @@ pub extern "C" fn nm_v2_wait_fence(
             }
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(not(target_os = "macos"), test))]
         {
             let Ok(mut g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
@@ -5151,7 +5330,8 @@ pub extern "C" fn nm_v2_wait_fence(
                 fence_value,
             );
             match g.backend.wait(fence, timeout_ns) {
-                Ok(_) => {}
+                Ok(true) => {}
+                Ok(false) => return NM_V2_ERR_TIMEOUT,
                 Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
                     if status == K_IORETURN_TIMEOUT =>
                 {
@@ -9176,6 +9356,267 @@ mod tests {
                 NM_V2_OK
             );
         }
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_method19_import_seeds_and_r21_status_page_and_pressure_trim() {
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.params_flags |= backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST
+            | backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST_SEED
+            | backend_xnu_adreno::abi::params_flags::STATUS_PAGE;
+        mock.auto_retire_status_page = false;
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        assert!(backend.manifest_submit_active());
+        assert!(backend.status_page_active());
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+
+        // Create two 4 KiB-aligned host backing buffers: one simulated IOSurface (seeded) and
+        // one non-IOSurface bytesNoCopy buffer (unseeded -> cpu_tag must stay 0).
+        let mut backing_a = vec![0u8; 8192];
+        let mut backing_b = vec![0u8; 8192];
+        let addr_a = ((backing_a.as_mut_ptr() as usize + 4095) & !4095) as u64;
+        let addr_b = ((backing_b.as_mut_ptr() as usize + 4095) & !4095) as u64;
+
+        let mut imp_a = NmV2ResourceInfo::default();
+        let mut imp_b = NmV2ResourceInfo::default();
+        let mut eff_a = 0u32;
+        let mut eff_b = 0u32;
+        assert_eq!(
+            nm_v2_resource_alloc_ex(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                ImageLayout::Linear as u16,
+                0,
+                0,
+                0,
+                addr_a,
+                ACCESS_READ | ACCESS_WRITE,
+                &mut eff_a,
+                &mut imp_a,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc_ex(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                ImageLayout::Linear as u16,
+                0,
+                0,
+                0,
+                addr_b,
+                ACCESS_READ | ACCESS_WRITE,
+                &mut eff_b,
+                &mut imp_b,
+            ),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert!(!batch.is_null());
+
+        // Null pointer with non-zero count must be rejected cleanly.
+        let mut fence0 = 0u64;
+        assert_eq!(
+            nm_v2_batch_commit_with_seeds(dev, batch, core::ptr::null(), 1, &mut fence0),
+            NM_V2_ERR_INVALID_ARG
+        );
+
+        // Disable auto-retire on status page to verify 0-trap non-blocking timeout + fast complete.
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().auto_retire_status_page = false;
+        }
+
+        // Batch 1: copy imp_a -> imp_b; only imp_a carries an IOSurface seed (seed = 42).
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                batch,
+                imp_a.token_id,
+                imp_a.token_generation,
+                imp_a.token_kind,
+                imp_a.token_flags,
+                0,
+                imp_b.token_id,
+                imp_b.token_generation,
+                imp_b.token_kind,
+                imp_b.token_flags,
+                0,
+                256,
+            ),
+            NM_V2_OK
+        );
+        let seeds1 = [NmV2ImportSeed {
+            token_id: imp_a.token_id,
+            seed: 42,
+            reserved: 0,
+        }];
+        let mut fence1 = 0u64;
+        assert_eq!(
+            nm_v2_batch_commit_with_seeds(dev, batch, seeds1.as_ptr(), 1, &mut fence1),
+            NM_V2_OK
+        );
+        assert_eq!(fence1, 1);
+
+        // Inspect Method 19 manifest accesses & verify 0-trap non-blocking WAIT_FENCE timeout!
+        let expected_tag_1 = (1u64 << 63) | 42u64;
+        let wait_calls_before;
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            let t = g.backend.transport();
+            assert_eq!(t.manifest_submit_calls, 1);
+            assert_ne!(
+                t.last_manifest_flags & backend_xnu_adreno::abi::manifest_flags::HAS_CPU_TAGS,
+                0
+            );
+            assert_eq!(t.last_manifest_accesses.len(), 2);
+            let mut tags: Vec<u64> = t.last_manifest_accesses.iter().map(|a| a.3).collect();
+            tags.sort_unstable();
+            assert_eq!(tags, vec![0, expected_tag_1]);
+            wait_calls_before = t.wait_fence_calls;
+        }
+
+        // Fence 1 is not retired yet -> non-blocking wait must return NM_V2_ERR_TIMEOUT in 0 traps!
+        assert_eq!(nm_v2_wait_fence(dev, fence1, 0), NM_V2_ERR_TIMEOUT);
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            assert_eq!(g.backend.transport().wait_fence_calls, wait_calls_before);
+            // Publish global_retired = 1 on shared status page -> 0-trap fast wait succeeds!
+            g.backend.transport_mut().publish_mock_status_page(
+                backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
+                1,
+                1,
+                [1, 0],
+                0,
+                0,
+            );
+        }
+        assert_eq!(nm_v2_wait_fence(dev, fence1, 0), NM_V2_OK);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.backend.transport().wait_fence_calls, wait_calls_before);
+            assert!(g.backend.pooled_ib_count() >= 1);
+        }
+
+        // In-process CPU write on imp_a must bump root_cpu_write_gen so cpu_tag changes even if
+        // IOSurfaceGetSeed() stays 42!
+        assert_eq!(
+            nm_v2_resource_mark_cpu_written(
+                dev,
+                imp_a.token_id,
+                imp_a.token_generation,
+                imp_a.token_kind,
+                imp_a.token_flags,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                batch,
+                imp_a.token_id,
+                imp_a.token_generation,
+                imp_a.token_kind,
+                imp_a.token_flags,
+                0,
+                imp_b.token_id,
+                imp_b.token_generation,
+                imp_b.token_kind,
+                imp_b.token_flags,
+                0,
+                256,
+            ),
+            NM_V2_OK
+        );
+        let mut fence2 = 0u64;
+        assert_eq!(
+            nm_v2_batch_commit_with_seeds(dev, batch, seeds1.as_ptr(), 1, &mut fence2),
+            NM_V2_OK
+        );
+        assert_eq!(fence2, 2);
+        let expected_tag_2 = (1u64 << 63) | (1u64 << 32) | 42u64;
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            let mut tags: Vec<u64> = g
+                .backend
+                .transport()
+                .last_manifest_accesses
+                .iter()
+                .map(|a| a.3)
+                .collect();
+            tags.sort_unstable();
+            assert_eq!(tags, vec![0, expected_tag_2]);
+            g.backend.transport_mut().publish_mock_status_page(
+                backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
+                2,
+                2,
+                [2, 0],
+                0,
+                0,
+            );
+        }
+        assert_eq!(nm_v2_wait_fence(dev, fence2, 0), NM_V2_OK);
+
+        // Verify memory-pressure trim purges pooled IB BOs when MEMORY_PRESSURE flag is set.
+        let mut under_pressure = 99u32;
+        assert_eq!(
+            nm_v2_device_trim_on_pressure(dev, &mut under_pressure),
+            NM_V2_OK
+        );
+        assert_eq!(under_pressure, 0);
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            assert!(g.backend.pooled_ib_count() >= 1);
+            g.backend.transport_mut().params_flags |=
+                backend_xnu_adreno::abi::params_flags::MEMORY_PRESSURE;
+        }
+        assert_eq!(
+            nm_v2_device_trim_on_pressure(dev, &mut under_pressure),
+            NM_V2_OK
+        );
+        assert_eq!(under_pressure, 1);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.backend.pooled_ib_count(), 0);
+        }
+        assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
+
+        nm_v2_batch_destroy(batch);
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                imp_a.token_id,
+                imp_a.token_generation,
+                imp_a.token_kind,
+                imp_a.token_flags,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                imp_b.token_id,
+                imp_b.token_generation,
+                imp_b.token_kind,
+                imp_b.token_flags,
+            ),
+            NM_V2_OK
+        );
         nm_v2_device_destroy(dev);
     }
 

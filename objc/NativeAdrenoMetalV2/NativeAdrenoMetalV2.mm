@@ -871,6 +871,7 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
     BOOL _chargedToIdleBudget;
     BOOL _destroyInFlight;
     BOOL _isNoCopyReservation;
+    std::atomic<bool> _cpuMappedDirectly; // True if ever wrapped in MTLBuffer/bytesNoCopy -> disable P0-B1 cpu_tag skip
 }
 @end
 
@@ -1228,6 +1229,7 @@ struct NMV2CmdPhysAccess {
     std::atomic<uint64_t> _diagShadowUploadCount;
     std::atomic<uint64_t> _diagShadowWritebackCount;
     std::atomic<uint64_t> _diagInlineSubmitCount;
+    std::atomic<uint64_t> _pressureCheckCounter;
     std::atomic<uint64_t> _diagQueuedSubmitCount;
 #if NM_V2_HAS_AIR_COMPILER
     NmAirCompiler *_airCompiler;
@@ -1422,6 +1424,9 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
                 if (strongSelf) {
                     [strongSelf _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO];
                     [strongSelf _purgeTransientBoPool];
+                    if (strongSelf->_dev) {
+                        nm_v2_device_purge_pools(strongSelf->_dev);
+                    }
                 }
             });
             dispatch_resume(_ioSurfaceMemPressureSource);
@@ -1769,6 +1774,9 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
             if (!r) continue;
             const uint64_t rEnd = r->_pageAlignedBase + r->_totalPinBytes;
             if (!(r->_pageAlignedBase < reqEnd && base < rEnd)) continue;
+            if (r->_state == NMV2IoSurfaceRootStateActive && !r->_isNoCopyReservation) {
+                r->_cpuMappedDirectly.store(true, std::memory_order_release);
+            }
             if (r->_state == NMV2IoSurfaceRootStateIdle) {
                 [_idleIoSurfaceLru removeObjectIdenticalTo:r];
                 r->_state = NMV2IoSurfaceRootStateDestroying;
@@ -3377,12 +3385,76 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
     }
 }
 
+- (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+                            outFence:(uint64_t *)outFence {
+    if (!_dev || !batch) return NM_V2_ERR_BACKEND;
+    static dispatch_once_t cpuTagOnce;
+    static BOOL cpuTagDisabled = NO;
+    dispatch_once(&cpuTagOnce, ^{
+        const char *env = getenv("NM_V2_DISABLE_CPU_TAG");
+        cpuTagDisabled = (env && env[0] == '1');
+    });
+    if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+        return nm_v2_batch_commit(_dev, batch, outFence);
+    }
+    NmV2ImportSeed stackSeeds[64];
+    uint32_t stackCount = 0u;
+    std::vector<NmV2ImportSeed> heapSeeds;
+    [_ioSurfaceRootCond lock];
+    for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
+        if (!r || r->_isNoCopyReservation || !r->_iosurface || r->_res.token_id == 0ULL) continue;
+        if (r->_state != NMV2IoSurfaceRootStateActive && r->_state != NMV2IoSurfaceRootStateIdle) {
+            continue;
+        }
+        if (r->_cpuMappedDirectly.load(std::memory_order_acquire)) {
+            continue;
+        }
+        NmV2ImportSeed entry{};
+        entry.token_id = r->_res.token_id;
+        entry.seed = IOSurfaceGetSeed(r->_iosurface);
+        entry.reserved = 0u;
+        if (heapSeeds.empty() && stackCount < 64u) {
+            stackSeeds[stackCount++] = entry;
+        } else {
+            if (heapSeeds.empty()) {
+                heapSeeds.reserve((size_t)stackCount + 16u);
+                heapSeeds.insert(heapSeeds.end(), stackSeeds, stackSeeds + stackCount);
+            }
+            heapSeeds.push_back(entry);
+        }
+    }
+    [_ioSurfaceRootCond unlock];
+    const NmV2ImportSeed *ptr = !heapSeeds.empty() ? heapSeeds.data() : (stackCount > 0u ? stackSeeds : nullptr);
+    const uint32_t count = !heapSeeds.empty() ? (uint32_t)heapSeeds.size() : stackCount;
+    return nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
+}
+
+- (void)_maybeTrimOnKernelPressure {
+    if (!_dev) return;
+    if ((_pressureCheckCounter.fetch_add(1ULL, std::memory_order_relaxed) & 127ULL) != 127ULL) {
+        return;
+    }
+    uint32_t underPressure = 0u;
+    if (nm_v2_device_trim_on_pressure(_dev, &underPressure) == NM_V2_OK && underPressure != 0u) {
+        [self _purgeTransientBoPool];
+        if (_ioSurfaceMaintQueue) {
+            __weak NMV2DeviceState *weakSelf = self;
+            dispatch_async(_ioSurfaceMaintQueue, ^{
+                NMV2DeviceState *strongSelf = weakSelf;
+                if (strongSelf) {
+                    [strongSelf _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO];
+                }
+            });
+        }
+    }
+}
+
 // #510 P1 #8 / F5 / P5-2 / P5-5 (strict lock order: `_directCommitLock` -> `_shadowCond`):
 // Atomically verifies `_shadowClosing` + `_faultedDirectRanges` (BOTH read & write ranges),
 // waits for conflicting `_activeCpuPrepHolds` (write vs any CPU hold; read vs CPU write hold!)
 // strictly WITHOUT holding `_directCommitLock`, marks `gpuSubmitted = YES`, and executes
-// `nm_v2_batch_commit` while holding `_directCommitLock` so no concurrent `!fenceRetired` timeout
-// can quarantine an overlapping range in the window before kernel submit!
+// `nm_v2_batch_commit_with_seeds` while holding `_directCommitLock` so no concurrent `!fenceRetired`
+// timeout can quarantine an overlapping range in the window before kernel submit!
 - (int32_t)_commitBatchWithDirectLease:(uint64_t)leaseId
                                  batch:(NmV2CommandBatch *)batch
                               outFence:(uint64_t *)outFence
@@ -3391,7 +3463,9 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
     if (outFaulted) *outFaulted = NO;
     if (!_dev || !batch) return NM_V2_ERR_BACKEND;
     if (leaseId == 0ULL || !_shadowCond || !_directCommitLock) {
-        return nm_v2_batch_commit(_dev, batch, outFence);
+        const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
+        [self _maybeTrimOnKernelPressure];
+        return crc;
     }
     for (;;) {
         [_directCommitLock lock];
@@ -3482,8 +3556,9 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
             mine->gpuSubmitted = YES;
         }
         [_shadowCond unlock];
-        const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
+        const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
         [_directCommitLock unlock];
+        [self _maybeTrimOnKernelPressure];
         return crc;
     }
 }
@@ -17850,6 +17925,7 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     if (!root) {
         return nil;
     }
+    root->_cpuMappedDirectly.store(true, std::memory_order_release);
     NmV2ResourceInfo activeInfo{};
     if (nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
                                    root->_res.token_kind, root->_res.token_flags,

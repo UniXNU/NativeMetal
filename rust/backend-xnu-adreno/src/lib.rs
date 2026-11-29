@@ -10,6 +10,7 @@
 pub mod abi;
 pub mod transport;
 
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 use std::collections::{BTreeMap, VecDeque};
 
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
@@ -20,18 +21,37 @@ use native_metal_schema::{
 };
 
 use crate::abi::{
-    as_bytes, as_bytes_mut, map_perm, method, params_flags, NativeAdrenoAbiBoAlloc,
-    NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap, NativeAdrenoAbiBoCpuMapReply,
-    NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree, NativeAdrenoAbiBoImport,
-    NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply, NativeAdrenoAbiDeviceInfo,
-    NativeAdrenoAbiParams, NativeAdrenoAbiPriority, NativeAdrenoAbiQueue,
-    NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit,
-    NativeAdrenoAbiSubmitBuffer, NativeAdrenoAbiSubmitReply, NativeAdrenoAbiSubmitScoped,
-    NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence, NgpMode, NATIVE_ADRENO_ABI_MAX_BUFFERS,
-    NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS, NATIVE_ADRENO_ABI_VERSION, NATIVE_ADRENO_HANDOFF_BASE,
-    NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS, NGP_METHOD_MODE,
+    access_flags, as_bytes, as_bytes_mut, manifest_flags, map_perm, method, params_flags,
+    status_page, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
+    NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
+    NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
+    NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiPriority,
+    NativeAdrenoAbiQueue, NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit,
+    NativeAdrenoAbiSubmitAccess, NativeAdrenoAbiSubmitAccessLegacy, NativeAdrenoAbiSubmitBuffer,
+    NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitReply, NativeAdrenoAbiSubmitScoped,
+    NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence, NativeAdrenoSharedStatus, NgpMode,
+    NATIVE_ADRENO_ABI_MAX_BUFFERS, NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES,
+    NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES, NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS,
+    NATIVE_ADRENO_ABI_VERSION, NATIVE_ADRENO_HANDOFF_BASE, NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS,
+    NGP_METHOD_MODE,
 };
 use crate::transport::XnuAdrenoTransport;
+
+/// Host-imported BO access metadata for kernel Method 19 `SubmitManifest` (`OPT-A1` + `P0-B1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopedImportAccess {
+    pub token: NmResourceToken,
+    pub is_write: bool,
+    /// `0` = untracked (kernel always cleans); nonzero = `bit63 | ((cpu_gen & 0x7fff_ffff) << 32) | seed`.
+    pub cpu_tag: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SharedStatusPagePtr(*const NativeAdrenoSharedStatus);
+
+// SAFETY: Points to a read-only kernel-mapped shared status page (or stable heap mock in tests),
+// accessed exclusively via atomic seqlock loads until unmapped in Drop.
+unsafe impl Send for SharedStatusPagePtr {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XnuAdrenoError {
@@ -275,10 +295,64 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     pub ib_pool_misses: u64,
     pub cpu_clean_count: u64,
     pub cpu_invalidate_count: u64,
+    pub status_page_poll_hits: u64,
+    pub status_page_wait_hits: u64,
+    pub manifest_submit_count: u64,
+    manifest_submit_supported: bool,
+    manifest_seq: u64,
     scoped_submit_supported: bool,
+    status_page: Option<SharedStatusPagePtr>,
+    cached_fault_epoch: u32,
+    cached_suspends: u32,
+    status_epoch_valid: bool,
 }
 
 impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+    fn read_shared_status_raw(ptr: *const NativeAdrenoSharedStatus) -> Option<NativeAdrenoSharedStatus> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` points to a 64-byte-aligned read-only NativeAdrenoSharedStatus page.
+        unsafe {
+            let seq_atom = &*(&(*ptr).seq as *const u32 as *const AtomicU32);
+            let flags_atom = &*(&(*ptr).flags as *const u32 as *const AtomicU32);
+            let sub_atom = &*(&(*ptr).submitted as *const u32 as *const AtomicU32);
+            let gret_atom = &*(&(*ptr).global_retired as *const u32 as *const AtomicU32);
+            let r0_atom = &*(&(*ptr).ring_retired[0] as *const u32 as *const AtomicU32);
+            let r1_atom = &*(&(*ptr).ring_retired[1] as *const u32 as *const AtomicU32);
+            let fe_atom = &*(&(*ptr).fault_epoch as *const u32 as *const AtomicU32);
+            let susp_atom = &*(&(*ptr).suspends as *const u32 as *const AtomicU32);
+            let rec_atom = &*(&(*ptr).recovery_epoch as *const u32 as *const AtomicU32);
+            for _ in 0..4 {
+                let s1 = seq_atom.load(Ordering::Acquire);
+                if (s1 & 1u32) != 0 {
+                    continue;
+                }
+                let snap = NativeAdrenoSharedStatus {
+                    magic: status_page::MAGIC,
+                    version: status_page::VERSION,
+                    seq: s1,
+                    flags: flags_atom.load(Ordering::Relaxed),
+                    submitted: sub_atom.load(Ordering::Relaxed),
+                    global_retired: gret_atom.load(Ordering::Relaxed),
+                    ring_retired: [
+                        r0_atom.load(Ordering::Relaxed),
+                        r1_atom.load(Ordering::Relaxed),
+                    ],
+                    fault_epoch: fe_atom.load(Ordering::Relaxed),
+                    suspends: susp_atom.load(Ordering::Relaxed),
+                    recovery_epoch: rec_atom.load(Ordering::Relaxed),
+                    reserved: [0; 5],
+                };
+                fence(Ordering::Acquire);
+                if seq_atom.load(Ordering::Relaxed) == s1 {
+                    return Some(snap);
+                }
+            }
+        }
+        None
+    }
+
     pub fn new(mut transport: T, address_space_generation: u64) -> Result<Self, XnuAdrenoError> {
         // C2-P0.1: Reject single-page 0xC0DE mailbox at open time — NativeAdrenoAbiSubmit is
         // 3104 B > 0x700 (1792 B) mailbox limit, so every mailbox submit would fail.
@@ -305,12 +379,32 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut q_rep = NativeAdrenoAbiQueueReply::default();
         transport.call_tunnel(method::CREATE_QUEUE, as_bytes(&q_req), as_bytes_mut(&mut q_rep))?;
 
+        // M4.9 R2-1: Map RO shared status page and read initial snapshot strictly BEFORE initial
+        // GET_STATUS so `cached_fault_epoch <= observed kernel epoch` (never misses a fault!).
+        let status_page = if (params.flags & params_flags::STATUS_PAGE) != 0 {
+            transport.map_status_page().map(SharedStatusPagePtr)
+        } else {
+            None
+        };
+        let init_snap = status_page.and_then(|p| Self::read_shared_status_raw(p.0));
+
         let mut st = NativeAdrenoAbiStatus::default();
         if let Err(e) = transport.call_tunnel(method::GET_STATUS, &[], as_bytes_mut(&mut st)) {
+            if let Some(sp) = status_page {
+                transport.unmap_status_page(sp.0);
+            }
             let close_q = NativeAdrenoAbiQueue { queue: q_rep.queue };
             let _ = transport.call_tunnel(method::CLOSE_QUEUE, as_bytes(&close_q), &mut []);
             return Err(e);
         }
+
+        let (cached_fault_epoch, cached_suspends, status_epoch_valid) = match init_snap {
+            Some(s) if (s.flags & status_page::FLAG_POISONED) == 0 => {
+                (s.fault_epoch, s.suspends, true)
+            }
+            _ => (0, 0, false),
+        };
+        let manifest_submit_supported = (params.flags & params_flags::SUBMIT_MANIFEST) != 0;
 
         Ok(Self {
             transport,
@@ -333,8 +427,66 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             ib_pool_misses: 0,
             cpu_clean_count: 0,
             cpu_invalidate_count: 0,
+            status_page_poll_hits: 0,
+            status_page_wait_hits: 0,
+            manifest_submit_count: 0,
+            manifest_submit_supported,
+            manifest_seq: 0,
             scoped_submit_supported: true,
+            status_page,
+            cached_fault_epoch,
+            cached_suspends,
+            status_epoch_valid,
         })
+    }
+
+    pub fn status_page_active(&self) -> bool {
+        self.status_page.is_some() && self.status_epoch_valid
+    }
+
+    pub fn manifest_submit_active(&self) -> bool {
+        self.manifest_submit_supported && (self.params.flags & params_flags::SUBMIT_MANIFEST) != 0
+    }
+
+    /// 0-trap userspace fence-completion fast path via the RO shared status page (`M4.9 R2-1`).
+    /// Returns:
+    /// - `Some(true)`: fence is guaranteed software-retired (kernel `release(*job)` + imported
+    ///   surface cache acquire already completed, and zero new faults/suspends occurred).
+    /// - `Some(false)`: `non_blocking` poll confirmed fence is still in-flight while IRQ retire is active.
+    /// - `None`: caller must fall through to kernel `WAIT_FENCE`.
+    pub fn try_fast_wait_fence(&mut self, fence_value: u64, non_blocking: bool) -> Option<bool> {
+        if fence_value == 0 || fence_value > u32::MAX as u64 || !self.status_epoch_valid {
+            return None;
+        }
+        let sp = self.status_page?;
+        let s = Self::read_shared_status_raw(sp.0)?;
+        if (s.flags & status_page::FLAG_POISONED) != 0
+            || s.fault_epoch != self.cached_fault_epoch
+            || s.suspends != self.cached_suspends
+        {
+            return None;
+        }
+        let fence32 = fence_value as u32;
+        if (s.submitted.wrapping_sub(fence32) as i32) < 0 {
+            return None;
+        }
+        if (s.global_retired.wrapping_sub(fence32) as i32) >= 0 {
+            self.status_page_wait_hits += 1;
+            return Some(true);
+        }
+        if non_blocking && (s.flags & status_page::FLAG_IRQ_RETIRE) != 0 {
+            let mut max_ring_ret = s.ring_retired[0];
+            if (s.flags & status_page::FLAG_PREEMPTION) != 0
+                && (s.ring_retired[1].wrapping_sub(max_ring_ret) as i32) > 0
+            {
+                max_ring_ret = s.ring_retired[1];
+            }
+            if (max_ring_ret.wrapping_sub(fence32) as i32) < 0 {
+                self.status_page_wait_hits += 1;
+                return Some(false);
+            }
+        }
+        None
     }
 
     pub const fn params(&self) -> NativeAdrenoAbiParams {
@@ -604,9 +756,33 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn poll_status(&mut self) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
+        // M4.9 R2-1: Capture RO status-page snapshot BEFORE any GET_STATUS call.
+        // If fault_epoch and suspends are unchanged and page is not poisoned, return in 0 traps.
+        let snap_before = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0));
+        if self.status_epoch_valid {
+            if let Some(s) = snap_before {
+                if (s.flags & status_page::FLAG_POISONED) == 0
+                    && s.fault_epoch == self.cached_fault_epoch
+                    && s.suspends == self.cached_suspends
+                {
+                    self.status_page_poll_hits += 1;
+                    return Ok(NativeAdrenoAbiStatus {
+                        faults: self.last_faults,
+                        suspends: self.last_suspends,
+                    });
+                }
+            }
+        }
         let mut st = NativeAdrenoAbiStatus::default();
         self.transport
             .call_tunnel(method::GET_STATUS, &[], as_bytes_mut(&mut st))?;
+        if let Some(s) = snap_before {
+            if (s.flags & status_page::FLAG_POISONED) == 0 {
+                self.cached_fault_epoch = s.fault_epoch;
+                self.cached_suspends = s.suspends;
+                self.status_epoch_valid = true;
+            }
+        }
         if st.faults != self.last_faults {
             let before = self.last_faults;
             self.last_faults = st.faults;
@@ -795,14 +971,33 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.submit_ibs_internal(ibs, None, wait_fence, wait_timeout_ns)
     }
 
-    /// Scoped-import variant of `submit_ibs` using the 3872-byte `NativeAdrenoAbiSubmitScoped`
-    /// (`NativeAdrenoSubmitScopedImports`) so the kernel only performs cache maintenance on the
-    /// host-imported BOs actually referenced by this batch (with automatic fallback to legacy
-    /// 3104-byte full-VM submit if unsupported or > 160 total entries).
+    /// Scoped-import variant of `submit_ibs` supporting upstream `UniXNU/Adreno740` Method 19
+    /// (`NativeAdrenoAbiSubmitManifest`, 4080 B) with automatic fallback to the A750 fork's
+    /// 3872-byte `NativeAdrenoAbiSubmitScoped` and legacy 3104-byte `NativeAdrenoAbiSubmit`.
     pub fn submit_ibs_scoped(
         &mut self,
         ibs: &[&[u32]],
         scoped_imports: &[(NmResourceToken, bool)],
+        wait_fence: Option<NmFenceToken>,
+        wait_timeout_ns: u64,
+    ) -> Result<NmFenceToken, XnuAdrenoError> {
+        let accesses: Vec<ScopedImportAccess> = scoped_imports
+            .iter()
+            .map(|&(token, is_write)| ScopedImportAccess {
+                token,
+                is_write,
+                cpu_tag: 0,
+            })
+            .collect();
+        self.submit_ibs_internal(ibs, Some(&accesses), wait_fence, wait_timeout_ns)
+    }
+
+    /// Upstream `UniXNU/Adreno740` Method 19 `SubmitManifest` (`OPT-A1` + `P0-B1` `cpu_tag` skip)
+    /// submission with automatic fallback to `NativeAdrenoAbiSubmitScoped` and legacy `Submit`.
+    pub fn submit_ibs_with_manifest(
+        &mut self,
+        ibs: &[&[u32]],
+        scoped_imports: &[ScopedImportAccess],
         wait_fence: Option<NmFenceToken>,
         wait_timeout_ns: u64,
     ) -> Result<NmFenceToken, XnuAdrenoError> {
@@ -812,7 +1007,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     fn submit_ibs_internal(
         &mut self,
         ibs: &[&[u32]],
-        scoped_imports: Option<&[(NmResourceToken, bool)]>,
+        scoped_imports: Option<&[ScopedImportAccess]>,
         wait_fence: Option<NmFenceToken>,
         wait_timeout_ns: u64,
     ) -> Result<NmFenceToken, XnuAdrenoError> {
@@ -826,38 +1021,69 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.validate_wait_fence(wf)?;
         }
 
-        // Resolve deduplicated host-imported BO handles for scoped maintenance when requested.
-        let mut scoped_entries: Option<Vec<(u64, u64)>> = None;
-        if self.scoped_submit_supported {
-            if let Some(leases) = scoped_imports {
-                let mut entries: Vec<(u64, u64)> = Vec::new();
-                let mut all_valid = true;
-                for &(tok, is_write) in leases {
-                    if let Some(bo) = self.bos.get(&tok.id) {
-                        if bo.token != tok || bo.as_generation != self.address_space_generation {
-                            all_valid = false;
+        // Resolve deduplicated host-imported BO handles (+ page count & cpu_tag) once.
+        // Entry tuple: (kernel_handle, page_count, is_write, cpu_tag).
+        let use_manifest = self.manifest_submit_active() && scoped_imports.is_some();
+        let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
+        let mut imports_all_valid = true;
+        if let Some(leases) = scoped_imports {
+            if use_manifest || self.scoped_submit_supported {
+                for entry in leases {
+                    if let Some(bo) = self.bos.get(&entry.token.id) {
+                        if bo.token != entry.token
+                            || bo.as_generation != self.address_space_generation
+                        {
+                            imports_all_valid = false;
                             break;
                         }
                         if bo.is_imported {
-                            let access = if is_write { 3u64 } else { 1u64 };
-                            if let Some(existing) = entries.iter_mut().find(|(h, _)| *h == bo.handle) {
-                                if access == 3u64 {
-                                    existing.1 = 3u64;
+                            let pages_u64 = (bo.size_bytes.saturating_add(4095)) >> 12;
+                            if pages_u64 == 0
+                                || pages_u64 > u64::from(access_flags::PAGE_COUNT_MASK)
+                            {
+                                imports_all_valid = false;
+                                break;
+                            }
+                            let pages = pages_u64 as u32;
+                            if let Some(existing) =
+                                resolved_imports.iter_mut().find(|e| e.0 == bo.handle)
+                            {
+                                existing.2 |= entry.is_write;
+                                // Match NativeAdrenoVm.cpp:705: conflicting tags collapse to 0 (always clean).
+                                if existing.3 != entry.cpu_tag {
+                                    existing.3 = 0;
                                 }
                             } else {
-                                entries.push((bo.handle, access));
+                                resolved_imports.push((
+                                    bo.handle,
+                                    pages,
+                                    entry.is_write,
+                                    entry.cpu_tag,
+                                ));
                             }
                         }
                     } else {
-                        all_valid = false;
+                        imports_all_valid = false;
                         break;
                     }
                 }
-                if all_valid && ibs.len() + entries.len() <= NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS {
-                    scoped_entries = Some(entries);
-                }
             }
         }
+        let scoped_entries: Option<Vec<(u64, u64)>> = if !use_manifest
+            && self.scoped_submit_supported
+            && scoped_imports.is_some()
+            && imports_all_valid
+            && ibs.len() + resolved_imports.len() <= NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS
+        {
+            Some(
+                resolved_imports
+                    .iter()
+                    .map(|&(h, _, is_write, _)| (h, if is_write { 3u64 } else { 1u64 }))
+                    .collect(),
+            )
+        } else {
+            None
+        };
 
         let mut sub = NativeAdrenoAbiSubmit {
             buffer_count: ibs.len() as u32,
@@ -1023,7 +1249,101 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
 
         let mut rep = NativeAdrenoAbiSubmitReply::default();
-        let submit_res = if let Some(ref entries) = scoped_entries {
+        const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+        const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
+        let submit_res = if use_manifest {
+            let kernel_has_seed = (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
+            let max_entries = if kernel_has_seed {
+                NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES
+            } else {
+                NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES
+            };
+            let mut complete = imports_all_valid;
+            let mut reasons: u32 = 0;
+            if !imports_all_valid {
+                reasons |= manifest_flags::REASON_UNRESOLVED_LEASE;
+            }
+            let send_count = if resolved_imports.len() > max_entries {
+                complete = false;
+                reasons |= manifest_flags::REASON_TOO_MANY_ACCESSES;
+                max_entries
+            } else {
+                resolved_imports.len()
+            };
+            self.manifest_seq = self.manifest_seq.wrapping_add(1);
+            let mut mreq = NativeAdrenoAbiSubmitManifest {
+                base: sub,
+                manifest_flags: manifest_flags::HAS_MANIFEST
+                    | if complete { manifest_flags::COMPLETE } else { 0 }
+                    | if kernel_has_seed { manifest_flags::HAS_CPU_TAGS } else { 0 }
+                    | ((reasons & manifest_flags::REASON_MASK) << manifest_flags::REASON_SHIFT),
+                access_count: send_count as u32,
+                manifest_seq: self.manifest_seq,
+                accesses: [NativeAdrenoAbiSubmitAccess::default();
+                    NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES],
+            };
+            if kernel_has_seed {
+                for (i, &(handle, pages, is_write, cpu_tag)) in
+                    resolved_imports.iter().take(send_count).enumerate()
+                {
+                    let paf = (pages & access_flags::PAGE_COUNT_MASK)
+                        | access_flags::READ
+                        | if is_write { access_flags::WRITE } else { 0 };
+                    mreq.accesses[i] = NativeAdrenoAbiSubmitAccess {
+                        handle,
+                        offset_pages: 0,
+                        pages_and_flags: paf,
+                        cpu_tag,
+                    };
+                }
+            } else {
+                // Legacy M4.7 kernel (bit 3 only): pack 60 x 16 B NativeAdrenoAbiSubmitAccessLegacy.
+                let raw_dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        mreq.accesses.as_mut_ptr().cast::<u8>(),
+                        core::mem::size_of::<NativeAdrenoAbiSubmitAccessLegacy>()
+                            * NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES,
+                    )
+                };
+                for (i, &(handle, pages, is_write, _)) in
+                    resolved_imports.iter().take(send_count).enumerate()
+                {
+                    let paf = (pages & access_flags::PAGE_COUNT_MASK)
+                        | access_flags::READ
+                        | if is_write { access_flags::WRITE } else { 0 };
+                    let leg = NativeAdrenoAbiSubmitAccessLegacy {
+                        handle,
+                        offset_pages: 0,
+                        pages_and_flags: paf,
+                    };
+                    let off = i * core::mem::size_of::<NativeAdrenoAbiSubmitAccessLegacy>();
+                    raw_dst[off..off + core::mem::size_of::<NativeAdrenoAbiSubmitAccessLegacy>()]
+                        .copy_from_slice(as_bytes(&leg));
+                }
+            }
+            let res = self.transport.call_tunnel(
+                method::SUBMIT_MANIFEST,
+                as_bytes(&mreq),
+                as_bytes_mut(&mut rep),
+            );
+            if matches!(
+                res,
+                Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST))
+                    | Err(XnuAdrenoError::IoKitError {
+                        method: method::SUBMIT_MANIFEST,
+                        status: K_IORETURN_BAD_ARGUMENT | K_IORETURN_UNSUPPORTED,
+                    })
+            ) {
+                self.manifest_submit_supported = false;
+                self.transport
+                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+            } else {
+                if res.is_ok() {
+                    self.manifest_submit_count += 1;
+                }
+                res
+            }
+        } else if let Some(ref entries) = scoped_entries {
             let mut sub_scoped = NativeAdrenoAbiSubmitScoped {
                 buffer_count: sub.buffer_count,
                 reserved: NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS | (entries.len() as u32),
@@ -1041,7 +1361,6 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     bytes: access,
                 };
             }
-            const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
             let res = self.transport.call_tunnel(
                 method::SUBMIT,
                 as_bytes(&sub_scoped),
@@ -1156,6 +1475,9 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
             }
         }
         if !queue_closed_ok && !self.pending_ibs.is_empty() {
+            if let Some(sp) = self.status_page.take() {
+                self.transport.unmap_status_page(sp.0);
+            }
             return;
         }
         let tokens: Vec<NmResourceToken> = self.bos.values().map(|b| b.token).collect();
@@ -1167,6 +1489,9 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
         }
         self.purge_ib_pool();
         self.retry_quarantined_raw_bos();
+        if let Some(sp) = self.status_page.take() {
+            self.transport.unmap_status_page(sp.0);
+        }
     }
 }
 
@@ -1578,6 +1903,10 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
 
     fn wait(&mut self, fence: NmFenceToken, timeout_ns: u64) -> Result<bool, Self::Error> {
         self.validate_wait_fence(fence)?;
+        // M4.9 R2-1: 0-trap userspace fast path via RO shared status page.
+        if let Some(done) = self.try_fast_wait_fence(fence.value, timeout_ns == 0) {
+            return Ok(done);
+        }
         let req = NativeAdrenoAbiWaitFence {
             fence: fence.value,
             timeout_ns,
@@ -2166,5 +2495,158 @@ mod tests {
         backend_nc.free_bo(ro_nc.token).unwrap();
         assert_eq!(backend.transport().live_bo_count(), 0);
         assert_eq!(backend_nc.transport().live_bo_count(), 0);
+    }
+
+    #[test]
+    fn xnu_backend_method19_submit_manifest_seed_and_legacy() {
+        #[repr(align(4096))]
+        struct PageBuf([u8; 8192]);
+        let mut surf1 = PageBuf([0u8; 8192]);
+        let mut surf2 = PageBuf([0u8; 8192]);
+
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::SUBMIT_MANIFEST | params_flags::SUBMIT_MANIFEST_SEED;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        assert!(backend.manifest_submit_active());
+
+        let mk_imp = |ptr: *mut u8| ResourceAllocRequest {
+            kind: ResourceKind::ExternalIoSurface as u16,
+            size_bytes: 8192,
+            align_bytes: 4096,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: 32,
+            height: 64,
+            stride_bytes: 128,
+            layout: ImageLayout::Linear as u16,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: map_perm::READ | map_perm::WRITE,
+                capability_flags: 0,
+            },
+            external_handle: Some(ptr as u64),
+        };
+        let d1 = backend.allocate_or_import(&mk_imp(surf1.0.as_mut_ptr())).unwrap();
+        let d2 = backend.allocate_or_import(&mk_imp(surf2.0.as_mut_ptr())).unwrap();
+        let tag1 = (1u64 << 63) | (5u64 << 32) | 42u64;
+        let tag2 = (1u64 << 63) | (1u64 << 32) | 99u64;
+        let ib = [0x7010_0001u32, 0u32];
+
+        // 1. Complete manifest with 24 B HasCpuTags + duplicate merge (write wins, matching tag kept).
+        let f1 = backend
+            .submit_ibs_with_manifest(
+                &[&ib],
+                &[
+                    ScopedImportAccess { token: d1.token, is_write: false, cpu_tag: tag1 },
+                    ScopedImportAccess { token: d1.token, is_write: true, cpu_tag: tag1 },
+                    ScopedImportAccess { token: d2.token, is_write: false, cpu_tag: tag2 },
+                ],
+                None,
+                5_000_000_000,
+            )
+            .unwrap();
+        assert_eq!(f1.value, 1);
+        assert_eq!(backend.manifest_submit_count, 1);
+        assert_eq!(backend.transport().manifest_submit_calls, 1);
+        let flags = backend.transport().last_manifest_flags;
+        assert_ne!(flags & manifest_flags::HAS_MANIFEST, 0);
+        assert_ne!(flags & manifest_flags::COMPLETE, 0);
+        assert_ne!(flags & manifest_flags::HAS_CPU_TAGS, 0);
+        assert_eq!(backend.transport().last_manifest_accesses.len(), 2);
+        let a0 = backend.transport().last_manifest_accesses[0];
+        let a1 = backend.transport().last_manifest_accesses[1];
+        assert_eq!(a0.2, 2u32 | access_flags::READ | access_flags::WRITE);
+        assert_eq!(a0.3, tag1);
+        assert_eq!(a1.2, 2u32 | access_flags::READ);
+        assert_eq!(a1.3, tag2);
+
+        // 2. Conflicting cpu_tags on the same BO conservatively collapse to 0 (always clean).
+        backend
+            .submit_ibs_with_manifest(
+                &[&ib],
+                &[
+                    ScopedImportAccess { token: d1.token, is_write: false, cpu_tag: tag1 },
+                    ScopedImportAccess { token: d1.token, is_write: false, cpu_tag: tag1 + 1 },
+                ],
+                None,
+                5_000_000_000,
+            )
+            .unwrap();
+        assert_eq!(backend.transport().last_manifest_accesses[0].3, 0);
+
+        // 3. Legacy M4.7 kernel (SUBMIT_MANIFEST without SUBMIT_MANIFEST_SEED): 16 B layout, HasCpuTags=0.
+        let mut tr_leg = MockXnuTransport::default();
+        tr_leg.params_flags |= params_flags::SUBMIT_MANIFEST;
+        let mut b_leg = XnuAdrenoBackend::new(tr_leg, 1).unwrap();
+        let dl = b_leg.allocate_or_import(&mk_imp(surf1.0.as_mut_ptr())).unwrap();
+        b_leg
+            .submit_ibs_with_manifest(
+                &[&ib],
+                &[ScopedImportAccess { token: dl.token, is_write: false, cpu_tag: tag1 }],
+                None,
+                5_000_000_000,
+            )
+            .unwrap();
+        assert_eq!(b_leg.transport().last_manifest_flags & manifest_flags::HAS_CPU_TAGS, 0);
+        assert_ne!(b_leg.transport().last_manifest_flags & manifest_flags::COMPLETE, 0);
+        assert_eq!(b_leg.transport().last_manifest_accesses.len(), 1);
+        assert_eq!(b_leg.transport().last_manifest_accesses[0].2, 2u32 | access_flags::READ);
+        assert_eq!(b_leg.transport().last_manifest_accesses[0].3, 0);
+    }
+
+    #[test]
+    fn xnu_backend_r21_status_page_zero_trap_and_fault_fallback() {
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::STATUS_PAGE | params_flags::SUBMIT_MANIFEST | params_flags::SUBMIT_MANIFEST_SEED;
+        tr.auto_retire_status_page = false;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        assert!(backend.status_page_active());
+        assert_eq!(backend.transport().get_status_calls, 1); // initial GET_STATUS only
+
+        // 1. poll_status() hits 0-trap status page fast path when fault_epoch & suspends unchanged.
+        let st = backend.poll_status().unwrap();
+        assert_eq!(st.faults, 0);
+        assert_eq!(backend.transport().get_status_calls, 1);
+        assert_eq!(backend.status_page_poll_hits, 1);
+
+        // 2. Submit fence 1; while in-flight (global_retired=0, ring_retired=[0,0], IRQ_RETIRE set),
+        //    non-blocking wait(timeout=0) returns Ok(false) in 0 traps!
+        let ib = [0x7010_0001u32, 0u32];
+        let f1 = backend.submit_ibs(&[&ib], None, 5_000_000_000).unwrap();
+        backend
+            .transport_mut()
+            .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 1, 0, [0, 0], 0, 0);
+        assert_eq!(backend.wait(f1, 0).unwrap(), false);
+        assert_eq!(backend.transport().wait_fence_calls, 0);
+        assert_eq!(backend.status_page_wait_hits, 1);
+
+        // 3. Once kernel software-retires fence 1 (global_retired=1), blocking wait returns Ok(true)
+        //    with 0 WAIT_FENCE traps and 0 GET_STATUS traps!
+        backend
+            .transport_mut()
+            .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 1, 1, [1, 0], 0, 0);
+        assert_eq!(backend.wait(f1, 5_000_000_000).unwrap(), true);
+        assert_eq!(backend.transport().wait_fence_calls, 0);
+        assert_eq!(backend.transport().get_status_calls, 1);
+        assert_eq!(backend.status_page_wait_hits, 2);
+
+        // 4. Fault epoch bump forces fallback to real GET_STATUS and increments address_space_generation!
+        backend.transport_mut().faults = 1;
+        backend
+            .transport_mut()
+            .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 1, 1, [1, 0], 1, 0);
+        assert!(matches!(
+            backend.poll_status(),
+            Err(XnuAdrenoError::GpuFault { faults_before: 0, faults_after: 1 })
+        ));
+        assert_eq!(backend.transport().get_status_calls, 2);
+        assert_eq!(backend.address_space_generation(), 2);
+
+        // 5. FLAG_POISONED forces fallback to GET_STATUS even when fault_epoch matches.
+        backend
+            .transport_mut()
+            .publish_mock_status_page(status_page::FLAG_POISONED, 1, 1, [1, 0], 1, 0);
+        backend.poll_status().unwrap();
+        assert_eq!(backend.transport().get_status_calls, 3);
     }
 }

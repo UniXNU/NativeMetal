@@ -6,6 +6,8 @@ use core::mem::size_of;
 pub const NATIVE_ADRENO_ABI_VERSION: u32 = 2;
 pub const NATIVE_ADRENO_ABI_MAX_BUFFERS: usize = 128;
 pub const NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS: usize = 160;
+pub const NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES: usize = 40;
+pub const NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES: usize = 60;
 pub const NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS: u32 = 0x8000_0000;
 pub const NATIVE_ADRENO_SUBMIT_SCOPED_IMPORT_MASK: u32 = 0x0000_FFFF;
 pub const NATIVE_ADRENO_ABI_METADATA_BYTES: usize = 64;
@@ -36,12 +38,43 @@ pub mod method {
     pub const BO_IMPORT: u32 = 16;
     pub const SET_PRIORITY: u32 = 17;
     pub const NOTE: u32 = 18;
+    pub const SUBMIT_MANIFEST: u32 = 19;
+    pub const GET_SURFACE_GEN: u32 = 20;
 }
 
 pub mod params_flags {
     pub const HOST_IMPORT: u32 = 1;
     pub const OWNED_COHERENT: u32 = 2;
     pub const MEMORY_PRESSURE: u32 = 4;
+    pub const SUBMIT_MANIFEST: u32 = 8;
+    pub const SUBMIT_MANIFEST_SEED: u32 = 16;
+    pub const STATUS_PAGE: u32 = 32;
+}
+
+pub mod manifest_flags {
+    pub const HAS_MANIFEST: u32 = 1 << 0;
+    pub const COMPLETE: u32 = 1 << 1;
+    pub const HAS_CPU_TAGS: u32 = 1 << 2;
+    pub const REASON_SHIFT: u32 = 8;
+    pub const REASON_MASK: u32 = 0xFF;
+    pub const KNOWN_MASK: u32 = HAS_MANIFEST | COMPLETE | HAS_CPU_TAGS | (REASON_MASK << REASON_SHIFT);
+    pub const REASON_TOO_MANY_ACCESSES: u32 = 1 << 0;
+    pub const REASON_UNRESOLVED_LEASE: u32 = 1 << 1;
+}
+
+pub mod access_flags {
+    pub const PAGE_COUNT_MASK: u32 = 0x3FFF_FFFF;
+    pub const READ: u32 = 1 << 30;
+    pub const WRITE: u32 = 1 << 31;
+}
+
+pub mod status_page {
+    pub const MEMORY_TYPE: u32 = 0x5354_4154; // 'STAT'
+    pub const MAGIC: u32 = 0x4144_5253; // 'ADRS'
+    pub const VERSION: u32 = 1;
+    pub const FLAG_IRQ_RETIRE: u32 = 1 << 0;
+    pub const FLAG_POISONED: u32 = 1 << 1;
+    pub const FLAG_PREEMPTION: u32 = 1 << 2;
 }
 
 pub mod device_flags {
@@ -173,6 +206,91 @@ impl Default for NativeAdrenoAbiSubmitScoped {
 
 const _: () = {
     assert!(size_of::<NativeAdrenoAbiSubmitScoped>() == 3872);
+};
+
+/// Legacy M4.7 Method 19 submit manifest access entry (16 bytes, `HasCpuTags == 0`).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiSubmitAccessLegacy {
+    pub handle: u64,
+    pub offset_pages: u32,
+    pub pages_and_flags: u32,
+}
+
+/// Upstream `UniXNU/Adreno740` Method 19 submit manifest access entry (24 bytes, `HasCpuTags == 1`).
+/// `cpu_tag`: 0 = untracked/always clean; `bit63=1 | ((cpu_gen & 0x7fff_ffff) << 32) | iosurface_seed`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiSubmitAccess {
+    pub handle: u64,
+    pub offset_pages: u32,
+    pub pages_and_flags: u32,
+    pub cpu_tag: u64,
+}
+
+/// Upstream `UniXNU/Adreno740` Method 19 (`NativeAdrenoMethodSubmitManifest`) 4,080-byte request.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiSubmitManifest {
+    pub base: NativeAdrenoAbiSubmit,
+    pub manifest_flags: u32,
+    pub access_count: u32,
+    pub manifest_seq: u64,
+    pub accesses: [NativeAdrenoAbiSubmitAccess; NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES],
+}
+
+impl Default for NativeAdrenoAbiSubmitManifest {
+    fn default() -> Self {
+        Self {
+            base: NativeAdrenoAbiSubmit::default(),
+            manifest_flags: 0,
+            access_count: 0,
+            manifest_seq: 0,
+            accesses: [NativeAdrenoAbiSubmitAccess::default(); NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiSurfaceGenQuery {
+    pub handle: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiSurfaceGenReply {
+    pub surface_gen: u64,
+}
+
+/// M4.9 R2-1: 64-byte seqlock cache-line record at offset 0 of the RO `STAT` shared status page.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoSharedStatus {
+    pub magic: u32,
+    pub version: u32,
+    pub seq: u32,
+    pub flags: u32,
+    pub submitted: u32,
+    pub global_retired: u32,
+    pub ring_retired: [u32; 2],
+    pub fault_epoch: u32,
+    pub suspends: u32,
+    pub recovery_epoch: u32,
+    pub reserved: [u32; 5],
+}
+
+const _: () = {
+    assert!(size_of::<NativeAdrenoAbiSubmitAccessLegacy>() == 16);
+    assert!(size_of::<NativeAdrenoAbiSubmitAccess>() == 24);
+    assert!(
+        size_of::<NativeAdrenoAbiSubmitAccessLegacy>() * NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES
+            == size_of::<NativeAdrenoAbiSubmitAccess>() * NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES
+    );
+    assert!(size_of::<NativeAdrenoAbiSubmitManifest>() == 4080);
+    assert!(size_of::<NativeAdrenoAbiSurfaceGenQuery>() == 8);
+    assert!(size_of::<NativeAdrenoAbiSurfaceGenReply>() == 8);
+    assert!(size_of::<NativeAdrenoSharedStatus>() == 64);
 };
 
 #[repr(C)]
@@ -398,6 +516,12 @@ unsafe impl AbiWirePod for NativeAdrenoAbiBoFree {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitBuffer {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmit {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitScoped {}
+unsafe impl AbiWirePod for NativeAdrenoAbiSubmitAccessLegacy {}
+unsafe impl AbiWirePod for NativeAdrenoAbiSubmitAccess {}
+unsafe impl AbiWirePod for NativeAdrenoAbiSubmitManifest {}
+unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceGenQuery {}
+unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceGenReply {}
+unsafe impl AbiWirePod for NativeAdrenoSharedStatus {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitReply {}
 unsafe impl AbiWirePod for NativeAdrenoAbiWaitFence {}
 unsafe impl AbiWirePod for NativeAdrenoAbiMetadata {}
