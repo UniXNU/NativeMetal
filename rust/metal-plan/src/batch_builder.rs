@@ -1831,7 +1831,7 @@ impl CommandPlan {
                             reserved: array_len,
                             ..NmRenderPassBeginPayload::default()
                         };
-                        let mut gmem_checks: Vec<(NmResourceDescriptor, bool)> = Vec::new();
+                        let mut gmem_checks: Vec<(NmResourceDescriptor, bool, bool)> = Vec::new();
                         let mut resolve_descs: Vec<NmResourceDescriptor> = Vec::new();
                         let mut resolve_atts: Vec<NmRenderPassAttachmentDesc> = Vec::new();
                         let samples = rp.sample_count.max(1);
@@ -1866,7 +1866,8 @@ impl CommandPlan {
                                     att.store_action,
                                     StoreAction::Store | StoreAction::StoreAndMultisampleResolve
                                 );
-                            gmem_checks.push((rdesc, needs_io));
+                            let is_cleared = matches!(att.load_action, LoadAction::Clear);
+                            gmem_checks.push((rdesc, needs_io, is_cleared));
                             let mut att_flags = 0u32;
                             if wants_resolve {
                                 if samples <= 1 {
@@ -1982,7 +1983,7 @@ impl CommandPlan {
                             let depth_needs_io = !is_s8_only
                                 && (matches!(ds.load_action, LoadAction::Load)
                                     || matches!(ds.store_action, StoreAction::Store));
-                            let stencil_needs_io = if has_stencil {
+                            let (stencil_needs_io, stencil_clears) = if has_stencil {
                                 use native_metal_schema::attachment_flags;
                                 let (s_load, s_store) =
                                     if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
@@ -1995,12 +1996,18 @@ impl CommandPlan {
                                     } else {
                                         (ds.load_action as u32, ds.store_action as u32)
                                     };
-                                s_load == LoadAction::Load as u32
-                                    || s_store == StoreAction::Store as u32
+                                (
+                                    s_load == LoadAction::Load as u32
+                                        || s_store == StoreAction::Store as u32,
+                                    s_load == LoadAction::Clear as u32,
+                                )
                             } else {
-                                false
+                                (false, false)
                             };
                             let needs_io = depth_needs_io || stencil_needs_io;
+                            let ds_is_cleared = (!is_s8_only
+                                && matches!(ds.load_action, LoadAction::Clear))
+                                || stencil_clears;
                             if has_stencil && needs_io {
                                 if rdesc.layout != native_metal_schema::ImageLayout::Tiled6_3 as u16
                                     || crate::layout::validate_tiled63_surface(&rdesc, samples)
@@ -2018,7 +2025,7 @@ impl CommandPlan {
                             } else {
                                 rdesc.stride_bytes.saturating_mul(rdesc.height)
                             };
-                            gmem_checks.push((rdesc, needs_io));
+                            gmem_checks.push((rdesc, needs_io, ds_is_cleared));
                             pl.depth_stencil = NmRenderPassAttachmentDesc {
                                 va: rdesc.gpu_addr.va,
                                 size_bytes: rdesc.gpu_addr.size_bytes,
@@ -2046,7 +2053,7 @@ impl CommandPlan {
                             let has_feedback =
                                 pass_has_self_feedback.get(&pass_id).copied().unwrap_or(false);
                             let check_refs: Vec<(&NmResourceDescriptor, bool)> =
-                                gmem_checks.iter().map(|(d, io)| (d, *io)).collect();
+                                gmem_checks.iter().map(|(d, io, _)| (d, *io)).collect();
                             let res_refs: Vec<&NmResourceDescriptor> =
                                 resolve_descs.iter().collect();
                             let decision = decide_render_mode_for_pass_mrt_for_chip(
@@ -2184,7 +2191,7 @@ impl CommandPlan {
                                 // empty-body GMEM Clear+Store pre-pass before Sysmem draws whenever
                                 // the MSAA attachments satisfy GMEM tiling rules.
                                 let clear_checks: Vec<(&NmResourceDescriptor, bool)> =
-                                    gmem_checks.iter().map(|(d, _)| (d, true)).collect();
+                                    gmem_checks.iter().map(|(d, _, cleared)| (d, *cleared)).collect();
                                 let clear_dec = decide_render_mode_for_pass_mrt_for_chip(
                                     self.chip_id,
                                     &clear_checks,
@@ -2239,7 +2246,7 @@ impl CommandPlan {
                                     return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                                 }
                                 if ds_has_s {
-                                    let Some(ds_desc) = gmem_checks.last().map(|(d, _)| d) else {
+                                    let Some(ds_desc) = gmem_checks.last().map(|(d, _, _)| d) else {
                                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                                     };
                                     if crate::layout::validate_tiled63_surface(ds_desc, samples)
@@ -2299,7 +2306,7 @@ impl CommandPlan {
                         }
                         let pass_uses_ubwc = gmem_checks
                             .iter()
-                            .any(|(d, _)| d.layout == ImageLayout::Ubwc4 as u16)
+                            .any(|(d, _, _)| d.layout == ImageLayout::Ubwc4 as u16)
                             || resolve_descs
                                 .iter()
                                 .any(|d| d.layout == ImageLayout::Ubwc4 as u16);

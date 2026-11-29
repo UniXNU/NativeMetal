@@ -13055,10 +13055,14 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds"); }
         return YES;
     }
+    if ((uint64_t)sourceSize.width > (UINT64_MAX - 63ULL) / (uint64_t)bpp) return NO;
     const uint64_t rowBytes = (uint64_t)sourceSize.width * (uint64_t)bpp;
     const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
+    if (stagePitch == 0 || stagePitch > UINT32_MAX ||
+        (uint64_t)sourceSize.height > (UINT64_MAX - 4095ULL) / stagePitch) {
+        return NO;
+    }
     const uint64_t stageBytes = ((stagePitch * (uint64_t)sourceSize.height) + 4095ULL) & ~4095ULL;
-    if (stagePitch > UINT32_MAX) return NO;
     NMV2TransientBO *stage = nm_v2_alloc_transient_bo_ex(_cmdBuf->_device, NM_RES_BUFFER,
                                                          nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || stage->_res.token_id == 0) {
@@ -18098,12 +18102,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     }
     const BOOL is3D = (desc.textureType == MTLTextureType3D);
     const NSUInteger zOrLayers = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
-    const uint64_t logicalSliceBytes = (uint64_t)bpr * (uint64_t)desc.height;
     const uint64_t paddedSliceBytes = (uint64_t)bpr * allocH;
     const uint64_t defaultSliceStride = (zOrLayers > 1)
         ? ((paddedSliceBytes + 4095ULL) & ~4095ULL)
         : paddedSliceBytes;
-    const uint64_t sliceStride = (bytesPerImage >= logicalSliceBytes)
+    const uint64_t sliceStride = (bytesPerImage >= paddedSliceBytes)
         ? (uint64_t)bytesPerImage
         : defaultSliceStride;
     if (sliceStride == 0 || zOrLayers > (NSUInteger)(UINT64_MAX / sliceStride)) {
@@ -20247,15 +20250,6 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
 
-    BOOL hasAnyColorAttachment = NO;
-    for (NSUInteger i = 0; i < 8; ++i) {
-        MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
-        if (ca && ca.pixelFormat != MTLPixelFormatInvalid) {
-            hasAnyColorAttachment = YES;
-            break;
-        }
-    }
-
     NMV2Function *vsFn = (NMV2Function *)descriptor.vertexFunction;
     NMV2Function *fsFn = nil;
     BOOL synthesizedEmptyDepthFs = NO;
@@ -20264,7 +20258,6 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         // (e.g., RenderBox / IconRendering stencil-mask-only passes with colorAttachments[0] bound
         // and writeMask == None, or depth/stencil-only prepasses). Color writes and blending are
         // disabled below whenever synthesizedEmptyDepthFs == YES.
-        (void)hasAnyColorAttachment;
         fsFn = nm_v2_make_empty_depth_only_fs((id<MTLDevice>)self);
         synthesizedEmptyDepthFs = YES;
     } else if (![descriptor.fragmentFunction isKindOfClass:[NMV2Function class]]) {

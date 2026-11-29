@@ -46,17 +46,33 @@ std::string json_esc(const std::string &s) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <input.metallib> [--cache-dir <dir>] [--fs-desc-set-1]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <input.metallib> [--cache-dir <dir>] [--fs-desc-set-1] [--chip a740|a750|0x...]\n", argv[0]);
         return 2;
     }
     const char *metallib_path = argv[1];
     const char *cache_dir = nullptr;
     bool fs_desc_set_1 = false;
+    uint32_t chip_id = NM_AIR_CHIP_ADRENO_740;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
             cache_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--fs-desc-set-1") == 0) {
             fs_desc_set_1 = true;
+        } else if (std::strcmp(argv[i], "--chip") == 0 && i + 1 < argc) {
+            const char *c = argv[++i];
+            if (std::strcmp(c, "a740") == 0 || std::strcmp(c, "A740") == 0 || std::strcmp(c, "740") == 0) {
+                chip_id = NM_AIR_CHIP_ADRENO_740;
+            } else if (std::strcmp(c, "a750") == 0 || std::strcmp(c, "A750") == 0 || std::strcmp(c, "750") == 0) {
+                chip_id = NM_AIR_CHIP_ADRENO_750;
+            } else {
+                char *endp = nullptr;
+                const unsigned long parsed = std::strtoul(c, &endp, 0);
+                if (!endp || *endp != '\0' || parsed == 0 || parsed > UINT32_MAX) {
+                    std::fprintf(stderr, "ERROR: invalid --chip '%s'\n", c);
+                    return 2;
+                }
+                chip_id = static_cast<uint32_t>(parsed);
+            }
         }
     }
 
@@ -67,8 +83,8 @@ int main(int argc, char **argv) {
     }
 
     NmAirCompiler *comp = nullptr;
-    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_750, &comp) != NM_AIR_OK || !comp) {
-        std::fprintf(stderr, "ERROR: nm_air_compiler_create(A750) failed\n");
+    if (nm_air_compiler_create(chip_id, &comp) != NM_AIR_OK || !comp) {
+        std::fprintf(stderr, "ERROR: nm_air_compiler_create(0x%08x) failed\n", chip_id);
         return 4;
     }
 

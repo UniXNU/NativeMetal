@@ -2212,6 +2212,7 @@ private:
                         const LocalPtrSlot &lps = oit->second;
                         if (lps.bases.empty()) {
                             out = make_zero_val(res_tid);
+                            if (out.is_ptr) out.ptr.is_null_or_dead_const = true;
                             return true;
                         }
                         out.is_ptr = true;
@@ -6667,7 +6668,10 @@ private:
             if (an.ptr_maybe_null.count(vid)) return true;
             if (const AirConstant *c = cur_mod_->lookup_constant(&fn, vid)) {
                 if (c->kind == ValueKind::ConstNull || c->kind == ValueKind::ConstUndef ||
-                    c->kind == ValueKind::ConstPoison) {
+                    c->kind == ValueKind::ConstPoison ||
+                    (c->kind == ValueKind::ConstExprCast && c->opcode == 10u &&
+                     c->type_id < cur_mod_->types.size() &&
+                     cur_mod_->types[c->type_id].kind == TypeKind::Pointer)) {
                     return true;
                 }
             }
@@ -7197,7 +7201,10 @@ private:
                                         rsum.maybe_null = true;
                                     } else if (const AirConstant *rc = cur_mod_->lookup_constant(icallee, rvid)) {
                                         if (rc->kind == ValueKind::ConstNull || rc->kind == ValueKind::ConstUndef ||
-                                            rc->kind == ValueKind::ConstPoison) {
+                                            rc->kind == ValueKind::ConstPoison ||
+                                            (rc->kind == ValueKind::ConstExprCast && rc->opcode == 10u &&
+                                             rc->type_id < cur_mod_->types.size() &&
+                                             cur_mod_->types[rc->type_id].kind == TypeKind::Pointer)) {
                                             rsum.maybe_null = true;
                                         }
                                     }
@@ -7365,7 +7372,10 @@ private:
             if (ptr_maybe_null.count(vid)) return true;
             if (const AirConstant *c = cur_mod_->lookup_constant(&fn, vid)) {
                 if (c->kind == ValueKind::ConstNull || c->kind == ValueKind::ConstUndef ||
-                    c->kind == ValueKind::ConstPoison) {
+                    c->kind == ValueKind::ConstPoison ||
+                    (c->kind == ValueKind::ConstExprCast && c->opcode == 10u &&
+                     c->type_id < cur_mod_->types.size() &&
+                     cur_mod_->types[c->type_id].kind == TypeKind::Pointer)) {
                     return true;
                 }
             }

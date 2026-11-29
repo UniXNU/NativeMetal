@@ -844,14 +844,10 @@ pub fn decide_render_mode_for_pass_mrt_for_chip(
                 && (res_desc.stride_bytes & 63) == 0
                 && u64::from(res_desc.stride_bytes) >= row_bytes
                 && res_desc.gpu_addr.size_bytes >= min_bytes
-        } else if res_desc.layout == ImageLayout::Ubwc4 as u16
-            || res_desc.layout == ImageLayout::Tiled6_3 as u16
-        {
-            bytes_per_pixel_gmem(res_desc.pixel_format) > 0
-                && res_desc.gpu_addr.va != 0
-                && (res_desc.gpu_addr.va & 4095) == 0
-                && res_desc.stride_bytes != 0
-                && res_desc.gpu_addr.size_bytes > 0
+        } else if res_desc.layout == ImageLayout::Ubwc4 as u16 {
+            validate_ubwc4_surface(res_desc, 1).is_some()
+        } else if res_desc.layout == ImageLayout::Tiled6_3 as u16 {
+            validate_tiled63_surface(res_desc, 1).is_some()
         } else {
             false
         };

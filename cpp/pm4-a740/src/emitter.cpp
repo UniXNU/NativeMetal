@@ -3470,7 +3470,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             }
 
             case NM_CMD_PRESENT_SCANOUT: {
-                st = writer.ensure_budget(12, n_bos + 1, n_relocs, NM_IB_SEG_HAS_POST_BARRIER);
+                st = writer.ensure_budget(16, n_bos + 1, n_relocs, NM_IB_SEG_HAS_POST_BARRIER);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
