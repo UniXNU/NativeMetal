@@ -7341,6 +7341,34 @@ void test_run18_prim_restart_gmem_tile_reset_and_desc_fixes() {
     }
 }
 
+static bool last_reg_value(const std::vector<uint32_t> &words, uint32_t reg, uint32_t *out) {
+    bool found = false;
+    for (size_t i = 0; i < words.size();) {
+        const uint32_t hdr = words[i];
+        const uint32_t type = hdr >> 28u;
+        if (type == 4u) {
+            const uint32_t base = (hdr >> 8u) & 0x3FFFFu;
+            const uint32_t cnt = hdr & 0x7Fu;
+            for (uint32_t k = 0; k < cnt; ++k) {
+                if (base + k == reg) { *out = words[i + 1u + k]; found = true; }
+            }
+            i += 1u + cnt;
+        } else if (type == 7u) {
+            const uint32_t op = (hdr >> 16u) & 0x7Fu;
+            const uint32_t cnt = hdr & 0x7FFFu;
+            if (op == CP_CONTEXT_REG_BUNCH) {
+                for (uint32_t k = 0; k + 1u < cnt; k += 2u) {
+                    if (words[i + 1u + k] == reg) { *out = words[i + 2u + k]; found = true; }
+                }
+            }
+            i += 1u + cnt;
+        } else {
+            return found;
+        }
+    }
+    return found;
+}
+
 void test_dynamic_guardband_and_a8_unorm_sysmem_clear() {
     const uint32_t reg_gb = GRAS_CL_GUARDBAND_CLIP_ADJ(A7XX, .horz = 0, .vert = 0).reg;
     const uint32_t exp_gb_panel =
