@@ -173,8 +173,8 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
             : 0;
 
     // A single command that cannot even fit into a brand-new segment fails explicitly.
-    const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? kIb1PreambleDwords : 0u;
-    const uint32_t fresh_overhead = compute_state_.valid ? kStateRestoreReserveDwords : (preamble_ovh + 6u);
+    const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
+    const uint32_t fresh_overhead = compute_state_.valid ? state_restore_reserve_dwords() : (preamble_ovh + 6u);
     if (static_cast<uint64_t>(worst_case_dwords) + preamble_ovh > effective_dw_limit ||
         new_bo_refs > limits_.max_bo_refs_per_ib ||
         new_relocs > limits_.max_relocs_per_ib) {
@@ -223,7 +223,7 @@ NmEmitStatus IbWriter::prepare_segment_for_pass(uint32_t est_dwords, uint32_t ne
     if (in_pass() || !segment_open_ || batch_.segments.empty()) {
         return NM_EMIT_OK;
     }
-    const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? kIb1PreambleDwords : 0u;
+    const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
     const bool has_prior_work =
         (current_segment_dwords() > preamble_ovh) ||
         (current_segment_bo_refs() > 0u) ||

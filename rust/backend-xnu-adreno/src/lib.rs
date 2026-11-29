@@ -1644,7 +1644,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
 mod tests {
     use super::*;
     use crate::transport::MockXnuTransport;
-    use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind};
+    use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind, ADRENO740_CHIP_ID};
 
     #[test]
     fn xnu_backend_owned_coherent_vs_iosurface_host_import_cache_contract() {

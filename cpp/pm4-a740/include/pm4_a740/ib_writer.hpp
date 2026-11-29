@@ -174,8 +174,16 @@ public:
 
 private:
     static constexpr uint32_t kPostBarrierReserveDwords = 6;
-    static constexpr uint32_t kIb1PreambleDwords = 384;
-    static constexpr uint32_t kStateRestoreReserveDwords = 480;
+    static constexpr uint32_t kIb1PreambleDwordsA740 = 336;
+    static constexpr uint32_t kIb1PreambleDwordsA750 = 384;
+    static constexpr uint32_t kStateRestoreReserveDwordsA740 = 432;
+    static constexpr uint32_t kStateRestoreReserveDwordsA750 = 480;
+    [[nodiscard]] uint32_t ib1_preamble_dwords() const {
+        return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
+    }
+    [[nodiscard]] uint32_t state_restore_reserve_dwords() const {
+        return is_a750() ? kStateRestoreReserveDwordsA750 : kStateRestoreReserveDwordsA740;
+    }
 
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier);

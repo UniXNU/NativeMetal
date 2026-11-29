@@ -1630,13 +1630,57 @@ mod tests {
         let frozen = p.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         assert!(!frozen.batch_bytes.is_empty());
 
-        // Negative (#228.1): Sysmem 4x MSAA with LoadAction::Clear rejected honestly!
-        let mut p_bad_msaa_clr = CommandPlan::new(604, BackendKind::XnuAdreno, 0, flags_all);
-        p_bad_msaa_clr
+        // Sysmem 4x MSAA with LoadAction::Clear:
+        // - GMEM-tileable MSAA attachments now legally execute via an empty-body GMEM Clear+Store pre-pass.
+        // - Non-GMEM-approved MSAA attachments cannot run that pre-pass and are still rejected honestly!
+        let mut p_gmem_prepass_msaa_clr = CommandPlan::new(604, BackendKind::XnuAdreno, 0, flags_all);
+        p_gmem_prepass_msaa_clr
             .begin_render_pass_with_desc(
                 RenderPassDescriptor {
                     color_attachments: vec![RenderPassAttachment {
                         texture: edr_msaa,
+                        resolve_texture: Some(edr_lin),
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::MultisampleResolve,
+                        clear_value: [0, 0, 0, 0x3F80_0000],
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 128,
+                    render_height: 128,
+                    sample_count: 4,
+                    render_mode: RenderMode::Sysmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            )
+            .unwrap();
+        p_gmem_prepass_msaa_clr.end_render_pass().unwrap();
+        assert!(p_gmem_prepass_msaa_clr.freeze_to_batch(&reg, &mut cache, 1).is_ok());
+
+        let unapproved_msaa = reg
+            .register_resource(
+                mk_tex(
+                    607,
+                    ADRENO740_VA_START + 0x3190_0000,
+                    4096 * 128,
+                    128,
+                    128,
+                    4096,
+                    PixelFormat::Rgba16Float,
+                    ImageLayout::Linear,
+                    0,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let mut p_bad_msaa_clr = CommandPlan::new(608, BackendKind::XnuAdreno, 0, flags_all);
+        p_bad_msaa_clr
+            .begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: unapproved_msaa,
                         resolve_texture: Some(edr_lin),
                         load_action: LoadAction::Clear,
                         store_action: StoreAction::MultisampleResolve,
