@@ -199,7 +199,12 @@ bool mkdir_p(const std::string &path) {
         if (slash > start) {
             if (!cur.empty() && cur.back() != '/') cur.push_back('/');
             cur.append(path, start, slash - start);
-            if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+            if (::mkdir(cur.c_str(), 0755) == 0) {
+                struct stat dst{};
+                if (::stat(cur.c_str(), &dst) == 0 && (dst.st_mode & 0555) != 0555) {
+                    (void)::chmod(cur.c_str(), 0755);
+                }
+            } else if (errno != EEXIST) {
                 struct stat st{};
                 if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
             }
@@ -793,6 +798,11 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
 
     const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd < 0) return NM_AIR_CACHE_ERR_IO;
+    // Ensure shared system cache entries written by _windowserver remain world-readable even under umask 0077.
+    struct stat fstb{};
+    if (::fstat(fd, &fstb) == 0 && (fstb.st_mode & 0444) != 0444) {
+        (void)::fchmod(fd, 0644);
+    }
 
     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
     const bool synced = wrote && fsync_fd(fd);
@@ -1016,13 +1026,17 @@ NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
                                (req->missing_linked_function_count == 0);
     const bool want_debug_text = (req->flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0;
 
+    extern uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler);
+    const uint32_t chip_id = nm_air_compiler_chip_id(compiler);
+    const uint32_t eff_chip = chip_id ? chip_id : NM_AIR_CHIP_ADRENO_740;
+
     NmAirCacheKey key{};
     bool have_key = false;
     if (can_use_cache) {
-        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, req, &key) == NM_AIR_OK) {
+        if (nm_air_cache_compute_key(eff_chip, req, &key) == NM_AIR_OK) {
             have_key = true;
             if (!want_debug_text) {
-                if (nm_air_cache_load(cache_dir, NM_AIR_CHIP_ADRENO_740, &key, out_shader) == NM_AIR_CACHE_HIT) {
+                if (nm_air_cache_load(cache_dir, eff_chip, &key, out_shader) == NM_AIR_CACHE_HIT) {
                     if (out_cache_hit) *out_cache_hit = 1;
                     return NM_AIR_OK;
                 }

@@ -238,7 +238,7 @@ static void test_abi_v1_1_3d_layouts() {
     static_assert(sizeof(NmViewportScissorPayload) == 64, "NmViewportScissorPayload == 64B");
     static_assert(sizeof(NmVertexBufferBinding) == 24, "NmVertexBufferBinding == 24B");
     static_assert(sizeof(NmVertexAttributeDesc) == 16, "NmVertexAttributeDesc == 16B");
-    static_assert(sizeof(NmVertexInputPayload) == 336, "NmVertexInputPayload == 336B");
+    static_assert(sizeof(NmVertexInputPayload) == 656, "NmVertexInputPayload == 656B");
     static_assert(sizeof(NmDepthStencilPayload) == 32, "NmDepthStencilPayload == 32B");
     static_assert(sizeof(NmFsPrefetchCmd) == 16, "NmFsPrefetchCmd == 16B");
     static_assert(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload == 80B");

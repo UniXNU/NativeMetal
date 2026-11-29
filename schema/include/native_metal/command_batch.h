@@ -421,8 +421,8 @@ typedef struct NmVertexInputPayload {
     uint32_t attr_count;
     uint32_t reserved0;
     uint32_t reserved1;
-    NmVertexBufferBinding bindings[8];
-    NmVertexAttributeDesc attrs[8];
+    NmVertexBufferBinding bindings[16];
+    NmVertexAttributeDesc attrs[16];
 } NmVertexInputPayload;
 
 typedef struct NmDepthStencilPayload {
@@ -592,7 +592,7 @@ NM_STATIC_ASSERT(sizeof(NmRenderPipelinePayload) == 192, "NmRenderPipelinePayloa
 NM_STATIC_ASSERT(sizeof(NmViewportScissorPayload) == 64, "NmViewportScissorPayload must be 64 bytes");
 NM_STATIC_ASSERT(sizeof(NmVertexBufferBinding) == 24, "NmVertexBufferBinding must be 24 bytes");
 NM_STATIC_ASSERT(sizeof(NmVertexAttributeDesc) == 16, "NmVertexAttributeDesc must be 16 bytes");
-NM_STATIC_ASSERT(sizeof(NmVertexInputPayload) == 336, "NmVertexInputPayload must be 336 bytes");
+NM_STATIC_ASSERT(sizeof(NmVertexInputPayload) == 656, "NmVertexInputPayload must be 656 bytes");
 NM_STATIC_ASSERT(sizeof(NmDepthStencilPayload) == 32, "NmDepthStencilPayload must be 32 bytes");
 NM_STATIC_ASSERT(sizeof(NmFsPrefetchCmd) == 16, "NmFsPrefetchCmd must be 16 bytes");
 NM_STATIC_ASSERT(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload must be 80 bytes");

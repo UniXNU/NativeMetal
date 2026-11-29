@@ -10,8 +10,9 @@
 extern "C" {
 #endif
 
-/* Locked Adreno 740 / sheng hardware constants (live_hw_probe_boot1_baseline.json) */
+/* Locked Adreno 740 / 750 hardware constants */
 #define NM_ADRENO740_CHIP_ID              UINT32_C(0x43050a01)
+#define NM_ADRENO750_CHIP_ID              UINT32_C(0x43051401)
 #define NM_ADRENO740_GMEM_BASE            UINT64_C(0x0000000001000000)
 #define NM_ADRENO740_GMEM_BYTES           UINT32_C(3145728)
 #define NM_ADRENO740_VA_START             UINT64_C(0x0000000100000000)
@@ -81,14 +82,17 @@ enum NmPixelFormat {
     NM_FMT_NONE                   = 0,
     NM_FMT_A8_UNORM               = 1,
     NM_FMT_R8_UNORM               = 10,
+    NM_FMT_R8_UNORM_SRGB          = 11,
     NM_FMT_R8_SNORM               = 12,
     NM_FMT_R8_UINT                = 13,
     NM_FMT_R8_SINT                = 14,
     NM_FMT_R16_UNORM              = 20,
+    NM_FMT_R16_SNORM              = 22,
     NM_FMT_R16_UINT               = 23,
     NM_FMT_R16_SINT               = 24,
     NM_FMT_R16_FLOAT              = 25,
     NM_FMT_RG8_UNORM              = 30,
+    NM_FMT_RG8_UNORM_SRGB         = 31,
     NM_FMT_RG8_SNORM              = 32,
     NM_FMT_RG8_UINT               = 33,
     NM_FMT_RG8_SINT               = 34,
@@ -96,6 +100,7 @@ enum NmPixelFormat {
     NM_FMT_R32_SINT               = 54,
     NM_FMT_R32_FLOAT              = 55,
     NM_FMT_RG16_UNORM             = 60,
+    NM_FMT_RG16_SNORM             = 62,
     NM_FMT_RG16_UINT              = 63,
     NM_FMT_RG16_SINT              = 64,
     NM_FMT_RG16_FLOAT             = 65,
@@ -107,18 +112,23 @@ enum NmPixelFormat {
     NM_FMT_BGRA8_UNORM            = 80,
     NM_FMT_BGRA8_UNORM_SRGB       = 81,
     NM_FMT_RGB10A2_UNORM          = 90,
+    NM_FMT_RGB10A2_UINT           = 91,
     NM_FMT_RG11B10_FLOAT          = 92,
+    NM_FMT_RGB9E5_FLOAT           = 93,
     NM_FMT_BGR10A2_UNORM          = 94,
     NM_FMT_RG32_UINT              = 103,
     NM_FMT_RG32_SINT              = 104,
     NM_FMT_RG32_FLOAT             = 105,
     NM_FMT_RGBA16_UNORM           = 110,
+    NM_FMT_RGBA16_SNORM           = 112,
     NM_FMT_RGBA16_UINT            = 113,
     NM_FMT_RGBA16_SINT            = 114,
     NM_FMT_RGBA16_FLOAT           = 115,
     NM_FMT_RGBA32_UINT            = 123,
     NM_FMT_RGBA32_SINT            = 124,
     NM_FMT_RGBA32_FLOAT           = 125,
+    NM_FMT_GBGR422                = 240,
+    NM_FMT_BGRG422                = 241,
     NM_FMT_DEPTH16_UNORM          = 250,
     NM_FMT_DEPTH32_FLOAT          = 252,
     NM_FMT_STENCIL8               = 253,

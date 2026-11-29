@@ -2,14 +2,24 @@
 //! GOP 3048x2032@120Hz scanout contract, and complete 10-dimension PipelineCacheKey (Phase 4 ready).
 
 use native_metal_schema::{
-    visibility_flags, ImageLayout, NmResourceDescriptor, PixelFormat, ADRENO740_CHIP_ID,
-    ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F, GOP_SCANOUT_HEIGHT,
-    GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_TOTAL_BYTES, GOP_SCANOUT_WIDTH,
+    is_supported_adreno_chip, visibility_flags, ImageLayout, NmResourceDescriptor, PixelFormat,
+    ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F,
+    ADRENO750_CHIP_ID, GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_WIDTH,
 };
 
-/// Adreno 740 (`0x43050a01`, FD740) GMEM hardware constants locked to Mesa `85fda3b36405`
-/// (`freedreno_devices.py`, `tu_pass.cc:748-835`) and `cpp/pm4-a740/include/pm4_a740/gmem_a740.h`.
+/// Adreno 740 (`0x43050a01`, FD740) / Adreno 750 (`0x43051401`, FD750) GMEM hardware constants
+/// locked to Mesa `85fda3b36405` (`freedreno_devices.py`, `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
 pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
+pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VPC attr buf - 48 KiB color CCU
+
+#[inline]
+pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
+    if chip_id == ADRENO750_CHIP_ID {
+        ADRENO750_GMEM_USABLE_BYTES
+    } else {
+        ADRENO740_GMEM_USABLE_BYTES
+    }
+}
 pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
 pub const ADRENO740_TILE_ALIGN_H: u32 = 32;
 pub const ADRENO740_TILE_MAX_W: u32 = 2016;
@@ -69,23 +79,22 @@ const fn ceil_log2_u32(v: u32) -> u32 {
 
 const fn is_r8g8_2comp_format(pixel_format: u16) -> bool {
     pixel_format == PixelFormat::Rg8Unorm as u16
+        || pixel_format == PixelFormat::Rg8UnormSrgb as u16
         || pixel_format == PixelFormat::Rg8Snorm as u16
         || pixel_format == PixelFormat::Rg8Uint as u16
         || pixel_format == PixelFormat::Rg8Sint as u16
 }
 
 const fn base_cpp_ubwc(pixel_format: u16) -> u32 {
-    if pixel_format == PixelFormat::A8Unorm as u16
-        || pixel_format == PixelFormat::R8Unorm as u16
-        || pixel_format == PixelFormat::R8Uint as u16
-        || pixel_format == PixelFormat::R8Sint as u16
-    {
-        1
-    } else if pixel_format == PixelFormat::R16Unorm as u16
+    // Match Mesa 85fda3b36405 tu_image.cc:341-357, fd6_resource.cc:80-113, and freedreno_devices.py:
+    // Adreno 740/750 have `has_8bpp_ubwc = false` (8bpp R8*/A8Unorm must NOT use UBWC), and
+    // Rgb9E5Float (`VK_FORMAT_E5B9G9R9_UFLOAT_PACK32`) does not support UBWC.
+    if pixel_format == PixelFormat::R16Unorm as u16
         || pixel_format == PixelFormat::R16Uint as u16
         || pixel_format == PixelFormat::R16Sint as u16
         || pixel_format == PixelFormat::R16Float as u16
         || pixel_format == PixelFormat::Rg8Unorm as u16
+        || pixel_format == PixelFormat::Rg8UnormSrgb as u16
         || pixel_format == PixelFormat::Rg8Uint as u16
         || pixel_format == PixelFormat::Rg8Sint as u16
         || pixel_format == PixelFormat::Depth16Unorm as u16
@@ -105,6 +114,7 @@ const fn base_cpp_ubwc(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Bgra8Unorm as u16
         || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+        || pixel_format == PixelFormat::Rgb10A2Uint as u16
         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
         || pixel_format == PixelFormat::Rg11B10Float as u16
         || pixel_format == PixelFormat::Depth32Float as u16
@@ -285,6 +295,7 @@ pub struct Tiled63Layout {
 const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
     if pixel_format == PixelFormat::A8Unorm as u16
         || pixel_format == PixelFormat::R8Unorm as u16
+        || pixel_format == PixelFormat::R8UnormSrgb as u16
         || pixel_format == PixelFormat::R8Snorm as u16
         || pixel_format == PixelFormat::R8Uint as u16
         || pixel_format == PixelFormat::R8Sint as u16
@@ -292,10 +303,12 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
     {
         1
     } else if pixel_format == PixelFormat::R16Unorm as u16
+        || pixel_format == PixelFormat::R16Snorm as u16
         || pixel_format == PixelFormat::R16Uint as u16
         || pixel_format == PixelFormat::R16Sint as u16
         || pixel_format == PixelFormat::R16Float as u16
         || pixel_format == PixelFormat::Rg8Unorm as u16
+        || pixel_format == PixelFormat::Rg8UnormSrgb as u16
         || pixel_format == PixelFormat::Rg8Snorm as u16
         || pixel_format == PixelFormat::Rg8Uint as u16
         || pixel_format == PixelFormat::Rg8Sint as u16
@@ -306,6 +319,7 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::R32Sint as u16
         || pixel_format == PixelFormat::R32Float as u16
         || pixel_format == PixelFormat::Rg16Unorm as u16
+        || pixel_format == PixelFormat::Rg16Snorm as u16
         || pixel_format == PixelFormat::Rg16Uint as u16
         || pixel_format == PixelFormat::Rg16Sint as u16
         || pixel_format == PixelFormat::Rg16Float as u16
@@ -317,8 +331,10 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Bgra8Unorm as u16
         || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+        || pixel_format == PixelFormat::Rgb10A2Uint as u16
         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
         || pixel_format == PixelFormat::Rg11B10Float as u16
+        || pixel_format == PixelFormat::Rgb9E5Float as u16
         || pixel_format == PixelFormat::Depth32Float as u16
         || pixel_format == PixelFormat::Depth32FloatStencil8 as u16
     {
@@ -327,6 +343,7 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rg32Sint as u16
         || pixel_format == PixelFormat::Rg32Float as u16
         || pixel_format == PixelFormat::Rgba16Unorm as u16
+        || pixel_format == PixelFormat::Rgba16Snorm as u16
         || pixel_format == PixelFormat::Rgba16Uint as u16
         || pixel_format == PixelFormat::Rgba16Sint as u16
         || pixel_format == PixelFormat::Rgba16Float as u16
@@ -754,6 +771,28 @@ pub fn decide_render_mode_for_pass_mrt(
     allow_gmem_flag: bool,
     has_self_feedback: bool,
 ) -> RenderModeDecision {
+    decide_render_mode_for_pass_mrt_for_chip(
+        ADRENO740_CHIP_ID,
+        attachments,
+        resolves,
+        render_w,
+        render_h,
+        sample_count,
+        allow_gmem_flag,
+        has_self_feedback,
+    )
+}
+
+pub fn decide_render_mode_for_pass_mrt_for_chip(
+    chip_id: u32,
+    attachments: &[(&NmResourceDescriptor, bool)],
+    resolves: &[&NmResourceDescriptor],
+    render_w: u32,
+    render_h: u32,
+    sample_count: u32,
+    allow_gmem_flag: bool,
+    has_self_feedback: bool,
+) -> RenderModeDecision {
     if !allow_gmem_flag {
         return RenderModeDecision::Sysmem {
             reason: "gmem_disabled_by_batch_flag",
@@ -781,30 +820,37 @@ pub fn decide_render_mode_for_pass_mrt(
                 reason: "resolve_requires_msaa",
             };
         }
-        // Formats with blit_can_resolve use fast BLIT_EVENT_STORE resolve; other formats (e.g.
-        // EDR RGBA16_FLOAT, RG8_UNORM) stay in GMEM via Mesa store_cp_blit (TILE6_2 -> 1x, #228.1)
+        // Formats with blit_can_resolve and padded dimensions use fast BLIT_EVENT_STORE resolve;
+        // other formats or unpadded / imported IOSurface 1x targets stay in GMEM via Mesa
+        // store_cp_blit (TILE6_2 -> 1x with GRAS_A2D_SCISSOR clamped to render_w x render_h, #228.1)
         // so MSAA CLEAR uses BLIT_EVENT_CLEAR and A2D never writes dst.samples > 1.
-        let resolve_ok = if (res_desc.visibility.capability_flags
-            & visibility_flags::GMEM_APPROVED_BY_BACKEND)
-            == 0
-        {
+        let resolve_ok = if res_desc.width < render_w || res_desc.height < render_h {
             false
-        } else if blit_can_resolve(res_desc.pixel_format)
-            || res_desc.layout != ImageLayout::Linear as u16
-        {
-            attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true)
-        } else {
+        } else if attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true) {
+            true
+        } else if res_desc.layout == ImageLayout::Linear as u16 {
             let cpp = bytes_per_pixel_gmem(res_desc.pixel_format);
+            let row_bytes = u64::from(render_w).saturating_mul(u64::from(cpp));
+            let min_bytes = u64::from(render_h.saturating_sub(1))
+                .saturating_mul(u64::from(res_desc.stride_bytes))
+                .saturating_add(row_bytes);
             cpp > 0
-                && res_desc.width >= render_w
-                && res_desc.height >= render_h
                 && res_desc.gpu_addr.va != 0
                 && (res_desc.gpu_addr.va & 63) == 0
                 && res_desc.stride_bytes != 0
                 && (res_desc.stride_bytes & 63) == 0
-                && u64::from(res_desc.stride_bytes) >= u64::from(render_w).saturating_mul(u64::from(cpp))
-                && res_desc.gpu_addr.size_bytes
-                    >= u64::from(res_desc.stride_bytes).saturating_mul(u64::from(render_h))
+                && u64::from(res_desc.stride_bytes) >= row_bytes
+                && res_desc.gpu_addr.size_bytes >= min_bytes
+        } else if res_desc.layout == ImageLayout::Ubwc4 as u16
+            || res_desc.layout == ImageLayout::Tiled6_3 as u16
+        {
+            bytes_per_pixel_gmem(res_desc.pixel_format) > 0
+                && res_desc.gpu_addr.va != 0
+                && (res_desc.gpu_addr.va & 4095) == 0
+                && res_desc.stride_bytes != 0
+                && res_desc.gpu_addr.size_bytes > 0
+        } else {
+            false
         };
         if !resolve_ok {
             return RenderModeDecision::Sysmem {
@@ -854,7 +900,7 @@ pub fn decide_render_mode_for_pass_mrt(
     }
     let tile_align_h = ADRENO740_TILE_ALIGN_H;
     let gmem_align = (1u32 << block_align_shift) * tile_align_w * tile_align_h;
-    let mut gmem_blocks = ADRENO740_GMEM_USABLE_BYTES / gmem_align;
+    let mut gmem_blocks = gmem_usable_bytes_for_chip(chip_id) / gmem_align;
     let mut rem_cpp = cpp_total;
     let mut max_pixels = u32::MAX;
 
@@ -1003,6 +1049,7 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
         0
     } else if pixel_format == PixelFormat::A8Unorm as u16
         || pixel_format == PixelFormat::R8Unorm as u16
+        || pixel_format == PixelFormat::R8UnormSrgb as u16
         || pixel_format == PixelFormat::R8Snorm as u16
         || pixel_format == PixelFormat::R8Uint as u16
         || pixel_format == PixelFormat::R8Sint as u16
@@ -1010,13 +1057,17 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
     {
         1
     } else if pixel_format == PixelFormat::R16Unorm as u16
+        || pixel_format == PixelFormat::R16Snorm as u16
         || pixel_format == PixelFormat::R16Uint as u16
         || pixel_format == PixelFormat::R16Sint as u16
         || pixel_format == PixelFormat::R16Float as u16
         || pixel_format == PixelFormat::Rg8Unorm as u16
+        || pixel_format == PixelFormat::Rg8UnormSrgb as u16
         || pixel_format == PixelFormat::Rg8Snorm as u16
         || pixel_format == PixelFormat::Rg8Uint as u16
         || pixel_format == PixelFormat::Rg8Sint as u16
+        || pixel_format == PixelFormat::Gbgr422 as u16
+        || pixel_format == PixelFormat::Bgrg422 as u16
         || pixel_format == PixelFormat::Depth16Unorm as u16
     {
         2
@@ -1024,6 +1075,7 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rg32Sint as u16
         || pixel_format == PixelFormat::Rg32Float as u16
         || pixel_format == PixelFormat::Rgba16Unorm as u16
+        || pixel_format == PixelFormat::Rgba16Snorm as u16
         || pixel_format == PixelFormat::Rgba16Uint as u16
         || pixel_format == PixelFormat::Rgba16Sint as u16
         || pixel_format == PixelFormat::Rgba16Float as u16
@@ -1039,6 +1091,7 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::R32Sint as u16
         || pixel_format == PixelFormat::R32Float as u16
         || pixel_format == PixelFormat::Rg16Unorm as u16
+        || pixel_format == PixelFormat::Rg16Snorm as u16
         || pixel_format == PixelFormat::Rg16Uint as u16
         || pixel_format == PixelFormat::Rg16Sint as u16
         || pixel_format == PixelFormat::Rg16Float as u16
@@ -1050,7 +1103,9 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Bgra8Unorm as u16
         || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+        || pixel_format == PixelFormat::Rgb10A2Uint as u16
         || pixel_format == PixelFormat::Rg11B10Float as u16
+        || pixel_format == PixelFormat::Rgb9E5Float as u16
         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
         || pixel_format == PixelFormat::Depth32Float as u16
     {
@@ -1117,13 +1172,16 @@ pub fn validate_present_drawable_target(desc: &NmResourceDescriptor) -> Result<(
     Ok(())
 }
 
-/// Rule 9: Validate `GopFramebuffer` 3048x2032@120Hz scanout compatibility.
+/// Rule 9: Validate `GopFramebuffer` scanout compatibility (supports sheng 3048x2032 and
+/// caihong 3000x2120 linear scanout surfaces at 120 Hz).
 pub fn validate_gop_scanout_target(desc: &NmResourceDescriptor) -> Result<(), &'static str> {
     if (desc.visibility.capability_flags & visibility_flags::SCANOUT_COMPATIBLE) == 0 {
         return Err("target missing SCANOUT_COMPATIBLE backend flag");
     }
-    if desc.width != GOP_SCANOUT_WIDTH || desc.height != GOP_SCANOUT_HEIGHT {
-        return Err("scanout dimensions must match 3048x2032");
+    let is_sheng = desc.width == GOP_SCANOUT_WIDTH && desc.height == GOP_SCANOUT_HEIGHT;
+    let is_caihong = desc.width == 3000 && desc.height == 2120;
+    if !is_sheng && !is_caihong {
+        return Err("scanout dimensions must match 3048x2032 or 3000x2120");
     }
     if desc.layout != ImageLayout::Linear as u16 && desc.layout != ImageLayout::ScanoutLinear as u16 {
         return Err("GopFramebuffer scanout requires linear layout");
@@ -1134,11 +1192,12 @@ pub fn validate_gop_scanout_target(desc: &NmResourceDescriptor) -> Result<(), &'
     if !valid_fmt {
         return Err("unsupported GopFramebuffer scanout pixel format");
     }
-    if desc.pixel_format == PixelFormat::Bgra8Unorm as u16
-        && (desc.stride_bytes < GOP_SCANOUT_STRIDE_BYTES
-            || desc.gpu_addr.size_bytes < u64::from(GOP_SCANOUT_TOTAL_BYTES))
-    {
-        return Err("scanout stride or backing size smaller than 3048x2032 BGRX8888");
+    if desc.pixel_format == PixelFormat::Bgra8Unorm as u16 {
+        let min_stride = if is_caihong { 3000u32 * 4u32 } else { GOP_SCANOUT_STRIDE_BYTES };
+        let min_bytes = u64::from(min_stride) * u64::from(desc.height);
+        if desc.stride_bytes < min_stride || desc.gpu_addr.size_bytes < min_bytes {
+            return Err("scanout stride or backing size smaller than linear BGRX8888 frame");
+        }
     }
     Ok(())
 }
@@ -1174,7 +1233,7 @@ impl PipelineCacheKeyInput {
     /// Computes deterministic 128-bit digest across all 10 required dimensions.
     /// Contract 7: missing linked functions ALWAYS error — never silently stubbed!
     pub fn compute_digest(&self) -> Result<PipelineCacheDigest, PipelineKeyError> {
-        if self.chip_id != ADRENO740_CHIP_ID {
+        if !is_supported_adreno_chip(self.chip_id) {
             return Err(PipelineKeyError::WrongChipId(self.chip_id));
         }
         if self.compiler_rev.is_empty() {

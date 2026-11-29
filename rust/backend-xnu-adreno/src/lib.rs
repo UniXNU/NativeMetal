@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
 use native_metal_schema::{
-    visibility_flags, BackendKind, CoherencyMode, NmFenceToken, NmGpuAddress,
-    NmResourceDescriptor, NmResourceToken, NmVisibilityContract, ADRENO740_CHIP_ID,
+    is_supported_adreno_chip, visibility_flags, BackendKind, CoherencyMode, NmFenceToken,
+    NmGpuAddress, NmResourceDescriptor, NmResourceToken, NmVisibilityContract,
     ADRENO740_PAGE_BYTES,
 };
 
@@ -26,9 +26,10 @@ use crate::abi::{
     NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply, NativeAdrenoAbiDeviceInfo,
     NativeAdrenoAbiParams, NativeAdrenoAbiPriority, NativeAdrenoAbiQueue,
     NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit,
-    NativeAdrenoAbiSubmitBuffer, NativeAdrenoAbiSubmitReply, NativeAdrenoAbiTimestamp,
-    NativeAdrenoAbiWaitFence, NgpMode, NATIVE_ADRENO_ABI_MAX_BUFFERS, NATIVE_ADRENO_ABI_VERSION,
-    NATIVE_ADRENO_HANDOFF_BASE, NGP_METHOD_MODE,
+    NativeAdrenoAbiSubmitBuffer, NativeAdrenoAbiSubmitReply, NativeAdrenoAbiSubmitScoped,
+    NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence, NgpMode, NATIVE_ADRENO_ABI_MAX_BUFFERS,
+    NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS, NATIVE_ADRENO_ABI_VERSION, NATIVE_ADRENO_HANDOFF_BASE,
+    NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS, NGP_METHOD_MODE,
 };
 use crate::transport::XnuAdrenoTransport;
 
@@ -274,6 +275,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     pub ib_pool_misses: u64,
     pub cpu_clean_count: u64,
     pub cpu_invalidate_count: u64,
+    scoped_submit_supported: bool,
 }
 
 impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
@@ -293,7 +295,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
         let mut dev_info = NativeAdrenoAbiDeviceInfo::default();
         transport.call_tunnel(method::GET_DEVICE_INFO, &[], as_bytes_mut(&mut dev_info))?;
-        if dev_info.chip_id != ADRENO740_CHIP_ID {
+        if !is_supported_adreno_chip(dev_info.chip_id) {
             return Err(XnuAdrenoError::UnsupportedChip(dev_info.chip_id));
         }
 
@@ -331,6 +333,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             ib_pool_misses: 0,
             cpu_clean_count: 0,
             cpu_invalidate_count: 0,
+            scoped_submit_supported: true,
         })
     }
 
@@ -615,14 +618,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             });
         }
         if st.suspends != self.last_suspends {
-            let before = self.last_suspends;
+            // NativeAdrenoPublish.cpp:369-382 increments `g.status.suspends` on a SUCCESSFUL
+            // recoverable GPU restart ("after a restart every client goes on, as Metal's do")
+            // while preserving every innocent client's SMMU address space and BO mappings.
+            // Do NOT bump `address_space_generation` or return a fatal context-loss error here,
+            // otherwise an unrelated app's recovered hang permanently bricks WindowServer with
+            // StaleGeneration on every subsequent allocation.
             self.last_suspends = st.suspends;
-            self.address_space_generation += 1;
             self.purge_ib_pool();
-            return Err(XnuAdrenoError::GpuSuspended {
-                suspends_before: before,
-                suspends_after: st.suspends,
-            });
         }
         Ok(st)
     }
@@ -789,6 +792,30 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         wait_fence: Option<NmFenceToken>,
         wait_timeout_ns: u64,
     ) -> Result<NmFenceToken, XnuAdrenoError> {
+        self.submit_ibs_internal(ibs, None, wait_fence, wait_timeout_ns)
+    }
+
+    /// Scoped-import variant of `submit_ibs` using the 3872-byte `NativeAdrenoAbiSubmitScoped`
+    /// (`NativeAdrenoSubmitScopedImports`) so the kernel only performs cache maintenance on the
+    /// host-imported BOs actually referenced by this batch (with automatic fallback to legacy
+    /// 3104-byte full-VM submit if unsupported or > 160 total entries).
+    pub fn submit_ibs_scoped(
+        &mut self,
+        ibs: &[&[u32]],
+        scoped_imports: &[(NmResourceToken, bool)],
+        wait_fence: Option<NmFenceToken>,
+        wait_timeout_ns: u64,
+    ) -> Result<NmFenceToken, XnuAdrenoError> {
+        self.submit_ibs_internal(ibs, Some(scoped_imports), wait_fence, wait_timeout_ns)
+    }
+
+    fn submit_ibs_internal(
+        &mut self,
+        ibs: &[&[u32]],
+        scoped_imports: Option<&[(NmResourceToken, bool)]>,
+        wait_fence: Option<NmFenceToken>,
+        wait_timeout_ns: u64,
+    ) -> Result<NmFenceToken, XnuAdrenoError> {
         if ibs.is_empty() {
             return Err(XnuAdrenoError::EmptySubmission);
         }
@@ -797,6 +824,39 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         if let Some(wf) = wait_fence {
             self.validate_wait_fence(wf)?;
+        }
+
+        // Resolve deduplicated host-imported BO handles for scoped maintenance when requested.
+        let mut scoped_entries: Option<Vec<(u64, u64)>> = None;
+        if self.scoped_submit_supported {
+            if let Some(leases) = scoped_imports {
+                let mut entries: Vec<(u64, u64)> = Vec::new();
+                let mut all_valid = true;
+                for &(tok, is_write) in leases {
+                    if let Some(bo) = self.bos.get(&tok.id) {
+                        if bo.token != tok || bo.as_generation != self.address_space_generation {
+                            all_valid = false;
+                            break;
+                        }
+                        if bo.is_imported {
+                            let access = if is_write { 3u64 } else { 1u64 };
+                            if let Some(existing) = entries.iter_mut().find(|(h, _)| *h == bo.handle) {
+                                if access == 3u64 {
+                                    existing.1 = 3u64;
+                                }
+                            } else {
+                                entries.push((bo.handle, access));
+                            }
+                        }
+                    } else {
+                        all_valid = false;
+                        break;
+                    }
+                }
+                if all_valid && ibs.len() + entries.len() <= NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS {
+                    scoped_entries = Some(entries);
+                }
+            }
         }
 
         let mut sub = NativeAdrenoAbiSubmit {
@@ -963,10 +1023,48 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
 
         let mut rep = NativeAdrenoAbiSubmitReply::default();
-        if let Err(e) = self
-            .transport
-            .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
-        {
+        let submit_res = if let Some(ref entries) = scoped_entries {
+            let mut sub_scoped = NativeAdrenoAbiSubmitScoped {
+                buffer_count: sub.buffer_count,
+                reserved: NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS | (entries.len() as u32),
+                queue: sub.queue,
+                wait_fence: sub.wait_fence,
+                wait_timeout_ns: sub.wait_timeout_ns,
+                ..NativeAdrenoAbiSubmitScoped::default()
+            };
+            let n_ib = sub.buffer_count as usize;
+            sub_scoped.buffers[..n_ib].copy_from_slice(&sub.buffers[..n_ib]);
+            for (i, &(handle, access)) in entries.iter().enumerate() {
+                sub_scoped.buffers[n_ib + i] = NativeAdrenoAbiSubmitBuffer {
+                    handle,
+                    iova: 0,
+                    bytes: access,
+                };
+            }
+            const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+            let res = self.transport.call_tunnel(
+                method::SUBMIT,
+                as_bytes(&sub_scoped),
+                as_bytes_mut(&mut rep),
+            );
+            if matches!(
+                res,
+                Err(XnuAdrenoError::IoKitError {
+                    method: method::SUBMIT,
+                    status: K_IORETURN_BAD_ARGUMENT,
+                })
+            ) {
+                self.scoped_submit_supported = false;
+                self.transport
+                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+            } else {
+                res
+            }
+        } else {
+            self.transport
+                .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+        };
+        if let Err(e) = submit_res {
             let g = self.address_space_generation;
             for (h, tok, ptr, va, sz) in uploaded {
                 self.release_or_quarantine_ib(h, tok, ptr, va, sz, g);

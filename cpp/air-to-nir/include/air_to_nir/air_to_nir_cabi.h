@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
+#define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
 #define NM_AIR_CABI_VERSION         UINT32_C(3) /* v3: per-linked-function FCs + NmAirStitchGraph */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)

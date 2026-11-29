@@ -1,6 +1,12 @@
 use core::mem::{align_of, offset_of, size_of};
 
 pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
+pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
+
+#[inline]
+pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
+    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID
+}
 pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
 pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;
 pub const ADRENO740_VA_START: u64 = 0x0000_0001_0000_0000;
@@ -90,14 +96,17 @@ pub enum PixelFormat {
     None = 0,
     A8Unorm = 1,
     R8Unorm = 10,
+    R8UnormSrgb = 11,
     R8Snorm = 12,
     R8Uint = 13,
     R8Sint = 14,
     R16Unorm = 20,
+    R16Snorm = 22,
     R16Uint = 23,
     R16Sint = 24,
     R16Float = 25,
     Rg8Unorm = 30,
+    Rg8UnormSrgb = 31,
     Rg8Snorm = 32,
     Rg8Uint = 33,
     Rg8Sint = 34,
@@ -105,6 +114,7 @@ pub enum PixelFormat {
     R32Sint = 54,
     R32Float = 55,
     Rg16Unorm = 60,
+    Rg16Snorm = 62,
     Rg16Uint = 63,
     Rg16Sint = 64,
     Rg16Float = 65,
@@ -116,18 +126,23 @@ pub enum PixelFormat {
     Bgra8Unorm = 80,
     Bgra8UnormSrgb = 81,
     Rgb10A2Unorm = 90,
+    Rgb10A2Uint = 91,
     Rg11B10Float = 92,
+    Rgb9E5Float = 93,
     Bgr10A2Unorm = 94,
     Rg32Uint = 103,
     Rg32Sint = 104,
     Rg32Float = 105,
     Rgba16Unorm = 110,
+    Rgba16Snorm = 112,
     Rgba16Uint = 113,
     Rgba16Sint = 114,
     Rgba16Float = 115,
     Rgba32Uint = 123,
     Rgba32Sint = 124,
     Rgba32Float = 125,
+    Gbgr422 = 240,
+    Bgrg422 = 241,
     Depth16Unorm = 250,
     Depth32Float = 252,
     Stencil8 = 253,

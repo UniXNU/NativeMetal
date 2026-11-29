@@ -21,6 +21,18 @@ extern "C" {
 #define NM_A740_GMEM_TOTAL_BYTES        UINT32_C(0x00300000) /* 3 MiB */
 #define NM_A740_GMEM_COLOR_CCU_OFFSET   UINT32_C(0x002F4000) /* 3 MiB - 6 * 8 KiB */
 #define NM_A740_GMEM_USABLE_BYTES       UINT32_C(0x002F4000)
+/* Adreno 750 (0x43051401, a7xx_gen3, has_gmem_vpc_attr_buf = true):
+ *   - GMEM VPC attr buf: 6 * 0xC000 = 0x48000 @ 0x2B8000..0x300000
+ *   - GMEM color CCU carveout: 6 * 8 KiB = 0xC000 @ 0x2AC000..0x2B8000
+ *   - Usable GMEM tile window: 0x2AC000 (Mesa 85fda3b36405 fd6_gmem_cache.h:97-105)
+ *   - Sysmem VPC attr buf: size 0x20000 @ offset 0x1E0000 (0x180000 + 6 * 64 KiB)
+ */
+#define NM_A750_GMEM_VPC_ATTR_SIZE      UINT32_C(0x0000C000)
+#define NM_A750_GMEM_VPC_ATTR_OFFSET    UINT32_C(0x002B8000)
+#define NM_A750_GMEM_COLOR_CCU_OFFSET   UINT32_C(0x002AC000)
+#define NM_A750_GMEM_USABLE_BYTES       UINT32_C(0x002AC000)
+#define NM_A750_SYSMEM_VPC_ATTR_SIZE    UINT32_C(0x00020000)
+#define NM_A750_SYSMEM_VPC_ATTR_OFFSET  UINT32_C(0x001E0000)
 #define NM_A740_TILE_ALIGN_W            UINT32_C(96)
 #define NM_A740_TILE_ALIGN_H            UINT32_C(32)
 #define NM_A740_TILE_MAX_W              UINT32_C(2016)
@@ -72,6 +84,13 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt(const NmRenderPassBeginPayload *rp,
                                          const NmRenderPassAttachmentDesc *resolve_colors,
                                          uint32_t resolve_mask,
                                          NmA740GmemTilePlan *out_plan);
+
+/* Chip-aware variant honoring A750's 0x2AC000 usable GMEM budget (after VPC attr buf + CCU). */
+NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
+                                                  const NmRenderPassBeginPayload *rp,
+                                                  const NmRenderPassAttachmentDesc *resolve_colors,
+                                                  uint32_t resolve_mask,
+                                                  NmA740GmemTilePlan *out_plan);
 
 #ifdef __cplusplus
 }

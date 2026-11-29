@@ -24,6 +24,10 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
         case NM_FMT_R8_UNORM:
             hw_fmt = FMT6_8_UNORM;
             return true;
+        case NM_FMT_R8_UNORM_SRGB:
+            hw_fmt = FMT6_8_UNORM;
+            srgb = true;
+            return true;
         case NM_FMT_R8_SNORM:
             hw_fmt = FMT6_8_SNORM;
             return true;
@@ -38,6 +42,9 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
         case NM_FMT_DEPTH16_UNORM:
             hw_fmt = FMT6_16_UNORM;
             return true;
+        case NM_FMT_R16_SNORM:
+            hw_fmt = FMT6_16_SNORM;
+            return true;
         case NM_FMT_R16_UINT:
             hw_fmt = FMT6_16_UINT;
             return true;
@@ -49,6 +56,10 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
             return true;
         case NM_FMT_RG8_UNORM:
             hw_fmt = FMT6_8_8_UNORM;
+            return true;
+        case NM_FMT_RG8_UNORM_SRGB:
+            hw_fmt = FMT6_8_8_UNORM;
+            srgb = true;
             return true;
         case NM_FMT_RG8_SNORM:
             hw_fmt = FMT6_8_8_SNORM;
@@ -72,6 +83,9 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
             return true;
         case NM_FMT_RG16_UNORM:
             hw_fmt = FMT6_16_16_UNORM;
+            return true;
+        case NM_FMT_RG16_SNORM:
+            hw_fmt = FMT6_16_16_SNORM;
             return true;
         case NM_FMT_RG16_UINT:
             hw_fmt = FMT6_16_16_UINT;
@@ -111,12 +125,18 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
             // TPL1 texture format is FMT6_10_10_10_2_UNORM (NOT _DEST which is RB-only, #203.5).
             hw_fmt = FMT6_10_10_10_2_UNORM;
             return true;
+        case NM_FMT_RGB10A2_UINT:
+            hw_fmt = FMT6_10_10_10_2_UINT;
+            return true;
         case NM_FMT_BGR10A2_UNORM:
             hw_fmt = FMT6_10_10_10_2_UNORM;
             swap = WXYZ;
             return true;
         case NM_FMT_RG11B10_FLOAT:
             hw_fmt = FMT6_11_11_10_FLOAT;
+            return true;
+        case NM_FMT_RGB9E5_FLOAT:
+            hw_fmt = FMT6_9_9_9_E5_FLOAT;
             return true;
         case NM_FMT_RG32_UINT:
             hw_fmt = FMT6_32_32_UINT;
@@ -129,6 +149,9 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
             return true;
         case NM_FMT_RGBA16_UNORM:
             hw_fmt = FMT6_16_16_16_16_UNORM;
+            return true;
+        case NM_FMT_RGBA16_SNORM:
+            hw_fmt = FMT6_16_16_16_16_SNORM;
             return true;
         case NM_FMT_RGBA16_UINT:
             hw_fmt = FMT6_16_16_16_16_UINT;
@@ -147,6 +170,12 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
             return true;
         case NM_FMT_RGBA32_FLOAT:
             hw_fmt = FMT6_32_32_32_32_FLOAT;
+            return true;
+        case NM_FMT_GBGR422:
+            hw_fmt = FMT6_R8G8R8B8_422_UNORM;
+            return true;
+        case NM_FMT_BGRG422:
+            hw_fmt = FMT6_G8R8B8R8_422_UNORM;
             return true;
         case NM_FMT_YCBCR_420V:
         case NM_FMT_YCBCR_420F:
@@ -198,23 +227,29 @@ uint32_t tex_format_cpp(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_A8_UNORM:
         case NM_FMT_R8_UNORM:
+        case NM_FMT_R8_UNORM_SRGB:
         case NM_FMT_R8_SNORM:
         case NM_FMT_R8_UINT:
         case NM_FMT_R8_SINT:
         case NM_FMT_STENCIL8:              return 1u;
         case NM_FMT_R16_UNORM:
+        case NM_FMT_R16_SNORM:
         case NM_FMT_R16_UINT:
         case NM_FMT_R16_SINT:
         case NM_FMT_R16_FLOAT:
         case NM_FMT_RG8_UNORM:
+        case NM_FMT_RG8_UNORM_SRGB:
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
+        case NM_FMT_GBGR422:
+        case NM_FMT_BGRG422:
         case NM_FMT_DEPTH16_UNORM:         return 2u;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:
         case NM_FMT_R32_FLOAT:
         case NM_FMT_RG16_UNORM:
+        case NM_FMT_RG16_SNORM:
         case NM_FMT_RG16_UINT:
         case NM_FMT_RG16_SINT:
         case NM_FMT_RG16_FLOAT:
@@ -226,14 +261,17 @@ uint32_t tex_format_cpp(uint16_t fmt) {
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_BGR10A2_UNORM:
         case NM_FMT_RG11B10_FLOAT:
+        case NM_FMT_RGB9E5_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:
         case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u;
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
         case NM_FMT_RGBA16_UNORM:
+        case NM_FMT_RGBA16_SNORM:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA16_SINT:
         case NM_FMT_RGBA16_FLOAT:          return 8u;
@@ -257,11 +295,13 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
     base[3] = A6XX_TEX_W;
     switch (fmt) {
         case NM_FMT_R8_UNORM:
+        case NM_FMT_R8_UNORM_SRGB:
         case NM_FMT_R8_SNORM:
         case NM_FMT_R8_UINT:
         case NM_FMT_R8_SINT:
         case NM_FMT_STENCIL8:
         case NM_FMT_R16_UNORM:
+        case NM_FMT_R16_SNORM:
         case NM_FMT_DEPTH16_UNORM:
         case NM_FMT_R16_UINT:
         case NM_FMT_R16_SINT:
@@ -272,10 +312,12 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
         case NM_FMT_DEPTH32_FLOAT:
         case NM_FMT_DEPTH32_FLOAT_STENCIL8:
         case NM_FMT_RG8_UNORM:
+        case NM_FMT_RG8_UNORM_SRGB:
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
         case NM_FMT_RG16_UNORM:
+        case NM_FMT_RG16_SNORM:
         case NM_FMT_RG16_UINT:
         case NM_FMT_RG16_SINT:
         case NM_FMT_RG16_FLOAT:
@@ -283,6 +325,17 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
         case NM_FMT_RG11B10_FLOAT:
+        case NM_FMT_RGB9E5_FLOAT:
+            base[3] = A6XX_TEX_ONE;
+            break;
+        case NM_FMT_GBGR422:
+        case NM_FMT_BGRG422:
+            // Match Mesa fd6_view.cc:44-68 & Metal GBGR422/BGRG422 spec:
+            // Adreno TPL1 decodes 4:2:2 into (X=Y, Y=Cb/U, Z=Cr/V) with WZYX swap;
+            // swizzle to Metal (.r=Cr/V, .g=Y, .b=Cb/U, .a=1.0).
+            base[0] = A6XX_TEX_Z;
+            base[1] = A6XX_TEX_X;
+            base[2] = A6XX_TEX_Y;
             base[3] = A6XX_TEX_ONE;
             break;
         default:

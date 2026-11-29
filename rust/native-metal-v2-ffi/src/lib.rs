@@ -61,6 +61,7 @@ struct NmPm4EmitConfig {
     max_bo_refs_per_ib: u32,
     max_relocs_per_ib: u32,
     max_segments: u32,
+    chip_id: u32,
 }
 
 #[cfg(target_os = "macos")]
@@ -324,6 +325,14 @@ impl DeviceInner {
             all_retired.append(&mut retired);
         }
         self.finish_retired_tokens(all_retired);
+    }
+
+    fn sync_registry_generation(&mut self) {
+        let bg = self.backend.address_space_generation();
+        if bg > self.registry.address_space_generation() {
+            let retired = self.lifecycle.on_device_reset(&mut self.registry, bg);
+            self.finish_retired_tokens(retired);
+        }
     }
 }
 
@@ -786,6 +795,7 @@ fn resource_alloc_impl(
             }
         }
     };
+    g.sync_registry_generation();
     if let Err(e) = g.registry.register_resource(desc, None, None) {
         let acct = g.registry.accounting();
         g.last_error = format!(
@@ -1708,6 +1718,7 @@ pub extern "C" fn nm_v2_batch_create(
             DESKTOP_MAX_BO_REFS_PER_IB,
             DESKTOP_MAX_RELOCS_PER_IB,
         );
+        plan.set_chip_id(g.backend.device_info().chip_id);
         let batch = Box::new(NmV2CommandBatch {
             owner_device_id: g.device_id,
             plan: Mutex::new(plan),
@@ -2615,7 +2626,7 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers_ex(
     attr_count: u32,
 ) -> i32 {
     guard_ffi(|| {
-        if batch.is_null() || binding_count > 8 || attr_count > 8 {
+        if batch.is_null() || binding_count > 16 || attr_count > 16 {
             return NM_V2_ERR_INVALID_ARG;
         }
         if (binding_count > 0 && bindings.is_null()) || (attr_count > 0 && attrs.is_null()) {
@@ -4269,7 +4280,8 @@ pub extern "C" fn nm_v2_batch_barrier(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        p.explicit_barrier(flush_cache != 0, invalidate_cache != 0);
+        let fb_fetch_only = flush_cache == 2;
+        p.explicit_barrier_ex(flush_cache != 0, invalidate_cache != 0, fb_fetch_only);
         NM_V2_OK
     })
 }
@@ -4635,6 +4647,7 @@ pub extern "C" fn nm_v2_batch_commit(
             DESKTOP_MAX_BO_REFS_PER_IB,
             DESKTOP_MAX_RELOCS_PER_IB,
         );
+        replacement.set_chip_id(g.backend.device_info().chip_id);
         let taken_plan = core::mem::replace(&mut *p, replacement);
         let frozen = {
             let DeviceInner {
@@ -4718,7 +4731,36 @@ pub extern "C" fn nm_v2_batch_commit(
             }
         };
 
-        // Emit A740 PM4 IB segments via C++ `pm4-a740` on macOS (or NOP IB in Linux host CI mock).
+        // Collect deduplicated root BO leases (token, is_write) for kernel scoped import maintenance.
+        let mut scoped_imports: Vec<(NmResourceToken, bool)> =
+            Vec::with_capacity(frozen.leases.len().min(64));
+        if frozen.leases.len() <= 16 {
+            for (tok, access) in frozen.leases.iter() {
+                let root_tok = g.root_bo_token(tok);
+                let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+                if let Some(existing) = scoped_imports.iter_mut().find(|(t, _)| t.id == root_tok.id)
+                {
+                    existing.1 |= is_write;
+                } else {
+                    scoped_imports.push((root_tok, is_write));
+                }
+            }
+        } else {
+            let mut idx_by_id: std::collections::HashMap<u64, usize> =
+                std::collections::HashMap::with_capacity(frozen.leases.len());
+            for (tok, access) in frozen.leases.iter() {
+                let root_tok = g.root_bo_token(tok);
+                let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+                if let Some(&idx) = idx_by_id.get(&root_tok.id) {
+                    scoped_imports[idx].1 |= is_write;
+                } else {
+                    idx_by_id.insert(root_tok.id, scoped_imports.len());
+                    scoped_imports.push((root_tok, is_write));
+                }
+            }
+        }
+
+        // Emit A740/A750 PM4 IB segments via C++ `pm4-a740` on macOS (or NOP IB in Linux host CI mock).
         #[cfg(target_os = "macos")]
         let fence = {
             let cfg = NmPm4EmitConfig {
@@ -4726,6 +4768,7 @@ pub extern "C" fn nm_v2_batch_commit(
                 max_bo_refs_per_ib: DESKTOP_MAX_BO_REFS_PER_IB,
                 max_relocs_per_ib: DESKTOP_MAX_RELOCS_PER_IB,
                 max_segments: DESKTOP_MAX_SEGMENTS,
+                chip_id: g.backend.device_info().chip_id,
             };
             let mut seg_res = NmPm4SegmentedResult {
                 words: core::ptr::null_mut(),
@@ -4768,7 +4811,7 @@ pub extern "C" fn nm_v2_batch_commit(
             let submit_res = if seg_res.segment_count == 0 {
                 // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
                 let nop = [0x7010_0001u32, 0u32];
-                g.backend.submit_ibs(&[&nop], None, 5_000_000_000)
+                g.backend.submit_ibs_scoped(&[&nop], &scoped_imports, None, 5_000_000_000)
             } else {
                 // P1-2: Validate C++ emitter pointers and every segment [start..end] range before
                 // constructing Rust slices so malformed/corrupt FFI output can never UB or panic.
@@ -4801,9 +4844,9 @@ pub extern "C" fn nm_v2_batch_commit(
                 };
                 if slices.is_empty() {
                     let nop = [0x7010_0001u32, 0u32];
-                    g.backend.submit_ibs(&[&nop], None, 5_000_000_000)
+                    g.backend.submit_ibs_scoped(&[&nop], &scoped_imports, None, 5_000_000_000)
                 } else {
-                    g.backend.submit_ibs(&slices, None, 5_000_000_000)
+                    g.backend.submit_ibs_scoped(&slices, &scoped_imports, None, 5_000_000_000)
                 }
             };
             unsafe {
@@ -4940,6 +4983,7 @@ pub extern "C" fn nm_v2_wait_fence(
                 g.retire_completed_fences_up_to(fence_value, fence);
                 g.last_completed_fence = g.last_completed_fence.max(fence.value);
                 if poll_err {
+                    g.sync_registry_generation();
                     return NM_V2_ERR_FAULT;
                 }
                 g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
@@ -4988,6 +5032,7 @@ pub extern "C" fn nm_v2_wait_fence(
                         // succeeded and subsequent poll_status() observed the fault/suspend.
                         g.retire_completed_fences_up_to(fence_value, fence);
                         g.last_completed_fence = g.last_completed_fence.max(fence.value);
+                        g.sync_registry_generation();
                         return NM_V2_ERR_FAULT;
                     }
                     Err(_) => {
@@ -5065,14 +5110,17 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
     match mtl_fmt {
         1 => PixelFormat::A8Unorm as u16,               // MTLPixelFormatA8Unorm
         10 => PixelFormat::R8Unorm as u16,              // MTLPixelFormatR8Unorm
+        11 => PixelFormat::R8UnormSrgb as u16,          // MTLPixelFormatR8Unorm_sRGB
         12 => PixelFormat::R8Snorm as u16,              // MTLPixelFormatR8Snorm
         13 => PixelFormat::R8Uint as u16,               // MTLPixelFormatR8Uint
         14 => PixelFormat::R8Sint as u16,               // MTLPixelFormatR8Sint
         20 => PixelFormat::R16Unorm as u16,             // MTLPixelFormatR16Unorm (P010 Y plane)
+        22 => PixelFormat::R16Snorm as u16,             // MTLPixelFormatR16Snorm
         23 => PixelFormat::R16Uint as u16,              // MTLPixelFormatR16Uint
         24 => PixelFormat::R16Sint as u16,              // MTLPixelFormatR16Sint
         25 => PixelFormat::R16Float as u16,             // MTLPixelFormatR16Float
         30 => PixelFormat::Rg8Unorm as u16,             // MTLPixelFormatRG8Unorm
+        31 => PixelFormat::Rg8UnormSrgb as u16,         // MTLPixelFormatRG8Unorm_sRGB
         32 => PixelFormat::Rg8Snorm as u16,             // MTLPixelFormatRG8Snorm
         33 => PixelFormat::Rg8Uint as u16,              // MTLPixelFormatRG8Uint
         34 => PixelFormat::Rg8Sint as u16,              // MTLPixelFormatRG8Sint
@@ -5080,6 +5128,7 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         54 => PixelFormat::R32Sint as u16,              // MTLPixelFormatR32Sint
         55 => PixelFormat::R32Float as u16,             // MTLPixelFormatR32Float
         60 => PixelFormat::Rg16Unorm as u16,            // MTLPixelFormatRG16Unorm (P010 UV plane)
+        62 => PixelFormat::Rg16Snorm as u16,            // MTLPixelFormatRG16Snorm
         63 => PixelFormat::Rg16Uint as u16,             // MTLPixelFormatRG16Uint
         64 => PixelFormat::Rg16Sint as u16,             // MTLPixelFormatRG16Sint
         65 => PixelFormat::Rg16Float as u16,            // MTLPixelFormatRG16Float
@@ -5091,18 +5140,23 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         80 => PixelFormat::Bgra8Unorm as u16,           // MTLPixelFormatBGRA8Unorm
         81 => PixelFormat::Bgra8UnormSrgb as u16,       // MTLPixelFormatBGRA8Unorm_sRGB
         90 => PixelFormat::Rgb10A2Unorm as u16,         // MTLPixelFormatRGB10A2Unorm
+        91 => PixelFormat::Rgb10A2Uint as u16,          // MTLPixelFormatRGB10A2Uint
         92 => PixelFormat::Rg11B10Float as u16,         // MTLPixelFormatRG11B10Float
+        93 => PixelFormat::Rgb9E5Float as u16,          // MTLPixelFormatRGB9E5Float
         94 => PixelFormat::Bgr10A2Unorm as u16,         // MTLPixelFormatBGR10A2Unorm
         103 => PixelFormat::Rg32Uint as u16,            // MTLPixelFormatRG32Uint
         104 => PixelFormat::Rg32Sint as u16,            // MTLPixelFormatRG32Sint
         105 => PixelFormat::Rg32Float as u16,           // MTLPixelFormatRG32Float
         110 => PixelFormat::Rgba16Unorm as u16,         // MTLPixelFormatRGBA16Unorm
+        112 => PixelFormat::Rgba16Snorm as u16,         // MTLPixelFormatRGBA16Snorm
         113 => PixelFormat::Rgba16Uint as u16,          // MTLPixelFormatRGBA16Uint
         114 => PixelFormat::Rgba16Sint as u16,          // MTLPixelFormatRGBA16Sint
         115 => PixelFormat::Rgba16Float as u16,         // MTLPixelFormatRGBA16Float
         123 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGBA32Uint
         124 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGBA32Sint
         125 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGBA32Float
+        240 => PixelFormat::Gbgr422 as u16,             // MTLPixelFormatGBGR422 ('yuvs' / YUYV)
+        241 => PixelFormat::Bgrg422 as u16,             // MTLPixelFormatBGRG422 ('2vuy' / UYVY)
         250 => PixelFormat::Depth16Unorm as u16,        // MTLPixelFormatDepth16Unorm
         252 => PixelFormat::Depth32Float as u16,        // MTLPixelFormatDepth32Float
         253 => PixelFormat::Stencil8 as u16,            // MTLPixelFormatStencil8

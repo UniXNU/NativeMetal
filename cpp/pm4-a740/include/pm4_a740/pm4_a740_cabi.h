@@ -19,6 +19,7 @@ typedef struct NmPm4EmitConfig {
     uint32_t max_bo_refs_per_ib;
     uint32_t max_relocs_per_ib;
     uint32_t max_segments;
+    uint32_t chip_id; /* 0 defaults to NM_ADRENO740_CHIP_ID; pass NM_ADRENO750_CHIP_ID for A750 */
 } NmPm4EmitConfig;
 
 typedef struct NmPm4SegmentedResult {

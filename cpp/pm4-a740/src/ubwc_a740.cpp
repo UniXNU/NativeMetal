@@ -44,23 +44,26 @@ uint32_t ceil_log2_u32(uint32_t v) {
 }
 
 bool is_r8g8_2comp_format(uint16_t fmt) {
-    return fmt == NM_FMT_RG8_UNORM || fmt == NM_FMT_RG8_SNORM ||
-           fmt == NM_FMT_RG8_UINT || fmt == NM_FMT_RG8_SINT;
+    return fmt == NM_FMT_RG8_UNORM || fmt == NM_FMT_RG8_UNORM_SRGB ||
+           fmt == NM_FMT_RG8_SNORM || fmt == NM_FMT_RG8_UINT || fmt == NM_FMT_RG8_SINT;
 }
 
 uint32_t base_cpp_tiled63(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_A8_UNORM:
         case NM_FMT_R8_UNORM:
+        case NM_FMT_R8_UNORM_SRGB:
         case NM_FMT_R8_SNORM:
         case NM_FMT_R8_UINT:
         case NM_FMT_R8_SINT:
         case NM_FMT_STENCIL8:               return 1u;
         case NM_FMT_R16_UNORM:
+        case NM_FMT_R16_SNORM:
         case NM_FMT_R16_UINT:
         case NM_FMT_R16_SINT:
         case NM_FMT_R16_FLOAT:
         case NM_FMT_RG8_UNORM:
+        case NM_FMT_RG8_UNORM_SRGB:
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
@@ -69,6 +72,7 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
         case NM_FMT_R32_SINT:
         case NM_FMT_R32_FLOAT:
         case NM_FMT_RG16_UNORM:
+        case NM_FMT_RG16_SNORM:
         case NM_FMT_RG16_UINT:
         case NM_FMT_RG16_SINT:
         case NM_FMT_RG16_FLOAT:
@@ -80,14 +84,17 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_BGR10A2_UNORM:
         case NM_FMT_RG11B10_FLOAT:
+        case NM_FMT_RGB9E5_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:
         case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u;
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
         case NM_FMT_RGBA16_UNORM:
+        case NM_FMT_RGBA16_SNORM:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA16_SINT:
         case NM_FMT_RGBA16_FLOAT:           return 8u;
@@ -99,18 +106,16 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
 }
 
 uint32_t base_cpp_ubwc(uint16_t fmt) {
-    // SNORM formats conservatively remain Linear/TILED_6_3 (Contract 7); all UNORM/FLOAT/UINT/SINT
-    // and D16/D32F formats map natively to A740 UBWC 4.0 (Mesa tu_image.cc + fd6_layout.c).
+    // Match Mesa 85fda3b36405 tu_image.cc:341-357, fd6_resource.cc:80-113, and freedreno_devices.py:
+    // - Adreno 740/750 have `has_8bpp_ubwc = false` (all 8bpp 1-plane formats R8*/A8_UNORM must NOT use UBWC).
+    // - RGB9E5_FLOAT (`VK_FORMAT_E5B9G9R9_UFLOAT_PACK32`) and SNORM formats do not use UBWC.
     switch (fmt) {
-        case NM_FMT_A8_UNORM:
-        case NM_FMT_R8_UNORM:
-        case NM_FMT_R8_UINT:
-        case NM_FMT_R8_SINT:           return 1u;
         case NM_FMT_R16_UNORM:
         case NM_FMT_R16_UINT:
         case NM_FMT_R16_SINT:
         case NM_FMT_R16_FLOAT:
         case NM_FMT_RG8_UNORM:
+        case NM_FMT_RG8_UNORM_SRGB:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
         case NM_FMT_DEPTH16_UNORM:     return 2u;
@@ -128,6 +133,7 @@ uint32_t base_cpp_ubwc(uint16_t fmt) {
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_BGR10A2_UNORM:
         case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:     return 4u;

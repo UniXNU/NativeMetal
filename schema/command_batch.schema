@@ -309,15 +309,15 @@
       ]
     },
     "NmVertexInputPayload": {
-      "size": 336,
+      "size": 656,
       "align": 8,
       "fields": [
         {"name": "binding_count", "type": "u32", "offset": 0},
         {"name": "attr_count", "type": "u32", "offset": 4},
         {"name": "reserved0", "type": "u32", "offset": 8},
         {"name": "reserved1", "type": "u32", "offset": 12},
-        {"name": "bindings", "type": "[NmVertexBufferBinding; 8]", "offset": 16},
-        {"name": "attrs", "type": "[NmVertexAttributeDesc; 8]", "offset": 208}
+        {"name": "bindings", "type": "[NmVertexBufferBinding; 16]", "offset": 16},
+        {"name": "attrs", "type": "[NmVertexAttributeDesc; 16]", "offset": 400}
       ]
     },
     "NmDepthStencilPayload": {

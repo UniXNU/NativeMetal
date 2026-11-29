@@ -25,15 +25,18 @@ uint32_t pixel_format_cpp(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_A8_UNORM:
         case NM_FMT_R8_UNORM:
+        case NM_FMT_R8_UNORM_SRGB:
         case NM_FMT_R8_SNORM:
         case NM_FMT_R8_UINT:
         case NM_FMT_R8_SINT:
         case NM_FMT_STENCIL8:               return 1u;
         case NM_FMT_R16_UNORM:
+        case NM_FMT_R16_SNORM:
         case NM_FMT_R16_UINT:
         case NM_FMT_R16_SINT:
         case NM_FMT_R16_FLOAT:
         case NM_FMT_RG8_UNORM:
+        case NM_FMT_RG8_UNORM_SRGB:
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
@@ -42,6 +45,7 @@ uint32_t pixel_format_cpp(uint16_t fmt) {
         case NM_FMT_R32_SINT:
         case NM_FMT_R32_FLOAT:
         case NM_FMT_RG16_UNORM:
+        case NM_FMT_RG16_SNORM:
         case NM_FMT_RG16_UINT:
         case NM_FMT_RG16_SINT:
         case NM_FMT_RG16_FLOAT:
@@ -53,13 +57,16 @@ uint32_t pixel_format_cpp(uint16_t fmt) {
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_BGR10A2_UNORM:
         case NM_FMT_RG11B10_FLOAT:
+        case NM_FMT_RGB9E5_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:          return 4u;
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
         case NM_FMT_RGBA16_UNORM:
+        case NM_FMT_RGBA16_SNORM:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA16_SINT:
         case NM_FMT_RGBA16_FLOAT:           return 8u;
@@ -79,6 +86,7 @@ bool is_gmem_pure_uint_format(uint16_t fmt) {
         case NM_FMT_R32_UINT:
         case NM_FMT_RG16_UINT:
         case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RG32_UINT:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA32_UINT:
@@ -115,14 +123,17 @@ enum a6xx_format map_gmem_color_format(uint16_t fmt, enum a3xx_color_swap &swap,
     switch (fmt) {
         case NM_FMT_A8_UNORM:          return FMT6_A8_UNORM;
         case NM_FMT_R8_UNORM:          return FMT6_8_UNORM;
+        case NM_FMT_R8_UNORM_SRGB:     srgb = true; return FMT6_8_UNORM;
         case NM_FMT_R8_SNORM:          return FMT6_8_SNORM;
         case NM_FMT_R8_UINT:           return FMT6_8_UINT;
         case NM_FMT_R8_SINT:           return FMT6_8_SINT;
         case NM_FMT_R16_UNORM:         return FMT6_16_UNORM;
+        case NM_FMT_R16_SNORM:         return FMT6_16_SNORM;
         case NM_FMT_R16_UINT:          return FMT6_16_UINT;
         case NM_FMT_R16_SINT:          return FMT6_16_SINT;
         case NM_FMT_R16_FLOAT:         return FMT6_16_FLOAT;
         case NM_FMT_RG8_UNORM:         return FMT6_8_8_UNORM;
+        case NM_FMT_RG8_UNORM_SRGB:    srgb = true; return FMT6_8_8_UNORM;
         case NM_FMT_RG8_SNORM:         return FMT6_8_8_SNORM;
         case NM_FMT_RG8_UINT:          return FMT6_8_8_UINT;
         case NM_FMT_RG8_SINT:          return FMT6_8_8_SINT;
@@ -130,6 +141,7 @@ enum a6xx_format map_gmem_color_format(uint16_t fmt, enum a3xx_color_swap &swap,
         case NM_FMT_R32_SINT:          return FMT6_32_SINT;
         case NM_FMT_R32_FLOAT:         return FMT6_32_FLOAT;
         case NM_FMT_RG16_UNORM:        return FMT6_16_16_UNORM;
+        case NM_FMT_RG16_SNORM:        return FMT6_16_16_SNORM;
         case NM_FMT_RG16_UINT:         return FMT6_16_16_UINT;
         case NM_FMT_RG16_SINT:         return FMT6_16_16_SINT;
         case NM_FMT_RG16_FLOAT:        return FMT6_16_16_FLOAT;
@@ -141,12 +153,15 @@ enum a6xx_format map_gmem_color_format(uint16_t fmt, enum a3xx_color_swap &swap,
         case NM_FMT_BGRA8_UNORM:       swap = WXYZ; return FMT6_8_8_8_8_UNORM;
         case NM_FMT_BGRA8_UNORM_SRGB:  swap = WXYZ; srgb = true; return FMT6_8_8_8_8_UNORM;
         case NM_FMT_RGB10A2_UNORM:     return FMT6_10_10_10_2_UNORM_DEST;
+        case NM_FMT_RGB10A2_UINT:      return FMT6_10_10_10_2_UINT;
         case NM_FMT_BGR10A2_UNORM:     swap = WXYZ; return FMT6_10_10_10_2_UNORM_DEST;
         case NM_FMT_RG11B10_FLOAT:     return FMT6_11_11_10_FLOAT;
+        case NM_FMT_RGB9E5_FLOAT:      return FMT6_9_9_9_E5_FLOAT;
         case NM_FMT_RG32_UINT:         return FMT6_32_32_UINT;
         case NM_FMT_RG32_SINT:         return FMT6_32_32_SINT;
         case NM_FMT_RG32_FLOAT:        return FMT6_32_32_FLOAT;
         case NM_FMT_RGBA16_UNORM:      return FMT6_16_16_16_16_UNORM;
+        case NM_FMT_RGBA16_SNORM:      return FMT6_16_16_16_16_SNORM;
         case NM_FMT_RGBA16_UINT:       return FMT6_16_16_16_16_UINT;
         case NM_FMT_RGBA16_SINT:       return FMT6_16_16_16_16_SINT;
         case NM_FMT_RGBA16_FLOAT:      return FMT6_16_16_16_16_FLOAT;
@@ -360,6 +375,7 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
             out_dw[0] = u8_unorm(c[3]);
             break;
         case NM_FMT_R8_UNORM:
+        case NM_FMT_R8_UNORM_SRGB:
             out_dw[0] = u8_unorm(c[0]);
             break;
         case NM_FMT_R8_SNORM:
@@ -380,6 +396,7 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
             out_dw[0] = static_cast<uint32_t>(float32_to_fp16(c[0]));
             break;
         case NM_FMT_RG8_UNORM:
+        case NM_FMT_RG8_UNORM_SRGB:
             out_dw[0] = u8_unorm(c[0]) | (u8_unorm(c[1]) << 8u);
             break;
         case NM_FMT_RG8_SNORM:
@@ -947,6 +964,7 @@ enum a6xx_sp_a2d_output_ifmt_type map_gmem_a2d_output_ifmt_type(uint16_t fmt) {
         case NM_FMT_R32_UINT:
         case NM_FMT_RG16_UINT:
         case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RG32_UINT:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA32_UINT:
@@ -1189,6 +1207,15 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt(const NmRenderPassBeginPayload *rp,
                                          const NmRenderPassAttachmentDesc *resolve_colors,
                                          uint32_t resolve_mask,
                                          NmA740GmemTilePlan *out_plan) {
+    return nm_a740_plan_gmem_tiles_mrt_for_chip(
+        NM_ADRENO740_CHIP_ID, rp, resolve_colors, resolve_mask, out_plan);
+}
+
+NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
+                                                  const NmRenderPassBeginPayload *rp,
+                                                  const NmRenderPassAttachmentDesc *resolve_colors,
+                                                  uint32_t resolve_mask,
+                                                  NmA740GmemTilePlan *out_plan) {
     if (!rp || !out_plan) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -1246,7 +1273,34 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt(const NmRenderPassBeginPayload *rp,
             }
             if (!attachment_safe_for_fast_gmem_resolve(res, rp->render_width, rp->render_height,
                                                        base_cpp, 1u, true, true)) {
-                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                // Allow unpadded / imported 1x targets via Mesa store_cp_blit (TILE6_2 -> 1x with
+                // GRAS_A2D_SCISSOR clamped to render_width x render_height).
+                bool cp_blit_ok = false;
+                if (base_cpp > 0u && res.width >= rp->render_width && res.height >= rp->render_height) {
+                    if (res.layout == NM_LAYOUT_UBWC_4) {
+                        NmA740Ubwc4Layout ubwc{};
+                        cp_blit_ok = (nm_a740_validate_ubwc4_surface(
+                                          res.va, res.size_bytes, 1u, res.width, res.height,
+                                          res.stride_bytes, res.pixel_format, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK);
+                    } else if (res.layout == NM_LAYOUT_TILED_6_3) {
+                        NmA740Tiled63Layout tiled{};
+                        cp_blit_ok = (nm_a740_validate_tiled63_surface(
+                                          res.va, res.size_bytes, 1u, res.width, res.height,
+                                          res.stride_bytes, res.pixel_format, 1u, 1u, &tiled) == NM_EMIT_OK);
+                    } else if (res.layout == NM_LAYOUT_LINEAR &&
+                               res.va != 0 && (res.va & 0x3Fu) == 0 &&
+                               res.stride_bytes != 0 && (res.stride_bytes & 0x3Fu) == 0) {
+                        const uint64_t row_bytes = static_cast<uint64_t>(rp->render_width) * base_cpp;
+                        const uint64_t min_bytes =
+                            static_cast<uint64_t>(rp->render_height - 1u) * static_cast<uint64_t>(res.stride_bytes) +
+                            row_bytes;
+                        cp_blit_ok = (static_cast<uint64_t>(res.stride_bytes) >= row_bytes) &&
+                                     (res.size_bytes >= min_bytes);
+                    }
+                }
+                if (!cp_blit_ok) {
+                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                }
             }
         }
         min_cpp = std::min(min_cpp, c_cpp[i]);
@@ -1290,7 +1344,9 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt(const NmRenderPassBeginPayload *rp,
     }
     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
-    uint32_t gmem_blocks = NM_A740_GMEM_USABLE_BYTES / gmem_align;
+    const uint32_t usable_gmem_bytes =
+        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
+    uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
     uint32_t offset = 0u;
@@ -1420,16 +1476,18 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     st = writer.emit_reg32(ccu_cntl);
     if (st != NM_EMIT_OK) return st;
 
-    // Bit-exact A740 GMEM CCU carveout @ 0x2F4000 (golden 05_ycbcr_video__pid661__sub1.txt:481).
+    // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
     // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits these via PKT4, never CRB.
+    const uint32_t gmem_ccu_offset =
+        writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
     const auto ccu_cache = RB_CCU_CACHE_CNTL(
         A7XX,
         .depth_offset_hi = 0,
-        .color_offset_hi = 1,
+        .color_offset_hi = gmem_ccu_offset >> 21u,
         .depth_cache_size = CCU_CACHE_SIZE_FULL,
         .depth_offset = 0,
         .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
-        .color_offset = 0xf4000u,
+        .color_offset = gmem_ccu_offset & 0x1FFFFFu,
     );
     // tu7_emit_tile_render_begin_regs (tu_cmd_buffer.cc:1562-1566): ALL targets in GMEM!
     const auto buf_cntl = RB_BUFFER_CNTL(A7XX, .dword = 0u);
@@ -1437,6 +1495,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const auto gras_fov = GRAS_BIN_FOVEAT(A7XX, .dword = 0u);
     const auto rb_fov = RB_BIN_FOVEAT(A7XX, .dword = 0u);
     st = writer.emit_reg32(ccu_cache);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_a750_vpc_attr_buf(true);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(buf_cntl);
     if (st != NM_EMIT_OK) return st;
@@ -1998,7 +2058,12 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
             if (!resolve_colors || (resolve_mask & (1u << i)) == 0u) {
                 return NM_EMIT_ERR_INVALID_ARGUMENT;
             }
-            if (!nm_a740_gmem_blit_can_resolve(ci.pixel_format)) {
+            const uint32_t base_cpp = pixel_format_cpp(ci.pixel_format);
+            const bool can_fast_resolve =
+                nm_a740_gmem_blit_can_resolve(ci.pixel_format) &&
+                attachment_safe_for_fast_gmem_resolve(resolve_colors[i], rp.render_width, rp.render_height,
+                                                      base_cpp, 1u, true, true);
+            if (!can_fast_resolve) {
                 cp_blit_resolve_mask |= (1u << i);
             } else if (!do_store) {
                 st = emit_resolve_mem_blit(writer, resolve_colors[i], plan.color_gmem_offset[i],
@@ -2052,6 +2117,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
             const auto &ci = rp.colors[i];
             if (ci.pixel_format == NM_FMT_NONE) continue;
             if (ci.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE &&
+                (cp_blit_resolve_mask & (1u << i)) == 0u &&
                 nm_a740_gmem_blit_can_resolve(ci.pixel_format)) {
                 st = emit_resolve_mem_blit(writer, resolve_colors[i], plan.color_gmem_offset[i],
                                            rp.sample_count, 1u /* resolve to MSAA_ONE */,
@@ -2097,10 +2163,17 @@ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
 }
 
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
-    // 1. Clean A7XX blit/resolve cache so GMEM->SYSMEM stores are visible to UCHE/TPL1/CPU
+    // 1. Clean A7XX blit/resolve cache (+ A750 CACHE_CLEAN for ubwc_coherency_quirk) so
+    //    GMEM->SYSMEM stores are 100% visible to UCHE/TPL1/CPU
     //    (tu6_tile_render_end:3809 FD_CCU_CLEAN_BLIT_CACHE -> CCU_RESOLVE_CLEAN).
     NmEmitStatus st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
     if (st != NM_EMIT_OK) return st;
+    if (writer.is_a750()) {
+        st = emit_event_write7(writer, CACHE_CLEAN);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
     st = emit_event_write7(writer, CACHE_INVALIDATE7);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
@@ -2108,11 +2181,13 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
 
-    // 2. Clean & invalidate CCU BEFORE changing RB_CCU_CACHE_CNTL back to SYSMEM (0x180000)
-    //    so live CCU lines are never orphaned at the old 0x2F4000 GMEM offset.
+    // 2. Clean, WFI, then invalidate CCU BEFORE changing RB_CCU_CACHE_CNTL back to SYSMEM (0x180000)
+    //    so live CCU lines are never dropped mid-drain or orphaned at the old 0x2F4000 GMEM offset.
     st = emit_event_write7(writer, CCU_CLEAN_COLOR);
     if (st != NM_EMIT_OK) return st;
     st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     st = emit_event_write7(writer, CCU_INVALIDATE_COLOR);
     if (st != NM_EMIT_OK) return st;
@@ -2175,6 +2250,8 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
     const auto tpla_wo = TPL1_A2D_WINDOW_OFFSET(A7XX, .x = 0, .y = 0);
 
     st = writer.emit_reg32(ccu_sys);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_a750_vpc_attr_buf(false);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(buf_sys);
     if (st != NM_EMIT_OK) return st;
