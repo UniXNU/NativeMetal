@@ -11061,7 +11061,9 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         [_pendingEventSignals removeAllObjects];
         [_pendingEventWaits removeAllObjects];
     }
-    if (shouldPresent && signals.count > 0) {
+    // Signal encoded events whether or not the command buffer succeeded: waiters observe the failure through
+    // the command buffer's status/error, and an unsignalled event would block them until they time out.
+    if (signals.count > 0) {
         for (NMV2PendingEventOp *sig in signals) {
             if (sig->_event) {
                 [sig->_event _signalFromGpuOrCpu:sig->_value];
@@ -11492,6 +11494,19 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
                         }
                         break;
                     }
+                }
+            }
+        }
+    }
+    // A failed command buffer still advances the MTLEvent / MTLSharedEvent values its segments encoded
+    // (signals only ever raise the value, so segments that already signalled are unaffected). Otherwise a
+    // later encodeWaitForEvent: or another client's waitUntilSignaledValue: blocks until it times out.
+    if (hasExistingError && segs.count > 0) {
+        @synchronized(self) {
+            if (!_pendingEventSignals) _pendingEventSignals = [[NSMutableArray alloc] init];
+            for (NMV2CmdSegment *seg in segs) {
+                if (seg->_kind == kNMV2SegGpuBatch && seg->_signals.count > 0) {
+                    [_pendingEventSignals addObjectsFromArray:seg->_signals];
                 }
             }
         }
