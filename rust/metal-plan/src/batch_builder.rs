@@ -471,6 +471,113 @@ impl CommandPlan {
         Ok(pid)
     }
 
+    fn active_pass_desc_mut(&mut self) -> Result<&mut RenderPassDescriptor, PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        let pid = self.active_pass_id;
+        for op in self.ops.iter_mut().rev() {
+            if let PlannedOp::BeginPass { pass_id, desc, .. } = op {
+                if *pass_id == pid {
+                    return desc.as_mut().ok_or(PlanError::Emit(EmitStatus::InvalidArgument));
+                }
+                break;
+            }
+        }
+        Err(PlanError::PassNotOpen)
+    }
+
+    /// Deferred `MTLRenderCommandEncoder::setColorStoreAction:atIndex:` before `endEncoding`.
+    /// Updates the open pass's color attachment store action and optional MSAA resolve target.
+    pub fn set_color_store_action(
+        &mut self,
+        index: usize,
+        store_action: StoreAction,
+        resolve_texture: Option<NmResourceToken>,
+    ) -> Result<(), PlanError> {
+        let mut lease_resolve: Option<NmResourceToken> = None;
+        {
+            let rp = self.active_pass_desc_mut()?;
+            if index >= rp.color_attachments.len() {
+                return Err(EmitStatus::InvalidArgument.into());
+            }
+            let samples = rp.sample_count.max(1);
+            let att = &mut rp.color_attachments[index];
+            if att.texture.id == 0 {
+                return Err(EmitStatus::InvalidArgument.into());
+            }
+            let wants_resolve = matches!(
+                store_action,
+                StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+            );
+            if wants_resolve {
+                if samples <= 1 {
+                    return Err(EmitStatus::UnsupportedFeature.into());
+                }
+                let eff_resolve = resolve_texture
+                    .filter(|t| t.id != 0)
+                    .or_else(|| att.resolve_texture.filter(|t| t.id != 0));
+                let Some(rtok) = eff_resolve else {
+                    return Err(EmitStatus::UnsupportedFeature.into());
+                };
+                if rtok == att.texture {
+                    return Err(EmitStatus::InvalidArgument.into());
+                }
+                att.store_action = store_action;
+                att.resolve_texture = Some(rtok);
+                lease_resolve = Some(rtok);
+            } else {
+                att.store_action = store_action;
+                att.resolve_texture = None;
+            }
+        }
+        if let Some(rtok) = lease_resolve {
+            self.explicit_leases.add(rtok, ACCESS_WRITE);
+        }
+        Ok(())
+    }
+
+    /// Deferred `MTLRenderCommandEncoder::setDepthStoreAction:` before `endEncoding`.
+    pub fn set_depth_store_action(&mut self, store_action: StoreAction) -> Result<(), PlanError> {
+        if matches!(
+            store_action,
+            StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+        ) {
+            return Err(EmitStatus::UnsupportedFeature.into());
+        }
+        let rp = self.active_pass_desc_mut()?;
+        if let Some(ref mut ds) = rp.depth_stencil_attachment {
+            ds.store_action = store_action;
+        }
+        Ok(())
+    }
+
+    /// Deferred `MTLRenderCommandEncoder::setStencilStoreAction:` before `endEncoding`.
+    pub fn set_stencil_store_action(&mut self, store_action: StoreAction) -> Result<(), PlanError> {
+        use native_metal_schema::attachment_flags;
+        if matches!(
+            store_action,
+            StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+        ) {
+            return Err(EmitStatus::UnsupportedFeature.into());
+        }
+        let rp = self.active_pass_desc_mut()?;
+        if let Some(ds) = rp.depth_stencil_attachment {
+            let s_load = if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+                (rp.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+                    & attachment_flags::STENCIL_LOAD_MASK
+            } else {
+                (ds.load_action as u32) & attachment_flags::STENCIL_LOAD_MASK
+            };
+            rp.stencil_flags = attachment_flags::HAS_STENCIL_ACTIONS
+                | ((s_load & attachment_flags::STENCIL_LOAD_MASK)
+                    << attachment_flags::STENCIL_LOAD_SHIFT)
+                | (((store_action as u32) & attachment_flags::STENCIL_STORE_MASK)
+                    << attachment_flags::STENCIL_STORE_SHIFT);
+        }
+        Ok(())
+    }
+
     pub fn bind_render_pipeline(&mut self, pso: RenderPipelineState) -> Result<(), PlanError> {
         self.bind_render_pipeline_full(pso, None, None)
     }
@@ -5449,5 +5556,315 @@ impl BatchLifecycleManager {
 
     pub const fn discarded_on_reset_count(&self) -> u64 {
         self.discarded_on_reset
+    }
+}
+
+#[cfg(test)]
+mod deferred_store_action_tests {
+    use super::*;
+    use crate::layout::{compute_tiled63_layout, required_linear_bytes_per_row_msaa};
+    use crate::resource::MemoryLimits;
+    use native_metal_schema::{
+        attachment_flags, validate_command_batch, visibility_flags, CoherencyMode, NmGpuAddress,
+        ResourceKind, ADRENO740_VA_START,
+    };
+
+    fn make_tex_desc(
+        id: u64,
+        va: u64,
+        size: u64,
+        fmt: PixelFormat,
+        layout: ImageLayout,
+        w: u32,
+        h: u32,
+        stride: u32,
+    ) -> NmResourceDescriptor {
+        let mut vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        vis.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+        NmResourceDescriptor {
+            token: NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va,
+                address_space_generation: 1,
+                size_bytes: size,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: vis,
+            layout: layout as u16,
+            pixel_format: fmt as u16,
+            width: w,
+            height: h,
+            stride_bytes: stride,
+        }
+    }
+
+    fn extract_begin_pass_payload(batch_bytes: &[u8]) -> NmRenderPassBeginPayload {
+        let hdr = validate_command_batch(batch_bytes, 1).expect("valid batch");
+        let cmds_off = hdr.commands_offset as usize;
+        let rec_size = core::mem::size_of::<NmCommandRecord>();
+        for i in 0..hdr.command_count as usize {
+            let cmd = unsafe {
+                core::ptr::read_unaligned(
+                    batch_bytes[cmds_off + i * rec_size..]
+                        .as_ptr()
+                        .cast::<NmCommandRecord>(),
+                )
+            };
+            if cmd.opcode == CommandOpcode::BeginPass as u16 {
+                let off = hdr.payload_offset as usize + cmd.payload_offset as usize;
+                return unsafe {
+                    core::ptr::read_unaligned(
+                        batch_bytes[off..].as_ptr().cast::<NmRenderPassBeginPayload>(),
+                    )
+                };
+            }
+        }
+        panic!("BeginPass command not found in frozen batch");
+    }
+
+    #[test]
+    fn deferred_color_store_action_enables_msaa_resolve_and_leases_target() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+
+        // 300x150 4x MSAA linear texture padded to align_up(150, 4) = 152 rows (4864 * 152 = 739328 B).
+        let msaa_pitch = required_linear_bytes_per_row_msaa(PixelFormat::Bgra8Unorm as u16, 300, 4);
+        assert_eq!(msaa_pitch, 4864);
+        let msaa_size = u64::from(msaa_pitch) * 152;
+        let msaa_tok = reg
+            .register_resource(
+                make_tex_desc(
+                    1,
+                    ADRENO740_VA_START + 0x10_0000,
+                    msaa_size,
+                    PixelFormat::Bgra8Unorm,
+                    ImageLayout::Linear,
+                    300,
+                    150,
+                    msaa_pitch,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let res_pitch = required_linear_bytes_per_row_msaa(PixelFormat::Bgra8Unorm as u16, 300, 1);
+        let res_size = u64::from(res_pitch) * 152;
+        let res_tok = reg
+            .register_resource(
+                make_tex_desc(
+                    2,
+                    ADRENO740_VA_START + 0x30_0000,
+                    res_size,
+                    PixelFormat::Bgra8Unorm,
+                    ImageLayout::Linear,
+                    300,
+                    150,
+                    res_pitch,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut plan = CommandPlan::new(
+            1,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        // Simulate MTLStoreActionUnknown on Memoryless MSAA (initially DontCare, resolve_texture = None).
+        let rp = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: msaa_tok,
+                resolve_texture: None,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::DontCare,
+                clear_value: [0; 4],
+            }],
+            depth_stencil_attachment: None,
+            render_width: 300,
+            render_height: 150,
+            sample_count: 4,
+            render_mode: RenderMode::Gmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        plan.begin_render_pass_with_desc(rp, true).unwrap();
+        // Deferred setColorStoreAction:MTLStoreActionMultisampleResolve atIndex:0
+        plan.set_color_store_action(0, StoreAction::MultisampleResolve, Some(res_tok))
+            .unwrap();
+        plan.end_render_pass().unwrap();
+
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        let pl = extract_begin_pass_payload(&frozen.batch_bytes);
+        assert_eq!(pl.render_mode, RenderMode::Gmem as u32);
+        assert_eq!(pl.colors[0].store_action, StoreAction::MultisampleResolve as u16);
+        assert_ne!(pl.colors[0].flags & attachment_flags::HAS_RESOLVE_TARGET, 0);
+        // Resolve target must be leased for write in the frozen batch!
+        assert!(frozen
+            .leases
+            .iter()
+            .any(|(tok, mask)| tok == res_tok && (mask & ACCESS_WRITE) != 0));
+    }
+
+    #[test]
+    fn deferred_color_store_action_can_clear_resolve_and_rejects_invalid_args() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let msaa_pitch = required_linear_bytes_per_row_msaa(PixelFormat::Bgra8Unorm as u16, 64, 4);
+        let msaa_tok = reg
+            .register_resource(
+                make_tex_desc(
+                    10,
+                    ADRENO740_VA_START + 0x10_0000,
+                    u64::from(msaa_pitch) * 64,
+                    PixelFormat::Bgra8Unorm,
+                    ImageLayout::Linear,
+                    64,
+                    64,
+                    msaa_pitch,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let res_pitch = required_linear_bytes_per_row_msaa(PixelFormat::Bgra8Unorm as u16, 64, 1);
+        let res_tok = reg
+            .register_resource(
+                make_tex_desc(
+                    11,
+                    ADRENO740_VA_START + 0x20_0000,
+                    u64::from(res_pitch) * 64,
+                    PixelFormat::Bgra8Unorm,
+                    ImageLayout::Linear,
+                    64,
+                    64,
+                    res_pitch,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut plan = CommandPlan::new(
+            2,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        // No open pass -> PassNotOpen.
+        assert_eq!(
+            plan.set_color_store_action(0, StoreAction::DontCare, None),
+            Err(PlanError::PassNotOpen)
+        );
+
+        let rp = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: msaa_tok,
+                resolve_texture: Some(res_tok),
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::MultisampleResolve,
+                clear_value: [0; 4],
+            }],
+            depth_stencil_attachment: None,
+            render_width: 64,
+            render_height: 64,
+            sample_count: 4,
+            render_mode: RenderMode::Gmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        plan.begin_render_pass_with_desc(rp, true).unwrap();
+        // Out-of-bounds index rejected.
+        assert!(plan.set_color_store_action(1, StoreAction::DontCare, None).is_err());
+        // Aliasing resolve_texture == color texture rejected.
+        assert!(plan
+            .set_color_store_action(0, StoreAction::MultisampleResolve, Some(msaa_tok))
+            .is_err());
+        // Switching MultisampleResolve -> Store clears resolve_texture.
+        plan.set_color_store_action(0, StoreAction::Store, None).unwrap();
+        plan.end_render_pass().unwrap();
+
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        let pl = extract_begin_pass_payload(&frozen.batch_bytes);
+        assert_eq!(pl.colors[0].store_action, StoreAction::Store as u16);
+        assert_eq!(pl.colors[0].flags & attachment_flags::HAS_RESOLVE_TARGET, 0);
+    }
+
+    #[test]
+    fn deferred_depth_and_stencil_store_actions_update_independently() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+
+        let ds_tiled = compute_tiled63_layout(64, 64, PixelFormat::Depth32FloatStencil8 as u16, 1, 1)
+            .expect("tiled63 layout");
+        let ds_tok = reg
+            .register_resource(
+                make_tex_desc(
+                    20,
+                    ADRENO740_VA_START + 0x40_0000,
+                    ds_tiled.total_bo_bytes,
+                    PixelFormat::Depth32FloatStencil8,
+                    ImageLayout::Tiled6_3,
+                    64,
+                    64,
+                    ds_tiled.pixel_pitch,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut plan = CommandPlan::new(
+            3,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        let init_stencil_flags = attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::DontCare as u32) << attachment_flags::STENCIL_STORE_SHIFT);
+        let rp = RenderPassDescriptor {
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: Some(RenderPassAttachment {
+                texture: ds_tok,
+                resolve_texture: None,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::Store,
+                clear_value: [0x3F80_0000, 0, 0, 0],
+            }),
+            render_width: 64,
+            render_height: 64,
+            sample_count: 1,
+            render_mode: RenderMode::Gmem,
+            stencil_clear_value: 0xAA,
+            stencil_flags: init_stencil_flags,
+        };
+        plan.begin_render_pass_with_desc(rp, true).unwrap();
+        // Reject MultisampleResolve on depth & stencil.
+        assert!(plan.set_depth_store_action(StoreAction::MultisampleResolve).is_err());
+        assert!(plan.set_stencil_store_action(StoreAction::MultisampleResolve).is_err());
+        // Switch depth Store -> DontCare and stencil DontCare -> Store independently.
+        plan.set_depth_store_action(StoreAction::DontCare).unwrap();
+        plan.set_stencil_store_action(StoreAction::Store).unwrap();
+        plan.end_render_pass().unwrap();
+
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        let pl = extract_begin_pass_payload(&frozen.batch_bytes);
+        assert_eq!(pl.depth_stencil.store_action, StoreAction::DontCare as u16);
+        assert_ne!(pl.depth_stencil.flags & attachment_flags::HAS_STENCIL_ACTIONS, 0);
+        let s_load = (pl.depth_stencil.flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+            & attachment_flags::STENCIL_LOAD_MASK;
+        let s_store = (pl.depth_stencil.flags >> attachment_flags::STENCIL_STORE_SHIFT)
+            & attachment_flags::STENCIL_STORE_MASK;
+        assert_eq!(s_load, LoadAction::Clear as u32);
+        assert_eq!(s_store, StoreAction::Store as u32);
     }
 }

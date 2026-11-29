@@ -102,85 +102,119 @@ static const char *nm_v2_air_cache_dir(void) {
         if (disableEnv && disableEnv[0] == '1') {
             return;
         }
-        NSString *dir = nil;
+        NSFileManager *fm = [NSFileManager defaultManager];
         const char *dirEnv = getenv("NATIVE_METAL_CACHE_DIR");
         const BOOL isExplicitEnv = (dirEnv && dirEnv[0] != '\0');
         if (isExplicitEnv) {
-            dir = [NSString stringWithUTF8String:dirEnv];
-        } else {
-            // _windowserver (uid 88) owns /private/var/tmp/NativeAdrenoMetal.cache (mounted read-only
-            // at /Library/GPUBundles/NativeAdrenoMetal.cache by XNU gpucache-system-shader-cache-view.patch).
-            // Publish WindowServer's compiled A750 IR3 shaders into air-v3 so every sandboxed client
-            // (WebKit.GPU, Safari, Finder, iconservicesagent) gets instant cross-process cache hits.
-            const uid_t euid = geteuid();
-            if ((euid == 88u || euid == 0u) &&
-                access("/private/var/tmp/NativeAdrenoMetal.cache", W_OK | X_OK) == 0) {
-                NSString *sysWrite = @"/private/var/tmp/NativeAdrenoMetal.cache/air-v3";
-                BOOL isD = NO;
-                if ([[NSFileManager defaultManager] fileExistsAtPath:sysWrite isDirectory:&isD]) {
-                    if (isD && access(sysWrite.fileSystemRepresentation, W_OK | X_OK) == 0) {
-                        dir = sysWrite;
-                    }
-                } else {
-                    NSError *mkErr = nil;
-                    if ([[NSFileManager defaultManager] createDirectoryAtPath:sysWrite
-                                                   withIntermediateDirectories:YES
-                                                                    attributes:@{NSFilePosixPermissions: @0755}
-                                                                         error:&mkErr] &&
-                        access(sysWrite.fileSystemRepresentation, W_OK | X_OK) == 0) {
-                        dir = sysWrite;
-                    }
-                }
-            }
-            if (!dir) {
-                NSString *tmp = NSTemporaryDirectory();
-                if (tmp && tmp.length > 0) {
-                    dir = [tmp stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"];
-                } else {
-                    dir = [NSString stringWithFormat:@"/var/tmp/NativeAdrenoMetalV2-air-cache-%u",
-                                                     (unsigned)getuid()];
-                }
-            }
-        }
-        if (!dir || dir.length == 0) return;
-        const char *utf8 = dir.fileSystemRepresentation;
-        if (!utf8 || utf8[0] == '\0') return;
-        const size_t len = strlen(utf8);
-        if (len >= sizeof(sCacheDir)) return;
+            NSString *dir = [NSString stringWithUTF8String:dirEnv];
+            if (!dir || dir.length == 0) return;
+            const char *utf8 = dir.fileSystemRepresentation;
+            if (!utf8 || utf8[0] == '\0') return;
+            const size_t len = strlen(utf8);
+            if (len >= sizeof(sCacheDir)) return;
 
-        BOOL isDir = NO;
-        const BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:dir isDirectory:&isDir];
-        if (isExplicitEnv) {
+            BOOL isDir = NO;
+            const BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
             // #228.4: Accept existing read-only precompiled cache dirs (R_OK | X_OK) without
             // attempting createDirectoryAtPath:; nm_air_compile_cached() serves read-only hits cleanly.
             if (exists) {
                 if (!isDir || access(utf8, R_OK | X_OK) != 0) return;
             } else {
                 NSError *mkErr = nil;
-                if (![[NSFileManager defaultManager] createDirectoryAtPath:dir
-                                               withIntermediateDirectories:YES
-                                                                attributes:@{NSFilePosixPermissions: @0700}
-                                                                     error:&mkErr]) {
+                if (![fm createDirectoryAtPath:dir
+                   withIntermediateDirectories:YES
+                                    attributes:@{NSFilePosixPermissions: @0700}
+                                         error:&mkErr]) {
                     return;
                 }
                 if (access(utf8, R_OK | X_OK) != 0) return;
             }
-        } else {
-            if (!exists) {
+            memcpy(sCacheDir, utf8, len + 1u);
+            sCacheEnabled = YES;
+            return;
+        }
+
+        // _windowserver (uid 88) owns /private/var/tmp/NativeAdrenoMetal.cache (mounted read-only
+        // at /Library/GPUBundles/NativeAdrenoMetal.cache by XNU gpucache-system-shader-cache-view.patch).
+        // Publish WindowServer's compiled IR3 shaders into air-v3 so every sandboxed client
+        // (WebKit.GPU, Safari, Finder, iconservicesagent) gets instant cross-process cache hits.
+        const uid_t euid = geteuid();
+        if ((euid == 88u || euid == 0u) &&
+            access("/private/var/tmp/NativeAdrenoMetal.cache", W_OK | X_OK) == 0) {
+            NSString *sysWrite = @"/private/var/tmp/NativeAdrenoMetal.cache/air-v3";
+            BOOL isD = NO;
+            BOOL okSys = NO;
+            if ([fm fileExistsAtPath:sysWrite isDirectory:&isD]) {
+                okSys = isD && (access(sysWrite.fileSystemRepresentation, W_OK | X_OK) == 0);
+            } else {
                 NSError *mkErr = nil;
-                if (![[NSFileManager defaultManager] createDirectoryAtPath:dir
-                                               withIntermediateDirectories:YES
-                                                                attributes:@{NSFilePosixPermissions: @0700}
-                                                                     error:&mkErr]) {
+                okSys = [fm createDirectoryAtPath:sysWrite
+                      withIntermediateDirectories:YES
+                                       attributes:@{NSFilePosixPermissions: @0755}
+                                            error:&mkErr] &&
+                        (access(sysWrite.fileSystemRepresentation, W_OK | X_OK) == 0);
+            }
+            if (okSys) {
+                const char *utf8 = sysWrite.fileSystemRepresentation;
+                const size_t len = utf8 ? strlen(utf8) : 0u;
+                if (len > 0 && len < sizeof(sCacheDir)) {
+                    memcpy(sCacheDir, utf8, len + 1u);
+                    sCacheEnabled = YES;
                     return;
                 }
-            } else if (!isDir) {
-                return;
             }
-            if (access(utf8, W_OK | X_OK) != 0) return;
         }
-        memcpy(sCacheDir, utf8, len + 1u);
-        sCacheEnabled = YES;
+
+        // Sandboxed clients (WebKit.GPU, iconservicesagent) may deny NSTemporaryDirectory() or
+        // /var/tmp while allowing their Darwin user cache dir or NSCachesDirectory container.
+        // Try candidates in priority order and pick the first writable, traversable directory.
+        NSMutableArray<NSString *> *candidates = [NSMutableArray arrayWithCapacity:4];
+        NSString *tmp = NSTemporaryDirectory();
+        if (tmp && tmp.length > 0) {
+            [candidates addObject:[tmp stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"]];
+        }
+        char darwinCacheBuf[1024] = {0};
+        const size_t dcLen = confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCacheBuf, sizeof(darwinCacheBuf));
+        if (dcLen > 1 && dcLen <= sizeof(darwinCacheBuf) && darwinCacheBuf[0] != '\0') {
+            NSString *dc = [fm stringWithFileSystemRepresentation:darwinCacheBuf
+                                                           length:strlen(darwinCacheBuf)];
+            if (dc && dc.length > 0) {
+                [candidates addObject:[dc stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"]];
+            }
+        }
+        NSString *userCaches =
+            NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+        if (userCaches && userCaches.length > 0) {
+            [candidates addObject:[userCaches stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"]];
+        }
+        [candidates addObject:[NSString stringWithFormat:@"/var/tmp/NativeAdrenoMetalV2-air-cache-%u",
+                                                         (unsigned)getuid()]];
+
+        for (NSString *dir in candidates) {
+            if (!dir || dir.length == 0) continue;
+            const char *utf8 = dir.fileSystemRepresentation;
+            if (!utf8 || utf8[0] == '\0') continue;
+            const size_t len = strlen(utf8);
+            if (len >= sizeof(sCacheDir)) continue;
+
+            BOOL isDir = NO;
+            const BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
+            if (!exists) {
+                NSError *mkErr = nil;
+                if (![fm createDirectoryAtPath:dir
+                   withIntermediateDirectories:YES
+                                    attributes:@{NSFilePosixPermissions: @0700}
+                                         error:&mkErr]) {
+                    continue;
+                }
+            } else if (!isDir) {
+                continue;
+            }
+            if (access(utf8, W_OK | X_OK) != 0) continue;
+            memcpy(sCacheDir, utf8, len + 1u);
+            sCacheEnabled = YES;
+            break;
+        }
     });
     return sCacheEnabled ? sCacheDir : nullptr;
 }
@@ -536,6 +570,24 @@ static inline NSUInteger nm_v2_total_slices_for_desc(MTLTextureDescriptor *desc)
     const NSUInteger faces =
         (desc.textureType == MTLTextureTypeCube || desc.textureType == MTLTextureTypeCubeArray) ? 6 : 1;
     return arr * faces;
+}
+
+// Adreno 740 GMEM `CCU_RESOLVE` transfers whole 16x4 blocks (`attachment_safe_for_fast_gmem_resolve_msaa`).
+// Owned linear MSAA and RenderTarget textures must pad backing slice height up to a 4-row multiple so
+// `res.size_bytes >= bpr * align_up(height, 4)` holds while logical `desc.height` stays untouched.
+static inline BOOL nm_v2_needs_gmem_height_padding(MTLTextureDescriptor *desc, NSUInteger sampleCount) {
+    return (sampleCount > 1) || (desc && ((desc.usage & MTLTextureUsageRenderTarget) != 0));
+}
+
+static inline uint64_t nm_v2_linear_alloc_height(MTLTextureDescriptor *desc, NSUInteger sampleCount) {
+    const uint64_t h = desc ? (uint64_t)desc.height : 0ULL;
+    if (h == 0ULL || !nm_v2_needs_gmem_height_padding(desc, sampleCount)) {
+        return h;
+    }
+    if (h > UINT64_MAX - 3ULL) {
+        return 0ULL;
+    }
+    return (h + 3ULL) & ~3ULL;
 }
 
 static inline NSString *nm_v2_hex16(const uint8_t digest[16]) {
@@ -4807,6 +4859,9 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     // for the full command-buffer lifetime; `__unsafe_unretained` avoids 476 ARC store/release
     // operations per render pass (inspired by ios-on-switch-lmao RenderEncoder slimming).
     __unsafe_unretained NMV2Texture *_colorAttachments[8];
+    __unsafe_unretained NMV2Texture *_resolveAttachments[8];
+    __unsafe_unretained NMV2Texture *_depthAttachment;
+    __unsafe_unretained NMV2Texture *_stencilAttachment;
     MTLViewport _viewports[kNMV2MaxViewports];
     MTLScissorRect _scissors[kNMV2MaxViewports];
     uint32_t _viewportCount;
@@ -6932,6 +6987,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         const uint32_t alignedH = ((uint32_t)desc.height + 3u) & ~3u;
         pitch = nm_v2_required_linear_bytes_per_row_msaa(fmt, alignedW, (uint32_t)sampleCount);
         if (pitch == 0) return nil;
+        if (alignedH == 0 || (uint64_t)alignedH > (UINT64_MAX / (uint64_t)pitch)) return nil;
         const uint64_t rawSlice = (uint64_t)pitch * (uint64_t)alignedH;
         if (slices > 1) {
             const uint64_t sliceStride = (rawSlice + 4095ULL) & ~4095ULL;
@@ -12054,6 +12110,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     uint32_t derivedHeight = explicitHeight ? (uint32_t)desc.renderTargetHeight : 0u;
     NMV2Texture *colorTextures[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
     NMV2Texture *resolveTextures[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+    NMV2Texture *candidateResolveTextures[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
     NMV2Texture *depth0Tex = nil;
     NMV2Texture *stencil0Tex = nil;
     BOOL stencil0Stores = NO;
@@ -12126,74 +12183,90 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         const BOOL wantsResolve =
             (cStore == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
              cStore == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
-        if (wantsResolve) {
-            if (cSamples <= 1u) {
+        const BOOL deferredResolveCandidate =
+            (!wantsResolve && att.storeAction == MTLStoreActionUnknown &&
+             att.resolveTexture != nil && cSamples > 1u);
+        const BOOL optionalResolveCandidate =
+            (!wantsResolve && !deferredResolveCandidate &&
+             att.resolveTexture != nil && cSamples > 1u);
+        if (wantsResolve || deferredResolveCandidate || optionalResolveCandidate) {
+            const BOOL strictResolveCheck = (wantsResolve || deferredResolveCandidate);
+            if (wantsResolve && cSamples <= 1u) {
                 NMV2_LOCK(self) {
                     _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                            @"MultisampleResolve storeAction requires MSAA sampleCount > 1");
                 }
                 return nil;
             }
+            NMV2Texture *rtex = nil;
             if (!att.resolveTexture || ![att.resolveTexture isKindOfClass:[NMV2Texture class]]) {
-                NMV2_LOCK(self) {
-                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                           @"MultisampleResolve requires a valid NativeAdrenoMetalV2 resolveTexture");
-                }
-                return nil;
-            }
-            NMV2Texture *rtex = (NMV2Texture *)att.resolveTexture;
-            if (att.resolveLevel > 0 || att.resolveSlice > 0) {
-                id<MTLTexture> subR = [rtex newTextureViewWithPixelFormat:rtex.pixelFormat
-                                                              textureType:MTLTextureType2D
-                                                                   levels:NSMakeRange(att.resolveLevel, 1)
-                                                                   slices:NSMakeRange(att.resolveSlice, 1)];
-                if (![subR isKindOfClass:[NMV2Texture class]]) {
+                if (strictResolveCheck) {
                     NMV2_LOCK(self) {
-                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                               @"resolveTexture level/slice sub-view targeting failed");
+                        _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                               @"MultisampleResolve requires a valid NativeAdrenoMetalV2 resolveTexture");
                     }
                     return nil;
                 }
-                rtex = (NMV2Texture *)subR;
-            }
-            const uint32_t rSamples = rtex->_desc.sampleCount ? (uint32_t)rtex->_desc.sampleCount : 1u;
-            if (rtex->_res.token_id == 0 || rSamples != 1u) {
-                NMV2_LOCK(self) {
-                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                           @"resolveTexture must be a 1x non-MSAA texture with backing BO");
+            } else {
+                rtex = (NMV2Texture *)att.resolveTexture;
+                if (att.resolveLevel > 0 || att.resolveSlice > 0) {
+                    id<MTLTexture> subR = [rtex newTextureViewWithPixelFormat:rtex.pixelFormat
+                                                                  textureType:MTLTextureType2D
+                                                                       levels:NSMakeRange(att.resolveLevel, 1)
+                                                                       slices:NSMakeRange(att.resolveSlice, 1)];
+                    if (![subR isKindOfClass:[NMV2Texture class]]) {
+                        if (strictResolveCheck) {
+                            NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"resolveTexture level/slice sub-view targeting failed"); }
+                            return nil;
+                        }
+                        rtex = nil;
+                    } else {
+                        rtex = (NMV2Texture *)subR;
+                    }
                 }
-                return nil;
             }
-            if (rtex == tex || rtex->_res.token_id == tex->_res.token_id) {
-                NMV2_LOCK(self) {
-                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                           @"resolveTexture must not alias multisample color attachment");
+            if (rtex) {
+                const uint32_t rSamples = rtex->_desc.sampleCount ? (uint32_t)rtex->_desc.sampleCount : 1u;
+                if (rtex->_res.token_id == 0 || rSamples != 1u) {
+                    if (strictResolveCheck) {
+                        NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"resolveTexture must be a 1x non-MSAA texture with backing BO"); }
+                        return nil;
+                    }
+                    rtex = nil;
+                } else if (rtex == tex || rtex->_res.token_id == tex->_res.token_id) {
+                    if (strictResolveCheck) {
+                        NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"resolveTexture must not alias multisample color attachment"); }
+                        return nil;
+                    }
+                    rtex = nil;
+                } else if (rtex->_nmPixelFormat != tex->_nmPixelFormat) {
+                    if (strictResolveCheck) {
+                        NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"resolveTexture pixelFormat must match color attachment pixelFormat"); }
+                        return nil;
+                    }
+                    rtex = nil;
+                } else if (rtex->_desc.width < tex->_desc.width || rtex->_desc.height < tex->_desc.height) {
+                    if (strictResolveCheck) {
+                        NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"resolveTexture dimensions must cover color attachment dimensions"); }
+                        return nil;
+                    }
+                    rtex = nil;
                 }
-                return nil;
             }
-            if (rtex->_nmPixelFormat != tex->_nmPixelFormat) {
-                NMV2_LOCK(self) {
-                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                           @"resolveTexture pixelFormat must match color attachment pixelFormat");
+            if (rtex) {
+                candidateResolveTextures[i] = rtex;
+                [passTextures addObject:rtex];
+                if (wantsResolve) {
+                    resolveColors[i].token_id = rtex->_res.token_id;
+                    resolveColors[i].token_generation = rtex->_res.token_generation;
+                    resolveColors[i].token_kind = rtex->_res.token_kind;
+                    resolveColors[i].token_flags = rtex->_res.token_flags;
+                    resolveColors[i].load_action = NM_LOAD_ACTION_DONT_CARE;
+                    resolveColors[i].store_action = NM_STORE_ACTION_STORE;
+                    resolveMask |= (1u << (uint32_t)i);
+                    resolveTextures[i] = rtex;
                 }
-                return nil;
             }
-            if (rtex->_desc.width < tex->_desc.width || rtex->_desc.height < tex->_desc.height) {
-                NMV2_LOCK(self) {
-                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                           @"resolveTexture dimensions must cover color attachment dimensions");
-                }
-                return nil;
-            }
-            resolveColors[i].token_id = rtex->_res.token_id;
-            resolveColors[i].token_generation = rtex->_res.token_generation;
-            resolveColors[i].token_kind = rtex->_res.token_kind;
-            resolveColors[i].token_flags = rtex->_res.token_flags;
-            resolveColors[i].load_action = NM_LOAD_ACTION_DONT_CARE;
-            resolveColors[i].store_action = NM_STORE_ACTION_STORE;
-            resolveMask |= (1u << (uint32_t)i);
-            resolveTextures[i] = rtex;
-            [passTextures addObject:rtex];
         }
         if (!explicitWidth) {
             const uint32_t w = (uint32_t)tex->_desc.width;
@@ -12556,7 +12629,10 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     enc->_cmdBuf = self;
     for (int i = 0; i < 8; ++i) {
         enc->_colorAttachments[i] = colorTextures[i];
+        enc->_resolveAttachments[i] = candidateResolveTextures[i];
     }
+    enc->_depthAttachment = depth0Tex;
+    enc->_stencilAttachment = stencil0Tex;
     enc->_renderWidth = derivedWidth;
     enc->_renderHeight = derivedHeight;
     enc->_viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
@@ -15386,14 +15462,120 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 }
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
-    (void)storeAction; (void)colorAttachmentIndex;
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (colorAttachmentIndex >= 8) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setColorStoreAction:atIndex: index out of range"];
+        return;
+    }
+    NMV2Texture *ctex = _colorAttachments[colorAttachmentIndex];
+    if (!ctex || storeAction == MTLStoreActionUnknown) return;
+    uint32_t mapped = 0u;
+    if (!nm_v2_map_store_action(storeAction, &mapped)) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported deferred color MTLStoreAction"];
+        return;
+    }
+    const BOOL wantsResolve =
+        (mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+         mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+    NmV2RenderAttachmentDesc resolveDesc{};
+    const NmV2RenderAttachmentDesc *resolvePtr = nullptr;
+    if (wantsResolve) {
+        const uint32_t cSamples = ctex->_desc.sampleCount ? (uint32_t)ctex->_desc.sampleCount : 1u;
+        NMV2Texture *rtex = _resolveAttachments[colorAttachmentIndex];
+        if (cSamples <= 1u || !rtex || rtex->_res.token_id == 0) {
+            [self _recordError:NM_V2_ERR_INVALID_ARG
+                       message:@"deferred MultisampleResolve requires MSAA color attachment and valid resolveTexture"];
+            return;
+        }
+        resolveDesc.token_id = rtex->_res.token_id;
+        resolveDesc.token_generation = rtex->_res.token_generation;
+        resolveDesc.token_kind = rtex->_res.token_kind;
+        resolveDesc.token_flags = rtex->_res.token_flags;
+        resolveDesc.load_action = NM_LOAD_ACTION_DONT_CARE;
+        resolveDesc.store_action = NM_STORE_ACTION_STORE;
+        resolvePtr = &resolveDesc;
+
+        std::vector<NMV2CmdPhysAccess> acc;
+        nm_v2_append_texture_accesses(acc, rtex, YES);
+        if (mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
+            nm_v2_append_texture_accesses(acc, ctex, YES);
+        }
+        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) {
+            return;
+        }
+    } else if (mapped == NM_STORE_ACTION_STORE) {
+        std::vector<NMV2CmdPhysAccess> acc;
+        nm_v2_append_texture_accesses(acc, ctex, YES);
+        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) {
+            return;
+        }
+    }
+    const int32_t rc = nm_v2_batch_set_color_store_action(
+        _cmdBuf->_batch, (uint32_t)colorAttachmentIndex, mapped, resolvePtr);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"nm_v2_batch_set_color_store_action failed"];
+    }
 }
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions atIndex:(NSUInteger)colorAttachmentIndex {
     (void)storeActionOptions; (void)colorAttachmentIndex;
 }
-- (void)setDepthStoreAction:(MTLStoreAction)storeAction { (void)storeAction; }
+- (void)setDepthStoreAction:(MTLStoreAction)storeAction {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch || !_depthAttachment) return;
+    if (storeAction == MTLStoreActionUnknown) return;
+    uint32_t mapped = 0u;
+    if (!nm_v2_map_store_action(storeAction, &mapped) ||
+        mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+        mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported deferred depth MTLStoreAction"];
+        return;
+    }
+    if (mapped == NM_STORE_ACTION_STORE &&
+        _depthAttachment->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+        _depthAttachment->_layout != NM_LAYOUT_TILED_6_3) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED
+                   message:@"Depth32Float_Stencil8 DDR STORE requires TILE6_3 layout"];
+        return;
+    }
+    if (mapped == NM_STORE_ACTION_STORE) {
+        std::vector<NMV2CmdPhysAccess> acc;
+        nm_v2_append_texture_accesses(acc, _depthAttachment, YES);
+        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) {
+            return;
+        }
+    }
+    const int32_t rc = nm_v2_batch_set_depth_store_action(_cmdBuf->_batch, mapped);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"nm_v2_batch_set_depth_store_action failed"];
+    }
+}
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
-- (void)setStencilStoreAction:(MTLStoreAction)storeAction { (void)storeAction; }
+- (void)setStencilStoreAction:(MTLStoreAction)storeAction {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch || !_stencilAttachment) return;
+    if (storeAction == MTLStoreActionUnknown) return;
+    uint32_t mapped = 0u;
+    if (!nm_v2_map_store_action(storeAction, &mapped) ||
+        mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+        mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported deferred stencil MTLStoreAction"];
+        return;
+    }
+    if (mapped == NM_STORE_ACTION_STORE && _stencilAttachment->_layout != NM_LAYOUT_TILED_6_3) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED
+                   message:@"stencil attachment DDR STORE requires TILE6_3 layout"];
+        return;
+    }
+    if (mapped == NM_STORE_ACTION_STORE) {
+        std::vector<NMV2CmdPhysAccess> acc;
+        nm_v2_append_texture_accesses(acc, _stencilAttachment, YES);
+        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) {
+            return;
+        }
+    }
+    const int32_t rc = nm_v2_batch_set_stencil_store_action(_cmdBuf->_batch, mapped);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"nm_v2_batch_set_stencil_store_action failed"];
+    }
+}
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
     (void)scope; (void)after; (void)before;
@@ -17889,6 +18071,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const NSUInteger gmemBpr =
         (NSUInteger)nm_v2_required_linear_bytes_per_row_msaa(fmt, alignedW, (uint32_t)sampleCount);
     const NSUInteger bpr = (gmemBpr > minBpr) ? gmemBpr : minBpr;
+    if (bpr == 0 || alignedH == 0 || (uint64_t)alignedH > (UINT64_MAX / (uint64_t)bpr)) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_alloc_overflow", desc, fmt, 0);
+        return nil;
+    }
     const uint64_t rawSlice = (uint64_t)bpr * (uint64_t)alignedH;
     const uint64_t bpi = (layers > 1) ? ((rawSlice + 4095ULL) & ~4095ULL) : rawSlice;
     return [self newLinearTextureWithDescriptor:desc offset:0 bytesPerRow:bpr bytesPerImage:(NSUInteger)bpi];
@@ -17905,16 +18091,21 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     if (sampleCount != 1 && sampleCount != 2 && sampleCount != 4) return nil;
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     const NSUInteger bpr = bytesPerRow ? bytesPerRow : [self requiredLinearTextureBytesPerRowForDescriptor:desc];
-    if (bpr == 0 || desc.height > (NSUInteger)(UINT64_MAX / bpr)) {
+    const uint64_t allocH = nm_v2_linear_alloc_height(desc, sampleCount);
+    if (bpr == 0 || allocH == 0 || allocH > (UINT64_MAX / (uint64_t)bpr)) {
         nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "zero_bpr_or_unmapped_fmt", desc, fmt, 0);
         return nil;
     }
     const BOOL is3D = (desc.textureType == MTLTextureType3D);
     const NSUInteger zOrLayers = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
-    const uint64_t minSliceBytes = (uint64_t)bpr * (uint64_t)desc.height;
-    const uint64_t sliceStride = (bytesPerImage >= minSliceBytes)
+    const uint64_t logicalSliceBytes = (uint64_t)bpr * (uint64_t)desc.height;
+    const uint64_t paddedSliceBytes = (uint64_t)bpr * allocH;
+    const uint64_t defaultSliceStride = (zOrLayers > 1)
+        ? ((paddedSliceBytes + 4095ULL) & ~4095ULL)
+        : paddedSliceBytes;
+    const uint64_t sliceStride = (bytesPerImage >= logicalSliceBytes)
         ? (uint64_t)bytesPerImage
-        : ((zOrLayers > 1) ? ((minSliceBytes + 4095ULL) & ~4095ULL) : minSliceBytes);
+        : defaultSliceStride;
     if (sliceStride == 0 || zOrLayers > (NSUInteger)(UINT64_MAX / sliceStride)) {
         nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "slice_stride_overflow", desc, fmt, 0);
         return nil;
@@ -18718,6 +18909,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     const uint32_t pitch =
         nm_v2_required_linear_bytes_per_row_msaa(fmt, alignedW, (uint32_t)sampleCount);
     if (pitch == 0) return MTLSizeAndAlign{ 0, 256u };
+    if (alignedH == 0 || (uint64_t)alignedH > (UINT64_MAX / (uint64_t)pitch)) return MTLSizeAndAlign{ 0, 256u };
     const uint64_t rawSlice = (uint64_t)pitch * (uint64_t)alignedH;
     if (slices > 1) {
         const uint64_t sliceStride = (rawSlice + 4095ULL) & ~4095ULL;

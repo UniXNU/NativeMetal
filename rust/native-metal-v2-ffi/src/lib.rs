@@ -2423,6 +2423,98 @@ pub extern "C" fn nm_v2_batch_end_render_pass(batch: *mut NmV2CommandBatch) -> i
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_color_store_action(
+    batch: *mut NmV2CommandBatch,
+    color_index: u32,
+    store_action: u32,
+    resolve_desc: *const NmV2RenderAttachmentDesc,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || color_index >= 8 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let Some(sa) = map_store_action_strict(store_action) else {
+            return NM_V2_ERR_UNSUPPORTED;
+        };
+        let resolve_tok = if !resolve_desc.is_null() {
+            let r = unsafe { &*resolve_desc };
+            if r.token_id != 0 {
+                Some(token_from_raw(
+                    r.token_id,
+                    r.token_generation,
+                    r.token_kind,
+                    r.token_flags,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_color_store_action(color_index as usize, sa, resolve_tok) {
+            Ok(()) => NM_V2_OK,
+            Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::UnsupportedFeature)) => NM_V2_ERR_UNSUPPORTED,
+            Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::InvalidArgument)) => NM_V2_ERR_INVALID_ARG,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_depth_store_action(
+    batch: *mut NmV2CommandBatch,
+    store_action: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let Some(sa) = map_store_action_strict(store_action) else {
+            return NM_V2_ERR_UNSUPPORTED;
+        };
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_depth_store_action(sa) {
+            Ok(()) => NM_V2_OK,
+            Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::UnsupportedFeature)) => NM_V2_ERR_UNSUPPORTED,
+            Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::InvalidArgument)) => NM_V2_ERR_INVALID_ARG,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_stencil_store_action(
+    batch: *mut NmV2CommandBatch,
+    store_action: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let Some(sa) = map_store_action_strict(store_action) else {
+            return NM_V2_ERR_UNSUPPORTED;
+        };
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_stencil_store_action(sa) {
+            Ok(()) => NM_V2_OK,
+            Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::UnsupportedFeature)) => NM_V2_ERR_UNSUPPORTED,
+            Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::InvalidArgument)) => NM_V2_ERR_INVALID_ARG,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_bind_render_pipeline(
     batch: *mut NmV2CommandBatch,
     desc: *const NmV2RenderPipelineDesc,
@@ -8834,4 +8926,257 @@ mod tests {
         }
         nm_v2_device_destroy(dev);
     }
+
+    #[test]
+    fn ffi_deferred_store_actions_and_padded_300x150_msaa_gmem_commit() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        // 300x150 4x MSAA BGRA8 linear texture with height padded to align_up(150, 4) = 152 rows:
+        // pitch = 4864 B, alloc = 4864 * 152 = 739,328 B (satisfies A740 16x4 CCU_RESOLVE check).
+        let msaa_pitch = nm_v2_required_linear_bytes_per_row_msaa(PixelFormat::Bgra8Unorm as u16, 300, 4);
+        assert_eq!(msaa_pitch, 4864);
+        let msaa_alloc_bytes = u64::from(msaa_pitch) * 152;
+        assert_eq!(msaa_alloc_bytes, 739_328);
+
+        let res_pitch = nm_v2_required_linear_bytes_per_row_msaa(PixelFormat::Bgra8Unorm as u16, 300, 1);
+        assert!(res_pitch >= 304 * 4 && (res_pitch & 63) == 0);
+        let res_alloc_bytes = u64::from(res_pitch) * 152;
+
+        let mut msaa_c = NmV2ResourceInfo::default();
+        let mut res_lin = NmV2ResourceInfo::default();
+        let mut ds_tex = NmV2ResourceInfo::default();
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                msaa_alloc_bytes,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                300,
+                150,
+                msaa_pitch,
+                0,
+                &mut msaa_c,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                res_alloc_bytes,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                300,
+                150,
+                res_pitch,
+                0,
+                &mut res_lin,
+            ),
+            NM_V2_OK
+        );
+        let ds_tiled = metal_plan::layout::compute_tiled63_layout(
+            300,
+            150,
+            PixelFormat::Depth32FloatStencil8 as u16,
+            4,
+            1,
+        )
+        .expect("tiled63 layout");
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                ds_tiled.total_bo_bytes,
+                4096,
+                PixelFormat::Depth32FloatStencil8 as u16,
+                ImageLayout::Tiled6_3 as u16,
+                300,
+                150,
+                ds_tiled.pixel_pitch,
+                0,
+                &mut ds_tex,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_resource_set_sample_count(dev, ds_tex.token_id, 4), NM_V2_OK);
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::ShaderBinary as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut vs,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::ShaderBinary as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut fs,
+            ),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+
+        // Calling deferred store-action updates outside a render pass fails with NM_V2_ERR_PLAN.
+        assert_eq!(
+            nm_v2_batch_set_color_store_action(batch, 0, StoreAction::DontCare as u32, core::ptr::null()),
+            NM_V2_ERR_PLAN
+        );
+        assert_eq!(
+            nm_v2_batch_set_depth_store_action(batch, StoreAction::DontCare as u32),
+            NM_V2_ERR_PLAN
+        );
+        assert_eq!(
+            nm_v2_batch_set_stencil_store_action(batch, StoreAction::DontCare as u32),
+            NM_V2_ERR_PLAN
+        );
+
+        // Open pass with initially DontCare (simulating MTLStoreActionUnknown on Memoryless MSAA).
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.has_depth_stencil = 1;
+        rp.render_width = 300;
+        rp.render_height = 150;
+        rp.sample_count = 4;
+        rp.render_mode = RenderMode::Gmem as u32;
+        rp.colors[0].token_id = msaa_c.token_id;
+        rp.colors[0].token_generation = msaa_c.token_generation;
+        rp.colors[0].token_kind = msaa_c.token_kind;
+        rp.colors[0].token_flags = msaa_c.token_flags;
+        rp.colors[0].load_action = LoadAction::Clear as u32;
+        rp.colors[0].store_action = StoreAction::DontCare as u32;
+        rp.depth_stencil.token_id = ds_tex.token_id;
+        rp.depth_stencil.token_generation = ds_tex.token_generation;
+        rp.depth_stencil.token_kind = ds_tex.token_kind;
+        rp.depth_stencil.token_flags = ds_tex.token_flags;
+        rp.depth_stencil.load_action = LoadAction::Clear as u32;
+        rp.depth_stencil.store_action = StoreAction::Store as u32;
+        rp.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::DontCare as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
+
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_ex(batch, &rp, core::ptr::null(), 0, 0),
+            NM_V2_OK
+        );
+
+        let resolve_att = NmV2RenderAttachmentDesc {
+            token_id: res_lin.token_id,
+            token_generation: res_lin.token_generation,
+            token_kind: res_lin.token_kind,
+            token_flags: res_lin.token_flags,
+            load_action: LoadAction::DontCare as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0; 4],
+        };
+        // Reject out-of-range color index & missing resolve target.
+        assert_eq!(
+            nm_v2_batch_set_color_store_action(batch, 8, StoreAction::Store as u32, core::ptr::null()),
+            NM_V2_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            nm_v2_batch_set_color_store_action(
+                batch,
+                0,
+                StoreAction::MultisampleResolve as u32,
+                core::ptr::null()
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
+        // Reject MultisampleResolve on depth/stencil.
+        assert_eq!(
+            nm_v2_batch_set_depth_store_action(batch, StoreAction::MultisampleResolve as u32),
+            NM_V2_ERR_UNSUPPORTED
+        );
+        assert_eq!(
+            nm_v2_batch_set_stencil_store_action(batch, StoreAction::MultisampleResolve as u32),
+            NM_V2_ERR_UNSUPPORTED
+        );
+
+        // Apply deferred store actions before endEncoding:
+        // - Color 0: DontCare -> StoreAndMultisampleResolve (exercises padded 300x150 4x MSAA store + resolve!)
+        // - Depth: Store -> DontCare
+        // - Stencil: DontCare -> Store
+        assert_eq!(
+            nm_v2_batch_set_color_store_action(
+                batch,
+                0,
+                StoreAction::StoreAndMultisampleResolve as u32,
+                &resolve_att,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_set_depth_store_action(batch, StoreAction::DontCare as u32),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_set_stencil_store_action(batch, StoreAction::Store as u32),
+            NM_V2_OK
+        );
+
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            sample_count: 4,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            color_write_mask: 0xF,
+            psize_loc: 255,
+            ..NmV2RenderPipelineDesc::default()
+        };
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+
+        for r in [fs, vs, ds_tex, res_lin, msaa_c] {
+            assert_eq!(
+                nm_v2_resource_destroy(
+                    dev,
+                    r.token_id,
+                    r.token_generation,
+                    r.token_kind,
+                    r.token_flags,
+                ),
+                NM_V2_OK
+            );
+        }
+        nm_v2_device_destroy(dev);
+    }
+
 }
