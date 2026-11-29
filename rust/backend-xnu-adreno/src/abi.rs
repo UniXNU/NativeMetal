@@ -58,8 +58,8 @@ pub mod manifest_flags {
     pub const REASON_SHIFT: u32 = 8;
     pub const REASON_MASK: u32 = 0xFF;
     pub const KNOWN_MASK: u32 = HAS_MANIFEST | COMPLETE | HAS_CPU_TAGS | (REASON_MASK << REASON_SHIFT);
-    pub const REASON_TOO_MANY_ACCESSES: u32 = 1 << 0;
-    pub const REASON_UNRESOLVED_LEASE: u32 = 1 << 1;
+    pub const REASON_UNRESOLVED_LEASE: u32 = 1 << 0; // kernel NativeAdrenoVm.cpp s[4] (inc[1] unbound)
+    pub const REASON_TOO_MANY_ACCESSES: u32 = 1 << 4; // kernel NativeAdrenoVm.cpp s[8] (trunc, line 1000/1213)
 }
 
 pub mod access_flags {

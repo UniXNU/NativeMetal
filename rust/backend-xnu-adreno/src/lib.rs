@@ -46,6 +46,43 @@ pub struct ScopedImportAccess {
     pub cpu_tag: u64,
 }
 
+/// Intra-BO IB2 relocation entry patching `CP_INDIRECT_BUFFER` (0x3f) payload[0..2] (`IB_BASE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ib2Patch {
+    /// Word offset within `ib1_words` to `CP_INDIRECT_BUFFER` payload[0] (`IB_BASE_LO`).
+    pub ib1_word_offset: u32,
+    /// Word offset within `ib2_words` of the target IB2 body.
+    pub ib2_word_offset: u32,
+    /// Dword count of the target IB2 body (`1..=0xFFFFF`).
+    pub ib2_word_count: u32,
+}
+
+/// Single IB1 segment with optional intra-BO IB2 bodies packed after IB1 inside the same BO.
+#[derive(Debug, Clone, Copy)]
+pub struct IbSubmitSegment<'a> {
+    pub ib1_words: &'a [u32],
+    pub ib2_words: &'a [u32],
+    pub ib2_patches: &'a [Ib2Patch],
+}
+
+/// Exact A7XX PM4 Type-7 packet header for `CP_INDIRECT_BUFFER` (opcode `0x3f`, count `3`).
+pub const CP_INDIRECT_BUFFER_PKT7_HDR_3: u32 = 0x70bf_8003;
+const IB2_BLOCK_ALIGN_BYTES: usize = 64;
+const IB2_MAX_DWORDS: u32 = 0x000F_FFFF;
+const MIN_POOLED_IB_BUCKET_BYTES: u64 = 16 * 1024;
+
+#[inline]
+fn ib_pool_bucket_size(aligned_sz: u64) -> u64 {
+    if aligned_sz <= MAX_SINGLE_POOLED_IB_BYTES {
+        aligned_sz
+            .max(MIN_POOLED_IB_BUCKET_BYTES)
+            .next_power_of_two()
+            .min(MAX_SINGLE_POOLED_IB_BYTES)
+    } else {
+        aligned_sz
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SharedStatusPagePtr(*const NativeAdrenoSharedStatus);
 
@@ -572,7 +609,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     fn pop_pooled_ib_bo(&mut self, aligned_sz: u64) -> Option<PooledIbBo> {
-        let max_fit = aligned_sz.saturating_mul(2);
+        let bucket_sz = ib_pool_bucket_size(aligned_sz);
+        let max_fit = bucket_sz.saturating_mul(2);
         let mut best_idx: Option<usize> = None;
         let mut best_sz = u64::MAX;
         for (i, b) in self.retired_ib_bos.iter().enumerate() {
@@ -586,12 +624,116 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             }
         }
         if let Some(idx) = best_idx {
-            let b = self.retired_ib_bos.swap_remove(idx);
+            // Preserve FIFO recency order (pool has <= 24 entries) so oldest-evict drops LRU buckets.
+            let b = self.retired_ib_bos.remove(idx);
             self.retired_ib_bytes = self.retired_ib_bytes.saturating_sub(b.size_bytes);
             Some(b)
         } else {
             None
         }
+    }
+
+    fn push_or_free_retired_ib(&mut self, ib: PendingIbBo, pressure: bool) {
+        if pressure
+            || ib.as_generation != self.address_space_generation
+            || ib.size_bytes > MAX_SINGLE_POOLED_IB_BYTES
+        {
+            self.release_or_quarantine_ib(
+                ib.handle,
+                ib.cpu_token,
+                ib.cpu_ptr,
+                ib.iova,
+                ib.size_bytes,
+                ib.as_generation,
+            );
+            return;
+        }
+        let (Some(tok), Some(ptr)) = (ib.cpu_token, ib.cpu_ptr) else {
+            self.release_or_quarantine_ib(
+                ib.handle,
+                ib.cpu_token,
+                ib.cpu_ptr,
+                ib.iova,
+                ib.size_bytes,
+                ib.as_generation,
+            );
+            return;
+        };
+        // G4-2: Strictly honor `MAX_POOLED_IB_BOS` and `MAX_POOLED_IB_BYTES` via oldest-evict,
+        // freeing every evicted entry using its exact `evicted.size_bytes`.
+        while !self.retired_ib_bos.is_empty()
+            && (self.retired_ib_bos.len() >= MAX_POOLED_IB_BOS
+                || self.retired_ib_bytes.saturating_add(ib.size_bytes) > MAX_POOLED_IB_BYTES)
+        {
+            let evicted = self.retired_ib_bos.remove(0);
+            self.retired_ib_bytes = self.retired_ib_bytes.saturating_sub(evicted.size_bytes);
+            self.release_or_quarantine_ib(
+                evicted.handle,
+                Some(evicted.cpu_token),
+                Some(evicted.cpu_ptr),
+                evicted.iova,
+                evicted.size_bytes,
+                evicted.as_generation,
+            );
+        }
+        if self.retired_ib_bos.len() < MAX_POOLED_IB_BOS
+            && self.retired_ib_bytes.saturating_add(ib.size_bytes) <= MAX_POOLED_IB_BYTES
+        {
+            self.retired_ib_bytes += ib.size_bytes;
+            self.retired_ib_bos.push(PooledIbBo {
+                handle: ib.handle,
+                iova: ib.iova,
+                size_bytes: ib.size_bytes,
+                as_generation: ib.as_generation,
+                cpu_token: tok,
+                cpu_ptr: ptr,
+            });
+        } else {
+            self.release_or_quarantine_ib(
+                ib.handle,
+                Some(tok),
+                Some(ptr),
+                ib.iova,
+                ib.size_bytes,
+                ib.as_generation,
+            );
+        }
+    }
+
+    /// G4-1: 0-trap proactive retirement of GPU-completed `pending_ibs` via the RO shared status
+    /// page (`global_retired` is the cross-ring minimum retired fence across ring 0 & ring 1).
+    fn retire_completed_ibs_from_status_page(&mut self) {
+        if self.pending_ibs.is_empty() || !self.status_epoch_valid {
+            return;
+        }
+        let Some(s) = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0)) else {
+            return;
+        };
+        if (s.flags & status_page::FLAG_POISONED) != 0
+            || s.fault_epoch != self.cached_fault_epoch
+            || s.suspends != self.cached_suspends
+        {
+            return;
+        }
+        self.retry_quarantined_ibs();
+        let pressure = (self.params.flags & params_flags::MEMORY_PRESSURE) != 0;
+        let mut remaining = VecDeque::with_capacity(self.pending_ibs.len());
+        while let Some(ib) = self.pending_ibs.pop_front() {
+            let retired = ib.as_generation == self.address_space_generation
+                && ib.fence.value > 0
+                && ib.fence.value <= u64::from(u32::MAX)
+                && {
+                    let f32v = ib.fence.value as u32;
+                    (s.submitted.wrapping_sub(f32v) as i32) >= 0
+                        && (s.global_retired.wrapping_sub(f32v) as i32) >= 0
+                };
+            if retired {
+                self.push_or_free_retired_ib(ib, pressure);
+            } else {
+                remaining.push_back(ib);
+            }
+        }
+        self.pending_ibs = remaining;
     }
 
     fn release_or_quarantine_ib(
@@ -969,7 +1111,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         wait_fence: Option<NmFenceToken>,
         wait_timeout_ns: u64,
     ) -> Result<NmFenceToken, XnuAdrenoError> {
-        self.submit_ibs_internal(ibs, None, wait_fence, wait_timeout_ns)
+        let segs: Vec<IbSubmitSegment<'_>> = ibs
+            .iter()
+            .map(|&words| IbSubmitSegment {
+                ib1_words: words,
+                ib2_words: &[],
+                ib2_patches: &[],
+            })
+            .collect();
+        self.submit_ibs_internal(&segs, None, wait_fence, wait_timeout_ns)
     }
 
     /// Scoped-import variant of `submit_ibs` supporting upstream `UniXNU/Adreno740` Method 19
@@ -990,7 +1140,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 cpu_tag: 0,
             })
             .collect();
-        self.submit_ibs_internal(ibs, Some(&accesses), wait_fence, wait_timeout_ns)
+        let segs: Vec<IbSubmitSegment<'_>> = ibs
+            .iter()
+            .map(|&words| IbSubmitSegment {
+                ib1_words: words,
+                ib2_words: &[],
+                ib2_patches: &[],
+            })
+            .collect();
+        self.submit_ibs_internal(&segs, Some(&accesses), wait_fence, wait_timeout_ns)
     }
 
     /// Upstream `UniXNU/Adreno740` Method 19 `SubmitManifest` (`OPT-A1` + `P0-B1` `cpu_tag` skip)
@@ -1002,28 +1160,56 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         wait_fence: Option<NmFenceToken>,
         wait_timeout_ns: u64,
     ) -> Result<NmFenceToken, XnuAdrenoError> {
-        self.submit_ibs_internal(ibs, Some(scoped_imports), wait_fence, wait_timeout_ns)
+        let segs: Vec<IbSubmitSegment<'_>> = ibs
+            .iter()
+            .map(|&words| IbSubmitSegment {
+                ib1_words: words,
+                ib2_words: &[],
+                ib2_patches: &[],
+            })
+            .collect();
+        self.submit_ibs_internal(&segs, Some(scoped_imports), wait_fence, wait_timeout_ns)
+    }
+
+    /// Method 19 `SubmitManifest` submission supporting intra-BO IB2 blocks packed at 64B-aligned
+    /// offsets after each IB1 segment (zero extra kernel BOs; `sub.buffers[idx].bytes = ib1_bytes`).
+    pub fn submit_ib_segments_with_manifest(
+        &mut self,
+        segments: &[IbSubmitSegment<'_>],
+        scoped_imports: &[ScopedImportAccess],
+        wait_fence: Option<NmFenceToken>,
+        wait_timeout_ns: u64,
+    ) -> Result<NmFenceToken, XnuAdrenoError> {
+        self.submit_ibs_internal(segments, Some(scoped_imports), wait_fence, wait_timeout_ns)
     }
 
     fn submit_ibs_internal(
         &mut self,
-        ibs: &[&[u32]],
+        segments: &[IbSubmitSegment<'_>],
         scoped_imports: Option<&[ScopedImportAccess]>,
         wait_fence: Option<NmFenceToken>,
         wait_timeout_ns: u64,
     ) -> Result<NmFenceToken, XnuAdrenoError> {
-        if ibs.is_empty() {
+        if segments.is_empty() {
             return Err(XnuAdrenoError::EmptySubmission);
         }
-        if ibs.len() > NATIVE_ADRENO_ABI_MAX_BUFFERS {
-            return Err(XnuAdrenoError::TooManyIbs(ibs.len()));
+        if segments.len() > NATIVE_ADRENO_ABI_MAX_BUFFERS {
+            return Err(XnuAdrenoError::TooManyIbs(segments.len()));
         }
         if let Some(wf) = wait_fence {
             self.validate_wait_fence(wf)?;
         }
 
+        // G4-1: Proactively recycle GPU-completed IB BOs via the 0-trap shared status page
+        // BEFORE popping from the IB pool so rapid async submits hit warm pool buckets!
+        self.retire_completed_ibs_from_status_page();
+
         // Resolve deduplicated host-imported BO handles (+ page count & cpu_tag) once.
         // Entry tuple: (kernel_handle, page_count, is_write, cpu_tag).
+        // Skip coherent `import ro` BOs (`OwnedCoherent` + `!(gpu_access_mask & WRITE)` + `!entry.is_write`):
+        // kernel `NativeAdrenoVm.cpp:561-566,678` assigns `WorkSubmit=0, WorkComplete=0`, kernel `preflight`
+        // forbids same-VM `import ro`+`import rw` physical aliasing, and `surfaceFenceProgress` only tracks
+        // GPU writes. Keeping them out prevents WS from overflowing the 40-slot manifest!
         let use_manifest = self.manifest_submit_active() && scoped_imports.is_some();
         let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
         let mut imports_all_valid = true;
@@ -1037,7 +1223,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             imports_all_valid = false;
                             break;
                         }
-                        if bo.is_imported {
+                        let needs_manifest = bo.is_imported
+                            && (bo.descriptor.visibility.coherency_mode
+                                != CoherencyMode::OwnedCoherent as u32
+                                || (bo.descriptor.visibility.gpu_access_mask & map_perm::WRITE)
+                                    != 0
+                                || entry.is_write);
+                        if needs_manifest {
                             let pages_u64 = (bo.size_bytes.saturating_add(4095)) >> 12;
                             if pages_u64 == 0
                                 || pages_u64 > u64::from(access_flags::PAGE_COUNT_MASK)
@@ -1074,7 +1266,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             && self.scoped_submit_supported
             && scoped_imports.is_some()
             && imports_all_valid
-            && ibs.len() + resolved_imports.len() <= NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS
+            && segments.len() + resolved_imports.len() <= NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS
         {
             Some(
                 resolved_imports
@@ -1087,7 +1279,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         };
 
         let mut sub = NativeAdrenoAbiSubmit {
-            buffer_count: ibs.len() as u32,
+            buffer_count: segments.len() as u32,
             reserved: 0,
             queue: self.queue_id,
             wait_fence: wait_fence.map(|f| f.value).unwrap_or(0),
@@ -1095,21 +1287,90 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             ..NativeAdrenoAbiSubmit::default()
         };
 
-        // (handle, cpu_token, cpu_ptr, iova, aligned_sz)
+        // (handle, cpu_token, cpu_ptr, iova, bo_sz)
         let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
-            Vec::with_capacity(ibs.len());
+            Vec::with_capacity(segments.len());
         let coherent = self.owned_is_coherent();
         let rollback_gen = self.address_space_generation;
-        for (idx, words) in ibs.iter().enumerate() {
-            let byte_len = words.len() * 4;
-            if byte_len == 0 {
-                for (h, tok, ptr, va, sz) in uploaded {
-                    self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
+        for (idx, seg) in segments.iter().enumerate() {
+            let ib1_words = seg.ib1_words;
+            let ib1_byte_len = match ib1_words.len().checked_mul(4) {
+                Some(n) if n > 0 => n,
+                _ => {
+                    for (h, tok, ptr, va, sz) in uploaded {
+                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
+                    }
+                    return Err(XnuAdrenoError::EmptySubmission);
                 }
-                return Err(XnuAdrenoError::EmptySubmission);
+            };
+
+            // G2-2: Validate every intra-BO IB2 patch and compute 64B-aligned tail placement
+            // strictly BEFORE allocating or writing into any IB BO!
+            // Entry: (src_word_offset, word_count, bo_byte_offset).
+            let mut placed_ib2: Vec<(u32, u32, usize)> = Vec::new();
+            let mut total_bytes = ib1_byte_len;
+            if !seg.ib2_patches.is_empty() {
+                let mut cursor = ib1_byte_len;
+                let mut patch_err: Option<XnuAdrenoError> = None;
+                for p in seg.ib2_patches {
+                    let ib1_off = p.ib1_word_offset as usize;
+                    let ib2_off = p.ib2_word_offset as usize;
+                    let ib2_cnt = p.ib2_word_count as usize;
+                    if p.ib2_word_count == 0
+                        || p.ib2_word_count > IB2_MAX_DWORDS
+                        || ib1_off == 0
+                        || ib1_off.checked_add(3).is_none_or(|e| e > ib1_words.len())
+                        || ib2_off.checked_add(ib2_cnt).is_none_or(|e| e > seg.ib2_words.len())
+                        || ib1_words[ib1_off - 1] != CP_INDIRECT_BUFFER_PKT7_HDR_3
+                        || ib1_words[ib1_off + 2] != p.ib2_word_count
+                    {
+                        patch_err = Some(XnuAdrenoError::InvalidArgument(
+                            "malformed or out-of-bounds IB2 patch",
+                        ));
+                        break;
+                    }
+                    if !placed_ib2
+                        .iter()
+                        .any(|&(o, c, _)| o == p.ib2_word_offset && c == p.ib2_word_count)
+                    {
+                        let Some(aligned_cur) = cursor
+                            .checked_add(IB2_BLOCK_ALIGN_BYTES - 1)
+                            .map(|v| v & !(IB2_BLOCK_ALIGN_BYTES - 1))
+                        else {
+                            patch_err = Some(XnuAdrenoError::InvalidArgument("IB2 layout overflow"));
+                            break;
+                        };
+                        let Some(ib2_bytes) = ib2_cnt.checked_mul(4) else {
+                            patch_err = Some(XnuAdrenoError::InvalidArgument("IB2 byte overflow"));
+                            break;
+                        };
+                        let Some(next_cur) = aligned_cur.checked_add(ib2_bytes) else {
+                            patch_err = Some(XnuAdrenoError::InvalidArgument("IB2 layout overflow"));
+                            break;
+                        };
+                        placed_ib2.push((p.ib2_word_offset, p.ib2_word_count, aligned_cur));
+                        cursor = next_cur;
+                    }
+                }
+                if let Some(e) = patch_err {
+                    for (h, tok, ptr, va, sz) in uploaded {
+                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
+                    }
+                    return Err(e);
+                }
+                total_bytes = cursor;
             }
+
             let page_sz = u64::from(ADRENO740_PAGE_BYTES);
-            let aligned_sz = ((byte_len as u64 + page_sz - 1) / page_sz) * page_sz;
+            let aligned_sz = match (total_bytes as u64).checked_add(page_sz - 1) {
+                Some(v) => (v / page_sz) * page_sz,
+                None => {
+                    for (h, tok, ptr, va, sz) in uploaded {
+                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
+                    }
+                    return Err(XnuAdrenoError::InvalidArgument("IB size overflow"));
+                }
+            };
             let (handle, cpu_token, ptr, iova, bo_sz) = if let Some(pooled) = self.pop_pooled_ib_bo(aligned_sz) {
                 self.ib_pool_hits += 1;
                 (
@@ -1121,8 +1382,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 )
             } else {
                 self.ib_pool_misses += 1;
+                // G4-2: Bucket poolable IB BOs (<= 1 MiB) to power-of-two sizes (16 KiB..1 MiB)
+                // so slight frame-to-frame PM4 size variation hits warm buckets!
+                let alloc_sz = ib_pool_bucket_size(aligned_sz);
                 let alloc_req = NativeAdrenoAbiBoAlloc {
-                    bytes: aligned_sz,
+                    bytes: alloc_sz,
                     align_log2: 12,
                     contiguous: 0,
                 };
@@ -1153,7 +1417,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 }
                 let handle = alloc_rep.handle;
 
-                let iova = match self.alloc_iova(aligned_sz, page_sz) {
+                let iova = match self.alloc_iova(alloc_sz, page_sz) {
                     Ok(va) => va,
                     Err(e) => {
                         self.release_or_quarantine_ib(handle, None, None, 0, 0, rollback_gen);
@@ -1178,7 +1442,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     as_bytes(&map_req),
                     as_bytes_mut(&mut map_rep),
                 ) {
-                    self.release_or_quarantine_ib(handle, None, None, iova, aligned_sz, rollback_gen);
+                    self.release_or_quarantine_ib(handle, None, None, iova, alloc_sz, rollback_gen);
                     for (h, tok, ptr, va, sz) in uploaded {
                         self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
                     }
@@ -1192,7 +1456,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     as_bytes(&cmap_req),
                     as_bytes_mut(&mut cmap_rep),
                 ) {
-                    self.release_or_quarantine_ib(handle, None, None, iova, aligned_sz, rollback_gen);
+                    self.release_or_quarantine_ib(handle, None, None, iova, alloc_sz, rollback_gen);
                     for (h, tok, ptr, va, sz) in uploaded {
                         self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
                     }
@@ -1207,7 +1471,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             Some(cmap_rep.token),
                             None,
                             iova,
-                            aligned_sz,
+                            alloc_sz,
                             rollback_gen,
                         );
                         for (h, tok, ptr, va, sz) in uploaded {
@@ -1216,35 +1480,60 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         return Err(e);
                     }
                 };
-                if ptr.is_null() || (mapped_len as u64) < aligned_sz {
+                if ptr.is_null() || (mapped_len as u64) < alloc_sz {
                     self.release_or_quarantine_ib(
                         handle,
                         Some(cmap_rep.token),
                         if ptr.is_null() { None } else { Some(ptr) },
                         iova,
-                        aligned_sz,
+                        alloc_sz,
                         rollback_gen,
                     );
                     for (h, tok, p, va, sz) in uploaded {
                         self.release_or_quarantine_ib(h, tok, p, va, sz, rollback_gen);
                     }
                     return Err(XnuAdrenoError::InvalidArgument(
-                        "map_cpu_view returned mapping smaller than IB aligned_sz",
+                        "map_cpu_view returned mapping smaller than IB alloc_sz",
                     ));
                 }
-                (handle, cmap_rep.token, ptr, map_rep.iova, aligned_sz)
+                (handle, cmap_rep.token, ptr, map_rep.iova, alloc_sz)
             };
+            if (total_bytes as u64) > bo_sz {
+                self.release_or_quarantine_ib(handle, Some(cpu_token), Some(ptr), iova, bo_sz, rollback_gen);
+                for (h, tok, p, va, sz) in uploaded {
+                    self.release_or_quarantine_ib(h, tok, p, va, sz, rollback_gen);
+                }
+                return Err(XnuAdrenoError::InvalidArgument("IB1+IB2 exceeds BO size"));
+            }
             unsafe {
-                core::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr, byte_len);
+                core::ptr::copy_nonoverlapping(ib1_words.as_ptr().cast::<u8>(), ptr, ib1_byte_len);
+                for &(src_off, word_cnt, bo_off) in &placed_ib2 {
+                    let src_ptr = seg.ib2_words.as_ptr().add(src_off as usize).cast::<u8>();
+                    core::ptr::copy_nonoverlapping(src_ptr, ptr.add(bo_off), (word_cnt as usize) * 4);
+                }
+                for p in seg.ib2_patches {
+                    let bo_off = placed_ib2
+                        .iter()
+                        .find(|&&(o, c, _)| o == p.ib2_word_offset && c == p.ib2_word_count)
+                        .map(|&(_, _, off)| off)
+                        .unwrap_or(0);
+                    let target_iova = iova.wrapping_add(bo_off as u64);
+                    let lo = (target_iova as u32).to_le_bytes();
+                    let hi = ((target_iova >> 32) as u32).to_le_bytes();
+                    let dst = ptr.add((p.ib1_word_offset as usize) * 4);
+                    core::ptr::copy_nonoverlapping(lo.as_ptr(), dst, 4);
+                    core::ptr::copy_nonoverlapping(hi.as_ptr(), dst.add(4), 4);
+                }
             }
             if !coherent {
-                arm64_clean_dcache_range(ptr, byte_len);
+                // G2-2: Clean BOTH IB1 prefix AND all appended IB2 blocks!
+                arm64_clean_dcache_range(ptr, total_bytes);
                 self.cpu_clean_count += 1;
             }
             sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                 handle,
                 iova,
-                bytes: byte_len as u64,
+                bytes: ib1_byte_len as u64,
             };
             uploaded.push((handle, Some(cpu_token), Some(ptr), iova, bo_sz));
         }
@@ -1934,33 +2223,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     ib.as_generation,
                 );
             } else if ib.fence.is_reached_by(&completed_fence) {
-                let can_pool = !pressure
-                    && ib.as_generation == self.address_space_generation
-                    && ib.size_bytes <= MAX_SINGLE_POOLED_IB_BYTES
-                    && self.retired_ib_bos.len() < MAX_POOLED_IB_BOS
-                    && self.retired_ib_bytes.saturating_add(ib.size_bytes) <= MAX_POOLED_IB_BYTES;
-                if can_pool {
-                    if let (Some(tok), Some(ptr)) = (ib.cpu_token, ib.cpu_ptr) {
-                        self.retired_ib_bytes += ib.size_bytes;
-                        self.retired_ib_bos.push(PooledIbBo {
-                            handle: ib.handle,
-                            iova: ib.iova,
-                            size_bytes: ib.size_bytes,
-                            as_generation: ib.as_generation,
-                            cpu_token: tok,
-                            cpu_ptr: ptr,
-                        });
-                        continue;
-                    }
-                }
-                self.release_or_quarantine_ib(
-                    ib.handle,
-                    ib.cpu_token,
-                    ib.cpu_ptr,
-                    ib.iova,
-                    ib.size_bytes,
-                    ib.as_generation,
-                );
+                self.push_or_free_retired_ib(ib, pressure);
             } else {
                 remaining.push_back(ib);
             }
@@ -2656,5 +2919,263 @@ mod tests {
             .publish_mock_status_page(status_page::FLAG_POISONED, 1, 1, [1, 0], 1, 2);
         backend.poll_status().unwrap();
         assert_eq!(backend.transport().get_status_calls, 3);
+    }
+
+    #[test]
+    fn nm02_coherent_import_ro_manifest_filter_and_trunc_reason() {
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::SUBMIT_MANIFEST | params_flags::SUBMIT_MANIFEST_SEED;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+
+        #[repr(align(4096))]
+        struct PageBuf([u8; 4096]);
+        let mut pages: Vec<Box<PageBuf>> = (0..50).map(|_| Box::new(PageBuf([0u8; 4096]))).collect();
+
+        // Import 45 strict RO IO-coherent surfaces (coherency_mode = OwnedCoherent, perm = READ)
+        // + 2 RW non-coherent surfaces (`impw`). Previously all 47 went into the 40-slot manifest!
+        let mut ro_tokens = Vec::new();
+        for p in pages.iter_mut().take(45) {
+            let req = ResourceAllocRequest {
+                kind: native_metal_schema::ResourceKind::Texture2D as u16,
+                size_bytes: 4096,
+                align_bytes: 4096,
+                layout: native_metal_schema::ImageLayout::Linear as u16,
+                pixel_format: native_metal_schema::PixelFormat::Bgra8Unorm as u16,
+                width: 32,
+                height: 32,
+                stride_bytes: 128,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: map_perm::READ,
+                    capability_flags: 0,
+                },
+                external_handle: Some(p.0.as_mut_ptr() as u64),
+            };
+            let d = backend.allocate_or_import(&req).unwrap();
+            assert_eq!(d.visibility.coherency_mode, CoherencyMode::OwnedCoherent as u32);
+            assert_eq!(d.visibility.gpu_access_mask & map_perm::WRITE, 0);
+            ro_tokens.push(d.token);
+        }
+        let mut rw_tokens = Vec::new();
+        for p in pages.iter_mut().skip(45).take(2) {
+            let req = ResourceAllocRequest {
+                kind: native_metal_schema::ResourceKind::Texture2D as u16,
+                size_bytes: 4096,
+                align_bytes: 4096,
+                layout: native_metal_schema::ImageLayout::Linear as u16,
+                pixel_format: native_metal_schema::PixelFormat::Bgra8Unorm as u16,
+                width: 32,
+                height: 32,
+                stride_bytes: 128,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: map_perm::READ | map_perm::WRITE,
+                    capability_flags: 0,
+                },
+                external_handle: Some(p.0.as_mut_ptr() as u64),
+            };
+            let d = backend.allocate_or_import(&req).unwrap();
+            assert_eq!(d.visibility.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
+            rw_tokens.push(d.token);
+        }
+
+        let ib = [0x7010_0001u32, 0u32];
+        let tag_ro = (1u64 << 63) | 11u64;
+        let tag_rw = (1u64 << 63) | 22u64;
+        let mut accesses: Vec<ScopedImportAccess> = ro_tokens
+            .iter()
+            .map(|&t| ScopedImportAccess { token: t, is_write: false, cpu_tag: tag_ro })
+            .collect();
+        // rw_tokens[0] read-only access + rw_tokens[1] write access: BOTH must remain in manifest!
+        accesses.push(ScopedImportAccess { token: rw_tokens[0], is_write: false, cpu_tag: tag_rw });
+        accesses.push(ScopedImportAccess { token: rw_tokens[1], is_write: true, cpu_tag: tag_rw });
+
+        let f = backend
+            .submit_ibs_with_manifest(&[&ib], &accesses, None, 5_000_000_000)
+            .unwrap();
+        let flags = backend.transport().last_manifest_flags;
+        assert_ne!(flags & manifest_flags::COMPLETE, 0, "45 coherent import ro + 2 impw must stay COMPLETE");
+        assert_eq!(backend.transport().last_manifest_accesses.len(), 2);
+        assert_eq!(backend.transport().last_manifest_accesses[0].2 & access_flags::WRITE, 0);
+        assert_ne!(backend.transport().last_manifest_accesses[1].2 & access_flags::WRITE, 0);
+        let _ = backend.retire(f).unwrap();
+
+        // Overflowing with 42 real `impw` BOs sets kernel-canonical `REASON_TOO_MANY_ACCESSES` (1 << 4 = trunc)!
+        let mut rw42: Vec<Box<PageBuf>> = (0..42).map(|_| Box::new(PageBuf([0u8; 4096]))).collect();
+        let mut rw42_acc = Vec::new();
+        for p in &mut rw42 {
+            let req = ResourceAllocRequest {
+                kind: native_metal_schema::ResourceKind::Texture2D as u16,
+                size_bytes: 4096,
+                align_bytes: 4096,
+                layout: native_metal_schema::ImageLayout::Linear as u16,
+                pixel_format: native_metal_schema::PixelFormat::Bgra8Unorm as u16,
+                width: 32,
+                height: 32,
+                stride_bytes: 128,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: map_perm::READ | map_perm::WRITE,
+                    capability_flags: 0,
+                },
+                external_handle: Some(p.0.as_mut_ptr() as u64),
+            };
+            let d = backend.allocate_or_import(&req).unwrap();
+            rw42_acc.push(ScopedImportAccess { token: d.token, is_write: false, cpu_tag: tag_rw });
+        }
+        let f2 = backend
+            .submit_ibs_with_manifest(&[&ib], &rw42_acc, None, 5_000_000_000)
+            .unwrap();
+        let flags2 = backend.transport().last_manifest_flags;
+        assert_eq!(flags2 & manifest_flags::COMPLETE, 0);
+        let reasons2 = (flags2 >> manifest_flags::REASON_SHIFT) & manifest_flags::REASON_MASK;
+        assert_eq!(reasons2, manifest_flags::REASON_TOO_MANY_ACCESSES);
+        assert_eq!(reasons2, 1 << 4);
+        assert_eq!(backend.transport().last_manifest_accesses.len(), NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES);
+        let _ = backend.retire(f2).unwrap();
+    }
+
+    #[test]
+    fn nm02_ib2_intra_bo_packing_patching_and_fail_closed_validation() {
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::SUBMIT_MANIFEST | params_flags::SUBMIT_MANIFEST_SEED;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+
+        // IB1 contains 2 CP_INDIRECT_BUFFER calls to IB2 block A (10 dw) and 1 call to IB2 block B (12 dw).
+        let ib1 = [
+            0x7010_0001u32, 0u32,
+            CP_INDIRECT_BUFFER_PKT7_HDR_3, 0u32, 0u32, 10u32, // patch 0 @ off 3
+            CP_INDIRECT_BUFFER_PKT7_HDR_3, 0u32, 0u32, 10u32, // patch 1 @ off 7
+            CP_INDIRECT_BUFFER_PKT7_HDR_3, 0u32, 0u32, 12u32, // patch 2 @ off 11
+            0x7010_0001u32, 0u32,
+        ];
+        let mut ib2_words = Vec::new();
+        for i in 0..10u32 { ib2_words.push(0xAA00_0000 | i); }
+        for i in 0..12u32 { ib2_words.push(0xBB00_0000 | i); }
+        let patches = [
+            Ib2Patch { ib1_word_offset: 3, ib2_word_offset: 0, ib2_word_count: 10 },
+            Ib2Patch { ib1_word_offset: 7, ib2_word_offset: 0, ib2_word_count: 10 },
+            Ib2Patch { ib1_word_offset: 11, ib2_word_offset: 10, ib2_word_count: 12 },
+        ];
+        let seg = IbSubmitSegment {
+            ib1_words: &ib1,
+            ib2_words: &ib2_words,
+            ib2_patches: &patches,
+        };
+        let f = backend
+            .submit_ib_segments_with_manifest(&[seg], &[], None, 5_000_000_000)
+            .unwrap();
+        assert_eq!(backend.transport().last_submitted_buffers.len(), 1);
+        let sb = backend.transport().last_submitted_buffers[0];
+        assert_eq!(sb.bytes, (ib1.len() * 4) as u64, "ring submit bytes must be IB1 only");
+
+        let bo = backend.transport().bo_bytes(sb.handle).unwrap();
+        let read_u32 = |byte_off: usize| -> u32 {
+            u32::from_le_bytes(bo[byte_off..byte_off + 4].try_into().unwrap())
+        };
+        let ib1_bytes = ib1.len() * 4; // 64 bytes -> block A starts at 64, block B starts at align64(64+40)=128
+        let off_a = (ib1_bytes + 63) & !63;
+        let off_b = (off_a + 10 * 4 + 63) & !63;
+        let va_a = sb.iova + off_a as u64;
+        let va_b = sb.iova + off_b as u64;
+        // Both calls to block A must patch to exact va_a; call to block B must patch to va_b!
+        assert_eq!(read_u32(3 * 4), va_a as u32);
+        assert_eq!(read_u32(4 * 4), (va_a >> 32) as u32);
+        assert_eq!(read_u32(7 * 4), va_a as u32);
+        assert_eq!(read_u32(8 * 4), (va_a >> 32) as u32);
+        assert_eq!(read_u32(11 * 4), va_b as u32);
+        assert_eq!(read_u32(12 * 4), (va_b >> 32) as u32);
+        assert_eq!(read_u32(off_a), 0xAA00_0000);
+        assert_eq!(read_u32(off_a + 9 * 4), 0xAA00_0009);
+        assert_eq!(read_u32(off_b), 0xBB00_0000);
+        assert_eq!(read_u32(off_b + 11 * 4), 0xBB00_000B);
+        let _ = backend.retire(f).unwrap();
+
+        // Negative G2-2 tests: bad header, mismatched size, OOB offset must fail closed with zero leaks!
+        let bad_size_patch = [Ib2Patch { ib1_word_offset: 3, ib2_word_offset: 0, ib2_word_count: 9 }];
+        assert!(backend
+            .submit_ib_segments_with_manifest(
+                &[IbSubmitSegment { ib1_words: &ib1, ib2_words: &ib2_words, ib2_patches: &bad_size_patch }],
+                &[],
+                None,
+                5_000_000_000,
+            )
+            .is_err());
+        let bad_hdr_patch = [Ib2Patch { ib1_word_offset: 1, ib2_word_offset: 0, ib2_word_count: 10 }];
+        assert!(backend
+            .submit_ib_segments_with_manifest(
+                &[IbSubmitSegment { ib1_words: &ib1, ib2_words: &ib2_words, ib2_patches: &bad_hdr_patch }],
+                &[],
+                None,
+                5_000_000_000,
+            )
+            .is_err());
+        let oob_patch = [Ib2Patch { ib1_word_offset: 14, ib2_word_offset: 0, ib2_word_count: 10 }];
+        assert!(backend
+            .submit_ib_segments_with_manifest(
+                &[IbSubmitSegment { ib1_words: &ib1, ib2_words: &ib2_words, ib2_patches: &oob_patch }],
+                &[],
+                None,
+                5_000_000_000,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn nm02_status_page_proactive_ib_retire_and_pow2_pool_eviction() {
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::STATUS_PAGE | params_flags::SUBMIT_MANIFEST;
+        tr.auto_retire_status_page = false;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        let iova_start = backend.free_iova_bytes();
+
+        // 1. Submit an 18 KiB IB -> buckets to 32 KiB. While still in-flight (global_retired=0),
+        //    a second 24 KiB IB cannot reuse it yet (miss #2).
+        let ib_18k = vec![0x7010_0001u32; (18 * 1024) / 4];
+        let ib_24k = vec![0x7010_0001u32; (24 * 1024) / 4];
+        let _f1 = backend.submit_ibs(&[&ib_18k], None, 1_000_000).unwrap();
+        let _f2 = backend.submit_ibs(&[&ib_24k], None, 1_000_000).unwrap();
+        assert_eq!(backend.pending_ib_count(), 2);
+        assert_eq!(backend.ib_pool_misses, 2);
+
+        // 2. G4-1: Kernel retires fence 1 on status page -> next 28 KiB submit proactively retires
+        //    fence 1 in 0 traps and hits the 32 KiB bucket with ZERO new BO_ALLOC!
+        backend
+            .transport_mut()
+            .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 2, 1, [1, 0], 0, 0);
+        let ib_28k = vec![0x7010_0001u32; (28 * 1024) / 4];
+        let _f3 = backend.submit_ibs(&[&ib_28k], None, 1_000_000).unwrap();
+        assert_eq!(backend.ib_pool_hits, 1);
+        assert_eq!(backend.ib_pool_misses, 2);
+        assert_eq!(backend.pending_ib_count(), 2); // f2 & f3 in flight
+
+        // 3. G4-1 safety: poisoned status page MUST NOT retire pending IBs!
+        backend
+            .transport_mut()
+            .publish_mock_status_page(status_page::FLAG_POISONED, 3, 3, [3, 0], 0, 0);
+        let _f4 = backend.submit_ibs(&[&ib_18k], None, 1_000_000).unwrap();
+        assert_eq!(backend.pending_ib_count(), 3); // f2, f3, f4 all retained safely
+
+        // 4. Restore healthy status page and test G4-2 oldest-evict + exact IOVA reclamation!
+        backend
+            .transport_mut()
+            .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 4, 4, [4, 0], 0, 0);
+        // Submit a 1 MiB IB (proactively retires f2, f3, f4 -> 3x 32K in pool).
+        let ib_1m = vec![0x7010_0001u32; (1024 * 1024) / 4];
+        let mut last = None;
+        for _ in 0..9 {
+            last = Some(backend.submit_ibs(&[&ib_1m], None, 1_000_000).unwrap());
+        }
+        let fl = last.unwrap();
+        let _ = backend.retire(fl).unwrap();
+        assert!(backend.pooled_ib_bytes() <= MAX_POOLED_IB_BYTES);
+        assert!(backend.pooled_ib_count() <= MAX_POOLED_IB_BOS);
+        backend.purge_ib_pool();
+        assert_eq!(backend.pooled_ib_count(), 0);
+        assert_eq!(backend.transport().live_bo_count(), 0);
+        assert_eq!(backend.free_iova_bytes(), iova_start);
     }
 }

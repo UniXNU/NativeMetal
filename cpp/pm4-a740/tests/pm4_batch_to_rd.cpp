@@ -25,7 +25,7 @@ int main(int argc, char **argv) {
     const uint64_t as_gen = std::strtoull(argv[2], nullptr, 10);
 
     NmPm4SegmentedResult res{};
-    NmPm4EmitConfig cfg{4096, 256, 1024, 128};
+    NmPm4EmitConfig cfg{4096, 256, 1024, 128, 0, 0};
     NmEmitStatus st = nm_pm4_a740_emit_batch(bytes.data(), bytes.size(), as_gen, &cfg, &res);
     if (st != NM_EMIT_OK) {
         std::fprintf(stderr, "nm_pm4_a740_emit_batch failed: %d\n", static_cast<int>(st));

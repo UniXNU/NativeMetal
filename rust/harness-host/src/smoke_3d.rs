@@ -109,6 +109,16 @@ struct NmPm4EmitConfig {
     max_bo_refs_per_ib: u32,
     max_relocs_per_ib: u32,
     max_segments: u32,
+    chip_id: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct NmPm4Ib2Patch {
+    segment_index: u32,
+    ib1_word_offset: u32,
+    ib2_word_offset: u32,
+    ib2_word_count: u32,
 }
 
 #[repr(C)]
@@ -128,6 +138,12 @@ struct NmPm4SegmentedResult {
     fences: *mut NmFenceDependency,
     fence_count: u32,
     _pad4: u32,
+    ib2_words: *mut u32,
+    ib2_word_count: u32,
+    _pad5: u32,
+    ib2_patches: *mut NmPm4Ib2Patch,
+    ib2_patch_count: u32,
+    _pad6: u32,
 }
 
 unsafe extern "C" {
@@ -162,6 +178,8 @@ pub fn emit_batch_to_ibs(
         max_bo_refs_per_ib: 256,
         max_relocs_per_ib: 1024,
         max_segments: 16,
+        chip_id: ADRENO740_CHIP_ID,
+        flags: 0,
     };
     let mut res = NmPm4SegmentedResult {
         words: std::ptr::null_mut(),
@@ -179,6 +197,12 @@ pub fn emit_batch_to_ibs(
         fences: std::ptr::null_mut(),
         fence_count: 0,
         _pad4: 0,
+        ib2_words: std::ptr::null_mut(),
+        ib2_word_count: 0,
+        _pad5: 0,
+        ib2_patches: std::ptr::null_mut(),
+        ib2_patch_count: 0,
+        _pad6: 0,
     };
     let rc = unsafe {
         nm_pm4_a740_emit_batch(

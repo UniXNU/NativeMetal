@@ -22,6 +22,13 @@ uint32_t IbWriter::current_segment_dwords() const {
     return batch_.segments.back().word_count;
 }
 
+uint32_t IbWriter::current_segment_ib2_dwords() const {
+    if (!segment_open_ || batch_.segments.empty()) {
+        return 0;
+    }
+    return current_segment_ib2_dwords_;
+}
+
 uint32_t IbWriter::current_segment_bo_refs() const {
     if (!segment_open_ || batch_.segments.empty()) {
         return 0;
@@ -41,7 +48,9 @@ NmEmitStatus IbWriter::push_word(uint32_t word) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     auto &seg = batch_.segments.back();
-    if (seg.word_count >= limits_.max_dwords_per_ib) {
+    const uint64_t next_bo = segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + 1ULL,
+                                               current_segment_ib2_dwords_);
+    if (next_bo > limits_.max_dwords_per_ib) {
         return NM_EMIT_ERR_OUT_OF_CAPACITY;
     }
     batch_.words.push_back(word);
@@ -65,6 +74,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
     batch_.segments.push_back(seg);
     segment_open_ = true;
     hw_3d_init_emitted_ = false;
+    current_segment_ib2_dwords_ = 0;
 
     // Adreno 740 Gen7 BR/BV dual-pipe contract (Mesa tu_cmd_buffer.cc:2466-2536, golden
     // 01_desktop_idle__pid169__sub1.txt:6-7,261-262): enter IB1 in CP_SET_THREAD_BOTH, run
@@ -166,16 +176,17 @@ NmEmitStatus IbWriter::end_pass(uint32_t pass_id) {
 }
 
 NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo_refs,
-                                     uint32_t new_relocs, uint32_t segment_kind_flag) {
-    const uint32_t effective_dw_limit =
-        (limits_.max_dwords_per_ib > kPostBarrierReserveDwords)
-            ? (limits_.max_dwords_per_ib - kPostBarrierReserveDwords)
-            : 0;
+                                     uint32_t new_relocs, uint32_t segment_kind_flag,
+                                     uint32_t extra_ib2_dwords) {
+    const uint64_t extra_ib2_pad = ib2_padded_dwords(extra_ib2_dwords);
 
     // A single command that cannot even fit into a brand-new segment fails explicitly.
     const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
     const uint32_t fresh_overhead = compute_state_.valid ? state_restore_reserve_dwords() : (preamble_ovh + 6u);
-    if (static_cast<uint64_t>(worst_case_dwords) + preamble_ovh > effective_dw_limit ||
+    const uint64_t min_fresh_bo = segment_bo_dwords(
+        static_cast<uint64_t>(worst_case_dwords) + preamble_ovh + kPostBarrierReserveDwords,
+        extra_ib2_pad);
+    if (min_fresh_bo > limits_.max_dwords_per_ib ||
         new_bo_refs > limits_.max_bo_refs_per_ib ||
         new_relocs > limits_.max_relocs_per_ib) {
         return in_pass() ? NM_EMIT_ERR_UNSPLITTABLE_PASS : NM_EMIT_ERR_OUT_OF_CAPACITY;
@@ -186,11 +197,13 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
         if (st != NM_EMIT_OK) return st;
     }
 
-    const uint64_t next_dw = static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords;
+    const uint64_t next_bo_dw = segment_bo_dwords(
+        static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords + kPostBarrierReserveDwords,
+        static_cast<uint64_t>(current_segment_ib2_dwords()) + extra_ib2_pad);
     const uint64_t next_bo = static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs;
     const uint64_t next_rel = static_cast<uint64_t>(current_segment_relocs()) + new_relocs;
 
-    const bool exceeds = (next_dw > effective_dw_limit) ||
+    const bool exceeds = (next_bo_dw > limits_.max_dwords_per_ib) ||
                          (next_bo > limits_.max_bo_refs_per_ib) ||
                          (next_rel > limits_.max_relocs_per_ib);
 
@@ -199,7 +212,10 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
         if (in_pass()) {
             return NM_EMIT_ERR_UNSPLITTABLE_PASS;
         }
-        if (static_cast<uint64_t>(worst_case_dwords) + fresh_overhead > effective_dw_limit) {
+        const uint64_t fresh_bo_dw = segment_bo_dwords(
+            static_cast<uint64_t>(worst_case_dwords) + fresh_overhead + kPostBarrierReserveDwords,
+            extra_ib2_pad);
+        if (fresh_bo_dw > limits_.max_dwords_per_ib) {
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
         }
         NmEmitStatus st = close_current_segment(true);
@@ -207,7 +223,10 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
         st = open_segment(true);
         if (st != NM_EMIT_OK) return st;
         // Re-check after state restore overhead on the fresh segment.
-        if (static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords > effective_dw_limit ||
+        const uint64_t after_bo_dw = segment_bo_dwords(
+            static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords + kPostBarrierReserveDwords,
+            static_cast<uint64_t>(current_segment_ib2_dwords()) + extra_ib2_pad);
+        if (after_bo_dw > limits_.max_dwords_per_ib ||
             static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs > limits_.max_bo_refs_per_ib ||
             static_cast<uint64_t>(current_segment_relocs()) + new_relocs > limits_.max_relocs_per_ib) {
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
@@ -219,24 +238,26 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
 }
 
 NmEmitStatus IbWriter::prepare_segment_for_pass(uint32_t est_dwords, uint32_t new_bo_refs,
-                                                uint32_t pass_relocs, uint32_t segment_kind_flag) {
+                                                uint32_t pass_relocs, uint32_t segment_kind_flag,
+                                                uint32_t extra_ib2_dwords) {
     if (in_pass() || !segment_open_ || batch_.segments.empty()) {
         return NM_EMIT_OK;
     }
     const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
     const bool has_prior_work =
         (current_segment_dwords() > preamble_ovh) ||
+        (current_segment_ib2_dwords() > 0u) ||
         (current_segment_bo_refs() > 0u) ||
         (current_segment_relocs() > 0u);
     if (!has_prior_work) {
         return NM_EMIT_OK;
     }
-    const uint32_t effective_dw_limit =
-        (limits_.max_dwords_per_ib > kPostBarrierReserveDwords)
-            ? (limits_.max_dwords_per_ib - kPostBarrierReserveDwords)
-            : 0u;
+    const uint64_t extra_ib2_pad = ib2_padded_dwords(extra_ib2_dwords);
+    const uint64_t next_bo_dw = segment_bo_dwords(
+        static_cast<uint64_t>(current_segment_dwords()) + est_dwords + kPostBarrierReserveDwords,
+        static_cast<uint64_t>(current_segment_ib2_dwords()) + extra_ib2_pad);
     const bool exceeds_cur =
-        (static_cast<uint64_t>(current_segment_dwords()) + est_dwords > effective_dw_limit) ||
+        (next_bo_dw > limits_.max_dwords_per_ib) ||
         (static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs > limits_.max_bo_refs_per_ib) ||
         (static_cast<uint64_t>(current_segment_relocs()) + pass_relocs > limits_.max_relocs_per_ib);
     if (!exceeds_cur || batch_.segments.size() >= limits_.max_segments) {
@@ -247,6 +268,49 @@ NmEmitStatus IbWriter::prepare_segment_for_pass(uint32_t est_dwords, uint32_t ne
     st = open_segment(true);
     if (st != NM_EMIT_OK) return st;
     batch_.segments.back().flags |= segment_kind_flag;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::append_ib2_block(const uint32_t *words, uint32_t count,
+                                        uint32_t *out_ib2_word_offset) {
+    if (!segment_open_ || batch_.segments.empty() || !words || !out_ib2_word_offset ||
+        count == 0u || count > 0xFFFFFu) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (batch_.ib2_words.size() > UINT32_MAX - count) {
+        return NM_EMIT_ERR_OUT_OF_CAPACITY;
+    }
+    const uint64_t padded = ib2_padded_dwords(count);
+    const uint64_t next_ib2 = static_cast<uint64_t>(current_segment_ib2_dwords_) + padded;
+    const uint64_t next_bo = segment_bo_dwords(batch_.segments.back().word_count, next_ib2);
+    if (next_ib2 > UINT32_MAX || next_bo > limits_.max_dwords_per_ib) {
+        return NM_EMIT_ERR_OUT_OF_CAPACITY;
+    }
+    *out_ib2_word_offset = static_cast<uint32_t>(batch_.ib2_words.size());
+    batch_.ib2_words.insert(batch_.ib2_words.end(), words, words + count);
+    current_segment_ib2_dwords_ = static_cast<uint32_t>(next_ib2);
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_ib2_call(uint32_t ib2_word_offset, uint32_t ib2_word_count) {
+    if (!segment_open_ || batch_.segments.empty() ||
+        ib2_word_count == 0u || ib2_word_count > 0xFFFFFu ||
+        static_cast<uint64_t>(ib2_word_offset) + ib2_word_count > batch_.ib2_words.size()) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t seg_idx = batch_.segments.back().ib_index;
+    const uint32_t ib1_patch_off = batch_.segments.back().word_count + 1u;
+    const uint32_t payload[3] = {0u, 0u, ib2_word_count};
+    NmEmitStatus st = emit_pkt7(CP_INDIRECT_BUFFER, payload, 3);
+    if (st != NM_EMIT_OK) {
+        return st;
+    }
+    NmPm4Ib2Patch patch{};
+    patch.segment_index = seg_idx;
+    patch.ib1_word_offset = ib1_patch_off;
+    patch.ib2_word_offset = ib2_word_offset;
+    patch.ib2_word_count = ib2_word_count;
+    batch_.ib2_patches.push_back(patch);
     return NM_EMIT_OK;
 }
 
@@ -376,8 +440,8 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
     }
     const uint32_t total_dwords = 1u + static_cast<uint32_t>(count * 2u);
     auto &seg = batch_.segments.back();
-    if (seg.word_count > limits_.max_dwords_per_ib ||
-        limits_.max_dwords_per_ib - seg.word_count < total_dwords) {
+    if (segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + total_dwords,
+                          current_segment_ib2_dwords_) > limits_.max_dwords_per_ib) {
         return NM_EMIT_ERR_OUT_OF_CAPACITY;
     }
     for (size_t i = 0; i < count; ++i) {
@@ -764,6 +828,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
 
     const uint32_t skip_ib2_off = 0u;
     st = emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_ib2_off, 1);
     if (st != NM_EMIT_OK) return st;
 
     const uint32_t vis_override_on = 1u;

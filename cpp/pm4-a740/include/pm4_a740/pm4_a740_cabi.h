@@ -14,13 +14,27 @@
 extern "C" {
 #endif
 
+/* Opt-in flag enabling GMEM multi-tile draw-body outlining into IB2 (`CP_INDIRECT_BUFFER` 0x3f). */
+#define NM_PM4_EMIT_FLAG_GMEM_IB2 (1u << 0)
+
 typedef struct NmPm4EmitConfig {
     uint32_t max_dwords_per_ib;
     uint32_t max_bo_refs_per_ib;
     uint32_t max_relocs_per_ib;
     uint32_t max_segments;
     uint32_t chip_id; /* 0 defaults to NM_ADRENO740_CHIP_ID; pass NM_ADRENO750_CHIP_ID for A750 */
+    uint32_t flags;   /* bitmask of NM_PM4_EMIT_FLAG_* */
 } NmPm4EmitConfig;
+
+/* Intra-BO IB2 relocation entry emitted when NM_PM4_EMIT_FLAG_GMEM_IB2 outlines a multi-tile
+ * GMEM draw body. `ib1_word_offset` points to payload[0] (`IB_BASE_LO`) of a 4-dword
+ * `CP_INDIRECT_BUFFER` (0x3f) packet inside `segments[segment_index]`. */
+typedef struct NmPm4Ib2Patch {
+    uint32_t segment_index;
+    uint32_t ib1_word_offset;
+    uint32_t ib2_word_offset;
+    uint32_t ib2_word_count;
+} NmPm4Ib2Patch;
 
 typedef struct NmPm4SegmentedResult {
     uint32_t *words;
@@ -33,6 +47,10 @@ typedef struct NmPm4SegmentedResult {
     uint32_t reloc_count;
     NmFenceDependency *fences;
     uint32_t fence_count;
+    uint32_t *ib2_words;
+    uint32_t ib2_word_count;
+    NmPm4Ib2Patch *ib2_patches;
+    uint32_t ib2_patch_count;
 } NmPm4SegmentedResult;
 
 /* Consume an immutable validated CommandBatch and produce a SegmentedBatch of A740 PM4 IBs. */

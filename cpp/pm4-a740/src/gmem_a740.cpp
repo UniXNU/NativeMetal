@@ -1476,6 +1476,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const uint32_t skip_ib2_off = 0u;
     st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
     if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_ib2_off, 1);
+    if (st != NM_EMIT_OK) return st;
 
     bool msaa_disable = true;
     const auto hw_samples = map_gmem_samples(rp.sample_count ? rp.sample_count : 1u, msaa_disable);

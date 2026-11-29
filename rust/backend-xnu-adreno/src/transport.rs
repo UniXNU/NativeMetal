@@ -592,6 +592,7 @@ pub struct MockXnuTransport {
     pub manifest_submit_calls: u64,
     pub last_manifest_flags: u32,
     pub last_manifest_accesses: Vec<(u64, u32, u32, u64)>,
+    pub last_submitted_buffers: Vec<crate::abi::NativeAdrenoAbiSubmitBuffer>,
     pub status_page_box: Box<NativeAdrenoSharedStatus>,
     pub auto_retire_status_page: bool,
 }
@@ -635,6 +636,7 @@ impl Default for MockXnuTransport {
             manifest_submit_calls: 0,
             last_manifest_flags: 0,
             last_manifest_accesses: Vec::new(),
+            last_submitted_buffers: Vec::new(),
             status_page_box: sp,
             auto_retire_status_page: true,
         }
@@ -648,6 +650,10 @@ impl MockXnuTransport {
 
     pub fn live_cpu_token_count(&self) -> usize {
         self.tokens.len()
+    }
+
+    pub fn bo_bytes(&self, handle: u64) -> Option<&[u8]> {
+        self.bos.get(&handle).map(|b| b.backing.as_slice())
     }
 
     pub fn publish_mock_status_page(
@@ -873,13 +879,23 @@ impl XnuAdrenoTransport for MockXnuTransport {
                                 "SUBMIT buffer_count out of range",
                             ));
                         }
+                        let mut sub_bufs = Vec::with_capacity(req.buffer_count as usize);
                         for i in 0..req.buffer_count as usize {
                             let sb = req.buffers[i];
-                            if !self.bos.contains_key(&sb.handle) {
-                                return Err(XnuAdrenoError::InvalidBoHandle);
+                            let bo = self.bos.get(&sb.handle).ok_or(XnuAdrenoError::InvalidBoHandle)?;
+                            let mapped_iova = bo.iova.ok_or(XnuAdrenoError::InvalidBoHandle)?;
+                            if sb.bytes == 0
+                                || (sb.bytes & 3) != 0
+                                || sb.iova < mapped_iova
+                                || sb.iova - mapped_iova > bo.bytes as u64
+                                || sb.bytes > (bo.bytes as u64) - (sb.iova - mapped_iova)
+                            {
+                                return Err(XnuAdrenoError::InvalidArgument("SUBMIT buffer out of BO range"));
                             }
                             self.submitted_words_total += (sb.bytes / 4) as usize;
+                            sub_bufs.push(sb);
                         }
+                        self.last_submitted_buffers = sub_bufs;
                         req.buffer_count as usize
                     } else if input.len() == size_of::<crate::abi::NativeAdrenoAbiSubmitScoped>() {
                         let mut req = crate::abi::NativeAdrenoAbiSubmitScoped::default();
@@ -966,13 +982,23 @@ impl XnuAdrenoTransport for MockXnuTransport {
                         "SUBMIT_MANIFEST access_count out of range",
                     ));
                 }
+                let mut sub_bufs = Vec::with_capacity(req.base.buffer_count as usize);
                 for i in 0..req.base.buffer_count as usize {
                     let sb = req.base.buffers[i];
-                    if !self.bos.contains_key(&sb.handle) {
-                        return Err(XnuAdrenoError::InvalidBoHandle);
+                    let bo = self.bos.get(&sb.handle).ok_or(XnuAdrenoError::InvalidBoHandle)?;
+                    let mapped_iova = bo.iova.ok_or(XnuAdrenoError::InvalidBoHandle)?;
+                    if sb.bytes == 0
+                        || (sb.bytes & 3) != 0
+                        || sb.iova < mapped_iova
+                        || sb.iova - mapped_iova > bo.bytes as u64
+                        || sb.bytes > (bo.bytes as u64) - (sb.iova - mapped_iova)
+                    {
+                        return Err(XnuAdrenoError::InvalidArgument("SUBMIT_MANIFEST buffer out of BO range"));
                     }
                     self.submitted_words_total += (sb.bytes / 4) as usize;
+                    sub_bufs.push(sb);
                 }
+                self.last_submitted_buffers = sub_bufs;
                 let mut parsed_accesses = Vec::with_capacity(req.access_count as usize);
                 let raw_access_bytes = unsafe {
                     core::slice::from_raw_parts(

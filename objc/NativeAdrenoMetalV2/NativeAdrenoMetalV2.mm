@@ -12056,7 +12056,15 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 }
 - (void)commit {
     if (_queue) {
-        [_queue _commitBuffer:self preferInline:NO];
+        static dispatch_once_t inlineCommitOnce;
+        static BOOL inlineCommitEnabled = YES;
+        dispatch_once(&inlineCommitOnce, ^{
+            const char *env = getenv("NM_V2_DISABLE_INLINE_COMMIT");
+            if (env && env[0] == '1') {
+                inlineCommitEnabled = NO;
+            }
+        });
+        [_queue _commitBuffer:self preferInline:inlineCommitEnabled];
         return;
     }
     [self _runCommitTimeUboCopies];

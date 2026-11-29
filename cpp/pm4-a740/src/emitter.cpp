@@ -1135,11 +1135,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
                         // Exact safe upper-bound word budget helper for a GMEM pass (1..8 MRTs + store_cp_blit
                         // + per-aspect depth/stencil load/store + per-tile mutated dynamic-state reset on tiles k >= 1).
-                        auto compute_gmem_total_words = [&](const NmRenderPassBeginPayload &r,
-                                                            const NmA740GmemTilePlan &p,
-                                                            size_t preamble_words,
-                                                            size_t body_words,
-                                                            uint32_t reset_mask) -> uint64_t {
+                        // When `limits.enable_gmem_ib2` is active on a multi-tile pass with > 8 body dwords,
+                        // the draw body is outlined ONCE into an intra-BO IB2 and called via a 4-dword
+                        // `CP_INDIRECT_BUFFER` (0x3f) per tile instead of copying `body_words` inline N times.
+                        struct GmemBudget {
+                            uint64_t ib1_words = 0ULL;
+                            uint64_t ib2_words = 0ULL;
+                            uint64_t combined_words = 0ULL;
+                            bool use_ib2 = false;
+                        };
+                        auto compute_gmem_budget = [&](const NmRenderPassBeginPayload &r,
+                                                       const NmA740GmemTilePlan &p,
+                                                       size_t preamble_words,
+                                                       size_t body_words,
+                                                       uint32_t reset_mask) -> GmemBudget {
                             // Fixed emit_gmem_tile_begin (35) + emit_gmem_tile_end_mrt (12) = 47 dwords (+17 headroom).
                             uint64_t tile_ctrl_words = 64ULL;
                             for (uint32_t k = 0; k < r.color_count; ++k) {
@@ -1174,22 +1183,38 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     if (s_store == NM_STORE_ACTION_STORE) tile_ctrl_words += 28ULL;
                                 }
                             }
+                            const bool use_ib2 =
+                                limits.enable_gmem_ib2 &&
+                                p.total_tiles > 1u &&
+                                body_words > 8u &&
+                                body_words <= 0xFFFFFu;
                             const uint64_t per_tile_words =
-                                tile_ctrl_words + static_cast<uint64_t>(body_words);
+                                tile_ctrl_words + (use_ib2 ? 4ULL : static_cast<uint64_t>(body_words));
                             const uint64_t extra_reset_words =
                                 (p.total_tiles > 1u)
                                     ? static_cast<uint64_t>(p.total_tiles - 1u) * tile_reset_dwords(reset_mask)
                                     : 0ULL;
                             // Static A740 init is emitted in open_segment() and already accounted
                             // for by IbWriter::kIb1PreambleDwords inside ensure_budget().
-                            return static_cast<uint64_t>(preamble_words) +
-                                   static_cast<uint64_t>(p.total_tiles) * per_tile_words +
-                                   extra_reset_words + 64ULL;
+                            GmemBudget b{};
+                            b.use_ib2 = use_ib2;
+                            b.ib1_words = static_cast<uint64_t>(preamble_words) +
+                                          static_cast<uint64_t>(p.total_tiles) * per_tile_words +
+                                          extra_reset_words + 64ULL;
+                            if (use_ib2) {
+                                b.ib2_words = static_cast<uint64_t>(body_words);
+                                const uint64_t ib2_pad = (b.ib2_words + 15ULL) & ~15ULL;
+                                b.combined_words = ((b.ib1_words + 15ULL) & ~15ULL) + ib2_pad;
+                            } else {
+                                b.ib2_words = 0ULL;
+                                b.combined_words = b.ib1_words;
+                            }
+                            return b;
                         };
 
                         std::vector<std::pair<uint32_t, uint32_t>> fused_spans = {{ci, end_ci}};
                         uint32_t tile_reset_mask = compute_tile_reset_mask(fused_spans, nullptr);
-                        uint64_t total_gmem_words = compute_gmem_total_words(
+                        GmemBudget gmem_budget = compute_gmem_budget(
                             rp, plan, preamble_batch.words.size(), body_batch.words.size(), tile_reset_mask);
 
                         // Phase 5A: Legal Intra-CB GMEM Pass Fusion (Emitter-level lookahead).
@@ -1198,8 +1223,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // zero internal syncs/UAV writes, zero self-feedback/resolve-WAR overlap,
                         // exact Metal default state resets at every seam, and strict IB budget guard
                         // so fusion NEVER forces a GMEM -> Sysmem downgrade!
+                        const uint32_t preamble_guard_dw =
+                            (limits.chip_id == NM_ADRENO750_CHIP_ID) ? 392u : 344u;
                         const uint32_t eff_dw_limit =
-                            (limits.max_dwords_per_ib > 342u) ? (limits.max_dwords_per_ib - 342u) : 0u;
+                            (limits.max_dwords_per_ib > preamble_guard_dw)
+                                ? (limits.max_dwords_per_ib - preamble_guard_dw)
+                                : 0u;
                         auto pass_body_has_sync_or_uav_write = [&](uint32_t b_ci, uint32_t e_ci) -> bool {
                             for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
                                 const uint16_t op = commands[j].opcode;
@@ -1468,7 +1497,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // Record fused pass command spans [begin_ci, end_ci] (initial span is P1).
                         uint32_t cur_end_ci = end_ci;
                         bool cur_unsplittable = unsplittable;
-                        if (total_gmem_words + 64ULL <= eff_dw_limit &&
+                        if (gmem_budget.combined_words + 64ULL <= eff_dw_limit &&
                             unique_bos.size() <= limits.max_bo_refs_per_ib &&
                             total_pass_relocs <= limits.max_relocs_per_ib &&
                             !pass_body_has_sync_or_uav_write(ci, end_ci) &&
@@ -1639,11 +1668,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     const std::pair<uint32_t, uint32_t> cand_extra_span{next_ci, end2};
                                     const uint32_t cand_reset_mask =
                                         compute_tile_reset_mask(fused_spans, &cand_extra_span);
-                                    const uint64_t cand_total_words = compute_gmem_total_words(
+                                    const GmemBudget cand_budget = compute_gmem_budget(
                                         cand_rp, cand_plan, cand_pre_batch.words.size(), cand_body_len,
                                         cand_reset_mask);
-                                    if (cand_total_words > UINT32_MAX ||
-                                        cand_total_words + 64ULL > eff_dw_limit ||
+                                    if (cand_budget.combined_words > UINT32_MAX ||
+                                        cand_budget.combined_words + 64ULL > eff_dw_limit ||
                                         cand_bos.size() > limits.max_bo_refs_per_ib ||
                                         cand_relocs > limits.max_relocs_per_ib) {
                                         // Over IB budget: decline fusion and keep P1 cleanly in GMEM!
@@ -1664,7 +1693,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     unique_bos = std::move(cand_bos);
                                     total_pass_relocs = cand_relocs;
                                     tile_reset_mask = cand_reset_mask;
-                                    total_gmem_words = cand_total_words;
+                                    gmem_budget = cand_budget;
                                     cur_unsplittable = cur_unsplittable || next_unspl;
                                     fused_spans.push_back({next_ci, end2});
                                     cur_end_ci = end2;
@@ -1700,7 +1729,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             } else {
                                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                             }
-                        } else if (total_gmem_words > UINT32_MAX || total_gmem_words > limits.max_dwords_per_ib) {
+                        } else if (gmem_budget.combined_words > UINT32_MAX ||
+                                   gmem_budget.combined_words > limits.max_dwords_per_ib) {
                             if (can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
                             } else {
@@ -1718,17 +1748,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 return unseen;
                             };
                             st = writer.prepare_segment_for_pass(
-                                static_cast<uint32_t>(total_gmem_words),
+                                static_cast<uint32_t>(gmem_budget.ib1_words),
                                 count_unseen_gmem_bos(),
                                 total_pass_relocs,
-                                NM_IB_SEG_CONTAINS_RENDER_PASS);
+                                NM_IB_SEG_CONTAINS_RENDER_PASS,
+                                static_cast<uint32_t>(gmem_budget.ib2_words));
                             if (st != NM_EMIT_OK) {
                                 return st;
                             }
-                            st = writer.ensure_budget(static_cast<uint32_t>(total_gmem_words),
+                            st = writer.ensure_budget(static_cast<uint32_t>(gmem_budget.ib1_words),
                                                       count_unseen_gmem_bos(),
                                                       total_pass_relocs,
-                                                      NM_IB_SEG_CONTAINS_RENDER_PASS);
+                                                      NM_IB_SEG_CONTAINS_RENDER_PASS,
+                                                      static_cast<uint32_t>(gmem_budget.ib2_words));
                             if (st == NM_EMIT_ERR_OUT_OF_CAPACITY && can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
                             } else if (st != NM_EMIT_OK) {
@@ -1754,6 +1786,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                        static_cast<uint32_t>(preamble_batch.words.size()));
                             if (st != NM_EMIT_OK) return st;
 
+                            // G2-1: Append IB2 body strictly AFTER committing this pass to its
+                            // final segment (never leaves orphan IB2 bytes on Sysmem fallback!).
+                            uint32_t ib2_word_offset = 0u;
+                            const uint32_t body_word_count = static_cast<uint32_t>(body_batch.words.size());
+                            if (gmem_budget.use_ib2 && body_word_count > 0u) {
+                                st = writer.append_ib2_block(body_batch.words.data(), body_word_count,
+                                                             &ib2_word_offset);
+                                if (st != NM_EMIT_OK) return st;
+                            }
+
                             bool is_first_tile = true;
                             for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
                                 for (uint32_t ix = 0; ix < plan.tile_count_x; ++ix) {
@@ -1762,9 +1804,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                               is_first_tile ? 0u : tile_reset_mask);
                                     is_first_tile = false;
                                     if (st != NM_EMIT_OK) return st;
-                                    if (!body_batch.words.empty()) {
-                                        st = writer.emit_raw_words(body_batch.words.data(),
-                                                                   static_cast<uint32_t>(body_batch.words.size()));
+                                    if (body_word_count > 0u) {
+                                        if (gmem_budget.use_ib2) {
+                                            st = writer.emit_ib2_call(ib2_word_offset, body_word_count);
+                                        } else {
+                                            st = writer.emit_raw_words(body_batch.words.data(), body_word_count);
+                                        }
                                         if (st != NM_EMIT_OK) return st;
                                     }
                                     st = emit_gmem_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask);
@@ -3521,10 +3566,48 @@ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
 
     uint64_t cur_va = base_ib_va;
     std::vector<std::pair<uint64_t, uint32_t>> cs_entries;
+    const uint32_t ib2_pkt7_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_INDIRECT_BUFFER), 3u);
+    size_t matched_patches_total = 0u;
     for (const auto &seg : batch.segments) {
         if (seg.word_count == 0) continue;
-        const uint32_t byte_len = seg.word_count * 4u;
-        const uint32_t aligned_len = (byte_len + 4095u) & ~4095u;
+        if (static_cast<uint64_t>(seg.word_offset) + seg.word_count > batch.words.size()) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        const uint32_t ib1_byte_len = seg.word_count * 4u;
+
+        // Collect unique IB2 blocks referenced by patches targeting this segment.
+        struct PlacedIb2 {
+            uint32_t src_off;
+            uint32_t word_cnt;
+            uint32_t bo_byte_off;
+        };
+        std::vector<PlacedIb2> placed;
+        std::vector<const NmPm4Ib2Patch *> seg_patches;
+        uint32_t cursor = ib1_byte_len;
+        for (const auto &p : batch.ib2_patches) {
+            if (p.segment_index != seg.ib_index) continue;
+            if (p.ib2_word_count == 0u || p.ib2_word_count > 0xFFFFFu ||
+                static_cast<uint64_t>(p.ib2_word_offset) + p.ib2_word_count > batch.ib2_words.size() ||
+                p.ib1_word_offset == 0u ||
+                static_cast<uint64_t>(p.ib1_word_offset) + 3ULL > seg.word_count) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            seg_patches.push_back(&p);
+            bool seen = false;
+            for (const auto &pl : placed) {
+                if (pl.src_off == p.ib2_word_offset && pl.word_cnt == p.ib2_word_count) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                cursor = (cursor + 63u) & ~63u;
+                placed.push_back({p.ib2_word_offset, p.ib2_word_count, cursor});
+                cursor += p.ib2_word_count * 4u;
+            }
+        }
+        const uint32_t total_byte_len = placed.empty() ? ib1_byte_len : cursor;
+        const uint32_t aligned_len = (total_byte_len + 4095u) & ~4095u;
 
         // RD_GPUADDR = 3 (uint32_t lo, uint32_t size, uint32_t hi)
         const uint32_t gpuaddr[3] = {
@@ -3534,13 +3617,41 @@ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
         };
         append_rd_section(rd_out, 3, gpuaddr, sizeof(gpuaddr));
 
-        // RD_BUFFER_CONTENTS = 12
+        // RD_BUFFER_CONTENTS = 12 (IB1 prefix + 64B-aligned IB2 blocks + patched IB_BASE)
         std::vector<uint8_t> bo_data(aligned_len, 0);
-        std::memcpy(bo_data.data(), batch.words.data() + seg.word_offset, byte_len);
+        std::memcpy(bo_data.data(), batch.words.data() + seg.word_offset, ib1_byte_len);
+        for (const auto &pl : placed) {
+            std::memcpy(bo_data.data() + pl.bo_byte_off,
+                        batch.ib2_words.data() + pl.src_off,
+                        pl.word_cnt * 4u);
+        }
+        for (const NmPm4Ib2Patch *p : seg_patches) {
+            uint32_t hdr_w = 0u, sz_w = 0u;
+            std::memcpy(&hdr_w, bo_data.data() + (p->ib1_word_offset - 1u) * 4u, 4u);
+            std::memcpy(&sz_w, bo_data.data() + (p->ib1_word_offset + 2u) * 4u, 4u);
+            if (hdr_w != ib2_pkt7_hdr || sz_w != p->ib2_word_count) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            uint64_t target_va = 0ULL;
+            for (const auto &pl : placed) {
+                if (pl.src_off == p->ib2_word_offset && pl.word_cnt == p->ib2_word_count) {
+                    target_va = cur_va + pl.bo_byte_off;
+                    break;
+                }
+            }
+            const uint32_t va_lo = static_cast<uint32_t>(target_va & 0xFFFFFFFFu);
+            const uint32_t va_hi = static_cast<uint32_t>((target_va >> 32) & 0xFFFFFFFFu);
+            std::memcpy(bo_data.data() + p->ib1_word_offset * 4u, &va_lo, 4u);
+            std::memcpy(bo_data.data() + (p->ib1_word_offset + 1u) * 4u, &va_hi, 4u);
+        }
         append_rd_section(rd_out, 12, bo_data.data(), aligned_len);
 
+        matched_patches_total += seg_patches.size();
         cs_entries.emplace_back(cur_va, seg.word_count);
         cur_va += aligned_len;
+    }
+    if (matched_patches_total != batch.ib2_patches.size()) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
     // RD_CMDSTREAM_ADDR = 6 (uint32_t lo, uint32_t sizedwords, uint32_t hi)
@@ -3583,6 +3694,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
             if (config->max_relocs_per_ib > 0) limits.max_relocs_per_ib = config->max_relocs_per_ib;
             if (config->max_segments > 0) limits.max_segments = config->max_segments;
             if (config->chip_id != 0) limits.chip_id = config->chip_id;
+            limits.enable_gmem_ib2 = (config->flags & NM_PM4_EMIT_FLAG_GMEM_IB2) != 0u;
         }
 
         nm::pm4::SegmentedBatch batch;
@@ -3609,7 +3721,9 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
             !alloc_copy(batch.segments, out_result->segments, out_result->segment_count) ||
             !alloc_copy(batch.bo_refs, out_result->bo_refs, out_result->bo_ref_count) ||
             !alloc_copy(batch.relocs, out_result->relocs, out_result->reloc_count) ||
-            !alloc_copy(batch.fences, out_result->fences, out_result->fence_count)) {
+            !alloc_copy(batch.fences, out_result->fences, out_result->fence_count) ||
+            !alloc_copy(batch.ib2_words, out_result->ib2_words, out_result->ib2_word_count) ||
+            !alloc_copy(batch.ib2_patches, out_result->ib2_patches, out_result->ib2_patch_count)) {
             nm_pm4_a740_result_free(out_result);
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
         }
@@ -3650,6 +3764,8 @@ void nm_pm4_a740_result_free(NmPm4SegmentedResult *result) {
     std::free(result->bo_refs);
     std::free(result->relocs);
     std::free(result->fences);
+    std::free(result->ib2_words);
+    std::free(result->ib2_patches);
     std::memset(result, 0, sizeof(*result));
 }
 
@@ -3664,6 +3780,12 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
     }
     if (result->segment_count > 0 && result->segments) {
         batch.segments.assign(result->segments, result->segments + result->segment_count);
+    }
+    if (result->ib2_word_count > 0 && result->ib2_words) {
+        batch.ib2_words.assign(result->ib2_words, result->ib2_words + result->ib2_word_count);
+    }
+    if (result->ib2_patch_count > 0 && result->ib2_patches) {
+        batch.ib2_patches.assign(result->ib2_patches, result->ib2_patches + result->ib2_patch_count);
     }
     std::vector<uint8_t> rd;
     NmEmitStatus st = nm::pm4::serialize_segmented_batch_to_rd(batch, base_ib_va, rd);

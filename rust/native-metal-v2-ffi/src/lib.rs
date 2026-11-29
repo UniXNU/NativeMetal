@@ -11,7 +11,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use backend_xnu_adreno::{ScopedImportAccess, XnuAdrenoBackend};
+#[cfg(all(target_os = "macos", not(test)))]
+use backend_xnu_adreno::IbSubmitSegment;
+use backend_xnu_adreno::{Ib2Patch, ScopedImportAccess, XnuAdrenoBackend};
 use metal_plan::{
     compute_linear_mip_layout, BatchLifecycleManager, CacheAction, CacheOwnershipTracker,
     CommandPlan, ComputePipelineReflectionPayload, DepthStencilState, GpuBackendPrimitives,
@@ -54,6 +56,9 @@ type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
 
 // Direct C ABI symbols provided by `libpm4_a740.a` and `libcompiler_shim.a` when linked into
 // `NativeAdrenoMetal.bundle` on macOS (`bl _nm_pm4_a740_emit_batch` — zero indirect PAC hazards).
+#[allow(dead_code)]
+const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
+
 #[cfg(all(target_os = "macos", not(test)))]
 #[repr(C)]
 struct NmPm4EmitConfig {
@@ -62,6 +67,16 @@ struct NmPm4EmitConfig {
     max_relocs_per_ib: u32,
     max_segments: u32,
     chip_id: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct NmPm4Ib2Patch {
+    segment_index: u32,
+    ib1_word_offset: u32,
+    ib2_word_offset: u32,
+    ib2_word_count: u32,
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -82,6 +97,12 @@ struct NmPm4SegmentedResult {
     fences: *mut native_metal_schema::NmFenceDependency,
     fence_count: u32,
     _pad4: u32,
+    ib2_words: *mut u32,
+    ib2_word_count: u32,
+    _pad5: u32,
+    ib2_patches: *mut NmPm4Ib2Patch,
+    ib2_patch_count: u32,
+    _pad6: u32,
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -4748,13 +4769,17 @@ pub extern "C" fn nm_v2_batch_blit_copy_texture_to_buffer(
     })
 }
 
-/// Overflow- and bounds-checked slicing of `NmPm4SegmentedResult` IB segments (P1-2).
+/// Overflow- and bounds-checked slicing of `NmPm4SegmentedResult` IB1 segments paired with
+/// per-segment intra-BO IB2 patches (P1-2 + NM02 G2-2 fail-closed validation).
 #[allow(dead_code)]
-fn validate_and_slice_segments<'a>(
+fn validate_and_slice_segments_with_ib2<'a>(
     all_words: &'a [u32],
     segs: &[NmIbSegmentDesc],
-) -> Result<Vec<&'a [u32]>, i32> {
+    ib2_words: &'a [u32],
+    ib2_patches: &[NmPm4Ib2Patch],
+) -> Result<(Vec<&'a [u32]>, Vec<Vec<Ib2Patch>>), i32> {
     let mut slices = Vec::with_capacity(segs.len());
+    let mut ib_index_to_slice: Vec<(u32, usize)> = Vec::with_capacity(segs.len());
     for s in segs {
         if s.word_count == 0 {
             continue;
@@ -4767,9 +4792,36 @@ fn validate_and_slice_segments<'a>(
         if end > all_words.len() {
             return Err(NM_V2_ERR_EMIT);
         }
+        let idx = slices.len();
         slices.push(&all_words[start..end]);
+        ib_index_to_slice.push((s.ib_index, idx));
     }
-    Ok(slices)
+    let mut per_seg_patches: Vec<Vec<Ib2Patch>> = vec![Vec::new(); slices.len()];
+    for p in ib2_patches {
+        let Some(&(_, slice_idx)) = ib_index_to_slice.iter().find(|&&(ib_i, _)| ib_i == p.segment_index) else {
+            return Err(NM_V2_ERR_EMIT);
+        };
+        let ib2_start = p.ib2_word_offset as usize;
+        let ib2_len = p.ib2_word_count as usize;
+        if ib2_len == 0 || ib2_start.checked_add(ib2_len).is_none_or(|e| e > ib2_words.len()) {
+            return Err(NM_V2_ERR_EMIT);
+        }
+        per_seg_patches[slice_idx].push(Ib2Patch {
+            ib1_word_offset: p.ib1_word_offset,
+            ib2_word_offset: p.ib2_word_offset,
+            ib2_word_count: p.ib2_word_count,
+        });
+    }
+    Ok((slices, per_seg_patches))
+}
+
+/// Overflow- and bounds-checked slicing of `NmPm4SegmentedResult` IB segments (P1-2).
+#[allow(dead_code)]
+fn validate_and_slice_segments<'a>(
+    all_words: &'a [u32],
+    segs: &[NmIbSegmentDesc],
+) -> Result<Vec<&'a [u32]>, i32> {
+    validate_and_slice_segments_with_ib2(all_words, segs, &[], &[]).map(|(s, _)| s)
 }
 
 /// Freezes the planned batch -> validates -> runs C++ `pm4-a740` emitter -> flushes required
@@ -5006,12 +5058,17 @@ fn batch_commit_impl(
         // Emit A740/A750 PM4 IB segments via C++ `pm4-a740` on macOS (or NOP IB in host CI tests).
         #[cfg(all(target_os = "macos", not(test)))]
         let fence = {
+            static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
+                std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
+            });
             let cfg = NmPm4EmitConfig {
                 max_dwords_per_ib: DESKTOP_MAX_DWORDS_PER_IB,
                 max_bo_refs_per_ib: DESKTOP_MAX_BO_REFS_PER_IB,
                 max_relocs_per_ib: DESKTOP_MAX_RELOCS_PER_IB,
                 max_segments: DESKTOP_MAX_SEGMENTS,
                 chip_id: g.backend.device_info().chip_id,
+                flags: if enable_ib2 { NM_PM4_EMIT_FLAG_GMEM_IB2 } else { 0 },
             };
             let mut seg_res = NmPm4SegmentedResult {
                 words: core::ptr::null_mut(),
@@ -5029,6 +5086,12 @@ fn batch_commit_impl(
                 fences: core::ptr::null_mut(),
                 fence_count: 0,
                 _pad4: 0,
+                ib2_words: core::ptr::null_mut(),
+                ib2_word_count: 0,
+                _pad5: 0,
+                ib2_patches: core::ptr::null_mut(),
+                ib2_patch_count: 0,
+                _pad6: 0,
             };
             let rc = unsafe {
                 nm_pm4_a740_emit_batch_inprocess(
@@ -5057,16 +5120,24 @@ fn batch_commit_impl(
                 g.backend
                     .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
             } else {
-                // P1-2: Validate C++ emitter pointers and every segment [start..end] range before
+                // P1-2 + NM02 G2-2: Validate C++ emitter pointers (IB1 + IB2 + patches) before
                 // constructing Rust slices so malformed/corrupt FFI output can never UB or panic.
-                if seg_res.segments.is_null() || (seg_res.word_count > 0 && seg_res.words.is_null())
+                if seg_res.segments.is_null()
+                    || (seg_res.word_count > 0 && seg_res.words.is_null())
+                    || (seg_res.ib2_word_count > 0 && seg_res.ib2_words.is_null())
+                    || (seg_res.ib2_patch_count > 0 && seg_res.ib2_patches.is_null())
                 {
                     let sc = seg_res.segment_count;
                     let wc = seg_res.word_count;
+                    let i2w = seg_res.ib2_word_count;
+                    let i2p = seg_res.ib2_patch_count;
                     unsafe {
                         nm_pm4_a740_result_free(&mut seg_res);
                     }
-                    g.last_error = format!("pm4 emitter returned null ptrs segs={} words={}", sc, wc);
+                    g.last_error = format!(
+                        "pm4 emitter returned null ptrs segs={} words={} ib2_words={} ib2_patches={}",
+                        sc, wc, i2w, i2p
+                    );
                     return NM_V2_ERR_EMIT;
                 }
                 let all_words = if seg_res.word_count == 0 {
@@ -5077,13 +5148,37 @@ fn batch_commit_impl(
                 let segs = unsafe {
                     core::slice::from_raw_parts(seg_res.segments, seg_res.segment_count as usize)
                 };
-                let Ok(slices) = validate_and_slice_segments(all_words, segs) else {
+                let ib2_words = if seg_res.ib2_word_count == 0 {
+                    &[]
+                } else {
+                    unsafe {
+                        core::slice::from_raw_parts(seg_res.ib2_words, seg_res.ib2_word_count as usize)
+                    }
+                };
+                let ib2_patches = if seg_res.ib2_patch_count == 0 {
+                    &[]
+                } else {
+                    unsafe {
+                        core::slice::from_raw_parts(
+                            seg_res.ib2_patches,
+                            seg_res.ib2_patch_count as usize,
+                        )
+                    }
+                };
+                let Ok((slices, per_seg_patches)) =
+                    validate_and_slice_segments_with_ib2(all_words, segs, ib2_words, ib2_patches)
+                else {
                     let sc = seg_res.segment_count;
                     let wc = seg_res.word_count;
+                    let i2w = seg_res.ib2_word_count;
+                    let i2p = seg_res.ib2_patch_count;
                     unsafe {
                         nm_pm4_a740_result_free(&mut seg_res);
                     }
-                    g.last_error = format!("pm4 emitter invalid segment slice segs={} words={}", sc, wc);
+                    g.last_error = format!(
+                        "pm4 emitter invalid segment/ib2 slice segs={} words={} ib2_words={} ib2_patches={}",
+                        sc, wc, i2w, i2p
+                    );
                     return NM_V2_ERR_EMIT;
                 };
                 if slices.is_empty() {
@@ -5091,8 +5186,21 @@ fn batch_commit_impl(
                     g.backend
                         .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
                 } else {
-                    g.backend
-                        .submit_ibs_with_manifest(&slices, &scoped_imports, None, 5_000_000_000)
+                    let submit_segs: Vec<IbSubmitSegment<'_>> = slices
+                        .iter()
+                        .zip(per_seg_patches.iter())
+                        .map(|(&ib1_w, patches)| IbSubmitSegment {
+                            ib1_words: ib1_w,
+                            ib2_words,
+                            ib2_patches: patches.as_slice(),
+                        })
+                        .collect();
+                    g.backend.submit_ib_segments_with_manifest(
+                        &submit_segs,
+                        &scoped_imports,
+                        None,
+                        5_000_000_000,
+                    )
                 }
             };
             unsafe {
@@ -9618,6 +9726,53 @@ mod tests {
             NM_V2_OK
         );
         nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn nm02_validate_and_slice_segments_with_ib2_routes_and_rejects_bad_patches() {
+        let all_words = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let segs = [
+            NmIbSegmentDesc {
+                ib_index: 0, word_offset: 0, word_count: 4,
+                bo_ref_start: 0, bo_ref_count: 0, reloc_start: 0, reloc_count: 0, flags: 0,
+            },
+            NmIbSegmentDesc {
+                ib_index: 1, word_offset: 4, word_count: 0,
+                bo_ref_start: 0, bo_ref_count: 0, reloc_start: 0, reloc_count: 0, flags: 0,
+            },
+            NmIbSegmentDesc {
+                ib_index: 2, word_offset: 4, word_count: 6,
+                bo_ref_start: 0, bo_ref_count: 0, reloc_start: 0, reloc_count: 0, flags: 0,
+            },
+        ];
+        let ib2_words = [0x11u32; 20];
+        let patches = [
+            NmPm4Ib2Patch { segment_index: 0, ib1_word_offset: 1, ib2_word_offset: 0, ib2_word_count: 10 },
+            NmPm4Ib2Patch { segment_index: 2, ib1_word_offset: 2, ib2_word_offset: 10, ib2_word_count: 10 },
+        ];
+        let (slices, grouped) =
+            validate_and_slice_segments_with_ib2(&all_words, &segs, &ib2_words, &patches).unwrap();
+        assert_eq!(slices.len(), 2);
+        assert_eq!(slices[0], &[1, 2, 3, 4]);
+        assert_eq!(slices[1], &[5, 6, 7, 8, 9, 10]);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].len(), 1);
+        assert_eq!(grouped[0][0].ib2_word_offset, 0);
+        assert_eq!(grouped[1].len(), 1);
+        assert_eq!(grouped[1][0].ib2_word_offset, 10);
+
+        // Orphan patch targeting empty segment_index=1 or out-of-range segment_index=9 fails closed!
+        let bad_seg = [NmPm4Ib2Patch { segment_index: 1, ib1_word_offset: 1, ib2_word_offset: 0, ib2_word_count: 10 }];
+        assert_eq!(
+            validate_and_slice_segments_with_ib2(&all_words, &segs, &ib2_words, &bad_seg),
+            Err(NM_V2_ERR_EMIT)
+        );
+        // Out-of-bounds ib2_words fails closed!
+        let bad_oob = [NmPm4Ib2Patch { segment_index: 2, ib1_word_offset: 1, ib2_word_offset: 12, ib2_word_count: 10 }];
+        assert_eq!(
+            validate_and_slice_segments_with_ib2(&all_words, &segs, &ib2_words, &bad_oob),
+            Err(NM_V2_ERR_EMIT)
+        );
     }
 
 }

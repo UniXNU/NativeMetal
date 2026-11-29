@@ -13,6 +13,7 @@
 #include "native_metal/resource_contract.h"
 #include "pm4_a740/gmem_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
+#include "pm4_a740/pm4_a740_cabi.h"
 
 namespace nm::pm4 {
 
@@ -23,6 +24,7 @@ struct IbLimits {
     uint32_t max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
     bool emit_ib1_preamble = true;
     uint32_t chip_id = NM_ADRENO740_CHIP_ID;
+    bool enable_gmem_ib2 = false;
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via
@@ -101,6 +103,8 @@ struct SegmentedBatch {
     std::vector<NmResourceToken> bo_refs;
     std::vector<NmRelocEntry> relocs;
     std::vector<NmFenceDependency> fences;
+    std::vector<uint32_t> ib2_words;
+    std::vector<NmPm4Ib2Patch> ib2_patches;
 };
 
 class IbWriter {
@@ -117,12 +121,20 @@ public:
     // current IB segment, opens a new one, emits pre-barrier and restores persistent state.
     // Inside a pass that exceeds limits, returns NM_EMIT_ERR_UNSPLITTABLE_PASS (never degrades).
     NmEmitStatus ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo_refs,
-                               uint32_t new_relocs, uint32_t segment_kind_flag);
+                               uint32_t new_relocs, uint32_t segment_kind_flag,
+                               uint32_t extra_ib2_dwords = 0u);
 
     // Legal pass-boundary pre-split: if the current open segment already holds earlier work
     // and cannot fit an upcoming render pass, flush to a fresh segment BEFORE begin_pass().
     NmEmitStatus prepare_segment_for_pass(uint32_t est_dwords, uint32_t new_bo_refs,
-                                          uint32_t pass_relocs, uint32_t segment_kind_flag);
+                                          uint32_t pass_relocs, uint32_t segment_kind_flag,
+                                          uint32_t extra_ib2_dwords = 0u);
+
+    // Append an immutable IB2 body bound to the currently open segment (G2-1: only call after
+    // committing the pass to its final segment) and emit a 4-dword `CP_INDIRECT_BUFFER` call.
+    NmEmitStatus append_ib2_block(const uint32_t *words, uint32_t count,
+                                  uint32_t *out_ib2_word_offset);
+    NmEmitStatus emit_ib2_call(uint32_t ib2_word_offset, uint32_t ib2_word_count);
 
     // Query whether a BO token is already deduplicated on the current open segment.
     [[nodiscard]] bool has_bo_ref(const NmResourceToken &token) const;
@@ -174,10 +186,18 @@ public:
 
 private:
     static constexpr uint32_t kPostBarrierReserveDwords = 6;
-    static constexpr uint32_t kIb1PreambleDwordsA740 = 336;
-    static constexpr uint32_t kIb1PreambleDwordsA750 = 384;
-    static constexpr uint32_t kStateRestoreReserveDwordsA740 = 432;
-    static constexpr uint32_t kStateRestoreReserveDwordsA750 = 480;
+    static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
+    static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
+    static constexpr uint32_t kIb1PreambleDwordsA750 = 386;
+    static constexpr uint32_t kStateRestoreReserveDwordsA740 = 434;
+    static constexpr uint32_t kStateRestoreReserveDwordsA750 = 482;
+    [[nodiscard]] static uint64_t ib2_padded_dwords(uint64_t count) {
+        return count == 0ULL ? 0ULL : ((count + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL));
+    }
+    [[nodiscard]] static uint64_t segment_bo_dwords(uint64_t ib1_dw, uint64_t ib2_padded_dw) {
+        if (ib2_padded_dw == 0ULL) return ib1_dw;
+        return ((ib1_dw + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL)) + ib2_padded_dw;
+    }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
         return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
     }
@@ -189,6 +209,7 @@ private:
     NmEmitStatus close_current_segment(bool emit_post_barrier);
     NmEmitStatus push_word(uint32_t word);
     uint32_t current_segment_dwords() const;
+    uint32_t current_segment_ib2_dwords() const;
     uint32_t current_segment_bo_refs() const;
     uint32_t current_segment_relocs() const;
 
@@ -196,6 +217,7 @@ private:
     SegmentedBatch batch_;
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
+    uint32_t current_segment_ib2_dwords_ = 0;
     uint32_t active_pass_id_ = 0;
     bool pass_unsplittable_ = false;
     PersistentComputeState compute_state_{};
