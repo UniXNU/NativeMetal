@@ -1755,9 +1755,13 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
         return nil;
     }
     const uint64_t reqEnd = base + bytes;
+    uint64_t reqVmObjId = 0ULL;
+    uint64_t reqVmObjOff = 0ULL;
+    (void)nm_v2_query_vm_object_identity(base, bytes, &reqVmObjId, &reqVmObjOff);
     BOOL retriedFailedDestroy = NO;
     BOOL reapedPendingLease = NO;
     BOOL waitedIdleForPendingLease = NO;
+    BOOL disabledAnyCpuTag = NO;
 
     [_ioSurfaceRootCond lock];
     for (;;) {
@@ -1773,9 +1777,20 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
         for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
             if (!r) continue;
             const uint64_t rEnd = r->_pageAlignedBase + r->_totalPinBytes;
-            if (!(r->_pageAlignedBase < reqEnd && base < rEnd)) continue;
-            if (r->_state == NMV2IoSurfaceRootStateActive && !r->_isNoCopyReservation) {
+            const BOOL vaOverlap = (r->_pageAlignedBase < reqEnd && base < rEnd);
+            const BOOL vmObjOverlap = (reqVmObjId != 0ULL && r->_vmObjectId == reqVmObjId &&
+                                       nm_v2_u64_ranges_overlap(r->_vmObjectOffset, r->_totalPinBytes,
+                                                                reqVmObjOff, bytes));
+            if (vmObjOverlap && !r->_isNoCopyReservation &&
+                (r->_state == NMV2IoSurfaceRootStateActive || r->_state == NMV2IoSurfaceRootStateIdle)) {
                 r->_cpuMappedDirectly.store(true, std::memory_order_release);
+                disabledAnyCpuTag = YES;
+            }
+            if (!vaOverlap) continue;
+            if (!r->_isNoCopyReservation &&
+                (r->_state == NMV2IoSurfaceRootStateActive || r->_state == NMV2IoSurfaceRootStateIdle)) {
+                r->_cpuMappedDirectly.store(true, std::memory_order_release);
+                disabledAnyCpuTag = YES;
             }
             if (r->_state == NMV2IoSurfaceRootStateIdle) {
                 [_idleIoSurfaceLru removeObjectIdenticalTo:r];
@@ -1850,6 +1865,12 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
         reservation->_isNoCopyReservation = YES;
         [_liveIoSurfaceRoots addObject:reservation];
         [_ioSurfaceRootCond unlock];
+        // Drain any concurrent `_commitBatchWithLiveSeeds:` that snapshotted seeds before
+        // `_cpuMappedDirectly = true` (strict DAG: never nest `_directCommitLock` inside `_ioSurfaceRootCond`).
+        if (disabledAnyCpuTag && _directCommitLock) {
+            [_directCommitLock lock];
+            [_directCommitLock unlock];
+        }
         return reservation;
     }
 }
@@ -3463,7 +3484,9 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
     if (outFaulted) *outFaulted = NO;
     if (!_dev || !batch) return NM_V2_ERR_BACKEND;
     if (leaseId == 0ULL || !_shadowCond || !_directCommitLock) {
+        if (_directCommitLock) [_directCommitLock lock];
         const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
+        if (_directCommitLock) [_directCommitLock unlock];
         [self _maybeTrimOnKernelPressure];
         return crc;
     }
@@ -18184,7 +18207,19 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     if (!root) {
         return nil;
     }
-    root->_cpuMappedDirectly.store(true, std::memory_order_release);
+    if (st->_ioSurfaceRootCond) {
+        [st->_ioSurfaceRootCond lock];
+        root->_cpuMappedDirectly.store(true, std::memory_order_release);
+        [st->_ioSurfaceRootCond unlock];
+    } else {
+        root->_cpuMappedDirectly.store(true, std::memory_order_release);
+    }
+    // Serialize against any in-progress `_commitBatchWithLiveSeeds:` that snapshotted seeds before
+    // this IOSurface was exposed via `MTLBuffer.contents` (strict DAG: outside `_ioSurfaceRootCond`).
+    if (st->_directCommitLock) {
+        [st->_directCommitLock lock];
+        [st->_directCommitLock unlock];
+    }
     NmV2ResourceInfo activeInfo{};
     if (nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
                                    root->_res.token_kind, root->_res.token_flags,

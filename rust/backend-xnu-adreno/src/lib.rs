@@ -786,6 +786,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         if st.faults != self.last_faults {
             let before = self.last_faults;
             self.last_faults = st.faults;
+            self.last_suspends = st.suspends;
             self.address_space_generation += 1;
             self.purge_ib_pool();
             return Err(XnuAdrenoError::GpuFault {
@@ -2630,22 +2631,29 @@ mod tests {
         assert_eq!(backend.transport().get_status_calls, 1);
         assert_eq!(backend.status_page_wait_hits, 2);
 
-        // 4. Fault epoch bump forces fallback to real GET_STATUS and increments address_space_generation!
+        // 4. Simultaneous fault + suspend epoch bump forces fallback to real GET_STATUS,
+        //    increments address_space_generation, AND synchronizes last_suspends so a subsequent
+        //    0-trap fast-path poll_status() never returns a stale suspend count!
         backend.transport_mut().faults = 1;
+        backend.transport_mut().suspends = 2;
         backend
             .transport_mut()
-            .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 1, 1, [1, 0], 1, 0);
+            .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 1, 1, [1, 0], 1, 2);
         assert!(matches!(
             backend.poll_status(),
             Err(XnuAdrenoError::GpuFault { faults_before: 0, faults_after: 1 })
         ));
         assert_eq!(backend.transport().get_status_calls, 2);
         assert_eq!(backend.address_space_generation(), 2);
+        let st_after = backend.poll_status().unwrap();
+        assert_eq!(st_after.faults, 1);
+        assert_eq!(st_after.suspends, 2);
+        assert_eq!(backend.transport().get_status_calls, 2);
 
         // 5. FLAG_POISONED forces fallback to GET_STATUS even when fault_epoch matches.
         backend
             .transport_mut()
-            .publish_mock_status_page(status_page::FLAG_POISONED, 1, 1, [1, 0], 1, 0);
+            .publish_mock_status_page(status_page::FLAG_POISONED, 1, 1, [1, 0], 1, 2);
         backend.poll_status().unwrap();
         assert_eq!(backend.transport().get_status_calls, 3);
     }
