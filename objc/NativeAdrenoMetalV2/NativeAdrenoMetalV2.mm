@@ -1273,6 +1273,10 @@ static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 1024ULL * 1024ULL;
 static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
 static constexpr uint64_t kNMV2TransientPoolMaxTotalBytes = 32ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kNMV2DataArenaChunkBytes = 256ULL * 1024ULL;
+// MTLBufferLayoutStrideDynamic / MTLAttributeStrideStatic (NSUIntegerMax); spelled out so older SDKs build.
+static constexpr NSUInteger kNMV2BufferLayoutStrideDynamic = ~(NSUInteger)0;
+// A6XX/A7XX VFD_VERTEX_BUFFER[i].STRIDE is 12 bits.
+static constexpr NSUInteger kNMV2MaxVertexStride = 4095u;
 static constexpr uint64_t kNMV2DescArenaChunkBytes = 1024ULL * 1024ULL;
 static constexpr NSUInteger kNMV2IoSurfaceIdleMaxCount = 48u;
 static constexpr uint64_t kNMV2IoSurfaceIdleMaxBytes = 256ULL * 1024ULL * 1024ULL;
@@ -4381,6 +4385,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     uint32_t _vertexBindingSlotMap[kNMV2MaxVertexBindings];
     uint32_t _vertexBindingStrides[kNMV2MaxVertexBindings];
     uint32_t _vertexBindingPerInstance[kNMV2MaxVertexBindings];
+    uint32_t _vertexBindingDynamicStrideMask; // bit i: binding i uses MTLBufferLayoutStrideDynamic
     uint32_t _vertexBindingCount;
     NmV2VertexAttrDesc _vertexAttrs[kNMV2MaxVertexAttrs];
     uint32_t _vertexAttrCount;
@@ -4847,6 +4852,7 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     __unsafe_unretained NMV2TransientBO *_vertexTransientBuffers[kNMV2MaxComputeBufferSlots];
     uint64_t _vertexOffsets[kNMV2MaxComputeBufferSlots];
     uint64_t _vertexSizes[kNMV2MaxComputeBufferSlots];
+    uint32_t _vertexAttributeStrides[kNMV2MaxComputeBufferSlots]; // attributeStride: for dynamic-stride layouts
     __unsafe_unretained NMV2Texture *_vertexTextures[kNMV2MaxTextureSlots];
     __unsafe_unretained NMV2SamplerState *_vertexSamplers[kNMV2MaxSamplerSlots];
     __unsafe_unretained NMV2VisibleFunctionTable *_vertexVFTs[kNMV2MaxComputeBufferSlots];
@@ -16528,7 +16534,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bindings[i].token_kind = res->token_kind;
             bindings[i].token_flags = res->token_flags;
             bindings[i].offset = (buf || tbuf) ? _vertexOffsets[slot] : 0u;
-            bindings[i].stride = _pipeline->_vertexBindingStrides[i];
+            bindings[i].stride = ((_pipeline->_vertexBindingDynamicStrideMask >> i) & 1u) != 0u
+                                     ? _vertexAttributeStrides[slot]
+                                     : _pipeline->_vertexBindingStrides[i];
             bindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
             bindingSizes[i] = _vertexSizes[slot];
         }
@@ -16892,6 +16900,52 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _cmdBuf->_hasGpuCommands = YES;
 }
 
+// Metal 3 dynamic vertex stride: for a pipeline whose layout stride is MTLBufferLayoutStrideDynamic the stride
+// passed here is the one the vertex fetch must use (MTLAttributeStrideStatic leaves the slot's stride unset).
+- (void)_setVertexAttributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    if (_ended || index >= kNMV2MaxComputeBufferSlots) return;
+    uint32_t value = 0u;
+    if (stride != kNMV2BufferLayoutStrideDynamic) {
+        if (stride > kNMV2MaxVertexStride) {
+            [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"attributeStride exceeds the 4095-byte vertex fetch stride"];
+            return;
+        }
+        value = (uint32_t)stride;
+    }
+    if (_vertexAttributeStrides[index] != value) {
+        _vertexAttributeStrides[index] = value;
+        _vertexBuffersDirty = YES;
+    }
+}
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer
+                 offset:(NSUInteger)offset
+        attributeStride:(NSUInteger)stride
+                atIndex:(NSUInteger)index {
+    [self setVertexBuffer:buffer offset:offset atIndex:index];
+    [self _setVertexAttributeStride:stride atIndex:index];
+}
+- (void)setVertexBufferOffset:(NSUInteger)offset
+              attributeStride:(NSUInteger)stride
+                      atIndex:(NSUInteger)index {
+    [self setVertexBufferOffset:offset atIndex:index];
+    [self _setVertexAttributeStride:stride atIndex:index];
+}
+- (void)setVertexBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
+                 offsets:(const NSUInteger [__nonnull])offsets
+        attributeStrides:(const NSUInteger [__nonnull])strides
+               withRange:(NSRange)range {
+    [self setVertexBuffers:buffers offsets:offsets withRange:range];
+    for (NSUInteger i = 0; strides && i < range.length; ++i) {
+        [self _setVertexAttributeStride:strides[i] atIndex:range.location + i];
+    }
+}
+- (void)setVertexBytes:(const void *)bytes
+                length:(NSUInteger)length
+       attributeStride:(NSUInteger)stride
+               atIndex:(NSUInteger)index {
+    [self setVertexBytes:bytes length:length atIndex:index];
+    [self _setVertexAttributeStride:stride atIndex:index];
+}
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
@@ -17231,6 +17285,7 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (BOOL)supportsMTL4RenderCommandEncoder { return NO; }
 - (BOOL)supportsMTL4Counters { return NO; }
 - (BOOL)supportsTensors { return NO; }
+- (BOOL)supportsDynamicAttributeStride { return YES; }
 - (void)unloadShaderCaches {}
 - (void)kickCleanupQueue {}
 - (void)updateGPUSelectionProperties {}
@@ -20113,6 +20168,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     // Parse optional MTLVertexDescriptor before allocating shader BOs so errors fail cleanly.
     uint32_t bindingSlotMap[kNMV2MaxVertexBindings]{};
     uint32_t bindingStrides[kNMV2MaxVertexBindings]{};
+    uint32_t bindingDynamicStrideMask = 0u;
     uint32_t bindingPerInstance[kNMV2MaxVertexBindings]{};
     uint32_t bindingCount = 0;
     NmV2VertexAttrDesc parsedAttrs[kNMV2MaxVertexAttrs]{};
@@ -20186,8 +20242,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 packedBinding = (int32_t)bindingCount;
                 slotToBinding[bufIdx] = packedBinding;
                 bindingSlotMap[bindingCount] = (uint32_t)bufIdx;
+                // MTLBufferLayoutStrideDynamic: the stride comes from the encoder's attributeStride: at draw time.
+                const BOOL dynamicStride = ld && ld.stepFunction != MTLVertexStepFunctionConstant &&
+                                           ld.stride == kNMV2BufferLayoutStrideDynamic;
                 bindingStrides[bindingCount] =
-                    (ld && ld.stepFunction != MTLVertexStepFunctionConstant) ? (uint32_t)ld.stride : 0u;
+                    (ld && ld.stepFunction != MTLVertexStepFunctionConstant && !dynamicStride) ? (uint32_t)ld.stride : 0u;
+                if (dynamicStride) {
+                    bindingDynamicStrideMask |= (1u << bindingCount);
+                    static std::atomic<uint32_t> sDynStrideLogs{0};
+                    if (sDynStrideLogs.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+                        nm_v2_diag_logf("render pipeline uses MTLBufferLayoutStrideDynamic (buffer index %lu)",
+                                        (unsigned long)bufIdx);
+                    }
+                }
                 bindingPerInstance[bindingCount] =
                     (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? 1u : 0u;
                 bindingCount += 1;
@@ -20301,6 +20368,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         CC_SHA256_Update(&ctx, bindingPerInstance, sizeof(bindingPerInstance));
         CC_SHA256_Update(&ctx, &attrCount, sizeof(attrCount));
         CC_SHA256_Update(&ctx, parsedAttrs, sizeof(parsedAttrs));
+        // Only hashed when set, so the layout hash (and every cached pipeline key) of static layouts is unchanged.
+        if (bindingDynamicStrideMask != 0u) {
+            CC_SHA256_Update(&ctx, &bindingDynamicStrideMask, sizeof(bindingDynamicStrideMask));
+        }
         CC_SHA256_Final(layoutHash, &ctx);
     }
     uint8_t specHash[32]{};
@@ -20723,6 +20794,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
     }
     pso->_vertexBindingCount = bindingCount;
+    pso->_vertexBindingDynamicStrideMask = bindingDynamicStrideMask;
     for (uint32_t i = 0; i < bindingCount; ++i) {
         pso->_vertexBindingSlotMap[i] = bindingSlotMap[i];
         pso->_vertexBindingStrides[i] = bindingStrides[i];
