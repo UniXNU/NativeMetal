@@ -443,9 +443,23 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
         st = emit_pkt7(CP_EVENT_WRITE7, &wd, 1);
         if (st != NM_EMIT_OK) return st;
 
-        // Mesa tu_cmd_buffer.cc:374-383: invalidate CCU AFTER cleaning CCU when read invalidation is
-        // requested (e.g., mid-pass render barrier / UAV->RT hazard), preventing stale CCU lines.
+        // On A7XX, clean blit/resolve cache (Mesa tu_cmd_buffer.cc:394-398 FD_CCU_CLEAN_BLIT_CACHE)
+        // so A2D clear/copy/resolve writes are visible via UCHE/TPL1.
+        const auto ev_blit = CP_EVENT_WRITE7_0(
+            .event = CCU_RESOLVE_CLEAN,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t wb = static_cast<uint32_t>(ev_blit.value);
+        st = emit_pkt7(CP_EVENT_WRITE7, &wb, 1);
+        if (st != NM_EMIT_OK) return st;
+
+        // Mesa tu_cmd_buffer.cc:374-383: wait for CCU clean before invalidating CCU so dirty
+        // lines are never discarded mid-drain, preventing stale CCU lines on subsequent draws.
         if (invalidate_reads) {
+            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+
             const auto ev_inv_color = CP_EVENT_WRITE7_0(
                 .event = CCU_INVALIDATE_COLOR,
                 .write_src = EV_WRITE_USER_32B,
@@ -466,16 +480,52 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
         }
     }
     if (flush_writes) {
-        const auto ev_flush = CP_EVENT_WRITE7_0(
-            .event = CACHE_FLUSH7,
-            .write_src = EV_WRITE_USER_32B,
-            .write_dst = EV_DST_RAM,
-        );
-        const uint32_t w0 = static_cast<uint32_t>(ev_flush.value);
-        NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
-        if (st != NM_EMIT_OK) return st;
+        if (!clean_ccu) {
+            const auto ev_blit = CP_EVENT_WRITE7_0(
+                .event = CCU_RESOLVE_CLEAN,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t wb = static_cast<uint32_t>(ev_blit.value);
+            NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &wb, 1);
+            if (st != NM_EMIT_OK) return st;
+        }
+        if (is_a750()) {
+            // Adreno 750 ubwc_coherency_quirk (Mesa tu_cmd_buffer.cc:10298):
+            // CACHE_FLUSH7 alone does not flush+invalidate UBWC reliably; emit CACHE_CLEAN +
+            // WFI + CACHE_INVALIDATE7 explicitly.
+            const auto ev_clean = CP_EVENT_WRITE7_0(
+                .event = CACHE_CLEAN,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t wc = static_cast<uint32_t>(ev_clean.value);
+            NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &wc, 1);
+            if (st != NM_EMIT_OK) return st;
+
+            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+
+            const auto ev_inv7 = CP_EVENT_WRITE7_0(
+                .event = CACHE_INVALIDATE7,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t wi = static_cast<uint32_t>(ev_inv7.value);
+            st = emit_pkt7(CP_EVENT_WRITE7, &wi, 1);
+            if (st != NM_EMIT_OK) return st;
+        } else {
+            const auto ev_flush = CP_EVENT_WRITE7_0(
+                .event = CACHE_FLUSH7,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t w0 = static_cast<uint32_t>(ev_flush.value);
+            NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+            if (st != NM_EMIT_OK) return st;
+        }
     }
-    if (invalidate_reads) {
+    if (invalidate_reads && !(is_a750() && flush_writes)) {
         const auto ev_inv = CP_EVENT_WRITE7_0(
             .event = CACHE_INVALIDATE7,
             .write_src = EV_WRITE_USER_32B,
@@ -487,6 +537,71 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
     }
     NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
+    return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+}
+
+NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
+    // SYSMEM RB-color -> TPL1 framebuffer-fetch barrier (Mesa tu_cmd_buffer.cc:374-398, 10283-10310):
+    // 1. Clean color CCU + A7XX blit/resolve cache, wait idle, then invalidate color CCU so partial
+    //    or masked writes never merge stale CCU lines with DDR.
+    // 2. On Adreno 750 (`ubwc_coherency_quirk`), emit CACHE_CLEAN + WFI before CACHE_INVALIDATE7 so
+    //    UBWC fast-clear/flag lines written after clears/draws are never misread as fast-clear color.
+    const auto ev_color = CP_EVENT_WRITE7_0(
+        .event = CCU_CLEAN_COLOR,
+        .write_src = EV_WRITE_USER_32B,
+        .write_dst = EV_DST_RAM,
+    );
+    const uint32_t wc = static_cast<uint32_t>(ev_color.value);
+    NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &wc, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto ev_blit = CP_EVENT_WRITE7_0(
+        .event = CCU_RESOLVE_CLEAN,
+        .write_src = EV_WRITE_USER_32B,
+        .write_dst = EV_DST_RAM,
+    );
+    const uint32_t wb = static_cast<uint32_t>(ev_blit.value);
+    st = emit_pkt7(CP_EVENT_WRITE7, &wb, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto ev_inv_color = CP_EVENT_WRITE7_0(
+        .event = CCU_INVALIDATE_COLOR,
+        .write_src = EV_WRITE_USER_32B,
+        .write_dst = EV_DST_RAM,
+    );
+    const uint32_t wic = static_cast<uint32_t>(ev_inv_color.value);
+    st = emit_pkt7(CP_EVENT_WRITE7, &wic, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    if (is_a750()) {
+        const auto ev_clean = CP_EVENT_WRITE7_0(
+            .event = CACHE_CLEAN,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t wcl = static_cast<uint32_t>(ev_clean.value);
+        st = emit_pkt7(CP_EVENT_WRITE7, &wcl, 1);
+        if (st != NM_EMIT_OK) return st;
+
+        st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    const auto ev_inv = CP_EVENT_WRITE7_0(
+        .event = CACHE_INVALIDATE7,
+        .write_src = EV_WRITE_USER_32B,
+        .write_dst = EV_DST_RAM,
+    );
+    const uint32_t wi = static_cast<uint32_t>(ev_inv.value);
+    st = emit_pkt7(CP_EVENT_WRITE7, &wi, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
     return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
 }
 
@@ -531,6 +646,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         .cs_state = true,
         .cs_uav = true,
         .gfx_uav = true,
+        .cs_shared_const = true,
+        .gfx_shared_const = true,
         .cs_bindless = 0xFFu,
         .gfx_bindless = 0xFFu,
     ));
@@ -538,28 +655,29 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
 
-    // 2. Adreno 740 (0x43050a01) static non-context & magic registers via PKT4 IMMEDIATELY after WFI
-    //    (NEVER placed in CP_CONTEXT_REG_BUNCH; RB_CCU_CNTL immediately follows CP_WAIT_FOR_IDLE,
-    //    matching Mesa freedreno_devices.py a740_raw_magic_regs, fd6_emit_static_non_context_regs,
-    //    and golden 07_api_boundary__pid2909__sub9.txt:30-249).
+    // 2. Adreno 740 (0x43050a01) / Adreno 750 (0x43051401) static non-context & magic registers
+    //    via PKT4 IMMEDIATELY after WFI (Mesa freedreno_devices.py FD740 / FD750 raw_magic_regs).
+    const bool a750 = is_a750();
     const struct fd_reg_pair static_pkt4[] = {
         RB_CCU_CNTL(
             A7XX,
             .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
             .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
         ),
-        UCHE_CACHE_WAYS(A7XX, .dword = 0x00040004u),
+        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? 0x00000000u : 0x00040004u),
         A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = 0x11100000u),
-        A6XX_TPL1_DBG_ECO_CNTL1(.dword = 0x00000724u),
-        A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = 0x10001400u),
-        SP_CHICKEN_BITS_1(A7XX, .dword = 0x00400400u),
-        SP_CHICKEN_BITS_2(A7XX, .dword = 0x00430800u),
-        SP_CHICKEN_BITS_3(A7XX, .dword = 0u),
+        // Preserve 0x000c0700 (TP_UBWC_FLAG_HINT | bit 19) on Adreno 750 so TPL1
+        // and BLIT_OP_SCALE match RB_CMP_DBG_ECO_CNTL bit 19 when decoding UBWC 4.0 flag buffers.
+        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : 0x00000724u),
+        A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = a750 ? 0x10000400u : 0x10001400u),
+        SP_CHICKEN_BITS_1(A7XX, .dword = a750 ? 0x00400000u : 0x00400400u),
+        SP_CHICKEN_BITS_2(A7XX, .dword = a750 ? 0x00431800u : 0x00430800u),
+        SP_CHICKEN_BITS_3(A7XX, .dword = a750 ? 0x00800000u : 0u),
         SP_HLSQ_DBG_ECO_CNTL(A7XX, .dword = 0u),
         A6XX_SP_DBG_ECO_CNTL(.dword = 0x10000000u),
-        PC_MODE_CNTL(A7XX, .dword = 0x00001f1fu),
+        PC_MODE_CNTL(A7XX, .dword = a750 ? 0x00003f1fu : 0x00001f1fu),
         PC_DBG_ECO_CNTL(A7XX, .dword = 0x00100000u),
-        PC_UNKNOWN_9E24(A7XX, .dword = 0x21585600u),
+        PC_UNKNOWN_9E24(A7XX, .dword = a750 ? 0x01585600u : 0x21585600u),
         VFD_DBG_ECO_CNTL(A7XX, .dword = 0x00008000u),
         SP_ISDB_CNTL(A7XX, .dword = 0u),
         SP_UNKNOWN_AE6A(A7XX, .dword = 0u),
@@ -568,9 +686,9 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         A6XX_SP_NC_MODE_CNTL_2(.dword = 0u),
         A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
         GRAS_DBG_ECO_CNTL(A7XX, .dword = 0x00004800u),
-        A6XX_RB_DBG_ECO_CNTL(.dword = 0u),
+        A6XX_RB_DBG_ECO_CNTL(.dword = a750 ? 0x00000001u : 0u),
         A6XX_RB_RBP_CNTL(.dword = 0u),
-        RB_CCU_DBG_ECO_CNTL(A7XX, .dword = 0x02080000u),
+        RB_CCU_DBG_ECO_CNTL(A7XX, .dword = a750 ? 0x02082000u : 0x02080000u),
         RB_UNKNOWN_8E09(A7XX, .dword = 0x7u),
         RB_UNKNOWN_8E79(A7XX, .dword = 0u),
         VPC_DBG_ECO_CNTL(A7XX, .dword = 0x02000000u),
@@ -587,9 +705,22 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         if (st != NM_EMIT_OK) return st;
     }
 
-    const uint32_t uche_zero3[3] = {0u, 0u, 0u};
-    st = emit_pkt4(REG_A7XX_UCHE_UNKNOWN_0E10, uche_zero3, 3);
+    const uint32_t uche_0e10_to_0e12[3] = {
+        0u,
+        a750 ? 0x00000080u : 0u,
+        a750 ? 0x40000000u : 0u,
+    };
+    st = emit_pkt4(REG_A7XX_UCHE_UNKNOWN_0E10, uche_0e10_to_0e12, 3);
     if (st != NM_EMIT_OK) return st;
+
+    if (a750) {
+        st = emit_reg32(VPC_FLATSHADE_MODE_CNTL(A7XX, .dword = 1u));
+        if (st != NM_EMIT_OK) return st;
+        st = emit_reg32(SP_PS_OUTPUT_CONST_CNTL(A7XX, .dword = 0u));
+        if (st != NM_EMIT_OK) return st;
+        st = emit_reg32(SP_PS_OUTPUT_CONST_MASK(A7XX, .dword = 0u));
+        if (st != NM_EMIT_OK) return st;
+    }
 
     const uint32_t sp_0ce2_zero6[6] = {0u, 0u, 0u, 0u, 0u, 0u};
     st = emit_pkt4(REG_A7XX_SP_UNKNOWN_0CE2, sp_0ce2_zero6, 6);
@@ -710,6 +841,25 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     st = emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override_on, 1);
     if (st != NM_EMIT_OK) return st;
 
+    // On Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true), initialize Sysmem CCU + VPC
+    // attribute buffer registers on CP_SET_THREAD_BOTH before switching to BR-only
+    // (Mesa 85fda3b36405 tu_cmd_buffer.cc:2501-2502).
+    if (a750) {
+        const auto ccu_sys = RB_CCU_CACHE_CNTL(
+            A7XX,
+            .depth_offset_hi = 0,
+            .color_offset_hi = 0,
+            .depth_cache_size = CCU_CACHE_SIZE_FULL,
+            .depth_offset = 0,
+            .color_cache_size = CCU_CACHE_SIZE_FULL,
+            .color_offset = 0x180000u,
+        );
+        st = emit_reg32(ccu_sys);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_a750_vpc_attr_buf(false, true);
+        if (st != NM_EMIT_OK) return st;
+    }
+
     // After shared BOTH-thread static init completes, switch to BR-only with concurrent binning
     // disabled (Mesa tu_cmd_buffer.cc:2536, golden 01_desktop_idle__pid169__sub1.txt:261-262).
     const uint32_t br_only =
@@ -719,6 +869,38 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     if (st != NM_EMIT_OK) return st;
 
     hw_3d_init_emitted_ = true;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads) {
+    if (!is_a750()) {
+        return NM_EMIT_OK;
+    }
+    const uint32_t sz = gmem ? NM_A750_GMEM_VPC_ATTR_SIZE : NM_A750_SYSMEM_VPC_ATTR_SIZE;
+    const uint32_t base = gmem ? NM_A750_GMEM_VPC_ATTR_OFFSET : NM_A750_SYSMEM_VPC_ATTR_OFFSET;
+    NmEmitStatus st = NM_EMIT_OK;
+    if (!already_both_threads) {
+        const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
+        st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
+        if (st != NM_EMIT_OK) return st;
+    }
+    const auto r_vpc_sz = VPC_ATTR_BUF_GMEM_SIZE(A7XX, .vpc_attr_buf_gmem_size = sz);
+    const auto r_vpc_base = VPC_ATTR_BUF_GMEM_BASE(A7XX, .vpc_attr_buf_gmem_base = base);
+    const auto r_pc_sz = PC_ATTR_BUF_GMEM_SIZE(A7XX, .pc_attr_buf_gmem_size = sz);
+    const std::vector<std::pair<uint32_t, uint32_t>> bunch = {
+        {r_vpc_sz.reg, static_cast<uint32_t>(r_vpc_sz.value)},
+        {r_vpc_base.reg, static_cast<uint32_t>(r_vpc_base.value)},
+        {r_pc_sz.reg, static_cast<uint32_t>(r_pc_sz.value)},
+    };
+    st = emit_context_reg_bunch(bunch);
+    if (st != NM_EMIT_OK) return st;
+    if (!already_both_threads) {
+        const uint32_t br_only =
+            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+        st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
+        if (st != NM_EMIT_OK) return st;
+    }
     return NM_EMIT_OK;
 }
 

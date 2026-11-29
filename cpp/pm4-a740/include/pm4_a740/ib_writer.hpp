@@ -22,6 +22,7 @@ struct IbLimits {
     uint32_t max_relocs_per_ib = 1024;
     uint32_t max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
     bool emit_ib1_preamble = true;
+    uint32_t chip_id = NM_ADRENO740_CHIP_ID;
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via
@@ -149,11 +150,21 @@ public:
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
 
-    // Emit mandatory Adreno 740 (0x43050a01) 3D hardware static non-context + context init
-    // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore and
-    // golden capture 07_api_boundary__pid2909__sub9.txt:9-263).
+    // Emit lightweight SYSMEM RB-color -> TPL1 framebuffer-fetch barrier:
+    // CCU_CLEAN_COLOR + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE + CACHE_INVALIDATE7
+    // (keeps CCU color/depth lines hot without CCU_INVALIDATE or CACHE_CLEAN).
+    NmEmitStatus emit_a740_fb_fetch_barrier();
+
+    // Emit mandatory Adreno 740/750 static non-context + context init
+    // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
     NmEmitStatus ensure_a740_3d_static_init();
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
+    [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
+    [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+
+    // Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true) VPC/PC attr-buf GMEM configuration
+    // (Mesa 85fda3b36405 tu_cmd_buffer.cc:598-621, fd6_gmem_cache.h:97-105). No-op on A740.
+    NmEmitStatus emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads = false);
 
     // Emit compute pipeline state registers using A740 CP_CONTEXT_REG_BUNCH.
     NmEmitStatus emit_compute_pipeline_state(const PersistentComputeState &state);
@@ -163,8 +174,8 @@ public:
 
 private:
     static constexpr uint32_t kPostBarrierReserveDwords = 6;
-    static constexpr uint32_t kIb1PreambleDwords = 336;
-    static constexpr uint32_t kStateRestoreReserveDwords = 432;
+    static constexpr uint32_t kIb1PreambleDwords = 384;
+    static constexpr uint32_t kStateRestoreReserveDwords = 480;
 
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier);

@@ -187,6 +187,10 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
             return FMT6_A8_UNORM;
         case NM_FMT_R8_UNORM:
             return FMT6_8_UNORM;
+        case NM_FMT_R8_UNORM_SRGB:
+            ifmt_out = R2D_UNORM8_SRGB;
+            srgb_out = true;
+            return FMT6_8_UNORM;
         case NM_FMT_R8_SNORM:
             // Mesa tu_clear_blit.cc:196-197 (#240.4): SNORM8 uses R2D_UNORM8 (never R2D_SNORM8).
             return FMT6_8_SNORM;
@@ -199,6 +203,9 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_R16_UNORM:
             ifmt_out = R2D_FLOAT32;
             return FMT6_16_UNORM;
+        case NM_FMT_R16_SNORM:
+            ifmt_out = R2D_FLOAT32;
+            return FMT6_16_SNORM;
         case NM_FMT_R16_UINT:
             ifmt_out = R2D_INT16;
             return FMT6_16_UINT;
@@ -209,6 +216,10 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
             ifmt_out = R2D_FLOAT16;
             return FMT6_16_FLOAT;
         case NM_FMT_RG8_UNORM:
+            return FMT6_8_8_UNORM;
+        case NM_FMT_RG8_UNORM_SRGB:
+            ifmt_out = R2D_UNORM8_SRGB;
+            srgb_out = true;
             return FMT6_8_8_UNORM;
         case NM_FMT_RG8_SNORM:
             return FMT6_8_8_SNORM;
@@ -230,6 +241,9 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_RG16_UNORM:
             ifmt_out = R2D_FLOAT32;
             return FMT6_16_16_UNORM;
+        case NM_FMT_RG16_SNORM:
+            ifmt_out = R2D_FLOAT32;
+            return FMT6_16_16_SNORM;
         case NM_FMT_RG16_UINT:
             ifmt_out = R2D_INT16;
             return FMT6_16_16_UINT;
@@ -264,6 +278,9 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_RGB10A2_UNORM:
             ifmt_out = R2D_FLOAT16;
             return FMT6_10_10_10_2_UNORM_DEST;
+        case NM_FMT_RGB10A2_UINT:
+            ifmt_out = R2D_INT16;
+            return FMT6_10_10_10_2_UINT;
         case NM_FMT_BGR10A2_UNORM:
             swap_out = WXYZ;
             ifmt_out = R2D_FLOAT16;
@@ -271,6 +288,9 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_RG11B10_FLOAT:
             ifmt_out = R2D_FLOAT16;
             return FMT6_11_11_10_FLOAT;
+        case NM_FMT_RGB9E5_FLOAT:
+            ifmt_out = R2D_FLOAT32;
+            return FMT6_9_9_9_E5_FLOAT;
         case NM_FMT_RG32_UINT:
             ifmt_out = R2D_INT32;
             return FMT6_32_32_UINT;
@@ -283,6 +303,9 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_RGBA16_UNORM:
             ifmt_out = R2D_FLOAT32;
             return FMT6_16_16_16_16_UNORM;
+        case NM_FMT_RGBA16_SNORM:
+            ifmt_out = R2D_FLOAT32;
+            return FMT6_16_16_16_16_SNORM;
         case NM_FMT_RGBA16_UINT:
             ifmt_out = R2D_INT16;
             return FMT6_16_16_16_16_UINT;
@@ -499,14 +522,17 @@ uint32_t sysmem_color_bpp(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_A8_UNORM:
         case NM_FMT_R8_UNORM:
+        case NM_FMT_R8_UNORM_SRGB:
         case NM_FMT_R8_SNORM:
         case NM_FMT_R8_UINT:
         case NM_FMT_R8_SINT:           return 1u;
         case NM_FMT_R16_UNORM:
+        case NM_FMT_R16_SNORM:
         case NM_FMT_R16_UINT:
         case NM_FMT_R16_SINT:
         case NM_FMT_R16_FLOAT:
         case NM_FMT_RG8_UNORM:
+        case NM_FMT_RG8_UNORM_SRGB:
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:          return 2u;
@@ -514,6 +540,7 @@ uint32_t sysmem_color_bpp(uint16_t fmt) {
         case NM_FMT_R32_SINT:
         case NM_FMT_R32_FLOAT:
         case NM_FMT_RG16_UNORM:
+        case NM_FMT_RG16_SNORM:
         case NM_FMT_RG16_UINT:
         case NM_FMT_RG16_SINT:
         case NM_FMT_RG16_FLOAT:
@@ -525,12 +552,15 @@ uint32_t sysmem_color_bpp(uint16_t fmt) {
         case NM_FMT_BGRA8_UNORM:
         case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_BGR10A2_UNORM:
-        case NM_FMT_RG11B10_FLOAT:     return 4u;
+        case NM_FMT_RG11B10_FLOAT:
+        case NM_FMT_RGB9E5_FLOAT:      return 4u;
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
         case NM_FMT_RGBA16_UNORM:
+        case NM_FMT_RGBA16_SNORM:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA16_SINT:
         case NM_FMT_RGBA16_FLOAT:      return 8u;
@@ -1035,7 +1065,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             NmEmitStatus st = writer.emit_pkt7(CP_EVENT_WRITE7, &wz, 1);
             if (st != NM_EMIT_OK) return st;
         }
-        NmEmitStatus st = writer.emit_a740_barrier(false, true, true);
+        NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
         if (st != NM_EMIT_OK) return st;
     }
 
@@ -1183,6 +1213,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     st = writer.emit_reg32(clear_tgt);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(ccu_cache);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_a750_vpc_attr_buf(false);
     if (st != NM_EMIT_OK) return st;
 
     const uint32_t m_direct = pack_marker(RM6_DIRECT_RENDER);
@@ -1391,22 +1423,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
 }
 
 NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {
-    // Clean color & depth CCU + invalidate caches + wait idle (golden sub1:3344-3353,
-    // Mesa tu6_sysmem_render_end + tu_cmd_render_sysmem tu_cmd_buffer.cc:3351,4069).
+    // Full CCU color/depth + A7XX blit cache clean + A750 CACHE_CLEAN + WFI + UCHE/CCU invalidate
+    // so Sysmem RT writes are 100% visible to subsequent TPL1/compute/A2D/CPU reads.
     // NEVER emit RM6_BIN_END_OF_DRAWS on Sysmem (HW-binning GMEM only)!
-    const auto ev_ccu_c = CP_EVENT_WRITE7_0(
-        .event = CCU_CLEAN_COLOR, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
-    const uint32_t w_c = static_cast<uint32_t>(ev_ccu_c.value);
-    NmEmitStatus st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_c, 1);
-    if (st != NM_EMIT_OK) return st;
-
-    const auto ev_ccu_d = CP_EVENT_WRITE7_0(
-        .event = CCU_CLEAN_DEPTH, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
-    const uint32_t w_d = static_cast<uint32_t>(ev_ccu_d.value);
-    st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_d, 1);
-    if (st != NM_EMIT_OK) return st;
-
-    st = writer.emit_a740_barrier(false, true, false);
+    NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
     if (st != NM_EMIT_OK) return st;
 
     const uint32_t skip_ib2_off = 0u;
@@ -2620,7 +2640,7 @@ NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportSciss
 }
 
 NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl) {
-    if (pl.binding_count > 8 || pl.attr_count > 8) {
+    if (pl.binding_count > 16 || pl.attr_count > 16) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     // Validate all bindings and attributes before emitting any PM4 words.
@@ -2636,10 +2656,12 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         uint32_t step_val;
         uint32_t dest_reg;
         uint32_t dest_val;
-    } attrs[8]{};
+    } attrs[16]{};
     for (uint32_t i = 0; i < pl.attr_count; ++i) {
         const auto &a = pl.attrs[i];
-        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || a.dst_regid > 0xFFu) {
+        const uint32_t dst_reg = a.dst_regid & 0xFFu;
+        const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
+        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         bool is_float = true;
@@ -2663,7 +2685,12 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
             ._float = is_float,
         );
         const auto fstep = A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = 1u);
-        const auto fdest = A6XX_VFD_DEST_CNTL_INSTR(i, .writemask = writemask, .regid = a.dst_regid);
+        // Match Mesa Turnip tu_shader.cc:2294: VFD_DEST_CNTL_INSTR.WRITEMASK must be the VS
+        // shader input's compmask so VFD writes hardware-expanded default (0,0,0,1) components
+        // when the vertex format has fewer channels than the shader input (e.g. Float2 -> float4
+        // in QuartzCore VfxLlnXh) and never clobbers adjacent packed registers when narrower.
+        const uint32_t eff_writemask = (shader_wrmask != 0u) ? shader_wrmask : writemask;
+        const auto fdest = A6XX_VFD_DEST_CNTL_INSTR(i, .writemask = eff_writemask, .regid = dst_reg);
         attrs[i] = {
             finstr.reg,
             static_cast<uint32_t>(finstr.value),
@@ -2692,7 +2719,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         if (st != NM_EMIT_OK) return st;
     }
 
-    uint32_t dest_vals[8]{};
+    uint32_t dest_vals[16]{};
     for (uint32_t i = 0; i < pl.attr_count; ++i) {
         const uint32_t fi[2] = {attrs[i].instr_val, attrs[i].step_val};
         st = writer.emit_pkt4(attrs[i].instr_reg, fi, 2);
