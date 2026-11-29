@@ -75,13 +75,10 @@ const fn is_r8g8_2comp_format(pixel_format: u16) -> bool {
 }
 
 const fn base_cpp_ubwc(pixel_format: u16) -> u32 {
-    if pixel_format == PixelFormat::A8Unorm as u16
-        || pixel_format == PixelFormat::R8Unorm as u16
-        || pixel_format == PixelFormat::R8Uint as u16
-        || pixel_format == PixelFormat::R8Sint as u16
-    {
-        1
-    } else if pixel_format == PixelFormat::R16Unorm as u16
+    // 8-bpp single-plane formats (A8/R8 UNORM/UINT/SINT) are NOT UBWC on A740: Mesa 85fda3b leaves
+    // has_8bpp_ubwc = false for a7xx_base/a7xx_gen2, and on hardware UBWC A8/R8 textures sampled back
+    // as all zeros. Must stay in sync with cpp/pm4-a740/src/ubwc_a740.cpp base_cpp_ubwc().
+    if pixel_format == PixelFormat::R16Unorm as u16
         || pixel_format == PixelFormat::R16Uint as u16
         || pixel_format == PixelFormat::R16Sint as u16
         || pixel_format == PixelFormat::R16Float as u16

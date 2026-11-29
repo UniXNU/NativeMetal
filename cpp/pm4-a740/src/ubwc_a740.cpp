@@ -99,13 +99,12 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
 }
 
 uint32_t base_cpp_ubwc(uint16_t fmt) {
-    // SNORM formats conservatively remain Linear/TILED_6_3 (Contract 7); all UNORM/FLOAT/UINT/SINT
-    // and D16/D32F formats map natively to A740 UBWC 4.0 (Mesa tu_image.cc + fd6_layout.c).
+    // SNORM formats conservatively remain Linear/TILED_6_3 (Contract 7); UNORM/FLOAT/UINT/SINT formats of
+    // 16 bpp and wider plus D16/D32F map natively to A740 UBWC 4.0 (Mesa tu_image.cc + fd6_layout.c).
+    // 8-bpp single-plane formats (A8/R8 UNORM/UINT/SINT) are NOT UBWC on A740: Mesa 85fda3b leaves
+    // has_8bpp_ubwc = false for a7xx_base/a7xx_gen2 (tu_image.cc ubwc_possible, fd6_resource.cc
+    // ok_ubwc_format), and on hardware UBWC A8/R8 textures sampled back as all zeros.
     switch (fmt) {
-        case NM_FMT_A8_UNORM:
-        case NM_FMT_R8_UNORM:
-        case NM_FMT_R8_UINT:
-        case NM_FMT_R8_SINT:           return 1u;
         case NM_FMT_R16_UNORM:
         case NM_FMT_R16_UINT:
         case NM_FMT_R16_SINT:

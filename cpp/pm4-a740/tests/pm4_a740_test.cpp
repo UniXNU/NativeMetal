@@ -2053,13 +2053,17 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
         assert(gpanel.flag_height_aligned == 512u);
         assert(gpanel.flag_layer_size == 98304u);
 
-        // Verify RG8 (16x8 block, heightalign 32, pitchalign 128B), R8 (16x4, heightalign 32),
-        // RGBA16F (8x4, pitchalign 512B), and Depth32F (16x4, pitchalign 256B).
+        // Verify RG8 (16x8 block, heightalign 32, pitchalign 128B), RGBA16F (8x4, pitchalign 512B),
+        // and Depth32F (16x4, pitchalign 256B).
         NmA740Ubwc4Layout l_rg8{}, l_r8{}, l_f16{}, l_d32{};
         assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_RG8_UNORM, 1, 1, 1, &l_rg8) == NM_EMIT_OK);
         assert(l_rg8.block_width == 16u && l_rg8.block_height == 8u && l_rg8.pixel_pitch == 512u);
-        assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_R8_UNORM, 1, 1, 1, &l_r8) == NM_EMIT_OK);
-        assert(l_r8.block_width == 16u && l_r8.block_height == 4u && l_r8.pixel_pitch == 256u);
+        // A740 has no 8-bpp single-plane UBWC (Mesa 85fda3b freedreno_devices.py: a7xx_base/a7xx_gen2
+        // leave has_8bpp_ubwc = false; tu_image.cc ubwc_possible / fd6_resource.cc ok_ubwc_format).
+        // On hardware, UBWC A8/R8 textures sampled back as all zeros.
+        for (const uint16_t f8 : {NM_FMT_A8_UNORM, NM_FMT_R8_UNORM, NM_FMT_R8_UINT, NM_FMT_R8_SINT}) {
+            assert(nm_a740_compute_ubwc4_layout(256, 256, f8, 1, 1, 1, &l_r8) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        }
         assert(nm_a740_compute_ubwc4_layout(512, 512, NM_FMT_RGBA16_FLOAT, 1, 1, 1, &l_f16) == NM_EMIT_OK);
         assert(l_f16.block_width == 8u && l_f16.block_height == 4u && l_f16.pixel_pitch == 4096u);
         assert(nm_a740_compute_ubwc4_layout(1024, 768, NM_FMT_DEPTH32_FLOAT, 1, 1, 1, &l_d32) == NM_EMIT_OK);
@@ -3064,8 +3068,28 @@ void test_phase3_layer8a_desktop_formats_and_237_regressions(const char *rd_laye
 
     // 1. Verify all new real-desktop & browser formats pack descriptors, UBWC4/TILED63 layouts,
     //    and blit_can_resolve accurately.
+    // A8_UNORM is 8-bpp single-plane: no UBWC on A740 (has_8bpp_ubwc = false), but it must still pack
+    // a LINEAR texture descriptor.
+    {
+        NmA740Ubwc4Layout a8_ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(128, 128, NM_FMT_A8_UNORM, 1, 1, 1, &a8_ubwc) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        NmA740TextureDescParams a8{};
+        a8.gpu_va = NM_ADRENO740_VA_START + 0x10000ULL;
+        a8.width = 128;
+        a8.height = 128;
+        a8.depth_or_layers = 1;
+        a8.stride_bytes = 128;
+        a8.pixel_format = NM_FMT_A8_UNORM;
+        a8.layout = NM_LAYOUT_LINEAR;
+        a8.tex_type = NM_A740_TEX_2D;
+        a8.mip_levels = 1;
+        a8.sample_count = 1;
+        uint32_t a8_dwords[16]{};
+        assert(nm_a740_pack_texture_descriptor(&a8, a8_dwords) == NM_EMIT_OK);
+    }
     const uint16_t check_fmts[] = {
-        NM_FMT_A8_UNORM, NM_FMT_R16_FLOAT, NM_FMT_RG16_UINT, NM_FMT_RG16_FLOAT,
+        NM_FMT_R16_FLOAT, NM_FMT_RG16_UINT, NM_FMT_RG16_FLOAT,
         NM_FMT_RG11B10_FLOAT, NM_FMT_RGBA32_FLOAT, NM_FMT_DEPTH16_UNORM, NM_FMT_RG8_UINT,
     };
     for (uint16_t f : check_fmts) {
