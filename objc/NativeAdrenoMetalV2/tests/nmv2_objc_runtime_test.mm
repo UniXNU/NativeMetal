@@ -14,6 +14,8 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <OSLog/OSLog.h>
+#include <os/log.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -658,6 +660,68 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
 }
 
 
+// Driver diagnostics go to the unified log under subsystem org.unixnu.nativemetal, where they are readable
+// from sandboxed clients too (`log show --predicate 'subsystem == "org.unixnu.nativemetal"'`). Each distinct
+// NSError the driver creates and each unimplemented entry point a client reaches is logged once per process.
+static NSArray<NSString *> *nmv2_driver_log_messages(NSDate *since) {
+    NSError *err = nil;
+    OSLogStore *store = [OSLogStore storeWithScope:OSLogStoreCurrentProcessIdentifier error:&err];
+    if (!store) {
+        fprintf(stderr, "FAIL: OSLogStore unavailable: %s\n", err.localizedDescription.UTF8String ?: "?");
+        std::abort();
+    }
+    OSLogPosition *pos = [store positionWithDate:since];
+    NSPredicate *pred = [NSPredicate predicateWithFormat:@"subsystem == %@", @"org.unixnu.nativemetal"];
+    OSLogEnumerator *en = [store entriesEnumeratorWithOptions:0 position:pos predicate:pred error:&err];
+    assert(en != nil);
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (OSLogEntry *e in en) [out addObject:e.composedMessage ?: @""];
+    return out;
+}
+
+static NSUInteger nmv2_count_containing(NSArray<NSString *> *msgs, NSString *needle) {
+    NSUInteger n = 0;
+    for (NSString *m in msgs) {
+        if ([m containsString:needle]) ++n;
+    }
+    return n;
+}
+
+static void test_unified_log_errors_and_unsupported_notes_once(id<MTLDevice> dev) {
+    NSDate *start = [NSDate dateWithTimeIntervalSinceNow:-1.0];
+    // Reading the unified log needs access to logd, which some sandboxes deny: check with a canary first.
+    os_log(os_log_create("org.unixnu.nativemetal", "test"), "nmv2-objc-test-canary");
+    if (nmv2_count_containing(nmv2_driver_log_messages(start), @"nmv2-objc-test-canary") == 0) {
+        printf("SKIP: unified log not readable from this process\n");
+        return;
+    }
+    // A nil descriptor is refused with an NSError (called through objc_msgSend: the parameter is _Nonnull).
+    SEL rsSel = @selector(newResidencySetWithDescriptor:error:);
+    for (int i = 0; i < 3; ++i) {
+        NSError *err = nil;
+        id rs = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(dev, rsSel, nil, &err);
+        assert(rs == nil && err != nil);
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:16
+                                                                                 height:16
+                                                                              mipmapped:NO];
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    assert(tex != nil);
+    for (int i = 0; i < 3; ++i) assert([tex newSharedTextureHandle] == nil);
+
+    NSArray<NSString *> *msgs = nmv2_driver_log_messages(start);
+    const NSUInteger errLines = nmv2_count_containing(msgs, @"MTLResidencySetDescriptor is nil");
+    const NSUInteger noteLines = nmv2_count_containing(msgs, @"newSharedTextureHandle");
+    if (errLines != 1 || noteLines != 1) {
+        fprintf(stderr, "FAIL: org.unixnu.nativemetal: %lu error lines, %lu unsupported notes (want 1 and 1) of %lu\n",
+                (unsigned long)errLines, (unsigned long)noteLines, (unsigned long)msgs.count);
+        for (NSString *m in msgs) fprintf(stderr, "  log: %s\n", m.UTF8String);
+        std::abort();
+    }
+    printf("PASS: driver errors and unsupported entry points logged once to org.unixnu.nativemetal\n");
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -677,6 +741,7 @@ int main() {
         NMV2_RUN_TEST(test_device_capability_answers, dev);
         NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
         NMV2_RUN_TEST(test_protocol_fallback_scalar_only);
+        NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;

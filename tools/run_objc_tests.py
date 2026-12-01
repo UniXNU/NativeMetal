@@ -115,6 +115,8 @@ def main() -> int:
                 "IOSurface",
                 "-framework",
                 "IOKit",
+                "-framework",
+                "OSLog",
                 "-Wl,-weak_framework,IOGPU",
                 "-o",
                 str(bin_path),

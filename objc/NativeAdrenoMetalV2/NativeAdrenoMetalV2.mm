@@ -645,6 +645,18 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
     }
 }
 
+// Unified-log channel for driver refusals and errors. Unlike stderr and NATIVE_METAL_DIAG_LOG it is
+// readable for sandboxed clients too (iconservicesagent, WebKit's GPU process, apps):
+//   log show --predicate 'subsystem == "org.unixnu.nativemetal"'
+static os_log_t nm_v2_os_log(void) {
+    static os_log_t sLog = OS_LOG_DEFAULT;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        sLog = os_log_create("org.unixnu.nativemetal", "driver");
+    });
+    return sLog;
+}
+
 static void nm_v2_oslog_err(const char *fmt, ...) {
     static std::atomic<uint32_t> sOsLogCount{0};
     const uint32_t seq = sOsLogCount.fetch_add(1u, std::memory_order_relaxed);
@@ -655,8 +667,42 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
     const int n = vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     if (n <= 0) return;
-    os_log(OS_LOG_DEFAULT, "nmv2-err #%u: %{public}s", seq, msg);
+    // Driver messages carry formats, sizes, selectors and error text only, so they are public.
+    os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
 }
+
+// Log each distinct (code, message) error once per process, so a refusal is visible even when the
+// client swallows the NSError (RenderBox, IconRendering, WebKit). Remembers up to 256 messages.
+static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *msg) {
+    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
+    static uint64_t sSeen[256];
+    static uint32_t sCount = 0;
+    const char *text = msg ? msg.UTF8String : nullptr;
+    if (!text) text = "(no message)";
+    uint64_t h = 1469598103934665603ULL ^ (uint64_t)code; // FNV-1a over code + message
+    for (const char *c = text; *c; ++c) h = (h ^ (uint8_t)*c) * 1099511628211ULL;
+    BOOL fresh = NO;
+    os_unfair_lock_lock(&sLock);
+    BOOL seen = NO;
+    for (uint32_t i = 0; i < sCount && !seen; ++i) seen = (sSeen[i] == h);
+    if (!seen && sCount < 256u) {
+        sSeen[sCount++] = h;
+        fresh = YES;
+    }
+    os_unfair_lock_unlock(&sLock);
+    if (fresh) nm_v2_oslog_err("%s error %ld: %s", domain, (long)code, text);
+}
+
+// Marks a Metal entry point the driver does not implement or only partly honours: the first call per
+// process and call site is logged, so the unified log shows which missing features clients reach.
+#define NM_V2_NOTE_UNSUPPORTED(detail)                                                               \
+    do {                                                                                             \
+        static std::atomic<bool> sNmV2Noted{false};                                                  \
+        if (!sNmV2Noted.exchange(true, std::memory_order_relaxed)) {                                 \
+            nm_v2_oslog_err("unsupported: %s%s%s", __PRETTY_FUNCTION__, (detail)[0] ? " -- " : "", \
+                            (detail));                                                               \
+        }                                                                                            \
+    } while (0)
 
 static const char *nm_v2_fetch_dev_err(NmV2Device *dev, char *buf, size_t bufLen) {
     if (!buf || bufLen == 0) return "";
@@ -799,6 +845,7 @@ static NSString *const kNMV2ErrorDomain = @"org.blu-sharky.NativeAdrenoMetalV2";
 static char kNMV2DeviceStateKey = 0;
 
 static NSError *nm_make_error(NSInteger code, NSString *msg) {
+    nm_v2_note_error_once("driver", code, msg);
     return [NSError errorWithDomain:kNMV2ErrorDomain
                                code:code
                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"NativeAdrenoMetalV2 error"}];
@@ -5629,6 +5676,8 @@ static BOOL nm_v2_resolve_ref_instance_method(Class cls, SEL selector, const cha
         case '^':
         case '*':
             if (fromProtocol) {
+                nm_v2_oslog_err("SPI-DECLINED object/pointer return -[%s %s] (ref=protocol enc=%s)",
+                                class_getName(cls), sname, enc);
                 fprintf(stderr,
                         "[NativeAdrenoMetalV2] protocol resolver declined object/pointer -[%s %s] (enc=%s)\n",
                         class_getName(cls), sname, enc);
@@ -5643,6 +5692,8 @@ static BOOL nm_v2_resolve_ref_instance_method(Class cls, SEL selector, const cha
             stub = (IMP)nm_v2_iogpu_double_zero_stub;
             break;
         default:
+            nm_v2_oslog_err("SPI-DECLINED non-scalar return -[%s %s] (ref=%s enc=%s)", class_getName(cls), sname,
+                            fromProtocol ? "protocol" : refClassName, enc);
             fprintf(stderr,
                     "[NativeAdrenoMetalV2] SPI resolver declined non-scalar -[%s %s] (ref=%s enc=%s)\n",
                     class_getName(cls), sname, fromProtocol ? "protocol" : refClassName, enc);
@@ -8719,7 +8770,10 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     (void)device;
     return nil;
 }
-- (MTLSharedTextureHandle *)newSharedTextureHandle { return nil; }
+- (MTLSharedTextureHandle *)newSharedTextureHandle {
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
 @end
 
 @implementation NMV2Heap
@@ -10755,6 +10809,7 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
 @end
 
 static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
+    nm_v2_note_error_once("library", (NSInteger)code, msg);
     return [NSError errorWithDomain:MTLLibraryErrorDomain
                                code:(NSInteger)code
                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"MTLLibrary error"}];
@@ -11219,7 +11274,10 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerMeshThreadgroup { return MTLSizeMake(0, 0, 0); }
-- (MTLRenderPipelineDescriptor *)newRenderPipelineDescriptorForSpecialization { return nil; }
+- (MTLRenderPipelineDescriptor *)newRenderPipelineDescriptorForSpecialization {
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
                                         (MTLIntersectionFunctionTableDescriptor *)descriptor
                                                                          stage:(MTLRenderStages)stage {
@@ -13103,6 +13161,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 }
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(uint32_t)timeout {
     (void)timeout;
+    NM_V2_NOTE_UNSUPPORTED("timeout ignored");
     [self encodeWaitForEvent:event value:value];
 }
 - (void)_completeWithWaitCode:(int32_t)wrc
@@ -14801,9 +14860,13 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:
     (MTLRenderPassDescriptor *)renderPassDescriptor {
     (void)renderPassDescriptor;
+    NM_V2_NOTE_UNSUPPORTED("");
     return nil;
 }
-- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
 @end
 
 // #510 P2 #14: Collect ONLY a texture's OWN explicit shadow roots at encode time!
@@ -17619,7 +17682,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)setLineWidth:(float)width { (void)width; }
 - (void)setPointSize:(float)size { (void)size; }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
-    (void)mode; (void)offset;
+    (void)offset;
+    if (mode != MTLVisibilityResultModeDisabled) NM_V2_NOTE_UNSUPPORTED("occlusion queries are not implemented");
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler
                   lodMinClamp:(float)lodMinClamp
@@ -23792,6 +23856,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     sp.lod_min_clamp = 0.0f;
     sp.lod_max_clamp = 1000.0f;
     if (descriptor) {
+        // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter.
+        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
+            NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by nearest");
+        }
         sp.min_filter = (descriptor.minFilter == MTLSamplerMinMagFilterLinear)
             ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
         sp.mag_filter = (descriptor.magFilter == MTLSamplerMinMagFilterLinear)
@@ -24044,6 +24112,25 @@ static void nm_v2_fill_base_limits(id device);
 }
 - (id)newIntersectionFunctionTableWithDescriptor:(id)descriptor {
     (void)descriptor;
+    return nil;
+}
+// `_MTLDevice` answers these with nil; say so once per process.
+- (id<MTLTexture>)newSharedTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
+    (void)descriptor;
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
+- (id<MTLTexture>)newSharedTextureWithHandle:(MTLSharedTextureHandle *)sharedHandle {
+    (void)sharedHandle;
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
+- (id)newMTL4CommandQueue {
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
+- (id)newCommandAllocator {
+    NM_V2_NOTE_UNSUPPORTED("");
     return nil;
 }
 @end
