@@ -5718,7 +5718,9 @@ static void nm_v2_register_spi_protocols(void);
     uint64_t _bufShadowDstSliceStride;
     uint32_t _cachedA740Descriptor[16];
     uint64_t _cachedA740DescGpuVa;
-    BOOL _cachedA740DescValid;
+    // 0 = empty, 1 = being published, 2 = ready. Readers acquire on 2; the one publisher releases
+    // after the descriptor words and VA are written, so no thread copies a half-written descriptor.
+    std::atomic<uint8_t> _cachedA740DescState;
     pid_t _responsiblePid;
 }
 @property(copy, nullable) NSString *label;
@@ -8471,7 +8473,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 }
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
     if (!outDwords || !_desc || _res.gpu_va == 0) return NO;
-    if (_cachedA740DescValid && _cachedA740DescGpuVa == _res.gpu_va) {
+    if (_cachedA740DescState.load(std::memory_order_acquire) == 2u && _cachedA740DescGpuVa == _res.gpu_va) {
         memcpy(outDwords, _cachedA740Descriptor, sizeof(_cachedA740Descriptor));
         return YES;
     }
@@ -8497,12 +8499,20 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     p.array_pitch_bytes = needsExplicitArrayPitch ? _layerSizeBytes : 0u;
     p.chroma_midpoint_x = 1;
     p.chroma_midpoint_y = 1;
-    if (nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, _cachedA740Descriptor) != NM_EMIT_OK) {
+    // Pack into a local buffer: encoders on different threads can pack the same texture at once, and
+    // must never write the shared cache while another thread copies it.
+    uint32_t localDesc[16];
+    if (nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, localDesc) != NM_EMIT_OK) {
         return NO;
     }
-    _cachedA740DescGpuVa = _res.gpu_va;
-    _cachedA740DescValid = YES;
-    memcpy(outDwords, _cachedA740Descriptor, sizeof(_cachedA740Descriptor));
+    uint8_t expected = 0u;
+    if (_cachedA740DescState.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel,
+                                                     std::memory_order_relaxed)) {
+        memcpy(_cachedA740Descriptor, localDesc, sizeof(localDesc));
+        _cachedA740DescGpuVa = _res.gpu_va;
+        _cachedA740DescState.store(2u, std::memory_order_release);
+    }
+    memcpy(outDwords, localDesc, sizeof(localDesc));
     return YES;
 }
 - (void)dealloc {
