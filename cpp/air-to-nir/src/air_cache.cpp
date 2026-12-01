@@ -321,6 +321,7 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection
     put_u32(b, r.shared_size_bytes);
     put_u32(b, r.pvtmem_size_bytes);
     put_u32(b, r.subgroup_size);
+    put_u32(b, r.max_waves);
     for (int i = 0; i < 3; ++i) put_u32(b, r.local_size[i]);
     put_u32(b, r.flags);
     put_bytes(b, r.binary_sha256, 32);
@@ -397,7 +398,8 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
               rd.get_i32(r.max_full_reg) && rd.get_i32(r.max_half_reg) &&
               rd.get_u32(r.full_reg_footprint) && rd.get_u32(r.half_reg_footprint) &&
               rd.get_u32(r.branchstack) && rd.get_u32(r.shared_size_bytes) &&
-              rd.get_u32(r.pvtmem_size_bytes) && rd.get_u32(r.subgroup_size);
+              rd.get_u32(r.pvtmem_size_bytes) && rd.get_u32(r.subgroup_size) &&
+              rd.get_u32(r.max_waves);
     for (int i = 0; i < 3 && ok; ++i) ok = rd.get_u32(r.local_size[i]);
     ok = ok && rd.get_u32(r.flags) && rd.get_bytes(r.binary_sha256, 32);
 

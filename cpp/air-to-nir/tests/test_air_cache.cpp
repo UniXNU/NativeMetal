@@ -37,7 +37,7 @@ bool compare_shaders_exact(const NmAirCompiledShader &a, const NmAirCompiledShad
         ra.max_half_reg != rb.max_half_reg || ra.full_reg_footprint != rb.full_reg_footprint ||
         ra.half_reg_footprint != rb.half_reg_footprint || ra.branchstack != rb.branchstack ||
         ra.shared_size_bytes != rb.shared_size_bytes || ra.pvtmem_size_bytes != rb.pvtmem_size_bytes ||
-        ra.subgroup_size != rb.subgroup_size || ra.flags != rb.flags ||
+        ra.subgroup_size != rb.subgroup_size || ra.max_waves != rb.max_waves || ra.flags != rb.flags ||
         std::memcmp(ra.local_size, rb.local_size, sizeof(ra.local_size)) != 0 ||
         std::memcmp(ra.binary_sha256, rb.binary_sha256, 32) != 0 ||
         ra.total_in != rb.total_in || ra.sysval_in != rb.sysval_in || ra.varying_in != rb.varying_in ||
@@ -375,6 +375,31 @@ int main(int argc, char **argv) {
                     cs.fn, sh_hit.ir3_byte_count, sh_hit.reflection.binding_count,
                     sh_hit.reflection.consts_ubo_idx, sh_hit.reflection.num_sampler_prefetch,
                     sh_hit.reflection.imm_word_count);
+        if (std::strcmp(cs.fn, "shared_atomic_loop_cs") == 0) {
+            NmAirCacheKey synth_key{};
+            for (int i = 0; i < 32; ++i) {
+                synth_key.bytes[i] = static_cast<uint8_t>(0xA0u + i);
+                std::snprintf(synth_key.hex + i * 2, 3, "%02x", synth_key.bytes[i]);
+            }
+            NmAirCompiledShader mod = sh_miss;
+            mod.reflection.max_waves = 12u;
+            mod.reflection.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
+            if (nm_air_cache_store(cache_dir.c_str(), &synth_key, &mod) != NM_AIR_CACHE_STORED) {
+                std::fprintf(stderr, "FAIL: synthetic max_waves/CS_HAS_BARRIER store failed\n");
+                return 1;
+            }
+            NmAirCompiledShader loaded{};
+            if (nm_air_cache_load(cache_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &synth_key, &loaded) != NM_AIR_CACHE_HIT ||
+                loaded.reflection.max_waves != 12u ||
+                (loaded.reflection.flags & NM_AIR_REFL_CS_HAS_BARRIER) == 0u) {
+                std::fprintf(stderr, "FAIL: max_waves/NM_AIR_REFL_CS_HAS_BARRIER did not survive cache round-trip (mw=%u flags=0x%x)\n",
+                             loaded.reflection.max_waves, loaded.reflection.flags);
+                nm_air_shader_free(&loaded);
+                return 1;
+            }
+            nm_air_shader_free(&loaded);
+            std::printf("[PASS] Atomic cache preserves max_waves=%u and NM_AIR_REFL_CS_HAS_BARRIER\n", 12u);
+        }
         nm_air_shader_free(&sh_miss);
         nm_air_shader_free(&sh_hit);
     }

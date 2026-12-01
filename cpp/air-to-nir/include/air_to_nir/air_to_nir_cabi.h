@@ -81,6 +81,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_FRAG_FACE         = 1u << 19, /* GRAS_CL_INTERP_CNTL / RB_PS_INPUT_CNTL.FACENESS */
     NM_AIR_REFL_CS_FORCE_LINEAR   = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
     NM_AIR_REFL_CS_ROUND_ROBIN    = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
+    NM_AIR_REFL_CS_HAS_BARRIER    = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
 };
 
 typedef enum NmAirBindingKind {
@@ -324,6 +325,7 @@ typedef struct NmAirReflection {
     uint32_t shared_size_bytes;
     uint32_t pvtmem_size_bytes;
     uint32_t subgroup_size;
+    uint32_t max_waves;          /* v->info.max_waves (per-SP concurrent wave limit, 0 if unknown) */
     uint32_t local_size[3];
     uint32_t flags;              /* NmAirReflectionFlags */
     uint8_t  binary_sha256[32];
