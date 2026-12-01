@@ -8850,6 +8850,77 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
 }
 } // namespace
 
+
+// GMEM resolve clears (RB_RESOLVE_CLEAR_COLOR) must sRGB-encode R8/RG8 sRGB attachments like
+// RGBA8/BGRA8 sRGB, and a NaN clear component must pack to 0 instead of a NaN-to-integer cast.
+void test_gmem_clear_color_srgb_r8_rg8_and_nan() {
+    auto f32_bits = [](float v) -> uint32_t {
+        uint32_t u = 0u;
+        std::memcpy(&u, &v, sizeof(u));
+        return u;
+    };
+    auto first_resolve_clear = [&](uint16_t fmt, uint32_t stride, const float clear[4], uint32_t *out_dw0) {
+        NmRenderPassBeginPayload rp{};
+        rp.color_count = 1u;
+        rp.render_width = 128u;
+        rp.render_height = 128u;
+        rp.sample_count = 1u;
+        rp.colors[0].va = 0x0000000180000000ULL;
+        rp.colors[0].size_bytes = stride * 128u;
+        rp.colors[0].width = 128u;
+        rp.colors[0].height = 128u;
+        rp.colors[0].stride_bytes = stride;
+        rp.colors[0].pixel_format = fmt;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        for (int i = 0; i < 4; ++i) rp.colors[0].clear_value[i] = f32_bits(clear[i]);
+        NmA740GmemTilePlan plan{};
+        assert(nm_a740_plan_gmem_tiles(&rp, &plan) == NM_EMIT_OK);
+        nm::pm4::IbLimits lim{};
+        lim.emit_ib1_preamble = false;
+        nm::pm4::IbWriter w(lim);
+        assert(w.ensure_budget(4096, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(nm::pm4::emit_gmem_pass_preamble(w, rp, plan) == NM_EMIT_OK);
+        assert(nm::pm4::emit_gmem_tile_begin(w, rp, plan, 0u, 0u) == NM_EMIT_OK);
+        assert(nm::pm4::emit_gmem_tile_end(w, rp, plan) == NM_EMIT_OK);
+        assert(nm::pm4::emit_gmem_pass_epilogue(w) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch b{};
+        assert(w.finish(b) == NM_EMIT_OK);
+        for (size_t i = 0; i < b.words.size();) {
+            const uint32_t hdr = b.words[i];
+            const uint32_t type = hdr >> 28u;
+            const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+            if (type == 4u && ((hdr >> 8u) & 0x3FFFFu) == REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0 && cnt >= 1u) {
+                *out_dw0 = b.words[i + 1u];
+                return true;
+            }
+            i += 1u + cnt;
+        }
+        return false;
+    };
+    // Linear 0.214041 encodes to sRGB ~127 (0x7F); unencoded it would pack to ~55.
+    const float srgb_mid[4] = {0.214041f, 0.214041f, 0.0f, 1.0f};
+    for (const uint16_t fmt : {NM_FMT_R8_UNORM_SRGB, NM_FMT_RG8_UNORM_SRGB}) {
+        const uint32_t stride = (fmt == NM_FMT_R8_UNORM_SRGB) ? 128u : 256u;
+        uint32_t dw0 = 0u;
+        assert(first_resolve_clear(fmt, stride, srgb_mid, &dw0));
+        const uint32_t r8 = dw0 & 0xFFu;
+        assert(r8 >= 126u && r8 <= 128u);
+        if (fmt == NM_FMT_RG8_UNORM_SRGB) {
+            const uint32_t g8 = (dw0 >> 8u) & 0xFFu;
+            assert(g8 >= 126u && g8 <= 128u);
+        }
+    }
+    // NaN components pack to 0 (UBSan flags the old NaN-to-uint32 conversion).
+    const float nan_clear[4] = {__builtin_nanf(""), 1.0f, __builtin_nanf(""), 1.0f};
+    uint32_t dw0 = 0u;
+    assert(first_resolve_clear(NM_FMT_RGBA8_UNORM, 512u, nan_clear, &dw0));
+    assert((dw0 & 0xFFu) == 0u);
+    assert(((dw0 >> 8u) & 0xFFu) == 0xFFu);
+    assert(((dw0 >> 16u) & 0xFFu) == 0u);
+}
+
 int main(int argc, char **argv) {
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
@@ -8891,6 +8962,7 @@ int main(int argc, char **argv) {
     test_vfd_dest_cntl_shader_compmask();
     test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order();
     test_nm02_gmem_ib2_outlining_and_guardrails();
+    test_gmem_clear_color_srgb_r8_rg8_and_nan();
     const char *rd_sds = (argc >= 12) ? argv[11] : nullptr;
     test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(rd_sds);
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
