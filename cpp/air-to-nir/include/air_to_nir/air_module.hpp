@@ -279,7 +279,9 @@ struct AirArgMeta {
     uint32_t tex_dim = 2;        // 1=1D, 2=2D, 3=3D, 4=Cube, 5=Buffer, 6=2DMS
     bool tex_array = false;
     bool tex_depth = false;
-    // Argument buffer struct_type_info fields (populated when kind == ArgumentBuffer)
+    // Argument buffer / buffer struct_type_info metadata (raw MD IDs preserved for full reflection)
+    uint32_t struct_type_info_md_id = 0;
+    uint32_t array_type_info_md_id = 0;
     std::vector<AirArgBufField> argbuf_fields;
 };
 

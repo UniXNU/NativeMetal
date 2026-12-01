@@ -6,8 +6,10 @@
 #include "air_to_nir_internal.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 
 namespace {
 
@@ -252,6 +254,714 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
 
 void nm_air_metallib_free_function_constants(NmAirFuncConstInfo *fcs) {
     std::free(fcs);
+}
+
+} // extern "C"
+
+namespace {
+
+// Apple Metal exact enum values for NmAirInspectedReflection.
+constexpr uint32_t kMtlArgBuffer               = 0u;
+constexpr uint32_t kMtlArgThreadgroupMemory    = 1u;
+constexpr uint32_t kMtlArgTexture              = 2u;
+constexpr uint32_t kMtlArgSampler              = 3u;
+constexpr uint32_t kMtlArgVisibleFunctionTable = 24u;
+
+constexpr uint32_t kMtlAccessReadOnly  = 0u;
+constexpr uint32_t kMtlAccessReadWrite = 1u;
+constexpr uint32_t kMtlAccessWriteOnly = 2u;
+
+constexpr uint32_t kMtlDataNone    = 0u;
+constexpr uint32_t kMtlDataStruct  = 1u;
+constexpr uint32_t kMtlDataArray   = 2u;
+constexpr uint32_t kMtlDataFloat   = 3u;
+constexpr uint32_t kMtlDataFloat2x2 = 7u;
+constexpr uint32_t kMtlDataHalf    = 16u;
+constexpr uint32_t kMtlDataHalf2x2 = 20u;
+constexpr uint32_t kMtlDataInt     = 29u;
+constexpr uint32_t kMtlDataUInt    = 33u;
+constexpr uint32_t kMtlDataShort   = 37u;
+constexpr uint32_t kMtlDataUShort  = 41u;
+constexpr uint32_t kMtlDataChar    = 45u;
+constexpr uint32_t kMtlDataUChar   = 49u;
+constexpr uint32_t kMtlDataBool    = 53u;
+constexpr uint32_t kMtlDataTexture = 58u;
+constexpr uint32_t kMtlDataSampler = 59u;
+constexpr uint32_t kMtlDataPointer = 60u;
+constexpr uint32_t kMtlDataLong    = 103u;
+constexpr uint32_t kMtlDataULong   = 107u;
+constexpr uint32_t kMtlDataVft     = 115u;
+
+constexpr uint32_t kReflNoneIdx = 0xFFFFFFFFu;
+
+uint32_t map_air_access_to_mtl(uint32_t air_access) {
+    if (air_access == 2u) return kMtlAccessWriteOnly;
+    if (air_access == 3u) return kMtlAccessReadWrite;
+    return kMtlAccessReadOnly;
+}
+
+uint32_t map_air_tex_to_mtl_type(uint32_t tex_dim, bool tex_array) {
+    switch (tex_dim) {
+        case 1u: return tex_array ? 1u : 0u; // 1DArray : 1D
+        case 2u: return tex_array ? 3u : 2u; // 2DArray : 2D
+        case 3u: return 7u;                  // 3D
+        case 4u: return tex_array ? 6u : 5u; // CubeArray : Cube
+        case 5u: return 9u;                  // TextureBuffer
+        case 6u: return tex_array ? 8u : 4u; // 2DMultisampleArray : 2DMultisample
+        default: return 2u;                  // 2D
+    }
+}
+
+uint32_t parse_mtl_tex_data_type(const std::string &tn) {
+    const size_t lt = tn.find('<');
+    if (lt == std::string::npos) return kMtlDataFloat;
+    const size_t gt = tn.find_first_of(",>", lt + 1u);
+    std::string inner = tn.substr(lt + 1u, (gt == std::string::npos) ? std::string::npos : (gt - lt - 1u));
+    while (!inner.empty() && (inner.front() == ' ' || inner.front() == '\t')) inner.erase(inner.begin());
+    while (!inner.empty() && (inner.back() == ' ' || inner.back() == '\t')) inner.pop_back();
+    if (inner == "half" || inner == "_Float16") return kMtlDataHalf;
+    if (inner == "int" || inner == "int32_t") return kMtlDataInt;
+    if (inner == "uint" || inner == "unsigned int" || inner == "uint32_t") return kMtlDataUInt;
+    if (inner == "short" || inner == "int16_t") return kMtlDataShort;
+    if (inner == "ushort" || inner == "unsigned short" || inner == "uint16_t") return kMtlDataUShort;
+    return kMtlDataFloat;
+}
+
+void parse_tex_info_from_name(const std::string &tn,
+                              uint32_t &out_tex_type,
+                              uint32_t &out_tex_data_type,
+                              uint32_t &out_is_depth,
+                              uint32_t &out_is_ms) {
+    const bool is_depth = (tn.find("depth") != std::string::npos);
+    const bool is_array = (tn.find("_array") != std::string::npos);
+    uint32_t dim = 2u;
+    if (tn.find("texture_buffer") != std::string::npos) dim = 5u;
+    else if (tn.find("2d_ms") != std::string::npos) dim = 6u;
+    else if (tn.find("cube") != std::string::npos) dim = 4u;
+    else if (tn.find("3d") != std::string::npos) dim = 3u;
+    else if (tn.find("1d") != std::string::npos) dim = 1u;
+    out_tex_type = map_air_tex_to_mtl_type(dim, is_array);
+    out_tex_data_type = is_depth ? kMtlDataFloat : parse_mtl_tex_data_type(tn);
+    out_is_depth = is_depth ? 1u : 0u;
+    out_is_ms = (dim == 6u) ? 1u : 0u;
+}
+
+uint32_t parse_mtl_data_type_name(const std::string &raw) {
+    std::string s = raw;
+    auto trim = [](std::string &str) {
+        while (!str.empty() && (str.front() == ' ' || str.front() == '\t')) str.erase(str.begin());
+        while (!str.empty() && (str.back() == ' ' || str.back() == '\t')) str.pop_back();
+    };
+    trim(s);
+    // Strip common Metal/C++ qualifiers and pointer/reference decorators.
+    static const char *const kPrefixes[] = {
+        "const ", "volatile ", "device ", "constant ", "threadgroup ", "thread ", "struct ", "class ", "metal::", "packed_",
+    };
+    bool stripped = true;
+    while (stripped) {
+        stripped = false;
+        for (const char *p : kPrefixes) {
+            const size_t pl = std::strlen(p);
+            if (s.size() > pl && s.compare(0, pl, p) == 0) {
+                s.erase(0, pl);
+                trim(s);
+                stripped = true;
+            }
+        }
+    }
+    while (!s.empty() && (s.back() == '*' || s.back() == '&' || s.back() == ' ')) {
+        s.pop_back();
+    }
+    trim(s);
+    if (s.empty()) return kMtlDataNone;
+    if (s.find("texture") != std::string::npos || s.find("depth") != std::string::npos) return kMtlDataTexture;
+    if (s == "sampler") return kMtlDataSampler;
+    if (s.find("visible_function_table") != std::string::npos) return kMtlDataVft;
+
+    auto match_mat = [](const std::string &n, const char *base, uint32_t base_id) -> uint32_t {
+        const size_t bl = std::strlen(base);
+        if (n.size() != bl + 3u || n.compare(0, bl, base) != 0 || n[bl + 1u] != 'x') return 0u;
+        const char cols = n[bl], rows = n[bl + 2u];
+        if (cols < '2' || cols > '4' || rows < '2' || rows > '4') return 0u;
+        return base_id + static_cast<uint32_t>((cols - '2') * 3 + (rows - '2'));
+    };
+    if (uint32_t m = match_mat(s, "float", kMtlDataFloat2x2)) return m;
+    if (uint32_t m = match_mat(s, "half", kMtlDataHalf2x2)) return m;
+
+    auto match_vec = [](const std::string &n, const char *base, uint32_t base_id) -> uint32_t {
+        const size_t bl = std::strlen(base);
+        if (n == base) return base_id;
+        if (n.size() == bl + 1u && n.compare(0, bl, base) == 0 && n[bl] >= '2' && n[bl] <= '4') {
+            return base_id + static_cast<uint32_t>(n[bl] - '1');
+        }
+        return 0u;
+    };
+    if (uint32_t v = match_vec(s, "float", kMtlDataFloat)) return v;
+    if (uint32_t v = match_vec(s, "half", kMtlDataHalf)) return v;
+    if (s == "_Float16") return kMtlDataHalf;
+    if (uint32_t v = match_vec(s, "int", kMtlDataInt)) return v;
+    if (s == "int32_t") return kMtlDataInt;
+    if (uint32_t v = match_vec(s, "uint", kMtlDataUInt)) return v;
+    if (s == "unsigned int" || s == "uint32_t") return kMtlDataUInt;
+    if (uint32_t v = match_vec(s, "short", kMtlDataShort)) return v;
+    if (s == "int16_t") return kMtlDataShort;
+    if (uint32_t v = match_vec(s, "ushort", kMtlDataUShort)) return v;
+    if (s == "unsigned short" || s == "uint16_t") return kMtlDataUShort;
+    if (uint32_t v = match_vec(s, "char", kMtlDataChar)) return v;
+    if (s == "signed char" || s == "int8_t") return kMtlDataChar;
+    if (uint32_t v = match_vec(s, "uchar", kMtlDataUChar)) return v;
+    if (s == "unsigned char" || s == "uint8_t") return kMtlDataUChar;
+    if (uint32_t v = match_vec(s, "bool", kMtlDataBool)) return v;
+    if (uint32_t v = match_vec(s, "long", kMtlDataLong)) return v;
+    if (s == "int64_t") return kMtlDataLong;
+    if (uint32_t v = match_vec(s, "ulong", kMtlDataULong)) return v;
+    if (s == "unsigned long" || s == "uint64_t") return kMtlDataULong;
+    return kMtlDataNone;
+}
+
+uint32_t infer_mtl_data_type_from_air_type(const nm::air::AirModule &mod, uint32_t tid) {
+    if (tid >= mod.types.size()) return kMtlDataNone;
+    const nm::air::AirType &t = mod.types[tid];
+    switch (t.kind) {
+        case nm::air::TypeKind::Float:  return kMtlDataFloat;
+        case nm::air::TypeKind::Half:   return kMtlDataHalf;
+        case nm::air::TypeKind::Integer:
+            if (t.bit_width == 1u) return kMtlDataBool;
+            if (t.bit_width <= 8u) return kMtlDataUChar;
+            if (t.bit_width <= 16u) return kMtlDataUShort;
+            if (t.bit_width <= 32u) return kMtlDataUInt;
+            return kMtlDataULong;
+        case nm::air::TypeKind::Vector: {
+            const uint32_t elem = infer_mtl_data_type_from_air_type(mod, t.elem_type);
+            if (t.count >= 2u && t.count <= 4u &&
+                (elem == kMtlDataFloat || elem == kMtlDataHalf || elem == kMtlDataInt ||
+                 elem == kMtlDataUInt || elem == kMtlDataShort || elem == kMtlDataUShort ||
+                 elem == kMtlDataChar || elem == kMtlDataUChar || elem == kMtlDataBool ||
+                 elem == kMtlDataLong || elem == kMtlDataULong)) {
+                return elem + static_cast<uint32_t>(t.count - 1u);
+            }
+            return elem;
+        }
+        case nm::air::TypeKind::Struct:  return kMtlDataStruct;
+        case nm::air::TypeKind::Array:   return kMtlDataArray;
+        case nm::air::TypeKind::Pointer: return kMtlDataPointer;
+        case nm::air::TypeKind::Opaque:
+            if (t.name.find("texture") != std::string::npos || t.name.find("depth") != std::string::npos) {
+                return kMtlDataTexture;
+            }
+            if (t.name.find("sampler") != std::string::npos) return kMtlDataSampler;
+            return kMtlDataNone;
+        default:
+            return kMtlDataNone;
+    }
+}
+
+struct ReflArenaBuilder {
+    const nm::air::AirModule &mod;
+    std::vector<NmAirReflTypeNode> types;
+    std::vector<NmAirReflStructMember> members;
+
+    const nm::air::AirMetadata *get_md(uint32_t id) const {
+        if (id == 0u || id >= mod.metadata.size()) return nullptr;
+        return &mod.metadata[id];
+    }
+    bool md_str(uint32_t id, std::string &out) const {
+        const auto *m = get_md(id);
+        if (!m || m->kind != nm::air::MdKind::String) return false;
+        out = m->str;
+        return true;
+    }
+    bool md_u64(uint32_t id, uint64_t &out) const {
+        const auto *m = get_md(id);
+        if (!m || m->kind != nm::air::MdKind::Value) return false;
+        const auto *c = mod.lookup_constant(nullptr, m->val_id);
+        if (!c) return false;
+        if (c->kind == nm::air::ValueKind::ConstInt) { out = c->int_val; return true; }
+        if (c->kind == nm::air::ValueKind::ConstNull) { out = 0u; return true; }
+        return false;
+    }
+
+    uint32_t push_node(const NmAirReflTypeNode &n) {
+        const uint32_t idx = static_cast<uint32_t>(types.size());
+        types.push_back(n);
+        return idx;
+    }
+
+    static NmAirReflTypeNode make_empty_node(uint32_t dt) {
+        NmAirReflTypeNode n{};
+        n.data_type = dt;
+        n.element_type_idx = kReflNoneIdx;
+        return n;
+    }
+
+    uint32_t build_from_air_type(uint32_t tid, int depth) {
+        if (depth > 16 || tid >= mod.types.size()) return kReflNoneIdx;
+        const nm::air::AirType &t = mod.types[tid];
+        if (t.kind == nm::air::TypeKind::Struct) {
+            std::vector<NmAirReflStructMember> local_m;
+            local_m.reserve(t.fields.size());
+            for (size_t fi = 0; fi < t.fields.size(); ++fi) {
+                const uint32_t ftid = t.fields[fi];
+                NmAirReflStructMember sm{};
+                std::snprintf(sm.name, sizeof(sm.name), "field_%zu", fi);
+                sm.offset = mod.struct_field_offset(tid, static_cast<uint32_t>(fi));
+                sm.data_type = infer_mtl_data_type_from_air_type(mod, ftid);
+                sm.type_idx = kReflNoneIdx;
+                sm.argument_index = kReflNoneIdx;
+                if (sm.data_type == kMtlDataStruct || sm.data_type == kMtlDataArray ||
+                    sm.data_type == kMtlDataPointer || sm.data_type == kMtlDataTexture) {
+                    sm.type_idx = build_from_air_type(ftid, depth + 1);
+                }
+                local_m.push_back(sm);
+            }
+            NmAirReflTypeNode sn = make_empty_node(kMtlDataStruct);
+            sn.member_start = static_cast<uint32_t>(members.size());
+            sn.member_count = static_cast<uint32_t>(local_m.size());
+            sn.data_size = mod.type_size_bytes(tid);
+            members.insert(members.end(), local_m.begin(), local_m.end());
+            return push_node(sn);
+        }
+        if (t.kind == nm::air::TypeKind::Array) {
+            const uint32_t elem_idx = build_from_air_type(t.elem_type, depth + 1);
+            NmAirReflTypeNode an = make_empty_node(kMtlDataArray);
+            an.element_type_idx = elem_idx;
+            an.array_length = static_cast<uint32_t>(t.count);
+            an.array_stride = mod.type_size_bytes(t.elem_type);
+            an.data_size = mod.type_size_bytes(tid);
+            return push_node(an);
+        }
+        if (t.kind == nm::air::TypeKind::Pointer) {
+            const uint32_t elem_idx = build_from_air_type(t.elem_type, depth + 1);
+            NmAirReflTypeNode pn = make_empty_node(kMtlDataPointer);
+            pn.element_type_idx = elem_idx;
+            pn.alignment = std::max<uint32_t>(1u, mod.type_align_bytes(t.elem_type));
+            pn.data_size = mod.type_size_bytes(t.elem_type);
+            pn.access = (t.addr_space == 2u) ? kMtlAccessReadOnly : kMtlAccessReadWrite;
+            return push_node(pn);
+        }
+        if (t.kind == nm::air::TypeKind::Opaque &&
+            (t.name.find("texture") != std::string::npos || t.name.find("depth") != std::string::npos)) {
+            NmAirReflTypeNode tn = make_empty_node(kMtlDataTexture);
+            uint32_t is_ms = 0u;
+            parse_tex_info_from_name(t.name, tn.texture_type, tn.texture_data_type, tn.is_depth_texture, is_ms);
+            tn.access = kMtlAccessReadOnly;
+            return push_node(tn);
+        }
+        const uint32_t dt = infer_mtl_data_type_from_air_type(mod, tid);
+        NmAirReflTypeNode sn = make_empty_node(dt);
+        sn.data_size = mod.type_size_bytes(tid);
+        return push_node(sn);
+    }
+
+    uint32_t build_from_array_md(uint32_t md_id, uint32_t hint_size, int depth) {
+        if (depth > 16) return kReflNoneIdx;
+        const auto *amd = get_md(md_id);
+        if (!amd || amd->kind != nm::air::MdKind::Node || amd->operands.empty()) return kReflNoneIdx;
+        const auto &ops = amd->operands;
+        uint64_t len = 0u, stride = 0u, arg_stride = 0u;
+        std::string elem_tn;
+        size_t j = 0u;
+        if (j < ops.size() && md_u64(ops[j], len)) ++j;
+        if (j < ops.size() && md_u64(ops[j], stride)) ++j;
+        if (j < ops.size() && md_str(ops[j], elem_tn)) {
+            ++j;
+        } else {
+            if (j < ops.size() && md_u64(ops[j], arg_stride)) ++j;
+            if (j < ops.size() && md_str(ops[j], elem_tn)) ++j;
+        }
+        uint32_t elem_idx = kReflNoneIdx;
+        while (j < ops.size()) {
+            std::string tag;
+            if (!md_str(ops[j], tag)) { ++j; continue; }
+            if (tag == "air.struct_type_info" && j + 1u < ops.size()) {
+                elem_idx = build_from_struct_md(ops[j + 1u], static_cast<uint32_t>(stride), depth + 1);
+                j += 2u;
+            } else if (tag == "air.array_type_info" && j + 1u < ops.size()) {
+                elem_idx = build_from_array_md(ops[j + 1u], static_cast<uint32_t>(stride), depth + 1);
+                j += 2u;
+            } else {
+                ++j;
+            }
+        }
+        if (elem_idx == kReflNoneIdx) {
+            const uint32_t edt = parse_mtl_data_type_name(elem_tn);
+            NmAirReflTypeNode en = make_empty_node(edt);
+            en.data_size = static_cast<uint32_t>(stride);
+            if (edt == kMtlDataTexture) {
+                uint32_t is_ms = 0u;
+                parse_tex_info_from_name(elem_tn, en.texture_type, en.texture_data_type, en.is_depth_texture, is_ms);
+            }
+            elem_idx = push_node(en);
+        }
+        NmAirReflTypeNode an = make_empty_node(kMtlDataArray);
+        an.element_type_idx = elem_idx;
+        an.array_length = static_cast<uint32_t>(len);
+        an.array_stride = static_cast<uint32_t>(stride);
+        an.arg_index_stride = static_cast<uint32_t>(arg_stride);
+        an.data_size = hint_size ? hint_size : static_cast<uint32_t>(len * stride);
+        return push_node(an);
+    }
+
+    uint32_t build_from_struct_md(uint32_t md_id, uint32_t hint_size, int depth) {
+        if (depth > 16) return kReflNoneIdx;
+        const auto *sti = get_md(md_id);
+        if (!sti || sti->kind != nm::air::MdKind::Node) return kReflNoneIdx;
+        const auto &ops = sti->operands;
+        std::vector<NmAirReflStructMember> local_m;
+        uint32_t max_end = 0u;
+        size_t j = 0u;
+        while (j < ops.size()) {
+            uint64_t bo = 0u, bs = 0u, fl = 0u;
+            std::string tn, fn;
+            if (j + 4u < ops.size() &&
+                md_u64(ops[j], bo) &&
+                md_u64(ops[j + 1u], bs) &&
+                md_u64(ops[j + 2u], fl) &&
+                md_str(ops[j + 3u], tn) &&
+                md_str(ops[j + 4u], fn)) {
+                j += 5u;
+                NmAirReflStructMember sm{};
+                std::snprintf(sm.name, sizeof(sm.name), "%s", fn.c_str());
+                sm.offset = static_cast<uint32_t>(bo);
+                sm.data_type = parse_mtl_data_type_name(tn);
+                sm.type_idx = kReflNoneIdx;
+                sm.argument_index = kReflNoneIdx;
+                max_end = std::max<uint32_t>(max_end, static_cast<uint32_t>(bo + bs));
+
+                uint32_t child_struct_md = 0u;
+                uint32_t child_array_md = 0u;
+                uint32_t indirect_md = 0u;
+                while (j < ops.size()) {
+                    std::string tag;
+                    if (!md_str(ops[j], tag)) break;
+                    if (tag == "air.indirect_argument" && j + 1u < ops.size()) {
+                        indirect_md = ops[j + 1u];
+                        j += 2u;
+                    } else if (tag == "air.struct_type_info" && j + 1u < ops.size()) {
+                        child_struct_md = ops[j + 1u];
+                        j += 2u;
+                    } else if (tag == "air.array_type_info" && j + 1u < ops.size()) {
+                        child_array_md = ops[j + 1u];
+                        j += 2u;
+                    } else {
+                        ++j;
+                    }
+                }
+
+                // Parse optional [[id(N)]] & resource access from air.indirect_argument
+                uint32_t ind_access = kMtlAccessReadOnly;
+                uint32_t ind_buf_align = 1u;
+                uint32_t ind_buf_size = static_cast<uint32_t>(bs);
+                bool ind_is_buf = false;
+                bool ind_is_tex = false;
+                bool ind_is_smp = false;
+                if (indirect_md != 0u) {
+                    const auto *imd = get_md(indirect_md);
+                    if (imd && imd->kind == nm::air::MdKind::Node) {
+                        for (size_t k = 0u; k < imd->operands.size(); ++k) {
+                            std::string ik;
+                            if (!md_str(imd->operands[k], ik)) continue;
+                            uint64_t iv = 0u;
+                            if (ik == "air.location_index" && k + 1u < imd->operands.size() && md_u64(imd->operands[k + 1u], iv)) {
+                                sm.argument_index = static_cast<uint32_t>(iv);
+                            } else if (ik == "air.buffer" || ik == "air.indirect_buffer") {
+                                ind_is_buf = true;
+                            } else if (ik == "air.texture") {
+                                ind_is_tex = true;
+                            } else if (ik == "air.sampler") {
+                                ind_is_smp = true;
+                            } else if (ik == "air.read") {
+                                ind_access = kMtlAccessReadOnly;
+                            } else if (ik == "air.write") {
+                                ind_access = kMtlAccessWriteOnly;
+                            } else if (ik == "air.read_write") {
+                                ind_access = kMtlAccessReadWrite;
+                            } else if (ik == "air.arg_type_align_size" && k + 1u < imd->operands.size() && md_u64(imd->operands[k + 1u], iv)) {
+                                ind_buf_align = std::max<uint32_t>(1u, static_cast<uint32_t>(iv));
+                            } else if (ik == "air.arg_type_size" && k + 1u < imd->operands.size() && md_u64(imd->operands[k + 1u], iv)) {
+                                ind_buf_size = static_cast<uint32_t>(iv);
+                            } else if (ik == "air.struct_type_info" && k + 1u < imd->operands.size() && child_struct_md == 0u) {
+                                child_struct_md = imd->operands[k + 1u];
+                            } else if (ik == "air.array_type_info" && k + 1u < imd->operands.size() && child_array_md == 0u) {
+                                child_array_md = imd->operands[k + 1u];
+                            }
+                        }
+                    }
+                }
+
+                if (ind_is_tex || sm.data_type == kMtlDataTexture) {
+                    sm.data_type = kMtlDataTexture;
+                    NmAirReflTypeNode tx = make_empty_node(kMtlDataTexture);
+                    uint32_t is_ms = 0u;
+                    parse_tex_info_from_name(tn, tx.texture_type, tx.texture_data_type, tx.is_depth_texture, is_ms);
+                    tx.access = ind_access;
+                    sm.type_idx = push_node(tx);
+                } else if (ind_is_smp || sm.data_type == kMtlDataSampler) {
+                    sm.data_type = kMtlDataSampler;
+                } else if (ind_is_buf) {
+                    sm.data_type = kMtlDataPointer;
+                    uint32_t elem_idx = kReflNoneIdx;
+                    if (child_struct_md != 0u) {
+                        elem_idx = build_from_struct_md(child_struct_md, ind_buf_size, depth + 1);
+                    } else if (child_array_md != 0u) {
+                        elem_idx = build_from_array_md(child_array_md, ind_buf_size, depth + 1);
+                    } else {
+                        NmAirReflTypeNode en = make_empty_node(parse_mtl_data_type_name(tn));
+                        en.data_size = ind_buf_size;
+                        elem_idx = push_node(en);
+                    }
+                    NmAirReflTypeNode pn = make_empty_node(kMtlDataPointer);
+                    pn.element_type_idx = elem_idx;
+                    pn.alignment = ind_buf_align;
+                    pn.data_size = ind_buf_size;
+                    pn.access = ind_access;
+                    sm.type_idx = push_node(pn);
+                } else if (child_struct_md != 0u) {
+                    sm.data_type = kMtlDataStruct;
+                    sm.type_idx = build_from_struct_md(child_struct_md, static_cast<uint32_t>(bs), depth + 1);
+                } else if (child_array_md != 0u) {
+                    sm.data_type = kMtlDataArray;
+                    sm.type_idx = build_from_array_md(child_array_md, static_cast<uint32_t>(bs), depth + 1);
+                }
+                local_m.push_back(sm);
+            } else {
+                ++j;
+            }
+        }
+        NmAirReflTypeNode sn = make_empty_node(kMtlDataStruct);
+        sn.member_start = static_cast<uint32_t>(members.size());
+        sn.member_count = static_cast<uint32_t>(local_m.size());
+        sn.data_size = hint_size ? hint_size : max_end;
+        members.insert(members.end(), local_m.begin(), local_m.end());
+        return push_node(sn);
+    }
+};
+
+} // namespace
+
+extern "C" {
+
+NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+                                               size_t metallib_size,
+                                               const char *function_name,
+                                               const NmAirFuncConstValue *func_constants,
+                                               uint32_t func_constant_count,
+                                               NmAirInspectedReflection *out_refl) {
+    if (!metallib_bytes || metallib_size == 0 || !out_refl ||
+        (func_constant_count > 0 && !func_constants)) {
+        return NM_AIR_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(out_refl, 0, sizeof(*out_refl));
+
+    const uint8_t *bc_ptr = nullptr;
+    size_t bc_size = 0;
+    nm::air::MtlbArchive arc;
+    std::string err;
+    std::string target_fn = function_name ? function_name : "";
+
+    if (nm::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
+        const nm::air::MtlbFunctionEntry *fe = nullptr;
+        if (!target_fn.empty()) {
+            fe = arc.find_function(target_fn);
+        } else if (arc.functions.size() == 1) {
+            fe = &arc.functions[0];
+            target_fn = fe->name;
+        }
+        if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+        if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
+            return NM_AIR_ERR_INVALID_BITCODE;
+        }
+        bc_ptr = fe->bitcode_ptr;
+        bc_size = fe->bitcode_size;
+    } else if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
+        return NM_AIR_ERR_INVALID_MTLB;
+    }
+
+    nm::air::AirModule mod;
+    if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err) ||
+        !nm::air::parse_air_metadata(mod, err)) {
+        return NM_AIR_ERR_INVALID_BITCODE;
+    }
+
+    const nm::air::AirEntryPointMeta *entry = nullptr;
+    if (!target_fn.empty()) {
+        for (const auto &ep : mod.entries) {
+            if (ep.func_name == target_fn) { entry = &ep; break; }
+        }
+    } else if (mod.entries.size() == 1) {
+        entry = &mod.entries[0];
+    }
+    if (!entry) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+
+    std::unordered_map<uint32_t, NmAirFuncConstValue> fc_map;
+    for (uint32_t i = 0; i < func_constant_count; ++i) {
+        fc_map[func_constants[i].index] = func_constants[i];
+    }
+    auto eval_fc_global = [&](uint32_t gvid, uint32_t &out_v) -> bool {
+        if (gvid == UINT32_MAX) return false;
+        if (auto fcit = mod.global_to_fc_index.find(gvid); fcit != mod.global_to_fc_index.end()) {
+            auto it = fc_map.find(fcit->second);
+            if (it == fc_map.end()) { out_v = 0u; return true; }
+            uint32_t raw = 0u;
+            const size_t n = std::min<size_t>(
+                sizeof(raw), (it->second.size > 0 && it->second.size <= sizeof(it->second.data))
+                                 ? static_cast<size_t>(it->second.size)
+                                 : sizeof(it->second.data));
+            if (n > 0) std::memcpy(&raw, it->second.data, n);
+            out_v = raw;
+            return true;
+        }
+        return false;
+    };
+
+    const nm::air::AirFunction *afn = mod.lookup_function(entry->func_val_id);
+    if (!afn) afn = mod.find_function_by_name(entry->func_name);
+
+    ReflArenaBuilder arena{mod, {}, {}};
+    std::vector<NmAirReflArgument> args_out;
+    args_out.reserve(entry->inputs.size());
+
+    for (const auto &raw_a : entry->inputs) {
+        if (raw_a.kind != nm::air::AirArgKind::Buffer &&
+            raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
+            raw_a.kind != nm::air::AirArgKind::Texture &&
+            raw_a.kind != nm::air::AirArgKind::Sampler &&
+            raw_a.kind != nm::air::AirArgKind::VisibleFunctionTable) {
+            continue;
+        }
+
+        NmAirReflArgument ra{};
+        std::snprintf(ra.name, sizeof(ra.name), "%s", raw_a.arg_name.c_str());
+        ra.buffer_type_idx = kReflNoneIdx;
+        ra.pointer_type_idx = kReflNoneIdx;
+        ra.index = raw_a.location_index;
+        uint32_t dyn_idx = 0u;
+        if (eval_fc_global(raw_a.location_index_global_val_id, dyn_idx)) ra.index = dyn_idx;
+
+        uint32_t arr_len = raw_a.array_length;
+        uint32_t dyn_al = 0u;
+        if (eval_fc_global(raw_a.array_length_global_val_id, dyn_al)) arr_len = dyn_al;
+        ra.array_length = (arr_len > 1u) ? arr_len : 0u;
+
+        bool active = !raw_a.unused;
+        uint32_t pred_v = 1u;
+        if (active && eval_fc_global(raw_a.fc_pred_global_val_id, pred_v) && pred_v == 0u) {
+            active = false;
+        }
+        ra.active = active ? 1u : 0u;
+
+        uint32_t pointee_tid = UINT32_MAX;
+        if (afn && raw_a.arg_index < afn->arg_type_ids.size()) {
+            const uint32_t atid = afn->arg_type_ids[raw_a.arg_index];
+            if (atid < mod.types.size() && mod.types[atid].kind == nm::air::TypeKind::Pointer) {
+                pointee_tid = mod.types[atid].elem_type;
+            }
+        }
+
+        if (raw_a.kind == nm::air::AirArgKind::Buffer && raw_a.address_space == 3u) {
+            ra.type = kMtlArgThreadgroupMemory;
+            ra.access = raw_a.access ? map_air_access_to_mtl(raw_a.access) : kMtlAccessReadWrite;
+            uint32_t align = raw_a.type_align;
+            uint32_t sz = raw_a.type_size;
+            if (pointee_tid < mod.types.size()) {
+                if (align == 0u) align = mod.type_align_bytes(pointee_tid);
+                if (sz == 0u) sz = mod.type_size_bytes(pointee_tid);
+            }
+            ra.threadgroup_alignment = std::max<uint32_t>(1u, align);
+            ra.threadgroup_data_size = sz;
+        } else if (raw_a.kind == nm::air::AirArgKind::Buffer ||
+                   raw_a.kind == nm::air::AirArgKind::ArgumentBuffer) {
+            ra.type = kMtlArgBuffer;
+            ra.access = (raw_a.address_space == 2u) ? kMtlAccessReadOnly : map_air_access_to_mtl(raw_a.access);
+            uint32_t align = raw_a.type_align;
+            uint32_t sz = raw_a.type_size ? raw_a.type_size : raw_a.buffer_size;
+            if (pointee_tid < mod.types.size()) {
+                if (align == 0u) align = mod.type_align_bytes(pointee_tid);
+                if (sz == 0u) sz = mod.type_size_bytes(pointee_tid);
+            }
+            ra.buffer_alignment = std::max<uint32_t>(1u, align);
+
+            uint32_t pt_idx = kReflNoneIdx;
+            if (raw_a.struct_type_info_md_id != 0u) {
+                pt_idx = arena.build_from_struct_md(raw_a.struct_type_info_md_id, sz, 0);
+            } else if (raw_a.array_type_info_md_id != 0u) {
+                pt_idx = arena.build_from_array_md(raw_a.array_type_info_md_id, sz, 0);
+            } else if (pointee_tid < mod.types.size() &&
+                       (mod.types[pointee_tid].kind == nm::air::TypeKind::Struct ||
+                        mod.types[pointee_tid].kind == nm::air::TypeKind::Array)) {
+                pt_idx = arena.build_from_air_type(pointee_tid, 0);
+            }
+
+            if (pt_idx != kReflNoneIdx) {
+                ra.buffer_type_idx = pt_idx;
+                ra.buffer_data_type = arena.types[pt_idx].data_type;
+                if (sz == 0u) sz = arena.types[pt_idx].data_size;
+            } else {
+                uint32_t dt = parse_mtl_data_type_name(raw_a.type_name);
+                if (dt == kMtlDataNone && pointee_tid < mod.types.size()) {
+                    dt = infer_mtl_data_type_from_air_type(mod, pointee_tid);
+                }
+                ra.buffer_data_type = dt;
+                NmAirReflTypeNode en = ReflArenaBuilder::make_empty_node(dt);
+                en.data_size = sz;
+                pt_idx = arena.push_node(en);
+            }
+            ra.buffer_data_size = sz;
+
+            NmAirReflTypeNode pn = ReflArenaBuilder::make_empty_node(kMtlDataPointer);
+            pn.element_type_idx = pt_idx;
+            pn.alignment = ra.buffer_alignment;
+            pn.data_size = ra.buffer_data_size;
+            pn.access = ra.access;
+            pn.is_argument_buffer = (raw_a.kind == nm::air::AirArgKind::ArgumentBuffer) ? 1u : 0u;
+            ra.pointer_type_idx = arena.push_node(pn);
+        } else if (raw_a.kind == nm::air::AirArgKind::Texture) {
+            ra.type = kMtlArgTexture;
+            ra.access = map_air_access_to_mtl(raw_a.access);
+            if (!raw_a.type_name.empty()) {
+                parse_tex_info_from_name(raw_a.type_name, ra.texture_type, ra.texture_data_type,
+                                         ra.is_depth_texture, ra.is_multisampled);
+            } else {
+                ra.texture_type = map_air_tex_to_mtl_type(raw_a.tex_dim, raw_a.tex_array);
+                ra.texture_data_type = kMtlDataFloat;
+                ra.is_depth_texture = raw_a.tex_depth ? 1u : 0u;
+                ra.is_multisampled = (raw_a.tex_dim == 6u) ? 1u : 0u;
+            }
+        } else if (raw_a.kind == nm::air::AirArgKind::Sampler) {
+            ra.type = kMtlArgSampler;
+            ra.access = kMtlAccessReadOnly;
+        } else if (raw_a.kind == nm::air::AirArgKind::VisibleFunctionTable) {
+            ra.type = kMtlArgVisibleFunctionTable;
+            ra.access = kMtlAccessReadOnly;
+        }
+
+        args_out.push_back(ra);
+    }
+
+    switch (entry->stage) {
+        case nm::air::AirStage::Vertex:   out_refl->stage = NM_AIR_STAGE_VERTEX; break;
+        case nm::air::AirStage::Fragment: out_refl->stage = NM_AIR_STAGE_FRAGMENT; break;
+        case nm::air::AirStage::Compute:  out_refl->stage = NM_AIR_STAGE_COMPUTE; break;
+        default:                          out_refl->stage = NM_AIR_STAGE_UNKNOWN; break;
+    }
+
+    bool oom = false;
+    out_refl->arguments = dup_vec(args_out, &out_refl->argument_count, oom);
+    out_refl->types = dup_vec(arena.types, &out_refl->type_count, oom);
+    out_refl->members = dup_vec(arena.members, &out_refl->member_count, oom);
+    if (oom) {
+        nm_air_free_inspected_reflection(out_refl);
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    return NM_AIR_OK;
+}
+
+void nm_air_free_inspected_reflection(NmAirInspectedReflection *refl) {
+    if (!refl) return;
+    std::free(refl->arguments);
+    std::free(refl->types);
+    std::free(refl->members);
+    std::memset(refl, 0, sizeof(*refl));
 }
 
 NmAirStatus nm_air_compile(NmAirCompiler *compiler,
