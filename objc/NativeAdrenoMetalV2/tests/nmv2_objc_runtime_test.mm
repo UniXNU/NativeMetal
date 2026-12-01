@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #ifdef NDEBUG
 #error "nmv2_objc_runtime_test relies on assert(); build without -DNDEBUG"
@@ -269,6 +270,161 @@ static void test_fragmentless_pipeline_with_color_attachment(id<MTLDevice> dev) 
     printf("PASS: fragment-less pipeline with colour attachment created, colour writes off\n");
 }
 
+// Client-storage linear textures WindowServer creates on macOS 27 (offset, size, bytesPerRow,
+// bytesPerImage as observed on hardware). bytesPerImage is the tight footprint
+// `(height - 1) * bytesPerRow + width * bpp`, smaller than `bytesPerRow * height`, and the last case
+// ends exactly at a page end. Each must work through newBufferWithBytesNoCopy: + newLinearTexture...,
+// through a tight newBufferWithLength:, and through newTiledTextureWithBytesNoCopy:.
+static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) {
+    struct GeomCase {
+        NSUInteger offset;
+        NSUInteger width;
+        NSUInteger height;
+        NSUInteger bpr;
+        NSUInteger bpi;
+        MTLPixelFormat fmt;
+        uint32_t bpp;
+    };
+    const GeomCase cases[] = {
+        {0x0000, 256, 1,   2048, 2048,   MTLPixelFormatRGBA16Float, 8},
+        {0x0000, 168, 206, 384,  79056,  MTLPixelFormatRG8Unorm,    2},
+        {0x0100, 468, 36,  1920, 69072,  MTLPixelFormatBGRA8Unorm,  4},
+        {0x0100, 1,   1,   64,   4,      MTLPixelFormatBGRA8Unorm,  4},
+        {0x0fc0, 1,   1,   128,  4,      MTLPixelFormatBGRA8Unorm,  4},
+    };
+
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    assert(queue != nil);
+    SEL linSel = sel_registerName("newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:");
+    SEL tiledNoCopySel = sel_registerName("newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:");
+    SEL packSel = sel_registerName("_packA740Descriptor:");
+
+    for (const auto &c : cases) {
+        const NSUInteger pageLen = (c.offset + c.bpi + 4095u) & ~((NSUInteger)4095u);
+        void *rawPages = nullptr;
+        assert(posix_memalign(&rawPages, 4096, pageLen) == 0 && rawPages != nullptr);
+        memset(rawPages, 0xA5, pageLen);
+        uint8_t *clientStart = (uint8_t *)rawPages + c.offset;
+        const NSUInteger rowBytes = c.width * c.bpp;
+        for (NSUInteger y = 0; y < c.height; ++y) {
+            for (NSUInteger x = 0; x < rowBytes; ++x) {
+                clientStart[y * c.bpr + x] = (uint8_t)((y * 31u + x * 17u + 0x3Cu) & 0xFFu);
+            }
+        }
+
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:c.fmt
+                                                                                        width:c.width
+                                                                                       height:c.height
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+
+        // Path A: Exact QuartzCore client-storage path (`newBufferWithBytesNoCopy:` + `newLinearTextureWithDescriptor:`)
+        __block BOOL deallocCalled = NO;
+        @autoreleasepool {
+            id<MTLBuffer> noCopyBuf = [dev newBufferWithBytesNoCopy:rawPages
+                                                             length:pageLen
+                                                            options:MTLResourceStorageModeShared
+                                                        deallocator:^(void *ptr, NSUInteger len) {
+                                                            assert(ptr == rawPages && len == pageLen);
+                                                            deallocCalled = YES;
+                                                        }];
+            assert(noCopyBuf != nil);
+            desc.storageMode = noCopyBuf.storageMode;
+            desc.cpuCacheMode = noCopyBuf.cpuCacheMode;
+
+            id<MTLTexture> texA = (id<MTLTexture>)CFBridgingRelease(
+                ((CFTypeRef (*)(id, SEL, MTLTextureDescriptor *, NSUInteger, NSUInteger, NSUInteger))objc_msgSend)(
+                    noCopyBuf, linSel, desc, c.offset, c.bpr, c.bpi));
+            assert(texA != nil);
+            assert(texA.buffer == noCopyBuf);
+            assert(texA.bufferOffset == c.offset);
+            assert(texA.bufferBytesPerRow == c.bpr);
+
+            uint32_t packed[16] = {};
+            const BOOL packOk = ((BOOL (*)(id, SEL, uint32_t *))objc_msgSend)(texA, packSel, packed);
+            assert(packOk);
+
+            // Verify CPU `getBytes:` reads exact client-storage bytes from imported host pages!
+            std::vector<uint8_t> readback(rowBytes * c.height, 0);
+            [texA getBytes:readback.data()
+               bytesPerRow:rowBytes
+                fromRegion:MTLRegionMake2D(0, 0, c.width, c.height)
+               mipmapLevel:0];
+            for (NSUInteger y = 0; y < c.height; ++y) {
+                assert(memcmp(&readback[y * rowBytes], clientStart + y * c.bpr, rowBytes) == 0);
+            }
+
+            // Verify GPU/deferred `MTLBlitCommandEncoder` `copyFromTexture:toBuffer:` + commit/wait!
+            id<MTLBuffer> dstBuf = [dev newBufferWithLength:(c.height * ((rowBytes + 63u) & ~((NSUInteger)63u)))
+                                                    options:MTLResourceStorageModeShared];
+            assert(dstBuf != nil);
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromTexture:texA
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(c.width, c.height, 1)
+                         toBuffer:dstBuf
+                destinationOffset:0
+           destinationBytesPerRow:((rowBytes + 63u) & ~((NSUInteger)63u))
+          destinationBytesPerImage:0];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        }
+        assert(deallocCalled);
+
+        // Path B: Tight `MTLBuffer` of exact `offset + bpi` length (`< offset + bpr * height`!)
+        @autoreleasepool {
+            id<MTLBuffer> tightBuf = [dev newBufferWithLength:(c.offset + c.bpi)
+                                                      options:MTLResourceStorageModeShared];
+            assert(tightBuf != nil);
+            memcpy((uint8_t *)tightBuf.contents + c.offset, clientStart, c.bpi);
+            id<MTLTexture> texB = (id<MTLTexture>)CFBridgingRelease(
+                ((CFTypeRef (*)(id, SEL, MTLTextureDescriptor *, NSUInteger, NSUInteger, NSUInteger))objc_msgSend)(
+                    tightBuf, linSel, desc, c.offset, c.bpr, c.bpi));
+            assert(texB != nil);
+            uint32_t packed[16] = {};
+            assert(((BOOL (*)(id, SEL, uint32_t *))objc_msgSend)(texB, packSel, packed));
+
+            // Verify `replaceRegion:` + `getBytes:` on tight buffer never writes/reads past `offset + bpi`!
+            std::vector<uint8_t> upload(rowBytes * c.height, 0x5Au);
+            [texB replaceRegion:MTLRegionMake2D(0, 0, c.width, c.height)
+                    mipmapLevel:0
+                      withBytes:upload.data()
+                    bytesPerRow:rowBytes];
+            std::vector<uint8_t> readback(rowBytes * c.height, 0);
+            [texB getBytes:readback.data()
+               bytesPerRow:rowBytes
+                fromRegion:MTLRegionMake2D(0, 0, c.width, c.height)
+               mipmapLevel:0];
+            assert(readback == upload);
+        }
+
+        // Path C: Direct `[device newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:]`
+        @autoreleasepool {
+            MTLTextureDescriptor *managedDesc = [desc copy];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            managedDesc.storageMode = MTLStorageModeManaged;
+#pragma clang diagnostic pop
+            id<MTLTexture> texC = (id<MTLTexture>)CFBridgingRelease(
+                ((CFTypeRef (*)(id, SEL, void *, NSUInteger, MTLTextureDescriptor *, NSUInteger, NSUInteger))objc_msgSend)(
+                    dev, tiledNoCopySel, rawPages, pageLen, managedDesc, c.offset, c.bpr));
+            assert(texC != nil);
+            assert(texC.storageMode == MTLStorageModeShared);
+            uint32_t packed[16] = {};
+            assert(((BOOL (*)(id, SEL, uint32_t *))objc_msgSend)(texC, packSel, packed));
+        }
+
+        free(rawPages);
+    }
+    printf("PASS: all 5 client-storage / tight-last-row linear texture geometries green\n");
+}
+
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -283,6 +439,7 @@ int main() {
         NMV2_RUN_TEST(test_tiled_subrect_texture_copy, dev);
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
+        NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;
