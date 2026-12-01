@@ -3684,6 +3684,105 @@ std::vector<std::pair<uint32_t, uint32_t>> extract_reg_writes(const uint32_t *wo
 //  - #240.3: SP_PS_CONST_CONFIG.CONSTLEN >= 4 & SP_VS_CONST_CONFIG.CONSTLEN >= 8 (A740 quirk)
 //  - #240.4: SNORM8 uses R2D_UNORM8 (never R2D_SNORM8), raw A2D copies use UNORM8, RGB10A2 half_precision=0
 //  - #240.5: A6XX_TEX_MEMOBJ_3_TILE_ALL set on all tiled/UBWC depth/stencil (D16, D32F, D32FS8)
+// MTLPixelFormatGBGR422 / BGRG422 textures sample through the 4:2:2 texture formats, but blit copies move their
+// bytes unchanged: 2 bytes per pixel, always linear (Turnip never tiles 4:2:2 images, tu_image.cc tiling_possible).
+// Buffer <-> texture copies (A2D and the unaligned CP_MEM_TO_MEM path) and texture -> texture copies of these
+// formats used to return NM_EMIT_ERR_UNSUPPORTED_FEATURE, which dropped the whole command buffer.
+void test_ycbcr422_blit_copies_are_raw_16bit() {
+    const uint64_t as_gen = 1;
+    const uint64_t buf_va = NM_ADRENO740_VA_START + 0x100000ULL;
+    const uint64_t tex_va = NM_ADRENO740_VA_START + 0x200000ULL;
+    const uint64_t tex2_va = NM_ADRENO740_VA_START + 0x300000ULL;
+    for (const uint16_t fmt : {static_cast<uint16_t>(NM_FMT_GBGR422), static_cast<uint16_t>(NM_FMT_BGRG422)}) {
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_BUFFER, buf_va, 0x10000, as_gen),
+            make_res(2, NM_RES_TEXTURE_2D, tex_va, 0x10000, as_gen, fmt, 64, 64, 128),
+            make_res(3, NM_RES_TEXTURE_2D, tex2_va, 0x10000, as_gen, fmt, 64, 64, 128),
+        };
+        std::vector<uint8_t> payload;
+        auto push_payload = [&](const void *data, size_t sz) -> uint32_t {
+            while ((payload.size() & 3u) != 0u) payload.push_back(0);
+            const uint32_t off = static_cast<uint32_t>(payload.size());
+            payload.resize(off + sz);
+            std::memcpy(payload.data() + off, data, sz);
+            return off;
+        };
+        auto emit = [&](const std::vector<NmCommandRecord> &cmds, std::vector<uint32_t> *words) {
+            auto batch = build_batch(as_gen, cmds, ress, {}, {}, payload);
+            NmPm4SegmentedResult res{};
+            const NmEmitStatus st = nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res);
+            if (st == NM_EMIT_OK && words) words->assign(res.words, res.words + res.word_count);
+            if (st == NM_EMIT_OK) nm_pm4_a740_result_free(&res);
+            return st;
+        };
+
+        // 64B-aligned buffer -> texture (A2D) and texture -> buffer.
+        NmBufferTextureCopyPayload a2d{};
+        a2d.buf_va = buf_va;
+        a2d.tex_va = tex_va;
+        a2d.tex_size_bytes = 0x10000;
+        a2d.buf_bytes_per_row = 128;
+        a2d.tex_bytes_per_row = 128;
+        a2d.tex_width = 64;
+        a2d.tex_height = 64;
+        a2d.origin_y = 16;
+        a2d.copy_width = 64;
+        a2d.copy_height = 16;
+        a2d.pixel_format = fmt;
+        a2d.tex_layout = NM_LAYOUT_LINEAR;
+        const uint32_t a2d_off = push_payload(&a2d, sizeof(a2d));
+        for (const uint16_t op : {static_cast<uint16_t>(NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE),
+                                  static_cast<uint16_t>(NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER)}) {
+            NmCommandRecord c{};
+            c.opcode = op;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.payload_offset = a2d_off;
+            c.payload_bytes = sizeof(a2d);
+            std::vector<uint32_t> words;
+            assert(emit({c}, &words) == NM_EMIT_OK);
+            uint32_t dst_info = 0;
+            assert(last_reg_value(words, REG_A6XX_RB_A2D_DEST_BUFFER_INFO, &dst_info));
+            assert(((dst_info & A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__MASK) >>
+                    A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__SHIFT) == FMT6_8_8_UNORM);
+        }
+
+        // 4B-aligned buffer -> texture (CP_MEM_TO_MEM rows): 10 pixels = 20 bytes per row at x = 2.
+        NmBufferTextureCopyPayload m2m = a2d;
+        m2m.buf_va = buf_va + 4ULL;
+        m2m.buf_bytes_per_row = 20;
+        m2m.origin_x = 2;
+        m2m.origin_y = 1;
+        m2m.copy_width = 10;
+        m2m.copy_height = 3;
+        const uint32_t m2m_off = push_payload(&m2m, sizeof(m2m));
+        NmCommandRecord cm{};
+        cm.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+        cm.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        cm.payload_offset = m2m_off;
+        cm.payload_bytes = sizeof(m2m);
+        assert(emit({cm}, nullptr) == NM_EMIT_OK);
+
+        // Texture -> texture copy of the same format.
+        NmCommandRecord ct{};
+        ct.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+        ct.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ct.inline_args[0] = tex_va;
+        ct.inline_args[1] = tex2_va;
+        ct.inline_args[2] = 64ULL | (64ULL << 32u);
+        ct.inline_args[3] = 128ULL | (128ULL << 32u);
+        ct.inline_args[4] = static_cast<uint64_t>(fmt) | (static_cast<uint64_t>(fmt) << 16u) |
+                            (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 32u) |
+                            (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 48u);
+        std::vector<uint32_t> words;
+        assert(emit({ct}, &words) == NM_EMIT_OK);
+        uint32_t dst_info = 0;
+        assert(last_reg_value(words, REG_A6XX_RB_A2D_DEST_BUFFER_INFO, &dst_info));
+        assert(((dst_info & A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__MASK) >>
+                A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__SHIFT) == FMT6_8_8_UNORM);
+    }
+    printf("PASS: GBGR422/BGRG422 buffer<->texture and texture copies emit as raw 16-bit A2D/M2M copies\n");
+}
+
 void test_240_silicon_audit_regressions() {
     const uint64_t as_gen = 99;
 
@@ -10737,6 +10836,7 @@ int main(int argc, char **argv) {
     test_phase3_layer6_and_layer7_indirect_swizzle_mipgen_events_mrt4(rd_layer67);
     test_phase3_layer8a_desktop_formats_and_237_regressions(rd_layer8a);
     test_240_silicon_audit_regressions();
+    test_ycbcr422_blit_copies_are_raw_16bit();
     test_phase5a_gmem_pass_fusion_and_negatives(rd_fusion);
     test_p0_1_full_linkage_and_fs_sysvals(rd_p01);
     test_stage_b_run3_blend_and_vertex_formats();
