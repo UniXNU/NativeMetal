@@ -728,14 +728,22 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf;
 @end
 
+// Host ObjC++ tests (`tools/run_objc_tests.py`, `-DNM_V2_HOST_TEST=1`) link the FFI built with
+// `--features host-mock`, whose `MockXnuTransport` ignores the accelerator port; only they may pass 0.
+#ifdef NM_V2_HOST_TEST
+static constexpr BOOL kNMV2AllowNullAcceleratorPort = YES;
+#else
+static constexpr BOOL kNMV2AllowNullAcceleratorPort = NO;
+#endif
+
 @implementation NMV2BackendBox
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     self = [super init];
-    if (!self || !port) return nil;
-    IOObjectRetain(port);
+    if (!self || (!port && !kNMV2AllowNullAcceleratorPort)) return nil;
+    if (port) IOObjectRetain(port);
     _acceleratorPort = port;
     if (nm_v2_device_create((uint32_t)port, &_dev) != NM_V2_OK || !_dev) {
-        IOObjectRelease(_acceleratorPort);
+        if (_acceleratorPort) IOObjectRelease(_acceleratorPort);
         _acceleratorPort = 0;
         return nil;
     }
@@ -1766,13 +1774,13 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     self = [super init];
     if (!self) return nil;
-    if (!port) return nil;
+    if (!port && !kNMV2AllowNullAcceleratorPort) return nil;
     _backendBox = [[NMV2BackendBox alloc] initWithAcceleratorPort:port];
     if (!_backendBox) return nil;
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
     nm_v2_device_get_info(_dev, &_devInfo);
-    if (IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
+    if (!port || IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
         _registryID = _devInfo.chip_id ? (uint64_t)_devInfo.chip_id : (uint64_t)NM_ADRENO740_CHIP_ID;
     }
     dispatch_queue_attr_t compAttr = dispatch_queue_attr_make_with_autorelease_frequency(
@@ -23800,6 +23808,22 @@ static Class nm_v2_metal_device_class(void) {
     return deviceCls;
 }
 
+// Wrap a fully initialized NMV2DeviceState in a fresh `NMV2MetalDevice` instance.
+static id nm_v2_make_metal_device(NMV2DeviceState *state) {
+    Class cls = nm_v2_metal_device_class();
+    if (!cls || !state) {
+        return nil;
+    }
+    id deviceObj = [[cls alloc] init];
+    if (!deviceObj) {
+        return nil;
+    }
+    objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    nm_v2_fill_base_limits(deviceObj);
+    return deviceObj;
+}
+
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -23822,20 +23846,28 @@ static Class nm_v2_metal_device_class(void) {
     if (!state) {
         return nil;
     }
-    Class cls = nm_v2_metal_device_class();
-    if (!cls) {
-        return nil;
-    }
-    id deviceObj = [[cls alloc] init];
-    if (!deviceObj) {
-        return nil;
-    }
-    objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    nm_v2_fill_base_limits(deviceObj);
-    return (NativeAdrenoMetalDevice *)deviceObj;
+    return (NativeAdrenoMetalDevice *)nm_v2_make_metal_device(state);
 }
 
 @end
+
+#ifdef NM_V2_HOST_TEST
+// Entry point for `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm`: builds the same
+// `NMV2MetalDevice` the plugin publishes, on top of the `host-mock` FFI (no IOKit service, no
+// publish marker), so the ObjC++ runtime can be exercised on a host Mac.
+extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
+    NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:0];
+    if (!state) return nil;
+    id deviceObj = nm_v2_make_metal_device(state);
+    if (!deviceObj) return nil;
+    // Metal.framework initializes `_MTLDeviceFeatureQueries` on devices it vends; do the same so
+    // capability getters answer as they do for clients.
+    SEL initFQ = sel_registerName("initFeatureQueries");
+    if ([deviceObj respondsToSelector:initFQ]) {
+        ((void (*)(id, SEL))objc_msgSend)(deviceObj, initFQ);
+    }
+    return (id<MTLDevice>)deviceObj;
+}
+#endif
 
 #pragma clang diagnostic pop
