@@ -9,7 +9,8 @@
 // state and command-buffer status, not rendered pixels.
 //
 // Add a test: write `static void test_<name>(id<MTLDevice> dev)`, abort (assert / std::abort) on failure,
-// print one `PASS:` line on success, and call it from main().
+// print one `PASS:` line on success, and add it to main() with NMV2_RUN_TEST.
+// `NMV2_OBJC_TEST_FILTER=<substring>` runs only the tests whose function name contains <substring>.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -30,6 +31,15 @@
 #endif
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+
+static bool nmv2_test_selected(const char *name) {
+    const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
+    return filter == nullptr || filter[0] == '\0' || strstr(name, filter) != nullptr;
+}
+#define NMV2_RUN_TEST(fn, ...)                        \
+    do {                                              \
+        if (nmv2_test_selected(#fn)) fn(__VA_ARGS__); \
+    } while (0)
 
 // Build an NMV2Function carrying a one-instruction IR3 program (OPC_END), bypassing the AIR compiler
 // (host builds use NM_V2_NO_AIR_COMPILER), so pipeline-state creation can be exercised.
@@ -260,17 +270,19 @@ static void test_fragmentless_pipeline_with_color_attachment(id<MTLDevice> dev) 
 }
 
 int main() {
+    // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
-        test_device_buffer_and_empty_command_buffer(dev);
-        test_base_limits_table(dev);
-        test_framebuffer_read_capability_reported(dev);
-        test_dynamic_attribute_stride_advertised(dev);
-        test_bytes_no_copy_unaligned_and_odd_length(dev);
-        test_tiled_subrect_texture_copy(dev);
-        test_failed_command_buffer_signals_events(dev);
-        test_fragmentless_pipeline_with_color_attachment(dev);
+        NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
+        NMV2_RUN_TEST(test_base_limits_table, dev);
+        NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
+        NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
+        NMV2_RUN_TEST(test_bytes_no_copy_unaligned_and_odd_length, dev);
+        NMV2_RUN_TEST(test_tiled_subrect_texture_copy, dev);
+        NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
+        NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;
