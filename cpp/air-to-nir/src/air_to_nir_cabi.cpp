@@ -8,7 +8,11 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <unistd.h>
 #include <unordered_set>
 
 namespace {
@@ -52,6 +56,124 @@ uint32_t last_bit_u32(uint32_t mask) {
         ++b;
     }
     return b;
+}
+
+constexpr uint32_t kHarvestSemanticFlagsMask =
+    NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4;
+
+std::mutex g_fc_harvest_mu;
+std::unordered_set<std::string> g_fc_harvest_seen;
+
+std::string json_escape_ident(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 4u);
+    for (unsigned char ch : s) {
+        if (ch == '\\') out += "\\\\";
+        else if (ch == '"') out += "\\\"";
+        else if (ch < 0x20u || ch >= 0x80u) {
+            char b[8];
+            std::snprintf(b, sizeof(b), "\\u%04x", ch);
+            out += b;
+        } else {
+            out.push_back(static_cast<char>(ch));
+        }
+    }
+    return out;
+}
+
+// Opt-in specialization logger, active only when NM_AIR_HARVEST_FC_LOG names a file. Appends one JSONL
+// record per distinct successful specialized compile in the format nm_air_precompile --fc-manifest
+// reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
+// other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
+// reproduce them).
+void maybe_log_fc_harvest(const NmAirCompileRequest *req,
+                          const nm::air::MtlbArchive &arc,
+                          const std::string &fn_name) {
+    const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
+    if (!log_path || log_path[0] == '\0') return;
+    if (!req || !req->metallib_bytes || req->metallib_size == 0 || fn_name.empty()) return;
+    if (arc.slice_size == 0 || arc.slice_offset > req->metallib_size ||
+        arc.slice_size > req->metallib_size - arc.slice_offset) {
+        return;
+    }
+    if (req->linked_function_count > 0 || req->visible_function_table_count > 0 ||
+        req->stitched_function_count > 0) {
+        return;
+    }
+    const bool has_special =
+        (req->func_constant_count > 0 && req->func_constants != nullptr) ||
+        req->local_size_override[0] != 0u || req->local_size_override[1] != 0u ||
+        req->local_size_override[2] != 0u ||
+        (req->flags & (NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4)) != 0u;
+    if (!has_special) return;
+
+    uint8_t digest[32]{};
+    nm::air::sha256_bytes(req->metallib_bytes + arc.slice_offset, arc.slice_size, digest);
+    static constexpr char kHex[] = "0123456789abcdef";
+    char sha_hex[65];
+    for (int i = 0; i < 32; ++i) {
+        sha_hex[i * 2] = kHex[(digest[i] >> 4) & 0xFu];
+        sha_hex[i * 2 + 1] = kHex[digest[i] & 0xFu];
+    }
+    sha_hex[64] = '\0';
+
+    std::map<uint32_t, NmAirFuncConstValue> canon_fcs;
+    for (uint32_t i = 0; i < req->func_constant_count; ++i) {
+        canon_fcs[req->func_constants[i].index] = req->func_constants[i];
+    }
+
+    const uint32_t sem_flags = req->flags & kHarvestSemanticFlagsMask;
+    std::string line;
+    line.reserve(256u + canon_fcs.size() * 48u);
+    line += "{\"metallib_sha256\":\"";
+    line += sha_hex;
+    line += "\",\"fn\":\"";
+    line += json_escape_ident(fn_name);
+    line += "\",\"flags\":";
+    line += std::to_string(sem_flags);
+    line += ",\"local_size\":[";
+    line += std::to_string(req->local_size_override[0]);
+    line.push_back(',');
+    line += std::to_string(req->local_size_override[1]);
+    line.push_back(',');
+    line += std::to_string(req->local_size_override[2]);
+    line += "],\"fcs\":[";
+    bool first = true;
+    for (const auto &[idx, fc] : canon_fcs) {
+        if (!first) line.push_back(',');
+        first = false;
+        const uint32_t valid = (fc.size > 0u && fc.size <= 16u) ? fc.size : 16u;
+        line.push_back('[');
+        line += std::to_string(idx);
+        line.push_back(',');
+        line += std::to_string(fc.type);
+        line += ",\"";
+        for (uint32_t b = 0; b < valid; ++b) {
+            line.push_back(kHex[(fc.data[b] >> 4) & 0xFu]);
+            line.push_back(kHex[fc.data[b] & 0xFu]);
+        }
+        line += "\"]";
+    }
+    line += "]}\n";
+
+    std::lock_guard<std::mutex> lk(g_fc_harvest_mu);
+    const std::string dedup_key = std::string(log_path) + '\0' + line;
+    if (g_fc_harvest_seen.size() < 4096u) {
+        if (!g_fc_harvest_seen.insert(dedup_key).second) return;
+    } else if (g_fc_harvest_seen.count(dedup_key)) {
+        return;
+    }
+
+    const int fd = ::open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    size_t off = 0u;
+    while (off < line.size()) {
+        const ssize_t n = ::write(fd, line.data() + off, line.size() - off);
+        if (n <= 0) break;
+        off += static_cast<size_t>(n);
+    }
+    ::close(fd);
 }
 
 } // namespace
@@ -872,6 +994,10 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         nm_air_shader_free(out_shader);
         out_shader->error_detail_utf8 = dup_string("out of memory duplicating shader reflection tables");
         return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+
+    if (entry) {
+        maybe_log_fc_harvest(req, arc, entry->func_name);
     }
 
     return NM_AIR_OK;
