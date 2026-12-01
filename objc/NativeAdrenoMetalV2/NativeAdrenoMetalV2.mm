@@ -8960,6 +8960,20 @@ static inline uint64_t nm_v2_buffer_root_token(NMV2Buffer *buf) {
     return buf->_res.token_id;
 }
 
+// YES when `resource` is mapped GPU read-only (immutable host pages or a strict-RO IOSurface
+// import). A Write *declaration* on such a resource (useResource:, or a binding to a pipeline that
+// has no access reflection) is conservative bookkeeping, not a proven write: it is tracked as a read
+// instead of failing the whole command buffer. Definite writes (attachments, blit/fill/copy
+// destinations, mipmap generation, reflected shader writes) still fail closed.
+static inline BOOL nm_v2_resource_is_gpu_ro(id<MTLResource> resource) {
+    if ([resource isKindOfClass:[NMV2Buffer class]]) return ((NMV2Buffer *)resource)->_isGpuRo;
+    if ([resource isKindOfClass:[NMV2Texture class]]) {
+        NMV2Texture *t = (NMV2Texture *)resource;
+        return t->_gpuReadOnly || t->_isImmutableGpuRo;
+    }
+    return NO;
+}
+
 static inline uint64_t nm_v2_texture_root_token(NMV2Texture *tex) {
     NMV2Texture *cur = tex;
     for (uint32_t depth = 0; cur && depth < 16u; ++depth) {
@@ -16659,34 +16673,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
-    const BOOL isWriteBool = (usage & MTLResourceUsageWrite) != 0;
+    const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
     const uint32_t isWrite = isWriteBool ? 1u : 0u;
     std::vector<NMV2CmdPhysAccess> resAcc;
     if ([resource isKindOfClass:[NMV2Buffer class]]) {
         NMV2Buffer *b = (NMV2Buffer *)resource;
         if (b->_res.token_id == 0) return;
-        if (b->_isGpuRo && isWriteBool) {
-            NMV2_LOCK(_cmdBuf) {
-                if (!_cmdBuf->_error) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                                    @"compute useResource: cannot declare write usage on GPU read-only buffer");
-                }
-            }
-            return;
-        }
         nm_v2_append_buffer_subrange_access(resAcc, b, 0ULL, (uint64_t)b->_length, isWriteBool);
     } else if ([resource isKindOfClass:[NMV2Texture class]]) {
         NMV2Texture *t = (NMV2Texture *)resource;
         if (t->_res.token_id == 0) return;
-        if ((t->_gpuReadOnly || t->_isImmutableGpuRo) && isWriteBool) {
-            NMV2_LOCK(_cmdBuf) {
-                if (!_cmdBuf->_error) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                                    @"compute useResource: cannot declare write usage on GPU read-only texture");
-                }
-            }
-            return;
-        }
         nm_v2_append_texture_accesses(resAcc, t, isWriteBool);
     } else {
         return;
@@ -16951,10 +16947,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         NMV2Buffer *b = _boundBuffers[slot];
         NMV2TransientBO *tb = _boundTransientBuffers[slot];
         const BOOL isUbo = (_pipeline->_uboSlotMask & (1u << slot)) != 0u;
-        const uint8_t isWrite =
+        uint8_t isWrite =
             isUbo ? 0u
                   : ((!_pipeline->_hasBindingReflection || (_pipeline->_rwBufSlotMask & (1u << slot))) ? 1u : 0u);
         if (b && b->_res.token_id != 0) {
+            // Without access reflection a write is only assumed; a read-only buffer is bound as read.
+            if (b->_isGpuRo && isWrite != 0u && !_pipeline->_hasBindingReflection) isWrite = 0u;
             if (b->_isGpuRo && isWrite != 0u) {
                 NMV2_LOCK(_cmdBuf) {
                     _cmdBuf->_error = nm_make_error(
@@ -17095,9 +17093,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     return;
                 }
             }
+            const BOOL texRo = tex->_gpuReadOnly || tex->_isImmutableGpuRo;
             const BOOL texWritable = !_pipeline->_hasBindingReflection
-                ? ((tex->_desc.usage == MTLTextureUsageUnknown) ||
-                   ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0))
+                ? (!texRo && ((tex->_desc.usage == MTLTextureUsageUnknown) ||
+                              ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0)))
                 : ((t < 64u) ? ((_pipeline->_rwTexSlotMaskLo & (1ULL << t)) != 0ULL)
                              : ((_pipeline->_rwTexSlotMaskHi & (1ULL << (t - 64u))) != 0ULL));
             if (texWritable && (tex->_gpuReadOnly || tex->_isImmutableGpuRo)) {
@@ -18466,8 +18465,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     uint8_t slotIsWrite = isUbo
                         ? 0u
                         : ((!hasRefl || (rwBufMask & (1u << slot))) ? 1u : 0u);
-                    // nm04a Pillar 3 (#910 invariant 4 / #912 P0-1): Fail-closed on GPU writes to RO buffers
-                    // (even when !hasRefl, since non-reflected shaders may issue buffer writes).
+                    // nm04a Pillar 3: fail closed on reflected GPU writes to RO buffers. Without
+                    // reflection the write is only assumed, so a read-only buffer is bound as read.
+                    if (chosenBuf && chosenBuf->_isGpuRo && slotIsWrite != 0u && !hasRefl) slotIsWrite = 0u;
                     if (chosenBuf && chosenBuf->_isGpuRo && slotIsWrite != 0u) {
                         [self _recordError:NM_V2_ERR_INVALID_ARG
                                    message:[NSString stringWithFormat:@"graphics set %u shader attempts GPU write to read-only buffer at slot %u",
@@ -18556,11 +18556,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         return NO;
                     }
                 }
+                const BOOL texRo = tex->_gpuReadOnly || tex->_isImmutableGpuRo;
                 const BOOL texWritable = hasRefl
                     ? ((t < 64u) ? ((rwTexLo & (1ULL << t)) != 0ULL)
                                  : ((rwTexHi & (1ULL << (t - 64u))) != 0ULL))
-                    : ((tex->_desc.usage == MTLTextureUsageUnknown) ||
-                       ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0));
+                    : (!texRo && ((tex->_desc.usage == MTLTextureUsageUnknown) ||
+                                  ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0)));
                 if (texWritable && (tex->_gpuReadOnly || tex->_isImmutableGpuRo)) {
                     [self _recordError:NM_V2_ERR_INVALID_ARG
                                message:[NSString stringWithFormat:@"graphics set %u shader attempts GPU write to read-only texture at slot %u",
@@ -19062,7 +19063,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     (void)stages;
     if (_ended || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
-    const BOOL isWriteBool = (usage & MTLResourceUsageWrite) != 0;
+    const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
     const uint32_t isWrite = isWriteBool ? 1u : 0u;
     const uintptr_t rPtr = (uintptr_t)(__bridge const void *)resource;
     const uint32_t reqBit = isWriteBool ? 3u : 1u; // Write subsumes read
@@ -19073,15 +19074,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     if (NMV2Buffer *b = nm_v2_as_buffer(resource)) {
         if (b->_res.token_id != 0) {
-            if (b->_isGpuRo && isWriteBool) {
-                NMV2_LOCK(_cmdBuf) {
-                    if (!_cmdBuf->_error) {
-                        _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                                        @"render useResource: cannot declare write usage on GPU read-only buffer");
-                    }
-                }
-                return;
-            }
             if (b->_physRange.byteExtent != 0ULL) {
                 std::vector<NMV2CmdPhysAccess> acc;
                 nm_v2_append_buffer_subrange_access(acc, b, 0ULL, (uint64_t)b->_length, isWriteBool);
@@ -19103,15 +19095,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
     } else if (NMV2Texture *t = nm_v2_as_texture(resource)) {
         if (t->_res.token_id != 0) {
-            if ((t->_gpuReadOnly || t->_isImmutableGpuRo) && isWriteBool) {
-                NMV2_LOCK(_cmdBuf) {
-                    if (!_cmdBuf->_error) {
-                        _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                                        @"render useResource: cannot declare write usage on GPU read-only texture");
-                    }
-                }
-                return;
-            }
             if (t->_isBufferShadow || t->_iosurfaceShadowRoot || t->_plane1ShadowRoot ||
                 t->_iosurfaceRoot || t->_parentBuffer || t->_parentTexture) {
                 std::vector<NMV2CmdPhysAccess> acc;
