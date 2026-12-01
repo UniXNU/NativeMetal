@@ -8,12 +8,19 @@ The test binary links:
   * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm,
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
 
+With --mesa-src/--mesa-build (or NM_MESA_SRC/NM_MESA_BUILD, as for cpp/air-to-nir/tools/run_air_tests.py)
+pointing at a host build of the pinned Mesa, cpp/air-to-nir is linked in instead and NM_V2_NO_AIR_COMPILER is not
+defined, so the tests guarded by `#if !defined(NM_V2_NO_AIR_COMPILER)` (metallib loading, MTLCompiler requests)
+run too. Those need the host's MTLCompiler service, so run them outside a sandbox that blocks it.
+
 Environment:
   CARGO              cargo executable (default: `cargo` on PATH)
   CARGO_TARGET_DIR   reuse a cargo target dir (default: a temporary one)
 """
 from __future__ import annotations
 
+import argparse
+import concurrent.futures
 import os
 import subprocess
 import sys
@@ -29,12 +36,44 @@ PM4_SOURCES = (
     "src/descriptors_a740.cpp",
 )
 
+AIR_SOURCES = (
+    "mtlb_parser.cpp",
+    "bitcode_reader.cpp",
+    "air_metadata.cpp",
+    "air_to_nir.cpp",
+    "ir3_pipeline.cpp",
+    "air_to_nir_cabi.cpp",
+    "air_cache.cpp",
+)
+
+MESA_LIBS = (
+    "src/freedreno/ir3/libfreedreno_ir3.a",
+    "src/freedreno/isa/libir3encode.a",
+    "src/freedreno/isa/libir3decode.a",
+    "src/freedreno/common/libfreedreno_common.a",
+    "src/compiler/nir/libnir.a",
+    "src/compiler/isaspec/libisaspec.a",
+    "src/compiler/libcompiler.a",
+    "src/util/libmesa_util.a",
+    "src/c11/impl/libmesa_util_c11.a",
+    "src/util/libmesa_util_simd.a",
+    "src/util/blake3/libblake3.a",
+)
+
 
 def run(cmd: list[str], **kwargs) -> None:
     subprocess.run(cmd, check=True, **kwargs)
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mesa-src", default=os.environ.get("NM_MESA_SRC", ""))
+    ap.add_argument("--mesa-build", default=os.environ.get("NM_MESA_BUILD", ""))
+    args = ap.parse_args()
+    with_air = bool(args.mesa_src or args.mesa_build)
+    if with_air and (not args.mesa_src or not os.path.isfile(os.path.join(args.mesa_build, "src/compiler/nir/libnir.a"))):
+        raise SystemExit("--mesa-src and --mesa-build must both point at a host Mesa build (src/compiler/nir/libnir.a)")
+
     if sys.platform != "darwin":
         print("SKIP: NativeAdrenoMetalV2 ObjC++ host runtime tests need macOS (Metal.framework)")
         return 0
@@ -78,11 +117,12 @@ def main() -> int:
             "-Wno-missing-field-initializers",
             "-Werror",
             "-DNM_V2_HOST_TEST=1",
-            "-DNM_V2_NO_AIR_COMPILER=1",
+            *([] if with_air else ["-DNM_V2_NO_AIR_COMPILER=1"]),
             f"-I{repo_root / 'schema/include'}",
             f"-I{pm4_dir / 'include'}",
             f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
             f"-I{objc_dir}",
+            *([f"-I{repo_root / 'cpp/air-to-nir/include'}"] if with_air else []),
         ]
         objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations"]
 
@@ -96,6 +136,31 @@ def main() -> int:
             run(clang + objc_flags + ["-c", str(src), "-o", str(obj)])
             objs.append(str(obj))
 
+        mesa_libs: list[str] = []
+        if with_air:
+            air_dir = repo_root / "cpp/air-to-nir"
+            mesa_flags = [
+                "xcrun", "clang++", "-std=c++20", "-isysroot", sdk, "-O1", "-g", "-Wall", "-Wextra",
+                "-DHAVE_FUNC_ATTRIBUTE_PACKED=1", "-DNM_AIR_HAS_MESA=1", "-DNDEBUG",
+                "-DUTIL_ARCH_LITTLE_ENDIAN=1", "-DUTIL_ARCH_BIG_ENDIAN=0",
+                "-DHAVE_PTHREAD=1", "-DHAVE_TIMESPEC_GET=1", "-DHAVE_STRUCT_TIMESPEC=1",
+                f"-I{air_dir / 'include'}", f"-I{air_dir / 'src'}",
+            ]
+            for sub in ("include", "src", "src/compiler", "src/compiler/nir", "src/freedreno",
+                        "src/freedreno/common", "src/freedreno/ir3"):
+                mesa_flags += ["-isystem", os.path.join(args.mesa_src, sub)]
+            for sub in ("src", "src/compiler", "src/compiler/nir", "src/freedreno/ir3", "src/freedreno/isa"):
+                mesa_flags += ["-isystem", os.path.join(args.mesa_build, sub)]
+
+            def compile_air(name: str) -> str:
+                obj = td_path / ("air_" + Path(name).stem + ".o")
+                run(mesa_flags + ["-c", str(air_dir / "src" / name), "-o", str(obj)])
+                return str(obj)
+
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                objs += list(pool.map(compile_air, AIR_SOURCES))
+            mesa_libs = [os.path.join(args.mesa_build, lib) for lib in MESA_LIBS] + ["-lz"]
+
         bin_path = td_path / "nmv2_objc_runtime_test"
         run(
             [
@@ -107,6 +172,7 @@ def main() -> int:
                 f"-F{sdk}/System/Library/PrivateFrameworks",
                 *objs,
                 str(ffi_a),
+                *mesa_libs,
                 "-framework",
                 "Foundation",
                 "-framework",

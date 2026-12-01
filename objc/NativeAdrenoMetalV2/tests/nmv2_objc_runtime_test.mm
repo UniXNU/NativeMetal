@@ -7,6 +7,8 @@
 // whole ObjC++ runtime -- device, resources, encoders, command buffers, events -- runs on a host Mac
 // without the Adreno kernel extension. Nothing executes on a GPU: tests check API behaviour, object
 // state and command-buffer status, not rendered pixels.
+// `tools/run_objc_tests.py --mesa-src ... --mesa-build ...` links cpp/air-to-nir instead of defining
+// NM_V2_NO_AIR_COMPILER; tests under `#if !defined(NM_V2_NO_AIR_COMPILER)` run only then.
 //
 // Add a test: write `static void test_<name>(id<MTLDevice> dev)`, abort (assert / std::abort) on failure,
 // print one `PASS:` line on success, and add it to main() with NMV2_RUN_TEST.
