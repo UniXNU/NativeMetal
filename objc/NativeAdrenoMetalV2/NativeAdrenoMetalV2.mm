@@ -5912,6 +5912,7 @@ struct NMV2FlatStitchNode {
     MTLFunctionType _functionType;
     MTLFunctionOptions _options;
     NSData *_metallibData; // Optional raw MTLB/FAT32 bytes for on-demand air-to-nir compilation
+    NSArray *_dependentLibraries; // MTLCompileOptions.libraries of the owning library (linked at compile)
     BOOL _isStitched;
     NMV2StitchGraphData *_stitchData;
     MTLFunctionConstantValues *_constantValuesSnapshot;
@@ -6024,6 +6025,21 @@ struct NMV2FlatStitchNode {
     NSMutableDictionary<NSString *, NMV2Function *> *_functions;
     BOOL _shaderValidationEnabled;
     NSString *_overrideTriple;
+    // From the MTLCompileOptions a source library was compiled with.
+    MTLLibraryType _libraryType;
+    NSString *_installName;
+    NSArray *_dependentLibraries;
+}
+@property(copy, nullable) NSString *label;
+@end
+
+// MTLDynamicLibrary over an NMV2Library: its functions are linked into pipelines that list it in
+// preloadedLibraries / insertLibraries, or whose library was compiled against it (MTLCompileOptions.libraries).
+@interface NMV2DynamicLibrary : NMV2Object <MTLDynamicLibrary> {
+@public
+    __weak id<MTLDevice> _device;
+    NMV2Library *_library;
+    NSString *_installName;
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -9578,16 +9594,20 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
     return nm_a740_pack_ubo_descriptor(staged->_res.gpu_va + stageOff, (uint64_t)copyBytes, outSlotDwords);
 }
 
+
 // Collect resolved NMV2Function linked entries + SHA-256 hashes + missing count (Contract 7).
-// Walks functions, binaryFunctions, privateFunctions and then groups in sorted key order (NSDictionary
-// order is arbitrary), counting a function listed more than once only once, so the hashes that key
-// pipeline caches do not depend on how the client built the descriptor.
+// Walks functions, binaryFunctions, privateFunctions, then groups in sorted key order (NSDictionary
+// order is arbitrary), then every function of each preloaded library (NMV2DynamicLibrary or
+// NMV2Library) in name order. A function reached twice -- the same object, or the same bitcode function
+// under the same symbol and constants -- counts once, so the hashes that key pipeline caches do not
+// depend on how the client built the descriptor.
 static NSArray<NMV2Function *> *nm_v2_collect_linked_functions(
     MTLLinkedFunctions *lf,
     std::vector<uint8_t> *outHashes32,
-    uint32_t *outMissingCount) {
+    uint32_t *outMissingCount,
+    NSArray *preloadedLibraries = nil) {
     if (outMissingCount) *outMissingCount = 0u;
-    if (!lf) return @[];
+    if (!lf && preloadedLibraries.count == 0u) return @[];
     NSMutableArray<NMV2Function *> *resolved = [[NSMutableArray alloc] init];
     NSMutableArray<NSArray *> *lists = [[NSMutableArray alloc] initWithArray:@[
         lf.functions ?: @[],
@@ -9599,7 +9619,23 @@ static NSArray<NMV2Function *> *nm_v2_collect_linked_functions(
         NSArray *group = groups[key];
         if ([group isKindOfClass:[NSArray class]]) [lists addObject:group];
     }
+    for (id entry in preloadedLibraries) {
+        NMV2Library *lib = [entry isKindOfClass:[NMV2DynamicLibrary class]] ? ((NMV2DynamicLibrary *)entry)->_library
+                         : [entry isKindOfClass:[NMV2Library class]]         ? (NMV2Library *)entry
+                                                                             : nil;
+        if (!lib) {
+            // Not created by this device: nothing to link from it (as before preloaded libraries were read).
+            NM_V2_NOTE_UNSUPPORTED("foreign preloaded library ignored");
+            continue;
+        }
+        NSMutableArray *libFns = [[NSMutableArray alloc] initWithCapacity:lib->_functions.count];
+        for (NSString *name in [lib->_functions.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            if (NMV2Function *fn = lib->_functions[name]) [libFns addObject:fn];
+        }
+        [lists addObject:libFns];
+    }
     std::unordered_set<const void *> seen;
+    std::unordered_set<std::string> seenBitcode;
     for (NSArray *arr in lists) {
         for (id item in arr) {
             if (!seen.insert((__bridge const void *)item).second) continue;
@@ -9609,24 +9645,26 @@ static NSArray<NMV2Function *> *nm_v2_collect_linked_functions(
                 const BOOL hasStitch = (fn->_isStitched && fn->_stitchData != nil &&
                                         !fn->_stitchData->_nodes.empty());
                 if ((hasBitcode || hasStitch) && fn->_name && fn->_name.length > 0) {
-                    [resolved addObject:fn];
-                    if (outHashes32) {
-                        uint8_t h[32]{};
-                        CC_SHA256_CTX ctx;
-                        CC_SHA256_Init(&ctx);
-                        NSString *effSym =
-                            (fn->_specializedName && fn->_specializedName.length > 0)
-                                ? fn->_specializedName
-                                : fn->_name;
-                        const char *sym = effSym.UTF8String ?: "";
-                        const char *nm = fn->_name.UTF8String ?: "";
-                        CC_SHA256_Update(&ctx, sym, (CC_LONG)strlen(sym) + 1u);
-                        CC_SHA256_Update(&ctx, nm, (CC_LONG)strlen(nm) + 1u);
-                        CC_SHA256_Update(&ctx, fn->_bitCodeHash, 32);
-                        CC_SHA256_Update(&ctx, fn->_fcHash, 32);
-                        CC_SHA256_Final(h, &ctx);
-                        outHashes32->insert(outHashes32->end(), h, h + 32);
+                    uint8_t h[32]{};
+                    CC_SHA256_CTX ctx;
+                    CC_SHA256_Init(&ctx);
+                    NSString *effSym =
+                        (fn->_specializedName && fn->_specializedName.length > 0)
+                            ? fn->_specializedName
+                            : fn->_name;
+                    const char *sym = effSym.UTF8String ?: "";
+                    const char *nm = fn->_name.UTF8String ?: "";
+                    CC_SHA256_Update(&ctx, sym, (CC_LONG)strlen(sym) + 1u);
+                    CC_SHA256_Update(&ctx, nm, (CC_LONG)strlen(nm) + 1u);
+                    CC_SHA256_Update(&ctx, fn->_bitCodeHash, 32);
+                    CC_SHA256_Update(&ctx, fn->_fcHash, 32);
+                    CC_SHA256_Final(h, &ctx);
+                    // Stitched functions are told apart by object only: their graphs are not hashed here.
+                    if (!hasStitch && !seenBitcode.insert(std::string((const char *)h, sizeof(h))).second) {
+                        continue;
                     }
+                    [resolved addObject:fn];
+                    if (outHashes32) outHashes32->insert(outHashes32->end(), h, h + 32);
                     continue;
                 }
             }
@@ -9634,6 +9672,17 @@ static NSArray<NMV2Function *> *nm_v2_collect_linked_functions(
         }
     }
     return resolved;
+}
+
+// Libraries whose functions are linked into `fn`: the pipeline descriptor's preloaded libraries
+// (compute preloadedLibraries -- insertLibraries is the same property -- or render
+// vertex/fragmentPreloadedLibraries) plus the MTLCompileOptions.libraries `fn`'s library was compiled
+// against.
+static NSArray *nm_v2_effective_preloaded_libraries(NSArray *descriptorLibraries, NMV2Function *fn) {
+    NSArray *deps = fn ? fn->_dependentLibraries : nil;
+    if (deps.count == 0u) return descriptorLibraries;
+    if (descriptorLibraries.count == 0u) return deps;
+    return [descriptorLibraries arrayByAddingObjectsFromArray:deps];
 }
 
 #if NM_V2_HAS_AIR_COMPILER
@@ -10066,7 +10115,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           BOOL forceFsDescSet1,
                                           BOOL *outDeferred,
                                           NSError **error,
-                                          uint32_t rasterSampleCount = 1u) {
+                                          uint32_t rasterSampleCount = 1u,
+                                          NSArray *preloadedLibraries = nil) {
     if (outDeferred) *outDeferred = NO;
     const BOOL hasBitcode = (fn && fn->_metallibData && fn->_metallibData.length > 0);
     const BOOL hasStitch = (fn && fn->_isStitched && fn->_stitchData != nil &&
@@ -10081,8 +10131,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
     }
 
     uint32_t missingLinked = 0;
-    NSArray<NMV2Function *> *resolvedLinked =
-        nm_v2_collect_linked_functions(linkedFunctions, nullptr, &missingLinked);
+    NSArray<NMV2Function *> *resolvedLinked = nm_v2_collect_linked_functions(
+        linkedFunctions, nullptr, &missingLinked, nm_v2_effective_preloaded_libraries(preloadedLibraries, fn));
     if (missingLinked > 0) {
         if (error) {
             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -10232,12 +10282,14 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             NSString *detail = compiled.error_detail_utf8
                 ? [NSString stringWithUTF8String:compiled.error_detail_utf8]
                 : [NSString stringWithFormat:@"nm_air_compile failed (status=%d)", (int)ast];
-            nm_v2_oslog_err("AIR compile failed fn=%s stage=%lu status=%d detail=%s",
+            // linked = functions handed to the linker (MTLLinkedFunctions + preloaded / compile-option
+            // libraries): with status -9 (missing linked function) it tells whether any were offered.
+            nm_v2_oslog_err("AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s",
                             fn->_name.UTF8String ?: "", (unsigned long)fn->_functionType,
-                            (int)ast, detail.UTF8String ?: "");
-            nm_v2_diag_logf("AIR compile failed fn=%s stage=%lu status=%d detail=%s",
+                            (int)ast, (unsigned long)resolvedLinked.count, detail.UTF8String ?: "");
+            nm_v2_diag_logf("AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s",
                             fn->_name.UTF8String ?: "", (unsigned long)fn->_functionType,
-                            (int)ast, detail.UTF8String ?: "");
+                            (int)ast, (unsigned long)resolvedLinked.count, detail.UTF8String ?: "");
             nm_air_shader_free(&compiled);
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, detail);
             return NO;
@@ -10428,8 +10480,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
 static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
                                        MTLFunctionConstantValues *constantValues,
                                        MTLLinkedFunctions *linkedFunctions,
-                                       NSError **error) {
-    return nm_v2_compile_air_function_ex(st, fn, constantValues, linkedFunctions, NO, NO, nullptr, error);
+                                       NSError **error,
+                                       NSArray *preloadedLibraries = nil) {
+    return nm_v2_compile_air_function_ex(st, fn, constantValues, linkedFunctions, NO, NO, nullptr, error, 1u,
+                                         preloadedLibraries);
 }
 #endif
 
@@ -10828,8 +10882,8 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 @implementation NMV2Library
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLLibrary"; }
 - (id<MTLDevice>)device { return _device; }
-- (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
-- (NSString *)installName { return nil; }
+- (MTLLibraryType)type { return _libraryType; }
+- (NSString *)installName { return _installName; }
 - (NSArray<NSString *> *)functionNames { return _functions.allKeys ?: @[]; }
 - (NSArray<NSString *> *)externFunctionNames { return @[]; }
 - (NSData *)bitcodeData { return _metallibData; }
@@ -10860,6 +10914,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     fn->_name = [proto->_name copy];
     fn->_functionType = proto->_functionType;
     fn->_metallibData = _metallibData;
+    fn->_dependentLibraries = proto->_dependentLibraries;
     fn->_isStitched = proto->_isStitched;
     fn->_stitchData = proto->_stitchData;
     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
@@ -10892,6 +10947,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     fn->_name = [proto->_name copy];
     fn->_functionType = proto->_functionType;
     fn->_metallibData = _metallibData;
+    fn->_dependentLibraries = proto->_dependentLibraries;
     fn->_isStitched = proto->_isStitched;
     fn->_stitchData = proto->_stitchData;
     fn->_constantValuesSnapshot = constantValues ? [constantValues copy] : nil;
@@ -11053,6 +11109,36 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     });
 }
 @end
+
+@implementation NMV2DynamicLibrary
++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLDynamicLibrary"; }
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)installName { return _installName; }
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+    NSData *metallib = _library ? _library->_metallibData : nil;
+    if (!url || metallib.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
+                                         code:MTLDynamicLibraryErrorInvalidFile
+                                     userInfo:@{NSLocalizedDescriptionKey: @"dynamic library has no metallib data"}];
+        }
+        return NO;
+    }
+    return [metallib writeToURL:url options:NSDataWritingAtomic error:error];
+}
+@end
+
+// Record what a source library was compiled with: its type and install name, and the dynamic libraries
+// it links against (handed to every function so they are linked when it is compiled).
+static void nm_v2_library_adopt_compile_options(NMV2Library *lib, MTLCompileOptions *options) {
+    if (!lib || !options) return;
+    lib->_libraryType = options.libraryType;
+    lib->_installName = options.installName.length > 0 ? [options.installName copy] : nil;
+    lib->_dependentLibraries = options.libraries.count > 0 ? [options.libraries copy] : nil;
+    for (NMV2Function *proto in lib->_functions.allValues) {
+        proto->_dependentLibraries = lib->_dependentLibraries;
+    }
+}
 
 @implementation NMV2FunctionHandle
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLFunctionHandle"; }
@@ -22185,7 +22271,11 @@ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
         ((void *(*)(struct objc_super *, SEL, NSString *, MTLCompileOptions *, NSError **))objc_msgSendSuper)(
             &sup, @selector(newLibraryWithSource:options:error:), source, options, error));
     if (!mtlLib) return nil;
-    return [self _nmV2WrapAppleLibrary:mtlLib sourceName:"newLibraryWithSource:" error:error];
+    id<MTLLibrary> lib = [self _nmV2WrapAppleLibrary:mtlLib sourceName:"newLibraryWithSource:" error:error];
+    if ([lib isKindOfClass:[NMV2Library class]]) {
+        nm_v2_library_adopt_compile_options((NMV2Library *)lib, options);
+    }
+    return lib;
 #else
     (void)options;
     if (error) {
@@ -22692,6 +22782,7 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     fn->_functionType = src->_functionType;
     fn->_options = src->_options;
     fn->_metallibData = src->_metallibData;
+    fn->_dependentLibraries = src->_dependentLibraries;
     fn->_isStitched = src->_isStitched;
     fn->_stitchData = src->_stitchData;
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
@@ -22734,6 +22825,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                     linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+                                                 preloadedLibraries:(NSArray *)preloadedLibraries
                                                               label:(NSString *)label
                                                               error:(NSError **)error {
     NMV2DeviceState *st = nm_v2_state(self);
@@ -22747,12 +22839,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid compute function");
         return nil;
     }
+    NMV2Function *fn = (NMV2Function *)computeFunction;
     std::vector<uint8_t> linkedHashes;
     uint32_t missingLinked = 0;
-    NSArray<NMV2Function *> *resolvedLinked =
-        nm_v2_collect_linked_functions(linkedFunctions, &linkedHashes, &missingLinked);
+    NSArray<NMV2Function *> *resolvedLinked = nm_v2_collect_linked_functions(
+        linkedFunctions, &linkedHashes, &missingLinked, nm_v2_effective_preloaded_libraries(preloadedLibraries, fn));
 
-    NMV2Function *fn = (NMV2Function *)computeFunction;
 #if NM_V2_HAS_AIR_COMPILER
     const BOOL hasAirSource =
         (fn->_metallibData && fn->_metallibData.length > 0) ||
@@ -22760,7 +22852,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     const BOOL needsLinkedRecompile = (resolvedLinked.count > 0 && missingLinked == 0 && hasAirSource);
     if (needsLinkedRecompile) {
         NMV2Function *linkedFn = nm_v2_clone_function_for_compile(fn);
-        if (!nm_v2_compile_air_function(st, linkedFn, nil, linkedFunctions, error)) {
+        if (!nm_v2_compile_air_function(st, linkedFn, nil, linkedFunctions, error, preloadedLibraries)) {
             nm_v2_diag_logf("newComputePipelineState -> nil (linked compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -22770,7 +22862,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     } else if (hasAirSource) {
         // P0-2: Always route through @synchronized(fn) inside nm_v2_compile_air_function (fast-path
         // returns immediately if already compiled) to avoid unsynchronized reads of _ir3Bytecode/ivars.
-        if (!nm_v2_compile_air_function(st, fn, nil, linkedFunctions, error)) {
+        if (!nm_v2_compile_air_function(st, fn, nil, linkedFunctions, error, preloadedLibraries)) {
             nm_v2_diag_logf("newComputePipelineState -> nil (compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -22943,7 +23035,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                              error:(NSError **)error {
-    return [self _newComputePipelineStateWithFunction:computeFunction linkedFunctions:nil label:nil error:error];
+    return [self _newComputePipelineStateWithFunction:computeFunction
+                                      linkedFunctions:nil
+                                   preloadedLibraries:nil
+                                                label:nil
+                                                error:error];
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
@@ -22998,6 +23094,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     }
     return [self _newComputePipelineStateWithFunction:descriptor.computeFunction
                                       linkedFunctions:descriptor.linkedFunctions
+                                   preloadedLibraries:descriptor.preloadedLibraries
                                                 label:descriptor.label
                                                 error:error];
 }
@@ -23071,10 +23168,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
     std::vector<uint8_t> linkedHashes;
     uint32_t vsMissingLinked = 0, fsMissingLinked = 0;
+    NSArray *vsPreloaded = descriptor.vertexPreloadedLibraries;
+    NSArray *fsPreloaded = descriptor.fragmentPreloadedLibraries;
     NSArray<NMV2Function *> *vsResolvedLinked =
-        nm_v2_collect_linked_functions(descriptor.vertexLinkedFunctions, &linkedHashes, &vsMissingLinked);
+        nm_v2_collect_linked_functions(descriptor.vertexLinkedFunctions, &linkedHashes, &vsMissingLinked,
+                                       nm_v2_effective_preloaded_libraries(vsPreloaded, vsFn));
     NSArray<NMV2Function *> *fsResolvedLinked =
-        nm_v2_collect_linked_functions(descriptor.fragmentLinkedFunctions, &linkedHashes, &fsMissingLinked);
+        nm_v2_collect_linked_functions(descriptor.fragmentLinkedFunctions, &linkedHashes, &fsMissingLinked,
+                                       nm_v2_effective_preloaded_libraries(fsPreloaded, fsFn));
     uint32_t missingLinked = vsMissingLinked + fsMissingLinked;
 
 #if NM_V2_HAS_AIR_COMPILER
@@ -23083,7 +23184,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         (vsFn->_isStitched && vsFn->_stitchData != nil && !vsFn->_stitchData->_nodes.empty());
     if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 && vsHasAirSource) {
         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
-        if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error)) {
+        if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
             nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked compile failed vs=%s err=%s)",
                             vsFn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -23092,7 +23193,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         vsFn = linkedVs;
     } else if (vsHasAirSource) {
         // P0-2: Always synchronize via nm_v2_compile_air_function fast-path on shared MTLFunctions.
-        if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error)) {
+        if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
             nm_v2_oslog_err("newRenderPSO -> nil (vs compile failed vs=%s err=%s)",
                             vsFn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -23111,7 +23212,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
             if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
-                                               NO, YES, nullptr, error, pipelineSamples)) {
+                                               NO, YES, nullptr, error, pipelineSamples, fsPreloaded)) {
                 nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
                                 fsFn->_name.UTF8String ?: "", pipelineSamples,
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -23120,7 +23221,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             fsFn = specializedFs;
         } else if (fsHasAirSource) {
             if (!nm_v2_compile_air_function_ex(st, fsFn, nil, descriptor.fragmentLinkedFunctions,
-                                               NO, YES, nullptr, error, 1u)) {
+                                               NO, YES, nullptr, error, 1u, fsPreloaded)) {
                 nm_v2_oslog_err("newRenderPSO -> nil (fs compile failed fs=%s err=%s)",
                                 fsFn->_name.UTF8String ?: "",
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -24143,6 +24244,36 @@ static void nm_v2_fill_base_limits(id device);
     NM_V2_NOTE_UNSUPPORTED("");
     return nil;
 }
+
+// A library of this device as an MTLDynamicLibrary, so clients can pass it in preloadedLibraries /
+// insertLibraries / MTLCompileOptions.libraries; its functions are linked by air-to-nir at pipeline
+// compile time like MTLLinkedFunctions. (supportsDynamicLibraries stays NO: there is no separate
+// dynamic-library binary or runtime symbol resolution.)
+- (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
+    if (![library isKindOfClass:[NMV2Library class]]) {
+        if (error) {
+            *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
+                                         code:MTLDynamicLibraryErrorUnsupported
+                                     userInfo:@{NSLocalizedDescriptionKey: @"library was not created by this device"}];
+        }
+        return nil;
+    }
+    NMV2Library *lib = (NMV2Library *)library;
+    NMV2DynamicLibrary *dl = [[NMV2DynamicLibrary alloc] init];
+    dl->_device = (id<MTLDevice>)self;
+    dl->_library = lib;
+    NSString *installName = lib.installName.length > 0 ? lib.installName : lib.label;
+    dl->_installName = installName.length > 0 ? [installName copy] : @"NativeAdrenoMetalV2.metallib";
+    dl.label = lib.label;
+    return dl;
+}
+- (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error {
+    id<MTLLibrary> lib = [self newLibraryWithURL:url error:error];
+    if (!lib) return nil;
+    NMV2DynamicLibrary *dl = (NMV2DynamicLibrary *)[self newDynamicLibrary:lib error:error];
+    if (dl && url.path.length > 0) dl->_installName = [url.path copy];
+    return dl;
+}
 @end
 
 static void nm_v2_fill_base_limits(id device) {
@@ -24383,12 +24514,24 @@ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
 
 // Names of the functions nm_v2_collect_linked_functions() resolves from `lf`, in order, plus its missing
 // count and a fold of the per-function hashes (what pipeline cache keys are built from).
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names_ex(MTLLinkedFunctions *lf,
+                                                                                NSArray *preloadedLibraries,
+                                                                                uint32_t *outMissing,
+                                                                                uint64_t *outHashXor);
 extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
                                                                              uint32_t *outMissing,
                                                                              uint64_t *outHashXor) {
+    return nm_v2_host_test_collect_linked_function_names_ex(lf, nil, outMissing, outHashXor);
+}
+
+// As above, with preloaded libraries.
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names_ex(MTLLinkedFunctions *lf,
+                                                                                NSArray *preloadedLibraries,
+                                                                                uint32_t *outMissing,
+                                                                                uint64_t *outHashXor) {
     std::vector<uint8_t> hashes;
     uint32_t missing = 0u;
-    NSArray<NMV2Function *> *fns = nm_v2_collect_linked_functions(lf, &hashes, &missing);
+    NSArray<NMV2Function *> *fns = nm_v2_collect_linked_functions(lf, &hashes, &missing, preloadedLibraries);
     if (outMissing) *outMissing = missing;
     if (outHashXor) {
         uint64_t acc = 0ULL;
@@ -24402,6 +24545,21 @@ extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MT
     NSMutableArray<NSString *> *names = [[NSMutableArray alloc] initWithCapacity:fns.count];
     for (NMV2Function *f in fns) [names addObject:(f.name ?: @"")];
     return names;
+}
+
+// The functions a compute pipeline built from `desc` links into `fn` (what
+// _newComputePipelineStateWithFunction:... collects).
+extern "C" NSArray<NSString *> *nm_v2_host_test_compute_linked_function_names(id<MTLFunction> fn,
+                                                                             MTLComputePipelineDescriptor *desc,
+                                                                             uint32_t *outMissing) {
+    NMV2Function *nfn = [fn isKindOfClass:[NMV2Function class]] ? (NMV2Function *)fn : nil;
+    NSArray *preloaded = nm_v2_effective_preloaded_libraries(desc.preloadedLibraries, nfn);
+    return nm_v2_host_test_collect_linked_function_names_ex(desc.linkedFunctions, preloaded, outMissing, nullptr);
+}
+
+// What -newLibraryWithSource:options:error: records from `options` on the library it returns.
+extern "C" void nm_v2_host_test_adopt_compile_options(id<MTLLibrary> lib, MTLCompileOptions *options) {
+    if ([lib isKindOfClass:[NMV2Library class]]) nm_v2_library_adopt_compile_options((NMV2Library *)lib, options);
 }
 #endif
 

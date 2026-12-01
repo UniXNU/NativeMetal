@@ -37,6 +37,14 @@ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
 extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
                                                                              uint32_t *outMissing,
                                                                              uint64_t *outHashXor);
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names_ex(MTLLinkedFunctions *lf,
+                                                                                NSArray *preloadedLibraries,
+                                                                                uint32_t *outMissing,
+                                                                                uint64_t *outHashXor);
+extern "C" NSArray<NSString *> *nm_v2_host_test_compute_linked_function_names(id<MTLFunction> fn,
+                                                                             MTLComputePipelineDescriptor *desc,
+                                                                             uint32_t *outMissing);
+extern "C" void nm_v2_host_test_adopt_compile_options(id<MTLLibrary> lib, MTLCompileOptions *options);
 
 static bool nmv2_test_selected(const char *name) {
     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
@@ -795,6 +803,97 @@ static void test_linked_functions_groups_collection_and_dedup(id<MTLDevice> dev)
     printf("PASS: MTLLinkedFunctions.groups deterministic collection and deduplication green\n");
 }
 
+// Visible functions carrying (never compiled) metallib bytes, grouped in an NMV2Library the way
+// newLibraryWithData: builds one; host builds have no AIR compiler to load a real metallib.
+static id<MTLLibrary> make_synthetic_visible_library(id<MTLDevice> dev, NSArray<NSString *> *names, uint8_t seed) {
+    Class libCls = objc_getClass("NMV2Library");
+    Class fnCls = objc_getClass("NMV2Function");
+    id lib = [[libCls alloc] init];
+    const uint8_t fakeMetallib[8] = {'M', 'T', 'L', 'B', seed, 0, 0, 0};
+    NSData *metallib = [NSData dataWithBytes:fakeMetallib length:sizeof(fakeMetallib)];
+    NSMutableDictionary *fns = [NSMutableDictionary dictionary];
+    uint8_t n = 0;
+    for (NSString *name in names) {
+        id fn = [[fnCls alloc] init];
+        object_setIvar(fn, class_getInstanceVariable(fnCls, "_device"), dev);
+        object_setIvar(fn, class_getInstanceVariable(fnCls, "_name"), [name copy]);
+        object_setIvar(fn, class_getInstanceVariable(fnCls, "_metallibData"), metallib);
+        const uint64_t type = (uint64_t)MTLFunctionTypeVisible;
+        memcpy((uint8_t *)(__bridge void *)fn + ivar_getOffset(class_getInstanceVariable(fnCls, "_functionType")),
+               &type, sizeof(type));
+        uint8_t *hash = (uint8_t *)(__bridge void *)fn + ivar_getOffset(class_getInstanceVariable(fnCls, "_bitCodeHash"));
+        for (int i = 0; i < 32; ++i) hash[i] = (uint8_t)(seed * 59u + n * 7u + (uint32_t)i);
+        fns[name] = fn;
+        ++n;
+    }
+    object_setIvar(lib, class_getInstanceVariable(libCls, "_device"), dev);
+    object_setIvar(lib, class_getInstanceVariable(libCls, "_metallibData"), metallib);
+    object_setIvar(lib, class_getInstanceVariable(libCls, "_functions"), fns);
+    return (id<MTLLibrary>)lib;
+}
+
+// Callees can come from MTLDynamicLibrary objects instead of MTLLinkedFunctions: compute
+// preloadedLibraries (insertLibraries is the same property), render vertex/fragmentPreloadedLibraries, and
+// the MTLCompileOptions.libraries a source library was compiled against. Their functions must be linked
+// (sorted by name, deduplicated) like MTLLinkedFunctions entries.
+static void test_preloaded_and_compile_option_libraries_link(id<MTLDevice> dev) {
+    id<MTLLibrary> visLib = make_synthetic_visible_library(dev, @[@"ToneMap_B", @"ColorConvert_f32", @"ToneMap_A"], 1);
+    NSError *dlErr = nil;
+    id<MTLDynamicLibrary> dynLib = [dev newDynamicLibrary:visLib error:&dlErr];
+    if (!dynLib) fprintf(stderr, "newDynamicLibrary: %s\n", dlErr.localizedDescription.UTF8String ?: "nil");
+    assert(dynLib != nil && dlErr == nil);
+    assert(dynLib.device == dev);
+    assert(dynLib.installName.length > 0);
+
+    // 1. preloadedLibraries alone: every library function, in name order.
+    uint32_t missing = 99u;
+    uint64_t hashPl = 0ULL;
+    NSArray<NSString *> *names = nm_v2_host_test_collect_linked_function_names_ex(nil, @[dynLib], &missing, &hashPl);
+    NSArray<NSString *> *sorted = @[@"ColorConvert_f32", @"ToneMap_A", @"ToneMap_B"];
+    assert(missing == 0u && hashPl != 0ULL);
+    assert([names isEqualToArray:sorted]);
+    // A plain MTLLibrary in the list is accepted too. A function also named in MTLLinkedFunctions counts
+    // once, whether it is the same object or another object for the same bitcode function.
+    MTLLinkedFunctions *lf = [MTLLinkedFunctions linkedFunctions];
+    id<MTLLibrary> visLibCopy = make_synthetic_visible_library(dev, @[@"ToneMap_B", @"ColorConvert_f32", @"ToneMap_A"], 1);
+    lf.functions = @[[visLib newFunctionWithName:@"ToneMap_A"], [visLibCopy newFunctionWithName:@"ToneMap_B"]];
+    uint64_t hashMixed = 0ULL;
+    names = nm_v2_host_test_collect_linked_function_names_ex(lf, @[visLib], &missing, &hashMixed);
+    assert(missing == 0u && names.count == 3u && [names[0] isEqualToString:@"ToneMap_A"]);
+    assert([names[1] isEqualToString:@"ToneMap_B"] && [names[2] isEqualToString:@"ColorConvert_f32"]);
+
+    // 2. Compute descriptors: every preloaded library is linked.
+    id<MTLLibrary> otherLib = make_synthetic_visible_library(dev, @[@"Blend_Over"], 2);
+    id<MTLDynamicLibrary> otherDyn = [dev newDynamicLibrary:otherLib error:nil];
+    assert(otherDyn != nil);
+    id<MTLLibrary> kernLib = make_synthetic_visible_library(dev, @[@"main_kernel"], 3);
+    id<MTLFunction> kernel = [kernLib newFunctionWithName:@"main_kernel"];
+    assert(kernel != nil);
+    MTLComputePipelineDescriptor *cd = [[MTLComputePipelineDescriptor alloc] init];
+    cd.computeFunction = kernel;
+    cd.preloadedLibraries = @[dynLib, otherDyn];
+    names = nm_v2_host_test_compute_linked_function_names(kernel, cd, &missing);
+    assert(missing == 0u && names.count == 4u);
+    assert([names.lastObject isEqualToString:@"Blend_Over"]);
+
+    // 3. MTLCompileOptions.libraries of a source library are linked for its functions, and the library
+    //    reports the type and install name it was compiled with.
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    opts.libraryType = MTLLibraryTypeDynamic;
+    opts.installName = @"@executable_path/libEffects.metallib";
+    opts.libraries = @[otherDyn];
+    id<MTLLibrary> srcLib = make_synthetic_visible_library(dev, @[@"effect_kernel"], 4);
+    nm_v2_host_test_adopt_compile_options(srcLib, opts);
+    assert(srcLib.type == MTLLibraryTypeDynamic);
+    assert([srcLib.installName isEqualToString:@"@executable_path/libEffects.metallib"]);
+    id<MTLFunction> effect = [srcLib newFunctionWithName:@"effect_kernel"];
+    MTLComputePipelineDescriptor *cd2 = [[MTLComputePipelineDescriptor alloc] init];
+    cd2.computeFunction = effect;
+    names = nm_v2_host_test_compute_linked_function_names(effect, cd2, &missing);
+    assert(missing == 0u && [names isEqualToArray:@[@"Blend_Over"]]);
+    printf("PASS: preloaded and compile-option libraries are linked like MTLLinkedFunctions\n");
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -816,6 +915,7 @@ int main() {
         NMV2_RUN_TEST(test_protocol_fallback_scalar_only);
         NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);
         NMV2_RUN_TEST(test_linked_functions_groups_collection_and_dedup, dev);
+        NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;
