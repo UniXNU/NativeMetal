@@ -5992,6 +5992,9 @@ struct NMV2FlatStitchNode {
 #if NM_V2_HAS_AIR_COMPILER
     NmAirCompiledShader _airCompiled;
     BOOL _hasAirCompiled;
+    // Non-nil when `_airCompiled` is borrowed from this (immutable, cached) function, which owns and
+    // frees it; see nm_v2_clone_compiled_function().
+    NMV2Function *_airCompiledOwner;
 #endif
 }
 @property(copy, nullable) NSString *label;
@@ -6029,6 +6032,11 @@ struct NMV2FlatStitchNode {
     MTLLibraryType _libraryType;
     NSString *_installName;
     NSArray *_dependentLibraries;
+    // Compiled entry points by (name, function-constant hash), see -newFunctionWithName:constantValues:error:.
+    NMV2Lock _specCacheLock;
+    NSMutableDictionary<NSString *, NMV2Function *> *_specializedFuncCache;
+    uint64_t _diagSpecCacheHits;
+    uint64_t _diagSpecCacheMisses;
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -10296,7 +10304,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         }
 
         if (fn->_hasAirCompiled) {
-            nm_air_shader_free(&fn->_airCompiled);
+            if (!fn->_airCompiledOwner) nm_air_shader_free(&fn->_airCompiled);
+            fn->_airCompiledOwner = nil;
             fn->_hasAirCompiled = NO;
         }
         fn->_airCompiled = compiled;
@@ -10852,10 +10861,11 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
 - (const void *)bitCodeHash { return _bitCodeHash; }
 - (void)dealloc {
 #if NM_V2_HAS_AIR_COMPILER
-    if (_hasAirCompiled) {
+    if (_hasAirCompiled && !_airCompiledOwner) {
         nm_air_shader_free(&_airCompiled);
-        _hasAirCompiled = NO;
     }
+    _airCompiledOwner = nil;
+    _hasAirCompiled = NO;
 #endif
 }
 // Argument encoders are not created from functions (argumentBuffersSupport is Tier 1 and
@@ -10872,6 +10882,118 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
 }
 @end
 
+// A new NMV2Function with the compiled IR3 and reflection of `src`, for handing out a cached compile:
+// callers may set label / specializedName / constant values on it without touching `src`. Every ivar
+// except the lock and the label is copied; the compiled AIR shader is borrowed from `src` (kept alive
+// through `_airCompiledOwner`) instead of duplicated. The host test checks that no ivar is missed.
+static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
+    if (!src) return nil;
+    NMV2Function *fn = [[NMV2Function alloc] init];
+    fn->_device = src->_device;
+    fn->_name = [src->_name copy];
+    fn->_specializedName = [src->_specializedName copy];
+    fn->_functionType = src->_functionType;
+    fn->_options = src->_options;
+    fn->_metallibData = src->_metallibData;
+    fn->_dependentLibraries = src->_dependentLibraries;
+    fn->_isStitched = src->_isStitched;
+    fn->_stitchData = src->_stitchData;
+    fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
+    NMV2_LOCK(src) {
+        fn->_functionConstantsDictionary = src->_functionConstantsDictionary;
+        fn->_declaredFunctionConstantIndices = src->_declaredFunctionConstantIndices;
+        fn->_hasFunctionConstantMetadata = src->_hasFunctionConstantMetadata;
+        fn->_stitchReflectionParsed = src->_stitchReflectionParsed;
+        fn->_stitchArguments = src->_stitchArguments;
+        fn->_stitchReturnType = src->_stitchReturnType;
+    }
+    fn->_ir3Bytecode = src->_ir3Bytecode;
+    fn->_immWordsData = src->_immWordsData;
+    fn->_immConstOffsetVec4 = src->_immConstOffsetVec4;
+    fn->_constsUboIdx = src->_constsUboIdx;
+    fn->_constantDataOffset = src->_constantDataOffset;
+    fn->_constantDataSize = src->_constantDataSize;
+    fn->_constlenVec4s = src->_constlenVec4s;
+    fn->_instrlenBlocks = src->_instrlenBlocks;
+    fn->_fullRegs = src->_fullRegs;
+    fn->_halfRegs = src->_halfRegs;
+    fn->_branchstack = src->_branchstack;
+    fn->_sharedSizeBytes = src->_sharedSizeBytes;
+    fn->_pvtmemSizeBytes = src->_pvtmemSizeBytes;
+    fn->_pvtmemPerWave = src->_pvtmemPerWave;
+    fn->_vsDriverParamOffsetVec4 = src->_vsDriverParamOffsetVec4;
+    fn->_vsDriverParamDwords = src->_vsDriverParamDwords;
+    fn->_vsWritesPsize = src->_vsWritesPsize;
+    fn->_vsClipMask = src->_vsClipMask;
+    fn->_shaderFlags = src->_shaderFlags;
+    fn->_csLocalIdRegid = src->_csLocalIdRegid;
+    fn->_csWgidConstid = src->_csWgidConstid;
+    fn->_csWgsizeConstid = src->_csWgsizeConstid;
+    fn->_csNumWorkgroupsConstid = src->_csNumWorkgroupsConstid;
+    fn->_vpcStride = src->_vpcStride;
+    fn->_posLoc = src->_posLoc;
+    fn->_psizeLoc = src->_psizeLoc;
+    fn->_numNonposVar = src->_numNonposVar;
+    fn->_vsOutCount = src->_vsOutCount;
+    fn->_vfdVertexRegid = src->_vfdVertexRegid;
+    fn->_vfdInstanceRegid = src->_vfdInstanceRegid;
+    fn->_psIjPerspPixelRegid = src->_psIjPerspPixelRegid;
+    fn->_psOutputRegid = src->_psOutputRegid;
+    fn->_psSysvalRegs = src->_psSysvalRegs;
+    memcpy(fn->_fsMrtRegid, src->_fsMrtRegid, sizeof(fn->_fsMrtRegid));
+    fn->_fsMrtHalfMask = src->_fsMrtHalfMask;
+    fn->_fsDepthRegid = src->_fsDepthRegid;
+    fn->_fsSmaskOutRegid = src->_fsSmaskOutRegid;
+    fn->_fsFragcoordCompmask = src->_fsFragcoordCompmask;
+    fn->_fsFaceRegid = src->_fsFaceRegid;
+    fn->_fsSampleIdRegid = src->_fsSampleIdRegid;
+    fn->_fsSampleMaskInRegid = src->_fsSampleMaskInRegid;
+    fn->_fsCoordXyRegid = src->_fsCoordXyRegid;
+    fn->_fsCoordZwRegid = src->_fsCoordZwRegid;
+    fn->_fsStencilrefRegid = src->_fsStencilrefRegid;
+    memcpy(fn->_fsIjRegid, src->_fsIjRegid, sizeof(fn->_fsIjRegid));
+    fn->_fsLinkFlags = src->_fsLinkFlags;
+    memcpy(fn->_vsOutReg, src->_vsOutReg, sizeof(fn->_vsOutReg));
+    memcpy(fn->_vsVpcDst, src->_vsVpcDst, sizeof(fn->_vsVpcDst));
+    fn->_fsPrefetch = src->_fsPrefetch;
+    memcpy(fn->_inlineSamplers, src->_inlineSamplers, sizeof(fn->_inlineSamplers));
+    fn->_inlineSamplerCount = src->_inlineSamplerCount;
+    fn->_uboSlotMask = src->_uboSlotMask;
+    fn->_rwBufSlotMask = src->_rwBufSlotMask;
+    fn->_rwTexSlotMaskLo = src->_rwTexSlotMaskLo;
+    fn->_rwTexSlotMaskHi = src->_rwTexSlotMaskHi;
+    fn->_fbFetchMask = src->_fbFetchMask;
+    fn->_subgroupSize = src->_subgroupSize;
+    fn->_usesArgbufSlots = src->_usesArgbufSlots;
+    fn->_usesDescSet1 = src->_usesDescSet1;
+    fn->_hasBindingReflection = src->_hasBindingReflection;
+    memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
+    memcpy(fn->_fcHash, src->_fcHash, 32);
+#if NM_V2_HAS_AIR_COMPILER
+    if (src->_hasAirCompiled) {
+        fn->_airCompiled = src->_airCompiled;
+        fn->_hasAirCompiled = YES;
+        fn->_airCompiledOwner = src->_airCompiledOwner ?: src;
+    }
+#endif
+    return fn;
+}
+
+static NSString *nm_v2_library_spec_cache_key(NSString *name, const uint8_t fcHash[32]) {
+    if (name.length == 0) return nil;
+    static const char kHex[] = "0123456789abcdef";
+    char hex[65];
+    for (int i = 0; i < 32; ++i) {
+        hex[i * 2] = kHex[(fcHash[i] >> 4) & 0xFu];
+        hex[i * 2 + 1] = kHex[fcHash[i] & 0xFu];
+    }
+    hex[64] = '\0';
+    return [NSString stringWithFormat:@"%@\x1f%s", name, hex];
+}
+
+// Bound on compiled specializations a library keeps; the whole map is dropped when it is full.
+static constexpr NSUInteger kNMV2LibraryMaxSpecializedCacheEntries = 512u;
+
 static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     nm_v2_note_error_once("library", (NSInteger)code, msg);
     return [NSError errorWithDomain:MTLLibraryErrorDomain
@@ -10881,6 +11003,35 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 
 @implementation NMV2Library
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLLibrary"; }
+// A fresh clone of the cached compile for `cacheKey`, or nil.
+- (NMV2Function *)_newCachedSpecializedFunctionForKey:(NSString *)cacheKey {
+    if (!cacheKey) return nil;
+    NMV2Function *cached = nil;
+    NMV2_LOCK_RAW(_specCacheLock) {
+        cached = _specializedFuncCache[cacheKey];
+        if (cached) {
+            _diagSpecCacheHits += 1ULL;
+        } else {
+            _diagSpecCacheMisses += 1ULL;
+        }
+    }
+    return cached ? nm_v2_clone_compiled_function(cached) : nil;
+}
+// Keep `fn` (a finished compile that is never handed out itself) for later clones.
+- (void)_storeCachedSpecializedFunction:(NMV2Function *)fn forKey:(NSString *)cacheKey {
+    if (!fn || !cacheKey || fn->_ir3Bytecode.length == 0) return;
+    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropped = nil;
+    NMV2_LOCK_RAW(_specCacheLock) {
+        if (!_specializedFuncCache) _specializedFuncCache = [[NSMutableDictionary alloc] init];
+        if (!_specializedFuncCache[cacheKey]) {
+            if (_specializedFuncCache.count >= kNMV2LibraryMaxSpecializedCacheEntries) {
+                dropped = _specializedFuncCache; // released after the lock is dropped
+                _specializedFuncCache = [[NSMutableDictionary alloc] init];
+            }
+            _specializedFuncCache[cacheKey] = fn;
+        }
+    }
+}
 - (id<MTLDevice>)device { return _device; }
 - (MTLLibraryType)type { return _libraryType; }
 - (NSString *)installName { return _installName; }
@@ -10969,12 +11120,35 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         return fn;
     }
 
-    // For entry-point functions (Vertex/Fragment/Kernel), allow clean deferral when the shader
-    // references linked/visible callees (NM_AIR_ERR_MISSING_LINKED_FUNCTION) that will be supplied
-    // at newRenderPipelineStateWithDescriptor: / newComputePipelineStateWithDescriptor: time!
+    // Entry points (Vertex/Fragment/Kernel): reuse this library's earlier compile of the same function
+    // with the same constant values (clients such as RenderBox ask again for every pipeline they build)
+    // instead of reloading it from the disk cache or recompiling it.
+    NSString *specCacheKey = nil;
+    if (fn->_metallibData.length > 0) {
+        std::vector<NmAirFuncConstValue> probeFc;
+        uint8_t probeFcHash[32]{};
+        if (!nm_v2_extract_fc_values(fn, fn->_constantValuesSnapshot, probeFc, probeFcHash, error)) {
+            return nil;
+        }
+        specCacheKey = nm_v2_library_spec_cache_key(fn->_name, probeFcHash);
+        NMV2Function *cachedClone = [self _newCachedSpecializedFunctionForKey:specCacheKey];
+        if (cachedClone) {
+            cachedClone->_constantValuesSnapshot = fn->_constantValuesSnapshot;
+            return cachedClone;
+        }
+    }
+
+    // Allow clean deferral when the shader references linked/visible callees
+    // (NM_AIR_ERR_MISSING_LINKED_FUNCTION) that will be supplied at
+    // newRenderPipelineStateWithDescriptor: / newComputePipelineStateWithDescriptor: time!
     BOOL deferred = NO;
     if (!nm_v2_compile_air_function_ex(st, fn, constantValues, nil, YES, NO, &deferred, error)) {
         return nil;
+    }
+    if (!deferred && specCacheKey && fn->_hasAirCompiled && fn->_ir3Bytecode.length > 0) {
+        // The cache keeps `fn`; the caller gets a clone it may label or rename freely.
+        [self _storeCachedSpecializedFunction:fn forKey:specCacheKey];
+        if (NMV2Function *clone = nm_v2_clone_compiled_function(fn)) return clone;
     }
     return fn;
 #else
@@ -24555,6 +24729,44 @@ extern "C" NSArray<NSString *> *nm_v2_host_test_compute_linked_function_names(id
     NMV2Function *nfn = [fn isKindOfClass:[NMV2Function class]] ? (NMV2Function *)fn : nil;
     NSArray *preloaded = nm_v2_effective_preloaded_libraries(desc.preloadedLibraries, nfn);
     return nm_v2_host_test_collect_linked_function_names_ex(desc.linkedFunctions, preloaded, outMissing, nullptr);
+}
+
+// Store a stand-in compiled `fnName` under `fcHash` in `lib`'s specialization cache, then look it up
+// twice. YES when the first lookup missed and both later ones returned distinct clones (not the stored
+// function) carrying its IR3 and reflection; reports the cache's hit / miss counters.
+extern "C" BOOL nm_v2_host_test_library_spec_cache_roundtrip(id<MTLLibrary> lib, NSString *fnName,
+                                                            const uint8_t fcHash[32], uint64_t *outHits,
+                                                            uint64_t *outMisses) {
+    if (![lib isKindOfClass:[NMV2Library class]] || !fnName || !fcHash) return NO;
+    NMV2Library *nvLib = (NMV2Library *)lib;
+    NSString *key = nm_v2_library_spec_cache_key(fnName, fcHash);
+    if (!key || [nvLib _newCachedSpecializedFunctionForKey:key] != nil) return NO;
+    NMV2Function *proto = nvLib->_functions[fnName];
+    if (!proto) return NO;
+    NMV2Function *compiled = nm_v2_clone_compiled_function(proto);
+    const uint32_t fakeIr3[4] = {0x11223344u, 0x03000000u, 0u, 0u};
+    compiled->_ir3Bytecode = [NSData dataWithBytes:fakeIr3 length:sizeof(fakeIr3)];
+    compiled->_constlenVec4s = 12u;
+    compiled->_fullRegs = 8u;
+    memcpy(compiled->_fcHash, fcHash, 32);
+    [nvLib _storeCachedSpecializedFunction:compiled forKey:key];
+    NMV2Function *c1 = [nvLib _newCachedSpecializedFunctionForKey:key];
+    NMV2Function *c2 = [nvLib _newCachedSpecializedFunctionForKey:key];
+    if (!c1 || !c2 || c1 == c2 || c1 == compiled || c2 == compiled) return NO;
+    c1->_specializedName = @"spec_alias_A";
+    c2.label = @"clone label";
+    if (c1->_ir3Bytecode != compiled->_ir3Bytecode || c2->_constlenVec4s != 12u || c2->_fullRegs != 8u ||
+        memcmp(c1->_fcHash, fcHash, 32) != 0 || compiled->_specializedName != nil || compiled.label != nil) {
+        return NO;
+    }
+    if (outHits) *outHits = nvLib->_diagSpecCacheHits;
+    if (outMisses) *outMisses = nvLib->_diagSpecCacheMisses;
+    return YES;
+}
+
+// nm_v2_clone_compiled_function() on an arbitrary function object (the test fills every ivar first).
+extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunction> fn) {
+    return [fn isKindOfClass:[NMV2Function class]] ? nm_v2_clone_compiled_function((NMV2Function *)fn) : nil;
 }
 
 // What -newLibraryWithSource:options:error: records from `options` on the library it returns.

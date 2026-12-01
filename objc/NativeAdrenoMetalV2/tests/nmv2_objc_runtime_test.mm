@@ -45,6 +45,10 @@ extern "C" NSArray<NSString *> *nm_v2_host_test_compute_linked_function_names(id
                                                                              MTLComputePipelineDescriptor *desc,
                                                                              uint32_t *outMissing);
 extern "C" void nm_v2_host_test_adopt_compile_options(id<MTLLibrary> lib, MTLCompileOptions *options);
+extern "C" BOOL nm_v2_host_test_library_spec_cache_roundtrip(id<MTLLibrary> lib, NSString *fnName,
+                                                            const uint8_t fcHash[32], uint64_t *outHits,
+                                                            uint64_t *outMisses);
+extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunction> fn);
 
 static bool nmv2_test_selected(const char *name) {
     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
@@ -894,6 +898,72 @@ static void test_preloaded_and_compile_option_libraries_link(id<MTLDevice> dev) 
     printf("PASS: preloaded and compile-option libraries are linked like MTLLinkedFunctions\n");
 }
 
+// A library hands out compiled specializations from an in-memory cache keyed by (function name, constant
+// values): each call gets its own clone, so a caller's label / specializedName never reaches the cached
+// compile or other callers, and the clone carries every compiled field of the original.
+static void test_library_specialized_function_cache(id<MTLDevice> dev) {
+    id<MTLLibrary> lib = make_synthetic_visible_library(dev, @[@"blur_kernel"], 5);
+    uint8_t fcHash[32]{};
+    fcHash[0] = 0xABu;
+    fcHash[31] = 0xCDu;
+    uint64_t hits = 0ULL, misses = 0ULL;
+    assert(nm_v2_host_test_library_spec_cache_roundtrip(lib, @"blur_kernel", fcHash, &hits, &misses));
+    assert(misses == 1ULL && hits == 2ULL);
+
+    // Fill every ivar of a function with a distinct value and check the clone reproduces each one (an
+    // ivar added later but not copied fails here). The lock and the label are per object.
+    Class fnCls = objc_getClass("NMV2Function");
+    id src = [[fnCls alloc] init];
+    unsigned count = 0;
+    Ivar *ivars = class_copyIvarList(fnCls, &count);
+    std::vector<id> keepAlive;
+    for (unsigned i = 0; i < count; ++i) {
+        const char *name = ivar_getName(ivars[i]);
+        const char *enc = ivar_getTypeEncoding(ivars[i]);
+        if (!strcmp(name, "_lock") || !strcmp(name, "_label")) continue;
+        if (enc[0] == '@') {
+            id v = !strcmp(name, "_device") ? (id)dev : [NSString stringWithFormat:@"value-of-%s", name];
+            keepAlive.push_back(v);
+            object_setIvar(src, ivars[i], v);
+        } else {
+            NSUInteger size = 0;
+            NSGetSizeAndAlignment(enc, &size, nullptr);
+            uint8_t *p = (uint8_t *)(__bridge void *)src + ivar_getOffset(ivars[i]);
+            if (enc[0] == 'B') {
+                p[0] = 1u; // a BOOL holds 0 or 1 only
+            } else {
+                for (NSUInteger b = 0; b < size; ++b) p[b] = (uint8_t)(0x40u + i * 3u + b);
+            }
+        }
+    }
+    id clone = nm_v2_host_test_clone_compiled_function((id<MTLFunction>)src);
+    assert(clone != nil && clone != src);
+    unsigned mismatches = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const char *name = ivar_getName(ivars[i]);
+        const char *enc = ivar_getTypeEncoding(ivars[i]);
+        if (!strcmp(name, "_lock") || !strcmp(name, "_label")) continue;
+        BOOL same = NO;
+        if (enc[0] == '@') {
+            id a = object_getIvar(src, ivars[i]);
+            id b = object_getIvar(clone, ivars[i]);
+            same = (a == b) || [a isEqual:b];
+        } else {
+            NSUInteger size = 0;
+            NSGetSizeAndAlignment(enc, &size, nullptr);
+            same = memcmp((const uint8_t *)(__bridge void *)src + ivar_getOffset(ivars[i]),
+                          (const uint8_t *)(__bridge void *)clone + ivar_getOffset(ivars[i]), size) == 0;
+        }
+        if (!same) {
+            fprintf(stderr, "FAIL: clone does not copy NMV2Function ivar %s (%s)\n", name, enc);
+            ++mismatches;
+        }
+    }
+    free(ivars);
+    assert(mismatches == 0u);
+    printf("PASS: library specialization cache hands out independent, complete clones\n");
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -916,6 +986,7 @@ int main() {
         NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);
         NMV2_RUN_TEST(test_linked_functions_groups_collection_and_dedup, dev);
         NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
+        NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;
