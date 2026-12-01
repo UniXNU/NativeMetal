@@ -50,7 +50,187 @@ void format_io_tag(const std::string &tag, char dst[64]) {
     dst[62] = '\0';
 }
 
+void mark_readonly_global_loads(nir_shader *nir) {
+    static const bool s_enable = []() {
+        const char *e = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
+        return !e || !e[0] || e[0] != '0';
+    }();
+    if (!s_enable) return;
+
+    bool has_global_write = false;
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+                if (op == nir_intrinsic_store_global ||
+                    op == nir_intrinsic_global_atomic ||
+                    op == nir_intrinsic_global_atomic_swap ||
+                    op == nir_intrinsic_store_ssbo ||
+                    op == nir_intrinsic_ssbo_atomic ||
+                    op == nir_intrinsic_ssbo_atomic_swap) {
+                    has_global_write = true;
+                    break;
+                }
+            }
+            if (has_global_write) break;
+        }
+        if (has_global_write) break;
+    }
+    nir_foreach_function_impl (impl, nir) {
+        nir_block *entry_block = nir_start_block(impl);
+        nir_foreach_block (block, impl) {
+            const bool is_entry = (block == entry_block);
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic == nir_intrinsic_load_global) {
+                    unsigned acc = static_cast<unsigned>(nir_intrinsic_access(intr));
+                    if (!has_global_write) {
+                        acc |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+                    }
+                    if (is_entry &&
+                        (acc & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
+                            (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
+                        acc |= ACCESS_CAN_SPECULATE;
+                    }
+                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc));
+                }
+            }
+        }
+    }
+}
+
+// Peel small constant 32-bit field offsets out of i2i64/u2u64(iadd/ior(dyn32, imm))
+// in load_global/store_global address expressions so Mesa's nir_opt_load_store_vectorize
+// coalesces scalar struct/matrix loads into vec4 ldg and ir3 uses hardware imm offsets.
+void peel_global_const_offset(nir_shader *nir) {
+    static const bool s_enable = []() {
+        const char *e = std::getenv("NM_AIR_PEEL_GLOBAL_OFF");
+        return !e || !e[0] || e[0] != '0';
+    }();
+    if (!s_enable) return;
+
+    auto extract_peelable_off32 = [](nir_def *ext_def,
+                                     nir_op &out_ext_op,
+                                     nir_def *&out_dyn32,
+                                     uint64_t &out_k) -> bool {
+        if (!ext_def || ext_def->bit_size != 64 || ext_def->num_components != 1) return false;
+        nir_instr *ei = nir_def_instr(ext_def);
+        if (!ei || ei->type != nir_instr_type_alu) return false;
+        nir_alu_instr *ealu = nir_instr_as_alu(ei);
+        if (ealu->op != nir_op_i2i64 && ealu->op != nir_op_u2u64) return false;
+        nir_def *in32 = ealu->src[0].src.ssa;
+        if (!in32 || in32->bit_size != 32 || in32->num_components != 1) return false;
+        nir_instr *ii = nir_def_instr(in32);
+        if (!ii || ii->type != nir_instr_type_alu) return false;
+        nir_alu_instr *ialu = nir_instr_as_alu(ii);
+        if (ialu->op != nir_op_iadd && ialu->op != nir_op_ior) return false;
+
+        int const_idx = -1;
+        uint32_t k = 0;
+        for (int s = 0; s < 2; ++s) {
+            if (nir_src_is_const(ialu->src[s].src)) {
+                const uint32_t v = nir_src_as_uint(ialu->src[s].src);
+                if (v > 0u && v <= 65536u) {
+                    const_idx = s;
+                    k = v;
+                    break;
+                }
+            }
+        }
+        if (const_idx < 0) return false;
+        nir_def *dyn = ialu->src[1 - const_idx].src.ssa;
+        if (!dyn || dyn->bit_size != 32 || dyn->num_components != 1) return false;
+
+        if (ialu->op == nir_op_ior) {
+            // Only peel ior(dyn, k) when dyn's low bits covering k are provably zero.
+            nir_instr *di = nir_def_instr(dyn);
+            if (!di || di->type != nir_instr_type_alu) return false;
+            nir_alu_instr *dalu = nir_instr_as_alu(di);
+            bool disjoint = false;
+            if (dalu->op == nir_op_ishl && nir_src_is_const(dalu->src[1].src)) {
+                const uint32_t sh = nir_src_as_uint(dalu->src[1].src) & 31u;
+                disjoint = (sh < 32u && k < (1u << sh));
+            } else if (dalu->op == nir_op_iand) {
+                for (int s = 0; s < 2; ++s) {
+                    if (nir_src_is_const(dalu->src[s].src)) {
+                        const uint32_t mask = nir_src_as_uint(dalu->src[s].src);
+                        if ((mask & k) == 0u) {
+                            disjoint = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!disjoint) return false;
+        }
+
+        out_ext_op = ealu->op;
+        out_dyn32 = dyn;
+        out_k = static_cast<uint64_t>(k);
+        return true;
+    };
+
+    bool progress = false;
+    nir_foreach_function_impl (impl, nir) {
+        bool impl_progress = false;
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                nir_src *addr_src = nullptr;
+                if (intr->intrinsic == nir_intrinsic_load_global) {
+                    addr_src = &intr->src[0];
+                } else if (intr->intrinsic == nir_intrinsic_store_global) {
+                    addr_src = &intr->src[1];
+                } else {
+                    continue;
+                }
+                nir_def *addr = addr_src->ssa;
+                if (!addr || addr->bit_size != 64 || addr->num_components != 1) continue;
+                nir_instr *ai = nir_def_instr(addr);
+                if (!ai || ai->type != nir_instr_type_alu) continue;
+                nir_alu_instr *aalu = nir_instr_as_alu(ai);
+                if (aalu->op != nir_op_iadd) continue;
+
+                nir_op ext_op = nir_op_i2i64;
+                nir_def *dyn32 = nullptr;
+                nir_def *base64 = nullptr;
+                uint64_t k = 0;
+                if (extract_peelable_off32(aalu->src[1].src.ssa, ext_op, dyn32, k)) {
+                    base64 = aalu->src[0].src.ssa;
+                } else if (extract_peelable_off32(aalu->src[0].src.ssa, ext_op, dyn32, k)) {
+                    base64 = aalu->src[1].src.ssa;
+                } else {
+                    continue;
+                }
+                if (!base64 || base64->bit_size != 64 || base64->num_components != 1) continue;
+
+                nir_builder b = nir_builder_at(nir_before_instr(instr));
+                nir_def *ext = (ext_op == nir_op_i2i64) ? nir_i2i64(&b, dyn32) : nir_u2u64(&b, dyn32);
+                nir_def *new_base = nir_iadd(&b, base64, ext);
+                nir_def *new_addr = nir_iadd_imm(&b, new_base, k);
+                nir_src_rewrite(addr_src, new_addr);
+                impl_progress = true;
+            }
+        }
+        if (impl_progress) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+            progress = true;
+        }
+    }
+    if (progress) {
+        nir_opt_copy_prop(nir);
+        nir_opt_constant_folding(nir);
+        nir_opt_algebraic(nir);
+        nir_opt_cse(nir);
+        nir_opt_dce(nir);
+    }
+}
+
 void run_frontend_nir_passes(nir_shader *nir) {
+    mark_readonly_global_loads(nir);
     nir_lower_global_vars_to_local(nir);
     nir_opt_deref(nir);
     nir_opt_find_array_copies(nir);
@@ -95,6 +275,9 @@ void run_frontend_nir_passes(nir_shader *nir) {
         progress |= nir_opt_undef(nir);
         if (!progress) break;
     }
+
+    mark_readonly_global_loads(nir);
+    peel_global_const_offset(nir);
 
     // Sink constants, copies, and UBO loads into their consuming basic blocks to shorten live
     // ranges and skip cold-branch loads before SSBO sub-16 lowering and ir3_finalize_nir.
@@ -274,10 +457,21 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
     }
 
+    static const bool s_cs_single_on_spill = []() {
+        const char *e = std::getenv("NM_AIR_CS_SINGLE_ON_SPILL");
+        return !e || !e[0] || e[0] != '0';
+    }();
+    nir_shader *cs_retry_nir =
+        (s_cs_single_on_spill && entry.stage == AirStage::Compute &&
+         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE)
+            ? nir_shader_clone(nullptr, nir)
+            : nullptr;
+
     // ir3_shader_from_nir takes ownership of `nir`!
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
     if (!shader) {
         ralloc_free(nir);
+        if (cs_retry_nir) ralloc_free(cs_retry_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_from_nir returned null";
         return res;
@@ -288,9 +482,35 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
         ir3_shader_destroy(shader);
+        if (cs_retry_nir) ralloc_free(cs_retry_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
         return res;
+    }
+
+    if (cs_retry_nir) {
+        if (v->info.double_threadsize && v->pvtmem_size > 0u) {
+            struct ir3_shader_options single_opts = sh_opts;
+            single_opts.api_wavesize = IR3_SINGLE_ONLY;
+            single_opts.real_wavesize = IR3_SINGLE_ONLY;
+            struct ir3_shader *s2 = ir3_shader_from_nir(compiler, cs_retry_nir, &single_opts);
+            cs_retry_nir = nullptr;
+            if (s2) {
+                struct ir3_shader_variant *v2 =
+                    ir3_shader_get_variant(s2, &key, false, opts.capture_disasm, nullptr, nullptr);
+                if (v2 && v2->bin && v2->info.size > 0 && v2->info.sizedwords > 0 &&
+                    v2->pvtmem_size < v->pvtmem_size) {
+                    ir3_shader_destroy(shader);
+                    shader = s2;
+                    v = v2;
+                } else {
+                    ir3_shader_destroy(s2);
+                }
+            }
+        } else {
+            ralloc_free(cs_retry_nir);
+            cs_retry_nir = nullptr;
+        }
     }
 
     res.ir3_bytes.resize(v->info.size);
