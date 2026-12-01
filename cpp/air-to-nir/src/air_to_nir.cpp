@@ -37,6 +37,7 @@ enum class PtrKind : uint8_t {
     ConstGlobalData,
     Selected,
     PredicatedOff,
+    GlobalAddr, // 64-bit GPU virtual address or Tier-2 bindless gpuResourceID loaded from memory
 };
 
 static const char *ptr_kind_name(PtrKind k) {
@@ -57,6 +58,7 @@ static const char *ptr_kind_name(PtrKind k) {
         case PtrKind::ConstGlobalData: return "ConstGlobalData";
         case PtrKind::Selected: return "Selected";
         case PtrKind::PredicatedOff: return "PredicatedOff";
+        case PtrKind::GlobalAddr: return "GlobalAddr";
     }
     return "Unknown";
 }
@@ -91,6 +93,8 @@ struct PointerRef {
     const AirModule *fn_ref_mod = nullptr;
     const AirFunction *fn_ref = nullptr;
     nir_def *byte_offset = nullptr; // 32-bit byte offset from base
+    nir_def *global_va = nullptr;   // 64-bit GPU VA / gpuResourceID for PtrKind::GlobalAddr
+    bool is_constant_space = false; // Metal addrspace(2) immutable constant buffer pointer
 };
 
 static uint64_t mask_for_bits(unsigned bs) {
@@ -408,6 +412,7 @@ static bool ptr_same_storage_base(const PointerRef &a, const PointerRef &b) {
     if (a.kind != b.kind || a.kind == PtrKind::Invalid || a.kind == PtrKind::Selected) return false;
     switch (a.kind) {
         case PtrKind::PredicatedOff:
+        case PtrKind::GlobalAddr:
             return true;
         case PtrKind::LocalAlloca:
             if (a.local_var == nullptr && b.local_var == nullptr) {
@@ -978,6 +983,60 @@ private:
         struct _nir_bindless_resource_ir3_indices idx{};
         idx.desc_set = desc_set;
         return _nir_build_bindless_resource_ir3(&b_, 32, nir_imm_int(&b_, static_cast<int>(desc_slot)), idx);
+    }
+
+    nir_def *make_bindless_handle_dynamic(uint32_t desc_set, nir_def *desc_slot) {
+        struct _nir_bindless_resource_ir3_indices idx{};
+        idx.desc_set = desc_set;
+        return _nir_build_bindless_resource_ir3(&b_, 32, as_u32(desc_slot), idx);
+    }
+
+    nir_def *effective_global_va(const PointerRef &p) {
+        nir_def *base = p.global_va ? p.global_va : nir_imm_int64(&b_, 0);
+        if (base->bit_size != 64) base = nir_u2u64(&b_, base);
+        if (p.byte_offset) {
+            uint64_t bo_c = 0;
+            if (!eval_const_u64(p.byte_offset, bo_c) || bo_c != 0) {
+                nir_def *off64 = (p.byte_offset->bit_size == 64)
+                                     ? p.byte_offset
+                                     : nir_i2i64(&b_, p.byte_offset);
+                base = nir_iadd(&b_, base, off64);
+            }
+        }
+        return base;
+    }
+
+    nir_def *make_tex_bindless_handle(const PointerRef &p) {
+        if (p.kind == PtrKind::GlobalAddr) {
+            return make_bindless_handle_dynamic(2u, nir_u2u32(&b_, effective_global_va(p)));
+        }
+        return make_bindless_handle(stage_desc_set(), p.desc_slot);
+    }
+
+    nir_def *make_sampler_bindless_handle(const PointerRef &p) {
+        if (p.kind == PtrKind::GlobalAddr) {
+            return make_bindless_handle_dynamic(3u, nir_u2u32(&b_, effective_global_va(p)));
+        }
+        return make_bindless_handle(stage_desc_set(), p.desc_slot);
+    }
+
+    static void parse_tex_dim_from_intrinsic(const std::string &name, uint32_t &dim, bool &is_array) {
+        is_array = (name.find("_array") != std::string::npos);
+        if (name.find("2d_ms") != std::string::npos) {
+            dim = 6u; // MS
+        } else if (name.find("cube") != std::string::npos) {
+            dim = 4u; // Cube
+        } else if (name.find("buffer") != std::string::npos) {
+            dim = 5u; // Buf
+            is_array = false;
+        } else if (name.find("3d") != std::string::npos) {
+            dim = 3u;
+            is_array = false;
+        } else if (name.find("1d") != std::string::npos) {
+            dim = 1u;
+        } else {
+            dim = 2u;
+        }
     }
 
     nir_def *as_u32(nir_def *v) {
@@ -2325,23 +2384,77 @@ private:
             out.ptr.byte_offset = nir_imm_int(&b_, 0);
             return true;
         }
-        if (ptr.kind == PtrKind::ArgumentBuffer &&
-            res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Pointer) {
-            nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
-            uint64_t bo = 0;
-            if (!eval_const_u64(off, bo)) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                            "dynamic non-constant offset load of resource pointer from argument buffer '" + ptr.argbuf_name + "'");
+        if (res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Pointer) {
+            if (ptr.kind == PtrKind::ArgumentBuffer && ptr.argbuf_fields && !ptr.argbuf_fields->empty()) {
+                nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+                uint64_t bo = 0;
+                if (eval_const_u64(off, bo)) {
+                    PointerRef resolved;
+                    if (resolve_argbuf_ptr_field(ptr, static_cast<uint32_t>(bo), res_tid, resolved, true)) {
+                        out.is_ptr = true;
+                        out.ptr = std::move(resolved);
+                        return true;
+                    }
+                    if (status_ != NM_AIR_OK) return false;
+                }
             }
-            PointerRef resolved;
-            if (!resolve_argbuf_ptr_field(ptr, static_cast<uint32_t>(bo), res_tid, resolved, true)) {
-                if (status_ != NM_AIR_OK) return false;
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                            "argument buffer '" + ptr.argbuf_name + "' has no resource field at byte offset " + std::to_string(bo));
+            // Tier 2 Argument Buffer / device pointer / descriptor-table load -> 64-bit GlobalAddr
+            nir_def *va64 = nullptr;
+            if (ptr.kind == PtrKind::GlobalAddr) {
+                nir_def *addr = effective_global_va(ptr);
+                struct _nir_load_global_indices gidx{};
+                if (ptr.is_constant_space) {
+                    gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+                }
+                gidx.align_mul = std::max(8u, align);
+                gidx.align_offset = 0;
+                nir_def *pair = _nir_build_load_global(&b_, 2, 32, addr, gidx);
+                va64 = nir_pack_64_2x32(&b_, pair);
+            } else if (ptr.kind == PtrKind::ArgumentBuffer || ptr.kind == PtrKind::ConstantBuffer) {
+                nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+                nir_def *buf = opts_.bindless
+                                   ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
+                                   : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+                struct _nir_load_ubo_indices idx{};
+                idx.align_mul = std::max(4u, align);
+                idx.align_offset = 0;
+                idx.range_base = 0;
+                idx.range = ptr.buffer_size ? ptr.buffer_size : 65536u;
+                nir_def *pair = _nir_build_load_ubo(&b_, 2, 32, buf, off, idx);
+                va64 = nir_pack_64_2x32(&b_, pair);
+            } else if (ptr.kind == PtrKind::DeviceBuffer) {
+                nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+                nir_def *buf = opts_.bindless
+                                   ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
+                                   : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+                struct _nir_load_ssbo_indices idx{};
+                idx.align_mul = std::max(4u, align);
+                idx.align_offset = 0;
+                nir_def *pair = _nir_build_load_ssbo(&b_, 2, 32, buf, off, idx);
+                va64 = nir_pack_64_2x32(&b_, pair);
+            } else if (ptr.kind == PtrKind::ThreadgroupBuffer) {
+                nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+                struct _nir_load_shared_indices idx{};
+                idx.base = static_cast<int>(ptr.shared_base);
+                idx.align_mul = std::max(4u, align);
+                idx.align_offset = 0;
+                nir_def *pair = _nir_build_load_shared(&b_, 2, 32, off, idx);
+                va64 = nir_pack_64_2x32(&b_, pair);
             }
-            out.is_ptr = true;
-            out.ptr = std::move(resolved);
-            return true;
+            if (va64) {
+                out.is_ptr = true;
+                out.ptr = PointerRef{};
+                out.ptr.kind = PtrKind::GlobalAddr;
+                out.ptr.global_va = va64;
+                out.ptr.pointee_tid = cur_mod_->types[res_tid].elem_type;
+                out.ptr.byte_offset = nir_imm_int(&b_, 0);
+                out.ptr.is_constant_space = (cur_mod_->types[res_tid].addr_space == 2u);
+                return true;
+            }
+            if (ptr.kind == PtrKind::ArgumentBuffer) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                            "argument buffer '" + ptr.argbuf_name + "' pointer load failed");
+            }
         }
 
         uint32_t nc = 1, bs = 32;
@@ -2391,6 +2504,41 @@ private:
             idx.range_base = 0;
             idx.range = ptr.buffer_size ? ptr.buffer_size : 65536u;
             nir_def *v = _nir_build_load_ubo(&b_, nc, load_bs, buf, off, idx);
+            if (is_half_mem && !opts_.allow_fp16) v = nir_f2f32(&b_, v);
+            else if (bs == 1) v = nir_i2b(&b_, v);
+            out.ssa = v;
+            return true;
+        }
+        if (ptr.kind == PtrKind::GlobalAddr) {
+            nir_def *addr = effective_global_va(ptr);
+            const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
+            const enum gl_access_qualifier gacc = ptr.is_constant_space
+                ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
+                : static_cast<enum gl_access_qualifier>(0);
+            nir_def *v = nullptr;
+            if (nc <= 4u) {
+                struct _nir_load_global_indices gidx{};
+                gidx.access = gacc;
+                gidx.align_mul = eff_align;
+                gidx.align_offset = 0;
+                v = _nir_build_load_global(&b_, nc, load_bs, addr, gidx);
+            } else {
+                nir_def *lanes[16];
+                for (uint32_t ci = 0; ci < nc; ) {
+                    const uint32_t chunk = std::min(4u, nc - ci);
+                    nir_def *caddr = (ci == 0) ? addr : nir_iadd_imm(&b_, addr, static_cast<int64_t>(ci * elem_bytes));
+                    struct _nir_load_global_indices gidx{};
+                    gidx.access = gacc;
+                    gidx.align_mul = eff_align;
+                    gidx.align_offset = 0;
+                    nir_def *cv = _nir_build_load_global(&b_, chunk, load_bs, caddr, gidx);
+                    for (uint32_t k = 0; k < chunk; ++k) {
+                        lanes[ci + k] = (chunk == 1) ? cv : nir_channel(&b_, cv, k);
+                    }
+                    ci += chunk;
+                }
+                v = nir_vec(&b_, lanes, nc);
+            }
             if (is_half_mem && !opts_.allow_fp16) v = nir_f2f32(&b_, v);
             else if (bs == 1) v = nir_i2b(&b_, v);
             out.ssa = v;
@@ -2545,6 +2693,40 @@ private:
                 return true;
             }
         }
+        if (val.is_ptr && val.ptr.kind == PtrKind::GlobalAddr) {
+            nir_def *pair = nir_unpack_64_2x32(&b_, effective_global_va(val.ptr));
+            if (ptr.kind == PtrKind::GlobalAddr) {
+                nir_def *addr = effective_global_va(ptr);
+                struct _nir_store_global_indices gidx{};
+                gidx.write_mask = 0x3u;
+                gidx.align_mul = std::max(4u, align);
+                gidx.align_offset = 0;
+                _nir_build_store_global(&b_, pair, addr, gidx);
+                return true;
+            }
+            if (ptr.kind == PtrKind::DeviceBuffer) {
+                nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+                nir_def *buf = opts_.bindless
+                                   ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
+                                   : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+                struct _nir_store_ssbo_indices idx{};
+                idx.write_mask = 0x3u;
+                idx.align_mul = std::max(4u, align);
+                idx.align_offset = 0;
+                _nir_build_store_ssbo(&b_, pair, buf, off, idx);
+                return true;
+            }
+            if (ptr.kind == PtrKind::ThreadgroupBuffer) {
+                nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+                struct _nir_store_shared_indices idx{};
+                idx.base = static_cast<int>(ptr.shared_base);
+                idx.write_mask = 0x3u;
+                idx.align_mul = std::max(4u, align);
+                idx.align_offset = 0;
+                _nir_build_store_shared(&b_, pair, off, idx);
+                return true;
+            }
+        }
         if (!val.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "store of non-SSA value");
         uint32_t nc = val.ssa->num_components;
         uint32_t bs = val.ssa->bit_size;
@@ -2621,6 +2803,32 @@ private:
             store_to_word_array(ptr.local_var, off, val.ssa, val.type_id);
             return true;
         }
+        if (ptr.kind == PtrKind::GlobalAddr) {
+            nir_def *addr = effective_global_va(ptr);
+            const uint32_t elem_bytes = std::max(1u, bs / 8u);
+            if (nc <= 4u) {
+                struct _nir_store_global_indices gidx{};
+                gidx.write_mask = wrmask;
+                gidx.align_mul = eff_align;
+                gidx.align_offset = 0;
+                _nir_build_store_global(&b_, sv, addr, gidx);
+            } else {
+                for (uint32_t ci = 0; ci < nc; ) {
+                    const uint32_t chunk = std::min(4u, nc - ci);
+                    nir_def *caddr = (ci == 0) ? addr : nir_iadd_imm(&b_, addr, static_cast<int64_t>(ci * elem_bytes));
+                    nir_def *clanes[4];
+                    for (uint32_t k = 0; k < chunk; ++k) clanes[k] = nir_channel(&b_, sv, ci + k);
+                    nir_def *cv = (chunk == 1) ? clanes[0] : nir_vec(&b_, clanes, chunk);
+                    struct _nir_store_global_indices gidx{};
+                    gidx.write_mask = (1u << chunk) - 1u;
+                    gidx.align_mul = eff_align;
+                    gidx.align_offset = 0;
+                    _nir_build_store_global(&b_, cv, caddr, gidx);
+                    ci += chunk;
+                }
+            }
+            return true;
+        }
         if (ptr.kind == PtrKind::DeviceBuffer) {
             nir_def *buf = opts_.bindless
                                ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
@@ -2675,7 +2883,33 @@ private:
             out.type_id = dst_tid;
             if (dst_tid < cur_mod_->types.size() && cur_mod_->types[dst_tid].kind == TypeKind::Pointer) {
                 out.ptr.pointee_tid = cur_mod_->types[dst_tid].elem_type;
+                if (opcode == 12) {
+                    out.ptr.is_constant_space = (cur_mod_->types[dst_tid].addr_space == 2u);
+                } else if (cur_mod_->types[dst_tid].addr_space == 2u) {
+                    out.ptr.is_constant_space = true;
+                }
             }
+            return true;
+        }
+        if (src.is_ptr && opcode == 9) { // PtrToInt
+            uint32_t dnc = 1, dbs = 64;
+            bool dfp = false;
+            if (!get_vec_info(dst_tid, dnc, dbs, dfp)) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "PtrToInt unsupported dst type");
+            nir_def *va = (src.ptr.kind == PtrKind::GlobalAddr)
+                              ? effective_global_va(src.ptr)
+                              : (src.ptr.byte_offset ? nir_u2u64(&b_, src.ptr.byte_offset) : nir_imm_int64(&b_, 0));
+            out.ssa = (dbs == 64) ? va : nir_u2uN(&b_, va, dbs);
+            return true;
+        }
+        if (opcode == 10 && src.ssa &&
+            dst_tid < cur_mod_->types.size() && cur_mod_->types[dst_tid].kind == TypeKind::Pointer) { // IntToPtr
+            out.is_ptr = true;
+            out.ptr = PointerRef{};
+            out.ptr.kind = PtrKind::GlobalAddr;
+            out.ptr.global_va = (src.ssa->bit_size == 64) ? src.ssa : nir_u2u64(&b_, src.ssa);
+            out.ptr.pointee_tid = cur_mod_->types[dst_tid].elem_type;
+            out.ptr.byte_offset = nir_imm_int(&b_, 0);
+            out.ptr.is_constant_space = (cur_mod_->types[dst_tid].addr_space == 2u);
             return true;
         }
         if (!src.ssa) {
@@ -2961,6 +3195,13 @@ private:
             out_def = _nir_build_shared_atomic(&b_, val->bit_size, sh_off, val, idx);
             return true;
         }
+        if (ptr.kind == PtrKind::GlobalAddr) {
+            nir_def *addr = effective_global_va(ptr);
+            struct _nir_global_atomic_indices gidx{};
+            gidx.atomic_op = aop;
+            out_def = _nir_build_global_atomic(&b_, val->bit_size, addr, val, gidx);
+            return true;
+        }
         if (ptr.kind != PtrKind::DeviceBuffer) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic RMW on non-device/non-threadgroup pointer");
         }
@@ -3020,6 +3261,13 @@ private:
             idx.base = 0;
             idx.atomic_op = nir_atomic_op_cmpxchg;
             out_def = _nir_build_shared_atomic_swap(&b_, cmp->bit_size, sh_off, cmp, nw, idx);
+            return true;
+        }
+        if (ptr.kind == PtrKind::GlobalAddr) {
+            nir_def *addr = effective_global_va(ptr);
+            struct _nir_global_atomic_swap_indices gidx{};
+            gidx.atomic_op = nir_atomic_op_cmpxchg;
+            out_def = _nir_build_global_atomic_swap(&b_, cmp->bit_size, addr, cmp, nw, gidx);
             return true;
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
@@ -3221,10 +3469,14 @@ private:
         }
 
         const PointerRef &tex_ptr = args[0].ptr;
-        const enum glsl_sampler_dim dim = tex_dim_to_glsl(tex_ptr.tex_dim);
-        const bool is_array = tex_ptr.tex_array;
+        uint32_t eff_tex_dim = tex_ptr.tex_dim;
+        bool is_array = tex_ptr.tex_array;
+        if (tex_ptr.kind == PtrKind::GlobalAddr) {
+            parse_tex_dim_from_intrinsic(name, eff_tex_dim, is_array);
+        }
+        const enum glsl_sampler_dim dim = tex_dim_to_glsl(eff_tex_dim);
         const bool is_depth = tex_ptr.tex_depth || contains(name, "depth_");
-        const uint32_t ccomps = tex_coord_comps(tex_ptr.tex_dim, is_array);
+        const uint32_t ccomps = tex_coord_comps(eff_tex_dim, is_array);
 
         // Determine destination type from inst.type_id (note sample/read return { <4 x T>, i8 } or <4 x T>)
         uint32_t color_tid = inst.type_id;
@@ -3280,7 +3532,7 @@ private:
                 store_src_type = static_cast<nir_alu_type>(nir_type_int | color->bit_size);
             }
             if (opts_.bindless) {
-                nir_def *h = make_bindless_handle(stage_desc_set(), tex_ptr.desc_slot);
+                nir_def *h = make_tex_bindless_handle(tex_ptr);
                 struct _nir_bindless_image_store_indices idx{};
                 idx.image_dim = dim;
                 idx.image_array = is_array;
@@ -3295,6 +3547,96 @@ private:
                 idx.src_type = store_src_type;
                 _nir_build_image_store(&b_, nir_imm_int(&b_, static_cast<int>(tex_ptr.metal_index)),
                                        coord, sample_idx, color, lod, idx);
+            }
+            return true;
+        }
+
+        // 1b. Texture atomics: air.atomic_fetch_<op>_explicit_texture_* / air.atomic_exchange_explicit_texture_*
+        if (starts_with(name, "air.atomic_fetch_") || starts_with(name, "air.atomic_exchange_explicit_texture_") ||
+            starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_")) {
+            if (args.size() < 3 || !args[1].ssa) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed texture atomic args");
+            }
+            const bool is_cmpxchg = starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_");
+            const bool is_signed = contains(name, ".s.");
+            nir_atomic_op aop = nir_atomic_op_iadd;
+            if (starts_with(name, "air.atomic_exchange_")) aop = nir_atomic_op_xchg;
+            else if (contains(name, "_add_")) aop = nir_atomic_op_iadd;
+            else if (contains(name, "_sub_")) aop = nir_atomic_op_iadd;
+            else if (contains(name, "_min_")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
+            else if (contains(name, "_max_")) aop = is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
+            else if (contains(name, "_and_")) aop = nir_atomic_op_iand;
+            else if (contains(name, "_or_")) aop = nir_atomic_op_ior;
+            else if (contains(name, "_xor_")) aop = nir_atomic_op_ixor;
+
+            nir_def *coord = args[1].ssa;
+            size_t data_idx = 2u;
+            if (is_array && args.size() >= 4 && args[2].ssa) {
+                nir_def *lanes[4];
+                for (uint32_t i = 0; i < ccomps - 1u; ++i) {
+                    lanes[i] = as_u32(nir_channel(&b_, coord, std::min<uint32_t>(i, coord->num_components - 1u)));
+                }
+                lanes[ccomps - 1u] = as_u32(args[2].ssa);
+                coord = nir_vec(&b_, lanes, ccomps);
+                data_idx = 3u;
+            } else {
+                coord = as_u32(coord);
+            }
+            if (coord->num_components < 4) coord = resize_vec(coord, 4);
+            nir_def *sample0 = nir_imm_int(&b_, 0);
+            nir_def *h = opts_.bindless ? make_tex_bindless_handle(tex_ptr)
+                                        : nir_imm_int(&b_, static_cast<int>(tex_ptr.metal_index));
+            nir_def *old_scalar = nullptr;
+            if (is_cmpxchg) {
+                if (data_idx + 1u >= args.size() || !args[data_idx].ssa || !args[data_idx + 1u].ssa) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing cmpxchg operands");
+                }
+                nir_def *cmp_s = nir_channel(&b_, args[data_idx].ssa, 0);
+                nir_def *val_s = nir_channel(&b_, args[data_idx + 1u].ssa, 0);
+                if (opts_.bindless) {
+                    struct _nir_bindless_image_atomic_swap_indices aidx{};
+                    aidx.image_dim = dim;
+                    aidx.image_array = is_array;
+                    aidx.format = PIPE_FORMAT_NONE;
+                    aidx.atomic_op = nir_atomic_op_cmpxchg;
+                    old_scalar = _nir_build_bindless_image_atomic_swap(&b_, cmp_s->bit_size, h, coord, sample0, cmp_s, val_s, aidx);
+                } else {
+                    struct _nir_image_atomic_swap_indices aidx{};
+                    aidx.image_dim = dim;
+                    aidx.image_array = is_array;
+                    aidx.format = PIPE_FORMAT_NONE;
+                    aidx.atomic_op = nir_atomic_op_cmpxchg;
+                    old_scalar = _nir_build_image_atomic_swap(&b_, cmp_s->bit_size, h, coord, sample0, cmp_s, val_s, aidx);
+                }
+            } else {
+                if (data_idx >= args.size() || !args[data_idx].ssa) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing data operand");
+                }
+                nir_def *val_s = nir_channel(&b_, args[data_idx].ssa, 0);
+                if (contains(name, "_sub_")) val_s = nir_ineg(&b_, val_s);
+                if (opts_.bindless) {
+                    struct _nir_bindless_image_atomic_indices aidx{};
+                    aidx.image_dim = dim;
+                    aidx.image_array = is_array;
+                    aidx.format = PIPE_FORMAT_NONE;
+                    aidx.atomic_op = aop;
+                    old_scalar = _nir_build_bindless_image_atomic(&b_, val_s->bit_size, h, coord, sample0, val_s, aidx);
+                } else {
+                    struct _nir_image_atomic_indices aidx{};
+                    aidx.image_dim = dim;
+                    aidx.image_array = is_array;
+                    aidx.format = PIPE_FORMAT_NONE;
+                    aidx.atomic_op = aop;
+                    old_scalar = _nir_build_image_atomic(&b_, val_s->bit_size, h, coord, sample0, val_s, aidx);
+                }
+            }
+            out.type_id = inst.type_id;
+            if (dnc > 1u) {
+                nir_def *z = nir_imm_intN_t(&b_, 0, old_scalar->bit_size);
+                nir_def *lanes[4] = {old_scalar, z, z, z};
+                out.ssa = nir_vec(&b_, lanes, std::min(dnc, 4u));
+            } else {
+                out.ssa = old_scalar;
             }
             return true;
         }
@@ -3330,7 +3672,7 @@ private:
             }
             unsigned si = 0;
             if (opts_.bindless) {
-                tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_bindless_handle(stage_desc_set(), tex_ptr.desc_slot));
+                tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(tex_ptr));
             } else {
                 tex->texture_index = tex_ptr.metal_index;
             }
@@ -3400,7 +3742,7 @@ private:
 
             std::vector<nir_tex_src> srcs;
             if (opts_.bindless) {
-                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_bindless_handle(stage_desc_set(), rtex_ptr.desc_slot)));
+                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(rtex_ptr)));
             }
             srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, ccomps)));
             if (is_ms) {
@@ -3596,8 +3938,8 @@ private:
                 }
                 std::vector<nir_tex_src> srcs;
                 if (opts_.bindless) {
-                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_bindless_handle(stage_desc_set(), stex_ptr.desc_slot)));
-                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_sampler_handle, make_bindless_handle(stage_desc_set(), smp_ptr.desc_slot)));
+                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(stex_ptr)));
+                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_sampler_handle, make_sampler_bindless_handle(smp_ptr)));
                 }
                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, ccomps)));
                 if (cmp_val) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_comparator, cmp_val));
@@ -3854,10 +4196,22 @@ private:
         }
 
         // Texture, depth-texture & image operations
+        if (starts_with(name, "air.fence_texture_")) {
+            struct _nir_barrier_indices idx{};
+            idx.execution_scope = SCOPE_NONE;
+            idx.memory_scope = SCOPE_DEVICE;
+            idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+            idx.memory_modes = static_cast<nir_variable_mode>(nir_var_image | nir_var_mem_ssbo);
+            _nir_build_barrier(&b_, idx);
+            return true;
+        }
         if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
             starts_with(name, "air.sample_compare_") ||
             starts_with(name, "air.read_texture_") || starts_with(name, "air.read_depth_") ||
             starts_with(name, "air.write_texture_") ||
+            starts_with(name, "air.atomic_fetch_") ||
+            starts_with(name, "air.atomic_exchange_explicit_texture_") ||
+            starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_") ||
             starts_with(name, "air.gather_") ||
             starts_with(name, "air.get_width_texture_") || starts_with(name, "air.get_width_depth_") ||
             starts_with(name, "air.get_height_texture_") || starts_with(name, "air.get_height_depth_") ||
@@ -3974,6 +4328,41 @@ private:
             nir_def *bl = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_iand_imm(&b_, nir_ushr_imm(&b_, u, 11), 0x1F)), 1.0 / 31.0);
             nir_def *v = nir_vec3(&b_, r, g, bl);
             out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+            return true;
+        }
+
+        // Memory fence & device-coherent load/store
+        if (name == "air.atomic.fence") {
+            struct _nir_barrier_indices idx{};
+            idx.execution_scope = SCOPE_NONE;
+            idx.memory_scope = SCOPE_DEVICE;
+            idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+            idx.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_ssbo | nir_var_mem_shared | nir_var_image);
+            _nir_build_barrier(&b_, idx);
+            return true;
+        }
+        if (starts_with(name, "air.store.device_coherent.") && args.size() >= 2) {
+            if (args[0].is_ptr) return lower_store(args[0].ptr, args[1], 4);
+            if (args[1].is_ptr) return lower_store(args[1].ptr, args[0], 4);
+            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
+        }
+        if (starts_with(name, "air.load.device_coherent.") && !args.empty() && args[0].is_ptr) {
+            return lower_load(args[0].ptr, inst.type_id, 4, out);
+        }
+        if ((starts_with(name, "llvm.fshl.") || starts_with(name, "llvm.fshr.")) &&
+            args.size() >= 3 && args[0].ssa && args[1].ssa && args[2].ssa) {
+            const bool is_left = starts_with(name, "llvm.fshl.");
+            nir_def *a = args[0].ssa;
+            nir_def *bv = args[1].ssa;
+            const uint32_t w = a->bit_size;
+            nir_def *s = nir_iand_imm(&b_, args[2].ssa, static_cast<int64_t>(w - 1u));
+            nir_def *inv_s = nir_isub(&b_, nir_imm_intN_t(&b_, w, s->bit_size), s);
+            nir_def *s32 = as_u32(s);
+            nir_def *inv32 = as_u32(inv_s);
+            nir_def *shifted = is_left
+                                   ? nir_ior(&b_, nir_ishl(&b_, a, s32), nir_ushr(&b_, bv, inv32))
+                                   : nir_ior(&b_, nir_ishl(&b_, a, inv32), nir_ushr(&b_, bv, s32));
+            out.ssa = nir_bcsel(&b_, nir_ieq_imm(&b_, s, 0), is_left ? a : bv, shifted);
             return true;
         }
 
@@ -4659,6 +5048,15 @@ private:
             out.ssa = _nir_build_elect(&b_, 1);
             return true;
         }
+        if (op == "air.simd_is_helper_thread") {
+            nir_def *h = (entry_.stage == AirStage::Fragment)
+                             ? nir_is_helper_invocation(&b_, 1)
+                             : nir_imm_false(&b_);
+            uint32_t dnc = 1, dbs = 1; bool dfp = false;
+            get_vec_info(inst.type_id, dnc, dbs, dfp);
+            out.ssa = (dbs == 1) ? h : nir_b2iN(&b_, h, dbs);
+            return true;
+        }
         if (starts_with(op, "air.is_uniform.") && a0()) {
             meta_.uses_subgroups = true;
             nir_def *v = a0();
@@ -5041,6 +5439,8 @@ private:
                                 return nir_imm_true(&b_);
                             case PtrKind::Texture:
                                 return nir_imm_bool(&b_, p.is_null_tex);
+                            case PtrKind::GlobalAddr:
+                                return nir_ieq_imm(&b_, effective_global_va(p), 0);
                             case PtrKind::LocalAlloca:
                             case PtrKind::ConstGlobalData:
                             case PtrKind::FuncConstGlobal:
@@ -5098,7 +5498,9 @@ private:
                                 return sel;
                             }
                             nir_def *base_eq = nullptr;
-                            if (ptr_same_storage_base(a, b)) {
+                            if (a.kind == PtrKind::GlobalAddr && b.kind == PtrKind::GlobalAddr) {
+                                base_eq = nir_ieq(&b_, effective_global_va(a), effective_global_va(b));
+                            } else if (ptr_same_storage_base(a, b)) {
                                 nir_def *lo = a.byte_offset ? a.byte_offset : nir_imm_int(&b_, 0);
                                 nir_def *ro = b.byte_offset ? b.byte_offset : nir_imm_int(&b_, 0);
                                 base_eq = nir_ieq(&b_, lo, ro);
@@ -5205,6 +5607,28 @@ private:
                         }
                         if (tval.ptr.kind == PtrKind::Invalid && fval.ptr.kind == PtrKind::Invalid) {
                             out_v = tval;
+                            return true;
+                        }
+                        if (tval.ptr.kind == PtrKind::GlobalAddr && fval.ptr.kind == PtrKind::GlobalAddr) {
+                            out_v = tval;
+                            out_v.ptr.global_va = nir_bcsel(&b_, cond, effective_global_va(tval.ptr), effective_global_va(fval.ptr));
+                            out_v.ptr.byte_offset = nir_imm_int(&b_, 0);
+                            out_v.ptr.null_tex_cond = nullptr;
+                            out_v.ptr.is_constant_space = (tval.ptr.is_constant_space && fval.ptr.is_constant_space);
+                            return true;
+                        }
+                        if (tval.ptr.kind == PtrKind::GlobalAddr && fval.ptr.kind == PtrKind::Invalid) {
+                            out_v = tval;
+                            out_v.ptr.global_va = nir_bcsel(&b_, cond, effective_global_va(tval.ptr), nir_imm_int64(&b_, 0));
+                            out_v.ptr.byte_offset = nir_imm_int(&b_, 0);
+                            out_v.ptr.null_tex_cond = nullptr;
+                            return true;
+                        }
+                        if (fval.ptr.kind == PtrKind::GlobalAddr && tval.ptr.kind == PtrKind::Invalid) {
+                            out_v = fval;
+                            out_v.ptr.global_va = nir_bcsel(&b_, cond, nir_imm_int64(&b_, 0), effective_global_va(fval.ptr));
+                            out_v.ptr.byte_offset = nir_imm_int(&b_, 0);
+                            out_v.ptr.null_tex_cond = nullptr;
                             return true;
                         }
                         // Preserve nullability for `c ? nullptr : &x` and `c ? &x : nullptr`!
@@ -6329,6 +6753,7 @@ private:
         bool has_ptr_tmpl = false;
         bool has_null_state = false;
         nir_variable *var = nullptr;            // SSA value or Pointer byte_offset
+        nir_variable *global_va_var = nullptr;  // optional u64 GPU VA for PtrKind::GlobalAddr
         nir_variable *null_tex_var = nullptr;   // optional i1 for Pointer/Texture null state or Selected cond
         nir_variable *base_id_var = nullptr;    // optional u32 base selector for multi-base Pointer PHIs/spills
         PointerRef ptr_tmpl{};                  // local template for pointer fields inside nested aggregates / returns
@@ -6345,6 +6770,7 @@ private:
             --leaf_budget;
             out.is_ptr_offset = true;
             out.var = create_temp_var(glsl_uint_type(), prefix);
+            out.global_va_var = create_temp_var(glsl_uint64_t_type(), "pva");
             out.null_tex_var = create_temp_var(glsl_bool_type(), "ptexnull");
             return true;
         }
@@ -7142,6 +7568,7 @@ private:
                                         return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
                                                     "argument buffer pointer load exceeds 16 distinct storage bases");
                                     }
+                                    continue;
                                 }
                             } else if (base_p.kind == PtrKind::LocalAlloca) {
                                 const uint64_t akey = pre_alloca_key(base_p);
@@ -7163,6 +7590,20 @@ private:
                                                     "LocalAlloca pointer load exceeds 16 distinct storage bases");
                                     }
                                 }
+                                continue;
+                            }
+                            if (base_p.kind == PtrKind::ArgumentBuffer ||
+                                base_p.kind == PtrKind::GlobalAddr ||
+                                base_p.kind == PtrKind::DeviceBuffer ||
+                                base_p.kind == PtrKind::ConstantBuffer ||
+                                base_p.kind == PtrKind::ThreadgroupBuffer) {
+                                PointerRef ga{};
+                                ga.kind = PtrKind::GlobalAddr;
+                                if (is_better_ptr_tmpl(ga, have_cand ? &cand : nullptr)) {
+                                    cand = ga;
+                                    have_cand = true;
+                                }
+                                collect_ptr_active_bases(ga, cand_bases);
                             }
                         }
                     } else if (inst.kind == InstKind::Call) {
@@ -7674,10 +8115,16 @@ private:
                                            size_t lo, size_t hi,
                                            nir_def *bid,
                                            nir_def *bo,
+                                           nir_def *gva,
                                            uint32_t pointee_tid) -> PointerRef {
             if (lo + 1 >= hi) {
                 PointerRef leaf = bases[lo];
-                leaf.byte_offset = bo;
+                if (leaf.kind == PtrKind::GlobalAddr && gva) {
+                    leaf.global_va = gva;
+                    leaf.byte_offset = nir_imm_int(&b_, 0);
+                } else {
+                    leaf.byte_offset = bo;
+                }
                 if (pointee_tid) leaf.pointee_tid = pointee_tid;
                 return leaf;
             }
@@ -7688,8 +8135,8 @@ private:
             sel.byte_offset = bo;
             sel.sel_cond = (lo + 1 == mid) ? nir_ieq_imm(&b_, bid, static_cast<int>(lo))
                                            : nir_ult_imm(&b_, bid, static_cast<int>(mid));
-            sel.sel_true = std::make_shared<PointerRef>(self(self, bases, lo, mid, bid, nullptr, pointee_tid));
-            sel.sel_false = std::make_shared<PointerRef>(self(self, bases, mid, hi, bid, nullptr, pointee_tid));
+            sel.sel_true = std::make_shared<PointerRef>(self(self, bases, lo, mid, bid, nullptr, gva, pointee_tid));
+            sel.sel_false = std::make_shared<PointerRef>(self(self, bases, mid, hi, bid, nullptr, gva, pointee_tid));
             return sel;
         };
 
@@ -7712,6 +8159,13 @@ private:
                     ss.has_null_state = true;
                 }
                 nir_store_var(&b_, ss.var, dv.ptr.byte_offset ? dv.ptr.byte_offset : nir_imm_int(&b_, 0), 1);
+                if (ss.global_va_var) {
+                    if (dv.ptr.kind == PtrKind::GlobalAddr) {
+                        nir_store_var(&b_, ss.global_va_var, effective_global_va(dv.ptr), 1);
+                    } else if (dv.ptr.kind == PtrKind::Invalid) {
+                        nir_store_var(&b_, ss.global_va_var, nir_imm_int64(&b_, 0), 1);
+                    }
+                }
                 if (ss.base_id_var && !ss.multi_bases.empty()) {
                     nir_def *bid = nullptr;
                     if (!resolve_ptr_base_id(resolve_ptr_base_id, dv.ptr, ss.multi_bases, bid)) return false;
@@ -7746,6 +8200,7 @@ private:
                 if (ss.base_id_var && ss.multi_bases.size() >= 2u) {
                     nir_def *bid = nir_load_var(&b_, ss.base_id_var);
                     nir_def *bo = nir_load_var(&b_, ss.var);
+                    nir_def *gva = ss.global_va_var ? nir_load_var(&b_, ss.global_va_var) : nullptr;
                     const uint32_t ptid = (ss.type_id < cur_mod_->types.size() &&
                                            cur_mod_->types[ss.type_id].kind == TypeKind::Pointer)
                                               ? cur_mod_->types[ss.type_id].elem_type
@@ -7753,7 +8208,7 @@ private:
                     out_av.is_ptr = true;
                     out_av.ptr = build_selected_ptr_tree(build_selected_ptr_tree,
                                                          ss.multi_bases, 0u, ss.multi_bases.size(),
-                                                         bid, bo, ptid);
+                                                         bid, bo, gva, ptid);
                     if (ss.null_tex_var && ss.has_null_state) {
                         out_av.ptr.null_tex_cond = nir_load_var(&b_, ss.null_tex_var);
                     }
@@ -7769,7 +8224,12 @@ private:
                 if (!tmpl_p) return false;
                 out_av.is_ptr = true;
                 out_av.ptr = *tmpl_p;
-                out_av.ptr.byte_offset = nir_load_var(&b_, ss.var);
+                if (out_av.ptr.kind == PtrKind::GlobalAddr && ss.global_va_var) {
+                    out_av.ptr.global_va = nir_load_var(&b_, ss.global_va_var);
+                    out_av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                } else {
+                    out_av.ptr.byte_offset = nir_load_var(&b_, ss.var);
+                }
                 if (out_av.ptr.kind == PtrKind::VisibleFuncPtr) {
                     out_av.ptr.vft_index = out_av.ptr.byte_offset;
                 } else if (out_av.ptr.kind == PtrKind::Selected && ss.null_tex_var) {
