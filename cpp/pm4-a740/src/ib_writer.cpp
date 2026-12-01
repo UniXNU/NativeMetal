@@ -155,9 +155,16 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier) {
     if (!segment_open_ || batch_.segments.empty()) {
         return NM_EMIT_OK;
     }
-    if (emit_post_barrier && batch_.segments.back().word_count > 0) {
+    if (limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
+        // Mesa tu_EndCommandBuffer: clean CCU color/depth, A7XX blit cache (CCU_RESOLVE_CLEAN),
+        // and UCHE (CACHE_FLUSH7 on A740 / CACHE_CLEAN on A750) + waits before the next segment's
+        // ensure_a740_3d_static_init() or kernel fence invalidates CCU/UCHE.
+        // IB2 scratch writers (emit_ib1_preamble == false) stay barrier-free.
         batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
-        // Flush memory writes and wait for idle at clean segment boundary.
+        NmEmitStatus st = emit_a740_barrier(true, false, true);
+        if (st != NM_EMIT_OK) return st;
+    } else if (emit_post_barrier && batch_.segments.back().word_count > 0) {
+        batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
         NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
@@ -194,7 +201,7 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
     const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
     const uint32_t fresh_overhead = compute_state_.valid ? state_restore_reserve_dwords() : (preamble_ovh + 6u);
     const uint64_t min_fresh_bo = segment_bo_dwords(
-        static_cast<uint64_t>(worst_case_dwords) + preamble_ovh + kPostBarrierReserveDwords,
+        static_cast<uint64_t>(worst_case_dwords) + preamble_ovh + post_barrier_reserve(),
         extra_ib2_pad);
     if (min_fresh_bo > limits_.max_dwords_per_ib ||
         new_bo_refs > limits_.max_bo_refs_per_ib ||
@@ -208,7 +215,7 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
     }
 
     const uint64_t next_bo_dw = segment_bo_dwords(
-        static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords + kPostBarrierReserveDwords,
+        static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords + post_barrier_reserve(),
         static_cast<uint64_t>(current_segment_ib2_dwords()) + extra_ib2_pad);
     const uint64_t next_bo = static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs;
     const uint64_t next_rel = static_cast<uint64_t>(current_segment_relocs()) + new_relocs;
@@ -223,7 +230,7 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
             return NM_EMIT_ERR_UNSPLITTABLE_PASS;
         }
         const uint64_t fresh_bo_dw = segment_bo_dwords(
-            static_cast<uint64_t>(worst_case_dwords) + fresh_overhead + kPostBarrierReserveDwords,
+            static_cast<uint64_t>(worst_case_dwords) + fresh_overhead + post_barrier_reserve(),
             extra_ib2_pad);
         if (fresh_bo_dw > limits_.max_dwords_per_ib) {
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
@@ -234,7 +241,7 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
         if (st != NM_EMIT_OK) return st;
         // Re-check after state restore overhead on the fresh segment.
         const uint64_t after_bo_dw = segment_bo_dwords(
-            static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords + kPostBarrierReserveDwords,
+            static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords + post_barrier_reserve(),
             static_cast<uint64_t>(current_segment_ib2_dwords()) + extra_ib2_pad);
         if (after_bo_dw > limits_.max_dwords_per_ib ||
             static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs > limits_.max_bo_refs_per_ib ||
@@ -255,7 +262,7 @@ bool IbWriter::would_exceed_current_segment(uint32_t est_dwords, uint32_t new_bo
     }
     const uint64_t extra_ib2_pad = ib2_padded_dwords(extra_ib2_dwords);
     const uint64_t next_bo_dw = segment_bo_dwords(
-        static_cast<uint64_t>(current_segment_dwords()) + est_dwords + kPostBarrierReserveDwords,
+        static_cast<uint64_t>(current_segment_dwords()) + est_dwords + post_barrier_reserve(),
         static_cast<uint64_t>(current_segment_ib2_dwords()) + extra_ib2_pad);
     return (next_bo_dw > limits_.max_dwords_per_ib) ||
            (static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs > limits_.max_bo_refs_per_ib) ||
@@ -279,7 +286,7 @@ NmEmitStatus IbWriter::prepare_segment_for_pass(uint32_t est_dwords, uint32_t ne
     }
     const uint64_t extra_ib2_pad = ib2_padded_dwords(extra_ib2_dwords);
     const uint64_t next_bo_dw = segment_bo_dwords(
-        static_cast<uint64_t>(current_segment_dwords()) + est_dwords + kPostBarrierReserveDwords,
+        static_cast<uint64_t>(current_segment_dwords()) + est_dwords + post_barrier_reserve(),
         static_cast<uint64_t>(current_segment_ib2_dwords()) + extra_ib2_pad);
     const bool exceeds_cur =
         (next_bo_dw > limits_.max_dwords_per_ib) ||
