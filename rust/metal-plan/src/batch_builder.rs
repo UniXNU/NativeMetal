@@ -1,7 +1,7 @@
 //! Contracts 2 & 4: Arena-buffered `CommandPlan` encoding (zero per-draw FFI),
 //! frozen `CommandBatch` serialization, and completion-driven `BatchLifecycleManager`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 std::thread_local! {
     static LAST_REJECT_DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -342,6 +342,10 @@ enum PlannedOp {
     PresentDrawable {
         target: NmResourceToken,
     },
+    UseResource {
+        token: NmResourceToken,
+        access_mask: u32,
+    },
 }
 
 /// Per-command-buffer arena plan built on the encoding thread with ZERO per-draw FFI (Contract 4).
@@ -376,7 +380,7 @@ impl CommandPlan {
             batch_flags,
             active_pass_id: 0,
             next_pass_id: 1,
-            ops: Vec::new(),
+            ops: Vec::with_capacity(64),
             explicit_leases: ResourceLeaseSet::default(),
             pass_use_resources: BTreeMap::new(),
             max_ib_dwords: 16384,
@@ -432,6 +436,8 @@ impl CommandPlan {
                 .entry(self.active_pass_id)
                 .or_default()
                 .push((token, access_mask));
+        } else {
+            self.ops.push(PlannedOp::UseResource { token, access_mask });
         }
     }
 
@@ -1591,16 +1597,84 @@ impl CommandPlan {
         cache_tracker: &mut CacheOwnershipTracker,
         min_fence_generation: u64,
     ) -> Result<FrozenBatch, PlanError> {
-        self.freeze_to_batch_opts(registry, cache_tracker, min_fence_generation, true)
+        self.prepare_inprocess(registry, cache_tracker, min_fence_generation)?
+            .serialize_inprocess()
+    }
+
+    /// Phase 1 (locked): resolve registry descriptors, run hazard tracking, validate bounds, and
+    /// update cache ownership WITHOUT paying for the wire `Vec<u8>` serialization copies inside
+    /// `d.inner.lock()`. Call `PreparedInProcessBatch::serialize_inprocess()` unlocked in Phase 2.
+    pub fn prepare_inprocess(
+        self,
+        registry: &ResourceRegistry,
+        cache_tracker: &mut CacheOwnershipTracker,
+        min_fence_generation: u64,
+    ) -> Result<PreparedInProcessBatch, PlanError> {
+        self.prepare_batch_impl(registry, cache_tracker, min_fence_generation, true)
     }
 
     fn freeze_to_batch_opts(
-        mut self,
+        self,
         registry: &ResourceRegistry,
         cache_tracker: &mut CacheOwnershipTracker,
         min_fence_generation: u64,
         inprocess: bool,
     ) -> Result<FrozenBatch, PlanError> {
+        if inprocess {
+            self.prepare_inprocess(registry, cache_tracker, min_fence_generation)?
+                .serialize_inprocess()
+        } else {
+            let mut prep = self.prepare_batch_impl(registry, cache_tracker, min_fence_generation, false)?;
+            let batch_bytes = serialize_command_batch(
+                prep.backend_kind,
+                prep.feature_bits,
+                prep.batch_flags,
+                prep.address_space_generation,
+                prep.batch_id,
+                &prep.commands,
+                &prep.resources,
+                &prep.relocs,
+                &prep.fences,
+                &prep.payload,
+            )?;
+            // C1-P1.2: Mutate cache ownership ONLY after batch validation & serialization succeed!
+            for (desc, access) in prep.pending_cache_prep.drain(..) {
+                let act = cache_tracker.prepare_for_gpu(&desc, access);
+                match act {
+                    CacheAction::MakeGpuVisible(_) => {
+                        prep.telemetry.cache_clean_calls += 1;
+                        prep.telemetry.cache_clean_bytes =
+                            prep.telemetry.cache_clean_bytes.saturating_add(desc.gpu_addr.size_bytes);
+                        prep.required_cache_actions.push(act);
+                    }
+                    CacheAction::MakeCpuVisible(_) => {
+                        prep.telemetry.cache_invalidate_calls += 1;
+                        prep.telemetry.cache_invalidate_bytes =
+                            prep.telemetry.cache_invalidate_bytes.saturating_add(desc.gpu_addr.size_bytes);
+                        prep.required_cache_actions.push(act);
+                    }
+                    CacheAction::None => {}
+                }
+            }
+            Ok(FrozenBatch {
+                batch_id: prep.batch_id,
+                address_space_generation: prep.address_space_generation,
+                batch_bytes,
+                leases: prep.leases,
+                required_cache_actions: prep.required_cache_actions,
+                command_count: prep.commands.len(),
+                telemetry: prep.telemetry,
+            })
+        }
+    }
+
+    fn prepare_batch_impl(
+        mut self,
+        registry: &ResourceRegistry,
+        cache_tracker: &mut CacheOwnershipTracker,
+        min_fence_generation: u64,
+        commit_cache_now: bool,
+    ) -> Result<PreparedInProcessBatch, PlanError> {
         if self.committed {
             return Err(PlanError::BatchAlreadyCommitted);
         }
@@ -1614,7 +1688,8 @@ impl CommandPlan {
         let est_ops = self.ops.len().max(16);
         let mut resources: Vec<NmResourceDescriptor> = Vec::with_capacity(est_res);
         // C1-P0.4: Key by (token.id, token.generation) so stale-generation tokens never alias live BOs.
-        let mut res_index_by_id: HashMap<(u64, u32), u32> = HashMap::with_capacity(est_res);
+        let mut res_index_by_id: crate::FxHashMap<(u64, u32), u32> =
+            crate::FxHashMap::with_capacity_and_hasher(est_res, Default::default());
         let mut cache_actions: Vec<CacheAction> = Vec::new();
         let mut pending_cache_prep: Vec<(NmResourceDescriptor, u32)> = Vec::with_capacity(est_res);
         let mut commands: Vec<NmCommandRecord> = Vec::with_capacity(est_ops);
@@ -1649,7 +1724,7 @@ impl CommandPlan {
 
         let ensure_res = |tok: NmResourceToken,
                           resources: &mut Vec<NmResourceDescriptor>,
-                          map: &mut HashMap<(u64, u32), u32>|
+                          map: &mut crate::FxHashMap<(u64, u32), u32>|
          -> Result<u32, PlanError> {
             if let Some(&idx) = map.get(&(tok.id, tok.generation)) {
                 return Ok(idx);
@@ -1702,6 +1777,8 @@ impl CommandPlan {
         let mut pass_has_fb_fetch_barrier: BTreeMap<u32, bool> = BTreeMap::new();
         {
             let mut scan_pid: u32 = 0;
+            let mut scan_self_fb = false;
+            let mut scan_uav_w = false;
             // Each entry: (token_id, backing_va_start, backing_va_end)
             let mut scan_targets: Vec<(u64, u64, u64)> = Vec::new();
             let token_va_range = |tok: NmResourceToken| -> (u64, u64) {
@@ -1715,6 +1792,9 @@ impl CommandPlan {
                     .unwrap_or((0, 0))
             };
             let matches_target = |tok: NmResourceToken, targets: &[(u64, u64, u64)]| -> bool {
+                if targets.is_empty() {
+                    return false;
+                }
                 let (va, end) = token_va_range(tok);
                 targets.iter().any(|&(tid, tva, tend)| {
                     tok.id == tid
@@ -1725,6 +1805,8 @@ impl CommandPlan {
                 match op {
                     PlannedOp::BeginPass { pass_id, desc, .. } => {
                         scan_pid = *pass_id;
+                        scan_self_fb = false;
+                        scan_uav_w = false;
                         scan_targets.clear();
                         if let Some(rp) = desc {
                             for a in &rp.color_attachments {
@@ -1744,14 +1826,24 @@ impl CommandPlan {
                             }
                             // #250.2: Also check per-pass useResource:/useHeap: declarations for
                             // argument-buffer / heap self-feedback and UAV writes!
+                            // Note: `useHeap:` (`ResourceKind::Heap`) makes a whole allocator arena
+                            // resident for READ-ONLY shader access to *other* resources in the heap
+                            // (Metal forbids reading an active RT through a heap without a barrier
+                            // and forbids writing via `useHeap:` alone). Do not treat a heap token's
+                            // arena span as self-feedback with sub-allocated RTs or as a UAV write.
                             if let Some(used) = self.pass_use_resources.get(pass_id) {
-                                if used
-                                    .iter()
-                                    .any(|&(tok, _)| matches_target(tok, &scan_targets))
-                                {
+                                if used.iter().any(|&(tok, _)| {
+                                    tok.kind != native_metal_schema::ResourceKind::Heap as u16
+                                        && matches_target(tok, &scan_targets)
+                                }) {
+                                    scan_self_fb = true;
                                     pass_has_self_feedback.insert(*pass_id, true);
                                 }
-                                if used.iter().any(|&(_, acc)| (acc & ACCESS_WRITE) != 0) {
+                                if used.iter().any(|&(tok, acc)| {
+                                    tok.kind != native_metal_schema::ResourceKind::Heap as u16
+                                        && (acc & ACCESS_WRITE) != 0
+                                }) {
+                                    scan_uav_w = true;
                                     pass_has_uav_writes.insert(*pass_id, true);
                                 }
                             }
@@ -1759,47 +1851,58 @@ impl CommandPlan {
                     }
                     PlannedOp::EndPass { .. } => {
                         scan_pid = 0;
+                        scan_self_fb = false;
+                        scan_uav_w = false;
                         scan_targets.clear();
                     }
                     PlannedOp::SetGraphicsBindless {
                         referenced_resources,
                         ..
                     } if scan_pid != 0 => {
-                        if referenced_resources
-                            .iter()
-                            .any(|&(tok, _)| matches_target(tok, &scan_targets))
+                        if !scan_self_fb
+                            && !scan_targets.is_empty()
+                            && referenced_resources
+                                .iter()
+                                .any(|&(tok, _)| matches_target(tok, &scan_targets))
                         {
+                            scan_self_fb = true;
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
-                        if referenced_resources
-                            .iter()
-                            .any(|&(_, acc)| (acc & ACCESS_WRITE) != 0)
+                        if !scan_uav_w
+                            && referenced_resources
+                                .iter()
+                                .any(|&(_, acc)| (acc & ACCESS_WRITE) != 0)
                         {
+                            scan_uav_w = true;
                             pass_has_uav_writes.insert(scan_pid, true);
                         }
                     }
-                    PlannedOp::SetShaderUbo { buffer, .. } if scan_pid != 0 => {
+                    PlannedOp::SetShaderUbo { buffer, .. } if scan_pid != 0 && !scan_self_fb => {
                         if matches_target(*buffer, &scan_targets) {
+                            scan_self_fb = true;
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
                     }
-                    PlannedOp::SetVertexBuffers { bindings, .. } if scan_pid != 0 => {
+                    PlannedOp::SetVertexBuffers { bindings, .. } if scan_pid != 0 && !scan_self_fb => {
                         if bindings
                             .iter()
                             .any(|b| matches_target(b.buffer, &scan_targets))
                         {
+                            scan_self_fb = true;
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
                     }
-                    PlannedOp::DrawIndexedPrimitives { index_buffer, .. } if scan_pid != 0 => {
+                    PlannedOp::DrawIndexedPrimitives { index_buffer, .. } if scan_pid != 0 && !scan_self_fb => {
                         if matches_target(*index_buffer, &scan_targets) {
+                            scan_self_fb = true;
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
                     }
                     PlannedOp::DrawPrimitivesIndirect {
                         indirect_buffer, ..
-                    } if scan_pid != 0 => {
+                    } if scan_pid != 0 && !scan_self_fb => {
                         if matches_target(*indirect_buffer, &scan_targets) {
+                            scan_self_fb = true;
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
                     }
@@ -1807,10 +1910,11 @@ impl CommandPlan {
                         index_buffer,
                         indirect_buffer,
                         ..
-                    } if scan_pid != 0 => {
+                    } if scan_pid != 0 && !scan_self_fb => {
                         if matches_target(*index_buffer, &scan_targets)
                             || matches_target(*indirect_buffer, &scan_targets)
                         {
+                            scan_self_fb = true;
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
                     }
@@ -1905,6 +2009,19 @@ impl CommandPlan {
                         if !matches!(samples, 1 | 2 | 4) {
                             return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                         }
+                        if let Some(used) = self.pass_use_resources.get(&pass_id) {
+                            for &(utok, uacc) in used {
+                                emit_barrier_if_needed(
+                                    &mut hazards,
+                                    &mut commands,
+                                    0,
+                                    false,
+                                    utok,
+                                    stage_mask::VERTEX | stage_mask::FRAGMENT,
+                                    uacc,
+                                );
+                            }
+                        }
                         for (i, att) in rp.color_attachments.iter().enumerate() {
                             if att.texture.id == 0 {
                                 // Sparse unused MRT slot (e.g. MRT0 unused, MRT1 active).
@@ -1964,13 +2081,19 @@ impl CommandPlan {
                                     ACCESS_WRITE,
                                 );
                                 att_flags |= native_metal_schema::attachment_flags::HAS_RESOLVE_TARGET;
-                                // C1-P0.2: Tiled6_3 resolve attachments must use Tiled63Layout.layer_size,
+                                // C1-P0.2: Tiled6_3 and UBWC_4 resolve attachments must use hardware layer_size,
                                 // NOT stride_bytes * logical height!
                                 let res_array_pitch = if res_desc.layout
                                     == native_metal_schema::ImageLayout::Tiled6_3 as u16
                                 {
                                     validate_tiled63_surface(&res_desc, 1)
                                         .map(|t| t.layer_size)
+                                        .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
+                                } else if res_desc.layout
+                                    == native_metal_schema::ImageLayout::Ubwc4 as u16
+                                {
+                                    crate::layout::validate_ubwc4_surface(&res_desc, 1)
+                                        .map(|u| u.pixel_layer_size)
                                         .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
                                 } else {
                                     res_desc.stride_bytes.saturating_mul(res_desc.height)
@@ -1993,12 +2116,18 @@ impl CommandPlan {
                                 });
                                 att_relocs.push((res_idx, res_desc.gpu_addr.va));
                             }
-                            // C1-P0.2: Tiled6_3 color attachments must use Tiled63Layout.layer_size!
+                            // C1-P0.2: Tiled6_3 and UBWC_4 color attachments must use hardware layer_size!
                             let color_array_pitch = if rdesc.layout
                                 == native_metal_schema::ImageLayout::Tiled6_3 as u16
                             {
                                 validate_tiled63_surface(&rdesc, samples)
                                     .map(|t| t.layer_size)
+                                    .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
+                            } else if rdesc.layout
+                                == native_metal_schema::ImageLayout::Ubwc4 as u16
+                            {
+                                crate::layout::validate_ubwc4_surface(&rdesc, samples)
+                                    .map(|u| u.pixel_layer_size)
                                     .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
                             } else {
                                 rdesc.stride_bytes.saturating_mul(rdesc.height)
@@ -3752,6 +3881,10 @@ impl CommandPlan {
                         .checked_add(size_bytes)
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     if end > desc.gpu_addr.size_bytes {
+                        eprintln!(
+                            "[NM-V2-BOUNDS] BlitFillBuffer dst_off={} sz={} end={} bo_sz={}",
+                            dst_offset, size_bytes, end, desc.gpu_addr.size_bytes
+                        );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
                     let dst_va = desc
@@ -3806,6 +3939,10 @@ impl CommandPlan {
                         .checked_add(size_bytes)
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     if src_end > src_desc.gpu_addr.size_bytes || dst_end > dst_desc.gpu_addr.size_bytes {
+                        eprintln!(
+                            "[NM-V2-BOUNDS] BlitCopyBuffer src_off={} src_sz={} dst_off={} dst_sz={} cp_sz={}",
+                            src_offset, src_desc.gpu_addr.size_bytes, dst_offset, dst_desc.gpu_addr.size_bytes, size_bytes
+                        );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
                     let src_va = src_desc
@@ -4004,9 +4141,14 @@ impl CommandPlan {
                     let src_desc = resources[src_idx as usize];
                     let dst_desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&dst_desc, 1)?;
-                    let bpp = crate::layout::bytes_per_pixel(dst_desc.pixel_format);
+                    let bw = crate::layout::block_width(dst_desc.pixel_format);
+                    let bh = crate::layout::block_height(dst_desc.pixel_format);
+                    let bpp = crate::layout::block_size_bytes(dst_desc.pixel_format);
                     if bpp == 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                    }
+                    if (bw > 1 && (origin_x % bw) != 0) || (bh > 1 && (origin_y % bh) != 0) {
+                        return Err(EmitStatus::InvalidArgument.into());
                     }
                     let eff_w = if dst_tex_width > 0 { dst_tex_width } else { dst_desc.width };
                     let eff_h = if dst_tex_height > 0 { dst_tex_height } else { dst_desc.height };
@@ -4014,10 +4156,16 @@ impl CommandPlan {
                     if u64::from(origin_x).saturating_add(u64::from(copy_width)) > u64::from(eff_w)
                         || u64::from(origin_y).saturating_add(u64::from(copy_height)) > u64::from(eff_h)
                     {
+                        eprintln!(
+                            "[NM-V2-BOUNDS] B2T rect orig=({},{}) copy=({}x{}) eff=({}x{}) fmt={} bw={} bh={}",
+                            origin_x, origin_y, copy_width, copy_height, eff_w, eff_h, dst_desc.pixel_format, bw, bh
+                        );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
-                    let row_bytes = u64::from(copy_width).saturating_mul(u64::from(bpp));
-                    let buf_span = u64::from(copy_height.saturating_sub(1))
+                    let copy_bx = (copy_width + bw - 1) / bw;
+                    let copy_by = (copy_height + bh - 1) / bh;
+                    let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(src_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
                         .ok_or(EmitStatus::BoundsOverflow)?;
@@ -4025,9 +4173,17 @@ impl CommandPlan {
                         .checked_add(buf_span)
                         .is_none_or(|e| e > src_desc.gpu_addr.size_bytes)
                     {
+                        eprintln!(
+                            "[NM-V2-BOUNDS] B2T src_buf off={} span={} bpr={} copy=({}x{}) bx={} by={} bpp={} bo_sz={} fmt={}",
+                            src_offset, buf_span, src_bytes_per_row, copy_width, copy_height, copy_bx, copy_by, bpp, src_desc.gpu_addr.size_bytes, dst_desc.pixel_format
+                        );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
                     if dst_tex_byte_offset > dst_desc.gpu_addr.size_bytes {
+                        eprintln!(
+                            "[NM-V2-BOUNDS] B2T dst_tex_off={} bo_sz={}",
+                            dst_tex_byte_offset, dst_desc.gpu_addr.size_bytes
+                        );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
                     if dst_desc.layout == ImageLayout::Ubwc4 as u16 && dst_tex_byte_offset != 0 {
@@ -4135,9 +4291,14 @@ impl CommandPlan {
                     let src_desc = resources[src_idx as usize];
                     let dst_desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&src_desc, 1)?;
-                    let bpp = crate::layout::bytes_per_pixel(src_desc.pixel_format);
+                    let bw = crate::layout::block_width(src_desc.pixel_format);
+                    let bh = crate::layout::block_height(src_desc.pixel_format);
+                    let bpp = crate::layout::block_size_bytes(src_desc.pixel_format);
                     if bpp == 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                    }
+                    if (bw > 1 && (origin_x % bw) != 0) || (bh > 1 && (origin_y % bh) != 0) {
+                        return Err(EmitStatus::InvalidArgument.into());
                     }
                     let eff_w = if src_tex_width > 0 { src_tex_width } else { src_desc.width };
                     let eff_h = if src_tex_height > 0 { src_tex_height } else { src_desc.height };
@@ -4145,10 +4306,16 @@ impl CommandPlan {
                     if u64::from(origin_x).saturating_add(u64::from(copy_width)) > u64::from(eff_w)
                         || u64::from(origin_y).saturating_add(u64::from(copy_height)) > u64::from(eff_h)
                     {
+                        eprintln!(
+                            "[NM-V2-BOUNDS] T2B rect orig=({},{}) copy=({}x{}) eff=({}x{}) fmt={}",
+                            origin_x, origin_y, copy_width, copy_height, eff_w, eff_h, src_desc.pixel_format
+                        );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
-                    let row_bytes = u64::from(copy_width).saturating_mul(u64::from(bpp));
-                    let buf_span = u64::from(copy_height.saturating_sub(1))
+                    let copy_bx = (copy_width + bw - 1) / bw;
+                    let copy_by = (copy_height + bh - 1) / bh;
+                    let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(dst_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
                         .ok_or(EmitStatus::BoundsOverflow)?;
@@ -4156,6 +4323,10 @@ impl CommandPlan {
                         .checked_add(buf_span)
                         .is_none_or(|e| e > dst_desc.gpu_addr.size_bytes)
                     {
+                        eprintln!(
+                            "[NM-V2-BOUNDS] T2B dst_buf off={} span={} bpr={} bo_sz={} fmt={}",
+                            dst_offset, buf_span, dst_bytes_per_row, dst_desc.gpu_addr.size_bytes, src_desc.pixel_format
+                        );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
                     if src_tex_byte_offset > src_desc.gpu_addr.size_bytes {
@@ -4484,6 +4655,10 @@ impl CommandPlan {
                         .checked_add(8)
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     if end > desc.gpu_addr.size_bytes {
+                        eprintln!(
+                            "[NM-V2-BOUNDS] WriteTimestamp dst_off={} end={} bo_sz={}",
+                            dst_offset, end, desc.gpu_addr.size_bytes
+                        );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
                     let va = desc
@@ -4620,65 +4795,112 @@ impl CommandPlan {
                         reserved: 0,
                     });
                 }
+                PlannedOp::UseResource { token, access_mask } => {
+                    emit_barrier_if_needed(
+                        &mut hazards,
+                        &mut commands,
+                        cur_pass_id,
+                        cur_pass_unsplittable,
+                        token,
+                        stage_mask::COMPUTE | stage_mask::ALL_COMMANDS,
+                        access_mask,
+                    );
+                }
             }
         }
 
-        let batch_bytes = if inprocess {
-            serialize_command_batch_inprocess(
-                self.backend_kind,
-                self.feature_bits,
-                self.batch_flags,
-                as_gen,
-                self.batch_id,
-                &commands,
-                &resources,
-                &relocs,
-                &fences,
-                &payload,
-            )?
-        } else {
-            serialize_command_batch(
-                self.backend_kind,
-                self.feature_bits,
-                self.batch_flags,
-                as_gen,
-                self.batch_id,
-                &commands,
-                &resources,
-                &relocs,
-                &fences,
-                &payload,
-            )?
-        };
-
-        // C1-P1.2: Mutate cache ownership ONLY after batch validation & serialization succeed!
-        for (desc, access) in pending_cache_prep {
-            let act = cache_tracker.prepare_for_gpu(&desc, access);
-            match act {
-                CacheAction::MakeGpuVisible(_) => {
-                    telemetry.cache_clean_calls += 1;
-                    telemetry.cache_clean_bytes =
-                        telemetry.cache_clean_bytes.saturating_add(desc.gpu_addr.size_bytes);
-                    cache_actions.push(act);
+        if commit_cache_now {
+            // Pre-check all bounds that `serialize_command_batch_inprocess` enforces before
+            // mutating `cache_tracker` (`C1-P1.2`), so Phase 2 unlocked serialization cannot fail.
+            if u32::try_from(commands.len()).is_err()
+                || u32::try_from(resources.len()).is_err()
+                || u32::try_from(relocs.len()).is_err()
+                || u32::try_from(fences.len()).is_err()
+                || u32::try_from(payload.len()).is_err()
+            {
+                return Err(PlanError::Emit(EmitStatus::OutOfCapacity));
+            }
+            for (desc, access) in pending_cache_prep.drain(..) {
+                let act = cache_tracker.prepare_for_gpu(&desc, access);
+                match act {
+                    CacheAction::MakeGpuVisible(_) => {
+                        telemetry.cache_clean_calls += 1;
+                        telemetry.cache_clean_bytes =
+                            telemetry.cache_clean_bytes.saturating_add(desc.gpu_addr.size_bytes);
+                        cache_actions.push(act);
+                    }
+                    CacheAction::MakeCpuVisible(_) => {
+                        telemetry.cache_invalidate_calls += 1;
+                        telemetry.cache_invalidate_bytes =
+                            telemetry.cache_invalidate_bytes.saturating_add(desc.gpu_addr.size_bytes);
+                        cache_actions.push(act);
+                    }
+                    CacheAction::None => {}
                 }
-                CacheAction::MakeCpuVisible(_) => {
-                    telemetry.cache_invalidate_calls += 1;
-                    telemetry.cache_invalidate_bytes =
-                        telemetry.cache_invalidate_bytes.saturating_add(desc.gpu_addr.size_bytes);
-                    cache_actions.push(act);
-                }
-                CacheAction::None => {}
             }
         }
 
-        Ok(FrozenBatch {
+        Ok(PreparedInProcessBatch {
             batch_id: self.batch_id,
+            backend_kind: self.backend_kind,
+            feature_bits: self.feature_bits,
+            batch_flags: self.batch_flags,
             address_space_generation: as_gen,
-            batch_bytes,
+            commands,
+            resources,
+            relocs,
+            fences,
+            payload,
             leases: self.explicit_leases,
             required_cache_actions: cache_actions,
-            command_count: commands.len(),
+            pending_cache_prep,
             telemetry,
+        })
+    }
+}
+
+/// Unserialized in-process batch produced in Phase 1 (locked) and serialized unlocked in Phase 2.
+#[derive(Debug)]
+pub struct PreparedInProcessBatch {
+    pub batch_id: u64,
+    backend_kind: BackendKind,
+    feature_bits: u64,
+    batch_flags: u32,
+    pub address_space_generation: u64,
+    commands: Vec<NmCommandRecord>,
+    resources: Vec<NmResourceDescriptor>,
+    relocs: Vec<NmRelocEntry>,
+    fences: Vec<NmFenceDependency>,
+    payload: Vec<u8>,
+    pub leases: ResourceLeaseSet,
+    pub required_cache_actions: Vec<CacheAction>,
+    pending_cache_prep: Vec<(NmResourceDescriptor, u32)>,
+    pub telemetry: BatchTelemetryStats,
+}
+
+impl PreparedInProcessBatch {
+    pub fn serialize_inprocess(self) -> Result<FrozenBatch, PlanError> {
+        let command_count = self.commands.len();
+        let batch_bytes = serialize_command_batch_inprocess(
+            self.backend_kind,
+            self.feature_bits,
+            self.batch_flags,
+            self.address_space_generation,
+            self.batch_id,
+            &self.commands,
+            &self.resources,
+            &self.relocs,
+            &self.fences,
+            &self.payload,
+        )?;
+        Ok(FrozenBatch {
+            batch_id: self.batch_id,
+            address_space_generation: self.address_space_generation,
+            batch_bytes,
+            leases: self.leases,
+            required_cache_actions: self.required_cache_actions,
+            command_count,
+            telemetry: self.telemetry,
         })
     }
 }

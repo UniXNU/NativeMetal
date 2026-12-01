@@ -1,7 +1,7 @@
 //! Rule 5: Queue ordering, Event/Fence dependencies, RAW/WAR/WAW + Heap-Aliasing hazard tracking,
 //! and backend-contract-driven CPU/GPU cache ownership (planner NEVER guesses cache flush rules).
 
-use std::collections::{BTreeMap, HashMap};
+use crate::FxHashMap;
 
 use native_metal_schema::{
     visibility_flags, CoherencyMode, FenceOpKind, NmFenceDependency, NmResourceDescriptor,
@@ -31,7 +31,7 @@ pub enum CacheAction {
 /// Obeys `NmVisibilityContract` supplied by the platform backend — never guesses coherence rules.
 #[derive(Debug, Default)]
 pub struct CacheOwnershipTracker {
-    owners: BTreeMap<u64, CacheOwner>,
+    owners: FxHashMap<u64, CacheOwner>,
 }
 
 impl CacheOwnershipTracker {
@@ -58,7 +58,20 @@ impl CacheOwnershipTracker {
             != 0
             || desc.visibility.coherency_mode == CoherencyMode::HostImportExplicitMaint as u32;
 
-        let action = if owner == CacheOwner::CpuDirty && needs_clean {
+        // Non-IOSurface host-imported buffers (`newBufferWithBytesNoCopy:` & buffer-backed
+        // textures) are CPU write-back cached and GPU non-cacheable on Adreno 750, and Metal
+        // `StorageModeShared` callers (WebKit/CoreGraphics/CoreAnimation) can write directly to
+        // their host pointer across submits without calling `didModifyRange:`. Always clean CPU
+        // dcache (`dc cvac`) before GPU read/exec unless the GPU is the latest dirty owner
+        // (`GpuDirty`). External IOSurfaces already use kernel `IOSurfaceGetSeed` tracking.
+        let is_non_iosurface_host_import = needs_clean
+            && desc.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16;
+        let action = if needs_clean
+            && (owner == CacheOwner::CpuDirty
+                || (is_non_iosurface_host_import
+                    && owner != CacheOwner::GpuDirty
+                    && (gpu_access & (ACCESS_READ | ACCESS_EXEC)) != 0))
+        {
             CacheAction::MakeGpuVisible(desc.token)
         } else {
             CacheAction::None
@@ -172,11 +185,11 @@ fn heap_ranges_overlap(a_off: u64, a_sz: u64, b_off: u64, b_sz: u64) -> bool {
 struct HeapHazardState {
     whole: AccessSummary,
     /// Deduplicated per-`(offset, size)` summaries for non-zero sub-ranges (`size > 0`) within a single `MTLHeap`.
-    ranges: HashMap<(u64, u64), AccessSummary>,
+    ranges: FxHashMap<(u64, u64), AccessSummary>,
     /// Rare zero-size sub-ranges keyed by `(token, offset)` so distinct siblings at the same offset never collide.
-    zero_ranges: HashMap<((u64, u32, u16, u16), u64), (NmResourceToken, AccessSummary)>,
+    zero_ranges: FxHashMap<((u64, u32, u16, u16), u64), (NmResourceToken, AccessSummary)>,
     /// Rare unranged children/views of a heap keyed by token so sibling unranged views never alias sub-ranges.
-    unranged_children: HashMap<(u64, u32, u16, u16), (NmResourceToken, AccessSummary)>,
+    unranged_children: FxHashMap<(u64, u32, u16, u16), (NmResourceToken, AccessSummary)>,
 }
 
 /// Tracks RAW, WAR, WAW, and aliased-heap hazards inside a command buffer and emits minimal barriers.
@@ -186,8 +199,8 @@ struct HeapHazardState {
 /// deduplicated sub-range maps for `MTLHeap`-aliased sub-resources.
 #[derive(Debug, Default)]
 pub struct HazardTracker {
-    root_states: HashMap<(u64, u32, u16, u16), AccessSummary>,
-    heap_states: HashMap<(u64, u32), HeapHazardState>,
+    root_states: FxHashMap<(u64, u32, u16, u16), AccessSummary>,
+    heap_states: FxHashMap<(u64, u32), HeapHazardState>,
 }
 
 impl HazardTracker {
@@ -225,8 +238,45 @@ impl HazardTracker {
                     &mut flush_gpu_writes,
                     &mut invalidate_gpu_reads,
                 );
+                let has_subranges = if let Some(state) = self.heap_states.get(&Self::heap_key(root)) {
+                    state.whole.check_hazard(
+                        cur_reads,
+                        cur_writes,
+                        &mut src_stages,
+                        &mut flush_gpu_writes,
+                        &mut invalidate_gpu_reads,
+                    );
+                    for summary in state.ranges.values() {
+                        summary.check_hazard(
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
+                    }
+                    for (_, summary) in state.zero_ranges.values() {
+                        summary.check_hazard(
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
+                    }
+                    true
+                } else {
+                    false
+                };
                 if src_stages != 0 {
                     entry.clear_synced(cur_writes);
+                    if has_subranges {
+                        if let Some(state) = self.heap_states.get_mut(&Self::heap_key(root)) {
+                            state.whole.clear_synced(cur_writes);
+                            state.ranges.retain(|_, s| s.clear_synced(cur_writes));
+                            state.zero_ranges.retain(|_, (_, s)| s.clear_synced(cur_writes));
+                        }
+                    }
                 }
                 entry.record(stage_mask, cur_reads, cur_writes);
             }
@@ -317,6 +367,15 @@ impl HazardTracker {
                     .record(stage_mask, cur_reads, cur_writes);
             }
             AliasDomain::HeapRange(hr) => {
+                if let Some(whole_root_entry) = self.root_states.get(&Self::root_key(hr.heap_token)) {
+                    whole_root_entry.check_hazard(
+                        cur_reads,
+                        cur_writes,
+                        &mut src_stages,
+                        &mut flush_gpu_writes,
+                        &mut invalidate_gpu_reads,
+                    );
+                }
                 let state = self
                     .heap_states
                     .entry(Self::heap_key(hr.heap_token))
@@ -378,6 +437,11 @@ impl HazardTracker {
                     }
                 }
                 if src_stages != 0 {
+                    if let Some(whole_root_entry) =
+                        self.root_states.get_mut(&Self::root_key(hr.heap_token))
+                    {
+                        whole_root_entry.clear_synced(cur_writes);
+                    }
                     state.whole.clear_synced(cur_writes);
                     if !state.unranged_children.is_empty() {
                         state.unranged_children.retain(|_, &mut (prev_tok, ref mut s)| {

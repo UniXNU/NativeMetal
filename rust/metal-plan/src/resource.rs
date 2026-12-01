@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::FxHashMap;
+
 use native_metal_schema::{
     visibility_flags, CoherencyMode, ImageLayout, NmFenceToken, NmGpuAddress,
     NmResourceDescriptor, NmResourceToken, NmRetireRecord, NmVisibilityContract, ResourceKind,
@@ -208,7 +210,7 @@ impl BindlessDescriptorPool {
 /// owned by an in-flight command batch until GPU completion retires it.
 #[derive(Debug, Default, Clone)]
 pub struct ResourceLeaseSet {
-    leases: BTreeMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
+    leases: FxHashMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
     tx_active: bool,
     tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
 }
@@ -268,10 +270,11 @@ impl ResourceLeaseSet {
 pub struct ResourceRegistry {
     address_space_generation: u64,
     limits: MemoryLimits,
-    resources: BTreeMap<u64, ManagedResource>,
+    resources: FxHashMap<u64, ManagedResource>,
     pending_retire_records: VecDeque<NmRetireRecord>,
     descriptors: BindlessDescriptorPool,
     retired_total: u64,
+    owned_resident_bytes: u64,
 }
 
 impl ResourceRegistry {
@@ -280,10 +283,11 @@ impl ResourceRegistry {
         Self {
             address_space_generation,
             limits,
-            resources: BTreeMap::new(),
+            resources: FxHashMap::default(),
             pending_retire_records: VecDeque::new(),
             descriptors: BindlessDescriptorPool::new(desc_cap),
             retired_total: 0,
+            owned_resident_bytes: 0,
         }
     }
 
@@ -293,6 +297,20 @@ impl ResourceRegistry {
 
     pub fn descriptors_mut(&mut self) -> &mut BindlessDescriptorPool {
         &mut self.descriptors
+    }
+
+    #[inline]
+    fn charges_owned_quota(
+        descriptor: &NmResourceDescriptor,
+        parent_token: Option<NmResourceToken>,
+        heap_range: Option<HeapSubRange>,
+    ) -> bool {
+        // Only driver-allocated kernel BOs consume wired GPU VRAM quota; sub-allocations
+        // (heap/slab views) and host-imported memory (`EXTERNAL_SHARED`: IOSurface / bytesNoCopy)
+        // are already backed by their parent or host VM and must not double-charge owned VRAM.
+        heap_range.is_none()
+            && parent_token.is_none()
+            && (descriptor.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) == 0
     }
 
     pub fn register_resource(
@@ -368,7 +386,7 @@ impl ResourceRegistry {
                         })
                     }
                     (Some(parent_hr), None) => Some(parent_hr),
-                    (None, Some(child_hr)) if p.root_is_heap => {
+                    (None, Some(child_hr)) => {
                         let base_off = self
                             .get_any(p.root_token)
                             .and_then(|h| p.descriptor.gpu_addr.va.checked_sub(h.descriptor.gpu_addr.va))
@@ -382,7 +400,6 @@ impl ResourceRegistry {
                             size: child_hr.size,
                         })
                     }
-                    (None, Some(child_hr)) => Some(child_hr),
                     (None, None) => None,
                 };
                 let domain = if let Some(hr) = eff_hr {
@@ -417,15 +434,16 @@ impl ResourceRegistry {
                 (descriptor.token, is_heap, heap_range, domain)
             };
 
-        // Enforce bounded resident memory quota for owned (non-suballocated) allocations.
-        if heap_range.is_none() && parent_token.is_none() {
-            let current = self.accounting().resident_bytes;
+        // Enforce bounded resident memory quota for driver-owned (non-suballocated, non-imported) BOs in O(1).
+        if Self::charges_owned_quota(&descriptor, parent_token, heap_range) {
+            let current = self.owned_resident_bytes;
             let next = current
                 .checked_add(descriptor.gpu_addr.size_bytes)
                 .ok_or(ResourceError::QuotaExceeded("resident_bytes overflow"))?;
             if next > self.limits.max_resident_bytes {
                 return Err(ResourceError::QuotaExceeded("max_resident_bytes"));
             }
+            self.owned_resident_bytes = next;
         }
 
         let token = descriptor.token;
@@ -634,9 +652,17 @@ impl ResourceRegistry {
         &self,
         requested: &ResourceLeaseSet,
     ) -> Result<ResourceLeaseSet, ResourceError> {
-        let mut expanded = ResourceLeaseSet::default();
+        let mut expanded = ResourceLeaseSet {
+            leases: FxHashMap::with_capacity_and_hasher(requested.len(), Default::default()),
+            tx_active: false,
+            tx_undo: Vec::new(),
+        };
         for (token, access) in requested.iter() {
             let first = self.get_live(token)?;
+            first
+                .active_leases
+                .checked_add(1)
+                .ok_or(ResourceError::QuotaExceeded("active_leases overflow"))?;
             expanded.add(token, access);
             let mut slow = first.parent_token;
             let mut fast = slow.and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
@@ -645,6 +671,10 @@ impl ResourceRegistry {
                     break;
                 }
                 let anc_res = self.get_live(anc)?;
+                anc_res
+                    .active_leases
+                    .checked_add(1)
+                    .ok_or(ResourceError::QuotaExceeded("active_leases overflow"))?;
                 expanded.add(anc, access);
                 if fast == Some(anc) {
                     break;
@@ -654,16 +684,6 @@ impl ResourceRegistry {
                     .and_then(|t| self.get_any(t).and_then(|r| r.parent_token))
                     .and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
             }
-        }
-        for (token, _) in expanded.iter() {
-            let entry = self
-                .resources
-                .get(&token.id)
-                .ok_or(ResourceError::InvalidToken)?;
-            entry
-                .active_leases
-                .checked_add(1)
-                .ok_or(ResourceError::QuotaExceeded("active_leases overflow"))?;
         }
         Ok(expanded)
     }
@@ -718,7 +738,13 @@ impl ResourceRegistry {
 
         if entry.active_leases == 0 {
             entry.state = ResourceLifecycleState::Destroyed;
-            self.resources.remove(&token.id);
+            if let Some(removed) = self.resources.remove(&token.id) {
+                if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
+                    self.owned_resident_bytes = self
+                        .owned_resident_bytes
+                        .saturating_sub(removed.descriptor.gpu_addr.size_bytes);
+                }
+            }
             self.retired_total += 1;
             Ok(true) // Immediately freed because zero GPU leases exist
         } else {
@@ -760,7 +786,13 @@ impl ResourceRegistry {
                 }
             }
             if should_remove {
-                self.resources.remove(&token.id);
+                if let Some(removed) = self.resources.remove(&token.id) {
+                    if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
+                        self.owned_resident_bytes = self
+                            .owned_resident_bytes
+                            .saturating_sub(removed.descriptor.gpu_addr.size_bytes);
+                    }
+                }
                 self.retired_total += 1;
                 freed.push(token);
             }
@@ -800,7 +832,13 @@ impl ResourceRegistry {
             }
         }
         for id in to_remove {
-            self.resources.remove(&id);
+            if let Some(removed) = self.resources.remove(&id) {
+                if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
+                    self.owned_resident_bytes = self
+                        .owned_resident_bytes
+                        .saturating_sub(removed.descriptor.gpu_addr.size_bytes);
+                }
+            }
             self.retired_total += 1;
         }
         freed
@@ -820,6 +858,8 @@ impl ResourceRegistry {
             (AliasDomain::WholeHeap(ha), AliasDomain::WholeHeap(hb)) => ha == hb,
             (AliasDomain::WholeHeap(h), AliasDomain::HeapRange(r))
             | (AliasDomain::HeapRange(r), AliasDomain::WholeHeap(h)) => h == r.heap_token,
+            (AliasDomain::WholeRoot(root), AliasDomain::HeapRange(r))
+            | (AliasDomain::HeapRange(r), AliasDomain::WholeRoot(root)) => root == r.heap_token,
             (
                 AliasDomain::WholeHeap(h),
                 AliasDomain::HeapUnrangedChild { heap_token, .. },

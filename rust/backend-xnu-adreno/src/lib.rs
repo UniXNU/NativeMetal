@@ -361,7 +361,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     iova_alloc: IovaAllocator,
     last_faults: u64,
     last_suspends: u64,
-    bos: BTreeMap<u64, XnuBo>,
+    bos: metal_plan::FxHashMap<u64, XnuBo>,
     pending_ibs: VecDeque<PendingIbBo>,
     retired_ib_bos: Vec<PooledIbBo>,
     quarantined_ibs: Vec<PooledIbBo>,
@@ -500,7 +500,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             iova_alloc,
             last_faults: st.faults,
             last_suspends: st.suspends,
-            bos: BTreeMap::new(),
+            bos: metal_plan::FxHashMap::default(),
             pending_ibs: VecDeque::new(),
             retired_ib_bos: Vec::new(),
             quarantined_ibs: Vec::new(),
@@ -531,6 +531,26 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn status_page_active(&self) -> bool {
         self.status_page.is_some() && self.status_epoch_valid
+    }
+
+    /// Raw RO shared status-page pointer (immutable for device lifetime) for lock-free pre-wait peeks.
+    pub fn status_page_raw_ptr(&self) -> Option<usize> {
+        self.status_page.map(|p| p.0 as usize)
+    }
+
+    /// Lock-free peek of `(flags, submitted, global_retired, max_ring_retired)` from the RO shared status page.
+    pub fn peek_status_page_retired(ptr: usize) -> Option<(u32, u32, u32, u32)> {
+        if ptr == 0 {
+            return None;
+        }
+        let s = Self::read_shared_status_raw(ptr as *const NativeAdrenoSharedStatus)?;
+        let mut max_ring_ret = s.ring_retired[0];
+        if (s.flags & status_page::FLAG_PREEMPTION) != 0
+            && (s.ring_retired[1].wrapping_sub(max_ring_ret) as i32) > 0
+        {
+            max_ring_ret = s.ring_retired[1];
+        }
+        Some((s.flags, s.submitted, s.global_retired, max_ring_ret))
     }
 
     /// 0-trap cross-ring retired check for a submitted fence using the RO shared status page.
