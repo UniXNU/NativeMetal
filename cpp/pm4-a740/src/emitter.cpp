@@ -1440,13 +1440,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             for (uint32_t k = 0; k < r.color_count; ++k) {
                                 const auto &att = r.colors[k];
                                 if (att.pixel_format == NM_FMT_NONE) continue;
+                                // 1x colour stores that use the exact-rect store_cp_blit (64 dwords)
+                                // are not pre-loaded.
+                                const bool cp_blit_store = nm_a740_gmem_color_store_uses_cp_blit(
+                                    &att, r.sample_count, r.render_width, r.render_height) != 0;
                                 if (att.load_action != NM_LOAD_ACTION_DONT_CARE) tile_ctrl_words += 28ULL;
-                                if (needs_unaligned_preload(att, att.load_action, att.store_action)) {
+                                if (!cp_blit_store && needs_unaligned_preload(att, att.load_action, att.store_action)) {
                                     tile_ctrl_words += 30ULL;
                                 }
                                 if (att.store_action == NM_STORE_ACTION_STORE ||
                                     att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
-                                    tile_ctrl_words += 28ULL;
+                                    tile_ctrl_words += cp_blit_store ? 64ULL : 28ULL;
                                 }
                                 if (att.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
                                     att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {

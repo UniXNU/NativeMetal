@@ -8531,11 +8531,24 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
                 assert(false);
             }
         }
-        // Pass 1 loads color + depth (DONT_CARE+STORE unaligned!) + clears color; Pass 2 loads color + clears color.
-        assert(load_cnt == 3u);
+        // Pass 1 pre-loads depth (DONT_CARE+STORE unaligned) and clears color; Pass 2 clears color.
+        // The cleared 1x color attachment of both passes is not pre-loaded: it is stored with an
+        // exact-rect CP_BLIT (Mesa tu_attachment_store_unaligned), so only depth uses
+        // BLIT_EVENT_LOAD/STORE, and no buffer is both loaded and cleared (no extra resolve group).
+        assert(load_cnt == 1u);
         assert(clear_cnt == 2u);
-        assert(store_cnt == 3u);
-        assert(saw_load_before_clear && saw_end_group_between_load_and_clear);
+        assert(store_cnt == 1u);
+        assert(saw_load_before_clear && !saw_end_group_between_load_and_clear);
+        {
+            uint32_t cp_blits = 0u;
+            for (uint32_t k = 0; k < res.word_count;) {
+                const uint32_t h = res.words[k];
+                const uint32_t cnt = ((h >> 28u) == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if ((h >> 28u) == 7u && ((h >> 16u) & 0x7Fu) == CP_BLIT) ++cp_blits;
+                k += 1u + cnt;
+            }
+            assert(cp_blits == 2u);  // one exact-rect color store per pass (one tile each)
+        }
         // Preamble (1) + inter_pass_sync (1) + epilogue (1) = >= 3 each!
         assert(ccu_clean_c >= 3u && ccu_clean_d >= 3u && ccu_inv_c >= 3u && ccu_inv_d >= 3u);
         nm_pm4_a740_result_free(&res);
@@ -8850,6 +8863,188 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
 }
 } // namespace
 
+// 1x colour attachments whose GMEM store must not cover the whole 16x4-aligned render rect are
+// written back with an exact-rect CP_BLIT (Mesa tu_attachment_store_unaligned + store_cp_blit):
+// linear surfaces without 16x4 padding (e.g. an odd-height IOSurface render target) and
+// cleared/don't-care attachments whose aligned rect spills past renderArea into valid pixels.
+void test_gmem_exact_rect_store_for_unaligned_1x_color() {
+    const uint64_t as_gen = 0x795u;
+
+    auto make_1x_rp = [&](uint32_t w, uint32_t h, uint32_t stride, uint64_t sz, uint16_t load_act) {
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = w;
+        rp.render_height = h;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.colors[0].va = NM_ADRENO740_VA_START + 0x20000000ULL;
+        rp.colors[0].size_bytes = sz;
+        rp.colors[0].width = w;
+        rp.colors[0].height = h;
+        rp.colors[0].stride_bytes = stride;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = load_act;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        return rp;
+    };
+
+    struct StoreCounts {
+        bool gmem = false;
+        uint32_t tiles = 0u;
+        uint32_t cp_blits = 0u;
+        uint32_t fast_stores = 0u;
+        uint32_t loads = 0u;
+        uint32_t clears = 0u;
+        uint32_t src_info = 0u;
+        uint32_t dest_br = 0u;
+    };
+    auto emit_pass = [&](const NmRenderPassBeginPayload &rp) {
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(9100, NM_RES_TEXTURE_2D, rp.colors[0].va, rp.colors[0].size_bytes, as_gen,
+                     rp.colors[0].pixel_format, rp.colors[0].width, rp.colors[0].height,
+                     rp.colors[0].stride_bytes, rp.colors[0].layout),
+        };
+        std::vector<uint8_t> pl(sizeof(rp));
+        std::memcpy(pl.data(), &rp, sizeof(rp));
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1u;
+        bp.resource_start = 0u;
+        bp.resource_count = 1u;
+        bp.payload_bytes = static_cast<uint32_t>(pl.size());
+        bp.inline_args[0] = 1u;
+        bp.inline_args[1] = 1u;
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1u;
+        ep.inline_args[0] = 1u;
+        auto b = build_batch(as_gen, {bp, ep}, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        NmPm4EmitConfig cfg{16384u, 256u, 1024u, 128u};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+        assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+
+        StoreCounts c{};
+        const uint32_t reg_src_info = TPL1_A2D_SRC_TEXTURE_INFO(A7XX, .dword = 0u).reg;
+        const uint32_t reg_dest_br = GRAS_A2D_DEST_BR(A7XX, .dword = 0u).reg;
+        for (uint32_t i = 0; i < res.word_count;) {
+            const uint32_t hdr = res.words[i];
+            const uint32_t type = hdr >> 28u;
+            const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+            if (type == 7u) {
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                if (op == CP_BLIT) ++c.cp_blits;
+                if (op == CP_SET_MARKER && cnt >= 1u && (res.words[i + 1u] & 0xFu) == RM6_BIN_RENDER_START) {
+                    c.gmem = true;
+                    ++c.tiles;
+                }
+            } else if (type == 4u) {
+                const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const uint32_t r = reg + k;
+                    const uint32_t v = res.words[i + 1u + k];
+                    if (r == REG_A6XX_RB_RESOLVE_OPERATION) {
+                        const uint32_t op = (v & A6XX_RB_RESOLVE_OPERATION_TYPE__MASK) >>
+                                            A6XX_RB_RESOLVE_OPERATION_TYPE__SHIFT;
+                        if (op == BLIT_EVENT_STORE) ++c.fast_stores;
+                        else if (op == BLIT_EVENT_LOAD) ++c.loads;
+                        else if (op == BLIT_EVENT_CLEAR) ++c.clears;
+                    } else if (r == reg_src_info) {
+                        c.src_info = v;
+                    } else if (r == reg_dest_br) {
+                        c.dest_br = v;
+                    }
+                }
+            } else {
+                assert(false && "unexpected PM4 packet type");
+            }
+            i += 1u + cnt;
+        }
+        nm_pm4_a740_result_free(&res);
+        return c;
+    };
+    const uint32_t exp_1x_src_info = static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_INFO(
+        A7XX,
+        .color_format = FMT6_8_8_8_8_UNORM,
+        .tile_mode = TILE6_2,
+        .color_swap = WZYX,
+        .flags = false,
+        .srgb = false,
+        .samples = MSAA_ONE,
+        .samples_average = false,
+        .unk20 = true,
+        .unk22 = true).value);
+
+    // 1. 300x150 linear (stride 1216, exactly stride * height bytes): BLIT_EVENT_STORE would write
+    //    rows 150..151 past the allocation. Clear/DontCare + Store plan in GMEM and store with one
+    //    exact-rect CP_BLIT per tile; Load + Store stays out (BLIT_EVENT_LOAD reads 16x4 blocks).
+    {
+        const auto rp_clear = make_1x_rp(300u, 150u, 1216u, 1216ULL * 150ULL, NM_LOAD_ACTION_CLEAR);
+        NmA740GmemTilePlan plan{};
+        assert(nm_a740_plan_gmem_tiles(&rp_clear, &plan) == NM_EMIT_OK);
+        const auto c = emit_pass(rp_clear);
+        assert(c.gmem && c.tiles == plan.tile_count_x * plan.tile_count_y);
+        assert(c.cp_blits == c.tiles);
+        assert(c.fast_stores == 0u && c.loads == 0u && c.clears == c.tiles);
+        assert(c.src_info == exp_1x_src_info);
+        assert(c.dest_br == static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = 299u, .y = 149u).value));
+
+        const auto rp_dc = make_1x_rp(300u, 150u, 1216u, 1216ULL * 150ULL, NM_LOAD_ACTION_DONT_CARE);
+        const auto cd = emit_pass(rp_dc);
+        assert(cd.gmem && cd.cp_blits == cd.tiles && cd.fast_stores == 0u && cd.loads == 0u);
+
+        NmA740GmemTilePlan bad{};
+        const auto rp_load = make_1x_rp(300u, 150u, 1216u, 1216ULL * 150ULL, NM_LOAD_ACTION_LOAD);
+        assert(nm_a740_plan_gmem_tiles(&rp_load, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        // Backing one row short of the exact render rect, or a stride that is not 64-byte aligned.
+        const auto rp_short = make_1x_rp(300u, 150u, 1216u, 1216ULL * 149ULL, NM_LOAD_ACTION_CLEAR);
+        assert(nm_a740_plan_gmem_tiles(&rp_short, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        const auto rp_stride = make_1x_rp(300u, 150u, 1200u, 1200ULL * 150ULL, NM_LOAD_ACTION_CLEAR);
+        assert(nm_a740_plan_gmem_tiles(&rp_stride, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        // MSAA keeps requiring the padded store grid.
+        auto rp_msaa = rp_clear;
+        rp_msaa.sample_count = 4u;
+        rp_msaa.colors[0].sample_count = 4u;
+        rp_msaa.colors[0].stride_bytes = 1216u * 4u;
+        rp_msaa.colors[0].size_bytes = 1216ULL * 4ULL * 150ULL;
+        assert(nm_a740_plan_gmem_tiles(&rp_msaa, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+        // 300x152 padded to the 16x4 grid keeps the fast BLIT_EVENT_STORE.
+        const auto rp_padded = make_1x_rp(300u, 152u, 1216u, 1216ULL * 152ULL, NM_LOAD_ACTION_CLEAR);
+        const auto cp = emit_pass(rp_padded);
+        assert(cp.gmem && cp.cp_blits == 0u && cp.fast_stores == cp.tiles);
+    }
+
+    // 2. Cleared 31x29 render area inside a 64x64 attachment (linear and UBWC4): the 32x32
+    //    aligned store rect spills into valid pixels outside renderArea. The attachment is not
+    //    pre-loaded; it is stored with an exact-rect CP_BLIT that leaves those pixels untouched.
+    {
+        NmA740Ubwc4Layout ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(64, 64, NM_FMT_BGRA8_UNORM, 1, 1, 1, &ubwc) == NM_EMIT_OK);
+        for (uint16_t layout : {static_cast<uint16_t>(NM_LAYOUT_LINEAR), static_cast<uint16_t>(NM_LAYOUT_UBWC_4)}) {
+            auto rp = make_1x_rp(64u, 64u, 256u, 256ULL * 64ULL, NM_LOAD_ACTION_CLEAR);
+            rp.render_width = 31u;
+            rp.render_height = 29u;
+            if (layout == NM_LAYOUT_UBWC_4) {
+                rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+                rp.colors[0].stride_bytes = ubwc.pixel_pitch;
+                rp.colors[0].size_bytes = ubwc.total_bo_bytes;
+            }
+            const auto c = emit_pass(rp);
+            assert(c.gmem && c.tiles == 1u);
+            assert(c.loads == 0u && c.clears == 1u && c.fast_stores == 0u && c.cp_blits == 1u);
+            assert(c.dest_br == static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = 30u, .y = 28u).value));
+            // Load + Store still loads (and stores) the aligned rect with the fast blits.
+            rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+            const auto cl = emit_pass(rp);
+            assert(cl.gmem && cl.loads == 1u && cl.fast_stores == 1u && cl.cp_blits == 0u);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
@@ -8893,6 +9088,7 @@ int main(int argc, char **argv) {
     test_nm02_gmem_ib2_outlining_and_guardrails();
     const char *rd_sds = (argc >= 12) ? argv[11] : nullptr;
     test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(rd_sds);
+    test_gmem_exact_rect_store_for_unaligned_1x_color();
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

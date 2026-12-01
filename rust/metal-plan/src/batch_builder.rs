@@ -30,7 +30,8 @@ use native_metal_schema::{
 
 use crate::layout::{
     bytes_per_pixel, compute_linear_mip_layout_with_pitch0,
-    decide_render_mode_for_pass_mrt_for_chip, validate_tiled63_surface, RenderModeDecision,
+    decide_render_mode_for_pass_mrt_checked_for_chip, decide_render_mode_for_pass_mrt_for_chip,
+    validate_tiled63_surface, GmemAttachmentCheck, RenderModeDecision,
 };
 use crate::render_pass::{
     DepthStencilState, RenderPassAttachment, RenderPassDescriptor, RenderPipelineMrtExt,
@@ -1898,7 +1899,7 @@ impl CommandPlan {
                             reserved: array_len,
                             ..NmRenderPassBeginPayload::default()
                         };
-                        let mut gmem_checks: Vec<(NmResourceDescriptor, bool, bool)> = Vec::new();
+                        let mut gmem_checks: Vec<PassGmemAttachment> = Vec::new();
                         let mut resolve_descs: Vec<NmResourceDescriptor> = Vec::new();
                         let mut resolve_atts: Vec<NmRenderPassAttachmentDesc> = Vec::new();
                         let samples = rp.sample_count.max(1);
@@ -1928,13 +1929,7 @@ impl CommandPlan {
                                 StoreAction::MultisampleResolve
                                     | StoreAction::StoreAndMultisampleResolve
                             );
-                            let needs_io = matches!(att.load_action, LoadAction::Load)
-                                || matches!(
-                                    att.store_action,
-                                    StoreAction::Store | StoreAction::StoreAndMultisampleResolve
-                                );
-                            let is_cleared = matches!(att.load_action, LoadAction::Clear);
-                            gmem_checks.push((rdesc, needs_io, is_cleared));
+                            gmem_checks.push(PassGmemAttachment::color(&rdesc, att));
                             let mut att_flags = 0u32;
                             if wants_resolve {
                                 if samples <= 1 {
@@ -2092,7 +2087,13 @@ impl CommandPlan {
                             } else {
                                 rdesc.stride_bytes.saturating_mul(rdesc.height)
                             };
-                            gmem_checks.push((rdesc, needs_io, ds_is_cleared));
+                            gmem_checks.push(PassGmemAttachment {
+                                desc: rdesc,
+                                needs_load: needs_io,
+                                needs_store: needs_io,
+                                is_cleared: ds_is_cleared,
+                                is_color: false,
+                            });
                             pl.depth_stencil = NmRenderPassAttachmentDesc {
                                 va: rdesc.gpu_addr.va,
                                 size_bytes: rdesc.gpu_addr.size_bytes,
@@ -2128,11 +2129,11 @@ impl CommandPlan {
                         if rp.render_mode == RenderMode::Gmem {
                             let has_feedback =
                                 pass_has_self_feedback.get(&pass_id).copied().unwrap_or(false);
-                            let check_refs: Vec<(&NmResourceDescriptor, bool)> =
-                                gmem_checks.iter().map(|(d, io, _)| (d, *io)).collect();
+                            let check_refs: Vec<GmemAttachmentCheck<'_>> =
+                                gmem_checks.iter().map(PassGmemAttachment::check).collect();
                             let res_refs: Vec<&NmResourceDescriptor> =
                                 resolve_descs.iter().collect();
-                            let decision = decide_render_mode_for_pass_mrt_for_chip(
+                            let decision = decide_render_mode_for_pass_mrt_checked_for_chip(
                                 self.chip_id,
                                 &check_refs,
                                 &res_refs,
@@ -2280,7 +2281,7 @@ impl CommandPlan {
                                 // empty-body GMEM Clear+Store pre-pass before Sysmem draws whenever
                                 // the MSAA attachments satisfy GMEM tiling rules.
                                 let clear_checks: Vec<(&NmResourceDescriptor, bool)> =
-                                    gmem_checks.iter().map(|(d, _, cleared)| (d, *cleared)).collect();
+                                    gmem_checks.iter().map(|c| (&c.desc, c.is_cleared)).collect();
                                 let clear_dec = decide_render_mode_for_pass_mrt_for_chip(
                                     self.chip_id,
                                     &clear_checks,
@@ -2335,7 +2336,7 @@ impl CommandPlan {
                                     return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                                 }
                                 if ds_has_s {
-                                    let Some(ds_desc) = gmem_checks.last().map(|(d, _, _)| d) else {
+                                    let Some(ds_desc) = gmem_checks.last().map(|c| &c.desc) else {
                                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                                     };
                                     if crate::layout::validate_tiled63_surface(ds_desc, samples)
@@ -2395,7 +2396,7 @@ impl CommandPlan {
                         }
                         let pass_uses_ubwc = gmem_checks
                             .iter()
-                            .any(|(d, _, _)| d.layout == ImageLayout::Ubwc4 as u16)
+                            .any(|c| c.desc.layout == ImageLayout::Ubwc4 as u16)
                             || resolve_descs
                                 .iter()
                                 .any(|d| d.layout == ImageLayout::Ubwc4 as u16);
@@ -4706,6 +4707,39 @@ fn is_draw_op(op: &PlannedOp) -> bool {
     )
 }
 
+/// A render-pass attachment as seen by the GMEM decision.
+struct PassGmemAttachment {
+    desc: NmResourceDescriptor,
+    needs_load: bool,
+    needs_store: bool,
+    is_cleared: bool,
+    is_color: bool,
+}
+
+impl PassGmemAttachment {
+    fn color(desc: &NmResourceDescriptor, att: &RenderPassAttachment) -> Self {
+        Self {
+            desc: *desc,
+            needs_load: matches!(att.load_action, LoadAction::Load),
+            needs_store: matches!(
+                att.store_action,
+                StoreAction::Store | StoreAction::StoreAndMultisampleResolve
+            ),
+            is_cleared: matches!(att.load_action, LoadAction::Clear),
+            is_color: true,
+        }
+    }
+
+    fn check(&self) -> GmemAttachmentCheck<'_> {
+        GmemAttachmentCheck {
+            desc: &self.desc,
+            needs_load: self.needs_load,
+            needs_store: self.needs_store,
+            is_color: self.is_color,
+        }
+    }
+}
+
 fn eval_gmem_eligible_for_fusion(
     rp: &RenderPassDescriptor,
     registry: &ResourceRegistry,
@@ -4721,7 +4755,7 @@ fn eval_gmem_eligible_for_fusion(
     if !matches!(samples, 1 | 2 | 4) {
         return None;
     }
-    let mut gmem_checks: Vec<(NmResourceDescriptor, bool)> = Vec::new();
+    let mut gmem_checks: Vec<PassGmemAttachment> = Vec::new();
     let mut resolve_descs: Vec<NmResourceDescriptor> = Vec::new();
     for att in &rp.color_attachments {
         if att.texture.id == 0 {
@@ -4763,12 +4797,7 @@ fn eval_gmem_eligible_for_fusion(
             }
             resolve_descs.push(rd);
         }
-        let needs_io = matches!(att.load_action, LoadAction::Load)
-            || matches!(
-                att.store_action,
-                StoreAction::Store | StoreAction::StoreAndMultisampleResolve
-            );
-        gmem_checks.push((rdesc, needs_io));
+        gmem_checks.push(PassGmemAttachment::color(&rdesc, att));
     }
     if let Some(ds) = rp.depth_stencil_attachment {
         if ds.resolve_texture.is_some()
@@ -4820,12 +4849,18 @@ fn eval_gmem_eligible_for_fusion(
         {
             return None;
         }
-        gmem_checks.push((rdesc, needs_io));
+        gmem_checks.push(PassGmemAttachment {
+            desc: rdesc,
+            needs_load: needs_io,
+            needs_store: needs_io,
+            is_cleared: false,
+            is_color: false,
+        });
     }
-    let check_refs: Vec<(&NmResourceDescriptor, bool)> =
-        gmem_checks.iter().map(|(d, io)| (d, *io)).collect();
+    let check_refs: Vec<GmemAttachmentCheck<'_>> =
+        gmem_checks.iter().map(PassGmemAttachment::check).collect();
     let res_refs: Vec<&NmResourceDescriptor> = resolve_descs.iter().collect();
-    match decide_render_mode_for_pass_mrt_for_chip(
+    match decide_render_mode_for_pass_mrt_checked_for_chip(
         chip_id,
         &check_refs,
         &res_refs,
@@ -5413,19 +5448,15 @@ fn fuse_legal_intra_cb_gmem_passes(
             let p2_draws = p2_body.iter().filter(|o| is_draw_op(o)).count();
             let fb2 = pass_has_self_feedback.get(&pid2).copied().unwrap_or(false)
                 || pass_uses_fb_fetch.get(&pid2).copied().unwrap_or(false);
+            // P2 is not checked for GMEM on its own: its Load is replaced by P1's load action in
+            // the merged descriptor, which try_merge_gmem_pass_descs checks (e.g. a Load+Store P2 on
+            // an unpadded linear target fuses behind a Clear+Store P1).
             if p2_has_sync
                 || p2_has_uav_write
+                || fb2
+                || d2.render_mode != RenderMode::Gmem
                 || merged_body.len() + 5 + p2_body.len() > MAX_FUSED_PASS_OPS
                 || merged_draws + p2_draws > MAX_FUSED_PASS_DRAWS
-                || eval_gmem_eligible_for_fusion(
-                    d2,
-                    registry,
-                    chip_id,
-                    allow_gmem_batch,
-                    allow_ubwc_batch,
-                    fb2,
-                )
-                .is_none()
             {
                 break;
             }
