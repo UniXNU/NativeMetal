@@ -1619,6 +1619,7 @@ struct NMV2CmdPhysAccess {
     std::atomic<uint64_t> _pressureCheckCounter;
     std::atomic<uint64_t> _diagQueuedSubmitCount;
     std::atomic<bool> _baseLimitsFilled;
+    NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: held for whole cold compiles, never with `_lock`
 #if NM_V2_HAS_AIR_COMPILER
     NmAirCompiler *_airCompiler;
 #endif
@@ -1755,6 +1756,11 @@ struct NMV2CmdPhysAccess {
                                  outError:(NSError **)outErr;
 - (void)_markDirectRootsCpuWrittenOverlappingRange:(const NMV2PhysRange &)range;
 @end
+
+// Serializes nm_air_compile() on the device's single NmAirCompiler. A cold compile takes tens to hundreds of
+// milliseconds, so it holds its own lock rather than the device-state lock (`NMV2_LOCK(st)`), which every
+// submit (`_diagSubmitCount`), pipeline-cache lookup and pooled transient-BO allocation also takes.
+#define NMV2_AIR_COMPILER_LOCK(st) NMV2_LOCK_RAW((st)->_airCompilerLock)
 
 static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 1024ULL * 1024ULL;
 static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
@@ -9836,8 +9842,8 @@ struct AirLinkedCompileBundle {
 
 // Compile an NMV2Function from its raw AIR metallib bytes (or standalone stitched graph) + optional
 // MTLFunctionConstantValues + optional MTLLinkedFunctions into real Adreno 740 IR3 + C ABI v3 reflection.
-// P0-2: Synchronized on `fn` (lock order: always `fn` -> `st`, never `st` -> `fn`) with fast-path
-// reuse so concurrent pipeline creations sharing one MTLFunction never race or double-free.
+// P0-2: Synchronized on `fn` (lock order: always `fn` -> `st` / `st->_airCompilerLock`, never back to `fn`)
+// with fast-path reuse so concurrent pipeline creations sharing one MTLFunction never race or double-free.
 static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           MTLFunctionConstantValues *constantValues,
                                           MTLLinkedFunctions *linkedFunctions,
@@ -9969,7 +9975,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             }
         }
         if (!cacheHit) {
-            NMV2_LOCK(st) {
+            NMV2_AIR_COMPILER_LOCK(st) {
                 ast = nm_air_compile(st->_airCompiler, &req, &compiled);
             }
             if (ast == NM_AIR_OK && haveKey && cacheDir) {
@@ -9990,7 +9996,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             }
         }
 #else
-        NMV2_LOCK(st) {
+        NMV2_AIR_COMPILER_LOCK(st) {
             ast = nm_air_compile(st->_airCompiler, &req, &compiled);
         }
 #endif
@@ -23867,6 +23873,18 @@ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
         ((void (*)(id, SEL))objc_msgSend)(deviceObj, initFQ);
     }
     return (id<MTLDevice>)deviceObj;
+}
+
+// Holds the lock nm_air_compile() runs under for `holdUs` microseconds, as a cold shader compile on
+// another thread would; `acquired` runs once the lock is held.
+extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs,
+                                                       void (^acquired)(void)) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st) return;
+    NMV2_AIR_COMPILER_LOCK(st) {
+        if (acquired) acquired();
+        usleep(holdUs);
+    }
 }
 #endif
 

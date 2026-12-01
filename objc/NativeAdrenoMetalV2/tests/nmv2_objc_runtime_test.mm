@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <vector>
 
 #ifdef NDEBUG
@@ -32,6 +33,7 @@
 #endif
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs, void (^acquired)(void));
 
 static bool nmv2_test_selected(const char *name) {
     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
@@ -425,6 +427,61 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
 }
 
 
+// A cold AIR -> IR3 compile takes tens to hundreds of milliseconds. While one runs on a background thread
+// (newRenderPipelineStateWithDescriptor:completionHandler:, a GCD compile in WindowServer, ...), other
+// threads of the process must keep submitting command buffers and hitting the pipeline cache.
+static void test_submit_and_pipeline_cache_not_blocked_by_shader_compile(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = make_synthetic_ir3_function(dev, @"test_compile_lock_vs", MTLFunctionTypeVertex);
+    pd.fragmentFunction = make_synthetic_ir3_function(dev, @"test_compile_lock_fs", MTLFunctionTypeFragment);
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> first = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    assert(first != nil && err == nil);
+
+    // Runs `body` on this thread while another thread holds the compiler for 400 ms; returns its time in ms.
+    const uint32_t kHoldUs = 400000;
+    auto msWhileCompiling = [&](void (^body)(void)) -> double {
+        dispatch_semaphore_t held = dispatch_semaphore_create(0);
+        dispatch_semaphore_t released = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            nm_v2_host_test_hold_air_compiler_lock(dev, kHoldUs, ^{ dispatch_semaphore_signal(held); });
+            dispatch_semaphore_signal(released);
+        });
+        dispatch_semaphore_wait(held, DISPATCH_TIME_FOREVER);
+        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        body();
+        const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        dispatch_semaphore_wait(released, DISPATCH_TIME_FOREVER);
+        return (double)(t1 - t0) / 1e6;
+    };
+
+    __block id<MTLCommandBuffer> cb = nil;
+    const double submitMs = msWhileCompiling(^{
+        cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl fillBuffer:buf range:NSMakeRange(0, 256) value:7];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    });
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    __block id<MTLRenderPipelineState> again = nil;
+    const double cacheMs = msWhileCompiling(^{
+        NSError *e = nil;
+        again = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
+    });
+    assert(again == first);
+    printf("while a %u ms compile holds the compiler: submit + wait %.3f ms, pipeline cache hit %.3f ms\n",
+           kHoldUs / 1000u, submitMs, cacheMs);
+    // Waiting for the compile would take ~400 ms.
+    assert(submitMs < 100.0 && cacheMs < 100.0);
+    printf("PASS: submits and pipeline-cache hits do not wait for a shader compile\n");
+}
+
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -440,6 +497,7 @@ int main() {
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
+        NMV2_RUN_TEST(test_submit_and_pipeline_cache_not_blocked_by_shader_compile, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;
