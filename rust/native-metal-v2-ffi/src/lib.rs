@@ -4580,6 +4580,30 @@ pub extern "C" fn nm_v2_batch_signal_event(
     })
 }
 
+/// Record a 64-bit GPU `CP_ALWAYS_ON_COUNTER` (19.2 MHz) sample into `dst` at `dst_offset`
+/// (8-byte aligned) at this point of the batch. Used for opt-in real GPU command-buffer times.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_write_timestamp(
+    batch: *mut NmV2CommandBatch,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    dst_offset: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || dst_id == 0 || (dst_offset & 7) != 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.write_timestamp(token_from_raw(dst_id, dst_gen, dst_kind, dst_flags), dst_offset);
+        NM_V2_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nm_v2_batch_wait_event(
@@ -6449,6 +6473,45 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffi_batch_write_timestamp_validates_args_and_records_a_write() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                4096,
+                1,
+                4096,
+                0,
+                &mut buf,
+            ),
+            NM_V2_OK
+        );
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        let (id, g, k, f) = (buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags);
+        assert_eq!(nm_v2_batch_write_timestamp(core::ptr::null_mut(), id, g, k, f, 0), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_write_timestamp(batch, 0, g, k, f, 0), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_write_timestamp(batch, id, g, k, f, 4), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_has_write_to(dev, batch, id), 0);
+        assert_eq!(nm_v2_batch_write_timestamp(batch, id, g, k, f, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_barrier(batch, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_write_timestamp(batch, id, g, k, f, 8), NM_V2_OK);
+        assert_ne!(nm_v2_batch_has_write_to(dev, batch, id), 0, "a timestamp is a GPU write to dst");
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+        assert_eq!(nm_v2_resource_destroy(dev, id, g, k, f), NM_V2_OK);
+        nm_v2_device_destroy(dev);
+    }
 
     #[test]
     fn ffi_device_resource_blit_commit_wait_and_deferred_destroy() {

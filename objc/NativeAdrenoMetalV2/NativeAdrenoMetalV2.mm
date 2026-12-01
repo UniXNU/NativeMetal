@@ -1509,9 +1509,29 @@ struct NMV2CmdPhysAccess {
 // ============================================================================
 // Device Backing State (retained via associated object on dynamic _MTLDevice)
 // ============================================================================
+// Opt-in real GPU command-buffer times. With NM_GPU_TIMESTAMPS=1 in a process, every command buffer
+// samples CP_ALWAYS_ON_COUNTER (19.2 MHz) at the start of its first batch and, after a wait-for-idle
+// barrier, at the end of its last batch; GPUStartTime/GPUEndTime then span exactly that GPU time
+// (like Vulkan timestamp queries). Processes that do not set it, including WindowServer, are unchanged.
+static constexpr uint32_t kNMV2GpuTsSlots = 8192u;  // 16 B per command buffer = 128 KiB ring
+static constexpr double kNMV2AlwaysOnCounterHz = 19200000.0;
+static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+    static int sEnabled = -1;
+    if (sEnabled < 0) {
+        const char *e = getenv("NM_GPU_TIMESTAMPS");
+        sEnabled = (e != nullptr && e[0] == '1') ? 1 : 0;
+    }
+    return sEnabled == 1;
+}
+
+@class NMV2Buffer;
+
 @interface NMV2DeviceState : NSObject {
 @public
     NMV2Lock _lock;
+    // NM_GPU_TIMESTAMPS=1: one shared timestamp slot ring per device (allocated on first use).
+    NMV2Buffer *_gpuTsBuffer;
+    std::atomic<uint32_t> _gpuTsNext;
     NMV2Lock _ioSurfaceTimerUnfairLock;
     NMV2BackendBox *_backendBox;
     io_service_t _acceleratorPort;
@@ -6438,6 +6458,10 @@ struct NMV2RenderSlotTable {
     CFTimeInterval _kernelEndTime;
     CFTimeInterval _gpuStartTime;
     CFTimeInterval _gpuEndTime;
+    // NM_GPU_TIMESTAMPS=1: 0 = off, 1 = start sample recorded, 2 = end sample recorded at commit.
+    NMV2Buffer *_gpuTsBuffer;
+    uint32_t _gpuTsSlot;
+    uint8_t _gpuTsState;
 }
 @property(copy, nullable) NSString *label;
 - (NSMutableDictionary *)userDictionary;
@@ -6467,6 +6491,8 @@ struct NMV2RenderSlotTable {
                                      outOffset:(uint64_t *)outOffset;
 - (void)_executeCommitOnSubmitQueue;
 - (void)_runCommitTimeUboCopies;
+- (void)_nmGpuTsBegin;
+- (void)_nmGpuTsEnd;
 - (void)_completeWithWaitCode:(int32_t)wrc
                  fenceRetired:(BOOL)fenceRetired
                   deviceState:(NMV2DeviceState *)capturedState
@@ -11813,6 +11839,9 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
         return nil;
     }
+    if (nm_v2_gpu_timestamps_enabled()) {
+        [cb _nmGpuTsBegin];
+    }
     return cb;
 }
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
@@ -12918,10 +12947,24 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     NSArray<NMV2PendingEventOp *> *signals = nil;
     BOOL shouldPresent = NO;
     const double nowSec = nm_v2_uptime_sec();
+    double gpuTsSpanSec = -1.0;
+    if (_gpuTsState == 2u && _gpuTsBuffer && wrc == NM_V2_OK) {
+        NMV2DeviceState *tsSt = nm_v2_state(_device);
+        const NmV2ResourceInfo res = _gpuTsBuffer->_res;
+        if (tsSt && tsSt->_dev) {
+            nm_v2_resource_prepare_cpu_read(tsSt->_dev, res.token_id, res.token_generation, res.token_kind,
+                                            res.token_flags);
+        }
+        const volatile uint64_t *p =
+            (const volatile uint64_t *)((const uint8_t *)_gpuTsBuffer.contents + (size_t)_gpuTsSlot * 16u);
+        const uint64_t t0 = p[0], t1 = p[1];
+        if (t0 != 0ULL && t1 > t0) gpuTsSpanSec = (double)(t1 - t0) / kNMV2AlwaysOnCounterHz;
+    }
     NMV2_LOCK(self) {
         if (_completing || _finished) return;
         _completing = YES;
         _gpuEndTime = nowSec;
+        if (gpuTsSpanSec >= 0.0) _gpuStartTime = nowSec - gpuTsSpanSec;
         if (_gpuStartTime == 0.0) _gpuStartTime = nowSec;
         if (_kernelEndTime == 0.0) _kernelEndTime = nowSec;
         if (_kernelStartTime == 0.0) _kernelStartTime = nowSec;
@@ -13699,7 +13742,51 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         }
     }
 }
+- (void)_nmGpuTsBegin {
+    NMV2DeviceState *st = nm_v2_state(_device);
+    if (!st || !st->_dev || !_batch) return;
+    NMV2Buffer *tb = nil;
+    NMV2_LOCK(st) { tb = st->_gpuTsBuffer; }
+    if (!tb) {
+        id<MTLBuffer> nb = [_device newBufferWithLength:(NSUInteger)kNMV2GpuTsSlots * 16u
+                                                options:MTLResourceStorageModeShared];
+        if (!nb || ![nb isKindOfClass:[NMV2Buffer class]]) return;
+        NMV2_LOCK(st) {
+            if (!st->_gpuTsBuffer) st->_gpuTsBuffer = (NMV2Buffer *)nb;
+            tb = st->_gpuTsBuffer;
+        }
+    }
+    const NmV2ResourceInfo res = tb->_res;
+    uint8_t *base = (uint8_t *)tb.contents;
+    if (!base || res.token_id == 0) return;
+    const uint32_t slot = st->_gpuTsNext.fetch_add(1u, std::memory_order_relaxed) % kNMV2GpuTsSlots;
+    volatile uint64_t *p = (volatile uint64_t *)(base + (size_t)slot * 16u);
+    p[0] = 0ULL;
+    p[1] = 0ULL;
+    nm_v2_resource_mark_cpu_written(st->_dev, res.token_id, res.token_generation, res.token_kind,
+                                    res.token_flags);
+    if (nm_v2_batch_write_timestamp(_batch, res.token_id, res.token_generation, res.token_kind,
+                                    res.token_flags, (uint64_t)slot * 16u) != NM_V2_OK) {
+        return;
+    }
+    _gpuTsBuffer = tb;
+    _gpuTsSlot = slot;
+    _gpuTsState = 1u;
+}
+- (void)_nmGpuTsEnd {
+    if (_gpuTsState != 1u || !_gpuTsBuffer || !_batch) return;
+    const NmV2ResourceInfo res = _gpuTsBuffer->_res;
+    // Wait for idle first so the end sample covers all of this command buffer's GPU work.
+    if (nm_v2_batch_barrier(_batch, 1u, 0u) != NM_V2_OK ||
+        nm_v2_batch_write_timestamp(_batch, res.token_id, res.token_generation, res.token_kind,
+                                    res.token_flags, (uint64_t)_gpuTsSlot * 16u + 8u) != NM_V2_OK) {
+        _gpuTsState = 0u;
+        return;
+    }
+    _gpuTsState = 2u;
+}
 - (void)commit {
+    if (_gpuTsState == 1u) [self _nmGpuTsEnd];
     if (_queue) {
         static dispatch_once_t inlineCommitOnce;
         static BOOL inlineCommitEnabled = YES;
@@ -13734,6 +13821,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     [self commit];
 }
 - (BOOL)commitAndWaitUntilSubmitted {
+    if (_gpuTsState == 1u) [self _nmGpuTsEnd];
     if (_queue) {
         [_queue _commitBuffer:self preferInline:YES];
     } else {
