@@ -43,19 +43,28 @@ uint32_t IbWriter::current_segment_relocs() const {
     return batch_.segments.back().reloc_count;
 }
 
-NmEmitStatus IbWriter::push_word(uint32_t word) {
+NmEmitStatus IbWriter::claim_ib1_words(uint32_t count) {
     if (!segment_open_ || batch_.segments.empty()) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     auto &seg = batch_.segments.back();
-    const uint64_t next_bo = segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + 1ULL,
+    // segment_bo_dwords() grows with the IB1 word count, so checking the packet's last word
+    // accepts and rejects exactly what a check per word would.
+    const uint64_t next_bo = segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + count,
                                                current_segment_ib2_dwords_);
     if (next_bo > limits_.max_dwords_per_ib) {
         return NM_EMIT_ERR_OUT_OF_CAPACITY;
     }
-    batch_.words.push_back(word);
-    seg.word_count += 1;
+    seg.word_count += count;
     return NM_EMIT_OK;
+}
+
+void IbWriter::append_claimed_words(const uint32_t *words, uint32_t count) {
+    if (count <= 8u) {
+        for (uint32_t i = 0; i < count; ++i) batch_.words.push_back(words[i]);
+    } else {
+        batch_.words.insert(batch_.words.end(), words, words + count);
+    }
 }
 
 NmEmitStatus IbWriter::open_segment(bool is_continuation) {
@@ -475,28 +484,35 @@ NmEmitStatus IbWriter::emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t 
     if (reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const uint32_t hdr = pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count));
-    NmEmitStatus st = push_word(hdr);
+    const NmEmitStatus st = claim_ib1_words(1u + count);
     if (st != NM_EMIT_OK) return st;
-    for (uint32_t i = 0; i < count; ++i) {
-        st = push_word(values[i]);
-        if (st != NM_EMIT_OK) return st;
-    }
+    batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count)));
+    append_claimed_words(values, count);
     return NM_EMIT_OK;
 }
 
 NmEmitStatus IbWriter::emit_reg32(struct fd_reg_pair reg) {
-    const uint32_t val = static_cast<uint32_t>(reg.value & 0xFFFFFFFFu);
-    return emit_pkt4(reg.reg, &val, 1);
+    if (reg.reg == 0 || reg.reg > 0xFFFFu) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const NmEmitStatus st = claim_ib1_words(2u);
+    if (st != NM_EMIT_OK) return st;
+    batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u));
+    batch_.words.push_back(static_cast<uint32_t>(reg.value & 0xFFFFFFFFu));
+    return NM_EMIT_OK;
 }
 
 NmEmitStatus IbWriter::emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
+    if (reg_lo.reg == 0 || reg_lo.reg > 0xFFFFu) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
     const uint64_t combined = value | reg_lo.value;
-    const uint32_t words[2] = {
-        static_cast<uint32_t>(combined & 0xFFFFFFFFu),
-        static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu),
-    };
-    return emit_pkt4(reg_lo.reg, words, 2);
+    const NmEmitStatus st = claim_ib1_words(3u);
+    if (st != NM_EMIT_OK) return st;
+    batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u));
+    batch_.words.push_back(static_cast<uint32_t>(combined & 0xFFFFFFFFu));
+    batch_.words.push_back(static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu));
+    return NM_EMIT_OK;
 }
 
 NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
@@ -504,13 +520,10 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
     if (count > 0x3FFFu || (count > 0 && !payload)) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count));
-    NmEmitStatus st = push_word(hdr);
+    const NmEmitStatus st = claim_ib1_words(1u + count);
     if (st != NM_EMIT_OK) return st;
-    for (uint32_t i = 0; i < count; ++i) {
-        st = push_word(payload[i]);
-        if (st != NM_EMIT_OK) return st;
-    }
+    batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
+    if (count > 0u) append_claimed_words(payload, count);
     return NM_EMIT_OK;
 }
 
@@ -560,12 +573,9 @@ NmEmitStatus IbWriter::emit_raw_words(const uint32_t *words, uint32_t count) {
     if (!words) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    for (uint32_t i = 0; i < count; ++i) {
-        NmEmitStatus st = push_word(words[i]);
-        if (st != NM_EMIT_OK) {
-            return st;
-        }
-    }
+    const NmEmitStatus st = claim_ib1_words(count);
+    if (st != NM_EMIT_OK) return st;
+    append_claimed_words(words, count);
     return NM_EMIT_OK;
 }
 

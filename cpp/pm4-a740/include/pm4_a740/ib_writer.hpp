@@ -290,7 +290,11 @@ private:
 
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier);
-    NmEmitStatus push_word(uint32_t word);
+    // Account `count` IB1 words on the open segment with one capacity check for the whole packet;
+    // nothing is accounted when no segment is open or the words do not fit. The caller then
+    // appends exactly `count` words to batch_.words.
+    NmEmitStatus claim_ib1_words(uint32_t count);
+    void append_claimed_words(const uint32_t *words, uint32_t count);
     uint32_t current_segment_dwords() const;
     uint32_t current_segment_ib2_dwords() const;
     uint32_t current_segment_bo_refs() const;
