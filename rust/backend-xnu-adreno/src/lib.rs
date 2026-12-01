@@ -28,9 +28,12 @@ use crate::abi::{
     NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiPriority,
     NativeAdrenoAbiQueue, NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit,
     NativeAdrenoAbiSubmitAccess, NativeAdrenoAbiSubmitAccessLegacy, NativeAdrenoAbiSubmitBuffer,
-    NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitReply, NativeAdrenoAbiSubmitScoped,
+    NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
+    NativeAdrenoAbiSubmitScoped,
     NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence, NativeAdrenoSharedStatus, NgpMode,
     NATIVE_ADRENO_ABI_MAX_BUFFERS, NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES,
+    NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS,
+    NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES,
     NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES, NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS,
     NATIVE_ADRENO_ABI_VERSION, NATIVE_ADRENO_HANDOFF_BASE, NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS,
     NGP_METHOD_MODE,
@@ -380,6 +383,10 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     pub status_page_wait_hits: u64,
     pub manifest_submit_count: u64,
     manifest_submit_supported: bool,
+    /// Submissions the kernel accepted as Method 21 (also counted in `manifest_submit_count`).
+    pub manifest_flex_submit_count: u64,
+    /// Cleared when a kernel that advertises Method 21 refuses it; Method 19 is used from then on.
+    manifest_flex_supported: bool,
     manifest_seq: u64,
     scoped_submit_supported: bool,
     status_page: Option<SharedStatusPagePtr>,
@@ -519,6 +526,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             status_page_wait_hits: 0,
             manifest_submit_count: 0,
             manifest_submit_supported,
+            manifest_flex_submit_count: 0,
+            manifest_flex_supported: true,
             manifest_seq: 0,
             scoped_submit_supported: true,
             status_page,
@@ -560,6 +569,98 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn manifest_submit_active(&self) -> bool {
         self.manifest_submit_supported && (self.params.flags & params_flags::SUBMIT_MANIFEST) != 0
+    }
+
+    /// Whether manifest submissions go out as Method 21 (`SubmitManifestFlex`, up to 160 accesses).
+    pub fn manifest_flex_active(&self) -> bool {
+        self.manifest_flex_supported
+            && self.manifest_submit_active()
+            && (self.params.flags & params_flags::SUBMIT_MANIFEST_FLEX) != 0
+    }
+
+    /// Sends `sub` with its manifest as Method 21: a 48 B header, then only the IBs used and up
+    /// to 160 accesses (Method 19 carries 128 IB slots and 40 accesses in a fixed 4080 B record).
+    /// Returns `None` when Method 21 does not apply (no capability, more than 32 IBs) or the
+    /// kernel refused it; the caller then sends Method 19, and a refusal disables Method 21.
+    fn try_submit_manifest_flex(
+        &mut self,
+        sub: &NativeAdrenoAbiSubmit,
+        imports: &[(u64, u32, bool, u64)],
+        imports_all_valid: bool,
+        rep: &mut NativeAdrenoAbiSubmitReply,
+    ) -> Option<Result<usize, XnuAdrenoError>> {
+        const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+        const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
+        let n_ib = sub.buffer_count as usize;
+        if !self.manifest_flex_active() || n_ib > NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS {
+            return None;
+        }
+        let max_accesses =
+            NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES.min(NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES - n_ib);
+        let mut reasons = 0u32;
+        if !imports_all_valid {
+            reasons |= manifest_flags::REASON_UNRESOLVED_LEASE;
+        }
+        let n_acc = if imports.len() > max_accesses {
+            reasons |= manifest_flags::REASON_TOO_MANY_ACCESSES;
+            max_accesses
+        } else {
+            imports.len()
+        };
+        self.manifest_seq = self.manifest_seq.wrapping_add(1);
+        let hdr = NativeAdrenoAbiSubmitManifestFlexHdr {
+            buffer_count: n_ib as u32,
+            access_count: n_acc as u32,
+            manifest_flags: manifest_flags::HAS_MANIFEST
+                | if reasons == 0 { manifest_flags::COMPLETE } else { 0 }
+                | manifest_flags::HAS_CPU_TAGS
+                | ((reasons & manifest_flags::REASON_MASK) << manifest_flags::REASON_SHIFT),
+            reserved: 0,
+            queue: sub.queue,
+            wait_fence: sub.wait_fence,
+            wait_timeout_ns: sub.wait_timeout_ns,
+            manifest_seq: self.manifest_seq,
+        };
+        // Packed on the stack: at most 4080 B.
+        let mut wire = [0u8; NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES];
+        let mut len = 0usize;
+        let mut put = |bytes: &[u8]| {
+            wire[len..len + bytes.len()].copy_from_slice(bytes);
+            len += bytes.len();
+        };
+        put(as_bytes(&hdr));
+        for b in &sub.buffers[..n_ib] {
+            put(as_bytes(b));
+        }
+        for &(handle, pages, is_write, cpu_tag) in &imports[..n_acc] {
+            put(as_bytes(&NativeAdrenoAbiSubmitAccess {
+                handle,
+                offset_pages: 0,
+                pages_and_flags: (pages & access_flags::PAGE_COUNT_MASK)
+                    | access_flags::READ
+                    | if is_write { access_flags::WRITE } else { 0 },
+                cpu_tag,
+            }));
+        }
+        let res = self
+            .transport
+            .call_tunnel(method::SUBMIT_MANIFEST_FLEX, &wire[..len], as_bytes_mut(rep));
+        if matches!(
+            res,
+            Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST_FLEX))
+                | Err(XnuAdrenoError::IoKitError {
+                    method: method::SUBMIT_MANIFEST_FLEX,
+                    status: K_IORETURN_BAD_ARGUMENT | K_IORETURN_UNSUPPORTED,
+                })
+        ) {
+            self.manifest_flex_supported = false;
+            return None;
+        }
+        if res.is_ok() {
+            self.manifest_submit_count += 1;
+            self.manifest_flex_submit_count += 1;
+        }
+        Some(res)
     }
 
     /// 0-trap userspace fence-completion fast path via the RO shared status page (`M4.9 R2-1`).
@@ -2053,7 +2154,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut rep = NativeAdrenoAbiSubmitReply::default();
         const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
         const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
-        let submit_res = if use_manifest {
+        let flex_res = if use_manifest {
+            self.try_submit_manifest_flex(&sub, &resolved_imports, imports_all_valid, &mut rep)
+        } else {
+            None
+        };
+        let submit_res = if let Some(res) = flex_res {
+            res
+        } else if use_manifest {
             let kernel_has_seed = (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
             let max_entries = if kernel_has_seed {
                 NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES
@@ -3969,5 +4077,104 @@ mod tests {
             "compressed pixel area must be zeroed like a fresh owned BO"
         );
         backend.free_bo(bo.token).unwrap();
+    }
+
+    /// Imports `n` written (non-coherent) host surfaces and returns their manifest accesses.
+    fn import_written_surfaces(
+        backend: &mut XnuAdrenoBackend<MockXnuTransport>,
+        pages: &mut [Box<[u8; 8192]>],
+        n: usize,
+    ) -> Vec<ScopedImportAccess> {
+        let mut out = Vec::new();
+        for p in pages.iter_mut().take(n) {
+            let base = (p.as_mut_ptr() as u64 + 4095) & !4095;
+            let req = ResourceAllocRequest {
+                kind: ResourceKind::Texture2D as u16,
+                size_bytes: 4096,
+                align_bytes: 4096,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: PixelFormat::Bgra8Unorm as u16,
+                width: 32,
+                height: 32,
+                stride_bytes: 128,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: map_perm::READ | map_perm::WRITE,
+                    capability_flags: 0,
+                },
+                external_handle: Some(base),
+            };
+            let d = backend.allocate_or_import(&req).unwrap();
+            out.push(ScopedImportAccess { token: d.token, is_write: false, cpu_tag: (1u64 << 63) | 9 });
+        }
+        out
+    }
+
+    #[test]
+    fn method21_flex_manifest_carries_up_to_160_accesses_and_falls_back_to_method19() {
+        let nop = [0x7010_0001u32, 0u32];
+        let mut pages: Vec<Box<[u8; 8192]>> = (0..170).map(|_| Box::new([0u8; 8192])).collect();
+        let flex_flags =
+            params_flags::SUBMIT_MANIFEST | params_flags::SUBMIT_MANIFEST_SEED | params_flags::SUBMIT_MANIFEST_FLEX;
+
+        // 1. 120 written imports: one Method 21 call carries all of them, complete, in 48 + 24 * 121 bytes.
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= flex_flags;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        let acc = import_written_surfaces(&mut backend, &mut pages, 170);
+        backend.submit_ibs_with_manifest(&[&nop], &acc[..120], None, 5_000_000_000).unwrap();
+        let t = backend.transport();
+        assert_eq!((t.manifest_flex_submit_calls, t.manifest_submit_calls), (1, 0));
+        assert_eq!(t.last_manifest_accesses.len(), 120);
+        assert_ne!(t.last_manifest_flags & manifest_flags::COMPLETE, 0);
+        assert_ne!(t.last_manifest_flags & manifest_flags::HAS_CPU_TAGS, 0);
+        assert_eq!(t.last_manifest_accesses[0].3, (1u64 << 63) | 9, "cpu_tag carried");
+        assert_eq!(t.last_flex_wire_bytes, 48 + 24 * 121);
+        assert_eq!(backend.manifest_flex_submit_count, 1);
+
+        // 2. More than 160: the first 160 go, marked incomplete with the truncation reason.
+        backend.submit_ibs_with_manifest(&[&nop], &acc, None, 5_000_000_000).unwrap();
+        let t = backend.transport();
+        assert_eq!(t.last_manifest_accesses.len(), NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES);
+        assert_eq!(t.last_manifest_flags & manifest_flags::COMPLETE, 0);
+        assert_eq!(
+            (t.last_manifest_flags >> manifest_flags::REASON_SHIFT) & manifest_flags::REASON_MASK,
+            manifest_flags::REASON_TOO_MANY_ACCESSES
+        );
+
+        // 3. More than 32 IBs do not fit Method 21: Method 19 carries the submission.
+        let segs: Vec<&[u32]> = (0..33).map(|_| &nop[..]).collect();
+        backend.submit_ibs_with_manifest(&segs, &acc[..8], None, 5_000_000_000).unwrap();
+        assert_eq!(backend.transport().manifest_submit_calls, 1);
+        assert_eq!(backend.transport().manifest_flex_submit_calls, 2);
+
+        // 4. A kernel without the capability gets Method 19 (40 accesses, truncated).
+        let mut tr19 = MockXnuTransport::default();
+        tr19.params_flags |= params_flags::SUBMIT_MANIFEST | params_flags::SUBMIT_MANIFEST_SEED;
+        let mut b19 = XnuAdrenoBackend::new(tr19, 1).unwrap();
+        let mut pages19: Vec<Box<[u8; 8192]>> = (0..120).map(|_| Box::new([0u8; 8192])).collect();
+        let acc19 = import_written_surfaces(&mut b19, &mut pages19, 120);
+        b19.submit_ibs_with_manifest(&[&nop], &acc19, None, 5_000_000_000).unwrap();
+        let t = b19.transport();
+        assert_eq!((t.manifest_flex_submit_calls, t.manifest_submit_calls), (0, 1));
+        assert_eq!(t.last_manifest_accesses.len(), NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES);
+        assert_eq!(t.last_manifest_flags & manifest_flags::COMPLETE, 0);
+
+        // 5. A kernel that advertises Method 21 but refuses it: this and every later submission use
+        //    Method 19, and Method 21 is not tried again.
+        let mut trr = MockXnuTransport::default();
+        trr.params_flags |= flex_flags;
+        trr.reject_manifest_flex = true;
+        let mut br = XnuAdrenoBackend::new(trr, 1).unwrap();
+        let mut pagesr: Vec<Box<[u8; 8192]>> = (0..8).map(|_| Box::new([0u8; 8192])).collect();
+        let accr = import_written_surfaces(&mut br, &mut pagesr, 8);
+        br.submit_ibs_with_manifest(&[&nop], &accr, None, 5_000_000_000).unwrap();
+        br.submit_ibs_with_manifest(&[&nop], &accr, None, 5_000_000_000).unwrap();
+        let t = br.transport();
+        assert_eq!(t.manifest_flex_attempts, 1, "refused once, then not tried again");
+        assert_eq!((t.manifest_flex_submit_calls, t.manifest_submit_calls), (0, 2));
+        assert_ne!(t.last_manifest_flags & manifest_flags::COMPLETE, 0);
+        assert_eq!(br.manifest_flex_submit_count, 0);
     }
 }
