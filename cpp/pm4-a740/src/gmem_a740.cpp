@@ -558,6 +558,42 @@ static bool resolve_needs_cp_blit(const NmRenderPassAttachmentDesc &dst, uint32_
              dst.size_bytes >= static_cast<uint64_t>(dst.stride_bytes) * aligned_h);
 }
 
+// The GMEM store of a 1x colour attachment uses the exact-rect store_cp_blit instead of
+// BLIT_EVENT_STORE when the 16x4-aligned store rect would write memory it must not
+// (Mesa tu_attachment_store_unaligned):
+// - a linear surface not padded to the 16x4 grid (e.g. an odd-height IOSurface render target):
+//   BLIT_EVENT_STORE would run past the allocation;
+// - a cleared / don't-care attachment whose aligned rect spills past renderArea into valid pixels:
+//   BLIT_EVENT_STORE would overwrite them. Instead of pre-loading the aligned rect into GMEM
+//   (BLIT_EVENT_LOAD), the exact-rect store leaves those pixels untouched.
+// MSAA attachments and depth/stencil keep BLIT_EVENT_STORE (and the pre-load).
+static bool color_store_uses_cp_blit(const NmRenderPassAttachmentDesc &att,
+                                     uint32_t sample_count,
+                                     uint32_t render_w,
+                                     uint32_t render_h) {
+    if ((sample_count ? sample_count : 1u) != 1u || att.va == 0ULL) return false;
+    if (att.store_action != NM_STORE_ACTION_STORE) return false;
+    if (att.layout != NM_LAYOUT_LINEAR && att.layout != NM_LAYOUT_TILED_6_3 &&
+        att.layout != NM_LAYOUT_UBWC_4) {
+        return false;
+    }
+    enum a3xx_color_swap sw = WZYX;
+    bool srgb = false;
+    if (map_gmem_color_format(att.pixel_format, sw, srgb) == FMT6_NONE) return false;
+    const uint64_t cpp = pixel_format_cpp(att.pixel_format);
+    if (cpp == 0u) return false;
+    const uint32_t aligned_w = align_up_u32(render_w, NM_A740_GMEM_ALIGN_W);
+    const uint32_t aligned_h = align_up_u32(render_h, NM_A740_GMEM_ALIGN_H);
+    if (att.layout == NM_LAYOUT_LINEAR &&
+        !(att.stride_bytes >= static_cast<uint64_t>(aligned_w) * cpp &&
+          att.size_bytes >= static_cast<uint64_t>(att.stride_bytes) * aligned_h)) {
+        return true;
+    }
+    if (att.load_action == NM_LOAD_ACTION_LOAD) return false;
+    return (aligned_w > render_w && att.width > render_w) ||
+           (aligned_h > render_h && att.height > render_h);
+}
+
 bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att,
                                            uint32_t render_w, uint32_t render_h,
                                            uint32_t cpp, uint32_t samples,
@@ -710,6 +746,17 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
         const uint64_t min_row = static_cast<uint64_t>(render_w) * static_cast<uint64_t>(cpp);
         const uint64_t min_bytes = static_cast<uint64_t>(att.stride_bytes) * static_cast<uint64_t>(render_h);
         return att.stride_bytes >= min_row && att.size_bytes >= min_bytes;
+    }
+
+    // 1x linear colour attachments that are not loaded are stored with the exact-rect
+    // store_cp_blit (color_store_uses_cp_blit), so they need room for the render rect only, not
+    // for the 16x4-aligned one. BLIT_EVENT_LOAD reads whole 16x4 blocks, so LOAD still needs it.
+    if (!is_resolve_target && is_color && eff_samples == 1u && att.layout == NM_LAYOUT_LINEAR &&
+        att.load_action != NM_LOAD_ACTION_LOAD && att.store_action == NM_STORE_ACTION_STORE) {
+        const uint64_t row_bytes = static_cast<uint64_t>(render_w) * static_cast<uint64_t>(cpp);
+        const uint64_t min_bytes =
+            static_cast<uint64_t>(render_h - 1u) * static_cast<uint64_t>(att.stride_bytes) + row_bytes;
+        return att.stride_bytes >= row_bytes && att.size_bytes >= min_bytes;
     }
 
     // Per Mesa tu_clear_blit.cc:5765, CCU_RESOLVE moves whole 16x4 blocks.
@@ -1061,6 +1108,8 @@ enum a6xx_sp_a2d_output_ifmt_type map_gmem_a2d_output_ifmt_type(uint16_t fmt) {
 // (Linear, TILE6_3, or UBWC 4.0) via A2D CP_BLIT with SAMPLES_AVERAGE = true.
 // Used for formats that BLIT_EVENT_STORE cannot hardware-average (e.g. EDR RGBA16_FLOAT, RG8_UNORM),
 // keeping MSAA CLEAR in GMEM (BLIT_EVENT_CLEAR) so A2D never writes dst.samples > 1 (#228.1).
+// With gmem_sample_count == 1 it is the exact-rect store of a 1x colour attachment
+// (color_store_uses_cp_blit, Mesa tu_attachment_store_unaligned).
 // Note: GMEM usable window is already capped at 0x2F4000 (avoiding the top 48 KiB color CCU @ 0x2F4000).
 NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
                                              const NmRenderPassAttachmentDesc &dst_1x,
@@ -1070,7 +1119,7 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
                                              uint32_t bin_w,
                                              uint32_t render_w,
                                              uint32_t render_h) {
-    if (gmem_sample_count <= 1u || render_w == 0 || render_h == 0 ||
+    if (gmem_sample_count == 0u || render_w == 0 || render_h == 0 ||
         dst_1x.width < render_w || dst_1x.height < render_h) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -1197,8 +1246,9 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
         .flags = false,
         .srgb = dst_srgb,
         .samples = gmem_hw_samples,
-        // Mesa tu_clear_blit.cc:6052-6053 (#240.2): pure integer resolves pick sample 0.
-        .samples_average = !is_pure_int,
+        // Mesa tu_clear_blit.cc:6052-6053 (#240.2): pure integer resolves pick sample 0; a 1x
+        // source (exact-rect store of a 1x attachment) has nothing to average.
+        .samples_average = (gmem_sample_count > 1u) && !is_pure_int,
         .unk20 = true,
         .unk22 = true,
     );
@@ -1238,6 +1288,13 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
 } // namespace
 
 extern "C" {
+
+int nm_a740_gmem_color_store_uses_cp_blit(const NmRenderPassAttachmentDesc *att,
+                                          uint32_t sample_count,
+                                          uint32_t render_w,
+                                          uint32_t render_h) {
+    return (att != nullptr && color_store_uses_cp_blit(*att, sample_count, render_w, render_h)) ? 1 : 0;
+}
 
 int nm_a740_gmem_blit_can_resolve(uint16_t pixel_format) {
     // Exact match to Mesa 85fda3b36405 tu_clear_blit.cc:5690-5722 (`blit_can_resolve`):
@@ -2118,7 +2175,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     for (uint32_t i = 0; i < rp.color_count; ++i) {
         const auto &ci = rp.colors[i];
         if (ci.pixel_format == NM_FMT_NONE) continue;
-        color_preload[i] = needs_unaligned_gmem_preload(ci, ci.load_action, ci.store_action);
+        color_preload[i] = needs_unaligned_gmem_preload(ci, ci.load_action, ci.store_action) &&
+                           !color_store_uses_cp_blit(ci, rp.sample_count, rp.render_width, rp.render_height);
         if (ci.load_action == NM_LOAD_ACTION_CLEAR) {
             has_any_clear = true;
             if (color_preload[i]) any_preload_clear_conflict = true;
@@ -2303,6 +2361,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
     //    - STORE_AND_MULTISAMPLE_RESOLVE -> stores MSAA + resolves 1x target (Group 2 if MRT > 1)
     bool emitted_group1 = false;
     bool need_group2_resolve = false;
+    uint32_t cp_blit_store_mask = 0u;
     uint32_t cp_blit_resolve_mask = 0u;
 
     for (uint32_t i = 0; i < rp.color_count; ++i) {
@@ -2316,11 +2375,15 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
              ci.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
 
         if (do_store) {
-            st = emit_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
-                                       rp.sample_count, i, ResolveClearAspect::Color, BLIT_EVENT_STORE,
-                                       mem.x0, mem.y0, mem.x2, mem.y2);
-            if (st != NM_EMIT_OK) return st;
-            emitted_group1 = true;
+            if (color_store_uses_cp_blit(ci, rp.sample_count, rp.render_width, rp.render_height)) {
+                cp_blit_store_mask |= (1u << i);
+            } else {
+                st = emit_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
+                                           rp.sample_count, i, ResolveClearAspect::Color, BLIT_EVENT_STORE,
+                                           mem.x0, mem.y0, mem.x2, mem.y2);
+                if (st != NM_EMIT_OK) return st;
+                emitted_group1 = true;
+            }
         }
         if (do_resolve) {
             if (!resolve_colors || (resolve_mask & (1u << i)) == 0u) {
@@ -2402,6 +2465,13 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
             }
         }
         st = emit_event_write7(writer, CCU_END_RESOLVE_GROUP);
+        if (st != NM_EMIT_OK) return st;
+    }
+    // Exact-rect 1x colour stores (1x GMEM source, so the CP_BLIT copies without averaging).
+    for (uint32_t i = 0; i < rp.color_count && cp_blit_store_mask != 0u; ++i) {
+        if ((cp_blit_store_mask & (1u << i)) == 0u) continue;
+        st = emit_gmem_store_cp_blit_resolve(writer, rp.colors[i], plan.color_gmem_offset[i], 1u,
+                                             plan.color_cpp[i], plan.bin_w, rp.render_width, rp.render_height);
         if (st != NM_EMIT_OK) return st;
     }
     if (cp_blit_resolve_mask != 0u) {

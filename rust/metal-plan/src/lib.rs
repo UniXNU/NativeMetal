@@ -914,7 +914,8 @@ mod tests {
             )
             .unwrap();
         // Tight unpadded 3048x2030 external IOSurface (64B-aligned stride=12224, height not 4-row-padded
-        // for 16x4 GMEM resolve: 12224*2030 < 12224*2032) -> MUST fall back to SYSMEM!
+        // for 16x4 GMEM resolve: 12224*2030 < 12224*2032): GMEM only with the exact-rect CP_BLIT
+        // store, i.e. when the pass does not load it.
         let rt_tight = reg
             .register_resource(
                 mk_tex(303, ADRENO740_VA_START + 0x0B00_0000, 3048, 2030, 3056 * 4, 3056 * 4 * 2030, PixelFormat::Bgra8Unorm, true),
@@ -1036,33 +1037,40 @@ mod tests {
         assert_eq!(extract_render_mode(&f2.batch_bytes), RenderMode::Sysmem as u32);
         assert_eq!(extract_feedback_arg(&f2.batch_bytes), 1);
 
-        // 3. Tight unpadded 3048x2030 IOSurface (64B-aligned stride=12224, unpadded height) -> auto-downgrade to SYSMEM!
-        let mut p3 = CommandPlan::new(403, BackendKind::XnuAdreno, 0, flags_gmem);
-        p3.begin_render_pass_with_desc(
-            RenderPassDescriptor {
-                color_attachments: vec![RenderPassAttachment {
-                    texture: rt_tight,
-                    resolve_texture: None,
-                    load_action: LoadAction::Clear,
-                    store_action: StoreAction::Store,
-                    clear_value: [0; 4],
-                }],
-                depth_stencil_attachment: None,
-                render_width: 3048,
-                render_height: 2030,
-                sample_count: 1,
-                render_mode: RenderMode::Gmem,
-                stencil_clear_value: 0,
-            stencil_flags: 0,
-            },
-            true,
-        )
-        .unwrap();
-        p3.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
-        p3.end_render_pass().unwrap();
-        let f3 = p3.freeze_to_batch(&reg, &mut cache, 1).unwrap();
-        assert_eq!(extract_render_mode(&f3.batch_bytes), RenderMode::Sysmem as u32);
-        assert_eq!(extract_feedback_arg(&f3.batch_bytes), 0);
+        // 3. Tight unpadded 3048x2030 IOSurface (64B-aligned stride=12224, unpadded height):
+        //    Clear+Store stays in GMEM (exact-rect CP_BLIT store); Load+Store falls back to SYSMEM
+        //    because BLIT_EVENT_LOAD reads whole 16x4 blocks past the allocation.
+        for (id, load_action, expected) in [
+            (403u64, LoadAction::Clear, RenderMode::Gmem),
+            (4031u64, LoadAction::Load, RenderMode::Sysmem),
+        ] {
+            let mut p3 = CommandPlan::new(id, BackendKind::XnuAdreno, 0, flags_gmem);
+            p3.begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: rt_tight,
+                        resolve_texture: None,
+                        load_action,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 3048,
+                    render_height: 2030,
+                    sample_count: 1,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            )
+            .unwrap();
+            p3.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            p3.end_render_pass().unwrap();
+            let f3 = p3.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(extract_render_mode(&f3.batch_bytes), expected as u32);
+            assert_eq!(extract_feedback_arg(&f3.batch_bytes), 0);
+        }
 
         // 4. Padded 3048x2032 Metal texture (stride=12224 = 3056*4) -> GMEM!
         let mut p4 = CommandPlan::new(404, BackendKind::XnuAdreno, 0, flags_gmem);
@@ -1385,6 +1393,120 @@ mod tests {
         let mut p_scan = CommandPlan::new(505, BackendKind::XnuAdreno, 0, flags_all);
         p_scan.present_scanout(ubwc_ok);
         assert!(p_scan.freeze_to_batch(&reg, &mut cache, 1).is_err());
+    }
+
+    #[test]
+    fn unpadded_1x_linear_render_target_stays_in_gmem_without_load() {
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+
+        // Linear IOSurface-style render targets: not GMEM-approved by the backend (its approval
+        // covers the 16x4 store padding) and not padded to it. Without a load they are stored with
+        // an exact-rect CP_BLIT, which only needs the render rect.
+        let mk_surface = |id: u64, va: u64, w: u32, h: u32, stride: u32, size: u64| NmResourceDescriptor {
+            token: NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va,
+                address_space_generation: 1,
+                size_bytes: size,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU,
+            },
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: w,
+            height: h,
+            stride_bytes: stride,
+        };
+        let canvas = mk_surface(710, ADRENO740_VA_START + 0x4300_0000, 300, 150, 1216, 1216 * 150);
+        let odd_h = mk_surface(711, ADRENO740_VA_START + 0x4400_0000, 1200, 801, 4800, 4800 * 801);
+        let short = mk_surface(712, ADRENO740_VA_START + 0x4500_0000, 300, 150, 1216, 1216 * 149);
+        let bad_stride = mk_surface(713, ADRENO740_VA_START + 0x4600_0000, 300, 150, 1200, 1200 * 150);
+
+        let decide = |desc: &NmResourceDescriptor, needs_load: bool, is_color: bool, samples: u32, feedback: bool| {
+            decide_render_mode_for_pass_mrt_checked(
+                &[GmemAttachmentCheck {
+                    desc,
+                    needs_load,
+                    needs_store: true,
+                    is_color,
+                }],
+                &[],
+                desc.width,
+                desc.height,
+                samples,
+                true,
+                feedback,
+            )
+        };
+        assert!(matches!(decide(&canvas, false, true, 1, false), RenderModeDecision::Gmem { .. }));
+        assert!(matches!(decide(&odd_h, false, true, 1, false), RenderModeDecision::Gmem { .. }));
+        // Loaded, MSAA, non-colour, self-feedback, short backing or unaligned stride: SYSMEM.
+        for (desc, needs_load, is_color, samples, feedback) in [
+            (&canvas, true, true, 1, false),
+            (&canvas, false, true, 4, false),
+            (&canvas, false, false, 1, false),
+            (&canvas, false, true, 1, true),
+            (&short, false, true, 1, false),
+            (&bad_stride, false, true, 1, false),
+        ] {
+            assert!(
+                matches!(decide(desc, needs_load, is_color, samples, feedback), RenderModeDecision::Sysmem { .. }),
+                "{:?}",
+                (desc.token.id, needs_load, is_color, samples, feedback)
+            );
+        }
+        // The (desc, needs_io) entry point keeps its behaviour.
+        assert!(matches!(
+            decide_render_mode_for_pass_mrt(&[(&canvas, true)], &[], 300, 150, 1, true, false),
+            RenderModeDecision::Sysmem { reason: "attachment_not_gmem_approved_by_backend" }
+        ));
+
+        // End to end: Clear+Store followed by Load+Store on the odd-height target fuse into one
+        // GMEM pass (the fused pass only clears), instead of two SYSMEM passes.
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let tok = reg.register_resource(odd_h, None, None).unwrap();
+        let flags_gmem = batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING;
+        let mut plan = CommandPlan::new(715, BackendKind::XnuAdreno, 0, flags_gmem);
+        for load_action in [LoadAction::Clear, LoadAction::Load] {
+            plan.begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: tok,
+                        resolve_texture: None,
+                        load_action,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 1200,
+                    render_height: 801,
+                    sample_count: 1,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            )
+            .unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+        }
+        let t = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap().telemetry;
+        assert_eq!((t.gmem_pass_count, t.sysmem_pass_count, t.gmem_fused_pass_count), (1, 0, 1));
     }
 
     #[test]
