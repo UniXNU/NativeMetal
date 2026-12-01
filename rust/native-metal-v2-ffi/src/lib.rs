@@ -107,6 +107,60 @@ struct NmPm4SegmentedResult {
     _pad6: u32,
 }
 
+/// Diagnostics for a failed in-process emit: the instrumented check that failed (`file:line`,
+/// command index, opcode) and, for the first three failures of the process, a dump of the batch
+/// plus the emit config for host replay. Dump layout (little endian): `NMEMITF2`, u64 address-space
+/// generation, u32 status, then the `NmPm4EmitConfig` fields (max dwords, BO refs, relocs, segments,
+/// chip id, flags) as u32, then the raw CommandBatch bytes. Sandboxed processes that cannot write
+/// the cache directory simply skip the dump.
+#[cfg(all(target_os = "macos", not(test)))]
+fn emit_failure_detail(rc: i32, batch: &[u8], as_gen: u64, cfg: &NmPm4EmitConfig) -> String {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static DUMPS: AtomicU32 = AtomicU32::new(0);
+    let mut site = [0 as core::ffi::c_char; 96];
+    let mut ci = u32::MAX;
+    let mut op = 0u32;
+    let got = unsafe { nm_pm4_a740_take_last_failure(site.as_mut_ptr(), site.len(), &mut ci, &mut op) };
+    let site_str = if got == 1 {
+        unsafe { core::ffi::CStr::from_ptr(site.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        String::from("-")
+    };
+    let mut out = format!(" site={} ci={} op={}", site_str, ci as i64, op);
+    let n = DUMPS.fetch_add(1, Ordering::Relaxed);
+    if n < 3 && batch.len() <= (8 << 20) {
+        let path = format!(
+            "/private/var/tmp/NativeAdrenoMetal.cache/emit-fail-{}-{}.bin",
+            std::process::id(),
+            n
+        );
+        let mut hdr = Vec::with_capacity(44);
+        hdr.extend_from_slice(b"NMEMITF2");
+        hdr.extend_from_slice(&as_gen.to_le_bytes());
+        for v in [
+            rc as u32,
+            cfg.max_dwords_per_ib,
+            cfg.max_bo_refs_per_ib,
+            cfg.max_relocs_per_ib,
+            cfg.max_segments,
+            cfg.chip_id,
+            cfg.flags,
+        ] {
+            hdr.extend_from_slice(&v.to_le_bytes());
+        }
+        let ok = std::fs::File::create(&path)
+            .and_then(|mut f| f.write_all(&hdr).and_then(|_| f.write_all(batch)))
+            .is_ok();
+        if ok {
+            out.push_str(&format!(" dump={}", path));
+        }
+    }
+    out
+}
+
 #[cfg(all(target_os = "macos", not(test)))]
 unsafe extern "C" {
     fn nm_pm4_a740_emit_batch_inprocess(
@@ -117,6 +171,12 @@ unsafe extern "C" {
         out_result: *mut NmPm4SegmentedResult,
     ) -> i32;
     fn nm_pm4_a740_result_free(result: *mut NmPm4SegmentedResult);
+    fn nm_pm4_a740_take_last_failure(
+        site_out: *mut core::ffi::c_char,
+        site_cap: usize,
+        cmd_index_out: *mut u32,
+        opcode_out: *mut u32,
+    ) -> i32;
     fn nm_pm4_a740_compile_pso_draw_state(
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
@@ -6000,14 +6060,16 @@ fn batch_commit_impl(
                 )
             };
             if rc != 0 {
+                let fail_detail = emit_failure_detail(rc, &frozen.batch_bytes, as_gen, &cfg);
                 g.last_error = format!(
-                    "nm_pm4_a740_emit_batch_inprocess status={} batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
+                    "nm_pm4_a740_emit_batch_inprocess status={} batch_bytes={} cmds={} leases={} gmem={} sysmem={}{}",
                     rc,
                     frozen.batch_bytes.len(),
                     frozen.command_count,
                     frozen.leases.len(),
                     frozen.telemetry.gmem_pass_count,
-                    frozen.telemetry.sysmem_pass_count
+                    frozen.telemetry.sysmem_pass_count,
+                    fail_detail
                 );
                 return NM_V2_ERR_EMIT;
             }
