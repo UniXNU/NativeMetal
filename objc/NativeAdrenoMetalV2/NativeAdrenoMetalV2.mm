@@ -3802,10 +3802,6 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
         }
     }
     if (!anyValidRange) return leases;
-    // #510 F6 / P5-6: Hold strong refs to EVERY weak owner loaded during lock scan and hand
-    // non-matching owners off to `_deferredReleaseQueue` so user `deallocator` blocks can NEVER
-    // run synchronously under `_ioSurfaceRootCond` OR under any outer shadow reservation!
-    NSMutableArray *deferredReleaseOwners = nil;
     [_ioSurfaceRootCond lock];
     for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
         if (!r || r->_isNoCopyReservation || r->_res.token_id == 0 ||
@@ -3834,42 +3830,34 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
         }
     }
     // #510 P1 #9 / P2 #16 / F6 / F8 / P5-3 / P5-6: Snapshot live `bytesNoCopy` host-import buffers.
+    // An anchor's `_res` and `_physRange` are set before it is published and never change, so test the
+    // range first and load the weak `_owner` only for anchors that may overlap. Unrelated buffers then
+    // cost one range check: no objc_loadWeakRetained, no retain, and no strong ref that would have to be
+    // dropped on `_deferredReleaseQueue` (so no user `deallocator` can run under `_ioSurfaceRootCond`).
+    // Dead anchors that never overlap are pruned when new anchors are registered (`_hostImportPruneThreshold`).
     for (NSInteger i = (NSInteger)_liveHostImportAnchors.count - 1; i >= 0; --i) {
         NMV2HostImportLeaseAnchor *a = _liveHostImportAnchors[(NSUInteger)i];
-        id strongOwner = a ? a->_owner : nil;
+        if (!a || a->_res.token_id == 0) continue;
+        BOOL matched = NO;
+        for (const NMV2PhysRange &rg : ranges) {
+            if (nm_v2_phys_ranges_may_overlap(rg, a->_physRange)) {
+                matched = YES;
+                break;
+            }
+        }
+        if (!matched) continue;
+        id strongOwner = a->_owner;
         if (!strongOwner) {
             [_liveHostImportAnchors removeObjectAtIndex:(NSUInteger)i];
             continue;
         }
-        BOOL matched = NO;
-        if (a->_res.token_id != 0) {
-            for (const NMV2PhysRange &rg : ranges) {
-                if (nm_v2_phys_ranges_may_overlap(rg, a->_physRange)) {
-                    matched = YES;
-                    break;
-                }
-            }
-        }
-        if (matched) {
-            if (!leases.hostImportOwners) leases.hostImportOwners = [[NSMutableArray alloc] init];
-            [leases.hostImportOwners addObject:strongOwner];
-            leases.hostImportTokens.push_back(a->_res);
-            leases.hostImportRanges.push_back(a->_physRange);
-        } else {
-            if (!deferredReleaseOwners) deferredReleaseOwners = [[NSMutableArray alloc] init];
-            [deferredReleaseOwners addObject:strongOwner];
-        }
+        // The lease keeps `strongOwner`; `_releaseLiveDirectLeases:` drops it on `_deferredReleaseQueue`.
+        if (!leases.hostImportOwners) leases.hostImportOwners = [[NSMutableArray alloc] init];
+        [leases.hostImportOwners addObject:strongOwner];
+        leases.hostImportTokens.push_back(a->_res);
+        leases.hostImportRanges.push_back(a->_physRange);
     }
     [_ioSurfaceRootCond unlock];
-    if (deferredReleaseOwners.count > 0) {
-        if (_deferredReleaseQueue) {
-            NSArray *drop = deferredReleaseOwners;
-            deferredReleaseOwners = nil;
-            dispatch_async(_deferredReleaseQueue, ^{ (void)drop; });
-        } else {
-            deferredReleaseOwners = nil;
-        }
-    }
     return leases;
 }
 

@@ -25,6 +25,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <algorithm>
 #include <vector>
 
 #ifdef NDEBUG
@@ -41,6 +43,25 @@ static bool nmv2_test_selected(const char *name) {
     do {                                              \
         if (nmv2_test_selected(#fn)) fn(__VA_ARGS__); \
     } while (0)
+
+// Host micro-benchmarks: `NMV2_OBJC_BENCH=1` makes the tests that have one print timings (median of
+// several runs). They never assert on time, only on the results of the calls they time.
+static bool nmv2_bench_enabled(void) {
+    const char *b = getenv("NMV2_OBJC_BENCH");
+    return b != nullptr && b[0] == '1';
+}
+static uint64_t nmv2_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+template <typename Body>
+static double nmv2_bench_median_ns_per_iter(uint32_t iters, uint32_t reps, Body &&body) {
+    std::vector<double> runs;
+    for (uint32_t r = 0; r < reps; ++r) {
+        const uint64_t t0 = nmv2_now_ns();
+        for (uint32_t i = 0; i < iters; ++i) body();
+        runs.push_back((double)(nmv2_now_ns() - t0) / (double)iters);
+    }
+    std::sort(runs.begin(), runs.end());
+    return runs[runs.size() / 2];
+}
 
 // Build an NMV2Function carrying a one-instruction IR3 program (OPC_END), bypassing the AIR compiler
 // (host builds use NM_V2_NO_AIR_COMPILER), so pipeline-state creation can be exercised.
@@ -425,6 +446,76 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
 }
 
 
+// CPU access to a bytesNoCopy-backed texture (getBytes:, replaceRegion:, ...) scans the device's live
+// bytesNoCopy buffers for aliases of the accessed range. WindowServer keeps hundreds of them alive; the
+// ones that cannot overlap must not cost more than the range check (no weak-owner load, no retain, no
+// deferred-release dispatch per call), and their deallocators must still run once the client drops them.
+static void test_direct_lease_scan_with_unrelated_host_imports(id<MTLDevice> dev) {
+    const size_t kPage = 16384;
+    const size_t kOthers = 256;
+    void *region = nullptr;
+    assert(posix_memalign(&region, kPage, kPage * (kOthers + 1)) == 0 && region != nullptr);
+    uint8_t *bytes = (uint8_t *)region;
+    for (size_t i = 0; i < kPage * (kOthers + 1); ++i) bytes[i] = (uint8_t)(i * 7u + 3u);
+
+    __block int targetDeallocs = 0;
+    __block int otherDeallocs = 0;
+    double nsAlone = 0.0, nsWithOthers = 0.0;
+    @autoreleasepool {
+        id<MTLBuffer> target = [dev newBufferWithBytesNoCopy:bytes
+                                                      length:kPage
+                                                     options:MTLResourceStorageModeShared
+                                                 deallocator:^(void *, NSUInteger) { targetDeallocs += 1; }];
+        assert(target != nil);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:64
+                                                                                     height:64
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [target newTextureWithDescriptor:td offset:0 bytesPerRow:256];
+        assert(tex != nil);
+
+        // Reads pixel (5, 9) and checks it against the backing bytes.
+        auto readPixel = [&]() {
+            uint32_t px = 0;
+            [tex getBytes:&px bytesPerRow:4 fromRegion:MTLRegionMake2D(5, 9, 1, 1) mipmapLevel:0];
+            uint32_t want = 0;
+            memcpy(&want, bytes + 9 * 256 + 5 * 4, 4);
+            assert(px == want);
+        };
+        readPixel();
+        const bool bench = nmv2_bench_enabled();
+        if (bench) nsAlone = nmv2_bench_median_ns_per_iter(20000, 7, readPixel);
+
+        NSMutableArray<id<MTLBuffer>> *others = [NSMutableArray array];
+        for (size_t i = 1; i <= kOthers; ++i) {
+            id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:bytes + i * kPage
+                                                     length:kPage
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:^(void *, NSUInteger) { otherDeallocs += 1; }];
+            assert(b != nil);
+            [others addObject:b];
+        }
+        readPixel();
+        if (bench) nsWithOthers = nmv2_bench_median_ns_per_iter(20000, 7, readPixel);
+        others = nil;
+    }
+    // Every deallocator runs once its buffer is gone (possibly on the deferred-release queue).
+    for (int spin = 0; spin < 1000 && (otherDeallocs != (int)kOthers || targetDeallocs != 1); ++spin) {
+        usleep(1000);
+    }
+    assert(otherDeallocs == (int)kOthers && targetDeallocs == 1);
+    free(region);
+    if (nmv2_bench_enabled()) {
+        printf("BENCH: getBytes 1px on bytesNoCopy texture: %.0f ns alone, %.0f ns with %zu unrelated bytesNoCopy "
+               "buffers (%.1f ns per unrelated buffer)\n",
+               nsAlone, nsWithOthers, kOthers, (nsWithOthers - nsAlone) / (double)kOthers);
+    }
+    printf("PASS: CPU access with %zu unrelated live bytesNoCopy buffers\n", kOthers);
+}
+
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -440,6 +531,7 @@ int main() {
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
+        NMV2_RUN_TEST(test_direct_lease_scan_with_unrelated_host_imports, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;
