@@ -16,6 +16,11 @@
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <os/lock.h>
+#include <pthread.h>
 
 #include "NativeMetalV2FFI.h"
 
@@ -25,6 +30,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <algorithm>
+#include <atomic>
+#include <string>
 #include <vector>
 
 #ifdef NDEBUG
@@ -41,6 +50,14 @@ static bool nmv2_test_selected(const char *name) {
     do {                                              \
         if (nmv2_test_selected(#fn)) fn(__VA_ARGS__); \
     } while (0)
+
+// Host micro-benchmarks: `NMV2_OBJC_BENCH=1` makes the tests that have one print timings. They never
+// assert on time, only on the results of the calls they time.
+static bool nmv2_bench_enabled(void) {
+    const char *b = getenv("NMV2_OBJC_BENCH");
+    return b != nullptr && b[0] == '1';
+}
+static uint64_t nmv2_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
 // Build an NMV2Function carrying a one-instruction IR3 program (OPC_END), bypassing the AIR compiler
 // (host builds use NM_V2_NO_AIR_COMPILER), so pipeline-state creation can be exercised.
@@ -425,6 +442,201 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
 }
 
 
+// A device whose submit, completion and handler work runs on real-time executor threads, as in WindowServer.
+static id<MTLDevice> realtime_executor_device(void) {
+    static id<MTLDevice> sDev = nil;
+    if (!sDev) {
+        const char *prev = getenv("NM_V2_REALTIME_EXECUTORS");
+        std::string saved = prev ? prev : "";
+        setenv("NM_V2_REALTIME_EXECUTORS", "1", 1);
+        sDev = nm_v2_create_host_test_device();
+        if (prev) setenv("NM_V2_REALTIME_EXECUTORS", saved.c_str(), 1); else unsetenv("NM_V2_REALTIME_EXECUTORS");
+        assert(sDev != nil);
+    }
+    return sDev;
+}
+
+static id<MTLCommandBuffer> commit_one_fill(id<MTLCommandQueue> q, id<MTLBuffer> buf) {
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl fillBuffer:buf range:NSMakeRange(0, 256) value:7];
+    [bl endEncoding];
+    [cb commit];
+    return cb;
+}
+
+// With real-time executors the queue's submit drain, the device's completion work and the queue's handler
+// delivery run on dedicated threads instead of dispatch queues; ordering and waits must not change.
+static void test_realtime_executors_keep_queue_semantics(id<MTLDevice>) {
+    id<MTLDevice> dev = realtime_executor_device();
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+    assert(q != nil && buf != nil);
+
+    // Scheduled handlers run before completed handlers, both in commit order.
+    __block os_unfair_lock orderLock = OS_UNFAIR_LOCK_INIT;
+    __block std::vector<int> scheduledOrder, completedOrder;
+    id<MTLCommandBuffer> last = nil;
+    for (int i = 0; i < 64; ++i) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl fillBuffer:buf range:NSMakeRange(0, 256) value:(uint8_t)i];
+        [bl endEncoding];
+        [cb addScheduledHandler:^(id<MTLCommandBuffer>) {
+            os_unfair_lock_lock(&orderLock);
+            scheduledOrder.push_back(i);
+            os_unfair_lock_unlock(&orderLock);
+        }];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            assert(done.status == MTLCommandBufferStatusCompleted);
+            char name[64] = {};
+            pthread_getname_np(pthread_self(), name, sizeof(name));
+            assert(strstr(name, "rt-callback") != nullptr);
+            os_unfair_lock_lock(&orderLock);
+            assert(scheduledOrder.size() > completedOrder.size());
+            completedOrder.push_back(i);
+            os_unfair_lock_unlock(&orderLock);
+        }];
+        [cb commit];
+        last = cb;
+    }
+    [last waitUntilCompleted];
+    os_unfair_lock_lock(&orderLock);
+    assert(scheduledOrder.size() == 64 && completedOrder.size() == 64);
+    for (int i = 0; i < 64; ++i) assert(scheduledOrder[(size_t)i] == i && completedOrder[(size_t)i] == i);
+    os_unfair_lock_unlock(&orderLock);
+
+    // A command buffer that waits on an event is submitted by the queue's submit executor, not inline;
+    // the one committed behind it stays behind it.
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    id<MTLCommandBuffer> waiting = [q commandBuffer];
+    [waiting encodeWaitForEvent:ev value:1];
+    id<MTLBlitCommandEncoder> wbl = [waiting blitCommandEncoder];
+    [wbl fillBuffer:buf range:NSMakeRange(0, 256) value:1];
+    [wbl endEncoding];
+    [waiting commit];
+    id<MTLCommandBuffer> behind = commit_one_fill(q, buf);
+    __block BOOL scheduledFromOtherThread = NO;
+    dispatch_semaphore_t otherDone = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        [behind waitUntilScheduled];
+        scheduledFromOtherThread = YES;
+        dispatch_semaphore_signal(otherDone);
+    });
+    usleep(20000);
+    assert(waiting.status == MTLCommandBufferStatusCommitted && behind.status == MTLCommandBufferStatusCommitted);
+    assert(!scheduledFromOtherThread);
+    ev.signaledValue = 1;
+    [behind waitUntilCompleted];
+    dispatch_semaphore_wait(otherDone, DISPATCH_TIME_FOREVER);
+    assert(waiting.status == MTLCommandBufferStatusCompleted && behind.status == MTLCommandBufferStatusCompleted);
+
+    // Queues come and go; their executor threads exit with them.
+    for (int i = 0; i < 32; ++i) {
+        @autoreleasepool {
+            id<MTLCommandQueue> tmp = [dev newCommandQueue];
+            [commit_one_fill(tmp, buf) waitUntilCompleted];
+        }
+    }
+    printf("PASS: real-time executors keep submit, handler and completion ordering and waits\n");
+}
+
+// Run on a thread with a Mach time-constraint policy (like WindowServer's compositor), with twice as many
+// QOS_CLASS_USER_INTERACTIVE threads as CPUs spinning: time from commit to waitUntilCompleted returning, and
+// from commit to the completed handler running, on the default (dispatch) device and the real-time one.
+static void bench_realtime_waiter_under_cpu_contention(id<MTLDevice> dispatchDev) {
+    if (!nmv2_bench_enabled()) return;
+    struct Stats { double p50, p99, max; };
+    auto stats = [](std::vector<double> v) -> Stats {
+        std::sort(v.begin(), v.end());
+        return {v[v.size() / 2], v[(v.size() * 99) / 100], v.back()};
+    };
+    struct Ctx {
+        id<MTLDevice> dev;
+        std::vector<double> waitUs, handlerUs;
+    };
+    auto runMeasured = [](Ctx *ctx) {
+        pthread_t th;
+        pthread_create(&th, nullptr, [](void *arg) -> void * {
+            Ctx *c = (Ctx *)arg;
+            mach_timebase_info_data_t tb;
+            mach_timebase_info(&tb);
+            auto absFromNs = [&](uint64_t ns) { return (uint32_t)(ns * tb.denom / tb.numer); };
+            thread_time_constraint_policy_data_t tc{};
+            tc.period = absFromNs(16666667);
+            tc.computation = absFromNs(2000000);
+            tc.constraint = absFromNs(16666667);
+            tc.preemptible = TRUE;
+            const kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                                                       (thread_policy_t)&tc, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+            assert(kr == KERN_SUCCESS);
+            id<MTLCommandQueue> q = [c->dev newCommandQueue];
+            id<MTLBuffer> buf = [c->dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+            for (int i = 0; i < 330; ++i) {
+                @autoreleasepool {
+                    __block std::atomic<uint64_t> handlerAt{0};
+                    std::atomic<uint64_t> *handlerAtPtr = &handlerAt;
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    [bl fillBuffer:buf range:NSMakeRange(0, 256) value:7];
+                    [bl endEncoding];
+                    [cb addCompletedHandler:^(id<MTLCommandBuffer>) { handlerAtPtr->store(nmv2_now_ns()); }];
+                    const uint64_t t0 = nmv2_now_ns();
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    const uint64_t t1 = nmv2_now_ns();
+                    assert(cb.status == MTLCommandBufferStatusCompleted);
+                    if (i >= 30) {
+                        c->waitUs.push_back((double)(t1 - t0) / 1000.0);
+                        c->handlerUs.push_back((double)(handlerAt.load() - t0) / 1000.0);
+                    }
+                }
+                usleep(2000);
+            }
+            return nullptr;
+        }, ctx);
+        pthread_join(th, nullptr);
+    };
+
+    static std::atomic<bool> spin{false};
+    const int nSpinners = 2 * (int)[[NSProcessInfo processInfo] activeProcessorCount];
+    std::vector<pthread_t> spinners((size_t)nSpinners);
+    auto startSpinners = [&]() {
+        spin.store(true);
+        for (auto &t : spinners) {
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+            pthread_create(&t, &attr, [](void *) -> void * {
+                volatile uint64_t x = 0;
+                while (spin.load(std::memory_order_relaxed)) x = x + 1;
+                return nullptr;
+            }, nullptr);
+            pthread_attr_destroy(&attr);
+        }
+    };
+    auto stopSpinners = [&]() {
+        spin.store(false);
+        for (auto &t : spinners) pthread_join(t, nullptr);
+    };
+
+    const char *names[2] = {"dispatch queues", "real-time executors"};
+    id<MTLDevice> devs[2] = {dispatchDev, realtime_executor_device()};
+    for (int round = 0; round < 2; ++round) {
+        for (int d = 0; d < 2; ++d) {
+            Ctx ctx{devs[d], {}, {}};
+            startSpinners();
+            runMeasured(&ctx);
+            stopSpinners();
+            const Stats w = stats(ctx.waitUs), h = stats(ctx.handlerUs);
+            printf("BENCH: %-19s %d UI-QoS spinners: commit->waitUntilCompleted p50 %.0f us p99 %.0f us max %.0f us; "
+                   "commit->completed handler p50 %.0f us p99 %.0f us max %.0f us\n",
+                   names[d], nSpinners, w.p50, w.p99, w.max, h.p50, h.p99, h.max);
+        }
+    }
+}
+
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -440,6 +652,8 @@ int main() {
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
+        NMV2_RUN_TEST(test_realtime_executors_keep_queue_semantics, dev);
+        NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;
