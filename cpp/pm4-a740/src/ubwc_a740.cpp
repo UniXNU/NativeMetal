@@ -67,6 +67,10 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
+        case NM_FMT_B5G6R5_UNORM:
+        case NM_FMT_A1BGR5_UNORM:
+        case NM_FMT_ABGR4_UNORM:
+        case NM_FMT_BGR5A1_UNORM:
         case NM_FMT_DEPTH16_UNORM:          return 2u;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:

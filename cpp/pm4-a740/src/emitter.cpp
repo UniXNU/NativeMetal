@@ -116,6 +116,12 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
             dst[0] = (dst[0] & ~(A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK | A6XX_TEX_MEMOBJ_0_SWAP__MASK)) |
                      A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_2) |
                      A6XX_TEX_MEMOBJ_0_SWAP(WZYX);
+            // The descriptor was packed as LINEAR, which gives A1BGR5 the linear-only sampling
+            // format FMT6_1_5_5_5_UNORM. The tile holds what the RB wrote (FMT6_5_5_5_1_UNORM,
+            // also Mesa's descriptor format for a tiled A1B5G5R5 view), so sample that.
+            if (att.pixel_format == NM_FMT_A1BGR5_UNORM) {
+                dst[0] = (dst[0] & ~A6XX_TEX_MEMOBJ_0_FMT__MASK) | A6XX_TEX_MEMOBJ_0_FMT(FMT6_5_5_5_1_UNORM);
+            }
             dst[3] = 0u;
         }
     }
@@ -176,6 +182,18 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_RG8_SINT:
             ifmt_out = R2D_INT8;
             return FMT6_8_8_SINT;
+        case NM_FMT_B5G6R5_UNORM:
+            swap_out = WXYZ;
+            return FMT6_5_6_5_UNORM;
+        case NM_FMT_A1BGR5_UNORM:
+            swap_out = XYZW;
+            return FMT6_5_5_5_1_UNORM;
+        case NM_FMT_ABGR4_UNORM:
+            swap_out = XYZW;
+            return FMT6_4_4_4_4_UNORM;
+        case NM_FMT_BGR5A1_UNORM:
+            swap_out = WXYZ;
+            return FMT6_5_5_5_1_UNORM;
         case NM_FMT_R32_UINT:
             ifmt_out = R2D_INT32;
             return FMT6_32_UINT;
@@ -295,6 +313,10 @@ uint32_t pixel_format_bpp(uint16_t fmt) {
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
+        case NM_FMT_B5G6R5_UNORM:
+        case NM_FMT_A1BGR5_UNORM:
+        case NM_FMT_ABGR4_UNORM:
+        case NM_FMT_BGR5A1_UNORM:
         case NM_FMT_DEPTH16_UNORM:     return 2u;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:
@@ -377,7 +399,14 @@ enum a6xx_format map_a2d_raw_copy_fmt(enum a6xx_format hw_fmt) {
     }
 }
 
-enum a6xx_format map_a2d_src_fmt(enum a6xx_format hw_fmt) {
+// TPL1 source format/swap for an A2D blit. Mesa fd6_texture_format / fd6_texture_swap: linear
+// A1B5G5R5 samples as FMT6_1_5_5_5_UNORM + WXYZ, unlike its FMT6_5_5_5_1_UNORM render format.
+enum a6xx_format map_a2d_src_fmt(uint16_t nm_fmt, enum a6xx_tile_mode tile, enum a6xx_format hw_fmt,
+                                 enum a3xx_color_swap &swap) {
+    if (nm_fmt == NM_FMT_A1BGR5_UNORM && tile == TILE6_LINEAR && hw_fmt == FMT6_5_5_5_1_UNORM) {
+        swap = WXYZ;
+        return FMT6_1_5_5_5_UNORM;
+    }
     return (hw_fmt == FMT6_10_10_10_2_UNORM_DEST) ? FMT6_10_10_10_2_UNORM : hw_fmt;
 }
 
@@ -3409,11 +3438,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     .mask = 0xFu));
                 if (st != NM_EMIT_OK) return st;
 
+                enum a3xx_color_swap tpl_src_swap = src_swap;
+                const enum a6xx_format tpl_src_fmt =
+                    map_a2d_src_fmt(cp.pixel_format, src_tile, copy_hw_fmt, tpl_src_swap);
                 const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
                     A7XX,
-                    .color_format = map_a2d_src_fmt(copy_hw_fmt),
+                    .color_format = tpl_src_fmt,
                     .tile_mode = src_tile,
-                    .color_swap = src_swap,
+                    .color_swap = tpl_src_swap,
                     .flags = src_ubwc,
                     .srgb = false,
                     .samples = MSAA_ONE,
@@ -3619,12 +3651,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
                 // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree
                 // (e.g. BGRA8 UBWC_4 -> LINEAR decompress uses src=WZYX, dst=WXYZ).
-                const enum a3xx_color_swap eff_src_swap = (src_tile != TILE6_LINEAR) ? WZYX : src_swap;
+                enum a3xx_color_swap eff_src_swap = (src_tile != TILE6_LINEAR) ? WZYX : src_swap;
                 const enum a3xx_color_swap eff_dst_swap = (dst_tile != TILE6_LINEAR) ? WZYX : dst_swap;
+                const enum a6xx_format tpl_src_fmt =
+                    map_a2d_src_fmt(src_fmt, src_tile, hw_src_fmt, eff_src_swap);
 
                 const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
                     A7XX,
-                    .color_format = map_a2d_src_fmt(hw_src_fmt),
+                    .color_format = tpl_src_fmt,
                     .tile_mode = src_tile,
                     .color_swap = eff_src_swap,
                     .flags = src_ubwc,
@@ -3743,9 +3777,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (hw_dst_fmt == FMT6_NONE) {
                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                 }
-                const enum a6xx_format hw_src_fmt = (hw_dst_fmt == FMT6_10_10_10_2_UNORM_DEST)
-                    ? FMT6_10_10_10_2_UNORM
-                    : hw_dst_fmt;
+                enum a3xx_color_swap src_sw = sw;
+                const enum a6xx_format hw_src_fmt =
+                    map_a2d_src_fmt(mp.pixel_format, TILE6_LINEAR, hw_dst_fmt, src_sw);
                 const enum a6xx_format hw_sp_fmt = (hw_dst_fmt == FMT6_10_10_10_2_UNORM_DEST)
                     ? FMT6_16_16_16_16_FLOAT
                     : hw_dst_fmt;
@@ -3814,7 +3848,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             A7XX,
                             .color_format = hw_src_fmt,
                             .tile_mode = TILE6_LINEAR,
-                            .color_swap = sw,
+                            .color_swap = src_sw,
                             .flags = false,
                             .srgb = srgb,
                             .samples = MSAA_ONE,

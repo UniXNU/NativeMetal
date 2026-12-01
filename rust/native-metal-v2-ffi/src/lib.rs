@@ -6405,6 +6405,10 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         32 => PixelFormat::Rg8Snorm as u16,             // MTLPixelFormatRG8Snorm
         33 => PixelFormat::Rg8Uint as u16,              // MTLPixelFormatRG8Uint
         34 => PixelFormat::Rg8Sint as u16,              // MTLPixelFormatRG8Sint
+        40 => PixelFormat::B5G6R5Unorm as u16,          // MTLPixelFormatB5G6R5Unorm
+        41 => PixelFormat::A1Bgr5Unorm as u16,          // MTLPixelFormatA1BGR5Unorm
+        42 => PixelFormat::Abgr4Unorm as u16,           // MTLPixelFormatABGR4Unorm
+        43 => PixelFormat::Bgr5A1Unorm as u16,          // MTLPixelFormatBGR5A1Unorm
         53 => PixelFormat::R32Uint as u16,              // MTLPixelFormatR32Uint
         54 => PixelFormat::R32Sint as u16,              // MTLPixelFormatR32Sint
         55 => PixelFormat::R32Float as u16,             // MTLPixelFormatR32Float
@@ -7672,6 +7676,35 @@ mod tests {
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
 
         nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_maps_packed16_mtl_pixel_formats_and_allocates_linear_textures() {
+        // MTLPixelFormatB5G6R5Unorm = 40, A1BGR5Unorm = 41, ABGR4Unorm = 42, BGR5A1Unorm = 43.
+        let cases = [
+            (40u64, PixelFormat::B5G6R5Unorm),
+            (41, PixelFormat::A1Bgr5Unorm),
+            (42, PixelFormat::Abgr4Unorm),
+            (43, PixelFormat::Bgr5A1Unorm),
+        ];
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        for (mtl_fmt, fmt) in cases {
+            let code = nm_v2_map_mtl_pixel_format(mtl_fmt);
+            assert_eq!(code, fmt as u16, "MTLPixelFormat {mtl_fmt}");
+            assert_eq!(nm_v2_bytes_per_pixel(code), 2, "{fmt:?}");
+            let mut tex = NmV2ResourceInfo::default();
+            assert_eq!(
+                nm_v2_resource_alloc(dev, ResourceKind::Texture2D as u16, 16384, 4096, code, 64, 64, 128, 0, &mut tex),
+                NM_V2_OK,
+                "{fmt:?}"
+            );
+            assert_eq!(
+                nm_v2_resource_destroy(dev, tex.token_id, tex.token_generation, tex.token_kind, tex.token_flags),
+                NM_V2_OK
+            );
+        }
         nm_v2_device_destroy(dev);
     }
 

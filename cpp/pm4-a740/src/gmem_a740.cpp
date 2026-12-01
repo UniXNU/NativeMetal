@@ -40,6 +40,10 @@ uint32_t pixel_format_cpp(uint16_t fmt) {
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
+        case NM_FMT_B5G6R5_UNORM:
+        case NM_FMT_A1BGR5_UNORM:
+        case NM_FMT_ABGR4_UNORM:
+        case NM_FMT_BGR5A1_UNORM:
         case NM_FMT_DEPTH16_UNORM:          return 2u;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:
@@ -137,6 +141,11 @@ enum a6xx_format map_gmem_color_format(uint16_t fmt, enum a3xx_color_swap &swap,
         case NM_FMT_RG8_SNORM:         return FMT6_8_8_SNORM;
         case NM_FMT_RG8_UINT:          return FMT6_8_8_UINT;
         case NM_FMT_RG8_SINT:          return FMT6_8_8_SINT;
+        // Mesa fd6_format_table.c render formats/swaps for the packed 16-bit Metal formats.
+        case NM_FMT_B5G6R5_UNORM:      swap = WXYZ; return FMT6_5_6_5_UNORM;
+        case NM_FMT_A1BGR5_UNORM:      swap = XYZW; return FMT6_5_5_5_1_UNORM;
+        case NM_FMT_ABGR4_UNORM:       swap = XYZW; return FMT6_4_4_4_4_UNORM;
+        case NM_FMT_BGR5A1_UNORM:      swap = WXYZ; return FMT6_5_5_5_1_UNORM;
         case NM_FMT_R32_UINT:          return FMT6_32_UINT;
         case NM_FMT_R32_SINT:          return FMT6_32_SINT;
         case NM_FMT_R32_FLOAT:         return FMT6_32_FLOAT;
@@ -364,6 +373,13 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
         if (v >= 1.0f) return 1023u;
         return static_cast<uint32_t>(v * 1023.0f + 0.5f);
     };
+    // 1..6-bit UNORM for the packed 16-bit formats (NaN -> 0).
+    auto un_unorm = [](float v, uint32_t bits) -> uint32_t {
+        const uint32_t max = (1u << bits) - 1u;
+        if (!(v > 0.0f)) return 0u;
+        if (v >= 1.0f) return max;
+        return static_cast<uint32_t>(v * static_cast<float>(max) + 0.5f);
+    };
     auto u2_unorm = [](float v) -> uint32_t {
         if (v <= 0.0f) return 0u;
         if (v >= 1.0f) return 3u;
@@ -405,6 +421,20 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
             out_dw[0] = (clear_bits[0] & 0xFFu) | ((clear_bits[1] & 0xFFu) << 8u);
+            break;
+        // Mesa pack_blit_event_clear_value packs every 5/6-bit format as r5g6b5 / r5g5b5a1 and
+        // every 4-bit format as r4g4b4a4 (R in the low bits); COLOR_SWAP orders them on store.
+        case NM_FMT_B5G6R5_UNORM:
+            out_dw[0] = un_unorm(c[0], 5u) | (un_unorm(c[1], 6u) << 5u) | (un_unorm(c[2], 5u) << 11u);
+            break;
+        case NM_FMT_A1BGR5_UNORM:
+        case NM_FMT_BGR5A1_UNORM:
+            out_dw[0] = un_unorm(c[0], 5u) | (un_unorm(c[1], 5u) << 5u) |
+                        (un_unorm(c[2], 5u) << 10u) | (un_unorm(c[3], 1u) << 15u);
+            break;
+        case NM_FMT_ABGR4_UNORM:
+            out_dw[0] = un_unorm(c[0], 4u) | (un_unorm(c[1], 4u) << 4u) |
+                        (un_unorm(c[2], 4u) << 8u) | (un_unorm(c[3], 4u) << 12u);
             break;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:

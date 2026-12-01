@@ -12,8 +12,8 @@
 
 namespace {
 
-bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap &swap,
-                    bool &srgb, bool &is_ycbcr_2plane) {
+bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
+                    enum a3xx_color_swap &swap, bool &srgb, bool &is_ycbcr_2plane) {
     swap = WZYX;
     srgb = false;
     is_ycbcr_2plane = false;
@@ -69,6 +69,32 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
             return true;
         case NM_FMT_RG8_SINT:
             hw_fmt = FMT6_8_8_SINT;
+            return true;
+        // Packed 16-bit Metal formats name components from the least significant bit
+        // (B5G6R5 = PIPE_FORMAT_B5G6R5_UNORM, A1BGR5 = A1B5G5R5, ABGR4 = A4B4G4R4,
+        // BGR5A1 = B5G5R5A1); formats and swaps from Mesa fd6_format_table.c.
+        case NM_FMT_B5G6R5_UNORM:
+            hw_fmt = FMT6_5_6_5_UNORM;
+            swap = WXYZ;
+            return true;
+        case NM_FMT_A1BGR5_UNORM:
+            // fd6_texture_format / fd6_texture_swap: linear A1B5G5R5 samples as
+            // FMT6_1_5_5_5_UNORM + WXYZ; tiled uses the table's FMT6_5_5_5_1_UNORM.
+            if (layout == NM_LAYOUT_LINEAR) {
+                hw_fmt = FMT6_1_5_5_5_UNORM;
+                swap = WXYZ;
+            } else {
+                hw_fmt = FMT6_5_5_5_1_UNORM;
+                swap = XYZW;
+            }
+            return true;
+        case NM_FMT_ABGR4_UNORM:
+            hw_fmt = FMT6_4_4_4_4_UNORM;
+            swap = XYZW;
+            return true;
+        case NM_FMT_BGR5A1_UNORM:
+            hw_fmt = FMT6_5_5_5_1_UNORM;
+            swap = WXYZ;
             return true;
         case NM_FMT_R32_UINT:
             hw_fmt = FMT6_32_UINT;
@@ -244,6 +270,10 @@ uint32_t tex_format_cpp(uint16_t fmt) {
         case NM_FMT_RG8_SINT:
         case NM_FMT_GBGR422:
         case NM_FMT_BGRG422:
+        case NM_FMT_B5G6R5_UNORM:
+        case NM_FMT_A1BGR5_UNORM:
+        case NM_FMT_ABGR4_UNORM:
+        case NM_FMT_BGR5A1_UNORM:
         case NM_FMT_DEPTH16_UNORM:         return 2u;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:
@@ -306,6 +336,7 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
         case NM_FMT_R16_UINT:
         case NM_FMT_R16_SINT:
         case NM_FMT_R16_FLOAT:
+        case NM_FMT_B5G6R5_UNORM:
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:
         case NM_FMT_R32_FLOAT:
@@ -553,7 +584,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     enum a3xx_color_swap swap = WZYX;
     bool srgb = false;
     bool is_ycbcr_2plane = false;
-    if (!map_tex_format(params->pixel_format, hw_fmt, swap, srgb, is_ycbcr_2plane)) {
+    if (!map_tex_format(params->pixel_format, params->layout, hw_fmt, swap, srgb, is_ycbcr_2plane)) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
 

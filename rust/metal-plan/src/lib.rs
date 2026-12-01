@@ -332,6 +332,26 @@ mod tests {
     }
 
     #[test]
+    fn packed16_pixel_formats_are_2bpp_linear_or_tiled_without_ubwc() {
+        for fmt in [
+            PixelFormat::B5G6R5Unorm,
+            PixelFormat::A1Bgr5Unorm,
+            PixelFormat::Abgr4Unorm,
+            PixelFormat::Bgr5A1Unorm,
+        ] {
+            let code = fmt as u16;
+            assert_eq!(bytes_per_pixel(code), 2, "{fmt:?}");
+            assert_eq!(bytes_per_pixel_gmem(code), 2, "{fmt:?}");
+            let row = required_linear_bytes_per_row_msaa(code, 64, 1);
+            assert!(row >= 128 && row % 64 == 0, "{fmt:?}: {row}");
+            let tiled = compute_tiled63_layout(128, 128, code, 1, 1)
+                .unwrap_or_else(|| panic!("no TILE6_3 layout for {fmt:?}"));
+            assert!(tiled.total_bo_bytes >= 128 * 128 * 2, "{fmt:?}");
+            assert!(compute_ubwc4_layout(128, 128, code, 1, 1, 1).is_none(), "{fmt:?}");
+        }
+    }
+
+    #[test]
     fn rule6_9_gmem_ubwc_backend_gate_scanout_and_pipeline_key() {
         let mut tex = make_buffer_desc(
             20,
