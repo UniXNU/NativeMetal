@@ -33,6 +33,7 @@ struct AirType {
     uint32_t addr_space = 0;       // Pointer address space (0=func, 1=device, 2=const, 3=tg)
     bool is_packed = false;        // Struct packed flag
     bool is_vararg = false;        // Function vararg flag
+    bool is_opaque_ptr = false;    // LLVM 15+ opaque pointer (TYPE_OPAQUE_POINTER; elem_type is unset)
     std::string name;              // Named struct / opaque name
     std::vector<uint32_t> fields;  // Struct fields / Function param types
 };
