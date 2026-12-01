@@ -11117,6 +11117,44 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (instancetype)initWithDispatchQueue:(dispatch_queue_t)dispatchQueue;
 @end
 
+// One IOSurfaceSharedEventListener per MTLSharedEventListener (kept as an associated object), and
+// one shared listener on the default global queue for a nil listener. Each IOSurfaceSharedEventListener
+// sets up a Mach notification port and dispatch source, so creating one per notifyListener: call (as
+// before) churned ports and sources at the rate clients register notifications.
+static char kNMV2IosSharedEventListenerKey = 0;
+static os_unfair_lock sIosSharedEventListenerLock = OS_UNFAIR_LOCK_INIT;
+static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatch_queue_t q) {
+    Class lCls = NSClassFromString(@"IOSurfaceSharedEventListener");
+    if (!lCls || ![lCls instancesRespondToSelector:@selector(initWithDispatchQueue:)]) {
+        return nil;
+    }
+    if (!listener) {
+        static id sDefaultIosListener = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            dispatch_queue_t defQ = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+            sDefaultIosListener = [(id<NMV2IOSurfaceSharedEventListenerProtocol>)[lCls alloc]
+                initWithDispatchQueue:defQ];
+        });
+        return sDefaultIosListener;
+    }
+    os_unfair_lock_lock(&sIosSharedEventListenerLock);
+    id existing = objc_getAssociatedObject(listener, &kNMV2IosSharedEventListenerKey);
+    os_unfair_lock_unlock(&sIosSharedEventListenerLock);
+    if (existing) return existing;
+    id created = [(id<NMV2IOSurfaceSharedEventListenerProtocol>)[lCls alloc] initWithDispatchQueue:q];
+    if (!created) return nil;
+    os_unfair_lock_lock(&sIosSharedEventListenerLock);
+    id chosen = objc_getAssociatedObject(listener, &kNMV2IosSharedEventListenerKey);
+    if (!chosen) {
+        objc_setAssociatedObject(listener, &kNMV2IosSharedEventListenerKey, created,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        chosen = created;
+    }
+    os_unfair_lock_unlock(&sIosSharedEventListenerLock);
+    return chosen;
+}
+
 @implementation NMV2SharedEvent
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalSharedEvent"; }
 - (instancetype)initWithIOSurfaceSharedEvent:(id)iosEv {
@@ -11254,22 +11292,20 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     MTLSharedEventNotificationBlock copied = [block copy];
     if (_ioSurfaceSharedEvent &&
         [_ioSurfaceSharedEvent respondsToSelector:@selector(notifyListener:atValue:block:)]) {
-        Class lCls = NSClassFromString(@"IOSurfaceSharedEventListener");
-        if (lCls && [lCls instancesRespondToSelector:@selector(initWithDispatchQueue:)]) {
-            id iosListener = [(id<NMV2IOSurfaceSharedEventListenerProtocol>)[lCls alloc]
-                initWithDispatchQueue:q];
-            if (iosListener) {
-                NMV2SharedEvent *strongSelf = self;
-                [(id<NMV2IOSurfaceSharedEventProtocol>)_ioSurfaceSharedEvent
-                    notifyListener:iosListener
-                           atValue:value
-                             block:^(id _ev, uint64_t signaled) {
-                    (void)_ev;
-                    (void)iosListener;
+        id iosListener = nm_v2_iosurface_listener_for(listener, q);
+        if (iosListener) {
+            NMV2SharedEvent *strongSelf = self;
+            [(id<NMV2IOSurfaceSharedEventProtocol>)_ioSurfaceSharedEvent
+                notifyListener:iosListener
+                       atValue:value
+                         block:^(id _ev, uint64_t signaled) {
+                (void)_ev;
+                (void)iosListener;
+                @autoreleasepool {
                     copied(strongSelf, signaled);
-                }];
-                return;
-            }
+                }
+            }];
+            return;
         }
     }
     uint64_t curVal = 0;
