@@ -20365,6 +20365,15 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 nm_v2_log_nil_tex("newTextureWithDescriptor:", "depth_alloc_err", desc, fmt, arc, st->_dev);
                 return nil;
             }
+        } else if (info.cpu_ptr) {
+            // A recycled pool BO still holds its previous owner's pixels. Zero it like a fresh kernel
+            // BO (and like recycled buffers) so load passes and partial uploads never see them.
+            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
+                ? info.size_bytes
+                : tiled.total_bo_bytes;
+            memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                            info.token_kind, info.token_flags);
         }
         if (sampleCount > 1) {
             nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
@@ -20497,6 +20506,16 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "resource_alloc_err", desc, fmt, arc, st->_dev);
             return nil;
         }
+    } else if (info.cpu_ptr) {
+        // A recycled pool BO still holds its previous owner's pixels (masks, icons, partial
+        // replaceRegion: uploads, MTLLoadActionLoad passes would read them). Zero it like a fresh
+        // kernel BO.
+        const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
+            ? info.size_bytes
+            : totalBytes;
+        memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+        nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                        info.token_kind, info.token_flags);
     }
     NMV2Texture *tex = [[NMV2Texture alloc] init];
     tex->_device = (id<MTLDevice>)self;
