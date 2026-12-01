@@ -50,7 +50,52 @@ void format_io_tag(const std::string &tag, char dst[64]) {
     dst[62] = '\0';
 }
 
+// A read-only buffer load may be reordered when nothing in the shader writes buffer or image memory
+// (a write through another binding could alias it). ACCESS_CAN_REORDER lets ir3 hoist uniform loads
+// into the preamble and use isam.v for the rest.
+void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+                    case nir_intrinsic_store_ssbo:
+                    case nir_intrinsic_ssbo_atomic:
+                    case nir_intrinsic_ssbo_atomic_swap:
+                    case nir_intrinsic_store_global:
+                    case nir_intrinsic_store_global_ir3:
+                    case nir_intrinsic_global_atomic:
+                    case nir_intrinsic_global_atomic_swap:
+                    case nir_intrinsic_image_store:
+                    case nir_intrinsic_image_atomic:
+                    case nir_intrinsic_image_atomic_swap:
+                    case nir_intrinsic_bindless_image_store:
+                    case nir_intrinsic_bindless_image_atomic:
+                    case nir_intrinsic_bindless_image_atomic_swap:
+                        return;
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
+                const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+                if ((acc & ACCESS_NON_WRITEABLE) && !(acc & ACCESS_CAN_REORDER)) {
+                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
+                }
+            }
+        }
+    }
+}
+
 void run_frontend_nir_passes(nir_shader *nir) {
+    promote_readonly_ssbo_can_reorder(nir);
     nir_lower_global_vars_to_local(nir);
     nir_opt_deref(nir);
     nir_opt_find_array_copies(nir);
