@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Targeted Pass B1 + B2 (v6) unit regression suite directly exercising AirModule -> NIR -> A740 IR3.
+#include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "air_to_nir/bitcode_reader.hpp"
+#include "cleanroom_sibling_mtlb_fixture.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1633,8 +1635,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     }
 
     if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v13-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v13-a750r3 compiler revision for cache invalidation, got '%s'\n",
+                    "air-to-nir-v14-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v14-a750r3 compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
     }
@@ -2259,6 +2261,290 @@ bool test_get_num_samples(struct ir3_compiler *ir3) {
     return true;
 }
 
+// Compiles `req` through the C ABI and checks status plus optional disasm substrings.
+bool compile_cabi_expect(NmAirCompiler *comp, const NmAirCompileRequest &req, NmAirStatus want_st,
+                         const char *must_have, const char *must_not_have, const char *tag,
+                         std::string *out_err = nullptr) {
+    NmAirCompiledShader sh{};
+    const NmAirStatus st = nm_air_compile(comp, &req, &sh);
+    const char *dis = sh.disasm_utf8 ? sh.disasm_utf8 : "";
+    const char *err = sh.error_detail_utf8 ? sh.error_detail_utf8 : "";
+    if (out_err) *out_err = err;
+    bool ok = (st == want_st);
+    if (ok && want_st == NM_AIR_OK) {
+        ok = sh.ir3_bytes && sh.ir3_byte_count > 0 &&
+             (!must_have || std::strstr(dis, must_have) != nullptr) &&
+             (!must_not_have || std::strstr(dis, must_not_have) == nullptr);
+    }
+    if (!ok) {
+        std::fprintf(stderr, "[FAIL] %s: st=%d (want %d) err=%s\nIR3:\n%s\n", tag, st, want_st, err, dis);
+    }
+    nm_air_shader_free(&sh);
+    return ok;
+}
+
+// Same-metallib [[visible]] function resolution: a *.MTL_VISIBLE_FN_REF declaration that no explicit
+// MTLLinkedFunctions entry covers resolves against the other functions of the caller's own MTLB
+// (directly and transitively); explicit linked functions win; truly missing symbols still fail with -9.
+// The cache key covers the sibling bitcode so editing a sibling invalidates cached callers.
+bool test_sibling_mtlb_visible_functions() {
+    using namespace nm_test_fixture;
+    NmAirCompiler *comp = nullptr;
+    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
+        std::fprintf(stderr, "[FAIL] sibling-mtlb nm_air_compiler_create failed\n");
+        return false;
+    }
+    bool ok = true;
+
+    // fragment_main -> ColorConvert_f32.MTL_VISIBLE_FN_REF -> ScaleAlpha.MTL_VISIBLE_FN_REF
+    const std::vector<uint8_t> mtlb_trans = build_synthetic_mtlb({
+        {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+        {"ColorConvert_f32", 4, kBcSiblingV1, sizeof(kBcSiblingV1), true},
+        {"ScaleAlpha", 4, kBcTransitiveHelper, sizeof(kBcTransitiveHelper), true},
+    });
+    NmAirCompileRequest base{};
+    base.metallib_bytes = mtlb_trans.data();
+    base.metallib_size = mtlb_trans.size();
+    base.function_name = "fragment_main";
+    base.flags = NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_CAPTURE_DISASM;
+
+    // 1. Direct + transitive sibling resolution (SHA-verified).
+    {
+        NmAirCompileRequest req = base;
+        req.flags |= NM_AIR_FLAG_VERIFY_MTLB_SHA;
+        ok = compile_cabi_expect(comp, req, NM_AIR_OK, "mad.f32", nullptr,
+                                 "sibling-mtlb #1 direct+transitive sibling resolution") && ok;
+    }
+
+    // 2. Explicit linked function overrides the sibling entry (V2 is a plain multiply: mul.f, no mad.f32).
+    {
+        NmAirLinkedFunction lf{};
+        lf.symbol_name = "ColorConvert_f32";
+        lf.entry_name = "ColorConvert_f32";
+        lf.bitcode_bytes = kBcSiblingV2;
+        lf.bitcode_size = sizeof(kBcSiblingV2);
+        NmAirCompileRequest req = base;
+        req.linked_functions = &lf;
+        req.linked_function_count = 1;
+        ok = compile_cabi_expect(comp, req, NM_AIR_OK, "mul.f", "mad.f32",
+                                 "sibling-mtlb #2 explicit linked function overrides sibling") && ok;
+    }
+
+    // 3. No sibling and no linked function: still an honest NM_AIR_ERR_MISSING_LINKED_FUNCTION.
+    const std::vector<uint8_t> mtlb_caller_only = build_synthetic_mtlb({
+        {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+    });
+    {
+        NmAirCompileRequest req = base;
+        req.metallib_bytes = mtlb_caller_only.data();
+        req.metallib_size = mtlb_caller_only.size();
+        ok = compile_cabi_expect(comp, req, NM_AIR_ERR_MISSING_LINKED_FUNCTION, nullptr, nullptr,
+                                 "sibling-mtlb #3 missing visible function") && ok;
+    }
+
+    // 4. Cache key: entry order invariant, sibling bitcode edits change it (with and without the
+    //    MTLB HASH tag), and an explicit override of the sibling makes the sibling bytes irrelevant.
+    {
+        const std::vector<uint8_t> m_ba = build_synthetic_mtlb({
+            {"ScaleAlpha", 4, kBcTransitiveHelper, sizeof(kBcTransitiveHelper), true},
+            {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+            {"ColorConvert_f32", 4, kBcSiblingV1, sizeof(kBcSiblingV1), true},
+        });
+        const std::vector<uint8_t> m_v2 = build_synthetic_mtlb({
+            {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+            {"ColorConvert_f32", 4, kBcSiblingV2, sizeof(kBcSiblingV2), true},
+            {"ScaleAlpha", 4, kBcTransitiveHelper, sizeof(kBcTransitiveHelper), true},
+        });
+        const std::vector<uint8_t> m_v1_nohash = build_synthetic_mtlb({
+            {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), false},
+            {"ColorConvert_f32", 4, kBcSiblingV1, sizeof(kBcSiblingV1), false},
+        });
+        const std::vector<uint8_t> m_v2_nohash = build_synthetic_mtlb({
+            {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), false},
+            {"ColorConvert_f32", 4, kBcSiblingV2, sizeof(kBcSiblingV2), false},
+        });
+        auto key_of = [&](const std::vector<uint8_t> &m, const NmAirLinkedFunction *lf, NmAirCacheKey &k) {
+            NmAirCompileRequest r = base;
+            r.metallib_bytes = m.data();
+            r.metallib_size = m.size();
+            r.linked_functions = lf;
+            r.linked_function_count = lf ? 1u : 0u;
+            return nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r, &k) == NM_AIR_OK;
+        };
+        NmAirLinkedFunction ov{};
+        ov.symbol_name = "ColorConvert_f32";
+        ov.entry_name = "ColorConvert_f32";
+        ov.bitcode_bytes = kBcSiblingV2;
+        ov.bitcode_size = sizeof(kBcSiblingV2);
+        NmAirCacheKey k_ab{}, k_ba{}, k_v2{}, k_nh1{}, k_nh2{}, k_ov1{}, k_ov2{};
+        if (!key_of(mtlb_trans, nullptr, k_ab) || !key_of(m_ba, nullptr, k_ba) || !key_of(m_v2, nullptr, k_v2) ||
+            !key_of(m_v1_nohash, nullptr, k_nh1) || !key_of(m_v2_nohash, nullptr, k_nh2) ||
+            !key_of(mtlb_trans, &ov, k_ov1) || !key_of(m_v2, &ov, k_ov2)) {
+            std::fprintf(stderr, "[FAIL] sibling-mtlb #4 nm_air_cache_compute_key failed\n");
+            ok = false;
+        } else if (std::strcmp(k_ab.hex, k_ba.hex) != 0) {
+            std::fprintf(stderr, "[FAIL] sibling-mtlb #4 MTLB entry order changed the cache key\n");
+            ok = false;
+        } else if (std::strcmp(k_ab.hex, k_v2.hex) == 0 || std::strcmp(k_nh1.hex, k_nh2.hex) == 0) {
+            std::fprintf(stderr, "[FAIL] sibling-mtlb #4 sibling bitcode change did not change the cache key\n");
+            ok = false;
+        } else if (std::strcmp(k_ov1.hex, k_ov2.hex) != 0 || std::strcmp(k_ov1.hex, k_ab.hex) == 0) {
+            std::fprintf(stderr, "[FAIL] sibling-mtlb #4 explicit override did not canonicalize the sibling\n");
+            ok = false;
+        }
+    }
+
+    // 5. Cached compile round trip of a sibling-resolving entry (miss, then bit-exact hit).
+    {
+        const char *tmp_root = std::getenv("TMPDIR");
+        std::string dir_tmpl = std::string(tmp_root && tmp_root[0] ? tmp_root : "/tmp") + "/nm_air_sibling_cache_XXXXXX";
+        const char *dir = mkdtemp(dir_tmpl.data());
+        NmAirCompileRequest creq = base;
+        creq.flags = NM_AIR_FLAG_BINDLESS; // capture flags bypass the cache
+        NmAirCompiledShader s1{}, s2{};
+        int h1 = -1, h2 = -1;
+        const bool rt_ok = dir &&
+            nm_air_compile_cached(comp, dir, &creq, &s1, &h1) == NM_AIR_OK && h1 == 0 &&
+            nm_air_compile_cached(comp, dir, &creq, &s2, &h2) == NM_AIR_OK && h2 == 1 &&
+            s1.ir3_byte_count == s2.ir3_byte_count && s1.ir3_byte_count > 0 &&
+            std::memcmp(s1.ir3_bytes, s2.ir3_bytes, s1.ir3_byte_count) == 0;
+        if (!rt_ok) {
+            std::fprintf(stderr, "[FAIL] sibling-mtlb #5 cached round trip failed (h1=%d h2=%d err=%s)\n",
+                         h1, h2, s1.error_detail_utf8 ? s1.error_detail_utf8 : "");
+            ok = false;
+        }
+        nm_air_shader_free(&s1);
+        nm_air_shader_free(&s2);
+    }
+
+    nm_air_compiler_destroy(comp);
+    if (ok) {
+        std::printf("[PASS] sibling MTLB visible functions: direct+transitive, explicit override, missing -9, "
+                    "cache key order/mutation/override, cached round trip\n");
+    }
+    return ok;
+}
+
+// Visible-function names as Metal hands them over: a specialized MTLFunction name in symbol_name with
+// the real entry in entry_name, and Itanium-mangled definitions (`_Z16ColorConvert_f32Dv4_f`) for an
+// unmangled `ColorConvert_f32.MTL_VISIBLE_FN_REF` reference, both as linked functions and as siblings.
+bool test_linked_fn_itanium_and_specialized_names() {
+    if (extract_itanium_base_name("_Z16ColorConvert_f32Dv4_f") != "ColorConvert_f32" ||
+        extract_itanium_base_name("_ZN3PXG16ColorConvert_f32EDv4_f") != "ColorConvert_f32" ||
+        extract_itanium_base_name("_ZN3PXG5Color16ColorConvert_f32EDv4_f") != "ColorConvert_f32" ||
+        !extract_itanium_base_name("ColorConvert_f32").empty() ||
+        !extract_itanium_base_name("_Z99abc").empty() ||
+        !extract_itanium_base_name("_Z0").empty()) {
+        std::fprintf(stderr, "[FAIL] itanium extract_itanium_base_name unit checks failed\n");
+        return false;
+    }
+
+    using namespace nm_test_fixture;
+    NmAirCompiler *comp = nullptr;
+    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
+        std::fprintf(stderr, "[FAIL] itanium nm_air_compiler_create failed\n");
+        return false;
+    }
+    bool ok = true;
+    const std::vector<uint8_t> mtlb_caller_only = build_synthetic_mtlb({
+        {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+    });
+    NmAirCompileRequest base{};
+    base.metallib_bytes = mtlb_caller_only.data();
+    base.metallib_size = mtlb_caller_only.size();
+    base.function_name = "fragment_main";
+    base.flags = NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_CAPTURE_DISASM;
+
+    // 1. symbol_name is a specialized name; entry_name names the real function.
+    NmAirLinkedFunction lf_spec{};
+    lf_spec.symbol_name = "PXGColorProgram_P3_spec";
+    lf_spec.entry_name = "ColorConvert_f32";
+    lf_spec.bitcode_bytes = kBcSiblingV2;
+    lf_spec.bitcode_size = sizeof(kBcSiblingV2);
+    {
+        NmAirCompileRequest req = base;
+        req.linked_functions = &lf_spec;
+        req.linked_function_count = 1;
+        ok = compile_cabi_expect(comp, req, NM_AIR_OK, "mul.f", nullptr,
+                                 "itanium #1 specialized symbol_name falls back to entry_name") && ok;
+    }
+
+    // 2. An exact symbol_name binding beats the entry_name fallback regardless of array order.
+    {
+        NmAirLinkedFunction lf_exact{};
+        lf_exact.symbol_name = "ColorConvert_f32";
+        lf_exact.entry_name = "_Z16ColorConvert_f32Dv4_f";
+        lf_exact.bitcode_bytes = kBcMangledSibling; // fma -> mad.f32
+        lf_exact.bitcode_size = sizeof(kBcMangledSibling);
+        const NmAirLinkedFunction orders[2][2] = {{lf_exact, lf_spec}, {lf_spec, lf_exact}};
+        for (int oi = 0; oi < 2; ++oi) {
+            NmAirCompileRequest req = base;
+            req.linked_functions = orders[oi];
+            req.linked_function_count = 2;
+            ok = compile_cabi_expect(comp, req, NM_AIR_OK, "mad.f32", nullptr,
+                                     oi == 0 ? "itanium #2 exact symbol_name precedence (exact first)"
+                                             : "itanium #2 exact symbol_name precedence (exact last)") && ok;
+        }
+    }
+
+    // 3. Itanium-mangled sibling entry in the caller's MTLB.
+    {
+        const std::vector<uint8_t> mtlb_mangled = build_synthetic_mtlb({
+            {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+            {"_Z16ColorConvert_f32Dv4_f", 4, kBcMangledSibling, sizeof(kBcMangledSibling), true},
+        });
+        NmAirCompileRequest req = base;
+        req.metallib_bytes = mtlb_mangled.data();
+        req.metallib_size = mtlb_mangled.size();
+        req.flags |= NM_AIR_FLAG_VERIFY_MTLB_SHA;
+        ok = compile_cabi_expect(comp, req, NM_AIR_OK, "mad.f32", nullptr,
+                                 "itanium #3 mangled sibling resolves unmangled reference") && ok;
+    }
+
+    // 4. Explicit linked function whose symbol_name and entry_name are both mangled.
+    {
+        NmAirLinkedFunction lf{};
+        lf.symbol_name = "_Z16ColorConvert_f32Dv4_f";
+        lf.entry_name = "_Z16ColorConvert_f32Dv4_f";
+        lf.bitcode_bytes = kBcMangledSibling;
+        lf.bitcode_size = sizeof(kBcMangledSibling);
+        NmAirCompileRequest req = base;
+        req.linked_functions = &lf;
+        req.linked_function_count = 1;
+        ok = compile_cabi_expect(comp, req, NM_AIR_OK, "mad.f32", nullptr,
+                                 "itanium #4 mangled linked function resolves unmangled reference") && ok;
+    }
+
+    // 5. A still-missing function reports what was available to resolve it.
+    {
+        NmAirLinkedFunction unrelated{};
+        unrelated.symbol_name = "OtherHelperFn";
+        unrelated.entry_name = "ScaleAlpha";
+        unrelated.bitcode_bytes = kBcTransitiveHelper;
+        unrelated.bitcode_size = sizeof(kBcTransitiveHelper);
+        NmAirCompileRequest req = base;
+        req.flags = NM_AIR_FLAG_BINDLESS;
+        req.linked_functions = &unrelated;
+        req.linked_function_count = 1;
+        std::string err;
+        if (!compile_cabi_expect(comp, req, NM_AIR_ERR_MISSING_LINKED_FUNCTION, nullptr, nullptr,
+                                 "itanium #5 missing function", &err) ||
+            err.find("ColorConvert_f32.MTL_VISIBLE_FN_REF") == std::string::npos ||
+            err.find("linked_n=") == std::string::npos || err.find("OtherHelperFn") == std::string::npos ||
+            err.find("stitched_n=0") == std::string::npos || err.find("mtlb_n=1") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] itanium #5 missing-linked diagnostic lacks context: '%s'\n", err.c_str());
+            ok = false;
+        }
+    }
+
+    nm_air_compiler_destroy(comp);
+    if (ok) {
+        std::printf("[PASS] linked/visible names: specialized symbol_name, exact-name precedence, "
+                    "Itanium-mangled sibling + linked, enriched -9 diagnostic\n");
+    }
+    return ok;
+}
+
 #endif
 
 } // namespace
@@ -2303,6 +2589,8 @@ int main() {
     if (!test_v10_local_alloca_dyn_ptr_load_and_store(ir3)) ++failures;
     if (!test_v10_ptr_prepass_extensions(ir3)) ++failures;
     if (!test_get_num_samples(ir3)) ++failures;
+    if (!test_sibling_mtlb_visible_functions()) ++failures;
+    if (!test_linked_fn_itanium_and_specialized_names()) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

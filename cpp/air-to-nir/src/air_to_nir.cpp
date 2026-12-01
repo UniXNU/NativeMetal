@@ -5578,9 +5578,13 @@ private:
                     // Direct external / MTLLinkedFunctions / MTLFunctionStitchingGraph call
                     const std::string lookup_name = callee->name;
                     const std::string stripped = strip_vis_suffix(lookup_name);
+                    const std::string mangled_base = extract_itanium_base_name(stripped);
                     auto lit = opts_.linked_functions.find(lookup_name);
                     if (lit == opts_.linked_functions.end() && stripped != lookup_name) {
                         lit = opts_.linked_functions.find(stripped);
+                    }
+                    if (lit == opts_.linked_functions.end() && !mangled_base.empty()) {
+                        lit = opts_.linked_functions.find(mangled_base);
                     }
                     if (lit != opts_.linked_functions.end()) {
                         if (lit->second.module) {
@@ -5607,7 +5611,11 @@ private:
                             }
                         }
                     }
-                    if (auto sgit = opts_.stitched_functions.find(stripped); sgit != opts_.stitched_functions.end()) {
+                    auto sgit = opts_.stitched_functions.find(stripped);
+                    if (sgit == opts_.stitched_functions.end() && !mangled_base.empty()) {
+                        sgit = opts_.stitched_functions.find(mangled_base);
+                    }
+                    if (sgit != opts_.stitched_functions.end()) {
                         AirVal sub_ret;
                         if (!inline_stitch_graph(sgit->second, cargs, cur_mod_, inst.type_id, sub_ret, nullptr, nullptr)) {
                             return false;
@@ -5616,8 +5624,18 @@ private:
                         return true;
                     }
                     if (stripped != lookup_name) {
-                        // Also allow same-module [[visible]] definition matching stripped symbol name
+                        // Also allow same-module [[visible]] definition matching stripped or Itanium base name
                         const AirFunction *same = callee_mod->find_function_by_name(stripped);
+                        if (!same || same->is_declaration) {
+                            const std::string &want = mangled_base.empty() ? stripped : mangled_base;
+                            for (const auto &cf : callee_mod->functions) {
+                                if (cf.is_declaration) continue;
+                                if (extract_itanium_base_name(cf.name) == want) {
+                                    same = &cf;
+                                    break;
+                                }
+                            }
+                        }
                         if (same && !same->is_declaration) {
                             AirVal sub_ret;
                             if (!inline_call_target(*callee_mod, *same, cargs, inst.type_id, sub_ret, nullptr)) return false;
@@ -5626,8 +5644,26 @@ private:
                         }
                     }
                     // External non-intrinsic function declaration -> Contract 7 missing linked function!
+                    std::vector<std::string> linked_names;
+                    linked_names.reserve(opts_.linked_functions.size());
+                    for (const auto &[k, _] : opts_.linked_functions) {
+                        linked_names.push_back(strip_vis_suffix(k));
+                    }
+                    std::sort(linked_names.begin(), linked_names.end());
+                    linked_names.erase(std::unique(linked_names.begin(), linked_names.end()), linked_names.end());
+                    std::string linked_list;
+                    const size_t show_n = std::min<size_t>(linked_names.size(), 8u);
+                    for (size_t li = 0; li < show_n; ++li) {
+                        if (li) linked_list += ",";
+                        linked_list += linked_names[li];
+                    }
+                    if (linked_names.size() > show_n) linked_list += ",...";
                     return fail(NM_AIR_ERR_MISSING_LINKED_FUNCTION,
-                                "unresolved external/linked function: " + callee->name);
+                                "unresolved external/linked function: " + callee->name +
+                                    " (linked_n=" + std::to_string(linked_names.size()) +
+                                    ", linked=[" + linked_list + "]" +
+                                    ", stitched_n=" + std::to_string(opts_.stitched_functions.size()) +
+                                    ", mtlb_n=" + std::to_string(opts_.mtlb_function_count) + ")");
                 }
 
                 // Indirect function pointer call (MTLVisibleFunctionTable dispatch!)
