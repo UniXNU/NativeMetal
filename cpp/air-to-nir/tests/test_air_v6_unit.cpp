@@ -4,12 +4,15 @@
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "air_to_nir/bitcode_reader.hpp"
+#include "air_to_nir/mtlb_parser.hpp"
 #include "cleanroom_sibling_mtlb_fixture.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #ifdef NM_AIR_HAS_MESA
@@ -3005,6 +3008,130 @@ bool test_sccp_fc_pruning_cyclic_cfg(struct ir3_compiler *ir3) {
 }
 
 
+// Opt-in NM_AIR_HARVEST_FC_LOG: every successful compile that needed function constants, a local size
+// override or a raster sample count is appended once as a JSONL record that nm_air_precompile
+// --fc-manifest accepts. Records carry only the MTLB slice SHA-256, the function name, semantic flags,
+// local size and FC bytes; requests with linked/stitched/VFT functions are not recorded.
+bool test_fc_harvest_log() {
+    using namespace nm_test_fixture;
+    const std::vector<uint8_t> mtlb = build_synthetic_mtlb({
+        {"fc_spec_fs", 1, kBcFcSpecialized, sizeof(kBcFcSpecialized), true},
+        {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+        {"ColorConvert_f32", 4, kBcSiblingV2, sizeof(kBcSiblingV2), true},
+    });
+    uint8_t digest[32]{};
+    sha256_bytes(mtlb.data(), mtlb.size(), digest); // a synthetic MTLB is its own slice
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string expected_sha(64u, '0');
+    for (size_t i = 0; i < 32u; ++i) {
+        expected_sha[i * 2u] = kHex[(digest[i] >> 4) & 0xFu];
+        expected_sha[i * 2u + 1u] = kHex[digest[i] & 0xFu];
+    }
+
+    NmAirCompiler *comp = nullptr;
+    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
+        std::fprintf(stderr, "[FAIL] fc-harvest nm_air_compiler_create failed\n");
+        return false;
+    }
+    const uint32_t base_flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+    auto compile = [&](const char *fn, const uint32_t *mode_val, uint32_t extra_flags,
+                       const NmAirLinkedFunction *lf) -> NmAirStatus {
+        NmAirFuncConstValue fc{};
+        fc.index = 0u;
+        fc.type = NM_AIR_FC_UINT32;
+        fc.size = 4u;
+        if (mode_val) std::memcpy(fc.data, mode_val, 4u);
+        NmAirCompileRequest req{};
+        req.metallib_bytes = mtlb.data();
+        req.metallib_size = mtlb.size();
+        req.function_name = fn;
+        req.flags = base_flags | extra_flags;
+        req.func_constants = mode_val ? &fc : nullptr;
+        req.func_constant_count = mode_val ? 1u : 0u;
+        req.linked_functions = lf;
+        req.linked_function_count = lf ? 1u : 0u;
+        NmAirCompiledShader sh{};
+        const NmAirStatus st = nm_air_compile(comp, &req, &sh);
+        nm_air_shader_free(&sh);
+        return st;
+    };
+
+    const char *tmp_root = std::getenv("TMPDIR");
+    const std::string log_path = std::string(tmp_root && tmp_root[0] ? tmp_root : "/tmp") +
+                                 "/nm_air_fc_harvest_" + std::to_string(static_cast<unsigned long>(::getpid())) + ".jsonl";
+    ::unlink(log_path.c_str());
+
+    bool ok = true;
+    const uint32_t v2 = 2u, v3 = 3u, v4 = 4u, v5 = 5u;
+    // Logger inactive without the environment variable.
+    if (compile("fc_spec_fs", &v5, 0u, nullptr) != NM_AIR_OK || ::access(log_path.c_str(), F_OK) == 0) {
+        std::fprintf(stderr, "[FAIL] fc-harvest compile without NM_AIR_HARVEST_FC_LOG failed or wrote a log\n");
+        ok = false;
+    }
+
+    ::setenv("NM_AIR_HARVEST_FC_LOG", log_path.c_str(), 1);
+    NmAirLinkedFunction lf{};
+    lf.symbol_name = "ColorConvert_f32";
+    lf.entry_name = "ColorConvert_f32";
+    lf.bitcode_bytes = kBcSiblingV2;
+    lf.bitcode_size = sizeof(kBcSiblingV2);
+    const struct {
+        const char *fn;
+        const uint32_t *mode;
+        uint32_t extra_flags;
+        const NmAirLinkedFunction *lf;
+        NmAirStatus want;
+    } steps[] = {
+        {"fc_spec_fs", nullptr, 0u, nullptr, NM_AIR_ERR_MISSING_REQUIRED_FC}, // failure: not recorded
+        {"fc_spec_fs", &v2, NM_AIR_FLAG_CAPTURE_DISASM, nullptr, NM_AIR_OK},  // non-semantic flag masked off
+        {"fc_spec_fs", &v2, 0u, nullptr, NM_AIR_OK},                          // duplicate: deduplicated
+        {"fc_spec_fs", &v3, 0u, nullptr, NM_AIR_OK},                          // new FC value: 2nd record
+        {"fc_spec_fs", &v4, 0u, &lf, NM_AIR_OK},                              // linked functions: not recorded
+        {"fragment_main", nullptr, 0u, nullptr, NM_AIR_OK},                   // nothing specialized: not recorded
+    };
+    for (const auto &stp : steps) {
+        const NmAirStatus st = compile(stp.fn, stp.mode, stp.extra_flags, stp.lf);
+        if (st != stp.want) {
+            std::fprintf(stderr, "[FAIL] fc-harvest %s compile: st=%d want %d\n", stp.fn, st, stp.want);
+            ok = false;
+        }
+    }
+    ::unsetenv("NM_AIR_HARVEST_FC_LOG");
+    nm_air_compiler_destroy(comp);
+
+    std::vector<std::string> lines;
+    {
+        std::ifstream ifs(log_path);
+        std::string ln;
+        while (std::getline(ifs, ln)) {
+            if (!ln.empty()) lines.push_back(ln);
+        }
+    }
+    ::unlink(log_path.c_str());
+    if (!ok) return false;
+
+    const std::string head = "{\"metallib_sha256\":\"" + expected_sha + "\",\"fn\":\"fc_spec_fs\",\"flags\":" +
+                             std::to_string(base_flags) + ",\"local_size\":[0,0,0],\"fcs\":[[0," +
+                             std::to_string(static_cast<uint32_t>(NM_AIR_FC_UINT32)) + ",\"";
+    const std::string exp0 = head + "02000000\"]]}";
+    const std::string exp1 = head + "03000000\"]]}";
+    if (lines.size() != 2u || lines[0] != exp0 || lines[1] != exp1) {
+        std::fprintf(stderr, "[FAIL] fc-harvest JSONL mismatch (lines=%zu)\n  got[0]=%s\n  exp[0]=%s\n  got[1]=%s\n  exp[1]=%s\n",
+                     lines.size(), lines.size() > 0 ? lines[0].c_str() : "<none>", exp0.c_str(),
+                     lines.size() > 1 ? lines[1].c_str() : "<none>", exp1.c_str());
+        return false;
+    }
+    for (const auto &ln : lines) {
+        if (ln.find('/') != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] fc-harvest record contains a path: %s\n", ln.c_str());
+            return false;
+        }
+    }
+    std::printf("[PASS] NM_AIR_HARVEST_FC_LOG: opt-in, slice SHA-256, semantic flag mask, dedup, "
+                "skips failures/linked/unspecialized, no paths\n");
+    return true;
+}
+
 #endif
 
 } // namespace
@@ -3052,6 +3179,7 @@ int main() {
     if (!test_sibling_mtlb_visible_functions()) ++failures;
     if (!test_linked_fn_itanium_and_specialized_names()) ++failures;
     if (!test_sccp_fc_pruning_cyclic_cfg(ir3)) ++failures;
+    if (!test_fc_harvest_log()) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
