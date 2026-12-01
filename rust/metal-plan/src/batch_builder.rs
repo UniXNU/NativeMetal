@@ -1857,6 +1857,32 @@ impl CommandPlan {
                 self.max_ib_relocs,
             );
         }
+        // Draws per pass after fusion (an indirect draw counts its maximum draw count), for the
+        // single-draw Load+Store SYSMEM routing below.
+        let mut pass_draw_count: BTreeMap<u32, u32> = BTreeMap::new();
+        {
+            let mut scan_pid: u32 = 0;
+            for op in &self.ops {
+                let draws = match op {
+                    PlannedOp::BeginPass { pass_id, .. } => {
+                        scan_pid = *pass_id;
+                        continue;
+                    }
+                    PlannedOp::EndPass { .. } => {
+                        scan_pid = 0;
+                        continue;
+                    }
+                    PlannedOp::DrawPrimitivesIndirect { draw_count, .. }
+                    | PlannedOp::DrawIndexedPrimitivesIndirect { draw_count, .. } => *draw_count,
+                    op if is_draw_op(op) => 1,
+                    _ => continue,
+                };
+                if scan_pid != 0 {
+                    let n = pass_draw_count.entry(scan_pid).or_insert(0);
+                    *n = n.saturating_add(draws);
+                }
+            }
+        }
         let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
             if desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                 if !crate::layout::ubwc_eligible(desc, allow_ubwc_batch)
@@ -2180,16 +2206,28 @@ impl CommandPlan {
                                 } => {
                                     let tiles = rp.render_width.div_ceil(bin_width.max(1))
                                         * rp.render_height.div_ceil(bin_height.max(1));
+                                    let single_draw_load_store = !has_fb_fetch_barrier
+                                        && array_len <= 1
+                                        && !sysmem_illegal_ds
+                                        && single_draw_load_store_prefers_sysmem(
+                                            &rp,
+                                            &pl.depth_stencil,
+                                            samples,
+                                            pass_draw_count.get(&pass_id).copied().unwrap_or(0),
+                                        );
                                     if (tiles > 1 && has_uav_write)
                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
                                             && !sysmem_illegal_ds)
+                                        || single_draw_load_store
                                     {
                                         sysmem_reason = if tiles > 1 && has_uav_write {
                                             "gmem downgraded: several bins with storage writes"
                                         } else if fb_fetch_gmem_unsupported {
                                             "gmem downgraded: msaa or depth-only fb-fetch"
-                                        } else {
+                                        } else if has_midpass_barrier && !sysmem_illegal_ds {
                                             "gmem downgraded: mid-pass barrier"
+                                        } else {
+                                            "gmem downgraded: single-draw load+store pass"
                                         };
                                         RenderMode::Sysmem as u32
                                     } else {
@@ -4695,6 +4733,62 @@ pub struct BatchTelemetryStats {
     pub cache_clean_bytes: u64,
     pub cache_invalidate_calls: u64,
     pub cache_invalidate_bytes: u64,
+}
+
+/// Whether a GMEM-eligible pass is cheaper in SYSMEM because it is a single 1x draw into one
+/// colour attachment that is loaded and stored (Turnip's autotune fallback likewise renders
+/// low-draw-count 1x passes in sysmem, `tu_autotune.cc` `fallback_use_bypass`).
+///
+/// In GMEM such a pass copies the whole render area from memory into GMEM and back on every
+/// tile (`BLIT_EVENT_LOAD` + `BLIT_EVENT_STORE`), whatever the draw covers; in SYSMEM only the
+/// pixels the draw touches are read and written. Passes that do not load the attachment
+/// (`DontCare`/`Clear` + `Store`) stay in GMEM: there is no load to save, and the GMEM store
+/// writes UBWC attachments in one resolve per tile.
+///
+/// A depth/stencil attachment is allowed only when it is neither loaded nor stored (depth and
+/// stencil) and has 64-byte aligned backing memory SYSMEM can render into.
+fn single_draw_load_store_prefers_sysmem(
+    rp: &RenderPassDescriptor,
+    ds_desc: &NmRenderPassAttachmentDesc,
+    samples: u32,
+    draw_count: u32,
+) -> bool {
+    use native_metal_schema::attachment_flags;
+    if samples != 1 || draw_count != 1 {
+        return false;
+    }
+    let mut colors = rp.color_attachments.iter().filter(|a| a.texture.id != 0);
+    let (Some(c0), None) = (colors.next(), colors.next()) else {
+        return false;
+    };
+    if c0.resolve_texture.is_some()
+        || c0.load_action != LoadAction::Load
+        || c0.store_action != StoreAction::Store
+    {
+        return false;
+    }
+    if let Some(ds) = rp.depth_stencil_attachment {
+        if ds.load_action != LoadAction::DontCare || ds.store_action != StoreAction::DontCare {
+            return false;
+        }
+        if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+            let s_load = (rp.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+                & attachment_flags::STENCIL_LOAD_MASK;
+            let s_store = (rp.stencil_flags >> attachment_flags::STENCIL_STORE_SHIFT)
+                & attachment_flags::STENCIL_STORE_MASK;
+            if s_load != LoadAction::DontCare as u32 || s_store != StoreAction::DontCare as u32 {
+                return false;
+            }
+        }
+        if ds_desc.va == 0
+            || (ds_desc.va & 63) != 0
+            || ds_desc.stride_bytes == 0
+            || (ds_desc.stride_bytes & 63) != 0
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_draw_op(op: &PlannedOp) -> bool {
