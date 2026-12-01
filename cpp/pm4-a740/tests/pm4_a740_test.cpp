@@ -8277,8 +8277,10 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         nm::pm4::SegmentedBatch batch{};
         assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
         assert(batch.segments.size() == 1u);
-        // Must STAY in GMEM + IB2 (3 patches per tile: CP_LOAD_STATE6_FRAG + SP_PS_TEXMEMOBJ_BASE + CP_INDIRECT_BUFFER)!
-        assert(batch.ib2_patches.size() == static_cast<size_t>(plan.total_tiles) * 3u);
+        // Must STAY in GMEM + IB2. The body is split after the framebuffer-fetch bind so the
+        // SB6_FS_TEX load follows its SP_UPDATE_CNTL: 4 patches per tile = 2 CP_INDIRECT_BUFFER
+        // (bind | barrier+draws) + CP_LOAD_STATE6_FRAG + SP_PS_TEXMEMOBJ_BASE.
+        assert(batch.ib2_patches.size() == static_cast<size_t>(plan.total_tiles) * 4u);
         // Verify packed GMEM descriptor in ib2_words tail has TILE6_2 (2) + WZYX (0) + GMEM_BASE!
         const size_t desc_off = batch.ib2_words.size() - 16u;
         const uint32_t tex0 = batch.ib2_words[desc_off + 0u];
@@ -8863,6 +8865,424 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
         assert(!saw_fast_store_event && "unaligned MSAA resolve MUST NOT emit 16x4-aligned fast BLIT_EVENT_STORE");
     }
 }
+
+// SP_UPDATE_CNTL(.fs_state = 1) drops any CP_LOAD_STATE6_FRAG(SB6_FS_TEX) queued before it
+// (Mesa a6xx.xml SP_UPDATE_CNTL: "clears pending loads queued up by CP_LOAD_STATE6"; Turnip's
+// tu6_emit_program_config and r3d_common write it before their state loads). Every framebuffer-
+// fetch draw therefore needs an SB6_FS_TEX load after the last SP_UPDATE_CNTL(.fs_state) it
+// executes behind, in SYSMEM and on every GMEM tile, with and without SDS draw-state groups.
+// Fused GMEM passes must also drop P1's SDS group at the seam, like a pass boundary does.
+void test_fb_fetch_fs_tex_load_follows_sp_update_cntl() {
+    const uint64_t as_gen = 141;
+
+    const uint32_t sp_upd_reg = SP_UPDATE_CNTL(A7XX, .fs_state = true).reg;
+    const uint32_t sp_upd_fs_bit = static_cast<uint32_t>(SP_UPDATE_CNTL(A7XX, .fs_state = true).value);
+    const uint32_t load_tex_mask =
+        CP_LOAD_STATE6_0_STATE_TYPE__MASK |
+        CP_LOAD_STATE6_0_STATE_SRC__MASK |
+        CP_LOAD_STATE6_0_STATE_BLOCK__MASK;
+    const uint32_t load_tex_val =
+        CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+        CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
+        CP_LOAD_STATE6_0_STATE_BLOCK(SB6_FS_TEX);
+
+    enum class Ev { TileBegin, TileEnd, SpUpdateFsState, LoadFsTex, Draw, SdsGroup, SdsDisableAll };
+
+    // Segment 0 in CP execution order, expanding each IB1 CP_INDIRECT_BUFFER through its IB2 patch.
+    auto flatten_seg0 = [&](const nm::pm4::SegmentedBatch &batch) {
+        assert(!batch.segments.empty());
+        const auto &seg = batch.segments[0];
+        std::vector<Ev> out;
+        auto scan = [&](const uint32_t *words, uint32_t count, bool is_ib1, auto &&self) -> void {
+            uint32_t i = 0u;
+            while (i < count) {
+                const uint32_t w = words[i];
+                const uint32_t type = w >> 28u;
+                if (type == 4u) {
+                    const uint32_t reg = (w >> 8u) & 0x3FFFFu;
+                    const uint32_t cnt = w & 0x7Fu;
+                    assert(i + 1u + cnt <= count);
+                    for (uint32_t k = 0u; k < cnt; ++k) {
+                        if (reg + k == sp_upd_reg && (words[i + 1u + k] & sp_upd_fs_bit) != 0u) {
+                            out.push_back(Ev::SpUpdateFsState);
+                        }
+                    }
+                    i += 1u + cnt;
+                    continue;
+                }
+                assert(type == 7u);
+                const uint32_t op = (w >> 16u) & 0x7Fu;
+                const uint32_t cnt = w & 0x7FFFu;
+                assert(i + 1u + cnt <= count);
+                if (op == CP_CONTEXT_REG_BUNCH) {
+                    for (uint32_t k = 0u; k + 1u < cnt; k += 2u) {
+                        if (words[i + 1u + k] == sp_upd_reg && (words[i + 2u + k] & sp_upd_fs_bit) != 0u) {
+                            out.push_back(Ev::SpUpdateFsState);
+                        }
+                    }
+                } else if (op == CP_INDIRECT_BUFFER && cnt == 3u) {
+                    assert(is_ib1 && "A740 IB2 bodies must not call further IBs");
+                    const NmPm4Ib2Patch *p = nullptr;
+                    for (const auto &cand : batch.ib2_patches) {
+                        if (cand.segment_index == seg.ib_index && cand.ib1_word_offset == i + 1u) {
+                            p = &cand;
+                            break;
+                        }
+                    }
+                    assert(p != nullptr && p->ib2_word_count == words[i + 3u]);
+                    assert(static_cast<uint64_t>(p->ib2_word_offset) + p->ib2_word_count <= batch.ib2_words.size());
+                    self(batch.ib2_words.data() + p->ib2_word_offset, p->ib2_word_count, false, self);
+                } else if (op == CP_LOAD_STATE6_FRAG && cnt == 3u &&
+                           (words[i + 1u] & load_tex_mask) == load_tex_val) {
+                    // SS6_INDIRECT descriptor loads are patched into IB1 only.
+                    assert(is_ib1);
+                    out.push_back(Ev::LoadFsTex);
+                } else if (op == CP_DRAW_INDX_OFFSET) {
+                    out.push_back(Ev::Draw);
+                } else if (op == CP_SET_DRAW_STATE && cnt == 3u) {
+                    out.push_back((words[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) != 0u
+                                      ? Ev::SdsDisableAll
+                                      : Ev::SdsGroup);
+                } else if (op == CP_SET_MARKER && cnt == 1u) {
+                    const uint32_t mode = words[i + 1u] & A6XX_CP_SET_MARKER_0_MODE__MASK;
+                    if (mode == static_cast<uint32_t>(RM6_BIN_RENDER_START)) out.push_back(Ev::TileBegin);
+                    if (mode == static_cast<uint32_t>(RM6_BIN_RESOLVE)) out.push_back(Ev::TileEnd);
+                }
+                i += 1u + cnt;
+            }
+        };
+        scan(batch.words.data() + seg.word_offset, seg.word_count, true, scan);
+        return out;
+    };
+
+    auto make_pso = [](uint64_t vs_va, uint64_t fs_va, uint32_t fs_flags) {
+        NmRenderPipelinePayload pso{};
+        pso.vs_va = vs_va;
+        pso.fs_va = fs_va;
+        pso.vs_constlen_vec4s = 4u;
+        pso.fs_constlen_vec4s = 4u;
+        pso.vs_instrlen = 2u;
+        pso.fs_instrlen = 2u;
+        pso.vs_full_regs = 4u;
+        pso.fs_full_regs = 4u;
+        pso.fs_flags = fs_flags;
+        pso.vpc_stride = 4u;
+        pso.pos_loc = 0u;
+        pso.psize_loc = 255u;
+        pso.vs_out_count = 1u;
+        pso.ps_ij_persp_pixel_regid = 0xFCu;
+        pso.vfd_vertex_regid = 0xFCu;
+        pso.vfd_instance_regid = 0xFCu;
+        pso.sample_count = 1u;
+        pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+        pso.color_write_mask = 0xFu;
+        return pso;
+    };
+    auto make_rp = [](uint32_t mode, uint64_t va, uint32_t w, uint32_t h, uint32_t stride, uint64_t sz) {
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = mode;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.render_width = w;
+        rp.render_height = h;
+        rp.colors[0].va = va;
+        rp.colors[0].size_bytes = sz;
+        rp.colors[0].width = w;
+        rp.colors[0].height = h;
+        rp.colors[0].stride_bytes = stride;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        return rp;
+    };
+    auto push_pod = [](std::vector<uint8_t> &pl, const auto &v) -> uint32_t {
+        while (pl.size() % 8u != 0u) pl.push_back(0u);
+        const uint32_t off = static_cast<uint32_t>(pl.size());
+        pl.resize(off + sizeof(v));
+        std::memcpy(pl.data() + off, &v, sizeof(v));
+        return off;
+    };
+    auto cmd = [](uint16_t opcode, uint32_t pass_id) {
+        NmCommandRecord c{};
+        c.opcode = opcode;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = pass_id;
+        return c;
+    };
+    auto draw_cmd = [&](uint32_t pass_id) {
+        NmCommandRecord d = cmd(NM_CMD_DRAW_PRIMITIVES, pass_id);
+        d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        d.inline_args[1] = 0ULL | (3ULL << 32u);
+        d.inline_args[2] = 1ULL;
+        return d;
+    };
+
+    // 1. normal -> fbA -> fbA (elided) -> fbB (non-SDS) -> normal -> fbA, one draw after each bind.
+    {
+        struct Case {
+            bool gmem;
+            uint32_t w;
+            uint32_t h;
+            bool sds;
+            bool ib2;
+        };
+        const Case cases[] = {
+            {true,  2048u, 1024u, false, true},  // GMEM multi-tile, body in IB2 slices
+            {true,  2048u, 1024u, true,  true},
+            {true,  2048u, 1024u, true,  false}, // GMEM multi-tile, inline body
+            {true,  128u,  128u,  false, true},  // GMEM single tile (inline body)
+            {true,  128u,  128u,  true,  true},
+            {false, 256u,  256u,  false, true},  // SYSMEM
+            {false, 256u,  256u,  true,  true},
+        };
+        for (const auto &cfg : cases) {
+            const uint32_t stride = ((cfg.w + 15u) & ~15u) * 4u;
+            const uint64_t rt_sz = static_cast<uint64_t>(stride) * ((cfg.h + 3u) & ~3u);
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_SHADER_BINARY, 0x00000001A1000000ULL, 4096, as_gen),
+                make_res(2, NM_RES_SHADER_BINARY, 0x00000001A1010000ULL, 4096, as_gen),
+                make_res(3, NM_RES_SHADER_BINARY, 0x00000001A1020000ULL, 4096, as_gen),
+                make_res(4, NM_RES_SHADER_BINARY, 0x00000001A1030000ULL, 4096, as_gen),
+                make_res(5, NM_RES_TEXTURE_2D, 0x00000001A2000000ULL, rt_sz, as_gen,
+                         NM_FMT_BGRA8_UNORM, cfg.w, cfg.h, stride, NM_LAYOUT_LINEAR),
+                make_res(6, NM_RES_BUFFER, 0x00000001A1200000ULL, 65536, as_gen),
+            };
+            const NmRenderPassBeginPayload rp = make_rp(
+                cfg.gmem ? NM_RENDER_MODE_GMEM : NM_RENDER_MODE_SYSMEM, ress[4].gpu_addr.va,
+                cfg.w, cfg.h, stride, rt_sz);
+            const NmRenderPipelinePayload pso_norm = make_pso(ress[0].gpu_addr.va, ress[1].gpu_addr.va, 0u);
+            const NmRenderPipelinePayload pso_fbA = make_pso(ress[0].gpu_addr.va, ress[2].gpu_addr.va, 1u << 8u);
+            const NmRenderPipelinePayload pso_fbB = make_pso(ress[0].gpu_addr.va, ress[3].gpu_addr.va, 1u << 8u);
+            uint32_t sds_norm = 0u, sds_fbA = 0u;
+            if (cfg.sds) {
+                uint32_t buf[512]{};
+                assert(nm_pm4_a740_compile_pso_draw_state(&pso_norm, nullptr, nullptr, nullptr,
+                                                          buf, 512u, &sds_norm) == NM_EMIT_OK);
+                assert(nm_pm4_a740_compile_pso_draw_state(&pso_fbA, nullptr, nullptr, nullptr,
+                                                          buf, 512u, &sds_fbA) == NM_EMIT_OK);
+                // SP_UPDATE_CNTL stays inline: the SDS group never carries it.
+                for (const auto &[reg, val] : extract_reg_writes(buf, sds_fbA)) {
+                    (void)val;
+                    assert(reg != sp_upd_reg);
+                }
+            }
+
+            std::vector<uint8_t> pl;
+            const uint32_t rp_off = push_pod(pl, rp);
+            const uint32_t norm_off = push_pod(pl, pso_norm);
+            const uint32_t fbA_off = push_pod(pl, pso_fbA);
+            const uint32_t fbB_off = push_pod(pl, pso_fbB);
+
+            std::vector<NmCommandRecord> cmds;
+            NmCommandRecord bp = cmd(NM_CMD_BEGIN_PASS, 1u);
+            bp.resource_start = 4u;
+            bp.resource_count = 1u;
+            bp.payload_offset = rp_off;
+            bp.payload_bytes = sizeof(rp);
+            bp.inline_args[0] = 1u;
+            bp.inline_args[1] = 1u;
+            bp.inline_args[2] = 1u;
+            cmds.push_back(bp);
+            const uint64_t sds_base = ress[5].gpu_addr.va;
+            auto bind = [&](uint32_t off, uint64_t sds_va, uint32_t sds_dw) {
+                NmCommandRecord b = cmd(NM_CMD_BIND_RENDER_PIPELINE, 1u);
+                b.resource_start = 0u;
+                b.resource_count = sds_va ? 6u : 4u;
+                b.payload_offset = off;
+                b.payload_bytes = sizeof(NmRenderPipelinePayload);
+                b.inline_args[2] = sds_va;
+                b.inline_args[3] = sds_dw;
+                cmds.push_back(b);
+            };
+            auto fb_barrier = [&]() {
+                NmCommandRecord bar = cmd(NM_CMD_BARRIER, 1u);
+                bar.flags |= NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+                bar.inline_args[0] = 1ULL;
+                cmds.push_back(bar);
+            };
+            const uint64_t norm_sds = cfg.sds ? sds_base : 0ULL;
+            const uint64_t fbA_sds = cfg.sds ? sds_base + 0x1000ULL : 0ULL;
+            bind(norm_off, norm_sds, sds_norm);
+            cmds.push_back(draw_cmd(1u));
+            bind(fbA_off, fbA_sds, sds_fbA);
+            fb_barrier();
+            cmds.push_back(draw_cmd(1u));
+            bind(fbA_off, fbA_sds, sds_fbA); // identical bind: elided, earlier load stays live
+            fb_barrier();
+            cmds.push_back(draw_cmd(1u));
+            bind(fbB_off, 0ULL, 0u); // always inline: covers SDS -> non-SDS switches
+            fb_barrier();
+            cmds.push_back(draw_cmd(1u));
+            bind(norm_off, norm_sds, sds_norm);
+            cmds.push_back(draw_cmd(1u));
+            bind(fbA_off, fbA_sds, sds_fbA);
+            fb_barrier();
+            cmds.push_back(draw_cmd(1u));
+            NmCommandRecord ep = cmd(NM_CMD_END_PASS, 1u);
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.inline_args[0] = 1u;
+            cmds.push_back(ep);
+
+            auto bytes = build_batch(as_gen, cmds, ress, {}, {}, pl);
+            nm::pm4::IbLimits lim{};
+            lim.max_dwords_per_ib = 65536;
+            lim.enable_gmem_ib2 = cfg.ib2;
+            nm::pm4::SegmentedBatch batch{};
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
+            assert(batch.segments.size() == 1u);
+            std::vector<uint8_t> rd;
+            assert(nm::pm4::serialize_segmented_batch_to_rd(batch, 0x000000010A000000ULL, rd) == NM_EMIT_OK);
+
+            uint32_t expected_tiles = 0u;
+            if (cfg.gmem) {
+                NmA740GmemTilePlan plan{};
+                assert(nm_a740_plan_gmem_tiles(&rp, &plan) == NM_EMIT_OK);
+                expected_tiles = plan.total_tiles;
+                assert(expected_tiles == ((cfg.w > 1024u) ? 4u : 1u));
+            }
+            const bool reads_fb[6] = {false, true, true, true, false, true};
+            bool in_region = !cfg.gmem;
+            bool fs_tex_live = false;
+            bool saw_sp_upd = false;
+            uint32_t draws = 0u, loads = 0u, tiles = 0u;
+            for (const Ev ev : flatten_seg0(batch)) {
+                if (cfg.gmem && ev == Ev::TileBegin) {
+                    in_region = true;
+                    fs_tex_live = false;
+                    saw_sp_upd = false;
+                    draws = 0u;
+                    loads = 0u;
+                    continue;
+                }
+                if (cfg.gmem && ev == Ev::TileEnd) {
+                    assert(in_region && draws == 6u && loads == 3u);
+                    in_region = false;
+                    tiles += 1u;
+                    continue;
+                }
+                if (!in_region) continue;
+                if (ev == Ev::SpUpdateFsState) {
+                    saw_sp_upd = true;
+                    fs_tex_live = false;
+                } else if (ev == Ev::LoadFsTex) {
+                    assert(saw_sp_upd && "SB6_FS_TEX load issued before the pipeline's SP_UPDATE_CNTL");
+                    fs_tex_live = true;
+                    loads += 1u;
+                } else if (ev == Ev::Draw) {
+                    assert(draws < 6u);
+                    assert(fs_tex_live == reads_fb[draws] &&
+                           "framebuffer-fetch draw without a live SB6_FS_TEX load");
+                    draws += 1u;
+                }
+            }
+            if (cfg.gmem) {
+                assert(tiles == expected_tiles);
+            } else {
+                assert(draws == 6u && loads == 3u);
+            }
+        }
+    }
+
+    // 2. Fused GMEM seam: P1's SDS group is dropped before P2 (P1 non-SDS -> nothing to drop), and
+    //    a fused P2 framebuffer-fetch bind still gets its load after its SP_UPDATE_CNTL.
+    auto run_fused = [&](bool p1_sds, bool p2_fb_fetch) {
+        const uint32_t W = 256u, H = 256u;
+        const uint32_t stride = W * 4u;
+        const uint64_t rt_sz = static_cast<uint64_t>(stride) * H;
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_SHADER_BINARY, 0x00000001A3000000ULL, 4096, as_gen),
+            make_res(2, NM_RES_SHADER_BINARY, 0x00000001A3010000ULL, 4096, as_gen),
+            make_res(3, NM_RES_SHADER_BINARY, 0x00000001A3020000ULL, 4096, as_gen),
+            make_res(4, NM_RES_BUFFER, 0x00000001A3200000ULL, 65536, as_gen),
+            make_res(5, NM_RES_TEXTURE_2D, 0x00000001A3100000ULL, rt_sz, as_gen,
+                     NM_FMT_BGRA8_UNORM, W, H, stride, NM_LAYOUT_LINEAR),
+        };
+        const NmRenderPassBeginPayload rp1 =
+            make_rp(NM_RENDER_MODE_GMEM, ress[4].gpu_addr.va, W, H, stride, rt_sz);
+        NmRenderPassBeginPayload rp2 = rp1;
+        rp2.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        const NmRenderPipelinePayload pso1 = make_pso(ress[0].gpu_addr.va, ress[1].gpu_addr.va, 0u);
+        const NmRenderPipelinePayload pso2 =
+            make_pso(ress[0].gpu_addr.va, ress[2].gpu_addr.va, p2_fb_fetch ? (1u << 8u) : 0u);
+        uint32_t sds1 = 0u;
+        if (p1_sds) {
+            uint32_t buf[512]{};
+            assert(nm_pm4_a740_compile_pso_draw_state(&pso1, nullptr, nullptr, nullptr,
+                                                      buf, 512u, &sds1) == NM_EMIT_OK);
+        }
+        std::vector<uint8_t> pl;
+        const uint32_t rp1_off = push_pod(pl, rp1);
+        const uint32_t rp2_off = push_pod(pl, rp2);
+        const uint32_t pso1_off = push_pod(pl, pso1);
+        const uint32_t pso2_off = push_pod(pl, pso2);
+        std::vector<NmCommandRecord> cmds;
+        auto add_pass = [&](uint32_t pid, uint32_t rp_off, uint32_t pso_off, uint64_t sds_va, uint32_t sds_dw) {
+            NmCommandRecord bp = cmd(NM_CMD_BEGIN_PASS, pid);
+            bp.resource_start = 4u;
+            bp.resource_count = 1u;
+            bp.payload_offset = rp_off;
+            bp.payload_bytes = sizeof(NmRenderPassBeginPayload);
+            bp.inline_args[0] = pid;
+            bp.inline_args[1] = 1u;
+            cmds.push_back(bp);
+            NmCommandRecord b = cmd(NM_CMD_BIND_RENDER_PIPELINE, pid);
+            b.resource_start = 0u;
+            b.resource_count = sds_va ? 4u : 3u;
+            b.payload_offset = pso_off;
+            b.payload_bytes = sizeof(NmRenderPipelinePayload);
+            b.inline_args[2] = sds_va;
+            b.inline_args[3] = sds_dw;
+            cmds.push_back(b);
+            cmds.push_back(draw_cmd(pid));
+            NmCommandRecord ep = cmd(NM_CMD_END_PASS, pid);
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.inline_args[0] = pid;
+            cmds.push_back(ep);
+        };
+        add_pass(1u, rp1_off, pso1_off, p1_sds ? ress[3].gpu_addr.va : 0ULL, sds1);
+        add_pass(2u, rp2_off, pso2_off, 0ULL, 0u);
+
+        auto bytes = build_batch(as_gen, cmds, ress, {}, {}, pl);
+        nm::pm4::IbLimits lim{};
+        lim.max_dwords_per_ib = 65536;
+        lim.enable_gmem_ib2 = true;
+        nm::pm4::SegmentedBatch batch{};
+        assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
+
+        uint32_t tile_begins = 0u, draws = 0u, seam_disables = 0u;
+        bool in_tile = false, fs_tex_live = false;
+        for (const Ev ev : flatten_seg0(batch)) {
+            if (ev == Ev::TileBegin) {
+                in_tile = true;
+                tile_begins += 1u;
+                draws = 0u;
+                seam_disables = 0u;
+                fs_tex_live = false;
+            } else if (ev == Ev::TileEnd) {
+                assert(in_tile && draws == 2u);
+                assert(seam_disables == (p1_sds ? 1u : 0u));
+                in_tile = false;
+            } else if (in_tile) {
+                if (ev == Ev::SdsDisableAll && draws == 1u) {
+                    seam_disables += 1u;
+                } else if (ev == Ev::SpUpdateFsState) {
+                    fs_tex_live = false;
+                } else if (ev == Ev::LoadFsTex) {
+                    fs_tex_live = true;
+                } else if (ev == Ev::Draw) {
+                    if (draws == 1u) assert(fs_tex_live == p2_fb_fetch);
+                    draws += 1u;
+                }
+            }
+        }
+        assert(tile_begins == 1u); // both passes fused into one single-tile replay
+    };
+    run_fused(/*p1_sds=*/true, /*p2_fb_fetch=*/false);
+    run_fused(/*p1_sds=*/false, /*p2_fb_fetch=*/false);
+    run_fused(/*p1_sds=*/true, /*p2_fb_fetch=*/true);
+    run_fused(/*p1_sds=*/false, /*p2_fb_fetch=*/true);
+}
 } // namespace
 
 // A SYSMEM pass whose fragment shader reads its UBWC color attachment (framebuffer fetch) must emit
@@ -9112,6 +9532,7 @@ int main(int argc, char **argv) {
     test_gmem_clear_color_srgb_r8_rg8_and_nan();
     const char *rd_sds = (argc >= 12) ? argv[11] : nullptr;
     test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(rd_sds);
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
+    test_fb_fetch_fs_tex_load_follows_sp_update_cntl();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

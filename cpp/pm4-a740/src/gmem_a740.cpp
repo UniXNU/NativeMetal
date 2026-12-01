@@ -1874,7 +1874,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   uint32_t ty,
                                   uint32_t dynamic_reset_mask,
                                   uint32_t fb_fetch_desc_off,
-                                  uint32_t fb_fetch_tex_count) {
+                                  uint32_t fb_fetch_tex_count,
+                                  bool emit_fb_fetch_load) {
     // 1. RM6_BIN_RENDER_START | USES_GMEM (tu6_emit_tile_select:1601).
     const uint32_t m_start = pack_marker(RM6_BIN_RENDER_START, true);
     NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_start, 1);
@@ -2112,6 +2113,9 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     //    and invalidate UCHE so TPL1 never sees stale lines from the previous tile's GMEM_BASE!
     // 2. Reload SB6_FS_TEX (CP_LOAD_STATE6_FRAG + SP_PS_TEXMEMOBJ_BASE + SP_PS_TSIZE) per tile
     //    so Level-1 preemption between bins never drops non-bindless input attachment state.
+    //    A pipeline bind's SP_UPDATE_CNTL(.fs_state = 1) drops a load queued before it, so when
+    //    the body binds framebuffer-fetch pipelines the emitter passes `emit_fb_fetch_load =
+    //    false` and replays the load from IB1 after each such bind on every tile instead.
     if (fb_fetch_tex_count > 0u) {
         if (emitted_resolve) {
             st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
@@ -2123,8 +2127,10 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
-        st = writer.emit_fs_tex_indirect_load(fb_fetch_desc_off, fb_fetch_tex_count);
-        if (st != NM_EMIT_OK) return st;
+        if (emit_fb_fetch_load) {
+            st = writer.emit_fs_tex_indirect_load(fb_fetch_desc_off, fb_fetch_tex_count);
+            if (st != NM_EMIT_OK) return st;
+        }
     }
 
     // Reset mutated Metal default dynamic render-encoder state before replaying body_batch on
