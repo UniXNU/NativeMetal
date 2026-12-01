@@ -319,6 +319,20 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
     }
 }
 
+// Format for a byte-exact blit copy. 4:2:2 textures (MTLPixelFormatGBGR422 / BGRG422) have no A2D render format
+// and are always linear, like Turnip's 4:2:2 images (tu_image.cc tiling_possible), so their 2 bytes per pixel are
+// copied as R8G8; every other format copies with its own format.
+enum a6xx_format map_copy_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
+                                       enum a6xx_2d_ifmt &ifmt_out, bool &srgb_out) {
+    if (fmt == NM_FMT_GBGR422 || fmt == NM_FMT_BGRG422) {
+        swap_out = WZYX;
+        ifmt_out = R2D_UNORM8;
+        srgb_out = false;
+        return FMT6_8_8_UNORM;
+    }
+    return map_pixel_format(fmt, swap_out, ifmt_out, srgb_out);
+}
+
 uint32_t pixel_format_bpp(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_A8_UNORM:
@@ -341,6 +355,8 @@ uint32_t pixel_format_bpp(uint16_t fmt) {
         case NM_FMT_A1BGR5_UNORM:
         case NM_FMT_ABGR4_UNORM:
         case NM_FMT_BGR5A1_UNORM:
+        case NM_FMT_GBGR422:
+        case NM_FMT_BGRG422:
         case NM_FMT_DEPTH16_UNORM:     return 2u;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:
@@ -3596,7 +3612,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 enum a3xx_color_swap fmt_swap{};
                 enum a6xx_2d_ifmt fmt_ifmt{};
                 bool fmt_srgb = false;
-                const enum a6xx_format hw_fmt = map_pixel_format(cp.pixel_format, fmt_swap, fmt_ifmt, fmt_srgb);
+                const enum a6xx_format hw_fmt = map_copy_pixel_format(cp.pixel_format, fmt_swap, fmt_ifmt, fmt_srgb);
                 const uint32_t bpp = pixel_format_bpp(cp.pixel_format);
                 if (hw_fmt == FMT6_NONE || bpp == 0u) {
                     return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
@@ -3857,8 +3873,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 enum a3xx_color_swap src_swap{}, dst_swap{};
                 enum a6xx_2d_ifmt src_ifmt{}, dst_ifmt{};
                 bool src_srgb = false, dst_srgb = false;
-                const auto raw_src_fmt = map_pixel_format(src_fmt, src_swap, src_ifmt, src_srgb);
-                const auto raw_dst_fmt = map_pixel_format(dst_fmt, dst_swap, dst_ifmt, dst_srgb);
+                const auto raw_src_fmt = map_copy_pixel_format(src_fmt, src_swap, src_ifmt, src_srgb);
+                const auto raw_dst_fmt = map_copy_pixel_format(dst_fmt, dst_swap, dst_ifmt, dst_srgb);
                 if (raw_src_fmt == FMT6_NONE || raw_dst_fmt == FMT6_NONE) {
                     return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                 }
