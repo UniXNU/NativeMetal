@@ -1633,8 +1633,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     }
 
     if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v13-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v13-a750r3 compiler revision for cache invalidation, got '%s'\n",
+                    "air-to-nir-v16-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v16-a750r3 compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
     }
@@ -2259,6 +2259,517 @@ bool test_get_num_samples(struct ir3_compiler *ir3) {
     return true;
 }
 
+// Resource arrays and texture pointer provenance:
+//     (a) array<texture2d<float>, 3> pointer copied via llvm.memcpy into LocalAlloca + dynamic index sample
+//         (direct clean-room repro of `load from invalid/untracked pointer origin (ptr_kind=Texture, res_tid=2)`!)
+//     (b) by-value array<texture2d<float>, 3> struct wrapper + SROA i64 handle load/store copy
+//     (c) mixed LocalAlloca struct { texture2d<float>, device float*[2] } dynamic buffer ptr load
+//     (d) ArgumentBuffer { texture2d [[id(0)]], buf1 [[id(1)]], buf2 [[id(2)]] } across Phi -> load ptr -> load float
+//     (e) LocalAlloca -> LocalAlloca llvm.memcpy preserving texture handle + scalar field
+bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
+    // a. Pointer-to-array<texture2d<float>, 3> copied via llvm.memcpy into LocalAlloca + dynamic index sample
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti8 = mb.t_int(8);
+        const uint32_t ti32 = mb.t_int(32); // res_tid == 3 (or 2) — scalar i32 used by llvm.memcpy!
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf2 = mb.t_vec(tf32, 2);
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t t_tex_op = mb.t_opaque("struct._texture_2d_t");
+        const uint32_t t_smp_op = mb.t_opaque("struct._sampler_t");
+        const uint32_t tp_tex = mb.t_ptr(t_tex_op, 1);
+        const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
+        const uint32_t t_arr3 = mb.t_arr(tp_tex, 3);
+        const uint32_t tp_arr3_c = mb.t_ptr(t_arr3, 2);
+        const uint32_t tp_arr3_l = mb.t_ptr(t_arr3, 0);
+        const uint32_t tpp_tex_l = mb.t_ptr(tp_tex, 0);
+        const uint32_t tp_i8_l = mb.t_ptr(ti8, 0);
+        const uint32_t tp_i8_c = mb.t_ptr(ti8, 2);
+
+        const uint32_t memcpy_t = mb.t_fn(tv, {tp_i8_l, tp_i8_c, ti64, ti1});
+        const uint32_t fn_memcpy = mb.add_func("llvm.memcpy.p0i8.p2i8.i64", memcpy_t, true);
+        const uint32_t sam_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2});
+        const uint32_t fn_sam = mb.add_func("air.sample_texture_2d.v4f32", sam_t, true);
+
+        const uint32_t main_t = mb.t_fn(tf4, {tp_arr3_c, tp_smp, tf2, ti32});
+        const uint32_t fidx = mb.add_func("fragment_main", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c24 = mb.add_const_int(ti64, 24);
+        const uint32_t cfalse = mb.add_const_int(ti1, 0);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_arr3_l; al.aux_type_id = t_arr3; al.operands = {c1};
+        const uint32_t local_arr = mb.emit(fidx, 0, al);
+        AirInst dst_bc{}; dst_bc.kind = InstKind::Cast; dst_bc.type_id = tp_i8_l; dst_bc.opcode = 11; dst_bc.operands = {local_arr};
+        const uint32_t dst_i8 = mb.emit(fidx, 0, dst_bc);
+        AirInst src_bc{}; src_bc.kind = InstKind::Cast; src_bc.type_id = tp_i8_c; src_bc.opcode = 11; src_bc.operands = {args[0]};
+        const uint32_t src_i8 = mb.emit(fidx, 0, src_bc);
+        AirInst mc{}; mc.kind = InstKind::Call; mc.type_id = tv; mc.callee_val_id = mb.mod.functions[fn_memcpy].value_id;
+        mc.operands = {dst_i8, src_i8, c24, cfalse};
+        mb.emit(fidx, 0, mc, false);
+
+        AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tpp_tex_l; gep.aux_type_id = t_arr3;
+        gep.operands = {local_arr, c0, args[3]};
+        const uint32_t slot = mb.emit(fidx, 0, gep);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tp_tex; ld.operands = {slot};
+        const uint32_t tex = mb.emit(fidx, 0, ld);
+        AirInst sam{}; sam.kind = InstKind::Call; sam.type_id = tf4; sam.callee_val_id = mb.mod.functions[fn_sam].value_id;
+        sam.operands = {tex, args[1], args[2]};
+        const uint32_t col = mb.emit(fidx, 0, sam);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {col};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_main";
+        AirArgMeta ta{}; ta.arg_index = 0; ta.kind = AirArgKind::Texture; ta.location_index = 0; ta.has_location_index = true;
+        ta.array_length = 3; ta.tex_dim = 2; ta.access = NM_AIR_ACCESS_READ;
+        AirArgMeta s0{}; s0.arg_index = 1; s0.kind = AirArgKind::Sampler; s0.location_index = 0; s0.has_location_index = true;
+        AirArgMeta uv{}; uv.arg_index = 2; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+        AirArgMeta idx{}; idx.arg_index = 3; idx.kind = AirArgKind::FragmentInput; idx.interp = AirInterpMode::Flat; idx.stage_io_tag = "user(idx)";
+        ep.inputs = {ta, s0, uv, idx};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        uint32_t tex_binds = 0;
+        for (const auto &b : res.meta.bindings) {
+            if (b.kind == NM_AIR_BIND_TEXTURE && b.desc_slot >= 32u && b.desc_slot <= 34u) ++tex_binds;
+        }
+        size_t sam_n = 0, p = 0;
+        while ((p = res.disasm_text.find("sam.base0", p)) != std::string::npos) {
+            ++sam_n;
+            p += 9;
+        }
+        if (res.status != NM_AIR_OK || tex_binds != 3u || sam_n < 3u ||
+            res.disasm_text.find("t#32") == std::string::npos ||
+            res.disasm_text.find("t#33") == std::string::npos ||
+            res.disasm_text.find("t#34") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] res-array #a texture array memcpy+dyn sample: st=%d tex_binds=%u sam=%zu err=%s\n%s\n",
+                         res.status, tex_binds, sam_n, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // b. By-value array<texture2d<float>, 3> struct wrapper + SROA i64 handle load/store copy
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf2 = mb.t_vec(tf32, 2);
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t t_tex_op = mb.t_opaque("struct._texture_2d_t");
+        const uint32_t t_smp_op = mb.t_opaque("struct._sampler_t");
+        const uint32_t tp_tex = mb.t_ptr(t_tex_op, 1);
+        const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
+        const uint32_t t_arr3 = mb.t_arr(tp_tex, 3);
+        const uint32_t t_marr3 = mb.t_struct({t_arr3}, "class.metal::array");
+        const uint32_t tp_marr3_l = mb.t_ptr(t_marr3, 0);
+        const uint32_t tp_arr3_c = mb.t_ptr(t_arr3, 2);
+        const uint32_t tpp_tex_l = mb.t_ptr(tp_tex, 0);
+        const uint32_t tp_i64_c = mb.t_ptr(ti64, 2);
+        const uint32_t tp_i64_l = mb.t_ptr(ti64, 0);
+
+        const uint32_t sam_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2});
+        const uint32_t fn_sam = mb.add_func("air.sample_texture_2d.v4f32", sam_t, true);
+
+        const uint32_t main_t = mb.t_fn(tf4, {t_marr3, tp_arr3_c, tp_smp, tf2, ti32});
+        const uint32_t fidx = mb.add_func("fragment_main_byval_i64", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        // Store by-value metal::array into alloca and dynamically index it
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_marr3_l; al.aux_type_id = t_marr3; al.operands = {c1};
+        const uint32_t loc = mb.emit(fidx, 0, al);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {loc, args[0]};
+        mb.emit(fidx, 0, st, false);
+        AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = tpp_tex_l; gp.aux_type_id = t_marr3;
+        gp.operands = {loc, c0, c0, args[4]};
+        const uint32_t slot = mb.emit(fidx, 0, gp);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tp_tex; ld.operands = {slot};
+        const uint32_t t_a = mb.emit(fidx, 0, ld);
+
+        // Also SROA i64 handle copy from pointer-to-array arg[1] -> alloca -> load ptr
+        AirInst al2{}; al2.kind = InstKind::Alloca; al2.type_id = tpp_tex_l; al2.aux_type_id = tp_tex; al2.operands = {c1};
+        const uint32_t loc2 = mb.emit(fidx, 0, al2);
+        AirInst bc_s{}; bc_s.kind = InstKind::Cast; bc_s.type_id = tp_i64_c; bc_s.opcode = 11; bc_s.operands = {args[1]};
+        const uint32_t s64 = mb.emit(fidx, 0, bc_s);
+        AirInst ld64{}; ld64.kind = InstKind::Load; ld64.type_id = ti64; ld64.operands = {s64};
+        const uint32_t h64 = mb.emit(fidx, 0, ld64);
+        AirInst bc_d{}; bc_d.kind = InstKind::Cast; bc_d.type_id = tp_i64_l; bc_d.opcode = 11; bc_d.operands = {loc2};
+        const uint32_t d64 = mb.emit(fidx, 0, bc_d);
+        AirInst st64{}; st64.kind = InstKind::Store; st64.type_id = tv; st64.operands = {d64, h64};
+        mb.emit(fidx, 0, st64, false);
+        AirInst ld2{}; ld2.kind = InstKind::Load; ld2.type_id = tp_tex; ld2.operands = {loc2};
+        const uint32_t t_b = mb.emit(fidx, 0, ld2);
+
+        AirInst sam0{}; sam0.kind = InstKind::Call; sam0.type_id = tf4; sam0.callee_val_id = mb.mod.functions[fn_sam].value_id;
+        sam0.operands = {t_a, args[2], args[3]};
+        const uint32_t c_a = mb.emit(fidx, 0, sam0);
+        AirInst sam1{}; sam1.kind = InstKind::Call; sam1.type_id = tf4; sam1.callee_val_id = mb.mod.functions[fn_sam].value_id;
+        sam1.operands = {t_b, args[2], args[3]};
+        const uint32_t c_b = mb.emit(fidx, 0, sam1);
+        AirInst add{}; add.kind = InstKind::BinOp; add.type_id = tf4; add.opcode = 0; add.operands = {c_a, c_b};
+        const uint32_t out_c = mb.emit(fidx, 0, add);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {out_c};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_main_byval_i64";
+        AirArgMeta ta0{}; ta0.arg_index = 0; ta0.kind = AirArgKind::Texture; ta0.location_index = 0; ta0.has_location_index = true; ta0.array_length = 3; ta0.tex_dim = 2;
+        AirArgMeta ta1{}; ta1.arg_index = 1; ta1.kind = AirArgKind::Texture; ta1.location_index = 4; ta1.has_location_index = true; ta1.array_length = 3; ta1.tex_dim = 2;
+        AirArgMeta s0{}; s0.arg_index = 2; s0.kind = AirArgKind::Sampler; s0.location_index = 0; s0.has_location_index = true;
+        AirArgMeta uv{}; uv.arg_index = 3; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+        AirArgMeta idx{}; idx.arg_index = 4; idx.kind = AirArgKind::FragmentInput; idx.interp = AirInterpMode::Flat; idx.stage_io_tag = "user(idx)";
+        ep.inputs = {ta0, ta1, s0, uv, idx};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] res-array #b by-value texture array + i64 handle copy: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+    }
+
+    // c. Mixed LocalAlloca struct { texture2d<float>, [2 x float*] }: dynamic load of float* must NOT include Texture slot!
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf2 = mb.t_vec(tf32, 2);
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t t_tex_op = mb.t_opaque("struct._texture_2d_t");
+        const uint32_t t_smp_op = mb.t_opaque("struct._sampler_t");
+        const uint32_t tp_tex = mb.t_ptr(t_tex_op, 1);
+        const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t t_buf_arr2 = mb.t_arr(tp_dev, 2);
+        const uint32_t t_mixed = mb.t_struct({tp_tex, t_buf_arr2}, "MixedTexBuf");
+        const uint32_t tp_mixed = mb.t_ptr(t_mixed, 0);
+        const uint32_t tpp_tex = mb.t_ptr(tp_tex, 0);
+        const uint32_t tpp_dev = mb.t_ptr(tp_dev, 0);
+
+        const uint32_t sam_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2});
+        const uint32_t fn_sam = mb.add_func("air.sample_texture_2d.v4f32", sam_t, true);
+        const uint32_t main_t = mb.t_fn(tf4, {tp_tex, tp_smp, tp_dev, tp_dev, tf2, ti32});
+        const uint32_t fidx = mb.add_func("fragment_main_mixed_alloca", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_mixed; al.aux_type_id = t_mixed; al.operands = {c1};
+        const uint32_t st_var = mb.emit(fidx, 0, al);
+
+        // Store tex at field 0, buf0 at field 1[0], buf1 at field 1[1]
+        AirInst gt{}; gt.kind = InstKind::Gep; gt.type_id = tpp_tex; gt.aux_type_id = t_mixed; gt.operands = {st_var, c0, c0};
+        const uint32_t p_tex = mb.emit(fidx, 0, gt);
+        AirInst stt{}; stt.kind = InstKind::Store; stt.type_id = tv; stt.operands = {p_tex, args[0]};
+        mb.emit(fidx, 0, stt, false);
+
+        AirInst gb0{}; gb0.kind = InstKind::Gep; gb0.type_id = tpp_dev; gb0.aux_type_id = t_mixed; gb0.operands = {st_var, c0, c1, c0};
+        const uint32_t p_b0 = mb.emit(fidx, 0, gb0);
+        AirInst stb0{}; stb0.kind = InstKind::Store; stb0.type_id = tv; stb0.operands = {p_b0, args[2]};
+        mb.emit(fidx, 0, stb0, false);
+
+        AirInst gb1{}; gb1.kind = InstKind::Gep; gb1.type_id = tpp_dev; gb1.aux_type_id = t_mixed; gb1.operands = {st_var, c0, c1, c1};
+        const uint32_t p_b1 = mb.emit(fidx, 0, gb1);
+        AirInst stb1{}; stb1.kind = InstKind::Store; stb1.type_id = tv; stb1.operands = {p_b1, args[3]};
+        mb.emit(fidx, 0, stb1, false);
+
+        // Dynamically load bufs[idx], then load float from it!
+        AirInst gbd{}; gbd.kind = InstKind::Gep; gbd.type_id = tpp_dev; gbd.aux_type_id = t_mixed; gbd.operands = {st_var, c0, c1, args[5]};
+        const uint32_t p_bd = mb.emit(fidx, 0, gbd);
+        AirInst lbp{}; lbp.kind = InstKind::Load; lbp.type_id = tp_dev; lbp.operands = {p_bd};
+        const uint32_t buf_p = mb.emit(fidx, 0, lbp);
+        AirInst ldf{}; ldf.kind = InstKind::Load; ldf.type_id = tf32; ldf.operands = {buf_p}; ldf.alignment = 4;
+        const uint32_t scale = mb.emit(fidx, 0, ldf);
+
+        // Also load & sample texture from field 0
+        AirInst ltp{}; ltp.kind = InstKind::Load; ltp.type_id = tp_tex; ltp.operands = {p_tex};
+        const uint32_t tex_p = mb.emit(fidx, 0, ltp);
+        AirInst sam{}; sam.kind = InstKind::Call; sam.type_id = tf4; sam.callee_val_id = mb.mod.functions[fn_sam].value_id;
+        sam.operands = {tex_p, args[1], args[4]};
+        const uint32_t c_sam = mb.emit(fidx, 0, sam);
+        AirInst ins{}; ins.kind = InstKind::InsertElement; ins.type_id = tf4; ins.operands = {c_sam, scale, c0};
+        const uint32_t out_c = mb.emit(fidx, 0, ins);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {out_c};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_main_mixed_alloca";
+        AirArgMeta t0{}; t0.arg_index = 0; t0.kind = AirArgKind::Texture; t0.location_index = 0; t0.has_location_index = true; t0.tex_dim = 2;
+        AirArgMeta s0{}; s0.arg_index = 1; s0.kind = AirArgKind::Sampler; s0.location_index = 0; s0.has_location_index = true;
+        AirArgMeta uv{}; uv.arg_index = 4; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+        AirArgMeta idx{}; idx.arg_index = 5; idx.kind = AirArgKind::FragmentInput; idx.interp = AirInterpMode::Flat; idx.stage_io_tag = "user(idx)";
+        ep.inputs = {t0, s0, make_buf_arg(2, 0, 1), make_buf_arg(3, 1, 1), uv, idx};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        size_t ldib_n = 0, p = 0;
+        while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
+        if (res.status != NM_AIR_OK || ldib_n < 2u || res.disasm_text.find("sam") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] res-array #c mixed LocalAlloca {tex, bufs[2]}: st=%d ldib=%zu err=%s\n%s\n",
+                         res.status, ldib_n, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // d. ArgumentBuffer { texture2d [[id(0)]], buf1 [[id(1)]], buf2 [[id(2)]] } across Phi -> load ptr -> load float
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t t_tex_op = mb.t_opaque("struct._texture_2d_t");
+        const uint32_t tp_tex = mb.t_ptr(t_tex_op, 1);
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t t_ab = mb.t_struct({tp_tex, tp_dev, tp_dev}, "TexFirstArgBuf");
+        const uint32_t tp_ab = mb.t_ptr(t_ab, 2);
+        const uint32_t tpp_dev_c = mb.t_ptr(tp_dev, 2);
+
+        const uint32_t main_t = mb.t_fn(tv, {tp_ab, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("argbuf_phi_tex_first_cs", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+
+        mb.begin_func_body(fidx, 4);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.type_id = ti1; cmp.opcode = 32; cmp.operands = {args[2], c0};
+        const uint32_t cond = mb.emit(fidx, 0, cmp);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true; br0.br_cond_val = cond; br0.br_true_bb = 1; br0.br_false_bb = 2;
+        mb.emit(fidx, 0, br0, false);
+
+        AirInst g1{}; g1.kind = InstKind::Gep; g1.type_id = tpp_dev_c; g1.aux_type_id = t_ab; g1.operands = {args[0], c0, c1};
+        const uint32_t f1_p = mb.emit(fidx, 1, g1);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_true_bb = 3;
+        mb.emit(fidx, 1, br1, false);
+
+        AirInst g2{}; g2.kind = InstKind::Gep; g2.type_id = tpp_dev_c; g2.aux_type_id = t_ab; g2.operands = {args[0], c0, c2};
+        const uint32_t f2_p = mb.emit(fidx, 2, g2);
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_true_bb = 3;
+        mb.emit(fidx, 2, br2, false);
+
+        AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = tpp_dev_c; phi.phi = {{f1_p, 1}, {f2_p, 2}};
+        const uint32_t ab_fp = mb.emit(fidx, 3, phi);
+        AirInst ldp{}; ldp.kind = InstKind::Load; ldp.type_id = tp_dev; ldp.operands = {ab_fp};
+        const uint32_t bp = mb.emit(fidx, 3, ldp);
+        AirInst ldv{}; ldv.kind = InstKind::Load; ldv.type_id = tf32; ldv.operands = {bp}; ldv.alignment = 4;
+        const uint32_t v = mb.emit(fidx, 3, ldv);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32; go.operands = {args[1], args[2]};
+        const uint32_t po = mb.emit(fidx, 3, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, v}; st.alignment = 4;
+        mb.emit(fidx, 3, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 3, ret, false);
+
+        AirArgMeta ab{};
+        ab.arg_index = 0; ab.kind = AirArgKind::ArgumentBuffer; ab.location_index = 0; ab.has_location_index = true;
+        ab.address_space = 2; ab.access = NM_AIR_ACCESS_READ; ab.arg_name = "ab";
+        AirArgBufField ft{}; ft.byte_offset = 0; ft.byte_size = 8; ft.location_index = 0; ft.kind = AirArgKind::Texture; ft.tex_dim = 2; ft.field_name = "tex0";
+        AirArgBufField fb1{}; fb1.byte_offset = 8; fb1.byte_size = 8; fb1.location_index = 1; fb1.kind = AirArgKind::Buffer; fb1.address_space = 1; fb1.access = NM_AIR_ACCESS_READ; fb1.field_name = "b1";
+        AirArgBufField fb2 = fb1; fb2.byte_offset = 16; fb2.location_index = 2; fb2.field_name = "b2";
+        ab.argbuf_fields = {ft, fb1, fb2};
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "argbuf_phi_tex_first_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {ab, make_buf_arg(1, 1, 1), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        size_t ldib_n = 0, p = 0;
+        while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
+        if (res.status != NM_AIR_OK || ldib_n < 2u) {
+            std::fprintf(stderr, "[FAIL] res-array #d ArgBuf tex-first Phi->Load: st=%d ldib=%zu err=%s\n%s\n",
+                         res.status, ldib_n, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // e. LocalAlloca -> LocalAlloca llvm.memcpy preserving texture handle + scalar float field
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti8 = mb.t_int(8);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf2 = mb.t_vec(tf32, 2);
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t t_tex_op = mb.t_opaque("struct._texture_2d_t");
+        const uint32_t t_smp_op = mb.t_opaque("struct._sampler_t");
+        const uint32_t tp_tex = mb.t_ptr(t_tex_op, 1);
+        const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
+        const uint32_t t_pair = mb.t_struct({tp_tex, tf32}, "TexScalarPair");
+        const uint32_t tp_pair = mb.t_ptr(t_pair, 0);
+        const uint32_t tpp_tex = mb.t_ptr(tp_tex, 0);
+        const uint32_t tp_f32_l = mb.t_ptr(tf32, 0);
+        const uint32_t tp_i8_l = mb.t_ptr(ti8, 0);
+
+        const uint32_t memcpy_t = mb.t_fn(tv, {tp_i8_l, tp_i8_l, ti64, ti1});
+        const uint32_t fn_memcpy = mb.add_func("llvm.memcpy.p0i8.p0i8.i64", memcpy_t, true);
+        const uint32_t sam_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2});
+        const uint32_t fn_sam = mb.add_func("air.sample_texture_2d.v4f32", sam_t, true);
+        const uint32_t main_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2, tf32});
+        const uint32_t fidx = mb.add_func("fragment_main_alloca_memcpy", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c16 = mb.add_const_int(ti64, 16);
+        const uint32_t cfalse = mb.add_const_int(ti1, 0);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al0{}; al0.kind = InstKind::Alloca; al0.type_id = tp_pair; al0.aux_type_id = t_pair; al0.operands = {c1};
+        const uint32_t src_a = mb.emit(fidx, 0, al0);
+        AirInst al1{}; al1.kind = InstKind::Alloca; al1.type_id = tp_pair; al1.aux_type_id = t_pair; al1.operands = {c1};
+        const uint32_t dst_a = mb.emit(fidx, 0, al1);
+
+        AirInst gs0{}; gs0.kind = InstKind::Gep; gs0.type_id = tpp_tex; gs0.aux_type_id = t_pair; gs0.operands = {src_a, c0, c0};
+        const uint32_t p_st = mb.emit(fidx, 0, gs0);
+        AirInst stt{}; stt.kind = InstKind::Store; stt.type_id = tv; stt.operands = {p_st, args[0]};
+        mb.emit(fidx, 0, stt, false);
+        AirInst gs1{}; gs1.kind = InstKind::Gep; gs1.type_id = tp_f32_l; gs1.aux_type_id = t_pair; gs1.operands = {src_a, c0, c1};
+        const uint32_t p_sf = mb.emit(fidx, 0, gs1);
+        AirInst stf{}; stf.kind = InstKind::Store; stf.type_id = tv; stf.operands = {p_sf, args[3]};
+        mb.emit(fidx, 0, stf, false);
+
+        AirInst bcd{}; bcd.kind = InstKind::Cast; bcd.type_id = tp_i8_l; bcd.opcode = 11; bcd.operands = {dst_a};
+        const uint32_t di8 = mb.emit(fidx, 0, bcd);
+        AirInst bcs{}; bcs.kind = InstKind::Cast; bcs.type_id = tp_i8_l; bcs.opcode = 11; bcs.operands = {src_a};
+        const uint32_t si8 = mb.emit(fidx, 0, bcs);
+        AirInst mc{}; mc.kind = InstKind::Call; mc.type_id = tv; mc.callee_val_id = mb.mod.functions[fn_memcpy].value_id;
+        mc.operands = {di8, si8, c16, cfalse};
+        mb.emit(fidx, 0, mc, false);
+
+        AirInst gd0{}; gd0.kind = InstKind::Gep; gd0.type_id = tpp_tex; gd0.aux_type_id = t_pair; gd0.operands = {dst_a, c0, c0};
+        const uint32_t p_dt = mb.emit(fidx, 0, gd0);
+        AirInst ldt{}; ldt.kind = InstKind::Load; ldt.type_id = tp_tex; ldt.operands = {p_dt};
+        const uint32_t tex_c = mb.emit(fidx, 0, ldt);
+        AirInst gd1{}; gd1.kind = InstKind::Gep; gd1.type_id = tp_f32_l; gd1.aux_type_id = t_pair; gd1.operands = {dst_a, c0, c1};
+        const uint32_t p_df = mb.emit(fidx, 0, gd1);
+        AirInst ldf{}; ldf.kind = InstKind::Load; ldf.type_id = tf32; ldf.operands = {p_df};
+        const uint32_t f_c = mb.emit(fidx, 0, ldf);
+
+        AirInst sam{}; sam.kind = InstKind::Call; sam.type_id = tf4; sam.callee_val_id = mb.mod.functions[fn_sam].value_id;
+        sam.operands = {tex_c, args[1], args[2]};
+        const uint32_t c_sam = mb.emit(fidx, 0, sam);
+        AirInst ins{}; ins.kind = InstKind::InsertElement; ins.type_id = tf4; ins.operands = {c_sam, f_c, c0};
+        const uint32_t out_c = mb.emit(fidx, 0, ins);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {out_c};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_main_alloca_memcpy";
+        AirArgMeta t0{}; t0.arg_index = 0; t0.kind = AirArgKind::Texture; t0.location_index = 0; t0.has_location_index = true; t0.tex_dim = 2;
+        AirArgMeta s0{}; s0.arg_index = 1; s0.kind = AirArgKind::Sampler; s0.location_index = 0; s0.has_location_index = true;
+        AirArgMeta uv{}; uv.arg_index = 2; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+        AirArgMeta al_f{}; al_f.arg_index = 3; al_f.kind = AirArgKind::FragmentInput; al_f.stage_io_tag = "user(alpha)";
+        ep.inputs = {t0, s0, uv, al_f};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.disasm_text.find("sam") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] res-array #e LocalAlloca->LocalAlloca memcpy: st=%d err=%s\n%s\n",
+                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    std::printf("[PASS] resource arrays + texture provenance: array<texture2d,3> memcpy+byval+i64 + mixed LocalAlloca + tex-first ArgBuf Phi + alloca memcpy\n");
+    return true;
+}
+
+// An LLVM opaque pointer (TYPE_OPAQUE_POINTER) has no element type; the reader leaves elem_type = 0.
+// When type 0 is itself such a pointer, a texture argument typed as that pointer must bind as a plain
+// texture instead of being taken for a pointer to a resource array (which recursed without bound).
+bool test_opaque_pointer_texture_arg(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    AirType op;
+    op.kind = TypeKind::Pointer;
+    op.elem_type = 0;
+    op.addr_space = 1;
+    op.is_opaque_ptr = true;
+    const uint32_t tp_opaque = mb.add_type(op); // type 0 aliases its own (unset) element type
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tf2 = mb.t_vec(tf32, 2);
+    const uint32_t tf4 = mb.t_vec(tf32, 4);
+    const uint32_t t_smp_op = mb.t_opaque("struct._sampler_t");
+    const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
+    const uint32_t sam_t = mb.t_fn(tf4, {tp_opaque, tp_smp, tf2});
+    const uint32_t fn_sam = mb.add_func("air.sample_texture_2d.v4f32", sam_t, true);
+    const uint32_t main_t = mb.t_fn(tf4, {tp_opaque, tp_smp, tf2});
+    const uint32_t fidx = mb.add_func("opaque_tex_fs", main_t, false);
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    AirInst sam{}; sam.kind = InstKind::Call; sam.type_id = tf4; sam.callee_val_id = mb.mod.functions[fn_sam].value_id;
+    sam.operands = {args[0], args[1], args[2]};
+    const uint32_t col = mb.emit(fidx, 0, sam);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {col};
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Fragment;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "opaque_tex_fs";
+    AirArgMeta ta{}; ta.arg_index = 0; ta.kind = AirArgKind::Texture; ta.location_index = 0; ta.has_location_index = true;
+    ta.tex_dim = 2; ta.access = NM_AIR_ACCESS_READ;
+    AirArgMeta s0{}; s0.arg_index = 1; s0.kind = AirArgKind::Sampler; s0.location_index = 0; s0.has_location_index = true;
+    AirArgMeta uv{}; uv.arg_index = 2; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+    ep.inputs = {ta, s0, uv};
+    AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+    ep.outputs = {o0};
+    LoweringOptions opts;
+    opts.capture_disasm = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    uint32_t tex_binds = 0;
+    for (const auto &b : res.meta.bindings) {
+        if (b.kind == NM_AIR_BIND_TEXTURE && b.desc_slot == 32u) ++tex_binds;
+    }
+    if (res.status != NM_AIR_OK || tex_binds != 1u || res.disasm_text.find("sam") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] opaque-ptr texture arg: st=%d tex_binds=%u err=%s\n%s\n",
+                     res.status, tex_binds, res.error_detail.c_str(), res.disasm_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] opaque-pointer texture argument binds as a single texture (slot 32)\n");
+    return true;
+}
+
 #endif
 
 } // namespace
@@ -2303,6 +2814,8 @@ int main() {
     if (!test_v10_local_alloca_dyn_ptr_load_and_store(ir3)) ++failures;
     if (!test_v10_ptr_prepass_extensions(ir3)) ++failures;
     if (!test_get_num_samples(ir3)) ++failures;
+    if (!test_resource_array_args_and_texture_provenance(ir3)) ++failures;
+    if (!test_opaque_pointer_texture_arg(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
