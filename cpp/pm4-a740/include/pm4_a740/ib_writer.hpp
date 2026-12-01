@@ -159,6 +159,9 @@ public:
     void set_compute_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token);
     [[nodiscard]] const PersistentComputeState &compute_state() const { return compute_state_; }
     [[nodiscard]] uint32_t segment_count() const { return static_cast<uint32_t>(batch_.segments.size()); }
+    // IB1 words emitted so far across all segments. A record-only scratch writer (one segment,
+    // no preamble) uses it to mark word offsets inside a recorded GMEM draw body.
+    [[nodiscard]] uint32_t word_count() const { return static_cast<uint32_t>(batch_.words.size()); }
 
     // Safe packet emission helpers (all bounds-checked against current segment budget).
     NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count);
@@ -286,7 +289,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   uint32_t ty,
                                   uint32_t dynamic_reset_mask = NM_DYN_RESET_ALL,
                                   uint32_t fb_fetch_desc_off = 0u,
-                                  uint32_t fb_fetch_tex_count = 0u);
+                                  uint32_t fb_fetch_tex_count = 0u,
+                                  bool emit_fb_fetch_load = true);
 NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
                                 const NmRenderPassBeginPayload &rp,
                                 const NmA740GmemTilePlan &plan,
