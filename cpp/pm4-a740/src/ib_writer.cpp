@@ -75,6 +75,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
     segment_open_ = true;
     hw_3d_init_emitted_ = false;
     current_segment_ib2_dwords_ = 0;
+    seg_bo_index_.reset();
 
     // Adreno 740 Gen7 BR/BV dual-pipe contract (Mesa tu_cmd_buffer.cc:2466-2536, golden
     // 01_desktop_idle__pid169__sub1.txt:6-7,261-262): enter IB1 in CP_SET_THREAD_BOTH, run
@@ -411,14 +412,7 @@ bool IbWriter::has_bo_ref(const NmResourceToken &token) const {
         return false;
     }
     const auto &seg = batch_.segments.back();
-    const uint32_t begin = seg.bo_ref_start;
-    const uint32_t end = seg.bo_ref_start + seg.bo_ref_count;
-    for (uint32_t i = begin; i < end; ++i) {
-        if (batch_.bo_refs[i].id == token.id && batch_.bo_refs[i].generation == token.generation) {
-            return true;
-        }
-    }
-    return false;
+    return seg_bo_index_.find(batch_.bo_refs.data() + seg.bo_ref_start, seg.bo_ref_count, token) != UINT32_MAX;
 }
 
 NmEmitStatus IbWriter::add_bo_ref(const NmResourceToken &token) {
@@ -426,18 +420,15 @@ NmEmitStatus IbWriter::add_bo_ref(const NmResourceToken &token) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     auto &seg = batch_.segments.back();
-    const uint32_t begin = seg.bo_ref_start;
-    const uint32_t end = seg.bo_ref_start + seg.bo_ref_count;
-    for (uint32_t i = begin; i < end; ++i) {
-        if (batch_.bo_refs[i].id == token.id && batch_.bo_refs[i].generation == token.generation) {
-            return NM_EMIT_OK;
-        }
+    if (seg_bo_index_.find(batch_.bo_refs.data() + seg.bo_ref_start, seg.bo_ref_count, token) != UINT32_MAX) {
+        return NM_EMIT_OK;
     }
     if (seg.bo_ref_count >= limits_.max_bo_refs_per_ib) {
         return in_pass() ? NM_EMIT_ERR_UNSPLITTABLE_PASS : NM_EMIT_ERR_OUT_OF_CAPACITY;
     }
     batch_.bo_refs.push_back(token);
     seg.bo_ref_count += 1;
+    seg_bo_index_.note_appended(batch_.bo_refs.data() + seg.bo_ref_start, seg.bo_ref_count);
     return NM_EMIT_OK;
 }
 

@@ -8848,6 +8848,102 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
         assert(!saw_fast_store_event && "unaligned MSAA resolve MUST NOT emit 16x4-aligned fast BLIT_EVENT_STORE");
     }
 }
+// Per-segment BO-ref dedup above TokenIndex::kLinearMax: hashed lookups must match the linear
+// scan exactly (id + generation), reset at every segment split, and keep the capacity errors.
+void test_bo_ref_index_dedup_and_segment_reset() {
+    auto tok = [](uint64_t id, uint32_t gen) {
+        NmResourceToken t{};
+        t.id = id;
+        t.generation = gen;
+        t.kind = NM_RES_BUFFER;
+        return t;
+    };
+    const uint32_t lin = nm::pm4::TokenIndex::kLinearMax;
+
+    // 1. TokenIndex alone: positions survive linear -> hashed -> several rehashes.
+    {
+        std::vector<NmResourceToken> arr;
+        nm::pm4::TokenIndex idx;
+        for (uint32_t i = 0; i < 5000u; ++i) {
+            const NmResourceToken t = tok(0x1000u + i * 7u, 1u + (i & 3u));
+            assert(idx.find(arr.data(), static_cast<uint32_t>(arr.size()), t) == UINT32_MAX);
+            arr.push_back(t);
+            idx.note_appended(arr.data(), static_cast<uint32_t>(arr.size()));
+            if (i == lin - 1u || i == lin || i == 1000u || i == 4999u) {
+                for (uint32_t k = 0; k <= i; ++k) {
+                    assert(idx.find(arr.data(), static_cast<uint32_t>(arr.size()), arr[k]) == k);
+                }
+            }
+        }
+        // Same id, other generation: distinct.
+        assert(idx.find(arr.data(), 5000u, tok(0x1000u, 2u)) == UINT32_MAX);
+        idx.reset();
+        assert(idx.find(arr.data(), 0u, arr[0]) == UINT32_MAX);
+        // A copy keeps answering for the copied array.
+        std::vector<NmResourceToken> arr2(arr.begin(), arr.begin() + 100);
+        nm::pm4::TokenIndex idx2;
+        for (uint32_t i = 1; i <= 100u; ++i) idx2.note_appended(arr2.data(), i);
+        nm::pm4::TokenIndex idx3 = idx2;
+        std::vector<NmResourceToken> arr3 = arr2;
+        assert(idx3.find(arr3.data(), 100u, arr[77]) == 77u);
+    }
+
+    // 2. IbWriter: dedup across > kLinearMax refs, generation mismatch is a new ref.
+    {
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{65536, 4096, 4096, 16});
+        assert(w.ensure_budget(64, 0, 0, 0) == NM_EMIT_OK);
+        for (uint32_t i = 0; i < 600u; ++i) assert(w.add_bo_ref(tok(100u + i, 1u)) == NM_EMIT_OK);
+        for (uint32_t i = 0; i < 600u; ++i) {
+            assert(w.add_bo_ref(tok(100u + i, 1u)) == NM_EMIT_OK);
+            assert(w.has_bo_ref(tok(100u + i, 1u)));
+            assert(!w.has_bo_ref(tok(100u + i, 2u)));
+        }
+        assert(!w.has_bo_ref(tok(99u, 1u)));
+        assert(w.add_bo_ref(tok(100u, 2u)) == NM_EMIT_OK);
+        assert(w.has_bo_ref(tok(100u, 2u)));
+        assert(w.add_bo_ref(tok(0u, 1u)) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        nm::pm4::SegmentedBatch out{};
+        assert(w.finish(out) == NM_EMIT_OK);
+        assert(out.segments.size() == 1u && out.segments[0].bo_ref_count == 601u);
+        assert(out.bo_refs.size() == 601u);
+        for (uint32_t i = 0; i < 600u; ++i) assert(out.bo_refs[i].id == 100u + i);
+        assert(out.bo_refs[600].id == 100u && out.bo_refs[600].generation == 2u);
+    }
+
+    // 3. Segment split resets the index: refs of segment 0 are recorded again in segment 1.
+    {
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{65536, 64, 4096, 16});
+        assert(w.ensure_budget(64, 0, 0, 0) == NM_EMIT_OK);
+        for (uint32_t i = 0; i < 60u; ++i) assert(w.add_bo_ref(tok(500u + i, 1u)) == NM_EMIT_OK);
+        assert(w.has_bo_ref(tok(559u, 1u)));
+        assert(w.ensure_budget(64, 10, 0, 0) == NM_EMIT_OK); // 60 + 10 > 64: legal split
+        assert(w.segment_count() == 2u);
+        assert(!w.has_bo_ref(tok(500u, 1u)));
+        assert(!w.has_bo_ref(tok(559u, 1u)));
+        for (uint32_t i = 0; i < 40u; ++i) assert(w.add_bo_ref(tok(500u + i, 1u)) == NM_EMIT_OK);
+        assert(w.has_bo_ref(tok(539u, 1u)) && !w.has_bo_ref(tok(540u, 1u)));
+        nm::pm4::SegmentedBatch out{};
+        assert(w.finish(out) == NM_EMIT_OK);
+        assert(out.segments.size() == 2u);
+        assert(out.segments[0].bo_ref_count == 60u && out.segments[1].bo_ref_count == 40u);
+        assert(out.segments[1].bo_ref_start == 60u && out.bo_refs[60].id == 500u);
+    }
+
+    // 4. Capacity at exactly max_bo_refs_per_ib (> kLinearMax): known refs still dedup at the limit,
+    //    the next new one fails (OUT_OF_CAPACITY outside a pass, UNSPLITTABLE_PASS inside).
+    {
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{65536, 40, 4096, 16});
+        assert(w.ensure_budget(64, 0, 0, 0) == NM_EMIT_OK);
+        for (uint32_t i = 0; i < 40u; ++i) assert(w.add_bo_ref(tok(900u + i, 1u)) == NM_EMIT_OK);
+        assert(w.add_bo_ref(tok(939u, 1u)) == NM_EMIT_OK);
+        assert(w.add_bo_ref(tok(940u, 1u)) == NM_EMIT_ERR_OUT_OF_CAPACITY);
+        assert(w.begin_pass(7, true) == NM_EMIT_OK);
+        assert(w.add_bo_ref(tok(900u, 1u)) == NM_EMIT_OK);
+        assert(w.add_bo_ref(tok(940u, 1u)) == NM_EMIT_ERR_UNSPLITTABLE_PASS);
+        assert(w.end_pass(7) == NM_EMIT_OK);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -8893,6 +8989,7 @@ int main(int argc, char **argv) {
     test_nm02_gmem_ib2_outlining_and_guardrails();
     const char *rd_sds = (argc >= 12) ? argv[11] : nullptr;
     test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(rd_sds);
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
+    test_bo_ref_index_dedup_and_segment_reset();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/BoRefIndex/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

@@ -97,6 +97,74 @@ struct PersistentComputeState {
     NmResourceToken bindless_tokens[8] = {};
 };
 
+// Lookup index over a caller-owned, append-only array of NmResourceToken (matched on id and
+// generation). Up to kLinearMax entries are scanned linearly, which needs no allocation and is
+// the common case (scratch writers, small passes). Past that an open-addressing table of
+// positions is built from the array and grown by rehash, so lookups stay O(1) up to the desktop
+// limit of 4096 BO refs per IB instead of scanning every earlier ref.
+class TokenIndex {
+public:
+    static constexpr uint32_t kLinearMax = 32u;
+
+    // Forget all entries; the table keeps its capacity for the next build.
+    void reset() { indexed_ = 0u; }
+
+    // Position of `tok` in base[0..count), or UINT32_MAX. `count` must be the number of entries
+    // reported through note_appended() since the last reset().
+    [[nodiscard]] uint32_t find(const NmResourceToken *base, uint32_t count,
+                                const NmResourceToken &tok) const {
+        if (indexed_ == 0u || indexed_ != count) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (base[i].id == tok.id && base[i].generation == tok.generation) return i;
+            }
+            return UINT32_MAX;
+        }
+        const uint32_t mask = static_cast<uint32_t>(slots_.size()) - 1u;
+        for (uint32_t s = hash(tok) & mask;; s = (s + 1u) & mask) {
+            const uint32_t v = slots_[s];
+            if (v == 0u) return UINT32_MAX;
+            const NmResourceToken &e = base[v - 1u];
+            if (e.id == tok.id && e.generation == tok.generation) return v - 1u;
+        }
+    }
+
+    // base[count - 1] was just appended (and is not a duplicate of an earlier entry).
+    void note_appended(const NmResourceToken *base, uint32_t count) {
+        if (count <= kLinearMax) return;
+        if (indexed_ + 1u != count || static_cast<uint64_t>(count) * 2u > slots_.size()) {
+            rebuild(base, count);
+            return;
+        }
+        insert(base, count - 1u);
+        indexed_ = count;
+    }
+
+private:
+    static uint32_t hash(const NmResourceToken &tok) {
+        uint64_t x = tok.id ^ (static_cast<uint64_t>(tok.generation) * 0x9E3779B97F4A7C15ULL);
+        x ^= x >> 30u;
+        x *= 0xBF58476D1CE4E5B9ULL;
+        x ^= x >> 27u;
+        return static_cast<uint32_t>(x ^ (x >> 31u));
+    }
+    void insert(const NmResourceToken *base, uint32_t pos) {
+        const uint32_t mask = static_cast<uint32_t>(slots_.size()) - 1u;
+        uint32_t s = hash(base[pos]) & mask;
+        while (slots_[s] != 0u) s = (s + 1u) & mask;
+        slots_[s] = pos + 1u;
+    }
+    void rebuild(const NmResourceToken *base, uint32_t count) {
+        size_t cap = 2u * kLinearMax;
+        while (cap < static_cast<size_t>(count) * 4u) cap *= 2u;
+        slots_.assign(cap, 0u);
+        for (uint32_t i = 0; i < count; ++i) insert(base, i);
+        indexed_ = count;
+    }
+
+    std::vector<uint32_t> slots_; // position + 1, 0 = empty
+    uint32_t indexed_ = 0u;       // entries in slots_; 0 while below kLinearMax
+};
+
 struct SegmentedBatch {
     std::vector<uint32_t> words;
     std::vector<NmIbSegmentDesc> segments;
@@ -236,6 +304,7 @@ private:
     uint32_t active_pass_id_ = 0;
     bool pass_unsplittable_ = false;
     PersistentComputeState compute_state_{};
+    TokenIndex seg_bo_index_{}; // over batch_.bo_refs of the open segment
 };
 
 // Top-level batch emitter (Contract 2 -> Contract 3).
