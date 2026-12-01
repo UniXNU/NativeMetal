@@ -18,6 +18,7 @@
 #import <objc/runtime.h>
 
 #include "NativeMetalV2FFI.h"
+#include "pm4_a740/descriptors_a740.h"
 
 #include <cassert>
 #include <cmath>
@@ -424,6 +425,137 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
     printf("PASS: all 5 client-storage / tight-last-row linear texture geometries green\n");
 }
 
+static void set_ivar_bytes(id obj, const char *ivarName, const void *val, size_t len) {
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    if (!iv) fprintf(stderr, "missing ivar %s on %s\n", ivarName, class_getName(object_getClass(obj)));
+    assert(iv != nullptr);
+    memcpy((uint8_t *)(__bridge void *)obj + ivar_getOffset(iv), val, len);
+}
+
+// Bytes of the command buffer's descriptor arena handed out so far; each graphics FAST_BINDLESS
+// slice the encoder packs advances it by the (page-rounded) slice size.
+static uint64_t desc_arena_offset(id<MTLCommandBuffer> cb) {
+    Ivar iv = class_getInstanceVariable(object_getClass((id)cb), "_descArenaOffset");
+    assert(iv != nullptr);
+    uint64_t v = 0;
+    memcpy(&v, (const uint8_t *)(__bridge const void *)cb + ivar_getOffset(iv), sizeof(v));
+    return v;
+}
+
+// A synthetic IR3 function whose binding reflection says the shader reads bindless slots up to `maxSlot`.
+static id<MTLFunction> make_reflected_function(id<MTLDevice> dev, NSString *name, MTLFunctionType type,
+                                               BOOL hasRefl, uint32_t maxSlot, BOOL descSet1) {
+    id<MTLFunction> fn = make_synthetic_ir3_function(dev, name, type);
+    const BOOL refl = hasRefl;
+    set_ivar_bytes(fn, "_hasBindingReflection", &refl, sizeof(refl));
+    set_ivar_bytes(fn, "_maxReflectedBindlessSlot", &maxSlot, sizeof(maxSlot));
+    const BOOL ds1 = descSet1;
+    set_ivar_bytes(fn, "_usesDescSet1", &ds1, sizeof(ds1));
+    return fn;
+}
+
+static id<MTLRenderPipelineState> make_reflected_pipeline(id<MTLDevice> dev, id<MTLFunction> vs, id<MTLFunction> fs) {
+    MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+    d.vertexFunction = vs;
+    d.fragmentFunction = fs;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!p) fprintf(stderr, "reflected pipeline %s: %s\n", fs.name.UTF8String, err.localizedDescription.UTF8String);
+    assert(p != nil);
+    return p;
+}
+
+// Adreno 740 has no bounds register for SP_*_BINDLESS_BASE: a shader that reads a descriptor slot
+// nothing is bound to (an optional sampler, a texture the app leaves nil) reads whatever lies at that
+// offset. The graphics slice must cover every slot the shader's reflection names, so such a read hits
+// the zeroed slice (a null descriptor), not the next draw's slice packed right after it.
+static void test_bindless_slice_covers_reflected_slots(id<MTLDevice> dev) {
+    const uint64_t kSlot160Bytes = ((uint64_t)(NM_A740_SLOT_SAMPLER_BASE + 1u) * NM_A740_BINDLESS_DESC_BYTES + 4095u) &
+                                   ~4095ULL; // 12 KiB
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLTexture> rt = make_private_rgba8_64(dev);
+    id<MTLBuffer> vb = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLFunction> vs = make_reflected_function(dev, @"test_refl_vs", MTLFunctionTypeVertex, YES, 0u, NO);
+
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = rt;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    // 1. One shared slice (FS on descriptor set 0): only buffer(0) is bound, the FS samples with
+    //    sampler(0) (slot 160). Bound masks alone give a 4 KiB slice (slots 0..63).
+    {
+        id<MTLFunction> fs = make_reflected_function(dev, @"test_refl_fs_samp0", MTLFunctionTypeFragment, YES,
+                                                     NM_A740_SLOT_SAMPLER_BASE, NO);
+        id<MTLRenderPipelineState> p = make_reflected_pipeline(dev, vs, fs);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:p];
+        [enc setVertexBuffer:vb offset:0 atIndex:0];
+        const uint64_t before = desc_arena_offset(cb);
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        const uint64_t slice = desc_arena_offset(cb) - before;
+        if (slice < kSlot160Bytes) fprintf(stderr, "set-0 slice %llu B < %llu B\n", (unsigned long long)slice,
+                                           (unsigned long long)kSlot160Bytes);
+        assert(slice >= kSlot160Bytes);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    }
+
+    // 2. Without binding reflection nothing says which slots the shader reads: keep the full table.
+    {
+        id<MTLFunction> fs = make_reflected_function(dev, @"test_unreflected_fs", MTLFunctionTypeFragment, NO, 0u, NO);
+        id<MTLRenderPipelineState> p = make_reflected_pipeline(dev, vs, fs);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:p];
+        [enc setVertexBuffer:vb offset:0 atIndex:0];
+        const uint64_t before = desc_arena_offset(cb);
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        const uint64_t slice = desc_arena_offset(cb) - before;
+        if (slice != NM_A740_BINDLESS_TABLE_BYTES) fprintf(stderr, "unreflected slice %llu B\n", (unsigned long long)slice);
+        assert(slice == NM_A740_BINDLESS_TABLE_BYTES);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    }
+
+    // 3. Split VS/FS slices (FS on descriptor set 1). Switching to a pipeline whose FS reads a higher slot,
+    //    with the same bindings, must pack a new FS slice; switching back to the lower one may keep it.
+    {
+        id<MTLFunction> fsLow = make_reflected_function(dev, @"test_refl_fs_tex1", MTLFunctionTypeFragment, YES,
+                                                        NM_A740_SLOT_TEXTURE_BASE + 1u, YES);
+        id<MTLFunction> fsHigh = make_reflected_function(dev, @"test_refl_fs_samp0_ds1", MTLFunctionTypeFragment, YES,
+                                                         NM_A740_SLOT_SAMPLER_BASE, YES);
+        id<MTLRenderPipelineState> pLow = make_reflected_pipeline(dev, vs, fsLow);
+        id<MTLRenderPipelineState> pHigh = make_reflected_pipeline(dev, vs, fsHigh);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:pLow];
+        [enc setVertexBuffer:vb offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        uint64_t before = desc_arena_offset(cb);
+        [enc setRenderPipelineState:pHigh];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        const uint64_t highSlice = desc_arena_offset(cb) - before;
+        if (highSlice < kSlot160Bytes) fprintf(stderr, "set-1 slice after switch %llu B\n", (unsigned long long)highSlice);
+        assert(highSlice >= kSlot160Bytes);
+        before = desc_arena_offset(cb);
+        [enc setRenderPipelineState:pLow];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        assert(desc_arena_offset(cb) == before);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    }
+    printf("PASS: bindless slices cover reflected slots, full table without reflection\n");
+}
+
 
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
@@ -440,6 +572,7 @@ int main() {
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
+        NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;
