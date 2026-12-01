@@ -8850,6 +8850,138 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
 }
 } // namespace
 
+// A SYSMEM pass whose fragment shader reads its UBWC color attachment (framebuffer fetch) must emit
+// even though the render-pass attachment carries array_pitch_bytes = stride * height instead of the
+// padded UBWC pixel layer size. Array pitch is meaningless for a single layer, and rejecting it
+// dropped whole WindowServer command buffers on hardware (replayed from dumped batches).
+void test_sysmem_fbfetch_single_layer_ubwc_array_pitch() {
+    const uint64_t as_gen = 802;
+    const uint32_t W = 2164, H = 1238;
+    NmA740Ubwc4Layout u{};
+    assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1, 1, 1, &u) == NM_EMIT_OK);
+    const uint32_t linear_pitch = u.pixel_pitch * H;  // what the runtime puts in array_pitch_bytes
+    assert(linear_pitch != u.pixel_layer_size);
+
+    // 1. Descriptor packer: single layer ignores the mismatch, multi-layer still rejects it.
+    {
+        NmA740TextureDescParams tp{};
+        tp.gpu_va = 0x0000000109000000ULL;
+        tp.width = W;
+        tp.height = H;
+        tp.depth_or_layers = 1;
+        tp.stride_bytes = u.pixel_pitch;
+        tp.array_pitch_bytes = linear_pitch;
+        tp.mip_levels = 1;
+        tp.sample_count = 1;
+        tp.pixel_format = NM_FMT_BGRA8_UNORM;
+        tp.layout = NM_LAYOUT_UBWC_4;
+        tp.tex_type = NM_A740_TEX_2D;
+        uint32_t desc[16] = {};
+        assert(nm_a740_pack_texture_descriptor(&tp, desc) == NM_EMIT_OK);
+        tp.depth_or_layers = 2;
+        tp.tex_type = NM_A740_TEX_2D_ARRAY;
+        assert(nm_a740_pack_texture_descriptor(&tp, desc) == NM_EMIT_ERR_INVALID_ALIGNMENT);
+    }
+
+    // 2. End to end: SYSMEM pass + framebuffer-fetch pipeline on that attachment emits.
+    {
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_SHADER_BINARY, 0x0000000109100000ULL, 4096, as_gen),
+            make_res(2, NM_RES_SHADER_BINARY, 0x0000000109110000ULL, 4096, as_gen),
+            make_res(3, NM_RES_TEXTURE_2D, 0x0000000109200000ULL, u.total_bo_bytes, as_gen,
+                     NM_FMT_BGRA8_UNORM, W, H, u.pixel_pitch, NM_LAYOUT_UBWC_4),
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.color_count = 1;
+        rp.sample_count = 1;
+        rp.render_width = W;
+        rp.render_height = H;
+        rp.colors[0].va = ress[2].gpu_addr.va;
+        rp.colors[0].size_bytes = u.total_bo_bytes;
+        rp.colors[0].width = W;
+        rp.colors[0].height = H;
+        rp.colors[0].stride_bytes = u.pixel_pitch;
+        rp.colors[0].array_pitch_bytes = linear_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        NmRenderPipelinePayload pso{};
+        pso.vs_va = ress[0].gpu_addr.va;
+        pso.fs_va = ress[1].gpu_addr.va;
+        pso.vs_constlen_vec4s = 8;
+        pso.fs_constlen_vec4s = 4;
+        pso.vs_instrlen = 2;
+        pso.fs_instrlen = 2;
+        pso.vs_full_regs = 2;
+        pso.fs_full_regs = 2;
+        pso.vpc_stride = 4;
+        pso.pos_loc = 0;
+        pso.psize_loc = 255;
+        pso.vs_out_count = 1;
+        pso.ps_ij_persp_pixel_regid = 0xFC;
+        pso.sample_count = 1;
+        pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+        pso.color_write_mask = 0xFu;
+        pso.fs_flags = (1u << 8);  // [[color(0)]] framebuffer fetch
+        std::vector<uint8_t> pl;
+        auto push_b = [&](const void *src, size_t n) -> uint32_t {
+            while (pl.size() % 8 != 0) pl.push_back(0);
+            const uint32_t o = static_cast<uint32_t>(pl.size());
+            pl.resize(o + n);
+            std::memcpy(pl.data() + o, src, n);
+            return o;
+        };
+        const uint32_t rp_off = push_b(&rp, sizeof(rp));
+        const uint32_t pso_off = push_b(&pso, sizeof(pso));
+        std::vector<NmCommandRecord> cmds;
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1;
+        bp.resource_start = 2;
+        bp.resource_count = 1;
+        bp.payload_offset = rp_off;
+        bp.payload_bytes = sizeof(rp);
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        cmds.push_back(bp);
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bind.pass_id = 1;
+        bind.resource_start = 0;
+        bind.resource_count = 2;
+        bind.payload_offset = pso_off;
+        bind.payload_bytes = sizeof(pso);
+        cmds.push_back(bind);
+        NmCommandRecord dr{};
+        dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+        dr.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        dr.pass_id = 1;
+        dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        dr.inline_args[1] = 3ULL << 32u;
+        dr.inline_args[2] = 1ULL;
+        cmds.push_back(dr);
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1;
+        ep.inline_args[0] = 1;
+        cmds.push_back(ep);
+        auto batch = build_batch(as_gen, cmds, ress, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus st = nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res);
+        if (st != NM_EMIT_OK) {
+            std::fprintf(stderr, "sysmem fb-fetch on single-layer UBWC attachment failed to emit: %d\n",
+                         static_cast<int>(st));
+        }
+        assert(st == NM_EMIT_OK);
+        nm_pm4_a740_result_free(&res);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
@@ -8891,6 +9023,7 @@ int main(int argc, char **argv) {
     test_vfd_dest_cntl_shader_compmask();
     test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order();
     test_nm02_gmem_ib2_outlining_and_guardrails();
+    test_sysmem_fbfetch_single_layer_ubwc_array_pitch();
     const char *rd_sds = (argc >= 12) ? argv[11] : nullptr;
     test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(rd_sds);
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");

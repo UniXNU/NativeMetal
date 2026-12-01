@@ -681,7 +681,12 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         if (ust != NM_EMIT_OK) {
             return ust;
         }
-        if (params->array_pitch_bytes != 0 && params->array_pitch_bytes != ubwc.pixel_layer_size) {
+        // The descriptor always uses ubwc.pixel_layer_size. A caller's array pitch only has to agree
+        // when there is a second layer to address: render-pass attachments carry stride * height,
+        // and rejecting that for a single-layer framebuffer-fetch view (the SYSMEM fb-fetch path in
+        // emitter.cpp) dropped whole WindowServer command buffers.
+        if (params->array_pitch_bytes != 0 && total_layers > 1u &&
+            params->array_pitch_bytes != ubwc.pixel_layer_size) {
             return NM_EMIT_ERR_INVALID_ALIGNMENT;
         }
         pitchalign_rel = ubwc.pitchalign_rel;
@@ -709,15 +714,17 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     const enum a3xx_color_swap eff_swap = (tile != TILE6_LINEAR) ? WZYX : swap;
 
     // A6XX_TEX_MEMOBJ_3_ARRAY_PITCH is encoded in 4096-byte units (`!(val & 0xfff)`).
-    // Multi-layer / 3D / Cube / tiled textures strictly require 4096-byte aligned array_pitch_bytes;
-    // single-layer linear 1D/2D textures (e.g. Metal buffer-backed glyph/mask textures with arbitrary
-    // `bytesPerRow * height`) do not index past slice 0 and cleanly fall back to `default_array_pitch`.
-    const bool single_layer_linear_2d =
-        !is_ubwc && !is_tiled63 && total_layers <= 1u &&
+    // Multi-layer / 3D / Cube textures strictly require 4096-byte aligned array_pitch_bytes;
+    // single-layer 1D/2D textures (Metal buffer-backed glyph/mask textures with arbitrary
+    // `bytesPerRow * height`, and UBWC/tiled render-pass attachments read back through framebuffer
+    // fetch, which carry stride * height) never index past slice 0 and cleanly fall back to the
+    // layout's own layer size.
+    const bool single_layer_2d =
+        total_layers <= 1u &&
         params->tex_type != NM_A740_TEX_3D && params->tex_type != NM_A740_TEX_CUBE;
     uint32_t eff_array_pitch_param = params->array_pitch_bytes;
     if (eff_array_pitch_param != 0 && (eff_array_pitch_param & 0xFFFu) != 0) {
-        if (single_layer_linear_2d) {
+        if (single_layer_2d) {
             eff_array_pitch_param = 0u;
         } else {
             return NM_EMIT_ERR_INVALID_ALIGNMENT;
