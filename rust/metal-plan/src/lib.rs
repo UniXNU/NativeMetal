@@ -1544,6 +1544,226 @@ mod tests {
     }
 
     #[test]
+    fn single_draw_load_store_pass_renders_in_sysmem() {
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let flags_gmem = batch_flags::RELEASE_NO_SAMPLING
+            | batch_flags::ALLOW_GMEM_BINNING
+            | batch_flags::ALLOW_UBWC;
+
+        let ubwc_c =
+            compute_ubwc4_layout(1024, 768, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        let mk_desc = |id: u64,
+                       va: u64,
+                       size: u64,
+                       layout: ImageLayout,
+                       fmt: PixelFormat,
+                       stride: u32,
+                       caps: u32| NmResourceDescriptor {
+            token: NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va,
+                address_space_generation: 1,
+                size_bytes: size,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 0,
+                gpu_access_mask: 3,
+                capability_flags: caps,
+            },
+            layout: layout as u16,
+            pixel_format: fmt as u16,
+            width: 1024,
+            height: 768,
+            stride_bytes: stride,
+        };
+        let color_caps =
+            visibility_flags::GMEM_APPROVED_BY_BACKEND | visibility_flags::UBWC_APPROVED_BY_BACKEND;
+        let rt0 = reg
+            .register_resource(
+                mk_desc(
+                    730,
+                    ADRENO740_VA_START + 0x4800_0000,
+                    ubwc_c.total_bo_bytes,
+                    ImageLayout::Ubwc4,
+                    PixelFormat::Bgra8Unorm,
+                    ubwc_c.pixel_pitch,
+                    color_caps,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let rt1 = reg
+            .register_resource(
+                mk_desc(
+                    731,
+                    ADRENO740_VA_START + 0x4900_0000,
+                    ubwc_c.total_bo_bytes,
+                    ImageLayout::Ubwc4,
+                    PixelFormat::Bgra8Unorm,
+                    ubwc_c.pixel_pitch,
+                    color_caps,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let ds_t63 =
+            compute_tiled63_layout(1024, 768, PixelFormat::Depth32Float as u16, 1, 1).unwrap();
+        let ds_ok = reg
+            .register_resource(
+                mk_desc(
+                    732,
+                    ADRENO740_VA_START + 0x4A00_0000,
+                    ds_t63.total_bo_bytes,
+                    ImageLayout::Tiled6_3,
+                    PixelFormat::Depth32Float,
+                    ds_t63.pixel_pitch,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        // Memoryless depth (no backing): only GMEM can render it.
+        let ds_memless = reg
+            .register_resource(
+                mk_desc(
+                    733,
+                    0,
+                    0,
+                    ImageLayout::Tiled6_3,
+                    PixelFormat::Depth32Float,
+                    0,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mk_att = |texture, load_action, store_action| RenderPassAttachment {
+            texture,
+            resolve_texture: None,
+            load_action,
+            store_action,
+            clear_value: [0; 4],
+        };
+        let pass_desc = |colors: Vec<RenderPassAttachment>, ds: Option<RenderPassAttachment>| {
+            RenderPassDescriptor {
+                color_attachments: colors,
+                depth_stencil_attachment: ds,
+                render_width: 1024,
+                render_height: 768,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            }
+        };
+        let run = |id: u64,
+                   colors: Vec<RenderPassAttachment>,
+                   ds: Option<RenderPassAttachment>,
+                   draws: u32,
+                   cache: &mut CacheOwnershipTracker| {
+            let mut p = CommandPlan::new(id, BackendKind::XnuAdreno, 0, flags_gmem);
+            p.begin_render_pass_with_desc(pass_desc(colors, ds), true).unwrap();
+            for _ in 0..draws {
+                p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            }
+            p.end_render_pass().unwrap();
+            let t = p.freeze_to_batch(&reg, cache, 1).unwrap().telemetry;
+            (t.gmem_pass_count, t.sysmem_pass_count)
+        };
+
+        // One draw that loads and stores its only colour attachment: GMEM would copy the whole
+        // render area in and out of GMEM for a single draw, so it renders in SYSMEM.
+        let load_store = || vec![mk_att(rt0, LoadAction::Load, StoreAction::Store)];
+        assert_eq!(run(740, load_store(), None, 1, &mut cache), (0, 1));
+        // A depth attachment that is neither loaded nor stored does not change that.
+        assert_eq!(
+            run(
+                741,
+                load_store(),
+                Some(mk_att(ds_ok, LoadAction::DontCare, StoreAction::DontCare)),
+                1,
+                &mut cache
+            ),
+            (0, 1)
+        );
+
+        // Passes that do not load the attachment keep GMEM: no load to save, and the GMEM
+        // store writes the (UBWC) attachment in one resolve per tile.
+        for (id, load) in [(742u64, LoadAction::DontCare), (743, LoadAction::Clear)] {
+            assert_eq!(
+                run(id, vec![mk_att(rt0, load, StoreAction::Store)], None, 1, &mut cache),
+                (1, 0)
+            );
+        }
+        // More than one draw, more than one colour attachment, or a depth attachment that
+        // is used: GMEM.
+        assert_eq!(run(744, load_store(), None, 2, &mut cache), (1, 0));
+        assert_eq!(
+            run(
+                745,
+                vec![
+                    mk_att(rt0, LoadAction::Load, StoreAction::Store),
+                    mk_att(rt1, LoadAction::Load, StoreAction::Store),
+                ],
+                None,
+                1,
+                &mut cache
+            ),
+            (1, 0)
+        );
+        assert_eq!(
+            run(
+                746,
+                load_store(),
+                Some(mk_att(ds_ok, LoadAction::Clear, StoreAction::DontCare)),
+                1,
+                &mut cache
+            ),
+            (1, 0)
+        );
+        assert_eq!(
+            run(
+                747,
+                load_store(),
+                Some(mk_att(ds_memless, LoadAction::DontCare, StoreAction::DontCare)),
+                1,
+                &mut cache
+            ),
+            (1, 0)
+        );
+
+        // The draw count is taken after pass fusion: two consecutive single-draw Load+Store
+        // passes on the same attachment fuse into one two-draw GMEM pass.
+        let mut p_fuse = CommandPlan::new(748, BackendKind::XnuAdreno, 0, flags_gmem);
+        for _ in 0..2 {
+            p_fuse.begin_render_pass_with_desc(pass_desc(load_store(), None), true).unwrap();
+            p_fuse.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            p_fuse.end_render_pass().unwrap();
+        }
+        let tf = p_fuse.freeze_to_batch(&reg, &mut cache, 1).unwrap().telemetry;
+        assert_eq!(
+            (tf.gmem_pass_count, tf.sysmem_pass_count, tf.gmem_fused_pass_count),
+            (1, 0, 1)
+        );
+    }
+
+    #[test]
     fn phase3_layer4_and_layer5_msaa4x_resolve_vp16_present_edr() {
         use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
 
