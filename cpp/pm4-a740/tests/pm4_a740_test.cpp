@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -9117,6 +9118,120 @@ void test_packed16_pixel_formats() {
         }
     }
 }
+
+// Clear colours for RGB9E5_FLOAT and SNORM16 attachments (Mesa tu_clear_blit.cc):
+// - GMEM BLIT_EVENT_CLEAR packs float3_to_rgb9e5 and r16g16b16a16_snorm
+//   (pack_blit_event_clear_value).
+// - SYSMEM 1x A2D clear of RGB9E5 runs as R32_UINT with the packed word (e5b9g9r9_as_u32 in
+//   clear_sysmem_attachment), and SNORM16 R2D_FLOAT32 clear values are snorm-quantized
+//   (tu_quantize_float32_for_snorm).
+void test_rgb9e5_and_snorm16_clear_packing() {
+    auto run_clear = [](uint16_t fmt, uint32_t bpp, uint32_t mode, const float clear[4]) {
+        const uint64_t as_gen = 0x800u + fmt;
+        const uint32_t stride = 64u * bpp;
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_TEXTURE_2D, NM_ADRENO740_VA_START + 0x100000ULL,
+                     static_cast<uint64_t>(stride) * 64ULL, as_gen, fmt, 64, 64, stride, NM_LAYOUT_LINEAR),
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = 64;
+        rp.render_height = 64;
+        rp.render_mode = mode;
+        rp.color_count = 1;
+        rp.sample_count = 1;
+        rp.colors[0].va = ress[0].gpu_addr.va;
+        rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+        rp.colors[0].width = 64;
+        rp.colors[0].height = 64;
+        rp.colors[0].stride_bytes = stride;
+        rp.colors[0].pixel_format = fmt;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        for (int k = 0; k < 4; ++k) rp.colors[0].clear_value[k] = std::bit_cast<uint32_t>(clear[k]);
+        std::vector<uint8_t> pl(sizeof(rp));
+        std::memcpy(pl.data(), &rp, sizeof(rp));
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1;
+        bp.resource_count = 1;
+        bp.payload_bytes = sizeof(rp);
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1;
+        ep.inline_args[0] = 1;
+        auto bytes = build_batch(as_gen, {bp, ep}, ress, {}, {}, pl);
+        nm::pm4::SegmentedBatch batch{};
+        assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, nm::pm4::IbLimits{}, batch) ==
+               NM_EMIT_OK);
+        return batch.words;
+    };
+    auto reg = [](const std::vector<uint32_t> &words, uint32_t r) {
+        uint32_t v = 0u;
+        assert(last_reg_value(words, r, &v));
+        return v;
+    };
+
+    // RGB9E5: (1, 0.5, 0.25) -> mantissas 256/128/64, shared exponent 16.
+    const float rgb9e5_clear[4] = {1.0f, 0.5f, 0.25f, 1.0f};
+    {
+        const auto w = run_clear(NM_FMT_RGB9E5_FLOAT, 4u, NM_RENDER_MODE_GMEM, rgb9e5_clear);
+        assert(reg(w, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0) == 0x81010100u);
+    }
+    {
+        // Out of range / NaN: red clamps to MAX_RGB9E5 (mantissa 511, exponent 31), NaN -> 0.
+        const float big[4] = {70000.0f, 1.0f, std::numeric_limits<float>::quiet_NaN(), 1.0f};
+        const auto w = run_clear(NM_FMT_RGB9E5_FLOAT, 4u, NM_RENDER_MODE_GMEM, big);
+        assert(reg(w, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0) == 0xF80001FFu);
+    }
+    {
+        const auto w = run_clear(NM_FMT_RGB9E5_FLOAT, 4u, NM_RENDER_MODE_SYSMEM, rgb9e5_clear);
+        const auto rb_blt = A6XX_RB_A2D_BLT_CNTL(
+            .rotate = ROTATE_0, .solid_color = true, .color_format = FMT6_32_UINT,
+            .mask = 0xFu, .ifmt = R2D_INT32, .raster_mode = TYPE_TILED);
+        const auto gras_blt = GRAS_A2D_BLT_CNTL(
+            A7XX, .rotate = ROTATE_0, .solid_color = true, .color_format = FMT6_32_UINT,
+            .mask = 0xFu, .ifmt = R2D_INT32, .raster_mode = TYPE_TILED);
+        const auto sp_out = SP_A2D_OUTPUT_INFO(
+            A7XX, .half_precision = false, .ifmt_type = OUTPUT_IFMT_2D_UINT,
+            .color_format = FMT6_32_UINT, .mask = 0xFu);
+        const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+            .color_format = FMT6_32_UINT, .tile_mode = TILE6_LINEAR, .color_swap = WZYX,
+            .flags = false, .srgb = false);
+        assert(reg(w, rb_blt.reg) == static_cast<uint32_t>(rb_blt.value));
+        assert(reg(w, gras_blt.reg) == static_cast<uint32_t>(gras_blt.value));
+        assert(reg(w, sp_out.reg) == static_cast<uint32_t>(sp_out.value));
+        assert(reg(w, dst_info.reg) == static_cast<uint32_t>(dst_info.value));
+        assert(reg(w, REG_A6XX_RB_A2D_CLEAR_COLOR_DW0) == 0x81010100u);
+        // The render target itself stays FMT6_9_9_9_E5_FLOAT.
+        const uint32_t mrt = reg(w, RB_MRT_BUF_INFO(A7XX, 0, .dword = 0u).reg);
+        assert(((mrt & A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT__MASK) >> A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT__SHIFT) ==
+               FMT6_9_9_9_E5_FLOAT);
+    }
+
+    // SNORM16 with (-0.5, 0.25, 1.5, 1.0): -16384, 8192, 32767, 32767.
+    const float snorm_clear[4] = {-0.5f, 0.25f, 1.5f, 1.0f};
+    {
+        auto w = run_clear(NM_FMT_R16_SNORM, 2u, NM_RENDER_MODE_GMEM, snorm_clear);
+        assert(reg(w, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0) == 0xC000u);
+        w = run_clear(NM_FMT_RG16_SNORM, 4u, NM_RENDER_MODE_GMEM, snorm_clear);
+        assert(reg(w, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0) == 0x2000C000u);
+        w = run_clear(NM_FMT_RGBA16_SNORM, 8u, NM_RENDER_MODE_GMEM, snorm_clear);
+        assert(reg(w, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0) == 0x2000C000u);
+        assert(reg(w, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0 + 1u) == 0x7FFF7FFFu);
+    }
+    {
+        const auto w = run_clear(NM_FMT_RGBA16_SNORM, 8u, NM_RENDER_MODE_SYSMEM, snorm_clear);
+        assert(reg(w, REG_A6XX_RB_A2D_CLEAR_COLOR_DW0) == std::bit_cast<uint32_t>(-16384.0f / 32767.0f));
+        assert(reg(w, REG_A6XX_RB_A2D_CLEAR_COLOR_DW0 + 1u) == std::bit_cast<uint32_t>(8192.0f / 32767.0f));
+        assert(reg(w, REG_A6XX_RB_A2D_CLEAR_COLOR_DW0 + 2u) == std::bit_cast<uint32_t>(1.0f));
+        assert(reg(w, REG_A6XX_RB_A2D_CLEAR_COLOR_DW0 + 3u) == std::bit_cast<uint32_t>(1.0f));
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -9163,6 +9278,7 @@ int main(int argc, char **argv) {
     const char *rd_sds = (argc >= 12) ? argv[11] : nullptr;
     test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(rd_sds);
     test_packed16_pixel_formats();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/Packed16Formats/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
+    test_rgb9e5_and_snorm16_clear_packing();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/Packed16Formats/Rgb9e5Snorm16Clear/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }
