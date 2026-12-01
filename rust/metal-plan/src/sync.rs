@@ -58,7 +58,20 @@ impl CacheOwnershipTracker {
             != 0
             || desc.visibility.coherency_mode == CoherencyMode::HostImportExplicitMaint as u32;
 
-        let action = if owner == CacheOwner::CpuDirty && needs_clean {
+        // Non-IOSurface host-imported buffers (`newBufferWithBytesNoCopy:` & buffer-backed
+        // textures) are CPU write-back cached and GPU non-cacheable on Adreno 750, and Metal
+        // `StorageModeShared` callers (WebKit/CoreGraphics/CoreAnimation) can write directly to
+        // their host pointer across submits without calling `didModifyRange:`. Always clean CPU
+        // dcache (`dc cvac`) before GPU read/exec unless the GPU is the latest dirty owner
+        // (`GpuDirty`). External IOSurfaces already use kernel `IOSurfaceGetSeed` tracking.
+        let is_non_iosurface_host_import = needs_clean
+            && desc.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16;
+        let action = if needs_clean
+            && (owner == CacheOwner::CpuDirty
+                || (is_non_iosurface_host_import
+                    && owner != CacheOwner::GpuDirty
+                    && (gpu_access & (ACCESS_READ | ACCESS_EXEC)) != 0))
+        {
             CacheAction::MakeGpuVisible(desc.token)
         } else {
             CacheAction::None

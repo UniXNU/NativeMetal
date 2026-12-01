@@ -58,6 +58,7 @@ constexpr uint32_t NM_CS_REFLECT_BINDLESS_UBO   = 1u << 4;
 constexpr uint32_t NM_CS_REFLECT_WG_Z_FIRST     = 1u << 5;
 constexpr uint32_t NM_CS_REFLECT_WI_TILED       = 1u << 6;
 constexpr uint32_t NM_CS_REFLECT_PVT_PER_WAVE   = 1u << 7;
+constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
 
 struct PersistentComputeState {
     bool valid = false;
@@ -70,6 +71,7 @@ struct PersistentComputeState {
     uint32_t shared_size_blocks = 1; // 5-bit encoded SP_CS_CNTL_1.SHARED_SIZE: (N+1)*1 KiB (1 = 2 KiB, 31 = 32 KiB)
     bool thread128 = true;
     bool early_preamble = false;
+    bool round_robin_mode = false;
     bool bindless_tex = false;
     bool bindless_samp = false;
     bool bindless_uav = true;
@@ -200,7 +202,10 @@ public:
     NmEmitStatus finish(SegmentedBatch &out);
 
 private:
-    static constexpr uint32_t kPostBarrierReserveDwords = 6;
+    static constexpr uint32_t kPostBarrierReserveDwords = 24;
+    uint32_t post_barrier_reserve_dwords() const {
+        return limits_.emit_ib1_preamble ? kPostBarrierReserveDwords : 0u;
+    }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
     static constexpr uint32_t kIb1PreambleDwordsA750 = 386;

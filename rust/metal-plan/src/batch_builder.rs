@@ -342,6 +342,10 @@ enum PlannedOp {
     PresentDrawable {
         target: NmResourceToken,
     },
+    UseResource {
+        token: NmResourceToken,
+        access_mask: u32,
+    },
 }
 
 /// Per-command-buffer arena plan built on the encoding thread with ZERO per-draw FFI (Contract 4).
@@ -432,6 +436,8 @@ impl CommandPlan {
                 .entry(self.active_pass_id)
                 .or_default()
                 .push((token, access_mask));
+        } else {
+            self.ops.push(PlannedOp::UseResource { token, access_mask });
         }
     }
 
@@ -1904,6 +1910,19 @@ impl CommandPlan {
                         let samples = rp.sample_count.max(1);
                         if !matches!(samples, 1 | 2 | 4) {
                             return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                        }
+                        if let Some(used) = self.pass_use_resources.get(&pass_id) {
+                            for &(utok, uacc) in used {
+                                emit_barrier_if_needed(
+                                    &mut hazards,
+                                    &mut commands,
+                                    0,
+                                    false,
+                                    utok,
+                                    stage_mask::VERTEX | stage_mask::FRAGMENT,
+                                    uacc,
+                                );
+                            }
                         }
                         for (i, att) in rp.color_attachments.iter().enumerate() {
                             if att.texture.id == 0 {
@@ -4004,9 +4023,14 @@ impl CommandPlan {
                     let src_desc = resources[src_idx as usize];
                     let dst_desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&dst_desc, 1)?;
-                    let bpp = crate::layout::bytes_per_pixel(dst_desc.pixel_format);
+                    let bw = crate::layout::block_width(dst_desc.pixel_format);
+                    let bh = crate::layout::block_height(dst_desc.pixel_format);
+                    let bpp = crate::layout::block_size_bytes(dst_desc.pixel_format);
                     if bpp == 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                    }
+                    if (bw > 1 && (origin_x % bw) != 0) || (bh > 1 && (origin_y % bh) != 0) {
+                        return Err(EmitStatus::InvalidArgument.into());
                     }
                     let eff_w = if dst_tex_width > 0 { dst_tex_width } else { dst_desc.width };
                     let eff_h = if dst_tex_height > 0 { dst_tex_height } else { dst_desc.height };
@@ -4016,8 +4040,10 @@ impl CommandPlan {
                     {
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
-                    let row_bytes = u64::from(copy_width).saturating_mul(u64::from(bpp));
-                    let buf_span = u64::from(copy_height.saturating_sub(1))
+                    let copy_bx = (copy_width + bw - 1) / bw;
+                    let copy_by = (copy_height + bh - 1) / bh;
+                    let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(src_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
                         .ok_or(EmitStatus::BoundsOverflow)?;
@@ -4135,9 +4161,14 @@ impl CommandPlan {
                     let src_desc = resources[src_idx as usize];
                     let dst_desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&src_desc, 1)?;
-                    let bpp = crate::layout::bytes_per_pixel(src_desc.pixel_format);
+                    let bw = crate::layout::block_width(src_desc.pixel_format);
+                    let bh = crate::layout::block_height(src_desc.pixel_format);
+                    let bpp = crate::layout::block_size_bytes(src_desc.pixel_format);
                     if bpp == 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                    }
+                    if (bw > 1 && (origin_x % bw) != 0) || (bh > 1 && (origin_y % bh) != 0) {
+                        return Err(EmitStatus::InvalidArgument.into());
                     }
                     let eff_w = if src_tex_width > 0 { src_tex_width } else { src_desc.width };
                     let eff_h = if src_tex_height > 0 { src_tex_height } else { src_desc.height };
@@ -4147,8 +4178,10 @@ impl CommandPlan {
                     {
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
-                    let row_bytes = u64::from(copy_width).saturating_mul(u64::from(bpp));
-                    let buf_span = u64::from(copy_height.saturating_sub(1))
+                    let copy_bx = (copy_width + bw - 1) / bw;
+                    let copy_by = (copy_height + bh - 1) / bh;
+                    let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(dst_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
                         .ok_or(EmitStatus::BoundsOverflow)?;
@@ -4619,6 +4652,17 @@ impl CommandPlan {
                         access_flags: ACCESS_READ,
                         reserved: 0,
                     });
+                }
+                PlannedOp::UseResource { token, access_mask } => {
+                    emit_barrier_if_needed(
+                        &mut hazards,
+                        &mut commands,
+                        cur_pass_id,
+                        cur_pass_unsplittable,
+                        token,
+                        stage_mask::COMPUTE | stage_mask::ALL_COMMANDS,
+                        access_mask,
+                    );
                 }
             }
         }
