@@ -426,6 +426,148 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
     printf("PASS: all 5 client-storage / tight-last-row linear texture geometries green\n");
 }
 
+// SkyLight and IconRendering build CoreImage filter kernels with
+// -newComputePipelineStateWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:. _MTLDevice's own
+// implementation links through its private library builder and hands the resulting Apple MTLFunction to
+// -newComputePipelineStateWithFunction:error:, which accepts only this driver's functions. The device must
+// link through its own -newLibraryWithImageFilterFunctionsSPI:... and build `ciKernelMain` from that library.
+// The library SPI is replaced here by one returning a library with a synthetic `ciKernelMain`, because the
+// host build has no AIR compiler and cannot load the CoreImage metallibs.
+static id gImageFilterStubLibrary = nil;
+static int gImageFilterStubCalls = 0;
+static NSArray *gImageFilterStubFunctions = nil;
+static const void *gImageFilterStubInfo = nullptr;
+static id image_filter_library_stub(id, SEL, NSArray *functions, const void *info, NSError **error)
+    __attribute__((ns_returns_retained));
+static id image_filter_library_stub(id, SEL, NSArray *functions, const void *info, NSError **error) {
+    gImageFilterStubCalls += 1;
+    gImageFilterStubFunctions = functions;
+    gImageFilterStubInfo = info;
+    if (error) *error = nil;
+    return gImageFilterStubLibrary;
+}
+
+static void test_imagefilter_compute_pipeline_links_through_driver_library(id<MTLDevice> dev) {
+    Class libCls = objc_getClass("NMV2Library");
+    assert(libCls != Nil);
+    id lib = [[libCls alloc] init];
+    Ivar devIv = class_getInstanceVariable(libCls, "_device");
+    Ivar fnsIv = class_getInstanceVariable(libCls, "_functions");
+    assert(devIv != nullptr && fnsIv != nullptr);
+    object_setIvar(lib, devIv, dev);
+    NSMutableDictionary *fns = [NSMutableDictionary dictionary];
+    fns[@"ciKernelMain"] = make_synthetic_ir3_function(dev, @"ciKernelMain", MTLFunctionTypeKernel);
+    object_setIvar(lib, fnsIv, fns);
+
+    SEL libSel = sel_registerName("newLibraryWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:");
+    SEL psoSel = sel_registerName("newComputePipelineStateWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:");
+    Method libMethod = class_getInstanceMethod(object_getClass(dev), libSel);
+    assert(libMethod != nullptr && [dev respondsToSelector:psoSel]);
+    IMP savedImp = method_setImplementation(libMethod, (IMP)image_filter_library_stub);
+
+    id<MTLFunction> input = make_synthetic_ir3_function(dev, @"filter_input", MTLFunctionTypeVisible);
+    NSArray *inputs = @[input];
+    const uint64_t info[3] = {0, 0, 0};
+    gImageFilterStubLibrary = lib;
+    gImageFilterStubCalls = 0;
+    NSError *err = nil;
+    id pso = CFBridgingRelease(((CFTypeRef (*)(id, SEL, NSArray *, const void *, NSError **))objc_msgSend)(
+        dev, psoSel, inputs, info, &err));
+    const int linkCalls = gImageFilterStubCalls;
+    const BOOL sameInputs = (gImageFilterStubFunctions == inputs) && (gImageFilterStubInfo == info);
+
+    // A linked library without ciKernelMain is an error, not some other function.
+    [fns removeAllObjects];
+    fns[@"not_the_kernel"] = make_synthetic_ir3_function(dev, @"not_the_kernel", MTLFunctionTypeKernel);
+    NSError *missingErr = nil;
+    id missingPso = CFBridgingRelease(((CFTypeRef (*)(id, SEL, NSArray *, const void *, NSError **))objc_msgSend)(
+        dev, psoSel, inputs, info, &missingErr));
+
+    method_setImplementation(libMethod, savedImp);
+    gImageFilterStubLibrary = nil;
+    gImageFilterStubFunctions = nil;
+
+    if (!pso) {
+        fprintf(stderr, "image filter pipeline: nil (library SPI calls=%d) err=%s\n", linkCalls,
+                err.localizedDescription.UTF8String ?: "-");
+    }
+    assert(linkCalls >= 1 && sameInputs);
+    assert(pso != nil && err == nil);
+    assert([pso conformsToProtocol:@protocol(MTLComputePipelineState)]);
+    assert(missingPso == nil && missingErr != nil);
+    printf("PASS: image-filter compute pipeline links through the driver's image-filter library\n");
+}
+
+// The image filter info array CoreImage passes (MTLImageFilterFunctionInfoSPI: early-out flag, argument count,
+// arguments of {type, operand, operand}).
+struct TestImageFilterArgument {
+    uint64_t type;
+    uint64_t operands[2];
+};
+struct TestImageFilterFunctionInfo {
+    bool earlyOut;
+    uint64_t argumentCount;
+    const TestImageFilterArgument *arguments;
+};
+
+// _MTLDevice's image-filter linking reads Apple _MTLFunction internals and raised NSInvalidArgumentException
+// (-[NMV2Function bitCodeOffset]) for this driver's functions, taking the client process down. Functions the
+// driver cannot link must come back as nil + NSError.
+static void test_imagefilter_library_spi_fails_cleanly(id<MTLDevice> dev) {
+    id<MTLFunction> a = make_synthetic_ir3_function(dev, @"filter_a", MTLFunctionTypeVisible);
+    id<MTLFunction> b = make_synthetic_ir3_function(dev, @"filter_b", MTLFunctionTypeVisible);
+    const TestImageFilterArgument argsA[] = {{3, {0, 0}}};
+    const TestImageFilterArgument argsB[] = {{5, {0, 0}}, {3, {1, 0}}};
+    const TestImageFilterFunctionInfo infos[2] = {{false, 1, argsA}, {false, 2, argsB}};
+    const char *const sels[] = {
+        "newLibraryWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:",
+        "newLibraryWithCIFilters:imageFilterFunctionInfo:error:",
+        "newComputePipelineStateWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:",
+    };
+    for (const char *selName : sels) {
+        NSError *err = nil;
+        id out = CFBridgingRelease(((CFTypeRef (*)(id, SEL, NSArray *, const void *, NSError **))objc_msgSend)(
+            dev, sel_registerName(selName), @[a, b], infos, &err));
+        if (out || !err) fprintf(stderr, "%s: out=%p err=%p\n", selName, (__bridge void *)out, (__bridge void *)err);
+        assert(out == nil && err != nil);
+    }
+    printf("PASS: image-filter linking of functions without AIR bitcode fails with an NSError\n");
+}
+
+#if !defined(NM_V2_NO_AIR_COMPILER)
+// Request 5 end to end (needs the air-to-nir build and the host's MTLCompiler service): two stitchable functions
+// compiled from source are linked into ciKernelMain, as CoreImage's legacy filter graphs are.
+static void test_imagefilter_request5_links_ci_kernel_main(id<MTLDevice> dev) {
+    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                    @"[[stitchable]] float4 nm_ci_invert(float4 c) { return float4(1.0f - c.rgb, c.a); }\n"
+                    @"[[stitchable]] float4 nm_ci_gain(float4 c, float g) { return float4(c.rgb * g, c.a); }\n";
+    NSError *err = nil;
+    id<MTLLibrary> srcLib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!srcLib) {
+        printf("SKIP: image-filter request 5 (no MSL compiler: %s)\n", err.localizedDescription.UTF8String ?: "-");
+        return;
+    }
+    id<MTLFunction> invert = [srcLib newFunctionWithName:@"nm_ci_invert"];
+    id<MTLFunction> gain = [srcLib newFunctionWithName:@"nm_ci_gain"];
+    assert(invert != nil && gain != nil);
+    // invert(constant 0) feeds gain(previous output, constant 1).
+    const TestImageFilterArgument argsInvert[] = {{3, {0, 0}}};
+    const TestImageFilterArgument argsGain[] = {{5, {0, 0}}, {3, {1, 0}}};
+    const TestImageFilterFunctionInfo infos[2] = {{false, 1, argsInvert}, {false, 2, argsGain}};
+    NSError *linkErr = nil;
+    id<MTLLibrary> linked = (id<MTLLibrary>)CFBridgingRelease(
+        ((CFTypeRef (*)(id, SEL, NSArray *, const void *, NSError **))objc_msgSend)(
+            dev, sel_registerName("newLibraryWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:"),
+            @[invert, gain], infos, &linkErr));
+    if (!linked) fprintf(stderr, "request 5 link: %s\n", linkErr.localizedDescription.UTF8String ?: "-");
+    assert(linked != nil && linkErr == nil);
+    assert([(id)linked isKindOfClass:objc_getClass("NMV2Library")]);
+    id<MTLFunction> kernel = [linked newFunctionWithName:@"ciKernelMain"];
+    assert(kernel != nil && kernel.functionType == MTLFunctionTypeKernel);
+    printf("PASS: image-filter request 5 links ciKernelMain from this driver's functions\n");
+}
+#endif
+
 
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
@@ -442,6 +584,11 @@ int main() {
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
+        NMV2_RUN_TEST(test_imagefilter_compute_pipeline_links_through_driver_library, dev);
+        NMV2_RUN_TEST(test_imagefilter_library_spi_fails_cleanly, dev);
+#if !defined(NM_V2_NO_AIR_COMPILER)
+        NMV2_RUN_TEST(test_imagefilter_request5_links_ci_kernel_main, dev);
+#endif
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;
