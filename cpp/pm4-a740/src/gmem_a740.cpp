@@ -694,8 +694,10 @@ NmEmitStatus emit_resolve_clear(nm::pm4::IbWriter &writer,
                                 uint32_t buffer_id,
                                 ResolveClearAspect aspect,
                                 const uint32_t clear_vals[4],
-                                uint32_t render_w,
-                                uint32_t render_h) {
+                                uint32_t x0,
+                                uint32_t y0,
+                                uint32_t x2,
+                                uint32_t y2) {
     bool msaa_disable = true;
     const auto hw_samples = map_gmem_samples(sample_count ? sample_count : 1u, msaa_disable);
 
@@ -719,9 +721,9 @@ NmEmitStatus emit_resolve_clear(nm::pm4::IbWriter &writer,
         if (hw_fmt == FMT6_NONE) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
 
-    // 1. Exact render-area scissor (unaligned for GMEM clear).
-    const auto rc1 = A6XX_RB_RESOLVE_CNTL_1(.x = 0, .y = 0);
-    const auto rc2 = A6XX_RB_RESOLVE_CNTL_2(.x = render_w - 1u, .y = render_h - 1u);
+    // 1. Exact render-area scissor (unaligned for GMEM clear), inclusive [x0, x2] x [y0, y2].
+    const auto rc1 = A6XX_RB_RESOLVE_CNTL_1(.x = x0, .y = y0);
+    const auto rc2 = A6XX_RB_RESOLVE_CNTL_2(.x = x2, .y = y2);
     const uint32_t rc12[2] = {static_cast<uint32_t>(rc1.value), static_cast<uint32_t>(rc2.value)};
     NmEmitStatus st = writer.emit_pkt4(rc1.reg, rc12, 2);
     if (st != NM_EMIT_OK) return st;
@@ -763,6 +765,8 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
                                    uint32_t buffer_id,
                                    ResolveClearAspect aspect,
                                    enum a6xx_blit_event_type op_type,
+                                   uint32_t scissor_x0,
+                                   uint32_t scissor_y0,
                                    uint32_t scissor_x2,
                                    uint32_t scissor_y2) {
     bool gmem_msaa_disable = true;
@@ -867,8 +871,8 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
     // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
     const enum a3xx_color_swap eff_sw = (tile_mode != TILE6_LINEAR) ? WZYX : sw;
 
-    // 1. 16x4-aligned resolve scissor.
-    const auto rc1 = A6XX_RB_RESOLVE_CNTL_1(.x = 0, .y = 0);
+    // 1. 16x4-aligned resolve scissor, inclusive [x0, x2] x [y0, y2].
+    const auto rc1 = A6XX_RB_RESOLVE_CNTL_1(.x = scissor_x0, .y = scissor_y0);
     const auto rc2 = A6XX_RB_RESOLVE_CNTL_2(.x = scissor_x2, .y = scissor_y2);
     const uint32_t rc12[2] = {static_cast<uint32_t>(rc1.value), static_cast<uint32_t>(rc2.value)};
     NmEmitStatus st = writer.emit_pkt4(rc1.reg, rc12, 2);
@@ -1864,6 +1868,44 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     }
 }
 
+// Inclusive per-tile resolve rectangles: `mem` for BLIT_EVENT_LOAD / STORE (16x4-aligned grid) and
+// `clr` for BLIT_EVENT_CLEAR (exact render area). Without a clip they cover the whole pass; with one
+// (NmA740GmemClipRect, see ib_writer.hpp) they cover only the clipped part of the render area.
+struct GmemResolveRects {
+    struct Rect {
+        uint32_t x0, y0, x2, y2;
+    };
+    Rect mem;
+    Rect clr;
+};
+
+static bool gmem_resolve_rects(const NmRenderPassBeginPayload &rp,
+                               const NmA740GmemTilePlan &plan,
+                               const NmA740GmemClipRect *clip,
+                               GmemResolveRects &out) {
+    if (rp.render_width == 0u || rp.render_height == 0u ||
+        plan.resolve_w_aligned == 0u || plan.resolve_h_aligned == 0u) {
+        return false;
+    }
+    if (clip == nullptr) {
+        out.mem = {0u, 0u, plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u};
+        out.clr = {0u, 0u, rp.render_width - 1u, rp.render_height - 1u};
+        return true;
+    }
+    if (clip->x0 >= clip->x1 || clip->y0 >= clip->y1 ||
+        (clip->x0 % NM_A740_GMEM_ALIGN_W) != 0u || (clip->x1 % NM_A740_GMEM_ALIGN_W) != 0u ||
+        (clip->y0 % NM_A740_GMEM_ALIGN_H) != 0u || (clip->y1 % NM_A740_GMEM_ALIGN_H) != 0u ||
+        clip->x1 > plan.resolve_w_aligned || clip->y1 > plan.resolve_h_aligned ||
+        clip->x0 >= rp.render_width || clip->y0 >= rp.render_height) {
+        return false;
+    }
+    out.mem = {clip->x0, clip->y0, clip->x1 - 1u, clip->y1 - 1u};
+    out.clr = {clip->x0, clip->y0,
+               std::min(clip->x1, rp.render_width) - 1u,
+               std::min(clip->y1, rp.render_height) - 1u};
+    return true;
+}
+
 NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   const NmRenderPassBeginPayload &rp,
                                   const NmA740GmemTilePlan &plan,
@@ -1872,7 +1914,13 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   uint32_t dynamic_reset_mask,
                                   uint32_t fb_fetch_desc_off,
                                   uint32_t fb_fetch_tex_count,
-                                  bool emit_fb_fetch_load) {
+                                  bool emit_fb_fetch_load,
+                                  const NmA740GmemClipRect *clip) {
+    GmemResolveRects rects{};
+    if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    const auto &mem = rects.mem;
+    const auto &clr = rects.clr;
+
     // 1. RM6_BIN_RENDER_START | USES_GMEM (tu6_emit_tile_select:1601).
     const uint32_t m_start = pack_marker(RM6_BIN_RENDER_START, true);
     NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_start, 1);
@@ -2024,7 +2072,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         if (ci.load_action == NM_LOAD_ACTION_LOAD || color_preload[i]) {
             st = emit_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
                                        rp.sample_count, i /* color buffer_id 0..7 */, ResolveClearAspect::Color, BLIT_EVENT_LOAD,
-                                       plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+                                       mem.x0, mem.y0, mem.x2, mem.y2);
             if (st != NM_EMIT_OK) return st;
             emitted_load_group = true;
         }
@@ -2035,7 +2083,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         if (!is_s8_only && (ds.load_action == NM_LOAD_ACTION_LOAD || depth_preload)) {
             st = emit_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
                                        rp.sample_count, 0x8u /* depth buffer_id 0x8 */, ResolveClearAspect::Depth, BLIT_EVENT_LOAD,
-                                       plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+                                       mem.x0, mem.y0, mem.x2, mem.y2);
             if (st != NM_EMIT_OK) return st;
             emitted_load_group = true;
         }
@@ -2046,7 +2094,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
             if (s_load == NM_LOAD_ACTION_LOAD || stencil_preload) {
                 st = emit_resolve_mem_blit(writer, ds, plan.stencil_gmem_offset, rp.sample_count,
                                            rp.sample_count, 0x9u /* stencil buffer_id 0x9 */, ResolveClearAspect::Stencil,
-                                           BLIT_EVENT_LOAD, plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+                                           BLIT_EVENT_LOAD, mem.x0, mem.y0, mem.x2, mem.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_load_group = true;
             }
@@ -2058,7 +2106,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         if (st != NM_EMIT_OK) return st;
     }
 
-    // 4b. Emit all BLIT_EVENT_CLEAR operations on the exact unaligned render area.
+    // 4b. Emit all BLIT_EVENT_CLEAR operations on the exact unaligned render area (or its clipped part).
     bool emitted_clear_group = false;
     for (uint32_t i = 0; i < rp.color_count; ++i) {
         const auto &ci = rp.colors[i];
@@ -2068,7 +2116,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
             pack_resolve_clear_color(ci.pixel_format, ci.clear_value, cvals);
             st = emit_resolve_clear(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
                                     i /* color buffer_id 0..7 */, ResolveClearAspect::Color, cvals,
-                                    rp.render_width, rp.render_height);
+                                    clr.x0, clr.y0, clr.x2, clr.y2);
             if (st != NM_EMIT_OK) return st;
             emitted_clear_group = true;
         }
@@ -2081,7 +2129,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
             pack_resolve_clear_color(ds.pixel_format, ds.clear_value, dvals);
             st = emit_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
                                     0x8u /* depth buffer_id 0x8 */, ResolveClearAspect::Depth, dvals,
-                                    rp.render_width, rp.render_height);
+                                    clr.x0, clr.y0, clr.x2, clr.y2);
             if (st != NM_EMIT_OK) return st;
             emitted_clear_group = true;
         }
@@ -2093,7 +2141,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                 const uint32_t svals[4] = {rp.stencil_clear_value & 0xFFu, 0u, 0u, 0u};
                 st = emit_resolve_clear(writer, ds, plan.stencil_gmem_offset, rp.sample_count,
                                         0x9u /* stencil buffer_id 0x9 */, ResolveClearAspect::Stencil,
-                                        svals, rp.render_width, rp.render_height);
+                                        svals, clr.x0, clr.y0, clr.x2, clr.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_clear_group = true;
             }
@@ -2144,7 +2192,15 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     const NmRenderPassBeginPayload &rp,
                                     const NmA740GmemTilePlan &plan,
                                     const NmRenderPassAttachmentDesc *resolve_colors,
-                                    uint32_t resolve_mask) {
+                                    uint32_t resolve_mask,
+                                    const NmA740GmemClipRect *clip) {
+    // MSAA resolves (BLIT_EVENT_STORE or store_cp_blit) write the whole render area of every tile;
+    // a clipped pass loaded only the clip, so it cannot resolve.
+    if (clip != nullptr && resolve_mask != 0u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    GmemResolveRects rects{};
+    if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    const auto &mem = rects.mem;
+
     // 1. Disable draw-state groups (fd6_gmem.cc:1964) + RM6_BIN_RESOLVE | USES_GMEM (tu6_emit_tile_store_cs:2136).
     const uint32_t dis_ds[3] = {
         static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
@@ -2181,7 +2237,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
         if (do_store) {
             st = emit_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
                                        rp.sample_count, i, ResolveClearAspect::Color, BLIT_EVENT_STORE,
-                                       plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+                                       mem.x0, mem.y0, mem.x2, mem.y2);
             if (st != NM_EMIT_OK) return st;
             emitted_group1 = true;
         }
@@ -2208,7 +2264,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                 st = emit_resolve_mem_blit(writer, resolve_colors[i], plan.color_gmem_offset[i],
                                            rp.sample_count, 1u /* resolve to MSAA_ONE */,
                                            i, ResolveClearAspect::Color, BLIT_EVENT_STORE,
-                                           plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+                                           mem.x0, mem.y0, mem.x2, mem.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_group1 = true;
             } else if (rp.color_count == 1u) {
@@ -2216,7 +2272,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                 st = emit_resolve_mem_blit(writer, resolve_colors[0], plan.color_gmem_offset[0],
                                            rp.sample_count, 1u /* resolve to MSAA_ONE */,
                                            1u, ResolveClearAspect::Color, BLIT_EVENT_STORE,
-                                           plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+                                           mem.x0, mem.y0, mem.x2, mem.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_group1 = true;
             } else {
@@ -2230,7 +2286,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
         if (!is_s8_only && ds.store_action == NM_STORE_ACTION_STORE) {
             st = emit_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
                                        rp.sample_count, 0x8u, ResolveClearAspect::Depth, BLIT_EVENT_STORE,
-                                       plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+                                       mem.x0, mem.y0, mem.x2, mem.y2);
             if (st != NM_EMIT_OK) return st;
             emitted_group1 = true;
         }
@@ -2241,7 +2297,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
             if (s_store == NM_STORE_ACTION_STORE) {
                 st = emit_resolve_mem_blit(writer, ds, plan.stencil_gmem_offset, rp.sample_count,
                                            rp.sample_count, 0x9u, ResolveClearAspect::Stencil, BLIT_EVENT_STORE,
-                                           plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+                                           mem.x0, mem.y0, mem.x2, mem.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_group1 = true;
             }
@@ -2260,7 +2316,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                 st = emit_resolve_mem_blit(writer, resolve_colors[i], plan.color_gmem_offset[i],
                                            rp.sample_count, 1u /* resolve to MSAA_ONE */,
                                            i, ResolveClearAspect::Color, BLIT_EVENT_STORE,
-                                           plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u);
+                                           mem.x0, mem.y0, mem.x2, mem.y2);
                 if (st != NM_EMIT_OK) return st;
             }
         }
@@ -2290,14 +2346,15 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
 NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
                                 const NmRenderPassBeginPayload &rp,
                                 const NmA740GmemTilePlan &plan,
-                                const NmRenderPassAttachmentDesc *resolve_color0) {
+                                const NmRenderPassAttachmentDesc *resolve_color0,
+                                const NmA740GmemClipRect *clip) {
     NmRenderPassAttachmentDesc resolves[8]{};
     uint32_t mask = 0u;
     if (resolve_color0) {
         resolves[0] = *resolve_color0;
         mask = 1u;
     }
-    return emit_gmem_tile_end_mrt(writer, rp, plan, mask ? resolves : nullptr, mask);
+    return emit_gmem_tile_end_mrt(writer, rp, plan, mask ? resolves : nullptr, mask, clip);
 }
 
 NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {

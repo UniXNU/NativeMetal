@@ -9268,6 +9268,481 @@ void test_fb_fetch_fs_tex_load_follows_sp_update_cntl() {
     run_fused(/*p1_sds=*/true, /*p2_fb_fetch=*/true);
     run_fused(/*p1_sds=*/false, /*p2_fb_fetch=*/true);
 }
+// Scissor-union GMEM render-area clip: Load+Store passes whose draws all follow a single viewport-0
+// scissor load/store only the outward-aligned union of those scissors (transient clears too) and
+// skip tiles outside it; anything that could change pixels outside the union keeps the full pass.
+void test_gmem_scissor_union_clip_and_tile_culling() {
+    const uint64_t as_gen = 152;
+
+    struct Op {
+        uint32_t type;
+        uint32_t buffer_id;
+        uint32_t x0, y0, x2, y2;
+    };
+    struct Scan {
+        uint32_t tiles = 0u;
+        std::vector<std::pair<uint32_t, uint32_t>> tile_origins;
+        std::vector<Op> ops;
+    };
+    const uint32_t win_tl_reg = static_cast<uint32_t>(GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = 0, .y = 0).reg);
+    auto scan = [&](const nm::pm4::SegmentedBatch &b) {
+        Scan s{};
+        uint32_t c1 = 0u, c2 = 0u;
+        for (size_t i = 0; i < b.words.size();) {
+            const uint32_t h = b.words[i];
+            const uint32_t type = h >> 28u;
+            if (type == 4u) {
+                const uint32_t reg = (h >> 8u) & 0x3FFFFu;
+                const uint32_t cnt = h & 0x7Fu;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const uint32_t v = b.words[i + 1u + k];
+                    if (reg + k == win_tl_reg) s.tile_origins.push_back({v & 0x3FFFu, (v >> 16u) & 0x3FFFu});
+                    if (reg + k == REG_A6XX_RB_RESOLVE_CNTL_1) c1 = v;
+                    if (reg + k == REG_A6XX_RB_RESOLVE_CNTL_2) c2 = v;
+                    if (reg + k == REG_A6XX_RB_RESOLVE_OPERATION) {
+                        s.ops.push_back(Op{
+                            (v & A6XX_RB_RESOLVE_OPERATION_TYPE__MASK) >> A6XX_RB_RESOLVE_OPERATION_TYPE__SHIFT,
+                            (v & A6XX_RB_RESOLVE_OPERATION_BUFFER_ID__MASK) >> A6XX_RB_RESOLVE_OPERATION_BUFFER_ID__SHIFT,
+                            c1 & 0x3FFFu, (c1 >> 16u) & 0x3FFFu, c2 & 0x3FFFu, (c2 >> 16u) & 0x3FFFu});
+                    }
+                }
+                i += 1u + cnt;
+            } else {
+                assert(type == 7u);
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                const uint32_t cnt = h & 0x7FFFu;
+                if (op == CP_SET_MARKER && cnt == 1u &&
+                    (b.words[i + 1u] & A6XX_CP_SET_MARKER_0_MODE__MASK) == static_cast<uint32_t>(RM6_BIN_RENDER_START)) {
+                    s.tiles += 1u;
+                }
+                i += 1u + cnt;
+            }
+        }
+        return s;
+    };
+
+    enum class Step { Scissor, TwoViewports, Viewport1Scissor, Draw, UavBindless, VpIndexPipeline };
+    struct S {
+        Step step;
+        uint32_t x = 0u, y = 0u, w = 0u, h = 0u;
+    };
+    struct Cfg {
+        uint32_t w = 3048u, h = 2032u;
+        uint16_t fmt = NM_FMT_BGRA8_UNORM;
+        uint16_t layout = NM_LAYOUT_LINEAR;
+        uint32_t load = NM_LOAD_ACTION_LOAD;
+        uint32_t store = NM_STORE_ACTION_STORE;
+        bool transient_depth_clear = false;
+        std::vector<S> steps;
+        std::vector<S> p2_steps; // non-empty: a second, fusable Load+Store pass on the same target
+    };
+    auto pso_for = [](uint64_t vs, uint64_t fs, uint16_t fmt) {
+        NmRenderPipelinePayload pso{};
+        pso.vs_va = vs;
+        pso.fs_va = fs;
+        pso.vs_constlen_vec4s = 4u;
+        pso.fs_constlen_vec4s = 4u;
+        pso.vs_instrlen = 2u;
+        pso.fs_instrlen = 2u;
+        pso.vs_full_regs = 4u;
+        pso.fs_full_regs = 4u;
+        pso.vpc_stride = 4u;
+        pso.pos_loc = 0u;
+        pso.psize_loc = 255u;
+        pso.vs_out_count = 1u;
+        pso.ps_ij_persp_pixel_regid = 0xFCu;
+        pso.vfd_vertex_regid = 0xFCu;
+        pso.vfd_instance_regid = 0xFCu;
+        pso.sample_count = 1u;
+        pso.mrt0_format = fmt;
+        pso.color_write_mask = 0xFu;
+        return pso;
+    };
+
+    // Returns the batch plus the pass's render-pass payload (for tile planning in the checks).
+    auto build = [&](const Cfg &cfg, NmRenderPassBeginPayload &rp_out) {
+        uint32_t stride = ((cfg.w + 15u) & ~15u) * ((cfg.fmt == NM_FMT_RG8_UNORM) ? 2u : 4u);
+        uint64_t rt_sz = static_cast<uint64_t>(stride) * ((cfg.h + 3u) & ~3u);
+        if (cfg.layout == NM_LAYOUT_UBWC_4) {
+            NmA740Ubwc4Layout u{};
+            assert(nm_a740_compute_ubwc4_layout(cfg.w, cfg.h, cfg.fmt, 1u, 1u, 1u, &u) == NM_EMIT_OK);
+            stride = u.pixel_pitch;
+            rt_sz = u.total_bo_bytes;
+        }
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_SHADER_BINARY, 0x00000001C1000000ULL, 4096, as_gen),
+            make_res(2, NM_RES_SHADER_BINARY, 0x00000001C1010000ULL, 4096, as_gen),
+            make_res(3, NM_RES_TEXTURE_2D, 0x00000001D0000000ULL, rt_sz, as_gen, cfg.fmt, cfg.w, cfg.h, stride,
+                     cfg.layout),
+            make_res(4, NM_RES_DESCRIPTOR_POOL, 0x00000001C1100000ULL, 65536, as_gen),
+            make_res(5, NM_RES_BUFFER, 0x00000001C1200000ULL, 65536, as_gen),
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.render_width = cfg.w;
+        rp.render_height = cfg.h;
+        rp.colors[0].va = ress[2].gpu_addr.va;
+        rp.colors[0].size_bytes = rt_sz;
+        rp.colors[0].width = cfg.w;
+        rp.colors[0].height = cfg.h;
+        rp.colors[0].stride_bytes = stride;
+        rp.colors[0].pixel_format = cfg.fmt;
+        rp.colors[0].layout = cfg.layout;
+        rp.colors[0].load_action = cfg.load;
+        rp.colors[0].store_action = cfg.store;
+        if (cfg.transient_depth_clear) {
+            rp.has_depth_stencil = 1u;
+            rp.depth_stencil.width = cfg.w;
+            rp.depth_stencil.height = cfg.h;
+            rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+            rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+            rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+            rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        }
+        rp_out = rp;
+        const NmRenderPipelinePayload pso = pso_for(ress[0].gpu_addr.va, ress[1].gpu_addr.va, cfg.fmt);
+        struct PsoLink {
+            NmRenderPipelinePayload base;
+            NmRenderPipelineMrtExtPayload mrt;
+            NmRenderPipelineLinkageExtPayload link;
+        } pso_vp{};
+        pso_vp.base = pso;
+        pso_vp.mrt.mrt_count = 1u;
+        pso_vp.mrt.fs_depth_regid = 0xFCu;
+        pso_vp.mrt.fs_smask_regid = 0xFCu;
+        pso_vp.mrt.mrts[0].pixel_format = cfg.fmt;
+        pso_vp.mrt.mrts[0].color_write_mask = 0xFu;
+        pso_vp.link.layer_loc = 255u;
+        pso_vp.link.viewport_loc = 4u; // the vertex stage writes the viewport index
+        pso_vp.link.primid_loc = 255u;
+        pso_vp.link.viewid_loc = 255u;
+        pso_vp.link.fs_face_regid = 0xFCu;
+        pso_vp.link.fs_sample_id_regid = 0xFCu;
+        pso_vp.link.fs_sample_mask_in_regid = 0xFCu;
+        pso_vp.link.fs_coord_xy_regid = 0xFCu;
+        pso_vp.link.fs_coord_zw_regid = 0xFCu;
+        pso_vp.link.fs_stencilref_regid = 0xFCu;
+        for (auto &r : pso_vp.link.fs_ij_regid) r = 0xFCu;
+
+        std::vector<uint8_t> pl;
+        auto push_pod = [&](const auto &v) -> uint32_t {
+            while (pl.size() % 8u != 0u) pl.push_back(0u);
+            const uint32_t off = static_cast<uint32_t>(pl.size());
+            pl.resize(off + sizeof(v));
+            std::memcpy(pl.data() + off, &v, sizeof(v));
+            return off;
+        };
+        const uint32_t rp_off = push_pod(rp);
+        const uint32_t pso_off = push_pod(pso);
+        const uint32_t pso_vp_off = push_pod(pso_vp);
+
+        std::vector<NmCommandRecord> cmds;
+        std::vector<NmRelocEntry> rels;
+        auto emit_pass = [&](uint32_t pass_id, const std::vector<S> &steps) {
+            auto cmd = [&](uint16_t op) {
+                NmCommandRecord c{};
+                c.opcode = op;
+                c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                c.pass_id = pass_id;
+                return c;
+            };
+            NmCommandRecord bp = cmd(NM_CMD_BEGIN_PASS);
+            bp.resource_start = 2u;
+            bp.resource_count = 1u;
+            bp.payload_offset = rp_off;
+            bp.payload_bytes = sizeof(rp);
+            bp.inline_args[0] = pass_id;
+            bp.inline_args[1] = 1u;
+            cmds.push_back(bp);
+            NmCommandRecord bind = cmd(NM_CMD_BIND_RENDER_PIPELINE);
+            bind.resource_start = 0u;
+            bind.resource_count = 2u;
+            bind.payload_offset = pso_off;
+            bind.payload_bytes = sizeof(pso);
+            cmds.push_back(bind);
+            for (const auto &st : steps) {
+                if (st.step == Step::Scissor || st.step == Step::TwoViewports ||
+                    st.step == Step::Viewport1Scissor) {
+                    NmViewportScissorPayload vp[2]{};
+                    for (uint32_t k = 0; k < 2u; ++k) {
+                        vp[k].width = static_cast<float>(cfg.w);
+                        vp[k].height = static_cast<float>(cfg.h);
+                        vp[k].zfar = 1.0f;
+                        vp[k].scissor_x = st.x;
+                        vp[k].scissor_y = st.y;
+                        vp[k].scissor_w = st.w;
+                        vp[k].scissor_h = st.h;
+                        vp[k].viewport_index = k;
+                        vp[k].viewport_count = (st.step == Step::TwoViewports) ? 2u : 1u;
+                    }
+                    NmCommandRecord v = cmd(NM_CMD_SET_VIEWPORT_SCISSOR);
+                    if (st.step == Step::TwoViewports) {
+                        v.payload_offset = push_pod(vp);
+                        v.payload_bytes = sizeof(vp);
+                    } else if (st.step == Step::Viewport1Scissor) {
+                        vp[1].viewport_count = 1u;
+                        v.payload_offset = push_pod(vp[1]);
+                        v.payload_bytes = sizeof(vp[1]);
+                    } else {
+                        v.payload_offset = push_pod(vp[0]);
+                        v.payload_bytes = sizeof(vp[0]);
+                    }
+                    cmds.push_back(v);
+                } else if (st.step == Step::Draw) {
+                    NmCommandRecord d = cmd(NM_CMD_DRAW_PRIMITIVES);
+                    d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+                    d.inline_args[1] = 3ULL << 32u;
+                    d.inline_args[2] = 1ULL;
+                    cmds.push_back(d);
+                } else if (st.step == Step::UavBindless) {
+                    const uint32_t ci = static_cast<uint32_t>(cmds.size());
+                    NmCommandRecord bl = cmd(NM_CMD_SET_GRAPHICS_BINDLESS);
+                    bl.inline_args[0] = 1u;
+                    bl.inline_args[1] = ress[3].gpu_addr.va;
+                    bl.resource_start = 3u;
+                    bl.resource_count = 1u;
+                    cmds.push_back(bl);
+                    rels.push_back(NmRelocEntry{ci, 4u, 0, ress[4].gpu_addr.va, 2u /* GPU write */, 0});
+                } else {
+                    NmCommandRecord b = cmd(NM_CMD_BIND_RENDER_PIPELINE);
+                    b.resource_start = 0u;
+                    b.resource_count = 2u;
+                    b.payload_offset = pso_vp_off;
+                    b.payload_bytes = sizeof(pso_vp);
+                    cmds.push_back(b);
+                }
+            }
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = pass_id;
+            ep.inline_args[0] = pass_id;
+            cmds.push_back(ep);
+        };
+        emit_pass(1u, cfg.steps);
+        if (!cfg.p2_steps.empty()) emit_pass(2u, cfg.p2_steps);
+        return build_batch(as_gen, cmds, ress, rels, {}, pl);
+    };
+
+    nm::pm4::IbLimits desk{};
+    desk.max_dwords_per_ib = 262144u;
+    desk.max_bo_refs_per_ib = 4096u;
+    desk.max_relocs_per_ib = 32768u;
+    desk.enable_gmem_ib2 = true;
+
+    auto run = [&](const Cfg &cfg, const nm::pm4::IbLimits &lim, NmA740GmemTilePlan &plan) {
+        NmRenderPassBeginPayload rp{};
+        const auto bytes = build(cfg, rp);
+        assert(nm_a740_plan_gmem_tiles_mrt(&rp, nullptr, 0u, &plan) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch b;
+        assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, b) == NM_EMIT_OK);
+        return scan(b);
+    };
+    // Every LOAD/STORE covers [x0, x1) x [y0, y1), every CLEAR the same rect cut at the render size,
+    // and exactly the tiles overlapping it are replayed.
+    auto expect_clip = [&](const Scan &s, const NmA740GmemTilePlan &plan, const Cfg &cfg,
+                           uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        uint32_t want_tiles = 0u;
+        for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
+            for (uint32_t tx = 0; tx < plan.tile_count_x; ++tx) {
+                const uint32_t bx = tx * plan.bin_w, by = ty * plan.bin_h;
+                if (bx < x1 && bx + plan.bin_w > x0 && by < y1 && by + plan.bin_h > y0) want_tiles += 1u;
+            }
+        }
+        assert(want_tiles > 0u && s.tiles == want_tiles);
+        assert(s.tile_origins.size() >= s.tiles);
+        for (const auto &[ox, oy] : s.tile_origins) {
+            assert(ox < x1 && ox + plan.bin_w > x0 && oy < y1 && oy + plan.bin_h > y0);
+        }
+        assert(!s.ops.empty());
+        for (const auto &op : s.ops) {
+            assert(op.x0 == x0 && op.y0 == y0);
+            if (op.type == BLIT_EVENT_CLEAR) {
+                assert(op.x2 == std::min(x1, cfg.w) - 1u && op.y2 == std::min(y1, cfg.h) - 1u);
+            } else {
+                assert(op.x2 == x1 - 1u && op.y2 == y1 - 1u);
+            }
+        }
+    };
+    auto expect_full = [&](const Scan &s, const NmA740GmemTilePlan &plan) {
+        assert(s.tiles == plan.total_tiles);
+        assert(!s.ops.empty());
+        for (const auto &op : s.ops) {
+            assert(op.x0 == 0u && op.y0 == 0u);
+            if (op.type != BLIT_EVENT_CLEAR) {
+                assert(op.x2 == plan.resolve_w_aligned - 1u && op.y2 == plan.resolve_h_aligned - 1u);
+            }
+        }
+    };
+
+    const S dirty{Step::Scissor, 1000u, 700u, 400u, 300u};
+    const S draw{Step::Draw};
+
+    // 1. 3048x2032 dirty rect (1000,700)+(400x300): load/store [992,1408) x [700,1000), 4 of 9 tiles.
+    {
+        Cfg cfg{};
+        cfg.steps = {dirty, draw};
+        for (const bool ib2 : {true, false}) {
+            nm::pm4::IbLimits lim = desk;
+            lim.enable_gmem_ib2 = ib2;
+            NmA740GmemTilePlan plan{};
+            const Scan s = run(cfg, lim, plan);
+            assert(plan.total_tiles > 4u);
+            expect_clip(s, plan, cfg, 992u, 700u, 1408u, 1000u);
+            assert(s.tiles == 4u && s.ops.size() == 8u);
+        }
+    }
+    // 2. Union of two scissors: [16,2304) x [16,1700).
+    {
+        Cfg cfg{};
+        cfg.steps = {{Step::Scissor, 16u, 16u, 100u, 50u}, draw, {Step::Scissor, 2000u, 1500u, 300u, 200u}, draw};
+        NmA740GmemTilePlan plan{};
+        const Scan s = run(cfg, desk, plan);
+        expect_clip(s, plan, cfg, 16u, 16u, 2304u, 1700u);
+    }
+    // 3. Transient depth (Clear + DontCare) is cleared over the clip only; scissor at the right edge
+    //    clips the clear at the render width (3048) while load/store keep the 16-aligned 3056.
+    {
+        Cfg cfg{};
+        cfg.transient_depth_clear = true;
+        cfg.steps = {{Step::Scissor, 3000u, 2000u, 48u, 32u}, draw};
+        NmA740GmemTilePlan plan{};
+        const Scan s = run(cfg, desk, plan);
+        expect_clip(s, plan, cfg, 2992u, 2000u, 3056u, 2032u);
+        bool saw_depth_clear = false;
+        for (const auto &op : s.ops) {
+            if (op.type == BLIT_EVENT_CLEAR && op.buffer_id == 0x8u) saw_depth_clear = true;
+        }
+        assert(saw_depth_clear);
+    }
+    // 4. 1x RG8 UBWC_4 widens the alignment to its 16x8 compression block (y0 6 -> 0, not 4).
+    {
+        Cfg cfg{};
+        cfg.w = 256u;
+        cfg.h = 256u;
+        cfg.fmt = NM_FMT_RG8_UNORM;
+        cfg.layout = NM_LAYOUT_UBWC_4;
+        cfg.steps = {{Step::Scissor, 40u, 6u, 20u, 10u}, draw};
+        NmA740GmemTilePlan plan{};
+        const Scan s = run(cfg, desk, plan);
+        expect_clip(s, plan, cfg, 32u, 0u, 64u, 16u);
+        // Control: the same scissor on BGRA8 UBWC_4 (16x4 blocks) starts at y0 = 4.
+        cfg.fmt = NM_FMT_BGRA8_UNORM;
+        const Scan s2 = run(cfg, desk, plan);
+        expect_clip(s2, plan, cfg, 32u, 4u, 64u, 16u);
+    }
+    // 5. Two fused Load+Store passes: the union spans both; a P2 draw without its own scissor runs
+    //    with the seam's full-target default scissor, so nothing is clipped.
+    {
+        Cfg cfg{};
+        cfg.steps = {dirty, draw};
+        cfg.p2_steps = {{Step::Scissor, 100u, 100u, 50u, 50u}, draw};
+        NmA740GmemTilePlan plan{};
+        const Scan s = run(cfg, desk, plan);
+        expect_clip(s, plan, cfg, 96u, 100u, 1408u, 1000u);
+        cfg.p2_steps = {draw};
+        expect_full(run(cfg, desk, plan), plan);
+    }
+    // 6. With the default 16K-dword IB limit and an inline body, 128 dirty-rect draws over all 9 tiles
+    //    exceed the budget (SYSMEM fallback); the 4 clipped tiles fit, so the pass stays in GMEM.
+    {
+        Cfg cfg{};
+        cfg.steps = {dirty};
+        for (uint32_t d = 0; d < 128u; ++d) cfg.steps.push_back(draw);
+        NmA740GmemTilePlan plan{};
+        const Scan s = run(cfg, nm::pm4::IbLimits{}, plan);
+        expect_clip(s, plan, cfg, 992u, 700u, 1408u, 1000u);
+        Cfg full = cfg;
+        full.steps[0] = {Step::Scissor, 0u, 0u, 3048u, 2032u};
+        assert(run(full, nm::pm4::IbLimits{}, plan).tiles == 0u); // full-target scissor: SYSMEM
+    }
+    // 7. Controls that must keep the whole pass.
+    {
+        auto control = [&](Cfg cfg) {
+            NmA740GmemTilePlan plan{};
+            expect_full(run(cfg, desk, plan), plan);
+        };
+        Cfg c{};
+        c.steps = {dirty, draw};
+        Cfg clear_store = c;
+        clear_store.load = NM_LOAD_ACTION_CLEAR;
+        control(clear_store);
+        Cfg dontcare_store = c;
+        dontcare_store.load = NM_LOAD_ACTION_DONT_CARE;
+        dontcare_store.store = NM_STORE_ACTION_STORE;
+        {
+            // DontCare+Store has no LOAD op; check the store rect and tiles.
+            NmA740GmemTilePlan plan{};
+            const Scan s = run(dontcare_store, desk, plan);
+            expect_full(s, plan);
+        }
+        Cfg multi_vp = c;
+        multi_vp.steps = {{Step::TwoViewports, 1000u, 700u, 400u, 300u}, draw};
+        control(multi_vp);
+        multi_vp.steps = {{Step::Viewport1Scissor, 1000u, 700u, 400u, 300u}, draw};
+        control(multi_vp);
+        Cfg late_scissor = c;
+        late_scissor.steps = {draw, dirty, draw};
+        control(late_scissor);
+        Cfg vp_index = c;
+        vp_index.steps = {{Step::VpIndexPipeline}, dirty, draw};
+        control(vp_index);
+        // Storage writes: single-tile pass (multi-tile ones already fall back to SYSMEM).
+        Cfg uav = c;
+        uav.w = 256u;
+        uav.h = 256u;
+        uav.steps = {{Step::Scissor, 40u, 40u, 20u, 20u}, {Step::UavBindless}, draw};
+        control(uav);
+        Cfg uav_ok = uav;
+        uav_ok.steps = {{Step::Scissor, 40u, 40u, 20u, 20u}, draw};
+        NmA740GmemTilePlan plan{};
+        expect_clip(run(uav_ok, desk, plan), plan, uav_ok, 32u, 40u, 64u, 60u);
+    }
+    // 8. GMEM helpers validate the clip and refuse it with MSAA resolves.
+    {
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.render_width = 300u;
+        rp.render_height = 150u;
+        rp.colors[0].va = 0x00000001E0000000ULL;
+        rp.colors[0].size_bytes = 304u * 4u * 152u;
+        rp.colors[0].width = 300u;
+        rp.colors[0].height = 150u;
+        rp.colors[0].stride_bytes = 304u * 4u;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        NmA740GmemTilePlan plan{};
+        assert(nm_a740_plan_gmem_tiles_mrt(&rp, nullptr, 0u, &plan) == NM_EMIT_OK);
+        auto try_clip = [&](nm::pm4::NmA740GmemClipRect clip, uint32_t resolve_mask) {
+            nm::pm4::IbWriter w;
+            assert(w.ensure_budget(1024u, 0u, 0u, 0u) == NM_EMIT_OK);
+            NmRenderPassAttachmentDesc res[8]{};
+            const NmEmitStatus b = nm::pm4::emit_gmem_tile_begin(w, rp, plan, 0u, 0u, 0u, 0u, 0u, true, &clip);
+            const NmEmitStatus e = nm::pm4::emit_gmem_tile_end_mrt(w, rp, plan, resolve_mask ? res : nullptr,
+                                                                   resolve_mask, &clip);
+            return std::make_pair(b, e);
+        };
+        auto ok = try_clip({16u, 4u, 304u, 152u}, 0u);
+        assert(ok.first == NM_EMIT_OK && ok.second == NM_EMIT_OK);
+        for (const nm::pm4::NmA740GmemClipRect bad : {
+                 nm::pm4::NmA740GmemClipRect{8u, 4u, 304u, 152u},   // x0 not 16-aligned
+                 nm::pm4::NmA740GmemClipRect{16u, 2u, 304u, 152u},  // y0 not 4-aligned
+                 nm::pm4::NmA740GmemClipRect{16u, 4u, 320u, 152u},  // past resolve_w_aligned
+                 nm::pm4::NmA740GmemClipRect{16u, 4u, 16u, 152u},   // empty
+             }) {
+            auto r = try_clip(bad, 0u);
+            assert(r.first == NM_EMIT_ERR_INVALID_ARGUMENT && r.second == NM_EMIT_ERR_INVALID_ARGUMENT);
+        }
+        assert(try_clip({16u, 4u, 304u, 152u}, 1u).second == NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -9314,6 +9789,7 @@ int main(int argc, char **argv) {
     const char *rd_sds = (argc >= 12) ? argv[11] : nullptr;
     test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(rd_sds);
     test_fb_fetch_fs_tex_load_follows_sp_update_cntl();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
+    test_gmem_scissor_union_clip_and_tile_culling();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/GmemScissorClip/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

@@ -275,6 +275,19 @@ constexpr uint32_t NM_DYN_RESET_FS_PREFETCH   = 1u << 4; //  2 dwords
 constexpr uint32_t NM_DYN_RESET_PRIM_RESTART  = 1u << 5; //  4 dwords
 constexpr uint32_t NM_DYN_RESET_ALL           = 0x3Fu;   // 63 dwords
 
+// Optional render-area clip for the per-tile GMEM load / store / clear rectangles of a pass,
+// [x0, x1) x [y0, y1) in render-target pixels. x0/x1 are multiples of NM_A740_GMEM_ALIGN_W (16),
+// y0/y1 multiples of NM_A740_GMEM_ALIGN_H (4) (coarser for UBWC blocks), x1 <= resolve_w_aligned
+// and y1 <= resolve_h_aligned. The emitter derives it from the union of the pass's scissors when
+// nothing outside that union can change (every stored attachment is Load+Store, no resolves),
+// the way freedreno's gallium driver limits restore/resolve to the batch's max_scissor.
+struct NmA740GmemClipRect {
+    uint32_t x0 = 0u;
+    uint32_t y0 = 0u;
+    uint32_t x1 = 0u;
+    uint32_t y1 = 0u;
+};
+
 // Phase 3 Layer 2 + Layer 5 + Layer 7 + OPT-NM1: A740 GMEM Binning & Resolve emission helpers
 // (gmem_a740.cpp), cross-checked against Mesa 85fda3b36405 and golden capture 05_ycbcr_video__pid661__sub1.
 NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
@@ -290,16 +303,21 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   uint32_t dynamic_reset_mask = NM_DYN_RESET_ALL,
                                   uint32_t fb_fetch_desc_off = 0u,
                                   uint32_t fb_fetch_tex_count = 0u,
-                                  bool emit_fb_fetch_load = true);
+                                  bool emit_fb_fetch_load = true,
+                                  const NmA740GmemClipRect *clip = nullptr);
 NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
                                 const NmRenderPassBeginPayload &rp,
                                 const NmA740GmemTilePlan &plan,
-                                const NmRenderPassAttachmentDesc *resolve_color0 = nullptr);
+                                const NmRenderPassAttachmentDesc *resolve_color0 = nullptr,
+                                const NmA740GmemClipRect *clip = nullptr);
+// `clip` must be the same rectangle passed to emit_gmem_tile_begin for this tile; it is rejected
+// (NM_EMIT_ERR_INVALID_ARGUMENT) together with MSAA resolves, which store the whole render area.
 NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     const NmRenderPassBeginPayload &rp,
                                     const NmA740GmemTilePlan &plan,
                                     const NmRenderPassAttachmentDesc *resolve_colors,
-                                    uint32_t resolve_mask);
+                                    uint32_t resolve_mask,
+                                    const NmA740GmemClipRect *clip = nullptr);
 NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer);
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
