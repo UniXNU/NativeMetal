@@ -37,7 +37,7 @@ MTLB / FAT32 (.metallib)
                              + `NmAirLinkedFunction` / `NmAirVisibleFunctionTable` + opt-in `NM_AIR_FLAG_FS_DESC_SET_1`
   └─ air_cache.cpp         : Atomic POSIX Binary Pipeline Cache v2 (`include/air_to_nir/air_cache_cabi.h`):
                              canonical SHA-256 keys (chip_id + compiler rev + AIR bitcode SHA-256 + semantic flags
-                             + sorted FCs/linked funcs/VFTs), sharded `<dir>/<h01>/<h23>/<sha256>.nmir3`,
+                             + sorted FCs/linked funcs/VFTs/sibling MTLB functions), sharded `<dir>/<h01>/<h23>/<sha256>.nmir3`,
                              128B LE header + full SHA-256(header[0..96) || payload) authentication,
                              temp + fsync/F_FULLFSYNC + atomic rename
 ```

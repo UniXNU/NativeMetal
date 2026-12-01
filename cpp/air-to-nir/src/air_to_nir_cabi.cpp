@@ -8,10 +8,12 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <unordered_set>
 
 namespace {
 
-constexpr const char *kRevision = "air-to-nir-v13-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevision = "air-to-nir-v14-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -313,6 +315,14 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
 
     // Parse optional MTLFunctionStitchingGraph, MTLLinkedFunctions, and MTLVisibleFunctionTable bindings!
     const bool verify_linked_sha = (req->flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) != 0;
+    // Multi-function MTLBs handed in as linked functions; their other functions are searched for
+    // [[visible]] references the linked function itself makes (see resolve_sibling_mtlb_functions).
+    struct PendingLinkedMtlb {
+        nm::air::MtlbArchive arc;
+        std::shared_ptr<nm::air::AirModule> mod;
+        std::unordered_map<uint32_t, nm::air::FuncConstBinding> fcs;
+    };
+    std::vector<PendingLinkedMtlb> pending_linked_mtlbs;
     auto parse_linked_target = [&](const NmAirLinkedFunction &lf,
                                    bool allow_stitch_ref,
                                    bool allow_empty_slot,
@@ -360,6 +370,18 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             }
             const nm::air::MtlbFunctionEntry *lfe = nullptr;
             if (!entry_n.empty()) lfe = larc.find_function(entry_n);
+            if (!lfe && !entry_n.empty()) {
+                const std::string want_m = nm::air::extract_itanium_base_name(entry_n);
+                const std::string &want = want_m.empty() ? entry_n : want_m;
+                for (const auto &cand : larc.functions) {
+                    const std::string cname = strip_vis_suffix(cand.name);
+                    if (cname == want || nm::air::extract_itanium_base_name(cname) == want) {
+                        lfe = &cand;
+                        entry_n = cand.name;
+                        break;
+                    }
+                }
+            }
             if (!lfe && entry_n.empty() && larc.functions.size() == 1) {
                 lfe = &larc.functions[0];
                 entry_n = lfe->name;
@@ -402,6 +424,19 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             return false;
         }
         const nm::air::AirFunction *lfn = entry_n.empty() ? nullptr : lmod->find_function_by_name(entry_n);
+        if ((!lfn || lfn->is_declaration) && !entry_n.empty()) {
+            const std::string want_m = nm::air::extract_itanium_base_name(entry_n);
+            const std::string &want = want_m.empty() ? entry_n : want_m;
+            for (const auto &f : lmod->functions) {
+                if (f.is_declaration || f.section == "air.static_init") continue;
+                const std::string fname = strip_vis_suffix(f.name);
+                if (fname == want || nm::air::extract_itanium_base_name(fname) == want) {
+                    lfn = &f;
+                    entry_n = f.name;
+                    break;
+                }
+            }
+        }
         if (!lfn || lfn->is_declaration) {
             // Fallback to single defined non-ctor function in module if entry_name was omitted
             if (entry_n.empty()) {
@@ -422,6 +457,9 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         out_t.module = std::move(lmod);
         out_t.entry_name = entry_n;
         out_t.stitched_symbol.clear();
+        if (larc.functions.size() > 1u && out_t.module) {
+            pending_linked_mtlbs.push_back(PendingLinkedMtlb{std::move(larc), out_t.module, out_t.func_constants});
+        }
         return true;
     };
 
@@ -492,6 +530,19 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             const std::string base = strip_vis_suffix(sym);
             lopts.linked_functions[base] = target;
             lopts.linked_functions[base + ".MTL_VISIBLE_FN_REF"] = target;
+            // Also index by the unspecialized entry_name (a specialized MTLFunction's name differs from
+            // the function it calls into) and by Itanium base names. try_emplace keeps these aliases from
+            // replacing an explicit symbol_name binding, and an explicit binding processed later still
+            // overwrites an alias, so the result does not depend on the order of req->linked_functions.
+            auto register_fallback = [&](const std::string &alias) {
+                if (alias.empty()) return;
+                lopts.linked_functions.try_emplace(alias, target);
+                lopts.linked_functions.try_emplace(alias + ".MTL_VISIBLE_FN_REF", target);
+            };
+            const std::string entry_base = strip_vis_suffix(target.entry_name);
+            if (entry_base != base) register_fallback(entry_base);
+            register_fallback(nm::air::extract_itanium_base_name(base));
+            register_fallback(nm::air::extract_itanium_base_name(entry_base));
         }
     }
     if (req->visible_function_tables && req->visible_function_table_count > 0) {
@@ -535,6 +586,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             out_shader->error_detail_utf8 = dup_string(err.empty() ? "invalid MTLB container" : err);
             return NM_AIR_ERR_INVALID_MTLB;
         }
+        lopts.mtlb_function_count = static_cast<uint32_t>(arc.functions.size());
         const nm::air::MtlbFunctionEntry *fe = nullptr;
         if (!target_fn.empty()) {
             fe = arc.find_function(target_fn);
@@ -655,6 +707,130 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             entry->stage != nm::air::AirStage::Compute) {
             out_shader->error_detail_utf8 = dup_string("unsupported AIR shader stage for direct pipeline compilation: " + entry->func_name);
             return NM_AIR_ERR_UNSUPPORTED_STAGE;
+        }
+    }
+
+    // Resolve unresolved non-intrinsic external / *.MTL_VISIBLE_FN_REF declarations against the other
+    // functions of the caller's own MTLB (and of any multi-function MTLB passed as a linked function),
+    // transitively, without ever overriding explicit req->linked_functions or req->stitched_functions.
+    auto resolve_sibling_mtlb_functions = [&](const nm::air::MtlbArchive &src_arc,
+                                              const nm::air::AirModule &root_mod,
+                                              const std::unordered_map<uint32_t, nm::air::FuncConstBinding> &inherit_fcs,
+                                              bool verify_sha,
+                                              NmAirStatus &fail_st,
+                                              std::string &fail_msg) -> bool {
+        if (src_arc.functions.size() <= 1u) return true;
+        constexpr size_t kMaxSiblingResolutions = 64u;
+        std::vector<const nm::air::AirModule *> worklist;
+        worklist.push_back(&root_mod);
+        std::unordered_set<std::string> visited_syms;
+        size_t resolved_count = 0u;
+
+        for (size_t wi = 0u; wi < worklist.size(); ++wi) {
+            const nm::air::AirModule *cur = worklist[wi];
+            for (const auto &fn : cur->functions) {
+                if (!fn.is_declaration || fn.name.empty()) continue;
+                if (fn.name.rfind("air.", 0) == 0 || fn.name.rfind("llvm.", 0) == 0) continue;
+
+                const std::string &lookup = fn.name;
+                const std::string stripped = strip_vis_suffix(lookup);
+                const std::string mangled_base = nm::air::extract_itanium_base_name(stripped);
+                if (lopts.linked_functions.count(lookup) ||
+                    lopts.linked_functions.count(stripped) ||
+                    lopts.stitched_functions.count(stripped) ||
+                    (!mangled_base.empty() &&
+                     (lopts.linked_functions.count(mangled_base) ||
+                      lopts.stitched_functions.count(mangled_base)))) {
+                    continue;
+                }
+                if (!visited_syms.insert(stripped).second) continue;
+
+                const nm::air::MtlbFunctionEntry *sfe = src_arc.find_function(lookup);
+                if (!sfe && stripped != lookup) sfe = src_arc.find_function(stripped);
+                if (!sfe && !mangled_base.empty()) sfe = src_arc.find_function(mangled_base);
+                if (!sfe) {
+                    const std::string &want = mangled_base.empty() ? stripped : mangled_base;
+                    for (const auto &cand : src_arc.functions) {
+                        const std::string cname = strip_vis_suffix(cand.name);
+                        if (cname == want || nm::air::extract_itanium_base_name(cname) == want) {
+                            sfe = &cand;
+                            break;
+                        }
+                    }
+                }
+                if (!sfe || !sfe->has_bitcode || !sfe->bitcode_ptr || sfe->bitcode_size == 0) continue;
+
+                if (resolved_count >= kMaxSiblingResolutions) break;
+                if (verify_sha && sfe->wrapper_ptr && sfe->wrapper_size > 0) {
+                    uint8_t digest[32];
+                    nm::air::sha256_bytes(sfe->wrapper_ptr, sfe->wrapper_size, digest);
+                    if (std::memcmp(digest, sfe->sha256, 32) != 0) {
+                        fail_st = NM_AIR_ERR_INVALID_MTLB;
+                        fail_msg = "sibling MTLB SHA-256 mismatch for " + sfe->name;
+                        return false;
+                    }
+                }
+
+                auto smod = std::make_shared<nm::air::AirModule>();
+                std::string serr;
+                if (!nm::air::parse_air_bitcode(sfe->bitcode_ptr, sfe->bitcode_size, *smod, serr) ||
+                    !nm::air::parse_air_metadata(*smod, serr)) {
+                    fail_st = NM_AIR_ERR_INVALID_BITCODE;
+                    fail_msg = "failed parsing sibling AIR bitcode for '" + sfe->name + "': " + serr;
+                    return false;
+                }
+
+                const nm::air::AirFunction *sfn = smod->find_function_by_name(sfe->name);
+                if (!sfn || sfn->is_declaration) sfn = smod->find_function_by_name(stripped);
+                if ((!sfn || sfn->is_declaration) && stripped != lookup) sfn = smod->find_function_by_name(lookup);
+                if (!sfn || sfn->is_declaration) {
+                    for (const auto &cand : smod->functions) {
+                        if (!cand.is_declaration && cand.section != "air.static_init") {
+                            sfn = &cand;
+                            break;
+                        }
+                    }
+                }
+                if (!sfn || sfn->is_declaration) continue;
+
+                nm::air::LinkedFunctionTarget target;
+                target.module = smod;
+                target.entry_name = sfn->name;
+                target.func_constants = inherit_fcs;
+                lopts.linked_functions[lookup] = target;
+                lopts.linked_functions[stripped] = target;
+                lopts.linked_functions[stripped + ".MTL_VISIBLE_FN_REF"] = target;
+                if (!mangled_base.empty()) {
+                    lopts.linked_functions.try_emplace(mangled_base, target);
+                    lopts.linked_functions.try_emplace(mangled_base + ".MTL_VISIBLE_FN_REF", target);
+                }
+                const std::string sfn_base = nm::air::extract_itanium_base_name(strip_vis_suffix(sfn->name));
+                if (!sfn_base.empty()) {
+                    lopts.linked_functions.try_emplace(sfn_base, target);
+                    lopts.linked_functions.try_emplace(sfn_base + ".MTL_VISIBLE_FN_REF", target);
+                }
+                worklist.push_back(smod.get());
+                ++resolved_count;
+            }
+        }
+        return true;
+    };
+
+    if (req->metallib_bytes && req->metallib_size > 0 && !mod.functions.empty()) {
+        NmAirStatus sst = NM_AIR_OK;
+        std::string smsg;
+        if (!resolve_sibling_mtlb_functions(arc, mod, lopts.func_constants, verify_linked_sha, sst, smsg)) {
+            out_shader->error_detail_utf8 = dup_string(smsg);
+            return sst;
+        }
+    }
+    for (const auto &pm : pending_linked_mtlbs) {
+        if (!pm.mod) continue;
+        NmAirStatus sst = NM_AIR_OK;
+        std::string smsg;
+        if (!resolve_sibling_mtlb_functions(pm.arc, *pm.mod, pm.fcs, verify_linked_sha, sst, smsg)) {
+            out_shader->error_detail_utf8 = dup_string(smsg);
+            return sst;
         }
     }
 
