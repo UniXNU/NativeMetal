@@ -34,6 +34,9 @@
 #endif
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                             uint32_t *outMissing,
+                                                                             uint64_t *outHashXor);
 
 static bool nmv2_test_selected(const char *name) {
     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
@@ -722,6 +725,76 @@ static void test_unified_log_errors_and_unsupported_notes_once(id<MTLDevice> dev
     printf("PASS: driver errors and unsupported entry points logged once to org.unixnu.nativemetal\n");
 }
 
+// MTLLinkedFunctions.groups must be collected like functions / binaryFunctions / privateFunctions, in an
+// order that does not depend on NSDictionary iteration, and a function listed twice must count once, so
+// linked-function hashes (pipeline cache keys) are stable.
+static void test_linked_functions_groups_collection_and_dedup(id<MTLDevice> dev) {
+    // Visible functions carrying (never compiled) metallib bytes, as -[MTLLibrary newFunctionWithName:]
+    // creates them; host builds have no AIR compiler to load a real metallib.
+    auto makeVisibleFunction = [&](NSString *name, uint8_t seed) -> id<MTLFunction> {
+        Class fnCls = objc_getClass("NMV2Function");
+        id fn = [[fnCls alloc] init];
+        assert(fn != nil);
+        object_setIvar(fn, class_getInstanceVariable(fnCls, "_device"), dev);
+        object_setIvar(fn, class_getInstanceVariable(fnCls, "_name"), [name copy]);
+        const uint8_t fakeMetallib[8] = {'M', 'T', 'L', 'B', seed, 0, 0, 0};
+        object_setIvar(fn, class_getInstanceVariable(fnCls, "_metallibData"),
+                       [NSData dataWithBytes:fakeMetallib length:sizeof(fakeMetallib)]);
+        const uint64_t type = (uint64_t)MTLFunctionTypeVisible;
+        memcpy((uint8_t *)(__bridge void *)fn + ivar_getOffset(class_getInstanceVariable(fnCls, "_functionType")),
+               &type, sizeof(type));
+        uint8_t *hash = (uint8_t *)(__bridge void *)fn + ivar_getOffset(class_getInstanceVariable(fnCls, "_bitCodeHash"));
+        for (int i = 0; i < 32; ++i) hash[i] = (uint8_t)(seed * 37u + (uint32_t)i);
+        return (id<MTLFunction>)fn;
+    };
+    id<MTLFunction> fColor = makeVisibleFunction(@"ColorConvert_f32", 1);
+    id<MTLFunction> fToneA = makeVisibleFunction(@"ToneMap_A", 2);
+    id<MTLFunction> fToneB = makeVisibleFunction(@"ToneMap_B", 3);
+
+    // 1. Groups-only MTLLinkedFunctions (Photos' renderer links its functions this way) must collect
+    //    every entry, in sorted group-key order ("grp_a" before "grp_z").
+    MTLLinkedFunctions *lf1 = [MTLLinkedFunctions linkedFunctions];
+    lf1.groups = @{
+        @"grp_z": @[fToneB],
+        @"grp_a": @[fColor, fToneA],
+    };
+    uint32_t missing1 = 99u;
+    uint64_t hash1 = 0ULL;
+    NSArray<NSString *> *names1 = nm_v2_host_test_collect_linked_function_names(lf1, &missing1, &hash1);
+    assert(missing1 == 0u);
+    assert(names1.count == 3u);
+    assert([names1[0] isEqualToString:@"ColorConvert_f32"]);
+    assert([names1[1] isEqualToString:@"ToneMap_A"]);
+    assert([names1[2] isEqualToString:@"ToneMap_B"]);
+
+    // 2. Different dictionary insertion order produces identical order and hash.
+    MTLLinkedFunctions *lf2 = [MTLLinkedFunctions linkedFunctions];
+    lf2.groups = @{
+        @"grp_a": @[fColor, fToneA],
+        @"grp_z": @[fToneB],
+    };
+    uint32_t missing2 = 99u;
+    uint64_t hash2 = 0ULL;
+    NSArray<NSString *> *names2 = nm_v2_host_test_collect_linked_function_names(lf2, &missing2, &hash2);
+    assert(missing2 == 0u);
+    assert([names2 isEqualToArray:names1]);
+    assert(hash2 == hash1 && hash1 != 0ULL);
+
+    // 3. Deduplication across functions + privateFunctions + groups.
+    MTLLinkedFunctions *lf3 = [MTLLinkedFunctions linkedFunctions];
+    lf3.functions = @[fColor];
+    lf3.privateFunctions = @[fToneA];
+    lf3.groups = @{ @"all": @[fColor, fToneA, fToneB] };
+    uint32_t missing3 = 99u;
+    uint64_t hash3 = 0ULL;
+    NSArray<NSString *> *names3 = nm_v2_host_test_collect_linked_function_names(lf3, &missing3, &hash3);
+    assert(missing3 == 0u);
+    assert(names3.count == 3u);
+    assert([names3 isEqualToArray:names1]);
+    assert(hash3 == hash1);
+    printf("PASS: MTLLinkedFunctions.groups deterministic collection and deduplication green\n");
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -742,6 +815,7 @@ int main() {
         NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
         NMV2_RUN_TEST(test_protocol_fallback_scalar_only);
         NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);
+        NMV2_RUN_TEST(test_linked_functions_groups_collection_and_dedup, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;

@@ -9579,6 +9579,9 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
 }
 
 // Collect resolved NMV2Function linked entries + SHA-256 hashes + missing count (Contract 7).
+// Walks functions, binaryFunctions, privateFunctions and then groups in sorted key order (NSDictionary
+// order is arbitrary), counting a function listed more than once only once, so the hashes that key
+// pipeline caches do not depend on how the client built the descriptor.
 static NSArray<NMV2Function *> *nm_v2_collect_linked_functions(
     MTLLinkedFunctions *lf,
     std::vector<uint8_t> *outHashes32,
@@ -9586,13 +9589,20 @@ static NSArray<NMV2Function *> *nm_v2_collect_linked_functions(
     if (outMissingCount) *outMissingCount = 0u;
     if (!lf) return @[];
     NSMutableArray<NMV2Function *> *resolved = [[NSMutableArray alloc] init];
-    NSArray<NSArray *> *lists = @[
+    NSMutableArray<NSArray *> *lists = [[NSMutableArray alloc] initWithArray:@[
         lf.functions ?: @[],
         lf.binaryFunctions ?: @[],
         lf.privateFunctions ?: @[],
-    ];
+    ]];
+    NSDictionary<NSString *, NSArray<id<MTLFunction>> *> *groups = lf.groups;
+    for (NSString *key in [groups.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSArray *group = groups[key];
+        if ([group isKindOfClass:[NSArray class]]) [lists addObject:group];
+    }
+    std::unordered_set<const void *> seen;
     for (NSArray *arr in lists) {
         for (id item in arr) {
+            if (!seen.insert((__bridge const void *)item).second) continue;
             if ([item isKindOfClass:[NMV2Function class]]) {
                 NMV2Function *fn = (NMV2Function *)item;
                 const BOOL hasBitcode = (fn->_metallibData && fn->_metallibData.length > 0);
@@ -24369,6 +24379,29 @@ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
         ((void (*)(id, SEL))objc_msgSend)(deviceObj, initFQ);
     }
     return (id<MTLDevice>)deviceObj;
+}
+
+// Names of the functions nm_v2_collect_linked_functions() resolves from `lf`, in order, plus its missing
+// count and a fold of the per-function hashes (what pipeline cache keys are built from).
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                             uint32_t *outMissing,
+                                                                             uint64_t *outHashXor) {
+    std::vector<uint8_t> hashes;
+    uint32_t missing = 0u;
+    NSArray<NMV2Function *> *fns = nm_v2_collect_linked_functions(lf, &hashes, &missing);
+    if (outMissing) *outMissing = missing;
+    if (outHashXor) {
+        uint64_t acc = 0ULL;
+        for (size_t i = 0; i + 8 <= hashes.size(); i += 8) {
+            uint64_t w = 0ULL;
+            memcpy(&w, hashes.data() + i, 8);
+            acc = (acc * 1099511628211ULL) ^ w;
+        }
+        *outHashXor = acc;
+    }
+    NSMutableArray<NSString *> *names = [[NSMutableArray alloc] initWithCapacity:fns.count];
+    for (NMV2Function *f in fns) [names addObject:(f.name ?: @"")];
+    return names;
 }
 #endif
 
