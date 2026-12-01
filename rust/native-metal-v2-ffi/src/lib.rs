@@ -17,7 +17,7 @@ use backend_xnu_adreno::{Ib2Patch, ScopedImportAccess, XnuAdrenoBackend};
 use metal_plan::{
     compute_linear_mip_layout, BatchLifecycleManager, CacheAction, CacheOwnershipTracker,
     CommandPlan, ComputePipelineReflectionPayload, DepthStencilState, GpuBackendPrimitives,
-    MemoryLimits, PipelineCacheKeyInput, RenderPassAttachment, RenderPassDescriptor,
+    MemoryLimits, PipelineCacheKeyInput, RenderPassAttachment,
     RenderPipelineMrtExt, RenderPipelineMrtState, RenderPipelineState, ResourceAllocRequest,
     ResourceRegistry, ScissorRect, VertexAttributeSpec, VertexBufferBindingSpec, ViewportRect,
     ACCESS_READ, ACCESS_WRITE,
@@ -276,6 +276,45 @@ struct DeviceInner {
     root_cpu_write_gen: BTreeMap<u64, u32>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
     last_error: String,
+    /// Frozen plans kept for the next `nm_v2_batch_create`, so recording a command buffer
+    /// reuses a warm op list and arenas instead of growing new ones.
+    plan_pool: Vec<CommandPlan>,
+}
+
+/// Plans kept by `DeviceInner::plan_pool` (one per command buffer that can be encoding at once).
+const MAX_POOLED_PLANS: usize = 8;
+const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
+    | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
+    | native_metal_schema::batch_flags::ALLOW_UBWC;
+
+impl DeviceInner {
+    /// A plan for a new command buffer: a pooled one when available, else a fresh one.
+    fn checkout_plan(&mut self, batch_id: u64) -> CommandPlan {
+        let mut plan = match self.plan_pool.pop() {
+            Some(mut p) => {
+                p.reset_for_reuse(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
+                p
+            }
+            None => CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS),
+        };
+        // #250.1 + Stage B Run #7: Match exact downstream NmPm4EmitConfig IB limits so planner
+        // GMEM fusion and high-draw WindowServer passes (41+ draws) never hit 256-BO / 1024-reloc caps.
+        plan.set_ib_limits(
+            DESKTOP_MAX_DWORDS_PER_IB,
+            DESKTOP_MAX_BO_REFS_PER_IB,
+            DESKTOP_MAX_RELOCS_PER_IB,
+        );
+        plan.set_chip_id(self.backend.device_info().chip_id);
+        plan
+    }
+
+    /// Returns a frozen (or abandoned) plan to the pool.
+    fn checkin_plan(&mut self, mut plan: CommandPlan) {
+        if self.plan_pool.len() < MAX_POOLED_PLANS {
+            plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
+            self.plan_pool.push(plan);
+        }
+    }
 }
 
 impl DeviceInner {
@@ -462,6 +501,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             retired_freed_ex_roots: BTreeSet::new(),
             root_cpu_write_gen: BTreeMap::new(),
             last_error: String::new(),
+            plan_pool: Vec::new(),
         }),
     });
     Box::into_raw(dev)
@@ -729,6 +769,7 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
         };
         g.backend.purge_ib_pool();
         g.retry_pending_bo_frees();
+        g.plan_pool = Vec::new();
         NM_V2_OK
     })
 }
@@ -2019,23 +2060,7 @@ pub extern "C" fn nm_v2_batch_create(
         };
         let bid = g.next_batch_id;
         g.next_batch_id += 1;
-        #[allow(unused_mut)]
-        let mut plan = CommandPlan::new(
-            bid,
-            BackendKind::XnuAdreno,
-            0,
-            native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
-                | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
-                | native_metal_schema::batch_flags::ALLOW_UBWC,
-        );
-        // #250.1 + Stage B Run #7: Match exact downstream NmPm4EmitConfig IB limits so planner
-        // GMEM fusion and high-draw WindowServer passes (41+ draws) never hit 256-BO / 1024-reloc caps.
-        plan.set_ib_limits(
-            DESKTOP_MAX_DWORDS_PER_IB,
-            DESKTOP_MAX_BO_REFS_PER_IB,
-            DESKTOP_MAX_RELOCS_PER_IB,
-        );
-        plan.set_chip_id(g.backend.device_info().chip_id);
+        let plan = g.checkout_plan(bid);
         let batch = Box::new(NmV2CommandBatch {
             owner_device_id: g.device_id,
             plan: Mutex::new(plan),
@@ -2623,7 +2648,14 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_ex(
         if !matches!(samples, 1 | 2 | 4) {
             return NM_V2_ERR_UNSUPPORTED;
         }
-        let mut color_attachments = Vec::with_capacity(d.color_count as usize);
+        let empty = RenderPassAttachment {
+            texture: token_from_raw(0, 0, 0, 0),
+            resolve_texture: None,
+            load_action: LoadAction::DontCare,
+            store_action: StoreAction::DontCare,
+            clear_value: [0; 4],
+        };
+        let mut colors = [empty; 8];
         let mut active_colors = 0u32;
         for i in 0..d.color_count as usize {
             let a = d.colors[i];
@@ -2632,13 +2664,6 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_ex(
                 if d.color_count == 1 {
                     return NM_V2_ERR_INVALID_ARG;
                 }
-                color_attachments.push(RenderPassAttachment {
-                    texture: token_from_raw(0, 0, 0, 0),
-                    resolve_texture: None,
-                    load_action: LoadAction::DontCare,
-                    store_action: StoreAction::DontCare,
-                    clear_value: [0; 4],
-                });
                 continue;
             }
             active_colors += 1;
@@ -2666,13 +2691,13 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_ex(
             } else {
                 None
             };
-            color_attachments.push(RenderPassAttachment {
+            colors[i] = RenderPassAttachment {
                 texture: token_from_raw(a.token_id, a.token_generation, a.token_kind, a.token_flags),
                 resolve_texture: res_tex,
                 load_action: map_load_action(a.load_action),
                 store_action,
                 clear_value: a.clear_value,
-            });
+            };
         }
         if active_colors == 0 && d.has_depth_stencil == 0 {
             return NM_V2_ERR_INVALID_ARG;
@@ -2701,21 +2726,22 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_ex(
         } else {
             None
         };
-        let rp = RenderPassDescriptor {
-            color_attachments,
-            depth_stencil_attachment,
-            render_width: d.render_width,
-            render_height: d.render_height,
-            sample_count: samples,
-            render_mode,
-            stencil_clear_value: d.stencil_clear_value,
-            stencil_flags: d.stencil_flags,
-        };
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.begin_render_pass_with_desc_array_len(rp, true, render_array_length) {
+        match p.begin_render_pass_from_parts(
+            &colors[..d.color_count as usize],
+            depth_stencil_attachment,
+            d.render_width,
+            d.render_height,
+            samples,
+            render_mode,
+            d.stencil_clear_value,
+            d.stencil_flags,
+            true,
+            render_array_length,
+        ) {
             Ok(_) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
@@ -3025,6 +3051,98 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers(
     )
 }
 
+/// Vertex bindings and attributes copied from the FFI arrays into fixed-size storage (at most
+/// 16 of each), so recording them needs no heap list.
+struct VertexInput {
+    bindings: [VertexBufferBindingSpec; 16],
+    sizes: [u64; 16],
+    attrs: [VertexAttributeSpec; 16],
+    binding_count: usize,
+    has_sizes: bool,
+    attr_count: usize,
+}
+
+impl VertexInput {
+    fn from_raw(
+        bindings: *const NmV2VertexBindingDesc,
+        binding_sizes: *const u64,
+        binding_count: u32,
+        attrs: *const NmV2VertexAttrDesc,
+        attr_count: u32,
+    ) -> Result<Self, i32> {
+        if binding_count > 16
+            || attr_count > 16
+            || (binding_count > 0 && bindings.is_null())
+            || (attr_count > 0 && attrs.is_null())
+        {
+            return Err(NM_V2_ERR_INVALID_ARG);
+        }
+        let mut vi = Self {
+            bindings: [VertexBufferBindingSpec {
+                buffer: token_from_raw(0, 0, 0, 0),
+                offset: 0,
+                stride: 0,
+                per_instance: false,
+            }; 16],
+            sizes: [0; 16],
+            attrs: [VertexAttributeSpec {
+                buffer_index: 0,
+                offset: 0,
+                format: VertexFormat::Float4,
+                dst_regid: 0,
+            }; 16],
+            binding_count: binding_count as usize,
+            has_sizes: !binding_sizes.is_null(),
+            attr_count: attr_count as usize,
+        };
+        for i in 0..vi.binding_count {
+            let v = unsafe { *bindings.add(i) };
+            if v.token_id == 0 {
+                return Err(NM_V2_ERR_INVALID_ARG);
+            }
+            vi.bindings[i] = VertexBufferBindingSpec {
+                buffer: token_from_raw(v.token_id, v.token_generation, v.token_kind, v.token_flags),
+                offset: v.offset,
+                stride: v.stride,
+                per_instance: v.per_instance != 0,
+            };
+            if vi.has_sizes {
+                vi.sizes[i] = unsafe { *binding_sizes.add(i) };
+            }
+        }
+        for i in 0..vi.attr_count {
+            let a = unsafe { *attrs.add(i) };
+            let Some(fmt) = map_vertex_format(a.vertex_format) else {
+                return Err(NM_V2_ERR_UNSUPPORTED);
+            };
+            vi.attrs[i] = VertexAttributeSpec {
+                buffer_index: a.buffer_index,
+                offset: a.offset,
+                format: fmt,
+                dst_regid: a.dst_regid,
+            };
+        }
+        Ok(vi)
+    }
+
+    fn bindings(&self) -> &[VertexBufferBindingSpec] {
+        &self.bindings[..self.binding_count]
+    }
+
+    /// Empty when the caller passed no sizes.
+    fn sizes(&self) -> &[u64] {
+        if self.has_sizes {
+            &self.sizes[..self.binding_count]
+        } else {
+            &[]
+        }
+    }
+
+    fn attrs(&self) -> &[VertexAttributeSpec] {
+        &self.attrs[..self.attr_count]
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_set_vertex_buffers_ex(
     batch: *mut NmV2CommandBatch,
@@ -3041,45 +3159,15 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers_ex(
         if (binding_count > 0 && bindings.is_null()) || (attr_count > 0 && attrs.is_null()) {
             return NM_V2_ERR_INVALID_ARG;
         }
-        let mut vb_specs = Vec::with_capacity(binding_count as usize);
-        let mut vb_sizes = if !binding_sizes.is_null() {
-            Vec::with_capacity(binding_count as usize)
-        } else {
-            Vec::new()
+        let vi = match VertexInput::from_raw(bindings, binding_sizes, binding_count, attrs, attr_count) {
+            Ok(v) => v,
+            Err(rc) => return rc,
         };
-        for i in 0..binding_count as usize {
-            let v = unsafe { *bindings.add(i) };
-            if v.token_id == 0 {
-                return NM_V2_ERR_INVALID_ARG;
-            }
-            vb_specs.push(VertexBufferBindingSpec {
-                buffer: token_from_raw(v.token_id, v.token_generation, v.token_kind, v.token_flags),
-                offset: v.offset,
-                stride: v.stride,
-                per_instance: v.per_instance != 0,
-            });
-            if !binding_sizes.is_null() {
-                vb_sizes.push(unsafe { *binding_sizes.add(i) });
-            }
-        }
-        let mut va_specs = Vec::with_capacity(attr_count as usize);
-        for i in 0..attr_count as usize {
-            let a = unsafe { *attrs.add(i) };
-            let Some(fmt) = map_vertex_format(a.vertex_format) else {
-                return NM_V2_ERR_UNSUPPORTED;
-            };
-            va_specs.push(VertexAttributeSpec {
-                buffer_index: a.buffer_index,
-                offset: a.offset,
-                format: fmt,
-                dst_regid: a.dst_regid,
-            });
-        }
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.set_vertex_buffers_with_sizes(vb_specs, vb_sizes, va_specs) {
+        match p.set_vertex_buffers_slice(vi.bindings(), vi.sizes(), vi.attrs()) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
@@ -3339,42 +3427,24 @@ fn batch_set_bindless_impl(
         if batch.is_null() || pool_id == 0 || ref_count > MAX_BINDLESS_REFS {
             return NM_V2_ERR_INVALID_ARG;
         }
-        let mut refs = Vec::with_capacity(ref_count as usize);
-        if ref_count > 0 {
-            if ref_ids.is_null() || ref_gens.is_null() || ref_kinds.is_null() || ref_flags.is_null() {
-                return NM_V2_ERR_INVALID_ARG;
-            }
-            let ids = unsafe { std::slice::from_raw_parts(ref_ids, ref_count as usize) };
-            let gens = unsafe { std::slice::from_raw_parts(ref_gens, ref_count as usize) };
-            let kinds = unsafe { std::slice::from_raw_parts(ref_kinds, ref_count as usize) };
-            let flags = unsafe { std::slice::from_raw_parts(ref_flags, ref_count as usize) };
-            let writes = if ref_is_write.is_null() {
-                None
-            } else {
-                Some(unsafe { std::slice::from_raw_parts(ref_is_write, ref_count as usize) })
-            };
-            for i in 0..(ref_count as usize) {
-                if ids[i] == 0 {
-                    continue;
-                }
-                let access = if writes.map(|w| w[i] != 0).unwrap_or(false) {
-                    ACCESS_READ | ACCESS_WRITE
-                } else {
-                    ACCESS_READ
-                };
-                refs.push((token_from_raw(ids[i], gens[i], kinds[i], flags[i]), access));
-            }
-        }
+        let refs = match BindlessRefs::from_raw(ref_ids, ref_gens, ref_kinds, ref_flags, ref_is_write, ref_count) {
+            Ok(r) => r,
+            Err(rc) => return rc,
+        };
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
         let pool_tok = token_from_raw(pool_id, pool_gen, pool_kind, pool_flags);
         let res = match (is_graphics, explicit_slice) {
-            (true, Some((off, sz))) => p.set_graphics_bindless_at(slot, pool_tok, off, sz, refs),
-            (true, None) => p.set_graphics_bindless_with_refs(slot, pool_tok, refs),
-            (false, Some((off, sz))) => p.set_compute_bindless_at(slot, pool_tok, off, sz, refs),
-            (false, None) => p.set_compute_bindless_with_refs(slot, pool_tok, refs),
+            (true, Some((off, sz))) => {
+                p.set_graphics_bindless_at_iter(slot, pool_tok, off, sz, refs.iter())
+            }
+            (true, None) => p.set_graphics_bindless_with_refs_iter(slot, pool_tok, refs.iter()),
+            (false, Some((off, sz))) => {
+                p.set_compute_bindless_at_iter(slot, pool_tok, off, sz, refs.iter())
+            }
+            (false, None) => p.set_compute_bindless_with_refs_iter(slot, pool_tok, refs.iter()),
         };
         match res {
             Ok(()) => NM_V2_OK,
@@ -4748,7 +4818,7 @@ fn build_render_pipeline_args(
         Option<RenderPipelineMrtExt>,
         Option<NmRenderPipelineLinkageExtPayload>,
         Option<NmRenderPipelineExt2Payload>,
-        Vec<NmResourceToken>,
+        PvtBos,
     ),
     i32,
 > {
@@ -4847,7 +4917,7 @@ fn build_render_pipeline_args(
     } else {
         None
     };
-    let mut ext2_bos = Vec::new();
+    let mut ext2_bos = PvtBos::default();
     if vs_pvt_id != 0 {
         ext2_bos.push(token_from_raw(vs_pvt_id, vs_pvt_gen, vs_pvt_kind, vs_pvt_flags));
     }
@@ -4855,6 +4925,31 @@ fn build_render_pipeline_args(
         ext2_bos.push(token_from_raw(fs_pvt_id, fs_pvt_gen, fs_pvt_kind, fs_pvt_flags));
     }
     Ok((pso, ext, link, ext2_opt, ext2_bos))
+}
+
+/// The (at most two) VS/FS private-memory BOs of a render pipeline bind, without a heap list.
+#[derive(Clone, Copy)]
+struct PvtBos {
+    toks: [NmResourceToken; 2],
+    len: usize,
+}
+
+impl Default for PvtBos {
+    fn default() -> Self {
+        let none = token_from_raw(0, 0, 0, 0);
+        Self { toks: [none; 2], len: 0 }
+    }
+}
+
+impl PvtBos {
+    fn push(&mut self, tok: NmResourceToken) {
+        self.toks[self.len] = tok;
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[NmResourceToken] {
+        &self.toks[..self.len]
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -4953,8 +5048,16 @@ pub extern "C" fn nm_v2_batch_bind_render_pipeline_full_ext2_sds(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.bind_render_pipeline_full_ext2_sds(
-            pso, ext, link, ext2_opt, ext2_bos, fill_mode, sds_va, sds_dwords, sds_bo,
+        match p.bind_render_pipeline_sds_slice(
+            pso,
+            ext,
+            link,
+            ext2_opt,
+            ext2_bos.as_slice(),
+            fill_mode,
+            sds_va,
+            sds_dwords,
+            sds_bo,
         ) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
@@ -5096,42 +5199,82 @@ pub struct NmV2DrawBundle {
     pub draw_prim_restart_index: u32,
 }
 
-fn parse_bindless_slot(
-    slot: &NmV2BindlessBundleSlot,
-) -> Result<(u32, NmResourceToken, u64, u64, Vec<(NmResourceToken, u32)>), i32> {
-    if slot.pool_id == 0 || slot.ref_count > MAX_BINDLESS_REFS {
-        return Err(NM_V2_ERR_INVALID_ARG);
-    }
-    let mut refs = Vec::with_capacity(slot.ref_count as usize);
-    if slot.ref_count > 0 {
-        if slot.ref_ids.is_null()
-            || slot.ref_gens.is_null()
-            || slot.ref_kinds.is_null()
-            || slot.ref_flags.is_null()
-        {
+/// Bindless table references passed across the FFI as parallel arrays (validated, borrowed for
+/// the duration of the call).
+#[derive(Clone, Copy)]
+struct BindlessRefs<'a> {
+    ids: &'a [u64],
+    gens: &'a [u32],
+    kinds: &'a [u16],
+    flags: &'a [u16],
+    writes: Option<&'a [u8]>,
+}
+
+impl<'a> BindlessRefs<'a> {
+    /// Validates the arrays (`count <= MAX_BINDLESS_REFS`, non-null when `count > 0`).
+    fn from_raw(
+        ids: *const u64,
+        gens: *const u32,
+        kinds: *const u16,
+        flags: *const u16,
+        is_write: *const u8,
+        count: u32,
+    ) -> Result<Self, i32> {
+        if count > MAX_BINDLESS_REFS {
             return Err(NM_V2_ERR_INVALID_ARG);
         }
-        let ids = unsafe { std::slice::from_raw_parts(slot.ref_ids, slot.ref_count as usize) };
-        let gens = unsafe { std::slice::from_raw_parts(slot.ref_gens, slot.ref_count as usize) };
-        let kinds = unsafe { std::slice::from_raw_parts(slot.ref_kinds, slot.ref_count as usize) };
-        let flags = unsafe { std::slice::from_raw_parts(slot.ref_flags, slot.ref_count as usize) };
-        let writes = if slot.ref_is_write.is_null() {
-            None
-        } else {
-            Some(unsafe { std::slice::from_raw_parts(slot.ref_is_write, slot.ref_count as usize) })
-        };
-        for i in 0..(slot.ref_count as usize) {
-            if ids[i] == 0 {
-                continue;
+        if count == 0 {
+            return Ok(Self { ids: &[], gens: &[], kinds: &[], flags: &[], writes: None });
+        }
+        if ids.is_null() || gens.is_null() || kinds.is_null() || flags.is_null() {
+            return Err(NM_V2_ERR_INVALID_ARG);
+        }
+        let n = count as usize;
+        Ok(unsafe {
+            Self {
+                ids: std::slice::from_raw_parts(ids, n),
+                gens: std::slice::from_raw_parts(gens, n),
+                kinds: std::slice::from_raw_parts(kinds, n),
+                flags: std::slice::from_raw_parts(flags, n),
+                writes: if is_write.is_null() {
+                    None
+                } else {
+                    Some(std::slice::from_raw_parts(is_write, n))
+                },
             }
-            let access = if writes.map(|w| w[i] != 0).unwrap_or(false) {
+        })
+    }
+
+    /// The referenced resources with their access masks, skipping null (id 0) entries.
+    fn iter(self) -> impl Iterator<Item = (NmResourceToken, u32)> + 'a {
+        (0..self.ids.len()).filter(move |&i| self.ids[i] != 0).map(move |i| {
+            let access = if self.writes.is_some_and(|w| w[i] != 0) {
                 ACCESS_READ | ACCESS_WRITE
             } else {
                 ACCESS_READ
             };
-            refs.push((token_from_raw(ids[i], gens[i], kinds[i], flags[i]), access));
-        }
+            (
+                token_from_raw(self.ids[i], self.gens[i], self.kinds[i], self.flags[i]),
+                access,
+            )
+        })
     }
+}
+
+fn parse_bindless_slot(
+    slot: &NmV2BindlessBundleSlot,
+) -> Result<(u32, NmResourceToken, u64, u64, BindlessRefs<'_>), i32> {
+    if slot.pool_id == 0 {
+        return Err(NM_V2_ERR_INVALID_ARG);
+    }
+    let refs = BindlessRefs::from_raw(
+        slot.ref_ids,
+        slot.ref_gens,
+        slot.ref_kinds,
+        slot.ref_flags,
+        slot.ref_is_write,
+        slot.ref_count,
+    )?;
     Ok((
         slot.slot,
         token_from_raw(slot.pool_id, slot.pool_gen, slot.pool_kind, slot.pool_flags),
@@ -5222,12 +5365,16 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 return NM_V2_ERR_INVALID_ARG;
             }
             let slice = unsafe { core::slice::from_raw_parts(bnd.viewports, bnd.viewport_count as usize) };
-            let mut mapped = Vec::with_capacity(slice.len());
-            for e in slice {
+            let mut mapped = [(
+                ViewportRect { origin_x: 0.0, origin_y: 0.0, width: 0.0, height: 0.0, znear: 0.0, zfar: 0.0 },
+                ScissorRect { x: 0, y: 0, width: 0, height: 0 },
+                0u32,
+            ); 16];
+            for (dst, e) in mapped.iter_mut().zip(slice) {
                 if e.viewport_index >= 16 {
                     return NM_V2_ERR_INVALID_ARG;
                 }
-                mapped.push((
+                *dst = (
                     ViewportRect {
                         origin_x: e.origin_x,
                         origin_y: e.origin_y,
@@ -5243,9 +5390,9 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                         height: e.scissor_h,
                     },
                     e.viewport_index,
-                ));
+                );
             }
-            Some(mapped)
+            Some((mapped, slice.len()))
         } else {
             None
         };
@@ -5278,7 +5425,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 return NM_V2_ERR_INVALID_ARG;
             }
             Some(unsafe {
-                core::slice::from_raw_parts(bnd.vs_consts_data, bnd.vs_consts_byte_len as usize).to_vec()
+                core::slice::from_raw_parts(bnd.vs_consts_data, bnd.vs_consts_byte_len as usize)
             })
         } else {
             None
@@ -5288,7 +5435,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 return NM_V2_ERR_INVALID_ARG;
             }
             Some(unsafe {
-                core::slice::from_raw_parts(bnd.fs_consts_data, bnd.fs_consts_byte_len as usize).to_vec()
+                core::slice::from_raw_parts(bnd.fs_consts_data, bnd.fs_consts_byte_len as usize)
             })
         } else {
             None
@@ -5302,41 +5449,16 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
             {
                 return NM_V2_ERR_INVALID_ARG;
             }
-            let mut vb_specs = Vec::with_capacity(bnd.vertex_binding_count as usize);
-            let mut vb_sizes = if !bnd.vertex_binding_sizes.is_null() {
-                Vec::with_capacity(bnd.vertex_binding_count as usize)
-            } else {
-                Vec::new()
-            };
-            for i in 0..bnd.vertex_binding_count as usize {
-                let v = unsafe { *bnd.vertex_bindings.add(i) };
-                if v.token_id == 0 {
-                    return NM_V2_ERR_INVALID_ARG;
-                }
-                vb_specs.push(VertexBufferBindingSpec {
-                    buffer: token_from_raw(v.token_id, v.token_generation, v.token_kind, v.token_flags),
-                    offset: v.offset,
-                    stride: v.stride,
-                    per_instance: v.per_instance != 0,
-                });
-                if !bnd.vertex_binding_sizes.is_null() {
-                    vb_sizes.push(unsafe { *bnd.vertex_binding_sizes.add(i) });
-                }
+            match VertexInput::from_raw(
+                bnd.vertex_bindings,
+                bnd.vertex_binding_sizes,
+                bnd.vertex_binding_count,
+                bnd.vertex_attrs,
+                bnd.vertex_attr_count,
+            ) {
+                Ok(v) => Some(v),
+                Err(rc) => return rc,
             }
-            let mut va_specs = Vec::with_capacity(bnd.vertex_attr_count as usize);
-            for i in 0..bnd.vertex_attr_count as usize {
-                let a = unsafe { *bnd.vertex_attrs.add(i) };
-                let Some(fmt) = map_vertex_format(a.vertex_format) else {
-                    return NM_V2_ERR_UNSUPPORTED;
-                };
-                va_specs.push(VertexAttributeSpec {
-                    buffer_index: a.buffer_index,
-                    offset: a.offset,
-                    format: fmt,
-                    dst_regid: a.dst_regid,
-                });
-            }
-            Some((vb_specs, vb_sizes, va_specs))
         } else {
             None
         };
@@ -5381,12 +5503,12 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 } else {
                     None
                 };
-                if p.bind_render_pipeline_full_ext2_sds(
+                if p.bind_render_pipeline_sds_slice(
                     pso,
                     ext,
                     link,
                     ext2_opt,
-                    ext2_bos,
+                    ext2_bos.as_slice(),
                     bnd.fill_mode,
                     bnd.sds_va,
                     bnd.sds_dwords,
@@ -5402,13 +5524,14 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                     return Err(NM_V2_ERR_PLAN);
                 }
             }
-            if let Some(vps) = vp_mapped {
+            if let Some((vps, n)) = vp_mapped {
+                let vps = &vps[..n];
                 if vps.len() == 1 {
                     let (vp, sc, idx) = vps[0];
                     if p.set_viewport_and_scissor(vp, sc, idx).is_err() {
                         return Err(NM_V2_ERR_PLAN);
                     }
-                } else if p.set_viewports_and_scissors(vps).is_err() {
+                } else if p.set_viewports_and_scissors_slice(vps).is_err() {
                     return Err(NM_V2_ERR_PLAN);
                 }
             }
@@ -5449,12 +5572,12 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 }
             }
             if let Some((slot, pool_tok, off, sz, refs)) = bl0 {
-                if p.set_graphics_bindless_at(slot, pool_tok, off, sz, refs).is_err() {
+                if p.set_graphics_bindless_at_iter(slot, pool_tok, off, sz, refs.iter()).is_err() {
                     return Err(NM_V2_ERR_PLAN);
                 }
             }
             if let Some((slot, pool_tok, off, sz, refs)) = bl1 {
-                if p.set_graphics_bindless_at(slot, pool_tok, off, sz, refs).is_err() {
+                if p.set_graphics_bindless_at_iter(slot, pool_tok, off, sz, refs.iter()).is_err() {
                     return Err(NM_V2_ERR_PLAN);
                 }
             }
@@ -5483,17 +5606,17 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 return Err(NM_V2_ERR_PLAN);
             }
             if let Some(data) = vs_consts {
-                if p.set_graphics_constants(0, bnd.vs_consts_dst_off_vec4s, data).is_err() {
+                if p.set_graphics_constants_slice(0, bnd.vs_consts_dst_off_vec4s, data).is_err() {
                     return Err(NM_V2_ERR_PLAN);
                 }
             }
             if let Some(data) = fs_consts {
-                if p.set_graphics_constants(4, bnd.fs_consts_dst_off_vec4s, data).is_err() {
+                if p.set_graphics_constants_slice(4, bnd.fs_consts_dst_off_vec4s, data).is_err() {
                     return Err(NM_V2_ERR_PLAN);
                 }
             }
-            if let Some((vb_specs, vb_sizes, va_specs)) = vb_args {
-                if p.set_vertex_buffers_with_sizes(vb_specs, vb_sizes, va_specs).is_err() {
+            if let Some(vi) = vb_args {
+                if p.set_vertex_buffers_slice(vi.bindings(), vi.sizes(), vi.attrs()).is_err() {
                     return Err(NM_V2_ERR_PLAN);
                 }
             }
@@ -5800,24 +5923,26 @@ fn batch_commit_impl(
             DESKTOP_MAX_RELOCS_PER_IB,
         );
         replacement.set_chip_id(g.backend.device_info().chip_id);
-        let taken_plan = core::mem::replace(&mut *p, replacement);
-        let frozen = {
+        let mut taken_plan = core::mem::replace(&mut *p, replacement);
+        let frozen_res = {
             let DeviceInner {
                 ref registry,
                 ref mut cache,
-                ref mut last_error,
                 ..
             } = *g;
             let _ = metal_plan::take_last_reject_detail();
-            match taken_plan.freeze_to_batch_inprocess(registry, cache, as_gen) {
-                Ok(f) => f,
-                Err(e) => {
-                    *last_error = match metal_plan::take_last_reject_detail() {
-                        Some(detail) => format!("freeze_to_batch_inprocess failed: {:?} ({})", e, detail),
-                        None => format!("freeze_to_batch_inprocess failed: {:?}", e),
-                    };
-                    return NM_V2_ERR_PLAN;
-                }
+            taken_plan.freeze_to_batch_inprocess_in_place(registry, cache, as_gen)
+        };
+        // The frozen batch owns everything it needs; keep the plan's buffers for the next batch.
+        g.checkin_plan(taken_plan);
+        let frozen = match frozen_res {
+            Ok(f) => f,
+            Err(e) => {
+                g.last_error = match metal_plan::take_last_reject_detail() {
+                    Some(detail) => format!("freeze_to_batch_inprocess failed: {:?} ({})", e, detail),
+                    None => format!("freeze_to_batch_inprocess failed: {:?}", e),
+                };
+                return NM_V2_ERR_PLAN;
             }
         };
 
@@ -11324,6 +11449,139 @@ mod tests {
         for r in [idx_bo, ubo_bo, vb_bo, pool_bo, sds_bo, fs, vs, rt] {
             assert_eq!(nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags), NM_V2_OK);
         }
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn committed_plans_are_pooled_and_reused_by_the_next_command_buffer() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut rt = NmV2ResourceInfo::default();
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        let mut vb = NmV2ResourceInfo::default();
+        let mut pool = NmV2ResourceInfo::default();
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Texture2D as u16, 256 * 256 * 4, 4096, PixelFormat::Bgra8Unorm as u16, 256, 256, 1024, 0, &mut rt), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vb), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::DescriptorPool as u16, 8192, 4096, 0, 8192, 1, 8192, 0, &mut pool), NM_V2_OK);
+        let pool_len = |dev: *mut NmV2Device| unsafe { &*dev }.inner.lock().unwrap().plan_pool.len();
+
+        let encode = |batch: *mut NmV2CommandBatch| {
+            let mut rp = NmV2RenderPassDesc::default();
+            rp.color_count = 1;
+            rp.render_width = 256;
+            rp.render_height = 256;
+            rp.sample_count = 1;
+            rp.render_mode = RenderMode::Sysmem as u32;
+            rp.colors[0].token_id = rt.token_id;
+            rp.colors[0].token_generation = rt.token_generation;
+            rp.colors[0].token_kind = rt.token_kind;
+            rp.colors[0].token_flags = rt.token_flags;
+            rp.colors[0].load_action = LoadAction::Load as u32;
+            rp.colors[0].store_action = StoreAction::Store as u32;
+            assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(batch, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
+            let mut pso = NmV2RenderPipelineDesc::default();
+            pso.vs_token_id = vs.token_id;
+            pso.vs_token_generation = vs.token_generation;
+            pso.vs_token_kind = vs.token_kind;
+            pso.vs_token_flags = vs.token_flags;
+            pso.vs_instrlen = 1;
+            pso.fs_token_id = fs.token_id;
+            pso.fs_token_generation = fs.token_generation;
+            pso.fs_token_kind = fs.token_kind;
+            pso.fs_token_flags = fs.token_flags;
+            pso.fs_instrlen = 1;
+            pso.sample_count = 1;
+            pso.color_write_mask = 0xF;
+            pso.mrt0_format = PixelFormat::Bgra8Unorm as u32;
+            assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+            let vbd = NmV2VertexBindingDesc {
+                token_id: vb.token_id,
+                token_generation: vb.token_generation,
+                token_kind: vb.token_kind,
+                token_flags: vb.token_flags,
+                offset: 0,
+                stride: 16,
+                per_instance: 0,
+            };
+            let va = NmV2VertexAttrDesc { buffer_index: 0, offset: 0, vertex_format: VertexFormat::Float4 as u32, dst_regid: 0 };
+            let ids = [vb.token_id];
+            let gens = [vb.token_generation];
+            let kinds = [vb.token_kind];
+            let flags = [vb.token_flags];
+            for d in 0..4u32 {
+                assert_eq!(nm_v2_batch_set_vertex_buffers_ex(batch, &vbd, [4096u64].as_ptr(), 1, &va, 1), NM_V2_OK);
+                let c = [d as u8; 16];
+                assert_eq!(nm_v2_batch_set_graphics_constants(batch, 4, 0, c.as_ptr(), 16), NM_V2_OK);
+                assert_eq!(
+                    nm_v2_batch_set_graphics_bindless_at(
+                        batch, 0, pool.token_id, pool.token_generation, pool.token_kind, pool.token_flags,
+                        u64::from(d % 2) * 4096, 4096, ids.as_ptr(), gens.as_ptr(), kinds.as_ptr(), flags.as_ptr(),
+                        core::ptr::null(), 1,
+                    ),
+                    NM_V2_OK
+                );
+                assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleStrip as u32, d * 4, 4, 1, 0), NM_V2_OK);
+            }
+            assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+        };
+        let freeze = |batch: *mut NmV2CommandBatch| -> Vec<u8> {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            let mut p = unsafe { &*batch }.plan.lock().unwrap();
+            let plan = core::mem::replace(&mut *p, CommandPlan::new(0, BackendKind::XnuAdreno, 0, 0));
+            let mut cache = CacheOwnershipTracker::default();
+            plan.freeze_to_batch_inprocess(&g.registry, &mut cache, g.backend.address_space_generation())
+                .unwrap()
+                .batch_bytes
+        };
+
+        // 1. A committed plan goes back to the device's pool...
+        assert_eq!(pool_len(dev), 0);
+        let mut first: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut first), NM_V2_OK);
+        encode(first);
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, first, &mut fence), NM_V2_OK);
+        nm_v2_batch_destroy(first);
+        assert_eq!(pool_len(dev), 1);
+
+        // 2. ...the next command buffer takes it, and records the same batch a fresh plan would.
+        let mut reused: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut reused), NM_V2_OK);
+        assert_eq!(pool_len(dev), 0);
+        encode(reused);
+        let mut fresh: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut fresh), NM_V2_OK);
+        encode(fresh);
+        let a = freeze(reused);
+        let b = freeze(fresh);
+        assert_eq!(a.len(), b.len());
+        assert_eq!(&a[..40], &b[..40]);
+        assert_eq!(&a[48..], &b[48..], "a pooled plan must freeze byte-identically to a fresh one");
+        nm_v2_batch_destroy(reused);
+        nm_v2_batch_destroy(fresh);
+
+        // 3. A failed freeze still returns the plan; purging drops the pool.
+        let mut open_pass: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut open_pass), NM_V2_OK);
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.render_width = 256;
+        rp.render_height = 256;
+        rp.sample_count = 1;
+        rp.colors[0].token_id = rt.token_id;
+        rp.colors[0].token_generation = rt.token_generation;
+        rp.colors[0].token_kind = rt.token_kind;
+        rp.colors[0].token_flags = rt.token_flags;
+        assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(open_pass, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_commit(dev, open_pass, &mut fence), NM_V2_ERR_PLAN);
+        nm_v2_batch_destroy(open_pass);
+        assert_eq!(pool_len(dev), 1);
+        assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
+        assert_eq!(pool_len(dev), 0);
         nm_v2_device_destroy(dev);
     }
 
