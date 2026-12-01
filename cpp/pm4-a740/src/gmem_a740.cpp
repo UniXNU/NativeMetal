@@ -339,12 +339,14 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
         out_dw[0] = static_cast<uint32_t>(d * 65535.0f + 0.5f) & 0xFFFFu;
         return;
     }
-    const bool is_srgb = (fmt == NM_FMT_RGBA8_UNORM_SRGB || fmt == NM_FMT_BGRA8_UNORM_SRGB);
+    const bool is_srgb =
+        (fmt == NM_FMT_R8_UNORM_SRGB || fmt == NM_FMT_RG8_UNORM_SRGB ||
+         fmt == NM_FMT_RGBA8_UNORM_SRGB || fmt == NM_FMT_BGRA8_UNORM_SRGB);
     if (is_srgb) {
         for (int i = 0; i < 3; ++i) c[i] = linear_to_srgb(c[i]);
     }
     auto u8_unorm = [](float v) -> uint32_t {
-        if (v <= 0.0f) return 0u;
+        if (!(v > 0.0f)) return 0u;  // also catches NaN, which would otherwise reach the integer cast
         if (v >= 1.0f) return 255u;
         return static_cast<uint32_t>(v * 255.0f + 0.5f);
     };
