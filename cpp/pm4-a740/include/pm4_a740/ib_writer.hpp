@@ -271,7 +271,11 @@ public:
     NmEmitStatus finish(SegmentedBatch &out);
 
 private:
-    static constexpr uint32_t kPostBarrierReserveDwords = 6;
+    static constexpr uint32_t kPostBarrierReserveDwords = 24;
+    static constexpr uint32_t kScratchPostBarrierReserveDwords = 6;
+    [[nodiscard]] uint32_t post_barrier_reserve() const {
+        return limits_.emit_ib1_preamble ? kPostBarrierReserveDwords : kScratchPostBarrierReserveDwords;
+    }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
     static constexpr uint32_t kIb1PreambleDwordsA750 = 386;

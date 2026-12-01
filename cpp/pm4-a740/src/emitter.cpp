@@ -576,6 +576,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         uint32_t rt_w = 0u;
         uint32_t rt_h = 0u;
         bool has_depth_plane = false;
+        bool has_stencil_plane = false;
         bool ds_is_s8_only = false;
         // Phase A intra-pass redundant state skip cache (zero heap allocations).
         bool last_pipe_valid = false;
@@ -930,6 +931,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     ds.depth_test_enable = 0u;
                     ds.depth_write_enable = 0u;
                 }
+                if (!pstate.has_stencil_plane) {
+                    ds.stencil_enable = 0u;
+                    ds.stencil_front_word = 0u;
+                    ds.stencil_back_word = 0u;
+                    ds.stencil_read_write_mask = 0u;
+                }
                 if (pstate.last_ds_valid && std::memcmp(&ds, &pstate.last_ds, sizeof(ds)) == 0) {
                     return NM_EMIT_OK;
                 }
@@ -1193,7 +1200,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = dst_writer.ensure_budget(24, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                return dst_writer.emit_a740_barrier(true, true, false);
+                return dst_writer.emit_a740_barrier(true, true, !record_only);
             }
             case NM_CMD_BARRIER: {
                 const bool flush = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
@@ -1399,6 +1406,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             rp.has_depth_stencil && (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8);
                         gmem_pstate.has_depth_plane =
                             rp.has_depth_stencil && !gmem_pstate.ds_is_s8_only;
+                        gmem_pstate.has_stencil_plane =
+                            rp.has_depth_stencil &&
+                            (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
+                             rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
                         gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
                         for (uint32_t j = ci + 1u; j < end_ci; ++j) {
                             st = emit_render_pass_inner_cmd(body_scratch, j, true, gmem_pstate);
@@ -2044,6 +2055,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         (cand_rp.depth_stencil.pixel_format == NM_FMT_STENCIL8);
                                     p2_pstate.has_depth_plane =
                                         cand_rp.has_depth_stencil && !p2_pstate.ds_is_s8_only;
+                                    p2_pstate.has_stencil_plane =
+                                        cand_rp.has_depth_stencil &&
+                                        (cand_rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
+                                         cand_rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
                                     p2_pstate.fb_load_offsets = &cand_p2_fb_load_offsets;
                                     for (uint32_t j = next_ci + 1u; s_st == NM_EMIT_OK && j < end2; ++j) {
                                         s_st = emit_render_pass_inner_cmd(cand_seam_p2_w, j, true, p2_pstate);
@@ -2822,6 +2837,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         rp.has_depth_stencil && (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8);
                     cur_pass_state.has_depth_plane =
                         rp.has_depth_stencil && !cur_pass_state.ds_is_s8_only;
+                    cur_pass_state.has_stencil_plane =
+                        rp.has_depth_stencil &&
+                        (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
+                         rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
                     for (uint32_t i = 0; i < rp.color_count; ++i) {
                         if ((resolve_mask & (1u << i)) != 0u &&
@@ -2998,9 +3017,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t gx = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);
                 const uint32_t gy = static_cast<uint32_t>(cmd.inline_args[0] >> 32);
                 const uint32_t gz = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
+                const uint32_t raw_llx = static_cast<uint32_t>((cmd.inline_args[1] >> 32) & 0xFFFFu);
+                const uint32_t raw_lly = static_cast<uint32_t>((cmd.inline_args[1] >> 48) & 0xFFFFu);
                 const uint32_t lx = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
                 const uint32_t ly = static_cast<uint32_t>(cmd.inline_args[2] >> 32);
                 const uint32_t lz = static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu);
+                const uint32_t raw_llz = static_cast<uint32_t>((cmd.inline_args[3] >> 32) & 0xFFFFu);
+                if ((cmd.inline_args[3] >> 48) != 0ULL) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
                 const uint64_t bindless_va = cmd.inline_args[4];
 
                 if (gx == 0 || gy == 0 || gz == 0 || lx == 0 || ly == 0 || lz == 0 ||
@@ -3012,9 +3037,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (local_invocations > 1024u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                const uint64_t gsx = static_cast<uint64_t>(gx) * static_cast<uint64_t>(lx);
-                const uint64_t gsy = static_cast<uint64_t>(gy) * static_cast<uint64_t>(ly);
-                const uint64_t gsz = static_cast<uint64_t>(gz) * static_cast<uint64_t>(lz);
+                const uint32_t llx = raw_llx ? raw_llx : lx;
+                const uint32_t lly = raw_lly ? raw_lly : ly;
+                const uint32_t llz = raw_llz ? raw_llz : lz;
+                if (llx > lx || lly > ly || llz > lz) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                const uint64_t gsx = static_cast<uint64_t>(gx - 1u) * static_cast<uint64_t>(lx) + static_cast<uint64_t>(llx);
+                const uint64_t gsy = static_cast<uint64_t>(gy - 1u) * static_cast<uint64_t>(ly) + static_cast<uint64_t>(lly);
+                const uint64_t gsz = static_cast<uint64_t>(gz - 1u) * static_cast<uint64_t>(lz) + static_cast<uint64_t>(llz);
                 if (gsx > UINT32_MAX || gsy > UINT32_MAX || gsz > UINT32_MAX) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
@@ -3120,12 +3151,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 st = writer.emit_pkt4(nd0.reg, ndrange, 7);
                 if (st != NM_EMIT_OK) return st;
 
-                // SP_CS_NDRANGE_7 (A7XX: 0xa9df)
+                // SP_CS_NDRANGE_7 (A7XX: 0xa9df): last workgroup size for unaligned dispatchThreads.
                 const auto nd7 = SP_CS_NDRANGE_7(
                     A7XX,
-                    .localsizex = lx - 1,
-                    .localsizey = ly - 1,
-                    .localsizez = lz - 1,
+                    .localsizex = llx - 1,
+                    .localsizey = lly - 1,
+                    .localsizez = llz - 1,
                 );
                 st = writer.emit_reg32(nd7);
                 if (st != NM_EMIT_OK) return st;
