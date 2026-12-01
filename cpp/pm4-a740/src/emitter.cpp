@@ -28,6 +28,15 @@ void atomic_update_max(std::atomic<uint64_t> &slot, uint64_t val) {
     }
 }
 
+// Whether GMEM tile (tx, ty) overlaps a scissor clip rectangle (NmA740GmemClipRect).
+bool gmem_tile_hits_clip(const NmA740GmemTilePlan &plan, const NmA740GmemClipRect &clip,
+                         uint32_t tx, uint32_t ty) {
+    const uint64_t tile_x0 = static_cast<uint64_t>(tx) * plan.bin_w;
+    const uint64_t tile_y0 = static_cast<uint64_t>(ty) * plan.bin_h;
+    return tile_x0 < clip.x1 && tile_x0 + plan.bin_w > clip.x0 &&
+           tile_y0 < clip.y1 && tile_y0 + plan.bin_h > clip.y0;
+}
+
 bool pre_vsc_fb_guard_disabled() {
     static const bool disabled = []() {
         const char *env = std::getenv("NM_DISABLE_PRE_VSC_FB_GUARD");
@@ -1483,8 +1492,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             uint64_t combined_words = 0ULL;
                             bool use_ib2 = false;
                         };
+                        // `tiles`: tiles actually replayed (plan.total_tiles, or fewer when a scissor clip
+                        // skips tiles outside it).
                         auto compute_gmem_budget = [&](const NmRenderPassBeginPayload &r,
                                                        const NmA740GmemTilePlan &p,
+                                                       uint32_t tiles,
                                                        size_t preamble_words,
                                                        size_t body_words,
                                                        uint32_t reset_mask) -> GmemBudget {
@@ -1544,21 +1556,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                             const bool use_ib2 =
                                 limits.enable_gmem_ib2 &&
-                                p.total_tiles > 1u &&
+                                tiles > 1u &&
                                 body_words > 8u &&
                                 body_words <= 0xFFFFFu;
                             const uint64_t per_tile_words =
                                 tile_ctrl_words + (use_ib2 ? 4ULL : static_cast<uint64_t>(body_words));
                             const uint64_t extra_reset_words =
-                                (p.total_tiles > 1u)
-                                    ? static_cast<uint64_t>(p.total_tiles - 1u) * tile_reset_dwords(reset_mask)
+                                (tiles > 1u)
+                                    ? static_cast<uint64_t>(tiles - 1u) * tile_reset_dwords(reset_mask)
                                     : 0ULL;
                             // Static A740 init is emitted in open_segment() and already accounted
                             // for by IbWriter::kIb1PreambleDwords inside ensure_budget().
                             GmemBudget b{};
                             b.use_ib2 = use_ib2;
                             b.ib1_words = static_cast<uint64_t>(preamble_words) +
-                                          static_cast<uint64_t>(p.total_tiles) * per_tile_words +
+                                          static_cast<uint64_t>(tiles) * per_tile_words +
                                           extra_reset_words + 64ULL;
                             if (use_ib2) {
                                 b.ib2_words = static_cast<uint64_t>(body_words);
@@ -1574,7 +1586,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         std::vector<std::pair<uint32_t, uint32_t>> fused_spans = {{ci, end_ci}};
                         uint32_t tile_reset_mask = compute_tile_reset_mask(fused_spans, nullptr);
                         GmemBudget gmem_budget = compute_gmem_budget(
-                            rp, plan, preamble_batch.words.size(), body_batch.words.size(), tile_reset_mask);
+                            rp, plan, plan.total_tiles, preamble_batch.words.size(), body_batch.words.size(),
+                            tile_reset_mask);
 
                         // Phase 5A: Legal Intra-CB GMEM Pass Fusion (Emitter-level lookahead).
                         // Fuse immediately consecutive GMEM passes targeting identical attachments,
@@ -2036,8 +2049,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     const uint32_t cand_reset_mask =
                                         compute_tile_reset_mask(fused_spans, &cand_extra_span);
                                     const GmemBudget cand_budget = compute_gmem_budget(
-                                        cand_rp, cand_plan, cand_pre_batch.words.size(), cand_body_len,
-                                        cand_reset_mask);
+                                        cand_rp, cand_plan, cand_plan.total_tiles, cand_pre_batch.words.size(),
+                                        cand_body_len, cand_reset_mask);
                                     if (cand_budget.combined_words > UINT32_MAX ||
                                         cand_budget.combined_words + 64ULL > eff_dw_limit ||
                                         cand_bos.size() > limits.max_bo_refs_per_ib ||
@@ -2076,6 +2089,165 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     }
                                 }
                             }
+                        }
+
+                        // Scissor-union render-area clip (freedreno's gallium driver limits restore,
+                        // resolve and binning to the batch's max_scissor, fd_gmem.c). When every
+                        // attachment that is written back is also loaded (Load+Store), pixels outside
+                        // the union of the draws' scissors keep their memory contents, so the per-tile
+                        // LOAD / STORE / CLEAR rectangles shrink to the outward-aligned union and tiles
+                        // that do not touch it are skipped. Requires: no MSAA resolve and no layered
+                        // pass; each fused span (which starts from Metal's default full-target scissor)
+                        // sets a single viewport-0 scissor before each draw; no pipeline writes the
+                        // viewport index; only render-state / draw / fence / barrier commands; and no
+                        // storage writes, timestamps or signalled fences (a culled tile must not drop
+                        // side effects).
+                        struct GmemScissorClip {
+                            bool active = false;
+                            NmA740GmemClipRect rect{};
+                            uint32_t tiles = 0u;
+                        };
+                        auto compute_gmem_scissor_clip = [&]() -> GmemScissorClip {
+                            GmemScissorClip out{};
+                            if (resolve_mask != 0u || rp.reserved > 1u ||
+                                rp.render_width == 0u || rp.render_height == 0u) {
+                                return out;
+                            }
+                            const uint32_t samples = rp.sample_count ? rp.sample_count : 1u;
+                            uint32_t align_w = NM_A740_GMEM_ALIGN_W;
+                            uint32_t align_h = NM_A740_GMEM_ALIGN_H;
+                            // Written-back attachments must be loaded; UBWC ones also widen the clip
+                            // alignment to their compression block (fdl6_get_ubwc_blockwidth, e.g.
+                            // 16x8 for 1x RG8) so no block is partially loaded or stored.
+                            auto check_att = [&](const NmRenderPassAttachmentDesc &att, uint32_t load_act,
+                                                 uint32_t store_act) -> bool {
+                                const bool loads = (load_act == NM_LOAD_ACTION_LOAD);
+                                if (store_act != NM_STORE_ACTION_DONT_CARE && !loads) return false;
+                                if ((loads || store_act != NM_STORE_ACTION_DONT_CARE) &&
+                                    att.layout == NM_LAYOUT_UBWC_4) {
+                                    NmA740Ubwc4Layout ubwc{};
+                                    if (nm_a740_compute_ubwc4_layout(att.width, att.height, att.pixel_format,
+                                                                     samples, 1u, 1u, &ubwc) != NM_EMIT_OK ||
+                                        ubwc.block_width == 0u || ubwc.block_height == 0u ||
+                                        !std::has_single_bit(ubwc.block_width) ||
+                                        !std::has_single_bit(ubwc.block_height)) {
+                                        return false;
+                                    }
+                                    align_w = std::max(align_w, ubwc.block_width);
+                                    align_h = std::max(align_h, ubwc.block_height);
+                                }
+                                return true;
+                            };
+                            for (uint32_t k = 0; k < rp.color_count; ++k) {
+                                const auto &att = rp.colors[k];
+                                if (att.pixel_format == NM_FMT_NONE) continue;
+                                if (!check_att(att, att.load_action, att.store_action)) return out;
+                            }
+                            if (rp.has_depth_stencil) {
+                                const auto &ds = rp.depth_stencil;
+                                const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+                                if (!is_s8_only && !check_att(ds, ds.load_action, ds.store_action)) return out;
+                                if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                                    const bool has_s = (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u;
+                                    const uint32_t s_load = has_s
+                                        ? ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
+                                        : ds.load_action;
+                                    const uint32_t s_store = has_s
+                                        ? ((ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & NM_ATT_FLAG_STENCIL_STORE_MASK)
+                                        : ds.store_action;
+                                    if (!check_att(ds, s_load, s_store)) return out;
+                                }
+                            }
+                            uint32_t ux0 = rp.render_width, uy0 = rp.render_height, ux1 = 0u, uy1 = 0u;
+                            uint32_t draws = 0u;
+                            for (const auto &sp : fused_spans) {
+                                if (pass_body_unsafe_for_multitile_gmem(sp.first, sp.second)) return out;
+                                bool sc_valid = false;
+                                uint32_t sx0 = 0u, sy0 = 0u, sx1 = 0u, sy1 = 0u;
+                                for (uint32_t j = sp.first + 1u; j < sp.second; ++j) {
+                                    const auto &c = commands[j];
+                                    switch (c.opcode) {
+                                        case NM_CMD_SET_VIEWPORT_SCISSOR: {
+                                            if (c.payload_bytes != sizeof(NmViewportScissorPayload)) return out;
+                                            NmViewportScissorPayload vp{};
+                                            std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset,
+                                                        sizeof(vp));
+                                            if (vp.viewport_index != 0u || vp.viewport_count > 1u) return out;
+                                            const uint64_t ex = static_cast<uint64_t>(vp.scissor_x) + vp.scissor_w;
+                                            const uint64_t ey = static_cast<uint64_t>(vp.scissor_y) + vp.scissor_h;
+                                            sx0 = std::min(vp.scissor_x, rp.render_width);
+                                            sy0 = std::min(vp.scissor_y, rp.render_height);
+                                            sx1 = static_cast<uint32_t>(std::min<uint64_t>(ex, rp.render_width));
+                                            sy1 = static_cast<uint32_t>(std::min<uint64_t>(ey, rp.render_height));
+                                            sc_valid = true;
+                                            break;
+                                        }
+                                        case NM_CMD_BIND_RENDER_PIPELINE: {
+                                            // Linkage extension follows the base and MRT payloads.
+                                            const uint32_t off_link = static_cast<uint32_t>(
+                                                sizeof(NmRenderPipelinePayload) + sizeof(NmRenderPipelineMrtExtPayload));
+                                            if (c.payload_bytes >= off_link + sizeof(NmRenderPipelineLinkageExtPayload)) {
+                                                NmRenderPipelineLinkageExtPayload link{};
+                                                std::memcpy(&link,
+                                                            batch_bytes + hdr.payload_offset + c.payload_offset + off_link,
+                                                            sizeof(link));
+                                                if (link.viewport_loc < 255u) return out;
+                                            }
+                                            break;
+                                        }
+                                        case NM_CMD_DRAW_PRIMITIVES:
+                                        case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+                                        case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
+                                        case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
+                                            if (!sc_valid) return out;
+                                            draws += 1u;
+                                            if (sx0 < sx1 && sy0 < sy1) {
+                                                ux0 = std::min(ux0, sx0);
+                                                uy0 = std::min(uy0, sy0);
+                                                ux1 = std::max(ux1, sx1);
+                                                uy1 = std::max(uy1, sy1);
+                                            }
+                                            break;
+                                        case NM_CMD_NOP:
+                                        case NM_CMD_SET_VERTEX_BUFFERS:
+                                        case NM_CMD_SET_DEPTH_STENCIL_STATE:
+                                        case NM_CMD_SET_DEPTH_BIAS:
+                                        case NM_CMD_SET_BLEND_COLOR:
+                                        case NM_CMD_SET_GRAPHICS_CONSTANTS:
+                                        case NM_CMD_SET_GRAPHICS_BINDLESS:
+                                        case NM_CMD_SET_SHADER_UBO:
+                                        case NM_CMD_SET_FS_PREFETCH:
+                                        case NM_CMD_WAIT_FENCE:
+                                        case NM_CMD_SIGNAL_FENCE:
+                                        case NM_CMD_BARRIER:
+                                            break;
+                                        default:
+                                            return out;
+                                    }
+                                }
+                            }
+                            // Valid scissors are non-empty and inside the target, so the union is too.
+                            if (draws == 0u || ux0 >= ux1 || uy0 >= uy1) return out;
+                            out.active = true;
+                            out.rect.x0 = ux0 & ~(align_w - 1u);
+                            out.rect.y0 = uy0 & ~(align_h - 1u);
+                            out.rect.x1 = std::min((ux1 + align_w - 1u) & ~(align_w - 1u), plan.resolve_w_aligned);
+                            out.rect.y1 = std::min((uy1 + align_h - 1u) & ~(align_h - 1u), plan.resolve_h_aligned);
+                            for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
+                                for (uint32_t tx = 0; tx < plan.tile_count_x; ++tx) {
+                                    if (gmem_tile_hits_clip(plan, out.rect, tx, ty)) out.tiles += 1u;
+                                }
+                            }
+                            return out;
+                        };
+                        const GmemScissorClip scissor_clip = compute_gmem_scissor_clip();
+                        // Tiles replayed below; budget, IB2 outlining and per-tile FB-fetch costs use it.
+                        const uint32_t gmem_active_tiles =
+                            scissor_clip.active ? scissor_clip.tiles : plan.total_tiles;
+                        if (scissor_clip.active) {
+                            gmem_budget = compute_gmem_budget(rp, plan, gmem_active_tiles,
+                                                              preamble_batch.words.size(),
+                                                              body_batch.words.size(), tile_reset_mask);
                         }
 
                         bool fallback_sysmem = false;
@@ -2135,7 +2307,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         };
                         auto split_body_at_fb_loads = [&]() -> std::vector<GmemBodyChunk> {
                             const uint32_t body_len = static_cast<uint32_t>(body_batch.words.size());
-                            const bool allow_ib2 = limits.enable_gmem_ib2 && plan.total_tiles > 1u;
+                            const bool allow_ib2 = limits.enable_gmem_ib2 && gmem_active_tiles > 1u;
                             std::vector<GmemBodyChunk> chunks;
                             uint32_t cursor = 0u;
                             auto add_chunk = [&](uint32_t end, bool load_after) {
@@ -2156,7 +2328,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // Account for the per-tile OPT-NM1 flush + SB6_FS_TEX load(s) and the 64B-aligned
                         // descriptor block in the IB2 tail.
                         auto add_gmem_fb_fetch_budget = [&](GmemBudget &b, uint64_t fb_desc_dw) {
-                            const uint64_t tiles = static_cast<uint64_t>(plan.total_tiles);
+                            const uint64_t tiles = static_cast<uint64_t>(gmem_active_tiles);
                             if (body_fb_load_offsets.empty()) {
                                 // One load at tile begin (FB-fetch barrier without FB-fetch pipelines):
                                 // flush + load ~24 dw/tile.
@@ -2325,14 +2497,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 if (st != NM_EMIT_OK) return st;
                             }
 
+                            const NmA740GmemClipRect *tile_clip =
+                                scissor_clip.active ? &scissor_clip.rect : nullptr;
                             bool is_first_tile = true;
                             for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
                                 for (uint32_t ix = 0; ix < plan.tile_count_x; ++ix) {
                                     const uint32_t tx = (ty & 1u) ? (plan.tile_count_x - 1u - ix) : ix;
+                                    if (scissor_clip.active && !gmem_tile_hits_clip(plan, scissor_clip.rect, tx, ty)) {
+                                        continue;
+                                    }
                                     st = emit_gmem_tile_begin(writer, rp, plan, tx, ty,
                                                               is_first_tile ? 0u : tile_reset_mask,
                                                               fb_desc_word_offset, gmem_fb_tex_count,
-                                                              !split_body_for_fb_load);
+                                                              !split_body_for_fb_load, tile_clip);
                                     is_first_tile = false;
                                     if (st != NM_EMIT_OK) return st;
                                     if (split_body_for_fb_load) {
@@ -2358,7 +2535,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         }
                                         if (st != NM_EMIT_OK) return st;
                                     }
-                                    st = emit_gmem_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask);
+                                    st = emit_gmem_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
+                                                                tile_clip);
                                     if (st != NM_EMIT_OK) return st;
                                 }
                             }
