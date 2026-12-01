@@ -1537,8 +1537,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
         if (res.nir_text.find("load_ubo") == std::string::npos ||
             res.nir_text.find("load_ssbo") == std::string::npos ||
             res.disasm_text.find("ldc") == std::string::npos ||
-            res.disasm_text.find("ldib") == std::string::npos) {
-            std::fprintf(stderr, "[FAIL] v10 const-buf #1a expected both load_ubo/ldc and load_ssbo/ldib\nNIR:\n%s\nIR3:\n%s\n",
+            res.disasm_text.find("isam.v") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v10 const-buf #1a expected both load_ubo/ldc and load_ssbo/isam.v\nNIR:\n%s\nIR3:\n%s\n",
                          res.nir_text.c_str(), res.disasm_text.c_str());
             return false;
         }
@@ -3643,6 +3643,174 @@ bool test_opaque_pointer_texture_arg(struct ir3_compiler *ir3) {
     return true;
 }
 
+// Read-only buffer loads that cannot alias a write in the same dispatch are marked ACCESS_CAN_REORDER
+// (constant address space always; read-only device buffers when the shader writes no buffer), which
+// lets ir3 hoist uniform loads into the preamble and use isam.v.
+bool test_readonly_ssbo_can_reorder(struct ir3_compiler *ir3) {
+    // a. Unbounded constant float4* (as=2, buffer_size=0): uniform load -> preamble stsc, divergent -> isam.v
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t tp_const = mb.t_ptr(tf4, 2);
+        const uint32_t tp_dev = mb.t_ptr(tf4, 1);
+        const uint32_t main_t = mb.t_fn(tv, {tp_const, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("b1_const_ssbo_preamble_isam_cs", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        // Uniform load at index 0 from unbounded constant buffer
+        AirInst gu{}; gu.kind = InstKind::Gep; gu.type_id = tp_const; gu.aux_type_id = tf4; gu.operands = {args[0], c0};
+        const uint32_t pu = mb.emit(fidx, 0, gu);
+        AirInst lu{}; lu.kind = InstKind::Load; lu.type_id = tf4; lu.operands = {pu}; lu.alignment = 16;
+        const uint32_t vu = mb.emit(fidx, 0, lu);
+        // Divergent load at index (tid + 1) from same unbounded constant buffer
+        AirInst idx_add{}; idx_add.kind = InstKind::BinOp; idx_add.type_id = ti32; idx_add.opcode = 0; idx_add.operands = {args[2], c1};
+        const uint32_t didx = mb.emit(fidx, 0, idx_add);
+        AirInst gd{}; gd.kind = InstKind::Gep; gd.type_id = tp_const; gd.aux_type_id = tf4; gd.operands = {args[0], didx};
+        const uint32_t pd = mb.emit(fidx, 0, gd);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf4; ld.operands = {pd}; ld.alignment = 16;
+        const uint32_t vd = mb.emit(fidx, 0, ld);
+        // out[tid] = vu + vd
+        AirInst add{}; add.kind = InstKind::BinOp; add.type_id = tf4; add.opcode = 0; add.operands = {vu, vd};
+        const uint32_t sum = mb.emit(fidx, 0, add);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf4; go.operands = {args[1], args[2]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, sum}; st.alignment = 16;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "b1_const_ssbo_preamble_isam_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta bc = make_buf_arg(0, 0, 2, 0, 16);
+        bc.access = NM_AIR_ACCESS_READ;
+        ep.inputs = {bc, make_buf_arg(1, 1, 1, 0, 16), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        opts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK ||
+            res.disasm_text.find("shps") == std::string::npos ||
+            res.disasm_text.find("stc.") == std::string::npos ||
+            res.disasm_text.find("c0.x") == std::string::npos ||
+            res.disasm_text.find("isam.v") == std::string::npos ||
+            res.disasm_text.find("ldib") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] ro-ssbo #a unbounded constant preamble(stc->c0)+isam.v: st=%d err=%s\nIR3:\n%s\n",
+                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // b-1. Pure-read FS with read-only device float4* (as=1, access=READ, 0 writes) -> isam.v (0 ldib)
+    {
+        ModBuilder mb;
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t tp_dev = mb.t_ptr(tf4, 1);
+        const uint32_t main_t = mb.t_fn(tf4, {tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("b1_ro_dev_fs", main_t, false);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst g{}; g.kind = InstKind::Gep; g.type_id = tp_dev; g.aux_type_id = tf4; g.operands = {args[0], args[1]};
+        const uint32_t p = mb.emit(fidx, 0, g);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf4; ld.operands = {p}; ld.alignment = 16;
+        const uint32_t v = mb.emit(fidx, 0, ld);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {v};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "b1_ro_dev_fs";
+        AirArgMeta bd = make_buf_arg(0, 0, 1, 0, 16);
+        bd.access = NM_AIR_ACCESS_READ;
+        AirArgMeta idx_in{}; idx_in.arg_index = 1; idx_in.kind = AirArgKind::FragmentInput;
+        idx_in.interp = AirInterpMode::Flat; idx_in.stage_io_tag = "user(idx)";
+        ep.inputs = {bd, idx_in};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK ||
+            res.disasm_text.find("isam.v") == std::string::npos ||
+            res.disasm_text.find("ldib") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] ro-ssbo #b-1 pure-read FS device SSBO -> isam.v: st=%d err=%s\nIR3:\n%s\n",
+                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // b-2. Compute shader WITH store_ssbo: read-only device buf stays ldib (aliasing-safe),
+    //        while unbounded constant buf in the same shader STILL uses isam.v!
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t tp_const = mb.t_ptr(tf32, 2);
+        const uint32_t main_t = mb.t_fn(tv, {tp_dev, tp_const, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("b1_mixed_write_cs", main_t, false);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = tp_dev; g0.aux_type_id = tf32; g0.operands = {args[0], args[3]};
+        const uint32_t p0 = mb.emit(fidx, 0, g0);
+        AirInst l0{}; l0.kind = InstKind::Load; l0.type_id = tf32; l0.operands = {p0}; l0.alignment = 4;
+        const uint32_t v0 = mb.emit(fidx, 0, l0);
+        AirInst g1{}; g1.kind = InstKind::Gep; g1.type_id = tp_const; g1.aux_type_id = tf32; g1.operands = {args[1], args[3]};
+        const uint32_t p1 = mb.emit(fidx, 0, g1);
+        AirInst l1{}; l1.kind = InstKind::Load; l1.type_id = tf32; l1.operands = {p1}; l1.alignment = 4;
+        const uint32_t v1 = mb.emit(fidx, 0, l1);
+        AirInst add{}; add.kind = InstKind::BinOp; add.type_id = tf32; add.opcode = 0; add.operands = {v0, v1};
+        const uint32_t sum = mb.emit(fidx, 0, add);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32; go.operands = {args[2], args[3]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, sum}; st.alignment = 4;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "b1_mixed_write_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta b_ro_dev = make_buf_arg(0, 0, 1);
+        b_ro_dev.access = NM_AIR_ACCESS_READ;
+        AirArgMeta b_const = make_buf_arg(1, 1, 2);
+        b_const.access = NM_AIR_ACCESS_READ;
+        ep.inputs = {b_ro_dev, b_const, make_buf_arg(2, 2, 1), make_sys_arg(3, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK ||
+            res.disasm_text.find("ldib") == std::string::npos ||
+            res.disasm_text.find("isam.v") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] ro-ssbo #b-2 CS with store must keep ro-device=ldib & constant=isam.v: st=%d err=%s\nIR3:\n%s\n",
+                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    std::printf("[PASS] read-only SSBO reorder: constant preamble + isam.v, read-only device isam.v, write-safe ldib\n");
+    return true;
+}
+
 #endif
 
 } // namespace
@@ -3693,6 +3861,7 @@ int main() {
     if (!test_fc_harvest_log()) ++failures;
     if (!test_resource_array_args_and_texture_provenance(ir3)) ++failures;
     if (!test_opaque_pointer_texture_arg(ir3)) ++failures;
+    if (!test_readonly_ssbo_can_reorder(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

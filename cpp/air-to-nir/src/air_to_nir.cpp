@@ -73,6 +73,7 @@ struct PointerRef {
     uint32_t array_length = 1;
     bool is_resource_array_ptr = false;
     uint32_t access = 1;
+    uint32_t address_space = 1; // Metal address space of the buffer (1 = device, 2 = constant)
     uint32_t fc_index = 0;
     uint32_t shared_base = 0;
     nir_variable *local_var = nullptr;
@@ -1325,6 +1326,7 @@ private:
                 av.ptr.desc_slot = arg.location_index;
                 av.ptr.buffer_size = arg.buffer_size;
                 av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
+                av.ptr.address_space = arg.address_space;
                 av.ptr.pointee_tid = (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer)
                                          ? cur_mod_->types[tid].elem_type
                                          : 0;
@@ -1381,6 +1383,7 @@ private:
                 av.ptr.desc_slot = arg.location_index;
                 av.ptr.buffer_size = arg.buffer_size;
                 av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
+                av.ptr.address_space = arg.address_space;
                 av.ptr.pointee_tid = (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer)
                                          ? cur_mod_->types[tid].elem_type
                                          : 0;
@@ -2349,6 +2352,7 @@ private:
         out_ptr.metal_index = field_id;
         out_ptr.desc_slot = slot;
         out_ptr.access = hit->access ? hit->access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
+        out_ptr.address_space = hit->address_space;
         out_ptr.buffer_size = hit->buffer_size;
         out_ptr.pointee_tid = (res_ptr_tid < cur_mod_->types.size() && cur_mod_->types[res_ptr_tid].kind == TypeKind::Pointer)
                                   ? cur_mod_->types[res_ptr_tid].elem_type
@@ -2722,7 +2726,11 @@ private:
                                ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
             struct _nir_load_ssbo_indices idx{};
-            if (!(ptr.access & NM_AIR_ACCESS_WRITE)) {
+            if (ptr.address_space == 2u) {
+                // MSL `constant` memory cannot change during the draw/dispatch, so the load may be
+                // reordered (ir3 can then hoist uniform loads into the preamble and use isam.v).
+                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+            } else if (!(ptr.access & NM_AIR_ACCESS_WRITE)) {
                 idx.access = ACCESS_NON_WRITEABLE;
             }
             idx.align_mul = eff_align;
