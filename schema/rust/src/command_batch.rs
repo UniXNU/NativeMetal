@@ -7,10 +7,10 @@ use crate::resource::{BackendKind, NmResourceDescriptor};
 pub const NM_COMMAND_BATCH_MAGIC: u32 = 0x4E4D_4342; // "NMCB"
 pub const NM_COMMAND_BATCH_ABI_MAJOR: u16 = 1;
 pub const NM_COMMAND_BATCH_ABI_MINOR: u16 = 2;
-pub const NM_COMMAND_BATCH_MAX_BYTES: u32 = 64 * 1024 * 1024;
-pub const NM_COMMAND_BATCH_MAX_COMMANDS: u32 = 65_536;
-pub const NM_COMMAND_BATCH_MAX_RESOURCES: u32 = 16_384;
-pub const NM_COMMAND_BATCH_MAX_RELOCS: u32 = 65_536;
+pub const NM_COMMAND_BATCH_MAX_BYTES: u32 = 256 * 1024 * 1024;
+pub const NM_COMMAND_BATCH_MAX_COMMANDS: u32 = 1_048_576;
+pub const NM_COMMAND_BATCH_MAX_RESOURCES: u32 = 65_536;
+pub const NM_COMMAND_BATCH_MAX_RELOCS: u32 = 1_048_576;
 pub const NM_COMMAND_BATCH_MAX_FENCES: u32 = 4_096;
 pub const NM_MAX_IB_SEGMENTS_PER_SUBMIT: u32 = 128;
 
@@ -919,20 +919,33 @@ fn serialize_command_batch_opts(
     let mut out = Vec::with_capacity(total_bytes);
     push_struct_bytes(&mut out, &hdr);
     out.resize(commands_offset, 0);
-    for c in commands {
-        push_struct_bytes(&mut out, c);
+    if !commands.is_empty() {
+        // SAFETY: NmCommandRecord is #[repr(C)] POD with no padding-dependent invariants.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(commands.as_ptr().cast::<u8>(), commands_bytes)
+        };
+        out.extend_from_slice(bytes);
     }
     out.resize(resources_offset, 0);
-    for r in resources {
-        push_struct_bytes(&mut out, r);
+    if !resources.is_empty() {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(resources.as_ptr().cast::<u8>(), resources_bytes)
+        };
+        out.extend_from_slice(bytes);
     }
     out.resize(relocs_offset, 0);
-    for rel in relocs {
-        push_struct_bytes(&mut out, rel);
+    if !relocs.is_empty() {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(relocs.as_ptr().cast::<u8>(), relocs_bytes)
+        };
+        out.extend_from_slice(bytes);
     }
     out.resize(fences_offset, 0);
-    for f in fences {
-        push_struct_bytes(&mut out, f);
+    if !fences.is_empty() {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(fences.as_ptr().cast::<u8>(), fences_bytes)
+        };
+        out.extend_from_slice(bytes);
     }
     out.resize(payload_offset, 0);
     out.extend_from_slice(payload);
@@ -941,9 +954,8 @@ fn serialize_command_batch_opts(
         let crc = compute_batch_checksum(&out);
         let csum_off = offset_of!(NmCommandBatchHeader, checksum);
         out[csum_off..csum_off + 4].copy_from_slice(&crc.to_le_bytes());
+        validate_command_batch_opts(&out, address_space_generation, true)?;
     }
-
-    validate_command_batch_opts(&out, address_space_generation, verify_checksum)?;
     Ok(out)
 }
 
