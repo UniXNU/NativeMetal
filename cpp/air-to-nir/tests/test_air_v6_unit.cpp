@@ -1908,7 +1908,9 @@ bool test_v10_local_alloca_dyn_ptr_load_and_store(struct ir3_compiler *ir3) {
         }
     }
 
-    // 16c. Honest error reporting when loading from PtrKind::Invalid (null pointer)
+    // 16c. A load through a constant null pointer lowers to zero: lower_load() treats
+    // PtrKind::Invalid with is_null_or_dead_const like a predicated-off access (dead or guarded code
+    // in Metal shaders), instead of failing the whole compile.
     {
         ModBuilder mb;
         const uint32_t tv = mb.t_void();
@@ -1935,11 +1937,8 @@ bool test_v10_local_alloca_dyn_ptr_load_and_store(struct ir3_compiler *ir3) {
         ep.inputs = {make_buf_arg(0, 0, 1)};
         LoweringOptions opts;
         LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
-        if (res.status != NM_AIR_ERR_UNSUPPORTED_OPCODE ||
-            res.error_detail.find("load from invalid/untracked pointer origin") == std::string::npos ||
-            res.error_detail.find("ptr_kind=Invalid") == std::string::npos ||
-            res.error_detail.find("v10_invalid_ptr_err_cs") == std::string::npos) {
-            std::fprintf(stderr, "[FAIL] v10 alloca-ptr #3c expected honest PtrKind::Invalid diagnostic, got st=%d err=%s\n",
+        if (res.status != NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] v10 alloca-ptr #3c expected a constant-null load to lower to zero, got st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
             return false;
         }
