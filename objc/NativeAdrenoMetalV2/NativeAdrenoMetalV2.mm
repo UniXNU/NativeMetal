@@ -5548,8 +5548,39 @@ static uint64_t nm_v2_iogpu_zero_stub(id, SEL) { return 0; }
 static float nm_v2_iogpu_float_zero_stub(id, SEL) { return 0.0f; }
 static double nm_v2_iogpu_double_zero_stub(id, SEL) { return 0.0; }
 
+// Type encoding of `selector` when a protocol `cls` (or a superclass) conforms to, or one it
+// inherits, declares it as a REQUIRED instance method; nullptr otherwise. Optional selectors stay
+// unanswered so callers that probe them with respondsToSelector: keep their fallback paths.
+static const char *nm_v2_protocol_method_encoding_in(Protocol *proto, SEL selector, unsigned depth) {
+    if (!proto || depth > 8u) return nullptr;
+    struct objc_method_description md = protocol_getMethodDescription(proto, selector, YES, YES);
+    if (md.name && md.types && md.types[0] != '\0') return md.types;
+    unsigned count = 0;
+    Protocol *__unsafe_unretained *parents = protocol_copyProtocolList(proto, &count);
+    const char *found = nullptr;
+    for (unsigned i = 0; parents && i < count && !found; ++i) {
+        found = nm_v2_protocol_method_encoding_in(parents[i], selector, depth + 1u);
+    }
+    free(parents);
+    return found;
+}
+
+static const char *nm_v2_protocol_method_encoding(Class cls, SEL selector) {
+    for (Class cur = cls; cur != Nil; cur = class_getSuperclass(cur)) {
+        unsigned count = 0;
+        Protocol *__unsafe_unretained *protos = class_copyProtocolList(cur, &count);
+        const char *found = nullptr;
+        for (unsigned i = 0; protos && i < count && !found; ++i) {
+            found = nm_v2_protocol_method_encoding_in(protos[i], selector, 0u);
+        }
+        free(protos);
+        if (found) return found;
+    }
+    return nullptr;
+}
+
 static BOOL nm_v2_resolve_ref_instance_method(Class cls, SEL selector, const char *refClassName) {
-    if (!cls || !selector || !refClassName) return NO;
+    if (!cls || !selector) return NO;
     const char *sname = sel_getName(selector);
     if (!sname || sname[0] == '\0') return NO;
     if (strcmp(sname, "targetDeviceInfo") == 0 ||
@@ -5559,11 +5590,18 @@ static BOOL nm_v2_resolve_ref_instance_method(Class cls, SEL selector, const cha
         strncmp(sname, "new", 3) == 0) {
         return NO;
     }
-    Class ref = objc_getClass(refClassName);
+    Class ref = refClassName ? objc_getClass(refClassName) : Nil;
     Method m = ref ? class_getInstanceMethod(ref, selector) : nullptr;
-    if (!m) return NO;
-    const char *enc = method_getTypeEncoding(m);
-    if (!enc || enc[0] == '\0') return NO;
+    const char *enc = m ? method_getTypeEncoding(m) : nullptr;
+    // A newer macOS can add required protocol selectors that the reference class leaves to
+    // subclasses too (a client calling one raises NSInvalidArgumentException). Fall back to the
+    // conformed protocol's encoding, but only stub scalar/void returns there: never objects or
+    // pointers.
+    const BOOL fromProtocol = (!enc || enc[0] == '\0');
+    if (fromProtocol) {
+        enc = nm_v2_protocol_method_encoding(cls, selector);
+        if (!enc || enc[0] == '\0') return NO;
+    }
     const char *ret = enc;
     while (*ret == 'r' || *ret == 'n' || *ret == 'N' || *ret == 'o' ||
            *ret == 'O' || *ret == 'R' || *ret == 'V' || *ret == 'A') {
@@ -5583,11 +5621,19 @@ static BOOL nm_v2_resolve_ref_instance_method(Class cls, SEL selector, const cha
         case 'L':
         case 'Q':
         case 'B':
+            stub = (IMP)nm_v2_iogpu_zero_stub;
+            break;
         case '@':
         case '#':
         case ':':
         case '^':
         case '*':
+            if (fromProtocol) {
+                fprintf(stderr,
+                        "[NativeAdrenoMetalV2] protocol resolver declined object/pointer -[%s %s] (enc=%s)\n",
+                        class_getName(cls), sname, enc);
+                return NO;
+            }
             stub = (IMP)nm_v2_iogpu_zero_stub;
             break;
         case 'f':
@@ -5599,16 +5645,16 @@ static BOOL nm_v2_resolve_ref_instance_method(Class cls, SEL selector, const cha
         default:
             fprintf(stderr,
                     "[NativeAdrenoMetalV2] SPI resolver declined non-scalar -[%s %s] (ref=%s enc=%s)\n",
-                    class_getName(cls), sname, refClassName, enc);
+                    class_getName(cls), sname, fromProtocol ? "protocol" : refClassName, enc);
             return NO;
     }
     const BOOL added = class_addMethod(cls, selector, stub, enc);
     if (added) {
-        nm_v2_oslog_err("SPI-STUB -[%s %s] (ref=%s enc=%s)",
-                        class_getName(cls), sname, refClassName, enc);
+        const char *src = fromProtocol ? "protocol" : refClassName;
+        nm_v2_oslog_err("SPI-STUB -[%s %s] (ref=%s enc=%s)", class_getName(cls), sname, src, enc);
         fprintf(stderr,
                 "[NativeAdrenoMetalV2] SPI fallback stub installed: -[%s %s] (ref=%s enc=%s)\n",
-                class_getName(cls), sname, refClassName, enc);
+                class_getName(cls), sname, src, enc);
     }
     return added;
 }
@@ -5631,6 +5677,18 @@ static void nm_v2_register_spi_protocols(void);
     NSArray *_resources;
 }
 - (BOOL)containsResource:(id<MTLResource>)resource;
+@end
+
+// MTLResidencySet bookkeeping only: every BO this driver allocates stays resident, so residency
+// requests and command-queue / command-buffer attachment are no-ops.
+@interface NMV2ResidencySet : NMV2Object <MTLResidencySet> {
+@public
+    NMV2Lock _lock;
+    __weak id<MTLDevice> _device;
+    NSString *_label;
+    NSMutableOrderedSet *_stagedAllocations;
+    uint64_t _committedBytes;
+}
 @end
 
 // ============================================================================
@@ -6679,8 +6737,8 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
     return nullptr;
 }
 + (BOOL)resolveInstanceMethod:(SEL)sel {
-    const char *refName = [self nmV2ReferenceIOGPUClassName];
-    if (refName && nm_v2_resolve_ref_instance_method(self, sel, refName)) {
+    // A null reference class still gets the conformed-protocol fallback.
+    if (nm_v2_resolve_ref_instance_method(self, sel, [self nmV2ReferenceIOGPUClassName])) {
         return YES;
     }
     return [super resolveInstanceMethod:sel];
@@ -6691,6 +6749,70 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
 - (BOOL)containsResource:(id<MTLResource>)resource {
     if (!resource || !_resources) return NO;
     return [_resources containsObject:resource];
+}
+@end
+
+@implementation NMV2ResidencySet
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalResidencySet"; }
+- (instancetype)init {
+    self = [super init];
+    if (!self) return nil;
+    _stagedAllocations = [[NSMutableOrderedSet alloc] init];
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { return _label; }
+// Sum of the allocations as of the last -commit (Metal semantics).
+- (uint64_t)allocatedSize {
+    NMV2_LOCK(self) { return _committedBytes; }
+}
+- (void)requestResidency {}
+- (void)endResidency {}
+- (void)addAllocation:(id<MTLAllocation>)allocation {
+    if (!allocation) return;
+    NMV2_LOCK(self) { [_stagedAllocations addObject:allocation]; }
+}
+- (void)addAllocations:(const id<MTLAllocation> __nonnull[__nonnull])allocations count:(NSUInteger)count {
+    if (!allocations) return;
+    NMV2_LOCK(self) {
+        for (NSUInteger i = 0; i < count; ++i) {
+            if (allocations[i]) [_stagedAllocations addObject:allocations[i]];
+        }
+    }
+}
+- (void)removeAllocation:(id<MTLAllocation>)allocation {
+    if (!allocation) return;
+    NMV2_LOCK(self) { [_stagedAllocations removeObject:allocation]; }
+}
+- (void)removeAllocations:(const id<MTLAllocation> __nonnull[__nonnull])allocations count:(NSUInteger)count {
+    if (!allocations) return;
+    NMV2_LOCK(self) {
+        for (NSUInteger i = 0; i < count; ++i) {
+            if (allocations[i]) [_stagedAllocations removeObject:allocations[i]];
+        }
+    }
+}
+- (void)removeAllAllocations {
+    NMV2_LOCK(self) { [_stagedAllocations removeAllObjects]; }
+}
+- (BOOL)containsAllocation:(id<MTLAllocation>)anAllocation {
+    if (!anAllocation) return NO;
+    NMV2_LOCK(self) { return [_stagedAllocations containsObject:anAllocation]; }
+}
+- (NSArray<id<MTLAllocation>> *)allAllocations {
+    NMV2_LOCK(self) { return [_stagedAllocations.array copy]; }
+}
+- (NSUInteger)allocationCount {
+    NMV2_LOCK(self) { return _stagedAllocations.count; }
+}
+- (void)commit {
+    NMV2_LOCK(self) {
+        uint64_t total = 0ULL;
+        for (id<MTLAllocation> a in _stagedAllocations) {
+            if ([a respondsToSelector:@selector(allocatedSize)]) total += (uint64_t)a.allocatedSize;
+        }
+        _committedBytes = total;
+    }
 }
 @end
 
@@ -7567,6 +7689,16 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         }
         _deallocator = nil;
     }
+}
+// Remote (cross-GPU) views and MTLTensor are not supported (supportsTensors == NO).
+- (id<MTLBuffer>)newRemoteBufferViewForDevice:(id<MTLDevice>)device {
+    (void)device;
+    return nil;
+}
+- (id)newTensorWithDescriptor:(id)descriptor offset:(NSUInteger)offset error:(NSError **)error {
+    (void)descriptor; (void)offset;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLTensor is unsupported");
+    return nil;
 }
 @end
 
@@ -8581,6 +8713,13 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         _iosurface = nullptr;
     }
 }
+// Remote (cross-GPU) views and shared texture handles are not supported
+// (supportsSharedTextureHandles == NO).
+- (id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)device {
+    (void)device;
+    return nil;
+}
+- (MTLSharedTextureHandle *)newSharedTextureHandle { return nil; }
 @end
 
 @implementation NMV2Heap
@@ -8852,6 +8991,24 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         nm_v2_resource_destroy(dev, _res.token_id, _res.token_generation,
                                _res.token_kind, _res.token_flags);
     }
+}
+// No ray tracing (supportsRaytracing == NO): heaps hand out no acceleration structures.
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
+    (void)size;
+    return nil;
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    (void)descriptor;
+    return nil;
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset {
+    (void)size; (void)offset;
+    return nil;
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                                                                offset:(NSUInteger)offset {
+    (void)descriptor; (void)offset;
+    return nil;
 }
 @end
 
@@ -10583,6 +10740,18 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
     }
 #endif
 }
+// Argument encoders are not created from functions (argumentBuffersSupport is Tier 1 and
+// encoders come from the device).
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex {
+    (void)bufferIndex;
+    return nil;
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex
+                                                 reflection:(MTLAutoreleasedArgument *)reflection {
+    (void)bufferIndex;
+    if (reflection) *reflection = nil;
+    return nil;
+}
 @end
 
 static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
@@ -10800,6 +10969,24 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     }
     return [_metallibData writeToURL:url options:NSDataWritingAtomic error:error];
 }
+// No ray tracing (supportsRaytracing == NO): no intersection functions.
+- (id<MTLFunction>)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)descriptor
+                                                   error:(NSError **)error {
+    (void)descriptor;
+    if (error) {
+        *error = nm_make_library_error(MTLLibraryErrorUnsupported, @"intersection functions are unsupported");
+    }
+    return nil;
+}
+- (void)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)descriptor
+                            completionHandler:(void (^)(id<MTLFunction> function, NSError *error))completionHandler {
+    if (!completionHandler) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        id<MTLFunction> fn = [self newIntersectionFunctionWithDescriptor:descriptor error:&err];
+        completionHandler(fn, err);
+    });
+}
 @end
 
 @implementation NMV2FunctionHandle
@@ -10807,7 +10994,21 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (id<MTLDevice>)device { return _device; }
 - (MTLFunctionType)functionType { return _functionType; }
 - (NSString *)name { return _name; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_globalTraceObjectID}; }
 @end
+
+static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> device,
+                                                                  MTLVisibleFunctionTableDescriptor *descriptor) {
+    if (!descriptor) return nil;
+    NMV2VisibleFunctionTable *vft = [[NMV2VisibleFunctionTable alloc] init];
+    vft->_device = device;
+    vft->_functionCount = descriptor.functionCount;
+    vft->_entries = [[NSMutableArray alloc] initWithCapacity:descriptor.functionCount];
+    for (NSUInteger i = 0; i < descriptor.functionCount; ++i) {
+        [vft->_entries addObject:[NSNull null]];
+    }
+    return vft;
+}
 
 @implementation NMV2VisibleFunctionTable
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalVisibleFunctionTable"; }
@@ -10894,15 +11095,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     return h;
 }
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
-    if (!descriptor) return nil;
-    NMV2VisibleFunctionTable *vft = [[NMV2VisibleFunctionTable alloc] init];
-    vft->_device = _device;
-    vft->_functionCount = descriptor.functionCount;
-    vft->_entries = [[NSMutableArray alloc] initWithCapacity:descriptor.functionCount];
-    for (NSUInteger i = 0; i < descriptor.functionCount; ++i) {
-        [vft->_entries addObject:[NSNull null]];
-    }
-    return vft;
+    return nm_v2_new_visible_function_table(_device, descriptor);
 }
 - (void)dealloc {
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
@@ -10912,6 +11105,26 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         _shaderRes.token_id = 0;
     }
     _shaderSlab = nil;
+}
+- (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0, 0, 0); }
+- (MTLForwardProgressUsage)forwardProgressUsage { return (MTLForwardProgressUsage)0; }
+- (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
+    (MTLIntersectionFunctionTableDescriptor *)descriptor {
+    (void)descriptor;
+    return nil;
+}
+// Binary functions cannot be linked into an existing pipeline (supportsFunctionPointers == NO).
+- (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
+                                                                              error:(NSError **)error {
+    (void)functions;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
+    return nil;
+}
+- (id<MTLComputePipelineState>)newComputePipelineStateWithBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
+                                                                    error:(NSError **)error {
+    (void)functions;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
+    return nil;
 }
 @end
 
@@ -10983,15 +11196,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
                                                                stage:(MTLRenderStages)stage {
     (void)stage;
-    if (!descriptor) return nil;
-    NMV2VisibleFunctionTable *vft = [[NMV2VisibleFunctionTable alloc] init];
-    vft->_device = _device;
-    vft->_functionCount = descriptor.functionCount;
-    vft->_entries = [[NSMutableArray alloc] initWithCapacity:descriptor.functionCount];
-    for (NSUInteger i = 0; i < descriptor.functionCount; ++i) {
-        [vft->_entries addObject:[NSNull null]];
-    }
-    return vft;
+    return nm_v2_new_visible_function_table(_device, descriptor);
 }
 - (void)dealloc {
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
@@ -11009,6 +11214,29 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     }
     _vsShaderSlab = nil;
     _fsShaderSlab = nil;
+}
+// No tile, object or mesh shaders.
+- (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
+- (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0, 0, 0); }
+- (MTLSize)requiredThreadsPerMeshThreadgroup { return MTLSizeMake(0, 0, 0); }
+- (MTLRenderPipelineDescriptor *)newRenderPipelineDescriptorForSpecialization { return nil; }
+- (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
+                                        (MTLIntersectionFunctionTableDescriptor *)descriptor
+                                                                         stage:(MTLRenderStages)stage {
+    (void)descriptor; (void)stage;
+    return nil;
+}
+// Binary functions cannot be linked into an existing pipeline (supportsFunctionPointersFromRender == NO).
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(id)functions
+                                                                            error:(NSError **)error {
+    (void)functions;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
+    return nil;
+}
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(id)functions error:(NSError **)error {
+    (void)functions;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
+    return nil;
 }
 @end
 
@@ -14569,6 +14797,13 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         _batch = nullptr;
     }
 }
+// Parallel render encoders and sparse resource-state encoders are not implemented.
+- (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:
+    (MTLRenderPassDescriptor *)renderPassDescriptor {
+    (void)renderPassDescriptor;
+    return nil;
+}
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
 @end
 
 // #510 P2 #14: Collect ONLY a texture's OWN explicit shadow roots at encode time!
@@ -19371,6 +19606,101 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _slots = nullptr;
     }
 }
+// Tessellation, tile shaders and depth-bounds testing are not supported (supportsTessellation,
+// supportsTileShaders and supportsDepthBoundsTesting are NO). State setters are ignored; draws and
+// dispatches that need them fail the command buffer instead of drawing something else.
+- (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound { (void)minBound; (void)maxBound; }
+- (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer
+                             offset:(NSUInteger)offset
+                     instanceStride:(NSUInteger)instanceStride {
+    (void)buffer; (void)offset; (void)instanceStride;
+}
+- (void)setTessellationFactorScale:(float)scale { (void)scale; }
+- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+            patchStart:(NSUInteger)patchStart
+            patchCount:(NSUInteger)patchCount
+      patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+         instanceCount:(NSUInteger)instanceCount
+          baseInstance:(NSUInteger)baseInstance {
+    (void)numberOfPatchControlPoints; (void)patchStart; (void)patchCount; (void)patchIndexBuffer;
+    (void)patchIndexBufferOffset; (void)instanceCount; (void)baseInstance;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawPatches) is unsupported"];
+}
+- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+      patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+        indirectBuffer:(id<MTLBuffer>)indirectBuffer
+  indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    (void)numberOfPatchControlPoints; (void)patchIndexBuffer; (void)patchIndexBufferOffset;
+    (void)indirectBuffer; (void)indirectBufferOffset;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawPatches) is unsupported"];
+}
+- (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+                   patchStart:(NSUInteger)patchStart
+                   patchCount:(NSUInteger)patchCount
+             patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+       patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+      controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
+controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+                instanceCount:(NSUInteger)instanceCount
+                 baseInstance:(NSUInteger)baseInstance {
+    (void)numberOfPatchControlPoints; (void)patchStart; (void)patchCount; (void)patchIndexBuffer;
+    (void)patchIndexBufferOffset; (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset;
+    (void)instanceCount; (void)baseInstance;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawIndexedPatches) is unsupported"];
+}
+- (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+             patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+       patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+      controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
+controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+               indirectBuffer:(id<MTLBuffer>)indirectBuffer
+         indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    (void)numberOfPatchControlPoints; (void)patchIndexBuffer; (void)patchIndexBufferOffset;
+    (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset; (void)indirectBuffer;
+    (void)indirectBufferOffset;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawIndexedPatches) is unsupported"];
+}
+- (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    (void)bytes; (void)length; (void)index;
+}
+- (void)setTileBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    (void)buffer; (void)offset; (void)index;
+}
+- (void)setTileBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { (void)offset; (void)index; }
+- (void)setTileBuffers:(const id<MTLBuffer> __nullable[__nonnull])buffers
+               offsets:(const NSUInteger[__nonnull])offsets
+             withRange:(NSRange)range {
+    (void)buffers; (void)offsets; (void)range;
+}
+- (void)setTileTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index { (void)texture; (void)index; }
+- (void)setTileTextures:(const id<MTLTexture> __nullable[__nonnull])textures withRange:(NSRange)range {
+    (void)textures; (void)range;
+}
+- (void)setTileSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index { (void)sampler; (void)index; }
+- (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])samplers withRange:(NSRange)range {
+    (void)samplers; (void)range;
+}
+- (void)setTileSamplerState:(id<MTLSamplerState>)sampler
+                lodMinClamp:(float)lodMinClamp
+                lodMaxClamp:(float)lodMaxClamp
+                    atIndex:(NSUInteger)index {
+    (void)sampler; (void)lodMinClamp; (void)lodMaxClamp; (void)index;
+}
+- (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])samplers
+                lodMinClamps:(const float[__nonnull])lodMinClamps
+                lodMaxClamps:(const float[__nonnull])lodMaxClamps
+                   withRange:(NSRange)range {
+    (void)samplers; (void)lodMinClamps; (void)lodMaxClamps; (void)range;
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    (void)length; (void)offset; (void)index;
+}
+- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
+    (void)threadsPerTile;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tile shaders (dispatchThreadsPerTile) are unsupported"];
+}
 @end
 
 // ============================================================================
@@ -23632,6 +23962,90 @@ static void nm_v2_fill_base_limits(id device);
     nm_v2_fill_base_limits(self);
 }
 
+// macOS 27 selectors that clients call without checking respondsToSelector: first (SecurityAgent's
+// AvatarKit / VFX), and `_MTLDeviceFeatureQueries` answers that the generic Mac2 feature profile
+// gets wrong for this driver.
+- (BOOL)depth24Stencil8PixelFormatSupported { return NO; }
+// sampleTimestamps:gpuTimestamp: reports nanoseconds.
+- (uint64_t)queryTimestampFrequency { return 1000000000ULL; }
+- (NSUInteger)maxArgumentBufferSamplerCount { return 2048; }
+// No FP-capability bits are claimed for any precision.
+- (NSUInteger)singleFPConfig { return 0; }
+- (NSUInteger)halfFPConfig { return 0; }
+- (NSUInteger)doubleFPConfig { return 0; }
+- (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+- (BOOL)supportsTessellation { return NO; }
+- (BOOL)supportsIndirectTessellation { return NO; }
+- (BOOL)supportsIndirectStageInRegion { return NO; }
+- (BOOL)supportsGFXIndirectCommandBuffers { return NO; }
+- (BOOL)supportsCMPIndirectCommandBuffers { return NO; }
+- (BOOL)supports3DBCTextures { return NO; }
+- (BOOL)supportsBinaryLibraries { return NO; }
+- (BOOL)supportsStatefulDynamicLibraries { return NO; }
+- (BOOL)supportsSharedTextureHandles { return NO; }
+// Render passes refuse depth/stencil resolveTexture.
+- (BOOL)supportsMSAADepthResolve { return NO; }
+- (BOOL)supportsMSAADepthResolveFilter { return NO; }
+- (BOOL)supportsMSAAStencilResolve { return NO; }
+- (BOOL)supportsMSAAStencilResolveFilter { return NO; }
+- (BOOL)supportsGPUStatistics { return NO; }
+- (BOOL)supportsPerformanceStateAssertion { return NO; }
+- (BOOL)supportsHeapAccelerationStructureAllocation { return NO; }
+- (BOOL)supportsRayTracingPerPrimitiveData { return NO; }
+- (BOOL)supportsRayTracingIndirectInstanceAccelerationStructureBuild { return NO; }
+- (BOOL)supportsRayTracingExtendedVertexFormats { return NO; }
+- (BOOL)supportsRayTracingMultiLevelInstancing { return NO; }
+- (BOOL)supportsRayTracingICBs { return NO; }
+- (BOOL)supportsRayTracingGPUTableUpdateBuffers { return NO; }
+- (BOOL)supportsRayTracingBuffersFromTables { return NO; }
+- (BOOL)supportsRayTracingCurves { return NO; }
+
+- (id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)desc error:(NSError **)error {
+    if (!desc) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"MTLResidencySetDescriptor is nil");
+        return nil;
+    }
+    NMV2ResidencySet *rs = [[NMV2ResidencySet alloc] init];
+    if (!rs) {
+        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate MTLResidencySet");
+        return nil;
+    }
+    rs->_device = (id<MTLDevice>)self;
+    rs->_label = [desc.label copy];
+    return rs;
+}
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
+    return nm_v2_new_visible_function_table((id<MTLDevice>)self, descriptor);
+}
+// No indirect command buffers (supportsGFX/CMPIndirectCommandBuffers == NO), no ray tracing.
+- (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                                       maxCommandCount:(NSUInteger)maxCount
+                                                               options:(MTLResourceOptions)options {
+    (void)descriptor; (void)maxCount; (void)options;
+    return nil;
+}
+- (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                    maxCount:(NSUInteger)maxCount
+                                     options:(MTLResourceOptions)options {
+    (void)descriptor; (void)maxCount; (void)options;
+    return nil;
+}
+- (id)newIndirectRenderCommandEncoderWithBuffer:(id<MTLBuffer>)buffer {
+    (void)buffer;
+    return nil;
+}
+- (id)newIndirectComputeCommandEncoderWithBuffer:(id<MTLBuffer>)buffer {
+    (void)buffer;
+    return nil;
+}
+- (id)newIndirectArgumentBufferLayoutWithStructType:(id)structType {
+    (void)structType;
+    return nil;
+}
+- (id)newIntersectionFunctionTableWithDescriptor:(id)descriptor {
+    (void)descriptor;
+    return nil;
+}
 @end
 
 static void nm_v2_fill_base_limits(id device) {
@@ -23765,6 +24179,7 @@ static void nm_v2_register_spi_protocols(void) {
             {"NMV2ResourceGroup", "MTLResourceGroupSPI"},
             {"NMV2VisibleFunctionTable", "MTLResourceSPI"},
             {"NMV2VisibleFunctionTable", "MTLVisibleFunctionTableSPI"},
+            {"NMV2ResidencySet", "MTLResidencySetSPI"},
         };
         for (const Entry &e : entries) {
             Class c = objc_getClass(e.className);

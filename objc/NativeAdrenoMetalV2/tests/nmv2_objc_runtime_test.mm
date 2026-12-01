@@ -83,6 +83,239 @@ static id<MTLFunction> make_synthetic_ir3_function(id<MTLDevice> dev, NSString *
     return (id<MTLFunction>)fn;
 }
 
+// Count (and print) every selector of `proto` that `cls` / `instanceOrNil` does not answer. Clients such as
+// SecurityAgent (AvatarKit / VFX) call protocol methods without respondsToSelector: checks, so an unanswered
+// required selector is an NSInvalidArgumentException in that process.
+static unsigned count_missing_protocol_selectors(Class cls, id instanceOrNil, Protocol *proto, BOOL checkOptional,
+                                                 const char *label) {
+    assert(cls != Nil);
+    assert(proto != nullptr);
+    unsigned missing = 0;
+    for (int req = 1; req >= (checkOptional ? 0 : 1); --req) {
+        unsigned count = 0;
+        struct objc_method_description *descs =
+            protocol_copyMethodDescriptionList(proto, req ? YES : NO, YES, &count);
+        for (unsigned i = 0; i < count; ++i) {
+            SEL sel = descs[i].name;
+            const char *sname = sel_getName(sel);
+            if (strcmp(sname, "targetDeviceInfo") == 0) continue;
+            const BOOL ok = instanceOrNil ? [instanceOrNil respondsToSelector:sel]
+                                          : [cls instancesRespondToSelector:sel];
+            if (!ok) {
+                fprintf(stderr, "MISSING: -[%s %s] (%s %s types=%s)\n", class_getName(cls), sname, label,
+                        req ? "required" : "optional", descs[i].types ? descs[i].types : "?");
+                ++missing;
+            }
+        }
+        free(descs);
+    }
+    return missing;
+}
+
+static void test_protocol_selector_coverage(id<MTLDevice> dev) {
+    unsigned missing = 0;
+    Class devCls = object_getClass(dev);
+    missing += count_missing_protocol_selectors(devCls, dev, @protocol(MTLDevice), YES, "MTLDevice");
+    if (Protocol *devSpi = objc_getProtocol("MTLDeviceSPI")) {
+        missing += count_missing_protocol_selectors(devCls, dev, devSpi, NO, "MTLDeviceSPI");
+    }
+
+    struct ClassProtoPair {
+        const char *clsName;
+        Protocol *proto;
+        const char *protoLabel;
+    };
+    const ClassProtoPair pairs[] = {
+        {"NMV2Buffer", @protocol(MTLResource), "MTLResource"},
+        {"NMV2Buffer", @protocol(MTLBuffer), "MTLBuffer"},
+        {"NMV2Texture", @protocol(MTLResource), "MTLResource"},
+        {"NMV2Texture", @protocol(MTLTexture), "MTLTexture"},
+        {"NMV2Heap", @protocol(MTLHeap), "MTLHeap"},
+        {"NMV2CommandQueue", @protocol(MTLCommandQueue), "MTLCommandQueue"},
+        {"NMV2CommandBuffer", @protocol(MTLCommandBuffer), "MTLCommandBuffer"},
+        {"NMV2RenderCommandEncoder", @protocol(MTLCommandEncoder), "MTLCommandEncoder"},
+        {"NMV2RenderCommandEncoder", @protocol(MTLRenderCommandEncoder), "MTLRenderCommandEncoder"},
+        {"NMV2ComputeCommandEncoder", @protocol(MTLCommandEncoder), "MTLCommandEncoder"},
+        {"NMV2ComputeCommandEncoder", @protocol(MTLComputeCommandEncoder), "MTLComputeCommandEncoder"},
+        {"NMV2BlitCommandEncoder", @protocol(MTLCommandEncoder), "MTLCommandEncoder"},
+        {"NMV2BlitCommandEncoder", @protocol(MTLBlitCommandEncoder), "MTLBlitCommandEncoder"},
+        {"NMV2Library", @protocol(MTLLibrary), "MTLLibrary"},
+        {"NMV2Function", @protocol(MTLFunction), "MTLFunction"},
+        {"NMV2RenderPipelineState", @protocol(MTLRenderPipelineState), "MTLRenderPipelineState"},
+        {"NMV2ComputePipelineState", @protocol(MTLComputePipelineState), "MTLComputePipelineState"},
+        {"NMV2DepthStencilState", @protocol(MTLDepthStencilState), "MTLDepthStencilState"},
+        {"NMV2SamplerState", @protocol(MTLSamplerState), "MTLSamplerState"},
+        {"NMV2Event", @protocol(MTLEvent), "MTLEvent"},
+        {"NMV2SharedEvent", @protocol(MTLSharedEvent), "MTLSharedEvent"},
+        {"NMV2Fence", @protocol(MTLFence), "MTLFence"},
+        {"NMV2BinaryArchive", @protocol(MTLBinaryArchive), "MTLBinaryArchive"},
+        {"NMV2VisibleFunctionTable", @protocol(MTLVisibleFunctionTable), "MTLVisibleFunctionTable"},
+        {"NMV2FunctionHandle", @protocol(MTLFunctionHandle), "MTLFunctionHandle"},
+        {"NMV2ResidencySet", @protocol(MTLResidencySet), "MTLResidencySet"},
+    };
+    for (const auto &p : pairs) {
+        Class c = objc_getClass(p.clsName);
+        if (c == Nil) {
+            fprintf(stderr, "MISSING: class %s (%s)\n", p.clsName, p.protoLabel);
+            ++missing;
+            continue;
+        }
+        missing += count_missing_protocol_selectors(c, nil, p.proto, NO, p.protoLabel);
+    }
+    if (missing != 0) {
+        fprintf(stderr, "FAIL: %u Metal protocol selectors unanswered\n", missing);
+        std::abort();
+    }
+    printf("PASS: MTLDevice (all) + MTLDeviceSPI (required) + %zu NMV2* class/protocol pairs answer every selector\n",
+           sizeof(pairs) / sizeof(pairs[0]));
+}
+
+// Capability getters that `_MTLDevice` / `_MTLDeviceFeatureQueries` answer from a generic feature profile
+// must report what this driver actually does, and the macOS 27 queries clients call unconditionally must
+// return usable values.
+static void test_device_capability_answers(id<MTLDevice> dev) {
+    unsigned failures = 0;
+#define NMV2_CAP_CHECK(cond)                                         \
+    do {                                                             \
+        if (!(cond)) {                                               \
+            fprintf(stderr, "FAIL: capability check `%s`\n", #cond); \
+            ++failures;                                              \
+        }                                                            \
+    } while (0)
+    auto getBool = [&](const char *name) -> BOOL {
+        SEL sel = sel_registerName(name);
+        if (![dev respondsToSelector:sel]) {
+            fprintf(stderr, "FAIL: device does not answer -%s\n", name);
+            ++failures;
+            return NO;
+        }
+        return ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel);
+    };
+
+    // Adreno 740 has no packed D24S8; Metal clients must fall back to Depth32Float_Stencil8.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    NMV2_CAP_CHECK(![dev isDepth24Stencil8PixelFormatSupported]);
+#pragma clang diagnostic pop
+    NMV2_CAP_CHECK(!getBool("depth24Stencil8PixelFormatSupported"));
+    // QuartzCore takes the bufferless client-storage path when this says YES; it is not implemented.
+    NMV2_CAP_CHECK(!getBool("supportsBufferlessClientStorageTexture"));
+    const char *const unsupported[] = {
+        "supportsTessellation", "supportsIndirectTessellation", "supportsGFXIndirectCommandBuffers",
+        "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
+        "supportsSparseHeaps", "supportsPlacementSparse", "supportsRasterOrderGroups",
+        "areProgrammableSamplePositionsSupported",
+    };
+    for (const char *name : unsupported) {
+        if (getBool(name)) {
+            fprintf(stderr, "FAIL: -%s reports YES\n", name);
+            ++failures;
+        }
+    }
+
+    NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
+    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] >= 16);
+    const MTLSize sparseSz = [dev sparseTileSizeWithTextureType:MTLTextureType2D
+                                                    pixelFormat:MTLPixelFormatBGRA8Unorm
+                                                    sampleCount:1];
+    NMV2_CAP_CHECK(sparseSz.width == 0 && sparseSz.height == 0 && sparseSz.depth == 0);
+#undef NMV2_CAP_CHECK
+    if (failures != 0) {
+        fprintf(stderr, "FAIL: %u device capability answers wrong\n", failures);
+        std::abort();
+    }
+    printf("PASS: device capability getters report Adreno 740 behaviour\n");
+}
+
+static void test_residency_set_roundtrip(id<MTLDevice> dev) {
+    MTLResidencySetDescriptor *rsDesc = [[MTLResidencySetDescriptor alloc] init];
+    rsDesc.label = @"nmv2-test-residency";
+    NSError *rsErr = nil;
+    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsDesc error:&rsErr];
+    assert(rs != nil && rsErr == nil);
+    assert([rs.label isEqualToString:@"nmv2-test-residency"]);
+    assert(rs.device == dev);
+    id<MTLBuffer> tmpBuf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    assert(tmpBuf != nil);
+    [rs addAllocation:tmpBuf];
+    [rs addAllocation:tmpBuf];
+    assert(rs.allocationCount == 1);
+    assert([rs containsAllocation:tmpBuf]);
+    assert(rs.allocatedSize == 0); // only committed allocations count
+    [rs commit];
+    assert(rs.allocatedSize >= 4096);
+    [rs requestResidency];
+    [rs endResidency];
+    [rs removeAllAllocations];
+    [rs commit];
+    assert(rs.allocationCount == 0 && rs.allocatedSize == 0);
+
+    // Command queues and command buffers accept residency sets (no-ops: every BO is resident).
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    [q addResidencySet:rs];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    [cb useResidencySet:rs];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted);
+    [q removeResidencySet:rs];
+
+    // Concurrent add/commit/remove from several threads must not corrupt the set.
+    dispatch_group_t grp = dispatch_group_create();
+    dispatch_queue_t conc = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    for (int t = 0; t < 8; ++t) {
+        dispatch_group_async(grp, conc, ^{
+            @autoreleasepool {
+                for (int i = 0; i < 16; ++i) {
+                    id<MTLBuffer> b = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+                    assert(b != nil);
+                    [rs addAllocation:b];
+                    [rs commit];
+                    [rs removeAllocation:b];
+                }
+            }
+        });
+    }
+    dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+    [rs commit];
+    assert(rs.allocationCount == 0 && rs.allocatedSize == 0);
+    printf("PASS: MTLResidencySet add/commit/remove (single and 8 threads)\n");
+}
+
+@protocol NMV2SyntheticDefenseProto <NSObject>
+@required
+- (BOOL)syntheticScalarBoolFlag;
+- (NSUInteger)syntheticScalarUintMetric;
+- (void)syntheticVoidSetter:(NSUInteger)val;
+- (id)newSyntheticForbiddenFactoryObject;
+- (id)copySyntheticForbiddenObject;
+- (MTLSize)syntheticForbiddenStructReturn;
+@end
+
+// A future macOS can add protocol selectors the reference IOGPU/_MTL class does not implement either. The
+// resolver then falls back to the conformed protocol's encoding, but only for scalar/void methods: object
+// factories (`new*` / `copy*`) and struct returns must stay unresolved.
+static void test_protocol_fallback_scalar_only() {
+    Class baseObj = objc_getClass("NMV2Object");
+    assert(baseObj != Nil);
+    Class subCls = objc_allocateClassPair(baseObj, "NMV2TestProtocolFallbackObject", 0);
+    assert(subCls != Nil);
+    class_addProtocol(subCls, @protocol(NMV2SyntheticDefenseProto));
+    objc_registerClassPair(subCls);
+
+    id<NMV2SyntheticDefenseProto> obj = [[subCls alloc] init];
+    assert(obj != nil);
+    assert([obj respondsToSelector:@selector(syntheticScalarBoolFlag)]);
+    assert([obj syntheticScalarBoolFlag] == NO);
+    assert([obj syntheticScalarUintMetric] == 0u);
+    [obj syntheticVoidSetter:42u];
+
+    assert(![obj respondsToSelector:@selector(newSyntheticForbiddenFactoryObject)]);
+    assert(![obj respondsToSelector:@selector(copySyntheticForbiddenObject)]);
+    assert(![obj respondsToSelector:@selector(syntheticForbiddenStructReturn)]);
+    printf("PASS: protocol-encoding fallback resolves scalar/void selectors only\n");
+}
+
 static id<MTLTexture> make_private_rgba8_64(id<MTLDevice> dev) {
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                                   width:64
@@ -440,6 +673,10 @@ int main() {
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
+        NMV2_RUN_TEST(test_protocol_selector_coverage, dev);
+        NMV2_RUN_TEST(test_device_capability_answers, dev);
+        NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
+        NMV2_RUN_TEST(test_protocol_fallback_scalar_only);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;
