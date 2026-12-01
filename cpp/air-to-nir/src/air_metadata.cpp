@@ -153,10 +153,16 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::VisibleFunctionTable;
         } else if (key == "air.struct_type_info") {
             if (i < node.operands.size()) {
-                const AirMetadata *sti = get_md(mod, node.operands[i++]);
+                const uint32_t md_id = node.operands[i++];
+                arg.struct_type_info_md_id = md_id;
+                const AirMetadata *sti = get_md(mod, md_id);
                 if (sti && sti->kind == MdKind::Node) {
                     parse_struct_type_info(mod, *sti, 0, arg.argbuf_fields);
                 }
+            }
+        } else if (key == "air.array_type_info") {
+            if (i < node.operands.size()) {
+                arg.array_type_info_md_id = node.operands[i++];
             }
         } else if (key == "air.texture") {
             arg.kind = AirArgKind::Texture;

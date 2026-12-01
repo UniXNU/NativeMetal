@@ -18,6 +18,7 @@
 #ifdef NM_AIR_HAS_MESA
 #include "air_to_nir_internal.hpp"
 #endif
+#include "reflection_fixture.hpp"
 
 using namespace nm::air;
 
@@ -3811,6 +3812,125 @@ bool test_readonly_ssbo_can_reorder(struct ir3_compiler *ir3) {
     return true;
 }
 
+// Metadata-only nm_air_metallib_inspect_reflection: nested struct + array + texture<half> + sampler +
+// air.arg_unused buffer (active=0) + read_write buffer; the [[position]] input is not a resource and is
+// not reported. The MTLB container and the raw bitcode must reflect identically.
+bool test_inspect_reflection_struct_array_and_unused() {
+    using namespace nm_refl_fixture;
+    const std::vector<uint8_t> mtlb = build_synthetic_mtlb({
+        {"cikl_gainmap_fs", 1, kBcCiklReflection, sizeof(kBcCiklReflection), true},
+    });
+
+    auto verify_refl = [](const uint8_t *bytes, size_t len, const char *fn_name, const char *tag) -> bool {
+        NmAirInspectedReflection refl{};
+        const NmAirStatus st = nm_air_metallib_inspect_reflection(bytes, len, fn_name, nullptr, 0, &refl);
+        if (st != NM_AIR_OK || refl.stage != NM_AIR_STAGE_FRAGMENT || refl.argument_count != 5u) {
+            std::fprintf(stderr, "[FAIL] inspect_reflection (%s): st=%d stage=%u arg_cnt=%u (expected 5)\n",
+                         tag, st, refl.stage, refl.argument_count);
+            nm_air_free_inspected_reflection(&refl);
+            return false;
+        }
+        auto fail_r = [&](const char *why) -> bool {
+            std::fprintf(stderr, "[FAIL] inspect_reflection (%s): %s\n", tag, why);
+            nm_air_free_inspected_reflection(&refl);
+            return false;
+        };
+
+        // arg[0]: constant GainMapParams& params [[buffer(0)]]
+        const NmAirReflArgument &a0 = refl.arguments[0];
+        if (std::strcmp(a0.name, "params") != 0 || a0.type != 0u || a0.access != 0u || a0.index != 0u ||
+            a0.active != 1u || a0.buffer_alignment != 16u || a0.buffer_data_size != 96u ||
+            a0.buffer_data_type != 1u || a0.buffer_type_idx >= refl.type_count ||
+            a0.pointer_type_idx >= refl.type_count) {
+            return fail_r("arg[0] params metadata mismatch");
+        }
+        const NmAirReflTypeNode &ptr0 = refl.types[a0.pointer_type_idx];
+        if (ptr0.data_type != 60u || ptr0.element_type_idx != a0.buffer_type_idx ||
+            ptr0.alignment != 16u || ptr0.data_size != 96u || ptr0.access != 0u) {
+            return fail_r("arg[0] pointer node mismatch");
+        }
+        const NmAirReflTypeNode &st0 = refl.types[a0.buffer_type_idx];
+        if (st0.data_type != 1u || st0.member_count != 3u ||
+            st0.member_start + st0.member_count > refl.member_count) {
+            return fail_r("arg[0] GainMapParams struct node mismatch");
+        }
+        const NmAirReflStructMember &m_curve = refl.members[st0.member_start + 0u];
+        const NmAirReflStructMember &m_mat   = refl.members[st0.member_start + 1u];
+        const NmAirReflStructMember &m_wts   = refl.members[st0.member_start + 2u];
+        if (std::strcmp(m_curve.name, "curve") != 0 || m_curve.offset != 0u || m_curve.data_type != 1u ||
+            m_curve.type_idx >= refl.type_count ||
+            std::strcmp(m_mat.name, "colorMatrix") != 0 || m_mat.offset != 16u || m_mat.data_type != 15u ||
+            std::strcmp(m_wts.name, "weights") != 0 || m_wts.offset != 80u || m_wts.data_type != 2u ||
+            m_wts.type_idx >= refl.type_count) {
+            return fail_r("arg[0] top-level GainMapParams members mismatch");
+        }
+        // Nested struct ToneCurve { float gain @0, float2 headroom @8 }
+        const NmAirReflTypeNode &st_curve = refl.types[m_curve.type_idx];
+        if (st_curve.data_type != 1u || st_curve.member_count != 2u ||
+            st_curve.member_start + st_curve.member_count > refl.member_count) {
+            return fail_r("nested ToneCurve struct mismatch");
+        }
+        const NmAirReflStructMember &mc0 = refl.members[st_curve.member_start + 0u];
+        const NmAirReflStructMember &mc1 = refl.members[st_curve.member_start + 1u];
+        if (std::strcmp(mc0.name, "gain") != 0 || mc0.offset != 0u || mc0.data_type != 3u ||
+            std::strcmp(mc1.name, "headroom") != 0 || mc1.offset != 8u || mc1.data_type != 4u) {
+            return fail_r("nested ToneCurve fields mismatch");
+        }
+        // Nested array float weights[4] (len=4, stride=4, elem=Float(3))
+        const NmAirReflTypeNode &arr_wts = refl.types[m_wts.type_idx];
+        if (arr_wts.data_type != 2u || arr_wts.array_length != 4u || arr_wts.array_stride != 4u ||
+            arr_wts.element_type_idx >= refl.type_count ||
+            refl.types[arr_wts.element_type_idx].data_type != 3u) {
+            return fail_r("nested weights[4] array node mismatch");
+        }
+
+        // arg[1]: texture2d<half> gainTex [[texture(0)]]
+        const NmAirReflArgument &a1 = refl.arguments[1];
+        if (std::strcmp(a1.name, "gainTex") != 0 || a1.type != 2u || a1.access != 0u || a1.index != 0u ||
+            a1.active != 1u || a1.texture_type != 2u || a1.texture_data_type != 16u ||
+            a1.is_depth_texture != 0u || a1.is_multisampled != 0u) {
+            return fail_r("arg[1] gainTex mismatch");
+        }
+        // arg[2]: sampler linearSampler [[sampler(0)]]
+        const NmAirReflArgument &a2 = refl.arguments[2];
+        if (std::strcmp(a2.name, "linearSampler") != 0 || a2.type != 3u || a2.index != 0u || a2.active != 1u) {
+            return fail_r("arg[2] linearSampler mismatch");
+        }
+        // arg[3]: unusedBuf [[buffer(1)]] with air.arg_unused -> active == 0, Float4 (6)
+        const NmAirReflArgument &a3 = refl.arguments[3];
+        if (std::strcmp(a3.name, "unusedBuf") != 0 || a3.type != 0u || a3.index != 1u || a3.active != 0u ||
+            a3.buffer_data_type != 6u || a3.buffer_data_size != 16u || a3.buffer_alignment != 16u) {
+            return fail_r("arg[3] unusedBuf mismatch");
+        }
+        // arg[4]: device uint* rwOut [[buffer(2)]] -> access == ReadWrite (1), UInt (33)
+        const NmAirReflArgument &a4 = refl.arguments[4];
+        if (std::strcmp(a4.name, "rwOut") != 0 || a4.type != 0u || a4.index != 2u || a4.active != 1u ||
+            a4.access != 1u || a4.buffer_data_type != 33u || a4.buffer_data_size != 4u) {
+            return fail_r("arg[4] rwOut mismatch");
+        }
+
+        nm_air_free_inspected_reflection(&refl);
+        return true;
+    };
+
+    if (!verify_refl(mtlb.data(), mtlb.size(), "cikl_gainmap_fs", "mtlb")) return false;
+    if (!verify_refl(kBcCiklReflection, sizeof(kBcCiklReflection), "cikl_gainmap_fs", "raw_bc")) return false;
+
+    // Unknown function names are reported, not guessed.
+    NmAirInspectedReflection bad{};
+    if (nm_air_metallib_inspect_reflection(mtlb.data(), mtlb.size(), "no_such_fn", nullptr, 0, &bad) !=
+        NM_AIR_ERR_FUNCTION_NOT_FOUND) {
+        std::fprintf(stderr, "[FAIL] inspect_reflection: missing fn did not return NM_AIR_ERR_FUNCTION_NOT_FOUND\n");
+        return false;
+    }
+    if (bad.arguments || bad.types || bad.members || bad.argument_count != 0u) {
+        std::fprintf(stderr, "[FAIL] inspect_reflection: failed inspection left output populated\n");
+        return false;
+    }
+    std::printf("[PASS] inspect_reflection: nested struct+array, texture<half>, sampler, unused buffer active=0, RW buffer (MTLB + raw)\n");
+    return true;
+}
+
 #endif
 
 } // namespace
@@ -3862,6 +3982,7 @@ int main() {
     if (!test_resource_array_args_and_texture_provenance(ir3)) ++failures;
     if (!test_opaque_pointer_texture_arg(ir3)) ++failures;
     if (!test_readonly_ssbo_can_reorder(ir3)) ++failures;
+    if (!test_inspect_reflection_struct_array_and_unused()) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
