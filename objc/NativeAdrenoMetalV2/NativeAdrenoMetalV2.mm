@@ -17366,7 +17366,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     const uint32_t mapped = (fillMode == MTLTriangleFillModeLines) ? 1u : 0u;
     if (_fillMode != mapped) {
         _fillMode = mapped;
-        if (_pipeline) _pipelineStateDirty = YES;
+        if (_pipeline) {
+            _pipelineStateDirty = YES;
+            // Re-emitting pipeline state resets VFD_CNTL_0 to {0, 0}; re-bind vertex attributes, as
+            // setRenderPipelineState: does.
+            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+        }
     }
 }
 - (void)setTriangleFrontFillMode:(MTLTriangleFillMode)frontFillMode backFillMode:(MTLTriangleFillMode)backFillMode {
@@ -17757,7 +17762,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     const uint32_t mapped = nm_v2_map_cull_mode(cullMode);
     if (_cullMode != mapped) {
         _cullMode = mapped;
-        if (_pipeline) _pipelineStateDirty = YES;
+        if (_pipeline) {
+            _pipelineStateDirty = YES;
+            // Re-emitting pipeline state resets VFD_CNTL_0 to {0, 0}; re-bind vertex attributes, as
+            // setRenderPipelineState: does.
+            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+        }
     }
 }
 
@@ -17766,7 +17776,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     const uint32_t cw = (frontFacingWinding == MTLWindingClockwise) ? 1u : 0u;
     if (_frontFacingCw != cw) {
         _frontFacingCw = cw;
-        if (_pipeline) _pipelineStateDirty = YES;
+        if (_pipeline) {
+            _pipelineStateDirty = YES;
+            // Re-emitting pipeline state resets VFD_CNTL_0 to {0, 0}; re-bind vertex attributes, as
+            // setRenderPipelineState: does.
+            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+        }
     }
 }
 
