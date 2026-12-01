@@ -425,6 +425,47 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
 }
 
 
+// Async library / function / pipeline creation (…completionHandler:) compiles at the caller's QoS, capped at
+// USER_INITIATED, as Metal does when it forwards the request to the compiler service: a background or utility
+// caller's compiles must not be raised to USER_INITIATED, where they compete with foreground work.
+static void test_async_compile_runs_at_caller_qos(id<MTLDevice> dev) {
+    struct QosCase { qos_class_t caller; qos_class_t expected; };
+    const QosCase cases[] = {
+        {QOS_CLASS_BACKGROUND, QOS_CLASS_BACKGROUND},
+        {QOS_CLASS_UTILITY, QOS_CLASS_UTILITY},
+        {QOS_CLASS_DEFAULT, QOS_CLASS_DEFAULT},
+        {QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INITIATED},
+        {QOS_CLASS_USER_INTERACTIVE, QOS_CLASS_USER_INITIATED},
+    };
+    dispatch_queue_t callerQueue = dispatch_queue_create("nmv2.test.async-compile-caller", DISPATCH_QUEUE_SERIAL);
+    for (const QosCase &c : cases) {
+        __block qos_class_t callerRan = QOS_CLASS_UNSPECIFIED;
+        __block qos_class_t compileRan = QOS_CLASS_UNSPECIFIED;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        // Enforce the caller's QoS: a block submitted from this (main) thread would otherwise inherit its QoS.
+        dispatch_block_t caller = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS, c.caller, 0, ^{
+            callerRan = qos_class_self();
+            // Host builds have no AIR compiler, so the library fails; the handler still runs where the compile ran.
+            [dev newLibraryWithSource:@"kernel void k() {}"
+                              options:nil
+                    completionHandler:^(id<MTLLibrary>, NSError *) {
+                        compileRan = qos_class_self();
+                        dispatch_semaphore_signal(done);
+                    }];
+        });
+        dispatch_async(callerQueue, caller);
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        assert(callerRan == c.caller);
+        if (compileRan != c.expected) {
+            fprintf(stderr, "FAIL: caller QoS 0x%x: async compile ran at 0x%x, expected 0x%x\n", (unsigned)c.caller,
+                    (unsigned)compileRan, (unsigned)c.expected);
+            std::abort();
+        }
+    }
+    printf("PASS: async compiles run at the caller's QoS, capped at USER_INITIATED\n");
+}
+
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -440,6 +481,7 @@ int main() {
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
+        NMV2_RUN_TEST(test_async_compile_runs_at_caller_qos, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;

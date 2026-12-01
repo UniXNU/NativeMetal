@@ -5510,6 +5510,20 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
 }
 @end
 
+// Queue for the compile work of the asynchronous library / function / pipeline creation methods
+// (`...completionHandler:`): the global queue at the caller's QoS, capped at USER_INITIATED, as Metal keeps
+// the caller's QoS when it forwards a request to the compiler service. A background or utility caller's
+// compiles stay at its priority instead of being raised to USER_INITIATED, where they compete with
+// foreground work for the performance cores; a user-interactive caller's compile does not run at the
+// priority of frame work. Threads without a QoS keep USER_INITIATED.
+static dispatch_queue_t nm_v2_async_compile_queue(void) {
+    qos_class_t qos = qos_class_self();
+    if (qos == QOS_CLASS_UNSPECIFIED || qos == QOS_CLASS_USER_INTERACTIVE) {
+        qos = QOS_CLASS_USER_INITIATED;
+    }
+    return dispatch_get_global_queue(qos, 0);
+}
+
 static inline NMV2DeviceState *nm_v2_state(id device) {
     if (!device) return nil;
     return (NMV2DeviceState *)objc_getAssociatedObject(device, &kNMV2DeviceStateKey);
@@ -10699,7 +10713,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (void)newFunctionWithName:(NSString *)name
              constantValues:(MTLFunctionConstantValues *)constantValues
           completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLFunction> fn = constantValues
             ? [self newFunctionWithName:name constantValues:constantValues error:&err]
@@ -10732,7 +10746,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
              constantValues:(MTLFunctionConstantValues *)constantValues
             pipelineLibrary:(id)pipelineLibrary
           completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLFunction> fn = [self newFunctionWithName:name
                                         constantValues:constantValues
@@ -10781,7 +10795,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 }
 - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                 completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLFunction> fn = [self newFunctionWithDescriptor:descriptor error:&err];
         if (completionHandler) completionHandler(fn, err);
@@ -21795,7 +21809,7 @@ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
 - (void)newLibraryWithSource:(NSString *)source
                      options:(MTLCompileOptions *)options
            completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&err];
         if (completionHandler) completionHandler(lib, err);
@@ -21804,7 +21818,7 @@ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
 
 - (void)newLibraryWithData:(dispatch_data_t)data
          completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLLibrary> lib = [self newLibraryWithData:data error:&err];
         if (completionHandler) completionHandler(lib, err);
@@ -22135,7 +22149,7 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
 
 - (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
                        completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&err];
         if (completionHandler) completionHandler(lib, err);
@@ -22263,7 +22277,7 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
 
 - (void)newLibraryWithDescriptor:(id)descriptor
                completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLLibrary> lib = [self newLibraryWithDescriptor:descriptor error:&err];
         if (completionHandler) completionHandler(lib, err);
@@ -22553,7 +22567,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                           completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:&err];
         if (completionHandler) completionHandler(pso, err);
@@ -22563,7 +22577,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                     options:(MTLPipelineOption)options
                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         MTLComputePipelineReflection *refl = nil;
         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction
@@ -22600,7 +22614,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor error:&err];
         if (completionHandler) completionHandler(pso, err);
@@ -22610,7 +22624,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                                       options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         MTLComputePipelineReflection *refl = nil;
         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor
@@ -23433,7 +23447,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                            completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
         if (completionHandler) completionHandler(pso, err);
@@ -23443,7 +23457,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                      options:(MTLPipelineOption)options
                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         MTLRenderPipelineReflection *refl = nil;
         id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor
