@@ -4542,7 +4542,9 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
     }
     std::memset(out_result, 0, sizeof(*out_result));
 
+#if defined(__EXCEPTIONS) && __EXCEPTIONS
     try {
+#endif
         nm::pm4::IbLimits limits{};
         if (config) {
             if (config->max_dwords_per_ib > 0) limits.max_dwords_per_ib = config->max_dwords_per_ib;
@@ -4588,6 +4590,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
         }
         return NM_EMIT_OK;
+#if defined(__EXCEPTIONS) && __EXCEPTIONS
     } catch (const std::bad_alloc &) {
         nm_pm4_a740_result_free(out_result);
         return NM_EMIT_ERR_OUT_OF_CAPACITY;
@@ -4595,6 +4598,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
         nm_pm4_a740_result_free(out_result);
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
+#endif
 }
 
 } // namespace
@@ -4670,7 +4674,9 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     *out_word_count = 0u;
+#if defined(__EXCEPTIONS) && __EXCEPTIONS
     try {
+#endif
         nm::pm4::IbLimits lim{};
         lim.max_segments = 1;
         lim.emit_ib1_preamble = false;
@@ -4694,11 +4700,13 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
         std::memcpy(out_words, batch.words.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
         *out_word_count = cnt;
         return NM_EMIT_OK;
+#if defined(__EXCEPTIONS) && __EXCEPTIONS
     } catch (const std::bad_alloc &) {
         return NM_EMIT_ERR_OUT_OF_CAPACITY;
     } catch (...) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
+#endif
 }
 
 void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats) {
