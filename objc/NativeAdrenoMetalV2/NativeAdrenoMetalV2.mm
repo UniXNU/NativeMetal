@@ -23487,40 +23487,180 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
 #endif
 }
 
-- (id<MTLLibrary>)newLibraryWithImageFilterFunctionsSPI:(NSArray *)imageFilterFunctions
-                                imageFilterFunctionInfo:(const void *)functionInfo
-                                                  error:(NSError **)error {
-    nm_v2_diag_logf("newLibraryWithImageFilterFunctionsSPI called count=%lu",
-                    (unsigned long)(imageFilterFunctions ? imageFilterFunctions.count : 0));
-    Class superCls = class_getSuperclass(object_getClass(self));
-    SEL sel = @selector(newLibraryWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:);
-    if (!superCls || !class_respondsToSelector(superCls, sel)) {
-        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"imageFilterFunctions SPI unavailable");
-        return nil;
-    }
-    struct objc_super sup = { self, superCls };
-    id mtlLib = CFBridgingRelease(
-        ((void *(*)(struct objc_super *, SEL, NSArray *, const void *, NSError **))objc_msgSendSuper)(
-            &sup, sel, imageFilterFunctions, functionInfo, error));
-    return [self _nmV2WrapAppleLibrary:mtlLib sourceName:"newLibraryWithImageFilterFunctionsSPI:" error:error];
-}
+// Core Image's filter-function linking SPIs (SkyLight, IconRendering and CoreImage call them). _MTLDevice
+// implements them with its private library builder, which reads Apple _MTLFunction internals
+// (-bitCodeOffset, -libraryData) and raises on this driver's NMV2Function, so link here instead: MTLCompiler's
+// request 5 takes the functions' AIR and the filter-function infos and returns an AIR library holding
+// `ciKernelMain`. Request layout (as MTLCompiler's front end reads it, documented in ios-on-switch's
+// ImageFilterLink.h):
+//   0x00 u32 function count, 0x04 u32 offset of the infos, 0x08 u32 module count, 0x0c u32 offset of the module
+//   table, 0x10 u32 0; 0x14 each function's name, NUL-terminated, the names padded to 8 bytes as a whole;
+//   the infos: per function u32 early-out, u32 module index, u32 argument count, then per argument u32 type and
+//   two u32 operands; the module table, 8-aligned: per module u32 offset and u32 size; then each module's bytes,
+//   each 8-aligned. Functions that share one AIR module share its entry.
+struct NMV2ImageFilterArgumentSPI {
+    uint64_t type;
+    uint64_t operands[2];
+};
+struct NMV2ImageFilterFunctionInfoSPI {
+    bool earlyOut;
+    uint64_t argumentCount;
+    const NMV2ImageFilterArgumentSPI *arguments;
+};
+static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilterFunctionInfoSPI) == 24,
+              "MTLImageFilterFunctionInfoSPI layout");
 
 - (id<MTLLibrary>)newLibraryWithCIFilters:(NSArray *)imageFilterFunctions
                   imageFilterFunctionInfo:(const void *)functionInfo
                                     error:(NSError **)error {
     nm_v2_diag_logf("newLibraryWithCIFilters called count=%lu",
                     (unsigned long)(imageFilterFunctions ? imageFilterFunctions.count : 0));
-    Class superCls = class_getSuperclass(object_getClass(self));
-    SEL sel = @selector(newLibraryWithCIFilters:imageFilterFunctionInfo:error:);
-    if (!superCls || !class_respondsToSelector(superCls, sel)) {
-        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"CIFilters SPI unavailable");
+    const auto *infos = static_cast<const NMV2ImageFilterFunctionInfoSPI *>(functionInfo);
+    if (imageFilterFunctions.count == 0 || !infos) {
+        if (error) {
+            *error = nm_make_library_error(MTLLibraryErrorCompileFailure,
+                                           @"image filter linking needs functions and their infos");
+        }
         return nil;
     }
-    struct objc_super sup = { self, superCls };
-    id mtlLib = CFBridgingRelease(
-        ((void *(*)(struct objc_super *, SEL, NSArray *, const void *, NSError **))objc_msgSendSuper)(
-            &sup, sel, imageFilterFunctions, functionInfo, error));
-    return [self _nmV2WrapAppleLibrary:mtlLib sourceName:"newLibraryWithCIFilters:" error:error];
+    for (id item in imageFilterFunctions) {
+        if (![item isKindOfClass:[NMV2Function class]]) {
+            nm_v2_diag_logf("newLibraryWithCIFilters: foreign function class=%s",
+                            item ? class_getName(object_getClass(item)) : "nil");
+            if (error) {
+                *error = nm_make_library_error(MTLLibraryErrorCompileFailure,
+                                               @"image filter linking received a function from another device");
+            }
+            return nil;
+        }
+    }
+#if NM_V2_HAS_AIR_COMPILER
+    struct Linked {
+        std::string name;
+        uint32_t module;
+        const NMV2ImageFilterFunctionInfoSPI *info;
+    };
+    std::vector<Linked> linked;
+    linked.reserve(imageFilterFunctions.count);
+    std::vector<NSData *> modules;
+    size_t namesBytes = 0, infoBytes = 0;
+    for (NSUInteger i = 0; i < imageFilterFunctions.count; ++i) {
+        NMV2Function *fn = (NMV2Function *)imageFilterFunctions[i];
+        const NMV2ImageFilterFunctionInfoSPI &info = infos[i];
+        NSData *bitcode = nm_v2_extract_function_bitcode(fn->_metallibData, fn->_name);
+        const char *name = fn->_name.UTF8String;
+        if (!bitcode || bitcode.length == 0 || !name || name[0] == '\0') {
+            if (error) {
+                *error = nm_make_library_error(
+                    MTLLibraryErrorCompileFailure,
+                    [NSString stringWithFormat:@"image filter function '%@' lacks extractable AIR bitcode",
+                                               fn->_name ?: @""]);
+            }
+            return nil;
+        }
+        if (info.argumentCount > 4096u || (info.argumentCount > 0 && !info.arguments)) {
+            if (error) {
+                *error = nm_make_library_error(MTLLibraryErrorCompileFailure,
+                                               @"image filter function info has an invalid argument array");
+            }
+            return nil;
+        }
+        uint32_t module = 0;
+        while (module < modules.size() && ![modules[module] isEqualToData:bitcode]) ++module;
+        if (module == modules.size()) modules.push_back(bitcode);
+        linked.push_back(Linked{std::string(name), module, &info});
+        namesBytes += linked.back().name.size() + 1u;
+        infoBytes += 12u + 12u * (size_t)info.argumentCount;
+    }
+
+    auto align8 = [](size_t n) -> size_t { return (n + 7u) & ~(size_t)7u; };
+    const size_t infoAt = 0x14u + align8(namesBytes);
+    const size_t tableAt = align8(infoAt + infoBytes);
+    size_t total = tableAt + 8u * modules.size();
+    for (NSData *m : modules) total += align8(m.length);
+    if (total > UINT32_MAX) {
+        if (error) {
+            *error = nm_make_library_error(MTLLibraryErrorCompileFailure,
+                                           @"image filter functions do not fit one link request");
+        }
+        return nil;
+    }
+    std::vector<uint8_t> request(total, 0u);
+    auto putU32 = [&](size_t at, uint32_t v) { memcpy(request.data() + at, &v, 4); };
+    putU32(0x00u, (uint32_t)linked.size());
+    putU32(0x04u, (uint32_t)infoAt);
+    putU32(0x08u, (uint32_t)modules.size());
+    putU32(0x0cu, (uint32_t)tableAt);
+    size_t at = 0x14u;
+    for (const Linked &l : linked) {
+        memcpy(request.data() + at, l.name.c_str(), l.name.size() + 1u);
+        at += l.name.size() + 1u;
+    }
+    at = infoAt;
+    for (const Linked &l : linked) {
+        putU32(at, l.info->earlyOut ? 1u : 0u);
+        putU32(at + 4u, l.module);
+        putU32(at + 8u, (uint32_t)l.info->argumentCount);
+        at += 12u;
+        for (uint64_t a = 0; a < l.info->argumentCount; ++a) {
+            putU32(at, (uint32_t)l.info->arguments[a].type);
+            putU32(at + 4u, (uint32_t)l.info->arguments[a].operands[0]);
+            putU32(at + 8u, (uint32_t)l.info->arguments[a].operands[1]);
+            at += 12u;
+        }
+    }
+    size_t moduleAt = tableAt + 8u * modules.size();
+    for (size_t m = 0; m < modules.size(); ++m) {
+        putU32(tableAt + 8u * m, (uint32_t)moduleAt);
+        putU32(tableAt + 8u * m + 4u, (uint32_t)modules[m].length);
+        memcpy(request.data() + moduleAt, modules[m].bytes, modules[m].length);
+        moduleAt += align8(modules[m].length);
+    }
+
+    NSString *warnings = nil, *failure = nil;
+    NSData *metallib = nm_v2_mtlcompiler_codegen(5u, request, &warnings, &failure);
+    if (!metallib || metallib.length < 4) {
+        nm_v2_oslog_err("MTLCompiler image filter link (req 5) failed fns=%lu err=%s",
+                        (unsigned long)linked.size(), failure.UTF8String ?: "unknown");
+        nm_v2_diag_logf("MTLCompiler image filter link (req 5) failed fns=%lu err=%s",
+                        (unsigned long)linked.size(), failure.UTF8String ?: "unknown");
+        if (error) {
+            *error = nm_make_library_error(MTLLibraryErrorCompileFailure,
+                                           failure ?: @"MTLCompiler image filter link failed");
+        }
+        return nil;
+    }
+    return [self _newLibraryFromMetallibNSData:metallib error:error];
+#else
+    if (error) {
+        *error = nm_make_library_error(MTLLibraryErrorUnsupported, @"image filter linking requires air-to-nir");
+    }
+    return nil;
+#endif
+}
+
+- (id<MTLLibrary>)newLibraryWithImageFilterFunctionsSPI:(NSArray *)imageFilterFunctions
+                                imageFilterFunctionInfo:(const void *)functionInfo
+                                                  error:(NSError **)error {
+    return [self newLibraryWithCIFilters:imageFilterFunctions imageFilterFunctionInfo:functionInfo error:error];
+}
+
+- (id<MTLComputePipelineState>)newComputePipelineStateWithImageFilterFunctionsSPI:(NSArray *)imageFilterFunctions
+                                                          imageFilterFunctionInfo:(const void *)functionInfo
+                                                                            error:(NSError **)error {
+    id<MTLLibrary> lib = [self newLibraryWithImageFilterFunctionsSPI:imageFilterFunctions
+                                             imageFilterFunctionInfo:functionInfo
+                                                               error:error];
+    if (!lib) return nil;
+    id<MTLFunction> kernel = [lib newFunctionWithName:@"ciKernelMain"];
+    if (!kernel) {
+        if (error) {
+            *error = nm_make_library_error(MTLLibraryErrorFunctionNotFound,
+                                           @"linked image filter library has no ciKernelMain");
+        }
+        return nil;
+    }
+    return [self newComputePipelineStateWithFunction:kernel error:error];
 }
 
 - (id<MTLLibrary>)newLibraryWithDescriptor:(id)descriptor error:(NSError **)error {
