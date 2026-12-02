@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr const char *kRevision = "air-to-nir-v19-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevision = "air-to-nir-v21-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -1148,7 +1148,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             fb.index = req->func_constants[i].index;
             fb.type = req->func_constants[i].type;
             fb.size = req->func_constants[i].size;
-            std::memcpy(fb.data, req->func_constants[i].data, 16);
+            std::memcpy(fb.data, req->func_constants[i].data, sizeof(fb.data));
             lopts.func_constants[fb.index] = fb;
         }
     }
@@ -1192,7 +1192,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 fb.index = lf.func_constants[fi].index;
                 fb.type = lf.func_constants[fi].type;
                 fb.size = lf.func_constants[fi].size;
-                std::memcpy(fb.data, lf.func_constants[fi].data, 16);
+                std::memcpy(fb.data, lf.func_constants[fi].data, sizeof(fb.data));
                 out_t.func_constants[fb.index] = fb;
             }
         }

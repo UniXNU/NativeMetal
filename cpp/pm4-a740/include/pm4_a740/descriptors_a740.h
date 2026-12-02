@@ -32,6 +32,7 @@ extern "C" {
 
 #define NM_A740_SLOT_BUFFER_BASE         UINT32_C(0)
 #define NM_A740_SLOT_BUFFER_MAX          UINT32_C(31)
+#define NM_A740_SLOT_BUF_VA_TABLE        UINT32_C(31) /* Internal 32x u64 buffer GPU VA UBO */
 #define NM_A740_SLOT_TEXTURE_BASE        UINT32_C(32)
 #define NM_A740_SLOT_TEXTURE_MAX         UINT32_C(128)
 #define NM_A740_SLOT_SAMPLER_BASE        UINT32_C(160)

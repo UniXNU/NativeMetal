@@ -568,6 +568,7 @@ private:
                         mod_.types.push_back(make_type(TypeKind::Void));
                         return true;
                     case TYPE_HALF:
+                    case TYPE_BFLOAT:
                         mod_.types.push_back(make_type(TypeKind::Half, 16));
                         return true;
                     case TYPE_FLOAT:

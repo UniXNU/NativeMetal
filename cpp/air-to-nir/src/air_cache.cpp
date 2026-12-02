@@ -153,12 +153,12 @@ bool append_canon_fcs(std::vector<uint8_t> &buf,
     put_u32(buf, static_cast<uint32_t>(fc_map.size()));
     for (const auto &[fc_idx, fc] : fc_map) {
         (void)fc_idx;
-        const uint32_t valid = (fc.size > 0u && fc.size <= 16u) ? fc.size : 16u;
-        uint8_t canon[16]{};
+        const uint32_t valid = (fc.size > 0u && fc.size <= sizeof(fc.data)) ? fc.size : static_cast<uint32_t>(sizeof(fc.data));
+        uint8_t canon[sizeof(fc.data)]{};
         std::memcpy(canon, fc.data, valid);
         put_u32(buf, fc.index);
         put_u32(buf, fc.type);
-        put_bytes(buf, canon, 16u);
+        put_bytes(buf, canon, sizeof(canon));
     }
     return true;
 }

@@ -1481,6 +1481,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         }
     };
 
+    uint32_t batch_cs_dispatch_idx = 0u;
+    static const int32_t env_cs_dispatch_max = []() -> int32_t {
+        const char *v = getenv("NATIVE_METAL_CS_DISPATCH_MAX");
+        return (v && v[0]) ? atoi(v) : -1;
+    }();
+    static const int32_t env_cs_dispatch_skip = []() -> int32_t {
+        const char *v = getenv("NATIVE_METAL_CS_DISPATCH_SKIP");
+        return (v && v[0]) ? atoi(v) : -1;
+    }();
+
     for (uint32_t ci = 0; ci < hdr.command_count; ++ci) {
         const auto &cmd = commands[ci];
         emit_set_current_command(ci, cmd.opcode);
@@ -2991,7 +3001,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     next_is_gmem_pass = (nrp.render_mode == NM_RENDER_MODE_GMEM);
                                 }
                             }
-                            if (next_is_gmem_pass) {
+                            if (false && next_is_gmem_pass) {
                                 st = emit_gmem_inter_pass_sync(writer);
                                 if (st != NM_EMIT_OK) return st;
                             } else {
@@ -3704,6 +3714,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 st = writer.emit_reg32(nd7);
                 if (st != NM_EMIT_OK) return st;
 
+                const uint32_t my_cs_idx = batch_cs_dispatch_idx++;
+                if ((env_cs_dispatch_max >= 0 && static_cast<int32_t>(my_cs_idx) >= env_cs_dispatch_max) ||
+                    (env_cs_dispatch_skip >= 0 && static_cast<int32_t>(my_cs_idx) == env_cs_dispatch_skip)) {
+                    break;
+                }
                 const uint32_t exec_cs[4] = {0, gx, gy, gz};
                 st = writer.emit_pkt7(CP_EXEC_CS, exec_cs, 4);
                 if (st != NM_EMIT_OK) return st;
@@ -3924,6 +3939,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 st = writer.emit_reg32(nd7);
                 if (st != NM_EMIT_OK) return st;
 
+                const uint32_t my_cs_idx = batch_cs_dispatch_idx++;
+                if ((env_cs_dispatch_max >= 0 && static_cast<int32_t>(my_cs_idx) >= env_cs_dispatch_max) ||
+                    (env_cs_dispatch_skip >= 0 && static_cast<int32_t>(my_cs_idx) == env_cs_dispatch_skip)) {
+                    break;
+                }
                 const uint32_t exec_ind[4] = {
                     0u,
                     static_cast<uint32_t>(indirect_va & 0xFFFFFFFFu),

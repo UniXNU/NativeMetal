@@ -111,6 +111,9 @@ typedef enum NmAirFuncConstType {
     NM_AIR_FC_UINT32 = 7,
     NM_AIR_FC_FLOAT  = 8,
     NM_AIR_FC_HALF   = 9,
+    NM_AIR_FC_INT64  = 10,
+    NM_AIR_FC_UINT64 = 11,
+    NM_AIR_FC_BFLOAT = 12,
 } NmAirFuncConstType;
 
 /* Encode/decode optional vector width (2..4) in NmAirFuncConstInfo.type / NmAirFuncConstValue.type
@@ -125,8 +128,8 @@ typedef enum NmAirFuncConstType {
 typedef struct NmAirFuncConstValue {
     uint32_t index;
     uint32_t type;    /* NM_AIR_FC_MAKE_TYPE(NmAirFuncConstType, 1..4) */
-    uint32_t size;    /* bytes (1, 2, 4, or up to 16 for vector) */
-    uint8_t  data[16];
+    uint32_t size;    /* bytes (1, 2, 4, 8, or up to 32 for 64-bit vector) */
+    uint8_t  data[32];
 } NmAirFuncConstValue;
 
 typedef struct NmAirLinkedFunction {

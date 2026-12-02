@@ -42,44 +42,11 @@ const DESKTOP_MAX_RELOCS_PER_IB: u32 = 1_048_576;
 #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
 const DESKTOP_MAX_SEGMENTS: u32 = 128;
 
-/// Desktop macOS resident memory quota for `ResourceRegistry` (tracks driver-owned wired GPU BOs
-/// only, excluding host-imported memory). Scales dynamically with unified RAM on macOS
-/// (`clamp(hw.memsize * 55%, 4 GiB, 8 GiB)`) so 8 GiB boards retain a 4 GiB safety ceiling while
-/// 16 GiB+ boards have headroom for AAA workloads without triggering wired-memory OOM livelock.
-const DESKTOP_MIN_RESIDENT_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
-#[allow(dead_code)]
+/// Desktop macOS resident memory quota for `ResourceRegistry` (OPD2404 has 14.3 GiB unified RAM;
+/// tracks driver-owned wired GPU BOs only, excluding host-imported memory, capped at 8 GiB so
+/// AAA titles have generous spike headroom above the 5.5 GiB working-set recommendation without
+/// triggering wired-memory OOM livelock).
 const DESKTOP_MAX_RESIDENT_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
-
-fn desktop_resident_quota_bytes() -> u64 {
-    #[cfg(all(target_os = "macos", not(test)))]
-    {
-        unsafe extern "C" {
-            fn sysctlbyname(
-                name: *const c_char,
-                oldp: *mut c_void,
-                oldlenp: *mut usize,
-                newp: *mut c_void,
-                newlen: usize,
-            ) -> i32;
-        }
-        let mut memsize: u64 = 0;
-        let mut len = core::mem::size_of::<u64>();
-        let rc = unsafe {
-            sysctlbyname(
-                c"hw.memsize".as_ptr(),
-                (&mut memsize as *mut u64).cast::<c_void>(),
-                &mut len,
-                core::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 && memsize > 0 {
-            let scaled = (memsize / 100).saturating_mul(55);
-            return scaled.clamp(DESKTOP_MIN_RESIDENT_BYTES, DESKTOP_MAX_RESIDENT_BYTES);
-        }
-    }
-    DESKTOP_MIN_RESIDENT_BYTES
-}
 const DESKTOP_MAX_INFLIGHT_BATCHES: usize = 256;
 const DESKTOP_MAX_RECLAIMABLE_POOL_BYTES: u64 = 256 * 1024 * 1024;
 const DESKTOP_MAX_BINDLESS_DESCRIPTORS: u32 = 131_072;
@@ -636,7 +603,6 @@ pub struct NmV2Device {
     chip_id: u32,
     next_batch_id: AtomicU64,
     /// Highest fence value already retired in `DeviceInner` (0-lock fast-path return for `nm_v2_wait_fence`).
-    #[allow(dead_code)]
     retired_fence: AtomicU64,
     /// Immutable kernel wait-fence handle `(connect, selector)` for unlocked `WAIT_FENCE` syscalls.
     #[cfg(all(target_os = "macos", not(test)))]
@@ -703,7 +669,7 @@ fn token_from_raw(id: u64, generation: u32, kind: u16, flags: u16) -> NmResource
 
 fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mut NmV2Device {
     let limits = MemoryLimits {
-        max_resident_bytes: desktop_resident_quota_bytes(),
+        max_resident_bytes: DESKTOP_MAX_RESIDENT_BYTES,
         max_inflight_batches: DESKTOP_MAX_INFLIGHT_BATCHES,
         max_reclaimable_pool_bytes: DESKTOP_MAX_RECLAIMABLE_POOL_BYTES,
         max_bindless_descriptors: DESKTOP_MAX_BINDLESS_DESCRIPTORS,
@@ -6422,7 +6388,6 @@ fn batch_commit_impl(
         // Phase 1 (locked): drain queued CPU writes, resolve registry/hazards/cache ownership
         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the 2 MiB LRZ BO.
-        #[allow(unused_variables)]
         let (as_gen, prepared, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals) = {
             let Ok(mut g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
@@ -6452,11 +6417,8 @@ fn batch_commit_impl(
                 }
             };
 
-            #[allow(unused_mut)]
             let mut lrz_va = 0u64;
-            #[allow(unused_mut)]
             let mut lrz_bytes = 0u32;
-            #[allow(unused_mut)]
             let mut lrz_reset = false;
             let lrz_invals = if g.pending_lrz_invalidations.is_empty() {
                 Vec::new()
@@ -6700,7 +6662,6 @@ fn batch_commit_impl(
         }
 
         // Cache diagnostic env flags once per process (zero per-submit libc getenv locking).
-        #[allow(dead_code)]
         struct CommitDiagEnv {
             dump_commit: bool,
             skip_compute: bool,
@@ -6752,11 +6713,8 @@ fn batch_commit_impl(
                 .unwrap_or(0),
         });
         let dump_commit = diag.dump_commit;
-        #[cfg(all(target_os = "macos", not(test)))]
         let skip_compute = diag.skip_compute;
-        #[cfg(all(target_os = "macos", not(test)))]
         let skip_shaders = diag.skip_shaders;
-        #[cfg(all(target_os = "macos", not(test)))]
         let dump_pm4_dir = diag.dump_pm4_dir.as_deref();
         if dump_commit {
             eprintln!(
