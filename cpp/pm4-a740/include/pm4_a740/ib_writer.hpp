@@ -334,6 +334,9 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
 NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);
 NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_w, uint32_t render_h,
                                               uint32_t reset_mask = NM_DYN_RESET_ALL);
+// Shared-exponent RGB9E5 packing of a float clear colour (Mesa util/format_rgb9e5.h
+// float3_to_rgb9e5): used for GMEM BLIT_EVENT_CLEAR and SYSMEM R32_UINT A2D clears.
+uint32_t pack_rgb9e5(float r, float g, float b);
 NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
                                      const uint8_t *data, uint32_t byte_len);
 NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va);

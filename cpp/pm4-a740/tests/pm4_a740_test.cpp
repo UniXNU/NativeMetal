@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -9283,6 +9284,389 @@ void test_fb_fetch_fs_tex_load_follows_sp_update_cntl() {
     run_fused(/*p1_sds=*/true, /*p2_fb_fetch=*/true);
     run_fused(/*p1_sds=*/false, /*p2_fb_fetch=*/true);
 }
+
+// Packed 16-bit MTLPixelFormats. Metal names packed formats from the least significant bit, so
+// B5G6R5 = PIPE_FORMAT_B5G6R5_UNORM, A1BGR5 = A1B5G5R5, ABGR4 = A4B4G4R4, BGR5A1 = B5G5R5A1
+// (Mesa vk_format.c). Formats and swaps follow Mesa fd6_format_table.c: render/blit use the
+// table entry; linear A1B5G5R5 samples as FMT6_1_5_5_5_UNORM + WXYZ (fd6_texture_format/_swap);
+// tiled surfaces use WZYX (fd6_pipe2swap). GMEM clears pack as r5g6b5 / r5g5b5a1 / r4g4b4a4
+// (tu_clear_blit.cc pack_blit_event_clear_value).
+void test_packed16_pixel_formats() {
+    auto field = [](uint32_t v, uint32_t mask, uint32_t shift) { return (v & mask) >> shift; };
+    struct Spec {
+        uint16_t fmt;
+        uint32_t rb_fmt;
+        uint32_t rb_linear_swap;
+        uint32_t tex_linear_fmt;
+        uint32_t tex_linear_swap;
+        uint32_t swiz_w;
+        uint32_t gmem_clear_dw0; // clear (-0.5, 0.25, 1.5, 1.0)
+    };
+    const Spec specs[] = {
+        {NM_FMT_B5G6R5_UNORM, FMT6_5_6_5_UNORM,   WXYZ, FMT6_5_6_5_UNORM,   WXYZ, A6XX_TEX_ONE, 0xFA00u},
+        {NM_FMT_A1BGR5_UNORM, FMT6_5_5_5_1_UNORM, XYZW, FMT6_1_5_5_5_UNORM, WXYZ, A6XX_TEX_W,   0xFD00u},
+        {NM_FMT_ABGR4_UNORM,  FMT6_4_4_4_4_UNORM, XYZW, FMT6_4_4_4_4_UNORM, XYZW, A6XX_TEX_W,   0xFF40u},
+        {NM_FMT_BGR5A1_UNORM, FMT6_5_5_5_1_UNORM, WXYZ, FMT6_5_5_5_1_UNORM, WXYZ, A6XX_TEX_W,   0xFD00u},
+    };
+    for (const auto &s : specs) {
+        // Layouts: 2 bytes per pixel, TILE6_3 supported, never UBWC.
+        NmA740Ubwc4Layout ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(64, 64, s.fmt, 1, 1, 1, &ubwc) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        NmA740Tiled63Layout tiled{};
+        assert(nm_a740_compute_tiled63_layout(64, 64, s.fmt, 1, 1, &tiled) == NM_EMIT_OK);
+        assert(tiled.cpp == 2u);
+
+        // Sampling descriptors: linear uses the texture format/swap, tiled the table format + WZYX.
+        NmA740TextureDescParams p{};
+        p.gpu_va = NM_ADRENO740_VA_START + 0x20000ULL;
+        p.width = 64;
+        p.height = 64;
+        p.depth_or_layers = 1;
+        p.stride_bytes = 128;
+        p.array_pitch_bytes = 128u * 64u;
+        p.mip_levels = 1;
+        p.sample_count = 1;
+        p.pixel_format = s.fmt;
+        p.layout = NM_LAYOUT_LINEAR;
+        p.tex_type = NM_A740_TEX_2D;
+        uint32_t dw[16]{};
+        assert(nm_a740_pack_texture_descriptor_ex(&p, nullptr, 0.0f, dw) == NM_EMIT_OK);
+        assert(field(dw[0], A6XX_TEX_MEMOBJ_0_FMT__MASK, A6XX_TEX_MEMOBJ_0_FMT__SHIFT) == s.tex_linear_fmt);
+        assert(field(dw[0], A6XX_TEX_MEMOBJ_0_SWAP__MASK, A6XX_TEX_MEMOBJ_0_SWAP__SHIFT) == s.tex_linear_swap);
+        assert(field(dw[0], A6XX_TEX_MEMOBJ_0_SWIZ_W__MASK, A6XX_TEX_MEMOBJ_0_SWIZ_W__SHIFT) == s.swiz_w);
+        p.layout = NM_LAYOUT_TILED_6_3;
+        p.stride_bytes = tiled.pixel_pitch;
+        p.array_pitch_bytes = tiled.layer_size;
+        assert(nm_a740_pack_texture_descriptor_ex(&p, nullptr, 0.0f, dw) == NM_EMIT_OK);
+        assert(field(dw[0], A6XX_TEX_MEMOBJ_0_FMT__MASK, A6XX_TEX_MEMOBJ_0_FMT__SHIFT) == s.rb_fmt);
+        assert(field(dw[0], A6XX_TEX_MEMOBJ_0_SWAP__MASK, A6XX_TEX_MEMOBJ_0_SWAP__SHIFT) == WZYX);
+
+        // Clear + store render passes on a linear 64x64 target in GMEM and SYSMEM.
+        for (const uint32_t mode : {NM_RENDER_MODE_GMEM, NM_RENDER_MODE_SYSMEM}) {
+            const uint64_t as_gen = 0x700u + s.fmt;
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_TEXTURE_2D, NM_ADRENO740_VA_START + 0x100000ULL, 128ULL * 64ULL, as_gen,
+                         s.fmt, 64, 64, 128, NM_LAYOUT_LINEAR),
+            };
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = 64;
+            rp.render_height = 64;
+            rp.render_mode = mode;
+            rp.color_count = 1;
+            rp.sample_count = 1;
+            rp.colors[0].va = ress[0].gpu_addr.va;
+            rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+            rp.colors[0].width = 64;
+            rp.colors[0].height = 64;
+            rp.colors[0].stride_bytes = 128;
+            rp.colors[0].pixel_format = s.fmt;
+            rp.colors[0].layout = NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            rp.colors[0].clear_value[0] = std::bit_cast<uint32_t>(-0.5f);
+            rp.colors[0].clear_value[1] = std::bit_cast<uint32_t>(0.25f);
+            rp.colors[0].clear_value[2] = std::bit_cast<uint32_t>(1.5f);
+            rp.colors[0].clear_value[3] = std::bit_cast<uint32_t>(1.0f);
+            std::vector<uint8_t> pl(sizeof(rp));
+            std::memcpy(pl.data(), &rp, sizeof(rp));
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1;
+            bp.resource_count = 1;
+            bp.payload_bytes = sizeof(rp);
+            bp.inline_args[0] = 1;
+            bp.inline_args[1] = 1;
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = 1;
+            ep.inline_args[0] = 1;
+            auto bytes = build_batch(as_gen, {bp, ep}, ress, {}, {}, pl);
+            nm::pm4::SegmentedBatch batch{};
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, nm::pm4::IbLimits{}, batch) ==
+                   NM_EMIT_OK);
+            uint32_t v = 0u;
+            if (mode == NM_RENDER_MODE_GMEM) {
+                assert(last_reg_value(batch.words, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0, &v));
+                assert(v == s.gmem_clear_dw0);
+                assert(last_reg_value(batch.words, REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO, &v));
+                assert(field(v, A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_FORMAT__MASK,
+                             A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_FORMAT__SHIFT) == s.rb_fmt);
+                assert(field(v, A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_SWAP__MASK,
+                             A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_SWAP__SHIFT) == s.rb_linear_swap);
+            } else {
+                assert(last_reg_value(batch.words, REG_A6XX_RB_A2D_DEST_BUFFER_INFO, &v));
+                assert(field(v, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__MASK,
+                             A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__SHIFT) == s.rb_fmt);
+                assert(field(v, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP__MASK,
+                             A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP__SHIFT) == s.rb_linear_swap);
+                assert(last_reg_value(batch.words, RB_MRT_BUF_INFO(A7XX, 0, .dword = 0u).reg, &v));
+                assert(field(v, A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT__MASK,
+                             A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT__SHIFT) == s.rb_fmt);
+                assert(field(v, A6XX_RB_MRT_BUF_INFO_COLOR_SWAP__MASK,
+                             A6XX_RB_MRT_BUF_INFO_COLOR_SWAP__SHIFT) == s.rb_linear_swap);
+            }
+        }
+    }
+
+    // Mip generation on linear A1BGR5 samples the source as FMT6_1_5_5_5_UNORM + WXYZ and
+    // writes FMT6_5_5_5_1_UNORM + XYZW.
+    {
+        const uint64_t as_gen = 0x777u;
+        NmA740LinearMipLayout mip_lay{};
+        assert(nm_a740_compute_linear_mip_layout_ex(64, 64, NM_FMT_A1BGR5_UNORM, 3, 1, 128, &mip_lay) ==
+               NM_EMIT_OK);
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_TEXTURE_2D, NM_ADRENO740_VA_START + 0x400000ULL, mip_lay.total_bo_bytes, as_gen,
+                     NM_FMT_A1BGR5_UNORM, 64, 64, 128, NM_LAYOUT_LINEAR),
+        };
+        NmMipmapGenPayload mp{};
+        mp.base_va = ress[0].gpu_addr.va;
+        mp.total_size_bytes = mip_lay.total_bo_bytes;
+        mp.width0 = 64;
+        mp.height0 = 64;
+        mp.pitch0 = 128;
+        mp.mip_levels = 3;
+        mp.array_layers = 1;
+        mp.pixel_format = NM_FMT_A1BGR5_UNORM;
+        mp.layout = NM_LAYOUT_LINEAR;
+        std::vector<uint8_t> pl(sizeof(mp));
+        std::memcpy(pl.data(), &mp, sizeof(mp));
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BLIT_GENERATE_MIPMAPS;
+        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        c.resource_count = 1;
+        c.payload_bytes = sizeof(mp);
+        NmRelocEntry rel{};
+        rel.expected_va = ress[0].gpu_addr.va;
+        rel.access_flags = 3;
+        auto bytes = build_batch(as_gen, {c}, ress, {rel}, {}, pl);
+        nm::pm4::SegmentedBatch batch{};
+        assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, nm::pm4::IbLimits{}, batch) ==
+               NM_EMIT_OK);
+        uint32_t v = 0u;
+        assert(last_reg_value(batch.words, TPL1_A2D_SRC_TEXTURE_INFO(A7XX, .color_format = FMT6_NONE).reg, &v));
+        assert(field(v, A7XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_FORMAT__MASK,
+                     A7XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_FORMAT__SHIFT) == FMT6_1_5_5_5_UNORM);
+        assert(field(v, A7XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_SWAP__MASK,
+                     A7XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_SWAP__SHIFT) == WXYZ);
+        assert(last_reg_value(batch.words, REG_A6XX_RB_A2D_DEST_BUFFER_INFO, &v));
+        assert(field(v, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__MASK,
+                     A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__SHIFT) == FMT6_5_5_5_1_UNORM);
+        assert(field(v, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP__MASK,
+                     A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP__SHIFT) == XYZW);
+    }
+
+    // Framebuffer fetch from a linear A1BGR5 attachment: SYSMEM reads memory with the linear
+    // sampling format, GMEM reads the tile in the format the RB stored it in (FMT6_5_5_5_1_UNORM,
+    // what Mesa's descriptor carries for a tiled A1B5G5R5 view) with TILE6_2 + WZYX.
+    for (const uint32_t mode : {NM_RENDER_MODE_GMEM, NM_RENDER_MODE_SYSMEM}) {
+        const uint64_t as_gen = 0x778u;
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_SHADER_BINARY, 0x00000001A3000000ULL, 4096, as_gen),
+            make_res(2, NM_RES_SHADER_BINARY, 0x00000001A3010000ULL, 4096, as_gen),
+            make_res(3, NM_RES_TEXTURE_2D, 0x00000001A3100000ULL, 256ULL * 128ULL, as_gen,
+                     NM_FMT_A1BGR5_UNORM, 128, 128, 256, NM_LAYOUT_LINEAR),
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = mode;
+        rp.color_count = 1;
+        rp.sample_count = 1;
+        rp.render_width = 128;
+        rp.render_height = 128;
+        rp.colors[0].va = ress[2].gpu_addr.va;
+        rp.colors[0].size_bytes = ress[2].gpu_addr.size_bytes;
+        rp.colors[0].width = 128;
+        rp.colors[0].height = 128;
+        rp.colors[0].stride_bytes = 256;
+        rp.colors[0].pixel_format = NM_FMT_A1BGR5_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        NmRenderPipelinePayload pso{};
+        pso.vs_va = ress[0].gpu_addr.va;
+        pso.fs_va = ress[1].gpu_addr.va;
+        pso.vs_constlen_vec4s = 4;
+        pso.fs_constlen_vec4s = 4;
+        pso.vs_instrlen = 2;
+        pso.fs_instrlen = 2;
+        pso.vs_full_regs = 4;
+        pso.fs_full_regs = 4;
+        pso.fs_flags = 1u << 8u; // reads color(0)
+        pso.vpc_stride = 4;
+        pso.psize_loc = 255;
+        pso.vs_out_count = 1;
+        pso.ps_ij_persp_pixel_regid = 0xFCu;
+        pso.vfd_vertex_regid = 0xFCu;
+        pso.vfd_instance_regid = 0xFCu;
+        pso.sample_count = 1;
+        pso.mrt0_format = NM_FMT_A1BGR5_UNORM;
+        pso.color_write_mask = 0xFu;
+        std::vector<uint8_t> pl(sizeof(rp) + sizeof(pso));
+        std::memcpy(pl.data(), &rp, sizeof(rp));
+        std::memcpy(pl.data() + sizeof(rp), &pso, sizeof(pso));
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1;
+        bp.resource_start = 2;
+        bp.resource_count = 1;
+        bp.payload_bytes = sizeof(rp);
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        bp.inline_args[2] = 1;
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bind.pass_id = 1;
+        bind.resource_count = 2;
+        bind.payload_offset = sizeof(rp);
+        bind.payload_bytes = sizeof(pso);
+        NmCommandRecord draw{};
+        draw.opcode = NM_CMD_DRAW_PRIMITIVES;
+        draw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        draw.pass_id = 1;
+        draw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        draw.inline_args[1] = 0ULL | (3ULL << 32u);
+        draw.inline_args[2] = 1ULL;
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1;
+        ep.inline_args[0] = 1;
+        auto bytes = build_batch(as_gen, {bp, bind, draw, ep}, ress, {}, {}, pl);
+        nm::pm4::IbLimits lim{};
+        lim.max_dwords_per_ib = 65536;
+        lim.enable_gmem_ib2 = true;
+        nm::pm4::SegmentedBatch batch{};
+        assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
+        assert(batch.ib2_words.size() >= 16u);
+        const uint32_t tex0 = batch.ib2_words[batch.ib2_words.size() - 16u];
+        const uint32_t fmt = field(tex0, A6XX_TEX_MEMOBJ_0_FMT__MASK, A6XX_TEX_MEMOBJ_0_FMT__SHIFT);
+        const uint32_t tile = field(tex0, A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK, A6XX_TEX_MEMOBJ_0_TILE_MODE__SHIFT);
+        const uint32_t swap = field(tex0, A6XX_TEX_MEMOBJ_0_SWAP__MASK, A6XX_TEX_MEMOBJ_0_SWAP__SHIFT);
+        if (mode == NM_RENDER_MODE_GMEM) {
+            assert(fmt == FMT6_5_5_5_1_UNORM && tile == TILE6_2 && swap == WZYX);
+        } else {
+            assert(fmt == FMT6_1_5_5_5_UNORM && tile == TILE6_LINEAR && swap == WXYZ);
+        }
+    }
+}
+
+// Clear colours for RGB9E5_FLOAT and SNORM16 attachments (Mesa tu_clear_blit.cc):
+// - GMEM BLIT_EVENT_CLEAR packs float3_to_rgb9e5 and r16g16b16a16_snorm
+//   (pack_blit_event_clear_value).
+// - SYSMEM 1x A2D clear of RGB9E5 runs as R32_UINT with the packed word (e5b9g9r9_as_u32 in
+//   clear_sysmem_attachment), and SNORM16 R2D_FLOAT32 clear values are snorm-quantized
+//   (tu_quantize_float32_for_snorm).
+void test_rgb9e5_and_snorm16_clear_packing() {
+    auto run_clear = [](uint16_t fmt, uint32_t bpp, uint32_t mode, const float clear[4]) {
+        const uint64_t as_gen = 0x800u + fmt;
+        const uint32_t stride = 64u * bpp;
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_TEXTURE_2D, NM_ADRENO740_VA_START + 0x100000ULL,
+                     static_cast<uint64_t>(stride) * 64ULL, as_gen, fmt, 64, 64, stride, NM_LAYOUT_LINEAR),
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = 64;
+        rp.render_height = 64;
+        rp.render_mode = mode;
+        rp.color_count = 1;
+        rp.sample_count = 1;
+        rp.colors[0].va = ress[0].gpu_addr.va;
+        rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+        rp.colors[0].width = 64;
+        rp.colors[0].height = 64;
+        rp.colors[0].stride_bytes = stride;
+        rp.colors[0].pixel_format = fmt;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        for (int k = 0; k < 4; ++k) rp.colors[0].clear_value[k] = std::bit_cast<uint32_t>(clear[k]);
+        std::vector<uint8_t> pl(sizeof(rp));
+        std::memcpy(pl.data(), &rp, sizeof(rp));
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1;
+        bp.resource_count = 1;
+        bp.payload_bytes = sizeof(rp);
+        bp.inline_args[0] = 1;
+        bp.inline_args[1] = 1;
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1;
+        ep.inline_args[0] = 1;
+        auto bytes = build_batch(as_gen, {bp, ep}, ress, {}, {}, pl);
+        nm::pm4::SegmentedBatch batch{};
+        assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, nm::pm4::IbLimits{}, batch) ==
+               NM_EMIT_OK);
+        return batch.words;
+    };
+    auto reg = [](const std::vector<uint32_t> &words, uint32_t r) {
+        uint32_t v = 0u;
+        assert(last_reg_value(words, r, &v));
+        return v;
+    };
+
+    // RGB9E5: (1, 0.5, 0.25) -> mantissas 256/128/64, shared exponent 16.
+    const float rgb9e5_clear[4] = {1.0f, 0.5f, 0.25f, 1.0f};
+    {
+        const auto w = run_clear(NM_FMT_RGB9E5_FLOAT, 4u, NM_RENDER_MODE_GMEM, rgb9e5_clear);
+        assert(reg(w, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0) == 0x81010100u);
+    }
+    {
+        // Out of range / NaN: red clamps to MAX_RGB9E5 (mantissa 511, exponent 31), NaN -> 0.
+        const float big[4] = {70000.0f, 1.0f, std::numeric_limits<float>::quiet_NaN(), 1.0f};
+        const auto w = run_clear(NM_FMT_RGB9E5_FLOAT, 4u, NM_RENDER_MODE_GMEM, big);
+        assert(reg(w, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0) == 0xF80001FFu);
+    }
+    {
+        const auto w = run_clear(NM_FMT_RGB9E5_FLOAT, 4u, NM_RENDER_MODE_SYSMEM, rgb9e5_clear);
+        const auto rb_blt = A6XX_RB_A2D_BLT_CNTL(
+            .rotate = ROTATE_0, .solid_color = true, .color_format = FMT6_32_UINT,
+            .mask = 0xFu, .ifmt = R2D_INT32, .raster_mode = TYPE_TILED);
+        const auto gras_blt = GRAS_A2D_BLT_CNTL(
+            A7XX, .rotate = ROTATE_0, .solid_color = true, .color_format = FMT6_32_UINT,
+            .mask = 0xFu, .ifmt = R2D_INT32, .raster_mode = TYPE_TILED);
+        const auto sp_out = SP_A2D_OUTPUT_INFO(
+            A7XX, .half_precision = false, .ifmt_type = OUTPUT_IFMT_2D_UINT,
+            .color_format = FMT6_32_UINT, .mask = 0xFu);
+        const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+            .color_format = FMT6_32_UINT, .tile_mode = TILE6_LINEAR, .color_swap = WZYX,
+            .flags = false, .srgb = false);
+        assert(reg(w, rb_blt.reg) == static_cast<uint32_t>(rb_blt.value));
+        assert(reg(w, gras_blt.reg) == static_cast<uint32_t>(gras_blt.value));
+        assert(reg(w, sp_out.reg) == static_cast<uint32_t>(sp_out.value));
+        assert(reg(w, dst_info.reg) == static_cast<uint32_t>(dst_info.value));
+        assert(reg(w, REG_A6XX_RB_A2D_CLEAR_COLOR_DW0) == 0x81010100u);
+        // The render target itself stays FMT6_9_9_9_E5_FLOAT.
+        const uint32_t mrt = reg(w, RB_MRT_BUF_INFO(A7XX, 0, .dword = 0u).reg);
+        assert(((mrt & A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT__MASK) >> A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT__SHIFT) ==
+               FMT6_9_9_9_E5_FLOAT);
+    }
+
+    // SNORM16 with (-0.5, 0.25, 1.5, 1.0): -16384, 8192, 32767, 32767.
+    const float snorm_clear[4] = {-0.5f, 0.25f, 1.5f, 1.0f};
+    {
+        auto w = run_clear(NM_FMT_R16_SNORM, 2u, NM_RENDER_MODE_GMEM, snorm_clear);
+        assert(reg(w, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0) == 0xC000u);
+        w = run_clear(NM_FMT_RG16_SNORM, 4u, NM_RENDER_MODE_GMEM, snorm_clear);
+        assert(reg(w, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0) == 0x2000C000u);
+        w = run_clear(NM_FMT_RGBA16_SNORM, 8u, NM_RENDER_MODE_GMEM, snorm_clear);
+        assert(reg(w, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0) == 0x2000C000u);
+        assert(reg(w, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0 + 1u) == 0x7FFF7FFFu);
+    }
+    {
+        const auto w = run_clear(NM_FMT_RGBA16_SNORM, 8u, NM_RENDER_MODE_SYSMEM, snorm_clear);
+        assert(reg(w, REG_A6XX_RB_A2D_CLEAR_COLOR_DW0) == std::bit_cast<uint32_t>(-16384.0f / 32767.0f));
+        assert(reg(w, REG_A6XX_RB_A2D_CLEAR_COLOR_DW0 + 1u) == std::bit_cast<uint32_t>(8192.0f / 32767.0f));
+        assert(reg(w, REG_A6XX_RB_A2D_CLEAR_COLOR_DW0 + 2u) == std::bit_cast<uint32_t>(1.0f));
+        assert(reg(w, REG_A6XX_RB_A2D_CLEAR_COLOR_DW0 + 3u) == std::bit_cast<uint32_t>(1.0f));
+    }
+}
 } // namespace
 
 // A SYSMEM pass whose fragment shader reads its UBWC color attachment (framebuffer fetch) must emit
@@ -9533,6 +9917,8 @@ int main(int argc, char **argv) {
     const char *rd_sds = (argc >= 12) ? argv[11] : nullptr;
     test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(rd_sds);
     test_fb_fetch_fs_tex_load_follows_sp_update_cntl();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
+    test_packed16_pixel_formats();
+    test_rgb9e5_and_snorm16_clear_packing();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

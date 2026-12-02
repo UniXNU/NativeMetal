@@ -41,6 +41,10 @@ uint32_t pixel_format_cpp(uint16_t fmt) {
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
+        case NM_FMT_B5G6R5_UNORM:
+        case NM_FMT_A1BGR5_UNORM:
+        case NM_FMT_ABGR4_UNORM:
+        case NM_FMT_BGR5A1_UNORM:
         case NM_FMT_DEPTH16_UNORM:          return 2u;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:
@@ -138,6 +142,11 @@ enum a6xx_format map_gmem_color_format(uint16_t fmt, enum a3xx_color_swap &swap,
         case NM_FMT_RG8_SNORM:         return FMT6_8_8_SNORM;
         case NM_FMT_RG8_UINT:          return FMT6_8_8_UINT;
         case NM_FMT_RG8_SINT:          return FMT6_8_8_SINT;
+        // Mesa fd6_format_table.c render formats/swaps for the packed 16-bit Metal formats.
+        case NM_FMT_B5G6R5_UNORM:      swap = WXYZ; return FMT6_5_6_5_UNORM;
+        case NM_FMT_A1BGR5_UNORM:      swap = XYZW; return FMT6_5_5_5_1_UNORM;
+        case NM_FMT_ABGR4_UNORM:       swap = XYZW; return FMT6_4_4_4_4_UNORM;
+        case NM_FMT_BGR5A1_UNORM:      swap = WXYZ; return FMT6_5_5_5_1_UNORM;
         case NM_FMT_R32_UINT:          return FMT6_32_UINT;
         case NM_FMT_R32_SINT:          return FMT6_32_SINT;
         case NM_FMT_R32_FLOAT:         return FMT6_32_FLOAT;
@@ -362,10 +371,23 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
         if (v >= 1.0f) return 65535u;
         return static_cast<uint32_t>(v * 65535.0f + 0.5f);
     };
+    auto s16_snorm = [](float v) -> uint32_t {
+        if (std::isnan(v)) return 0u;
+        const float cl = std::clamp(v, -1.0f, 1.0f);
+        const int16_t s = static_cast<int16_t>(std::lround(cl * 32767.0f));
+        return static_cast<uint32_t>(static_cast<uint16_t>(s));
+    };
     auto u10_unorm = [](float v) -> uint32_t {
         if (v <= 0.0f) return 0u;
         if (v >= 1.0f) return 1023u;
         return static_cast<uint32_t>(v * 1023.0f + 0.5f);
+    };
+    // 1..6-bit UNORM for the packed 16-bit formats (NaN -> 0).
+    auto un_unorm = [](float v, uint32_t bits) -> uint32_t {
+        const uint32_t max = (1u << bits) - 1u;
+        if (!(v > 0.0f)) return 0u;
+        if (v >= 1.0f) return max;
+        return static_cast<uint32_t>(v * static_cast<float>(max) + 0.5f);
     };
     auto u2_unorm = [](float v) -> uint32_t {
         if (v <= 0.0f) return 0u;
@@ -391,6 +413,9 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
         case NM_FMT_R16_UNORM:
             out_dw[0] = u16_unorm(c[0]);
             break;
+        case NM_FMT_R16_SNORM:
+            out_dw[0] = s16_snorm(c[0]);
+            break;
         case NM_FMT_R16_UINT:
         case NM_FMT_R16_SINT:
             out_dw[0] = clear_bits[0] & 0xFFFFu;
@@ -409,6 +434,20 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
         case NM_FMT_RG8_SINT:
             out_dw[0] = (clear_bits[0] & 0xFFu) | ((clear_bits[1] & 0xFFu) << 8u);
             break;
+        // Mesa pack_blit_event_clear_value packs every 5/6-bit format as r5g6b5 / r5g5b5a1 and
+        // every 4-bit format as r4g4b4a4 (R in the low bits); COLOR_SWAP orders them on store.
+        case NM_FMT_B5G6R5_UNORM:
+            out_dw[0] = un_unorm(c[0], 5u) | (un_unorm(c[1], 6u) << 5u) | (un_unorm(c[2], 5u) << 11u);
+            break;
+        case NM_FMT_A1BGR5_UNORM:
+        case NM_FMT_BGR5A1_UNORM:
+            out_dw[0] = un_unorm(c[0], 5u) | (un_unorm(c[1], 5u) << 5u) |
+                        (un_unorm(c[2], 5u) << 10u) | (un_unorm(c[3], 1u) << 15u);
+            break;
+        case NM_FMT_ABGR4_UNORM:
+            out_dw[0] = un_unorm(c[0], 4u) | (un_unorm(c[1], 4u) << 4u) |
+                        (un_unorm(c[2], 4u) << 8u) | (un_unorm(c[3], 4u) << 12u);
+            break;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:
         case NM_FMT_R32_FLOAT:
@@ -416,6 +455,9 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
             break;
         case NM_FMT_RG16_UNORM:
             out_dw[0] = u16_unorm(c[0]) | (u16_unorm(c[1]) << 16u);
+            break;
+        case NM_FMT_RG16_SNORM:
+            out_dw[0] = s16_snorm(c[0]) | (s16_snorm(c[1]) << 16u);
             break;
         case NM_FMT_RG16_UINT:
         case NM_FMT_RG16_SINT:
@@ -450,6 +492,9 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
             out_dw[0] = float32_to_uf11(c[0]) | (float32_to_uf11(c[1]) << 11u) |
                         (float32_to_uf10(c[2]) << 22u);
             break;
+        case NM_FMT_RGB9E5_FLOAT:
+            out_dw[0] = nm::pm4::pack_rgb9e5(c[0], c[1], c[2]);
+            break;
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
@@ -459,6 +504,10 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
         case NM_FMT_RGBA16_UNORM:
             out_dw[0] = u16_unorm(c[0]) | (u16_unorm(c[1]) << 16u);
             out_dw[1] = u16_unorm(c[2]) | (u16_unorm(c[3]) << 16u);
+            break;
+        case NM_FMT_RGBA16_SNORM:
+            out_dw[0] = s16_snorm(c[0]) | (s16_snorm(c[1]) << 16u);
+            out_dw[1] = s16_snorm(c[2]) | (s16_snorm(c[3]) << 16u);
             break;
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA16_SINT:
@@ -1462,6 +1511,35 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
 } // extern "C"
 
 namespace nm::pm4 {
+
+uint32_t pack_rgb9e5(float r, float g, float b) {
+    // Bit-exact port of Mesa util/format_rgb9e5.h float3_to_rgb9e5 (9-bit mantissas, 5-bit
+    // exponent, bias 15; negatives and NaN clear to 0, values clamp to MAX_RGB9E5).
+    constexpr uint32_t kMantissaBits = 9u;
+    constexpr int32_t kExpBias = 15;
+    const uint32_t max_bits = std::bit_cast<uint32_t>(511.0f / 512.0f * static_cast<float>(1u << 16u));
+    auto clamp_range = [&](float x) -> uint32_t {
+        const uint32_t u = std::bit_cast<uint32_t>(x);
+        if (u > 0x7F800000u) return 0u; // negative or NaN
+        return (u >= max_bits) ? max_bits : u;
+    };
+    const uint32_t rc = clamp_range(r);
+    const uint32_t gc = clamp_range(g);
+    const uint32_t bc = clamp_range(b);
+    uint32_t maxrgb = std::max({rc, gc, bc});
+    maxrgb += maxrgb & (1u << (23u - kMantissaBits));
+    const int32_t biased = std::max(static_cast<int32_t>(maxrgb >> 23u), -kExpBias - 1 + 127);
+    const uint32_t exp_shared = static_cast<uint32_t>(biased + 1 + kExpBias - 127);
+    const uint32_t revdenom_biasedexp =
+        static_cast<uint32_t>(127 - (static_cast<int32_t>(exp_shared) - kExpBias -
+                                     static_cast<int32_t>(kMantissaBits)) + 1);
+    const float revdenom = std::bit_cast<float>(revdenom_biasedexp << 23u);
+    auto mantissa = [&](uint32_t c) -> uint32_t {
+        const uint32_t m = static_cast<uint32_t>(std::bit_cast<float>(c) * revdenom);
+        return (m & 1u) + (m >> 1u);
+    };
+    return (exp_shared << 27u) | (mantissa(bc) << 18u) | (mantissa(gc) << 9u) | mantissa(rc);
+}
 
 NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      const NmRenderPassBeginPayload &rp,
