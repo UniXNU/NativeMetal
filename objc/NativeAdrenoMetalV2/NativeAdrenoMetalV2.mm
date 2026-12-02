@@ -645,6 +645,18 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
     }
 }
 
+// Unified-log channel for driver refusals and errors. Unlike stderr and NATIVE_METAL_DIAG_LOG it is
+// readable for sandboxed clients too (iconservicesagent, WebKit's GPU process, apps):
+//   log show --predicate 'subsystem == "org.unixnu.nativemetal"'
+static os_log_t nm_v2_os_log(void) {
+    static os_log_t sLog = OS_LOG_DEFAULT;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        sLog = os_log_create("org.unixnu.nativemetal", "driver");
+    });
+    return sLog;
+}
+
 static void nm_v2_oslog_err(const char *fmt, ...) {
     static std::atomic<uint32_t> sOsLogCount{0};
     const uint32_t seq = sOsLogCount.fetch_add(1u, std::memory_order_relaxed);
@@ -655,8 +667,42 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
     const int n = vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     if (n <= 0) return;
-    os_log(OS_LOG_DEFAULT, "nmv2-err #%u: %{public}s", seq, msg);
+    // Driver messages carry formats, sizes, selectors and error text only, so they are public.
+    os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
 }
+
+// Log each distinct (code, message) error once per process, so a refusal is visible even when the
+// client swallows the NSError (RenderBox, IconRendering, WebKit). Remembers up to 256 messages.
+static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *msg) {
+    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
+    static uint64_t sSeen[256];
+    static uint32_t sCount = 0;
+    const char *text = msg ? msg.UTF8String : nullptr;
+    if (!text) text = "(no message)";
+    uint64_t h = 1469598103934665603ULL ^ (uint64_t)code; // FNV-1a over code + message
+    for (const char *c = text; *c; ++c) h = (h ^ (uint8_t)*c) * 1099511628211ULL;
+    BOOL fresh = NO;
+    os_unfair_lock_lock(&sLock);
+    BOOL seen = NO;
+    for (uint32_t i = 0; i < sCount && !seen; ++i) seen = (sSeen[i] == h);
+    if (!seen && sCount < 256u) {
+        sSeen[sCount++] = h;
+        fresh = YES;
+    }
+    os_unfair_lock_unlock(&sLock);
+    if (fresh) nm_v2_oslog_err("%s error %ld: %s", domain, (long)code, text);
+}
+
+// Marks a Metal entry point the driver does not implement or only partly honours: the first call per
+// process and call site is logged, so the unified log shows which missing features clients reach.
+#define NM_V2_NOTE_UNSUPPORTED(detail)                                                               \
+    do {                                                                                             \
+        static std::atomic<bool> sNmV2Noted{false};                                                  \
+        if (!sNmV2Noted.exchange(true, std::memory_order_relaxed)) {                                 \
+            nm_v2_oslog_err("unsupported: %s%s%s", __PRETTY_FUNCTION__, (detail)[0] ? " -- " : "", \
+                            (detail));                                                               \
+        }                                                                                            \
+    } while (0)
 
 static const char *nm_v2_fetch_dev_err(NmV2Device *dev, char *buf, size_t bufLen) {
     if (!buf || bufLen == 0) return "";
@@ -728,14 +774,22 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf;
 @end
 
+// Host ObjC++ tests (`tools/run_objc_tests.py`, `-DNM_V2_HOST_TEST=1`) link the FFI built with
+// `--features host-mock`, whose `MockXnuTransport` ignores the accelerator port; only they may pass 0.
+#ifdef NM_V2_HOST_TEST
+static constexpr BOOL kNMV2AllowNullAcceleratorPort = YES;
+#else
+static constexpr BOOL kNMV2AllowNullAcceleratorPort = NO;
+#endif
+
 @implementation NMV2BackendBox
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     self = [super init];
-    if (!self || !port) return nil;
-    IOObjectRetain(port);
+    if (!self || (!port && !kNMV2AllowNullAcceleratorPort)) return nil;
+    if (port) IOObjectRetain(port);
     _acceleratorPort = port;
     if (nm_v2_device_create((uint32_t)port, &_dev) != NM_V2_OK || !_dev) {
-        IOObjectRelease(_acceleratorPort);
+        if (_acceleratorPort) IOObjectRelease(_acceleratorPort);
         _acceleratorPort = 0;
         return nil;
     }
@@ -791,6 +845,7 @@ static NSString *const kNMV2ErrorDomain = @"org.blu-sharky.NativeAdrenoMetalV2";
 static char kNMV2DeviceStateKey = 0;
 
 static NSError *nm_make_error(NSInteger code, NSString *msg) {
+    nm_v2_note_error_once("driver", code, msg);
     return [NSError errorWithDomain:kNMV2ErrorDomain
                                code:code
                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"NativeAdrenoMetalV2 error"}];
@@ -1786,13 +1841,13 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     self = [super init];
     if (!self) return nil;
-    if (!port) return nil;
+    if (!port && !kNMV2AllowNullAcceleratorPort) return nil;
     _backendBox = [[NMV2BackendBox alloc] initWithAcceleratorPort:port];
     if (!_backendBox) return nil;
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
     nm_v2_device_get_info(_dev, &_devInfo);
-    if (IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
+    if (!port || IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
         _registryID = _devInfo.chip_id ? (uint64_t)_devInfo.chip_id : (uint64_t)NM_ADRENO740_CHIP_ID;
     }
     dispatch_queue_attr_t compAttr = dispatch_queue_attr_make_with_autorelease_frequency(
@@ -5560,8 +5615,39 @@ static uint64_t nm_v2_iogpu_zero_stub(id, SEL) { return 0; }
 static float nm_v2_iogpu_float_zero_stub(id, SEL) { return 0.0f; }
 static double nm_v2_iogpu_double_zero_stub(id, SEL) { return 0.0; }
 
+// Type encoding of `selector` when a protocol `cls` (or a superclass) conforms to, or one it
+// inherits, declares it as a REQUIRED instance method; nullptr otherwise. Optional selectors stay
+// unanswered so callers that probe them with respondsToSelector: keep their fallback paths.
+static const char *nm_v2_protocol_method_encoding_in(Protocol *proto, SEL selector, unsigned depth) {
+    if (!proto || depth > 8u) return nullptr;
+    struct objc_method_description md = protocol_getMethodDescription(proto, selector, YES, YES);
+    if (md.name && md.types && md.types[0] != '\0') return md.types;
+    unsigned count = 0;
+    Protocol *__unsafe_unretained *parents = protocol_copyProtocolList(proto, &count);
+    const char *found = nullptr;
+    for (unsigned i = 0; parents && i < count && !found; ++i) {
+        found = nm_v2_protocol_method_encoding_in(parents[i], selector, depth + 1u);
+    }
+    free(parents);
+    return found;
+}
+
+static const char *nm_v2_protocol_method_encoding(Class cls, SEL selector) {
+    for (Class cur = cls; cur != Nil; cur = class_getSuperclass(cur)) {
+        unsigned count = 0;
+        Protocol *__unsafe_unretained *protos = class_copyProtocolList(cur, &count);
+        const char *found = nullptr;
+        for (unsigned i = 0; protos && i < count && !found; ++i) {
+            found = nm_v2_protocol_method_encoding_in(protos[i], selector, 0u);
+        }
+        free(protos);
+        if (found) return found;
+    }
+    return nullptr;
+}
+
 static BOOL nm_v2_resolve_ref_instance_method(Class cls, SEL selector, const char *refClassName) {
-    if (!cls || !selector || !refClassName) return NO;
+    if (!cls || !selector) return NO;
     const char *sname = sel_getName(selector);
     if (!sname || sname[0] == '\0') return NO;
     if (strcmp(sname, "targetDeviceInfo") == 0 ||
@@ -5571,11 +5657,18 @@ static BOOL nm_v2_resolve_ref_instance_method(Class cls, SEL selector, const cha
         strncmp(sname, "new", 3) == 0) {
         return NO;
     }
-    Class ref = objc_getClass(refClassName);
+    Class ref = refClassName ? objc_getClass(refClassName) : Nil;
     Method m = ref ? class_getInstanceMethod(ref, selector) : nullptr;
-    if (!m) return NO;
-    const char *enc = method_getTypeEncoding(m);
-    if (!enc || enc[0] == '\0') return NO;
+    const char *enc = m ? method_getTypeEncoding(m) : nullptr;
+    // A newer macOS can add required protocol selectors that the reference class leaves to
+    // subclasses too (a client calling one raises NSInvalidArgumentException). Fall back to the
+    // conformed protocol's encoding, but only stub scalar/void returns there: never objects or
+    // pointers.
+    const BOOL fromProtocol = (!enc || enc[0] == '\0');
+    if (fromProtocol) {
+        enc = nm_v2_protocol_method_encoding(cls, selector);
+        if (!enc || enc[0] == '\0') return NO;
+    }
     const char *ret = enc;
     while (*ret == 'r' || *ret == 'n' || *ret == 'N' || *ret == 'o' ||
            *ret == 'O' || *ret == 'R' || *ret == 'V' || *ret == 'A') {
@@ -5595,11 +5688,21 @@ static BOOL nm_v2_resolve_ref_instance_method(Class cls, SEL selector, const cha
         case 'L':
         case 'Q':
         case 'B':
+            stub = (IMP)nm_v2_iogpu_zero_stub;
+            break;
         case '@':
         case '#':
         case ':':
         case '^':
         case '*':
+            if (fromProtocol) {
+                nm_v2_oslog_err("SPI-DECLINED object/pointer return -[%s %s] (ref=protocol enc=%s)",
+                                class_getName(cls), sname, enc);
+                fprintf(stderr,
+                        "[NativeAdrenoMetalV2] protocol resolver declined object/pointer -[%s %s] (enc=%s)\n",
+                        class_getName(cls), sname, enc);
+                return NO;
+            }
             stub = (IMP)nm_v2_iogpu_zero_stub;
             break;
         case 'f':
@@ -5609,18 +5712,20 @@ static BOOL nm_v2_resolve_ref_instance_method(Class cls, SEL selector, const cha
             stub = (IMP)nm_v2_iogpu_double_zero_stub;
             break;
         default:
+            nm_v2_oslog_err("SPI-DECLINED non-scalar return -[%s %s] (ref=%s enc=%s)", class_getName(cls), sname,
+                            fromProtocol ? "protocol" : refClassName, enc);
             fprintf(stderr,
                     "[NativeAdrenoMetalV2] SPI resolver declined non-scalar -[%s %s] (ref=%s enc=%s)\n",
-                    class_getName(cls), sname, refClassName, enc);
+                    class_getName(cls), sname, fromProtocol ? "protocol" : refClassName, enc);
             return NO;
     }
     const BOOL added = class_addMethod(cls, selector, stub, enc);
     if (added) {
-        nm_v2_oslog_err("SPI-STUB -[%s %s] (ref=%s enc=%s)",
-                        class_getName(cls), sname, refClassName, enc);
+        const char *src = fromProtocol ? "protocol" : refClassName;
+        nm_v2_oslog_err("SPI-STUB -[%s %s] (ref=%s enc=%s)", class_getName(cls), sname, src, enc);
         fprintf(stderr,
                 "[NativeAdrenoMetalV2] SPI fallback stub installed: -[%s %s] (ref=%s enc=%s)\n",
-                class_getName(cls), sname, refClassName, enc);
+                class_getName(cls), sname, src, enc);
     }
     return added;
 }
@@ -5643,6 +5748,18 @@ static void nm_v2_register_spi_protocols(void);
     NSArray *_resources;
 }
 - (BOOL)containsResource:(id<MTLResource>)resource;
+@end
+
+// MTLResidencySet bookkeeping only: every BO this driver allocates stays resident, so residency
+// requests and command-queue / command-buffer attachment are no-ops.
+@interface NMV2ResidencySet : NMV2Object <MTLResidencySet> {
+@public
+    NMV2Lock _lock;
+    __weak id<MTLDevice> _device;
+    NSString *_label;
+    NSMutableOrderedSet *_stagedAllocations;
+    uint64_t _committedBytes;
+}
 @end
 
 // ============================================================================
@@ -5817,6 +5934,7 @@ struct NMV2FlatStitchNode {
     MTLFunctionType _functionType;
     MTLFunctionOptions _options;
     NSData *_metallibData; // Optional raw MTLB/FAT32 bytes for on-demand air-to-nir compilation
+    NSArray *_dependentLibraries; // MTLCompileOptions.libraries of the owning library (linked at compile)
     BOOL _isStitched;
     NMV2StitchGraphData *_stitchData;
     MTLFunctionConstantValues *_constantValuesSnapshot;
@@ -5896,6 +6014,9 @@ struct NMV2FlatStitchNode {
 #if NM_V2_HAS_AIR_COMPILER
     NmAirCompiledShader _airCompiled;
     BOOL _hasAirCompiled;
+    // Non-nil when `_airCompiled` is borrowed from this (immutable, cached) function, which owns and
+    // frees it; see nm_v2_clone_compiled_function().
+    NMV2Function *_airCompiledOwner;
 #endif
 }
 @property(copy, nullable) NSString *label;
@@ -5929,6 +6050,26 @@ struct NMV2FlatStitchNode {
     NSMutableDictionary<NSString *, NMV2Function *> *_functions;
     BOOL _shaderValidationEnabled;
     NSString *_overrideTriple;
+    // From the MTLCompileOptions a source library was compiled with.
+    MTLLibraryType _libraryType;
+    NSString *_installName;
+    NSArray *_dependentLibraries;
+    // Compiled entry points by (name, function-constant hash), see -newFunctionWithName:constantValues:error:.
+    NMV2Lock _specCacheLock;
+    NSMutableDictionary<NSString *, NMV2Function *> *_specializedFuncCache;
+    uint64_t _diagSpecCacheHits;
+    uint64_t _diagSpecCacheMisses;
+}
+@property(copy, nullable) NSString *label;
+@end
+
+// MTLDynamicLibrary over an NMV2Library: its functions are linked into pipelines that list it in
+// preloadedLibraries / insertLibraries, or whose library was compiled against it (MTLCompileOptions.libraries).
+@interface NMV2DynamicLibrary : NMV2Object <MTLDynamicLibrary> {
+@public
+    __weak id<MTLDevice> _device;
+    NMV2Library *_library;
+    NSString *_installName;
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -6699,8 +6840,8 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
     return nullptr;
 }
 + (BOOL)resolveInstanceMethod:(SEL)sel {
-    const char *refName = [self nmV2ReferenceIOGPUClassName];
-    if (refName && nm_v2_resolve_ref_instance_method(self, sel, refName)) {
+    // A null reference class still gets the conformed-protocol fallback.
+    if (nm_v2_resolve_ref_instance_method(self, sel, [self nmV2ReferenceIOGPUClassName])) {
         return YES;
     }
     return [super resolveInstanceMethod:sel];
@@ -6711,6 +6852,70 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
 - (BOOL)containsResource:(id<MTLResource>)resource {
     if (!resource || !_resources) return NO;
     return [_resources containsObject:resource];
+}
+@end
+
+@implementation NMV2ResidencySet
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalResidencySet"; }
+- (instancetype)init {
+    self = [super init];
+    if (!self) return nil;
+    _stagedAllocations = [[NSMutableOrderedSet alloc] init];
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { return _label; }
+// Sum of the allocations as of the last -commit (Metal semantics).
+- (uint64_t)allocatedSize {
+    NMV2_LOCK(self) { return _committedBytes; }
+}
+- (void)requestResidency {}
+- (void)endResidency {}
+- (void)addAllocation:(id<MTLAllocation>)allocation {
+    if (!allocation) return;
+    NMV2_LOCK(self) { [_stagedAllocations addObject:allocation]; }
+}
+- (void)addAllocations:(const id<MTLAllocation> __nonnull[__nonnull])allocations count:(NSUInteger)count {
+    if (!allocations) return;
+    NMV2_LOCK(self) {
+        for (NSUInteger i = 0; i < count; ++i) {
+            if (allocations[i]) [_stagedAllocations addObject:allocations[i]];
+        }
+    }
+}
+- (void)removeAllocation:(id<MTLAllocation>)allocation {
+    if (!allocation) return;
+    NMV2_LOCK(self) { [_stagedAllocations removeObject:allocation]; }
+}
+- (void)removeAllocations:(const id<MTLAllocation> __nonnull[__nonnull])allocations count:(NSUInteger)count {
+    if (!allocations) return;
+    NMV2_LOCK(self) {
+        for (NSUInteger i = 0; i < count; ++i) {
+            if (allocations[i]) [_stagedAllocations removeObject:allocations[i]];
+        }
+    }
+}
+- (void)removeAllAllocations {
+    NMV2_LOCK(self) { [_stagedAllocations removeAllObjects]; }
+}
+- (BOOL)containsAllocation:(id<MTLAllocation>)anAllocation {
+    if (!anAllocation) return NO;
+    NMV2_LOCK(self) { return [_stagedAllocations containsObject:anAllocation]; }
+}
+- (NSArray<id<MTLAllocation>> *)allAllocations {
+    NMV2_LOCK(self) { return [_stagedAllocations.array copy]; }
+}
+- (NSUInteger)allocationCount {
+    NMV2_LOCK(self) { return _stagedAllocations.count; }
+}
+- (void)commit {
+    NMV2_LOCK(self) {
+        uint64_t total = 0ULL;
+        for (id<MTLAllocation> a in _stagedAllocations) {
+            if ([a respondsToSelector:@selector(allocatedSize)]) total += (uint64_t)a.allocatedSize;
+        }
+        _committedBytes = total;
+    }
 }
 @end
 
@@ -7587,6 +7792,16 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         }
         _deallocator = nil;
     }
+}
+// Remote (cross-GPU) views and MTLTensor are not supported (supportsTensors == NO).
+- (id<MTLBuffer>)newRemoteBufferViewForDevice:(id<MTLDevice>)device {
+    (void)device;
+    return nil;
+}
+- (id)newTensorWithDescriptor:(id)descriptor offset:(NSUInteger)offset error:(NSError **)error {
+    (void)descriptor; (void)offset;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLTensor is unsupported");
+    return nil;
 }
 @end
 
@@ -8609,6 +8824,16 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         _iosurface = nullptr;
     }
 }
+// Remote (cross-GPU) views and shared texture handles are not supported
+// (supportsSharedTextureHandles == NO).
+- (id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)device {
+    (void)device;
+    return nil;
+}
+- (MTLSharedTextureHandle *)newSharedTextureHandle {
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
 @end
 
 @implementation NMV2Heap
@@ -8880,6 +9105,24 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         nm_v2_resource_destroy(dev, _res.token_id, _res.token_generation,
                                _res.token_kind, _res.token_flags);
     }
+}
+// No ray tracing (supportsRaytracing == NO): heaps hand out no acceleration structures.
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
+    (void)size;
+    return nil;
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    (void)descriptor;
+    return nil;
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset {
+    (void)size; (void)offset;
+    return nil;
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                                                                offset:(NSUInteger)offset {
+    (void)descriptor; (void)offset;
+    return nil;
 }
 @end
 
@@ -9409,45 +9652,77 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
     return nm_a740_pack_ubo_descriptor(staged->_res.gpu_va + stageOff, (uint64_t)copyBytes, outSlotDwords);
 }
 
+
 // Collect resolved NMV2Function linked entries + SHA-256 hashes + missing count (Contract 7).
+// Walks functions, binaryFunctions, privateFunctions, then groups in sorted key order (NSDictionary
+// order is arbitrary), then every function of each preloaded library (NMV2DynamicLibrary or
+// NMV2Library) in name order. A function reached twice -- the same object, or the same bitcode function
+// under the same symbol and constants -- counts once, so the hashes that key pipeline caches do not
+// depend on how the client built the descriptor.
 static NSArray<NMV2Function *> *nm_v2_collect_linked_functions(
     MTLLinkedFunctions *lf,
     std::vector<uint8_t> *outHashes32,
-    uint32_t *outMissingCount) {
+    uint32_t *outMissingCount,
+    NSArray *preloadedLibraries = nil) {
     if (outMissingCount) *outMissingCount = 0u;
-    if (!lf) return @[];
+    if (!lf && preloadedLibraries.count == 0u) return @[];
     NSMutableArray<NMV2Function *> *resolved = [[NSMutableArray alloc] init];
-    NSArray<NSArray *> *lists = @[
+    NSMutableArray<NSArray *> *lists = [[NSMutableArray alloc] initWithArray:@[
         lf.functions ?: @[],
         lf.binaryFunctions ?: @[],
         lf.privateFunctions ?: @[],
-    ];
+    ]];
+    NSDictionary<NSString *, NSArray<id<MTLFunction>> *> *groups = lf.groups;
+    for (NSString *key in [groups.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSArray *group = groups[key];
+        if ([group isKindOfClass:[NSArray class]]) [lists addObject:group];
+    }
+    for (id entry in preloadedLibraries) {
+        NMV2Library *lib = [entry isKindOfClass:[NMV2DynamicLibrary class]] ? ((NMV2DynamicLibrary *)entry)->_library
+                         : [entry isKindOfClass:[NMV2Library class]]         ? (NMV2Library *)entry
+                                                                             : nil;
+        if (!lib) {
+            // Not created by this device: nothing to link from it (as before preloaded libraries were read).
+            NM_V2_NOTE_UNSUPPORTED("foreign preloaded library ignored");
+            continue;
+        }
+        NSMutableArray *libFns = [[NSMutableArray alloc] initWithCapacity:lib->_functions.count];
+        for (NSString *name in [lib->_functions.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            if (NMV2Function *fn = lib->_functions[name]) [libFns addObject:fn];
+        }
+        [lists addObject:libFns];
+    }
+    std::unordered_set<const void *> seen;
+    std::unordered_set<std::string> seenBitcode;
     for (NSArray *arr in lists) {
         for (id item in arr) {
+            if (!seen.insert((__bridge const void *)item).second) continue;
             if ([item isKindOfClass:[NMV2Function class]]) {
                 NMV2Function *fn = (NMV2Function *)item;
                 const BOOL hasBitcode = (fn->_metallibData && fn->_metallibData.length > 0);
                 const BOOL hasStitch = (fn->_isStitched && fn->_stitchData != nil &&
                                         !fn->_stitchData->_nodes.empty());
                 if ((hasBitcode || hasStitch) && fn->_name && fn->_name.length > 0) {
-                    [resolved addObject:fn];
-                    if (outHashes32) {
-                        uint8_t h[32]{};
-                        CC_SHA256_CTX ctx;
-                        CC_SHA256_Init(&ctx);
-                        NSString *effSym =
-                            (fn->_specializedName && fn->_specializedName.length > 0)
-                                ? fn->_specializedName
-                                : fn->_name;
-                        const char *sym = effSym.UTF8String ?: "";
-                        const char *nm = fn->_name.UTF8String ?: "";
-                        CC_SHA256_Update(&ctx, sym, (CC_LONG)strlen(sym) + 1u);
-                        CC_SHA256_Update(&ctx, nm, (CC_LONG)strlen(nm) + 1u);
-                        CC_SHA256_Update(&ctx, fn->_bitCodeHash, 32);
-                        CC_SHA256_Update(&ctx, fn->_fcHash, 32);
-                        CC_SHA256_Final(h, &ctx);
-                        outHashes32->insert(outHashes32->end(), h, h + 32);
+                    uint8_t h[32]{};
+                    CC_SHA256_CTX ctx;
+                    CC_SHA256_Init(&ctx);
+                    NSString *effSym =
+                        (fn->_specializedName && fn->_specializedName.length > 0)
+                            ? fn->_specializedName
+                            : fn->_name;
+                    const char *sym = effSym.UTF8String ?: "";
+                    const char *nm = fn->_name.UTF8String ?: "";
+                    CC_SHA256_Update(&ctx, sym, (CC_LONG)strlen(sym) + 1u);
+                    CC_SHA256_Update(&ctx, nm, (CC_LONG)strlen(nm) + 1u);
+                    CC_SHA256_Update(&ctx, fn->_bitCodeHash, 32);
+                    CC_SHA256_Update(&ctx, fn->_fcHash, 32);
+                    CC_SHA256_Final(h, &ctx);
+                    // Stitched functions are told apart by object only: their graphs are not hashed here.
+                    if (!hasStitch && !seenBitcode.insert(std::string((const char *)h, sizeof(h))).second) {
+                        continue;
                     }
+                    [resolved addObject:fn];
+                    if (outHashes32) outHashes32->insert(outHashes32->end(), h, h + 32);
                     continue;
                 }
             }
@@ -9455,6 +9730,17 @@ static NSArray<NMV2Function *> *nm_v2_collect_linked_functions(
         }
     }
     return resolved;
+}
+
+// Libraries whose functions are linked into `fn`: the pipeline descriptor's preloaded libraries
+// (compute preloadedLibraries -- insertLibraries is the same property -- or render
+// vertex/fragmentPreloadedLibraries) plus the MTLCompileOptions.libraries `fn`'s library was compiled
+// against.
+static NSArray *nm_v2_effective_preloaded_libraries(NSArray *descriptorLibraries, NMV2Function *fn) {
+    NSArray *deps = fn ? fn->_dependentLibraries : nil;
+    if (deps.count == 0u) return descriptorLibraries;
+    if (descriptorLibraries.count == 0u) return deps;
+    return [descriptorLibraries arrayByAddingObjectsFromArray:deps];
 }
 
 #if NM_V2_HAS_AIR_COMPILER
@@ -9887,7 +10173,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           BOOL forceFsDescSet1,
                                           BOOL *outDeferred,
                                           NSError **error,
-                                          uint32_t rasterSampleCount = 1u) {
+                                          uint32_t rasterSampleCount = 1u,
+                                          NSArray *preloadedLibraries = nil) {
     if (outDeferred) *outDeferred = NO;
     const BOOL hasBitcode = (fn && fn->_metallibData && fn->_metallibData.length > 0);
     const BOOL hasStitch = (fn && fn->_isStitched && fn->_stitchData != nil &&
@@ -9902,8 +10189,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
     }
 
     uint32_t missingLinked = 0;
-    NSArray<NMV2Function *> *resolvedLinked =
-        nm_v2_collect_linked_functions(linkedFunctions, nullptr, &missingLinked);
+    NSArray<NMV2Function *> *resolvedLinked = nm_v2_collect_linked_functions(
+        linkedFunctions, nullptr, &missingLinked, nm_v2_effective_preloaded_libraries(preloadedLibraries, fn));
     if (missingLinked > 0) {
         if (error) {
             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -10053,19 +10340,22 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             NSString *detail = compiled.error_detail_utf8
                 ? [NSString stringWithUTF8String:compiled.error_detail_utf8]
                 : [NSString stringWithFormat:@"nm_air_compile failed (status=%d)", (int)ast];
-            nm_v2_oslog_err("AIR compile failed fn=%s stage=%lu status=%d detail=%s",
+            // linked = functions handed to the linker (MTLLinkedFunctions + preloaded / compile-option
+            // libraries): with status -9 (missing linked function) it tells whether any were offered.
+            nm_v2_oslog_err("AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s",
                             fn->_name.UTF8String ?: "", (unsigned long)fn->_functionType,
-                            (int)ast, detail.UTF8String ?: "");
-            nm_v2_diag_logf("AIR compile failed fn=%s stage=%lu status=%d detail=%s",
+                            (int)ast, (unsigned long)resolvedLinked.count, detail.UTF8String ?: "");
+            nm_v2_diag_logf("AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s",
                             fn->_name.UTF8String ?: "", (unsigned long)fn->_functionType,
-                            (int)ast, detail.UTF8String ?: "");
+                            (int)ast, (unsigned long)resolvedLinked.count, detail.UTF8String ?: "");
             nm_air_shader_free(&compiled);
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, detail);
             return NO;
         }
 
         if (fn->_hasAirCompiled) {
-            nm_air_shader_free(&fn->_airCompiled);
+            if (!fn->_airCompiledOwner) nm_air_shader_free(&fn->_airCompiled);
+            fn->_airCompiledOwner = nil;
             fn->_hasAirCompiled = NO;
         }
         fn->_airCompiled = compiled;
@@ -10249,8 +10539,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
 static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
                                        MTLFunctionConstantValues *constantValues,
                                        MTLLinkedFunctions *linkedFunctions,
-                                       NSError **error) {
-    return nm_v2_compile_air_function_ex(st, fn, constantValues, linkedFunctions, NO, NO, nullptr, error);
+                                       NSError **error,
+                                       NSArray *preloadedLibraries = nil) {
+    return nm_v2_compile_air_function_ex(st, fn, constantValues, linkedFunctions, NO, NO, nullptr, error, 1u,
+                                         preloadedLibraries);
 }
 #endif
 
@@ -10619,15 +10911,141 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
 - (const void *)bitCodeHash { return _bitCodeHash; }
 - (void)dealloc {
 #if NM_V2_HAS_AIR_COMPILER
-    if (_hasAirCompiled) {
+    if (_hasAirCompiled && !_airCompiledOwner) {
         nm_air_shader_free(&_airCompiled);
-        _hasAirCompiled = NO;
     }
+    _airCompiledOwner = nil;
+    _hasAirCompiled = NO;
 #endif
+}
+// Argument encoders are not created from functions (argumentBuffersSupport is Tier 1 and
+// encoders come from the device).
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex {
+    (void)bufferIndex;
+    return nil;
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex
+                                                 reflection:(MTLAutoreleasedArgument *)reflection {
+    (void)bufferIndex;
+    if (reflection) *reflection = nil;
+    return nil;
 }
 @end
 
+// A new NMV2Function with the compiled IR3 and reflection of `src`, for handing out a cached compile:
+// callers may set label / specializedName / constant values on it without touching `src`. Every ivar
+// except the lock and the label is copied; the compiled AIR shader is borrowed from `src` (kept alive
+// through `_airCompiledOwner`) instead of duplicated. The host test checks that no ivar is missed.
+static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
+    if (!src) return nil;
+    NMV2Function *fn = [[NMV2Function alloc] init];
+    fn->_device = src->_device;
+    fn->_name = [src->_name copy];
+    fn->_specializedName = [src->_specializedName copy];
+    fn->_functionType = src->_functionType;
+    fn->_options = src->_options;
+    fn->_metallibData = src->_metallibData;
+    fn->_dependentLibraries = src->_dependentLibraries;
+    fn->_isStitched = src->_isStitched;
+    fn->_stitchData = src->_stitchData;
+    fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
+    NMV2_LOCK(src) {
+        fn->_functionConstantsDictionary = src->_functionConstantsDictionary;
+        fn->_declaredFunctionConstantIndices = src->_declaredFunctionConstantIndices;
+        fn->_hasFunctionConstantMetadata = src->_hasFunctionConstantMetadata;
+        fn->_stitchReflectionParsed = src->_stitchReflectionParsed;
+        fn->_stitchArguments = src->_stitchArguments;
+        fn->_stitchReturnType = src->_stitchReturnType;
+    }
+    fn->_ir3Bytecode = src->_ir3Bytecode;
+    fn->_immWordsData = src->_immWordsData;
+    fn->_immConstOffsetVec4 = src->_immConstOffsetVec4;
+    fn->_constsUboIdx = src->_constsUboIdx;
+    fn->_constantDataOffset = src->_constantDataOffset;
+    fn->_constantDataSize = src->_constantDataSize;
+    fn->_constlenVec4s = src->_constlenVec4s;
+    fn->_instrlenBlocks = src->_instrlenBlocks;
+    fn->_fullRegs = src->_fullRegs;
+    fn->_halfRegs = src->_halfRegs;
+    fn->_branchstack = src->_branchstack;
+    fn->_sharedSizeBytes = src->_sharedSizeBytes;
+    fn->_pvtmemSizeBytes = src->_pvtmemSizeBytes;
+    fn->_pvtmemPerWave = src->_pvtmemPerWave;
+    fn->_vsDriverParamOffsetVec4 = src->_vsDriverParamOffsetVec4;
+    fn->_vsDriverParamDwords = src->_vsDriverParamDwords;
+    fn->_vsWritesPsize = src->_vsWritesPsize;
+    fn->_vsClipMask = src->_vsClipMask;
+    fn->_shaderFlags = src->_shaderFlags;
+    fn->_csLocalIdRegid = src->_csLocalIdRegid;
+    fn->_csWgidConstid = src->_csWgidConstid;
+    fn->_csWgsizeConstid = src->_csWgsizeConstid;
+    fn->_csNumWorkgroupsConstid = src->_csNumWorkgroupsConstid;
+    fn->_vpcStride = src->_vpcStride;
+    fn->_posLoc = src->_posLoc;
+    fn->_psizeLoc = src->_psizeLoc;
+    fn->_numNonposVar = src->_numNonposVar;
+    fn->_vsOutCount = src->_vsOutCount;
+    fn->_vfdVertexRegid = src->_vfdVertexRegid;
+    fn->_vfdInstanceRegid = src->_vfdInstanceRegid;
+    fn->_psIjPerspPixelRegid = src->_psIjPerspPixelRegid;
+    fn->_psOutputRegid = src->_psOutputRegid;
+    fn->_psSysvalRegs = src->_psSysvalRegs;
+    memcpy(fn->_fsMrtRegid, src->_fsMrtRegid, sizeof(fn->_fsMrtRegid));
+    fn->_fsMrtHalfMask = src->_fsMrtHalfMask;
+    fn->_fsDepthRegid = src->_fsDepthRegid;
+    fn->_fsSmaskOutRegid = src->_fsSmaskOutRegid;
+    fn->_fsFragcoordCompmask = src->_fsFragcoordCompmask;
+    fn->_fsFaceRegid = src->_fsFaceRegid;
+    fn->_fsSampleIdRegid = src->_fsSampleIdRegid;
+    fn->_fsSampleMaskInRegid = src->_fsSampleMaskInRegid;
+    fn->_fsCoordXyRegid = src->_fsCoordXyRegid;
+    fn->_fsCoordZwRegid = src->_fsCoordZwRegid;
+    fn->_fsStencilrefRegid = src->_fsStencilrefRegid;
+    memcpy(fn->_fsIjRegid, src->_fsIjRegid, sizeof(fn->_fsIjRegid));
+    fn->_fsLinkFlags = src->_fsLinkFlags;
+    memcpy(fn->_vsOutReg, src->_vsOutReg, sizeof(fn->_vsOutReg));
+    memcpy(fn->_vsVpcDst, src->_vsVpcDst, sizeof(fn->_vsVpcDst));
+    fn->_fsPrefetch = src->_fsPrefetch;
+    memcpy(fn->_inlineSamplers, src->_inlineSamplers, sizeof(fn->_inlineSamplers));
+    fn->_inlineSamplerCount = src->_inlineSamplerCount;
+    fn->_uboSlotMask = src->_uboSlotMask;
+    fn->_rwBufSlotMask = src->_rwBufSlotMask;
+    fn->_rwTexSlotMaskLo = src->_rwTexSlotMaskLo;
+    fn->_rwTexSlotMaskHi = src->_rwTexSlotMaskHi;
+    fn->_fbFetchMask = src->_fbFetchMask;
+    fn->_subgroupSize = src->_subgroupSize;
+    fn->_usesArgbufSlots = src->_usesArgbufSlots;
+    fn->_usesDescSet1 = src->_usesDescSet1;
+    fn->_hasBindingReflection = src->_hasBindingReflection;
+    memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
+    memcpy(fn->_fcHash, src->_fcHash, 32);
+#if NM_V2_HAS_AIR_COMPILER
+    if (src->_hasAirCompiled) {
+        fn->_airCompiled = src->_airCompiled;
+        fn->_hasAirCompiled = YES;
+        fn->_airCompiledOwner = src->_airCompiledOwner ?: src;
+    }
+#endif
+    return fn;
+}
+
+static NSString *nm_v2_library_spec_cache_key(NSString *name, const uint8_t fcHash[32]) {
+    if (name.length == 0) return nil;
+    static const char kHex[] = "0123456789abcdef";
+    char hex[65];
+    for (int i = 0; i < 32; ++i) {
+        hex[i * 2] = kHex[(fcHash[i] >> 4) & 0xFu];
+        hex[i * 2 + 1] = kHex[fcHash[i] & 0xFu];
+    }
+    hex[64] = '\0';
+    return [NSString stringWithFormat:@"%@\x1f%s", name, hex];
+}
+
+// Bound on compiled specializations a library keeps; the whole map is dropped when it is full.
+static constexpr NSUInteger kNMV2LibraryMaxSpecializedCacheEntries = 512u;
+
 static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
+    nm_v2_note_error_once("library", (NSInteger)code, msg);
     return [NSError errorWithDomain:MTLLibraryErrorDomain
                                code:(NSInteger)code
                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"MTLLibrary error"}];
@@ -10635,9 +11053,38 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 
 @implementation NMV2Library
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLLibrary"; }
+// A fresh clone of the cached compile for `cacheKey`, or nil.
+- (NMV2Function *)_newCachedSpecializedFunctionForKey:(NSString *)cacheKey {
+    if (!cacheKey) return nil;
+    NMV2Function *cached = nil;
+    NMV2_LOCK_RAW(_specCacheLock) {
+        cached = _specializedFuncCache[cacheKey];
+        if (cached) {
+            _diagSpecCacheHits += 1ULL;
+        } else {
+            _diagSpecCacheMisses += 1ULL;
+        }
+    }
+    return cached ? nm_v2_clone_compiled_function(cached) : nil;
+}
+// Keep `fn` (a finished compile that is never handed out itself) for later clones.
+- (void)_storeCachedSpecializedFunction:(NMV2Function *)fn forKey:(NSString *)cacheKey {
+    if (!fn || !cacheKey || fn->_ir3Bytecode.length == 0) return;
+    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropped = nil;
+    NMV2_LOCK_RAW(_specCacheLock) {
+        if (!_specializedFuncCache) _specializedFuncCache = [[NSMutableDictionary alloc] init];
+        if (!_specializedFuncCache[cacheKey]) {
+            if (_specializedFuncCache.count >= kNMV2LibraryMaxSpecializedCacheEntries) {
+                dropped = _specializedFuncCache; // released after the lock is dropped
+                _specializedFuncCache = [[NSMutableDictionary alloc] init];
+            }
+            _specializedFuncCache[cacheKey] = fn;
+        }
+    }
+}
 - (id<MTLDevice>)device { return _device; }
-- (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
-- (NSString *)installName { return nil; }
+- (MTLLibraryType)type { return _libraryType; }
+- (NSString *)installName { return _installName; }
 - (NSArray<NSString *> *)functionNames { return _functions.allKeys ?: @[]; }
 - (NSArray<NSString *> *)externFunctionNames { return @[]; }
 - (NSData *)bitcodeData { return _metallibData; }
@@ -10668,6 +11115,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     fn->_name = [proto->_name copy];
     fn->_functionType = proto->_functionType;
     fn->_metallibData = _metallibData;
+    fn->_dependentLibraries = proto->_dependentLibraries;
     fn->_isStitched = proto->_isStitched;
     fn->_stitchData = proto->_stitchData;
     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
@@ -10700,6 +11148,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     fn->_name = [proto->_name copy];
     fn->_functionType = proto->_functionType;
     fn->_metallibData = _metallibData;
+    fn->_dependentLibraries = proto->_dependentLibraries;
     fn->_isStitched = proto->_isStitched;
     fn->_stitchData = proto->_stitchData;
     fn->_constantValuesSnapshot = constantValues ? [constantValues copy] : nil;
@@ -10721,12 +11170,35 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         return fn;
     }
 
-    // For entry-point functions (Vertex/Fragment/Kernel), allow clean deferral when the shader
-    // references linked/visible callees (NM_AIR_ERR_MISSING_LINKED_FUNCTION) that will be supplied
-    // at newRenderPipelineStateWithDescriptor: / newComputePipelineStateWithDescriptor: time!
+    // Entry points (Vertex/Fragment/Kernel): reuse this library's earlier compile of the same function
+    // with the same constant values (clients such as RenderBox ask again for every pipeline they build)
+    // instead of reloading it from the disk cache or recompiling it.
+    NSString *specCacheKey = nil;
+    if (fn->_metallibData.length > 0) {
+        std::vector<NmAirFuncConstValue> probeFc;
+        uint8_t probeFcHash[32]{};
+        if (!nm_v2_extract_fc_values(fn, fn->_constantValuesSnapshot, probeFc, probeFcHash, error)) {
+            return nil;
+        }
+        specCacheKey = nm_v2_library_spec_cache_key(fn->_name, probeFcHash);
+        NMV2Function *cachedClone = [self _newCachedSpecializedFunctionForKey:specCacheKey];
+        if (cachedClone) {
+            cachedClone->_constantValuesSnapshot = fn->_constantValuesSnapshot;
+            return cachedClone;
+        }
+    }
+
+    // Allow clean deferral when the shader references linked/visible callees
+    // (NM_AIR_ERR_MISSING_LINKED_FUNCTION) that will be supplied at
+    // newRenderPipelineStateWithDescriptor: / newComputePipelineStateWithDescriptor: time!
     BOOL deferred = NO;
     if (!nm_v2_compile_air_function_ex(st, fn, constantValues, nil, YES, NO, &deferred, error)) {
         return nil;
+    }
+    if (!deferred && specCacheKey && fn->_hasAirCompiled && fn->_ir3Bytecode.length > 0) {
+        // The cache keeps `fn`; the caller gets a clone it may label or rename freely.
+        [self _storeCachedSpecializedFunction:fn forKey:specCacheKey];
+        if (NMV2Function *clone = nm_v2_clone_compiled_function(fn)) return clone;
     }
     return fn;
 #else
@@ -10842,14 +11314,76 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     }
     return [_metallibData writeToURL:url options:NSDataWritingAtomic error:error];
 }
+// No ray tracing (supportsRaytracing == NO): no intersection functions.
+- (id<MTLFunction>)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)descriptor
+                                                   error:(NSError **)error {
+    (void)descriptor;
+    if (error) {
+        *error = nm_make_library_error(MTLLibraryErrorUnsupported, @"intersection functions are unsupported");
+    }
+    return nil;
+}
+- (void)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)descriptor
+                            completionHandler:(void (^)(id<MTLFunction> function, NSError *error))completionHandler {
+    if (!completionHandler) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        id<MTLFunction> fn = [self newIntersectionFunctionWithDescriptor:descriptor error:&err];
+        completionHandler(fn, err);
+    });
+}
 @end
+
+@implementation NMV2DynamicLibrary
++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLDynamicLibrary"; }
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)installName { return _installName; }
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+    NSData *metallib = _library ? _library->_metallibData : nil;
+    if (!url || metallib.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
+                                         code:MTLDynamicLibraryErrorInvalidFile
+                                     userInfo:@{NSLocalizedDescriptionKey: @"dynamic library has no metallib data"}];
+        }
+        return NO;
+    }
+    return [metallib writeToURL:url options:NSDataWritingAtomic error:error];
+}
+@end
+
+// Record what a source library was compiled with: its type and install name, and the dynamic libraries
+// it links against (handed to every function so they are linked when it is compiled).
+static void nm_v2_library_adopt_compile_options(NMV2Library *lib, MTLCompileOptions *options) {
+    if (!lib || !options) return;
+    lib->_libraryType = options.libraryType;
+    lib->_installName = options.installName.length > 0 ? [options.installName copy] : nil;
+    lib->_dependentLibraries = options.libraries.count > 0 ? [options.libraries copy] : nil;
+    for (NMV2Function *proto in lib->_functions.allValues) {
+        proto->_dependentLibraries = lib->_dependentLibraries;
+    }
+}
 
 @implementation NMV2FunctionHandle
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLFunctionHandle"; }
 - (id<MTLDevice>)device { return _device; }
 - (MTLFunctionType)functionType { return _functionType; }
 - (NSString *)name { return _name; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_globalTraceObjectID}; }
 @end
+
+static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> device,
+                                                                  MTLVisibleFunctionTableDescriptor *descriptor) {
+    if (!descriptor) return nil;
+    NMV2VisibleFunctionTable *vft = [[NMV2VisibleFunctionTable alloc] init];
+    vft->_device = device;
+    vft->_functionCount = descriptor.functionCount;
+    vft->_entries = [[NSMutableArray alloc] initWithCapacity:descriptor.functionCount];
+    for (NSUInteger i = 0; i < descriptor.functionCount; ++i) {
+        [vft->_entries addObject:[NSNull null]];
+    }
+    return vft;
+}
 
 @implementation NMV2VisibleFunctionTable
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalVisibleFunctionTable"; }
@@ -10936,15 +11470,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     return h;
 }
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
-    if (!descriptor) return nil;
-    NMV2VisibleFunctionTable *vft = [[NMV2VisibleFunctionTable alloc] init];
-    vft->_device = _device;
-    vft->_functionCount = descriptor.functionCount;
-    vft->_entries = [[NSMutableArray alloc] initWithCapacity:descriptor.functionCount];
-    for (NSUInteger i = 0; i < descriptor.functionCount; ++i) {
-        [vft->_entries addObject:[NSNull null]];
-    }
-    return vft;
+    return nm_v2_new_visible_function_table(_device, descriptor);
 }
 - (void)dealloc {
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
@@ -10954,6 +11480,26 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         _shaderRes.token_id = 0;
     }
     _shaderSlab = nil;
+}
+- (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0, 0, 0); }
+- (MTLForwardProgressUsage)forwardProgressUsage { return (MTLForwardProgressUsage)0; }
+- (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
+    (MTLIntersectionFunctionTableDescriptor *)descriptor {
+    (void)descriptor;
+    return nil;
+}
+// Binary functions cannot be linked into an existing pipeline (supportsFunctionPointers == NO).
+- (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
+                                                                              error:(NSError **)error {
+    (void)functions;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
+    return nil;
+}
+- (id<MTLComputePipelineState>)newComputePipelineStateWithBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
+                                                                    error:(NSError **)error {
+    (void)functions;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
+    return nil;
 }
 @end
 
@@ -11025,15 +11571,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
                                                                stage:(MTLRenderStages)stage {
     (void)stage;
-    if (!descriptor) return nil;
-    NMV2VisibleFunctionTable *vft = [[NMV2VisibleFunctionTable alloc] init];
-    vft->_device = _device;
-    vft->_functionCount = descriptor.functionCount;
-    vft->_entries = [[NSMutableArray alloc] initWithCapacity:descriptor.functionCount];
-    for (NSUInteger i = 0; i < descriptor.functionCount; ++i) {
-        [vft->_entries addObject:[NSNull null]];
-    }
-    return vft;
+    return nm_v2_new_visible_function_table(_device, descriptor);
 }
 - (void)dealloc {
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
@@ -11051,6 +11589,32 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     }
     _vsShaderSlab = nil;
     _fsShaderSlab = nil;
+}
+// No tile, object or mesh shaders.
+- (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
+- (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0, 0, 0); }
+- (MTLSize)requiredThreadsPerMeshThreadgroup { return MTLSizeMake(0, 0, 0); }
+- (MTLRenderPipelineDescriptor *)newRenderPipelineDescriptorForSpecialization {
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
+- (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
+                                        (MTLIntersectionFunctionTableDescriptor *)descriptor
+                                                                         stage:(MTLRenderStages)stage {
+    (void)descriptor; (void)stage;
+    return nil;
+}
+// Binary functions cannot be linked into an existing pipeline (supportsFunctionPointersFromRender == NO).
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(id)functions
+                                                                            error:(NSError **)error {
+    (void)functions;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
+    return nil;
+}
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(id)functions error:(NSError **)error {
+    (void)functions;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
+    return nil;
 }
 @end
 
@@ -12956,6 +13520,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
 }
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(uint32_t)timeout {
     (void)timeout;
+    NM_V2_NOTE_UNSUPPORTED("timeout ignored");
     [self encodeWaitForEvent:event value:value];
 }
 - (void)_completeWithWaitCode:(int32_t)wrc
@@ -14708,6 +15273,17 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         nm_v2_batch_destroy(_batch);
         _batch = nullptr;
     }
+}
+// Parallel render encoders and sparse resource-state encoders are not implemented.
+- (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:
+    (MTLRenderPassDescriptor *)renderPassDescriptor {
+    (void)renderPassDescriptor;
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
 }
 @end
 
@@ -17514,7 +18090,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)setLineWidth:(float)width { (void)width; }
 - (void)setPointSize:(float)size { (void)size; }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
-    (void)mode; (void)offset;
+    (void)offset;
+    if (mode != MTLVisibilityResultModeDisabled) NM_V2_NOTE_UNSUPPORTED("occlusion queries are not implemented");
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler
                   lodMinClamp:(float)lodMinClamp
@@ -19494,6 +20071,101 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         delete _slots;
         _slots = nullptr;
     }
+}
+// Tessellation, tile shaders and depth-bounds testing are not supported (supportsTessellation,
+// supportsTileShaders and supportsDepthBoundsTesting are NO). State setters are ignored; draws and
+// dispatches that need them fail the command buffer instead of drawing something else.
+- (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound { (void)minBound; (void)maxBound; }
+- (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer
+                             offset:(NSUInteger)offset
+                     instanceStride:(NSUInteger)instanceStride {
+    (void)buffer; (void)offset; (void)instanceStride;
+}
+- (void)setTessellationFactorScale:(float)scale { (void)scale; }
+- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+            patchStart:(NSUInteger)patchStart
+            patchCount:(NSUInteger)patchCount
+      patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+         instanceCount:(NSUInteger)instanceCount
+          baseInstance:(NSUInteger)baseInstance {
+    (void)numberOfPatchControlPoints; (void)patchStart; (void)patchCount; (void)patchIndexBuffer;
+    (void)patchIndexBufferOffset; (void)instanceCount; (void)baseInstance;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawPatches) is unsupported"];
+}
+- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+      patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+        indirectBuffer:(id<MTLBuffer>)indirectBuffer
+  indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    (void)numberOfPatchControlPoints; (void)patchIndexBuffer; (void)patchIndexBufferOffset;
+    (void)indirectBuffer; (void)indirectBufferOffset;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawPatches) is unsupported"];
+}
+- (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+                   patchStart:(NSUInteger)patchStart
+                   patchCount:(NSUInteger)patchCount
+             patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+       patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+      controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
+controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+                instanceCount:(NSUInteger)instanceCount
+                 baseInstance:(NSUInteger)baseInstance {
+    (void)numberOfPatchControlPoints; (void)patchStart; (void)patchCount; (void)patchIndexBuffer;
+    (void)patchIndexBufferOffset; (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset;
+    (void)instanceCount; (void)baseInstance;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawIndexedPatches) is unsupported"];
+}
+- (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+             patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+       patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+      controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
+controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+               indirectBuffer:(id<MTLBuffer>)indirectBuffer
+         indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    (void)numberOfPatchControlPoints; (void)patchIndexBuffer; (void)patchIndexBufferOffset;
+    (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset; (void)indirectBuffer;
+    (void)indirectBufferOffset;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawIndexedPatches) is unsupported"];
+}
+- (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    (void)bytes; (void)length; (void)index;
+}
+- (void)setTileBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    (void)buffer; (void)offset; (void)index;
+}
+- (void)setTileBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { (void)offset; (void)index; }
+- (void)setTileBuffers:(const id<MTLBuffer> __nullable[__nonnull])buffers
+               offsets:(const NSUInteger[__nonnull])offsets
+             withRange:(NSRange)range {
+    (void)buffers; (void)offsets; (void)range;
+}
+- (void)setTileTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index { (void)texture; (void)index; }
+- (void)setTileTextures:(const id<MTLTexture> __nullable[__nonnull])textures withRange:(NSRange)range {
+    (void)textures; (void)range;
+}
+- (void)setTileSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index { (void)sampler; (void)index; }
+- (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])samplers withRange:(NSRange)range {
+    (void)samplers; (void)range;
+}
+- (void)setTileSamplerState:(id<MTLSamplerState>)sampler
+                lodMinClamp:(float)lodMinClamp
+                lodMaxClamp:(float)lodMaxClamp
+                    atIndex:(NSUInteger)index {
+    (void)sampler; (void)lodMinClamp; (void)lodMaxClamp; (void)index;
+}
+- (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])samplers
+                lodMinClamps:(const float[__nonnull])lodMinClamps
+                lodMaxClamps:(const float[__nonnull])lodMaxClamps
+                   withRange:(NSRange)range {
+    (void)samplers; (void)lodMinClamps; (void)lodMaxClamps; (void)range;
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    (void)length; (void)offset; (void)index;
+}
+- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
+    (void)threadsPerTile;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tile shaders (dispatchThreadsPerTile) are unsupported"];
 }
 @end
 
@@ -21933,7 +22605,11 @@ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
         ((void *(*)(struct objc_super *, SEL, NSString *, MTLCompileOptions *, NSError **))objc_msgSendSuper)(
             &sup, @selector(newLibraryWithSource:options:error:), source, options, error));
     if (!mtlLib) return nil;
-    return [self _nmV2WrapAppleLibrary:mtlLib sourceName:"newLibraryWithSource:" error:error];
+    id<MTLLibrary> lib = [self _nmV2WrapAppleLibrary:mtlLib sourceName:"newLibraryWithSource:" error:error];
+    if ([lib isKindOfClass:[NMV2Library class]]) {
+        nm_v2_library_adopt_compile_options((NMV2Library *)lib, options);
+    }
+    return lib;
 #else
     (void)options;
     if (error) {
@@ -22440,6 +23116,7 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     fn->_functionType = src->_functionType;
     fn->_options = src->_options;
     fn->_metallibData = src->_metallibData;
+    fn->_dependentLibraries = src->_dependentLibraries;
     fn->_isStitched = src->_isStitched;
     fn->_stitchData = src->_stitchData;
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
@@ -22482,6 +23159,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                     linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+                                                 preloadedLibraries:(NSArray *)preloadedLibraries
                                                               label:(NSString *)label
                                                               error:(NSError **)error {
     NMV2DeviceState *st = nm_v2_state(self);
@@ -22495,12 +23173,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid compute function");
         return nil;
     }
+    NMV2Function *fn = (NMV2Function *)computeFunction;
     std::vector<uint8_t> linkedHashes;
     uint32_t missingLinked = 0;
-    NSArray<NMV2Function *> *resolvedLinked =
-        nm_v2_collect_linked_functions(linkedFunctions, &linkedHashes, &missingLinked);
+    NSArray<NMV2Function *> *resolvedLinked = nm_v2_collect_linked_functions(
+        linkedFunctions, &linkedHashes, &missingLinked, nm_v2_effective_preloaded_libraries(preloadedLibraries, fn));
 
-    NMV2Function *fn = (NMV2Function *)computeFunction;
 #if NM_V2_HAS_AIR_COMPILER
     const BOOL hasAirSource =
         (fn->_metallibData && fn->_metallibData.length > 0) ||
@@ -22508,7 +23186,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     const BOOL needsLinkedRecompile = (resolvedLinked.count > 0 && missingLinked == 0 && hasAirSource);
     if (needsLinkedRecompile) {
         NMV2Function *linkedFn = nm_v2_clone_function_for_compile(fn);
-        if (!nm_v2_compile_air_function(st, linkedFn, nil, linkedFunctions, error)) {
+        if (!nm_v2_compile_air_function(st, linkedFn, nil, linkedFunctions, error, preloadedLibraries)) {
             nm_v2_diag_logf("newComputePipelineState -> nil (linked compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -22518,7 +23196,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     } else if (hasAirSource) {
         // P0-2: Always route through @synchronized(fn) inside nm_v2_compile_air_function (fast-path
         // returns immediately if already compiled) to avoid unsynchronized reads of _ir3Bytecode/ivars.
-        if (!nm_v2_compile_air_function(st, fn, nil, linkedFunctions, error)) {
+        if (!nm_v2_compile_air_function(st, fn, nil, linkedFunctions, error, preloadedLibraries)) {
             nm_v2_diag_logf("newComputePipelineState -> nil (compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -22691,7 +23369,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                              error:(NSError **)error {
-    return [self _newComputePipelineStateWithFunction:computeFunction linkedFunctions:nil label:nil error:error];
+    return [self _newComputePipelineStateWithFunction:computeFunction
+                                      linkedFunctions:nil
+                                   preloadedLibraries:nil
+                                                label:nil
+                                                error:error];
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
@@ -22746,6 +23428,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     }
     return [self _newComputePipelineStateWithFunction:descriptor.computeFunction
                                       linkedFunctions:descriptor.linkedFunctions
+                                   preloadedLibraries:descriptor.preloadedLibraries
                                                 label:descriptor.label
                                                 error:error];
 }
@@ -22819,10 +23502,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
     std::vector<uint8_t> linkedHashes;
     uint32_t vsMissingLinked = 0, fsMissingLinked = 0;
+    NSArray *vsPreloaded = descriptor.vertexPreloadedLibraries;
+    NSArray *fsPreloaded = descriptor.fragmentPreloadedLibraries;
     NSArray<NMV2Function *> *vsResolvedLinked =
-        nm_v2_collect_linked_functions(descriptor.vertexLinkedFunctions, &linkedHashes, &vsMissingLinked);
+        nm_v2_collect_linked_functions(descriptor.vertexLinkedFunctions, &linkedHashes, &vsMissingLinked,
+                                       nm_v2_effective_preloaded_libraries(vsPreloaded, vsFn));
     NSArray<NMV2Function *> *fsResolvedLinked =
-        nm_v2_collect_linked_functions(descriptor.fragmentLinkedFunctions, &linkedHashes, &fsMissingLinked);
+        nm_v2_collect_linked_functions(descriptor.fragmentLinkedFunctions, &linkedHashes, &fsMissingLinked,
+                                       nm_v2_effective_preloaded_libraries(fsPreloaded, fsFn));
     uint32_t missingLinked = vsMissingLinked + fsMissingLinked;
 
 #if NM_V2_HAS_AIR_COMPILER
@@ -22831,7 +23518,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         (vsFn->_isStitched && vsFn->_stitchData != nil && !vsFn->_stitchData->_nodes.empty());
     if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 && vsHasAirSource) {
         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
-        if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error)) {
+        if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
             nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked compile failed vs=%s err=%s)",
                             vsFn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -22840,7 +23527,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         vsFn = linkedVs;
     } else if (vsHasAirSource) {
         // P0-2: Always synchronize via nm_v2_compile_air_function fast-path on shared MTLFunctions.
-        if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error)) {
+        if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
             nm_v2_oslog_err("newRenderPSO -> nil (vs compile failed vs=%s err=%s)",
                             vsFn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -22859,7 +23546,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
             if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
-                                               NO, YES, nullptr, error, pipelineSamples)) {
+                                               NO, YES, nullptr, error, pipelineSamples, fsPreloaded)) {
                 nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
                                 fsFn->_name.UTF8String ?: "", pipelineSamples,
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -22868,7 +23555,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             fsFn = specializedFs;
         } else if (fsHasAirSource) {
             if (!nm_v2_compile_air_function_ex(st, fsFn, nil, descriptor.fragmentLinkedFunctions,
-                                               NO, YES, nullptr, error, 1u)) {
+                                               NO, YES, nullptr, error, 1u, fsPreloaded)) {
                 nm_v2_oslog_err("newRenderPSO -> nil (fs compile failed fs=%s err=%s)",
                                 fsFn->_name.UTF8String ?: "",
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -23614,6 +24301,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     sp.lod_min_clamp = 0.0f;
     sp.lod_max_clamp = 1000.0f;
     if (descriptor) {
+        // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter.
+        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
+            NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by nearest");
+        }
         sp.min_filter = (descriptor.minFilter == MTLSamplerMinMagFilterLinear)
             ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
         sp.mag_filter = (descriptor.magFilter == MTLSamplerMinMagFilterLinear)
@@ -23784,6 +24475,139 @@ static void nm_v2_fill_base_limits(id device);
     nm_v2_fill_base_limits(self);
 }
 
+// macOS 27 selectors that clients call without checking respondsToSelector: first (SecurityAgent's
+// AvatarKit / VFX), and `_MTLDeviceFeatureQueries` answers that the generic Mac2 feature profile
+// gets wrong for this driver.
+- (BOOL)depth24Stencil8PixelFormatSupported { return NO; }
+// sampleTimestamps:gpuTimestamp: reports nanoseconds.
+- (uint64_t)queryTimestampFrequency { return 1000000000ULL; }
+- (NSUInteger)maxArgumentBufferSamplerCount { return 2048; }
+// No FP-capability bits are claimed for any precision.
+- (NSUInteger)singleFPConfig { return 0; }
+- (NSUInteger)halfFPConfig { return 0; }
+- (NSUInteger)doubleFPConfig { return 0; }
+- (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+- (BOOL)supportsTessellation { return NO; }
+- (BOOL)supportsIndirectTessellation { return NO; }
+- (BOOL)supportsIndirectStageInRegion { return NO; }
+- (BOOL)supportsGFXIndirectCommandBuffers { return NO; }
+- (BOOL)supportsCMPIndirectCommandBuffers { return NO; }
+- (BOOL)supports3DBCTextures { return NO; }
+- (BOOL)supportsBinaryLibraries { return NO; }
+- (BOOL)supportsStatefulDynamicLibraries { return NO; }
+- (BOOL)supportsSharedTextureHandles { return NO; }
+// Render passes refuse depth/stencil resolveTexture.
+- (BOOL)supportsMSAADepthResolve { return NO; }
+- (BOOL)supportsMSAADepthResolveFilter { return NO; }
+- (BOOL)supportsMSAAStencilResolve { return NO; }
+- (BOOL)supportsMSAAStencilResolveFilter { return NO; }
+- (BOOL)supportsGPUStatistics { return NO; }
+- (BOOL)supportsPerformanceStateAssertion { return NO; }
+- (BOOL)supportsHeapAccelerationStructureAllocation { return NO; }
+- (BOOL)supportsRayTracingPerPrimitiveData { return NO; }
+- (BOOL)supportsRayTracingIndirectInstanceAccelerationStructureBuild { return NO; }
+- (BOOL)supportsRayTracingExtendedVertexFormats { return NO; }
+- (BOOL)supportsRayTracingMultiLevelInstancing { return NO; }
+- (BOOL)supportsRayTracingICBs { return NO; }
+- (BOOL)supportsRayTracingGPUTableUpdateBuffers { return NO; }
+- (BOOL)supportsRayTracingBuffersFromTables { return NO; }
+- (BOOL)supportsRayTracingCurves { return NO; }
+
+- (id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)desc error:(NSError **)error {
+    if (!desc) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"MTLResidencySetDescriptor is nil");
+        return nil;
+    }
+    NMV2ResidencySet *rs = [[NMV2ResidencySet alloc] init];
+    if (!rs) {
+        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate MTLResidencySet");
+        return nil;
+    }
+    rs->_device = (id<MTLDevice>)self;
+    rs->_label = [desc.label copy];
+    return rs;
+}
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
+    return nm_v2_new_visible_function_table((id<MTLDevice>)self, descriptor);
+}
+// No indirect command buffers (supportsGFX/CMPIndirectCommandBuffers == NO), no ray tracing.
+- (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                                       maxCommandCount:(NSUInteger)maxCount
+                                                               options:(MTLResourceOptions)options {
+    (void)descriptor; (void)maxCount; (void)options;
+    return nil;
+}
+- (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                    maxCount:(NSUInteger)maxCount
+                                     options:(MTLResourceOptions)options {
+    (void)descriptor; (void)maxCount; (void)options;
+    return nil;
+}
+- (id)newIndirectRenderCommandEncoderWithBuffer:(id<MTLBuffer>)buffer {
+    (void)buffer;
+    return nil;
+}
+- (id)newIndirectComputeCommandEncoderWithBuffer:(id<MTLBuffer>)buffer {
+    (void)buffer;
+    return nil;
+}
+- (id)newIndirectArgumentBufferLayoutWithStructType:(id)structType {
+    (void)structType;
+    return nil;
+}
+- (id)newIntersectionFunctionTableWithDescriptor:(id)descriptor {
+    (void)descriptor;
+    return nil;
+}
+// `_MTLDevice` answers these with nil; say so once per process.
+- (id<MTLTexture>)newSharedTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
+    (void)descriptor;
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
+- (id<MTLTexture>)newSharedTextureWithHandle:(MTLSharedTextureHandle *)sharedHandle {
+    (void)sharedHandle;
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
+- (id)newMTL4CommandQueue {
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
+- (id)newCommandAllocator {
+    NM_V2_NOTE_UNSUPPORTED("");
+    return nil;
+}
+
+// A library of this device as an MTLDynamicLibrary, so clients can pass it in preloadedLibraries /
+// insertLibraries / MTLCompileOptions.libraries; its functions are linked by air-to-nir at pipeline
+// compile time like MTLLinkedFunctions. (supportsDynamicLibraries stays NO: there is no separate
+// dynamic-library binary or runtime symbol resolution.)
+- (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
+    if (![library isKindOfClass:[NMV2Library class]]) {
+        if (error) {
+            *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
+                                         code:MTLDynamicLibraryErrorUnsupported
+                                     userInfo:@{NSLocalizedDescriptionKey: @"library was not created by this device"}];
+        }
+        return nil;
+    }
+    NMV2Library *lib = (NMV2Library *)library;
+    NMV2DynamicLibrary *dl = [[NMV2DynamicLibrary alloc] init];
+    dl->_device = (id<MTLDevice>)self;
+    dl->_library = lib;
+    NSString *installName = lib.installName.length > 0 ? lib.installName : lib.label;
+    dl->_installName = installName.length > 0 ? [installName copy] : @"NativeAdrenoMetalV2.metallib";
+    dl.label = lib.label;
+    return dl;
+}
+- (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error {
+    id<MTLLibrary> lib = [self newLibraryWithURL:url error:error];
+    if (!lib) return nil;
+    NMV2DynamicLibrary *dl = (NMV2DynamicLibrary *)[self newDynamicLibrary:lib error:error];
+    if (dl && url.path.length > 0) dl->_installName = [url.path copy];
+    return dl;
+}
 @end
 
 static void nm_v2_fill_base_limits(id device) {
@@ -23917,6 +24741,7 @@ static void nm_v2_register_spi_protocols(void) {
             {"NMV2ResourceGroup", "MTLResourceGroupSPI"},
             {"NMV2VisibleFunctionTable", "MTLResourceSPI"},
             {"NMV2VisibleFunctionTable", "MTLVisibleFunctionTableSPI"},
+            {"NMV2ResidencySet", "MTLResidencySetSPI"},
         };
         for (const Entry &e : entries) {
             Class c = objc_getClass(e.className);
@@ -23960,6 +24785,22 @@ static Class nm_v2_metal_device_class(void) {
     return deviceCls;
 }
 
+// Wrap a fully initialized NMV2DeviceState in a fresh `NMV2MetalDevice` instance.
+static id nm_v2_make_metal_device(NMV2DeviceState *state) {
+    Class cls = nm_v2_metal_device_class();
+    if (!cls || !state) {
+        return nil;
+    }
+    id deviceObj = [[cls alloc] init];
+    if (!deviceObj) {
+        return nil;
+    }
+    objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    nm_v2_fill_base_limits(deviceObj);
+    return deviceObj;
+}
+
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -23982,20 +24823,116 @@ static Class nm_v2_metal_device_class(void) {
     if (!state) {
         return nil;
     }
-    Class cls = nm_v2_metal_device_class();
-    if (!cls) {
-        return nil;
-    }
-    id deviceObj = [[cls alloc] init];
-    if (!deviceObj) {
-        return nil;
-    }
-    objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    nm_v2_fill_base_limits(deviceObj);
-    return (NativeAdrenoMetalDevice *)deviceObj;
+    return (NativeAdrenoMetalDevice *)nm_v2_make_metal_device(state);
 }
 
 @end
+
+#ifdef NM_V2_HOST_TEST
+// Entry point for `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm`: builds the same
+// `NMV2MetalDevice` the plugin publishes, on top of the `host-mock` FFI (no IOKit service, no
+// publish marker), so the ObjC++ runtime can be exercised on a host Mac.
+extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
+    NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:0];
+    if (!state) return nil;
+    id deviceObj = nm_v2_make_metal_device(state);
+    if (!deviceObj) return nil;
+    // Metal.framework initializes `_MTLDeviceFeatureQueries` on devices it vends; do the same so
+    // capability getters answer as they do for clients.
+    SEL initFQ = sel_registerName("initFeatureQueries");
+    if ([deviceObj respondsToSelector:initFQ]) {
+        ((void (*)(id, SEL))objc_msgSend)(deviceObj, initFQ);
+    }
+    return (id<MTLDevice>)deviceObj;
+}
+
+// Names of the functions nm_v2_collect_linked_functions() resolves from `lf`, in order, plus its missing
+// count and a fold of the per-function hashes (what pipeline cache keys are built from).
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names_ex(MTLLinkedFunctions *lf,
+                                                                                NSArray *preloadedLibraries,
+                                                                                uint32_t *outMissing,
+                                                                                uint64_t *outHashXor);
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                             uint32_t *outMissing,
+                                                                             uint64_t *outHashXor) {
+    return nm_v2_host_test_collect_linked_function_names_ex(lf, nil, outMissing, outHashXor);
+}
+
+// As above, with preloaded libraries.
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names_ex(MTLLinkedFunctions *lf,
+                                                                                NSArray *preloadedLibraries,
+                                                                                uint32_t *outMissing,
+                                                                                uint64_t *outHashXor) {
+    std::vector<uint8_t> hashes;
+    uint32_t missing = 0u;
+    NSArray<NMV2Function *> *fns = nm_v2_collect_linked_functions(lf, &hashes, &missing, preloadedLibraries);
+    if (outMissing) *outMissing = missing;
+    if (outHashXor) {
+        uint64_t acc = 0ULL;
+        for (size_t i = 0; i + 8 <= hashes.size(); i += 8) {
+            uint64_t w = 0ULL;
+            memcpy(&w, hashes.data() + i, 8);
+            acc = (acc * 1099511628211ULL) ^ w;
+        }
+        *outHashXor = acc;
+    }
+    NSMutableArray<NSString *> *names = [[NSMutableArray alloc] initWithCapacity:fns.count];
+    for (NMV2Function *f in fns) [names addObject:(f.name ?: @"")];
+    return names;
+}
+
+// The functions a compute pipeline built from `desc` links into `fn` (what
+// _newComputePipelineStateWithFunction:... collects).
+extern "C" NSArray<NSString *> *nm_v2_host_test_compute_linked_function_names(id<MTLFunction> fn,
+                                                                             MTLComputePipelineDescriptor *desc,
+                                                                             uint32_t *outMissing) {
+    NMV2Function *nfn = [fn isKindOfClass:[NMV2Function class]] ? (NMV2Function *)fn : nil;
+    NSArray *preloaded = nm_v2_effective_preloaded_libraries(desc.preloadedLibraries, nfn);
+    return nm_v2_host_test_collect_linked_function_names_ex(desc.linkedFunctions, preloaded, outMissing, nullptr);
+}
+
+// Store a stand-in compiled `fnName` under `fcHash` in `lib`'s specialization cache, then look it up
+// twice. YES when the first lookup missed and both later ones returned distinct clones (not the stored
+// function) carrying its IR3 and reflection; reports the cache's hit / miss counters.
+extern "C" BOOL nm_v2_host_test_library_spec_cache_roundtrip(id<MTLLibrary> lib, NSString *fnName,
+                                                            const uint8_t fcHash[32], uint64_t *outHits,
+                                                            uint64_t *outMisses) {
+    if (![lib isKindOfClass:[NMV2Library class]] || !fnName || !fcHash) return NO;
+    NMV2Library *nvLib = (NMV2Library *)lib;
+    NSString *key = nm_v2_library_spec_cache_key(fnName, fcHash);
+    if (!key || [nvLib _newCachedSpecializedFunctionForKey:key] != nil) return NO;
+    NMV2Function *proto = nvLib->_functions[fnName];
+    if (!proto) return NO;
+    NMV2Function *compiled = nm_v2_clone_compiled_function(proto);
+    const uint32_t fakeIr3[4] = {0x11223344u, 0x03000000u, 0u, 0u};
+    compiled->_ir3Bytecode = [NSData dataWithBytes:fakeIr3 length:sizeof(fakeIr3)];
+    compiled->_constlenVec4s = 12u;
+    compiled->_fullRegs = 8u;
+    memcpy(compiled->_fcHash, fcHash, 32);
+    [nvLib _storeCachedSpecializedFunction:compiled forKey:key];
+    NMV2Function *c1 = [nvLib _newCachedSpecializedFunctionForKey:key];
+    NMV2Function *c2 = [nvLib _newCachedSpecializedFunctionForKey:key];
+    if (!c1 || !c2 || c1 == c2 || c1 == compiled || c2 == compiled) return NO;
+    c1->_specializedName = @"spec_alias_A";
+    c2.label = @"clone label";
+    if (c1->_ir3Bytecode != compiled->_ir3Bytecode || c2->_constlenVec4s != 12u || c2->_fullRegs != 8u ||
+        memcmp(c1->_fcHash, fcHash, 32) != 0 || compiled->_specializedName != nil || compiled.label != nil) {
+        return NO;
+    }
+    if (outHits) *outHits = nvLib->_diagSpecCacheHits;
+    if (outMisses) *outMisses = nvLib->_diagSpecCacheMisses;
+    return YES;
+}
+
+// nm_v2_clone_compiled_function() on an arbitrary function object (the test fills every ivar first).
+extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunction> fn) {
+    return [fn isKindOfClass:[NMV2Function class]] ? nm_v2_clone_compiled_function((NMV2Function *)fn) : nil;
+}
+
+// What -newLibraryWithSource:options:error: records from `options` on the library it returns.
+extern "C" void nm_v2_host_test_adopt_compile_options(id<MTLLibrary> lib, MTLCompileOptions *options) {
+    if ([lib isKindOfClass:[NMV2Library class]]) nm_v2_library_adopt_compile_options((NMV2Library *)lib, options);
+}
+#endif
 
 #pragma clang diagnostic pop

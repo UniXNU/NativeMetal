@@ -49,6 +49,7 @@ python3 tools/run_cpp_tests.py
 RUSTFLAGS="-D warnings" cargo test --workspace
 python3 tools/verify_rust_cpp_e2e.py
 python3 cpp/air-to-nir/tools/run_air_tests.py
+python3 tools/run_objc_tests.py   # macOS only: ObjC++ runtime against the host-mock FFI
 ```
 
 ## Design Principles

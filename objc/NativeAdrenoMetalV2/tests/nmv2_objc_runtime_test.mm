@@ -1,0 +1,993 @@
+// SPDX-License-Identifier: MIT
+// Host ObjC++ runtime tests for NativeAdrenoMetalV2.
+//
+// Built and run by `tools/run_objc_tests.py`: NativeAdrenoMetalV2.mm is compiled with
+// `-DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1` and linked against `native-metal-v2-ffi` built with
+// `--features host-mock` (Rust `MockXnuTransport`, NOP-IB submits) plus the pm4-a740 sources, so the
+// whole ObjC++ runtime -- device, resources, encoders, command buffers, events -- runs on a host Mac
+// without the Adreno kernel extension. Nothing executes on a GPU: tests check API behaviour, object
+// state and command-buffer status, not rendered pixels.
+//
+// Add a test: write `static void test_<name>(id<MTLDevice> dev)`, abort (assert / std::abort) on failure,
+// print one `PASS:` line on success, and add it to main() with NMV2_RUN_TEST.
+// `NMV2_OBJC_TEST_FILTER=<substring>` runs only the tests whose function name contains <substring>.
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <OSLog/OSLog.h>
+#include <os/log.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+#include "NativeMetalV2FFI.h"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#ifdef NDEBUG
+#error "nmv2_objc_runtime_test relies on assert(); build without -DNDEBUG"
+#endif
+
+extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                             uint32_t *outMissing,
+                                                                             uint64_t *outHashXor);
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names_ex(MTLLinkedFunctions *lf,
+                                                                                NSArray *preloadedLibraries,
+                                                                                uint32_t *outMissing,
+                                                                                uint64_t *outHashXor);
+extern "C" NSArray<NSString *> *nm_v2_host_test_compute_linked_function_names(id<MTLFunction> fn,
+                                                                             MTLComputePipelineDescriptor *desc,
+                                                                             uint32_t *outMissing);
+extern "C" void nm_v2_host_test_adopt_compile_options(id<MTLLibrary> lib, MTLCompileOptions *options);
+extern "C" BOOL nm_v2_host_test_library_spec_cache_roundtrip(id<MTLLibrary> lib, NSString *fnName,
+                                                            const uint8_t fcHash[32], uint64_t *outHits,
+                                                            uint64_t *outMisses);
+extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunction> fn);
+
+static bool nmv2_test_selected(const char *name) {
+    const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
+    return filter == nullptr || filter[0] == '\0' || strstr(name, filter) != nullptr;
+}
+#define NMV2_RUN_TEST(fn, ...)                        \
+    do {                                              \
+        if (nmv2_test_selected(#fn)) fn(__VA_ARGS__); \
+    } while (0)
+
+// Build an NMV2Function carrying a one-instruction IR3 program (OPC_END), bypassing the AIR compiler
+// (host builds use NM_V2_NO_AIR_COMPILER), so pipeline-state creation can be exercised.
+static id<MTLFunction> make_synthetic_ir3_function(id<MTLDevice> dev, NSString *name, MTLFunctionType fnType) {
+    Class fnCls = objc_getClass("NMV2Function");
+    assert(fnCls != Nil);
+    id fn = [[fnCls alloc] init];
+    assert(fn != nil);
+    auto setIvarId = [&](const char *ivarName, id val) {
+        Ivar iv = class_getInstanceVariable(fnCls, ivarName);
+        assert(iv != nullptr);
+        object_setIvar(fn, iv, val);
+    };
+    auto setIvarU32 = [&](const char *ivarName, uint32_t val) {
+        Ivar iv = class_getInstanceVariable(fnCls, ivarName);
+        assert(iv != nullptr);
+        memcpy((uint8_t *)(__bridge void *)fn + ivar_getOffset(iv), &val, sizeof(val));
+    };
+    auto setIvarU64 = [&](const char *ivarName, uint64_t val) {
+        Ivar iv = class_getInstanceVariable(fnCls, ivarName);
+        assert(iv != nullptr);
+        memcpy((uint8_t *)(__bridge void *)fn + ivar_getOffset(iv), &val, sizeof(val));
+    };
+
+    setIvarId("_device", dev);
+    setIvarId("_name", [name copy]);
+    setIvarU64("_functionType", (uint64_t)fnType);
+    uint32_t stub[32] = {};
+    stub[1] = 0x03000000u; // A740 IR3 OPC_END
+    setIvarId("_ir3Bytecode", [NSData dataWithBytes:stub length:sizeof(stub)]);
+    setIvarU32("_instrlenBlocks", 1u);
+    setIvarU32("_constlenVec4s", 4u);
+    Ivar hashIv = class_getInstanceVariable(fnCls, "_bitCodeHash");
+    assert(hashIv != nullptr);
+    uint8_t *hashBytes = (uint8_t *)(__bridge void *)fn + ivar_getOffset(hashIv);
+    const char *utf8 = name.UTF8String ?: "fn";
+    for (size_t i = 0; i < 32; ++i) {
+        hashBytes[i] = (uint8_t)(utf8[i % strlen(utf8)] ^ (i * 13u + (uint32_t)fnType));
+    }
+    return (id<MTLFunction>)fn;
+}
+
+// Count (and print) every selector of `proto` that `cls` / `instanceOrNil` does not answer. Clients such as
+// SecurityAgent (AvatarKit / VFX) call protocol methods without respondsToSelector: checks, so an unanswered
+// required selector is an NSInvalidArgumentException in that process.
+static unsigned count_missing_protocol_selectors(Class cls, id instanceOrNil, Protocol *proto, BOOL checkOptional,
+                                                 const char *label) {
+    assert(cls != Nil);
+    assert(proto != nullptr);
+    unsigned missing = 0;
+    for (int req = 1; req >= (checkOptional ? 0 : 1); --req) {
+        unsigned count = 0;
+        struct objc_method_description *descs =
+            protocol_copyMethodDescriptionList(proto, req ? YES : NO, YES, &count);
+        for (unsigned i = 0; i < count; ++i) {
+            SEL sel = descs[i].name;
+            const char *sname = sel_getName(sel);
+            if (strcmp(sname, "targetDeviceInfo") == 0) continue;
+            const BOOL ok = instanceOrNil ? [instanceOrNil respondsToSelector:sel]
+                                          : [cls instancesRespondToSelector:sel];
+            if (!ok) {
+                fprintf(stderr, "MISSING: -[%s %s] (%s %s types=%s)\n", class_getName(cls), sname, label,
+                        req ? "required" : "optional", descs[i].types ? descs[i].types : "?");
+                ++missing;
+            }
+        }
+        free(descs);
+    }
+    return missing;
+}
+
+static void test_protocol_selector_coverage(id<MTLDevice> dev) {
+    unsigned missing = 0;
+    Class devCls = object_getClass(dev);
+    missing += count_missing_protocol_selectors(devCls, dev, @protocol(MTLDevice), YES, "MTLDevice");
+    if (Protocol *devSpi = objc_getProtocol("MTLDeviceSPI")) {
+        missing += count_missing_protocol_selectors(devCls, dev, devSpi, NO, "MTLDeviceSPI");
+    }
+
+    struct ClassProtoPair {
+        const char *clsName;
+        Protocol *proto;
+        const char *protoLabel;
+    };
+    const ClassProtoPair pairs[] = {
+        {"NMV2Buffer", @protocol(MTLResource), "MTLResource"},
+        {"NMV2Buffer", @protocol(MTLBuffer), "MTLBuffer"},
+        {"NMV2Texture", @protocol(MTLResource), "MTLResource"},
+        {"NMV2Texture", @protocol(MTLTexture), "MTLTexture"},
+        {"NMV2Heap", @protocol(MTLHeap), "MTLHeap"},
+        {"NMV2CommandQueue", @protocol(MTLCommandQueue), "MTLCommandQueue"},
+        {"NMV2CommandBuffer", @protocol(MTLCommandBuffer), "MTLCommandBuffer"},
+        {"NMV2RenderCommandEncoder", @protocol(MTLCommandEncoder), "MTLCommandEncoder"},
+        {"NMV2RenderCommandEncoder", @protocol(MTLRenderCommandEncoder), "MTLRenderCommandEncoder"},
+        {"NMV2ComputeCommandEncoder", @protocol(MTLCommandEncoder), "MTLCommandEncoder"},
+        {"NMV2ComputeCommandEncoder", @protocol(MTLComputeCommandEncoder), "MTLComputeCommandEncoder"},
+        {"NMV2BlitCommandEncoder", @protocol(MTLCommandEncoder), "MTLCommandEncoder"},
+        {"NMV2BlitCommandEncoder", @protocol(MTLBlitCommandEncoder), "MTLBlitCommandEncoder"},
+        {"NMV2Library", @protocol(MTLLibrary), "MTLLibrary"},
+        {"NMV2Function", @protocol(MTLFunction), "MTLFunction"},
+        {"NMV2RenderPipelineState", @protocol(MTLRenderPipelineState), "MTLRenderPipelineState"},
+        {"NMV2ComputePipelineState", @protocol(MTLComputePipelineState), "MTLComputePipelineState"},
+        {"NMV2DepthStencilState", @protocol(MTLDepthStencilState), "MTLDepthStencilState"},
+        {"NMV2SamplerState", @protocol(MTLSamplerState), "MTLSamplerState"},
+        {"NMV2Event", @protocol(MTLEvent), "MTLEvent"},
+        {"NMV2SharedEvent", @protocol(MTLSharedEvent), "MTLSharedEvent"},
+        {"NMV2Fence", @protocol(MTLFence), "MTLFence"},
+        {"NMV2BinaryArchive", @protocol(MTLBinaryArchive), "MTLBinaryArchive"},
+        {"NMV2VisibleFunctionTable", @protocol(MTLVisibleFunctionTable), "MTLVisibleFunctionTable"},
+        {"NMV2FunctionHandle", @protocol(MTLFunctionHandle), "MTLFunctionHandle"},
+        {"NMV2ResidencySet", @protocol(MTLResidencySet), "MTLResidencySet"},
+    };
+    for (const auto &p : pairs) {
+        Class c = objc_getClass(p.clsName);
+        if (c == Nil) {
+            fprintf(stderr, "MISSING: class %s (%s)\n", p.clsName, p.protoLabel);
+            ++missing;
+            continue;
+        }
+        missing += count_missing_protocol_selectors(c, nil, p.proto, NO, p.protoLabel);
+    }
+    if (missing != 0) {
+        fprintf(stderr, "FAIL: %u Metal protocol selectors unanswered\n", missing);
+        std::abort();
+    }
+    printf("PASS: MTLDevice (all) + MTLDeviceSPI (required) + %zu NMV2* class/protocol pairs answer every selector\n",
+           sizeof(pairs) / sizeof(pairs[0]));
+}
+
+// Capability getters that `_MTLDevice` / `_MTLDeviceFeatureQueries` answer from a generic feature profile
+// must report what this driver actually does, and the macOS 27 queries clients call unconditionally must
+// return usable values.
+static void test_device_capability_answers(id<MTLDevice> dev) {
+    unsigned failures = 0;
+#define NMV2_CAP_CHECK(cond)                                         \
+    do {                                                             \
+        if (!(cond)) {                                               \
+            fprintf(stderr, "FAIL: capability check `%s`\n", #cond); \
+            ++failures;                                              \
+        }                                                            \
+    } while (0)
+    auto getBool = [&](const char *name) -> BOOL {
+        SEL sel = sel_registerName(name);
+        if (![dev respondsToSelector:sel]) {
+            fprintf(stderr, "FAIL: device does not answer -%s\n", name);
+            ++failures;
+            return NO;
+        }
+        return ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel);
+    };
+
+    // Adreno 740 has no packed D24S8; Metal clients must fall back to Depth32Float_Stencil8.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    NMV2_CAP_CHECK(![dev isDepth24Stencil8PixelFormatSupported]);
+#pragma clang diagnostic pop
+    NMV2_CAP_CHECK(!getBool("depth24Stencil8PixelFormatSupported"));
+    // QuartzCore takes the bufferless client-storage path when this says YES; it is not implemented.
+    NMV2_CAP_CHECK(!getBool("supportsBufferlessClientStorageTexture"));
+    const char *const unsupported[] = {
+        "supportsTessellation", "supportsIndirectTessellation", "supportsGFXIndirectCommandBuffers",
+        "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
+        "supportsSparseHeaps", "supportsPlacementSparse", "supportsRasterOrderGroups",
+        "areProgrammableSamplePositionsSupported",
+    };
+    for (const char *name : unsupported) {
+        if (getBool(name)) {
+            fprintf(stderr, "FAIL: -%s reports YES\n", name);
+            ++failures;
+        }
+    }
+
+    NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
+    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] >= 16);
+    const MTLSize sparseSz = [dev sparseTileSizeWithTextureType:MTLTextureType2D
+                                                    pixelFormat:MTLPixelFormatBGRA8Unorm
+                                                    sampleCount:1];
+    NMV2_CAP_CHECK(sparseSz.width == 0 && sparseSz.height == 0 && sparseSz.depth == 0);
+#undef NMV2_CAP_CHECK
+    if (failures != 0) {
+        fprintf(stderr, "FAIL: %u device capability answers wrong\n", failures);
+        std::abort();
+    }
+    printf("PASS: device capability getters report Adreno 740 behaviour\n");
+}
+
+static void test_residency_set_roundtrip(id<MTLDevice> dev) {
+    MTLResidencySetDescriptor *rsDesc = [[MTLResidencySetDescriptor alloc] init];
+    rsDesc.label = @"nmv2-test-residency";
+    NSError *rsErr = nil;
+    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsDesc error:&rsErr];
+    assert(rs != nil && rsErr == nil);
+    assert([rs.label isEqualToString:@"nmv2-test-residency"]);
+    assert(rs.device == dev);
+    id<MTLBuffer> tmpBuf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    assert(tmpBuf != nil);
+    [rs addAllocation:tmpBuf];
+    [rs addAllocation:tmpBuf];
+    assert(rs.allocationCount == 1);
+    assert([rs containsAllocation:tmpBuf]);
+    assert(rs.allocatedSize == 0); // only committed allocations count
+    [rs commit];
+    assert(rs.allocatedSize >= 4096);
+    [rs requestResidency];
+    [rs endResidency];
+    [rs removeAllAllocations];
+    [rs commit];
+    assert(rs.allocationCount == 0 && rs.allocatedSize == 0);
+
+    // Command queues and command buffers accept residency sets (no-ops: every BO is resident).
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    [q addResidencySet:rs];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    [cb useResidencySet:rs];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted);
+    [q removeResidencySet:rs];
+
+    // Concurrent add/commit/remove from several threads must not corrupt the set.
+    dispatch_group_t grp = dispatch_group_create();
+    dispatch_queue_t conc = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    for (int t = 0; t < 8; ++t) {
+        dispatch_group_async(grp, conc, ^{
+            @autoreleasepool {
+                for (int i = 0; i < 16; ++i) {
+                    id<MTLBuffer> b = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+                    assert(b != nil);
+                    [rs addAllocation:b];
+                    [rs commit];
+                    [rs removeAllocation:b];
+                }
+            }
+        });
+    }
+    dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+    [rs commit];
+    assert(rs.allocationCount == 0 && rs.allocatedSize == 0);
+    printf("PASS: MTLResidencySet add/commit/remove (single and 8 threads)\n");
+}
+
+@protocol NMV2SyntheticDefenseProto <NSObject>
+@required
+- (BOOL)syntheticScalarBoolFlag;
+- (NSUInteger)syntheticScalarUintMetric;
+- (void)syntheticVoidSetter:(NSUInteger)val;
+- (id)newSyntheticForbiddenFactoryObject;
+- (id)copySyntheticForbiddenObject;
+- (MTLSize)syntheticForbiddenStructReturn;
+@end
+
+// A future macOS can add protocol selectors the reference IOGPU/_MTL class does not implement either. The
+// resolver then falls back to the conformed protocol's encoding, but only for scalar/void methods: object
+// factories (`new*` / `copy*`) and struct returns must stay unresolved.
+static void test_protocol_fallback_scalar_only() {
+    Class baseObj = objc_getClass("NMV2Object");
+    assert(baseObj != Nil);
+    Class subCls = objc_allocateClassPair(baseObj, "NMV2TestProtocolFallbackObject", 0);
+    assert(subCls != Nil);
+    class_addProtocol(subCls, @protocol(NMV2SyntheticDefenseProto));
+    objc_registerClassPair(subCls);
+
+    id<NMV2SyntheticDefenseProto> obj = [[subCls alloc] init];
+    assert(obj != nil);
+    assert([obj respondsToSelector:@selector(syntheticScalarBoolFlag)]);
+    assert([obj syntheticScalarBoolFlag] == NO);
+    assert([obj syntheticScalarUintMetric] == 0u);
+    [obj syntheticVoidSetter:42u];
+
+    assert(![obj respondsToSelector:@selector(newSyntheticForbiddenFactoryObject)]);
+    assert(![obj respondsToSelector:@selector(copySyntheticForbiddenObject)]);
+    assert(![obj respondsToSelector:@selector(syntheticForbiddenStructReturn)]);
+    printf("PASS: protocol-encoding fallback resolves scalar/void selectors only\n");
+}
+
+static id<MTLTexture> make_private_rgba8_64(id<MTLDevice> dev) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate; // UBWC on A740
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+    assert(t != nil);
+    return t;
+}
+
+static void test_device_buffer_and_empty_command_buffer(id<MTLDevice> dev) {
+    assert([dev conformsToProtocol:@protocol(MTLDevice)]);
+    assert(dev.name.length > 0);
+    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    assert(buf != nil && buf.length == 4096 && buf.contents != nullptr && buf.gpuAddress != 0);
+    memset(buf.contents, 0x3C, buf.length);
+    assert(((const uint8_t *)buf.contents)[4095] == 0x3C);
+
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    assert(cb != nil);
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    printf("PASS: host device, shared buffer and empty command buffer\n");
+}
+
+// `_MTLDevice`'s own getters read the embedded limits struct that nm_v2_fill_base_limits() fills
+// (IconRendering / iconservicesagent call them directly); they must agree with NMV2DeviceMethods.
+static void test_base_limits_table(id<MTLDevice> dev) {
+    Class baseCls = objc_getClass("_MTLDevice");
+    assert(baseCls != Nil);
+    assert([dev respondsToSelector:sel_registerName("limits")]);
+
+    auto callBaseUint = [&](const char *selName) -> uint64_t {
+        SEL s = sel_registerName(selName);
+        Method m = class_getInstanceMethod(baseCls, s);
+        assert(m != nullptr);
+        const char *enc = method_getTypeEncoding(m);
+        assert(enc != nullptr);
+        IMP imp = method_getImplementation(m);
+        if (enc[0] == 'I' || enc[0] == 'i') {
+            return (uint64_t)((uint32_t (*)(id, SEL))imp)(dev, s);
+        }
+        return ((uint64_t (*)(id, SEL))imp)(dev, s);
+    };
+    const char *const sels[] = {
+        "maxTextureWidth2D", "maxTextureHeight2D", "maxTextureWidth1D", "maxTextureDimensionCube",
+        "maxTextureWidth3D", "maxTextureHeight3D", "maxTextureDepth3D", "maxTextureLayers",
+    };
+    for (const char *name : sels) {
+        const uint64_t own = ((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName(name));
+        const uint64_t base = callBaseUint(name);
+        if (own == 0 || base != own) {
+            fprintf(stderr, "FAIL: %s: _MTLDevice=%llu NMV2=%llu\n", name, (unsigned long long)base,
+                    (unsigned long long)own);
+            std::abort();
+        }
+    }
+    assert(callBaseUint("maxTextureWidth2D") == 16384u);
+
+    // Metal.framework may re-run -initLimits; the table must survive it.
+    SEL initLimitsSel = sel_registerName("initLimits");
+    assert([dev respondsToSelector:initLimitsSel]);
+    ((void (*)(id, SEL))objc_msgSend)(dev, initLimitsSel);
+    assert(callBaseUint("maxTextureWidth2D") == 16384u);
+    printf("PASS: _MTLDevice base limits table matches device getters\n");
+}
+
+static void test_framebuffer_read_capability_reported(id<MTLDevice> dev) {
+    BOOL (*getBool)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
+    assert(getBool(dev, sel_registerName("isFramebufferReadSupported")));
+    assert(getBool(dev, sel_registerName("supportsProgrammableBlending")));
+    printf("PASS: framebuffer read / programmable blending advertised\n");
+}
+
+// Metal 3 dynamic vertex stride (MTLBufferLayoutStrideDynamic + attributeStride:) is implemented, so the
+// device reports it.
+static void test_dynamic_attribute_stride_advertised(id<MTLDevice> dev) {
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsDynamicAttributeStride")));
+    printf("PASS: dynamic attribute stride advertised\n");
+}
+
+// Apple's driver accepts any pointer / length for -newBufferWithBytesNoCopy: (unaligned malloc blocks,
+// lengths that are not page multiples). The page-rounded import must expose exactly the caller's bytes and
+// return the caller's pointer/length to the deallocator.
+static void test_bytes_no_copy_unaligned_and_odd_length(id<MTLDevice> dev) {
+    void *pages = nullptr;
+    assert(posix_memalign(&pages, 16384, 65536) == 0 && pages != nullptr);
+    struct Case { const char *name; uint8_t *ptr; NSUInteger len; uint64_t pageOff; };
+    const Case cases[] = {
+        {"unaligned + odd length", (uint8_t *)pages + 64, 1000, 64},
+        {"aligned + non-page-multiple length", (uint8_t *)pages + 16384, 20000, 0},
+        {"aligned + page-multiple length", (uint8_t *)pages + 49152, 16384, 0},
+    };
+    for (const Case &c : cases) {
+        __block int calls = 0;
+        __block void *gotPtr = nullptr;
+        __block NSUInteger gotLen = 0;
+        memset(c.ptr, 0x5A, c.len);
+        @autoreleasepool {
+            id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:c.ptr
+                                                     length:c.len
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:^(void *p, NSUInteger l) {
+                                                    calls += 1; gotPtr = p; gotLen = l;
+                                                }];
+            if (!b) fprintf(stderr, "bytesNoCopy %s -> nil\n", c.name);
+            assert(b != nil);
+            assert(b.contents == c.ptr);
+            assert(b.length == c.len);
+            assert((b.gpuAddress & 4095ULL) == c.pageOff);
+            assert(((const uint8_t *)b.contents)[c.len - 1] == 0x5A);
+        }
+        assert(calls == 1 && gotPtr == c.ptr && gotLen == c.len);
+    }
+    free(pages);
+    printf("PASS: bytesNoCopy accepts unaligned pointers and non-page-multiple lengths\n");
+}
+
+// Sub-rect copies between private (UBWC) textures -- glyph/image atlas updates -- must not fail the command
+// buffer.
+static void test_tiled_subrect_texture_copy(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLTexture> a = make_private_rgba8_64(dev);
+    id<MTLTexture> b = make_private_rgba8_64(dev);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+             sourceSize:MTLSizeMake(32, 32, 1) toTexture:b destinationSlice:0 destinationLevel:0
+      destinationOrigin:MTLOriginMake(16, 16, 0)];
+    [bl endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) fprintf(stderr, "sub-rect copy: %s\n", cb.error.localizedDescription.UTF8String);
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    printf("PASS: sub-rect copyFromTexture between UBWC textures\n");
+}
+
+// A command buffer that fails must still signal the events it encoded; otherwise waiters (a later
+// encodeWaitForEvent:, another client's waitUntilSignaledValue:) block until they time out.
+static void test_failed_command_buffer_signals_events(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLTexture> a = make_private_rgba8_64(dev);
+    id<MTLTexture> b = make_private_rgba8_64(dev);
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    // The region runs past the source, so the command buffer fails at encode time.
+    [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(48, 48, 0)
+             sourceSize:MTLSizeMake(32, 32, 1) toTexture:b destinationSlice:0 destinationLevel:0
+      destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [bl endEncoding];
+    [cb encodeSignalEvent:ev value:7];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusError);
+    if (ev.signaledValue != 7) fprintf(stderr, "failed CB left event at %llu\n", (unsigned long long)ev.signaledValue);
+    assert(ev.signaledValue == 7);
+    printf("PASS: failed command buffer still signals its events\n");
+}
+
+// Metal accepts a render pipeline with colour attachments and no fragment function (nothing is written to
+// colour); RenderBox's stencil-then-cover path rendering uses one for its stencil-only triangle fans.
+static void test_fragmentless_pipeline_with_color_attachment(id<MTLDevice> dev) {
+    MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+    d.vertexFunction = make_synthetic_ir3_function(dev, @"test_stencil_fan_vs", MTLFunctionTypeVertex);
+    d.fragmentFunction = nil;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    d.colorAttachments[0].blendingEnabled = YES;
+    d.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!p) fprintf(stderr, "fragment-less pipeline: %s\n", err.localizedDescription.UTF8String);
+    assert(p != nil && err == nil);
+    Ivar iv = class_getInstanceVariable(object_getClass((id)p), "_mrtExt");
+    assert(iv != nullptr);
+    const NmV2RenderPipelineMrtExt *mrt =
+        (const NmV2RenderPipelineMrtExt *)((const uint8_t *)(__bridge const void *)p + ivar_getOffset(iv));
+    assert(mrt->mrt_count == 1u);
+    assert(mrt->mrts[0].color_write_mask == 0u && mrt->mrts[0].blend_enable == 0u);
+    printf("PASS: fragment-less pipeline with colour attachment created, colour writes off\n");
+}
+
+// Client-storage linear textures WindowServer creates on macOS 27 (offset, size, bytesPerRow,
+// bytesPerImage as observed on hardware). bytesPerImage is the tight footprint
+// `(height - 1) * bytesPerRow + width * bpp`, smaller than `bytesPerRow * height`, and the last case
+// ends exactly at a page end. Each must work through newBufferWithBytesNoCopy: + newLinearTexture...,
+// through a tight newBufferWithLength:, and through newTiledTextureWithBytesNoCopy:.
+static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) {
+    struct GeomCase {
+        NSUInteger offset;
+        NSUInteger width;
+        NSUInteger height;
+        NSUInteger bpr;
+        NSUInteger bpi;
+        MTLPixelFormat fmt;
+        uint32_t bpp;
+    };
+    const GeomCase cases[] = {
+        {0x0000, 256, 1,   2048, 2048,   MTLPixelFormatRGBA16Float, 8},
+        {0x0000, 168, 206, 384,  79056,  MTLPixelFormatRG8Unorm,    2},
+        {0x0100, 468, 36,  1920, 69072,  MTLPixelFormatBGRA8Unorm,  4},
+        {0x0100, 1,   1,   64,   4,      MTLPixelFormatBGRA8Unorm,  4},
+        {0x0fc0, 1,   1,   128,  4,      MTLPixelFormatBGRA8Unorm,  4},
+    };
+
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    assert(queue != nil);
+    SEL linSel = sel_registerName("newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:");
+    SEL tiledNoCopySel = sel_registerName("newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:");
+    SEL packSel = sel_registerName("_packA740Descriptor:");
+
+    for (const auto &c : cases) {
+        const NSUInteger pageLen = (c.offset + c.bpi + 4095u) & ~((NSUInteger)4095u);
+        void *rawPages = nullptr;
+        assert(posix_memalign(&rawPages, 4096, pageLen) == 0 && rawPages != nullptr);
+        memset(rawPages, 0xA5, pageLen);
+        uint8_t *clientStart = (uint8_t *)rawPages + c.offset;
+        const NSUInteger rowBytes = c.width * c.bpp;
+        for (NSUInteger y = 0; y < c.height; ++y) {
+            for (NSUInteger x = 0; x < rowBytes; ++x) {
+                clientStart[y * c.bpr + x] = (uint8_t)((y * 31u + x * 17u + 0x3Cu) & 0xFFu);
+            }
+        }
+
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:c.fmt
+                                                                                        width:c.width
+                                                                                       height:c.height
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+
+        // Path A: Exact QuartzCore client-storage path (`newBufferWithBytesNoCopy:` + `newLinearTextureWithDescriptor:`)
+        __block BOOL deallocCalled = NO;
+        @autoreleasepool {
+            id<MTLBuffer> noCopyBuf = [dev newBufferWithBytesNoCopy:rawPages
+                                                             length:pageLen
+                                                            options:MTLResourceStorageModeShared
+                                                        deallocator:^(void *ptr, NSUInteger len) {
+                                                            assert(ptr == rawPages && len == pageLen);
+                                                            deallocCalled = YES;
+                                                        }];
+            assert(noCopyBuf != nil);
+            desc.storageMode = noCopyBuf.storageMode;
+            desc.cpuCacheMode = noCopyBuf.cpuCacheMode;
+
+            id<MTLTexture> texA = (id<MTLTexture>)CFBridgingRelease(
+                ((CFTypeRef (*)(id, SEL, MTLTextureDescriptor *, NSUInteger, NSUInteger, NSUInteger))objc_msgSend)(
+                    noCopyBuf, linSel, desc, c.offset, c.bpr, c.bpi));
+            assert(texA != nil);
+            assert(texA.buffer == noCopyBuf);
+            assert(texA.bufferOffset == c.offset);
+            assert(texA.bufferBytesPerRow == c.bpr);
+
+            uint32_t packed[16] = {};
+            const BOOL packOk = ((BOOL (*)(id, SEL, uint32_t *))objc_msgSend)(texA, packSel, packed);
+            assert(packOk);
+
+            // Verify CPU `getBytes:` reads exact client-storage bytes from imported host pages!
+            std::vector<uint8_t> readback(rowBytes * c.height, 0);
+            [texA getBytes:readback.data()
+               bytesPerRow:rowBytes
+                fromRegion:MTLRegionMake2D(0, 0, c.width, c.height)
+               mipmapLevel:0];
+            for (NSUInteger y = 0; y < c.height; ++y) {
+                assert(memcmp(&readback[y * rowBytes], clientStart + y * c.bpr, rowBytes) == 0);
+            }
+
+            // Verify GPU/deferred `MTLBlitCommandEncoder` `copyFromTexture:toBuffer:` + commit/wait!
+            id<MTLBuffer> dstBuf = [dev newBufferWithLength:(c.height * ((rowBytes + 63u) & ~((NSUInteger)63u)))
+                                                    options:MTLResourceStorageModeShared];
+            assert(dstBuf != nil);
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromTexture:texA
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(c.width, c.height, 1)
+                         toBuffer:dstBuf
+                destinationOffset:0
+           destinationBytesPerRow:((rowBytes + 63u) & ~((NSUInteger)63u))
+          destinationBytesPerImage:0];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        }
+        assert(deallocCalled);
+
+        // Path B: Tight `MTLBuffer` of exact `offset + bpi` length (`< offset + bpr * height`!)
+        @autoreleasepool {
+            id<MTLBuffer> tightBuf = [dev newBufferWithLength:(c.offset + c.bpi)
+                                                      options:MTLResourceStorageModeShared];
+            assert(tightBuf != nil);
+            memcpy((uint8_t *)tightBuf.contents + c.offset, clientStart, c.bpi);
+            id<MTLTexture> texB = (id<MTLTexture>)CFBridgingRelease(
+                ((CFTypeRef (*)(id, SEL, MTLTextureDescriptor *, NSUInteger, NSUInteger, NSUInteger))objc_msgSend)(
+                    tightBuf, linSel, desc, c.offset, c.bpr, c.bpi));
+            assert(texB != nil);
+            uint32_t packed[16] = {};
+            assert(((BOOL (*)(id, SEL, uint32_t *))objc_msgSend)(texB, packSel, packed));
+
+            // Verify `replaceRegion:` + `getBytes:` on tight buffer never writes/reads past `offset + bpi`!
+            std::vector<uint8_t> upload(rowBytes * c.height, 0x5Au);
+            [texB replaceRegion:MTLRegionMake2D(0, 0, c.width, c.height)
+                    mipmapLevel:0
+                      withBytes:upload.data()
+                    bytesPerRow:rowBytes];
+            std::vector<uint8_t> readback(rowBytes * c.height, 0);
+            [texB getBytes:readback.data()
+               bytesPerRow:rowBytes
+                fromRegion:MTLRegionMake2D(0, 0, c.width, c.height)
+               mipmapLevel:0];
+            assert(readback == upload);
+        }
+
+        // Path C: Direct `[device newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:]`
+        @autoreleasepool {
+            MTLTextureDescriptor *managedDesc = [desc copy];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            managedDesc.storageMode = MTLStorageModeManaged;
+#pragma clang diagnostic pop
+            id<MTLTexture> texC = (id<MTLTexture>)CFBridgingRelease(
+                ((CFTypeRef (*)(id, SEL, void *, NSUInteger, MTLTextureDescriptor *, NSUInteger, NSUInteger))objc_msgSend)(
+                    dev, tiledNoCopySel, rawPages, pageLen, managedDesc, c.offset, c.bpr));
+            assert(texC != nil);
+            assert(texC.storageMode == MTLStorageModeShared);
+            uint32_t packed[16] = {};
+            assert(((BOOL (*)(id, SEL, uint32_t *))objc_msgSend)(texC, packSel, packed));
+        }
+
+        free(rawPages);
+    }
+    printf("PASS: all 5 client-storage / tight-last-row linear texture geometries green\n");
+}
+
+
+// Driver diagnostics go to the unified log under subsystem org.unixnu.nativemetal, where they are readable
+// from sandboxed clients too (`log show --predicate 'subsystem == "org.unixnu.nativemetal"'`). Each distinct
+// NSError the driver creates and each unimplemented entry point a client reaches is logged once per process.
+static NSArray<NSString *> *nmv2_driver_log_messages(NSDate *since) {
+    NSError *err = nil;
+    OSLogStore *store = [OSLogStore storeWithScope:OSLogStoreCurrentProcessIdentifier error:&err];
+    if (!store) {
+        fprintf(stderr, "FAIL: OSLogStore unavailable: %s\n", err.localizedDescription.UTF8String ?: "?");
+        std::abort();
+    }
+    OSLogPosition *pos = [store positionWithDate:since];
+    NSPredicate *pred = [NSPredicate predicateWithFormat:@"subsystem == %@", @"org.unixnu.nativemetal"];
+    OSLogEnumerator *en = [store entriesEnumeratorWithOptions:0 position:pos predicate:pred error:&err];
+    assert(en != nil);
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (OSLogEntry *e in en) [out addObject:e.composedMessage ?: @""];
+    return out;
+}
+
+static NSUInteger nmv2_count_containing(NSArray<NSString *> *msgs, NSString *needle) {
+    NSUInteger n = 0;
+    for (NSString *m in msgs) {
+        if ([m containsString:needle]) ++n;
+    }
+    return n;
+}
+
+static void test_unified_log_errors_and_unsupported_notes_once(id<MTLDevice> dev) {
+    NSDate *start = [NSDate dateWithTimeIntervalSinceNow:-1.0];
+    // Reading the unified log needs access to logd, which some sandboxes deny: check with a canary first.
+    os_log(os_log_create("org.unixnu.nativemetal", "test"), "nmv2-objc-test-canary");
+    if (nmv2_count_containing(nmv2_driver_log_messages(start), @"nmv2-objc-test-canary") == 0) {
+        printf("SKIP: unified log not readable from this process\n");
+        return;
+    }
+    // A nil descriptor is refused with an NSError (called through objc_msgSend: the parameter is _Nonnull).
+    SEL rsSel = @selector(newResidencySetWithDescriptor:error:);
+    for (int i = 0; i < 3; ++i) {
+        NSError *err = nil;
+        id rs = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(dev, rsSel, nil, &err);
+        assert(rs == nil && err != nil);
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:16
+                                                                                 height:16
+                                                                              mipmapped:NO];
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    assert(tex != nil);
+    for (int i = 0; i < 3; ++i) assert([tex newSharedTextureHandle] == nil);
+
+    NSArray<NSString *> *msgs = nmv2_driver_log_messages(start);
+    const NSUInteger errLines = nmv2_count_containing(msgs, @"MTLResidencySetDescriptor is nil");
+    const NSUInteger noteLines = nmv2_count_containing(msgs, @"newSharedTextureHandle");
+    if (errLines != 1 || noteLines != 1) {
+        fprintf(stderr, "FAIL: org.unixnu.nativemetal: %lu error lines, %lu unsupported notes (want 1 and 1) of %lu\n",
+                (unsigned long)errLines, (unsigned long)noteLines, (unsigned long)msgs.count);
+        for (NSString *m in msgs) fprintf(stderr, "  log: %s\n", m.UTF8String);
+        std::abort();
+    }
+    printf("PASS: driver errors and unsupported entry points logged once to org.unixnu.nativemetal\n");
+}
+
+// MTLLinkedFunctions.groups must be collected like functions / binaryFunctions / privateFunctions, in an
+// order that does not depend on NSDictionary iteration, and a function listed twice must count once, so
+// linked-function hashes (pipeline cache keys) are stable.
+static void test_linked_functions_groups_collection_and_dedup(id<MTLDevice> dev) {
+    // Visible functions carrying (never compiled) metallib bytes, as -[MTLLibrary newFunctionWithName:]
+    // creates them; host builds have no AIR compiler to load a real metallib.
+    auto makeVisibleFunction = [&](NSString *name, uint8_t seed) -> id<MTLFunction> {
+        Class fnCls = objc_getClass("NMV2Function");
+        id fn = [[fnCls alloc] init];
+        assert(fn != nil);
+        object_setIvar(fn, class_getInstanceVariable(fnCls, "_device"), dev);
+        object_setIvar(fn, class_getInstanceVariable(fnCls, "_name"), [name copy]);
+        const uint8_t fakeMetallib[8] = {'M', 'T', 'L', 'B', seed, 0, 0, 0};
+        object_setIvar(fn, class_getInstanceVariable(fnCls, "_metallibData"),
+                       [NSData dataWithBytes:fakeMetallib length:sizeof(fakeMetallib)]);
+        const uint64_t type = (uint64_t)MTLFunctionTypeVisible;
+        memcpy((uint8_t *)(__bridge void *)fn + ivar_getOffset(class_getInstanceVariable(fnCls, "_functionType")),
+               &type, sizeof(type));
+        uint8_t *hash = (uint8_t *)(__bridge void *)fn + ivar_getOffset(class_getInstanceVariable(fnCls, "_bitCodeHash"));
+        for (int i = 0; i < 32; ++i) hash[i] = (uint8_t)(seed * 37u + (uint32_t)i);
+        return (id<MTLFunction>)fn;
+    };
+    id<MTLFunction> fColor = makeVisibleFunction(@"ColorConvert_f32", 1);
+    id<MTLFunction> fToneA = makeVisibleFunction(@"ToneMap_A", 2);
+    id<MTLFunction> fToneB = makeVisibleFunction(@"ToneMap_B", 3);
+
+    // 1. Groups-only MTLLinkedFunctions (Photos' renderer links its functions this way) must collect
+    //    every entry, in sorted group-key order ("grp_a" before "grp_z").
+    MTLLinkedFunctions *lf1 = [MTLLinkedFunctions linkedFunctions];
+    lf1.groups = @{
+        @"grp_z": @[fToneB],
+        @"grp_a": @[fColor, fToneA],
+    };
+    uint32_t missing1 = 99u;
+    uint64_t hash1 = 0ULL;
+    NSArray<NSString *> *names1 = nm_v2_host_test_collect_linked_function_names(lf1, &missing1, &hash1);
+    assert(missing1 == 0u);
+    assert(names1.count == 3u);
+    assert([names1[0] isEqualToString:@"ColorConvert_f32"]);
+    assert([names1[1] isEqualToString:@"ToneMap_A"]);
+    assert([names1[2] isEqualToString:@"ToneMap_B"]);
+
+    // 2. Different dictionary insertion order produces identical order and hash.
+    MTLLinkedFunctions *lf2 = [MTLLinkedFunctions linkedFunctions];
+    lf2.groups = @{
+        @"grp_a": @[fColor, fToneA],
+        @"grp_z": @[fToneB],
+    };
+    uint32_t missing2 = 99u;
+    uint64_t hash2 = 0ULL;
+    NSArray<NSString *> *names2 = nm_v2_host_test_collect_linked_function_names(lf2, &missing2, &hash2);
+    assert(missing2 == 0u);
+    assert([names2 isEqualToArray:names1]);
+    assert(hash2 == hash1 && hash1 != 0ULL);
+
+    // 3. Deduplication across functions + privateFunctions + groups.
+    MTLLinkedFunctions *lf3 = [MTLLinkedFunctions linkedFunctions];
+    lf3.functions = @[fColor];
+    lf3.privateFunctions = @[fToneA];
+    lf3.groups = @{ @"all": @[fColor, fToneA, fToneB] };
+    uint32_t missing3 = 99u;
+    uint64_t hash3 = 0ULL;
+    NSArray<NSString *> *names3 = nm_v2_host_test_collect_linked_function_names(lf3, &missing3, &hash3);
+    assert(missing3 == 0u);
+    assert(names3.count == 3u);
+    assert([names3 isEqualToArray:names1]);
+    assert(hash3 == hash1);
+    printf("PASS: MTLLinkedFunctions.groups deterministic collection and deduplication green\n");
+}
+
+// Visible functions carrying (never compiled) metallib bytes, grouped in an NMV2Library the way
+// newLibraryWithData: builds one; host builds have no AIR compiler to load a real metallib.
+static id<MTLLibrary> make_synthetic_visible_library(id<MTLDevice> dev, NSArray<NSString *> *names, uint8_t seed) {
+    Class libCls = objc_getClass("NMV2Library");
+    Class fnCls = objc_getClass("NMV2Function");
+    id lib = [[libCls alloc] init];
+    const uint8_t fakeMetallib[8] = {'M', 'T', 'L', 'B', seed, 0, 0, 0};
+    NSData *metallib = [NSData dataWithBytes:fakeMetallib length:sizeof(fakeMetallib)];
+    NSMutableDictionary *fns = [NSMutableDictionary dictionary];
+    uint8_t n = 0;
+    for (NSString *name in names) {
+        id fn = [[fnCls alloc] init];
+        object_setIvar(fn, class_getInstanceVariable(fnCls, "_device"), dev);
+        object_setIvar(fn, class_getInstanceVariable(fnCls, "_name"), [name copy]);
+        object_setIvar(fn, class_getInstanceVariable(fnCls, "_metallibData"), metallib);
+        const uint64_t type = (uint64_t)MTLFunctionTypeVisible;
+        memcpy((uint8_t *)(__bridge void *)fn + ivar_getOffset(class_getInstanceVariable(fnCls, "_functionType")),
+               &type, sizeof(type));
+        uint8_t *hash = (uint8_t *)(__bridge void *)fn + ivar_getOffset(class_getInstanceVariable(fnCls, "_bitCodeHash"));
+        for (int i = 0; i < 32; ++i) hash[i] = (uint8_t)(seed * 59u + n * 7u + (uint32_t)i);
+        fns[name] = fn;
+        ++n;
+    }
+    object_setIvar(lib, class_getInstanceVariable(libCls, "_device"), dev);
+    object_setIvar(lib, class_getInstanceVariable(libCls, "_metallibData"), metallib);
+    object_setIvar(lib, class_getInstanceVariable(libCls, "_functions"), fns);
+    return (id<MTLLibrary>)lib;
+}
+
+// Callees can come from MTLDynamicLibrary objects instead of MTLLinkedFunctions: compute
+// preloadedLibraries (insertLibraries is the same property), render vertex/fragmentPreloadedLibraries, and
+// the MTLCompileOptions.libraries a source library was compiled against. Their functions must be linked
+// (sorted by name, deduplicated) like MTLLinkedFunctions entries.
+static void test_preloaded_and_compile_option_libraries_link(id<MTLDevice> dev) {
+    id<MTLLibrary> visLib = make_synthetic_visible_library(dev, @[@"ToneMap_B", @"ColorConvert_f32", @"ToneMap_A"], 1);
+    NSError *dlErr = nil;
+    id<MTLDynamicLibrary> dynLib = [dev newDynamicLibrary:visLib error:&dlErr];
+    if (!dynLib) fprintf(stderr, "newDynamicLibrary: %s\n", dlErr.localizedDescription.UTF8String ?: "nil");
+    assert(dynLib != nil && dlErr == nil);
+    assert(dynLib.device == dev);
+    assert(dynLib.installName.length > 0);
+
+    // 1. preloadedLibraries alone: every library function, in name order.
+    uint32_t missing = 99u;
+    uint64_t hashPl = 0ULL;
+    NSArray<NSString *> *names = nm_v2_host_test_collect_linked_function_names_ex(nil, @[dynLib], &missing, &hashPl);
+    NSArray<NSString *> *sorted = @[@"ColorConvert_f32", @"ToneMap_A", @"ToneMap_B"];
+    assert(missing == 0u && hashPl != 0ULL);
+    assert([names isEqualToArray:sorted]);
+    // A plain MTLLibrary in the list is accepted too. A function also named in MTLLinkedFunctions counts
+    // once, whether it is the same object or another object for the same bitcode function.
+    MTLLinkedFunctions *lf = [MTLLinkedFunctions linkedFunctions];
+    id<MTLLibrary> visLibCopy = make_synthetic_visible_library(dev, @[@"ToneMap_B", @"ColorConvert_f32", @"ToneMap_A"], 1);
+    lf.functions = @[[visLib newFunctionWithName:@"ToneMap_A"], [visLibCopy newFunctionWithName:@"ToneMap_B"]];
+    uint64_t hashMixed = 0ULL;
+    names = nm_v2_host_test_collect_linked_function_names_ex(lf, @[visLib], &missing, &hashMixed);
+    assert(missing == 0u && names.count == 3u && [names[0] isEqualToString:@"ToneMap_A"]);
+    assert([names[1] isEqualToString:@"ToneMap_B"] && [names[2] isEqualToString:@"ColorConvert_f32"]);
+
+    // 2. Compute descriptors: every preloaded library is linked.
+    id<MTLLibrary> otherLib = make_synthetic_visible_library(dev, @[@"Blend_Over"], 2);
+    id<MTLDynamicLibrary> otherDyn = [dev newDynamicLibrary:otherLib error:nil];
+    assert(otherDyn != nil);
+    id<MTLLibrary> kernLib = make_synthetic_visible_library(dev, @[@"main_kernel"], 3);
+    id<MTLFunction> kernel = [kernLib newFunctionWithName:@"main_kernel"];
+    assert(kernel != nil);
+    MTLComputePipelineDescriptor *cd = [[MTLComputePipelineDescriptor alloc] init];
+    cd.computeFunction = kernel;
+    cd.preloadedLibraries = @[dynLib, otherDyn];
+    names = nm_v2_host_test_compute_linked_function_names(kernel, cd, &missing);
+    assert(missing == 0u && names.count == 4u);
+    assert([names.lastObject isEqualToString:@"Blend_Over"]);
+
+    // 3. MTLCompileOptions.libraries of a source library are linked for its functions, and the library
+    //    reports the type and install name it was compiled with.
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    opts.libraryType = MTLLibraryTypeDynamic;
+    opts.installName = @"@executable_path/libEffects.metallib";
+    opts.libraries = @[otherDyn];
+    id<MTLLibrary> srcLib = make_synthetic_visible_library(dev, @[@"effect_kernel"], 4);
+    nm_v2_host_test_adopt_compile_options(srcLib, opts);
+    assert(srcLib.type == MTLLibraryTypeDynamic);
+    assert([srcLib.installName isEqualToString:@"@executable_path/libEffects.metallib"]);
+    id<MTLFunction> effect = [srcLib newFunctionWithName:@"effect_kernel"];
+    MTLComputePipelineDescriptor *cd2 = [[MTLComputePipelineDescriptor alloc] init];
+    cd2.computeFunction = effect;
+    names = nm_v2_host_test_compute_linked_function_names(effect, cd2, &missing);
+    assert(missing == 0u && [names isEqualToArray:@[@"Blend_Over"]]);
+    printf("PASS: preloaded and compile-option libraries are linked like MTLLinkedFunctions\n");
+}
+
+// A library hands out compiled specializations from an in-memory cache keyed by (function name, constant
+// values): each call gets its own clone, so a caller's label / specializedName never reaches the cached
+// compile or other callers, and the clone carries every compiled field of the original.
+static void test_library_specialized_function_cache(id<MTLDevice> dev) {
+    id<MTLLibrary> lib = make_synthetic_visible_library(dev, @[@"blur_kernel"], 5);
+    uint8_t fcHash[32]{};
+    fcHash[0] = 0xABu;
+    fcHash[31] = 0xCDu;
+    uint64_t hits = 0ULL, misses = 0ULL;
+    assert(nm_v2_host_test_library_spec_cache_roundtrip(lib, @"blur_kernel", fcHash, &hits, &misses));
+    assert(misses == 1ULL && hits == 2ULL);
+
+    // Fill every ivar of a function with a distinct value and check the clone reproduces each one (an
+    // ivar added later but not copied fails here). The lock and the label are per object.
+    Class fnCls = objc_getClass("NMV2Function");
+    id src = [[fnCls alloc] init];
+    unsigned count = 0;
+    Ivar *ivars = class_copyIvarList(fnCls, &count);
+    std::vector<id> keepAlive;
+    for (unsigned i = 0; i < count; ++i) {
+        const char *name = ivar_getName(ivars[i]);
+        const char *enc = ivar_getTypeEncoding(ivars[i]);
+        if (!strcmp(name, "_lock") || !strcmp(name, "_label")) continue;
+        if (enc[0] == '@') {
+            id v = !strcmp(name, "_device") ? (id)dev : [NSString stringWithFormat:@"value-of-%s", name];
+            keepAlive.push_back(v);
+            object_setIvar(src, ivars[i], v);
+        } else {
+            NSUInteger size = 0;
+            NSGetSizeAndAlignment(enc, &size, nullptr);
+            uint8_t *p = (uint8_t *)(__bridge void *)src + ivar_getOffset(ivars[i]);
+            if (enc[0] == 'B') {
+                p[0] = 1u; // a BOOL holds 0 or 1 only
+            } else {
+                for (NSUInteger b = 0; b < size; ++b) p[b] = (uint8_t)(0x40u + i * 3u + b);
+            }
+        }
+    }
+    id clone = nm_v2_host_test_clone_compiled_function((id<MTLFunction>)src);
+    assert(clone != nil && clone != src);
+    unsigned mismatches = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const char *name = ivar_getName(ivars[i]);
+        const char *enc = ivar_getTypeEncoding(ivars[i]);
+        if (!strcmp(name, "_lock") || !strcmp(name, "_label")) continue;
+        BOOL same = NO;
+        if (enc[0] == '@') {
+            id a = object_getIvar(src, ivars[i]);
+            id b = object_getIvar(clone, ivars[i]);
+            same = (a == b) || [a isEqual:b];
+        } else {
+            NSUInteger size = 0;
+            NSGetSizeAndAlignment(enc, &size, nullptr);
+            same = memcmp((const uint8_t *)(__bridge void *)src + ivar_getOffset(ivars[i]),
+                          (const uint8_t *)(__bridge void *)clone + ivar_getOffset(ivars[i]), size) == 0;
+        }
+        if (!same) {
+            fprintf(stderr, "FAIL: clone does not copy NMV2Function ivar %s (%s)\n", name, enc);
+            ++mismatches;
+        }
+    }
+    free(ivars);
+    assert(mismatches == 0u);
+    printf("PASS: library specialization cache hands out independent, complete clones\n");
+}
+
+int main() {
+    // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        assert(dev != nil);
+        NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
+        NMV2_RUN_TEST(test_base_limits_table, dev);
+        NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
+        NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
+        NMV2_RUN_TEST(test_bytes_no_copy_unaligned_and_odd_length, dev);
+        NMV2_RUN_TEST(test_tiled_subrect_texture_copy, dev);
+        NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
+        NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
+        NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
+        NMV2_RUN_TEST(test_protocol_selector_coverage, dev);
+        NMV2_RUN_TEST(test_device_capability_answers, dev);
+        NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
+        NMV2_RUN_TEST(test_protocol_fallback_scalar_only);
+        NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);
+        NMV2_RUN_TEST(test_linked_functions_groups_collection_and_dedup, dev);
+        NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
+        NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
+    }
+    printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
+    return 0;
+}
