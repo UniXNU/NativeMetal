@@ -6459,6 +6459,8 @@ struct NMV2FlatStitchNode {
     uint32_t _csWgidConstid;
     uint32_t _csWgsizeConstid;
     uint32_t _csNumWorkgroupsConstid;
+    uint32_t _csMaxWaves;
+    BOOL _csHasBarrier;
     // Graphics VS/FS linkage metadata (initialized to 0xFC/255 in -init so r0.x==0 is valid, #199.2).
     uint32_t _vpcStride;
     uint32_t _posLoc;
@@ -6594,6 +6596,8 @@ struct NMV2FlatStitchNode {
     uint32_t _wgidConstid;
     uint32_t _wgsizeConstid;
     uint32_t _wgoffsetConstid;
+    uint32_t _maxWaves;
+    BOOL _hasBarrier;
     int32_t _constsUboIdx;
     uint32_t _constantDataOffset;
     uint32_t _constantDataSize;
@@ -9746,6 +9750,8 @@ static inline uint64_t nm_v2_buffer_root_token(NMV2Buffer *buf) {
     if (!buf) return 0ULL;
     if (buf->_heap && buf->_heap->_res.token_id != 0ULL) return buf->_heap->_res.token_id;
     if (buf->_iosurfaceRoot && buf->_iosurfaceRoot->_res.token_id != 0ULL) return buf->_iosurfaceRoot->_res.token_id;
+    if (buf->_noCopyRoot && buf->_noCopyRoot->_res.token_id != 0ULL) return buf->_noCopyRoot->_res.token_id;
+    if (buf->_smallSlab && buf->_smallSlab->_res.token_id != 0ULL) return buf->_smallSlab->_res.token_id;
     if (buf->_rootRes.token_id != 0ULL) return buf->_rootRes.token_id;
     return buf->_res.token_id;
 }
@@ -10910,6 +10916,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_csWgidConstid = r.cs_wgid_constid;
         fn->_csWgsizeConstid = r.cs_wgsize_constid;
         fn->_csNumWorkgroupsConstid = r.cs_num_workgroups_constid;
+        fn->_csMaxWaves = r.max_waves;
+        fn->_csHasBarrier = ((r.flags & NM_AIR_REFL_CS_HAS_BARRIER) != 0u);
 
         fn->_vfdVertexRegid = r.vs_vertex_id_regid;
         fn->_vfdInstanceRegid = r.vs_instance_id_regid;
@@ -11705,6 +11713,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_csWgidConstid = src->_csWgidConstid;
     fn->_csWgsizeConstid = src->_csWgsizeConstid;
     fn->_csNumWorkgroupsConstid = src->_csNumWorkgroupsConstid;
+    fn->_csMaxWaves = src->_csMaxWaves;
+    fn->_csHasBarrier = src->_csHasBarrier;
     fn->_vpcStride = src->_vpcStride;
     fn->_posLoc = src->_posLoc;
     fn->_psizeLoc = src->_psizeLoc;
@@ -12138,7 +12148,13 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 @implementation NMV2ComputePipelineState
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLComputePipelineState"; }
 - (id<MTLDevice>)device { return _device; }
-- (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup {
+    if (_hasBarrier && _maxWaves > 0u) {
+        const NSUInteger cap = (NSUInteger)_maxWaves * [self threadExecutionWidth];
+        return (cap < 1024u) ? ((cap >= 64u) ? cap : 64u) : 1024u;
+    }
+    return 1024u;
+}
 - (NSUInteger)threadExecutionWidth { return _threadsizeMode ? 128 : 64; }
 - (NSUInteger)staticThreadgroupMemoryLength { return _sharedSizeBytes; }
 - (BOOL)supportIndirectCommandBuffers { return NO; }
@@ -18728,7 +18744,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             return;
         }
     } else {
-        const int32_t drc = nm_v2_batch_dispatch_compute_ex(
+        uint32_t llx = 0u, lly = 0u, llz = 0u;
+        if (nonUniformThreads.width > 0 && nonUniformThreads.height > 0 && nonUniformThreads.depth > 0 &&
+            threadsPerThreadgroup.width > 0 && threadsPerThreadgroup.height > 0 &&
+            threadsPerThreadgroup.depth > 0) {
+            llx = (uint32_t)(((nonUniformThreads.width - 1u) % threadsPerThreadgroup.width) + 1u);
+            lly = (uint32_t)(((nonUniformThreads.height - 1u) % threadsPerThreadgroup.height) + 1u);
+            llz = (uint32_t)(((nonUniformThreads.depth - 1u) % threadsPerThreadgroup.depth) + 1u);
+        }
+        const int32_t drc = nm_v2_batch_dispatch_compute_unaligned_ex(
             _cmdBuf->_batch,
             (uint32_t)threadgroupsPerGrid.width,
             (uint32_t)threadgroupsPerGrid.height,
@@ -18736,11 +18760,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             (uint32_t)threadsPerThreadgroup.width,
             (uint32_t)threadsPerThreadgroup.height,
             (uint32_t)threadsPerThreadgroup.depth,
+            llx, lly, llz,
             ids, gens, kinds, offsets, slots, boundIsWrite, boundCount,
             dispatchPushConsts, dispatchPushConstBytes);
         if (drc != NM_V2_OK) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(drc, @"nm_v2_batch_dispatch_compute_ex failed");
+                _cmdBuf->_error = nm_make_error(drc, @"nm_v2_batch_dispatch_compute_unaligned_ex failed");
             }
             return;
         }
@@ -24171,12 +24196,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     {
         CC_SHA256_CTX ctx;
         CC_SHA256_Init(&ctx);
-        const uint32_t specWords[18] = {
+        const uint32_t specWords[20] = {
             fn->_constlenVec4s, fn->_fullRegs, fn->_halfRegs, fn->_branchstack,
             fn->_sharedSizeBytes, fn->_shaderFlags,
             fn->_pvtmemSizeBytes, fn->_pvtmemPerWave ? 1u : 0u,
             fn->_csLocalIdRegid, fn->_csWgidConstid, fn->_csWgsizeConstid,
-            fn->_csNumWorkgroupsConstid, fn->_immConstOffsetVec4,
+            fn->_csNumWorkgroupsConstid, fn->_csMaxWaves, fn->_csHasBarrier ? 1u : 0u,
+            fn->_immConstOffsetVec4,
             fn->_uboSlotMask, fn->_rwBufSlotMask, fn->_subgroupSize,
             fn->_usesArgbufSlots ? 1u : 0u, fn->_hasBindingReflection ? 1u : 0u,
         };
@@ -24282,6 +24308,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_wgidConstid = fn->_csWgidConstid;
     pso->_wgsizeConstid = fn->_csWgsizeConstid;
     pso->_wgoffsetConstid = fn->_csNumWorkgroupsConstid;
+    pso->_maxWaves = fn->_csMaxWaves;
+    pso->_hasBarrier = fn->_csHasBarrier;
     pso->_constsUboIdx = fn->_constsUboIdx;
     pso->_constantDataOffset = fn->_constantDataOffset;
     pso->_constantDataSize = fn->_constantDataSize;
@@ -25903,6 +25931,55 @@ extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uin
         if (acquired) acquired();
         usleep(holdUs);
     }
+}
+
+extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf) {
+    if (![buf isKindOfClass:[NMV2Buffer class]]) return 0ULL;
+    return nm_v2_buffer_root_token((NMV2Buffer *)buf);
+}
+
+#include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
+
+extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(NmV2Device *dev,
+                                                          uint8_t *outBuf,
+                                                          size_t bufCap,
+                                                          size_t *outLen,
+                                                          uint64_t *outAsGen);
+
+extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
+                                                    uint32_t *outWords,
+                                                    uint32_t maxWords,
+                                                    uint32_t *outWordCount) {
+    if (!device || !outWords || !outWordCount) return NO;
+    *outWordCount = 0u;
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st || !st->_dev) return NO;
+    size_t len = 0;
+    uint64_t asGen = 0ULL;
+    (void)nm_v2_host_test_copy_last_frozen_batch(st->_dev, nullptr, 0, &len, &asGen);
+    if (len == 0) return NO;
+    std::vector<uint8_t> bytes(len);
+    if (nm_v2_host_test_copy_last_frozen_batch(st->_dev, bytes.data(), bytes.size(), &len, &asGen) != NM_V2_OK) {
+        return NO;
+    }
+    NmPm4EmitConfig cfg{};
+    cfg.max_dwords_per_ib = 16384u;
+    cfg.max_bo_refs_per_ib = 256u;
+    cfg.max_relocs_per_ib = 1024u;
+    cfg.max_segments = 128u;
+    cfg.chip_id = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID;
+    cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+    NmPm4SegmentedResult res{};
+    if (nm_pm4_a740_emit_batch_inprocess(bytes.data(), bytes.size(), asGen, &cfg, &res) != NM_EMIT_OK) {
+        return NO;
+    }
+    const BOOL ok = (res.word_count > 0u && res.word_count <= maxWords && res.words != nullptr);
+    if (ok) {
+        memcpy(outWords, res.words, (size_t)res.word_count * sizeof(uint32_t));
+        *outWordCount = res.word_count;
+    }
+    nm_pm4_a740_result_free(&res);
+    return ok;
 }
 #endif
 

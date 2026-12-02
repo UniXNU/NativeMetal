@@ -29,6 +29,7 @@
 
 #include "NativeMetalV2FFI.h"
 #include "pm4_a740/descriptors_a740.h"
+#include "pm4_a740/mesa_a740_regs.hpp"
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
 
 #include <cassert>
@@ -66,6 +67,11 @@ extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunctio
 extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn,
                                                              const NmAirInspectedReflection *refl);
 extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs, void (^acquired)(void));
+extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf);
+extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
+                                                    uint32_t *outWords,
+                                                    uint32_t maxWords,
+                                                    uint32_t *outWordCount);
 
 static bool nmv2_test_selected(const char *name) {
     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
@@ -1789,6 +1795,178 @@ static void test_realtime_executors_keep_queue_semantics(id<MTLDevice>) {
     printf("PASS: real-time executors keep submit, handler and completion ordering and waits\n");
 }
 
+// Root-token tracking must resolve shared backing roots for both bytesNoCopy views and small-slab
+// suballocated buffers so command-buffer write tracking / CPU cache coherence matches the root BO.
+static void test_buffer_tracking_root_token_nocopy_and_small_slab(id<MTLDevice> dev) {
+    auto readResToken = [](id obj) -> uint64_t {
+        Ivar iv = class_getInstanceVariable(object_getClass(obj), "_res");
+        assert(iv != nullptr);
+        NmV2ResourceInfo info{};
+        memcpy(&info, (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv), sizeof(info));
+        return info.token_id;
+    };
+
+    // 1. bytesNoCopy views sharing a 16 KiB host-import root BO.
+    void *pages = nullptr;
+    assert(posix_memalign(&pages, 16384, 16384) == 0 && pages != nullptr);
+    @autoreleasepool {
+        id<MTLBuffer> b1 = [dev newBufferWithBytesNoCopy:pages
+                                                  length:4096
+                                                 options:MTLResourceStorageModeShared
+                                             deallocator:nil];
+        id<MTLBuffer> b2 = [dev newBufferWithBytesNoCopy:(uint8_t *)pages + 4096
+                                                  length:4096
+                                                 options:MTLResourceStorageModeShared
+                                             deallocator:nil];
+        assert(b1 != nil && b2 != nil);
+        Ivar ncIv = class_getInstanceVariable(object_getClass((id)b1), "_noCopyRoot");
+        assert(ncIv != nullptr);
+        id ncRoot1 = object_getIvar(b1, ncIv);
+        id ncRoot2 = object_getIvar(b2, ncIv);
+        assert(ncRoot1 != nil && ncRoot1 == ncRoot2);
+        const uint64_t expectedNcRootTok = readResToken(ncRoot1);
+        assert(expectedNcRootTok != 0ULL);
+        assert(nm_v2_host_test_buffer_tracking_root_token(b1) == expectedNcRootTok);
+        assert(nm_v2_host_test_buffer_tracking_root_token(b2) == expectedNcRootTok);
+        assert(expectedNcRootTok != readResToken(b1));
+        assert(expectedNcRootTok != readResToken(b2));
+    }
+    free(pages);
+
+    // 2. 256-byte small-slab suballocated buffers sharing a small-buffer slab root BO.
+    @autoreleasepool {
+        id<MTLBuffer> s1 = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> s2 = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        assert(s1 != nil && s2 != nil);
+        Ivar slabIv = class_getInstanceVariable(object_getClass((id)s1), "_smallSlab");
+        assert(slabIv != nullptr);
+        id slab1 = object_getIvar(s1, slabIv);
+        id slab2 = object_getIvar(s2, slabIv);
+        assert(slab1 != nil && slab1 == slab2);
+        const uint64_t expectedSlabTok = readResToken(slab1);
+        assert(expectedSlabTok != 0ULL);
+        assert(nm_v2_host_test_buffer_tracking_root_token(s1) == expectedSlabTok);
+        assert(nm_v2_host_test_buffer_tracking_root_token(s2) == expectedSlabTok);
+        assert(expectedSlabTok != readResToken(s1));
+        assert(expectedSlabTok != readResToken(s2));
+    }
+    printf("PASS: buffer tracking root token resolves shared root for bytesNoCopy views and 256B small-slab buffers\n");
+}
+
+// Non-uniform dispatchThreads:threadsPerThreadgroup: emits exact SP_CS_NDRANGE_1/3/5 and
+// SP_CS_NDRANGE_7 last workgroup size, while uniform dispatchThreadgroups: emits full local size;
+// compute pipelines with barriers cap maxTotalThreadsPerThreadgroup to max_waves * threadExecutionWidth.
+static void test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy(id<MTLDevice> dev) {
+    id<MTLFunction> fnDefault = make_synthetic_ir3_function(dev, @"test_nonuniform_cs", MTLFunctionTypeKernel);
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fnDefault error:&err];
+    assert(pso != nil && err == nil);
+    assert(pso.maxTotalThreadsPerThreadgroup == 1024u);
+
+    // Barrier occupancy cap: max_waves * threadExecutionWidth (clamped to [64, 1024]).
+    {
+        id<MTLFunction> fnBar64 = make_synthetic_ir3_function(dev, @"test_bar_occ_64_cs", MTLFunctionTypeKernel);
+        const uint32_t fullRegs = 24u; // THREAD64 (width=64)
+        const uint32_t maxWaves = 6u;
+        const BOOL hasBar = YES;
+        set_ivar_bytes(fnBar64, "_fullRegs", &fullRegs, sizeof(fullRegs));
+        set_ivar_bytes(fnBar64, "_csMaxWaves", &maxWaves, sizeof(maxWaves));
+        set_ivar_bytes(fnBar64, "_csHasBarrier", &hasBar, sizeof(hasBar));
+        id<MTLComputePipelineState> psoBar64 = [dev newComputePipelineStateWithFunction:fnBar64 error:&err];
+        assert(psoBar64 != nil && err == nil);
+        assert(psoBar64.threadExecutionWidth == 64u);
+        assert(psoBar64.maxTotalThreadsPerThreadgroup == 384u);
+
+        id<MTLFunction> fnBar128 = make_synthetic_ir3_function(dev, @"test_bar_occ_128_cs", MTLFunctionTypeKernel);
+        const uint32_t flags128 = 1u << 1; // THREAD128 (width=128)
+        const uint32_t maxWaves4 = 4u;
+        set_ivar_bytes(fnBar128, "_shaderFlags", &flags128, sizeof(flags128));
+        set_ivar_bytes(fnBar128, "_csMaxWaves", &maxWaves4, sizeof(maxWaves4));
+        set_ivar_bytes(fnBar128, "_csHasBarrier", &hasBar, sizeof(hasBar));
+        id<MTLComputePipelineState> psoBar128 = [dev newComputePipelineStateWithFunction:fnBar128 error:&err];
+        assert(psoBar128 != nil && err == nil);
+        assert(psoBar128.threadExecutionWidth == 128u);
+        assert(psoBar128.maxTotalThreadsPerThreadgroup == 512u);
+    }
+
+    auto extractNdRange = [&](const uint32_t *words, uint32_t count,
+                              uint32_t &nd1, uint32_t &nd3, uint32_t &nd5, uint32_t &nd7) {
+        const uint32_t nd0Reg = SP_CS_NDRANGE_0(A7XX, .dword = 0u).reg;
+        const uint32_t nd7Reg = SP_CS_NDRANGE_7(A7XX, .dword = 0u).reg;
+        uint32_t seen = 0u;
+        for (uint32_t i = 0; i < count;) {
+            const uint32_t hdr = words[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                const uint32_t cnt = hdr & 0x7Fu;
+                assert(i + 1u + cnt <= count);
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const uint32_t r = reg + k;
+                    const uint32_t v = words[i + 1u + k];
+                    if (r == nd0Reg + 1u) { nd1 = v; seen |= 1u << 0; }
+                    else if (r == nd0Reg + 3u) { nd3 = v; seen |= 1u << 1; }
+                    else if (r == nd0Reg + 5u) { nd5 = v; seen |= 1u << 2; }
+                    else if (r == nd7Reg) { nd7 = v; seen |= 1u << 3; }
+                }
+                i += 1u + cnt;
+            } else if (type == 7u) {
+                const uint32_t cnt = hdr & 0x7FFFu;
+                assert(i + 1u + cnt <= count);
+                i += 1u + cnt;
+            } else {
+                assert(false && "unexpected PM4 packet type");
+            }
+        }
+        assert(seen == 0xFu);
+    };
+
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    std::vector<uint32_t> pm4Words(4096u, 0u);
+
+    // 1. Non-uniform dispatchThreads:(60, 15, 1) threadsPerThreadgroup:(16, 8, 1)
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc dispatchThreads:MTLSizeMake(60, 15, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        uint32_t wc = 0u;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4Words.data(), (uint32_t)pm4Words.size(), &wc));
+        uint32_t nd1 = 0, nd3 = 0, nd5 = 0, nd7 = 0;
+        extractNdRange(pm4Words.data(), wc, nd1, nd3, nd5, nd7);
+        const uint32_t expNd7 = static_cast<uint32_t>(SP_CS_NDRANGE_7(
+            A7XX, .localsizex = 11, .localsizey = 6, .localsizez = 0).value);
+        assert(nd1 == 60u && nd3 == 15u && nd5 == 1u && nd7 == expNd7);
+    }
+
+    // 2. Uniform dispatchThreadgroups:(4, 2, 1) threadsPerThreadgroup:(16, 8, 1)
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc dispatchThreadgroups:MTLSizeMake(4, 2, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        uint32_t wc = 0u;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4Words.data(), (uint32_t)pm4Words.size(), &wc));
+        uint32_t nd1 = 0, nd3 = 0, nd5 = 0, nd7 = 0;
+        extractNdRange(pm4Words.data(), wc, nd1, nd3, nd5, nd7);
+        const uint32_t expNd7 = static_cast<uint32_t>(SP_CS_NDRANGE_7(
+            A7XX, .localsizex = 15, .localsizey = 7, .localsizez = 0).value);
+        assert(nd1 == 64u && nd3 == 16u && nd5 == 1u && nd7 == expNd7);
+    }
+    printf("PASS: non-uniform dispatchThreads PM4 SP_CS_NDRANGE_1/3/5/7 and barrier-aware maxTotalThreadsPerThreadgroup\n");
+}
+
 // Run on a thread with a Mach time-constraint policy (like WindowServer's compositor), with twice as many
 // QOS_CLASS_USER_INTERACTIVE threads as CPUs spinning: time from commit to waitUntilCompleted returning, and
 // from commit to the completed handler running, on the default (dispatch) device and the real-time one.
@@ -1920,6 +2098,8 @@ int main() {
         NMV2_RUN_TEST(test_submit_and_pipeline_cache_not_blocked_by_shader_compile, dev);
         NMV2_RUN_TEST(test_async_compile_runs_at_caller_qos, dev);
         NMV2_RUN_TEST(test_realtime_executors_keep_queue_semantics, dev);
+        NMV2_RUN_TEST(test_buffer_tracking_root_token_nocopy_and_small_slab, dev);
+        NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
