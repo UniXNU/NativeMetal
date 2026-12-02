@@ -339,6 +339,11 @@ struct DeviceInner {
     /// Frozen plans kept for the next `nm_v2_batch_create`, so recording a command buffer
     /// reuses a warm op list and arenas instead of growing new ones.
     plan_pool: Vec<CommandPlan>,
+    /// Host-mock test inspection buffer holding the most recently committed frozen CommandBatch.
+    #[cfg(any(test, feature = "host-mock"))]
+    last_frozen_batch_bytes: Vec<u8>,
+    #[cfg(any(test, feature = "host-mock"))]
+    last_frozen_as_gen: u64,
 }
 
 /// Plans kept by `DeviceInner::plan_pool` (one per command buffer that can be encoding at once).
@@ -562,6 +567,10 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             root_cpu_write_gen: BTreeMap::new(),
             last_error: String::new(),
             plan_pool: Vec::new(),
+            #[cfg(any(test, feature = "host-mock"))]
+            last_frozen_batch_bytes: Vec::new(),
+            #[cfg(any(test, feature = "host-mock"))]
+            last_frozen_as_gen: 0,
         }),
     });
     Box::into_raw(dev)
@@ -2330,8 +2339,60 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_ex(
     push_consts: *const u8,
     push_const_bytes: u32,
 ) -> i32 {
+    nm_v2_batch_dispatch_compute_unaligned_ex(
+        batch,
+        gx,
+        gy,
+        gz,
+        lx,
+        ly,
+        lz,
+        0,
+        0,
+        0,
+        bound_token_ids,
+        bound_token_gens,
+        bound_token_kinds,
+        bound_offsets,
+        bound_slots,
+        bound_is_write,
+        bound_count,
+        push_consts,
+        push_const_bytes,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_dispatch_compute_unaligned_ex(
+    batch: *mut NmV2CommandBatch,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+    last_lx: u32,
+    last_ly: u32,
+    last_lz: u32,
+    bound_token_ids: *const u64,
+    bound_token_gens: *const u32,
+    bound_token_kinds: *const u16,
+    bound_offsets: *const u64,
+    bound_slots: *const u32,
+    bound_is_write: *const u8,
+    bound_count: u32,
+    push_consts: *const u8,
+    push_const_bytes: u32,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if (last_lx != 0 && last_lx > lx)
+            || (last_ly != 0 && last_ly > ly)
+            || (last_lz != 0 && last_lz > lz)
+        {
             return NM_V2_ERR_INVALID_ARG;
         }
         // C2-P1: Reject non-zero counts paired with NULL pointers instead of silently dropping args.
@@ -2349,8 +2410,10 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_ex(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let mut ordered: Vec<(u32, NmResourceToken, u64, u32)> = Vec::new();
+        let mut bound: Vec<(NmResourceToken, u32)> = Vec::new();
         if bound_count > 0 {
+            let mut ordered: Vec<(u32, NmResourceToken, u64, u32)> =
+                Vec::with_capacity(bound_count as usize);
             for i in 0..bound_count as usize {
                 let id = unsafe { *bound_token_ids.add(i) };
                 let generation = unsafe { *bound_token_gens.add(i) };
@@ -2374,18 +2437,22 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_ex(
                     ordered.push((slot, token_from_raw(id, generation, kind, 0), offset, access));
                 }
             }
+            ordered.sort_by_key(|&(slot, _, _, _)| slot);
+            bound.extend(ordered.iter().map(|&(_, tok, _, access)| (tok, access)));
         }
-        ordered.sort_by_key(|&(slot, _, _, _)| slot);
-        let bound: Vec<(NmResourceToken, u32)> = ordered
-            .iter()
-            .map(|&(_, tok, _, access)| (tok, access))
-            .collect();
-        let pc = if push_const_bytes > 0 {
-            unsafe { core::slice::from_raw_parts(push_consts, push_const_bytes as usize).to_vec() }
+        let pc_slice: &[u8] = if push_const_bytes > 0 {
+            unsafe { core::slice::from_raw_parts(push_consts, push_const_bytes as usize) }
         } else {
-            Vec::new()
+            &[]
         };
-        p.dispatch_compute([gx, gy, gz], [lx, ly, lz], None, bound, pc);
+        p.dispatch_compute_unaligned_slice(
+            [gx, gy, gz],
+            [lx, ly, lz],
+            [last_lx, last_ly, last_lz],
+            None,
+            &bound,
+            pc_slice,
+        );
         NM_V2_OK
     })
 }
@@ -6325,6 +6392,13 @@ fn batch_commit_impl(
 
         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
         let fence = {
+            #[cfg(any(test, feature = "host-mock"))]
+            {
+                g.last_frozen_batch_bytes.clear();
+                g.last_frozen_batch_bytes
+                    .extend_from_slice(&frozen.batch_bytes);
+                g.last_frozen_as_gen = as_gen;
+            }
             let nop = [0x7010_0001u32, 0u32];
             match g
                 .backend
@@ -6378,6 +6452,41 @@ fn batch_commit_impl(
             .saturating_add(frozen.telemetry.cache_clean_bytes);
         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
+        NM_V2_OK
+    })
+}
+
+#[cfg(any(test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
+    dev: *mut NmV2Device,
+    out_buf: *mut u8,
+    buf_cap: usize,
+    out_len: *mut usize,
+    out_as_gen: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_len.is_null() || out_as_gen.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let n = g.last_frozen_batch_bytes.len();
+        unsafe {
+            *out_len = n;
+            *out_as_gen = g.last_frozen_as_gen;
+        }
+        if n == 0 {
+            return NM_V2_OK;
+        }
+        if out_buf.is_null() || buf_cap < n {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(g.last_frozen_batch_bytes.as_ptr(), out_buf, n);
+        }
         NM_V2_OK
     })
 }

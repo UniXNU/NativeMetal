@@ -4747,4 +4747,61 @@ mod tests {
             "10,000-access O(1) HazardTracker stress took {elapsed_ms:.2}ms (expected O(1) fast path!)"
         );
     }
+
+    #[test]
+    fn non_uniform_dispatch_compute_encodes_last_local_size() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let shader = reg
+            .register_resource(
+                make_buffer_desc(
+                    950,
+                    ADRENO740_VA_START + 0x0500_0000,
+                    4096,
+                    1,
+                    CoherencyMode::OwnedCoherent,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut plan = CommandPlan::new(95, BackendKind::XnuAdreno, 0, 0);
+        plan.bind_compute_pipeline(shader, 0, 4, 8, 2, 1);
+        plan.dispatch_compute_unaligned_slice([4, 2, 1], [16, 8, 1], [12, 7, 1], None, &[], &[]);
+        plan.dispatch_compute([4, 2, 1], [16, 8, 1], None, vec![], vec![]);
+
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        let hdr = validate_command_batch(&frozen.batch_bytes, 1).unwrap();
+        let cmd_sz = core::mem::size_of::<native_metal_schema::NmCommandRecord>();
+        let mut dispatches = Vec::new();
+        for i in 0..hdr.command_count as usize {
+            let off = hdr.commands_offset as usize + i * cmd_sz;
+            let rec: native_metal_schema::NmCommandRecord = unsafe {
+                core::ptr::read_unaligned(
+                    frozen.batch_bytes[off..off + cmd_sz].as_ptr()
+                        as *const native_metal_schema::NmCommandRecord,
+                )
+            };
+            if rec.opcode == native_metal_schema::CommandOpcode::DispatchCompute as u16 {
+                dispatches.push(rec);
+            }
+        }
+        assert_eq!(dispatches.len(), 2);
+
+        // Non-uniform dispatch encodes last_local_size (12, 7, 1) in upper bits of inline_args[1] and [3].
+        assert_eq!(dispatches[0].inline_args[0], 4u64 | (2u64 << 32));
+        assert_eq!(
+            dispatches[0].inline_args[1],
+            1u64 | (12u64 << 32) | (7u64 << 48)
+        );
+        assert_eq!(dispatches[0].inline_args[2], 16u64 | (8u64 << 32));
+        assert_eq!(dispatches[0].inline_args[3], 1u64 | (1u64 << 32));
+
+        // Uniform dispatch keeps upper 32 bits of inline_args[1] and inline_args[3] strictly zero.
+        assert_eq!(dispatches[1].inline_args[0], 4u64 | (2u64 << 32));
+        assert_eq!(dispatches[1].inline_args[1], 1u64);
+        assert_eq!(dispatches[1].inline_args[2], 16u64 | (8u64 << 32));
+        assert_eq!(dispatches[1].inline_args[3], 1u64);
+    }
 }
