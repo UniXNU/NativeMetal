@@ -22,6 +22,7 @@
 
 #include "NativeMetalV2FFI.h"
 #include "pm4_a740/descriptors_a740.h"
+#include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
 
 #include <cassert>
 #include <cmath>
@@ -51,6 +52,8 @@ extern "C" BOOL nm_v2_host_test_library_spec_cache_roundtrip(id<MTLLibrary> lib,
                                                             const uint8_t fcHash[32], uint64_t *outHits,
                                                             uint64_t *outMisses);
 extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunction> fn);
+extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn,
+                                                             const NmAirInspectedReflection *refl);
 
 static bool nmv2_test_selected(const char *name) {
     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
@@ -1154,6 +1157,186 @@ static void test_bindless_slice_covers_reflected_slots(id<MTLDevice> dev) {
     printf("PASS: bindless slices cover reflected slots, full table without reflection\n");
 }
 
+// Hand-built reflection table in the nm_air_metallib_inspect_reflection layout (the same fragment function
+// the air-to-nir inspection test reads from AIR metadata):
+//   constant GainMapParams &params [[buffer(0)]]   // { ToneCurve { float gain; float2 headroom; } curve;
+//                                                  //   float4x4 colorMatrix; float weights[4]; }  (96 B)
+//   texture2d<half> gainTex [[texture(0)]], sampler linearSampler [[sampler(0)]],
+//   constant float4 *unusedBuf [[buffer(1)]] (unused), device uint *rwOut [[buffer(2)]] (read_write)
+struct ReflectionTable {
+    NmAirReflTypeNode types[5];
+    NmAirReflStructMember members[5];
+    NmAirReflArgument args[5];
+    NmAirInspectedReflection refl;
+};
+
+static void fill_reflection_table(ReflectionTable &t) {
+    memset(&t, 0, sizeof(t));
+    const uint32_t kNone = UINT32_MAX;
+    for (NmAirReflTypeNode &n : t.types) n.element_type_idx = kNone;
+    t.types[0].data_type = MTLDataTypeFloat;
+    t.types[1].data_type = MTLDataTypeArray;
+    t.types[1].element_type_idx = 0;
+    t.types[1].array_length = 4;
+    t.types[1].array_stride = 4;
+    t.types[2].data_type = MTLDataTypeStruct; // ToneCurve
+    t.types[2].member_start = 0;
+    t.types[2].member_count = 2;
+    t.types[3].data_type = MTLDataTypeStruct; // GainMapParams
+    t.types[3].member_start = 2;
+    t.types[3].member_count = 3;
+    t.types[3].data_size = 96;
+    t.types[4].data_type = MTLDataTypePointer;
+    t.types[4].element_type_idx = 3;
+    t.types[4].alignment = 16;
+    t.types[4].data_size = 96;
+    auto member = [&](uint32_t i, const char *name, uint32_t off, MTLDataType dt, uint32_t typeIdx) {
+        snprintf(t.members[i].name, sizeof(t.members[i].name), "%s", name);
+        t.members[i].offset = off;
+        t.members[i].data_type = (uint32_t)dt;
+        t.members[i].type_idx = typeIdx;
+        t.members[i].argument_index = kNone;
+    };
+    member(0, "gain", 0, MTLDataTypeFloat, kNone);
+    member(1, "headroom", 8, MTLDataTypeFloat2, kNone);
+    member(2, "curve", 0, MTLDataTypeStruct, 2);
+    member(3, "colorMatrix", 16, MTLDataTypeFloat4x4, kNone);
+    member(4, "weights", 80, MTLDataTypeArray, 1);
+    auto arg = [&](uint32_t i, const char *name, MTLBindingType type, uint32_t index) -> NmAirReflArgument & {
+        NmAirReflArgument &a = t.args[i];
+        snprintf(a.name, sizeof(a.name), "%s", name);
+        a.type = (uint32_t)type;
+        a.index = index;
+        a.active = 1;
+        a.buffer_type_idx = kNone;
+        a.pointer_type_idx = kNone;
+        return a;
+    };
+    NmAirReflArgument &params = arg(0, "params", MTLBindingTypeBuffer, 0);
+    params.buffer_alignment = 16;
+    params.buffer_data_size = 96;
+    params.buffer_data_type = MTLDataTypeStruct;
+    params.buffer_type_idx = 3;
+    params.pointer_type_idx = 4;
+    NmAirReflArgument &tex = arg(1, "gainTex", MTLBindingTypeTexture, 0);
+    tex.texture_type = MTLTextureType2D;
+    tex.texture_data_type = MTLDataTypeHalf;
+    arg(2, "linearSampler", MTLBindingTypeSampler, 0);
+    NmAirReflArgument &unused = arg(3, "unusedBuf", MTLBindingTypeBuffer, 1);
+    unused.active = 0;
+    unused.buffer_alignment = 16;
+    unused.buffer_data_size = 16;
+    unused.buffer_data_type = MTLDataTypeFloat4;
+    NmAirReflArgument &rw = arg(4, "rwOut", MTLBindingTypeBuffer, 2);
+    rw.access = MTLBindingAccessReadWrite;
+    rw.buffer_alignment = 4;
+    rw.buffer_data_size = 4;
+    rw.buffer_data_type = MTLDataTypeUInt;
+    t.refl.stage = NM_AIR_STAGE_FRAGMENT;
+    t.refl.arguments = t.args;
+    t.refl.argument_count = 5;
+    t.refl.types = t.types;
+    t.refl.type_count = 5;
+    t.refl.members = t.members;
+    t.refl.member_count = 5;
+}
+
+static void check_gainmap_bindings(NSArray<id<MTLBinding>> *bindings, const char *where) {
+    if (bindings.count != 5u) {
+        fprintf(stderr, "FAIL: %s: %lu bindings, expected 5\n", where, (unsigned long)bindings.count);
+        std::abort();
+    }
+    id<MTLBufferBinding> params = (id<MTLBufferBinding>)bindings[0];
+    assert([params.name isEqualToString:@"params"] && params.type == MTLBindingTypeBuffer && params.index == 0);
+    assert(params.used && params.access == MTLBindingAccessReadOnly);
+    assert(params.bufferAlignment == 16 && params.bufferDataSize == 96 && params.bufferDataType == MTLDataTypeStruct);
+    MTLStructType *gm = params.bufferStructType;
+    assert(gm != nil && gm.members.count == 3);
+    assert(params.bufferPointerType.elementStructType == gm && params.bufferPointerType.dataSize == 96);
+    MTLStructMember *curve = [gm memberByName:@"curve"];
+    assert(curve != nil && curve.offset == 0 && curve.dataType == MTLDataTypeStruct);
+    assert(curve.structType.members.count == 2);
+    assert([curve.structType memberByName:@"headroom"].offset == 8);
+    assert([curve.structType memberByName:@"headroom"].dataType == MTLDataTypeFloat2);
+    assert([gm memberByName:@"colorMatrix"].dataType == MTLDataTypeFloat4x4);
+    MTLArrayType *weights = [gm memberByName:@"weights"].arrayType;
+    assert(weights != nil && weights.arrayLength == 4 && weights.stride == 4 && weights.elementType == MTLDataTypeFloat);
+    id<MTLTextureBinding> tex = (id<MTLTextureBinding>)bindings[1];
+    assert([tex.name isEqualToString:@"gainTex"] && tex.type == MTLBindingTypeTexture);
+    assert(tex.textureType == MTLTextureType2D && tex.textureDataType == MTLDataTypeHalf && !tex.depthTexture);
+    assert(bindings[2].type == MTLBindingTypeSampler && [bindings[2].name isEqualToString:@"linearSampler"]);
+    assert([bindings[3].name isEqualToString:@"unusedBuf"] && bindings[3].index == 1 && !bindings[3].used);
+    id<MTLBufferBinding> rw = (id<MTLBufferBinding>)bindings[4];
+    assert(rw.index == 2 && rw.access == MTLBindingAccessReadWrite && rw.bufferDataType == MTLDataTypeUInt);
+}
+
+// Pipeline creation with a reflection: out-parameter (cache miss and pipeline-cache hit), the async
+// variant, -[MTL*PipelineState reflection] and -[MTLFunction reflectionWithOptions:] report the function's
+// AIR argument reflection instead of nil.
+static void test_pipeline_reflection_reported(id<MTLDevice> dev) {
+    static ReflectionTable table;
+    fill_reflection_table(table);
+    const MTLPipelineOption opts = MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo;
+
+    id<MTLFunction> vs = make_synthetic_ir3_function(dev, @"refl_test_vs", MTLFunctionTypeVertex);
+    id<MTLFunction> fs = make_synthetic_ir3_function(dev, @"refl_test_fs", MTLFunctionTypeFragment);
+    assert(nm_v2_host_test_install_inspected_reflection(fs, &table.refl));
+    MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+    d.vertexFunction = vs;
+    d.fragmentFunction = fs;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    NSError *err = nil;
+    MTLRenderPipelineReflection *r1 = nil;
+    id<MTLRenderPipelineState> p1 = [dev newRenderPipelineStateWithDescriptor:d options:opts reflection:&r1 error:&err];
+    if (!p1) fprintf(stderr, "render pipeline: %s\n", err.localizedDescription.UTF8String);
+    assert(p1 != nil);
+    if (!r1) {
+        fprintf(stderr, "FAIL: render pipeline reflection: out-parameter is nil\n");
+        std::abort();
+    }
+    assert([r1 isKindOfClass:[MTLRenderPipelineReflection class]]);
+    assert(r1.vertexBindings.count == 0);
+    check_gainmap_bindings(r1.fragmentBindings, "render reflection (miss)");
+    MTLRenderPipelineReflection *r2 = nil;
+    id<MTLRenderPipelineState> p2 = [dev newRenderPipelineStateWithDescriptor:d options:opts reflection:&r2 error:&err];
+    assert(p2 == p1); // served from the pipeline cache
+    assert(r2 != nil);
+    check_gainmap_bindings(r2.fragmentBindings, "render reflection (cache hit)");
+    check_gainmap_bindings(p1.reflection.fragmentBindings, "render pipeline .reflection");
+
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block MTLRenderPipelineReflection *asyncRefl = nil;
+    [dev newRenderPipelineStateWithDescriptor:d
+                                      options:opts
+                            completionHandler:^(id<MTLRenderPipelineState> pso, MTLRenderPipelineReflection *r, NSError *e) {
+                                (void)e;
+                                if (pso) asyncRefl = r;
+                                dispatch_semaphore_signal(done);
+                            }];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    assert(asyncRefl != nil);
+    check_gainmap_bindings(asyncRefl.fragmentBindings, "render reflection (async)");
+
+    id<MTLFunction> cs = make_synthetic_ir3_function(dev, @"refl_test_cs", MTLFunctionTypeKernel);
+    assert(nm_v2_host_test_install_inspected_reflection(cs, &table.refl));
+    MTLComputePipelineReflection *c1 = nil;
+    id<MTLComputePipelineState> cp1 = [dev newComputePipelineStateWithFunction:cs options:opts reflection:&c1 error:&err];
+    if (!cp1) fprintf(stderr, "compute pipeline: %s\n", err.localizedDescription.UTF8String);
+    assert(cp1 != nil && c1 != nil && [c1 isKindOfClass:[MTLComputePipelineReflection class]]);
+    check_gainmap_bindings(c1.bindings, "compute reflection (function)");
+    MTLComputePipelineDescriptor *cd = [[MTLComputePipelineDescriptor alloc] init];
+    cd.computeFunction = cs;
+    MTLComputePipelineReflection *c2 = nil;
+    id<MTLComputePipelineState> cp2 = [dev newComputePipelineStateWithDescriptor:cd options:opts reflection:&c2 error:&err];
+    assert(cp2 != nil && c2 != nil);
+    check_gainmap_bindings(c2.bindings, "compute reflection (descriptor)");
+    check_gainmap_bindings(cp1.reflection.bindings, "compute pipeline .reflection");
+
+    id fnRefl = ((id (*)(id, SEL, MTLPipelineOption))objc_msgSend)(fs, sel_registerName("reflectionWithOptions:"), opts);
+    assert([fnRefl isKindOfClass:[MTLFunctionReflection class]]);
+    check_gainmap_bindings(((MTLFunctionReflection *)fnRefl).bindings, "function reflectionWithOptions:");
+    printf("PASS: pipeline and function reflection report AIR argument bindings (miss, cache hit, async)\n");
+}
 
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
@@ -1180,6 +1363,7 @@ int main() {
         NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
         NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
         NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
+        NMV2_RUN_TEST(test_pipeline_reflection_reported, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;

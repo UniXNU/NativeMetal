@@ -92,6 +92,18 @@ struct NMV2UnfairGuard {
 #define NM_V2_HAS_AIR_CACHE 0
 #endif
 
+// Reflection-table types (NmAirInspectedReflection) are needed to turn AIR argument metadata into Metal
+// reflection objects. Host tests (NM_V2_NO_AIR_COMPILER) include the header for its types only and feed
+// hand-built tables through the same builder.
+#if NM_V2_HAS_AIR_COMPILER
+#define NM_V2_HAS_AIR_REFLECTION_TYPES 1
+#elif defined(NM_V2_HOST_TEST) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
+#include "../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
+#define NM_V2_HAS_AIR_REFLECTION_TYPES 1
+#else
+#define NM_V2_HAS_AIR_REFLECTION_TYPES 0
+#endif
+
 #if NM_V2_HAS_AIR_CACHE
 static const char *nm_v2_air_cache_dir(void) {
     static char sCacheDir[1024] = {0};
@@ -5925,6 +5937,208 @@ struct NMV2FlatStitchNode {
 }
 @end
 
+// Pipeline / function reflection objects (MTLRenderPipelineReflection, MTLComputePipelineReflection,
+// -[MTLFunction reflectionWithOptions:]). They are filled from the function's AIR argument metadata
+// (nm_air_metallib_inspect_reflection), which every vertex / fragment / kernel function carries.
+// -[NMV2Function arguments] / -returnType keep using the metallib's AIRR reflection (stitchable and
+// CoreImage CIKernel functions, see nm_v2_parse_airr_function_reflection), which CoreImage reads.
+@class NMV2StructType, NMV2ArrayType, NMV2PointerType, NMV2TextureReferenceType;
+
+@interface NMV2TextureReferenceType : MTLTextureReferenceType {
+@public
+    MTLDataType _textureDataType;
+    MTLTextureType _textureType;
+    MTLBindingAccess _access;
+    BOOL _isDepthTexture;
+}
+@end
+@implementation NMV2TextureReferenceType
+- (MTLDataType)dataType { return MTLDataTypeTexture; }
+- (MTLDataType)textureDataType { return _textureDataType; }
+- (MTLTextureType)textureType { return _textureType; }
+- (MTLBindingAccess)access { return _access; }
+- (BOOL)isDepthTexture { return _isDepthTexture; }
+@end
+
+@interface NMV2PointerType : MTLPointerType {
+@public
+    MTLDataType _elementType;
+    MTLBindingAccess _access;
+    NSUInteger _alignment;
+    NSUInteger _dataSize;
+    BOOL _elementIsArgumentBuffer;
+    NMV2StructType *_elementStructType;
+    NMV2ArrayType *_elementArrayType;
+}
+@end
+@implementation NMV2PointerType
+- (MTLDataType)dataType { return MTLDataTypePointer; }
+- (MTLDataType)elementType { return _elementType; }
+- (MTLBindingAccess)access { return _access; }
+- (NSUInteger)alignment { return _alignment; }
+- (NSUInteger)dataSize { return _dataSize; }
+- (BOOL)elementIsArgumentBuffer { return _elementIsArgumentBuffer; }
+- (MTLStructType *)elementStructType { return (MTLStructType *)_elementStructType; }
+- (MTLArrayType *)elementArrayType { return (MTLArrayType *)_elementArrayType; }
+@end
+
+@interface NMV2ArrayType : MTLArrayType {
+@public
+    MTLDataType _elementType;
+    NSUInteger _arrayLength;
+    NSUInteger _stride;
+    NSUInteger _argumentIndexStride;
+    NMV2StructType *_elementStructType;
+    NMV2ArrayType *_elementArrayType;
+    NMV2PointerType *_elementPointerType;
+    NMV2TextureReferenceType *_elementTextureReferenceType;
+}
+@end
+@implementation NMV2ArrayType
+- (MTLDataType)dataType { return MTLDataTypeArray; }
+- (MTLDataType)elementType { return _elementType; }
+- (NSUInteger)arrayLength { return _arrayLength; }
+- (NSUInteger)stride { return _stride; }
+- (NSUInteger)argumentIndexStride { return _argumentIndexStride; }
+- (MTLStructType *)elementStructType { return (MTLStructType *)_elementStructType; }
+- (MTLArrayType *)elementArrayType { return (MTLArrayType *)_elementArrayType; }
+- (MTLPointerType *)elementPointerType { return (MTLPointerType *)_elementPointerType; }
+- (MTLTextureReferenceType *)elementTextureReferenceType {
+    return (MTLTextureReferenceType *)_elementTextureReferenceType;
+}
+@end
+
+@interface NMV2StructMember : MTLStructMember {
+@public
+    NSString *_name;
+    NSUInteger _offset;
+    MTLDataType _dataType;
+    NSUInteger _argumentIndex;
+    NMV2StructType *_structType;
+    NMV2ArrayType *_arrayType;
+    NMV2PointerType *_pointerType;
+    NMV2TextureReferenceType *_textureReferenceType;
+}
+@end
+@implementation NMV2StructMember
+- (NSString *)name { return _name ?: @""; }
+- (NSUInteger)offset { return _offset; }
+- (MTLDataType)dataType { return _dataType; }
+- (NSUInteger)argumentIndex { return _argumentIndex; }
+- (MTLStructType *)structType { return (MTLStructType *)_structType; }
+- (MTLArrayType *)arrayType { return (MTLArrayType *)_arrayType; }
+- (MTLPointerType *)pointerType { return (MTLPointerType *)_pointerType; }
+- (MTLTextureReferenceType *)textureReferenceType { return (MTLTextureReferenceType *)_textureReferenceType; }
+@end
+
+@interface NMV2StructType : MTLStructType {
+@public
+    NSArray<NMV2StructMember *> *_members;
+}
+@end
+@implementation NMV2StructType
+- (MTLDataType)dataType { return MTLDataTypeStruct; }
+- (NSArray<MTLStructMember *> *)members { return _members ?: @[]; }
+- (MTLStructMember *)memberByName:(NSString *)name {
+    if (!name) return nil;
+    for (NMV2StructMember *m in _members) {
+        if ([m->_name isEqualToString:name]) return m;
+    }
+    return nil;
+}
+@end
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+// MTLArgument.type is MTLArgumentType, MTLBinding.type is MTLBindingType; both are NSUInteger enums with
+// the same values for the binding kinds reported here.
+#pragma clang diagnostic ignored "-Wmismatched-return-types"
+@interface NMV2Argument : MTLArgument <MTLBinding, MTLBufferBinding, MTLTextureBinding, MTLThreadgroupBinding> {
+@public
+    NSString *_name;
+    MTLArgumentType _type;
+    MTLBindingAccess _access;
+    NSUInteger _index;
+    BOOL _active;
+    NSUInteger _arrayLength;
+    NSUInteger _bufferAlignment;
+    NSUInteger _bufferDataSize;
+    MTLDataType _bufferDataType;
+    NMV2StructType *_bufferStructType;
+    NMV2PointerType *_bufferPointerType;
+    NSUInteger _threadgroupMemoryAlignment;
+    NSUInteger _threadgroupMemoryDataSize;
+    MTLTextureType _textureType;
+    MTLDataType _textureDataType;
+    BOOL _isDepthTexture;
+}
+@end
+@implementation NMV2Argument
+- (NSString *)name { return _name ?: @""; }
+- (MTLArgumentType)type { return _type; }
+- (MTLBindingAccess)access { return _access; }
+- (NSUInteger)index { return _index; }
+- (BOOL)isActive { return _active; }
+- (BOOL)isUsed { return _active; }
+- (BOOL)isArgument { return YES; }
+- (NSUInteger)bufferAlignment { return _bufferAlignment; }
+- (NSUInteger)bufferDataSize { return _bufferDataSize; }
+- (MTLDataType)bufferDataType { return _bufferDataType; }
+- (MTLStructType *)bufferStructType { return (MTLStructType *)_bufferStructType; }
+- (MTLPointerType *)bufferPointerType { return (MTLPointerType *)_bufferPointerType; }
+- (NSUInteger)threadgroupMemoryAlignment { return _threadgroupMemoryAlignment; }
+- (NSUInteger)threadgroupMemoryDataSize { return _threadgroupMemoryDataSize; }
+- (MTLTextureType)textureType { return _textureType; }
+- (MTLDataType)textureDataType { return _textureDataType; }
+- (BOOL)isDepthTexture { return _isDepthTexture; }
+- (NSUInteger)arrayLength { return _arrayLength; }
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<NMV2Argument %@ type=%lu index=%lu active=%u>", self.name,
+                                      (unsigned long)_type, (unsigned long)_index, (unsigned)_active];
+}
+@end
+#pragma clang diagnostic pop
+
+@interface NMV2RenderPipelineReflection : MTLRenderPipelineReflection {
+@public
+    NSArray<NMV2Argument *> *_vertexArguments;
+    NSArray<NMV2Argument *> *_fragmentArguments;
+}
+@end
+@implementation NMV2RenderPipelineReflection
+- (NSArray *)vertexArguments { return _vertexArguments ?: @[]; }
+- (NSArray *)fragmentArguments { return _fragmentArguments ?: @[]; }
+- (NSArray *)tileArguments { return @[]; }
+- (NSArray *)vertexBindings { return _vertexArguments ?: @[]; }
+- (NSArray *)fragmentBindings { return _fragmentArguments ?: @[]; }
+- (NSArray *)tileBindings { return @[]; }
+- (NSArray *)objectBindings { return @[]; }
+- (NSArray *)meshBindings { return @[]; }
+@end
+
+@interface NMV2ComputePipelineReflection : MTLComputePipelineReflection {
+@public
+    NSArray<NMV2Argument *> *_arguments;
+}
+@end
+@implementation NMV2ComputePipelineReflection
+- (NSArray *)arguments { return _arguments ?: @[]; }
+- (NSArray *)bindings { return _arguments ?: @[]; }
+@end
+
+@interface NMV2FunctionReflection : MTLFunctionReflection {
+@public
+    NSArray<NMV2Argument *> *_bindings;
+}
+@end
+@implementation NMV2FunctionReflection
+- (NSArray *)bindings { return _bindings ?: @[]; }
+- (NSArray *)arguments { return _bindings ?: @[]; }
+- (NSArray *)builtInArguments { return @[]; }
+- (id)returnType { return nil; }
+- (NSString *)userAnnotation { return nil; }
+@end
+
 @interface NMV2Function : NMV2Object <MTLFunction> {
 @public
     NMV2Lock _lock;
@@ -5944,6 +6158,9 @@ struct NMV2FlatStitchNode {
     BOOL _stitchReflectionParsed;
     NSArray *_stitchArguments;
     id _stitchReturnType;
+    // Pipeline reflection arguments from AIR metadata, built on first request (guarded by _lock).
+    NSArray<NMV2Argument *> *_airReflectionArguments;
+    BOOL _hasAirReflectionArguments;
     NSData *_ir3Bytecode;  // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
     NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
     uint32_t _immConstOffsetVec4;
@@ -6025,6 +6242,7 @@ struct NMV2FlatStitchNode {
 @property(copy, nullable) NSString *label;
 - (const void *)bitCodeHash;
 - (void)_ensureFunctionConstantMetadata;
+- (NSArray<NMV2Argument *> *)_airReflectionArguments;
 @end
 
 @interface NMV2FunctionHandle : NMV2Object <MTLFunctionHandle> {
@@ -10799,6 +11017,134 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
     }
 }
 
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+static NSString *nm_v2_refl_cstr(const char *s, size_t cap) {
+    const size_t n = s ? strnlen(s, cap) : 0u;
+    if (n == 0u) return @"";
+    return [[NSString alloc] initWithBytes:s length:n encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+// Turns the flat argument / type / member tables of NmAirInspectedReflection into Metal reflection objects.
+struct NMV2ReflectionObjectBuilder {
+    static constexpr uint32_t kNone = UINT32_MAX;
+    const NmAirInspectedReflection &refl;
+    std::vector<id> built;
+    std::vector<uint8_t> visiting;
+
+    explicit NMV2ReflectionObjectBuilder(const NmAirInspectedReflection &r)
+        : refl(r), built(r.types ? r.type_count : 0u, nil), visiting(r.types ? r.type_count : 0u, 0u) {}
+
+    id typeNode(uint32_t idx, uint32_t depth) {
+        if (idx == kNone || idx >= built.size() || depth >= 16u) return nil;
+        if (built[idx] != nil) return built[idx];
+        if (visiting[idx] != 0u) return nil;
+        visiting[idx] = 1u;
+        const NmAirReflTypeNode &node = refl.types[idx];
+        id result = nil;
+        switch ((MTLDataType)node.data_type) {
+            case MTLDataTypeStruct: {
+                NMV2StructType *st = [[NMV2StructType alloc] init];
+                const uint32_t memberCount = refl.members ? refl.member_count : 0u;
+                NSMutableArray<NMV2StructMember *> *mems = [[NSMutableArray alloc] init];
+                if (node.member_start <= memberCount && node.member_count <= memberCount - node.member_start) {
+                    for (uint32_t i = 0; i < node.member_count; ++i) {
+                        const NmAirReflStructMember &sm = refl.members[node.member_start + i];
+                        NMV2StructMember *m = [[NMV2StructMember alloc] init];
+                        m->_name = nm_v2_refl_cstr(sm.name, sizeof(sm.name));
+                        m->_offset = sm.offset;
+                        m->_dataType = (MTLDataType)sm.data_type;
+                        m->_argumentIndex = (sm.argument_index == kNone) ? 0u : sm.argument_index;
+                        id child = typeNode(sm.type_idx, depth + 1u);
+                        if ([child isKindOfClass:[NMV2StructType class]]) m->_structType = child;
+                        else if ([child isKindOfClass:[NMV2ArrayType class]]) m->_arrayType = child;
+                        else if ([child isKindOfClass:[NMV2PointerType class]]) m->_pointerType = child;
+                        else if ([child isKindOfClass:[NMV2TextureReferenceType class]]) m->_textureReferenceType = child;
+                        [mems addObject:m];
+                    }
+                }
+                st->_members = [mems copy];
+                result = st;
+                break;
+            }
+            case MTLDataTypeArray: {
+                NMV2ArrayType *at = [[NMV2ArrayType alloc] init];
+                at->_arrayLength = node.array_length;
+                at->_stride = node.array_stride;
+                at->_argumentIndexStride = node.arg_index_stride;
+                at->_elementType = (node.element_type_idx < built.size())
+                    ? (MTLDataType)refl.types[node.element_type_idx].data_type
+                    : MTLDataTypeNone;
+                id elem = typeNode(node.element_type_idx, depth + 1u);
+                if ([elem isKindOfClass:[NMV2StructType class]]) at->_elementStructType = elem;
+                else if ([elem isKindOfClass:[NMV2ArrayType class]]) at->_elementArrayType = elem;
+                else if ([elem isKindOfClass:[NMV2PointerType class]]) at->_elementPointerType = elem;
+                else if ([elem isKindOfClass:[NMV2TextureReferenceType class]]) at->_elementTextureReferenceType = elem;
+                result = at;
+                break;
+            }
+            case MTLDataTypePointer: {
+                NMV2PointerType *pt = [[NMV2PointerType alloc] init];
+                pt->_access = (MTLBindingAccess)node.access;
+                pt->_alignment = node.alignment;
+                pt->_dataSize = node.data_size;
+                pt->_elementIsArgumentBuffer = (node.is_argument_buffer != 0u);
+                pt->_elementType = (node.element_type_idx < built.size())
+                    ? (MTLDataType)refl.types[node.element_type_idx].data_type
+                    : MTLDataTypeNone;
+                id elem = typeNode(node.element_type_idx, depth + 1u);
+                if ([elem isKindOfClass:[NMV2StructType class]]) pt->_elementStructType = elem;
+                else if ([elem isKindOfClass:[NMV2ArrayType class]]) pt->_elementArrayType = elem;
+                result = pt;
+                break;
+            }
+            case MTLDataTypeTexture: {
+                NMV2TextureReferenceType *tt = [[NMV2TextureReferenceType alloc] init];
+                tt->_textureType = (MTLTextureType)node.texture_type;
+                tt->_textureDataType = (MTLDataType)node.texture_data_type;
+                tt->_access = (MTLBindingAccess)node.access;
+                tt->_isDepthTexture = (node.is_depth_texture != 0u);
+                result = tt;
+                break;
+            }
+            default:
+                break;
+        }
+        visiting[idx] = 0u;
+        built[idx] = result;
+        return result;
+    }
+
+    NSArray<NMV2Argument *> *arguments() {
+        if (refl.argument_count == 0u || !refl.arguments) return @[];
+        NSMutableArray<NMV2Argument *> *args = [[NSMutableArray alloc] initWithCapacity:refl.argument_count];
+        for (uint32_t i = 0; i < refl.argument_count; ++i) {
+            const NmAirReflArgument &ra = refl.arguments[i];
+            NMV2Argument *a = [[NMV2Argument alloc] init];
+            a->_name = nm_v2_refl_cstr(ra.name, sizeof(ra.name));
+            a->_type = (MTLArgumentType)ra.type;
+            a->_access = (MTLBindingAccess)ra.access;
+            a->_index = ra.index;
+            a->_active = (ra.active != 0u);
+            a->_arrayLength = ra.array_length;
+            a->_bufferAlignment = ra.buffer_alignment;
+            a->_bufferDataSize = ra.buffer_data_size;
+            a->_bufferDataType = (MTLDataType)ra.buffer_data_type;
+            id bt = typeNode(ra.buffer_type_idx, 0u);
+            if ([bt isKindOfClass:[NMV2StructType class]]) a->_bufferStructType = bt;
+            id pt = typeNode(ra.pointer_type_idx, 0u);
+            if ([pt isKindOfClass:[NMV2PointerType class]]) a->_bufferPointerType = pt;
+            a->_threadgroupMemoryAlignment = ra.threadgroup_alignment;
+            a->_threadgroupMemoryDataSize = ra.threadgroup_data_size;
+            a->_textureType = (MTLTextureType)ra.texture_type;
+            a->_textureDataType = (MTLDataType)ra.texture_data_type;
+            a->_isDepthTexture = (ra.is_depth_texture != 0u);
+            [args addObject:a];
+        }
+        return [args copy];
+    }
+};
+#endif
+
 @implementation NMV2Function
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLFunction"; }
 - (instancetype)init {
@@ -10939,6 +11285,71 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
 - (id)returnType {
     [self _ensureStitchReflection];
     return _stitchReturnType;
+}
+// Pipeline reflection arguments for this function, from its AIR argument metadata. Built once per
+// function (inspection reads metadata only: no Mesa compile, no shader cache entry). Functions without
+// AIR (stitched graphs, driver-internal stubs) report no arguments.
+- (NSArray<NMV2Argument *> *)_airReflectionArguments {
+    NSData *mlData = nil;
+    NSString *fnName = nil;
+    MTLFunctionConstantValues *fcSnap = nil;
+    NMV2_LOCK(self) {
+        if (_hasAirReflectionArguments) return _airReflectionArguments ?: @[];
+        mlData = _metallibData;
+        fnName = _name;
+        fcSnap = _constantValuesSnapshot;
+    }
+    NSArray<NMV2Argument *> *built = @[];
+#if NM_V2_HAS_AIR_COMPILER
+    if (mlData.length > 0 && fnName.length > 0) {
+        std::vector<NmAirFuncConstValue> fcBuf;
+        uint8_t fcHash[32]{};
+        if (fcSnap && !nm_v2_extract_fc_values(self, fcSnap, fcBuf, fcHash, nullptr)) {
+            fcBuf.clear();
+        }
+        NmAirInspectedReflection inspected{};
+        const NmAirStatus st = nm_air_metallib_inspect_reflection(
+            (const uint8_t *)mlData.bytes, mlData.length, fnName.UTF8String,
+            fcBuf.empty() ? nullptr : fcBuf.data(), (uint32_t)fcBuf.size(), &inspected);
+        if (st != NM_AIR_OK) {
+            // Not cached: a later request retries (e.g. after an allocation failure).
+            return @[];
+        }
+        built = NMV2ReflectionObjectBuilder(inspected).arguments();
+        nm_air_free_inspected_reflection(&inspected);
+    }
+#else
+    (void)mlData;
+    (void)fnName;
+    (void)fcSnap;
+#endif
+    NMV2_LOCK(self) {
+        if (!_hasAirReflectionArguments) {
+            _airReflectionArguments = built;
+            _hasAirReflectionArguments = YES;
+        }
+        return _airReflectionArguments ?: @[];
+    }
+}
+- (id)reflectionWithOptions:(MTLPipelineOption)options {
+    (void)options;
+    NMV2FunctionReflection *refl = [[NMV2FunctionReflection alloc] init];
+    refl->_bindings = [self _airReflectionArguments];
+    return refl;
+}
+- (id)reflectionWithOptions:(MTLPipelineOption)options binaryArchives:(NSArray *)binaryArchives {
+    (void)binaryArchives;
+    return [self reflectionWithOptions:options];
+}
+- (id)reflectionWithOptions:(MTLPipelineOption)options pipelineLibrary:(id)pipelineLibrary {
+    (void)pipelineLibrary;
+    return [self reflectionWithOptions:options];
+}
+- (void)reflectionWithOptions:(MTLPipelineOption)options completionHandler:(void (^)(id reflection))completionHandler {
+    if (!completionHandler) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        completionHandler([self reflectionWithOptions:options]);
+    });
 }
 - (id)debugInstrumentationData { return nil; }
 - (const void *)bitCodeHash { return _bitCodeHash; }
@@ -11458,7 +11869,11 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (uint64_t)gpuAddress { return _shaderRes.gpu_va; }
 - (MTLResourceID)gpuResourceID { return MTLResourceID{_shaderRes.gpu_va}; }
 - (NSUInteger)resourceIndex { return 0; }
-- (id)reflection { return nil; }
+- (id)reflection {
+    NMV2ComputePipelineReflection *refl = [[NMV2ComputePipelineReflection alloc] init];
+    refl->_arguments = _function ? [_function _airReflectionArguments] : @[];
+    return refl;
+}
 - (id)debugInstrumentationData { return nil; }
 - (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTLFunction>)function {
     return [self functionHandleWithFunction:function];
@@ -11556,7 +11971,12 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (uint64_t)gpuAddress { return _vsRes.gpu_va; }
 - (MTLResourceID)gpuResourceID { return MTLResourceID{_vsRes.gpu_va}; }
 - (NSUInteger)resourceIndex { return 0; }
-- (id)reflection { return nil; }
+- (id)reflection {
+    NMV2RenderPipelineReflection *refl = [[NMV2RenderPipelineReflection alloc] init];
+    refl->_vertexArguments = _vertexFunction ? [_vertexFunction _airReflectionArguments] : @[];
+    refl->_fragmentArguments = _fragmentFunction ? [_fragmentFunction _airReflectionArguments] : @[];
+    return refl;
+}
 - (BOOL)usesMeshShaderEmulation { return NO; }
 - (id)vertexDebugInstrumentationData { return nil; }
 - (id)fragmentDebugInstrumentationData { return nil; }
@@ -23452,7 +23872,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                              error:(NSError **)error {
     (void)options;
     if (reflection) *reflection = nil;
-    return [self newComputePipelineStateWithFunction:computeFunction error:error];
+    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:error];
+    if (pso && reflection) *reflection = pso.reflection;
+    return pso;
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
@@ -23496,11 +23918,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"compute pipeline descriptor is nil");
         return nil;
     }
-    return [self _newComputePipelineStateWithFunction:descriptor.computeFunction
-                                      linkedFunctions:descriptor.linkedFunctions
-                                   preloadedLibraries:descriptor.preloadedLibraries
-                                                label:descriptor.label
-                                                error:error];
+    id<MTLComputePipelineState> pso = [self _newComputePipelineStateWithFunction:descriptor.computeFunction
+                                                                 linkedFunctions:descriptor.linkedFunctions
+                                                              preloadedLibraries:descriptor.preloadedLibraries
+                                                                           label:descriptor.label
+                                                                           error:error];
+    if (pso && reflection) *reflection = pso.reflection;
+    return pso;
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -24340,7 +24764,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                              error:(NSError **)error {
     (void)options;
     if (reflection) *reflection = nil;
-    return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+    if (pso && reflection) *reflection = pso.reflection;
+    return pso;
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
@@ -25011,6 +25437,19 @@ extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunctio
 // What -newLibraryWithSource:options:error: records from `options` on the library it returns.
 extern "C" void nm_v2_host_test_adopt_compile_options(id<MTLLibrary> lib, MTLCompileOptions *options) {
     if ([lib isKindOfClass:[NMV2Library class]]) nm_v2_library_adopt_compile_options((NMV2Library *)lib, options);
+}
+
+// Host builds have no AIR compiler, so nm_air_metallib_inspect_reflection cannot run; install `refl` (a
+// hand-built table in the C-ABI layout) as `fn`'s reflection through the same object builder.
+extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn, const NmAirInspectedReflection *refl) {
+    if (!refl || ![(id)fn isKindOfClass:[NMV2Function class]]) return NO;
+    NMV2Function *nvFn = (NMV2Function *)fn;
+    NSArray<NMV2Argument *> *args = NMV2ReflectionObjectBuilder(*refl).arguments();
+    NMV2_LOCK(nvFn) {
+        nvFn->_airReflectionArguments = args;
+        nvFn->_hasAirReflectionArguments = YES;
+    }
+    return YES;
 }
 #endif
 
