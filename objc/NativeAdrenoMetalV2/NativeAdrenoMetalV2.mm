@@ -5718,7 +5718,9 @@ static void nm_v2_register_spi_protocols(void);
     uint64_t _bufShadowDstSliceStride;
     uint32_t _cachedA740Descriptor[16];
     uint64_t _cachedA740DescGpuVa;
-    BOOL _cachedA740DescValid;
+    // 0 = empty, 1 = being published, 2 = ready. Readers acquire on 2; the one publisher releases
+    // after the descriptor words and VA are written, so no thread copies a half-written descriptor.
+    std::atomic<uint8_t> _cachedA740DescState;
     pid_t _responsiblePid;
 }
 @property(copy, nullable) NSString *label;
@@ -8471,7 +8473,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 }
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
     if (!outDwords || !_desc || _res.gpu_va == 0) return NO;
-    if (_cachedA740DescValid && _cachedA740DescGpuVa == _res.gpu_va) {
+    if (_cachedA740DescState.load(std::memory_order_acquire) == 2u && _cachedA740DescGpuVa == _res.gpu_va) {
         memcpy(outDwords, _cachedA740Descriptor, sizeof(_cachedA740Descriptor));
         return YES;
     }
@@ -8497,12 +8499,20 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     p.array_pitch_bytes = needsExplicitArrayPitch ? _layerSizeBytes : 0u;
     p.chroma_midpoint_x = 1;
     p.chroma_midpoint_y = 1;
-    if (nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, _cachedA740Descriptor) != NM_EMIT_OK) {
+    // Pack into a local buffer: encoders on different threads can pack the same texture at once, and
+    // must never write the shared cache while another thread copies it.
+    uint32_t localDesc[16];
+    if (nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, localDesc) != NM_EMIT_OK) {
         return NO;
     }
-    _cachedA740DescGpuVa = _res.gpu_va;
-    _cachedA740DescValid = YES;
-    memcpy(outDwords, _cachedA740Descriptor, sizeof(_cachedA740Descriptor));
+    uint8_t expected = 0u;
+    if (_cachedA740DescState.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel,
+                                                     std::memory_order_relaxed)) {
+        memcpy(_cachedA740Descriptor, localDesc, sizeof(localDesc));
+        _cachedA740DescGpuVa = _res.gpu_va;
+        _cachedA740DescState.store(2u, std::memory_order_release);
+    }
+    memcpy(outDwords, localDesc, sizeof(localDesc));
     return YES;
 }
 - (void)dealloc {
@@ -8958,6 +8968,20 @@ static inline uint64_t nm_v2_buffer_root_token(NMV2Buffer *buf) {
     if (buf->_iosurfaceRoot && buf->_iosurfaceRoot->_res.token_id != 0ULL) return buf->_iosurfaceRoot->_res.token_id;
     if (buf->_rootRes.token_id != 0ULL) return buf->_rootRes.token_id;
     return buf->_res.token_id;
+}
+
+// YES when `resource` is mapped GPU read-only (immutable host pages or a strict-RO IOSurface
+// import). A Write *declaration* on such a resource (useResource:, or a binding to a pipeline that
+// has no access reflection) is conservative bookkeeping, not a proven write: it is tracked as a read
+// instead of failing the whole command buffer. Definite writes (attachments, blit/fill/copy
+// destinations, mipmap generation, reflected shader writes) still fail closed.
+static inline BOOL nm_v2_resource_is_gpu_ro(id<MTLResource> resource) {
+    if ([resource isKindOfClass:[NMV2Buffer class]]) return ((NMV2Buffer *)resource)->_isGpuRo;
+    if ([resource isKindOfClass:[NMV2Texture class]]) {
+        NMV2Texture *t = (NMV2Texture *)resource;
+        return t->_gpuReadOnly || t->_isImmutableGpuRo;
+    }
+    return NO;
 }
 
 static inline uint64_t nm_v2_texture_root_token(NMV2Texture *tex) {
@@ -11117,6 +11141,44 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (instancetype)initWithDispatchQueue:(dispatch_queue_t)dispatchQueue;
 @end
 
+// One IOSurfaceSharedEventListener per MTLSharedEventListener (kept as an associated object), and
+// one shared listener on the default global queue for a nil listener. Each IOSurfaceSharedEventListener
+// sets up a Mach notification port and dispatch source, so creating one per notifyListener: call (as
+// before) churned ports and sources at the rate clients register notifications.
+static char kNMV2IosSharedEventListenerKey = 0;
+static os_unfair_lock sIosSharedEventListenerLock = OS_UNFAIR_LOCK_INIT;
+static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatch_queue_t q) {
+    Class lCls = NSClassFromString(@"IOSurfaceSharedEventListener");
+    if (!lCls || ![lCls instancesRespondToSelector:@selector(initWithDispatchQueue:)]) {
+        return nil;
+    }
+    if (!listener) {
+        static id sDefaultIosListener = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            dispatch_queue_t defQ = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+            sDefaultIosListener = [(id<NMV2IOSurfaceSharedEventListenerProtocol>)[lCls alloc]
+                initWithDispatchQueue:defQ];
+        });
+        return sDefaultIosListener;
+    }
+    os_unfair_lock_lock(&sIosSharedEventListenerLock);
+    id existing = objc_getAssociatedObject(listener, &kNMV2IosSharedEventListenerKey);
+    os_unfair_lock_unlock(&sIosSharedEventListenerLock);
+    if (existing) return existing;
+    id created = [(id<NMV2IOSurfaceSharedEventListenerProtocol>)[lCls alloc] initWithDispatchQueue:q];
+    if (!created) return nil;
+    os_unfair_lock_lock(&sIosSharedEventListenerLock);
+    id chosen = objc_getAssociatedObject(listener, &kNMV2IosSharedEventListenerKey);
+    if (!chosen) {
+        objc_setAssociatedObject(listener, &kNMV2IosSharedEventListenerKey, created,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        chosen = created;
+    }
+    os_unfair_lock_unlock(&sIosSharedEventListenerLock);
+    return chosen;
+}
+
 @implementation NMV2SharedEvent
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalSharedEvent"; }
 - (instancetype)initWithIOSurfaceSharedEvent:(id)iosEv {
@@ -11254,22 +11316,20 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     MTLSharedEventNotificationBlock copied = [block copy];
     if (_ioSurfaceSharedEvent &&
         [_ioSurfaceSharedEvent respondsToSelector:@selector(notifyListener:atValue:block:)]) {
-        Class lCls = NSClassFromString(@"IOSurfaceSharedEventListener");
-        if (lCls && [lCls instancesRespondToSelector:@selector(initWithDispatchQueue:)]) {
-            id iosListener = [(id<NMV2IOSurfaceSharedEventListenerProtocol>)[lCls alloc]
-                initWithDispatchQueue:q];
-            if (iosListener) {
-                NMV2SharedEvent *strongSelf = self;
-                [(id<NMV2IOSurfaceSharedEventProtocol>)_ioSurfaceSharedEvent
-                    notifyListener:iosListener
-                           atValue:value
-                             block:^(id _ev, uint64_t signaled) {
-                    (void)_ev;
-                    (void)iosListener;
+        id iosListener = nm_v2_iosurface_listener_for(listener, q);
+        if (iosListener) {
+            NMV2SharedEvent *strongSelf = self;
+            [(id<NMV2IOSurfaceSharedEventProtocol>)_ioSurfaceSharedEvent
+                notifyListener:iosListener
+                       atValue:value
+                         block:^(id _ev, uint64_t signaled) {
+                (void)_ev;
+                (void)iosListener;
+                @autoreleasepool {
                     copied(strongSelf, signaled);
-                }];
-                return;
-            }
+                }
+            }];
+            return;
         }
     }
     uint64_t curVal = 0;
@@ -16659,34 +16719,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
-    const BOOL isWriteBool = (usage & MTLResourceUsageWrite) != 0;
+    const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
     const uint32_t isWrite = isWriteBool ? 1u : 0u;
     std::vector<NMV2CmdPhysAccess> resAcc;
     if ([resource isKindOfClass:[NMV2Buffer class]]) {
         NMV2Buffer *b = (NMV2Buffer *)resource;
         if (b->_res.token_id == 0) return;
-        if (b->_isGpuRo && isWriteBool) {
-            NMV2_LOCK(_cmdBuf) {
-                if (!_cmdBuf->_error) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                                    @"compute useResource: cannot declare write usage on GPU read-only buffer");
-                }
-            }
-            return;
-        }
         nm_v2_append_buffer_subrange_access(resAcc, b, 0ULL, (uint64_t)b->_length, isWriteBool);
     } else if ([resource isKindOfClass:[NMV2Texture class]]) {
         NMV2Texture *t = (NMV2Texture *)resource;
         if (t->_res.token_id == 0) return;
-        if ((t->_gpuReadOnly || t->_isImmutableGpuRo) && isWriteBool) {
-            NMV2_LOCK(_cmdBuf) {
-                if (!_cmdBuf->_error) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                                    @"compute useResource: cannot declare write usage on GPU read-only texture");
-                }
-            }
-            return;
-        }
         nm_v2_append_texture_accesses(resAcc, t, isWriteBool);
     } else {
         return;
@@ -16951,10 +16993,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         NMV2Buffer *b = _boundBuffers[slot];
         NMV2TransientBO *tb = _boundTransientBuffers[slot];
         const BOOL isUbo = (_pipeline->_uboSlotMask & (1u << slot)) != 0u;
-        const uint8_t isWrite =
+        uint8_t isWrite =
             isUbo ? 0u
                   : ((!_pipeline->_hasBindingReflection || (_pipeline->_rwBufSlotMask & (1u << slot))) ? 1u : 0u);
         if (b && b->_res.token_id != 0) {
+            // Without access reflection a write is only assumed; a read-only buffer is bound as read.
+            if (b->_isGpuRo && isWrite != 0u && !_pipeline->_hasBindingReflection) isWrite = 0u;
             if (b->_isGpuRo && isWrite != 0u) {
                 NMV2_LOCK(_cmdBuf) {
                     _cmdBuf->_error = nm_make_error(
@@ -17095,9 +17139,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     return;
                 }
             }
+            const BOOL texRo = tex->_gpuReadOnly || tex->_isImmutableGpuRo;
             const BOOL texWritable = !_pipeline->_hasBindingReflection
-                ? ((tex->_desc.usage == MTLTextureUsageUnknown) ||
-                   ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0))
+                ? (!texRo && ((tex->_desc.usage == MTLTextureUsageUnknown) ||
+                              ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0)))
                 : ((t < 64u) ? ((_pipeline->_rwTexSlotMaskLo & (1ULL << t)) != 0ULL)
                              : ((_pipeline->_rwTexSlotMaskHi & (1ULL << (t - 64u))) != 0ULL));
             if (texWritable && (tex->_gpuReadOnly || tex->_isImmutableGpuRo)) {
@@ -17366,7 +17411,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     const uint32_t mapped = (fillMode == MTLTriangleFillModeLines) ? 1u : 0u;
     if (_fillMode != mapped) {
         _fillMode = mapped;
-        if (_pipeline) _pipelineStateDirty = YES;
+        if (_pipeline) {
+            _pipelineStateDirty = YES;
+            // Re-emitting pipeline state resets VFD_CNTL_0 to {0, 0}; re-bind vertex attributes, as
+            // setRenderPipelineState: does.
+            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+        }
     }
 }
 - (void)setTriangleFrontFillMode:(MTLTriangleFillMode)frontFillMode backFillMode:(MTLTriangleFillMode)backFillMode {
@@ -17757,7 +17807,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     const uint32_t mapped = nm_v2_map_cull_mode(cullMode);
     if (_cullMode != mapped) {
         _cullMode = mapped;
-        if (_pipeline) _pipelineStateDirty = YES;
+        if (_pipeline) {
+            _pipelineStateDirty = YES;
+            // Re-emitting pipeline state resets VFD_CNTL_0 to {0, 0}; re-bind vertex attributes, as
+            // setRenderPipelineState: does.
+            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+        }
     }
 }
 
@@ -17766,7 +17821,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     const uint32_t cw = (frontFacingWinding == MTLWindingClockwise) ? 1u : 0u;
     if (_frontFacingCw != cw) {
         _frontFacingCw = cw;
-        if (_pipeline) _pipelineStateDirty = YES;
+        if (_pipeline) {
+            _pipelineStateDirty = YES;
+            // Re-emitting pipeline state resets VFD_CNTL_0 to {0, 0}; re-bind vertex attributes, as
+            // setRenderPipelineState: does.
+            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+        }
     }
 }
 
@@ -18466,8 +18526,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     uint8_t slotIsWrite = isUbo
                         ? 0u
                         : ((!hasRefl || (rwBufMask & (1u << slot))) ? 1u : 0u);
-                    // nm04a Pillar 3 (#910 invariant 4 / #912 P0-1): Fail-closed on GPU writes to RO buffers
-                    // (even when !hasRefl, since non-reflected shaders may issue buffer writes).
+                    // nm04a Pillar 3: fail closed on reflected GPU writes to RO buffers. Without
+                    // reflection the write is only assumed, so a read-only buffer is bound as read.
+                    if (chosenBuf && chosenBuf->_isGpuRo && slotIsWrite != 0u && !hasRefl) slotIsWrite = 0u;
                     if (chosenBuf && chosenBuf->_isGpuRo && slotIsWrite != 0u) {
                         [self _recordError:NM_V2_ERR_INVALID_ARG
                                    message:[NSString stringWithFormat:@"graphics set %u shader attempts GPU write to read-only buffer at slot %u",
@@ -18556,11 +18617,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         return NO;
                     }
                 }
+                const BOOL texRo = tex->_gpuReadOnly || tex->_isImmutableGpuRo;
                 const BOOL texWritable = hasRefl
                     ? ((t < 64u) ? ((rwTexLo & (1ULL << t)) != 0ULL)
                                  : ((rwTexHi & (1ULL << (t - 64u))) != 0ULL))
-                    : ((tex->_desc.usage == MTLTextureUsageUnknown) ||
-                       ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0));
+                    : (!texRo && ((tex->_desc.usage == MTLTextureUsageUnknown) ||
+                                  ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0)));
                 if (texWritable && (tex->_gpuReadOnly || tex->_isImmutableGpuRo)) {
                     [self _recordError:NM_V2_ERR_INVALID_ARG
                                message:[NSString stringWithFormat:@"graphics set %u shader attempts GPU write to read-only texture at slot %u",
@@ -19062,7 +19124,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     (void)stages;
     if (_ended || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
-    const BOOL isWriteBool = (usage & MTLResourceUsageWrite) != 0;
+    const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
     const uint32_t isWrite = isWriteBool ? 1u : 0u;
     const uintptr_t rPtr = (uintptr_t)(__bridge const void *)resource;
     const uint32_t reqBit = isWriteBool ? 3u : 1u; // Write subsumes read
@@ -19073,15 +19135,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     if (NMV2Buffer *b = nm_v2_as_buffer(resource)) {
         if (b->_res.token_id != 0) {
-            if (b->_isGpuRo && isWriteBool) {
-                NMV2_LOCK(_cmdBuf) {
-                    if (!_cmdBuf->_error) {
-                        _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                                        @"render useResource: cannot declare write usage on GPU read-only buffer");
-                    }
-                }
-                return;
-            }
             if (b->_physRange.byteExtent != 0ULL) {
                 std::vector<NMV2CmdPhysAccess> acc;
                 nm_v2_append_buffer_subrange_access(acc, b, 0ULL, (uint64_t)b->_length, isWriteBool);
@@ -19103,15 +19156,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
     } else if (NMV2Texture *t = nm_v2_as_texture(resource)) {
         if (t->_res.token_id != 0) {
-            if ((t->_gpuReadOnly || t->_isImmutableGpuRo) && isWriteBool) {
-                NMV2_LOCK(_cmdBuf) {
-                    if (!_cmdBuf->_error) {
-                        _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                                        @"render useResource: cannot declare write usage on GPU read-only texture");
-                    }
-                }
-                return;
-            }
             if (t->_isBufferShadow || t->_iosurfaceShadowRoot || t->_plane1ShadowRoot ||
                 t->_iosurfaceRoot || t->_parentBuffer || t->_parentTexture) {
                 std::vector<NMV2CmdPhysAccess> acc;
@@ -20237,6 +20281,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     });
 
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+    if (fmt == NM_FMT_NONE) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
+        return nil;
+    }
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     const BOOL is3D = (desc.textureType == MTLTextureType3D);
     if (is3D && mips > 1) {
@@ -20365,6 +20413,15 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 nm_v2_log_nil_tex("newTextureWithDescriptor:", "depth_alloc_err", desc, fmt, arc, st->_dev);
                 return nil;
             }
+        } else if (info.cpu_ptr) {
+            // A recycled pool BO still holds its previous owner's pixels. Zero it like a fresh kernel
+            // BO (and like recycled buffers) so load passes and partial uploads never see them.
+            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
+                ? info.size_bytes
+                : tiled.total_bo_bytes;
+            memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                            info.token_kind, info.token_flags);
         }
         if (sampleCount > 1) {
             nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
@@ -20452,6 +20509,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const NSUInteger sampleCount = desc.sampleCount ? desc.sampleCount : 1;
     if (sampleCount != 1 && sampleCount != 2 && sampleCount != 4) return nil;
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+    if (fmt == NM_FMT_NONE) {
+        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
+        return nil;
+    }
     const NSUInteger bpr = bytesPerRow ? bytesPerRow : [self requiredLinearTextureBytesPerRowForDescriptor:desc];
     const uint64_t allocH = nm_v2_linear_alloc_height(desc, sampleCount);
     if (bpr == 0 || allocH == 0 || allocH > (UINT64_MAX / (uint64_t)bpr)) {
@@ -20497,6 +20558,16 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "resource_alloc_err", desc, fmt, arc, st->_dev);
             return nil;
         }
+    } else if (info.cpu_ptr) {
+        // A recycled pool BO still holds its previous owner's pixels (masks, icons, partial
+        // replaceRegion: uploads, MTLLoadActionLoad passes would read them). Zero it like a fresh
+        // kernel BO.
+        const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
+            ? info.size_bytes
+            : totalBytes;
+        memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+        nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                        info.token_kind, info.token_flags);
     }
     NMV2Texture *tex = [[NMV2Texture alloc] init];
     tex->_device = (id<MTLDevice>)self;
@@ -21268,6 +21339,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
     const NSUInteger sampleCount = desc.sampleCount ? desc.sampleCount : 1;
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+    if (fmt == NM_FMT_NONE) return MTLSizeAndAlign{ 0, 4096u };
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     const BOOL is3D = (desc.textureType == MTLTextureType3D);
     if (is3D && mips > 1) return MTLSizeAndAlign{ 0, 4096u };
