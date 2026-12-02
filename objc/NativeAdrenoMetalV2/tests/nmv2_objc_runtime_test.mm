@@ -2259,6 +2259,137 @@ static void bench_realtime_waiter_under_cpu_contention(id<MTLDevice> dispatchDev
 }
 
 
+static void test_depth_stencil_buffer_texture_copies(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+
+    auto makeDsTex = [&](MTLPixelFormat fmt, NSUInteger w, NSUInteger h) -> id<MTLTexture> {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                      width:w
+                                                                                     height:h
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+        assert(t != nil);
+        return t;
+    };
+
+    // 1. Single-plane Depth32Float, Depth16Unorm, Stencil8 (aligned + unaligned B2T & T2B).
+    struct Case {
+        MTLPixelFormat fmt;
+        NSUInteger bpp;
+        MTLBlitOption altOpt;
+        MTLBlitOption badOpt;
+    };
+    const Case cases[] = {
+        {MTLPixelFormatDepth32Float, 4, MTLBlitOptionDepthFromDepthStencil, MTLBlitOptionStencilFromDepthStencil},
+        {MTLPixelFormatDepth16Unorm, 2, MTLBlitOptionDepthFromDepthStencil, MTLBlitOptionStencilFromDepthStencil},
+        {MTLPixelFormatStencil8,     1, MTLBlitOptionStencilFromDepthStencil, MTLBlitOptionDepthFromDepthStencil},
+    };
+    for (const Case &c : cases) {
+        id<MTLTexture> tex = makeDsTex(c.fmt, 64, 32);
+        const NSUInteger alignedBpr = ((64 * c.bpp) + 63) & ~63;
+        const NSUInteger unalignedBpr = 64 * c.bpp + (c.bpp < 64 ? c.bpp : 4);
+        id<MTLBuffer> src = [dev newBufferWithLength:unalignedBpr * 32 + 256 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> dst = [dev newBufferWithLength:unalignedBpr * 32 + 256 options:MTLResourceStorageModeShared];
+        assert(src != nil && dst != nil);
+        memset([src contents], 0x5A, src.length);
+
+        // Aligned B2T + T2B with MTLBlitOptionNone
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:alignedBpr sourceBytesPerImage:alignedBpr * 32
+                    sourceSize:MTLSizeMake(64, 32, 1) toTexture:tex
+              destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)
+                       options:MTLBlitOptionNone];
+            [bl copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(64, 32, 1) toBuffer:dst destinationOffset:0
+         destinationBytesPerRow:alignedBpr destinationBytesPerImage:alignedBpr * 32
+                        options:MTLBlitOptionNone];
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        }
+        // Unaligned staged B2T + T2B with explicit matching Depth/Stencil option
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:src sourceOffset:4 sourceBytesPerRow:unalignedBpr sourceBytesPerImage:unalignedBpr * 32
+                    sourceSize:MTLSizeMake(64, 32, 1) toTexture:tex
+              destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)
+                       options:c.altOpt];
+            [bl copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(64, 32, 1) toBuffer:dst destinationOffset:4
+         destinationBytesPerRow:unalignedBpr destinationBytesPerImage:unalignedBpr * 32
+                        options:c.altOpt];
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        }
+        // Mismatched option still fails honestly
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:alignedBpr sourceBytesPerImage:alignedBpr * 32
+                    sourceSize:MTLSizeMake(64, 32, 1) toTexture:tex
+              destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)
+                       options:c.badOpt];
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusError && cb.error != nil);
+        }
+    }
+
+    // 2. Combined Depth32Float_Stencil8: per-plane Depth and Stencil B2T + T2B succeed; None fails honestly.
+    {
+        id<MTLTexture> ds = makeDsTex(MTLPixelFormatDepth32Float_Stencil8, 64, 32);
+        id<MTLBuffer> dBuf = [dev newBufferWithLength:256 * 32 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> sBuf = [dev newBufferWithLength:64 * 32 options:MTLResourceStorageModeShared];
+        assert(dBuf != nil && sBuf != nil);
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:dBuf sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:256 * 32
+                    sourceSize:MTLSizeMake(64, 32, 1) toTexture:ds
+              destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)
+                       options:MTLBlitOptionDepthFromDepthStencil];
+            [bl copyFromBuffer:sBuf sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:64 * 32
+                    sourceSize:MTLSizeMake(64, 32, 1) toTexture:ds
+              destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)
+                       options:MTLBlitOptionStencilFromDepthStencil];
+            [bl copyFromTexture:ds sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(64, 32, 1) toBuffer:dBuf destinationOffset:0
+         destinationBytesPerRow:256 destinationBytesPerImage:256 * 32
+                        options:MTLBlitOptionDepthFromDepthStencil];
+            [bl copyFromTexture:ds sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(64, 32, 1) toBuffer:sBuf destinationOffset:0
+         destinationBytesPerRow:64 destinationBytesPerImage:64 * 32
+                        options:MTLBlitOptionStencilFromDepthStencil];
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        }
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:dBuf sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:256 * 32
+                    sourceSize:MTLSizeMake(64, 32, 1) toTexture:ds
+              destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)
+                       options:MTLBlitOptionNone];
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusError && cb.error != nil);
+        }
+    }
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -2297,6 +2428,7 @@ int main() {
         NMV2_RUN_TEST(test_buffer_tracking_root_token_nocopy_and_small_slab, dev);
         NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
         NMV2_RUN_TEST(test_bc1_to_bc7_textures_uploads_and_blits, dev);
+        NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

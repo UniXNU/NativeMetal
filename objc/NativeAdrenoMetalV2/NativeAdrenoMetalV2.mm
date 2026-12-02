@@ -10621,7 +10621,7 @@ static NMV2TransientBO *nm_v2_alloc_transient_bo(id<MTLDevice> device, uint16_t 
 // Acquire a pooled raw arena chunk without eagerly zeroing the entire chunk; callers MUST
 // initialize/zero every sub-allocated slice before GPU consumption. Sets `_highWaterBytes`
 // to full capacity so if a chunk is ever popped via `nm_v2_alloc_transient_bo`, it still zeroes.
-static NMV2TransientBO *nm_v2_alloc_raw_transient_chunk(id<MTLDevice> device, uint16_t kind,
+[[maybe_unused]] static NMV2TransientBO *nm_v2_alloc_raw_transient_chunk(id<MTLDevice> device, uint16_t kind,
                                                         uint64_t chunkBytes) {
     NMV2DeviceState *st = nm_v2_state(device);
     if (!st || !st->_dev || chunkBytes == 0ULL) return nil;
@@ -12632,15 +12632,18 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     if (!src) return nil;
     NMV2Function *fn = [[NMV2Function alloc] init];
     fn->_device = src->_device;
+    fn->_parentLibrary = src->_parentLibrary;
     fn->_name = [src->_name copy];
     fn->_specializedName = [src->_specializedName copy];
     fn->_functionType = src->_functionType;
     fn->_options = src->_options;
     fn->_metallibData = src->_metallibData;
+    fn->_specializedBitcodeData = src->_specializedBitcodeData;
     fn->_dependentLibraries = src->_dependentLibraries;
     fn->_isStitched = src->_isStitched;
     fn->_stitchData = src->_stitchData;
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
+    fn->_usesBufferVaTable = src->_usesBufferVaTable;
     NMV2_LOCK(src) {
         fn->_functionConstantsDictionary = src->_functionConstantsDictionary;
         fn->_declaredFunctionConstantIndices = src->_declaredFunctionConstantIndices;
@@ -15172,6 +15175,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         }
         NMV2_LOCK(self) {
             [_retainedObjects addObject:standalone];
+            _descArenaOffset += (uint64_t)sliceBytes;
         }
         return standalone;
     }
@@ -15193,6 +15197,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
                                             chunk->_res.token_kind,
                                             chunk->_res.token_flags);
         }
+        _descArenaOffset += (uint64_t)sliceBytes;
     }
     memset((uint8_t *)chunk->_res.cpu_ptr + off, 0, poolBytes);
     if (outOffset) *outOffset = off;
@@ -18321,8 +18326,6 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const NSUInteger dBOX = destinationOrigin.x / sBi.blockW, dBOY = destinationOrigin.y / sBi.blockH;
     const NSUInteger bW = (NSUInteger)((sourceSize.width + sBi.blockW - 1u) / sBi.blockW);
     const NSUInteger bH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)sourceSize.height, sBi.blockH);
-    const NSUInteger sBH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)sh, sBi.blockH);
-    const NSUInteger dBH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)dh, sBi.blockH);
     if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"sub-rect linear copyFromTexture requires CPU-mapped textures");
@@ -18497,19 +18500,16 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
       destinationLevel:(NSUInteger)destinationLevel
      destinationOrigin:(MTLOrigin)destinationOrigin
                options:(MTLBlitOption)options {
-    if (options != MTLBlitOptionNone) {
-        if (_cmdBuf) {
+    if (![sourceBuffer isKindOfClass:[NMV2Buffer class]] ||
+        ![destinationTexture isKindOfClass:[NMV2Texture class]] ||
+        !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
+        sourceSize.depth == 0) {
+        if (options != MTLBlitOptionNone && _cmdBuf) {
             NMV2_LOCK(_cmdBuf) {
                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromBuffer:toTexture: non-default MTLBlitOption is unsupported");
             }
         }
-        return;
-    }
-    if (![sourceBuffer isKindOfClass:[NMV2Buffer class]] ||
-        ![destinationTexture isKindOfClass:[NMV2Texture class]] ||
-        !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
-        sourceSize.depth == 0) {
         return;
     }
     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
@@ -18522,14 +18522,65 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
         return;
     }
-    if ((d->_desc && d->_desc.sampleCount > 1) || nm_v2_is_depth_stencil_format(d->_nmPixelFormat)) {
+    if (d->_desc && d->_desc.sampleCount > 1) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                            @"copyFromBuffer:toTexture: MSAA or depth/stencil textures are unsupported");
+                                            @"copyFromBuffer:toTexture: MSAA textures are unsupported");
         }
         return;
     }
     const uint16_t fmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+    if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        const BOOL wantDepth = (options == MTLBlitOptionDepthFromDepthStencil);
+        const BOOL wantStencil = (options == MTLBlitOptionStencilFromDepthStencil);
+        if ((wantDepth || wantStencil) &&
+            d->_layout == NM_LAYOUT_TILED_6_3 &&
+            destinationLevel == 0 && destinationOrigin.z == 0 && sourceSize.depth == 1) {
+            const MTLPixelFormat viewMtlFmt = wantDepth
+                ? MTLPixelFormatDepth32Float
+                : (MTLPixelFormat)261 /* MTLPixelFormatX32_Stencil8 */;
+            id<MTLTexture> planeView = [d newTextureViewWithPixelFormat:viewMtlFmt
+                                                            textureType:MTLTextureType2D
+                                                                 levels:NSMakeRange(0, 1)
+                                                                 slices:NSMakeRange(destinationSlice, 1)];
+            if (planeView) {
+                [self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset
+                   sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage
+                          sourceSize:sourceSize toTexture:planeView
+                    destinationSlice:0 destinationLevel:0 destinationOrigin:destinationOrigin
+                             options:MTLBlitOptionNone];
+                return;
+            }
+        }
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                            @"copyFromBuffer:toTexture: combined Depth32Float_Stencil8 requires TILE6_3 level 0 with DepthFromDepthStencil or StencilFromDepthStencil");
+        }
+        return;
+    }
+    if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT) {
+        if (options != MTLBlitOptionNone && options != MTLBlitOptionDepthFromDepthStencil) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromBuffer:toTexture: unsupported MTLBlitOption for depth texture");
+            }
+            return;
+        }
+    } else if (fmt == NM_FMT_STENCIL8) {
+        if (options != MTLBlitOptionNone && options != MTLBlitOptionStencilFromDepthStencil) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromBuffer:toTexture: unsupported MTLBlitOption for stencil texture");
+            }
+            return;
+        }
+    } else if (options != MTLBlitOptionNone) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                            @"copyFromBuffer:toTexture: non-default MTLBlitOption is unsupported");
+        }
+        return;
+    }
     NMV2FormatBlockInfo bi{};
     if (!nm_v2_get_format_block_info(fmt, &bi)) {
         NMV2_LOCK(_cmdBuf) {
@@ -18548,14 +18599,25 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     uint64_t mipOff = 0;
     NSUInteger texPitch = 0, lw = 0, lh = 0;
     if (d->_layout == NM_LAYOUT_UBWC_4 || d->_layout == NM_LAYOUT_TILED_6_3) {
-        if (destinationLevel != 0 || destinationSlice != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
+        const BOOL allowTiledSlice =
+            (d->_layout == NM_LAYOUT_TILED_6_3 && destinationSlice > 0 && d->_layerSizeBytes > 0u &&
+             destinationSlice < nm_v2_total_slices_for_desc(d->_desc));
+        if (destinationLevel != 0 || (destinationSlice != 0 && !allowTiledSlice) ||
+            destinationOrigin.z != 0 || sourceSize.depth != 1) {
             NMV2_LOCK(_cmdBuf) {
                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromBuffer:toTexture: non-zero mip/slice/3D on tiled/UBWC texture unsupported");
             }
             return;
         }
-        mipOff = 0;
+        mipOff = allowTiledSlice ? ((uint64_t)destinationSlice * (uint64_t)d->_layerSizeBytes) : 0ULL;
+        if (mipOff >= d->_res.size_bytes) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                                @"copyFromBuffer:toTexture: tiled slice offset out of range");
+            }
+            return;
+        }
         texPitch = d->_bytesPerRow;
         lw = d->_desc.width;
         lh = d->_desc.height;
@@ -18583,7 +18645,6 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const NSUInteger bOY = destinationOrigin.y / bi.blockH;
     const NSUInteger bW = (NSUInteger)((sourceSize.width + bi.blockW - 1u) / bi.blockW);
     const NSUInteger bH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)sourceSize.height, bi.blockH);
-    const NSUInteger bLH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)lh, bi.blockH);
     const uint64_t rowBytes = (uint64_t)bW * (uint64_t)bpp;
     const uint64_t effBpr = sourceBytesPerRow ? (uint64_t)sourceBytesPerRow : rowBytes;
     if (effBpr < rowBytes || effBpr > UINT32_MAX || sourceOffset > s->_length) {
@@ -18929,19 +18990,16 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
  destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
 destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                 options:(MTLBlitOption)options {
-    if (options != MTLBlitOptionNone) {
-        if (_cmdBuf) {
+    if (![sourceTexture isKindOfClass:[NMV2Texture class]] ||
+        ![destinationBuffer isKindOfClass:[NMV2Buffer class]] ||
+        !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
+        sourceSize.depth == 0) {
+        if (options != MTLBlitOptionNone && _cmdBuf) {
             NMV2_LOCK(_cmdBuf) {
                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture:toBuffer: non-default MTLBlitOption is unsupported");
             }
         }
-        return;
-    }
-    if (![sourceTexture isKindOfClass:[NMV2Texture class]] ||
-        ![destinationBuffer isKindOfClass:[NMV2Buffer class]] ||
-        !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
-        sourceSize.depth == 0) {
         return;
     }
     NMV2Texture *s = (NMV2Texture *)sourceTexture;
@@ -18953,14 +19011,65 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         return;
     }
     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
-    if ((s->_desc && s->_desc.sampleCount > 1) || nm_v2_is_depth_stencil_format(s->_nmPixelFormat)) {
+    if (s->_desc && s->_desc.sampleCount > 1) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                            @"copyFromTexture:toBuffer: MSAA or depth/stencil textures are unsupported");
+                                            @"copyFromTexture:toBuffer: MSAA textures are unsupported");
         }
         return;
     }
     const uint16_t fmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+    if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        const BOOL wantDepth = (options == MTLBlitOptionDepthFromDepthStencil);
+        const BOOL wantStencil = (options == MTLBlitOptionStencilFromDepthStencil);
+        if ((wantDepth || wantStencil) &&
+            s->_layout == NM_LAYOUT_TILED_6_3 &&
+            sourceLevel == 0 && sourceOrigin.z == 0 && sourceSize.depth == 1) {
+            const MTLPixelFormat viewMtlFmt = wantDepth
+                ? MTLPixelFormatDepth32Float
+                : (MTLPixelFormat)261 /* MTLPixelFormatX32_Stencil8 */;
+            id<MTLTexture> planeView = [s newTextureViewWithPixelFormat:viewMtlFmt
+                                                            textureType:MTLTextureType2D
+                                                                 levels:NSMakeRange(0, 1)
+                                                                 slices:NSMakeRange(sourceSlice, 1)];
+            if (planeView) {
+                [self copyFromTexture:planeView sourceSlice:0 sourceLevel:0
+                         sourceOrigin:sourceOrigin sourceSize:sourceSize
+                             toBuffer:destinationBuffer destinationOffset:destinationOffset
+               destinationBytesPerRow:destinationBytesPerRow destinationBytesPerImage:destinationBytesPerImage
+                              options:MTLBlitOptionNone];
+                return;
+            }
+        }
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                            @"copyFromTexture:toBuffer: combined Depth32Float_Stencil8 requires TILE6_3 level 0 with DepthFromDepthStencil or StencilFromDepthStencil");
+        }
+        return;
+    }
+    if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT) {
+        if (options != MTLBlitOptionNone && options != MTLBlitOptionDepthFromDepthStencil) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromTexture:toBuffer: unsupported MTLBlitOption for depth texture");
+            }
+            return;
+        }
+    } else if (fmt == NM_FMT_STENCIL8) {
+        if (options != MTLBlitOptionNone && options != MTLBlitOptionStencilFromDepthStencil) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromTexture:toBuffer: unsupported MTLBlitOption for stencil texture");
+            }
+            return;
+        }
+    } else if (options != MTLBlitOptionNone) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                            @"copyFromTexture:toBuffer: non-default MTLBlitOption is unsupported");
+        }
+        return;
+    }
     NMV2FormatBlockInfo bi{};
     if (!nm_v2_get_format_block_info(fmt, &bi)) {
         NMV2_LOCK(_cmdBuf) {
@@ -18979,14 +19088,25 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     uint64_t mipOff = 0;
     NSUInteger texPitch = 0, lw = 0, lh = 0;
     if (s->_layout == NM_LAYOUT_UBWC_4 || s->_layout == NM_LAYOUT_TILED_6_3) {
-        if (sourceLevel != 0 || sourceSlice != 0 || sourceOrigin.z != 0 || sourceSize.depth != 1) {
+        const BOOL allowTiledSlice =
+            (s->_layout == NM_LAYOUT_TILED_6_3 && sourceSlice > 0 && s->_layerSizeBytes > 0u &&
+             sourceSlice < nm_v2_total_slices_for_desc(s->_desc));
+        if (sourceLevel != 0 || (sourceSlice != 0 && !allowTiledSlice) ||
+            sourceOrigin.z != 0 || sourceSize.depth != 1) {
             NMV2_LOCK(_cmdBuf) {
                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture:toBuffer: non-zero mip/slice/3D on tiled/UBWC texture unsupported");
             }
             return;
         }
-        mipOff = 0;
+        mipOff = allowTiledSlice ? ((uint64_t)sourceSlice * (uint64_t)s->_layerSizeBytes) : 0ULL;
+        if (mipOff >= s->_res.size_bytes) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                                @"copyFromTexture:toBuffer: tiled slice offset out of range");
+            }
+            return;
+        }
         texPitch = s->_bytesPerRow;
         lw = s->_desc.width;
         lh = s->_desc.height;
@@ -19014,7 +19134,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     const NSUInteger bOY = sourceOrigin.y / bi.blockH;
     const NSUInteger bW = (NSUInteger)((sourceSize.width + bi.blockW - 1u) / bi.blockW);
     const NSUInteger bH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)sourceSize.height, bi.blockH);
-    const NSUInteger bLH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)lh, bi.blockH);
     const uint64_t rowBytes = (uint64_t)bW * (uint64_t)bpp;
     const uint64_t effBpr = destinationBytesPerRow ? (uint64_t)destinationBytesPerRow : rowBytes;
     if (effBpr < rowBytes || effBpr > UINT32_MAX || destinationOffset > d->_length) {
@@ -26740,15 +26859,18 @@ static const char *nm_v2_compiler_rev_str(void) {
 static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     NMV2Function *fn = [[NMV2Function alloc] init];
     fn->_device = src->_device;
+    fn->_parentLibrary = src->_parentLibrary;
     fn->_name = [src->_name copy];
     fn->_specializedName = [src->_specializedName copy];
     fn->_functionType = src->_functionType;
     fn->_options = src->_options;
     fn->_metallibData = src->_metallibData;
+    fn->_specializedBitcodeData = src->_specializedBitcodeData;
     fn->_dependentLibraries = src->_dependentLibraries;
     fn->_isStitched = src->_isStitched;
     fn->_stitchData = src->_stitchData;
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
+    fn->_usesBufferVaTable = src->_usesBufferVaTable;
     [fn _copyFunctionConstantMetadataFrom:src];
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
     memcpy(fn->_fcHash, src->_fcHash, 32);
