@@ -849,6 +849,86 @@ static inline uint64_t nm_v2_linear_alloc_height(MTLTextureDescriptor *desc, NSU
     return (h + 3ULL) & ~3ULL;
 }
 
+// Block geometry of a pixel format: 1x1 for ordinary formats, 4x4 blocks of 8 or 16 bytes for BC1-BC7.
+struct NMV2FormatBlockInfo {
+    uint32_t blockW;
+    uint32_t blockH;
+    uint32_t bytesPerBlock;
+    BOOL isCompressed;
+};
+
+static inline BOOL nm_v2_get_format_block_info(uint16_t fmt, NMV2FormatBlockInfo *out) {
+    if (!out) return NO;
+    uint32_t bw = 0u, bh = 0u, bpb = 0u;
+    if (nm_v2_format_block_info(fmt, &bw, &bh, &bpb) == 0u || bw == 0u || bh == 0u || bpb == 0u) {
+        return NO;
+    }
+    out->blockW = bw;
+    out->blockH = bh;
+    out->bytesPerBlock = bpb;
+    out->isCompressed = (bw > 1u || bh > 1u);
+    return YES;
+}
+
+static inline BOOL nm_v2_is_compressed_mtl_pixel_format(MTLPixelFormat pf) {
+    const uint64_t raw = (uint64_t)pf;
+    return (raw >= 130ULL && raw <= 153ULL) || // BC1..BC7
+           (raw >= 160ULL && raw <= 167ULL) || // PVRTC
+           (raw >= 170ULL && raw <= 183ULL) || // EAC / ETC2
+           (raw >= 186ULL && raw <= 238ULL);   // ASTC
+}
+
+static inline uint64_t nm_v2_block_rows_for_height(uint64_t height, uint32_t blockH) {
+    if (height == 0ULL || blockH == 0u) return 0ULL;
+    if (blockH == 1u) return height;
+    if (height > UINT64_MAX - (uint64_t)(blockH - 1u)) return 0ULL;
+    return (height + (uint64_t)(blockH - 1u)) / (uint64_t)blockH;
+}
+
+static inline uint64_t nm_v2_row_bytes_for_width(uint64_t width, const NMV2FormatBlockInfo &bi) {
+    if (width == 0ULL || bi.blockW == 0u || bi.bytesPerBlock == 0u) return 0ULL;
+    const uint64_t blocks = (bi.blockW == 1u)
+        ? width
+        : ((width <= UINT64_MAX - (uint64_t)(bi.blockW - 1u))
+               ? ((width + (uint64_t)(bi.blockW - 1u)) / (uint64_t)bi.blockW)
+               : 0ULL);
+    if (blocks == 0ULL || blocks > UINT64_MAX / (uint64_t)bi.bytesPerBlock) return 0ULL;
+    return blocks * (uint64_t)bi.bytesPerBlock;
+}
+
+// Rows of a linear allocation: block rows for compressed formats, GMEM-padded pixel rows otherwise.
+static inline uint64_t nm_v2_linear_alloc_rows(MTLTextureDescriptor *desc,
+                                               NSUInteger sampleCount,
+                                               const NMV2FormatBlockInfo &bi) {
+    if (!desc || desc.height == 0) return 0ULL;
+    if (bi.isCompressed) {
+        return nm_v2_block_rows_for_height((uint64_t)desc.height, bi.blockH);
+    }
+    return nm_v2_linear_alloc_height(desc, sampleCount);
+}
+
+// A copy region inside a mip level; for compressed formats origins must sit on block boundaries and
+// sizes must be whole blocks unless they reach the edge of the level.
+static inline BOOL nm_v2_validate_block_region(NSUInteger originX,
+                                               NSUInteger originY,
+                                               NSUInteger sizeW,
+                                               NSUInteger sizeH,
+                                               NSUInteger mipW,
+                                               NSUInteger mipH,
+                                               const NMV2FormatBlockInfo &bi) {
+    if (originX > mipW || sizeW > mipW - originX ||
+        originY > mipH || sizeH > mipH - originY) {
+        return NO;
+    }
+    if (!bi.isCompressed) return YES;
+    // The origin must sit on a block edge. The size need not be whole blocks: like Apple's driver, the
+    // region covers every block it touches (Photos uploads 240x150 aspect-fit BC7 sprites into 240x240
+    // atlas slots). An origin on a block edge plus origin + size <= the level size keeps those blocks
+    // inside the level's ceil(w / bw) x ceil(h / bh) block grid.
+    if ((originX % bi.blockW) != 0 || (originY % bi.blockH) != 0) return NO;
+    return YES;
+}
+
 static inline NSString *nm_v2_hex16(const uint8_t digest[16]) {
     char buf[33];
     static const char kHex[] = "0123456789abcdef";
@@ -7984,26 +8064,35 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
                         (unsigned long)_length);
         return nil;
     }
-    const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
+    // Block geometry: compressed (BC1-BC7) rows are 4x4 block rows of 8 or 16 bytes per block.
+    NMV2FormatBlockInfo bi{};
+    const BOOL haveBi = nm_v2_get_format_block_info(fmt, &bi);
+    const uint32_t bpp = haveBi ? bi.bytesPerBlock : 0u;
+    if (haveBi && bi.isCompressed && desc.textureType == MTLTextureTypeTextureBuffer) {
+        nm_v2_oslog_err("buf.newLinearTex -> nil (compressed texture buffer mtlFmt=%lu)",
+                        (unsigned long)desc.pixelFormat);
+        return nil;
+    }
+    const uint64_t rowCount = haveBi ? nm_v2_block_rows_for_height((uint64_t)desc.height, bi.blockH) : 0ULL;
     const NSUInteger bpr = bytesPerRow
         ? bytesPerRow
         : (NSUInteger)nm_v2_required_linear_bytes_per_row(fmt, (uint32_t)desc.width);
-    if (bpr == 0 || bpp == 0 || desc.height > (NSUInteger)(UINT64_MAX / bpr)) {
+    if (bpr == 0 || bpp == 0 || rowCount == 0 || rowCount > (UINT64_MAX / (uint64_t)bpr)) {
         nm_v2_oslog_err("buf.newLinearTex -> nil (bad_bpr mtlFmt=%lu nmFmt=%u bpp=%u %lux%lu bpr=%lu)",
                         (unsigned long)desc.pixelFormat, (unsigned)fmt, (unsigned)bpp,
                         (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)bpr);
         return nil;
     }
-    const uint64_t rowPixelsBytes = (uint64_t)desc.width * (uint64_t)bpp;
-    if (rowPixelsBytes > (uint64_t)bpr) {
+    const uint64_t rowPixelsBytes = nm_v2_row_bytes_for_width((uint64_t)desc.width, bi);
+    if (rowPixelsBytes == 0 || rowPixelsBytes > (uint64_t)bpr) {
         nm_v2_oslog_err("buf.newLinearTex -> nil (bpr_too_small mtlFmt=%lu %lux%lu bpp=%u bpr=%lu)",
                         (unsigned long)desc.pixelFormat, (unsigned long)desc.width, (unsigned long)desc.height,
                         (unsigned)bpp, (unsigned long)bpr);
         return nil;
     }
     const uint64_t tightSliceBytes =
-        ((desc.height > 1u) ? ((uint64_t)(desc.height - 1u) * (uint64_t)bpr) : 0ULL) + rowPixelsBytes;
-    const uint64_t fullSliceBytes = (uint64_t)bpr * (uint64_t)desc.height;
+        ((rowCount > 1u) ? ((rowCount - 1u) * (uint64_t)bpr) : 0ULL) + rowPixelsBytes;
+    const uint64_t fullSliceBytes = (uint64_t)bpr * rowCount;
     const NSUInteger zOrLayers = (desc.textureType == MTLTextureType3D)
         ? (desc.depth ? desc.depth : 1)
         : nm_v2_total_slices_for_desc(desc);
@@ -8037,6 +8126,12 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 
     const BOOL needsAlignShadow =
         ((bpr & 63u) != 0u) || (((_res.gpu_va + (uint64_t)offset) & 63ULL) != 0ULL);
+    if (needsAlignShadow && bi.isCompressed) {
+        // The alignment shadow copies pixel rows; compressed formats would need block rows.
+        nm_v2_oslog_err("buf.newLinearTex -> nil (compressed format needs 64B-aligned address and bytesPerRow mtlFmt=%lu)",
+                        (unsigned long)desc.pixelFormat);
+        return nil;
+    }
     if (needsAlignShadow && _res.cpu_ptr != nullptr) {
         const NSUInteger shadowBpr = (bpr + 63u) & ~((NSUInteger)63u);
         const uint64_t rawShadowSlice = (uint64_t)shadowBpr * (uint64_t)desc.height;
@@ -8638,7 +8733,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
     return (mips > 1 && _layout == NM_LAYOUT_LINEAR && _hasMipLayout &&
             !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
-            (!_desc || _desc.sampleCount <= 1));
+            (!_desc || (!nm_v2_is_compressed_mtl_pixel_format(_desc.pixelFormat) && _desc.sampleCount <= 1)));
 }
 - (BOOL)_resolveMipLevel:(NSUInteger)level
                    slice:(NSUInteger)slice
@@ -8691,22 +8786,35 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     const NSUInteger ld = (_desc && _desc.textureType == MTLTextureType3D)
         ? ((_desc.depth >> level) ? (_desc.depth >> level) : 1)
         : 1;
-    if (region.origin.x > lw || region.size.width > lw - region.origin.x ||
-        region.origin.y > lh || region.size.height > lh - region.origin.y ||
+    const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+    NMV2FormatBlockInfo bi{};
+    if (!nm_v2_get_format_block_info(fmt, &bi)) return;
+    if (!nm_v2_validate_block_region(region.origin.x, region.origin.y,
+                                     region.size.width, region.size.height, lw, lh, bi) ||
         region.origin.z > ld || region.size.depth > ld - region.origin.z) {
         return;
     }
-    const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
-    const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
-    if (bpp == 0) return;
-    const NSUInteger xByteOff = region.origin.x * bpp;
-    const NSUInteger copyRow = region.size.width * bpp;
+    // Compressed formats address whole 4x4 blocks: rows are block rows, x offsets are block columns.
+    const uint64_t xByteOff64 = (uint64_t)(region.origin.x / bi.blockW) * (uint64_t)bi.bytesPerBlock;
+    const uint64_t copyRow64 = nm_v2_row_bytes_for_width((uint64_t)region.size.width, bi);
+    const uint64_t yRowStart = (uint64_t)(region.origin.y / bi.blockH);
+    const uint64_t copyRowCount = nm_v2_block_rows_for_height((uint64_t)region.size.height, bi.blockH);
+    const uint64_t mipRowCount = nm_v2_block_rows_for_height((uint64_t)lh, bi.blockH);
+    if (copyRow64 == 0 || copyRowCount == 0 || mipRowCount == 0 ||
+        xByteOff64 > NSUIntegerMax || copyRow64 > NSUIntegerMax) {
+        return;
+    }
+    const NSUInteger xByteOff = (NSUInteger)xByteOff64;
+    const NSUInteger copyRow = (NSUInteger)copyRow64;
     const NSUInteger srcStride = bytesPerRow ? bytesPerRow : copyRow;
     if (copyRow > srcStride || xByteOff > dstPitch || copyRow > dstPitch - xByteOff) {
         return;
     }
-    const NSUInteger srcImageStride = bytesPerImage ? bytesPerImage : (srcStride * region.size.height);
+    const uint64_t srcImageStride = bytesPerImage
+        ? (uint64_t)bytesPerImage
+        : ((uint64_t)srcStride * copyRowCount);
     if (_iosurfaceShadowRoot) {
+        if (bi.isCompressed) return;
         // #510: Shadowed IOSurface textures write directly into the real IOSurface using its
         // physical pitch (`origBpr`) while holding the root reservation (serializing against any
         // in-flight GPU writeback) and invalidate `_shadowHasValidData`.
@@ -8769,7 +8877,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     }
     const uint64_t texSliceStride = _layerSizeBytes
         ? (uint64_t)_layerSizeBytes
-        : (_bytesPerImage ? (uint64_t)_bytesPerImage : ((uint64_t)dstPitch * (uint64_t)lh));
+        : (_bytesPerImage ? (uint64_t)_bytesPerImage : ((uint64_t)dstPitch * mipRowCount));
     NMV2DeviceState *invSt = nm_v2_state(_device);
     NMV2PhysRange pr{}, p1Pr{};
     const BOOL hasPr = invSt && nm_v2_texture_effective_phys_range(self, &pr);
@@ -8800,11 +8908,11 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     }
     const uint64_t dstStartOff =
         baseOff + (uint64_t)region.origin.z * texSliceStride +
-        (uint64_t)region.origin.y * (uint64_t)dstPitch + (uint64_t)xByteOff;
+        yRowStart * (uint64_t)dstPitch + (uint64_t)xByteOff;
     (void)nm_v2_copy_2d_rows_safe(
         (uint8_t *)_res.cpu_ptr, _res.size_bytes, dstStartOff, (uint64_t)dstPitch, texSliceStride, 0ULL,
-        (const uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)srcStride, (uint64_t)srcImageStride, 0ULL,
-        NO, (size_t)copyRow, (size_t)region.size.height, (size_t)region.size.depth);
+        (const uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)srcStride, srcImageStride, 0ULL,
+        NO, (size_t)copyRow, (size_t)copyRowCount, (size_t)region.size.depth);
     if (backingSurf) {
         IOSurfaceUnlock(backingSurf, 0, nullptr);
     }
@@ -8849,22 +8957,35 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     const NSUInteger ld = (_desc && _desc.textureType == MTLTextureType3D)
         ? ((_desc.depth >> level) ? (_desc.depth >> level) : 1)
         : 1;
-    if (region.origin.x > lw || region.size.width > lw - region.origin.x ||
-        region.origin.y > lh || region.size.height > lh - region.origin.y ||
+    const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+    NMV2FormatBlockInfo bi{};
+    if (!nm_v2_get_format_block_info(fmt, &bi)) return;
+    if (!nm_v2_validate_block_region(region.origin.x, region.origin.y,
+                                     region.size.width, region.size.height, lw, lh, bi) ||
         region.origin.z > ld || region.size.depth > ld - region.origin.z) {
         return;
     }
-    const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
-    const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
-    if (bpp == 0) return;
-    const NSUInteger xByteOff = region.origin.x * bpp;
-    const NSUInteger copyRow = region.size.width * bpp;
+    // Compressed formats address whole 4x4 blocks: rows are block rows, x offsets are block columns.
+    const uint64_t xByteOff64 = (uint64_t)(region.origin.x / bi.blockW) * (uint64_t)bi.bytesPerBlock;
+    const uint64_t copyRow64 = nm_v2_row_bytes_for_width((uint64_t)region.size.width, bi);
+    const uint64_t yRowStart = (uint64_t)(region.origin.y / bi.blockH);
+    const uint64_t copyRowCount = nm_v2_block_rows_for_height((uint64_t)region.size.height, bi.blockH);
+    const uint64_t mipRowCount = nm_v2_block_rows_for_height((uint64_t)lh, bi.blockH);
+    if (copyRow64 == 0 || copyRowCount == 0 || mipRowCount == 0 ||
+        xByteOff64 > NSUIntegerMax || copyRow64 > NSUIntegerMax) {
+        return;
+    }
+    const NSUInteger xByteOff = (NSUInteger)xByteOff64;
+    const NSUInteger copyRow = (NSUInteger)copyRow64;
     const NSUInteger dstStride = bytesPerRow ? bytesPerRow : copyRow;
     if (copyRow > dstStride || xByteOff > srcPitch || copyRow > srcPitch - xByteOff) {
         return;
     }
-    const NSUInteger dstImageStride = bytesPerImage ? bytesPerImage : (dstStride * region.size.height);
+    const uint64_t dstImageStride = bytesPerImage
+        ? (uint64_t)bytesPerImage
+        : ((uint64_t)dstStride * copyRowCount);
     if (_iosurfaceShadowRoot) {
+        if (bi.isCompressed) return;
         // #510: Read directly from the real IOSurface after acquiring the shadow root reservation
         // (guaranteeing any pending GPU writeback has already published to the IOSurface).
         NMV2IoSurfaceShadowRoot *sr = _iosurfaceShadowRoot;
@@ -8914,7 +9035,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     }
     const uint64_t texSliceStride = _layerSizeBytes
         ? (uint64_t)_layerSizeBytes
-        : (_bytesPerImage ? (uint64_t)_bytesPerImage : ((uint64_t)srcPitch * (uint64_t)lh));
+        : (_bytesPerImage ? (uint64_t)_bytesPerImage : ((uint64_t)srcPitch * mipRowCount));
     NMV2DeviceState *readSt = nm_v2_state(_device);
     NMV2PhysRange pr{};
     const BOOL hasPr = readSt && nm_v2_texture_effective_phys_range(self, &pr);
@@ -8949,11 +9070,11 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     }
     const uint64_t srcStartOff =
         baseOff + (uint64_t)region.origin.z * texSliceStride +
-        (uint64_t)region.origin.y * (uint64_t)srcPitch + (uint64_t)xByteOff;
+        yRowStart * (uint64_t)srcPitch + (uint64_t)xByteOff;
     (void)nm_v2_copy_2d_rows_safe(
-        (uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)dstStride, (uint64_t)dstImageStride, 0ULL,
+        (uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)dstStride, dstImageStride, 0ULL,
         (const uint8_t *)_res.cpu_ptr, _res.size_bytes, srcStartOff, (uint64_t)srcPitch, texSliceStride, 0ULL,
-        NO, (size_t)copyRow, (size_t)region.size.height, (size_t)region.size.depth);
+        NO, (size_t)copyRow, (size_t)copyRowCount, (size_t)region.size.depth);
     if (backingSurf) {
         IOSurfaceUnlock(backingSurf, kIOSurfaceLockReadOnly, nullptr);
     }
@@ -8990,7 +9111,12 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
                         (unsigned long)_desc.pixelFormat);
         return nil;
     }
-    if (nm_v2_bytes_per_pixel(viewFmt) != nm_v2_bytes_per_pixel(parentFmt)) {
+    NMV2FormatBlockInfo viewBi{}, parentBi{};
+    if (!nm_v2_get_format_block_info(viewFmt, &viewBi) ||
+        !nm_v2_get_format_block_info(parentFmt, &parentBi) ||
+        viewBi.blockW != parentBi.blockW ||
+        viewBi.blockH != parentBi.blockH ||
+        viewBi.bytesPerBlock != parentBi.bytesPerBlock) {
         nm_v2_oslog_err("newTextureView:%lu -> nil (bpp_mismatch view=%u parent=%u)",
                         (unsigned long)pixelFormat, (unsigned)viewFmt, (unsigned)parentFmt);
         nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (bpp_mismatch view=%u parent=%u)",
@@ -9554,10 +9680,17 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         if (sampleCount > 1 && mips > 1) return nil;
         const uint32_t alignedW = ((uint32_t)desc.width + 15u) & ~15u;
         const uint32_t alignedH = ((uint32_t)desc.height + 3u) & ~3u;
-        pitch = nm_v2_required_linear_bytes_per_row_msaa(fmt, alignedW, (uint32_t)sampleCount);
+        NMV2FormatBlockInfo bi{};
+        if (!nm_v2_get_format_block_info(fmt, &bi)) return nil;
+        // Compressed formats: 4x4 block rows, no GMEM padding (keep in step with heapTextureSizeAndAlign).
+        const uint64_t allocRows = bi.isCompressed
+            ? nm_v2_block_rows_for_height((uint64_t)desc.height, bi.blockH)
+            : (uint64_t)alignedH;
+        pitch = nm_v2_required_linear_bytes_per_row_msaa(fmt, bi.isCompressed ? (uint32_t)desc.width : alignedW,
+                                                          (uint32_t)sampleCount);
         if (pitch == 0) return nil;
-        if (alignedH == 0 || (uint64_t)alignedH > (UINT64_MAX / (uint64_t)pitch)) return nil;
-        const uint64_t rawSlice = (uint64_t)pitch * (uint64_t)alignedH;
+        if (allocRows == 0 || allocRows > (UINT64_MAX / (uint64_t)pitch)) return nil;
+        const uint64_t rawSlice = (uint64_t)pitch * allocRows;
         if (slices > 1) {
             const uint64_t sliceStride = (rawSlice + 4095ULL) & ~4095ULL;
             if (sliceStride == 0 || sliceStride > UINT32_MAX || slices > (NSUInteger)(UINT64_MAX / sliceStride)) {
@@ -16788,37 +16921,51 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         ? ((s->_desc.depth >> sourceLevel) ? (s->_desc.depth >> sourceLevel) : 1) : 1;
     const NSUInteger dd = (d->_desc && d->_desc.textureType == MTLTextureType3D)
         ? ((d->_desc.depth >> destinationLevel) ? (d->_desc.depth >> destinationLevel) : 1) : 1;
-    if (sourceOrigin.x > sw || sourceSize.width > sw - sourceOrigin.x ||
-        sourceOrigin.y > sh || sourceSize.height > sh - sourceOrigin.y ||
+    const uint16_t sFmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+    const uint16_t dFmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+    NMV2FormatBlockInfo sBi{}, dBi{};
+    if (!nm_v2_get_format_block_info(sFmt, &sBi) || !nm_v2_get_format_block_info(dFmt, &dBi) ||
+        sBi.blockW != dBi.blockW || sBi.blockH != dBi.blockH || sBi.bytesPerBlock != dBi.bytesPerBlock) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
+        }
+        return;
+    }
+    if (!nm_v2_validate_block_region(sourceOrigin.x, sourceOrigin.y, sourceSize.width, sourceSize.height, sw, sh, sBi) ||
         sourceOrigin.z > sd || sourceSize.depth > sd - sourceOrigin.z ||
-        destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
-        destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y ||
+        !nm_v2_validate_block_region(destinationOrigin.x, destinationOrigin.y, sourceSize.width, sourceSize.height, dw, dh, dBi) ||
         destinationOrigin.z > dd || sourceSize.depth > dd - destinationOrigin.z) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds");
         }
         return;
     }
-    const uint16_t sFmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
-    const uint16_t dFmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
-    const uint32_t bpp = nm_v2_bytes_per_pixel(sFmt);
-    if (bpp == 0 || bpp != nm_v2_bytes_per_pixel(dFmt)) {
+    if (sBi.isCompressed && (s->_iosurfaceShadowRoot || d->_iosurfaceShadowRoot)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture of a compressed format through an IOSurface shadow is unsupported");
         }
         return;
     }
+    // Bytes per pixel, or per 4x4 block for compressed (BC1-BC7) formats; rows and columns below are
+    // block rows and columns (identical to pixels for uncompressed formats).
+    const uint32_t bpp = sBi.bytesPerBlock;
+    const NSUInteger sBOX = sourceOrigin.x / sBi.blockW, sBOY = sourceOrigin.y / sBi.blockH;
+    const NSUInteger dBOX = destinationOrigin.x / sBi.blockW, dBOY = destinationOrigin.y / sBi.blockH;
+    const NSUInteger bW = (NSUInteger)((sourceSize.width + sBi.blockW - 1u) / sBi.blockW);
+    const NSUInteger bH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)sourceSize.height, sBi.blockH);
+    const NSUInteger sBH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)sh, sBi.blockH);
+    const NSUInteger dBH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)dh, sBi.blockH);
     if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"sub-rect linear copyFromTexture requires CPU-mapped textures");
         }
         return;
     }
-    const uint64_t rowBytes = (uint64_t)sourceSize.width * (uint64_t)bpp;
+    const uint64_t rowBytes = (uint64_t)bW * (uint64_t)bpp;
     const uint64_t srcSliceStride = s->_layerSizeBytes
-        ? (uint64_t)s->_layerSizeBytes : ((uint64_t)srcPitch * (uint64_t)sh);
+        ? (uint64_t)s->_layerSizeBytes : ((uint64_t)srcPitch * (uint64_t)sBH);
     const uint64_t dstSliceStride = d->_layerSizeBytes
-        ? (uint64_t)d->_layerSizeBytes : ((uint64_t)dstPitch * (uint64_t)dh);
+        ? (uint64_t)d->_layerSizeBytes : ((uint64_t)dstPitch * (uint64_t)dBH);
     [_cmdBuf->_retainedObjects addObject:s];
     [_cmdBuf->_retainedObjects addObject:d];
     NMV2PhysRange sPr{}, dPr{};
@@ -16939,9 +17086,9 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         // #510 P1 #10 / P2 #18 / F8: Exception-safe row copy using verified physical identity
         // (IOSurfaceID + vm_object_id) and forced bounce copy on unverified host provenance.
         const uint64_t sStartOff = sEffBase + (uint64_t)sourceOrigin.z * sEffSliceStride +
-            (uint64_t)sourceOrigin.y * (uint64_t)sEffPitch + (uint64_t)sourceOrigin.x * (uint64_t)bpp;
+            (uint64_t)sBOY * (uint64_t)sEffPitch + (uint64_t)sBOX * (uint64_t)bpp;
         const uint64_t dStartOff = dEffBase + (uint64_t)destinationOrigin.z * dEffSliceStride +
-            (uint64_t)destinationOrigin.y * (uint64_t)dEffPitch + (uint64_t)destinationOrigin.x * (uint64_t)bpp;
+            (uint64_t)dBOY * (uint64_t)dEffPitch + (uint64_t)dBOX * (uint64_t)bpp;
         const NMV2PhysRange effSPr = sSr ? sSr->_physRange : sPr;
         const NMV2PhysRange effDPr = dSr ? dSr->_physRange : dPr;
         BOOL samePhysSurf = NO;
@@ -16954,7 +17101,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const BOOL copyOk = nm_v2_copy_2d_rows_safe(
             dp, dLimit, dStartOff, (uint64_t)dEffPitch, dEffSliceStride, dPhysStart,
             sp, sLimit, sStartOff, (uint64_t)sEffPitch, sEffSliceStride, sPhysStart,
-            samePhysSurf, (size_t)rowBytes, (size_t)sourceSize.height, (size_t)sourceSize.depth,
+            samePhysSurf, (size_t)rowBytes, (size_t)bH, (size_t)sourceSize.depth,
             forceBounce);
         nm_v2_unlock_iosurface_pair(lockPair);
         if (!copyOk) {
@@ -17017,13 +17164,15 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         return;
     }
     const uint16_t fmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
-    const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
-    if (bpp == 0) {
+    NMV2FormatBlockInfo bi{};
+    if (!nm_v2_get_format_block_info(fmt, &bi)) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromBuffer:toTexture: unsupported pixelFormat");
         }
         return;
     }
+    // Bytes per pixel, or per 4x4 block for compressed (BC1-BC7) formats.
+    const uint32_t bpp = bi.bytesPerBlock;
     uint64_t mipOff = 0;
     NSUInteger texPitch = 0, lw = 0, lh = 0;
     if (d->_layout == NM_LAYOUT_UBWC_4 || d->_layout == NM_LAYOUT_TILED_6_3) {
@@ -17048,15 +17197,22 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const NSUInteger ld = (d->_desc && d->_desc.textureType == MTLTextureType3D)
         ? ((d->_desc.depth >> destinationLevel) ? (d->_desc.depth >> destinationLevel) : 1)
         : 1;
-    if (destinationOrigin.x > lw || sourceSize.width > lw - destinationOrigin.x ||
-        destinationOrigin.y > lh || sourceSize.height > lh - destinationOrigin.y ||
+    if (!nm_v2_validate_block_region(destinationOrigin.x, destinationOrigin.y,
+                                     sourceSize.width, sourceSize.height, lw, lh, bi) ||
         destinationOrigin.z > ld || sourceSize.depth > ld - destinationOrigin.z) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: destination rect out of bounds");
         }
         return;
     }
-    const uint64_t rowBytes = (uint64_t)sourceSize.width * (uint64_t)bpp;
+    // Byte layout in rows and columns of blocks (identical to pixels for uncompressed formats). The GPU
+    // blit below still takes pixel coordinates; the batch builder and emitter convert them to blocks.
+    const NSUInteger bOX = destinationOrigin.x / bi.blockW;
+    const NSUInteger bOY = destinationOrigin.y / bi.blockH;
+    const NSUInteger bW = (NSUInteger)((sourceSize.width + bi.blockW - 1u) / bi.blockW);
+    const NSUInteger bH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)sourceSize.height, bi.blockH);
+    const NSUInteger bLH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)lh, bi.blockH);
+    const uint64_t rowBytes = (uint64_t)bW * (uint64_t)bpp;
     const uint64_t effBpr = sourceBytesPerRow ? (uint64_t)sourceBytesPerRow : rowBytes;
     if (effBpr < rowBytes || effBpr > UINT32_MAX || sourceOffset > s->_length) {
         NMV2_LOCK(_cmdBuf) {
@@ -17064,12 +17220,12 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
         return;
     }
-    const uint64_t sliceSpan = (sourceSize.height > 1)
-        ? ((uint64_t)(sourceSize.height - 1u) * effBpr + rowBytes)
+    const uint64_t sliceSpan = (bH > 1)
+        ? ((uint64_t)(bH - 1u) * effBpr + rowBytes)
         : rowBytes;
     const uint64_t effBpi = sourceBytesPerImage
         ? (uint64_t)sourceBytesPerImage
-        : (effBpr * (uint64_t)sourceSize.height);
+        : (effBpr * (uint64_t)bH);
     if (sourceSize.depth > 1 && effBpi < sliceSpan) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: invalid sourceBytesPerImage");
@@ -17087,7 +17243,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     const uint64_t texSliceStride = d->_layerSizeBytes
         ? (uint64_t)d->_layerSizeBytes
-        : ((uint64_t)texPitch * (uint64_t)lh);
+        : ((uint64_t)texPitch * (uint64_t)bLH);
     [_cmdBuf->_retainedObjects addObject:s];
     [_cmdBuf->_retainedObjects addObject:d];
 
@@ -17107,7 +17263,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             ((effBpr & 3ULL) == 0ULL) &&
             (((d->_res.gpu_va + zTexOff) & 3ULL) == 0ULL) &&
             (((uint64_t)texPitch & 3ULL) == 0ULL) &&
-            ((((uint64_t)destinationOrigin.x * (uint64_t)bpp) & 3ULL) == 0ULL) &&
+            ((((uint64_t)bOX * (uint64_t)bpp) & 3ULL) == 0ULL) &&
             ((rowBytes & 3ULL) == 0ULL);
         if (!a2dAligned && !m2mAligned) {
             allGpuAligned = NO;
@@ -17158,8 +17314,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             const uint64_t lastDstOff =
                 mipOff +
                 (uint64_t)(destinationOrigin.z + sourceSize.depth - 1u) * texSliceStride +
-                (uint64_t)(destinationOrigin.y + sourceSize.height - 1u) * (uint64_t)texPitch +
-                (uint64_t)destinationOrigin.x * (uint64_t)bpp;
+                (uint64_t)(bOY + bH - 1u) * (uint64_t)texPitch +
+                (uint64_t)bOX * (uint64_t)bpp;
             if (lastDstOff > d->_res.size_bytes || rowBytes > d->_res.size_bytes - lastDstOff) {
                 NMV2_LOCK(_cmdBuf) {
                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
@@ -17228,8 +17384,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             if (dSr) {
                 void *db = IOSurfaceGetBaseAddress(dSurf);
                 const size_t da = IOSurfaceGetAllocSize(dSurf);
-                const size_t lastDstY = (size_t)(destinationOrigin.y + sourceSize.height - 1u);
-                const uint64_t xOff = (uint64_t)destinationOrigin.x * (uint64_t)bpp;
+                const size_t lastDstY = (size_t)(bOY + bH - 1u);
+                const uint64_t xOff = (uint64_t)bOX * (uint64_t)bpp;
                 const size_t lastRowLim = (lastDstY + 1u < dSr->_planeHeight) ? dSr->_origBpr : dSr->_lastRowCopyBytes;
                 if (db && dSr->_physRange.relOffset <= (uint64_t)da &&
                     dSr->_physRange.byteExtent <= (uint64_t)da - dSr->_physRange.relOffset &&
@@ -17237,7 +17393,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                     lastDstY < dSr->_planeHeight && xOff <= (uint64_t)lastRowLim &&
                     rowBytes <= (uint64_t)lastRowLim - xOff) {
                     uint8_t *dstPlane = (uint8_t *)db + dSr->_physRange.relOffset;
-                    const uint64_t dStartOff = (uint64_t)destinationOrigin.y * (uint64_t)dSr->_origBpr + xOff;
+                    const uint64_t dStartOff = (uint64_t)bOY * (uint64_t)dSr->_origBpr + xOff;
                     BOOL samePhysSurf = NO;
                     BOOL forceBounce = NO;
                     uint64_t sPhysStart = 0ULL, dPhysStart = 0ULL;
@@ -17249,11 +17405,11 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                         dstPlane, dSr->_physRange.byteExtent, dStartOff, (uint64_t)dSr->_origBpr, 0ULL, dPhysStart,
                         (const uint8_t *)s->_res.cpu_ptr, (uint64_t)s->_length, (uint64_t)sourceOffset,
                         effBpr, effBpi, sPhysStart, samePhysSurf,
-                        (size_t)rowBytes, (size_t)sourceSize.height, 1u, forceBounce);
+                        (size_t)rowBytes, (size_t)bH, 1u, forceBounce);
                 }
             } else {
                 const uint64_t dStartOff = mipOff + (uint64_t)destinationOrigin.z * texSliceStride +
-                    (uint64_t)destinationOrigin.y * (uint64_t)texPitch + (uint64_t)destinationOrigin.x * (uint64_t)bpp;
+                    (uint64_t)bOY * (uint64_t)texPitch + (uint64_t)bOX * (uint64_t)bpp;
                 BOOL samePhysSurf = NO;
                 BOOL forceBounce = NO;
                 uint64_t sPhysStart = 0ULL, dPhysStart = 0ULL;
@@ -17265,7 +17421,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                     (uint8_t *)d->_res.cpu_ptr, d->_res.size_bytes, dStartOff, (uint64_t)texPitch, texSliceStride, dPhysStart,
                     (const uint8_t *)s->_res.cpu_ptr, (uint64_t)s->_length, (uint64_t)sourceOffset,
                     effBpr, effBpi, sPhysStart, samePhysSurf,
-                    (size_t)rowBytes, (size_t)sourceSize.height, (size_t)sourceSize.depth, forceBounce);
+                    (size_t)rowBytes, (size_t)bH, (size_t)sourceSize.depth, forceBounce);
             }
             nm_v2_unlock_iosurface_pair(lockPair);
             if (!copyOk) {
@@ -17290,7 +17446,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     // Unaligned upload into UBWC_4 / TILED_6_3 texture: defer packing s -> 64B-aligned staging BO
     // until commit, then issue hardware A2D CP_BLIT stage -> tiled/UBWC texture in the next segment!
     const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
-    const uint64_t stageBytes = ((stagePitch * (uint64_t)sourceSize.height) + 4095ULL) & ~4095ULL;
+    const uint64_t stageBytes = ((stagePitch * (uint64_t)bH) + 4095ULL) & ~4095ULL;
     NMV2TransientBO *stage = nm_v2_alloc_transient_bo_ex(_cmdBuf->_device, NM_RES_BUFFER,
                                                          nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || !stage->_res.cpu_ptr) {
@@ -17336,7 +17492,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
         const uint8_t *srcBase = (const uint8_t *)s->_res.cpu_ptr + sourceOffset;
         uint8_t *stageBase = (uint8_t *)stage->_res.cpu_ptr;
-        for (NSUInteger y = 0; y < sourceSize.height; ++y) {
+        for (NSUInteger y = 0; y < bH; ++y) {
             memcpy(stageBase + y * stagePitch, srcBase + y * effBpr, (size_t)rowBytes);
         }
         if (s->_iosurface) IOSurfaceUnlock(s->_iosurface, kIOSurfaceLockReadOnly, nullptr);
@@ -17425,13 +17581,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         return;
     }
     const uint16_t fmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
-    const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
-    if (bpp == 0) {
+    NMV2FormatBlockInfo bi{};
+    if (!nm_v2_get_format_block_info(fmt, &bi)) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture:toBuffer: unsupported pixelFormat");
         }
         return;
     }
+    // Bytes per pixel, or per 4x4 block for compressed (BC1-BC7) formats.
+    const uint32_t bpp = bi.bytesPerBlock;
     uint64_t mipOff = 0;
     NSUInteger texPitch = 0, lw = 0, lh = 0;
     if (s->_layout == NM_LAYOUT_UBWC_4 || s->_layout == NM_LAYOUT_TILED_6_3) {
@@ -17456,15 +17614,22 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     const NSUInteger ld = (s->_desc && s->_desc.textureType == MTLTextureType3D)
         ? ((s->_desc.depth >> sourceLevel) ? (s->_desc.depth >> sourceLevel) : 1)
         : 1;
-    if (sourceOrigin.x > lw || sourceSize.width > lw - sourceOrigin.x ||
-        sourceOrigin.y > lh || sourceSize.height > lh - sourceOrigin.y ||
+    if (!nm_v2_validate_block_region(sourceOrigin.x, sourceOrigin.y,
+                                     sourceSize.width, sourceSize.height, lw, lh, bi) ||
         sourceOrigin.z > ld || sourceSize.depth > ld - sourceOrigin.z) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: source rect out of bounds");
         }
         return;
     }
-    const uint64_t rowBytes = (uint64_t)sourceSize.width * (uint64_t)bpp;
+    // Byte layout in rows and columns of blocks (identical to pixels for uncompressed formats). The GPU
+    // blits below still take pixel coordinates; the batch builder and emitter convert them to blocks.
+    const NSUInteger bOX = sourceOrigin.x / bi.blockW;
+    const NSUInteger bOY = sourceOrigin.y / bi.blockH;
+    const NSUInteger bW = (NSUInteger)((sourceSize.width + bi.blockW - 1u) / bi.blockW);
+    const NSUInteger bH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)sourceSize.height, bi.blockH);
+    const NSUInteger bLH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)lh, bi.blockH);
+    const uint64_t rowBytes = (uint64_t)bW * (uint64_t)bpp;
     const uint64_t effBpr = destinationBytesPerRow ? (uint64_t)destinationBytesPerRow : rowBytes;
     if (effBpr < rowBytes || effBpr > UINT32_MAX || destinationOffset > d->_length) {
         NMV2_LOCK(_cmdBuf) {
@@ -17472,12 +17637,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         }
         return;
     }
-    const uint64_t sliceSpan = (sourceSize.height > 1)
-        ? ((uint64_t)(sourceSize.height - 1u) * effBpr + rowBytes)
+    const uint64_t sliceSpan = (bH > 1)
+        ? ((uint64_t)(bH - 1u) * effBpr + rowBytes)
         : rowBytes;
     const uint64_t effBpi = destinationBytesPerImage
         ? (uint64_t)destinationBytesPerImage
-        : (effBpr * (uint64_t)sourceSize.height);
+        : (effBpr * (uint64_t)bH);
     if (sourceSize.depth > 1 && effBpi < sliceSpan) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: invalid destinationBytesPerImage");
@@ -17495,7 +17660,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     }
     const uint64_t texSliceStride = s->_layerSizeBytes
         ? (uint64_t)s->_layerSizeBytes
-        : ((uint64_t)texPitch * (uint64_t)lh);
+        : ((uint64_t)texPitch * (uint64_t)bLH);
     [_cmdBuf->_retainedObjects addObject:s];
     [_cmdBuf->_retainedObjects addObject:d];
 
@@ -17514,7 +17679,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
             ((effBpr & 3ULL) == 0ULL) &&
             (((s->_res.gpu_va + zTexOff) & 3ULL) == 0ULL) &&
             (((uint64_t)texPitch & 3ULL) == 0ULL) &&
-            ((((uint64_t)sourceOrigin.x * (uint64_t)bpp) & 3ULL) == 0ULL) &&
+            ((((uint64_t)bOX * (uint64_t)bpp) & 3ULL) == 0ULL) &&
             ((rowBytes & 3ULL) == 0ULL);
         if (!a2dAligned && !m2mAligned) {
             allGpuAligned = NO;
@@ -17620,8 +17785,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
             if (sSr) {
                 void *sb = IOSurfaceGetBaseAddress(sSurf);
                 const size_t sa = IOSurfaceGetAllocSize(sSurf);
-                const size_t lastSrcY = (size_t)(sourceOrigin.y + sourceSize.height - 1u);
-                const uint64_t xOff = (uint64_t)sourceOrigin.x * (uint64_t)bpp;
+                const size_t lastSrcY = (size_t)(bOY + bH - 1u);
+                const uint64_t xOff = (uint64_t)bOX * (uint64_t)bpp;
                 const size_t lastRowLim = (lastSrcY + 1u < sSr->_planeHeight) ? sSr->_origBpr : sSr->_lastRowCopyBytes;
                 if (sb && sSr->_physRange.relOffset <= (uint64_t)sa &&
                     sSr->_physRange.byteExtent <= (uint64_t)sa - sSr->_physRange.relOffset &&
@@ -17629,7 +17794,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                     lastSrcY < sSr->_planeHeight && xOff <= (uint64_t)lastRowLim &&
                     rowBytes <= (uint64_t)lastRowLim - xOff) {
                     const uint8_t *srcPlane = (const uint8_t *)sb + sSr->_physRange.relOffset;
-                    const uint64_t sStartOff = (uint64_t)sourceOrigin.y * (uint64_t)sSr->_origBpr + xOff;
+                    const uint64_t sStartOff = (uint64_t)bOY * (uint64_t)sSr->_origBpr + xOff;
                     BOOL samePhysSurf = NO;
                     BOOL forceBounce = NO;
                     uint64_t sPhysStart = 0ULL, dPhysStart = 0ULL;
@@ -17641,11 +17806,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                         (uint8_t *)d->_res.cpu_ptr, (uint64_t)d->_length, (uint64_t)destinationOffset,
                         effBpr, effBpi, dPhysStart,
                         srcPlane, sSr->_physRange.byteExtent, sStartOff, (uint64_t)sSr->_origBpr, 0ULL, sPhysStart,
-                        samePhysSurf, (size_t)rowBytes, (size_t)sourceSize.height, 1u, forceBounce);
+                        samePhysSurf, (size_t)rowBytes, (size_t)bH, 1u, forceBounce);
                 }
             } else {
                 const uint64_t sStartOff = mipOff + (uint64_t)sourceOrigin.z * texSliceStride +
-                    (uint64_t)sourceOrigin.y * (uint64_t)texPitch + (uint64_t)sourceOrigin.x * (uint64_t)bpp;
+                    (uint64_t)bOY * (uint64_t)texPitch + (uint64_t)bOX * (uint64_t)bpp;
                 BOOL samePhysSurf = NO;
                 BOOL forceBounce = NO;
                 uint64_t sPhysStart = 0ULL, dPhysStart = 0ULL;
@@ -17658,7 +17823,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                     effBpr, effBpi, dPhysStart,
                     (const uint8_t *)s->_res.cpu_ptr, s->_res.size_bytes, sStartOff,
                     (uint64_t)texPitch, texSliceStride, sPhysStart,
-                    samePhysSurf, (size_t)rowBytes, (size_t)sourceSize.height, (size_t)sourceSize.depth, forceBounce);
+                    samePhysSurf, (size_t)rowBytes, (size_t)bH, (size_t)sourceSize.depth, forceBounce);
             }
             nm_v2_unlock_iosurface_pair(lockPair);
             if (!copyOk) {
@@ -17683,7 +17848,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         if (![_cmdBuf _recordCommandAccesses:sAcc allowSplit:YES outDidSplit:nullptr]) return;
     }
     const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
-    const uint64_t stageBytes = ((stagePitch * (uint64_t)sourceSize.height) + 4095ULL) & ~4095ULL;
+    const uint64_t stageBytes = ((stagePitch * (uint64_t)bH) + 4095ULL) & ~4095ULL;
     NMV2TransientBO *stage = nm_v2_alloc_transient_bo_ex(_cmdBuf->_device, NM_RES_BUFFER,
                                                          nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || !stage->_res.cpu_ptr) {
@@ -17751,7 +17916,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         }
         const uint8_t *stageBase = (const uint8_t *)stage->_res.cpu_ptr;
         uint8_t *dstBase = (uint8_t *)d->_res.cpu_ptr + destinationOffset;
-        for (NSUInteger y = 0; y < sourceSize.height; ++y) {
+        for (NSUInteger y = 0; y < bH; ++y) {
             memcpy(dstBase + y * effBpr, stageBase + y * stagePitch, (size_t)rowBytes);
         }
         if (d->_iosurface) IOSurfaceUnlock(d->_iosurface, 0, nullptr);
@@ -21191,8 +21356,8 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (BOOL)supports32BitMSAA { return YES; }
 - (BOOL)isMsaa32bSupported { return YES; }
 - (BOOL)supportsQueryTextureLOD { return YES; }
-- (BOOL)supportsBCTextureCompression { return NO; }
-- (BOOL)isBCTextureCompressionSupported { return NO; }
+- (BOOL)supportsBCTextureCompression { return YES; }
+- (BOOL)isBCTextureCompressionSupported { return YES; }
 - (BOOL)supportsASTCTextureCompression { return NO; }
 - (BOOL)isASTCPixelFormatsSupported { return NO; }
 - (BOOL)supportsMeshShaders { return NO; }
@@ -22038,15 +22203,25 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
 
     const uint32_t alignedW = ((uint32_t)desc.width + 15u) & ~15u;
     const uint32_t alignedH = ((uint32_t)desc.height + 3u) & ~3u;
+    NMV2FormatBlockInfo bi{};
+    if (!nm_v2_get_format_block_info(fmt, &bi)) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_block_format", desc, fmt, 0);
+        return nil;
+    }
+    // Compressed formats are never render targets: no GMEM width/height padding, rows are 4x4 block rows.
+    const uint64_t allocRows = bi.isCompressed
+        ? nm_v2_block_rows_for_height((uint64_t)desc.height, bi.blockH)
+        : (uint64_t)alignedH;
     const NSUInteger minBpr = [self requiredLinearTextureBytesPerRowForDescriptor:desc];
-    const NSUInteger gmemBpr =
-        (NSUInteger)nm_v2_required_linear_bytes_per_row_msaa(fmt, alignedW, (uint32_t)sampleCount);
+    const NSUInteger gmemBpr = bi.isCompressed
+        ? 0
+        : (NSUInteger)nm_v2_required_linear_bytes_per_row_msaa(fmt, alignedW, (uint32_t)sampleCount);
     const NSUInteger bpr = (gmemBpr > minBpr) ? gmemBpr : minBpr;
-    if (bpr == 0 || alignedH == 0 || (uint64_t)alignedH > (UINT64_MAX / (uint64_t)bpr)) {
+    if (bpr == 0 || allocRows == 0 || allocRows > (UINT64_MAX / (uint64_t)bpr)) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_alloc_overflow", desc, fmt, 0);
         return nil;
     }
-    const uint64_t rawSlice = (uint64_t)bpr * (uint64_t)alignedH;
+    const uint64_t rawSlice = (uint64_t)bpr * allocRows;
     const uint64_t bpi = (layers > 1) ? ((rawSlice + 4095ULL) & ~4095ULL) : rawSlice;
     return [self newLinearTextureWithDescriptor:desc offset:0 bytesPerRow:bpr bytesPerImage:(NSUInteger)bpi];
 }
@@ -22065,8 +22240,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
         return nil;
     }
+    NMV2FormatBlockInfo bi{};
+    if (!nm_v2_get_format_block_info(fmt, &bi) || (bi.isCompressed && sampleCount > 1)) {
+        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "unsupported_block_format", desc, fmt, 0);
+        return nil;
+    }
     const NSUInteger bpr = bytesPerRow ? bytesPerRow : [self requiredLinearTextureBytesPerRowForDescriptor:desc];
-    const uint64_t allocH = nm_v2_linear_alloc_height(desc, sampleCount);
+    const uint64_t allocH = nm_v2_linear_alloc_rows(desc, sampleCount, bi);
     if (bpr == 0 || allocH == 0 || allocH > (UINT64_MAX / (uint64_t)bpr)) {
         nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "zero_bpr_or_unmapped_fmt", desc, fmt, 0);
         return nil;
@@ -22944,11 +23124,18 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
     const uint32_t alignedW = ((uint32_t)desc.width + 15u) & ~15u;
     const uint32_t alignedH = ((uint32_t)desc.height + 3u) & ~3u;
+    NMV2FormatBlockInfo bi{};
+    if (!nm_v2_get_format_block_info(fmt, &bi)) return MTLSizeAndAlign{ 0, 256u };
+    // Compressed formats: 4x4 block rows, no GMEM padding (keep in step with NMV2Heap placement).
+    const uint64_t allocRows = bi.isCompressed
+        ? nm_v2_block_rows_for_height((uint64_t)desc.height, bi.blockH)
+        : (uint64_t)alignedH;
     const uint32_t pitch =
-        nm_v2_required_linear_bytes_per_row_msaa(fmt, alignedW, (uint32_t)sampleCount);
+        nm_v2_required_linear_bytes_per_row_msaa(fmt, bi.isCompressed ? (uint32_t)desc.width : alignedW,
+                                                 (uint32_t)sampleCount);
     if (pitch == 0) return MTLSizeAndAlign{ 0, 256u };
-    if (alignedH == 0 || (uint64_t)alignedH > (UINT64_MAX / (uint64_t)pitch)) return MTLSizeAndAlign{ 0, 256u };
-    const uint64_t rawSlice = (uint64_t)pitch * (uint64_t)alignedH;
+    if (allocRows == 0 || allocRows > (UINT64_MAX / (uint64_t)pitch)) return MTLSizeAndAlign{ 0, 256u };
+    const uint64_t rawSlice = (uint64_t)pitch * allocRows;
     if (slices > 1) {
         const uint64_t sliceStride = (rawSlice + 4095ULL) & ~4095ULL;
         const uint64_t total = sliceStride * (uint64_t)slices;

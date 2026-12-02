@@ -1856,6 +1856,202 @@ static void test_buffer_tracking_root_token_nocopy_and_small_slab(id<MTLDevice> 
 // Non-uniform dispatchThreads:threadsPerThreadgroup: emits exact SP_CS_NDRANGE_1/3/5 and
 // SP_CS_NDRANGE_7 last workgroup size, while uniform dispatchThreadgroups: emits full local size;
 // compute pipelines with barriers cap maxTotalThreadsPerThreadgroup to max_waves * threadExecutionWidth.
+// BC1-BC7: every format creates, the 4080x240 BC7 atlas Photos allocates (Shared and Managed) round-trips
+// through replaceRegion:/getBytes: in 4x4 blocks, a BC7 sRGB view is allowed, a non-multiple-of-4 mip chain
+// round-trips, a write at a misaligned block origin is ignored, and buffer/texture blits (GPU path and the
+// unaligned deferred CPU path, including a sub-rect texture copy) move whole blocks. Regions whose size is
+// not whole blocks (Photos' aspect-fit sprites) cover the blocks they touch, as on an Apple GPU
+// (scripts/nm-ca-harness/bc_partial_region.js in the workspace repo).
+static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
+    assert([dev supportsBCTextureCompression]);
+    const MTLPixelFormat allBc[14] = {
+        MTLPixelFormatBC1_RGBA, MTLPixelFormatBC1_RGBA_sRGB, MTLPixelFormatBC2_RGBA, MTLPixelFormatBC2_RGBA_sRGB,
+        MTLPixelFormatBC3_RGBA, MTLPixelFormatBC3_RGBA_sRGB, MTLPixelFormatBC4_RUnorm, MTLPixelFormatBC4_RSnorm,
+        MTLPixelFormatBC5_RGUnorm, MTLPixelFormatBC5_RGSnorm, MTLPixelFormatBC6H_RGBFloat, MTLPixelFormatBC6H_RGBUfloat,
+        MTLPixelFormatBC7_RGBAUnorm, MTLPixelFormatBC7_RGBAUnorm_sRGB,
+    };
+    for (size_t i = 0; i < 14; ++i) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:allBc[i]
+                                                                                     width:32 height:16 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        assert(tex != nil);
+    }
+
+    // Photos' thumbnail atlas: 4080x240 BC7 = 1020x60 blocks of 16 B (16,320 B per block row).
+    const NSUInteger bc7Bpr = 1020u * 16u, bc7Rows = 60u;
+    const size_t bc7Total = (size_t)bc7Bpr * (size_t)bc7Rows;
+    std::vector<uint8_t> srcBytes(bc7Total);
+    for (size_t i = 0; i < bc7Total; ++i) srcBytes[i] = (uint8_t)((i * 131u + 17u) & 0xFFu);
+    for (MTLStorageMode mode : {MTLStorageModeShared, MTLStorageModeManaged}) {
+        MTLTextureDescriptor *bd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm
+                                                                                     width:4080 height:240 mipmapped:NO];
+        bd.storageMode = mode;
+        bd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> atlas = [dev newTextureWithDescriptor:bd];
+        assert(atlas != nil);
+        [atlas replaceRegion:MTLRegionMake2D(0, 0, 4080, 240) mipmapLevel:0 withBytes:srcBytes.data() bytesPerRow:bc7Bpr];
+        std::vector<uint8_t> out(bc7Total, 0u);
+        [atlas getBytes:out.data() bytesPerRow:bc7Bpr fromRegion:MTLRegionMake2D(0, 0, 4080, 240) mipmapLevel:0];
+        assert(memcmp(srcBytes.data(), out.data(), bc7Total) == 0);
+        // One 240x240 sprite slot (60x60 blocks) at x = 480, as the atlas fills its slots.
+        std::vector<uint8_t> slot((size_t)60u * 16u * 60u, 0x5Au);
+        [atlas replaceRegion:MTLRegionMake2D(480, 0, 240, 240) mipmapLevel:0 withBytes:slot.data() bytesPerRow:60u * 16u];
+        std::vector<uint8_t> slotOut(slot.size(), 0u);
+        [atlas getBytes:slotOut.data() bytesPerRow:60u * 16u fromRegion:MTLRegionMake2D(480, 0, 240, 240) mipmapLevel:0];
+        assert(memcmp(slot.data(), slotOut.data(), slot.size()) == 0);
+        // Photos' aspect-fit sprites (format 4532: long side 240, short side follows the photo): 240x150 at
+        // x = 720 covers 60x38 blocks; 150x240 at x = 960 covers 38x60. The block rows below stay untouched.
+        std::vector<uint8_t> wide((size_t)60u * 16u * 38u, 0xC3u), tall((size_t)38u * 16u * 60u, 0x3Cu);
+        [atlas replaceRegion:MTLRegionMake2D(720, 0, 240, 150) mipmapLevel:0 withBytes:wide.data() bytesPerRow:60u * 16u];
+        [atlas replaceRegion:MTLRegionMake2D(960, 0, 150, 240) mipmapLevel:0 withBytes:tall.data() bytesPerRow:38u * 16u];
+        std::vector<uint8_t> wideOut(wide.size(), 0u), tallOut(tall.size(), 0u), below((size_t)60u * 16u, 0u);
+        [atlas getBytes:wideOut.data() bytesPerRow:60u * 16u fromRegion:MTLRegionMake2D(720, 0, 240, 150) mipmapLevel:0];
+        [atlas getBytes:tallOut.data() bytesPerRow:38u * 16u fromRegion:MTLRegionMake2D(960, 0, 150, 240) mipmapLevel:0];
+        [atlas getBytes:below.data() bytesPerRow:60u * 16u fromRegion:MTLRegionMake2D(720, 152, 240, 4) mipmapLevel:0];
+        assert(memcmp(wide.data(), wideOut.data(), wide.size()) == 0);
+        assert(memcmp(tall.data(), tallOut.data(), tall.size()) == 0);
+        assert(memcmp(below.data(), srcBytes.data() + 38u * bc7Bpr + 180u * 16u, below.size()) == 0);
+        if (mode == MTLStorageModeShared) {
+            id<MTLTexture> srgbView = [atlas newTextureViewWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm_sRGB];
+            assert(srgbView != nil);
+            assert([atlas newTextureViewWithPixelFormat:MTLPixelFormatRGBA32Uint] == nil);  // 1x1 vs 4x4 blocks
+        }
+    }
+
+    // Non-multiple-of-4 BC1 (8 B per block) mip chain 10x10 -> 5x5 -> 2x2 -> 1x1.
+    MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC1_RGBA
+                                                                                 width:10 height:10 mipmapped:YES];
+    md.storageMode = MTLStorageModeShared;
+    id<MTLTexture> mip = [dev newTextureWithDescriptor:md];
+    assert(mip != nil && mip.mipmapLevelCount == 4);
+    const NSUInteger mipW[4] = {10, 5, 2, 1};
+    for (NSUInteger lvl = 0; lvl < 4; ++lvl) {
+        const NSUInteger blocks = (mipW[lvl] + 3u) / 4u, bpr = blocks * 8u;
+        std::vector<uint8_t> in((size_t)(bpr * blocks), (uint8_t)(0xA0u + lvl)), back(in.size(), 0u);
+        [mip replaceRegion:MTLRegionMake2D(0, 0, mipW[lvl], mipW[lvl]) mipmapLevel:lvl withBytes:in.data() bytesPerRow:bpr];
+        [mip getBytes:back.data() bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, mipW[lvl], mipW[lvl]) mipmapLevel:lvl];
+        assert(memcmp(in.data(), back.data(), in.size()) == 0);
+    }
+    uint8_t poison[16];
+    memset(poison, 0xEE, sizeof(poison));
+    [mip replaceRegion:MTLRegionMake2D(2, 0, 4, 4) mipmapLevel:0 withBytes:poison bytesPerRow:8];  // not on a block edge
+    std::vector<uint8_t> level0(24u * 3u, 0u);
+    [mip getBytes:level0.data() bytesPerRow:24 fromRegion:MTLRegionMake2D(0, 0, 10, 10) mipmapLevel:0];
+    for (uint8_t b : level0) assert(b == 0xA0u);
+
+    // Blits on BC7 32x16 (8x4 blocks, 128 B per block row, 512 B in all).
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    MTLTextureDescriptor *bt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm
+                                                                                 width:32 height:16 mipmapped:NO];
+    bt.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tA = [dev newTextureWithDescriptor:bt];
+    id<MTLTexture> tB = [dev newTextureWithDescriptor:bt];
+    id<MTLBuffer> gpuBuf = [dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+    assert(tA != nil && tB != nil && gpuBuf != nil);
+    {
+        // 64-byte aligned: GPU A2D path (batch builder and emitter convert to block coordinates).
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromBuffer:gpuBuf sourceOffset:0 sourceBytesPerRow:128 sourceBytesPerImage:512
+                sourceSize:MTLSizeMake(32, 16, 1) toTexture:tA destinationSlice:0 destinationLevel:0
+         destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [bl copyFromTexture:tA sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(32, 16, 1) toTexture:tB destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [bl copyFromTexture:tB sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(32, 16, 1) toBuffer:gpuBuf destinationOffset:0
+     destinationBytesPerRow:128 destinationBytesPerImage:512];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    }
+    {
+        // Offset 1: deferred CPU copies in block rows, plus a block-aligned sub-rect texture copy.
+        id<MTLBuffer> up = [dev newBufferWithLength:1 + 512 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> down = [dev newBufferWithLength:1 + 512 options:MTLResourceStorageModeShared];
+        uint8_t *upPtr = (uint8_t *)up.contents + 1;
+        for (size_t i = 0; i < 512; ++i) upPtr[i] = (uint8_t)((i * 7u + 3u) & 0xFFu);
+        memset(down.contents, 0, 1 + 512);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromBuffer:up sourceOffset:1 sourceBytesPerRow:128 sourceBytesPerImage:512
+                sourceSize:MTLSizeMake(32, 16, 1) toTexture:tA destinationSlice:0 destinationLevel:0
+         destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [bl copyFromTexture:tA sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(4, 4, 0)
+                 sourceSize:MTLSizeMake(16, 8, 1) toTexture:tB destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(8, 4, 0)];
+        [bl copyFromTexture:tA sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(32, 16, 1) toBuffer:down destinationOffset:1
+     destinationBytesPerRow:128 destinationBytesPerImage:512];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        assert(memcmp((uint8_t *)down.contents + 1, upPtr, 512) == 0);
+        // tB blocks at (2,1)..(5,2) hold tA blocks (1,1)..(4,2).
+        uint8_t sub[64 * 2] = {};
+        [tB getBytes:sub bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 4, 16, 8) mipmapLevel:0];
+        assert(memcmp(sub, upPtr + 1 * 128 + 16, 64) == 0);
+        assert(memcmp(sub + 64, upPtr + 2 * 128 + 16, 64) == 0);
+    }
+
+    // Blits whose size is not whole blocks: 10x6 at (8, 4) covers blocks (2,1)..(4,2), 3x2 blocks of 16 B.
+    // Offset 0 with 64-byte rows takes the GPU path: host runs encode but do not execute PM4, so only its
+    // acceptance is checked here (it used to fail the command buffer); its data is checked on the tablet.
+    // Offset 1 takes the deferred CPU path, whose data is checked here.
+    for (NSUInteger off : {(NSUInteger)0u, (NSUInteger)1u}) {
+        id<MTLTexture> tC = [dev newTextureWithDescriptor:bt];
+        id<MTLTexture> tD = [dev newTextureWithDescriptor:bt];
+        std::vector<uint8_t> zero(512, 0u);
+        [tC replaceRegion:MTLRegionMake2D(0, 0, 32, 16) mipmapLevel:0 withBytes:zero.data() bytesPerRow:128];
+        [tD replaceRegion:MTLRegionMake2D(0, 0, 32, 16) mipmapLevel:0 withBytes:zero.data() bytesPerRow:128];
+        id<MTLBuffer> up = [dev newBufferWithLength:off + 128 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> down = [dev newBufferWithLength:off + 128 options:MTLResourceStorageModeShared];
+        uint8_t *upPtr = (uint8_t *)up.contents + off;
+        for (size_t i = 0; i < 128; ++i) upPtr[i] = (uint8_t)((i * 11u + 5u + off) & 0xFFu);
+        memset(down.contents, 0, off + 128);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromBuffer:up sourceOffset:off sourceBytesPerRow:64 sourceBytesPerImage:128
+                sourceSize:MTLSizeMake(10, 6, 1) toTexture:tC destinationSlice:0 destinationLevel:0
+         destinationOrigin:MTLOriginMake(8, 4, 0)];
+        [bl copyFromTexture:tC sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(8, 4, 0)
+                 sourceSize:MTLSizeMake(10, 6, 1) toTexture:tD destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(16, 8, 0)];
+        [bl copyFromTexture:tC sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(8, 4, 0)
+                 sourceSize:MTLSizeMake(10, 6, 1) toBuffer:down destinationOffset:off
+     destinationBytesPerRow:64 destinationBytesPerImage:128];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        if (off == 0) continue;
+        const uint8_t *downPtr = (const uint8_t *)down.contents + off;
+        assert(memcmp(downPtr, upPtr, 48) == 0 && memcmp(downPtr + 64, upPtr + 64, 48) == 0);
+        uint8_t inC[48 * 2] = {}, inD[48 * 2] = {};
+        [tC getBytes:inC bytesPerRow:48 fromRegion:MTLRegionMake2D(8, 4, 10, 6) mipmapLevel:0];
+        [tD getBytes:inD bytesPerRow:48 fromRegion:MTLRegionMake2D(16, 8, 10, 6) mipmapLevel:0];
+        assert(memcmp(inC, upPtr, 48) == 0 && memcmp(inC + 48, upPtr + 64, 48) == 0);
+        assert(memcmp(inD, upPtr, 48) == 0 && memcmp(inD + 48, upPtr + 64, 48) == 0);
+    }
+
+    // Heap size query and heap placement agree for a BC7 texture.
+    MTLTextureDescriptor *hd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm
+                                                                                 width:4080 height:240 mipmapped:NO];
+    hd.storageMode = MTLStorageModePrivate;
+    const MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:hd];
+    assert(sa.size >= bc7Total);
+    MTLHeapDescriptor *heapDesc = [[MTLHeapDescriptor alloc] init];
+    heapDesc.size = sa.size;
+    heapDesc.storageMode = MTLStorageModePrivate;
+    id<MTLHeap> heap = [dev newHeapWithDescriptor:heapDesc];
+    if (heap) assert([heap newTextureWithDescriptor:hd] != nil);
+    printf("PASS: BC1-BC7 textures, 4080x240 BC7 atlas uploads, views, mips and block blits\n");
+}
+
 static void test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy(id<MTLDevice> dev) {
     id<MTLFunction> fnDefault = make_synthetic_ir3_function(dev, @"test_nonuniform_cs", MTLFunctionTypeKernel);
     NSError *err = nil;
@@ -2100,6 +2296,7 @@ int main() {
         NMV2_RUN_TEST(test_realtime_executors_keep_queue_semantics, dev);
         NMV2_RUN_TEST(test_buffer_tracking_root_token_nocopy_and_small_slab, dev);
         NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
+        NMV2_RUN_TEST(test_bc1_to_bc7_textures_uploads_and_blits, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
