@@ -389,6 +389,26 @@ mod tests {
     }
 
     #[test]
+    fn packed16_pixel_formats_are_2bpp_linear_or_tiled_without_ubwc() {
+        for fmt in [
+            PixelFormat::B5G6R5Unorm,
+            PixelFormat::A1Bgr5Unorm,
+            PixelFormat::Abgr4Unorm,
+            PixelFormat::Bgr5A1Unorm,
+        ] {
+            let code = fmt as u16;
+            assert_eq!(bytes_per_pixel(code), 2, "{fmt:?}");
+            assert_eq!(bytes_per_pixel_gmem(code), 2, "{fmt:?}");
+            let row = required_linear_bytes_per_row_msaa(code, 64, 1);
+            assert!(row >= 128 && row % 64 == 0, "{fmt:?}: {row}");
+            let tiled = compute_tiled63_layout(128, 128, code, 1, 1)
+                .unwrap_or_else(|| panic!("no TILE6_3 layout for {fmt:?}"));
+            assert!(tiled.total_bo_bytes >= 128 * 128 * 2, "{fmt:?}");
+            assert!(compute_ubwc4_layout(128, 128, code, 1, 1, 1).is_none(), "{fmt:?}");
+        }
+    }
+
+    #[test]
     fn rule6_9_gmem_ubwc_backend_gate_scanout_and_pipeline_key() {
         let mut tex = make_buffer_desc(
             20,
@@ -951,7 +971,8 @@ mod tests {
             )
             .unwrap();
         // Tight unpadded 3048x2030 external IOSurface (64B-aligned stride=12224, height not 4-row-padded
-        // for 16x4 GMEM resolve: 12224*2030 < 12224*2032) -> MUST fall back to SYSMEM!
+        // for 16x4 GMEM resolve: 12224*2030 < 12224*2032): GMEM only with the exact-rect CP_BLIT
+        // store, i.e. when the pass does not load it.
         let rt_tight = reg
             .register_resource(
                 mk_tex(303, ADRENO740_VA_START + 0x0B00_0000, 3048, 2030, 3056 * 4, 3056 * 4 * 2030, PixelFormat::Bgra8Unorm, true),
@@ -1073,33 +1094,40 @@ mod tests {
         assert_eq!(extract_render_mode(&f2.batch_bytes), RenderMode::Sysmem as u32);
         assert_eq!(extract_feedback_arg(&f2.batch_bytes), 1);
 
-        // 3. Tight unpadded 3048x2030 IOSurface (64B-aligned stride=12224, unpadded height) -> auto-downgrade to SYSMEM!
-        let mut p3 = CommandPlan::new(403, BackendKind::XnuAdreno, 0, flags_gmem);
-        p3.begin_render_pass_with_desc(
-            RenderPassDescriptor {
-                color_attachments: vec![RenderPassAttachment {
-                    texture: rt_tight,
-                    resolve_texture: None,
-                    load_action: LoadAction::Clear,
-                    store_action: StoreAction::Store,
-                    clear_value: [0; 4],
-                }],
-                depth_stencil_attachment: None,
-                render_width: 3048,
-                render_height: 2030,
-                sample_count: 1,
-                render_mode: RenderMode::Gmem,
-                stencil_clear_value: 0,
-            stencil_flags: 0,
-            },
-            true,
-        )
-        .unwrap();
-        p3.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
-        p3.end_render_pass().unwrap();
-        let f3 = p3.freeze_to_batch(&reg, &mut cache, 1).unwrap();
-        assert_eq!(extract_render_mode(&f3.batch_bytes), RenderMode::Sysmem as u32);
-        assert_eq!(extract_feedback_arg(&f3.batch_bytes), 0);
+        // 3. Tight unpadded 3048x2030 IOSurface (64B-aligned stride=12224, unpadded height):
+        //    Clear+Store stays in GMEM (exact-rect CP_BLIT store); Load+Store falls back to SYSMEM
+        //    because BLIT_EVENT_LOAD reads whole 16x4 blocks past the allocation.
+        for (id, load_action, expected) in [
+            (403u64, LoadAction::Clear, RenderMode::Gmem),
+            (4031u64, LoadAction::Load, RenderMode::Sysmem),
+        ] {
+            let mut p3 = CommandPlan::new(id, BackendKind::XnuAdreno, 0, flags_gmem);
+            p3.begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: rt_tight,
+                        resolve_texture: None,
+                        load_action,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 3048,
+                    render_height: 2030,
+                    sample_count: 1,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            )
+            .unwrap();
+            p3.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            p3.end_render_pass().unwrap();
+            let f3 = p3.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(extract_render_mode(&f3.batch_bytes), expected as u32);
+            assert_eq!(extract_feedback_arg(&f3.batch_bytes), 0);
+        }
 
         // 4. Padded 3048x2032 Metal texture (stride=12224 = 3056*4) -> GMEM!
         let mut p4 = CommandPlan::new(404, BackendKind::XnuAdreno, 0, flags_gmem);
@@ -1425,6 +1453,120 @@ mod tests {
     }
 
     #[test]
+    fn unpadded_1x_linear_render_target_stays_in_gmem_without_load() {
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+
+        // Linear IOSurface-style render targets: not GMEM-approved by the backend (its approval
+        // covers the 16x4 store padding) and not padded to it. Without a load they are stored with
+        // an exact-rect CP_BLIT, which only needs the render rect.
+        let mk_surface = |id: u64, va: u64, w: u32, h: u32, stride: u32, size: u64| NmResourceDescriptor {
+            token: NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va,
+                address_space_generation: 1,
+                size_bytes: size,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU,
+            },
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: w,
+            height: h,
+            stride_bytes: stride,
+        };
+        let canvas = mk_surface(710, ADRENO740_VA_START + 0x4300_0000, 300, 150, 1216, 1216 * 150);
+        let odd_h = mk_surface(711, ADRENO740_VA_START + 0x4400_0000, 1200, 801, 4800, 4800 * 801);
+        let short = mk_surface(712, ADRENO740_VA_START + 0x4500_0000, 300, 150, 1216, 1216 * 149);
+        let bad_stride = mk_surface(713, ADRENO740_VA_START + 0x4600_0000, 300, 150, 1200, 1200 * 150);
+
+        let decide = |desc: &NmResourceDescriptor, needs_load: bool, is_color: bool, samples: u32, feedback: bool| {
+            decide_render_mode_for_pass_mrt_checked(
+                &[GmemAttachmentCheck {
+                    desc,
+                    needs_load,
+                    needs_store: true,
+                    is_color,
+                }],
+                &[],
+                desc.width,
+                desc.height,
+                samples,
+                true,
+                feedback,
+            )
+        };
+        assert!(matches!(decide(&canvas, false, true, 1, false), RenderModeDecision::Gmem { .. }));
+        assert!(matches!(decide(&odd_h, false, true, 1, false), RenderModeDecision::Gmem { .. }));
+        // Loaded, MSAA, non-colour, self-feedback, short backing or unaligned stride: SYSMEM.
+        for (desc, needs_load, is_color, samples, feedback) in [
+            (&canvas, true, true, 1, false),
+            (&canvas, false, true, 4, false),
+            (&canvas, false, false, 1, false),
+            (&canvas, false, true, 1, true),
+            (&short, false, true, 1, false),
+            (&bad_stride, false, true, 1, false),
+        ] {
+            assert!(
+                matches!(decide(desc, needs_load, is_color, samples, feedback), RenderModeDecision::Sysmem { .. }),
+                "{:?}",
+                (desc.token.id, needs_load, is_color, samples, feedback)
+            );
+        }
+        // The (desc, needs_io) entry point keeps its behaviour.
+        assert!(matches!(
+            decide_render_mode_for_pass_mrt(&[(&canvas, true)], &[], 300, 150, 1, true, false),
+            RenderModeDecision::Sysmem { reason: "attachment_not_gmem_approved_by_backend" }
+        ));
+
+        // End to end: Clear+Store followed by Load+Store on the odd-height target fuse into one
+        // GMEM pass (the fused pass only clears), instead of two SYSMEM passes.
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let tok = reg.register_resource(odd_h, None, None).unwrap();
+        let flags_gmem = batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING;
+        let mut plan = CommandPlan::new(715, BackendKind::XnuAdreno, 0, flags_gmem);
+        for load_action in [LoadAction::Clear, LoadAction::Load] {
+            plan.begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: tok,
+                        resolve_texture: None,
+                        load_action,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: 1200,
+                    render_height: 801,
+                    sample_count: 1,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            )
+            .unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+        }
+        let t = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap().telemetry;
+        assert_eq!((t.gmem_pass_count, t.sysmem_pass_count, t.gmem_fused_pass_count), (1, 0, 1));
+    }
+
+    #[test]
     fn msaa_resolve_into_unpadded_linear_target_stays_in_gmem() {
         // WebGL's default 300x150 canvas: the IOSurface is 1216-byte rows, 150 rows, 4 KiB-rounded (184320 bytes),
         // not padded to the 16x4 fast-store grid and so not GMEM-approved by the backend. store_cp_blit writes the
@@ -1455,6 +1597,226 @@ mod tests {
             matches!(decide(&short), RenderModeDecision::Sysmem { reason: "resolve_target_unsafe_for_gmem" }),
             "{:?}",
             decide(&short)
+        );
+    }
+
+    #[test]
+    fn single_draw_load_store_pass_renders_in_sysmem() {
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let flags_gmem = batch_flags::RELEASE_NO_SAMPLING
+            | batch_flags::ALLOW_GMEM_BINNING
+            | batch_flags::ALLOW_UBWC;
+
+        let ubwc_c =
+            compute_ubwc4_layout(1024, 768, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        let mk_desc = |id: u64,
+                       va: u64,
+                       size: u64,
+                       layout: ImageLayout,
+                       fmt: PixelFormat,
+                       stride: u32,
+                       caps: u32| NmResourceDescriptor {
+            token: NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va,
+                address_space_generation: 1,
+                size_bytes: size,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 0,
+                gpu_access_mask: 3,
+                capability_flags: caps,
+            },
+            layout: layout as u16,
+            pixel_format: fmt as u16,
+            width: 1024,
+            height: 768,
+            stride_bytes: stride,
+        };
+        let color_caps =
+            visibility_flags::GMEM_APPROVED_BY_BACKEND | visibility_flags::UBWC_APPROVED_BY_BACKEND;
+        let rt0 = reg
+            .register_resource(
+                mk_desc(
+                    730,
+                    ADRENO740_VA_START + 0x4800_0000,
+                    ubwc_c.total_bo_bytes,
+                    ImageLayout::Ubwc4,
+                    PixelFormat::Bgra8Unorm,
+                    ubwc_c.pixel_pitch,
+                    color_caps,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let rt1 = reg
+            .register_resource(
+                mk_desc(
+                    731,
+                    ADRENO740_VA_START + 0x4900_0000,
+                    ubwc_c.total_bo_bytes,
+                    ImageLayout::Ubwc4,
+                    PixelFormat::Bgra8Unorm,
+                    ubwc_c.pixel_pitch,
+                    color_caps,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let ds_t63 =
+            compute_tiled63_layout(1024, 768, PixelFormat::Depth32Float as u16, 1, 1).unwrap();
+        let ds_ok = reg
+            .register_resource(
+                mk_desc(
+                    732,
+                    ADRENO740_VA_START + 0x4A00_0000,
+                    ds_t63.total_bo_bytes,
+                    ImageLayout::Tiled6_3,
+                    PixelFormat::Depth32Float,
+                    ds_t63.pixel_pitch,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        // Memoryless depth (no backing): only GMEM can render it.
+        let ds_memless = reg
+            .register_resource(
+                mk_desc(
+                    733,
+                    0,
+                    0,
+                    ImageLayout::Tiled6_3,
+                    PixelFormat::Depth32Float,
+                    0,
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mk_att = |texture, load_action, store_action| RenderPassAttachment {
+            texture,
+            resolve_texture: None,
+            load_action,
+            store_action,
+            clear_value: [0; 4],
+        };
+        let pass_desc = |colors: Vec<RenderPassAttachment>, ds: Option<RenderPassAttachment>| {
+            RenderPassDescriptor {
+                color_attachments: colors,
+                depth_stencil_attachment: ds,
+                render_width: 1024,
+                render_height: 768,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            }
+        };
+        let run = |id: u64,
+                   colors: Vec<RenderPassAttachment>,
+                   ds: Option<RenderPassAttachment>,
+                   draws: u32,
+                   cache: &mut CacheOwnershipTracker| {
+            let mut p = CommandPlan::new(id, BackendKind::XnuAdreno, 0, flags_gmem);
+            p.begin_render_pass_with_desc(pass_desc(colors, ds), true).unwrap();
+            for _ in 0..draws {
+                p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            }
+            p.end_render_pass().unwrap();
+            let t = p.freeze_to_batch(&reg, cache, 1).unwrap().telemetry;
+            (t.gmem_pass_count, t.sysmem_pass_count)
+        };
+
+        // One draw that loads and stores its only colour attachment: GMEM would copy the whole
+        // render area in and out of GMEM for a single draw, so it renders in SYSMEM.
+        let load_store = || vec![mk_att(rt0, LoadAction::Load, StoreAction::Store)];
+        assert_eq!(run(740, load_store(), None, 1, &mut cache), (0, 1));
+        // A depth attachment that is neither loaded nor stored does not change that.
+        assert_eq!(
+            run(
+                741,
+                load_store(),
+                Some(mk_att(ds_ok, LoadAction::DontCare, StoreAction::DontCare)),
+                1,
+                &mut cache
+            ),
+            (0, 1)
+        );
+
+        // Passes that do not load the attachment keep GMEM: no load to save, and the GMEM
+        // store writes the (UBWC) attachment in one resolve per tile.
+        for (id, load) in [(742u64, LoadAction::DontCare), (743, LoadAction::Clear)] {
+            assert_eq!(
+                run(id, vec![mk_att(rt0, load, StoreAction::Store)], None, 1, &mut cache),
+                (1, 0)
+            );
+        }
+        // More than one draw, more than one colour attachment, or a depth attachment that
+        // is used: GMEM.
+        assert_eq!(run(744, load_store(), None, 2, &mut cache), (1, 0));
+        assert_eq!(
+            run(
+                745,
+                vec![
+                    mk_att(rt0, LoadAction::Load, StoreAction::Store),
+                    mk_att(rt1, LoadAction::Load, StoreAction::Store),
+                ],
+                None,
+                1,
+                &mut cache
+            ),
+            (1, 0)
+        );
+        assert_eq!(
+            run(
+                746,
+                load_store(),
+                Some(mk_att(ds_ok, LoadAction::Clear, StoreAction::DontCare)),
+                1,
+                &mut cache
+            ),
+            (1, 0)
+        );
+        assert_eq!(
+            run(
+                747,
+                load_store(),
+                Some(mk_att(ds_memless, LoadAction::DontCare, StoreAction::DontCare)),
+                1,
+                &mut cache
+            ),
+            (1, 0)
+        );
+
+        // The draw count is taken after pass fusion: two consecutive single-draw Load+Store
+        // passes on the same attachment fuse into one two-draw GMEM pass.
+        let mut p_fuse = CommandPlan::new(748, BackendKind::XnuAdreno, 0, flags_gmem);
+        for _ in 0..2 {
+            p_fuse.begin_render_pass_with_desc(pass_desc(load_store(), None), true).unwrap();
+            p_fuse.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            p_fuse.end_render_pass().unwrap();
+        }
+        let tf = p_fuse.freeze_to_batch(&reg, &mut cache, 1).unwrap().telemetry;
+        assert_eq!(
+            (tf.gmem_pass_count, tf.sysmem_pass_count, tf.gmem_fused_pass_count),
+            (1, 0, 1)
         );
     }
 
@@ -4440,6 +4802,248 @@ mod tests {
         assert!(
             elapsed_ms < 250.0,
             "10,000-access O(1) HazardTracker stress took {elapsed_ms:.2}ms (expected O(1) fast path!)"
+        );
+    }
+
+    #[test]
+    fn non_uniform_dispatch_compute_encodes_last_local_size() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let shader = reg
+            .register_resource(
+                make_buffer_desc(
+                    950,
+                    ADRENO740_VA_START + 0x0500_0000,
+                    4096,
+                    1,
+                    CoherencyMode::OwnedCoherent,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut plan = CommandPlan::new(95, BackendKind::XnuAdreno, 0, 0);
+        plan.bind_compute_pipeline(shader, 0, 4, 8, 2, 1);
+        plan.dispatch_compute_unaligned_slice([4, 2, 1], [16, 8, 1], [12, 7, 1], None, &[], &[]);
+        plan.dispatch_compute([4, 2, 1], [16, 8, 1], None, vec![], vec![]);
+
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        let hdr = validate_command_batch(&frozen.batch_bytes, 1).unwrap();
+        let cmd_sz = core::mem::size_of::<native_metal_schema::NmCommandRecord>();
+        let mut dispatches = Vec::new();
+        for i in 0..hdr.command_count as usize {
+            let off = hdr.commands_offset as usize + i * cmd_sz;
+            let rec: native_metal_schema::NmCommandRecord = unsafe {
+                core::ptr::read_unaligned(
+                    frozen.batch_bytes[off..off + cmd_sz].as_ptr()
+                        as *const native_metal_schema::NmCommandRecord,
+                )
+            };
+            if rec.opcode == native_metal_schema::CommandOpcode::DispatchCompute as u16 {
+                dispatches.push(rec);
+            }
+        }
+        assert_eq!(dispatches.len(), 2);
+
+        // Non-uniform dispatch encodes last_local_size (12, 7, 1) in upper bits of inline_args[1] and [3].
+        assert_eq!(dispatches[0].inline_args[0], 4u64 | (2u64 << 32));
+        assert_eq!(
+            dispatches[0].inline_args[1],
+            1u64 | (12u64 << 32) | (7u64 << 48)
+        );
+        assert_eq!(dispatches[0].inline_args[2], 16u64 | (8u64 << 32));
+        assert_eq!(dispatches[0].inline_args[3], 1u64 | (1u64 << 32));
+
+        // Uniform dispatch keeps upper 32 bits of inline_args[1] and inline_args[3] strictly zero.
+        assert_eq!(dispatches[1].inline_args[0], 4u64 | (2u64 << 32));
+        assert_eq!(dispatches[1].inline_args[1], 1u64);
+        assert_eq!(dispatches[1].inline_args[2], 16u64 | (8u64 << 32));
+        assert_eq!(dispatches[1].inline_args[3], 1u64);
+    }
+
+    #[test]
+    fn bc1_to_bc7_block_layouts_and_blit_validation() {
+        let all_bc: &[(PixelFormat, u32)] = &[
+            (PixelFormat::Bc1Rgba, 8),
+            (PixelFormat::Bc1RgbaSrgb, 8),
+            (PixelFormat::Bc2Rgba, 16),
+            (PixelFormat::Bc2RgbaSrgb, 16),
+            (PixelFormat::Bc3Rgba, 16),
+            (PixelFormat::Bc3RgbaSrgb, 16),
+            (PixelFormat::Bc4RUnorm, 8),
+            (PixelFormat::Bc4RSnorm, 8),
+            (PixelFormat::Bc5RgUnorm, 16),
+            (PixelFormat::Bc5RgSnorm, 16),
+            (PixelFormat::Bc6hRgbFloat, 16),
+            (PixelFormat::Bc6hRgbUfloat, 16),
+            (PixelFormat::Bc7RgbaUnorm, 16),
+            (PixelFormat::Bc7RgbaUnormSrgb, 16),
+        ];
+
+        for &(fmt, bpb) in all_bc {
+            let code = fmt as u16;
+            assert!(is_compressed_format(code), "{fmt:?}");
+            assert_eq!(format_block_info(code), (4, 4, bpb), "{fmt:?}");
+            assert_eq!(bytes_per_pixel(code), 0, "{fmt:?}");
+            assert_eq!(bytes_per_pixel_gmem(code), 0, "{fmt:?}");
+            assert_eq!(required_linear_row_alignment(code), 64, "{fmt:?}");
+            assert_eq!(required_linear_bytes_per_row_msaa(code, 1, 1), 64, "{fmt:?}");
+            assert_eq!(required_linear_bytes_per_row_msaa(code, 4080, 2), 0, "{fmt:?}");
+            assert_eq!(required_linear_bytes_per_row_msaa(code, 4080, 4), 0, "{fmt:?}");
+            assert!(compute_ubwc4_layout(256, 256, code, 1, 1, 1).is_none(), "{fmt:?}");
+
+            // Exact 4080x240 Photos.app BC texture dimensions (1020x60 4x4 blocks).
+            let exp_pitch = if bpb == 8 { 8192 } else { 16320 };
+            assert_eq!(required_linear_bytes_per_row_msaa(code, 4080, 1), exp_pitch, "{fmt:?}");
+            assert_eq!(format_tight_row_bytes(code, 4080), 1020 * u64::from(bpb));
+            assert_eq!(format_block_rows(code, 240), 60);
+
+            // Linear mipmap layout matches Mesa fd6_layout.c (fdl_pitch + block rows).
+            let mip = compute_linear_mip_layout(4080, 240, code, 4, 2).unwrap();
+            assert_eq!(mip.cpp, bpb);
+            assert_eq!(mip.level_pitch[0], exp_pitch);
+            assert_eq!(mip.level_size[0], exp_pitch * 60);
+            assert_eq!(mip.level_pitch[1], ((exp_pitch >> 1) + 63) & !63);
+            assert_eq!(mip.level_size[1], mip.level_pitch[1] * 30);
+            assert_eq!(mip.level_size[2], mip.level_pitch[2] * 15);
+            // Last mip: h=30 -> ceil(30/4)=8 block rows -> aligned up to 4 = 8.
+            assert_eq!(mip.level_size[3], mip.level_pitch[3] * 8);
+            assert_eq!(mip.total_bo_bytes, u64::from(mip.layer_size_bytes) * 2);
+
+            // Non-UBWC TILE6_3 macrotiled layout (samples==1 only; 512B/1024B pitch align, 16 block rows).
+            let t63 = compute_tiled63_layout(4080, 240, code, 1, 1).unwrap();
+            let exp_t63_align = if bpb == 8 { 512 } else { 1024 };
+            let exp_t63_pitch = ((1020 * bpb + exp_t63_align - 1) / exp_t63_align) * exp_t63_align;
+            assert_eq!(t63.cpp, bpb);
+            assert_eq!(t63.pitch_align_bytes, exp_t63_align);
+            assert_eq!(t63.pixel_pitch, exp_t63_pitch);
+            assert_eq!(t63.pixel_height_aligned, 64); // align_up(60, 16) block rows
+            assert_eq!(t63.total_bo_bytes, ((64u64 * u64::from(exp_t63_pitch) + 4095) & !4095));
+            assert!(compute_tiled63_layout(4080, 240, code, 4, 1).is_none());
+        }
+
+        // NPOT mip pitch parity with hardware fdl_pitch (`w0=65` BC1 -> p0=192, lvl1 hw=128).
+        let npot = compute_linear_mip_layout(65, 9, PixelFormat::Bc1Rgba as u16, 4, 1).unwrap();
+        assert_eq!(npot.level_pitch[0], 192);
+        assert_eq!(npot.level_size[0], 192 * 3); // ceil(9/4)=3 block rows
+        assert_eq!(npot.level_pitch[1], 128);
+        assert_eq!(npot.level_size[1], 128 * 1); // h=4 -> 1 block row
+        assert_eq!(npot.level_pitch[2], 64);
+        assert_eq!(npot.level_size[2], 64 * 1); // h=2 -> 1 block row
+        assert_eq!(npot.level_pitch[3], 64);
+        assert_eq!(npot.level_size[3], 64 * 4); // last mip h=1 -> ceil(1/4)=1 aligned to 4
+
+        // Blit B2T / T2B block validation, edge-mip 2x2 copy, render-pass & gen-mips rejection.
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let bc7_size = 16320u64 * 60;
+        let bc7_desc = NmResourceDescriptor {
+            token: NmResourceToken { id: 9200, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 },
+            gpu_addr: NmGpuAddress {
+                va: ADRENO740_VA_START + 0x0500_0000,
+                address_space_generation: 1,
+                size_bytes: bc7_size,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::Bc7RgbaUnorm as u16,
+            width: 4080,
+            height: 240,
+            stride_bytes: 16320,
+        };
+        assert!(!ubwc_eligible(&bc7_desc, true));
+        let bc7_tok = reg.register_resource(bc7_desc, None, None).unwrap();
+        let staging_tok = reg
+            .register_resource(
+                make_buffer_desc(9201, ADRENO740_VA_START + 0x0600_0000, bc7_size, 1, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Valid full 4080x240 B2T + T2B + valid edge 2x2 sub-mip copy.
+        let mut plan = CommandPlan::new(9200, BackendKind::XnuAdreno, 0, 0);
+        plan.blit_copy_buffer_to_texture(staging_tok, 0, 16320, bc7_tok, 0, 4080, 240, 16320, 0, 0, 4080, 240)
+            .unwrap();
+        plan.blit_copy_texture_to_buffer(bc7_tok, 0, 4080, 240, 16320, 0, 0, 4080, 240, staging_tok, 0, 16320)
+            .unwrap();
+        plan.blit_copy_buffer_to_texture(staging_tok, 0, 64, bc7_tok, 0, 2, 2, 64, 0, 0, 2, 2)
+            .unwrap();
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert!(frozen.command_count >= 3);
+
+        // Misaligned origin (2, 0) on 4x4 BC7 must be rejected with InvalidArgument.
+        let mut bad_orig = CommandPlan::new(9201, BackendKind::XnuAdreno, 0, 0);
+        bad_orig
+            .blit_copy_buffer_to_texture(staging_tok, 0, 64, bc7_tok, 0, 4080, 240, 16320, 2, 0, 4, 4)
+            .unwrap();
+        assert_eq!(
+            bad_orig.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
+            PlanError::Emit(EmitStatus::InvalidArgument)
+        );
+
+        // A size that is not whole blocks covers the blocks it touches, as Apple's driver does: Photos'
+        // aspect-fit sprite 240x150 at (480, 0) is 60x38 blocks (960 B rows), 121x61 at (960, 0) is 31x16.
+        let mut sprite = CommandPlan::new(9204, BackendKind::XnuAdreno, 0, 0);
+        sprite
+            .blit_copy_buffer_to_texture(staging_tok, 0, 960, bc7_tok, 0, 4080, 240, 16320, 480, 0, 240, 150)
+            .unwrap();
+        sprite
+            .blit_copy_texture_to_buffer(bc7_tok, 0, 4080, 240, 16320, 480, 0, 240, 150, staging_tok, 0, 960)
+            .unwrap();
+        sprite
+            .blit_copy_buffer_to_texture(staging_tok, 0, 496, bc7_tok, 0, 4080, 240, 16320, 960, 0, 121, 61)
+            .unwrap();
+        assert!(sprite.freeze_to_batch(&reg, &mut cache, 1).is_ok());
+        // Rows one block short of what the sprite covers (59 x 16 B < 960 B) are still rejected.
+        let mut short_row = CommandPlan::new(9205, BackendKind::XnuAdreno, 0, 0);
+        short_row
+            .blit_copy_buffer_to_texture(staging_tok, 0, 944, bc7_tok, 0, 4080, 240, 16320, 480, 0, 240, 150)
+            .unwrap();
+        assert_eq!(
+            short_row.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
+            PlanError::Emit(EmitStatus::InvalidArgument)
+        );
+
+        // Undersized buffer stride (4080 < 16320) must be rejected with InvalidArgument.
+        let mut bad_bpr = CommandPlan::new(9202, BackendKind::XnuAdreno, 0, 0);
+        bad_bpr
+            .blit_copy_buffer_to_texture(staging_tok, 0, 4080, bc7_tok, 0, 4080, 240, 16320, 0, 0, 4080, 240)
+            .unwrap();
+        assert_eq!(
+            bad_bpr.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
+            PlanError::Emit(EmitStatus::InvalidArgument)
+        );
+
+        // Compressed render-pass color attachment & mipmap generation must be rejected cleanly.
+        let mut bad_rp = CommandPlan::new(9203, BackendKind::XnuAdreno, 0, 0);
+        let rp = RenderPassDescriptor::sysmem_single_color(
+            bc7_tok,
+            4080,
+            240,
+            native_metal_schema::LoadAction::Clear,
+            [0; 4],
+        );
+        bad_rp.begin_render_pass_with_desc(rp, true).unwrap();
+        bad_rp.end_render_pass().unwrap();
+        assert_eq!(
+            bad_rp.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
+            PlanError::Emit(EmitStatus::UnsupportedFeature)
+        );
+
+        let mut bad_mip = CommandPlan::new(9204, BackendKind::XnuAdreno, 0, 0);
+        bad_mip.blit_generate_mipmaps(bc7_tok, 4, 1).unwrap();
+        assert_eq!(
+            bad_mip.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
+            PlanError::Emit(EmitStatus::UnsupportedFeature)
         );
     }
 }

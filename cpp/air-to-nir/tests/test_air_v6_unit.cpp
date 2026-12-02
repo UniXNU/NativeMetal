@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: MIT
 // Targeted Pass B1 + B2 (v6) unit regression suite directly exercising AirModule -> NIR -> A740 IR3.
+#include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "air_to_nir/bitcode_reader.hpp"
+#include "air_to_nir/mtlb_parser.hpp"
+#include "cleanroom_sibling_mtlb_fixture.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #ifdef NM_AIR_HAS_MESA
 #include "air_to_nir_internal.hpp"
 #endif
+#include "reflection_fixture.hpp"
 
 using namespace nm::air;
 
@@ -1532,8 +1538,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
         if (res.nir_text.find("load_ubo") == std::string::npos ||
             res.nir_text.find("load_ssbo") == std::string::npos ||
             res.disasm_text.find("ldc") == std::string::npos ||
-            res.disasm_text.find("ldib") == std::string::npos) {
-            std::fprintf(stderr, "[FAIL] v10 const-buf #1a expected both load_ubo/ldc and load_ssbo/ldib\nNIR:\n%s\nIR3:\n%s\n",
+            res.disasm_text.find("isam.v") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v10 const-buf #1a expected both load_ubo/ldc and load_ssbo/isam.v\nNIR:\n%s\nIR3:\n%s\n",
                          res.nir_text.c_str(), res.disasm_text.c_str());
             return false;
         }
@@ -1633,8 +1639,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     }
 
     if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v13-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v13-a750r3 compiler revision for cache invalidation, got '%s'\n",
+                    "air-to-nir-v19-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v19-a750r3 compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
     }
@@ -1908,7 +1914,9 @@ bool test_v10_local_alloca_dyn_ptr_load_and_store(struct ir3_compiler *ir3) {
         }
     }
 
-    // 16c. Honest error reporting when loading from PtrKind::Invalid (null pointer)
+    // 16c. A load through a constant null pointer lowers to zero: lower_load() treats
+    // PtrKind::Invalid with is_null_or_dead_const like a predicated-off access (dead or guarded code
+    // in Metal shaders), instead of failing the whole compile.
     {
         ModBuilder mb;
         const uint32_t tv = mb.t_void();
@@ -1935,11 +1943,8 @@ bool test_v10_local_alloca_dyn_ptr_load_and_store(struct ir3_compiler *ir3) {
         ep.inputs = {make_buf_arg(0, 0, 1)};
         LoweringOptions opts;
         LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
-        if (res.status != NM_AIR_ERR_UNSUPPORTED_OPCODE ||
-            res.error_detail.find("load from invalid/untracked pointer origin") == std::string::npos ||
-            res.error_detail.find("ptr_kind=Invalid") == std::string::npos ||
-            res.error_detail.find("v10_invalid_ptr_err_cs") == std::string::npos) {
-            std::fprintf(stderr, "[FAIL] v10 alloca-ptr #3c expected honest PtrKind::Invalid diagnostic, got st=%d err=%s\n",
+        if (res.status != NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] v10 alloca-ptr #3c expected a constant-null load to lower to zero, got st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
             return false;
         }
@@ -2259,6 +2264,1972 @@ bool test_get_num_samples(struct ir3_compiler *ir3) {
     return true;
 }
 
+// Compiles `req` through the C ABI and checks status plus optional disasm substrings.
+bool compile_cabi_expect(NmAirCompiler *comp, const NmAirCompileRequest &req, NmAirStatus want_st,
+                         const char *must_have, const char *must_not_have, const char *tag,
+                         std::string *out_err = nullptr) {
+    NmAirCompiledShader sh{};
+    const NmAirStatus st = nm_air_compile(comp, &req, &sh);
+    const char *dis = sh.disasm_utf8 ? sh.disasm_utf8 : "";
+    const char *err = sh.error_detail_utf8 ? sh.error_detail_utf8 : "";
+    if (out_err) *out_err = err;
+    bool ok = (st == want_st);
+    if (ok && want_st == NM_AIR_OK) {
+        ok = sh.ir3_bytes && sh.ir3_byte_count > 0 &&
+             (!must_have || std::strstr(dis, must_have) != nullptr) &&
+             (!must_not_have || std::strstr(dis, must_not_have) == nullptr);
+    }
+    if (!ok) {
+        std::fprintf(stderr, "[FAIL] %s: st=%d (want %d) err=%s\nIR3:\n%s\n", tag, st, want_st, err, dis);
+    }
+    nm_air_shader_free(&sh);
+    return ok;
+}
+
+// Same-metallib [[visible]] function resolution: a *.MTL_VISIBLE_FN_REF declaration that no explicit
+// MTLLinkedFunctions entry covers resolves against the other functions of the caller's own MTLB
+// (directly and transitively); explicit linked functions win; truly missing symbols still fail with -9.
+// The cache key covers the sibling bitcode so editing a sibling invalidates cached callers.
+bool test_sibling_mtlb_visible_functions() {
+    using namespace nm_test_fixture;
+    NmAirCompiler *comp = nullptr;
+    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
+        std::fprintf(stderr, "[FAIL] sibling-mtlb nm_air_compiler_create failed\n");
+        return false;
+    }
+    bool ok = true;
+
+    // fragment_main -> ColorConvert_f32.MTL_VISIBLE_FN_REF -> ScaleAlpha.MTL_VISIBLE_FN_REF
+    const std::vector<uint8_t> mtlb_trans = build_synthetic_mtlb({
+        {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+        {"ColorConvert_f32", 4, kBcSiblingV1, sizeof(kBcSiblingV1), true},
+        {"ScaleAlpha", 4, kBcTransitiveHelper, sizeof(kBcTransitiveHelper), true},
+    });
+    NmAirCompileRequest base{};
+    base.metallib_bytes = mtlb_trans.data();
+    base.metallib_size = mtlb_trans.size();
+    base.function_name = "fragment_main";
+    base.flags = NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_CAPTURE_DISASM;
+
+    // 1. Direct + transitive sibling resolution (SHA-verified).
+    {
+        NmAirCompileRequest req = base;
+        req.flags |= NM_AIR_FLAG_VERIFY_MTLB_SHA;
+        ok = compile_cabi_expect(comp, req, NM_AIR_OK, "mad.f32", nullptr,
+                                 "sibling-mtlb #1 direct+transitive sibling resolution") && ok;
+    }
+
+    // 2. Explicit linked function overrides the sibling entry (V2 is a plain multiply: mul.f, no mad.f32).
+    {
+        NmAirLinkedFunction lf{};
+        lf.symbol_name = "ColorConvert_f32";
+        lf.entry_name = "ColorConvert_f32";
+        lf.bitcode_bytes = kBcSiblingV2;
+        lf.bitcode_size = sizeof(kBcSiblingV2);
+        NmAirCompileRequest req = base;
+        req.linked_functions = &lf;
+        req.linked_function_count = 1;
+        ok = compile_cabi_expect(comp, req, NM_AIR_OK, "mul.f", "mad.f32",
+                                 "sibling-mtlb #2 explicit linked function overrides sibling") && ok;
+    }
+
+    // 3. No sibling and no linked function: still an honest NM_AIR_ERR_MISSING_LINKED_FUNCTION.
+    const std::vector<uint8_t> mtlb_caller_only = build_synthetic_mtlb({
+        {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+    });
+    {
+        NmAirCompileRequest req = base;
+        req.metallib_bytes = mtlb_caller_only.data();
+        req.metallib_size = mtlb_caller_only.size();
+        ok = compile_cabi_expect(comp, req, NM_AIR_ERR_MISSING_LINKED_FUNCTION, nullptr, nullptr,
+                                 "sibling-mtlb #3 missing visible function") && ok;
+    }
+
+    // 4. Cache key: entry order invariant, sibling bitcode edits change it (with and without the
+    //    MTLB HASH tag), and an explicit override of the sibling makes the sibling bytes irrelevant.
+    {
+        const std::vector<uint8_t> m_ba = build_synthetic_mtlb({
+            {"ScaleAlpha", 4, kBcTransitiveHelper, sizeof(kBcTransitiveHelper), true},
+            {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+            {"ColorConvert_f32", 4, kBcSiblingV1, sizeof(kBcSiblingV1), true},
+        });
+        const std::vector<uint8_t> m_v2 = build_synthetic_mtlb({
+            {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+            {"ColorConvert_f32", 4, kBcSiblingV2, sizeof(kBcSiblingV2), true},
+            {"ScaleAlpha", 4, kBcTransitiveHelper, sizeof(kBcTransitiveHelper), true},
+        });
+        const std::vector<uint8_t> m_v1_nohash = build_synthetic_mtlb({
+            {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), false},
+            {"ColorConvert_f32", 4, kBcSiblingV1, sizeof(kBcSiblingV1), false},
+        });
+        const std::vector<uint8_t> m_v2_nohash = build_synthetic_mtlb({
+            {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), false},
+            {"ColorConvert_f32", 4, kBcSiblingV2, sizeof(kBcSiblingV2), false},
+        });
+        auto key_of = [&](const std::vector<uint8_t> &m, const NmAirLinkedFunction *lf, NmAirCacheKey &k) {
+            NmAirCompileRequest r = base;
+            r.metallib_bytes = m.data();
+            r.metallib_size = m.size();
+            r.linked_functions = lf;
+            r.linked_function_count = lf ? 1u : 0u;
+            return nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r, &k) == NM_AIR_OK;
+        };
+        NmAirLinkedFunction ov{};
+        ov.symbol_name = "ColorConvert_f32";
+        ov.entry_name = "ColorConvert_f32";
+        ov.bitcode_bytes = kBcSiblingV2;
+        ov.bitcode_size = sizeof(kBcSiblingV2);
+        NmAirCacheKey k_ab{}, k_ba{}, k_v2{}, k_nh1{}, k_nh2{}, k_ov1{}, k_ov2{};
+        if (!key_of(mtlb_trans, nullptr, k_ab) || !key_of(m_ba, nullptr, k_ba) || !key_of(m_v2, nullptr, k_v2) ||
+            !key_of(m_v1_nohash, nullptr, k_nh1) || !key_of(m_v2_nohash, nullptr, k_nh2) ||
+            !key_of(mtlb_trans, &ov, k_ov1) || !key_of(m_v2, &ov, k_ov2)) {
+            std::fprintf(stderr, "[FAIL] sibling-mtlb #4 nm_air_cache_compute_key failed\n");
+            ok = false;
+        } else if (std::strcmp(k_ab.hex, k_ba.hex) != 0) {
+            std::fprintf(stderr, "[FAIL] sibling-mtlb #4 MTLB entry order changed the cache key\n");
+            ok = false;
+        } else if (std::strcmp(k_ab.hex, k_v2.hex) == 0 || std::strcmp(k_nh1.hex, k_nh2.hex) == 0) {
+            std::fprintf(stderr, "[FAIL] sibling-mtlb #4 sibling bitcode change did not change the cache key\n");
+            ok = false;
+        } else if (std::strcmp(k_ov1.hex, k_ov2.hex) != 0 || std::strcmp(k_ov1.hex, k_ab.hex) == 0) {
+            std::fprintf(stderr, "[FAIL] sibling-mtlb #4 explicit override did not canonicalize the sibling\n");
+            ok = false;
+        }
+    }
+
+    // 5. Cached compile round trip of a sibling-resolving entry (miss, then bit-exact hit).
+    {
+        const char *tmp_root = std::getenv("TMPDIR");
+        std::string dir_tmpl = std::string(tmp_root && tmp_root[0] ? tmp_root : "/tmp") + "/nm_air_sibling_cache_XXXXXX";
+        const char *dir = mkdtemp(dir_tmpl.data());
+        NmAirCompileRequest creq = base;
+        creq.flags = NM_AIR_FLAG_BINDLESS; // capture flags bypass the cache
+        NmAirCompiledShader s1{}, s2{};
+        int h1 = -1, h2 = -1;
+        const bool rt_ok = dir &&
+            nm_air_compile_cached(comp, dir, &creq, &s1, &h1) == NM_AIR_OK && h1 == 0 &&
+            nm_air_compile_cached(comp, dir, &creq, &s2, &h2) == NM_AIR_OK && h2 == 1 &&
+            s1.ir3_byte_count == s2.ir3_byte_count && s1.ir3_byte_count > 0 &&
+            std::memcmp(s1.ir3_bytes, s2.ir3_bytes, s1.ir3_byte_count) == 0;
+        if (!rt_ok) {
+            std::fprintf(stderr, "[FAIL] sibling-mtlb #5 cached round trip failed (h1=%d h2=%d err=%s)\n",
+                         h1, h2, s1.error_detail_utf8 ? s1.error_detail_utf8 : "");
+            ok = false;
+        }
+        nm_air_shader_free(&s1);
+        nm_air_shader_free(&s2);
+    }
+
+    nm_air_compiler_destroy(comp);
+    if (ok) {
+        std::printf("[PASS] sibling MTLB visible functions: direct+transitive, explicit override, missing -9, "
+                    "cache key order/mutation/override, cached round trip\n");
+    }
+    return ok;
+}
+
+// Visible-function names as Metal hands them over: a specialized MTLFunction name in symbol_name with
+// the real entry in entry_name, and Itanium-mangled definitions (`_Z16ColorConvert_f32Dv4_f`) for an
+// unmangled `ColorConvert_f32.MTL_VISIBLE_FN_REF` reference, both as linked functions and as siblings.
+bool test_linked_fn_itanium_and_specialized_names() {
+    if (extract_itanium_base_name("_Z16ColorConvert_f32Dv4_f") != "ColorConvert_f32" ||
+        extract_itanium_base_name("_ZN3PXG16ColorConvert_f32EDv4_f") != "ColorConvert_f32" ||
+        extract_itanium_base_name("_ZN3PXG5Color16ColorConvert_f32EDv4_f") != "ColorConvert_f32" ||
+        !extract_itanium_base_name("ColorConvert_f32").empty() ||
+        !extract_itanium_base_name("_Z99abc").empty() ||
+        !extract_itanium_base_name("_Z0").empty()) {
+        std::fprintf(stderr, "[FAIL] itanium extract_itanium_base_name unit checks failed\n");
+        return false;
+    }
+
+    using namespace nm_test_fixture;
+    NmAirCompiler *comp = nullptr;
+    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
+        std::fprintf(stderr, "[FAIL] itanium nm_air_compiler_create failed\n");
+        return false;
+    }
+    bool ok = true;
+    const std::vector<uint8_t> mtlb_caller_only = build_synthetic_mtlb({
+        {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+    });
+    NmAirCompileRequest base{};
+    base.metallib_bytes = mtlb_caller_only.data();
+    base.metallib_size = mtlb_caller_only.size();
+    base.function_name = "fragment_main";
+    base.flags = NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_CAPTURE_DISASM;
+
+    // 1. symbol_name is a specialized name; entry_name names the real function.
+    NmAirLinkedFunction lf_spec{};
+    lf_spec.symbol_name = "PXGColorProgram_P3_spec";
+    lf_spec.entry_name = "ColorConvert_f32";
+    lf_spec.bitcode_bytes = kBcSiblingV2;
+    lf_spec.bitcode_size = sizeof(kBcSiblingV2);
+    {
+        NmAirCompileRequest req = base;
+        req.linked_functions = &lf_spec;
+        req.linked_function_count = 1;
+        ok = compile_cabi_expect(comp, req, NM_AIR_OK, "mul.f", nullptr,
+                                 "itanium #1 specialized symbol_name falls back to entry_name") && ok;
+    }
+
+    // 2. An exact symbol_name binding beats the entry_name fallback regardless of array order.
+    {
+        NmAirLinkedFunction lf_exact{};
+        lf_exact.symbol_name = "ColorConvert_f32";
+        lf_exact.entry_name = "_Z16ColorConvert_f32Dv4_f";
+        lf_exact.bitcode_bytes = kBcMangledSibling; // fma -> mad.f32
+        lf_exact.bitcode_size = sizeof(kBcMangledSibling);
+        const NmAirLinkedFunction orders[2][2] = {{lf_exact, lf_spec}, {lf_spec, lf_exact}};
+        for (int oi = 0; oi < 2; ++oi) {
+            NmAirCompileRequest req = base;
+            req.linked_functions = orders[oi];
+            req.linked_function_count = 2;
+            ok = compile_cabi_expect(comp, req, NM_AIR_OK, "mad.f32", nullptr,
+                                     oi == 0 ? "itanium #2 exact symbol_name precedence (exact first)"
+                                             : "itanium #2 exact symbol_name precedence (exact last)") && ok;
+        }
+    }
+
+    // 3. Itanium-mangled sibling entry in the caller's MTLB.
+    {
+        const std::vector<uint8_t> mtlb_mangled = build_synthetic_mtlb({
+            {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+            {"_Z16ColorConvert_f32Dv4_f", 4, kBcMangledSibling, sizeof(kBcMangledSibling), true},
+        });
+        NmAirCompileRequest req = base;
+        req.metallib_bytes = mtlb_mangled.data();
+        req.metallib_size = mtlb_mangled.size();
+        req.flags |= NM_AIR_FLAG_VERIFY_MTLB_SHA;
+        ok = compile_cabi_expect(comp, req, NM_AIR_OK, "mad.f32", nullptr,
+                                 "itanium #3 mangled sibling resolves unmangled reference") && ok;
+    }
+
+    // 4. Explicit linked function whose symbol_name and entry_name are both mangled.
+    {
+        NmAirLinkedFunction lf{};
+        lf.symbol_name = "_Z16ColorConvert_f32Dv4_f";
+        lf.entry_name = "_Z16ColorConvert_f32Dv4_f";
+        lf.bitcode_bytes = kBcMangledSibling;
+        lf.bitcode_size = sizeof(kBcMangledSibling);
+        NmAirCompileRequest req = base;
+        req.linked_functions = &lf;
+        req.linked_function_count = 1;
+        ok = compile_cabi_expect(comp, req, NM_AIR_OK, "mad.f32", nullptr,
+                                 "itanium #4 mangled linked function resolves unmangled reference") && ok;
+    }
+
+    // 5. A still-missing function reports what was available to resolve it.
+    {
+        NmAirLinkedFunction unrelated{};
+        unrelated.symbol_name = "OtherHelperFn";
+        unrelated.entry_name = "ScaleAlpha";
+        unrelated.bitcode_bytes = kBcTransitiveHelper;
+        unrelated.bitcode_size = sizeof(kBcTransitiveHelper);
+        NmAirCompileRequest req = base;
+        req.flags = NM_AIR_FLAG_BINDLESS;
+        req.linked_functions = &unrelated;
+        req.linked_function_count = 1;
+        std::string err;
+        if (!compile_cabi_expect(comp, req, NM_AIR_ERR_MISSING_LINKED_FUNCTION, nullptr, nullptr,
+                                 "itanium #5 missing function", &err) ||
+            err.find("ColorConvert_f32.MTL_VISIBLE_FN_REF") == std::string::npos ||
+            err.find("linked_n=") == std::string::npos || err.find("OtherHelperFn") == std::string::npos ||
+            err.find("stitched_n=0") == std::string::npos || err.find("mtlb_n=1") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] itanium #5 missing-linked diagnostic lacks context: '%s'\n", err.c_str());
+            ok = false;
+        }
+    }
+
+    nm_air_compiler_destroy(comp);
+    if (ok) {
+        std::printf("[PASS] linked/visible names: specialized symbol_name, exact-name precedence, "
+                    "Itanium-mangled sibling + linked, enriched -9 diagnostic\n");
+    }
+    return ok;
+}
+
+// Function-constant-dead blocks are pruned by an SCCP pre-pass over executable CFG edges before the
+// cyclic lowering: a dead [[visible]] call after a live loop, a loop inside an FC-false branch (which
+// must collapse the CFG to a DAG), and an FC value passed into an inlined cyclic helper.
+bool test_sccp_fc_pruning_cyclic_cfg(struct ir3_compiler *ir3) {
+    // 1. Cyclic shader (live loop) + FC-guarded dead call to unresolved ColorConvert_f32.MTL_VISIBLE_FN_REF:
+    //      FC=false & linked_in=0 -> PASS; FC=true & linked_in=0 -> honest -9 with fc_n/is_dag/live_bbs.
+    {
+        ModBuilder mb;
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t tp_i32_c = mb.t_ptr(ti32, 2);
+
+        const uint32_t g_fc = mb.add_global("hasColorProgram", ti1, 2);
+        mb.mod.global_to_fc_index[g_fc] = 0u;
+        AirFuncConstMeta fcm{};
+        fcm.global_val_id = g_fc;
+        fcm.index = 0u;
+        fcm.global_name = "hasColorProgram";
+        fcm.user_name = "hasColorProgram";
+        fcm.type_name = "bool";
+        fcm.required = false;
+        mb.mod.func_constants.push_back(fcm);
+
+        const uint32_t cc_t = mb.t_fn(tf4, {tf4});
+        const uint32_t fn_cc = mb.add_func("ColorConvert_f32.MTL_VISIBLE_FN_REF", cc_t, true);
+        const uint32_t main_t = mb.t_fn(tf4, {tp_i32_c, tf4});
+        const uint32_t fidx = mb.add_func("fragment_main", main_t, false);
+
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t cf_half = mb.add_const_float(tf32, 0.5f);
+        const uint32_t cv_half = mb.add_const_agg(tf4, {cf_half, cf_half, cf_half, cf_half});
+
+        // 7 BBs:
+        // BB0: load n = *buf; br BB1
+        // BB1 (loop header): i = phi [0, BB0], [i_next, BB2]; acc = phi [col, BB0], [acc_next, BB2]; cond = i < n; br cond ? BB2 : BB3
+        // BB2 (loop body): acc_next = acc + 0.5; i_next = i + 1; br BB1
+        // BB3 (post-loop): fc = load @hasColorProgram; br fc ? BB4 : BB5
+        // BB4 (dead when FC=0): cc = call @ColorConvert_f32.MTL_VISIBLE_FN_REF(acc); br BB6
+        // BB5 (bypass): br BB6
+        // BB6 (merge): res = phi [cc, BB4], [acc, BB5]; ret res
+        mb.begin_func_body(fidx, 7);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+        // BB0
+        AirInst ldn{}; ldn.kind = InstKind::Load; ldn.type_id = ti32; ldn.operands = {args[0]};
+        const uint32_t n_val = mb.emit(fidx, 0, ldn);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = false; br0.br_true_bb = 1;
+        mb.emit(fidx, 0, br0, false);
+
+        // BB1 (placeholders for phi backedge values filled after BB2)
+        AirInst phi_i{}; phi_i.kind = InstKind::Phi; phi_i.type_id = ti32;
+        const uint32_t i_vid = mb.emit(fidx, 1, phi_i);
+        AirInst phi_acc{}; phi_acc.kind = InstKind::Phi; phi_acc.type_id = tf4;
+        const uint32_t acc_vid = mb.emit(fidx, 1, phi_acc);
+        AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.type_id = ti1; cmp.opcode = 40; // SLT
+        cmp.operands = {i_vid, n_val};
+        const uint32_t lcond = mb.emit(fidx, 1, cmp);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_is_cond = true;
+        br1.br_cond_val = lcond; br1.br_true_bb = 2; br1.br_false_bb = 3;
+        mb.emit(fidx, 1, br1, false);
+
+        // BB2
+        AirInst add_acc{}; add_acc.kind = InstKind::BinOp; add_acc.type_id = tf4; add_acc.opcode = 0;
+        add_acc.operands = {acc_vid, cv_half};
+        const uint32_t acc_next = mb.emit(fidx, 2, add_acc);
+        AirInst add_i{}; add_i.kind = InstKind::BinOp; add_i.type_id = ti32; add_i.opcode = 0;
+        add_i.operands = {i_vid, c1};
+        const uint32_t i_next = mb.emit(fidx, 2, add_i);
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_is_cond = false; br2.br_true_bb = 1;
+        mb.emit(fidx, 2, br2, false);
+
+        mb.mod.functions[fidx].blocks[1].insts[0].phi = {{c0, 0}, {i_next, 2}};
+        mb.mod.functions[fidx].blocks[1].insts[1].phi = {{args[1], 0}, {acc_next, 2}};
+
+        // BB3
+        AirInst ldfc{}; ldfc.kind = InstKind::Load; ldfc.type_id = ti1; ldfc.operands = {g_fc};
+        const uint32_t fc_v = mb.emit(fidx, 3, ldfc);
+        AirInst br3{}; br3.kind = InstKind::Br; br3.br_is_cond = true;
+        br3.br_cond_val = fc_v; br3.br_true_bb = 4; br3.br_false_bb = 5;
+        mb.emit(fidx, 3, br3, false);
+
+        // BB4
+        AirInst call_cc{}; call_cc.kind = InstKind::Call; call_cc.type_id = tf4;
+        call_cc.callee_val_id = mb.mod.functions[fn_cc].value_id;
+        call_cc.operands = {acc_vid};
+        const uint32_t cc_v = mb.emit(fidx, 4, call_cc);
+        AirInst br4{}; br4.kind = InstKind::Br; br4.br_is_cond = false; br4.br_true_bb = 6;
+        mb.emit(fidx, 4, br4, false);
+
+        // BB5
+        AirInst br5{}; br5.kind = InstKind::Br; br5.br_is_cond = false; br5.br_true_bb = 6;
+        mb.emit(fidx, 5, br5, false);
+
+        // BB6
+        AirInst phi_res{}; phi_res.kind = InstKind::Phi; phi_res.type_id = tf4;
+        phi_res.phi = {{cc_v, 4}, {acc_vid, 5}};
+        const uint32_t res_v = mb.emit(fidx, 6, phi_res);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {res_v};
+        mb.emit(fidx, 6, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_main";
+        AirArgMeta b0 = make_buf_arg(0, 0, 2, 16u);
+        b0.access = NM_AIR_ACCESS_READ;
+        AirArgMeta in1{}; in1.arg_index = 1; in1.kind = AirArgKind::FragmentInput; in1.stage_io_tag = "user(col)";
+        ep.inputs = {b0, in1};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        // Subcase 1: FC=false, linked_functions empty -> MUST succeed (cyclic CFG pruned BB4!)
+        {
+            LoweringOptions opts;
+            FuncConstBinding fb{};
+            fb.type = NM_AIR_FC_BOOL;
+            fb.size = 1;
+            fb.data[0] = 0;
+            opts.func_constants[0u] = fb;
+            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+                std::fprintf(stderr, "[FAIL] sccp #1a cyclic FC=false dead ColorConvert_f32 failed: st=%d err=%s\n",
+                             res.status, res.error_detail.c_str());
+                return false;
+            }
+        }
+        // Subcase 2: FC=true, linked_functions empty -> MUST honestly fail with -9 + fc_n/is_dag/live_bbs
+        {
+            LoweringOptions opts;
+            opts.mtlb_function_count = 5u;
+            FuncConstBinding fb{};
+            fb.type = NM_AIR_FC_BOOL;
+            fb.size = 1;
+            fb.data[0] = 1;
+            opts.func_constants[0u] = fb;
+            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            if (res.status != NM_AIR_ERR_MISSING_LINKED_FUNCTION ||
+                res.error_detail.find("ColorConvert_f32.MTL_VISIBLE_FN_REF") == std::string::npos ||
+                res.error_detail.find("fc_n=1") == std::string::npos ||
+                res.error_detail.find("is_dag=0") == std::string::npos ||
+                res.error_detail.find("live_bbs=6/7") == std::string::npos) {
+                std::fprintf(stderr, "[FAIL] sccp #1b cyclic FC=true expected -9 with breadcrumb, got st=%d err='%s'\n",
+                             res.status, res.error_detail.c_str());
+                return false;
+            }
+        }
+    }
+
+    // 2. Loop INSIDE FC-false branch (with `FC && runtime_cond` short-circuit) collapses CFG to DAG!
+    {
+        ModBuilder mb;
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t tp_i32_c = mb.t_ptr(ti32, 2);
+
+        const uint32_t g_fc = mb.add_global("enableColorLoop", ti1, 2);
+        mb.mod.global_to_fc_index[g_fc] = 1u;
+        const uint32_t cc_t = mb.t_fn(tf4, {tf4});
+        const uint32_t fn_cc = mb.add_func("ColorConvert_f32.MTL_VISIBLE_FN_REF", cc_t, true);
+        const uint32_t main_t = mb.t_fn(tf4, {tp_i32_c, tf4});
+        const uint32_t fidx = mb.add_func("fragment_dead_loop", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        // BB0: fc = load @enableColorLoop; n = *buf; rcond = n > 0; cond = fc & rcond; br cond ? BB1 : BB2
+        // BB1 (dead loop): i = phi [0, BB0], [i1, BB1]; c = phi [col, BB0], [c1, BB1]; c1 = call ColorConvert_f32(c); i1 = i+1; br (i1 < n) ? BB1 : BB2
+        // BB2: res = phi [col, BB0], [c1, BB1]; ret res
+        mb.begin_func_body(fidx, 3);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+        AirInst ldfc{}; ldfc.kind = InstKind::Load; ldfc.type_id = ti1; ldfc.operands = {g_fc};
+        const uint32_t fcv = mb.emit(fidx, 0, ldfc);
+        AirInst ldn{}; ldn.kind = InstKind::Load; ldn.type_id = ti32; ldn.operands = {args[0]};
+        const uint32_t nv = mb.emit(fidx, 0, ldn);
+        AirInst rcmp{}; rcmp.kind = InstKind::Cmp; rcmp.type_id = ti1; rcmp.opcode = 38; // SGT
+        rcmp.operands = {nv, c0};
+        const uint32_t rcond = mb.emit(fidx, 0, rcmp);
+        AirInst band{}; band.kind = InstKind::BinOp; band.type_id = ti1; band.opcode = 10; // And
+        band.operands = {fcv, rcond};
+        const uint32_t cond = mb.emit(fidx, 0, band);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true;
+        br0.br_cond_val = cond; br0.br_true_bb = 1; br0.br_false_bb = 2;
+        mb.emit(fidx, 0, br0, false);
+
+        AirInst phi_i{}; phi_i.kind = InstKind::Phi; phi_i.type_id = ti32;
+        const uint32_t iv = mb.emit(fidx, 1, phi_i);
+        AirInst phi_c{}; phi_c.kind = InstKind::Phi; phi_c.type_id = tf4;
+        const uint32_t cv = mb.emit(fidx, 1, phi_c);
+        AirInst call_cc{}; call_cc.kind = InstKind::Call; call_cc.type_id = tf4;
+        call_cc.callee_val_id = mb.mod.functions[fn_cc].value_id;
+        call_cc.operands = {cv};
+        const uint32_t cv1 = mb.emit(fidx, 1, call_cc);
+        AirInst addi{}; addi.kind = InstKind::BinOp; addi.type_id = ti32; addi.opcode = 0;
+        addi.operands = {iv, c1};
+        const uint32_t iv1 = mb.emit(fidx, 1, addi);
+        AirInst lcmp{}; lcmp.kind = InstKind::Cmp; lcmp.type_id = ti1; lcmp.opcode = 40; // SLT
+        lcmp.operands = {iv1, nv};
+        const uint32_t lcond = mb.emit(fidx, 1, lcmp);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_is_cond = true;
+        br1.br_cond_val = lcond; br1.br_true_bb = 1; br1.br_false_bb = 2;
+        mb.emit(fidx, 1, br1, false);
+        mb.mod.functions[fidx].blocks[1].insts[0].phi = {{c0, 0}, {iv1, 1}};
+        mb.mod.functions[fidx].blocks[1].insts[1].phi = {{args[1], 0}, {cv1, 1}};
+
+        AirInst phi_r{}; phi_r.kind = InstKind::Phi; phi_r.type_id = tf4;
+        phi_r.phi = {{args[1], 0}, {cv1, 1}};
+        const uint32_t rv = mb.emit(fidx, 2, phi_r);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {rv};
+        mb.emit(fidx, 2, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_dead_loop";
+        AirArgMeta b0 = make_buf_arg(0, 0, 2, 16u);
+        b0.access = NM_AIR_ACCESS_READ;
+        AirArgMeta in1{}; in1.arg_index = 1; in1.kind = AirArgKind::FragmentInput; in1.stage_io_tag = "user(col)";
+        ep.inputs = {b0, in1};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        // FC=false -> dead loop pruned, collapses to DAG (no loop in NIR!)
+        {
+            LoweringOptions opts;
+            opts.capture_nir = true;
+            FuncConstBinding fb{};
+            fb.type = NM_AIR_FC_BOOL;
+            fb.size = 1;
+            fb.data[0] = 0;
+            opts.func_constants[1u] = fb;
+            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+                res.nir_text.find("loop {") != std::string::npos) {
+                std::fprintf(stderr, "[FAIL] sccp #2a dead loop inside FC=false failed or kept loop: st=%d err=%s\n",
+                             res.status, res.error_detail.c_str());
+                return false;
+            }
+        }
+        // FC=true -> loop live, missing ColorConvert_f32 fails honestly with -9
+        {
+            LoweringOptions opts;
+            FuncConstBinding fb{};
+            fb.type = NM_AIR_FC_BOOL;
+            fb.size = 1;
+            fb.data[0] = 1;
+            opts.func_constants[1u] = fb;
+            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            if (res.status != NM_AIR_ERR_MISSING_LINKED_FUNCTION ||
+                res.error_detail.find("is_dag=0") == std::string::npos ||
+                res.error_detail.find("live_bbs=3/3") == std::string::npos) {
+                std::fprintf(stderr, "[FAIL] sccp #2b live loop FC=true expected -9, got st=%d err='%s'\n",
+                             res.status, res.error_detail.c_str());
+                return false;
+            }
+        }
+    }
+
+    // 3. FC-false constant passed into an inlined cyclic helper prunes dead ColorConvert_f32 inside helper!
+    {
+        ModBuilder mb;
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t tp_i32_c = mb.t_ptr(ti32, 2);
+
+        const uint32_t g_fc = mb.add_global("hasColorProgram", ti1, 2);
+        mb.mod.global_to_fc_index[g_fc] = 0u;
+        const uint32_t cc_t = mb.t_fn(tf4, {tf4});
+        const uint32_t fn_cc = mb.add_func("ColorConvert_f32.MTL_VISIBLE_FN_REF", cc_t, true);
+        const uint32_t helper_t = mb.t_fn(tf4, {tf4, ti32, ti1});
+        const uint32_t fn_helper = mb.add_func("cyclic_color_helper", helper_t, false);
+        const uint32_t main_t = mb.t_fn(tf4, {tp_i32_c, tf4});
+        const uint32_t fidx = mb.add_func("fragment_helper_fc", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        // Helper: BB0 -> BB1 (self-loop while i < n) -> BB2 (br arg2 ? BB3 : BB4) -> BB3 (ColorConvert_f32) / BB4 -> BB5 ret
+        mb.begin_func_body(fn_helper, 6);
+        const auto &hargs = mb.mod.functions[fn_helper].arg_value_ids;
+        AirInst hbr0{}; hbr0.kind = InstKind::Br; hbr0.br_is_cond = false; hbr0.br_true_bb = 1;
+        mb.emit(fn_helper, 0, hbr0, false);
+
+        AirInst hphi{}; hphi.kind = InstKind::Phi; hphi.type_id = ti32;
+        const uint32_t hi = mb.emit(fn_helper, 1, hphi);
+        AirInst hadd{}; hadd.kind = InstKind::BinOp; hadd.type_id = ti32; hadd.opcode = 0;
+        hadd.operands = {hi, c1};
+        const uint32_t hi1 = mb.emit(fn_helper, 1, hadd);
+        AirInst hcmp{}; hcmp.kind = InstKind::Cmp; hcmp.type_id = ti1; hcmp.opcode = 40;
+        hcmp.operands = {hi1, hargs[1]};
+        const uint32_t hlcond = mb.emit(fn_helper, 1, hcmp);
+        AirInst hbr1{}; hbr1.kind = InstKind::Br; hbr1.br_is_cond = true;
+        hbr1.br_cond_val = hlcond; hbr1.br_true_bb = 1; hbr1.br_false_bb = 2;
+        mb.emit(fn_helper, 1, hbr1, false);
+        mb.mod.functions[fn_helper].blocks[1].insts[0].phi = {{c0, 0}, {hi1, 1}};
+
+        AirInst hbr2{}; hbr2.kind = InstKind::Br; hbr2.br_is_cond = true;
+        hbr2.br_cond_val = hargs[2]; hbr2.br_true_bb = 3; hbr2.br_false_bb = 4;
+        mb.emit(fn_helper, 2, hbr2, false);
+
+        AirInst hcc{}; hcc.kind = InstKind::Call; hcc.type_id = tf4;
+        hcc.callee_val_id = mb.mod.functions[fn_cc].value_id;
+        hcc.operands = {hargs[0]};
+        const uint32_t hccv = mb.emit(fn_helper, 3, hcc);
+        AirInst hbr3{}; hbr3.kind = InstKind::Br; hbr3.br_is_cond = false; hbr3.br_true_bb = 5;
+        mb.emit(fn_helper, 3, hbr3, false);
+
+        AirInst hbr4{}; hbr4.kind = InstKind::Br; hbr4.br_is_cond = false; hbr4.br_true_bb = 5;
+        mb.emit(fn_helper, 4, hbr4, false);
+
+        AirInst hphir{}; hphir.kind = InstKind::Phi; hphir.type_id = tf4;
+        hphir.phi = {{hccv, 3}, {hargs[0], 4}};
+        const uint32_t hrv = mb.emit(fn_helper, 5, hphir);
+        AirInst hret{}; hret.kind = InstKind::Ret; hret.type_id = tf4; hret.operands = {hrv};
+        mb.emit(fn_helper, 5, hret, false);
+
+        // Main: BB0 loads FC & n, calls cyclic_color_helper(col, n, fc), returns
+        mb.begin_func_body(fidx, 1);
+        const auto &margs = mb.mod.functions[fidx].arg_value_ids;
+        AirInst mfc{}; mfc.kind = InstKind::Load; mfc.type_id = ti1; mfc.operands = {g_fc};
+        const uint32_t mfcv = mb.emit(fidx, 0, mfc);
+        AirInst mn{}; mn.kind = InstKind::Load; mn.type_id = ti32; mn.operands = {margs[0]};
+        const uint32_t mnv = mb.emit(fidx, 0, mn);
+        AirInst mcall{}; mcall.kind = InstKind::Call; mcall.type_id = tf4;
+        mcall.callee_val_id = mb.mod.functions[fn_helper].value_id;
+        mcall.operands = {margs[1], mnv, mfcv};
+        const uint32_t mres = mb.emit(fidx, 0, mcall);
+        AirInst mret{}; mret.kind = InstKind::Ret; mret.type_id = tf4; mret.operands = {mres};
+        mb.emit(fidx, 0, mret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_helper_fc";
+        AirArgMeta b0 = make_buf_arg(0, 0, 2, 16u);
+        b0.access = NM_AIR_ACCESS_READ;
+        AirArgMeta in1{}; in1.arg_index = 1; in1.kind = AirArgKind::FragmentInput; in1.stage_io_tag = "user(col)";
+        ep.inputs = {b0, in1};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        FuncConstBinding fb{};
+        fb.type = NM_AIR_FC_BOOL;
+        fb.size = 1;
+        fb.data[0] = 0;
+        opts.func_constants[0u] = fb;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] sccp #3 inlined cyclic helper FC=false failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+    }
+
+    // 4. The FC reaches the guard of a dead call inside the loop only through a loop-carried PHI
+    //    (p = phi [fc, BB0], [p, BB4]); emit-time constant folding cannot see through the PHI slot.
+    {
+        ModBuilder mb;
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t tp_i32_c = mb.t_ptr(ti32, 2);
+        const uint32_t g_fc = mb.add_global("hasColorProgram", ti1, 2);
+        mb.mod.global_to_fc_index[g_fc] = 0u;
+        const uint32_t cc_t = mb.t_fn(tf4, {tf4});
+        const uint32_t fn_cc = mb.add_func("ColorConvert_f32.MTL_VISIBLE_FN_REF", cc_t, true);
+        const uint32_t main_t = mb.t_fn(tf4, {tp_i32_c, tf4});
+        const uint32_t fidx = mb.add_func("fragment_loop_phi_fc", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        // BB0: fc = load @hasColorProgram; n = *buf; br BB1
+        // BB1: i = phi [0, BB0], [i1, BB4]; acc = phi [col, BB0], [acc2, BB4]; p = phi [fc, BB0], [p, BB4];
+        //      br (i < n) ? BB2 : BB5
+        // BB2: br p ? BB3 : BB4
+        // BB3: cc = call @ColorConvert_f32.MTL_VISIBLE_FN_REF(acc); br BB4
+        // BB4: acc2 = phi [cc, BB3], [acc, BB2]; i1 = i + 1; br BB1
+        // BB5: ret acc
+        mb.begin_func_body(fidx, 6);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst ldfc{}; ldfc.kind = InstKind::Load; ldfc.type_id = ti1; ldfc.operands = {g_fc};
+        const uint32_t fcv = mb.emit(fidx, 0, ldfc);
+        AirInst ldn{}; ldn.kind = InstKind::Load; ldn.type_id = ti32; ldn.operands = {args[0]};
+        const uint32_t nv = mb.emit(fidx, 0, ldn);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_true_bb = 1;
+        mb.emit(fidx, 0, br0, false);
+        AirInst phi_i{}; phi_i.kind = InstKind::Phi; phi_i.type_id = ti32;
+        const uint32_t iv = mb.emit(fidx, 1, phi_i);
+        AirInst phi_acc{}; phi_acc.kind = InstKind::Phi; phi_acc.type_id = tf4;
+        const uint32_t accv = mb.emit(fidx, 1, phi_acc);
+        AirInst phi_p{}; phi_p.kind = InstKind::Phi; phi_p.type_id = ti1;
+        const uint32_t pv = mb.emit(fidx, 1, phi_p);
+        AirInst lcmp{}; lcmp.kind = InstKind::Cmp; lcmp.type_id = ti1; lcmp.opcode = 40; // SLT
+        lcmp.operands = {iv, nv};
+        const uint32_t lcond = mb.emit(fidx, 1, lcmp);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_is_cond = true;
+        br1.br_cond_val = lcond; br1.br_true_bb = 2; br1.br_false_bb = 5;
+        mb.emit(fidx, 1, br1, false);
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_is_cond = true;
+        br2.br_cond_val = pv; br2.br_true_bb = 3; br2.br_false_bb = 4;
+        mb.emit(fidx, 2, br2, false);
+        AirInst call_cc{}; call_cc.kind = InstKind::Call; call_cc.type_id = tf4;
+        call_cc.callee_val_id = mb.mod.functions[fn_cc].value_id;
+        call_cc.operands = {accv};
+        const uint32_t ccv = mb.emit(fidx, 3, call_cc);
+        AirInst br3{}; br3.kind = InstKind::Br; br3.br_true_bb = 4;
+        mb.emit(fidx, 3, br3, false);
+        AirInst phi_acc2{}; phi_acc2.kind = InstKind::Phi; phi_acc2.type_id = tf4;
+        phi_acc2.phi = {{ccv, 3}, {accv, 2}};
+        const uint32_t acc2 = mb.emit(fidx, 4, phi_acc2);
+        AirInst addi{}; addi.kind = InstKind::BinOp; addi.type_id = ti32; addi.opcode = 0;
+        addi.operands = {iv, c1};
+        const uint32_t iv1 = mb.emit(fidx, 4, addi);
+        AirInst br4{}; br4.kind = InstKind::Br; br4.br_true_bb = 1;
+        mb.emit(fidx, 4, br4, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {accv};
+        mb.emit(fidx, 5, ret, false);
+        mb.mod.functions[fidx].blocks[1].insts[0].phi = {{c0, 0}, {iv1, 4}};
+        mb.mod.functions[fidx].blocks[1].insts[1].phi = {{args[1], 0}, {acc2, 4}};
+        mb.mod.functions[fidx].blocks[1].insts[2].phi = {{fcv, 0}, {pv, 4}};
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_loop_phi_fc";
+        AirArgMeta b0 = make_buf_arg(0, 0, 2, 16u);
+        b0.access = NM_AIR_ACCESS_READ;
+        AirArgMeta in1{}; in1.arg_index = 1; in1.kind = AirArgKind::FragmentInput; in1.stage_io_tag = "user(col)";
+        ep.inputs = {b0, in1};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        for (uint8_t fc_on = 0; fc_on < 2; ++fc_on) {
+            LoweringOptions opts;
+            FuncConstBinding fb{};
+            fb.type = NM_AIR_FC_BOOL;
+            fb.size = 1;
+            fb.data[0] = fc_on;
+            opts.func_constants[0u] = fb;
+            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            const NmAirStatus want = fc_on ? NM_AIR_ERR_MISSING_LINKED_FUNCTION : NM_AIR_OK;
+            if (res.status != want || (want == NM_AIR_OK && res.ir3_bytes.empty())) {
+                std::fprintf(stderr, "[FAIL] sccp #4 loop-carried FC phi (fc=%u): st=%d (want %d) err=%s\n",
+                             fc_on, res.status, want, res.error_detail.c_str());
+                return false;
+            }
+        }
+    }
+
+    std::printf("[PASS] SCCP FC pruning: cyclic live-loop + dead-loop-to-DAG + inlined cyclic helper + "
+                "loop-carried FC phi + honest -9 breadcrumb\n");
+    return true;
+}
+
+
+// Opt-in NM_AIR_HARVEST_FC_LOG: every successful compile that needed function constants, a local size
+// override or a raster sample count is appended once as a JSONL record that nm_air_precompile
+// --fc-manifest accepts. Records carry only the MTLB slice SHA-256, the function name, semantic flags,
+// local size and FC bytes; requests with linked/stitched/VFT functions are not recorded.
+bool test_fc_harvest_log() {
+    using namespace nm_test_fixture;
+    const std::vector<uint8_t> mtlb = build_synthetic_mtlb({
+        {"fc_spec_fs", 1, kBcFcSpecialized, sizeof(kBcFcSpecialized), true},
+        {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+        {"ColorConvert_f32", 4, kBcSiblingV2, sizeof(kBcSiblingV2), true},
+    });
+    uint8_t digest[32]{};
+    sha256_bytes(mtlb.data(), mtlb.size(), digest); // a synthetic MTLB is its own slice
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string expected_sha(64u, '0');
+    for (size_t i = 0; i < 32u; ++i) {
+        expected_sha[i * 2u] = kHex[(digest[i] >> 4) & 0xFu];
+        expected_sha[i * 2u + 1u] = kHex[digest[i] & 0xFu];
+    }
+
+    NmAirCompiler *comp = nullptr;
+    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
+        std::fprintf(stderr, "[FAIL] fc-harvest nm_air_compiler_create failed\n");
+        return false;
+    }
+    const uint32_t base_flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+    auto compile = [&](const char *fn, const uint32_t *mode_val, uint32_t extra_flags,
+                       const NmAirLinkedFunction *lf) -> NmAirStatus {
+        NmAirFuncConstValue fc{};
+        fc.index = 0u;
+        fc.type = NM_AIR_FC_UINT32;
+        fc.size = 4u;
+        if (mode_val) std::memcpy(fc.data, mode_val, 4u);
+        NmAirCompileRequest req{};
+        req.metallib_bytes = mtlb.data();
+        req.metallib_size = mtlb.size();
+        req.function_name = fn;
+        req.flags = base_flags | extra_flags;
+        req.func_constants = mode_val ? &fc : nullptr;
+        req.func_constant_count = mode_val ? 1u : 0u;
+        req.linked_functions = lf;
+        req.linked_function_count = lf ? 1u : 0u;
+        NmAirCompiledShader sh{};
+        const NmAirStatus st = nm_air_compile(comp, &req, &sh);
+        nm_air_shader_free(&sh);
+        return st;
+    };
+
+    const char *tmp_root = std::getenv("TMPDIR");
+    const std::string log_path = std::string(tmp_root && tmp_root[0] ? tmp_root : "/tmp") +
+                                 "/nm_air_fc_harvest_" + std::to_string(static_cast<unsigned long>(::getpid())) + ".jsonl";
+    ::unlink(log_path.c_str());
+
+    bool ok = true;
+    const uint32_t v2 = 2u, v3 = 3u, v4 = 4u, v5 = 5u;
+    // Logger inactive without the environment variable.
+    if (compile("fc_spec_fs", &v5, 0u, nullptr) != NM_AIR_OK || ::access(log_path.c_str(), F_OK) == 0) {
+        std::fprintf(stderr, "[FAIL] fc-harvest compile without NM_AIR_HARVEST_FC_LOG failed or wrote a log\n");
+        ok = false;
+    }
+
+    ::setenv("NM_AIR_HARVEST_FC_LOG", log_path.c_str(), 1);
+    NmAirLinkedFunction lf{};
+    lf.symbol_name = "ColorConvert_f32";
+    lf.entry_name = "ColorConvert_f32";
+    lf.bitcode_bytes = kBcSiblingV2;
+    lf.bitcode_size = sizeof(kBcSiblingV2);
+    const struct {
+        const char *fn;
+        const uint32_t *mode;
+        uint32_t extra_flags;
+        const NmAirLinkedFunction *lf;
+        NmAirStatus want;
+    } steps[] = {
+        {"fc_spec_fs", nullptr, 0u, nullptr, NM_AIR_ERR_MISSING_REQUIRED_FC}, // failure: not recorded
+        {"fc_spec_fs", &v2, NM_AIR_FLAG_CAPTURE_DISASM, nullptr, NM_AIR_OK},  // non-semantic flag masked off
+        {"fc_spec_fs", &v2, 0u, nullptr, NM_AIR_OK},                          // duplicate: deduplicated
+        {"fc_spec_fs", &v3, 0u, nullptr, NM_AIR_OK},                          // new FC value: 2nd record
+        {"fc_spec_fs", &v4, 0u, &lf, NM_AIR_OK},                              // linked functions: not recorded
+        {"fragment_main", nullptr, 0u, nullptr, NM_AIR_OK},                   // nothing specialized: not recorded
+    };
+    for (const auto &stp : steps) {
+        const NmAirStatus st = compile(stp.fn, stp.mode, stp.extra_flags, stp.lf);
+        if (st != stp.want) {
+            std::fprintf(stderr, "[FAIL] fc-harvest %s compile: st=%d want %d\n", stp.fn, st, stp.want);
+            ok = false;
+        }
+    }
+    ::unsetenv("NM_AIR_HARVEST_FC_LOG");
+    nm_air_compiler_destroy(comp);
+
+    std::vector<std::string> lines;
+    {
+        std::ifstream ifs(log_path);
+        std::string ln;
+        while (std::getline(ifs, ln)) {
+            if (!ln.empty()) lines.push_back(ln);
+        }
+    }
+    ::unlink(log_path.c_str());
+    if (!ok) return false;
+
+    const std::string head = "{\"metallib_sha256\":\"" + expected_sha + "\",\"fn\":\"fc_spec_fs\",\"flags\":" +
+                             std::to_string(base_flags) + ",\"local_size\":[0,0,0],\"fcs\":[[0," +
+                             std::to_string(static_cast<uint32_t>(NM_AIR_FC_UINT32)) + ",\"";
+    const std::string exp0 = head + "02000000\"]]}";
+    const std::string exp1 = head + "03000000\"]]}";
+    if (lines.size() != 2u || lines[0] != exp0 || lines[1] != exp1) {
+        std::fprintf(stderr, "[FAIL] fc-harvest JSONL mismatch (lines=%zu)\n  got[0]=%s\n  exp[0]=%s\n  got[1]=%s\n  exp[1]=%s\n",
+                     lines.size(), lines.size() > 0 ? lines[0].c_str() : "<none>", exp0.c_str(),
+                     lines.size() > 1 ? lines[1].c_str() : "<none>", exp1.c_str());
+        return false;
+    }
+    for (const auto &ln : lines) {
+        if (ln.find('/') != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] fc-harvest record contains a path: %s\n", ln.c_str());
+            return false;
+        }
+    }
+    std::printf("[PASS] NM_AIR_HARVEST_FC_LOG: opt-in, slice SHA-256, semantic flag mask, dedup, "
+                "skips failures/linked/unspecialized, no paths\n");
+    return true;
+}
+
+// Resource arrays and texture pointer provenance:
+//     (a) array<texture2d<float>, 3> pointer copied via llvm.memcpy into LocalAlloca + dynamic index sample
+//         (direct clean-room repro of `load from invalid/untracked pointer origin (ptr_kind=Texture, res_tid=2)`!)
+//     (b) by-value array<texture2d<float>, 3> struct wrapper + SROA i64 handle load/store copy
+//     (c) mixed LocalAlloca struct { texture2d<float>, device float*[2] } dynamic buffer ptr load
+//     (d) ArgumentBuffer { texture2d [[id(0)]], buf1 [[id(1)]], buf2 [[id(2)]] } across Phi -> load ptr -> load float
+//     (e) LocalAlloca -> LocalAlloca llvm.memcpy preserving texture handle + scalar field
+bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
+    // a. Pointer-to-array<texture2d<float>, 3> copied via llvm.memcpy into LocalAlloca + dynamic index sample
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti8 = mb.t_int(8);
+        const uint32_t ti32 = mb.t_int(32); // res_tid == 3 (or 2) — scalar i32 used by llvm.memcpy!
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf2 = mb.t_vec(tf32, 2);
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t t_tex_op = mb.t_opaque("struct._texture_2d_t");
+        const uint32_t t_smp_op = mb.t_opaque("struct._sampler_t");
+        const uint32_t tp_tex = mb.t_ptr(t_tex_op, 1);
+        const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
+        const uint32_t t_arr3 = mb.t_arr(tp_tex, 3);
+        const uint32_t tp_arr3_c = mb.t_ptr(t_arr3, 2);
+        const uint32_t tp_arr3_l = mb.t_ptr(t_arr3, 0);
+        const uint32_t tpp_tex_l = mb.t_ptr(tp_tex, 0);
+        const uint32_t tp_i8_l = mb.t_ptr(ti8, 0);
+        const uint32_t tp_i8_c = mb.t_ptr(ti8, 2);
+
+        const uint32_t memcpy_t = mb.t_fn(tv, {tp_i8_l, tp_i8_c, ti64, ti1});
+        const uint32_t fn_memcpy = mb.add_func("llvm.memcpy.p0i8.p2i8.i64", memcpy_t, true);
+        const uint32_t sam_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2});
+        const uint32_t fn_sam = mb.add_func("air.sample_texture_2d.v4f32", sam_t, true);
+
+        const uint32_t main_t = mb.t_fn(tf4, {tp_arr3_c, tp_smp, tf2, ti32});
+        const uint32_t fidx = mb.add_func("fragment_main", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c24 = mb.add_const_int(ti64, 24);
+        const uint32_t cfalse = mb.add_const_int(ti1, 0);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_arr3_l; al.aux_type_id = t_arr3; al.operands = {c1};
+        const uint32_t local_arr = mb.emit(fidx, 0, al);
+        AirInst dst_bc{}; dst_bc.kind = InstKind::Cast; dst_bc.type_id = tp_i8_l; dst_bc.opcode = 11; dst_bc.operands = {local_arr};
+        const uint32_t dst_i8 = mb.emit(fidx, 0, dst_bc);
+        AirInst src_bc{}; src_bc.kind = InstKind::Cast; src_bc.type_id = tp_i8_c; src_bc.opcode = 11; src_bc.operands = {args[0]};
+        const uint32_t src_i8 = mb.emit(fidx, 0, src_bc);
+        AirInst mc{}; mc.kind = InstKind::Call; mc.type_id = tv; mc.callee_val_id = mb.mod.functions[fn_memcpy].value_id;
+        mc.operands = {dst_i8, src_i8, c24, cfalse};
+        mb.emit(fidx, 0, mc, false);
+
+        AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tpp_tex_l; gep.aux_type_id = t_arr3;
+        gep.operands = {local_arr, c0, args[3]};
+        const uint32_t slot = mb.emit(fidx, 0, gep);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tp_tex; ld.operands = {slot};
+        const uint32_t tex = mb.emit(fidx, 0, ld);
+        AirInst sam{}; sam.kind = InstKind::Call; sam.type_id = tf4; sam.callee_val_id = mb.mod.functions[fn_sam].value_id;
+        sam.operands = {tex, args[1], args[2]};
+        const uint32_t col = mb.emit(fidx, 0, sam);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {col};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_main";
+        AirArgMeta ta{}; ta.arg_index = 0; ta.kind = AirArgKind::Texture; ta.location_index = 0; ta.has_location_index = true;
+        ta.array_length = 3; ta.tex_dim = 2; ta.access = NM_AIR_ACCESS_READ;
+        AirArgMeta s0{}; s0.arg_index = 1; s0.kind = AirArgKind::Sampler; s0.location_index = 0; s0.has_location_index = true;
+        AirArgMeta uv{}; uv.arg_index = 2; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+        AirArgMeta idx{}; idx.arg_index = 3; idx.kind = AirArgKind::FragmentInput; idx.interp = AirInterpMode::Flat; idx.stage_io_tag = "user(idx)";
+        ep.inputs = {ta, s0, uv, idx};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        uint32_t tex_binds = 0;
+        for (const auto &b : res.meta.bindings) {
+            if (b.kind == NM_AIR_BIND_TEXTURE && b.desc_slot >= 32u && b.desc_slot <= 34u) ++tex_binds;
+        }
+        size_t sam_n = 0, p = 0;
+        while ((p = res.disasm_text.find("sam.base0", p)) != std::string::npos) {
+            ++sam_n;
+            p += 9;
+        }
+        if (res.status != NM_AIR_OK || tex_binds != 3u || sam_n < 3u ||
+            res.disasm_text.find("t#32") == std::string::npos ||
+            res.disasm_text.find("t#33") == std::string::npos ||
+            res.disasm_text.find("t#34") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] res-array #a texture array memcpy+dyn sample: st=%d tex_binds=%u sam=%zu err=%s\n%s\n",
+                         res.status, tex_binds, sam_n, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // b. By-value array<texture2d<float>, 3> struct wrapper + SROA i64 handle load/store copy
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf2 = mb.t_vec(tf32, 2);
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t t_tex_op = mb.t_opaque("struct._texture_2d_t");
+        const uint32_t t_smp_op = mb.t_opaque("struct._sampler_t");
+        const uint32_t tp_tex = mb.t_ptr(t_tex_op, 1);
+        const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
+        const uint32_t t_arr3 = mb.t_arr(tp_tex, 3);
+        const uint32_t t_marr3 = mb.t_struct({t_arr3}, "class.metal::array");
+        const uint32_t tp_marr3_l = mb.t_ptr(t_marr3, 0);
+        const uint32_t tp_arr3_c = mb.t_ptr(t_arr3, 2);
+        const uint32_t tpp_tex_l = mb.t_ptr(tp_tex, 0);
+        const uint32_t tp_i64_c = mb.t_ptr(ti64, 2);
+        const uint32_t tp_i64_l = mb.t_ptr(ti64, 0);
+
+        const uint32_t sam_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2});
+        const uint32_t fn_sam = mb.add_func("air.sample_texture_2d.v4f32", sam_t, true);
+
+        const uint32_t main_t = mb.t_fn(tf4, {t_marr3, tp_arr3_c, tp_smp, tf2, ti32});
+        const uint32_t fidx = mb.add_func("fragment_main_byval_i64", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        // Store by-value metal::array into alloca and dynamically index it
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_marr3_l; al.aux_type_id = t_marr3; al.operands = {c1};
+        const uint32_t loc = mb.emit(fidx, 0, al);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {loc, args[0]};
+        mb.emit(fidx, 0, st, false);
+        AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = tpp_tex_l; gp.aux_type_id = t_marr3;
+        gp.operands = {loc, c0, c0, args[4]};
+        const uint32_t slot = mb.emit(fidx, 0, gp);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tp_tex; ld.operands = {slot};
+        const uint32_t t_a = mb.emit(fidx, 0, ld);
+
+        // Also SROA i64 handle copy from pointer-to-array arg[1] -> alloca -> load ptr
+        AirInst al2{}; al2.kind = InstKind::Alloca; al2.type_id = tpp_tex_l; al2.aux_type_id = tp_tex; al2.operands = {c1};
+        const uint32_t loc2 = mb.emit(fidx, 0, al2);
+        AirInst bc_s{}; bc_s.kind = InstKind::Cast; bc_s.type_id = tp_i64_c; bc_s.opcode = 11; bc_s.operands = {args[1]};
+        const uint32_t s64 = mb.emit(fidx, 0, bc_s);
+        AirInst ld64{}; ld64.kind = InstKind::Load; ld64.type_id = ti64; ld64.operands = {s64};
+        const uint32_t h64 = mb.emit(fidx, 0, ld64);
+        AirInst bc_d{}; bc_d.kind = InstKind::Cast; bc_d.type_id = tp_i64_l; bc_d.opcode = 11; bc_d.operands = {loc2};
+        const uint32_t d64 = mb.emit(fidx, 0, bc_d);
+        AirInst st64{}; st64.kind = InstKind::Store; st64.type_id = tv; st64.operands = {d64, h64};
+        mb.emit(fidx, 0, st64, false);
+        AirInst ld2{}; ld2.kind = InstKind::Load; ld2.type_id = tp_tex; ld2.operands = {loc2};
+        const uint32_t t_b = mb.emit(fidx, 0, ld2);
+
+        AirInst sam0{}; sam0.kind = InstKind::Call; sam0.type_id = tf4; sam0.callee_val_id = mb.mod.functions[fn_sam].value_id;
+        sam0.operands = {t_a, args[2], args[3]};
+        const uint32_t c_a = mb.emit(fidx, 0, sam0);
+        AirInst sam1{}; sam1.kind = InstKind::Call; sam1.type_id = tf4; sam1.callee_val_id = mb.mod.functions[fn_sam].value_id;
+        sam1.operands = {t_b, args[2], args[3]};
+        const uint32_t c_b = mb.emit(fidx, 0, sam1);
+        AirInst add{}; add.kind = InstKind::BinOp; add.type_id = tf4; add.opcode = 0; add.operands = {c_a, c_b};
+        const uint32_t out_c = mb.emit(fidx, 0, add);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {out_c};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_main_byval_i64";
+        AirArgMeta ta0{}; ta0.arg_index = 0; ta0.kind = AirArgKind::Texture; ta0.location_index = 0; ta0.has_location_index = true; ta0.array_length = 3; ta0.tex_dim = 2;
+        AirArgMeta ta1{}; ta1.arg_index = 1; ta1.kind = AirArgKind::Texture; ta1.location_index = 4; ta1.has_location_index = true; ta1.array_length = 3; ta1.tex_dim = 2;
+        AirArgMeta s0{}; s0.arg_index = 2; s0.kind = AirArgKind::Sampler; s0.location_index = 0; s0.has_location_index = true;
+        AirArgMeta uv{}; uv.arg_index = 3; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+        AirArgMeta idx{}; idx.arg_index = 4; idx.kind = AirArgKind::FragmentInput; idx.interp = AirInterpMode::Flat; idx.stage_io_tag = "user(idx)";
+        ep.inputs = {ta0, ta1, s0, uv, idx};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] res-array #b by-value texture array + i64 handle copy: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+    }
+
+    // c. Mixed LocalAlloca struct { texture2d<float>, [2 x float*] }: dynamic load of float* must NOT include Texture slot!
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf2 = mb.t_vec(tf32, 2);
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t t_tex_op = mb.t_opaque("struct._texture_2d_t");
+        const uint32_t t_smp_op = mb.t_opaque("struct._sampler_t");
+        const uint32_t tp_tex = mb.t_ptr(t_tex_op, 1);
+        const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t t_buf_arr2 = mb.t_arr(tp_dev, 2);
+        const uint32_t t_mixed = mb.t_struct({tp_tex, t_buf_arr2}, "MixedTexBuf");
+        const uint32_t tp_mixed = mb.t_ptr(t_mixed, 0);
+        const uint32_t tpp_tex = mb.t_ptr(tp_tex, 0);
+        const uint32_t tpp_dev = mb.t_ptr(tp_dev, 0);
+
+        const uint32_t sam_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2});
+        const uint32_t fn_sam = mb.add_func("air.sample_texture_2d.v4f32", sam_t, true);
+        const uint32_t main_t = mb.t_fn(tf4, {tp_tex, tp_smp, tp_dev, tp_dev, tf2, ti32});
+        const uint32_t fidx = mb.add_func("fragment_main_mixed_alloca", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_mixed; al.aux_type_id = t_mixed; al.operands = {c1};
+        const uint32_t st_var = mb.emit(fidx, 0, al);
+
+        // Store tex at field 0, buf0 at field 1[0], buf1 at field 1[1]
+        AirInst gt{}; gt.kind = InstKind::Gep; gt.type_id = tpp_tex; gt.aux_type_id = t_mixed; gt.operands = {st_var, c0, c0};
+        const uint32_t p_tex = mb.emit(fidx, 0, gt);
+        AirInst stt{}; stt.kind = InstKind::Store; stt.type_id = tv; stt.operands = {p_tex, args[0]};
+        mb.emit(fidx, 0, stt, false);
+
+        AirInst gb0{}; gb0.kind = InstKind::Gep; gb0.type_id = tpp_dev; gb0.aux_type_id = t_mixed; gb0.operands = {st_var, c0, c1, c0};
+        const uint32_t p_b0 = mb.emit(fidx, 0, gb0);
+        AirInst stb0{}; stb0.kind = InstKind::Store; stb0.type_id = tv; stb0.operands = {p_b0, args[2]};
+        mb.emit(fidx, 0, stb0, false);
+
+        AirInst gb1{}; gb1.kind = InstKind::Gep; gb1.type_id = tpp_dev; gb1.aux_type_id = t_mixed; gb1.operands = {st_var, c0, c1, c1};
+        const uint32_t p_b1 = mb.emit(fidx, 0, gb1);
+        AirInst stb1{}; stb1.kind = InstKind::Store; stb1.type_id = tv; stb1.operands = {p_b1, args[3]};
+        mb.emit(fidx, 0, stb1, false);
+
+        // Dynamically load bufs[idx], then load float from it!
+        AirInst gbd{}; gbd.kind = InstKind::Gep; gbd.type_id = tpp_dev; gbd.aux_type_id = t_mixed; gbd.operands = {st_var, c0, c1, args[5]};
+        const uint32_t p_bd = mb.emit(fidx, 0, gbd);
+        AirInst lbp{}; lbp.kind = InstKind::Load; lbp.type_id = tp_dev; lbp.operands = {p_bd};
+        const uint32_t buf_p = mb.emit(fidx, 0, lbp);
+        AirInst ldf{}; ldf.kind = InstKind::Load; ldf.type_id = tf32; ldf.operands = {buf_p}; ldf.alignment = 4;
+        const uint32_t scale = mb.emit(fidx, 0, ldf);
+
+        // Also load & sample texture from field 0
+        AirInst ltp{}; ltp.kind = InstKind::Load; ltp.type_id = tp_tex; ltp.operands = {p_tex};
+        const uint32_t tex_p = mb.emit(fidx, 0, ltp);
+        AirInst sam{}; sam.kind = InstKind::Call; sam.type_id = tf4; sam.callee_val_id = mb.mod.functions[fn_sam].value_id;
+        sam.operands = {tex_p, args[1], args[4]};
+        const uint32_t c_sam = mb.emit(fidx, 0, sam);
+        AirInst ins{}; ins.kind = InstKind::InsertElement; ins.type_id = tf4; ins.operands = {c_sam, scale, c0};
+        const uint32_t out_c = mb.emit(fidx, 0, ins);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {out_c};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_main_mixed_alloca";
+        AirArgMeta t0{}; t0.arg_index = 0; t0.kind = AirArgKind::Texture; t0.location_index = 0; t0.has_location_index = true; t0.tex_dim = 2;
+        AirArgMeta s0{}; s0.arg_index = 1; s0.kind = AirArgKind::Sampler; s0.location_index = 0; s0.has_location_index = true;
+        AirArgMeta uv{}; uv.arg_index = 4; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+        AirArgMeta idx{}; idx.arg_index = 5; idx.kind = AirArgKind::FragmentInput; idx.interp = AirInterpMode::Flat; idx.stage_io_tag = "user(idx)";
+        ep.inputs = {t0, s0, make_buf_arg(2, 0, 1), make_buf_arg(3, 1, 1), uv, idx};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        size_t ldib_n = 0, p = 0;
+        while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
+        if (res.status != NM_AIR_OK || ldib_n < 2u || res.disasm_text.find("sam") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] res-array #c mixed LocalAlloca {tex, bufs[2]}: st=%d ldib=%zu err=%s\n%s\n",
+                         res.status, ldib_n, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // d. ArgumentBuffer { texture2d [[id(0)]], buf1 [[id(1)]], buf2 [[id(2)]] } across Phi -> load ptr -> load float
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t t_tex_op = mb.t_opaque("struct._texture_2d_t");
+        const uint32_t tp_tex = mb.t_ptr(t_tex_op, 1);
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t t_ab = mb.t_struct({tp_tex, tp_dev, tp_dev}, "TexFirstArgBuf");
+        const uint32_t tp_ab = mb.t_ptr(t_ab, 2);
+        const uint32_t tpp_dev_c = mb.t_ptr(tp_dev, 2);
+
+        const uint32_t main_t = mb.t_fn(tv, {tp_ab, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("argbuf_phi_tex_first_cs", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+
+        mb.begin_func_body(fidx, 4);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.type_id = ti1; cmp.opcode = 32; cmp.operands = {args[2], c0};
+        const uint32_t cond = mb.emit(fidx, 0, cmp);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true; br0.br_cond_val = cond; br0.br_true_bb = 1; br0.br_false_bb = 2;
+        mb.emit(fidx, 0, br0, false);
+
+        AirInst g1{}; g1.kind = InstKind::Gep; g1.type_id = tpp_dev_c; g1.aux_type_id = t_ab; g1.operands = {args[0], c0, c1};
+        const uint32_t f1_p = mb.emit(fidx, 1, g1);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_true_bb = 3;
+        mb.emit(fidx, 1, br1, false);
+
+        AirInst g2{}; g2.kind = InstKind::Gep; g2.type_id = tpp_dev_c; g2.aux_type_id = t_ab; g2.operands = {args[0], c0, c2};
+        const uint32_t f2_p = mb.emit(fidx, 2, g2);
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_true_bb = 3;
+        mb.emit(fidx, 2, br2, false);
+
+        AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = tpp_dev_c; phi.phi = {{f1_p, 1}, {f2_p, 2}};
+        const uint32_t ab_fp = mb.emit(fidx, 3, phi);
+        AirInst ldp{}; ldp.kind = InstKind::Load; ldp.type_id = tp_dev; ldp.operands = {ab_fp};
+        const uint32_t bp = mb.emit(fidx, 3, ldp);
+        AirInst ldv{}; ldv.kind = InstKind::Load; ldv.type_id = tf32; ldv.operands = {bp}; ldv.alignment = 4;
+        const uint32_t v = mb.emit(fidx, 3, ldv);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32; go.operands = {args[1], args[2]};
+        const uint32_t po = mb.emit(fidx, 3, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, v}; st.alignment = 4;
+        mb.emit(fidx, 3, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 3, ret, false);
+
+        AirArgMeta ab{};
+        ab.arg_index = 0; ab.kind = AirArgKind::ArgumentBuffer; ab.location_index = 0; ab.has_location_index = true;
+        ab.address_space = 2; ab.access = NM_AIR_ACCESS_READ; ab.arg_name = "ab";
+        AirArgBufField ft{}; ft.byte_offset = 0; ft.byte_size = 8; ft.location_index = 0; ft.kind = AirArgKind::Texture; ft.tex_dim = 2; ft.field_name = "tex0";
+        AirArgBufField fb1{}; fb1.byte_offset = 8; fb1.byte_size = 8; fb1.location_index = 1; fb1.kind = AirArgKind::Buffer; fb1.address_space = 1; fb1.access = NM_AIR_ACCESS_READ; fb1.field_name = "b1";
+        AirArgBufField fb2 = fb1; fb2.byte_offset = 16; fb2.location_index = 2; fb2.field_name = "b2";
+        ab.argbuf_fields = {ft, fb1, fb2};
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "argbuf_phi_tex_first_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {ab, make_buf_arg(1, 1, 1), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        size_t ldib_n = 0, p = 0;
+        while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
+        if (res.status != NM_AIR_OK || ldib_n < 2u) {
+            std::fprintf(stderr, "[FAIL] res-array #d ArgBuf tex-first Phi->Load: st=%d ldib=%zu err=%s\n%s\n",
+                         res.status, ldib_n, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // e. LocalAlloca -> LocalAlloca llvm.memcpy preserving texture handle + scalar float field
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti8 = mb.t_int(8);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf2 = mb.t_vec(tf32, 2);
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t t_tex_op = mb.t_opaque("struct._texture_2d_t");
+        const uint32_t t_smp_op = mb.t_opaque("struct._sampler_t");
+        const uint32_t tp_tex = mb.t_ptr(t_tex_op, 1);
+        const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
+        const uint32_t t_pair = mb.t_struct({tp_tex, tf32}, "TexScalarPair");
+        const uint32_t tp_pair = mb.t_ptr(t_pair, 0);
+        const uint32_t tpp_tex = mb.t_ptr(tp_tex, 0);
+        const uint32_t tp_f32_l = mb.t_ptr(tf32, 0);
+        const uint32_t tp_i8_l = mb.t_ptr(ti8, 0);
+
+        const uint32_t memcpy_t = mb.t_fn(tv, {tp_i8_l, tp_i8_l, ti64, ti1});
+        const uint32_t fn_memcpy = mb.add_func("llvm.memcpy.p0i8.p0i8.i64", memcpy_t, true);
+        const uint32_t sam_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2});
+        const uint32_t fn_sam = mb.add_func("air.sample_texture_2d.v4f32", sam_t, true);
+        const uint32_t main_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2, tf32});
+        const uint32_t fidx = mb.add_func("fragment_main_alloca_memcpy", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c16 = mb.add_const_int(ti64, 16);
+        const uint32_t cfalse = mb.add_const_int(ti1, 0);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al0{}; al0.kind = InstKind::Alloca; al0.type_id = tp_pair; al0.aux_type_id = t_pair; al0.operands = {c1};
+        const uint32_t src_a = mb.emit(fidx, 0, al0);
+        AirInst al1{}; al1.kind = InstKind::Alloca; al1.type_id = tp_pair; al1.aux_type_id = t_pair; al1.operands = {c1};
+        const uint32_t dst_a = mb.emit(fidx, 0, al1);
+
+        AirInst gs0{}; gs0.kind = InstKind::Gep; gs0.type_id = tpp_tex; gs0.aux_type_id = t_pair; gs0.operands = {src_a, c0, c0};
+        const uint32_t p_st = mb.emit(fidx, 0, gs0);
+        AirInst stt{}; stt.kind = InstKind::Store; stt.type_id = tv; stt.operands = {p_st, args[0]};
+        mb.emit(fidx, 0, stt, false);
+        AirInst gs1{}; gs1.kind = InstKind::Gep; gs1.type_id = tp_f32_l; gs1.aux_type_id = t_pair; gs1.operands = {src_a, c0, c1};
+        const uint32_t p_sf = mb.emit(fidx, 0, gs1);
+        AirInst stf{}; stf.kind = InstKind::Store; stf.type_id = tv; stf.operands = {p_sf, args[3]};
+        mb.emit(fidx, 0, stf, false);
+
+        AirInst bcd{}; bcd.kind = InstKind::Cast; bcd.type_id = tp_i8_l; bcd.opcode = 11; bcd.operands = {dst_a};
+        const uint32_t di8 = mb.emit(fidx, 0, bcd);
+        AirInst bcs{}; bcs.kind = InstKind::Cast; bcs.type_id = tp_i8_l; bcs.opcode = 11; bcs.operands = {src_a};
+        const uint32_t si8 = mb.emit(fidx, 0, bcs);
+        AirInst mc{}; mc.kind = InstKind::Call; mc.type_id = tv; mc.callee_val_id = mb.mod.functions[fn_memcpy].value_id;
+        mc.operands = {di8, si8, c16, cfalse};
+        mb.emit(fidx, 0, mc, false);
+
+        AirInst gd0{}; gd0.kind = InstKind::Gep; gd0.type_id = tpp_tex; gd0.aux_type_id = t_pair; gd0.operands = {dst_a, c0, c0};
+        const uint32_t p_dt = mb.emit(fidx, 0, gd0);
+        AirInst ldt{}; ldt.kind = InstKind::Load; ldt.type_id = tp_tex; ldt.operands = {p_dt};
+        const uint32_t tex_c = mb.emit(fidx, 0, ldt);
+        AirInst gd1{}; gd1.kind = InstKind::Gep; gd1.type_id = tp_f32_l; gd1.aux_type_id = t_pair; gd1.operands = {dst_a, c0, c1};
+        const uint32_t p_df = mb.emit(fidx, 0, gd1);
+        AirInst ldf{}; ldf.kind = InstKind::Load; ldf.type_id = tf32; ldf.operands = {p_df};
+        const uint32_t f_c = mb.emit(fidx, 0, ldf);
+
+        AirInst sam{}; sam.kind = InstKind::Call; sam.type_id = tf4; sam.callee_val_id = mb.mod.functions[fn_sam].value_id;
+        sam.operands = {tex_c, args[1], args[2]};
+        const uint32_t c_sam = mb.emit(fidx, 0, sam);
+        AirInst ins{}; ins.kind = InstKind::InsertElement; ins.type_id = tf4; ins.operands = {c_sam, f_c, c0};
+        const uint32_t out_c = mb.emit(fidx, 0, ins);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {out_c};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_main_alloca_memcpy";
+        AirArgMeta t0{}; t0.arg_index = 0; t0.kind = AirArgKind::Texture; t0.location_index = 0; t0.has_location_index = true; t0.tex_dim = 2;
+        AirArgMeta s0{}; s0.arg_index = 1; s0.kind = AirArgKind::Sampler; s0.location_index = 0; s0.has_location_index = true;
+        AirArgMeta uv{}; uv.arg_index = 2; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+        AirArgMeta al_f{}; al_f.arg_index = 3; al_f.kind = AirArgKind::FragmentInput; al_f.stage_io_tag = "user(alpha)";
+        ep.inputs = {t0, s0, uv, al_f};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.disasm_text.find("sam") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] res-array #e LocalAlloca->LocalAlloca memcpy: st=%d err=%s\n%s\n",
+                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    std::printf("[PASS] resource arrays + texture provenance: array<texture2d,3> memcpy+byval+i64 + mixed LocalAlloca + tex-first ArgBuf Phi + alloca memcpy\n");
+    return true;
+}
+
+// An LLVM opaque pointer (TYPE_OPAQUE_POINTER) has no element type; the reader leaves elem_type = 0.
+// When type 0 is itself such a pointer, a texture argument typed as that pointer must bind as a plain
+// texture instead of being taken for a pointer to a resource array (which recursed without bound).
+bool test_opaque_pointer_texture_arg(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    AirType op;
+    op.kind = TypeKind::Pointer;
+    op.elem_type = 0;
+    op.addr_space = 1;
+    op.is_opaque_ptr = true;
+    const uint32_t tp_opaque = mb.add_type(op); // type 0 aliases its own (unset) element type
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tf2 = mb.t_vec(tf32, 2);
+    const uint32_t tf4 = mb.t_vec(tf32, 4);
+    const uint32_t t_smp_op = mb.t_opaque("struct._sampler_t");
+    const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
+    const uint32_t sam_t = mb.t_fn(tf4, {tp_opaque, tp_smp, tf2});
+    const uint32_t fn_sam = mb.add_func("air.sample_texture_2d.v4f32", sam_t, true);
+    const uint32_t main_t = mb.t_fn(tf4, {tp_opaque, tp_smp, tf2});
+    const uint32_t fidx = mb.add_func("opaque_tex_fs", main_t, false);
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    AirInst sam{}; sam.kind = InstKind::Call; sam.type_id = tf4; sam.callee_val_id = mb.mod.functions[fn_sam].value_id;
+    sam.operands = {args[0], args[1], args[2]};
+    const uint32_t col = mb.emit(fidx, 0, sam);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {col};
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Fragment;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "opaque_tex_fs";
+    AirArgMeta ta{}; ta.arg_index = 0; ta.kind = AirArgKind::Texture; ta.location_index = 0; ta.has_location_index = true;
+    ta.tex_dim = 2; ta.access = NM_AIR_ACCESS_READ;
+    AirArgMeta s0{}; s0.arg_index = 1; s0.kind = AirArgKind::Sampler; s0.location_index = 0; s0.has_location_index = true;
+    AirArgMeta uv{}; uv.arg_index = 2; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+    ep.inputs = {ta, s0, uv};
+    AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+    ep.outputs = {o0};
+    LoweringOptions opts;
+    opts.capture_disasm = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    uint32_t tex_binds = 0;
+    for (const auto &b : res.meta.bindings) {
+        if (b.kind == NM_AIR_BIND_TEXTURE && b.desc_slot == 32u) ++tex_binds;
+    }
+    if (res.status != NM_AIR_OK || tex_binds != 1u || res.disasm_text.find("sam") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] opaque-ptr texture arg: st=%d tex_binds=%u err=%s\n%s\n",
+                     res.status, tex_binds, res.error_detail.c_str(), res.disasm_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] opaque-pointer texture argument binds as a single texture (slot 32)\n");
+    return true;
+}
+
+// Read-only buffer loads that cannot alias a write in the same dispatch are marked ACCESS_CAN_REORDER
+// (constant address space always; read-only device buffers when the shader writes no buffer), which
+// lets ir3 hoist uniform loads into the preamble and use isam.v.
+bool test_readonly_ssbo_can_reorder(struct ir3_compiler *ir3) {
+    // a. Unbounded constant float4* (as=2, buffer_size=0): uniform load -> preamble stsc, divergent -> isam.v
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t tp_const = mb.t_ptr(tf4, 2);
+        const uint32_t tp_dev = mb.t_ptr(tf4, 1);
+        const uint32_t main_t = mb.t_fn(tv, {tp_const, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("b1_const_ssbo_preamble_isam_cs", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        // Uniform load at index 0 from unbounded constant buffer
+        AirInst gu{}; gu.kind = InstKind::Gep; gu.type_id = tp_const; gu.aux_type_id = tf4; gu.operands = {args[0], c0};
+        const uint32_t pu = mb.emit(fidx, 0, gu);
+        AirInst lu{}; lu.kind = InstKind::Load; lu.type_id = tf4; lu.operands = {pu}; lu.alignment = 16;
+        const uint32_t vu = mb.emit(fidx, 0, lu);
+        // Divergent load at index (tid + 1) from same unbounded constant buffer
+        AirInst idx_add{}; idx_add.kind = InstKind::BinOp; idx_add.type_id = ti32; idx_add.opcode = 0; idx_add.operands = {args[2], c1};
+        const uint32_t didx = mb.emit(fidx, 0, idx_add);
+        AirInst gd{}; gd.kind = InstKind::Gep; gd.type_id = tp_const; gd.aux_type_id = tf4; gd.operands = {args[0], didx};
+        const uint32_t pd = mb.emit(fidx, 0, gd);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf4; ld.operands = {pd}; ld.alignment = 16;
+        const uint32_t vd = mb.emit(fidx, 0, ld);
+        // out[tid] = vu + vd
+        AirInst add{}; add.kind = InstKind::BinOp; add.type_id = tf4; add.opcode = 0; add.operands = {vu, vd};
+        const uint32_t sum = mb.emit(fidx, 0, add);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf4; go.operands = {args[1], args[2]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, sum}; st.alignment = 16;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "b1_const_ssbo_preamble_isam_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta bc = make_buf_arg(0, 0, 2, 0, 16);
+        bc.access = NM_AIR_ACCESS_READ;
+        ep.inputs = {bc, make_buf_arg(1, 1, 1, 0, 16), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        opts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK ||
+            res.disasm_text.find("shps") == std::string::npos ||
+            res.disasm_text.find("stc.") == std::string::npos ||
+            res.disasm_text.find("c0.x") == std::string::npos ||
+            res.disasm_text.find("isam.v") == std::string::npos ||
+            res.disasm_text.find("ldib") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] ro-ssbo #a unbounded constant preamble(stc->c0)+isam.v: st=%d err=%s\nIR3:\n%s\n",
+                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // b-1. Pure-read FS with read-only device float4* (as=1, access=READ, 0 writes) -> isam.v (0 ldib)
+    {
+        ModBuilder mb;
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t tp_dev = mb.t_ptr(tf4, 1);
+        const uint32_t main_t = mb.t_fn(tf4, {tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("b1_ro_dev_fs", main_t, false);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst g{}; g.kind = InstKind::Gep; g.type_id = tp_dev; g.aux_type_id = tf4; g.operands = {args[0], args[1]};
+        const uint32_t p = mb.emit(fidx, 0, g);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf4; ld.operands = {p}; ld.alignment = 16;
+        const uint32_t v = mb.emit(fidx, 0, ld);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {v};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "b1_ro_dev_fs";
+        AirArgMeta bd = make_buf_arg(0, 0, 1, 0, 16);
+        bd.access = NM_AIR_ACCESS_READ;
+        AirArgMeta idx_in{}; idx_in.arg_index = 1; idx_in.kind = AirArgKind::FragmentInput;
+        idx_in.interp = AirInterpMode::Flat; idx_in.stage_io_tag = "user(idx)";
+        ep.inputs = {bd, idx_in};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK ||
+            res.disasm_text.find("isam.v") == std::string::npos ||
+            res.disasm_text.find("ldib") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] ro-ssbo #b-1 pure-read FS device SSBO -> isam.v: st=%d err=%s\nIR3:\n%s\n",
+                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // b-2. Compute shader WITH store_ssbo: read-only device buf stays ldib (aliasing-safe),
+    //        while unbounded constant buf in the same shader STILL uses isam.v!
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t tp_const = mb.t_ptr(tf32, 2);
+        const uint32_t main_t = mb.t_fn(tv, {tp_dev, tp_const, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("b1_mixed_write_cs", main_t, false);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = tp_dev; g0.aux_type_id = tf32; g0.operands = {args[0], args[3]};
+        const uint32_t p0 = mb.emit(fidx, 0, g0);
+        AirInst l0{}; l0.kind = InstKind::Load; l0.type_id = tf32; l0.operands = {p0}; l0.alignment = 4;
+        const uint32_t v0 = mb.emit(fidx, 0, l0);
+        AirInst g1{}; g1.kind = InstKind::Gep; g1.type_id = tp_const; g1.aux_type_id = tf32; g1.operands = {args[1], args[3]};
+        const uint32_t p1 = mb.emit(fidx, 0, g1);
+        AirInst l1{}; l1.kind = InstKind::Load; l1.type_id = tf32; l1.operands = {p1}; l1.alignment = 4;
+        const uint32_t v1 = mb.emit(fidx, 0, l1);
+        AirInst add{}; add.kind = InstKind::BinOp; add.type_id = tf32; add.opcode = 0; add.operands = {v0, v1};
+        const uint32_t sum = mb.emit(fidx, 0, add);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32; go.operands = {args[2], args[3]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, sum}; st.alignment = 4;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "b1_mixed_write_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta b_ro_dev = make_buf_arg(0, 0, 1);
+        b_ro_dev.access = NM_AIR_ACCESS_READ;
+        AirArgMeta b_const = make_buf_arg(1, 1, 2);
+        b_const.access = NM_AIR_ACCESS_READ;
+        ep.inputs = {b_ro_dev, b_const, make_buf_arg(2, 2, 1), make_sys_arg(3, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK ||
+            res.disasm_text.find("ldib") == std::string::npos ||
+            res.disasm_text.find("isam.v") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] ro-ssbo #b-2 CS with store must keep ro-device=ldib & constant=isam.v: st=%d err=%s\nIR3:\n%s\n",
+                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    std::printf("[PASS] read-only SSBO reorder: constant preamble + isam.v, read-only device isam.v, write-safe ldib\n");
+    return true;
+}
+
+// Metadata-only nm_air_metallib_inspect_reflection: nested struct + array + texture<half> + sampler +
+// air.arg_unused buffer (active=0) + read_write buffer; the [[position]] input is not a resource and is
+// not reported. The MTLB container and the raw bitcode must reflect identically.
+bool test_inspect_reflection_struct_array_and_unused() {
+    using namespace nm_refl_fixture;
+    const std::vector<uint8_t> mtlb = build_synthetic_mtlb({
+        {"cikl_gainmap_fs", 1, kBcCiklReflection, sizeof(kBcCiklReflection), true},
+    });
+
+    auto verify_refl = [](const uint8_t *bytes, size_t len, const char *fn_name, const char *tag) -> bool {
+        NmAirInspectedReflection refl{};
+        const NmAirStatus st = nm_air_metallib_inspect_reflection(bytes, len, fn_name, nullptr, 0, &refl);
+        if (st != NM_AIR_OK || refl.stage != NM_AIR_STAGE_FRAGMENT || refl.argument_count != 5u) {
+            std::fprintf(stderr, "[FAIL] inspect_reflection (%s): st=%d stage=%u arg_cnt=%u (expected 5)\n",
+                         tag, st, refl.stage, refl.argument_count);
+            nm_air_free_inspected_reflection(&refl);
+            return false;
+        }
+        auto fail_r = [&](const char *why) -> bool {
+            std::fprintf(stderr, "[FAIL] inspect_reflection (%s): %s\n", tag, why);
+            nm_air_free_inspected_reflection(&refl);
+            return false;
+        };
+
+        // arg[0]: constant GainMapParams& params [[buffer(0)]]
+        const NmAirReflArgument &a0 = refl.arguments[0];
+        if (std::strcmp(a0.name, "params") != 0 || a0.type != 0u || a0.access != 0u || a0.index != 0u ||
+            a0.active != 1u || a0.buffer_alignment != 16u || a0.buffer_data_size != 96u ||
+            a0.buffer_data_type != 1u || a0.buffer_type_idx >= refl.type_count ||
+            a0.pointer_type_idx >= refl.type_count) {
+            return fail_r("arg[0] params metadata mismatch");
+        }
+        const NmAirReflTypeNode &ptr0 = refl.types[a0.pointer_type_idx];
+        if (ptr0.data_type != 60u || ptr0.element_type_idx != a0.buffer_type_idx ||
+            ptr0.alignment != 16u || ptr0.data_size != 96u || ptr0.access != 0u) {
+            return fail_r("arg[0] pointer node mismatch");
+        }
+        const NmAirReflTypeNode &st0 = refl.types[a0.buffer_type_idx];
+        if (st0.data_type != 1u || st0.member_count != 3u ||
+            st0.member_start + st0.member_count > refl.member_count) {
+            return fail_r("arg[0] GainMapParams struct node mismatch");
+        }
+        const NmAirReflStructMember &m_curve = refl.members[st0.member_start + 0u];
+        const NmAirReflStructMember &m_mat   = refl.members[st0.member_start + 1u];
+        const NmAirReflStructMember &m_wts   = refl.members[st0.member_start + 2u];
+        if (std::strcmp(m_curve.name, "curve") != 0 || m_curve.offset != 0u || m_curve.data_type != 1u ||
+            m_curve.type_idx >= refl.type_count ||
+            std::strcmp(m_mat.name, "colorMatrix") != 0 || m_mat.offset != 16u || m_mat.data_type != 15u ||
+            std::strcmp(m_wts.name, "weights") != 0 || m_wts.offset != 80u || m_wts.data_type != 2u ||
+            m_wts.type_idx >= refl.type_count) {
+            return fail_r("arg[0] top-level GainMapParams members mismatch");
+        }
+        // Nested struct ToneCurve { float gain @0, float2 headroom @8 }
+        const NmAirReflTypeNode &st_curve = refl.types[m_curve.type_idx];
+        if (st_curve.data_type != 1u || st_curve.member_count != 2u ||
+            st_curve.member_start + st_curve.member_count > refl.member_count) {
+            return fail_r("nested ToneCurve struct mismatch");
+        }
+        const NmAirReflStructMember &mc0 = refl.members[st_curve.member_start + 0u];
+        const NmAirReflStructMember &mc1 = refl.members[st_curve.member_start + 1u];
+        if (std::strcmp(mc0.name, "gain") != 0 || mc0.offset != 0u || mc0.data_type != 3u ||
+            std::strcmp(mc1.name, "headroom") != 0 || mc1.offset != 8u || mc1.data_type != 4u) {
+            return fail_r("nested ToneCurve fields mismatch");
+        }
+        // Nested array float weights[4] (len=4, stride=4, elem=Float(3))
+        const NmAirReflTypeNode &arr_wts = refl.types[m_wts.type_idx];
+        if (arr_wts.data_type != 2u || arr_wts.array_length != 4u || arr_wts.array_stride != 4u ||
+            arr_wts.element_type_idx >= refl.type_count ||
+            refl.types[arr_wts.element_type_idx].data_type != 3u) {
+            return fail_r("nested weights[4] array node mismatch");
+        }
+
+        // arg[1]: texture2d<half> gainTex [[texture(0)]]
+        const NmAirReflArgument &a1 = refl.arguments[1];
+        if (std::strcmp(a1.name, "gainTex") != 0 || a1.type != 2u || a1.access != 0u || a1.index != 0u ||
+            a1.active != 1u || a1.texture_type != 2u || a1.texture_data_type != 16u ||
+            a1.is_depth_texture != 0u || a1.is_multisampled != 0u) {
+            return fail_r("arg[1] gainTex mismatch");
+        }
+        // arg[2]: sampler linearSampler [[sampler(0)]]
+        const NmAirReflArgument &a2 = refl.arguments[2];
+        if (std::strcmp(a2.name, "linearSampler") != 0 || a2.type != 3u || a2.index != 0u || a2.active != 1u) {
+            return fail_r("arg[2] linearSampler mismatch");
+        }
+        // arg[3]: unusedBuf [[buffer(1)]] with air.arg_unused -> active == 0, Float4 (6)
+        const NmAirReflArgument &a3 = refl.arguments[3];
+        if (std::strcmp(a3.name, "unusedBuf") != 0 || a3.type != 0u || a3.index != 1u || a3.active != 0u ||
+            a3.buffer_data_type != 6u || a3.buffer_data_size != 16u || a3.buffer_alignment != 16u) {
+            return fail_r("arg[3] unusedBuf mismatch");
+        }
+        // arg[4]: device uint* rwOut [[buffer(2)]] -> access == ReadWrite (1), UInt (33)
+        const NmAirReflArgument &a4 = refl.arguments[4];
+        if (std::strcmp(a4.name, "rwOut") != 0 || a4.type != 0u || a4.index != 2u || a4.active != 1u ||
+            a4.access != 1u || a4.buffer_data_type != 33u || a4.buffer_data_size != 4u) {
+            return fail_r("arg[4] rwOut mismatch");
+        }
+
+        nm_air_free_inspected_reflection(&refl);
+        return true;
+    };
+
+    if (!verify_refl(mtlb.data(), mtlb.size(), "cikl_gainmap_fs", "mtlb")) return false;
+    if (!verify_refl(kBcCiklReflection, sizeof(kBcCiklReflection), "cikl_gainmap_fs", "raw_bc")) return false;
+
+    // Unknown function names are reported, not guessed.
+    NmAirInspectedReflection bad{};
+    if (nm_air_metallib_inspect_reflection(mtlb.data(), mtlb.size(), "no_such_fn", nullptr, 0, &bad) !=
+        NM_AIR_ERR_FUNCTION_NOT_FOUND) {
+        std::fprintf(stderr, "[FAIL] inspect_reflection: missing fn did not return NM_AIR_ERR_FUNCTION_NOT_FOUND\n");
+        return false;
+    }
+    if (bad.arguments || bad.types || bad.members || bad.argument_count != 0u) {
+        std::fprintf(stderr, "[FAIL] inspect_reflection: failed inspection left output populated\n");
+        return false;
+    }
+    std::printf("[PASS] inspect_reflection: nested struct+array, texture<half>, sampler, unused buffer active=0, RW buffer (MTLB + raw)\n");
+    return true;
+}
+
+// v19: Force loop unrolling + indirect deref lowering for local nir_var_function_temp arrays
+// (eliminates A740 MERGEDREGS relative GPR `r<a0.x + K>` half-reg RAW hazard) + CS occupancy
+// reflection (`max_waves` and `NM_AIR_REFL_CS_HAS_BARRIER`).
+bool test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(struct ir3_compiler *ir3) {
+    // 1. Bounded 2x3 nested loop writing + reading uint[32] local alloca feeding FP16 fmul/fadd.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t t_arr32 = mb.t_arr(ti32, 32);
+        const uint32_t tp_arr32 = mb.t_ptr(t_arr32, 0);
+        const uint32_t tp_loc_i32 = mb.t_ptr(ti32, 0);
+        const uint32_t tp_dev_i32 = mb.t_ptr(ti32, 1);
+        const uint32_t tp_dev_f16 = mb.t_ptr(tf16, 1);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev_i32, tp_dev_f16, ti32});
+        const uint32_t fidx = mb.add_func("v19_nested_loop_local_arr_fp16_cs", fn_t, false);
+
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+        const uint32_t c3 = mb.add_const_int(ti32, 3);
+        const uint32_t ch0 = mb.add_const_null(tf16);
+
+        // BB0: alloca; br BB1
+        // BB1: fill outer header (i1 = 0..2); br BB2
+        // BB2: fill inner loop (j1 = 0..3): arr[i1*3+j1] = in[tid + i1*3 + j1]
+        // BB3: fill outer latch; br (i1+1 < 2) ? BB1 : BB4
+        // BB4: read outer header (i2 = 0..2, acc_out); br BB5
+        // BB5: read inner loop (j2 = 0..3, acc_in): h = half(arr[i2*3+j2]); acc = acc * h + h
+        // BB6: read outer latch; br (i2+1 < 2) ? BB4 : BB7
+        // BB7: out[tid] = acc; ret
+        mb.begin_func_body(fidx, 8);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+        // BB0
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_arr32; al.aux_type_id = t_arr32; al.operands = {c1};
+        const uint32_t arr = mb.emit(fidx, 0, al);
+        AirInst br01{}; br01.kind = InstKind::Br; br01.br_true_bb = 1;
+        mb.emit(fidx, 0, br01, false);
+
+        // BB1
+        AirInst phi_i1{}; phi_i1.kind = InstKind::Phi; phi_i1.type_id = ti32;
+        const uint32_t i1 = mb.emit(fidx, 1, phi_i1);
+        AirInst br12{}; br12.kind = InstKind::Br; br12.br_true_bb = 2;
+        mb.emit(fidx, 1, br12, false);
+
+        // BB2
+        AirInst phi_j1{}; phi_j1.kind = InstKind::Phi; phi_j1.type_id = ti32;
+        const uint32_t j1 = mb.emit(fidx, 2, phi_j1);
+        AirInst i1x3{}; i1x3.kind = InstKind::BinOp; i1x3.type_id = ti32; i1x3.opcode = 2; i1x3.operands = {i1, c3};
+        const uint32_t base1 = mb.emit(fidx, 2, i1x3);
+        AirInst idx1_i{}; idx1_i.kind = InstKind::BinOp; idx1_i.type_id = ti32; idx1_i.opcode = 0; idx1_i.operands = {base1, j1};
+        const uint32_t idx1 = mb.emit(fidx, 2, idx1_i);
+        AirInst src_off{}; src_off.kind = InstKind::BinOp; src_off.type_id = ti32; src_off.opcode = 0; src_off.operands = {args[2], idx1};
+        const uint32_t in_idx = mb.emit(fidx, 2, src_off);
+        AirInst gep_in{}; gep_in.kind = InstKind::Gep; gep_in.type_id = tp_dev_i32; gep_in.aux_type_id = ti32; gep_in.operands = {args[0], in_idx};
+        const uint32_t p_in = mb.emit(fidx, 2, gep_in);
+        AirInst ld_in{}; ld_in.kind = InstKind::Load; ld_in.type_id = ti32; ld_in.operands = {p_in}; ld_in.alignment = 4;
+        const uint32_t v_in = mb.emit(fidx, 2, ld_in);
+        AirInst gep_a1{}; gep_a1.kind = InstKind::Gep; gep_a1.type_id = tp_loc_i32; gep_a1.aux_type_id = t_arr32; gep_a1.operands = {arr, c0, idx1};
+        const uint32_t p_a1 = mb.emit(fidx, 2, gep_a1);
+        AirInst st_a1{}; st_a1.kind = InstKind::Store; st_a1.type_id = tv; st_a1.operands = {p_a1, v_in}; st_a1.alignment = 4;
+        mb.emit(fidx, 2, st_a1, false);
+        AirInst inc_j1{}; inc_j1.kind = InstKind::BinOp; inc_j1.type_id = ti32; inc_j1.opcode = 0; inc_j1.operands = {j1, c1};
+        const uint32_t j1_next = mb.emit(fidx, 2, inc_j1);
+        AirInst cmp_j1{}; cmp_j1.kind = InstKind::Cmp; cmp_j1.type_id = ti1; cmp_j1.opcode = 36; cmp_j1.operands = {j1_next, c3};
+        const uint32_t cond_j1 = mb.emit(fidx, 2, cmp_j1);
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_is_cond = true; br2.br_cond_val = cond_j1; br2.br_true_bb = 2; br2.br_false_bb = 3;
+        mb.emit(fidx, 2, br2, false);
+
+        // BB3
+        AirInst inc_i1{}; inc_i1.kind = InstKind::BinOp; inc_i1.type_id = ti32; inc_i1.opcode = 0; inc_i1.operands = {i1, c1};
+        const uint32_t i1_next = mb.emit(fidx, 3, inc_i1);
+        AirInst cmp_i1{}; cmp_i1.kind = InstKind::Cmp; cmp_i1.type_id = ti1; cmp_i1.opcode = 36; cmp_i1.operands = {i1_next, c2};
+        const uint32_t cond_i1 = mb.emit(fidx, 3, cmp_i1);
+        AirInst br3{}; br3.kind = InstKind::Br; br3.br_is_cond = true; br3.br_cond_val = cond_i1; br3.br_true_bb = 1; br3.br_false_bb = 4;
+        mb.emit(fidx, 3, br3, false);
+
+        // BB4
+        AirInst phi_i2{}; phi_i2.kind = InstKind::Phi; phi_i2.type_id = ti32;
+        const uint32_t i2 = mb.emit(fidx, 4, phi_i2);
+        AirInst phi_acc_out{}; phi_acc_out.kind = InstKind::Phi; phi_acc_out.type_id = tf16;
+        const uint32_t acc_out = mb.emit(fidx, 4, phi_acc_out);
+        AirInst br45{}; br45.kind = InstKind::Br; br45.br_true_bb = 5;
+        mb.emit(fidx, 4, br45, false);
+
+        // BB5
+        AirInst phi_j2{}; phi_j2.kind = InstKind::Phi; phi_j2.type_id = ti32;
+        const uint32_t j2 = mb.emit(fidx, 5, phi_j2);
+        AirInst phi_acc_in{}; phi_acc_in.kind = InstKind::Phi; phi_acc_in.type_id = tf16;
+        const uint32_t acc_in = mb.emit(fidx, 5, phi_acc_in);
+        AirInst i2x3{}; i2x3.kind = InstKind::BinOp; i2x3.type_id = ti32; i2x3.opcode = 2; i2x3.operands = {i2, c3};
+        const uint32_t base2 = mb.emit(fidx, 5, i2x3);
+        AirInst idx2_i{}; idx2_i.kind = InstKind::BinOp; idx2_i.type_id = ti32; idx2_i.opcode = 0; idx2_i.operands = {base2, j2};
+        const uint32_t idx2 = mb.emit(fidx, 5, idx2_i);
+        AirInst gep_a2{}; gep_a2.kind = InstKind::Gep; gep_a2.type_id = tp_loc_i32; gep_a2.aux_type_id = t_arr32; gep_a2.operands = {arr, c0, idx2};
+        const uint32_t p_a2 = mb.emit(fidx, 5, gep_a2);
+        AirInst ld_a2{}; ld_a2.kind = InstKind::Load; ld_a2.type_id = ti32; ld_a2.operands = {p_a2}; ld_a2.alignment = 4;
+        const uint32_t u_val = mb.emit(fidx, 5, ld_a2);
+        AirInst to_h{}; to_h.kind = InstKind::Cast; to_h.type_id = tf16; to_h.opcode = 5; // UIToFP -> half
+        to_h.operands = {u_val};
+        const uint32_t h_val = mb.emit(fidx, 5, to_h);
+        AirInst hmul{}; hmul.kind = InstKind::BinOp; hmul.type_id = tf16; hmul.opcode = 2; hmul.operands = {acc_in, h_val};
+        const uint32_t prod = mb.emit(fidx, 5, hmul);
+        AirInst hadd{}; hadd.kind = InstKind::BinOp; hadd.type_id = tf16; hadd.opcode = 0; hadd.operands = {prod, h_val};
+        const uint32_t acc_next = mb.emit(fidx, 5, hadd);
+        AirInst inc_j2{}; inc_j2.kind = InstKind::BinOp; inc_j2.type_id = ti32; inc_j2.opcode = 0; inc_j2.operands = {j2, c1};
+        const uint32_t j2_next = mb.emit(fidx, 5, inc_j2);
+        AirInst cmp_j2{}; cmp_j2.kind = InstKind::Cmp; cmp_j2.type_id = ti1; cmp_j2.opcode = 36; cmp_j2.operands = {j2_next, c3};
+        const uint32_t cond_j2 = mb.emit(fidx, 5, cmp_j2);
+        AirInst br5{}; br5.kind = InstKind::Br; br5.br_is_cond = true; br5.br_cond_val = cond_j2; br5.br_true_bb = 5; br5.br_false_bb = 6;
+        mb.emit(fidx, 5, br5, false);
+
+        // BB6
+        AirInst inc_i2{}; inc_i2.kind = InstKind::BinOp; inc_i2.type_id = ti32; inc_i2.opcode = 0; inc_i2.operands = {i2, c1};
+        const uint32_t i2_next = mb.emit(fidx, 6, inc_i2);
+        AirInst cmp_i2{}; cmp_i2.kind = InstKind::Cmp; cmp_i2.type_id = ti1; cmp_i2.opcode = 36; cmp_i2.operands = {i2_next, c2};
+        const uint32_t cond_i2 = mb.emit(fidx, 6, cmp_i2);
+        AirInst br6{}; br6.kind = InstKind::Br; br6.br_is_cond = true; br6.br_cond_val = cond_i2; br6.br_true_bb = 4; br6.br_false_bb = 7;
+        mb.emit(fidx, 6, br6, false);
+
+        // Patch loop PHIs now that backedge values exist.
+        mb.mod.functions[fidx].blocks[1].insts[0].phi = {{c0, 0}, {i1_next, 3}};
+        mb.mod.functions[fidx].blocks[2].insts[0].phi = {{c0, 1}, {j1_next, 2}};
+        mb.mod.functions[fidx].blocks[4].insts[0].phi = {{c0, 3}, {i2_next, 6}};
+        mb.mod.functions[fidx].blocks[4].insts[1].phi = {{ch0, 3}, {acc_next, 6}};
+        mb.mod.functions[fidx].blocks[5].insts[0].phi = {{c0, 4}, {j2_next, 5}};
+        mb.mod.functions[fidx].blocks[5].insts[1].phi = {{acc_out, 4}, {acc_next, 5}};
+
+        // BB7
+        AirInst gep_o{}; gep_o.kind = InstKind::Gep; gep_o.type_id = tp_dev_f16; gep_o.aux_type_id = tf16; gep_o.operands = {args[1], args[2]};
+        const uint32_t p_o = mb.emit(fidx, 7, gep_o);
+        AirInst st_o{}; st_o.kind = InstKind::Store; st_o.type_id = tv; st_o.operands = {p_o, acc_next}; st_o.alignment = 2;
+        mb.emit(fidx, 7, st_o, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 7, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v19_nested_loop_local_arr_fp16_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1, 0, 4),
+            make_buf_arg(1, 1, 1, 0, 2),
+            make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts;
+        opts.allow_fp16 = true;
+        opts.bindless = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.disasm_text.empty() ||
+            std::strstr(res.disasm_text.c_str(), "a0.x") != nullptr ||
+            res.reflection.max_waves == 0u) {
+            std::fprintf(stderr, "[FAIL] v19 #1 nested loop local array: st=%d max_waves=%u err=%s\n%s\n",
+                         res.status, res.reflection.max_waves, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // 2. Runtime/dynamic-indexed uint[16] local alloca lowered to if-else tree (zero a0.x).
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t t_arr16 = mb.t_arr(ti32, 16);
+        const uint32_t tp_arr16 = mb.t_ptr(t_arr16, 0);
+        const uint32_t tp_loc_i32 = mb.t_ptr(ti32, 0);
+        const uint32_t tp_dev_i32 = mb.t_ptr(ti32, 1);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev_i32, tp_dev_i32, ti32});
+        const uint32_t fidx = mb.add_func("v19_dyn_idx_local_arr_cs", fn_t, false);
+
+        uint32_t ck[17]{};
+        for (uint32_t k = 0; k < 17u; ++k) ck[k] = mb.add_const_int(ti32, k);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_arr16; al.aux_type_id = t_arr16; al.operands = {ck[1]};
+        const uint32_t arr = mb.emit(fidx, 0, al);
+
+        for (uint32_t k = 0; k < 16u; ++k) {
+            AirInst off{}; off.kind = InstKind::BinOp; off.type_id = ti32; off.opcode = 0; off.operands = {args[2], ck[k]};
+            const uint32_t idx = mb.emit(fidx, 0, off);
+            AirInst gi{}; gi.kind = InstKind::Gep; gi.type_id = tp_dev_i32; gi.aux_type_id = ti32; gi.operands = {args[0], idx};
+            const uint32_t pi = mb.emit(fidx, 0, gi);
+            AirInst li{}; li.kind = InstKind::Load; li.type_id = ti32; li.operands = {pi}; li.alignment = 4;
+            const uint32_t vi = mb.emit(fidx, 0, li);
+            AirInst ga{}; ga.kind = InstKind::Gep; ga.type_id = tp_loc_i32; ga.aux_type_id = t_arr16; ga.operands = {arr, ck[0], ck[k]};
+            const uint32_t pa = mb.emit(fidx, 0, ga);
+            AirInst sa{}; sa.kind = InstKind::Store; sa.type_id = tv; sa.operands = {pa, vi}; sa.alignment = 4;
+            mb.emit(fidx, 0, sa, false);
+        }
+        // Runtime index loaded from buffer: arr[in[tid + 16]]
+        AirInst ioff{}; ioff.kind = InstKind::BinOp; ioff.type_id = ti32; ioff.opcode = 0; ioff.operands = {args[2], ck[16]};
+        const uint32_t dyn_src_idx = mb.emit(fidx, 0, ioff);
+        AirInst gdi{}; gdi.kind = InstKind::Gep; gdi.type_id = tp_dev_i32; gdi.aux_type_id = ti32; gdi.operands = {args[0], dyn_src_idx};
+        const uint32_t pdi = mb.emit(fidx, 0, gdi);
+        AirInst ldi{}; ldi.kind = InstKind::Load; ldi.type_id = ti32; ldi.operands = {pdi}; ldi.alignment = 4;
+        const uint32_t dyn_idx = mb.emit(fidx, 0, ldi);
+        AirInst gd{}; gd.kind = InstKind::Gep; gd.type_id = tp_loc_i32; gd.aux_type_id = t_arr16; gd.operands = {arr, ck[0], dyn_idx};
+        const uint32_t pd = mb.emit(fidx, 0, gd);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = ti32; ld.operands = {pd}; ld.alignment = 4;
+        const uint32_t val = mb.emit(fidx, 0, ld);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev_i32; go.aux_type_id = ti32; go.operands = {args[1], args[2]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst sto{}; sto.kind = InstKind::Store; sto.type_id = tv; sto.operands = {po, val}; sto.alignment = 4;
+        mb.emit(fidx, 0, sto, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v19_dyn_idx_local_arr_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1, 0, 4),
+            make_buf_arg(1, 1, 1, 0, 4),
+            make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts;
+        opts.allow_fp16 = true;
+        opts.bindless = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.disasm_text.empty() ||
+            std::strstr(res.disasm_text.c_str(), "a0.x") != nullptr) {
+            std::fprintf(stderr, "[FAIL] v19 #2 dynamic local array: st=%d err=%s\n%s\n",
+                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // 3. Compute shader with air.wg.barrier reflects NM_AIR_REFL_CS_HAS_BARRIER and max_waves > 0.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tp_dev = mb.t_ptr(ti32, 1);
+        const uint32_t tp_tg = mb.t_ptr(ti32, 3);
+        const uint32_t bar_t = mb.t_fn(tv, {ti32, ti32});
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev, tp_tg, ti32});
+        const uint32_t f_bar = mb.add_func("air.wg.barrier", bar_t, true);
+        const uint32_t fidx = mb.add_func("v19_barrier_occupancy_cs", fn_t, false);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst gtg0{}; gtg0.kind = InstKind::Gep; gtg0.type_id = tp_tg; gtg0.aux_type_id = ti32; gtg0.operands = {args[1], args[2]};
+        const uint32_t ptg0 = mb.emit(fidx, 0, gtg0);
+        AirInst st0{}; st0.kind = InstKind::Store; st0.type_id = tv; st0.operands = {ptg0, args[2]}; st0.alignment = 4;
+        mb.emit(fidx, 0, st0, false);
+        AirInst cb{}; cb.kind = InstKind::Call; cb.type_id = tv; cb.callee_val_id = mb.mod.functions[f_bar].value_id; cb.operands = {c2, c1};
+        mb.emit(fidx, 0, cb, false);
+        AirInst xr{}; xr.kind = InstKind::BinOp; xr.type_id = ti32; xr.opcode = 12; xr.operands = {args[2], c1};
+        const uint32_t peer = mb.emit(fidx, 0, xr);
+        AirInst gtg1{}; gtg1.kind = InstKind::Gep; gtg1.type_id = tp_tg; gtg1.aux_type_id = ti32; gtg1.operands = {args[1], peer};
+        const uint32_t ptg1 = mb.emit(fidx, 0, gtg1);
+        AirInst ld1{}; ld1.kind = InstKind::Load; ld1.type_id = ti32; ld1.operands = {ptg1}; ld1.alignment = 4;
+        const uint32_t pv = mb.emit(fidx, 0, ld1);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = ti32; go.operands = {args[0], args[2]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst sto{}; sto.kind = InstKind::Store; sto.type_id = tv; sto.operands = {po, pv}; sto.alignment = 4;
+        mb.emit(fidx, 0, sto, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v19_barrier_occupancy_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1, 0, 4),
+            make_buf_arg(1, 0, 3, 256, 4),
+            make_sys_arg(2, AirArgKind::ThreadIndexInThreadgroup),
+        };
+        LoweringOptions opts;
+        opts.allow_fp16 = true;
+        opts.bindless = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK ||
+            (res.reflection.flags & NM_AIR_REFL_CS_HAS_BARRIER) == 0u ||
+            res.reflection.max_waves == 0u) {
+            std::fprintf(stderr, "[FAIL] v19 #3 barrier occupancy: st=%d flags=0x%x max_waves=%u err=%s\n",
+                         res.status, res.reflection.flags, res.reflection.max_waves, res.error_detail.c_str());
+            return false;
+        }
+    }
+
+    std::printf("[PASS] v19 indirect local array (nested loop + dynamic index: 0 a0.x) and CS max_waves/has_barrier reflection\n");
+    return true;
+}
+
 #endif
 
 } // namespace
@@ -2303,6 +4274,15 @@ int main() {
     if (!test_v10_local_alloca_dyn_ptr_load_and_store(ir3)) ++failures;
     if (!test_v10_ptr_prepass_extensions(ir3)) ++failures;
     if (!test_get_num_samples(ir3)) ++failures;
+    if (!test_sibling_mtlb_visible_functions()) ++failures;
+    if (!test_linked_fn_itanium_and_specialized_names()) ++failures;
+    if (!test_sccp_fc_pruning_cyclic_cfg(ir3)) ++failures;
+    if (!test_fc_harvest_log()) ++failures;
+    if (!test_resource_array_args_and_texture_provenance(ir3)) ++failures;
+    if (!test_opaque_pointer_texture_arg(ir3)) ++failures;
+    if (!test_readonly_ssbo_can_reorder(ir3)) ++failures;
+    if (!test_inspect_reflection_struct_array_and_unused()) ++failures;
+    if (!test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

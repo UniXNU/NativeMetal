@@ -50,6 +50,50 @@ void format_io_tag(const std::string &tag, char dst[64]) {
     dst[62] = '\0';
 }
 
+// A read-only buffer load may be reordered when nothing in the shader writes buffer or image memory
+// (a write through another binding could alias it). ACCESS_CAN_REORDER lets ir3 hoist uniform loads
+// into the preamble and use isam.v for the rest.
+void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+                    case nir_intrinsic_store_ssbo:
+                    case nir_intrinsic_ssbo_atomic:
+                    case nir_intrinsic_ssbo_atomic_swap:
+                    case nir_intrinsic_store_global:
+                    case nir_intrinsic_store_global_ir3:
+                    case nir_intrinsic_global_atomic:
+                    case nir_intrinsic_global_atomic_swap:
+                    case nir_intrinsic_image_store:
+                    case nir_intrinsic_image_atomic:
+                    case nir_intrinsic_image_atomic_swap:
+                    case nir_intrinsic_bindless_image_store:
+                    case nir_intrinsic_bindless_image_atomic:
+                    case nir_intrinsic_bindless_image_atomic_swap:
+                        return;
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
+                const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+                if ((acc & ACCESS_NON_WRITEABLE) && !(acc & ACCESS_CAN_REORDER)) {
+                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
+                }
+            }
+        }
+    }
+}
+
 void mark_readonly_global_loads(nir_shader *nir) {
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
@@ -230,6 +274,7 @@ void peel_global_const_offset(nir_shader *nir) {
 }
 
 void run_frontend_nir_passes(nir_shader *nir) {
+    promote_readonly_ssbo_can_reorder(nir);
     mark_readonly_global_loads(nir);
     nir_lower_global_vars_to_local(nir);
     nir_opt_deref(nir);
@@ -258,7 +303,20 @@ void run_frontend_nir_passes(nir_shader *nir) {
     peephole_opts.indirect_load_ok = true;
     peephole_opts.expensive_alu_ok = true;
 
-    for (int iter = 0; iter < 6; ++iter) {
+    // Force unrolling of loops with indirect accesses to function-local arrays so nested tile
+    // loops promote to SSA rather than lowering to relative GPR loads (`mov r_full, r<a0.x + K>`),
+    // which suffer a +4-cycle MERGEDREGS half-register read-after-write hazard on Adreno 740.
+    if (nir->options && (nir->options->force_indirect_unrolling & nir_var_function_temp) == 0) {
+        nir_shader_compiler_options *custom_opts = ralloc(nir, nir_shader_compiler_options);
+        if (custom_opts) {
+            *custom_opts = *nir->options;
+            custom_opts->force_indirect_unrolling = static_cast<nir_variable_mode>(
+                custom_opts->force_indirect_unrolling | nir_var_function_temp);
+            nir->options = custom_opts;
+        }
+    }
+
+    for (int iter = 0; iter < 8; ++iter) {
         bool progress = false;
         progress |= nir_opt_copy_prop(nir);
         progress |= nir_opt_constant_folding(nir);
@@ -270,12 +328,58 @@ void run_frontend_nir_passes(nir_shader *nir) {
         progress |= nir_opt_cse(nir);
         progress |= nir_opt_dead_cf(nir);
         progress |= nir_opt_if(nir, nir_opt_if_optimize_phi_true_false);
-        progress |= nir_opt_loop(nir);
+        if (nir_opt_loop(nir)) {
+            progress = true;
+            nir_opt_copy_prop(nir);
+            nir_opt_dce(nir);
+        }
+        if (nir_opt_loop_unroll(nir)) {
+            progress = true;
+            nir_opt_constant_folding(nir);
+            nir_opt_deref(nir);
+            nir_opt_copy_prop_vars(nir);
+            nir_opt_dead_write_vars(nir);
+            nir_split_var_copies(nir);
+            nir_lower_var_copies(nir);
+            nir_opt_combine_stores(nir, nir_var_function_temp);
+            nir_lower_vars_to_ssa(nir);
+            nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+        }
         progress |= nir_opt_remove_phis(nir);
         progress |= nir_opt_undef(nir);
         if (!progress) break;
     }
 
+    // Lower any remaining runtime-indexed local arrays (up to 128 elements) to if-else trees so
+    // ir3_finalize_nir never lowers them to relative GPR (`r<a0.x + K>`) accesses.
+    if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
+        if (nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, 128)) {
+            nir_opt_deref(nir);
+            nir_opt_copy_prop_vars(nir);
+            nir_opt_dead_write_vars(nir);
+            nir_split_var_copies(nir);
+            nir_lower_var_copies(nir);
+            nir_opt_combine_stores(nir, nir_var_function_temp);
+            nir_lower_vars_to_ssa(nir);
+            nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+            for (int iter = 0; iter < 4; ++iter) {
+                bool progress = false;
+                progress |= nir_opt_copy_prop(nir);
+                progress |= nir_opt_constant_folding(nir);
+                progress |= nir_opt_algebraic(nir);
+                progress |= nir_opt_peephole_select(nir, &peephole_opts);
+                progress |= nir_opt_intrinsics(nir);
+                progress |= nir_opt_shrink_vectors(nir, false);
+                progress |= nir_opt_dce(nir);
+                progress |= nir_opt_cse(nir);
+                progress |= nir_opt_dead_cf(nir);
+                progress |= nir_opt_if(nir, nir_opt_if_optimize_phi_true_false);
+                progress |= nir_opt_remove_phis(nir);
+                progress |= nir_opt_undef(nir);
+                if (!progress) break;
+            }
+        }
+    }
     mark_readonly_global_loads(nir);
     peel_global_const_offset(nir);
 
@@ -548,6 +652,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.shared_size_bytes = v->shared_size;
     refl.pvtmem_size_bytes = v->pvtmem_size;
     refl.subgroup_size = v->info.subgroup_size;
+    refl.max_waves = v->info.max_waves;
     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];
@@ -581,6 +686,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (v->frag_face)              refl.flags |= NM_AIR_REFL_FRAG_FACE;
     if (entry.stage == AirStage::Compute && v->cs.force_linear_dispatch) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
+    if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
 
     sha256_bytes(res.ir3_bytes.data(), res.ir3_bytes.size(), refl.binary_sha256);
 

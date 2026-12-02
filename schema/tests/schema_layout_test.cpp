@@ -246,6 +246,22 @@ static void test_abi_v1_1_3d_layouts() {
     static_assert(sizeof(NmRenderPipelineMrtExtPayload) == 144, "NmRenderPipelineMrtExtPayload == 144B");
     static_assert(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload == 48B");
     static_assert(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload == 64B");
+    static_assert(NM_FMT_R8_UNORM_SRGB == 11, "NM_FMT_R8_UNORM_SRGB == 11");
+    static_assert(NM_FMT_RG8_UNORM_SRGB == 31, "NM_FMT_RG8_UNORM_SRGB == 31");
+    static_assert(NM_FMT_BC1_RGBA == 130, "NM_FMT_BC1_RGBA == 130");
+    static_assert(NM_FMT_BC1_RGBA_SRGB == 131, "NM_FMT_BC1_RGBA_SRGB == 131");
+    static_assert(NM_FMT_BC2_RGBA == 132, "NM_FMT_BC2_RGBA == 132");
+    static_assert(NM_FMT_BC2_RGBA_SRGB == 133, "NM_FMT_BC2_RGBA_SRGB == 133");
+    static_assert(NM_FMT_BC3_RGBA == 134, "NM_FMT_BC3_RGBA == 134");
+    static_assert(NM_FMT_BC3_RGBA_SRGB == 135, "NM_FMT_BC3_RGBA_SRGB == 135");
+    static_assert(NM_FMT_BC4_R_UNORM == 140, "NM_FMT_BC4_R_UNORM == 140");
+    static_assert(NM_FMT_BC4_R_SNORM == 141, "NM_FMT_BC4_R_SNORM == 141");
+    static_assert(NM_FMT_BC5_RG_UNORM == 142, "NM_FMT_BC5_RG_UNORM == 142");
+    static_assert(NM_FMT_BC5_RG_SNORM == 143, "NM_FMT_BC5_RG_SNORM == 143");
+    static_assert(NM_FMT_BC6H_RGB_FLOAT == 150, "NM_FMT_BC6H_RGB_FLOAT == 150");
+    static_assert(NM_FMT_BC6H_RGB_UFLOAT == 151, "NM_FMT_BC6H_RGB_UFLOAT == 151");
+    static_assert(NM_FMT_BC7_RGBA_UNORM == 152, "NM_FMT_BC7_RGBA_UNORM == 152");
+    static_assert(NM_FMT_BC7_RGBA_UNORM_SRGB == 153, "NM_FMT_BC7_RGBA_UNORM_SRGB == 153");
 
     // Verify backward compatibility with ABI v1.0 batches (abi_minor = 0 <= 1)
     auto v10 = build_valid_batch(7);

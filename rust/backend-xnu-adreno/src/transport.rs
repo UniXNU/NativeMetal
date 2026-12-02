@@ -17,9 +17,12 @@ use crate::abi::{
     NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
     NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiQueueReply,
     NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit, NativeAdrenoAbiSubmitAccessLegacy,
-    NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitReply, NativeAdrenoAbiSurfaceGenQuery,
+    NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
+    NativeAdrenoAbiSurfaceGenQuery,
     NativeAdrenoAbiSurfaceGenReply, NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence,
     NativeAdrenoSharedStatus, NgpMode, NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES,
+    NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS,
+    NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES,
     NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES, NATIVE_ADRENO_ABI_VERSION,
     NATIVE_ADRENO_HANDOFF_BASE, NGP_BGRX8888, NGP_METHOD_MODE, NGP_VERSION,
 };
@@ -590,6 +593,13 @@ pub struct MockXnuTransport {
     pub get_status_calls: u64,
     pub wait_fence_calls: u64,
     pub manifest_submit_calls: u64,
+    /// Method 21 calls that reached the kernel, and those it accepted.
+    pub manifest_flex_attempts: u64,
+    pub manifest_flex_submit_calls: u64,
+    /// Bytes of the last accepted Method 21 record.
+    pub last_flex_wire_bytes: usize,
+    /// Refuse Method 21 with `kIOReturnUnsupported` although `params_flags` advertises it.
+    pub reject_manifest_flex: bool,
     pub last_manifest_flags: u32,
     pub last_manifest_accesses: Vec<(u64, u32, u32, u64)>,
     pub last_submitted_buffers: Vec<crate::abi::NativeAdrenoAbiSubmitBuffer>,
@@ -634,6 +644,10 @@ impl Default for MockXnuTransport {
             get_status_calls: 0,
             wait_fence_calls: 0,
             manifest_submit_calls: 0,
+            manifest_flex_attempts: 0,
+            manifest_flex_submit_calls: 0,
+            last_flex_wire_bytes: 0,
+            reject_manifest_flex: false,
             last_manifest_flags: 0,
             last_manifest_accesses: Vec::new(),
             last_submitted_buffers: Vec::new(),
@@ -1039,6 +1053,110 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 self.last_manifest_flags = req.manifest_flags;
                 self.last_manifest_accesses = parsed_accesses;
                 self.submitted_ib_count += req.base.buffer_count as usize;
+                let f = self.next_fence;
+                self.next_fence += 1;
+                self.timestamp_ticks += 1000;
+                {
+                    let f32v = f as u32;
+                    let flags = self.status_page_box.flags;
+                    let fe = self.status_page_box.fault_epoch;
+                    let su = self.status_page_box.suspends;
+                    if self.auto_retire_status_page {
+                        self.publish_mock_status_page(flags, f32v, f32v, [f32v, 0], fe, su);
+                    } else {
+                        let gr = self.status_page_box.global_retired;
+                        let rr = self.status_page_box.ring_retired;
+                        self.publish_mock_status_page(flags, f32v, gr, rr, fe, su);
+                    }
+                }
+                let rep = NativeAdrenoAbiSubmitReply { fence: f };
+                let b = as_bytes(&rep);
+                output[..b.len()].copy_from_slice(b);
+                Ok(b.len())
+            }
+            method::SUBMIT_MANIFEST_FLEX => {
+                // The kernel refuses a method it does not know with kIOReturnUnsupported.
+                const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
+                const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+                if (self.params_flags & params_flags::SUBMIT_MANIFEST_FLEX) == 0 {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_UNSUPPORTED,
+                    });
+                }
+                self.manifest_flex_attempts += 1;
+                if self.reject_manifest_flex {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_UNSUPPORTED,
+                    });
+                }
+                let bad = Err(XnuAdrenoError::IoKitError {
+                    method: abi_method,
+                    status: K_IORETURN_BAD_ARGUMENT,
+                });
+                let hdr_len = size_of::<NativeAdrenoAbiSubmitManifestFlexHdr>();
+                if input.len() < hdr_len || input.len() > NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES {
+                    return bad;
+                }
+                let mut hdr = NativeAdrenoAbiSubmitManifestFlexHdr::default();
+                crate::abi::as_bytes_mut(&mut hdr).copy_from_slice(&input[..hdr_len]);
+                let (n_ib, n_acc) = (hdr.buffer_count as usize, hdr.access_count as usize);
+                if n_ib == 0
+                    || n_ib > NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS
+                    || n_acc > NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES
+                    || n_ib + n_acc > NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES
+                    || hdr.reserved != 0
+                    || (hdr.manifest_flags & !manifest_flags::KNOWN_MASK) != 0
+                    || input.len() != hdr_len + 24 * (n_ib + n_acc)
+                {
+                    return bad;
+                }
+                let mut sub_bufs = Vec::with_capacity(n_ib);
+                for i in 0..n_ib {
+                    let mut sb = crate::abi::NativeAdrenoAbiSubmitBuffer::default();
+                    let off = hdr_len + 24 * i;
+                    crate::abi::as_bytes_mut(&mut sb).copy_from_slice(&input[off..off + 24]);
+                    let bo = self.bos.get(&sb.handle).ok_or(XnuAdrenoError::InvalidBoHandle)?;
+                    let mapped_iova = bo.iova.ok_or(XnuAdrenoError::InvalidBoHandle)?;
+                    if sb.bytes == 0
+                        || (sb.bytes & 3) != 0
+                        || sb.iova < mapped_iova
+                        || sb.iova - mapped_iova > bo.bytes as u64
+                        || sb.bytes > (bo.bytes as u64) - (sb.iova - mapped_iova)
+                    {
+                        return bad;
+                    }
+                    self.submitted_words_total += (sb.bytes / 4) as usize;
+                    sub_bufs.push(sb);
+                }
+                let has_cpu_tags = (hdr.manifest_flags & manifest_flags::HAS_CPU_TAGS) != 0;
+                let mut parsed_accesses = Vec::with_capacity(n_acc);
+                for i in 0..n_acc {
+                    let mut a = crate::abi::NativeAdrenoAbiSubmitAccess::default();
+                    let off = hdr_len + 24 * (n_ib + i);
+                    crate::abi::as_bytes_mut(&mut a).copy_from_slice(&input[off..off + 24]);
+                    let pages = a.pages_and_flags & access_flags::PAGE_COUNT_MASK;
+                    let acc = (a.pages_and_flags >> 30) & 3u32;
+                    let bo = self.bos.get(&a.handle).ok_or(XnuAdrenoError::InvalidBoHandle)?;
+                    let off_bytes = (a.offset_pages as u64) << 12;
+                    let len_bytes = (pages as u64) << 12;
+                    if pages == 0
+                        || acc == 0
+                        || off_bytes > bo.bytes as u64
+                        || len_bytes > (bo.bytes as u64).saturating_sub(off_bytes)
+                    {
+                        return bad;
+                    }
+                    let cpu_tag = if has_cpu_tags { a.cpu_tag } else { 0 };
+                    parsed_accesses.push((a.handle, a.offset_pages, a.pages_and_flags, cpu_tag));
+                }
+                self.last_submitted_buffers = sub_bufs;
+                self.manifest_flex_submit_calls += 1;
+                self.last_flex_wire_bytes = input.len();
+                self.last_manifest_flags = hdr.manifest_flags;
+                self.last_manifest_accesses = parsed_accesses;
+                self.submitted_ib_count += n_ib;
                 let f = self.next_fence;
                 self.next_fence += 1;
                 self.timestamp_ticks += 1000;

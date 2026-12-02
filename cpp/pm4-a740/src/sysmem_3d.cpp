@@ -4,6 +4,7 @@
 // `sheng-gpu-golden-capture/04_turnip_pm4_ir3/cffdump_decoded/07_api_boundary__pid2909__sub1.txt`.
 // Uses Mesa 85fda3b36405 generated A7XX/A6XX pack builders exclusively — zero hand-rolled bitfields.
 
+#include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/ubwc_a740.h"
 
@@ -77,6 +78,18 @@ uint32_t f32_quantize_unorm16_bits(float c) {
     if (c >= 1.0f) return std::bit_cast<uint32_t>(1.0f);
     const float q = static_cast<float>(std::lround(c * 65535.0f)) / 65535.0f;
     return std::bit_cast<uint32_t>(q);
+}
+
+uint32_t f32_quantize_snorm16_bits(float c) {
+    if (std::isnan(c)) return std::bit_cast<uint32_t>(0.0f);
+    if (c <= -1.0f) return std::bit_cast<uint32_t>(-1.0f);
+    if (c >= 1.0f) return std::bit_cast<uint32_t>(1.0f);
+    const float q = static_cast<float>(std::lround(c * 32767.0f)) / 32767.0f;
+    return std::bit_cast<uint32_t>(q);
+}
+
+bool is_16bit_snorm_format(uint16_t fmt) {
+    return fmt == NM_FMT_R16_SNORM || fmt == NM_FMT_RG16_SNORM || fmt == NM_FMT_RGBA16_SNORM;
 }
 
 bool is_16bit_unorm_format(uint16_t fmt) {
@@ -160,7 +173,15 @@ void pack_a2d_clear_color(uint16_t fmt, const uint32_t clear_bits[4], enum a6xx_
         out_dw[3] = f32_to_unorm8(std::bit_cast<float>(clear_bits[3]));
         return;
     }
+    if (fmt == NM_FMT_RGB9E5_FLOAT) {
+        // Mesa tu_clear_blit.cc r2d_clear_value: RGB9E5 is "cleared as UINT32" (packed in DW0).
+        out_dw[0] = pack_rgb9e5(std::bit_cast<float>(clear_bits[0]), std::bit_cast<float>(clear_bits[1]),
+                                std::bit_cast<float>(clear_bits[2]));
+        out_dw[1] = out_dw[2] = out_dw[3] = 0u;
+        return;
+    }
     const bool is_unorm16 = is_16bit_unorm_format(fmt);
+    const bool is_snorm16 = is_16bit_snorm_format(fmt);
     const bool is_snorm8 = is_snorm8_format(fmt);
     for (int i = 0; i < 4; ++i) {
         if (clear_ifmt == R2D_INT8 || clear_ifmt == R2D_INT16 || clear_ifmt == R2D_INT32) {
@@ -180,6 +201,8 @@ void pack_a2d_clear_color(uint16_t fmt, const uint32_t clear_bits[4], enum a6xx_
             out_dw[i] = f32_to_f16_bits(f);
         } else if (clear_ifmt == R2D_FLOAT32 && is_unorm16) {
             out_dw[i] = f32_quantize_unorm16_bits(f);
+        } else if (clear_ifmt == R2D_FLOAT32 && is_snorm16) {
+            out_dw[i] = f32_quantize_snorm16_bits(f);
         } else {
             out_dw[i] = clear_bits[i];
         }
@@ -238,6 +261,19 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_RG8_SINT:
             ifmt_out = R2D_INT8;
             return FMT6_8_8_SINT;
+        // Packed 16-bit formats clear through R2D_UNORM8 (Mesa format_to_ifmt: 4/5-bit -> UNORM8).
+        case NM_FMT_B5G6R5_UNORM:
+            swap_out = WXYZ;
+            return FMT6_5_6_5_UNORM;
+        case NM_FMT_A1BGR5_UNORM:
+            swap_out = XYZW;
+            return FMT6_5_5_5_1_UNORM;
+        case NM_FMT_ABGR4_UNORM:
+            swap_out = XYZW;
+            return FMT6_4_4_4_4_UNORM;
+        case NM_FMT_BGR5A1_UNORM:
+            swap_out = WXYZ;
+            return FMT6_5_5_5_1_UNORM;
         case NM_FMT_R32_UINT:
             ifmt_out = R2D_INT32;
             return FMT6_32_UINT;
@@ -544,7 +580,11 @@ uint32_t sysmem_color_bpp(uint16_t fmt) {
         case NM_FMT_RG8_UNORM_SRGB:
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
-        case NM_FMT_RG8_SINT:          return 2u;
+        case NM_FMT_RG8_SINT:
+        case NM_FMT_B5G6R5_UNORM:
+        case NM_FMT_A1BGR5_UNORM:
+        case NM_FMT_ABGR4_UNORM:
+        case NM_FMT_BGR5A1_UNORM:      return 2u;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:
         case NM_FMT_R32_FLOAT:
@@ -599,7 +639,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                                                bool raster_order_feedback) {
     // Phase 3 Layer 1/5/7: Sysmem direct rendering (Multi-MRT 1..8, MSAA 2x/4x + post-pass A2D resolve).
     if (pl.render_mode != NM_RENDER_MODE_SYSMEM || pl.color_count > 8u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     if (pl.render_width == 0 || pl.render_height == 0 ||
         pl.render_width > 0x4000u || pl.render_height > 0x4000u ||
@@ -633,19 +673,19 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         // (Mesa fd6_view.cc:560-566, tu_clear_blit.cc:5310). Reject Sysmem MSAA CLEAR;
         // MSAA CLEAR passes use GMEM (BLIT_EVENT_CLEAR + BLIT_EVENT_STORE / store_cp_blit).
         if (samples > 1u && att.load_action == NM_LOAD_ACTION_CLEAR) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         if (att.store_action != NM_STORE_ACTION_DONT_CARE &&
             att.store_action != NM_STORE_ACTION_STORE &&
             att.store_action != NM_STORE_ACTION_MULTISAMPLE_RESOLVE &&
             att.store_action != NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         enum a3xx_color_swap sw{};
         enum a6xx_2d_ifmt ifmt{};
         bool srgb = false;
         if (map_color_format(att.pixel_format, sw, ifmt, srgb) == FMT6_NONE) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         if (att.layout == NM_LAYOUT_UBWC_4) {
             NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
@@ -685,7 +725,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (wants_resolve) {
             const bool has_res = (resolve_colors != nullptr) && ((resolve_mask & (1u << i)) != 0u);
             if (samples <= 1u || !has_res) {
-                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
             }
             const auto &res = resolve_colors[i];
             if ((res.sample_count != 0u && res.sample_count != 1u) ||
@@ -758,15 +798,15 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
              ds.pixel_format != NM_FMT_DEPTH16_UNORM &&
              ds.pixel_format != NM_FMT_STENCIL8 &&
              ds.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         if (ds_has_stencil && ds.layout == NM_LAYOUT_UBWC_4) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         const bool depth_clears = !ds_is_s8_only && (ds.load_action == NM_LOAD_ACTION_CLEAR);
         const bool stencil_clears = ds_has_stencil && (ds_s_load == NM_LOAD_ACTION_CLEAR);
         if (samples > 1u && (depth_clears || stencil_clears)) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         if (ds.layout == NM_LAYOUT_UBWC_4) {
             NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
@@ -821,9 +861,13 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         enum a6xx_2d_ifmt ifmt{};
         bool srgb = false;
         const auto hw_fmt = map_color_format(att.pixel_format, sw, ifmt, srgb);
+        // Mesa clear_sysmem_attachment (e5b9g9r9_as_u32): a 1x A2D clear of RGB9E5 runs as
+        // R32_UINT (blit, output and destination format) with the packed word in DW0.
+        const bool rgb9e5_as_u32 = (att.pixel_format == NM_FMT_RGB9E5_FLOAT);
+        const auto clear_hw_fmt = rgb9e5_as_u32 ? FMT6_32_UINT : hw_fmt;
         // Solid-color A2D clears always use non-sRGB R2D_UNORM8 (after CPU linear->sRGB transfer)
         // matching all 170 golden A740 Turnip captures.
-        const auto clear_ifmt = (ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : ifmt;
+        const auto clear_ifmt = rgb9e5_as_u32 ? R2D_INT32 : ((ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : ifmt);
         const bool ubwc = color_is_ubwc[i];
         const auto tile = (ubwc || att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
         // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
@@ -837,11 +881,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         st = writer.emit_reg32(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
-            .rotate = ROTATE_0, .solid_color = true, .color_format = hw_fmt,
+            .rotate = ROTATE_0, .solid_color = true, .color_format = clear_hw_fmt,
             .mask = 0xFu, .ifmt = clear_ifmt, .raster_mode = TYPE_TILED));
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
-            A7XX, .rotate = ROTATE_0, .solid_color = true, .color_format = hw_fmt,
+            A7XX, .rotate = ROTATE_0, .solid_color = true, .color_format = clear_hw_fmt,
             .mask = 0xFu, .ifmt = clear_ifmt, .raster_mode = TYPE_TILED));
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(
@@ -849,9 +893,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
             A7XX,
-            .half_precision = a2d_is_half_precision(att.pixel_format),
-            .ifmt_type = a2d_output_ifmt_type(att.pixel_format),
-            .color_format = a2d_sp_fmt(hw_fmt),
+            .half_precision = !rgb9e5_as_u32 && a2d_is_half_precision(att.pixel_format),
+            .ifmt_type = rgb9e5_as_u32 ? OUTPUT_IFMT_2D_UINT : a2d_output_ifmt_type(att.pixel_format),
+            .color_format = a2d_sp_fmt(clear_hw_fmt),
             .mask = 0xFu));
         if (st != NM_EMIT_OK) return st;
 
@@ -863,7 +907,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
 
         // A2D clear is strictly 1x (samples > 1 rejected above per Mesa fd6_view.cc:560-566, #228.1).
         const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
-            .color_format = hw_fmt, .tile_mode = tile, .color_swap = eff_sw,
+            .color_format = clear_hw_fmt, .tile_mode = tile, .color_swap = eff_sw,
             .flags = ubwc, .srgb = false);
         const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = att.stride_bytes);
         const uint32_t dst_regs[4] = {
@@ -1472,7 +1516,7 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
     bool srgb = false;
     const auto hw_fmt = map_color_format(src_msaa.pixel_format, sw, ifmt, srgb);
     if (hw_fmt == FMT6_NONE) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
 
     const bool src_ubwc = (src_msaa.layout == NM_LAYOUT_UBWC_4);
@@ -1769,7 +1813,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             bool srgb = false;
             const auto fmt = map_color_format(mrts[i].pixel_format, sw, ifmt, srgb);
             if (fmt == FMT6_NONE) {
-                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
             }
             mrt_hw_fmt[i] = fmt;
             mrt_srgb[i] = srgb;
@@ -2788,7 +2832,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         enum a3xx_color_swap vswap = WZYX;
         const auto hw_vfmt = map_vertex_format(a.vertex_format, is_float, writemask, vswap);
         if (hw_vfmt == FMT6_NONE) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches

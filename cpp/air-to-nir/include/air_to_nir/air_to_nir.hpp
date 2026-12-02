@@ -56,7 +56,46 @@ struct LoweringOptions {
     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
     std::unordered_map<std::string, StitchGraphDef> stitched_functions;
     std::string standalone_stitch_symbol;
+    uint32_t mtlb_function_count = 0; // Functions in the caller's MTLB (diagnostics only)
 };
+
+// Extracts the unmangled identifier from an Itanium C++ mangled symbol name:
+//   "_Z16ColorConvert_f32Dv4_f"      -> "ColorConvert_f32"
+//   "_ZN3PXG16ColorConvert_f32EDv4_f" -> "ColorConvert_f32"
+// Returns an empty string if `sym` is not a recognized Itanium mangled name.
+inline std::string extract_itanium_base_name(const std::string &sym) {
+    if (sym.size() < 4 || sym[0] != '_' || sym[1] != 'Z') return {};
+    size_t pos = 2;
+    auto read_len_ident = [&](std::string &out) -> bool {
+        if (pos >= sym.size() || sym[pos] < '1' || sym[pos] > '9') return false;
+        size_t len = 0;
+        while (pos < sym.size() && sym[pos] >= '0' && sym[pos] <= '9') {
+            len = len * 10u + static_cast<size_t>(sym[pos] - '0');
+            if (len > 4096u) return false;
+            ++pos;
+        }
+        if (len == 0 || pos + len > sym.size()) return false;
+        out.assign(sym, pos, len);
+        pos += len;
+        return true;
+    };
+    if (sym[pos] == 'N') {
+        ++pos;
+        // Skip optional CV/ref qualifiers (r, V, K, R, O)
+        while (pos < sym.size() && (sym[pos] == 'r' || sym[pos] == 'V' || sym[pos] == 'K' ||
+                                    sym[pos] == 'R' || sym[pos] == 'O')) {
+            ++pos;
+        }
+        std::string last;
+        for (int seg = 0; seg < 16 && pos < sym.size(); ++seg) {
+            if (sym[pos] == 'E') return last;
+            if (!read_len_ident(last)) return {};
+        }
+        return {};
+    }
+    std::string base;
+    return read_len_ident(base) ? base : std::string{};
+}
 
 struct LoweredReflectionMeta {
     std::vector<NmAirBinding> bindings;

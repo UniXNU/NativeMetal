@@ -102,6 +102,12 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess(const uint8_t *batch_bytes, size_t
 /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
 void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
 
+/* Diagnostics: when the last emit on this thread failed at an instrumented check, write its
+ * "file:line" into site_out and the index/opcode of the command being emitted, clear the record and
+ * return 1; return 0 when nothing was recorded. */
+int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
+                                  uint32_t *opcode_out);
+
 /* Export a SegmentedResult to a Mesa .rd file on disk for offline cffdump verification. */
 NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
                                   const char *out_path);

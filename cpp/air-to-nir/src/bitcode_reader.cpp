@@ -532,6 +532,7 @@ private:
     uint32_t ensure_pointer_type(uint32_t pointee_tid, uint32_t addr_space) {
         for (uint32_t i = 0; i < mod_.types.size(); ++i) {
             if (mod_.types[i].kind == TypeKind::Pointer &&
+                !mod_.types[i].is_opaque_ptr &&
                 mod_.types[i].elem_type == pointee_tid &&
                 mod_.types[i].addr_space == addr_space) {
                 return i;
@@ -612,6 +613,7 @@ private:
                         t.kind = TypeKind::Pointer;
                         t.elem_type = 0;
                         t.addr_space = rec.vals.empty() ? 0 : static_cast<uint32_t>(rec.vals[0]);
+                        t.is_opaque_ptr = true;
                         mod_.types.push_back(std::move(t));
                         return true;
                     }
