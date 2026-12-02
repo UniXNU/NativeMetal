@@ -4491,14 +4491,9 @@ impl CommandPlan {
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
                     let is_bc = bw > 1 || bh > 1;
-                    if is_bc
-                        && ((origin_x % bw) != 0
-                            || (origin_y % bh) != 0
-                            || ((copy_width % bw) != 0
-                                && origin_x.saturating_add(copy_width) != eff_w)
-                            || ((copy_height % bh) != 0
-                                && origin_y.saturating_add(copy_height) != eff_h))
-                    {
+                    // Origin on a block edge; a size that is not whole blocks covers the blocks it
+                    // touches (Apple driver behaviour), which stay inside the texture's block grid.
+                    if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
                         return Err(EmitStatus::InvalidArgument.into());
                     }
                     let blocks_x =
@@ -4666,14 +4661,9 @@ impl CommandPlan {
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
                     let is_bc = bw > 1 || bh > 1;
-                    if is_bc
-                        && ((origin_x % bw) != 0
-                            || (origin_y % bh) != 0
-                            || ((copy_width % bw) != 0
-                                && origin_x.saturating_add(copy_width) != eff_w)
-                            || ((copy_height % bh) != 0
-                                && origin_y.saturating_add(copy_height) != eff_h))
-                    {
+                    // Origin on a block edge; a size that is not whole blocks covers the blocks it
+                    // touches (Apple driver behaviour), which stay inside the texture's block grid.
+                    if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
                         return Err(EmitStatus::InvalidArgument.into());
                     }
                     let blocks_x =
