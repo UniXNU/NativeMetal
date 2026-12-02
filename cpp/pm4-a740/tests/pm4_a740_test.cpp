@@ -10155,6 +10155,176 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
     }
 }
 
+// Per-segment BO-ref dedup above TokenIndex::kLinearMax: hashed lookups must match the linear
+// scan exactly (id + generation), reset at every segment split, and keep the capacity errors.
+void test_bo_ref_index_dedup_and_segment_reset() {
+    auto tok = [](uint64_t id, uint32_t gen) {
+        NmResourceToken t{};
+        t.id = id;
+        t.generation = gen;
+        t.kind = NM_RES_BUFFER;
+        return t;
+    };
+    const uint32_t lin = nm::pm4::TokenIndex::kLinearMax;
+
+    // 1. TokenIndex alone: positions survive linear -> hashed -> several rehashes.
+    {
+        std::vector<NmResourceToken> arr;
+        nm::pm4::TokenIndex idx;
+        for (uint32_t i = 0; i < 5000u; ++i) {
+            const NmResourceToken t = tok(0x1000u + i * 7u, 1u + (i & 3u));
+            assert(idx.find(arr.data(), static_cast<uint32_t>(arr.size()), t) == UINT32_MAX);
+            arr.push_back(t);
+            idx.note_appended(arr.data(), static_cast<uint32_t>(arr.size()));
+            if (i == lin - 1u || i == lin || i == 1000u || i == 4999u) {
+                for (uint32_t k = 0; k <= i; ++k) {
+                    assert(idx.find(arr.data(), static_cast<uint32_t>(arr.size()), arr[k]) == k);
+                }
+            }
+        }
+        // Same id, other generation: distinct.
+        assert(idx.find(arr.data(), 5000u, tok(0x1000u, 2u)) == UINT32_MAX);
+        idx.reset();
+        assert(idx.find(arr.data(), 0u, arr[0]) == UINT32_MAX);
+        // A copy keeps answering for the copied array.
+        std::vector<NmResourceToken> arr2(arr.begin(), arr.begin() + 100);
+        nm::pm4::TokenIndex idx2;
+        for (uint32_t i = 1; i <= 100u; ++i) idx2.note_appended(arr2.data(), i);
+        nm::pm4::TokenIndex idx3 = idx2;
+        std::vector<NmResourceToken> arr3 = arr2;
+        assert(idx3.find(arr3.data(), 100u, arr[77]) == 77u);
+    }
+
+    // 2. IbWriter: dedup across > kLinearMax refs, generation mismatch is a new ref.
+    {
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{65536, 4096, 4096, 16});
+        assert(w.ensure_budget(64, 0, 0, 0) == NM_EMIT_OK);
+        for (uint32_t i = 0; i < 600u; ++i) assert(w.add_bo_ref(tok(100u + i, 1u)) == NM_EMIT_OK);
+        for (uint32_t i = 0; i < 600u; ++i) {
+            assert(w.add_bo_ref(tok(100u + i, 1u)) == NM_EMIT_OK);
+            assert(w.has_bo_ref(tok(100u + i, 1u)));
+            assert(!w.has_bo_ref(tok(100u + i, 2u)));
+        }
+        assert(!w.has_bo_ref(tok(99u, 1u)));
+        assert(w.add_bo_ref(tok(100u, 2u)) == NM_EMIT_OK);
+        assert(w.has_bo_ref(tok(100u, 2u)));
+        assert(w.add_bo_ref(tok(0u, 1u)) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        nm::pm4::SegmentedBatch out{};
+        assert(w.finish(out) == NM_EMIT_OK);
+        assert(out.segments.size() == 1u && out.segments[0].bo_ref_count == 601u);
+        assert(out.bo_refs.size() == 601u);
+        for (uint32_t i = 0; i < 600u; ++i) assert(out.bo_refs[i].id == 100u + i);
+        assert(out.bo_refs[600].id == 100u && out.bo_refs[600].generation == 2u);
+    }
+
+    // 3. Segment split resets the index: refs of segment 0 are recorded again in segment 1.
+    {
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{65536, 64, 4096, 16});
+        assert(w.ensure_budget(64, 0, 0, 0) == NM_EMIT_OK);
+        for (uint32_t i = 0; i < 60u; ++i) assert(w.add_bo_ref(tok(500u + i, 1u)) == NM_EMIT_OK);
+        assert(w.has_bo_ref(tok(559u, 1u)));
+        assert(w.ensure_budget(64, 10, 0, 0) == NM_EMIT_OK); // 60 + 10 > 64: legal split
+        assert(w.segment_count() == 2u);
+        assert(!w.has_bo_ref(tok(500u, 1u)));
+        assert(!w.has_bo_ref(tok(559u, 1u)));
+        for (uint32_t i = 0; i < 40u; ++i) assert(w.add_bo_ref(tok(500u + i, 1u)) == NM_EMIT_OK);
+        assert(w.has_bo_ref(tok(539u, 1u)) && !w.has_bo_ref(tok(540u, 1u)));
+        nm::pm4::SegmentedBatch out{};
+        assert(w.finish(out) == NM_EMIT_OK);
+        assert(out.segments.size() == 2u);
+        assert(out.segments[0].bo_ref_count == 60u && out.segments[1].bo_ref_count == 40u);
+        assert(out.segments[1].bo_ref_start == 60u && out.bo_refs[60].id == 500u);
+    }
+
+    // 4. Capacity at exactly max_bo_refs_per_ib (> kLinearMax): known refs still dedup at the limit,
+    //    the next new one fails (OUT_OF_CAPACITY outside a pass, UNSPLITTABLE_PASS inside).
+    {
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{65536, 40, 4096, 16});
+        assert(w.ensure_budget(64, 0, 0, 0) == NM_EMIT_OK);
+        for (uint32_t i = 0; i < 40u; ++i) assert(w.add_bo_ref(tok(900u + i, 1u)) == NM_EMIT_OK);
+        assert(w.add_bo_ref(tok(939u, 1u)) == NM_EMIT_OK);
+        assert(w.add_bo_ref(tok(940u, 1u)) == NM_EMIT_ERR_OUT_OF_CAPACITY);
+        assert(w.begin_pass(7, true) == NM_EMIT_OK);
+        assert(w.add_bo_ref(tok(900u, 1u)) == NM_EMIT_OK);
+        assert(w.add_bo_ref(tok(940u, 1u)) == NM_EMIT_ERR_UNSPLITTABLE_PASS);
+        assert(w.end_pass(7) == NM_EMIT_OK);
+    }
+}
+
+// Packet emission checks capacity once per packet with the same IB1 + padded IB2 bound the
+// per-word path used; a packet that does not fit fails whole and leaves no partial words.
+void test_packet_capacity_is_checked_per_packet() {
+    nm::pm4::IbLimits lim{};
+    lim.max_dwords_per_ib = 64;
+    lim.max_bo_refs_per_ib = 16;
+    lim.max_relocs_per_ib = 16;
+    lim.max_segments = 4;
+    lim.emit_ib1_preamble = false;
+    const uint32_t kReg = 0x8800u; // any PKT4 register offset
+    const uint32_t vals[4] = {0x11u, 0x22u, 0x33u, 0x44u};
+    std::vector<uint32_t> filler(60, 0x70000000u); // CP_NOP-type headers, never parsed here
+
+    // 1. Exact boundary without IB2: 60 + 5 > 64 fails, 60 + 4 fits.
+    {
+        nm::pm4::IbWriter w(lim);
+        assert(w.emit_reg32({kReg, 1u}) == NM_EMIT_ERR_INVALID_ARGUMENT); // no segment
+        assert(w.emit_raw_words(nullptr, 0u) == NM_EMIT_OK);
+        assert(w.ensure_budget(8, 0, 0, 0) == NM_EMIT_OK);
+        assert(w.emit_raw_words(filler.data(), 60u) == NM_EMIT_OK);
+        assert(w.emit_pkt4(kReg, vals, 4u) == NM_EMIT_ERR_OUT_OF_CAPACITY);
+        assert(w.emit_pkt4(kReg, vals, 3u) == NM_EMIT_OK);
+        assert(w.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0u) == NM_EMIT_ERR_OUT_OF_CAPACITY);
+        assert(w.emit_raw_words(vals, 1u) == NM_EMIT_ERR_OUT_OF_CAPACITY);
+        nm::pm4::SegmentedBatch out{};
+        assert(w.finish(out) == NM_EMIT_OK);
+        assert(out.segments.size() == 1u && out.segments[0].word_count == 64u && out.words.size() == 64u);
+        assert(out.words[60] == pm4_pkt4_hdr(kReg, 3u));
+        assert(out.words[61] == 0x11u && out.words[63] == 0x33u);
+    }
+
+    // 2. With an IB2 tail (20 words padded to 32): IB1 may grow to 32 (32 + 32 = 64), not 33.
+    {
+        nm::pm4::IbWriter w(lim);
+        assert(w.ensure_budget(8, 0, 0, 0) == NM_EMIT_OK);
+        assert(w.emit_raw_words(filler.data(), 10u) == NM_EMIT_OK);
+        uint32_t ib2_off = 0;
+        assert(w.append_ib2_block(filler.data(), 20u, &ib2_off) == NM_EMIT_OK);
+        assert(w.emit_raw_words(filler.data(), 19u) == NM_EMIT_OK); // 29
+        assert(w.emit_reg64({kReg, 0u}, 0x0000000500000006ULL) == NM_EMIT_OK); // 32
+        assert(w.emit_reg32({kReg, 7u}) == NM_EMIT_ERR_OUT_OF_CAPACITY);
+        assert(w.emit_reg64({kReg, 0u}, 1u) == NM_EMIT_ERR_OUT_OF_CAPACITY);
+        assert(w.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0u) == NM_EMIT_ERR_OUT_OF_CAPACITY);
+        nm::pm4::SegmentedBatch out{};
+        assert(w.finish(out) == NM_EMIT_OK);
+        assert(out.segments[0].word_count == 32u && out.words.size() == 32u);
+        assert(out.words[29] == pm4_pkt4_hdr(kReg, 2u));
+        assert(out.words[30] == 6u && out.words[31] == 5u);
+    }
+
+    // 3. Encodings and argument checks are unchanged.
+    {
+        nm::pm4::IbWriter w(lim);
+        assert(w.ensure_budget(8, 0, 0, 0) == NM_EMIT_OK);
+        assert(w.emit_reg32({kReg, 0x1234u}) == NM_EMIT_OK);
+        assert(w.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0u) == NM_EMIT_OK);
+        assert(w.emit_pkt7(CP_NOP, vals, 2u) == NM_EMIT_OK);
+        assert(w.emit_reg32({0u, 1u}) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        assert(w.emit_reg64({0x10000u, 0u}, 1u) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        assert(w.emit_pkt4(kReg, vals, 0u) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        assert(w.emit_pkt4(kReg, nullptr, 1u) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        assert(w.emit_pkt7(CP_NOP, nullptr, 1u) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        assert(w.emit_raw_words(nullptr, 1u) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        nm::pm4::SegmentedBatch out{};
+        assert(w.finish(out) == NM_EMIT_OK);
+        const std::vector<uint32_t> want = {
+            pm4_pkt4_hdr(kReg, 1u), 0x1234u,
+            pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0u),
+            pm4_pkt7_hdr(CP_NOP, 2u), 0x11u, 0x22u,
+        };
+        assert(out.words == want && out.segments[0].word_count == want.size());
+    }
+}
+
 } // namespace
 
 // A SYSMEM pass whose fragment shader reads its UBWC color attachment (framebuffer fetch) must emit
@@ -10591,6 +10761,8 @@ int main(int argc, char **argv) {
     test_packed16_pixel_formats();
     test_rgb9e5_and_snorm16_clear_packing();
     test_gmem_scissor_union_clip_and_tile_culling();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
+    test_bo_ref_index_dedup_and_segment_reset();
+    test_packet_capacity_is_checked_per_packet();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }
