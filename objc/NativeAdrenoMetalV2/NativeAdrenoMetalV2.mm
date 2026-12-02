@@ -10,6 +10,7 @@
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <mach/thread_policy.h>
 #include <malloc/malloc.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -24,6 +25,7 @@
 #include <atomic>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <stdarg.h>
 #include <stdio.h>
@@ -77,6 +79,251 @@ struct NMV2UnfairGuard {
 #define NMV2_CAT(a, b) NMV2_CAT_IMPL(a, b)
 #define NMV2_LOCK(ptr) if (NMV2UnfairGuard NMV2_CAT(_nmv2_lk_, __LINE__){(ptr) ? &(ptr)->_lock : nullptr}; true)
 #define NMV2_LOCK_RAW(lockRef) if (NMV2UnfairGuard NMV2_CAT(_nmv2_lk_, __LINE__){&(lockRef)}; true)
+
+// ============================================================================
+// Real-time executors for WindowServer submit and completion work
+// ============================================================================
+// WindowServer's compositor threads run with a real-time (Mach time-constraint or fixed-priority) policy,
+// while libdispatch worker threads top out at QOS_CLASS_USER_INTERACTIVE. When submit or completion work for
+// such a thread runs on a dispatch queue, the compositor waits (waitUntilScheduled / waitUntilCompleted /
+// completion handlers) on a thread that every user-interactive thread in the system competes with. The
+// executors below run that work on dedicated threads that take on the compositor's policy instead.
+
+// The kernel's compare-and-wait on a 32-bit word and its wake (xnu bsd/sys/ulock.h).
+extern "C" int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t timeout_us);
+extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
+
+namespace nm_v2_rt_sync {
+
+// ChangeWord is adapted from drivers/TegraGM20BMetal/word_wait.h of brunostjohn/ios-on-switch-lmao
+// (commit 2f29f78ff), which is SPDX-License-Identifier: MIT.
+//
+// A change others wait for with no lock: the changer bumps the word after its change and wakes only when
+// someone waits; a waiter reads the word before it checks and sleeps only while the word still reads that
+// value (each side stores before it loads the other's: seq_cst), so no change is slept through.
+class ChangeWord {
+public:
+    void changed() noexcept {
+        word_.fetch_add(1u);
+        if (waiters_.load() != 0u) {
+            (void)__ulock_wake(kCompareAndWait | kWakeAll | kNoErrno, &word_, 0);
+        }
+    }
+
+    template <typename Done>
+    void waitFor(Done &&done) noexcept {
+        waiters_.fetch_add(1u);
+        for (;;) {
+            const uint32_t seen = word_.load();
+            if (done()) break;
+            (void)__ulock_wait(kCompareAndWait | kNoErrno, &word_, seen, 0);
+        }
+        waiters_.fetch_sub(1u, std::memory_order_relaxed);
+    }
+
+private:
+    static constexpr uint32_t kCompareAndWait = 1u, kWakeAll = 0x100u, kNoErrno = 0x1000000u;
+    std::atomic<uint32_t> word_{0}, waiters_{0};
+};
+
+// A thread's real-time scheduling policy, ordered by preference: Mach time-constraint, then Mach fixed
+// priority (non-timeshare + precedence; POSIX SCHED_FIFO/SCHED_RR threads report this too).
+struct ThreadRtPolicy {
+    enum Kind : uint32_t { kNone = 0u, kFixed = 1u, kTimeConstraint = 2u };
+    Kind kind = kNone;
+    thread_time_constraint_policy_data_t timeConstraint{};
+    thread_precedence_policy_data_t precedence{};
+};
+
+// pthread_mach_thread_np() returns the thread's own port name without creating a send right, so unlike
+// mach_thread_self() there is nothing to deallocate.
+static ThreadRtPolicy currentThreadRtPolicy() noexcept {
+    ThreadRtPolicy p{};
+    const thread_t self = pthread_mach_thread_np(pthread_self());
+    if (self == MACH_PORT_NULL) return p;
+    thread_time_constraint_policy_data_t tc{};
+    mach_msg_type_number_t count = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+    boolean_t isDefault = FALSE;
+    if (thread_policy_get(self, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc, &count, &isDefault) ==
+            KERN_SUCCESS &&
+        !isDefault && tc.period != 0u && tc.computation != 0u) {
+        p.kind = ThreadRtPolicy::kTimeConstraint;
+        p.timeConstraint = tc;
+        return p;
+    }
+    thread_extended_policy_data_t ext{};
+    count = THREAD_EXTENDED_POLICY_COUNT;
+    isDefault = FALSE;
+    if (thread_policy_get(self, THREAD_EXTENDED_POLICY, (thread_policy_t)&ext, &count, &isDefault) ==
+            KERN_SUCCESS &&
+        !ext.timeshare) {
+        thread_precedence_policy_data_t prec{};
+        count = THREAD_PRECEDENCE_POLICY_COUNT;
+        isDefault = FALSE;
+        if (thread_policy_get(self, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&prec, &count, &isDefault) ==
+            KERN_SUCCESS) {
+            p.kind = ThreadRtPolicy::kFixed;
+            p.precedence = prec;
+        }
+    }
+    return p;
+}
+
+static bool applyToCurrentThread(const ThreadRtPolicy &p) noexcept {
+    const thread_t self = pthread_mach_thread_np(pthread_self());
+    if (self == MACH_PORT_NULL) return false;
+    if (p.kind == ThreadRtPolicy::kTimeConstraint) {
+        thread_time_constraint_policy_data_t tc = p.timeConstraint;
+        return thread_policy_set(self, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc,
+                                 THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS;
+    }
+    if (p.kind == ThreadRtPolicy::kFixed) {
+        thread_extended_policy_data_t ext{};
+        ext.timeshare = FALSE;
+        if (thread_policy_set(self, THREAD_EXTENDED_POLICY, (thread_policy_t)&ext, THREAD_EXTENDED_POLICY_COUNT) !=
+            KERN_SUCCESS) {
+            return false;
+        }
+        thread_precedence_policy_data_t prec = p.precedence;
+        (void)thread_policy_set(self, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&prec,
+                                THREAD_PRECEDENCE_POLICY_COUNT);
+        return true;
+    }
+    return false;
+}
+
+// FIFO executor on its own pthread (started at QOS_CLASS_USER_INTERACTIVE). The first time a thread with a
+// stronger real-time policy than the executor has enqueues work, the executor thread switches to that
+// policy before it runs its next block, so blocks enqueued by WindowServer's compositor run at the
+// compositor's priority. Idle, the thread sleeps on a ChangeWord.
+class RealtimeExecutor : public std::enable_shared_from_this<RealtimeExecutor> {
+public:
+    static std::shared_ptr<RealtimeExecutor> create(const char *name) {
+        std::shared_ptr<RealtimeExecutor> e(new RealtimeExecutor(name));
+        if (!e->start()) return nullptr;
+        return e;
+    }
+
+    void enqueue(dispatch_block_t block) {
+        if (!block) return;
+        dispatch_block_t copied = [block copy];
+        // Sample the caller's policy until the executor has been offered a time-constraint one.
+        ThreadRtPolicy callerPolicy{};
+        if (offeredKind_.load(std::memory_order_acquire) < ThreadRtPolicy::kTimeConstraint) {
+            callerPolicy = currentThreadRtPolicy();
+        }
+        NMV2_LOCK_RAW(lock_) {
+            if (stopping_) return;
+            if (callerPolicy.kind > offered_.kind) {
+                offered_ = callerPolicy;
+                offeredKind_.store(callerPolicy.kind, std::memory_order_release);
+            }
+            tasks_.push_back(copied);
+        }
+        wake_.changed();
+    }
+
+    bool isCurrentThread() const noexcept {
+        return pthread_equal(pthread_self(), thread_) != 0;
+    }
+
+    ThreadRtPolicy::Kind adoptedKind() const noexcept {
+        return (ThreadRtPolicy::Kind)adoptedKind_.load(std::memory_order_acquire);
+    }
+
+    // Lets the thread exit once its queue is empty. Called by the owner's -dealloc; blocks hold strong
+    // references to their owners, so the queue is already empty unless the owner is released by the block
+    // running now, in which case the thread finishes that block and exits.
+    void stop() noexcept {
+        NMV2_LOCK_RAW(lock_) {
+            stopping_ = true;
+        }
+        wake_.changed();
+    }
+
+private:
+    explicit RealtimeExecutor(const char *name) : name_(name ? name : "nmv2-realtime-executor") {}
+
+    bool start() {
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) != 0) return false;
+        (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        // The thread keeps the executor alive until it exits.
+        auto *self = new std::shared_ptr<RealtimeExecutor>(shared_from_this());
+        const int rc = pthread_create(&thread_, &attr, &RealtimeExecutor::threadMain, self);
+        (void)pthread_attr_destroy(&attr);
+        if (rc != 0) {
+            delete self;
+            return false;
+        }
+        return true;
+    }
+
+    static void *threadMain(void *arg) {
+        std::shared_ptr<RealtimeExecutor> self = std::move(*static_cast<std::shared_ptr<RealtimeExecutor> *>(arg));
+        delete static_cast<std::shared_ptr<RealtimeExecutor> *>(arg);
+        pthread_setname_np(self->name_.c_str());
+        self->run();
+        return nullptr;
+    }
+
+    void run() {
+        uint32_t attemptedKind = ThreadRtPolicy::kNone;
+        for (;;) {
+            dispatch_block_t task = nil;
+            ThreadRtPolicy toApply{};
+            bool done = false;
+            wake_.waitFor([&]() -> bool {
+                NMV2_LOCK_RAW(lock_) {
+                    return !tasks_.empty() || stopping_;
+                }
+            });
+            NMV2_LOCK_RAW(lock_) {
+                if (!tasks_.empty()) {
+                    task = tasks_.front();
+                    tasks_.pop_front();
+                    if (offered_.kind > attemptedKind) toApply = offered_;
+                } else {
+                    done = stopping_;
+                }
+            }
+            if (done) break;
+            if (!task) continue;
+            if (toApply.kind > attemptedKind) {
+                attemptedKind = toApply.kind;
+                if (applyToCurrentThread(toApply)) adoptedKind_.store(toApply.kind, std::memory_order_release);
+            }
+            @autoreleasepool {
+                task();
+                task = nil;
+            }
+        }
+    }
+
+    std::string name_;
+    pthread_t thread_{};
+    NMV2Lock lock_{};
+    std::deque<dispatch_block_t> tasks_;
+    bool stopping_ = false;
+    ThreadRtPolicy offered_{};
+    std::atomic<uint32_t> offeredKind_{ThreadRtPolicy::kNone};
+    std::atomic<uint32_t> adoptedKind_{ThreadRtPolicy::kNone};
+    ChangeWord wake_;
+};
+
+} // namespace nm_v2_rt_sync
+
+// Submit and completion work runs on nm_v2_rt_sync::RealtimeExecutor threads in WindowServer.
+// NM_V2_REALTIME_EXECUTORS=1 / =0 forces them on / off for a process (read when a device is created).
+static BOOL nm_v2_use_realtime_executors(void) {
+    if (const char *env = getenv("NM_V2_REALTIME_EXECUTORS")) {
+        if (env[0] == '1') return YES;
+        if (env[0] == '0') return NO;
+    }
+    const char *prog = getprogname();
+    return (prog && strcmp(prog, "WindowServer") == 0) ? YES : NO;
+}
 
 #if !defined(NM_V2_NO_AIR_COMPILER) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
 #define NM_V2_HAS_AIR_COMPILER 1
@@ -1608,6 +1855,9 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
     NmV2DeviceInfo _devInfo;
     uint64_t _registryID;
     dispatch_queue_t _completionQueue;
+    // Runs the `_completionQueue` work instead when nm_v2_use_realtime_executors() (WindowServer).
+    std::shared_ptr<nm_v2_rt_sync::RealtimeExecutor> _rtCompletionExecutor;
+    BOOL _useRealtimeExecutors;
     dispatch_queue_t _presentQueue; // #510 F1: dedicated FIFO present queue decoupled from fence/lease retirement!
     dispatch_queue_t _deferredReleaseQueue; // #510 P5-6: async drop queue for weak-loaded NMV2Buffer owners (never runs deallocator under locks/reservations!)
     dispatch_queue_t _ioSurfaceMaintQueue;
@@ -1698,11 +1948,13 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
     std::atomic<uint64_t> _pressureCheckCounter;
     std::atomic<uint64_t> _diagQueuedSubmitCount;
     std::atomic<bool> _baseLimitsFilled;
+    NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: held for whole cold compiles, never with `_lock`
 #if NM_V2_HAS_AIR_COMPILER
     NmAirCompiler *_airCompiler;
 #endif
 }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
+- (void)_dispatchCompletion:(dispatch_block_t)block;
 - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perWave:(BOOL)perWave;
 - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes;
 - (void)_recycleTransientBO:(NMV2TransientBO *)bo;
@@ -1835,6 +2087,11 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
 - (void)_markDirectRootsCpuWrittenOverlappingRange:(const NMV2PhysRange &)range;
 @end
 
+// Serializes nm_air_compile() on the device's single NmAirCompiler. A cold compile takes tens to hundreds of
+// milliseconds, so it holds its own lock rather than the device-state lock (`NMV2_LOCK(st)`), which every
+// submit (`_diagSubmitCount`), pipeline-cache lookup and pooled transient-BO allocation also takes.
+#define NMV2_AIR_COMPILER_LOCK(st) NMV2_LOCK_RAW((st)->_airCompilerLock)
+
 static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 1024ULL * 1024ULL;
 static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
 static constexpr uint64_t kNMV2TransientPoolMaxTotalBytes = 32ULL * 1024ULL * 1024ULL;
@@ -1867,6 +2124,10 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
         DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
     _completionQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.completion", compAttr);
     _presentQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.present", compAttr);
+    _useRealtimeExecutors = nm_v2_use_realtime_executors();
+    if (_useRealtimeExecutors) {
+        _rtCompletionExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-completion");
+    }
     if (_presentQueue) {
         dispatch_queue_set_specific(_presentQueue, &kNMV2PresentQueueKey, (__bridge void *)self, nullptr);
     }
@@ -3881,10 +4142,6 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
         }
     }
     if (!anyValidRange) return leases;
-    // #510 F6 / P5-6: Hold strong refs to EVERY weak owner loaded during lock scan and hand
-    // non-matching owners off to `_deferredReleaseQueue` so user `deallocator` blocks can NEVER
-    // run synchronously under `_ioSurfaceRootCond` OR under any outer shadow reservation!
-    NSMutableArray *deferredReleaseOwners = nil;
     [_ioSurfaceRootCond lock];
     for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
         if (!r || r->_isNoCopyReservation || r->_res.token_id == 0 ||
@@ -3913,42 +4170,34 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
         }
     }
     // #510 P1 #9 / P2 #16 / F6 / F8 / P5-3 / P5-6: Snapshot live `bytesNoCopy` host-import buffers.
+    // An anchor's `_res` and `_physRange` are set before it is published and never change, so test the
+    // range first and load the weak `_owner` only for anchors that may overlap. Unrelated buffers then
+    // cost one range check: no objc_loadWeakRetained, no retain, and no strong ref that would have to be
+    // dropped on `_deferredReleaseQueue` (so no user `deallocator` can run under `_ioSurfaceRootCond`).
+    // Dead anchors that never overlap are pruned when new anchors are registered (`_hostImportPruneThreshold`).
     for (NSInteger i = (NSInteger)_liveHostImportAnchors.count - 1; i >= 0; --i) {
         NMV2HostImportLeaseAnchor *a = _liveHostImportAnchors[(NSUInteger)i];
-        id strongOwner = a ? a->_owner : nil;
+        if (!a || a->_res.token_id == 0) continue;
+        BOOL matched = NO;
+        for (const NMV2PhysRange &rg : ranges) {
+            if (nm_v2_phys_ranges_may_overlap(rg, a->_physRange)) {
+                matched = YES;
+                break;
+            }
+        }
+        if (!matched) continue;
+        id strongOwner = a->_owner;
         if (!strongOwner) {
             [_liveHostImportAnchors removeObjectAtIndex:(NSUInteger)i];
             continue;
         }
-        BOOL matched = NO;
-        if (a->_res.token_id != 0) {
-            for (const NMV2PhysRange &rg : ranges) {
-                if (nm_v2_phys_ranges_may_overlap(rg, a->_physRange)) {
-                    matched = YES;
-                    break;
-                }
-            }
-        }
-        if (matched) {
-            if (!leases.hostImportOwners) leases.hostImportOwners = [[NSMutableArray alloc] init];
-            [leases.hostImportOwners addObject:strongOwner];
-            leases.hostImportTokens.push_back(a->_res);
-            leases.hostImportRanges.push_back(a->_physRange);
-        } else {
-            if (!deferredReleaseOwners) deferredReleaseOwners = [[NSMutableArray alloc] init];
-            [deferredReleaseOwners addObject:strongOwner];
-        }
+        // The lease keeps `strongOwner`; `_releaseLiveDirectLeases:` drops it on `_deferredReleaseQueue`.
+        if (!leases.hostImportOwners) leases.hostImportOwners = [[NSMutableArray alloc] init];
+        [leases.hostImportOwners addObject:strongOwner];
+        leases.hostImportTokens.push_back(a->_res);
+        leases.hostImportRanges.push_back(a->_physRange);
     }
     [_ioSurfaceRootCond unlock];
-    if (deferredReleaseOwners.count > 0) {
-        if (_deferredReleaseQueue) {
-            NSArray *drop = deferredReleaseOwners;
-            deferredReleaseOwners = nil;
-            dispatch_async(_deferredReleaseQueue, ^{ (void)drop; });
-        } else {
-            deferredReleaseOwners = nil;
-        }
-    }
     return leases;
 }
 
@@ -5431,7 +5680,18 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
     return YES;
 }
 
+- (void)_dispatchCompletion:(dispatch_block_t)block {
+    if (_rtCompletionExecutor) {
+        _rtCompletionExecutor->enqueue(block);
+    } else {
+        dispatch_async(_completionQueue, block);
+    }
+}
 - (void)dealloc {
+    if (_rtCompletionExecutor) {
+        _rtCompletionExecutor->stop();
+        _rtCompletionExecutor.reset();
+    }
 #if NM_V2_HAS_AIR_COMPILER
     if (_airCompiler) {
         nm_air_compiler_destroy(_airCompiler);
@@ -5588,6 +5848,20 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
     _acceleratorPort = 0;
 }
 @end
+
+// Queue for the compile work of the asynchronous library / function / pipeline creation methods
+// (`...completionHandler:`): the global queue at the caller's QoS, capped at USER_INITIATED, as Metal keeps
+// the caller's QoS when it forwards a request to the compiler service. A background or utility caller's
+// compiles stay at its priority instead of being raised to USER_INITIATED, where they compete with
+// foreground work for the performance cores; a user-interactive caller's compile does not run at the
+// priority of frame work. Threads without a QoS keep USER_INITIATED.
+static dispatch_queue_t nm_v2_async_compile_queue(void) {
+    qos_class_t qos = qos_class_self();
+    if (qos == QOS_CLASS_UNSPECIFIED || qos == QOS_CLASS_USER_INTERACTIVE) {
+        qos = QOS_CLASS_USER_INITIATED;
+    }
+    return dispatch_get_global_queue(qos, 0);
+}
 
 static inline NMV2DeviceState *nm_v2_state(id device) {
     if (!device) return nil;
@@ -6598,7 +6872,11 @@ struct NMV2ThreadPtrScope {
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     dispatch_queue_t _submitQueue;
+    // Drains submits instead of `_submitQueue` when the device uses real-time executors (WindowServer).
+    std::shared_ptr<nm_v2_rt_sync::RealtimeExecutor> _rtSubmitExecutor;
     dispatch_queue_t _callbackQueue;
+    // Runs the handlers meant for `_callbackQueue` when the device uses real-time executors.
+    std::shared_ptr<nm_v2_rt_sync::RealtimeExecutor> _rtCallbackExecutor;
     dispatch_queue_t _completionQueue;
     dispatch_queue_t _submissionQueue;
     NSCondition *_queueCond;
@@ -6641,6 +6919,7 @@ struct NMV2ThreadPtrScope {
 - (void)setSubmissionQueue:(dispatch_queue_t)queue;
 - (dispatch_queue_t)commitQueue;
 - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline;
+- (BOOL)_isOnSubmitQueue;
 - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
 - (void)_drainSubmitWorker;
 @end
@@ -9723,7 +10002,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
         }
         if (writers.count > 0) {
             const BOOL onActiveSubmit = (tNMV2ActiveSubmitQueue == (__bridge const void *)q);
-            const BOOL onSubmitQ = (dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)q);
+            const BOOL onSubmitQ = [q _isOnSubmitQueue];
             for (;;) {
                 NMV2CommandBuffer *takeOverTarget = nil;
                 BOOL allDone = YES;
@@ -10396,8 +10675,8 @@ struct AirLinkedCompileBundle {
 
 // Compile an NMV2Function from its raw AIR metallib bytes (or standalone stitched graph) + optional
 // MTLFunctionConstantValues + optional MTLLinkedFunctions into real Adreno 740 IR3 + C ABI v3 reflection.
-// P0-2: Synchronized on `fn` (lock order: always `fn` -> `st`, never `st` -> `fn`) with fast-path
-// reuse so concurrent pipeline creations sharing one MTLFunction never race or double-free.
+// P0-2: Synchronized on `fn` (lock order: always `fn` -> `st` / `st->_airCompilerLock`, never back to `fn`)
+// with fast-path reuse so concurrent pipeline creations sharing one MTLFunction never race or double-free.
 static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           MTLFunctionConstantValues *constantValues,
                                           MTLLinkedFunctions *linkedFunctions,
@@ -10530,7 +10809,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             }
         }
         if (!cacheHit) {
-            NMV2_LOCK(st) {
+            NMV2_AIR_COMPILER_LOCK(st) {
                 ast = nm_air_compile(st->_airCompiler, &req, &compiled);
             }
             if (ast == NM_AIR_OK && haveKey && cacheDir) {
@@ -10551,7 +10830,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             }
         }
 #else
-        NMV2_LOCK(st) {
+        NMV2_AIR_COMPILER_LOCK(st) {
             ast = nm_air_compile(st->_airCompiler, &req, &compiled);
         }
 #endif
@@ -11347,7 +11626,7 @@ struct NMV2ReflectionObjectBuilder {
 }
 - (void)reflectionWithOptions:(MTLPipelineOption)options completionHandler:(void (^)(id reflection))completionHandler {
     if (!completionHandler) return;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         completionHandler([self reflectionWithOptions:options]);
     });
 }
@@ -11400,6 +11679,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_stitchReflectionParsed = src->_stitchReflectionParsed;
         fn->_stitchArguments = src->_stitchArguments;
         fn->_stitchReturnType = src->_stitchReturnType;
+        fn->_airReflectionArguments = src->_airReflectionArguments;
+        fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
     }
     fn->_ir3Bytecode = src->_ir3Bytecode;
     fn->_immWordsData = src->_immWordsData;
@@ -11458,6 +11739,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_rwTexSlotMaskHi = src->_rwTexSlotMaskHi;
     fn->_fbFetchMask = src->_fbFetchMask;
     fn->_subgroupSize = src->_subgroupSize;
+    fn->_maxReflectedBindlessSlot = src->_maxReflectedBindlessSlot;
     fn->_usesArgbufSlots = src->_usesArgbufSlots;
     fn->_usesDescSet1 = src->_usesDescSet1;
     fn->_hasBindingReflection = src->_hasBindingReflection;
@@ -11657,7 +11939,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (void)newFunctionWithName:(NSString *)name
              constantValues:(MTLFunctionConstantValues *)constantValues
           completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLFunction> fn = constantValues
             ? [self newFunctionWithName:name constantValues:constantValues error:&err]
@@ -11690,7 +11972,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
              constantValues:(MTLFunctionConstantValues *)constantValues
             pipelineLibrary:(id)pipelineLibrary
           completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLFunction> fn = [self newFunctionWithName:name
                                         constantValues:constantValues
@@ -11739,7 +12021,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 }
 - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                 completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLFunction> fn = [self newFunctionWithDescriptor:descriptor error:&err];
         if (completionHandler) completionHandler(fn, err);
@@ -11770,7 +12052,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (void)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)descriptor
                             completionHandler:(void (^)(id<MTLFunction> function, NSError *error))completionHandler {
     if (!completionHandler) return;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLFunction> fn = [self newIntersectionFunctionWithDescriptor:descriptor error:&err];
         completionHandler(fn, err);
@@ -12454,6 +12736,28 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     _inFlightCommitted = [[NSMutableSet alloc] init];
     return self;
 }
+- (void)dealloc {
+    if (_rtSubmitExecutor) _rtSubmitExecutor->stop();
+    if (_rtCallbackExecutor) _rtCallbackExecutor->stop();
+}
+// YES on `_submitQueue` and on the real-time submit executor's thread.
+- (BOOL)_isOnSubmitQueue {
+    if (dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)self) return YES;
+    return (_rtSubmitExecutor && _rtSubmitExecutor->isCurrentThread()) ? YES : NO;
+}
+// Caller holds `_queueCond`.
+- (void)_scheduleSubmitDrainLocked {
+    _submitWorkerDispatched = YES;
+    if (_rtSubmitExecutor) {
+        _rtSubmitExecutor->enqueue(^{
+            [self _drainSubmitWorker];
+        });
+        return;
+    }
+    dispatch_async(_submitQueue, ^{
+        [self _drainSubmitWorker];
+    });
+}
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)maxCommandBufferCount { return _maxCommandBufferCount ? _maxCommandBufferCount : 64; }
 - (int)backgroundTrackingPID { return _backgroundTrackingPID; }
@@ -12517,7 +12821,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     }
 }
 - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb {
-    if (dispatch_get_specific(&kNMV2SubmitQueueKey) != (__bridge void *)self ||
+    if (![self _isOnSubmitQueue] ||
         tNMV2ActiveSubmitQueue == (__bridge const void *)self) {
         return;
     }
@@ -12576,10 +12880,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         [_queueCond lock];
         _submitExecuting = NO;
         if (_readyToSubmit.count > 0 && !_submitWorkerDispatched) {
-            _submitWorkerDispatched = YES;
-            dispatch_async(_submitQueue, ^{
-                [self _drainSubmitWorker];
-            });
+            [self _scheduleSubmitDrainLocked];
         }
         [_queueCond broadcast];
         [_queueCond unlock];
@@ -12588,7 +12889,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
 }
 - (void)finish {
     if (tNMV2ActiveSubmitQueue != (__bridge const void *)self) {
-        const BOOL onSubmitQ = (dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)self);
+        const BOOL onSubmitQ = [self _isOnSubmitQueue];
         [_queueCond lock];
         NSSet<NMV2CommandBuffer *> *snapshotSet = [_inFlightCommitted copy];
         [_queueCond unlock];
@@ -12765,7 +13066,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     // when no active submitter holds the token, caller is not re-entering `_executeCommitOnSubmitQueue`,
     // and `cb` reached `_readyToSubmit`. Any CB in the prefix with waits, segments, or shadow work
     // stays on `_submitQueue` unless the caller is already on `commitQueue` (`_submitQueue`).
-    const BOOL onSubmitQ = (dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)self);
+    const BOOL onSubmitQ = [self _isOnSubmitQueue];
     if (preferInline && !_submitExecuting &&
         tNMV2ActiveSubmitQueue != (__bridge const void *)self) {
         const NSUInteger idx = [_readyToSubmit indexOfObjectIdenticalTo:cb];
@@ -12789,10 +13090,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
 
     // Schedule `_submitQueue` INSIDE `_queueCond` so no two threads can race dispatch order.
     if (!runInline && !_submitExecuting && !_submitWorkerDispatched && _readyToSubmit.count > 0) {
-        _submitWorkerDispatched = YES;
-        dispatch_async(_submitQueue, ^{
-            [self _drainSubmitWorker];
-        });
+        [self _scheduleSubmitDrainLocked];
     }
     if (movedAnyToReady) {
         // Wake any waiter on `_queueCond` (e.g. `finish` or `commitQueue` waiting for a blocked CB).
@@ -12845,10 +13143,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         [_queueCond lock];
         _submitExecuting = NO;
         if (_readyToSubmit.count > 0 && !_submitWorkerDispatched) {
-            _submitWorkerDispatched = YES;
-            dispatch_async(_submitQueue, ^{
-                [self _drainSubmitWorker];
-            });
+            [self _scheduleSubmitDrainLocked];
         }
         [_queueCond broadcast];
         [_queueCond unlock];
@@ -13063,6 +13358,16 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     [_waitCond broadcast];
     [_waitCond unlock];
 }
+// Handlers for the queue's own `_callbackQueue` run on its real-time callback executor when it has one;
+// a client-set completionQueue is always used as is.
+- (void)_dispatchHandlerBlock:(dispatch_block_t)runBlock onQueue:(dispatch_queue_t)cbQ {
+    NMV2CommandQueue *q = _queue;
+    if (q && q->_rtCallbackExecutor && cbQ == q->_callbackQueue) {
+        q->_rtCallbackExecutor->enqueue(runBlock);
+        return;
+    }
+    dispatch_async(cbQ, runBlock);
+}
 - (void)_runCompletedDrainerOnQueue:(dispatch_queue_t)cbQ {
     void (^runBlock)(void) = ^{
         NMV2ThreadPtrScope qScope(&tNMV2ActiveCallbackQueue, cbQ ? (__bridge const void *)cbQ : tNMV2ActiveCallbackQueue);
@@ -13086,7 +13391,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         [self _markCompletedHandlersDone];
     };
     if (cbQ) {
-        dispatch_async(cbQ, runBlock);
+        [self _dispatchHandlerBlock:runBlock onQueue:cbQ];
     } else {
         runBlock();
     }
@@ -13143,7 +13448,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         }
     };
     if (cbQ) {
-        dispatch_async(cbQ, runBlock);
+        [self _dispatchHandlerBlock:runBlock onQueue:cbQ];
     } else {
         runBlock();
     }
@@ -14734,7 +15039,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
                       committedDirectWriteId:committedDirectWriteId];
         }
         if (st && st->_completionQueue) {
-            dispatch_async(st->_completionQueue, ^{
+            [st _dispatchCompletion:^{
                 [self _completeWithWaitCode:finalRc
                                fenceRetired:allRetired
                                 deviceState:st
@@ -14742,7 +15047,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
                        tailReservationsHeld:NO
                                tailCommitOk:tailCommitOk
                           tailDirectLeaseId:0ULL];
-            });
+            }];
         } else {
             [self _completeWithWaitCode:finalRc
                            fenceRetired:allRetired
@@ -14754,7 +15059,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         }
     } else if (submittedFence != 0 && st && st->_dev) {
         if (st->_completionQueue) {
-            dispatch_async(st->_completionQueue, ^{
+            [st _dispatchCompletion:^{
                 const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, 5000000000ULL);
                 const BOOL tailRetired = (wrc == NM_V2_OK);
                 const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
@@ -14767,7 +15072,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
                        tailReservationsHeld:NO
                                tailCommitOk:tailCommitOk
                           tailDirectLeaseId:tailDirectLeaseId];
-            });
+            }];
         } else {
             const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, 5000000000ULL);
             const BOOL tailRetired = (wrc == NM_V2_OK);
@@ -14783,7 +15088,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
                       tailDirectLeaseId:tailDirectLeaseId];
         }
     } else if (hasAnyPresent && st && st->_completionQueue) {
-        dispatch_async(st->_completionQueue, ^{
+        [st _dispatchCompletion:^{
             [self _completeWithWaitCode:commitRc
                            fenceRetired:allSubmittedFencesRetired
                             deviceState:st
@@ -14791,7 +15096,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
                    tailReservationsHeld:NO
                            tailCommitOk:tailCommitOk
                       tailDirectLeaseId:tailDirectLeaseId];
-        });
+        }];
     } else {
         [self _completeWithWaitCode:commitRc
                        fenceRetired:allSubmittedFencesRetired
@@ -14940,7 +15245,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
 - (void)_ensureSubmittedIfOnSubmitQueue {
     NMV2CommandQueue *q = _queue;
     if (!q ||
-        dispatch_get_specific(&kNMV2SubmitQueueKey) != (__bridge void *)q ||
+        ![q _isOnSubmitQueue] ||
         tNMV2ActiveSubmitQueue == (__bridge const void *)q) {
         return;
     }
@@ -22663,6 +22968,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         return nil;
     }
     dispatch_queue_set_specific(q->_submitQueue, &kNMV2SubmitQueueKey, (__bridge void *)q, nullptr);
+    if (st && st->_useRealtimeExecutors) {
+        q->_rtSubmitExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-submit");
+        q->_rtCallbackExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-callback");
+    }
     q->_maxCommandBufferCount = 64;
     q->_gpuPriority = 1;
     q->_bgPriority = 2;
@@ -23113,7 +23422,7 @@ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
 - (void)newLibraryWithSource:(NSString *)source
                      options:(MTLCompileOptions *)options
            completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&err];
         if (completionHandler) completionHandler(lib, err);
@@ -23122,7 +23431,7 @@ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
 
 - (void)newLibraryWithData:(dispatch_data_t)data
          completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLLibrary> lib = [self newLibraryWithData:data error:&err];
         if (completionHandler) completionHandler(lib, err);
@@ -23453,7 +23762,7 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
 
 - (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
                        completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&err];
         if (completionHandler) completionHandler(lib, err);
@@ -23721,7 +24030,7 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
 
 - (void)newLibraryWithDescriptor:(id)descriptor
                completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLLibrary> lib = [self newLibraryWithDescriptor:descriptor error:&err];
         if (completionHandler) completionHandler(lib, err);
@@ -24019,7 +24328,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                           completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:&err];
         if (completionHandler) completionHandler(pso, err);
@@ -24029,7 +24338,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                     options:(MTLPipelineOption)options
                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         MTLComputePipelineReflection *refl = nil;
         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction
@@ -24069,7 +24378,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor error:&err];
         if (completionHandler) completionHandler(pso, err);
@@ -24079,7 +24388,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                                       options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         MTLComputePipelineReflection *refl = nil;
         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor
@@ -24911,7 +25220,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                            completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
         if (completionHandler) completionHandler(pso, err);
@@ -24921,7 +25230,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                      options:(MTLPipelineOption)options
                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         MTLRenderPipelineReflection *refl = nil;
         id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor
@@ -25197,17 +25506,9 @@ static void nm_v2_fill_base_limits(id device);
     (void)descriptor;
     return nil;
 }
+// -newSharedTextureWithDescriptor: / -newSharedTextureWithHandle: are left to _MTLDevice, which builds them on
+// -copyIOSurfaceSharedTextureProperties: and -newTextureWithDescriptor:iosurface:plane: above.
 // `_MTLDevice` answers these with nil; say so once per process.
-- (id<MTLTexture>)newSharedTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
-    (void)descriptor;
-    NM_V2_NOTE_UNSUPPORTED("");
-    return nil;
-}
-- (id<MTLTexture>)newSharedTextureWithHandle:(MTLSharedTextureHandle *)sharedHandle {
-    (void)sharedHandle;
-    NM_V2_NOTE_UNSUPPORTED("");
-    return nil;
-}
 - (id)newMTL4CommandQueue {
     NM_V2_NOTE_UNSUPPORTED("");
     return nil;
@@ -25590,6 +25891,18 @@ extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn,
         nvFn->_hasAirReflectionArguments = YES;
     }
     return YES;
+}
+
+// Holds the lock nm_air_compile() runs under for `holdUs` microseconds, as a cold shader compile on
+// another thread would; `acquired` runs once the lock is held.
+extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs,
+                                                       void (^acquired)(void)) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st) return;
+    NMV2_AIR_COMPILER_LOCK(st) {
+        if (acquired) acquired();
+        usleep(holdUs);
+    }
 }
 #endif
 
