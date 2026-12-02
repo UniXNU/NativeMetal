@@ -910,6 +910,28 @@ fn resource_alloc_impl(
     if layout == ImageLayout::Ubwc4 as u16 && host_import_addr != 0 {
         return NM_V2_ERR_UNSUPPORTED;
     }
+    if metal_plan::is_compressed_format(pixel_format) {
+        if layout == ImageLayout::Ubwc4 as u16 {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
+        if width > 0 && height > 0 {
+            let min_row = metal_plan::format_tight_row_bytes(pixel_format, width);
+            let block_rows = u64::from(metal_plan::format_block_rows(pixel_format, height));
+            if stride_bytes == 0 || (stride_bytes & 63) != 0 || u64::from(stride_bytes) < min_row {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let Some(min_tight) = block_rows
+                .saturating_sub(1)
+                .checked_mul(u64::from(stride_bytes))
+                .and_then(|v| v.checked_add(min_row))
+            else {
+                return NM_V2_ERR_INVALID_ARG;
+            };
+            if size_bytes < min_tight {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+        }
+    }
     let req_gpu_access = if gpu_access_mask == 0 {
         3
     } else {
@@ -1257,8 +1279,8 @@ fn resource_create_view_impl(
     if parent_desc.layout == ImageLayout::Ubwc4 as u16
         || parent_desc.layout == ImageLayout::Tiled6_3 as u16
     {
-        let parent_bpp = metal_plan::bytes_per_pixel(parent_desc.pixel_format);
-        let view_bpp = metal_plan::bytes_per_pixel(pixel_format);
+        let parent_blk = metal_plan::format_block_info(parent_desc.pixel_format);
+        let view_blk = metal_plan::format_block_info(pixel_format);
         let parent_samples = g
             .tiled_sample_counts
             .get(&parent_desc.token.id)
@@ -1288,20 +1310,44 @@ fn resource_create_view_impl(
             || width != parent_desc.width
             || height != parent_desc.height
             || stride_bytes != parent_desc.stride_bytes
-            || parent_bpp == 0
-            || view_bpp != parent_bpp
+            || parent_blk.2 == 0
+            || view_blk != parent_blk
         {
             g.last_error = format!(
-                "tiled/ubwc view mismatch parent_layout={} view_layout={} off={} sz={}/{} {}x{} vs {}x{} stride={}/{} bpp={}/{}",
+                "tiled/ubwc view mismatch parent_layout={} view_layout={} off={} sz={}/{} {}x{} vs {}x{} stride={}/{} blk={:?}/{:?}",
                 parent_desc.layout, view_layout, byte_offset, view_size_bytes, parent_desc.gpu_addr.size_bytes,
                 width, height, parent_desc.width, parent_desc.height, stride_bytes, parent_desc.stride_bytes,
-                view_bpp, parent_bpp
+                view_blk, parent_blk
             );
             return NM_V2_ERR_UNSUPPORTED;
         }
     } else if view_layout != ImageLayout::Linear as u16 {
         g.last_error = format!("linear parent cannot create non-linear view layout={}", view_layout);
         return NM_V2_ERR_UNSUPPORTED;
+    } else if metal_plan::is_compressed_format(pixel_format) && width > 0 && height > 0 {
+        let min_row = metal_plan::format_tight_row_bytes(pixel_format, width);
+        let block_rows = u64::from(metal_plan::format_block_rows(pixel_format, height));
+        if stride_bytes == 0 || (stride_bytes & 63) != 0 || u64::from(stride_bytes) < min_row {
+            g.last_error = format!(
+                "compressed linear view invalid block stride={} min_row={} ({}x{} fmt={})",
+                stride_bytes, min_row, width, height, pixel_format
+            );
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let Some(min_tight) = block_rows
+            .saturating_sub(1)
+            .checked_mul(u64::from(stride_bytes))
+            .and_then(|v| v.checked_add(min_row))
+        else {
+            return NM_V2_ERR_INVALID_ARG;
+        };
+        if view_size_bytes < min_tight {
+            g.last_error = format!(
+                "compressed linear view undersized sz={} min_tight={} ({}x{} stride={} fmt={})",
+                view_size_bytes, min_tight, width, height, stride_bytes, pixel_format
+            );
+            return NM_V2_ERR_INVALID_ARG;
+        }
     }
     let Some(end_off) = byte_offset.checked_add(view_size_bytes) else {
         g.last_error = format!("view offset overflow off={} sz={}", byte_offset, view_size_bytes);
@@ -1516,6 +1562,35 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
         };
         if !eff_align.is_power_of_two() || (byte_offset % u64::from(eff_align)) != 0 {
             return NM_V2_ERR_INVALID_ARG;
+        }
+        if metal_plan::is_compressed_format(pixel_format) && width > 0 && height > 0 {
+            let min_row = metal_plan::format_tight_row_bytes(pixel_format, width);
+            let block_rows = u64::from(metal_plan::format_block_rows(pixel_format, height));
+            if stride_bytes == 0 || (stride_bytes & 63) != 0 || u64::from(stride_bytes) < min_row {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let Some(min_tight) = block_rows
+                .saturating_sub(1)
+                .checked_mul(u64::from(stride_bytes))
+                .and_then(|v| v.checked_add(min_row))
+            else {
+                return NM_V2_ERR_INVALID_ARG;
+            };
+            if size_bytes < min_tight {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            if img_layout == ImageLayout::Tiled6_3 {
+                let Some(t) = metal_plan::compute_tiled63_layout(width, height, pixel_format, 1, 1)
+                else {
+                    return NM_V2_ERR_UNSUPPORTED;
+                };
+                if stride_bytes < t.pixel_pitch
+                    || (stride_bytes % t.pitch_align_bytes) != 0
+                    || size_bytes < t.total_bo_bytes
+                {
+                    return NM_V2_ERR_INVALID_ARG;
+                }
+            }
         }
 
         let d = unsafe { &*dev };
@@ -6699,10 +6774,40 @@ pub extern "C" fn nm_v2_required_linear_bytes_per_row_msaa(
     metal_plan::required_linear_bytes_per_row_msaa(pixel_format, width, sample_count)
 }
 
-/// Exact bytes per pixel for a schema `PixelFormat` code (`0` if unsupported/unknown).
+/// Exact bytes per pixel for a schema `PixelFormat` code (`0` for `None`, multi-plane YCbCr,
+/// block-compressed `BC1..BC7`, or unknown formats; use `nm_v2_format_block_info` for block geometry).
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_bytes_per_pixel(pixel_format: u16) -> u32 {
     metal_plan::bytes_per_pixel(pixel_format)
+}
+
+/// Queries block geometry `(block_w, block_h, bytes_per_block)` for any known single-plane schema
+/// `PixelFormat` (`1x1` + `bpp` for uncompressed; `4x4` + `8`/`16` for desktop `BC1..BC7`).
+/// Returns `1` when known, or `0` for `NM_FMT_NONE`, multi-plane YCbCr, or unknown formats.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_format_block_info(
+    pixel_format: u16,
+    out_block_w: *mut u32,
+    out_block_h: *mut u32,
+    out_bytes_per_block: *mut u32,
+) -> u32 {
+    let (bw, bh, bpb) = metal_plan::format_block_info(pixel_format);
+    if !out_block_w.is_null() {
+        unsafe {
+            *out_block_w = bw;
+        }
+    }
+    if !out_block_h.is_null() {
+        unsafe {
+            *out_block_h = bh;
+        }
+    }
+    if !out_bytes_per_block.is_null() {
+        unsafe {
+            *out_bytes_per_block = bpb;
+        }
+    }
+    if bpb > 0 { 1 } else { 0 }
 }
 
 /// Maps Apple `MTLPixelFormat` numeric code -> `PixelFormat` schema code.
@@ -6760,6 +6865,20 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         123 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGBA32Uint
         124 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGBA32Sint
         125 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGBA32Float
+        130 => PixelFormat::Bc1Rgba as u16,             // MTLPixelFormatBC1_RGBA
+        131 => PixelFormat::Bc1RgbaSrgb as u16,         // MTLPixelFormatBC1_RGBA_sRGB
+        132 => PixelFormat::Bc2Rgba as u16,             // MTLPixelFormatBC2_RGBA
+        133 => PixelFormat::Bc2RgbaSrgb as u16,         // MTLPixelFormatBC2_RGBA_sRGB
+        134 => PixelFormat::Bc3Rgba as u16,             // MTLPixelFormatBC3_RGBA
+        135 => PixelFormat::Bc3RgbaSrgb as u16,         // MTLPixelFormatBC3_RGBA_sRGB
+        140 => PixelFormat::Bc4RUnorm as u16,           // MTLPixelFormatBC4_RUnorm
+        141 => PixelFormat::Bc4RSnorm as u16,           // MTLPixelFormatBC4_RSnorm
+        142 => PixelFormat::Bc5RgUnorm as u16,          // MTLPixelFormatBC5_RGUnorm
+        143 => PixelFormat::Bc5RgSnorm as u16,          // MTLPixelFormatBC5_RGSnorm
+        150 => PixelFormat::Bc6hRgbFloat as u16,        // MTLPixelFormatBC6H_RGBFloat
+        151 => PixelFormat::Bc6hRgbUfloat as u16,       // MTLPixelFormatBC6H_RGBUfloat
+        152 => PixelFormat::Bc7RgbaUnorm as u16,        // MTLPixelFormatBC7_RGBAUnorm
+        153 => PixelFormat::Bc7RgbaUnormSrgb as u16,    // MTLPixelFormatBC7_RGBAUnorm_sRGB
         240 => PixelFormat::Gbgr422 as u16,             // MTLPixelFormatGBGR422 ('yuvs' / YUYV)
         241 => PixelFormat::Bgrg422 as u16,             // MTLPixelFormatBGRG422 ('2vuy' / UYVY)
         250 => PixelFormat::Depth16Unorm as u16,        // MTLPixelFormatDepth16Unorm
@@ -11852,4 +11971,422 @@ mod tests {
         nm_v2_device_destroy(dev);
     }
 
+
+    #[test]
+    fn bc1_to_bc7_ffi_mapping_validation_and_views() {
+        let all_bc: &[(u64, PixelFormat, u32)] = &[
+            (130, PixelFormat::Bc1Rgba, 8),
+            (131, PixelFormat::Bc1RgbaSrgb, 8),
+            (132, PixelFormat::Bc2Rgba, 16),
+            (133, PixelFormat::Bc2RgbaSrgb, 16),
+            (134, PixelFormat::Bc3Rgba, 16),
+            (135, PixelFormat::Bc3RgbaSrgb, 16),
+            (140, PixelFormat::Bc4RUnorm, 8),
+            (141, PixelFormat::Bc4RSnorm, 8),
+            (142, PixelFormat::Bc5RgUnorm, 16),
+            (143, PixelFormat::Bc5RgSnorm, 16),
+            (150, PixelFormat::Bc6hRgbFloat, 16),
+            (151, PixelFormat::Bc6hRgbUfloat, 16),
+            (152, PixelFormat::Bc7RgbaUnorm, 16),
+            (153, PixelFormat::Bc7RgbaUnormSrgb, 16),
+        ];
+
+        for &(mtl_fmt, schema_fmt, bpb) in all_bc {
+            let code = nm_v2_map_mtl_pixel_format(mtl_fmt);
+            assert_eq!(code, schema_fmt as u16, "MTLPixelFormat {mtl_fmt}");
+            assert_eq!(nm_v2_bytes_per_pixel(code), 0, "BC {mtl_fmt} must have bpp=0");
+
+            let (mut bw, mut bh, mut out_bpb) = (0u32, 0u32, 0u32);
+            assert_eq!(nm_v2_format_block_info(code, &mut bw, &mut bh, &mut out_bpb), 1);
+            assert_eq!((bw, bh, out_bpb), (4, 4, bpb));
+
+            let exp_4080 = if bpb == 8 { 8192 } else { 16320 };
+            assert_eq!(nm_v2_required_linear_bytes_per_row(code, 4080), exp_4080);
+            assert_eq!(nm_v2_required_linear_bytes_per_row(code, 1), 64);
+            assert_eq!(nm_v2_required_linear_bytes_per_row_msaa(code, 4080, 4), 0);
+
+            let mut mip = NmV2LinearMipLayout::default();
+            assert_eq!(nm_v2_compute_linear_mip_layout(4080, 240, code, 4, 1, &mut mip), NM_V2_OK);
+            assert_eq!(mip.cpp, bpb);
+            assert_eq!(mip.level_pitch[0], exp_4080);
+            assert_eq!(mip.level_size[0], exp_4080 * 60);
+        }
+
+        // Uncompressed & unknown format_block_info checks.
+        let (mut bw, mut bh, mut out_bpb) = (0u32, 0u32, 0u32);
+        assert_eq!(
+            nm_v2_format_block_info(PixelFormat::Bgra8Unorm as u16, &mut bw, &mut bh, &mut out_bpb),
+            1
+        );
+        assert_eq!((bw, bh, out_bpb), (1, 1, 4));
+        assert_eq!(nm_v2_format_block_info(PixelFormat::None as u16, &mut bw, &mut bh, &mut out_bpb), 0);
+        assert_eq!((bw, bh, out_bpb), (0, 0, 0));
+        assert_eq!(nm_v2_format_block_info(PixelFormat::YCbCr420v as u16, &mut bw, &mut bh, &mut out_bpb), 0);
+
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+
+        let bc7_unorm = PixelFormat::Bc7RgbaUnorm as u16;
+        let bc7_srgb = PixelFormat::Bc7RgbaUnormSrgb as u16;
+        let bc1_unorm = PixelFormat::Bc1Rgba as u16;
+        let bc7_pitch = nm_v2_required_linear_bytes_per_row(bc7_unorm, 4080);
+        assert_eq!(bc7_pitch, 16320);
+        let bc7_bytes = u64::from(bc7_pitch) * 60; // 979,200 B
+
+        // 1. UBWC_4 MUST be rejected for compressed BC1..BC7.
+        let mut bad_res = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                bc7_bytes,
+                4096,
+                bc7_unorm,
+                ImageLayout::Ubwc4 as u16,
+                4080,
+                240,
+                bc7_pitch,
+                0,
+                &mut bad_res,
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
+
+        // 2. Undersized stride (4080 < 16320), non-64B stride (16336), and undersized BO must fail.
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                bc7_bytes,
+                4096,
+                bc7_unorm,
+                4080,
+                240,
+                4080,
+                0,
+                &mut bad_res,
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                bc7_bytes,
+                4096,
+                bc7_unorm,
+                4080,
+                240,
+                16336,
+                0,
+                &mut bad_res,
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                bc7_bytes - 4096,
+                4096,
+                bc7_unorm,
+                4080,
+                240,
+                bc7_pitch,
+                0,
+                &mut bad_res,
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+
+        // 3. Valid 4080x240 BC7_RGBA_UNORM Linear allocation + stripped GMEM/UBWC/scanout flags.
+        let mut bc7_tex = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                bc7_bytes,
+                4096,
+                bc7_unorm,
+                4080,
+                240,
+                bc7_pitch,
+                0,
+                &mut bc7_tex,
+            ),
+            NM_V2_OK
+        );
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            let desc = g
+                .registry
+                .get_live(token_from_raw(
+                    bc7_tex.token_id,
+                    bc7_tex.token_generation,
+                    bc7_tex.token_kind,
+                    bc7_tex.token_flags,
+                ))
+                .unwrap()
+                .descriptor;
+            assert_eq!(
+                desc.visibility.capability_flags
+                    & (native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND
+                        | native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND
+                        | native_metal_schema::visibility_flags::SCANOUT_COMPATIBLE),
+                0
+            );
+        }
+
+        // 4. BC7_UNORM -> BC7_SRGB Linear view works; undersized Linear view rejected.
+        let mut bc7_srgb_view = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                bc7_tex.token_id,
+                bc7_tex.token_generation,
+                bc7_tex.token_kind,
+                bc7_tex.token_flags,
+                ResourceKind::TextureView as u16,
+                0,
+                bc7_bytes,
+                bc7_srgb,
+                4080,
+                240,
+                bc7_pitch,
+                &mut bc7_srgb_view,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                bc7_tex.token_id,
+                bc7_tex.token_generation,
+                bc7_tex.token_kind,
+                bc7_tex.token_flags,
+                ResourceKind::TextureView as u16,
+                0,
+                4096,
+                bc7_srgb,
+                4080,
+                240,
+                bc7_pitch,
+                &mut bad_res,
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+
+        // 5. Valid TILE6_3 BC7_UNORM allocation + BC7_SRGB view works; BC1 (8B/blk) view rejected.
+        let t63 = metal_plan::compute_tiled63_layout(256, 256, bc7_unorm, 1, 1).unwrap();
+        let mut bc7_t63 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                t63.total_bo_bytes,
+                4096,
+                bc7_unorm,
+                ImageLayout::Tiled6_3 as u16,
+                256,
+                256,
+                t63.pixel_pitch,
+                0,
+                &mut bc7_t63,
+            ),
+            NM_V2_OK
+        );
+        let mut bc7_t63_view = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                bc7_t63.token_id,
+                bc7_t63.token_generation,
+                bc7_t63.token_kind,
+                bc7_t63.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                0,
+                bc7_t63.size_bytes,
+                bc7_srgb,
+                256,
+                256,
+                t63.pixel_pitch,
+                &mut bc7_t63_view,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                bc7_t63.token_id,
+                bc7_t63.token_generation,
+                bc7_t63.token_kind,
+                bc7_t63.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                0,
+                bc7_t63.size_bytes,
+                bc1_unorm,
+                256,
+                256,
+                t63.pixel_pitch,
+                &mut bad_res,
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
+
+        // 6. Heap sub-allocation validates BC7 block stride & size.
+        let mut heap = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Heap as u16,
+                2 * 1024 * 1024,
+                4096,
+                0,
+                2 * 1024 * 1024,
+                1,
+                2 * 1024 * 1024,
+                0,
+                &mut heap,
+            ),
+            NM_V2_OK
+        );
+        let mut heap_bc7 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_in_heap(
+                dev,
+                heap.token_id,
+                heap.token_generation,
+                heap.token_kind,
+                heap.token_flags,
+                ResourceKind::Texture2D as u16,
+                0,
+                bc7_bytes,
+                4096,
+                bc7_unorm,
+                ImageLayout::Linear as u16,
+                4080,
+                240,
+                bc7_pitch,
+                &mut heap_bc7,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc_in_heap(
+                dev,
+                heap.token_id,
+                heap.token_generation,
+                heap.token_kind,
+                heap.token_flags,
+                ResourceKind::Texture2D as u16,
+                0,
+                bc7_bytes,
+                4096,
+                bc7_unorm,
+                ImageLayout::Linear as u16,
+                4080,
+                240,
+                4080,
+                &mut bad_res,
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+
+        // 7. Blit B2T into BC7 freezes cleanly, while using BC7 as a render-pass color RT is rejected.
+        let mut staging = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                bc7_bytes,
+                4096,
+                0,
+                bc7_bytes as u32,
+                1,
+                bc7_bytes as u32,
+                0,
+                &mut staging,
+            ),
+            NM_V2_OK
+        );
+        let mut b_ok: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b_ok), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer_to_texture(
+                b_ok,
+                staging.token_id,
+                staging.token_generation,
+                staging.token_kind,
+                staging.token_flags,
+                0,
+                bc7_pitch,
+                bc7_tex.token_id,
+                bc7_tex.token_generation,
+                bc7_tex.token_kind,
+                bc7_tex.token_flags,
+                0,
+                4080,
+                240,
+                bc7_pitch,
+                0,
+                0,
+                4080,
+                240,
+            ),
+            NM_V2_OK
+        );
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b_ok, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        nm_v2_batch_destroy(b_ok);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+
+        let mut b_bad_rp: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b_bad_rp), NM_V2_OK);
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.render_width = 4080;
+        rp.render_height = 240;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Sysmem as u32;
+        rp.colors[0] = NmV2RenderAttachmentDesc {
+            token_id: bc7_tex.token_id,
+            token_generation: bc7_tex.token_generation,
+            token_kind: bc7_tex.token_kind,
+            token_flags: bc7_tex.token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0; 4],
+        };
+        assert_eq!(nm_v2_batch_begin_render_pass(b_bad_rp, &rp), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(b_bad_rp), NM_V2_OK);
+        let mut bad_fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b_bad_rp, &mut bad_fence), NM_V2_ERR_PLAN);
+        nm_v2_batch_destroy(b_bad_rp);
+
+        for res in [
+            heap_bc7,
+            bc7_t63_view,
+            bc7_srgb_view,
+            staging,
+            heap,
+            bc7_t63,
+            bc7_tex,
+        ] {
+            assert_eq!(
+                nm_v2_resource_destroy(
+                    dev,
+                    res.token_id,
+                    res.token_generation,
+                    res.token_kind,
+                    res.token_flags,
+                ),
+                NM_V2_OK
+            );
+        }
+        nm_v2_device_destroy(dev);
+    }
 }

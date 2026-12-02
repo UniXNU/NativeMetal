@@ -2468,10 +2468,14 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 // 16x4 fast-resolve padding are strictly satisfied (Mesa tu_clear_blit.cc:5765),
                 // preventing OOB DMA on tight unpadded surfaces (e.g. 3048x2032 stride=12192)
                 // while preserving explicit ARM64 dc cvac / dc civac coherency flags!
+                // Block-compressed (BC1-BC7) surfaces are never scanout candidates.
+                let is_compressed = metal_plan::is_compressed_format(req.pixel_format);
                 let mut imp_flags = visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
                     | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU
-                    | visibility_flags::EXTERNAL_SHARED
-                    | visibility_flags::SCANOUT_COMPATIBLE;
+                    | visibility_flags::EXTERNAL_SHARED;
+                if !is_compressed {
+                    imp_flags |= visibility_flags::SCANOUT_COMPATIBLE;
+                }
                 let bpp = metal_plan::bytes_per_pixel_gmem(req.pixel_format);
                 if req.width > 0
                     && req.height > 0
@@ -2612,12 +2616,18 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 } else {
                     CoherencyMode::NonCoherent
                 };
-                let mut flags = visibility_flags::GMEM_APPROVED_BY_BACKEND;
+                // Block-compressed (BC1-BC7) surfaces are never render targets: no GMEM, no scanout.
+                let is_compressed = metal_plan::is_compressed_format(req.pixel_format);
+                let mut flags = if is_compressed {
+                    0
+                } else {
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND
+                };
                 if ubwc_layout.is_some() {
                     // Owned GPU-private UBWC 4.0 surface: approved for UBWC, NOT directly scanout-compatible
                     // (GopFramebuffer scanout is linear BGRA8 and requires A2D UBWC_4 -> LINEAR decompress).
                     flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
-                } else if req.layout == native_metal_schema::ImageLayout::Linear as u16 {
+                } else if !is_compressed && req.layout == native_metal_schema::ImageLayout::Linear as u16 {
                     flags |= visibility_flags::SCANOUT_COMPATIBLE;
                 }
                 if !coherent {
@@ -2687,6 +2697,11 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             return Err(e);
         }
 
+        let ro_scanout_flag = if metal_plan::is_compressed_format(req.pixel_format) {
+            0
+        } else {
+            visibility_flags::SCANOUT_COMPATIBLE
+        };
         let effective_gpu_ro = is_imported && (mapped_permissions & map_perm::WRITE) == 0;
         let (eff_coherency, eff_vis_flags, eff_gpu_access_mask) = if effective_gpu_ro {
             if self.owned_is_coherent() {
@@ -2695,7 +2710,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 // ARM64 cache sweeps in both kernel and userspace while forbidding GPU writes at SMMU PTE level.
                 (
                     CoherencyMode::OwnedCoherent,
-                    visibility_flags::EXTERNAL_SHARED | visibility_flags::SCANOUT_COMPATIBLE,
+                    visibility_flags::EXTERNAL_SHARED | ro_scanout_flag,
                     map_perm::READ,
                 )
             } else {
@@ -2703,7 +2718,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     CoherencyMode::HostImportExplicitMaint,
                     visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
                         | visibility_flags::EXTERNAL_SHARED
-                        | visibility_flags::SCANOUT_COMPATIBLE,
+                        | ro_scanout_flag,
                     map_perm::READ,
                 )
             }
