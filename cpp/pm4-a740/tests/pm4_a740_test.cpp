@@ -11189,6 +11189,343 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
         assert(nm_pm4_a740_emit_batch(b_bad2.data(), b_bad2.size(), as_gen, &cfg, &bad_res2) == NM_EMIT_ERR_INVALID_ARGUMENT);
     }
 }
+void test_bc1_to_bc7_descriptors_layout_and_blits() {
+    struct BcExpect {
+        uint16_t fmt;
+        uint32_t hw_fmt;
+        uint32_t bpb;
+        bool srgb;
+        uint32_t swiz_w;
+    };
+    const BcExpect kAllBc[14] = {
+        {NM_FMT_BC1_RGBA,      FMT6_DXT1,              8u,  false, A6XX_TEX_W},
+        {NM_FMT_BC1_RGBA_SRGB, FMT6_DXT1,              8u,  true,  A6XX_TEX_W},
+        {NM_FMT_BC2_RGBA,      FMT6_DXT3,              16u, false, A6XX_TEX_W},
+        {NM_FMT_BC2_RGBA_SRGB, FMT6_DXT3,              16u, true,  A6XX_TEX_W},
+        {NM_FMT_BC3_RGBA,      FMT6_DXT5,              16u, false, A6XX_TEX_W},
+        {NM_FMT_BC3_RGBA_SRGB, FMT6_DXT5,              16u, true,  A6XX_TEX_W},
+        {NM_FMT_BC4_R_UNORM,         FMT6_RGTC1_UNORM_FAST,  8u,  false, A6XX_TEX_ONE},
+        {NM_FMT_BC4_R_SNORM,         FMT6_RGTC1_SNORM_FAST,  8u,  false, A6XX_TEX_ONE},
+        {NM_FMT_BC5_RG_UNORM,        FMT6_RGTC2_UNORM_FAST,  16u, false, A6XX_TEX_ONE},
+        {NM_FMT_BC5_RG_SNORM,        FMT6_RGTC2_SNORM_FAST,  16u, false, A6XX_TEX_ONE},
+        {NM_FMT_BC6H_RGB_FLOAT,      FMT6_BPTC_FLOAT,        16u, false, A6XX_TEX_ONE},
+        {NM_FMT_BC6H_RGB_UFLOAT,     FMT6_BPTC_UFLOAT,       16u, false, A6XX_TEX_ONE},
+        {NM_FMT_BC7_RGBA_UNORM,      FMT6_BPTC,              16u, false, A6XX_TEX_W},
+        {NM_FMT_BC7_RGBA_UNORM_SRGB, FMT6_BPTC,              16u, true,  A6XX_TEX_W},
+    };
+
+    // 1. All 14 BC1-BC7 formats: descriptor bits, linear layout (4080x240), UBWC rejection, TILED_6_3 layout.
+    for (const auto &bc : kAllBc) {
+        NmA740LinearMipLayout ml{};
+        assert(nm_a740_compute_linear_mip_layout(4080u, 240u, bc.fmt, 1u, 1u, &ml) == NM_EMIT_OK);
+        const uint32_t expected_pitch = ((1020u * bc.bpb) + 63u) & ~63u;
+        assert(ml.cpp == bc.bpb);
+        assert(ml.level_pitch[0] == expected_pitch);
+        assert(ml.level_size[0] == expected_pitch * 60u);
+        assert(ml.layer_size_bytes == (((expected_pitch * 60u) + 4095u) & ~4095u));
+
+        // Descriptor for 4080x240 linear BC texture: texel width/height in dw[1], block-row pitch in dw[2].
+        NmA740TextureDescParams td{};
+        td.gpu_va = 0x00000001A0000000ULL;
+        td.width = 4080u;
+        td.height = 240u;
+        td.depth_or_layers = 1u;
+        td.stride_bytes = ml.level_pitch[0];
+        td.mip_levels = 1u;
+        td.sample_count = 1u;
+        td.pixel_format = bc.fmt;
+        td.layout = NM_LAYOUT_LINEAR;
+        td.tex_type = NM_A740_TEX_2D;
+        uint32_t dw[16]{};
+        assert(nm_a740_pack_texture_descriptor(&td, dw) == NM_EMIT_OK);
+        assert(((dw[0] & A6XX_TEX_MEMOBJ_0_FMT__MASK) >> A6XX_TEX_MEMOBJ_0_FMT__SHIFT) == bc.hw_fmt);
+        assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SRGB) != 0u) == bc.srgb);
+        assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWAP__MASK) >> A6XX_TEX_MEMOBJ_0_SWAP__SHIFT) == WZYX);
+        assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWIZ_X__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_X__SHIFT) == A6XX_TEX_X);
+        assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWIZ_Y__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_Y__SHIFT) == A6XX_TEX_Y);
+        assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWIZ_Z__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_Z__SHIFT) == A6XX_TEX_Z);
+        assert(((dw[0] & A6XX_TEX_MEMOBJ_0_SWIZ_W__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_W__SHIFT) == bc.swiz_w);
+        assert(((dw[1] & A6XX_TEX_MEMOBJ_1_WIDTH__MASK) >> A6XX_TEX_MEMOBJ_1_WIDTH__SHIFT) == 4080u);
+        assert(((dw[1] & A6XX_TEX_MEMOBJ_1_HEIGHT__MASK) >> A6XX_TEX_MEMOBJ_1_HEIGHT__SHIFT) == 240u);
+        assert(((dw[2] & A6XX_TEX_MEMOBJ_2_PITCH__MASK) >> A6XX_TEX_MEMOBJ_2_PITCH__SHIFT) == expected_pitch);
+        assert(((dw[2] & A6XX_TEX_MEMOBJ_2_PITCHALIGN__MASK) >> A6XX_TEX_MEMOBJ_2_PITCHALIGN__SHIFT) == 0u);
+        assert((((dw[3] & A6XX_TEX_MEMOBJ_3_ARRAY_PITCH__MASK) >> A6XX_TEX_MEMOBJ_3_ARRAY_PITCH__SHIFT) << 12u) ==
+               ml.layer_size_bytes);
+
+        // Non-UBWC: UBWC4 layout and descriptor MUST reject cleanly.
+        NmA740Ubwc4Layout ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(4080u, 240u, bc.fmt, 1u, 1u, 1u, &ubwc) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        td.layout = NM_LAYOUT_UBWC_4;
+        assert(nm_a740_pack_texture_descriptor(&td, dw) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+        // Reject MSAA, TEX_BUFFER, and undersized stride.
+        td.layout = NM_LAYOUT_LINEAR;
+        td.sample_count = 4u;
+        assert(nm_a740_pack_texture_descriptor(&td, dw) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        td.sample_count = 1u;
+        td.tex_type = NM_A740_TEX_BUFFER;
+        assert(nm_a740_pack_texture_descriptor(&td, dw) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        td.tex_type = NM_A740_TEX_2D;
+        td.stride_bytes = 64u;
+        assert(nm_a740_pack_texture_descriptor(&td, dw) == NM_EMIT_ERR_INVALID_ALIGNMENT);
+
+        // TILED_6_3 layout: block-space pitch & 16-block-row height alignment (Mesa fd6_layout.c).
+        NmA740Tiled63Layout t63{};
+        assert(nm_a740_compute_tiled63_layout(4080u, 240u, bc.fmt, 1u, 1u, &t63) == NM_EMIT_OK);
+        const uint32_t exp_pa = (bc.bpb == 8u) ? 512u : 1024u;
+        const uint32_t exp_tpitch = ((1020u * bc.bpb) + exp_pa - 1u) / exp_pa * exp_pa;
+        assert(t63.cpp == bc.bpb);
+        assert(t63.pitch_align_bytes == exp_pa);
+        assert(t63.pixel_pitch == exp_tpitch);
+        assert(t63.pixel_height_aligned == 64u);
+        assert(t63.layer_size == exp_tpitch * 64u);
+        assert(nm_a740_compute_tiled63_layout(64u, 64u, bc.fmt, 4u, 1u, &t63) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+
+    // Exact 4080x240 BC7 numbers + narrow TILED_6_3 TILE_ALL bit + exhaustive mip pitch invariant.
+    {
+        NmA740LinearMipLayout ml_bc7{};
+        assert(nm_a740_compute_linear_mip_layout(4080u, 240u, NM_FMT_BC7_RGBA_UNORM, 1u, 1u, &ml_bc7) == NM_EMIT_OK);
+        assert(ml_bc7.level_pitch[0] == 16320u);
+        assert(ml_bc7.level_size[0] == 979200u);
+        assert(ml_bc7.layer_size_bytes == 983040u);
+
+        // Non-multiple-of-4 mip chain (5x7 BC1, 3 mips).
+        NmA740LinearMipLayout ml_odd{};
+        assert(nm_a740_compute_linear_mip_layout(5u, 7u, NM_FMT_BC1_RGBA, 3u, 1u, &ml_odd) == NM_EMIT_OK);
+        assert(ml_odd.level_pitch[0] == 64u && ml_odd.level_size[0] == 128u && ml_odd.level_offset[0] == 0u);
+        assert(ml_odd.level_pitch[1] == 64u && ml_odd.level_size[1] == 64u && ml_odd.level_offset[1] == 128u);
+        assert(ml_odd.level_pitch[2] == 64u && ml_odd.level_size[2] == 256u && ml_odd.level_offset[2] == 192u);
+        assert(ml_odd.layer_size_bytes == 4096u);
+
+        // Brute-force verify fdl_pitch invariant for widths 1..512 across full mip chains (8B & 16B blocks).
+        for (const uint16_t fmt : {NM_FMT_BC1_RGBA, NM_FMT_BC7_RGBA_UNORM}) {
+            const uint32_t bpb = (fmt == NM_FMT_BC1_RGBA) ? 8u : 16u;
+            for (uint32_t w = 1u; w <= 512u; ++w) {
+                uint32_t mips = 1u;
+                for (uint32_t t = w; t > 1u; t >>= 1u) ++mips;
+                NmA740LinearMipLayout ml{};
+                assert(nm_a740_compute_linear_mip_layout(w, w, fmt, mips, 1u, &ml) == NM_EMIT_OK);
+                for (uint32_t l = 0u; l < mips; ++l) {
+                    const uint32_t lw = std::max<uint32_t>(1u, w >> l);
+                    const uint32_t min_bytes = ((lw + 3u) / 4u) * bpb;
+                    assert(ml.level_pitch[l] >= min_bytes);
+                }
+            }
+        }
+
+        // Narrow (< 16 texel) TILED_6_3 BC texture sets TILE_ALL so TPL1 never falls back to linear.
+        NmA740Tiled63Layout narrow_t63{};
+        assert(nm_a740_compute_tiled63_layout(8u, 8u, NM_FMT_BC1_RGBA, 1u, 1u, &narrow_t63) == NM_EMIT_OK);
+        NmA740TextureDescParams ntd{};
+        ntd.gpu_va = 0x00000001A1000000ULL;
+        ntd.width = 8u;
+        ntd.height = 8u;
+        ntd.depth_or_layers = 1u;
+        ntd.stride_bytes = narrow_t63.pixel_pitch;
+        ntd.mip_levels = 1u;
+        ntd.sample_count = 1u;
+        ntd.pixel_format = NM_FMT_BC1_RGBA;
+        ntd.layout = NM_LAYOUT_TILED_6_3;
+        ntd.tex_type = NM_A740_TEX_2D;
+        uint32_t ndw[16]{};
+        assert(nm_a740_pack_texture_descriptor(&ntd, ndw) == NM_EMIT_OK);
+        assert((ndw[3] & A6XX_TEX_MEMOBJ_3_TILE_ALL) != 0u);
+    }
+
+    // 2. Emitter BC1-BC7 blits (A2D B2T, CP_MEM_TO_MEM small-mip T2B, A2D Texture-to-Texture, and rejections).
+    {
+        const uint64_t as_gen = 176ULL;
+        const uint32_t reg_src_info = TPL1_A2D_SRC_TEXTURE_INFO(A7XX, .color_format = FMT6_32_32_32_32_UINT).reg;
+        const uint32_t reg_src_size = TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = 1, .height = 1).reg;
+        const uint32_t reg_dst_br = GRAS_A2D_DEST_BR(A7XX, .x = 0, .y = 0).reg;
+
+        // 2a. 4080x240 BC7 64B-aligned A2D Buffer -> Texture copy uses 1020x60 FMT6_32_32_32_32_UINT.
+        {
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_BUFFER, 0x00000001A2000000ULL, 1048576, as_gen),
+                make_res(2, NM_RES_TEXTURE_2D, 0x00000001A2200000ULL, 1048576, as_gen,
+                         NM_FMT_BC7_RGBA_UNORM_SRGB, 4080, 240, 16320, NM_LAYOUT_LINEAR),
+            };
+            NmBufferTextureCopyPayload cp{};
+            cp.buf_va = ress[0].gpu_addr.va;
+            cp.tex_va = ress[1].gpu_addr.va;
+            cp.tex_size_bytes = 983040u;
+            cp.buf_bytes_per_row = 16320u;
+            cp.tex_bytes_per_row = 16320u;
+            cp.tex_width = 4080u;
+            cp.tex_height = 240u;
+            cp.origin_x = 0u;
+            cp.origin_y = 0u;
+            cp.copy_width = 4080u;
+            cp.copy_height = 240u;
+            cp.pixel_format = NM_FMT_BC7_RGBA_UNORM_SRGB;
+            cp.tex_layout = NM_LAYOUT_LINEAR;
+            std::vector<uint8_t> pl(sizeof(cp));
+            std::memcpy(pl.data(), &cp, sizeof(cp));
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.resource_start = 0u;
+            c.resource_count = 2u;
+            c.payload_offset = 0u;
+            c.payload_bytes = sizeof(cp);
+            auto b = build_batch(as_gen, {c}, ress, {}, {}, pl);
+            NmPm4SegmentedResult res{};
+            assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+            auto writes = extract_reg_writes(res.words, res.word_count);
+            bool saw_fmt = false, saw_size = false, saw_br = false;
+            for (const auto &[reg, val] : writes) {
+                if (reg == reg_src_info) {
+                    assert((val & 0xFFu) == FMT6_32_32_32_32_UINT);
+                    saw_fmt = true;
+                } else if (reg == reg_src_size) {
+                    assert(val == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = 1020, .height = 60).value));
+                    saw_size = true;
+                } else if (reg == reg_dst_br) {
+                    assert(val == static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = 1019, .y = 59).value));
+                    saw_br = true;
+                }
+            }
+            assert(saw_fmt && saw_size && saw_br);
+            nm_pm4_a740_result_free(&res);
+
+            // Misaligned origin (2, 0) MUST reject with INVALID_ALIGNMENT.
+            cp.origin_x = 2u;
+            cp.copy_width = 8u;
+            std::memcpy(pl.data(), &cp, sizeof(cp));
+            auto b_bad_org = build_batch(as_gen, {c}, ress, {}, {}, pl);
+            NmPm4SegmentedResult bad_res{};
+            assert(nm_pm4_a740_emit_batch(b_bad_org.data(), b_bad_org.size(), as_gen, nullptr, &bad_res) ==
+                   NM_EMIT_ERR_INVALID_ALIGNMENT);
+
+            // Non-edge non-multiple-of-4 copy_width (6 inside 4080) MUST reject with INVALID_ALIGNMENT.
+            cp.origin_x = 0u;
+            cp.copy_width = 6u;
+            std::memcpy(pl.data(), &cp, sizeof(cp));
+            auto b_bad_ext = build_batch(as_gen, {c}, ress, {}, {}, pl);
+            assert(nm_pm4_a740_emit_batch(b_bad_ext.data(), b_bad_ext.size(), as_gen, nullptr, &bad_res) ==
+                   NM_EMIT_ERR_INVALID_ALIGNMENT);
+
+            // UBWC_4 BC7 B2T MUST reject with UNSUPPORTED_FEATURE.
+            cp.copy_width = 4080u;
+            cp.tex_layout = NM_LAYOUT_UBWC_4;
+            std::memcpy(pl.data(), &cp, sizeof(cp));
+            auto b_ubwc = build_batch(as_gen, {c}, ress, {}, {}, pl);
+            assert(nm_pm4_a740_emit_batch(b_ubwc.data(), b_ubwc.size(), as_gen, nullptr, &bad_res) ==
+                   NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        }
+
+        // 2b. 1x1 small-mip BC1 T2B with unaligned buf_bytes_per_row=8 uses CP_MEM_TO_MEM (8B = 1 block).
+        {
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_BUFFER, 0x00000001A3000000ULL, 4096, as_gen),
+                make_res(2, NM_RES_TEXTURE_2D, 0x00000001A3100000ULL, 4096, as_gen,
+                         NM_FMT_BC1_RGBA, 1, 1, 64, NM_LAYOUT_LINEAR),
+            };
+            NmBufferTextureCopyPayload cp{};
+            cp.buf_va = ress[0].gpu_addr.va;
+            cp.tex_va = ress[1].gpu_addr.va;
+            cp.buf_bytes_per_row = 8u; // < 64 -> triggers CP_MEM_TO_MEM fallback
+            cp.tex_bytes_per_row = 64u;
+            cp.tex_width = 1u;
+            cp.tex_height = 1u;
+            cp.copy_width = 1u;
+            cp.copy_height = 1u;
+            cp.pixel_format = NM_FMT_BC1_RGBA;
+            cp.tex_layout = NM_LAYOUT_LINEAR;
+            std::vector<uint8_t> pl(sizeof(cp));
+            std::memcpy(pl.data(), &cp, sizeof(cp));
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.resource_start = 0u;
+            c.resource_count = 2u;
+            c.payload_offset = 0u;
+            c.payload_bytes = sizeof(cp);
+            auto b = build_batch(as_gen, {c}, ress, {}, {}, pl);
+            NmPm4SegmentedResult res{};
+            assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+            uint32_t m2m_pkts = 0u;
+            for (uint32_t i = 0u; i < res.word_count;) {
+                const uint32_t hdr = res.words[i];
+                const uint32_t type = hdr >> 28u;
+                const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+                if (type == 7u && ((hdr >> 16u) & 0x7Fu) == CP_MEM_TO_MEM) ++m2m_pkts;
+                i += 1u + cnt;
+            }
+            assert(m2m_pkts == 1u); // Exactly 1 64-bit CP_MEM_TO_MEM packet for 1 8-byte BC1 block!
+            nm_pm4_a740_result_free(&res);
+        }
+
+        // 2c. BC7 UNORM -> BC7 sRGB Texture-to-Texture A2D copy succeeds (1020x60 FMT6_32_32_32_32_UINT);
+        //     BC1 -> BC7 mismatch and BC7 mipmap gen reject with UNSUPPORTED_FEATURE.
+        {
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_TEXTURE_2D, 0x00000001A4000000ULL, 1048576, as_gen,
+                         NM_FMT_BC7_RGBA_UNORM, 4080, 240, 16320, NM_LAYOUT_LINEAR),
+                make_res(2, NM_RES_TEXTURE_2D, 0x00000001A4200000ULL, 1048576, as_gen,
+                         NM_FMT_BC7_RGBA_UNORM_SRGB, 4080, 240, 16320, NM_LAYOUT_LINEAR),
+            };
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.resource_start = 0u;
+            c.resource_count = 2u;
+            c.inline_args[0] = ress[0].gpu_addr.va;
+            c.inline_args[1] = ress[1].gpu_addr.va;
+            c.inline_args[2] = 4080ULL | (240ULL << 32u);
+            c.inline_args[3] = 16320ULL | (16320ULL << 32u);
+            c.inline_args[4] = static_cast<uint64_t>(NM_FMT_BC7_RGBA_UNORM) |
+                               (static_cast<uint64_t>(NM_FMT_BC7_RGBA_UNORM_SRGB) << 16u) |
+                               (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 32u) |
+                               (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 48u);
+            auto b_ok = build_batch(as_gen, {c}, ress, {}, {}, {});
+            NmPm4SegmentedResult res{};
+            assert(nm_pm4_a740_emit_batch(b_ok.data(), b_ok.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+            auto writes = extract_reg_writes(res.words, res.word_count);
+            bool saw_size = false;
+            for (const auto &[reg, val] : writes) {
+                if (reg == reg_src_size) {
+                    assert(val == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = 1020, .height = 60).value));
+                    saw_size = true;
+                }
+            }
+            assert(saw_size);
+            nm_pm4_a740_result_free(&res);
+
+            // BC1 (8B) -> BC7 (16B) mismatch MUST reject.
+            c.inline_args[4] = static_cast<uint64_t>(NM_FMT_BC1_RGBA) |
+                               (static_cast<uint64_t>(NM_FMT_BC7_RGBA_UNORM) << 16u);
+            auto b_mis = build_batch(as_gen, {c}, ress, {}, {}, {});
+            NmPm4SegmentedResult bad{};
+            assert(nm_pm4_a740_emit_batch(b_mis.data(), b_mis.size(), as_gen, nullptr, &bad) ==
+                   NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+            // BC7 mipmap generation & clear texture MUST reject honestly.
+            NmMipmapGenPayload mp{};
+            mp.base_va = ress[0].gpu_addr.va;
+            mp.width0 = 64u;
+            mp.height0 = 64u;
+            mp.mip_levels = 3u;
+            mp.array_layers = 1u;
+            mp.pixel_format = NM_FMT_BC7_RGBA_UNORM;
+            mp.layout = NM_LAYOUT_LINEAR;
+            std::vector<uint8_t> mpl(sizeof(mp));
+            std::memcpy(mpl.data(), &mp, sizeof(mp));
+            NmCommandRecord cmip{};
+            cmip.opcode = NM_CMD_BLIT_GENERATE_MIPMAPS;
+            cmip.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            cmip.resource_start = 0u;
+            cmip.resource_count = 1u;
+            cmip.payload_bytes = sizeof(mp);
+            auto b_mip = build_batch(as_gen, {cmip}, ress, {}, {}, mpl);
+            assert(nm_pm4_a740_emit_batch(b_mip.data(), b_mip.size(), as_gen, nullptr, &bad) ==
+                   NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        }
+    }
+}
 
 int main(int argc, char **argv) {
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
@@ -11244,6 +11581,7 @@ int main(int argc, char **argv) {
     test_bo_ref_index_dedup_and_segment_reset();
     test_packet_capacity_is_checked_per_packet();
     test_ib1_close_clean_stencil_guard_and_unaligned_cs();
-    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
+    test_bc1_to_bc7_descriptors_layout_and_blits();
+    std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }
