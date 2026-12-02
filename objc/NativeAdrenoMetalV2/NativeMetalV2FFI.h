@@ -900,6 +900,10 @@ uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t wid
 uint32_t nm_v2_required_linear_bytes_per_row_msaa(uint16_t pixel_format, uint32_t width,
                                                   uint32_t sample_count);
 uint32_t nm_v2_bytes_per_pixel(uint16_t pixel_format);
+uint32_t nm_v2_format_block_info(uint16_t pixel_format,
+                                 uint32_t *out_block_w,
+                                 uint32_t *out_block_h,
+                                 uint32_t *out_bytes_per_block);
 uint16_t nm_v2_map_mtl_pixel_format(uint64_t mtl_fmt);
 
 #ifdef __cplusplus
