@@ -6006,6 +6006,9 @@ struct NMV2FlatStitchNode {
     uint64_t _rwTexSlotMaskHi;
     uint32_t _fbFetchMask;
     uint32_t _subgroupSize;
+    // Highest bindless descriptor slot (< NM_A740_BINDLESS_SLOT_COUNT) the shader can read according to its
+    // binding reflection; graphics FAST_BINDLESS slices are sized to cover it even when nothing is bound there.
+    uint32_t _maxReflectedBindlessSlot;
     BOOL _usesArgbufSlots;
     BOOL _usesDescSet1;
     BOOL _hasBindingReflection;
@@ -6170,6 +6173,9 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     uint64_t _fsRwTexSlotMaskLo;
     uint64_t _fsRwTexSlotMaskHi;
     uint32_t _fsFbFetchMask;
+    uint32_t _maxBindlessSlot;   // max of the VS and FS reflected slots (shared descriptor set 0)
+    uint32_t _vsMaxBindlessSlot;
+    uint32_t _fsMaxBindlessSlot;
     BOOL _usesArgbufSlots;
     BOOL _vsUsesArgbufSlots;
     BOOL _fsUsesArgbufSlots;
@@ -10456,9 +10462,18 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_fbFetchMask = r.fb_fetch_mask;
         fn->_shaderFlags |= ((r.fb_fetch_mask & 0xFFu) << 8u);
         fn->_subgroupSize = r.subgroup_size;
+        fn->_maxReflectedBindlessSlot = 0u;
         fn->_usesArgbufSlots = NO;
         fn->_usesDescSet1 = ((req.flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0u);
         fn->_hasBindingReflection = YES;
+        // Highest bindless slot the shader can read, bound or not: the graphics FAST_BINDLESS slice must
+        // cover it or an unbound slot reads past the slice. Framebuffer fetch (OPT-NM1) uses the
+        // non-bindless SB6_FS_TEX slots, so 192..199 are never part of it.
+        auto noteReflectedSlot = [fn](uint32_t slot) {
+            if (slot < NM_A740_BINDLESS_SLOT_COUNT && slot > fn->_maxReflectedBindlessSlot) {
+                fn->_maxReflectedBindlessSlot = slot;
+            }
+        };
         for (uint32_t i = 0; i < r.binding_count && r.bindings != nullptr; ++i) {
             const NmAirBinding &b = r.bindings[i];
             if (b.desc_set == 1u) {
@@ -10466,6 +10481,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             }
             if (b.desc_slot >= NM_A740_SLOT_ARGBUF_BASE) {
                 fn->_usesArgbufSlots = YES;
+            } else {
+                noteReflectedSlot(b.desc_slot);
             }
             if (b.kind == NM_AIR_BIND_BUFFER_CONSTANT && b.metal_index < kNMV2MaxComputeBufferSlots) {
                 fn->_uboSlotMask |= (1u << b.metal_index);
@@ -10474,6 +10491,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                     fn->_rwBufSlotMask |= (1u << b.metal_index);
                 }
             } else if (b.kind == NM_AIR_BIND_TEXTURE && b.metal_index < kNMV2MaxTextureSlots) {
+                // texture.read() takes air.get_read_sampler, which air-to-nir places at sampler slot 160
+                // without a binding entry of its own.
+                noteReflectedSlot(NM_A740_SLOT_SAMPLER_BASE);
                 if (b.access & NM_AIR_ACCESS_WRITE) {
                     if (b.metal_index < 64u) fn->_rwTexSlotMaskLo |= (1ULL << b.metal_index);
                     else fn->_rwTexSlotMaskHi |= (1ULL << (b.metal_index - 64u));
@@ -10495,6 +10515,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 const NmAirSamplerPrefetch &sp = r.sampler_prefetch[i];
                 fn->_fsPrefetch.cmds[i].samp_bindless_id = sp.samp_bindless_id;
                 fn->_fsPrefetch.cmds[i].tex_bindless_id = sp.tex_bindless_id;
+                if (sp.bindless != 0u) {
+                    noteReflectedSlot(sp.tex_bindless_id);
+                    noteReflectedSlot(sp.samp_bindless_id);
+                }
                 fn->_fsPrefetch.cmds[i].src = sp.src;
                 fn->_fsPrefetch.cmds[i].samp_id = sp.samp_id;
                 fn->_fsPrefetch.cmds[i].tex_id = sp.tex_id;
@@ -10514,6 +10538,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 is.desc_slot >= NM_A740_SLOT_INLINE_SAMP_BASE + NM_A740_SLOT_INLINE_SAMP_MAX) {
                 continue;
             }
+            noteReflectedSlot(is.desc_slot);
             NmA740SamplerDescParams sp{};
             sp.min_filter = is.min_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
             sp.mag_filter = is.mag_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
@@ -18355,11 +18380,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     nm_v2_cb_retain_fast(_cmdBuf, pso);
     _pipelineStateDirty = YES;
     // Only dirty VS/FS bindless stages whose descriptor layout, UBO/RW reflection, inline samplers,
-    // FB-fetch mask, or desc-set isolation actually differ from the last emitted stage PSO.
+    // FB-fetch mask, or desc-set isolation actually differ from the last emitted stage PSO, or whose
+    // shader reads a higher slot than the slice emitted for that PSO covers.
     if (!_hasEmittedVsBindless || !_lastVsBindlessPso ||
         _lastVsBindlessPso->_fsUsesDescSet1 != pso->_fsUsesDescSet1 ||
         _lastVsBindlessPso->_vsUsesArgbufSlots != pso->_vsUsesArgbufSlots ||
         _lastVsBindlessPso->_vsHasBindingReflection != pso->_vsHasBindingReflection ||
+        _lastVsBindlessPso->_vsMaxBindlessSlot < pso->_vsMaxBindlessSlot ||
         _lastVsBindlessPso->_vsUboSlotMask != pso->_vsUboSlotMask ||
         _lastVsBindlessPso->_vsRwBufSlotMask != pso->_vsRwBufSlotMask ||
         _lastVsBindlessPso->_vsRwTexSlotMaskLo != pso->_vsRwTexSlotMaskLo ||
@@ -18374,6 +18401,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _lastFsBindlessPso->_fsUsesDescSet1 != pso->_fsUsesDescSet1 ||
         _lastFsBindlessPso->_fsUsesArgbufSlots != pso->_fsUsesArgbufSlots ||
         _lastFsBindlessPso->_fsHasBindingReflection != pso->_fsHasBindingReflection ||
+        _lastFsBindlessPso->_fsMaxBindlessSlot < pso->_fsMaxBindlessSlot ||
         _lastFsBindlessPso->_fsUboSlotMask != pso->_fsUboSlotMask ||
         _lastFsBindlessPso->_fsRwBufSlotMask != pso->_fsRwBufSlotMask ||
         _lastFsBindlessPso->_fsRwTexSlotMaskLo != pso->_fsRwTexSlotMaskLo ||
@@ -19054,6 +19082,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         auto prepareStageBindless = [&](uint32_t bindlessSlot,
                                         BOOL usesArgbuf,
                                         BOOL hasRefl,
+                                        uint32_t reflectedMaxSlot,
                                         uint32_t uboMask,
                                         uint32_t rwBufMask,
                                         uint64_t rwTexLo,
@@ -19079,7 +19108,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                         uint32_t fbFetchMask) -> BOOL {
             if (blCount >= 2u) return NO;
             NMV2BindlessRefStorage &rs = blRefs[blCount];
-            uint32_t maxSlot = 0u;
+            // SP_*_BINDLESS_BASE has no bounds register: a shader read of a slot past the slice lands in
+            // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
+            // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
+            uint32_t maxSlot = reflectedMaxSlot;
             if (activeBufMask != 0u) {
                 const uint32_t hiBuf = 31u - (uint32_t)__builtin_clz(activeBufMask);
                 maxSlot = std::max(maxSlot, (uint32_t)NM_A740_SLOT_BUFFER_BASE + hiBuf);
@@ -19109,6 +19141,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             size_t poolBytes = usesArgbuf
                 ? (size_t)NM_A740_BINDLESS_ARGBUF_TABLE_BYTES
                 : ((((size_t)(maxSlot + 1u) * (size_t)NM_A740_BINDLESS_DESC_BYTES) + 4095u) & ~((size_t)4095u));
+            // Without binding reflection nothing bounds the slots the shader reads: keep the full table.
+            if (!usesArgbuf && !hasRefl) poolBytes = (size_t)NM_A740_BINDLESS_TABLE_BYTES;
             if (!usesArgbuf) {
                 if (poolBytes < 4096u) poolBytes = 4096u;
                 if (poolBytes > (size_t)NM_A740_BINDLESS_TABLE_BYTES) poolBytes = (size_t)NM_A740_BINDLESS_TABLE_BYTES;
@@ -19370,7 +19404,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (_pipeline->_fsUsesDescSet1) {
             if (needVsBindless) {
                 if (!prepareStageBindless(0u, _pipeline->_vsUsesArgbufSlots, _pipeline->_vsHasBindingReflection,
-                                          _pipeline->_vsUboSlotMask, _pipeline->_vsRwBufSlotMask,
+                                          _pipeline->_vsMaxBindlessSlot, _pipeline->_vsUboSlotMask, _pipeline->_vsRwBufSlotMask,
                                           _pipeline->_vsRwTexSlotMaskLo, _pipeline->_vsRwTexSlotMaskHi,
                                           _vsBufMask, _vsTexMaskLo, _vsTexMaskHi, _vsSampMask,
                                           _slots->vertexBuffers, _slots->vertexTransientBuffers,
@@ -19386,7 +19420,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
             if (needFsBindless) {
                 if (!prepareStageBindless(1u, _pipeline->_fsUsesArgbufSlots, _pipeline->_fsHasBindingReflection,
-                                          _pipeline->_fsUboSlotMask, _pipeline->_fsRwBufSlotMask,
+                                          _pipeline->_fsMaxBindlessSlot, _pipeline->_fsUboSlotMask, _pipeline->_fsRwBufSlotMask,
                                           _pipeline->_fsRwTexSlotMaskLo, _pipeline->_fsRwTexSlotMaskHi,
                                           _fsBufMask, _fsTexMaskLo, _fsTexMaskHi, _fsSampMask,
                                           _slots->fragmentBuffers, _slots->fragmentTransientBuffers,
@@ -19402,7 +19436,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
         } else {
             if (!prepareStageBindless(0u, _pipeline->_usesArgbufSlots, _pipeline->_hasBindingReflection,
-                                      _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
+                                      _pipeline->_maxBindlessSlot, _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
                                       _pipeline->_rwTexSlotMaskLo, _pipeline->_rwTexSlotMaskHi,
                                       (_fsBufMask | _vsBufMask), (_fsTexMaskLo | _vsTexMaskLo),
                                       (_fsTexMaskHi | _vsTexMaskHi), (uint16_t)(_fsSampMask | _vsSampMask),
@@ -24229,6 +24263,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_vsUsesArgbufSlots = vsFn->_usesArgbufSlots;
     pso->_fsUsesArgbufSlots = fsFn->_usesArgbufSlots;
     pso->_fsUsesDescSet1 = fsFn->_usesDescSet1;
+    pso->_vsMaxBindlessSlot = vsFn->_maxReflectedBindlessSlot;
+    pso->_fsMaxBindlessSlot = fsFn->_maxReflectedBindlessSlot;
+    pso->_maxBindlessSlot = std::max(vsFn->_maxReflectedBindlessSlot, fsFn->_maxReflectedBindlessSlot);
     pso->_hasBindingReflection = (vsFn->_hasBindingReflection && fsFn->_hasBindingReflection);
     pso->_vsHasBindingReflection = vsFn->_hasBindingReflection;
     pso->_fsHasBindingReflection = fsFn->_hasBindingReflection;
