@@ -7058,6 +7058,7 @@ struct NMV2FlatStitchNode {
 
 @interface NMV2Library : NMV2Object <MTLLibrary> {
 @public
+    NMV2Lock _lock;
     __weak id<MTLDevice> _device;
     NSData *_metallibData;
     id _appleLibrary;
@@ -26275,7 +26276,7 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
         id appleLib = nil;
         NMV2Library *parentLib = cf->_parentLibrary;
         if (parentLib) {
-            @synchronized(parentLib) {
+            NMV2_LOCK(parentLib) {
                 appleLib = parentLib->_appleLibrary;
             }
         }
@@ -26303,7 +26304,7 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
                                     libErr ? (libErr.localizedDescription.UTF8String ?: "unknown") : "nil");
                 } else {
                     if (parentLib) {
-                        @synchronized(parentLib) {
+                        NMV2_LOCK(parentLib) {
                             if (!parentLib->_appleLibrary) {
                                 parentLib->_appleLibrary = appleLib;
                             } else {
