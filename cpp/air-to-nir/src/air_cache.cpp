@@ -22,7 +22,7 @@ constexpr uint32_t kCacheMagic = 0x43414D4Eu; // "NMAC" LE
 constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
 constexpr uint32_t kSemanticCompileFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
-    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4;
+    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 | NM_AIR_FLAG_TIER2_ARGBUF;
 
 std::atomic<uint64_t> g_tmp_seq{1};
 

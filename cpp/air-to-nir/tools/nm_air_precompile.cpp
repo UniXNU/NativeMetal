@@ -19,7 +19,7 @@ namespace {
 
 constexpr uint32_t kPrecompileSemanticFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
-    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4;
+    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 | NM_AIR_FLAG_TIER2_ARGBUF;
 
 bool read_file(const char *path, std::vector<uint8_t> &out) {
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
@@ -457,7 +457,7 @@ int main(int argc, char **argv) {
         req.metallib_bytes = blob.data();
         req.metallib_size = blob.size();
         req.function_name = fns[i].name;
-        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_TIER2_ARGBUF;
         if (fs_desc_set_1 && fns[i].stage == NM_AIR_STAGE_FRAGMENT) {
             req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
         }
@@ -511,7 +511,7 @@ int main(int argc, char **argv) {
         auto sit = fn_stage_by_name.find(me.fn);
         if (sit == fn_stage_by_name.end()) continue;
 
-        uint32_t req_flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        uint32_t req_flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_TIER2_ARGBUF;
         if (fs_desc_set_1 && sit->second == NM_AIR_STAGE_FRAGMENT) {
             req_flags |= NM_AIR_FLAG_FS_DESC_SET_1;
         }

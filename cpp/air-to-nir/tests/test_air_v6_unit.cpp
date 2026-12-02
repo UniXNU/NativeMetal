@@ -1639,8 +1639,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     }
 
     if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v19-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v19-a750r3 compiler revision for cache invalidation, got '%s'\n",
+                    "air-to-nir-v21-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v21-a750r3 compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
     }
@@ -4234,6 +4234,92 @@ bool test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(struct ir3_compil
 
 } // namespace
 
+static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tp_dev = mb.t_ptr(ti32, 1);
+    const uint32_t t_ab = mb.t_struct({tp_dev, tp_dev}, "Tier2BufPair");
+    const uint32_t tp_ab = mb.t_ptr(t_ab, 2);
+    const uint32_t tp_pdev = mb.t_ptr(tp_dev, 2);
+    const uint32_t fn_t = mb.t_fn(tv, {tp_ab, ti32});
+    const uint32_t fidx = mb.add_func("v21_tier2_argbuf_cs", fn_t, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    AirInst gp0{}; gp0.kind = InstKind::Gep; gp0.type_id = tp_pdev; gp0.aux_type_id = t_ab;
+    gp0.operands = {args[0], c0, c0};
+    const uint32_t p0_addr = mb.emit(fidx, 0, gp0);
+    AirInst ldp0{}; ldp0.kind = InstKind::Load; ldp0.type_id = tp_dev; ldp0.operands = {p0_addr};
+    const uint32_t src_ptr = mb.emit(fidx, 0, ldp0);
+    AirInst gp1{}; gp1.kind = InstKind::Gep; gp1.type_id = tp_pdev; gp1.aux_type_id = t_ab;
+    gp1.operands = {args[0], c0, c1};
+    const uint32_t p1_addr = mb.emit(fidx, 0, gp1);
+    AirInst ldp1{}; ldp1.kind = InstKind::Load; ldp1.type_id = tp_dev; ldp1.operands = {p1_addr};
+    const uint32_t dst_ptr = mb.emit(fidx, 0, ldp1);
+
+    AirInst ges{}; ges.kind = InstKind::Gep; ges.type_id = tp_dev; ges.aux_type_id = ti32;
+    ges.operands = {src_ptr, args[1]};
+    const uint32_t src_elem = mb.emit(fidx, 0, ges);
+    AirInst ldv{}; ldv.kind = InstKind::Load; ldv.type_id = ti32; ldv.operands = {src_elem}; ldv.alignment = 4;
+    const uint32_t val = mb.emit(fidx, 0, ldv);
+
+    AirInst ged{}; ged.kind = InstKind::Gep; ged.type_id = tp_dev; ged.aux_type_id = ti32;
+    ged.operands = {dst_ptr, args[1]};
+    const uint32_t dst_elem = mb.emit(fidx, 0, ged);
+    AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {dst_elem, val}; st.alignment = 4;
+    mb.emit(fidx, 0, st, false);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirArgMeta ab{};
+    ab.arg_index = 0;
+    ab.kind = AirArgKind::ArgumentBuffer;
+    ab.location_index = 0;
+    ab.has_location_index = true;
+    ab.address_space = 2;
+    ab.access = NM_AIR_ACCESS_READ;
+    ab.arg_name = "tier2_ab";
+    AirArgBufField f0{}; f0.byte_offset = 0; f0.byte_size = 8; f0.location_index = 0; f0.kind = AirArgKind::Buffer;
+    f0.address_space = 1; f0.access = NM_AIR_ACCESS_READ; f0.field_name = "src";
+    AirArgBufField f1 = f0; f1.byte_offset = 8; f1.location_index = 1; f1.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE; f1.field_name = "dst";
+    ab.argbuf_fields = {f0, f1};
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "v21_tier2_argbuf_cs";
+    ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {ab, make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
+
+    LoweringOptions opts;
+    opts.tier2_argbuf = true;
+    opts.capture_nir = true;
+    opts.capture_disasm = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] v21 tier2 argbuf compile failed: st=%d err=%s\n",
+                     res.status, res.error_detail.c_str());
+        return false;
+    }
+    for (const auto &b : res.meta.bindings) {
+        if (b.desc_slot >= 256u) {
+            std::fprintf(stderr, "[FAIL] v21 tier2 argbuf hijacked to Tier-1 slot %u!\n", b.desc_slot);
+            return false;
+        }
+    }
+    if (res.nir_text.find("load_global") == std::string::npos ||
+        res.nir_text.find("store_global") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] v21 tier2 argbuf missing load_global/store_global in NIR:\n%s\n",
+                     res.nir_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] v21 tier2 argbuf lowers structured air.indirect_buffer to 64-bit GlobalAddr (0 Tier-1 >=256 slots, load_global+store_global)\n");
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -4283,6 +4369,7 @@ int main() {
     if (!test_readonly_ssbo_can_reorder(ir3)) ++failures;
     if (!test_inspect_reflection_struct_array_and_unused()) ++failures;
     if (!test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(ir3)) ++failures;
+    if (!test_v21_tier2_argbuf_global_addr_no_tier1_hijack(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
