@@ -404,6 +404,7 @@ enum PlannedOp {
     DispatchCompute {
         groups: [u32; 3],
         local_size: [u32; 3],
+        last_local_size: [u32; 3],
         bindless_pool: Option<NmResourceToken>,
         bound_resources: ArenaRange,
         push_constants: ArenaRange,
@@ -1597,6 +1598,27 @@ impl CommandPlan {
         bound_resources: &[(NmResourceToken, u32)],
         push_constants: &[u8],
     ) {
+        self.dispatch_compute_unaligned_slice(
+            groups,
+            local_size,
+            [0, 0, 0],
+            bindless_pool,
+            bound_resources,
+            push_constants,
+        );
+    }
+
+    /// Non-uniform `dispatch_compute` taking slices (no allocation on a warm plan).
+    /// Zero entries in `last_local_size` select uniform `local_size` on that axis.
+    pub fn dispatch_compute_unaligned_slice(
+        &mut self,
+        groups: [u32; 3],
+        local_size: [u32; 3],
+        last_local_size: [u32; 3],
+        bindless_pool: Option<NmResourceToken>,
+        bound_resources: &[(NmResourceToken, u32)],
+        push_constants: &[u8],
+    ) {
         if let Some(pool) = bindless_pool {
             self.explicit_leases.add(pool, ACCESS_READ);
         }
@@ -1608,6 +1630,7 @@ impl CommandPlan {
         self.ops.push(PlannedOp::DispatchCompute {
             groups,
             local_size,
+            last_local_size,
             bindless_pool,
             bound_resources,
             push_constants,
@@ -3929,6 +3952,7 @@ impl CommandPlan {
                 PlannedOp::DispatchCompute {
                     groups,
                     local_size,
+                    last_local_size,
                     bindless_pool,
                     bound_resources,
                     push_constants,
@@ -3984,9 +4008,12 @@ impl CommandPlan {
                         payload_bytes: pay_len,
                         inline_args: [
                             u64::from(groups[0]) | (u64::from(groups[1]) << 32),
-                            u64::from(groups[2]),
+                            u64::from(groups[2])
+                                | (u64::from(last_local_size[0] & 0xFFFF) << 32)
+                                | (u64::from(last_local_size[1] & 0xFFFF) << 48),
                             u64::from(local_size[0]) | (u64::from(local_size[1]) << 32),
-                            u64::from(local_size[2]),
+                            u64::from(local_size[2])
+                                | (u64::from(last_local_size[2] & 0xFFFF) << 32),
                             bindless_va,
                         ],
                     });
