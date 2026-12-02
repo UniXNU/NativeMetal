@@ -2538,34 +2538,10 @@ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
 }
 
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
-    // 1. Clean all dirty caches first (Mesa tu6_emit_flushes: tu_cmd_buffer.cc:350-420):
-    //    CCU color/depth cleans + A7XX resolve/blit clean (+ A750 CACHE_CLEAN for
-    //    ubwc_coherency_quirk) drain in parallel before a single CP_WAIT_MEM_WRITES + WFI.
-    NmEmitStatus st = emit_event_write7(writer, CCU_CLEAN_COLOR);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
-    if (st != NM_EMIT_OK) return st;
-    if (writer.is_a750()) {
-        st = emit_event_write7(writer, CACHE_CLEAN);
-        if (st != NM_EMIT_OK) return st;
-    }
-    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-
-    // 2. Invalidate CCU & UCHE strictly AFTER CP_WAIT_MEM_WRITES + WFI (fixes PERF-7 ordering
-    //    and ensures live CCU/resolve lines drain before invalidation), followed by a single WFI
-    //    before restoring RB_CCU_CACHE_CNTL back to SYSMEM (0x180000).
-    st = emit_event_write7(writer, CCU_INVALIDATE_COLOR);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CACHE_INVALIDATE7);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    // 1+2. Clean all dirty caches (CCU color/depth + A7XX resolve/blit + A750 CACHE_CLEAN) ->
+    //      CP_WAIT_MEM_WRITES + WFI -> invalidate CCU & UCHE -> WFI, updating IbWriter barrier
+    //      state so trailing SIGNAL_FENCE / close_current_segment coalesce cleanly.
+    NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
     if (st != NM_EMIT_OK) return st;
 
     // Reset software visibility override to 0 before leaving GMEM pass.

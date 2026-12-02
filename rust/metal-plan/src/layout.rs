@@ -1285,6 +1285,24 @@ pub const fn is_compressed_format(pixel_format: u16) -> bool {
     bpb > 0 && (bw > 1 || bh > 1)
 }
 
+pub const fn is_bc_format(pixel_format: u16) -> bool {
+    is_compressed_format(pixel_format)
+}
+
+pub const fn block_width(pixel_format: u16) -> u32 {
+    let (bw, _, bpb) = format_block_info(pixel_format);
+    if bpb > 0 { bw } else { 1 }
+}
+
+pub const fn block_height(pixel_format: u16) -> u32 {
+    let (_, bh, bpb) = format_block_info(pixel_format);
+    if bpb > 0 { bh } else { 1 }
+}
+
+pub const fn block_size_bytes(pixel_format: u16) -> u32 {
+    format_block_info(pixel_format).2
+}
+
 /// Number of block rows required to cover `height` texels (`height` for uncompressed,
 /// `ceil(height / 4)` for 4x4 block-compressed `BC1..BC7`).
 pub const fn format_block_rows(pixel_format: u16, height: u32) -> u32 {

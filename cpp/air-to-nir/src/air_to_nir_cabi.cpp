@@ -237,6 +237,14 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
+    if (ctx->ir3->gen >= 7) {
+        // Adreno 750 (0x43051401) hardware hazard: Mesa's gen7 delay_slots (non_alu=5,
+        // cat3_src2_read=1) schedules mismatched-size full->half forwarding into mad.f16 src2
+        // at 4 cycles after mov.u32u32 rX, r<a0.x+k>, corrupting the read (observed as green-only
+        // horizontal stripes in VideoToolbox VTMTSComputeFunction; fixed bit-for-bit by extra nops).
+        ctx->ir3->delay_slots.non_alu = 6;
+        ctx->ir3->delay_slots.cat3_src2_read = 0;
+    }
     glsl_type_singleton_init_or_ref();
 #endif
 

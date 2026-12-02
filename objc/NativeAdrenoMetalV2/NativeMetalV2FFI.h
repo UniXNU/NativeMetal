@@ -904,6 +904,10 @@ uint32_t nm_v2_format_block_info(uint16_t pixel_format,
                                  uint32_t *out_block_w,
                                  uint32_t *out_block_h,
                                  uint32_t *out_bytes_per_block);
+uint32_t nm_v2_is_bc_format(uint16_t pixel_format);
+uint32_t nm_v2_block_size_bytes(uint16_t pixel_format);
+uint32_t nm_v2_block_width(uint16_t pixel_format);
+uint32_t nm_v2_block_height(uint16_t pixel_format);
 uint16_t nm_v2_map_mtl_pixel_format(uint64_t mtl_fmt);
 
 #ifdef __cplusplus

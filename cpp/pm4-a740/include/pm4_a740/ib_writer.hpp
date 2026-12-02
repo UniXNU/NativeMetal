@@ -25,6 +25,10 @@ struct IbLimits {
     bool emit_ib1_preamble = true;
     uint32_t chip_id = NM_ADRENO740_CHIP_ID;
     bool enable_gmem_ib2 = false;
+    bool skip_reloc_tables = false;
+    uint64_t lrz_scratch_va = 0ULL;
+    uint32_t lrz_scratch_bytes = 0u;
+    NmPm4LrzTracker *lrz_tracker = nullptr;
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via
@@ -58,6 +62,7 @@ constexpr uint32_t NM_CS_REFLECT_BINDLESS_UBO   = 1u << 4;
 constexpr uint32_t NM_CS_REFLECT_WG_Z_FIRST     = 1u << 5;
 constexpr uint32_t NM_CS_REFLECT_WI_TILED       = 1u << 6;
 constexpr uint32_t NM_CS_REFLECT_PVT_PER_WAVE   = 1u << 7;
+constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
 
 struct PersistentComputeState {
     bool valid = false;
@@ -70,6 +75,7 @@ struct PersistentComputeState {
     uint32_t shared_size_blocks = 1; // 5-bit encoded SP_CS_CNTL_1.SHARED_SIZE: (N+1)*1 KiB (1 = 2 KiB, 31 = 32 KiB)
     bool thread128 = true;
     bool early_preamble = false;
+    bool round_robin_mode = false;
     bool bindless_tex = false;
     bool bindless_samp = false;
     bool bindless_uav = true;
@@ -276,6 +282,9 @@ private:
     [[nodiscard]] uint32_t post_barrier_reserve() const {
         return limits_.emit_ib1_preamble ? kPostBarrierReserveDwords : kScratchPostBarrierReserveDwords;
     }
+    [[nodiscard]] uint32_t post_barrier_reserve_dwords() const {
+        return post_barrier_reserve();
+    }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
     static constexpr uint32_t kIb1PreambleDwordsA750 = 386;
@@ -302,6 +311,13 @@ private:
     // appends exactly `count` words to batch_.words.
     NmEmitStatus claim_ib1_words(uint32_t count);
     void append_claimed_words(const uint32_t *words, uint32_t count);
+    void reset_barrier_state() {
+        barrier_uche_flushed_ = false;
+        barrier_ccu_flushed_ = false;
+        barrier_uche_invalidated_ = false;
+        barrier_ccu_invalidated_ = false;
+        barrier_wfi_done_ = false;
+    }
     uint32_t current_segment_dwords() const;
     uint32_t current_segment_ib2_dwords() const;
     uint32_t current_segment_bo_refs() const;
@@ -311,6 +327,12 @@ private:
     SegmentedBatch batch_;
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
+    bool in_barrier_emit_ = false;
+    bool barrier_uche_flushed_ = false;
+    bool barrier_ccu_flushed_ = false;
+    bool barrier_uche_invalidated_ = false;
+    bool barrier_ccu_invalidated_ = false;
+    bool barrier_wfi_done_ = false;
     uint32_t current_segment_ib2_dwords_ = 0;
     uint32_t active_pass_id_ = 0;
     bool pass_unsplittable_ = false;
@@ -432,9 +454,44 @@ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_
 // Shared-exponent RGB9E5 packing of a float clear colour (Mesa util/format_rgb9e5.h
 // float3_to_rgb9e5): used for GMEM BLIT_EVENT_CLEAR and SYSMEM R32_UINT A2D clears.
 uint32_t pack_rgb9e5(float r, float g, float b);
+
+// Intra-pass Adreno 750/A7XX Sysmem Hardware LRZ (Low-Resolution Z Early Depth Rejection).
+struct NmSysmemLrzState {
+    bool active = false;                 // Pass has valid cleared LRZ buffer bound
+    bool valid = false;                  // LRZ contents remain valid for remaining draws in pass
+    bool dirty = false;                  // Re-evaluate & emit LRZ regs before next draw
+    bool disable_write_for_rp = false;   // Permanently disable lrz_write for rest of pass
+    bool color_written_with_z_test = false;
+    uint8_t prev_dir = 0u;               // 0=UNKNOWN, 1=LESS(LE), 2=GREATER(GE)
+    // Pipeline-derived LRZ inputs updated on NM_CMD_BIND_RENDER_PIPELINE:
+    bool pipe_force_late_z = false;      // discard/kill, writes_z, writes_smask, writes_sref, no_earlyz
+    bool pipe_alpha_to_coverage = false;
+    bool pipe_blend_reads_or_partial = false;
+    bool pipe_all_color_writes_skipped = false;
+    // Dedup cache for emitted GRAS_LRZ_CNTL / GRAS_LRZ_CNTL2 / RB_LRZ_CNTL:
+    bool last_regs_valid = false;
+    uint32_t last_gras_lrz_cntl = 0u;
+    uint32_t last_gras_lrz_cntl2 = 0u;
+    uint32_t last_rb_lrz_cntl = 0u;
+    // Cross-pass persistence metadata (-1 when intra-pass-only):
+    int32_t tracker_slot = -1;
+    bool keep_for_next_pass = false;
+};
+
+NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+                                   uint32_t lrz_scratch_bytes,
+                                   const NmRenderPassBeginPayload &rp,
+                                   NmSysmemLrzState &lrz_out,
+                                   bool is_reuse = false,
+                                   uint32_t saved_clear_depth_bits = 0u);
+NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState &lrz,
+                                             const NmDepthStencilPayload &ds, bool ds_valid);
+NmEmitStatus emit_sysmem_lrz_end(IbWriter &writer, NmSysmemLrzState &lrz);
 NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
                                      const uint8_t *data, uint32_t byte_len);
-NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va);
+NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va,
+                                    bool emit_update_cntl = true);
+NmEmitStatus emit_graphics_bindless_update(IbWriter &writer);
 NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va);
 NmEmitStatus emit_shader_ubo_state(IbWriter &writer, uint32_t stage, uint32_t ubo_idx,
                                    uint64_t va, uint64_t size_bytes);
@@ -449,7 +506,8 @@ constexpr uint32_t NM_PRIM_RESTART_FLAG_CUSTOM_INDEX = 1u << 1;
 NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t vertex_start,
                                   uint32_t vertex_count, uint32_t instance_count,
                                   uint32_t base_instance, uint32_t vs_dp_offset_vec4 = 0,
-                                  uint32_t vs_dp_dwords = 0);
+                                  uint32_t vs_dp_dwords = 0,
+                                  bool emit_prim_restart = true);
 NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, uint64_t idx_va,
                                           uint32_t index_type, uint32_t index_count,
                                           uint32_t instance_count, int32_t vertex_offset,
@@ -458,10 +516,13 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
                                           uint32_t vs_dp_dwords = 0,
                                           bool prim_restart_enable = true,
                                           bool has_custom_restart_index = false,
-                                          uint32_t custom_restart_index = 0);
+                                          uint32_t custom_restart_index = 0,
+                                          bool emit_prim_restart = true);
 NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
                                            uint64_t indirect_va, uint32_t draw_count,
-                                           uint32_t stride, uint32_t vs_dp_dst_off = 0);
+                                           uint32_t stride, uint32_t vs_dp_dst_off = 0,
+                                           bool emit_wfm = true,
+                                           bool emit_prim_restart = true);
 NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t prim_type,
                                                    uint64_t idx_va, uint32_t index_type,
                                                    uint32_t max_indices, uint64_t indirect_va,
@@ -469,7 +530,9 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
                                                    uint32_t vs_dp_dst_off = 0,
                                                    bool prim_restart_enable = true,
                                                    bool has_custom_restart_index = false,
-                                                   uint32_t custom_restart_index = 0);
+                                                   uint32_t custom_restart_index = 0,
+                                                   bool emit_wfm = true,
+                                                   bool emit_prim_restart = true);
 
 // Serialize a SegmentedBatch to a standard Mesa .rd file (chip_id = 0x43050a01)
 // so every unit test can cross-check emitted PM4 with cffdump.
