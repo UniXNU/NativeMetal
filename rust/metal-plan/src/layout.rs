@@ -312,6 +312,10 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rg8Snorm as u16
         || pixel_format == PixelFormat::Rg8Uint as u16
         || pixel_format == PixelFormat::Rg8Sint as u16
+        || pixel_format == PixelFormat::B5G6R5Unorm as u16
+        || pixel_format == PixelFormat::A1Bgr5Unorm as u16
+        || pixel_format == PixelFormat::Abgr4Unorm as u16
+        || pixel_format == PixelFormat::Bgr5A1Unorm as u16
         || pixel_format == PixelFormat::Depth16Unorm as u16
     {
         2
@@ -1067,6 +1071,10 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rg8Sint as u16
         || pixel_format == PixelFormat::Gbgr422 as u16
         || pixel_format == PixelFormat::Bgrg422 as u16
+        || pixel_format == PixelFormat::B5G6R5Unorm as u16
+        || pixel_format == PixelFormat::A1Bgr5Unorm as u16
+        || pixel_format == PixelFormat::Abgr4Unorm as u16
+        || pixel_format == PixelFormat::Bgr5A1Unorm as u16
         || pixel_format == PixelFormat::Depth16Unorm as u16
     {
         2
