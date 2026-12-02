@@ -4804,4 +4804,166 @@ mod tests {
         assert_eq!(dispatches[1].inline_args[2], 16u64 | (8u64 << 32));
         assert_eq!(dispatches[1].inline_args[3], 1u64);
     }
+
+    #[test]
+    fn bc1_to_bc7_block_layouts_and_blit_validation() {
+        let all_bc: &[(PixelFormat, u32)] = &[
+            (PixelFormat::Bc1Rgba, 8),
+            (PixelFormat::Bc1RgbaSrgb, 8),
+            (PixelFormat::Bc2Rgba, 16),
+            (PixelFormat::Bc2RgbaSrgb, 16),
+            (PixelFormat::Bc3Rgba, 16),
+            (PixelFormat::Bc3RgbaSrgb, 16),
+            (PixelFormat::Bc4RUnorm, 8),
+            (PixelFormat::Bc4RSnorm, 8),
+            (PixelFormat::Bc5RgUnorm, 16),
+            (PixelFormat::Bc5RgSnorm, 16),
+            (PixelFormat::Bc6hRgbFloat, 16),
+            (PixelFormat::Bc6hRgbUfloat, 16),
+            (PixelFormat::Bc7RgbaUnorm, 16),
+            (PixelFormat::Bc7RgbaUnormSrgb, 16),
+        ];
+
+        for &(fmt, bpb) in all_bc {
+            let code = fmt as u16;
+            assert!(is_compressed_format(code), "{fmt:?}");
+            assert_eq!(format_block_info(code), (4, 4, bpb), "{fmt:?}");
+            assert_eq!(bytes_per_pixel(code), 0, "{fmt:?}");
+            assert_eq!(bytes_per_pixel_gmem(code), 0, "{fmt:?}");
+            assert_eq!(required_linear_row_alignment(code), 64, "{fmt:?}");
+            assert_eq!(required_linear_bytes_per_row_msaa(code, 1, 1), 64, "{fmt:?}");
+            assert_eq!(required_linear_bytes_per_row_msaa(code, 4080, 2), 0, "{fmt:?}");
+            assert_eq!(required_linear_bytes_per_row_msaa(code, 4080, 4), 0, "{fmt:?}");
+            assert!(compute_ubwc4_layout(256, 256, code, 1, 1, 1).is_none(), "{fmt:?}");
+
+            // Exact 4080x240 Photos.app BC texture dimensions (1020x60 4x4 blocks).
+            let exp_pitch = if bpb == 8 { 8192 } else { 16320 };
+            assert_eq!(required_linear_bytes_per_row_msaa(code, 4080, 1), exp_pitch, "{fmt:?}");
+            assert_eq!(format_tight_row_bytes(code, 4080), 1020 * u64::from(bpb));
+            assert_eq!(format_block_rows(code, 240), 60);
+
+            // Linear mipmap layout matches Mesa fd6_layout.c (fdl_pitch + block rows).
+            let mip = compute_linear_mip_layout(4080, 240, code, 4, 2).unwrap();
+            assert_eq!(mip.cpp, bpb);
+            assert_eq!(mip.level_pitch[0], exp_pitch);
+            assert_eq!(mip.level_size[0], exp_pitch * 60);
+            assert_eq!(mip.level_pitch[1], ((exp_pitch >> 1) + 63) & !63);
+            assert_eq!(mip.level_size[1], mip.level_pitch[1] * 30);
+            assert_eq!(mip.level_size[2], mip.level_pitch[2] * 15);
+            // Last mip: h=30 -> ceil(30/4)=8 block rows -> aligned up to 4 = 8.
+            assert_eq!(mip.level_size[3], mip.level_pitch[3] * 8);
+            assert_eq!(mip.total_bo_bytes, u64::from(mip.layer_size_bytes) * 2);
+
+            // Non-UBWC TILE6_3 macrotiled layout (samples==1 only; 512B/1024B pitch align, 16 block rows).
+            let t63 = compute_tiled63_layout(4080, 240, code, 1, 1).unwrap();
+            let exp_t63_align = if bpb == 8 { 512 } else { 1024 };
+            let exp_t63_pitch = ((1020 * bpb + exp_t63_align - 1) / exp_t63_align) * exp_t63_align;
+            assert_eq!(t63.cpp, bpb);
+            assert_eq!(t63.pitch_align_bytes, exp_t63_align);
+            assert_eq!(t63.pixel_pitch, exp_t63_pitch);
+            assert_eq!(t63.pixel_height_aligned, 64); // align_up(60, 16) block rows
+            assert_eq!(t63.total_bo_bytes, ((64u64 * u64::from(exp_t63_pitch) + 4095) & !4095));
+            assert!(compute_tiled63_layout(4080, 240, code, 4, 1).is_none());
+        }
+
+        // NPOT mip pitch parity with hardware fdl_pitch (`w0=65` BC1 -> p0=192, lvl1 hw=128).
+        let npot = compute_linear_mip_layout(65, 9, PixelFormat::Bc1Rgba as u16, 4, 1).unwrap();
+        assert_eq!(npot.level_pitch[0], 192);
+        assert_eq!(npot.level_size[0], 192 * 3); // ceil(9/4)=3 block rows
+        assert_eq!(npot.level_pitch[1], 128);
+        assert_eq!(npot.level_size[1], 128 * 1); // h=4 -> 1 block row
+        assert_eq!(npot.level_pitch[2], 64);
+        assert_eq!(npot.level_size[2], 64 * 1); // h=2 -> 1 block row
+        assert_eq!(npot.level_pitch[3], 64);
+        assert_eq!(npot.level_size[3], 64 * 4); // last mip h=1 -> ceil(1/4)=1 aligned to 4
+
+        // Blit B2T / T2B block validation, edge-mip 2x2 copy, render-pass & gen-mips rejection.
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let bc7_size = 16320u64 * 60;
+        let bc7_desc = NmResourceDescriptor {
+            token: NmResourceToken { id: 9200, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 },
+            gpu_addr: NmGpuAddress {
+                va: ADRENO740_VA_START + 0x0500_0000,
+                address_space_generation: 1,
+                size_bytes: bc7_size,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::Bc7RgbaUnorm as u16,
+            width: 4080,
+            height: 240,
+            stride_bytes: 16320,
+        };
+        assert!(!ubwc_eligible(&bc7_desc, true));
+        let bc7_tok = reg.register_resource(bc7_desc, None, None).unwrap();
+        let staging_tok = reg
+            .register_resource(
+                make_buffer_desc(9201, ADRENO740_VA_START + 0x0600_0000, bc7_size, 1, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Valid full 4080x240 B2T + T2B + valid edge 2x2 sub-mip copy.
+        let mut plan = CommandPlan::new(9200, BackendKind::XnuAdreno, 0, 0);
+        plan.blit_copy_buffer_to_texture(staging_tok, 0, 16320, bc7_tok, 0, 4080, 240, 16320, 0, 0, 4080, 240)
+            .unwrap();
+        plan.blit_copy_texture_to_buffer(bc7_tok, 0, 4080, 240, 16320, 0, 0, 4080, 240, staging_tok, 0, 16320)
+            .unwrap();
+        plan.blit_copy_buffer_to_texture(staging_tok, 0, 64, bc7_tok, 0, 2, 2, 64, 0, 0, 2, 2)
+            .unwrap();
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert!(frozen.command_count >= 3);
+
+        // Misaligned origin (2, 0) on 4x4 BC7 must be rejected with InvalidArgument.
+        let mut bad_orig = CommandPlan::new(9201, BackendKind::XnuAdreno, 0, 0);
+        bad_orig
+            .blit_copy_buffer_to_texture(staging_tok, 0, 64, bc7_tok, 0, 4080, 240, 16320, 2, 0, 4, 4)
+            .unwrap();
+        assert_eq!(
+            bad_orig.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
+            PlanError::Emit(EmitStatus::InvalidArgument)
+        );
+
+        // Undersized buffer stride (4080 < 16320) must be rejected with InvalidArgument.
+        let mut bad_bpr = CommandPlan::new(9202, BackendKind::XnuAdreno, 0, 0);
+        bad_bpr
+            .blit_copy_buffer_to_texture(staging_tok, 0, 4080, bc7_tok, 0, 4080, 240, 16320, 0, 0, 4080, 240)
+            .unwrap();
+        assert_eq!(
+            bad_bpr.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
+            PlanError::Emit(EmitStatus::InvalidArgument)
+        );
+
+        // Compressed render-pass color attachment & mipmap generation must be rejected cleanly.
+        let mut bad_rp = CommandPlan::new(9203, BackendKind::XnuAdreno, 0, 0);
+        let rp = RenderPassDescriptor::sysmem_single_color(
+            bc7_tok,
+            4080,
+            240,
+            native_metal_schema::LoadAction::Clear,
+            [0; 4],
+        );
+        bad_rp.begin_render_pass_with_desc(rp, true).unwrap();
+        bad_rp.end_render_pass().unwrap();
+        assert_eq!(
+            bad_rp.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
+            PlanError::Emit(EmitStatus::UnsupportedFeature)
+        );
+
+        let mut bad_mip = CommandPlan::new(9204, BackendKind::XnuAdreno, 0, 0);
+        bad_mip.blit_generate_mipmaps(bc7_tok, 4, 1).unwrap();
+        assert_eq!(
+            bad_mip.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
+            PlanError::Emit(EmitStatus::UnsupportedFeature)
+        );
+    }
 }
