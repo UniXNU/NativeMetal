@@ -300,7 +300,7 @@ def main():
 
         # 6. Targeted Pass B1+B2 (v6) synthetic AIR IR unit tests (ASan/UBSan + nir_validate + live IR3)
         v6_unit_bin = os.path.join(tmp, "test_air_v6_unit")
-        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_v6_unit.cpp")] + core_objs + mesa_libs + ["-o", v6_unit_bin])
+        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_v6_unit.cpp")] + cache_objs + mesa_libs + ["-o", v6_unit_bin])
         subprocess.check_call([v6_unit_bin])
 
     print("\nALL AIR -> NIR -> ADRENO 740 IR3 TESTS PASSED!")

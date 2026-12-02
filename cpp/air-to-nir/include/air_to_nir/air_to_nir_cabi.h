@@ -81,6 +81,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_FRAG_FACE         = 1u << 19, /* GRAS_CL_INTERP_CNTL / RB_PS_INPUT_CNTL.FACENESS */
     NM_AIR_REFL_CS_FORCE_LINEAR   = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
     NM_AIR_REFL_CS_ROUND_ROBIN    = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
+    NM_AIR_REFL_CS_HAS_BARRIER    = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
 };
 
 typedef enum NmAirBindingKind {
@@ -324,6 +325,7 @@ typedef struct NmAirReflection {
     uint32_t shared_size_bytes;
     uint32_t pvtmem_size_bytes;
     uint32_t subgroup_size;
+    uint32_t max_waves;          /* v->info.max_waves (per-SP concurrent wave limit, 0 if unknown) */
     uint32_t local_size[3];
     uint32_t flags;              /* NmAirReflectionFlags */
     uint8_t  binary_sha256[32];
@@ -450,6 +452,80 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
                                                     NmAirFuncConstInfo **out_fcs,
                                                     uint32_t *out_count);
 void        nm_air_metallib_free_function_constants(NmAirFuncConstInfo *fcs);
+
+/* On-demand metadata-only reflection inspection for MTLRenderPipelineReflection /
+ * MTLComputePipelineReflection / MTLFunction reflection.
+ * Sentinel for absent type/member/argument indices: 0xFFFFFFFFu (UINT32_MAX).
+ * All enum fields use Apple Metal's exact numeric values:
+ *   MTLArgumentType/MTLBindingType: Buffer=0, ThreadgroupMemory=1, Texture=2, Sampler=3, VisibleFunctionTable=24
+ *   MTLBindingAccess: ReadOnly=0, ReadWrite=1, WriteOnly=2
+ *   MTLTextureType: 1D=0, 1DArray=1, 2D=2, 2DArray=3, 2DMultisample=4, Cube=5, CubeArray=6, 3D=7,
+ *                   2DMultisampleArray=8, TextureBuffer=9
+ *   MTLDataType: None=0, Struct=1, Array=2, Float=3..Float4x4=15, Half=16..Half4x4=28,
+ *                Int=29..UInt4=36, Short=37..UShort4=44, Char=45..UChar4=52, Bool=53..Bool4=56,
+ *                Texture=58, Sampler=59, Pointer=60, Long=103..ULong4=110, VisibleFunctionTable=115 */
+typedef struct NmAirReflTypeNode {
+    uint32_t data_type;          /* MTLDataType */
+    uint32_t element_type_idx;   /* Pointer/Array element node index in types[] (UINT32_MAX if none) */
+    uint32_t member_start;       /* Struct: first index in members[] */
+    uint32_t member_count;       /* Struct: number of members in members[] */
+    uint32_t array_length;       /* Array: element count */
+    uint32_t array_stride;       /* Array: byte stride */
+    uint32_t arg_index_stride;   /* Array of argument-buffer resources: index stride */
+    uint32_t alignment;          /* Pointer: element alignment in bytes */
+    uint32_t data_size;          /* Pointer/Struct: byte size */
+    uint32_t access;             /* Pointer/Texture: MTLBindingAccess (0=RO, 1=RW, 2=WO) */
+    uint32_t is_argument_buffer; /* Pointer: 1 if argument buffer */
+    uint32_t texture_type;       /* Texture: MTLTextureType */
+    uint32_t texture_data_type;  /* Texture: MTLDataType (Float=3, Half=16, Int=29, UInt=33) */
+    uint32_t is_depth_texture;   /* Texture: 1 if depth */
+} NmAirReflTypeNode;
+
+typedef struct NmAirReflStructMember {
+    char     name[128];
+    uint32_t offset;             /* Byte offset within enclosing struct */
+    uint32_t data_type;          /* MTLDataType */
+    uint32_t type_idx;           /* Node index in types[] for Struct/Array/Pointer/Texture (UINT32_MAX if scalar/vec/mat) */
+    uint32_t argument_index;     /* [[id(N)]] index (UINT32_MAX if none) */
+} NmAirReflStructMember;
+
+typedef struct NmAirReflArgument {
+    char     name[128];
+    uint32_t type;               /* MTLArgumentType / MTLBindingType */
+    uint32_t access;             /* MTLBindingAccess (0=RO, 1=RW, 2=WO) */
+    uint32_t index;              /* [[buffer(N)]] / [[texture(N)]] / [[sampler(N)]] / [[threadgroup(N)]] */
+    uint32_t active;             /* 1 if active (not air.arg_unused & FC pred != false), 0 if inactive */
+    uint32_t array_length;       /* Resource array length (0 if non-array) */
+    uint32_t buffer_alignment;
+    uint32_t buffer_data_size;
+    uint32_t buffer_data_type;   /* Pointee MTLDataType */
+    uint32_t buffer_type_idx;    /* Pointee node in types[] (Struct/Array/etc., UINT32_MAX if none) */
+    uint32_t pointer_type_idx;   /* MTLPointerType node in types[] (UINT32_MAX if none) */
+    uint32_t threadgroup_alignment;
+    uint32_t threadgroup_data_size;
+    uint32_t texture_type;       /* MTLTextureType */
+    uint32_t texture_data_type;  /* MTLDataType */
+    uint32_t is_depth_texture;
+    uint32_t is_multisampled;
+} NmAirReflArgument;
+
+typedef struct NmAirInspectedReflection {
+    uint32_t                stage;        /* NmAirShaderStage */
+    NmAirReflArgument      *arguments;
+    uint32_t                argument_count;
+    NmAirReflTypeNode      *types;
+    uint32_t                type_count;
+    NmAirReflStructMember  *members;
+    uint32_t                member_count;
+} NmAirInspectedReflection;
+
+NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+                                               size_t metallib_size,
+                                               const char *function_name,
+                                               const NmAirFuncConstValue *func_constants,
+                                               uint32_t func_constant_count,
+                                               NmAirInspectedReflection *out_refl);
+void        nm_air_free_inspected_reflection(NmAirInspectedReflection *refl);
 
 NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                            const NmAirCompileRequest *req,
