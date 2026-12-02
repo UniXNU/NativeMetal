@@ -16,6 +16,20 @@
 namespace nm::pm4 {
 namespace {
 
+// Order-preserving set of BO tokens (matched on id and generation) used to size whole passes
+// against the IB limits; TokenIndex keeps inserts O(1) for passes with thousands of BOs.
+struct PassTokenList {
+    std::vector<NmResourceToken> items;
+    TokenIndex index;
+
+    void add(const NmResourceToken &tok) {
+        if (index.find(items.data(), size(), tok) != UINT32_MAX) return;
+        items.push_back(tok);
+        index.note_appended(items.data(), size());
+    }
+    [[nodiscard]] uint32_t size() const { return static_cast<uint32_t>(items.size()); }
+};
+
 std::atomic<uint64_t> g_fb_guard_gmem_kept{0};
 std::atomic<uint64_t> g_fb_guard_sysmem_demoted{0};
 std::atomic<uint64_t> g_fb_guard_max_tiles{0};
@@ -1383,14 +1397,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (st != NM_EMIT_OK) return st;
 
                         // Deduplicate BO refs & sum relocs across [ci .. end_ci] for exact budgeting.
-                        std::vector<std::pair<uint64_t, uint32_t>> unique_bos;
+                        PassTokenList unique_bos;
                         uint32_t total_pass_relocs = 0u;
-                        auto note_bo = [&](const NmResourceToken &tok) {
-                            for (const auto &ub : unique_bos) {
-                                if (ub.first == tok.id && ub.second == tok.generation) return;
-                            }
-                            unique_bos.push_back({tok.id, tok.generation});
-                        };
+                        auto note_bo = [&](const NmResourceToken &tok) { unique_bos.add(tok); };
                         for (uint32_t j = ci; j <= end_ci; ++j) {
                             const auto &c = commands[j];
                             for (uint32_t r = 0; r < c.resource_count; ++r) {
@@ -2032,12 +2041,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     // Compute combined BO refs, relocs, and total GMEM dwords BEFORE accepting!
                                     auto cand_bos = unique_bos;
                                     uint32_t cand_relocs = total_pass_relocs;
-                                    auto note_cand_bo = [&](const NmResourceToken &tok) {
-                                        for (const auto &ub : cand_bos) {
-                                            if (ub.first == tok.id && ub.second == tok.generation) return;
-                                        }
-                                        cand_bos.push_back({tok.id, tok.generation});
-                                    };
+                                    auto note_cand_bo = [&](const NmResourceToken &tok) { cand_bos.add(tok); };
                                     for (uint32_t j = next_ci; j <= end2; ++j) {
                                         const auto &c = commands[j];
                                         for (uint32_t r = 0; r < c.resource_count; ++r) {
@@ -2407,11 +2411,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                             auto count_unseen_gmem_bos = [&]() -> uint32_t {
                                 uint32_t unseen = 0u;
-                                for (const auto &ub : unique_bos) {
-                                    NmResourceToken t{};
-                                    t.id = ub.first;
-                                    t.generation = ub.second;
-                                    if (!writer.has_bo_ref(t)) unseen += 1u;
+                                for (const auto &ub : unique_bos.items) {
+                                    if (!writer.has_bo_ref(ub)) unseen += 1u;
                                 }
                                 return unseen;
                             };
@@ -2697,14 +2698,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                             uint64_t est_dw = 1760ULL + static_cast<uint64_t>(clear_prepass_dwords) + 32ULL +
                                 100ULL * static_cast<uint64_t>(std::popcount(resolve_mask));
-                            std::vector<std::pair<uint64_t, uint32_t>> unseen_bos;
+                            PassTokenList unseen_bos;
                             uint32_t pass_relocs = 0u;
                             auto note_unseen = [&](const NmResourceToken &tok) {
                                 if (tok.id == 0 || writer.has_bo_ref(tok)) return;
-                                for (const auto &ub : unseen_bos) {
-                                    if (ub.first == tok.id && ub.second == tok.generation) return;
-                                }
-                                unseen_bos.push_back({tok.id, tok.generation});
+                                unseen_bos.add(tok);
                             };
                             for (uint32_t j = ci; j <= sys_end; ++j) {
                                 if (j > ci && j < sys_end) {
