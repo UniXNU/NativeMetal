@@ -3679,11 +3679,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (cp.tex_layout == NM_LAYOUT_UBWC_4) {
                         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                     }
-                    const bool x_at_edge = (cp.origin_x + cp.copy_width == cp.tex_width);
-                    const bool y_at_edge = (cp.origin_y + cp.copy_height == cp.tex_height);
-                    if ((cp.origin_x % comp_bw) != 0u || (cp.origin_y % comp_bh) != 0u ||
-                        (!x_at_edge && (cp.copy_width % comp_bw) != 0u) ||
-                        (!y_at_edge && (cp.copy_height % comp_bh) != 0u)) {
+                    // Origin on a block edge; a size that is not whole blocks covers the blocks it
+                    // touches (Apple driver behaviour), which stay inside the texture's block grid.
+                    if ((cp.origin_x % comp_bw) != 0u || (cp.origin_y % comp_bh) != 0u) {
                         return NM_EMIT_ERR_INVALID_ALIGNMENT;
                     }
                 }

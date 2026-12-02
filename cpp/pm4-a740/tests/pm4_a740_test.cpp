@@ -11400,13 +11400,29 @@ void test_bc1_to_bc7_descriptors_layout_and_blits() {
             assert(nm_pm4_a740_emit_batch(b_bad_org.data(), b_bad_org.size(), as_gen, nullptr, &bad_res) ==
                    NM_EMIT_ERR_INVALID_ALIGNMENT);
 
-            // Non-edge non-multiple-of-4 copy_width (6 inside 4080) MUST reject with INVALID_ALIGNMENT.
-            cp.origin_x = 0u;
-            cp.copy_width = 6u;
+            // A size that is not whole blocks covers the blocks it touches, as Apple's driver does: Photos'
+            // aspect-fit sprite 240x150 at (480, 0) is blocks (120, 0)..(179, 37).
+            cp.origin_x = 480u;
+            cp.copy_width = 240u;
+            cp.copy_height = 150u;
+            cp.buf_bytes_per_row = 960u;
             std::memcpy(pl.data(), &cp, sizeof(cp));
-            auto b_bad_ext = build_batch(as_gen, {c}, ress, {}, {}, pl);
-            assert(nm_pm4_a740_emit_batch(b_bad_ext.data(), b_bad_ext.size(), as_gen, nullptr, &bad_res) ==
-                   NM_EMIT_ERR_INVALID_ALIGNMENT);
+            auto b_sprite = build_batch(as_gen, {c}, ress, {}, {}, pl);
+            NmPm4SegmentedResult sprite_res{};
+            assert(nm_pm4_a740_emit_batch(b_sprite.data(), b_sprite.size(), as_gen, nullptr, &sprite_res) ==
+                   NM_EMIT_OK);
+            bool saw_sprite_br = false;
+            for (const auto &[reg, val] : extract_reg_writes(sprite_res.words, sprite_res.word_count)) {
+                if (reg == reg_dst_br) {
+                    assert(val == static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = 179, .y = 37).value));
+                    saw_sprite_br = true;
+                }
+            }
+            assert(saw_sprite_br);
+            nm_pm4_a740_result_free(&sprite_res);
+            cp.origin_x = 0u;
+            cp.copy_height = 240u;
+            cp.buf_bytes_per_row = 16320u;
 
             // UBWC_4 BC7 B2T MUST reject with UNSUPPORTED_FEATURE.
             cp.copy_width = 4080u;

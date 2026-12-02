@@ -4933,6 +4933,29 @@ mod tests {
             PlanError::Emit(EmitStatus::InvalidArgument)
         );
 
+        // A size that is not whole blocks covers the blocks it touches, as Apple's driver does: Photos'
+        // aspect-fit sprite 240x150 at (480, 0) is 60x38 blocks (960 B rows), 121x61 at (960, 0) is 31x16.
+        let mut sprite = CommandPlan::new(9204, BackendKind::XnuAdreno, 0, 0);
+        sprite
+            .blit_copy_buffer_to_texture(staging_tok, 0, 960, bc7_tok, 0, 4080, 240, 16320, 480, 0, 240, 150)
+            .unwrap();
+        sprite
+            .blit_copy_texture_to_buffer(bc7_tok, 0, 4080, 240, 16320, 480, 0, 240, 150, staging_tok, 0, 960)
+            .unwrap();
+        sprite
+            .blit_copy_buffer_to_texture(staging_tok, 0, 496, bc7_tok, 0, 4080, 240, 16320, 960, 0, 121, 61)
+            .unwrap();
+        assert!(sprite.freeze_to_batch(&reg, &mut cache, 1).is_ok());
+        // Rows one block short of what the sprite covers (59 x 16 B < 960 B) are still rejected.
+        let mut short_row = CommandPlan::new(9205, BackendKind::XnuAdreno, 0, 0);
+        short_row
+            .blit_copy_buffer_to_texture(staging_tok, 0, 944, bc7_tok, 0, 4080, 240, 16320, 480, 0, 240, 150)
+            .unwrap();
+        assert_eq!(
+            short_row.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
+            PlanError::Emit(EmitStatus::InvalidArgument)
+        );
+
         // Undersized buffer stride (4080 < 16320) must be rejected with InvalidArgument.
         let mut bad_bpr = CommandPlan::new(9202, BackendKind::XnuAdreno, 0, 0);
         bad_bpr
