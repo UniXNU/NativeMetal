@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr const char *kRevision = "air-to-nir-v21-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevision = "air-to-nir-v22-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {

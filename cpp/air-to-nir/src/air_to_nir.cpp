@@ -4791,17 +4791,28 @@ private:
             nir_demote(&b_);
             return true;
         }
-        if (starts_with(name, "air.dfdx.") && !args.empty() && args[0].ssa) {
-            out.ssa = nir_ddx(&b_, args[0].ssa);
-            return true;
-        }
-        if (starts_with(name, "air.dfdy.") && !args.empty() && args[0].ssa) {
-            out.ssa = nir_ddy(&b_, args[0].ssa);
-            return true;
-        }
-        if (starts_with(name, "air.fwidth.") && !args.empty() && args[0].ssa) {
-            out.ssa = nir_fadd(&b_, nir_fabs(&b_, nir_ddx(&b_, args[0].ssa)),
-                               nir_fabs(&b_, nir_ddy(&b_, args[0].ssa)));
+        const bool derivative_x = starts_with(name, "air.dfdx.") || starts_with(name, "air.fast_dfdx.");
+        const bool derivative_y = starts_with(name, "air.dfdy.") || starts_with(name, "air.fast_dfdy.");
+        if ((derivative_x || derivative_y || starts_with(name, "air.fwidth.")) &&
+            !args.empty() && args[0].ssa) {
+            // Mesa ir3 hardcodes cat5.type = TYPE_F32 for DSX/DSY/DSXPP/DSYPP instructions;
+            // widen FP16 inputs to FP32 before taking derivatives and narrow back, and use
+            // fine derivatives in fragment shaders (matching Metal dfdx/dfdy semantics).
+            nir_def *value = args[0].ssa;
+            const bool widen_f16 = (value->bit_size == 16);
+            nir_def *src = widen_f16 ? nir_f2f32(&b_, value) : value;
+            const bool fine = (entry_.stage == AirStage::Fragment);
+            nir_def *deriv = nullptr;
+            if (derivative_x) {
+                deriv = fine ? nir_ddx_fine(&b_, src) : nir_ddx(&b_, src);
+            } else if (derivative_y) {
+                deriv = fine ? nir_ddy_fine(&b_, src) : nir_ddy(&b_, src);
+            } else {
+                nir_def *dx = fine ? nir_ddx_fine(&b_, src) : nir_ddx(&b_, src);
+                nir_def *dy = fine ? nir_ddy_fine(&b_, src) : nir_ddy(&b_, src);
+                deriv = nir_fadd(&b_, nir_fabs(&b_, dx), nir_fabs(&b_, dy));
+            }
+            out.ssa = widen_f16 ? nir_f2f16(&b_, deriv) : deriv;
             return true;
         }
 
@@ -10231,7 +10242,10 @@ private:
                        starts_with(name, "air.simdgroup_") ||
                        starts_with(name, "air.quad_") ||
                        starts_with(name, "air.dfdx") ||
-                       starts_with(name, "air.dfdy");
+                       starts_with(name, "air.fast_dfdx") ||
+                       starts_with(name, "air.dfdy") ||
+                       starts_with(name, "air.fast_dfdy") ||
+                       starts_with(name, "air.fwidth");
             };
             std::unordered_map<const AirFunction *, uint8_t> fn_conv_memo; // 1=visiting, 2=no, 3=yes
             std::unordered_set<const StitchGraphDef *> sg_conv_vis;

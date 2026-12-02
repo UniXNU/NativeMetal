@@ -1639,8 +1639,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     }
 
     if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v21-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v21-a750r3 compiler revision for cache invalidation, got '%s'\n",
+                    "air-to-nir-v22-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v22-a750r3 compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
     }
@@ -4320,6 +4320,93 @@ static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compile
     return true;
 }
 
+bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3) {
+    // Fragment shader taking half4 input and calling air.dfdx.v4f16, air.fast_dfdy.v4f16,
+    // and air.fwidth.v4f16. Verifies FP16 inputs are widened to FP32 around ddx_fine/ddy_fine
+    // so ir3's TYPE_F32 DSX/DSY never misinterprets half registers, and ir3 compiles cleanly.
+    ModBuilder mb;
+    const uint32_t tf16 = mb.t_half();
+    const uint32_t tv4h = mb.t_vec(tf16, 4);
+    const uint32_t fn_t = mb.t_fn(tv4h, {tv4h});
+    const uint32_t fidx = mb.add_func("v22_fp16_deriv_fs", fn_t, false);
+    const uint32_t dfdx_fn = mb.add_func("air.dfdx.v4f16", mb.t_fn(tv4h, {tv4h}), true);
+    const uint32_t fast_dfdy_fn = mb.add_func("air.fast_dfdy.v4f16", mb.t_fn(tv4h, {tv4h}), true);
+    const uint32_t fwidth_fn = mb.add_func("air.fwidth.v4f16", mb.t_fn(tv4h, {tv4h}), true);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+    AirInst c0{}; c0.kind = InstKind::Call; c0.type_id = tv4h;
+    c0.callee_val_id = mb.mod.functions[dfdx_fn].value_id;
+    c0.operands = {args[0]};
+    const uint32_t dx = mb.emit(fidx, 0, c0);
+
+    AirInst c1{}; c1.kind = InstKind::Call; c1.type_id = tv4h;
+    c1.callee_val_id = mb.mod.functions[fast_dfdy_fn].value_id;
+    c1.operands = {args[0]};
+    const uint32_t dy = mb.emit(fidx, 0, c1);
+
+    AirInst c2{}; c2.kind = InstKind::Call; c2.type_id = tv4h;
+    c2.callee_val_id = mb.mod.functions[fwidth_fn].value_id;
+    c2.operands = {args[0]};
+    const uint32_t fw = mb.emit(fidx, 0, c2);
+
+    AirInst a0{}; a0.kind = InstKind::BinOp; a0.opcode = 0; a0.type_id = tv4h;
+    a0.operands = {dx, dy};
+    const uint32_t s0 = mb.emit(fidx, 0, a0);
+
+    AirInst a1{}; a1.kind = InstKind::BinOp; a1.opcode = 0; a1.type_id = tv4h;
+    a1.operands = {s0, fw};
+    const uint32_t s1 = mb.emit(fidx, 0, a1);
+
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4h; ret.operands = {s1};
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Fragment;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "v22_fp16_deriv_fs";
+    AirArgMeta in0{};
+    in0.arg_index = 0;
+    in0.kind = AirArgKind::FragmentInput;
+    in0.stage_io_tag = "generated(5colorDv4_Dh)";
+    in0.type_name = "half4";
+    ep.inputs = {in0};
+    AirOutputMeta out0{};
+    out0.struct_elem_index = 0;
+    out0.kind = AirOutputKind::RenderTarget;
+    out0.rt_index = 0;
+    out0.type_name = "half4";
+    ep.outputs = {out0};
+
+    LoweringOptions opts;
+    opts.allow_fp16 = true;
+    opts.capture_nir = true;
+    opts.capture_disasm = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] v22 fp16 derivatives compile failed: st=%d err=%s\n",
+                     res.status, res.error_detail.c_str());
+        return false;
+    }
+    if (res.nir_text.find("32 ") == std::string::npos ||
+        res.nir_text.find("ddx_fine") == std::string::npos ||
+        res.nir_text.find("ddy_fine") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] v22 fp16 derivatives missing 32-bit ddx_fine/ddy_fine in NIR:\n%s\n",
+                     res.nir_text.c_str());
+        return false;
+    }
+    if (res.nir_text.find("16 ") != std::string::npos &&
+        (res.nir_text.find("16  = ddx") != std::string::npos ||
+         res.nir_text.find("16  = ddy") != std::string::npos)) {
+        std::fprintf(stderr, "[FAIL] v22 fp16 derivatives still emitted 16-bit ddx/ddy in NIR:\n%s\n",
+                     res.nir_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] v22 fp16+fast fragment derivatives widen half->float around ddx_fine/ddy_fine and compile to ir3\n");
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -4370,6 +4457,7 @@ int main() {
     if (!test_inspect_reflection_struct_array_and_unused()) ++failures;
     if (!test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(ir3)) ++failures;
     if (!test_v21_tier2_argbuf_global_addr_no_tier1_hijack(ir3)) ++failures;
+    if (!test_v22_fp16_and_fast_derivatives(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
