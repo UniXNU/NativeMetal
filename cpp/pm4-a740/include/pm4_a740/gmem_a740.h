@@ -92,6 +92,16 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
                                                   uint32_t resolve_mask,
                                                   NmA740GmemTilePlan *out_plan);
 
+/* Returns 1 if the GMEM store of a 1x colour attachment uses an exact-rect A2D CP_BLIT
+ * (Mesa tu_attachment_store_unaligned + store_cp_blit) instead of BLIT_EVENT_STORE, whose
+ * 16x4-aligned rect would either run past a linear surface without 16x4 padding or (for a
+ * cleared / don't-care attachment) overwrite valid pixels outside renderArea. Such attachments
+ * are not pre-loaded with BLIT_EVENT_LOAD. Shared by the tile emitter and its word budget. */
+int nm_a740_gmem_color_store_uses_cp_blit(const NmRenderPassAttachmentDesc *att,
+                                          uint32_t sample_count,
+                                          uint32_t render_w,
+                                          uint32_t render_h);
+
 #ifdef __cplusplus
 }
 #endif

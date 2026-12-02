@@ -3,6 +3,7 @@
 // Cross-checked bit-for-bit against pinned Mesa 85fda3b36405 (`fd6_layout.c`, `fd6_view.cc`)
 // and golden A740 captures (`01_desktop_idle__pid169__sub1.txt:804,995`).
 
+#include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/ubwc_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 
@@ -48,6 +49,28 @@ bool is_r8g8_2comp_format(uint16_t fmt) {
            fmt == NM_FMT_RG8_SNORM || fmt == NM_FMT_RG8_UINT || fmt == NM_FMT_RG8_SINT;
 }
 
+bool is_bc_compressed_format(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_BC1_RGBA:
+        case NM_FMT_BC1_RGBA_SRGB:
+        case NM_FMT_BC2_RGBA:
+        case NM_FMT_BC2_RGBA_SRGB:
+        case NM_FMT_BC3_RGBA:
+        case NM_FMT_BC3_RGBA_SRGB:
+        case NM_FMT_BC4_R_UNORM:
+        case NM_FMT_BC4_R_SNORM:
+        case NM_FMT_BC5_RG_UNORM:
+        case NM_FMT_BC5_RG_SNORM:
+        case NM_FMT_BC6H_RGB_FLOAT:
+        case NM_FMT_BC6H_RGB_UFLOAT:
+        case NM_FMT_BC7_RGBA_UNORM:
+        case NM_FMT_BC7_RGBA_UNORM_SRGB:
+            return true;
+        default:
+            return false;
+    }
+}
+
 uint32_t base_cpp_tiled63(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_A8_UNORM:
@@ -67,6 +90,10 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
+        case NM_FMT_B5G6R5_UNORM:
+        case NM_FMT_A1BGR5_UNORM:
+        case NM_FMT_ABGR4_UNORM:
+        case NM_FMT_BGR5A1_UNORM:
         case NM_FMT_DEPTH16_UNORM:          return 2u;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:
@@ -97,10 +124,24 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
         case NM_FMT_RGBA16_SNORM:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA16_SINT:
-        case NM_FMT_RGBA16_FLOAT:           return 8u;
+        case NM_FMT_RGBA16_FLOAT:
+        case NM_FMT_BC1_RGBA:
+        case NM_FMT_BC1_RGBA_SRGB:
+        case NM_FMT_BC4_R_UNORM:
+        case NM_FMT_BC4_R_SNORM:            return 8u;
         case NM_FMT_RGBA32_UINT:
         case NM_FMT_RGBA32_SINT:
-        case NM_FMT_RGBA32_FLOAT:           return 16u;
+        case NM_FMT_RGBA32_FLOAT:
+        case NM_FMT_BC2_RGBA:
+        case NM_FMT_BC2_RGBA_SRGB:
+        case NM_FMT_BC3_RGBA:
+        case NM_FMT_BC3_RGBA_SRGB:
+        case NM_FMT_BC5_RG_UNORM:
+        case NM_FMT_BC5_RG_SNORM:
+        case NM_FMT_BC6H_RGB_FLOAT:
+        case NM_FMT_BC6H_RGB_UFLOAT:
+        case NM_FMT_BC7_RGBA_UNORM:
+        case NM_FMT_BC7_RGBA_UNORM_SRGB:    return 16u;
         default:                            return 0u;
     }
 }
@@ -209,11 +250,11 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     if (width < NM_A740_UBWC_MIN_WIDTH) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t samples = sample_count ? sample_count : 1u;
     if (samples != 1u && samples != 2u && samples != 4u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t mips = mip_levels ? mip_levels : 1u;
     const uint32_t nlayers = layers ? layers : 1u;
@@ -223,16 +264,16 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
     // Contract 7 strict honesty: Phase 3 Layer 3 UBWC 4.0 supports single-mip (mips == 1)
     // surfaces; multi-mip UBWC requires per-mip linear fallback tables when mip width < 16.
     if (mips > 1u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
 
     const uint32_t base_cpp = base_cpp_ubwc(pixel_format);
     if (base_cpp == 0u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     uint32_t bw = 0u, bh = 0u;
     if (!get_ubwc_blocksize(pixel_format, base_cpp, samples, bw, bh)) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t cpp = base_cpp * samples;
     const uint32_t cpp_shift = ctz_u32(cpp);
@@ -374,7 +415,7 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
     }
     const uint32_t samples = sample_count ? sample_count : 1u;
     if (samples != 1u && samples != 2u && samples != 4u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t nlayers = layers ? layers : 1u;
     if (nlayers > 2048u) {
@@ -382,12 +423,16 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
     }
     const uint32_t base_cpp = base_cpp_tiled63(pixel_format);
     if (base_cpp == 0u) {
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    const bool is_bc = is_bc_compressed_format(pixel_format);
+    if (is_bc && samples > 1u) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
     const uint32_t cpp = base_cpp * samples;
     const uint32_t cpp_shift = ctz_u32(cpp);
 
-    // Exact match to Mesa 85fda3b36405 fd6_layout.c:78-92 fdl6_tile_alignment:
+    // Exact match to Mesa 85fda3b36405 fd6_layout.c:78-92 fdl6_tile_alignment & 266-283:
     uint32_t pitchalign_rel = cpp_shift;
     uint32_t height_align = 16u;
     if ((is_r8g8_2comp_format(pixel_format) && samples == 1u) || cpp == 1u) {
@@ -397,13 +442,15 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
         pitchalign_rel = 2u;
     }
     const uint32_t pitch_align_bytes = 1u << (pitchalign_rel + 6u);
-    const uint64_t raw_row = static_cast<uint64_t>(width) * static_cast<uint64_t>(cpp);
+    const uint32_t nblocksx = is_bc ? ceil_div_u32(width, 4u) : width;
+    const uint32_t nblocksy = is_bc ? ceil_div_u32(height, 4u) : height;
+    const uint64_t raw_row = static_cast<uint64_t>(nblocksx) * static_cast<uint64_t>(cpp);
     const uint64_t pitch_64 = align_up_u64(raw_row, pitch_align_bytes);
     if (pitch_64 > 0x3FFFC0ULL) {
         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
     }
     const uint32_t pitch = static_cast<uint32_t>(pitch_64);
-    const uint32_t h_aligned = align_up_u32(align_up_u32(height, height_align), 4u);
+    const uint32_t h_aligned = align_up_u32(align_up_u32(nblocksy, height_align), 4u);
     uint64_t layer_size = align_up_u64(
         static_cast<uint64_t>(h_aligned) * static_cast<uint64_t>(pitch),
         NM_A740_UBWC_BASE_ALIGN);

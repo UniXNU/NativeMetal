@@ -246,6 +246,18 @@ int32_t nm_v2_batch_dispatch_compute_ex(NmV2CommandBatch *batch, uint32_t gx, ui
                                         uint32_t bound_count,
                                         const uint8_t *push_consts,
                                         uint32_t push_const_bytes);
+int32_t nm_v2_batch_dispatch_compute_unaligned_ex(NmV2CommandBatch *batch, uint32_t gx, uint32_t gy, uint32_t gz,
+                                                  uint32_t lx, uint32_t ly, uint32_t lz,
+                                                  uint32_t last_lx, uint32_t last_ly, uint32_t last_lz,
+                                                  const uint64_t *bound_token_ids,
+                                                  const uint32_t *bound_token_gens,
+                                                  const uint16_t *bound_token_kinds,
+                                                  const uint64_t *bound_offsets,
+                                                  const uint32_t *bound_slots,
+                                                  const uint8_t *bound_is_write,
+                                                  uint32_t bound_count,
+                                                  const uint8_t *push_consts,
+                                                  uint32_t push_const_bytes);
 
 typedef struct NmV2RenderAttachmentDesc {
     uint64_t token_id;
@@ -600,6 +612,9 @@ int32_t nm_v2_batch_blit_generate_mipmaps(NmV2CommandBatch *batch, uint64_t tex_
 int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
                                  uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
                                  uint64_t value);
+/* Write the GPU CP_ALWAYS_ON_COUNTER (64-bit, 19.2 MHz) to dst + dst_offset (8-byte aligned). */
+int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
+                                    uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset);
 int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
                                uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
                                uint64_t value, uint32_t gpu_poll);
@@ -885,6 +900,10 @@ uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t wid
 uint32_t nm_v2_required_linear_bytes_per_row_msaa(uint16_t pixel_format, uint32_t width,
                                                   uint32_t sample_count);
 uint32_t nm_v2_bytes_per_pixel(uint16_t pixel_format);
+uint32_t nm_v2_format_block_info(uint16_t pixel_format,
+                                 uint32_t *out_block_w,
+                                 uint32_t *out_block_h,
+                                 uint32_t *out_bytes_per_block);
 uint32_t nm_v2_is_bc_format(uint16_t pixel_format);
 uint32_t nm_v2_block_size_bytes(uint16_t pixel_format);
 uint32_t nm_v2_block_width(uint16_t pixel_format);

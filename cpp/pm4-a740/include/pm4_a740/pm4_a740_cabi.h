@@ -20,6 +20,31 @@ extern "C" {
  * while preserving all internal emitter validation, BO tracking, and hazard/fusion checks. */
 #define NM_PM4_EMIT_FLAG_NO_RELOC_TABLES (1u << 1)
 
+#define NM_PM4_LRZ_MAX_SLOTS 4u
+#define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
+
+typedef struct NmPm4LrzSlot {
+    uint64_t depth_va;
+    uint64_t lrz_buf_va;
+    uint64_t last_use_seq;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixel_format;
+    uint32_t clear_depth_bits;
+    uint8_t valid;
+    uint8_t prev_dir;                  /* 0=UNKNOWN, 1=LESS, 2=GREATER */
+    uint8_t disable_write_for_rp;      /* 0 or 1 */
+    uint8_t color_written_with_z_test; /* 0 or 1 */
+    uint32_t reserved;
+} NmPm4LrzSlot;
+
+typedef struct NmPm4LrzTracker {
+    uint64_t seq;
+    uint32_t slot_bytes; /* per-slot byte capacity (e.g. 512 KiB inside 2 MiB lrz_scratch_bo) */
+    uint32_t flags;      /* bitmask of NM_PM4_LRZ_TRACKER_FLAG_* */
+    NmPm4LrzSlot slots[NM_PM4_LRZ_MAX_SLOTS];
+} NmPm4LrzTracker;
+
 typedef struct NmPm4EmitConfig {
     uint32_t max_dwords_per_ib;
     uint32_t max_bo_refs_per_ib;
@@ -27,6 +52,10 @@ typedef struct NmPm4EmitConfig {
     uint32_t max_segments;
     uint32_t chip_id; /* 0 defaults to NM_ADRENO740_CHIP_ID; pass NM_ADRENO750_CHIP_ID for A750 */
     uint32_t flags;   /* bitmask of NM_PM4_EMIT_FLAG_* */
+    uint64_t lrz_scratch_va;    /* optional 4 KiB-aligned GPU VA for intra-pass Sysmem HW LRZ */
+    uint32_t lrz_scratch_bytes; /* byte capacity of lrz_scratch_va (0 disables HW LRZ) */
+    uint32_t reserved_lrz;
+    NmPm4LrzTracker *lrz_tracker; /* optional cross-pass persistent LRZ slot tracker (NULL = intra-pass only) */
 } NmPm4EmitConfig;
 
 /* Intra-BO IB2 relocation entry emitted when NM_PM4_EMIT_FLAG_GMEM_IB2 outlines a multi-tile
@@ -72,6 +101,12 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess(const uint8_t *batch_bytes, size_t
 
 /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
 void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
+
+/* Diagnostics: when the last emit on this thread failed at an instrumented check, write its
+ * "file:line" into site_out and the index/opcode of the command being emitted, clear the record and
+ * return 1; return 0 when nothing was recorded. */
+int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
+                                  uint32_t *opcode_out);
 
 /* Export a SegmentedResult to a Mesa .rd file on disk for offline cffdump verification. */
 NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,

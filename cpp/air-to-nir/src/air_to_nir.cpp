@@ -72,7 +72,9 @@ struct PointerRef {
     uint32_t tex_dim = 2;
     bool tex_array = false;
     bool tex_depth = false;
+    bool is_resource_array_ptr = false;
     uint32_t access = 1;
+    uint32_t address_space = 1; // Metal address space of the buffer (1 = device, 2 = constant)
     uint32_t fc_index = 0;
     uint32_t shared_base = 0;
     nir_variable *local_var = nullptr;
@@ -436,7 +438,9 @@ static bool ptr_same_storage_base(const PointerRef &a, const PointerRef &b) {
             return a.vft_location == b.vft_location;
         default:
             return a.metal_index == b.metal_index && a.desc_slot == b.desc_slot &&
-                   a.is_null_tex == b.is_null_tex;
+                   a.is_null_tex == b.is_null_tex &&
+                   a.is_resource_array_ptr == b.is_resource_array_ptr &&
+                   a.array_length == b.array_length;
     }
 }
 
@@ -620,6 +624,130 @@ private:
     std::unordered_map<const nir_variable *, std::vector<uint64_t>> local_alloca_ptr_offsets_;
     std::unordered_set<const AirModule *> initialized_mods_;
     std::unordered_set<uint64_t> recorded_bindings_;
+
+    bool ptr_base_matches_result_ptr_type(const PointerRef &base, uint32_t res_ptr_tid) const {
+        if (!cur_mod_ || res_ptr_tid >= cur_mod_->types.size()) return true;
+        const AirType &rt = cur_mod_->types[res_ptr_tid];
+        if (rt.kind != TypeKind::Pointer) return true;
+        if (base.kind == PtrKind::Invalid || base.kind == PtrKind::PredicatedOff) return true;
+        const uint32_t etid = rt.elem_type;
+        if (etid >= cur_mod_->types.size()) return true;
+        const AirType &et = cur_mod_->types[etid];
+        if (et.kind == TypeKind::Opaque) {
+            if (et.name.find("texture") != std::string::npos || et.name.find("depth") != std::string::npos) {
+                return base.kind == PtrKind::Texture;
+            }
+            if (et.name.find("sampler") != std::string::npos) {
+                return base.kind == PtrKind::Sampler || base.kind == PtrKind::InlineSampler;
+            }
+            if (et.name.find("visible_function_table") != std::string::npos) {
+                return base.kind == PtrKind::VisibleFuncTable;
+            }
+            return true;
+        }
+        if (base.kind == PtrKind::Texture || base.kind == PtrKind::Sampler ||
+            base.kind == PtrKind::InlineSampler || base.kind == PtrKind::VisibleFuncTable) {
+            return base.is_resource_array_ptr;
+        }
+        if (base.kind == PtrKind::VisibleFuncPtr || base.kind == PtrKind::FunctionRef) {
+            return et.kind == TypeKind::Function;
+        }
+        return true;
+    }
+
+    static bool can_scalar_load_from_ptr(const PointerRef &p, int depth = 0) {
+        if (depth > 16) return false;
+        switch (p.kind) {
+            case PtrKind::DeviceBuffer:
+            case PtrKind::ConstantBuffer:
+            case PtrKind::ThreadgroupBuffer:
+            case PtrKind::ArgumentBuffer:
+            case PtrKind::LocalAlloca:
+            case PtrKind::ConstGlobalData:
+            case PtrKind::FuncConstGlobal:
+            case PtrKind::PredicatedOff:
+                return !p.is_resource_array_ptr;
+            case PtrKind::Selected:
+                return (p.sel_true && can_scalar_load_from_ptr(*p.sel_true, depth + 1)) ||
+                       (p.sel_false && can_scalar_load_from_ptr(*p.sel_false, depth + 1));
+            default:
+                return false;
+        }
+    }
+
+    bool unwrap_resource_array_type(uint32_t tid,
+                                    uint32_t &out_count,
+                                    uint32_t &out_elem_tid,
+                                    bool &out_wrapped_struct) const {
+        out_count = 0;
+        out_elem_tid = 0;
+        out_wrapped_struct = false;
+        if (!cur_mod_ || tid >= cur_mod_->types.size()) return false;
+        const AirType &t = cur_mod_->types[tid];
+        if (t.kind == TypeKind::Array && t.count > 0 && t.count <= 64u &&
+            t.elem_type < cur_mod_->types.size() && cur_mod_->types[t.elem_type].kind == TypeKind::Pointer) {
+            out_count = static_cast<uint32_t>(t.count);
+            out_elem_tid = t.elem_type;
+            return true;
+        }
+        if (t.kind == TypeKind::Struct && t.fields.size() == 1u) {
+            const uint32_t ftid = t.fields[0];
+            if (ftid < cur_mod_->types.size()) {
+                const AirType &ft = cur_mod_->types[ftid];
+                if (ft.kind == TypeKind::Array && ft.count > 0 && ft.count <= 64u &&
+                    ft.elem_type < cur_mod_->types.size() && cur_mod_->types[ft.elem_type].kind == TypeKind::Pointer) {
+                    out_count = static_cast<uint32_t>(ft.count);
+                    out_elem_tid = ft.elem_type;
+                    out_wrapped_struct = true;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    PointerRef make_resource_array_elem(const PointerRef &arr_ptr,
+                                        uint32_t elem_idx,
+                                        uint32_t pointee_tid,
+                                        bool emit_zero_off = true) {
+        PointerRef ep = arr_ptr;
+        ep.is_resource_array_ptr = false;
+        ep.array_length = 1u;
+        ep.metal_index = arr_ptr.metal_index + elem_idx;
+        ep.desc_slot = arr_ptr.desc_slot + elem_idx;
+        if (pointee_tid) ep.pointee_tid = pointee_tid;
+        ep.byte_offset = emit_zero_off ? nir_imm_int(&b_, 0) : nullptr;
+        return ep;
+    }
+
+    PointerRef resolve_resource_array_ptr_load(const PointerRef &arr_ptr, nir_def *off, uint32_t pointee_tid) {
+        const uint32_t count = std::min<uint32_t>(std::max(1u, arr_ptr.array_length), 64u);
+        uint64_t bo = 0;
+        if (eval_const_u64(off, bo)) {
+            const uint32_t ei = static_cast<uint32_t>(bo / 8u);
+            if (ei < count) {
+                return make_resource_array_elem(arr_ptr, ei, pointee_tid);
+            }
+            PointerRef inv{};
+            inv.kind = (arr_ptr.kind == PtrKind::Texture) ? PtrKind::Texture : PtrKind::Invalid;
+            inv.is_null_tex = (arr_ptr.kind == PtrKind::Texture);
+            if (arr_ptr.kind == PtrKind::Texture) inv.null_tex_cond = nir_imm_true(&b_);
+            inv.pointee_tid = pointee_tid;
+            inv.byte_offset = nir_imm_int(&b_, 0);
+            return inv;
+        }
+        auto build_tree = [&](auto &self, uint32_t lo, uint32_t hi) -> PointerRef {
+            if (lo + 1u >= hi) {
+                return make_resource_array_elem(arr_ptr, lo, pointee_tid);
+            }
+            const uint32_t mid = lo + (hi - lo) / 2u;
+            nir_def *cond = (lo + 1u == mid)
+                                ? nir_ieq(&b_, off, nir_imm_intN_t(&b_, static_cast<uint64_t>(lo) * 8u, off->bit_size))
+                                : nir_ult(&b_, off, nir_imm_intN_t(&b_, static_cast<uint64_t>(mid) * 8u, off->bit_size));
+            return combine_selected_ptrs(cond, self(self, lo, mid), self(self, mid, hi), pointee_tid);
+        };
+        return build_tree(build_tree, 0u, count);
+    }
 
     void collect_type_ptr_offsets(uint32_t tid,
                                   uint64_t base_off,
@@ -1124,6 +1252,32 @@ private:
             if (arg.kind == AirArgKind::Buffer || arg.kind == AirArgKind::Texture ||
                 arg.kind == AirArgKind::Sampler || arg.kind == AirArgKind::ArgumentBuffer ||
                 arg.kind == AirArgKind::VisibleFunctionTable) {
+                uint32_t arr_cnt = 0, elem_tid = 0;
+                bool wrapped = false;
+                if (unwrap_resource_array_type(tid, arr_cnt, elem_tid, wrapped)) {
+                    AirVal arr_v;
+                    arr_v.type_id = wrapped ? cur_mod_->types[tid].fields[0] : tid;
+                    arr_v.is_agg = true;
+                    arr_v.agg.reserve(arr_cnt);
+                    for (uint32_t ei = 0; ei < arr_cnt; ++ei) {
+                        AirVal ev;
+                        ev.type_id = elem_tid;
+                        ev.is_ptr = true;
+                        ev.ptr.kind = PtrKind::PredicatedOff;
+                        ev.ptr.is_null_tex = true;
+                        if (arg.kind == AirArgKind::Texture) ev.ptr.null_tex_cond = nir_imm_true(&b_);
+                        ev.ptr.pointee_tid = cur_mod_->types[elem_tid].elem_type;
+                        ev.ptr.byte_offset = nir_imm_int(&b_, 0);
+                        arr_v.agg.push_back(std::move(ev));
+                    }
+                    if (wrapped) {
+                        av.is_agg = true;
+                        av.agg.push_back(std::move(arr_v));
+                    } else {
+                        av = std::move(arr_v);
+                    }
+                    return true;
+                }
                 av.is_ptr = true;
                 av.ptr.kind = PtrKind::PredicatedOff;
                 av.ptr.is_null_tex = true;
@@ -1140,6 +1294,89 @@ private:
             return true;
         }
 
+        auto bind_resource_array_if_applicable = [&](bool &handled) -> bool {
+            handled = false;
+            if (arg.kind != AirArgKind::Texture && arg.kind != AirArgKind::Sampler && arg.kind != AirArgKind::Buffer) {
+                return true;
+            }
+            // Case 1: By-value array<texture2d/sampler/buffer, N> ([N x ptr] or { [N x ptr] }).
+            uint32_t arr_cnt = 0, elem_tid = 0;
+            bool wrapped = false;
+            if (unwrap_resource_array_type(tid, arr_cnt, elem_tid, wrapped)) {
+                handled = true;
+                AirVal arr_v;
+                arr_v.type_id = wrapped ? cur_mod_->types[tid].fields[0] : tid;
+                arr_v.is_agg = true;
+                arr_v.agg.reserve(arr_cnt);
+                for (uint32_t ei = 0; ei < arr_cnt; ++ei) {
+                    AirArgMeta elem_arg = arg;
+                    elem_arg.location_index = arg.location_index + ei;
+                    elem_arg.array_length = 1u;
+                    AirVal ev;
+                    if (!bind_single_entry_arg(elem_arg, elem_tid, explicit_frag_vars, next_frag_var, next_vert_attr, ev)) {
+                        return false;
+                    }
+                    arr_v.agg.push_back(std::move(ev));
+                }
+                if (wrapped) {
+                    av.is_agg = true;
+                    av.agg.push_back(std::move(arr_v));
+                } else {
+                    av = std::move(arr_v);
+                }
+                return true;
+            }
+            // Case 2: Pointer to resource array (e.g. [N x tex*]*, { [N x tex*] }*, or tex** with array_length>=1).
+            if (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer) {
+                // An opaque pointer has no element type (elem_type 0 may even alias this very type),
+                // so it can never be taken for a pointer to a resource array.
+                const bool is_opaque = cur_mod_->types[tid].is_opaque_ptr;
+                const uint32_t ptid = is_opaque ? 0u : cur_mod_->types[tid].elem_type;
+                uint32_t p_arr_cnt = 0, p_elem_tid = 0;
+                bool p_wrapped = false;
+                const bool pt_is_res_arr = !is_opaque && ptid != tid &&
+                                           unwrap_resource_array_type(ptid, p_arr_cnt, p_elem_tid, p_wrapped);
+                const bool pt_is_ptr = !is_opaque && ptid != tid && ptid < cur_mod_->types.size() &&
+                                       cur_mod_->types[ptid].kind == TypeKind::Pointer;
+                const bool is_tex_or_smp = (arg.kind == AirArgKind::Texture || arg.kind == AirArgKind::Sampler);
+                const bool is_arr_ptr =
+                    (is_tex_or_smp && (arg.array_length > 1u || pt_is_res_arr || pt_is_ptr)) ||
+                    (arg.kind == AirArgKind::Buffer && arg.array_length > 1u && (pt_is_res_arr || pt_is_ptr));
+                if (is_arr_ptr) {
+                    handled = true;
+                    const uint32_t count = std::min<uint32_t>(
+                        std::max(1u, arg.array_length > 1u ? arg.array_length : (p_arr_cnt > 0u ? p_arr_cnt : 1u)),
+                        64u);
+                    AirArgMeta base_arg = arg;
+                    base_arg.array_length = 1u;
+                    const uint32_t leaf_tid = pt_is_res_arr ? p_elem_tid : (pt_is_ptr ? ptid : tid);
+                    if (!bind_single_entry_arg(base_arg, leaf_tid, explicit_frag_vars, next_frag_var, next_vert_attr, av)) {
+                        return false;
+                    }
+                    av.type_id = tid;
+                    av.ptr.is_resource_array_ptr = true;
+                    av.ptr.array_length = count;
+                    av.ptr.pointee_tid = ptid;
+                    av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                    for (uint32_t ei = 1u; ei < count; ++ei) {
+                        AirArgMeta elem_arg = arg;
+                        elem_arg.location_index = arg.location_index + ei;
+                        elem_arg.array_length = 1u;
+                        AirVal dummy_ev;
+                        if (!bind_single_entry_arg(elem_arg, leaf_tid, explicit_frag_vars, next_frag_var, next_vert_attr, dummy_ev)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+        {
+            bool arr_handled = false;
+            if (!bind_resource_array_if_applicable(arr_handled)) return false;
+            if (arr_handled) return true;
+        }
+
         switch (arg.kind) {
             case AirArgKind::Buffer: {
                 av.is_ptr = true;
@@ -1147,6 +1384,7 @@ private:
                 av.ptr.desc_slot = arg.location_index;
                 av.ptr.buffer_size = arg.buffer_size;
                 av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
+                av.ptr.address_space = arg.address_space;
                 av.ptr.pointee_tid = (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer)
                                          ? cur_mod_->types[tid].elem_type
                                          : 0;
@@ -1203,6 +1441,7 @@ private:
                 av.ptr.desc_slot = arg.location_index;
                 av.ptr.buffer_size = arg.buffer_size;
                 av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
+                av.ptr.address_space = arg.address_space;
                 av.ptr.pointee_tid = (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer)
                                          ? cur_mod_->types[tid].elem_type
                                          : 0;
@@ -2145,7 +2384,8 @@ private:
         const AirArgBufField *hit = nullptr;
         uint32_t array_elem = 0;
         for (const auto &f : *ab_ptr.argbuf_fields) {
-            const uint32_t span = std::max(8u, f.byte_size);
+            const uint32_t min_span = std::max(1u, f.array_length) * 8u;
+            const uint32_t span = std::max(min_span, f.byte_size);
             if (byte_off >= f.byte_offset && byte_off < f.byte_offset + span) {
                 hit = &f;
                 array_elem = (byte_off - f.byte_offset) / 8u;
@@ -2170,6 +2410,7 @@ private:
         out_ptr.metal_index = field_id;
         out_ptr.desc_slot = slot;
         out_ptr.access = hit->access ? hit->access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
+        out_ptr.address_space = hit->address_space;
         out_ptr.buffer_size = hit->buffer_size;
         out_ptr.pointee_tid = (res_ptr_tid < cur_mod_->types.size() && cur_mod_->types[res_ptr_tid].kind == TypeKind::Pointer)
                                   ? cur_mod_->types[res_ptr_tid].elem_type
@@ -2292,14 +2533,27 @@ private:
                     }
                 }
             } else if (vit != local_alloca_ptrs_.end() && !vit->second.empty()) {
-                std::vector<std::pair<uint64_t, const LocalPtrSlot *>> slots;
-                slots.reserve(vit->second.size());
+                std::vector<std::pair<uint64_t, const LocalPtrSlot *>> all_slots;
+                std::vector<std::pair<uint64_t, const LocalPtrSlot *>> matched_slots;
+                all_slots.reserve(vit->second.size());
+                matched_slots.reserve(vit->second.size());
                 bool any_non_empty = false;
+                bool any_matched_non_empty = false;
                 for (const auto &[slot_off, lps] : vit->second) {
                     if (!lps.bases.empty()) any_non_empty = true;
-                    slots.push_back({slot_off, &lps});
+                    all_slots.push_back({slot_off, &lps});
+                    bool slot_compat = lps.bases.empty();
+                    for (const auto &b : lps.bases) {
+                        if (ptr_base_matches_result_ptr_type(b, res_tid)) {
+                            slot_compat = true;
+                            any_matched_non_empty = true;
+                            break;
+                        }
+                    }
+                    if (slot_compat) matched_slots.push_back({slot_off, &lps});
                 }
-                if (any_non_empty) {
+                auto &slots = any_matched_non_empty ? matched_slots : all_slots;
+                if (any_non_empty && !slots.empty()) {
                     std::sort(slots.begin(), slots.end(),
                               [](const auto &a, const auto &b) { return a.first < b.first; });
                     auto build_dyn_slot_tree = [&](auto &self, size_t lo, size_t hi) -> PointerRef {
@@ -2358,6 +2612,27 @@ private:
             }
             return true;
         }
+        // Handle loading a resource handle from a pointer-to-resource-array entry arg (e.g. array<texture2d, N>).
+        if (ptr.is_resource_array_ptr &&
+            (ptr.kind == PtrKind::Texture || ptr.kind == PtrKind::Sampler ||
+             ptr.kind == PtrKind::DeviceBuffer || ptr.kind == PtrKind::ConstantBuffer) &&
+            res_tid < cur_mod_->types.size()) {
+            const AirType &rt = cur_mod_->types[res_tid];
+            if (rt.kind == TypeKind::Pointer) {
+                nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+                out.is_ptr = true;
+                out.ptr = resolve_resource_array_ptr_load(ptr, off, rt.elem_type);
+                return true;
+            }
+            if (rt.kind == TypeKind::Integer && rt.bit_width == 64u) {
+                // LLVM SROA / InstCombine scalarized 8-byte opaque handle copy (bitcast + load i64).
+                nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+                out.is_ptr = true;
+                out.ptr = resolve_resource_array_ptr_load(ptr, off, 0u);
+                out.ssa = nir_imm_int64(&b_, 1);
+                return true;
+            }
+        }
         // Handle loading a resource pointer (device/constant buffer, texture, sampler, VFT) from an Argument Buffer!
         if (ptr.kind == PtrKind::Selected && ptr.sel_cond && ptr.sel_true && ptr.sel_false &&
             res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Pointer) {
@@ -2396,6 +2671,40 @@ private:
                         return true;
                     }
                     if (status_ != NM_AIR_OK) return false;
+                } else {
+                    const uint32_t ptid = cur_mod_->types[res_tid].elem_type;
+                    std::vector<std::pair<uint64_t, PointerRef>> cands;
+                    for (const auto &f : *ptr.argbuf_fields) {
+                        if (f.kind == AirArgKind::Unknown) continue;
+                        const uint32_t min_span = std::max(1u, f.array_length) * 8u;
+                        const uint32_t span = std::max(min_span, f.byte_size);
+                        for (uint32_t foff = f.byte_offset; foff + 8u <= f.byte_offset + span; foff += 8u) {
+                            PointerRef resolved;
+                            if (resolve_argbuf_ptr_field(ptr, foff, res_tid, resolved, false) &&
+                                ptr_base_matches_result_ptr_type(resolved, res_tid)) {
+                                if (!resolve_argbuf_ptr_field(ptr, foff, res_tid, resolved, true)) {
+                                    if (status_ != NM_AIR_OK) return false;
+                                    continue;
+                                }
+                                cands.push_back({foff, std::move(resolved)});
+                            }
+                        }
+                    }
+                    if (!cands.empty()) {
+                        std::sort(cands.begin(), cands.end(),
+                                  [](const auto &a, const auto &b) { return a.first < b.first; });
+                        auto build_ab_tree = [&](auto &self, size_t lo, size_t hi) -> PointerRef {
+                            if (lo + 1u >= hi) return cands[lo].second;
+                            const size_t mid = lo + (hi - lo) / 2u;
+                            nir_def *cond = (lo + 1u == mid)
+                                                ? nir_ieq(&b_, off, nir_imm_intN_t(&b_, cands[lo].first, off->bit_size))
+                                                : nir_ult(&b_, off, nir_imm_intN_t(&b_, cands[mid].first, off->bit_size));
+                            return combine_selected_ptrs(cond, self(self, lo, mid), self(self, mid, hi), ptid);
+                        };
+                        out.is_ptr = true;
+                        out.ptr = build_ab_tree(build_ab_tree, 0u, cands.size());
+                        return true;
+                    }
                 }
             }
             // Tier 2 Argument Buffer / device pointer / descriptor-table load -> 64-bit GlobalAddr
@@ -2484,6 +2793,19 @@ private:
                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched raw load from typed alloca");
             }
             out.ssa = load_from_word_array(ptr.local_var, off, res_tid);
+            // Preserve pointer provenance across SROA/InstCombine i64 handle copies through LocalAlloca.
+            if (res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Integer &&
+                cur_mod_->types[res_tid].bit_width == 64u) {
+                uint64_t bo = 0;
+                if (eval_const_u64(off, bo)) {
+                    if (auto vit = local_alloca_ptrs_.find(ptr.local_var); vit != local_alloca_ptrs_.end()) {
+                        if (auto oit = vit->second.find(bo); oit != vit->second.end() && !oit->second.bases.empty()) {
+                            out.is_ptr = true;
+                            out.ptr = load_local_ptr_slot(oit->second, 0u);
+                        }
+                    }
+                }
+            }
             return true;
         }
         if (ptr.kind == PtrKind::ConstGlobalData) {
@@ -2549,7 +2871,11 @@ private:
                                ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
             struct _nir_load_ssbo_indices idx{};
-            if (!(ptr.access & NM_AIR_ACCESS_WRITE)) {
+            if (ptr.address_space == 2u) {
+                // MSL `constant` memory cannot change during the draw/dispatch, so the load may be
+                // reordered (ir3 can then hoist uniform loads into the preamble and use isam.v).
+                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+            } else if (!(ptr.access & NM_AIR_ACCESS_WRITE)) {
                 idx.access = ACCESS_NON_WRITEABLE;
             }
             idx.align_mul = eff_align;
@@ -2578,22 +2904,28 @@ private:
                 chosen.byte_offset = off;
                 return lower_load(chosen, res_tid, align, out);
             }
-            nir_variable *tmp = create_temp_var(glsl_type_for(res_tid), "sel_ld");
             PointerRef tp = *ptr.sel_true;
             PointerRef fp_p = *ptr.sel_false;
-            tp.byte_offset = off;
-            fp_p.byte_offset = off;
-            nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
-            AirVal tv;
-            if (!lower_load(tp, res_tid, align, tv)) return false;
-            if (tv.ssa) nir_store_var(&b_, tmp, tv.ssa, (1u << tv.ssa->num_components) - 1u);
-            nir_push_else(&b_, nif);
-            AirVal fv;
-            if (!lower_load(fp_p, res_tid, align, fv)) return false;
-            if (fv.ssa) nir_store_var(&b_, tmp, fv.ssa, (1u << fv.ssa->num_components) - 1u);
-            nir_pop_if(&b_, nif);
-            out.ssa = nir_load_var(&b_, tmp);
-            return true;
+            const bool t_ok = can_scalar_load_from_ptr(tp);
+            const bool f_ok = can_scalar_load_from_ptr(fp_p);
+            if (!t_ok && !f_ok) {
+                // Fall through to honest failure below
+            } else {
+                nir_variable *tmp = create_temp_var(glsl_type_for(res_tid), "sel_ld");
+                tp.byte_offset = off;
+                fp_p.byte_offset = off;
+                nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
+                AirVal tv = t_ok ? AirVal{} : make_zero_val(res_tid);
+                if (t_ok && !lower_load(tp, res_tid, align, tv)) return false;
+                if (tv.ssa) nir_store_var(&b_, tmp, tv.ssa, (1u << tv.ssa->num_components) - 1u);
+                nir_push_else(&b_, nif);
+                AirVal fv = f_ok ? AirVal{} : make_zero_val(res_tid);
+                if (f_ok && !lower_load(fp_p, res_tid, align, fv)) return false;
+                if (fv.ssa) nir_store_var(&b_, tmp, fv.ssa, (1u << fv.ssa->num_components) - 1u);
+                nir_pop_if(&b_, nif);
+                out.ssa = nir_load_var(&b_, tmp);
+                return true;
+            }
         }
         return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
                     "load from invalid/untracked pointer origin (fn=" +
@@ -4000,6 +4332,10 @@ private:
     }
 
     const AirFunction *cur_fn_ = nullptr;
+    // CFG shape of the function being lowered (diagnostics only)
+    bool cur_fn_is_dag_ = true;
+    uint32_t cur_fn_live_bbs_ = 0;
+    uint32_t cur_fn_total_bbs_ = 0;
 
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
@@ -4044,8 +4380,9 @@ private:
             return true;
         }
 
-        // Memory intrinsics: llvm.memcpy / llvm.memset (constant size)
-        if (starts_with(name, "llvm.memcpy.") && args.size() >= 3 && args[0].is_ptr && args[1].is_ptr) {
+        // Memory intrinsics: llvm.memcpy / llvm.memmove / llvm.memset (constant size)
+        if ((starts_with(name, "llvm.memcpy.") || starts_with(name, "llvm.memmove.")) &&
+            args.size() >= 3 && args[0].is_ptr && args[1].is_ptr) {
             const AirConstant *len_c = cur_mod_->lookup_constant(cur_fn_, inst.operands[2]);
             if (!len_c || len_c->kind != ValueKind::ConstInt || len_c->int_val > 4096) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " with non-constant or >4KB length");
@@ -4063,6 +4400,79 @@ private:
                 return (o > 0) ? nir_iadd_imm(&b_, base, static_cast<int>(o)) : base;
             };
             const uint32_t nbytes = static_cast<uint32_t>(len_c->int_val);
+            const PointerRef &dst_p = args[0].ptr;
+            const PointerRef &src_p = args[1].ptr;
+
+            // Handle copying opaque resource handles (array<texture2d/sampler/buffer, N>, Texture, Sampler)
+            // into LocalAlloca without erroneously attempting scalar i32 loads from PtrKind::Texture!
+            if (dst_p.kind == PtrKind::LocalAlloca && dst_p.local_var &&
+                (src_p.kind == PtrKind::Texture || src_p.kind == PtrKind::Sampler || src_p.is_resource_array_ptr)) {
+                for (uint32_t off = 0; off + 8u <= nbytes; off += 8u) {
+                    AirVal ev{};
+                    ev.is_ptr = true;
+                    if (src_p.is_resource_array_ptr) {
+                        nir_def *soff = add_off(src_p.byte_offset, off);
+                        ev.ptr = resolve_resource_array_ptr_load(src_p, soff, 0u);
+                    } else {
+                        ev.ptr = src_p;
+                        ev.ptr.byte_offset = nir_imm_int(&b_, 0);
+                    }
+                    PointerRef dp = dst_p;
+                    dp.byte_offset = add_off(dp.byte_offset, off);
+                    if (!lower_store(dp, ev, 8)) return false;
+                }
+                return true;
+            }
+
+            // Preserve tracked pointer slots when copying from LocalAlloca or ArgumentBuffer into LocalAlloca.
+            if (dst_p.kind == PtrKind::LocalAlloca && dst_p.local_var &&
+                src_p.kind == PtrKind::LocalAlloca && src_p.local_var) {
+                nir_def *soff = src_p.byte_offset ? src_p.byte_offset : nir_imm_int(&b_, 0);
+                uint64_t sbo = 0;
+                if (eval_const_u64(soff, sbo)) {
+                    if (auto vit = local_alloca_ptrs_.find(src_p.local_var); vit != local_alloca_ptrs_.end()) {
+                        std::vector<std::pair<uint64_t, LocalPtrSlot>> to_copy;
+                        for (const auto &[slot_off, lps] : vit->second) {
+                            if (slot_off >= sbo && slot_off < sbo + nbytes && !lps.bases.empty()) {
+                                to_copy.push_back({slot_off - sbo, lps});
+                            }
+                        }
+                        for (const auto &[rel_off, lps] : to_copy) {
+                            AirVal ev{};
+                            ev.is_ptr = true;
+                            ev.ptr = load_local_ptr_slot(lps, 0u);
+                            PointerRef dp = dst_p;
+                            dp.byte_offset = add_off(dp.byte_offset, static_cast<uint32_t>(rel_off));
+                            if (!lower_store(dp, ev, 8)) return false;
+                        }
+                    }
+                }
+            } else if (dst_p.kind == PtrKind::LocalAlloca && dst_p.local_var &&
+                       src_p.kind == PtrKind::ArgumentBuffer && src_p.argbuf_fields) {
+                nir_def *soff = src_p.byte_offset ? src_p.byte_offset : nir_imm_int(&b_, 0);
+                uint64_t sbo = 0;
+                if (eval_const_u64(soff, sbo)) {
+                    for (const auto &f : *src_p.argbuf_fields) {
+                        if (f.kind == AirArgKind::Unknown) continue;
+                        const uint32_t min_span = std::max(1u, f.array_length) * 8u;
+                        const uint32_t span = std::max(min_span, f.byte_size);
+                        for (uint32_t foff = f.byte_offset; foff + 8u <= f.byte_offset + span; foff += 8u) {
+                            if (foff >= sbo && foff < sbo + nbytes) {
+                                PointerRef resolved;
+                                if (resolve_argbuf_ptr_field(src_p, foff, 0u, resolved, true)) {
+                                    AirVal ev{};
+                                    ev.is_ptr = true;
+                                    ev.ptr = std::move(resolved);
+                                    PointerRef dp = dst_p;
+                                    dp.byte_offset = add_off(dp.byte_offset, static_cast<uint32_t>(foff - sbo));
+                                    if (!lower_store(dp, ev, 8)) return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             uint32_t off = 0;
             while (off + 4 <= nbytes) {
                 PointerRef dp = args[0].ptr; dp.byte_offset = add_off(dp.byte_offset, off);
@@ -6002,9 +6412,13 @@ private:
                     // Direct external / MTLLinkedFunctions / MTLFunctionStitchingGraph call
                     const std::string lookup_name = callee->name;
                     const std::string stripped = strip_vis_suffix(lookup_name);
+                    const std::string mangled_base = extract_itanium_base_name(stripped);
                     auto lit = opts_.linked_functions.find(lookup_name);
                     if (lit == opts_.linked_functions.end() && stripped != lookup_name) {
                         lit = opts_.linked_functions.find(stripped);
+                    }
+                    if (lit == opts_.linked_functions.end() && !mangled_base.empty()) {
+                        lit = opts_.linked_functions.find(mangled_base);
                     }
                     if (lit != opts_.linked_functions.end()) {
                         if (lit->second.module) {
@@ -6031,7 +6445,11 @@ private:
                             }
                         }
                     }
-                    if (auto sgit = opts_.stitched_functions.find(stripped); sgit != opts_.stitched_functions.end()) {
+                    auto sgit = opts_.stitched_functions.find(stripped);
+                    if (sgit == opts_.stitched_functions.end() && !mangled_base.empty()) {
+                        sgit = opts_.stitched_functions.find(mangled_base);
+                    }
+                    if (sgit != opts_.stitched_functions.end()) {
                         AirVal sub_ret;
                         if (!inline_stitch_graph(sgit->second, cargs, cur_mod_, inst.type_id, sub_ret, nullptr, nullptr)) {
                             return false;
@@ -6040,8 +6458,18 @@ private:
                         return true;
                     }
                     if (stripped != lookup_name) {
-                        // Also allow same-module [[visible]] definition matching stripped symbol name
+                        // Also allow same-module [[visible]] definition matching stripped or Itanium base name
                         const AirFunction *same = callee_mod->find_function_by_name(stripped);
+                        if (!same || same->is_declaration) {
+                            const std::string &want = mangled_base.empty() ? stripped : mangled_base;
+                            for (const auto &cf : callee_mod->functions) {
+                                if (cf.is_declaration) continue;
+                                if (extract_itanium_base_name(cf.name) == want) {
+                                    same = &cf;
+                                    break;
+                                }
+                            }
+                        }
                         if (same && !same->is_declaration) {
                             AirVal sub_ret;
                             if (!inline_call_target(*callee_mod, *same, cargs, inst.type_id, sub_ret, nullptr)) return false;
@@ -6050,8 +6478,30 @@ private:
                         }
                     }
                     // External non-intrinsic function declaration -> Contract 7 missing linked function!
+                    std::vector<std::string> linked_names;
+                    linked_names.reserve(opts_.linked_functions.size());
+                    for (const auto &[k, _] : opts_.linked_functions) {
+                        linked_names.push_back(strip_vis_suffix(k));
+                    }
+                    std::sort(linked_names.begin(), linked_names.end());
+                    linked_names.erase(std::unique(linked_names.begin(), linked_names.end()), linked_names.end());
+                    std::string linked_list;
+                    const size_t show_n = std::min<size_t>(linked_names.size(), 8u);
+                    for (size_t li = 0; li < show_n; ++li) {
+                        if (li) linked_list += ",";
+                        linked_list += linked_names[li];
+                    }
+                    if (linked_names.size() > show_n) linked_list += ",...";
                     return fail(NM_AIR_ERR_MISSING_LINKED_FUNCTION,
-                                "unresolved external/linked function: " + callee->name);
+                                "unresolved external/linked function: " + callee->name +
+                                    " (linked_n=" + std::to_string(linked_names.size()) +
+                                    ", linked=[" + linked_list + "]" +
+                                    ", stitched_n=" + std::to_string(opts_.stitched_functions.size()) +
+                                    ", mtlb_n=" + std::to_string(opts_.mtlb_function_count) +
+                                    ", fc_n=" + std::to_string(cur_func_constants_ ? cur_func_constants_->size() : 0u) +
+                                    ", is_dag=" + std::to_string(cur_fn_is_dag_ ? 1u : 0u) +
+                                    ", live_bbs=" + std::to_string(cur_fn_live_bbs_) + "/" +
+                                    std::to_string(cur_fn_total_bbs_) + ")");
                 }
 
                 // Indirect function pointer call (MTLVisibleFunctionTable dispatch!)
@@ -7082,8 +7532,10 @@ private:
                          uint32_t depth) {
         const size_t nbb = fn.blocks.size();
         std::unordered_set<uint32_t> known_alloca_roots;
+        std::unordered_set<uint32_t> known_argbuf_roots;
         for (const auto &[vid, pr] : an.ptr_templates) {
             if (pr.kind == PtrKind::LocalAlloca) known_alloca_roots.insert(vid);
+            if (pr.kind == PtrKind::ArgumentBuffer) known_argbuf_roots.insert(vid);
         }
         for (uint32_t bi = 0; bi < nbb; ++bi) {
             for (const auto &inst : fn.blocks[bi].insts) {
@@ -7254,15 +7706,15 @@ private:
                             if (is_ptr_store) {
                                 PrePtrSummary vsum;
                                 if (!build_vid_summary(val_vid, vsum)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer store exceeds 16 distinct storage bases");
+                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer store exceeds 32 distinct storage bases");
                                 }
                                 bool m = false;
                                 if (!merge_pre_summary(alloca_state.all_summaries[akey], vsum, m)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 16 distinct storage bases");
+                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 32 distinct storage bases");
                                 }
                                 if (exact_off) {
                                     if (!merge_pre_summary(alloca_state.slot_summaries[akey][dst_bo], vsum, m)) {
-                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 16 distinct storage bases");
+                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 32 distinct storage bases");
                                     }
                                 } else {
                                     if (alloca_state.has_dyn_store.insert(akey).second) m = true;
@@ -7275,12 +7727,12 @@ private:
                                 for (const auto &[path, fsum] : ait->second) {
                                     bool m = false;
                                     if (!merge_pre_summary(alloca_state.all_summaries[akey], fsum, m)) {
-                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 16 distinct storage bases");
+                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 32 distinct storage bases");
                                     }
                                     uint64_t fbo = 0u;
                                     if (exact_off && compute_agg_path_byte_offset(vtid, path, fbo)) {
                                         if (!merge_pre_summary(alloca_state.slot_summaries[akey][dst_bo + fbo], fsum, m)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 16 distinct storage bases");
+                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 32 distinct storage bases");
                                         }
                                     } else {
                                         if (alloca_state.has_dyn_store.insert(akey).second) m = true;
@@ -7295,9 +7747,118 @@ private:
                         continue;
                     }
 
-                    // Void-returning internal Call with LocalAlloca out-parameter: trace callee stores into caller alloca.
+                    // Void-returning Call: trace llvm.memcpy/memmove pointer copies into LocalAlloca AND
+                    // internal Call with LocalAlloca out-parameter.
                     if (inst.kind == InstKind::Call && inst.type_id < cur_mod_->types.size() &&
                         cur_mod_->types[inst.type_id].kind == TypeKind::Void) {
+                        const AirFunction *decl_callee = cur_mod_->lookup_function(inst.callee_val_id);
+                        if (decl_callee && (starts_with(decl_callee->name, "llvm.memcpy.") ||
+                                            starts_with(decl_callee->name, "llvm.memmove.")) &&
+                            inst.operands.size() >= 3) {
+                            const AirConstant *len_c = cur_mod_->lookup_constant(&fn, inst.operands[2]);
+                            if (len_c && len_c->kind == ValueKind::ConstInt && len_c->int_val <= 4096u) {
+                                const uint64_t nbytes = len_c->int_val;
+                                std::vector<PointerRef> dst_bases, src_bases;
+                                lookup_ptr_bases(inst.operands[0], dst_bases);
+                                lookup_ptr_bases(inst.operands[1], src_bases);
+                                uint64_t dst_bo = 0u, src_bo = 0u;
+                                bool dst_const = false, src_const = false;
+                                uint32_t dst_root = 0u, src_root = 0u;
+                                trace_const_ptr_chain(fn, inst.operands[0], 0u, dst_bo, dst_const, dst_root);
+                                trace_const_ptr_chain(fn, inst.operands[1], 0u, src_bo, src_const, src_root);
+                                const bool dst_exact = dst_const && (known_alloca_roots.count(dst_root) != 0u);
+                                for (const auto &dp : dst_bases) {
+                                    if (dp.kind != PtrKind::LocalAlloca) continue;
+                                    const uint64_t dkey = pre_alloca_key(dp);
+                                    for (const auto &sp : src_bases) {
+                                        if (sp.kind == PtrKind::Texture || sp.kind == PtrKind::Sampler || sp.is_resource_array_ptr) {
+                                            const uint32_t cnt = std::min<uint32_t>(std::max(1u, sp.array_length), 64u);
+                                            for (uint64_t off = 0; off + 8u <= nbytes; off += 8u) {
+                                                PrePtrSummary esum;
+                                                if (sp.is_resource_array_ptr) {
+                                                    if (src_const) {
+                                                        const uint32_t ei = static_cast<uint32_t>((src_bo + off) / 8u);
+                                                        if (ei < cnt) {
+                                                            PointerRef ep = make_resource_array_elem(sp, ei, 0u, false);
+                                                            esum.tmpl = ep;
+                                                            esum.has_tmpl = true;
+                                                            collect_ptr_active_bases(ep, esum.bases);
+                                                        }
+                                                    } else {
+                                                        for (uint32_t ei = 0; ei < cnt; ++ei) {
+                                                            PointerRef ep = make_resource_array_elem(sp, ei, 0u, false);
+                                                            if (!esum.has_tmpl) { esum.tmpl = ep; esum.has_tmpl = true; }
+                                                            collect_ptr_active_bases(ep, esum.bases);
+                                                        }
+                                                    }
+                                                } else {
+                                                    PointerRef ep = sp;
+                                                    ep.byte_offset = nullptr;
+                                                    esum.tmpl = ep;
+                                                    esum.has_tmpl = true;
+                                                    collect_ptr_active_bases(ep, esum.bases);
+                                                }
+                                                bool m = false;
+                                                if (!merge_pre_summary(alloca_state.all_summaries[dkey], esum, m)) return false;
+                                                if (dst_exact) {
+                                                    if (!merge_pre_summary(alloca_state.slot_summaries[dkey][dst_bo + off], esum, m)) return false;
+                                                } else if (alloca_state.has_dyn_store.insert(dkey).second) {
+                                                    m = true;
+                                                }
+                                                if (m) { ++alloca_state.mutations; changed = true; }
+                                            }
+                                        } else if (sp.kind == PtrKind::LocalAlloca) {
+                                            const uint64_t skey = pre_alloca_key(sp);
+                                            const bool src_exact = src_const && (known_alloca_roots.count(src_root) != 0u) &&
+                                                                   !alloca_state.has_dyn_store.count(skey);
+                                            if (src_exact) {
+                                                if (auto sit = alloca_state.slot_summaries.find(skey); sit != alloca_state.slot_summaries.end()) {
+                                                    for (const auto &[soff, ssum] : sit->second) {
+                                                        if (soff < src_bo || soff >= src_bo + nbytes) continue;
+                                                        bool m = false;
+                                                        if (!merge_pre_summary(alloca_state.all_summaries[dkey], ssum, m)) return false;
+                                                        if (dst_exact) {
+                                                            if (!merge_pre_summary(alloca_state.slot_summaries[dkey][dst_bo + (soff - src_bo)], ssum, m)) return false;
+                                                        } else if (alloca_state.has_dyn_store.insert(dkey).second) {
+                                                            m = true;
+                                                        }
+                                                        if (m) { ++alloca_state.mutations; changed = true; }
+                                                    }
+                                                }
+                                            } else if (auto ait = alloca_state.all_summaries.find(skey); ait != alloca_state.all_summaries.end()) {
+                                                bool m = false;
+                                                if (!merge_pre_summary(alloca_state.all_summaries[dkey], ait->second, m)) return false;
+                                                if (alloca_state.has_dyn_store.insert(dkey).second) m = true;
+                                                if (m) { ++alloca_state.mutations; changed = true; }
+                                            }
+                                        } else if (sp.kind == PtrKind::ArgumentBuffer && sp.argbuf_fields) {
+                                            for (const auto &f : *sp.argbuf_fields) {
+                                                if (f.kind == AirArgKind::Unknown) continue;
+                                                const uint32_t span = std::max(std::max(1u, f.array_length) * 8u, f.byte_size);
+                                                for (uint32_t foff = f.byte_offset; foff + 8u <= f.byte_offset + span; foff += 8u) {
+                                                    if (src_const && (foff < src_bo || foff >= src_bo + nbytes)) continue;
+                                                    PointerRef resolved;
+                                                    if (!resolve_argbuf_ptr_field(sp, foff, 0u, resolved, false)) continue;
+                                                    PrePtrSummary esum;
+                                                    esum.tmpl = resolved;
+                                                    esum.has_tmpl = true;
+                                                    collect_ptr_active_bases(resolved, esum.bases);
+                                                    bool m = false;
+                                                    if (!merge_pre_summary(alloca_state.all_summaries[dkey], esum, m)) return false;
+                                                    if (dst_exact && src_const) {
+                                                        if (!merge_pre_summary(alloca_state.slot_summaries[dkey][dst_bo + (foff - src_bo)], esum, m)) return false;
+                                                    } else if (alloca_state.has_dyn_store.insert(dkey).second) {
+                                                        m = true;
+                                                    }
+                                                    if (m) { ++alloca_state.mutations; changed = true; }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         if (const AirFunction *callee = resolve_internal_callee(inst);
                             callee && depth < 8u && !visiting.count(callee)) {
                             bool has_alloca_arg = false;
@@ -7330,7 +7891,7 @@ private:
                             for (const auto &[path, sum] : src_map) {
                                 bool m = false;
                                 if (!merge_pre_summary(dst_map[path], sum, m, filter_synth)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate pointer field exceeds 16 distinct storage bases");
+                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate pointer field exceeds 32 distinct storage bases");
                                 }
                                 if (m) changed = true;
                             }
@@ -7351,7 +7912,7 @@ private:
                             if (itid < cur_mod_->types.size() && cur_mod_->types[itid].kind == TypeKind::Pointer) {
                                 PrePtrSummary isum;
                                 if (!build_vid_summary(ins_vid, isum)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertValue pointer exceeds 16 distinct storage bases");
+                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertValue pointer exceeds 32 distinct storage bases");
                                 }
                                 if (isum.has_tmpl || !isum.bases.empty() || isum.maybe_null) {
                                     next_map[inst.indices] = std::move(isum);
@@ -7372,7 +7933,7 @@ private:
                                         std::vector<uint32_t> suf(p.begin() + inst.indices.size(), p.end());
                                         bool m = false;
                                         if (!merge_pre_summary(dst_map[suf], s, m)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue aggregate exceeds 16 distinct storage bases");
+                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue aggregate exceeds 32 distinct storage bases");
                                         }
                                         if (m) changed = true;
                                     }
@@ -7427,7 +7988,7 @@ private:
                                         if (src_s) {
                                             bool m = false;
                                             if (!merge_pre_summary(dst_map[path], *src_s, m)) {
-                                                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate LocalAlloca load exceeds 16 distinct storage bases");
+                                                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate LocalAlloca load exceeds 32 distinct storage bases");
                                             }
                                             if (m) changed = true;
                                         }
@@ -7483,14 +8044,14 @@ private:
                     if (inst.kind == InstKind::Gep && !inst.operands.empty()) {
                         have_cand = lookup_ptr_tmpl(inst.operands[0], cand);
                         if (!lookup_ptr_bases(inst.operands[0], cand_bases)) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer GEP exceeds 16 distinct storage bases");
+                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer GEP exceeds 32 distinct storage bases");
                         }
                         if (is_vid_maybe_null(inst.operands[0])) maybe_null = true;
                     } else if (inst.kind == InstKind::Cast && !inst.operands.empty() &&
                                (inst.opcode == 11 || inst.opcode == 12 || inst.opcode == 0xFFFFu)) {
                         have_cand = lookup_ptr_tmpl(inst.operands[0], cand);
                         if (!lookup_ptr_bases(inst.operands[0], cand_bases)) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer cast exceeds 16 distinct storage bases");
+                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer cast exceeds 32 distinct storage bases");
                         }
                         if (is_vid_maybe_null(inst.operands[0])) maybe_null = true;
                     } else if (inst.kind == InstKind::Select && inst.operands.size() >= 3) {
@@ -7499,7 +8060,7 @@ private:
                         bool hf = lookup_ptr_tmpl(inst.operands[2], fp);
                         if (!lookup_ptr_bases(inst.operands[1], cand_bases) ||
                             !lookup_ptr_bases(inst.operands[2], cand_bases)) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer Select exceeds 16 distinct storage bases");
+                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer Select exceeds 32 distinct storage bases");
                         }
                         if (is_vid_maybe_null(inst.operands[1]) || is_vid_maybe_null(inst.operands[2])) maybe_null = true;
                         if (ht && hf && tp.kind != PtrKind::Invalid && fp.kind != PtrKind::Invalid &&
@@ -7525,7 +8086,7 @@ private:
                                 have_cand = true;
                             }
                             if (!lookup_ptr_bases(inc.val_id, cand_bases)) {
-                                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer PHI exceeds 16 distinct storage bases");
+                                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer PHI exceeds 32 distinct storage bases");
                             }
                             if (is_vid_maybe_null(inc.val_id)) maybe_null = true;
                         }
@@ -7533,7 +8094,7 @@ private:
                         if (auto sit = an.agg_ptr_fields.find(inst.operands[0]); sit != an.agg_ptr_fields.end()) {
                             if (auto fit = sit->second.find(inst.indices); fit != sit->second.end()) {
                                 if (!merge_summary_into_cand(fit->second)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue pointer exceeds 16 distinct storage bases");
+                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue pointer exceeds 32 distinct storage bases");
                                 }
                             }
                         }
@@ -7550,23 +8111,76 @@ private:
                         trace_const_ptr_chain(fn, inst.operands[0], 0u, load_bo, is_const_off, root_vid);
                         const bool exact_alloca_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
                         for (const auto &base_p : src_bases) {
-                            if (base_p.kind == PtrKind::ArgumentBuffer) {
+                            if (base_p.is_resource_array_ptr &&
+                                (base_p.kind == PtrKind::Texture || base_p.kind == PtrKind::Sampler ||
+                                 base_p.kind == PtrKind::DeviceBuffer || base_p.kind == PtrKind::ConstantBuffer)) {
+                                const uint32_t cnt = std::min<uint32_t>(std::max(1u, base_p.array_length), 64u);
+                                const bool exact_arr_off = is_const_off && (an.ptr_templates.count(root_vid) != 0u &&
+                                    an.ptr_templates[root_vid].is_resource_array_ptr);
+                                if (exact_arr_off) {
+                                    const uint32_t ei = static_cast<uint32_t>(load_bo / 8u);
+                                    if (ei < cnt) {
+                                        PointerRef ep = make_resource_array_elem(base_p, ei, cur_mod_->types[inst.type_id].elem_type, false);
+                                        if (is_better_ptr_tmpl(ep, have_cand ? &cand : nullptr)) {
+                                            cand = ep;
+                                            have_cand = true;
+                                        }
+                                        if (!collect_ptr_active_bases(ep, cand_bases)) {
+                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                                        "resource array pointer load exceeds max distinct storage bases");
+                                        }
+                                    }
+                                } else {
+                                    for (uint32_t ei = 0; ei < cnt; ++ei) {
+                                        PointerRef ep = make_resource_array_elem(base_p, ei, cur_mod_->types[inst.type_id].elem_type, false);
+                                        if (is_better_ptr_tmpl(ep, have_cand ? &cand : nullptr)) {
+                                            cand = ep;
+                                            have_cand = true;
+                                        }
+                                        if (!collect_ptr_active_bases(ep, cand_bases)) {
+                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                                        "resource array pointer load exceeds max distinct storage bases");
+                                        }
+                                    }
+                                }
+                            } else if (base_p.kind == PtrKind::ArgumentBuffer) {
                                 uint64_t ab_bo = load_bo;
                                 bool ab_const = is_const_off;
                                 uint32_t ab_root = root_vid;
                                 if (!ab_const && base_p.pointee_tid != 0u) {
                                     trace_const_ptr_chain(fn, inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
                                 }
-                                PointerRef resolved;
-                                if (resolve_argbuf_ptr_field(base_p, static_cast<uint32_t>(ab_const ? ab_bo : 0u),
-                                                             inst.type_id, resolved, false)) {
+                                const bool ab_exact = ab_const && (known_argbuf_roots.count(ab_root) != 0u);
+                                auto accept_ab_resolved = [&](const PointerRef &resolved) -> bool {
+                                    if (!ptr_base_matches_result_ptr_type(resolved, inst.type_id)) return true;
                                     if (is_better_ptr_tmpl(resolved, have_cand ? &cand : nullptr)) {
                                         cand = resolved;
                                         have_cand = true;
                                     }
                                     if (!collect_ptr_active_bases(resolved, cand_bases)) {
                                         return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                    "argument buffer pointer load exceeds 16 distinct storage bases");
+                                                    "argument buffer pointer load exceeds 32 distinct storage bases");
+                                    }
+                                    return true;
+                                };
+                                if (ab_exact) {
+                                    PointerRef resolved;
+                                    if (resolve_argbuf_ptr_field(base_p, static_cast<uint32_t>(ab_bo),
+                                                                 inst.type_id, resolved, false)) {
+                                        if (!accept_ab_resolved(resolved)) return false;
+                                    }
+                                } else if (base_p.argbuf_fields) {
+                                    // Non-constant or Phi/Select ArgumentBuffer address: scan compatible resource fields
+                                    // instead of blindly resolving offset 0 (which could grab a Texture for a Buffer load!).
+                                    for (const auto &f : *base_p.argbuf_fields) {
+                                        if (f.kind == AirArgKind::Unknown) continue;
+                                        const uint32_t span = std::max(std::max(1u, f.array_length) * 8u, f.byte_size);
+                                        for (uint32_t foff = f.byte_offset; foff + 8u <= f.byte_offset + span; foff += 8u) {
+                                            PointerRef resolved;
+                                            if (resolve_argbuf_ptr_field(base_p, foff, inst.type_id, resolved, false)) {
+                                                if (!accept_ab_resolved(resolved)) return false;
+                                            }
+                                        }
                                     }
                                     continue;
                                 }
@@ -7585,9 +8199,25 @@ private:
                                     }
                                 }
                                 if (src_s) {
-                                    if (!merge_summary_into_cand(*src_s)) {
+                                    PrePtrSummary filtered;
+                                    filtered.maybe_null = src_s->maybe_null;
+                                    if (src_s->has_tmpl && ptr_base_matches_result_ptr_type(src_s->tmpl, inst.type_id)) {
+                                        filtered.tmpl = src_s->tmpl;
+                                        filtered.has_tmpl = true;
+                                    }
+                                    for (const auto &b : src_s->bases) {
+                                        if (ptr_base_matches_result_ptr_type(b, inst.type_id)) {
+                                            if (!filtered.has_tmpl && b.kind != PtrKind::Invalid) {
+                                                filtered.tmpl = b;
+                                                filtered.has_tmpl = true;
+                                            }
+                                            collect_ptr_active_bases(b, filtered.bases);
+                                        }
+                                    }
+                                    const PrePtrSummary &use_s = (!filtered.bases.empty() || filtered.has_tmpl) ? filtered : *src_s;
+                                    if (!merge_summary_into_cand(use_s)) {
                                         return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                    "LocalAlloca pointer load exceeds 16 distinct storage bases");
+                                                    "LocalAlloca pointer load exceeds 32 distinct storage bases");
                                     }
                                 }
                                 continue;
@@ -7641,13 +8271,13 @@ private:
                                         for (const auto &b : bit->second) {
                                             if (!is_synth_local_alloca(b) && !collect_ptr_active_bases(b, rsum.bases)) {
                                                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                            "internal call pointer return exceeds 16 distinct storage bases");
+                                                            "internal call pointer return exceeds 32 distinct storage bases");
                                             }
                                         }
                                     } else if (rsum.has_tmpl && !is_synth_local_alloca(rsum.tmpl)) {
                                         if (!collect_ptr_active_bases(rsum.tmpl, rsum.bases)) {
                                             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                        "internal call pointer return exceeds 16 distinct storage bases");
+                                                        "internal call pointer return exceeds 32 distinct storage bases");
                                         }
                                     }
                                     if (sub_an.ptr_maybe_null.count(rvid)) {
@@ -7663,7 +8293,7 @@ private:
                                     }
                                     if (!merge_summary_into_cand(rsum, true)) {
                                         return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                    "internal call pointer return exceeds 16 distinct storage bases");
+                                                    "internal call pointer return exceeds 32 distinct storage bases");
                                     }
                                 }
                             }
@@ -7696,7 +8326,26 @@ private:
                         std::unordered_map<uint32_t, AirVal> &vals,
                         bool is_entry,
                         AirVal &out_ret) {
+        // Inlined callees re-enter lower_function; restore the caller's CFG diagnostics on return.
+        struct CfgMetaGuard {
+            bool &is_dag_ref;
+            uint32_t &live_ref;
+            uint32_t &total_ref;
+            bool saved_is_dag;
+            uint32_t saved_live;
+            uint32_t saved_total;
+            CfgMetaGuard(bool &d, uint32_t &l, uint32_t &t)
+                : is_dag_ref(d), live_ref(l), total_ref(t), saved_is_dag(d), saved_live(l), saved_total(t) {}
+            ~CfgMetaGuard() {
+                is_dag_ref = saved_is_dag;
+                live_ref = saved_live;
+                total_ref = saved_total;
+            }
+        } cfg_meta_guard(cur_fn_is_dag_, cur_fn_live_bbs_, cur_fn_total_bbs_);
         cur_fn_ = &fn;
+        cur_fn_is_dag_ = true;
+        cur_fn_total_bbs_ = static_cast<uint32_t>(fn.blocks.size());
+        cur_fn_live_bbs_ = cur_fn_total_bbs_;
         if (fn.blocks.empty()) return true;
 
         // Fast path: single basic block (straight-line shader — zero temp vars, zero loops!)
@@ -8039,7 +8688,7 @@ private:
                                 }
                                 if (!lookup_ptr_bases(rvid, ret_bases)) {
                                     return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                "helper pointer return exceeds 16 distinct storage bases");
+                                                "helper pointer return exceeds 32 distinct storage bases");
                                 }
                                 if (is_vid_maybe_null(rvid)) ret_slot.has_null_state = true;
                             }
@@ -8066,7 +8715,7 @@ private:
                                         bool dummy = false;
                                         if (!merge_pre_summary(merged_ret_fields[path], sum, dummy, true)) {
                                             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                        "helper aggregate pointer return exceeds 16 distinct storage bases");
+                                                        "helper aggregate pointer return exceeds 32 distinct storage bases");
                                         }
                                     }
                                 }
@@ -8329,6 +8978,555 @@ private:
             }
         }
 
+        // Sound Sparse Conditional Constant Propagation (SCCP) FC-pruning pre-pass:
+        // Evaluates scalar constants (incoming constant args, AirConstant, FuncConstGlobal,
+        // immutable static-init const_global_shadow_ predicates, air.is_function_constant_defined,
+        // air.normalize_function_constant_predicate, and scalar BinOp/Cmp/Cast/Select/Phi) strictly
+        // over executable CFG edges BEFORE constructing cfg_succs. This prunes dead FC-guarded
+        // branches (including dead external/visible function calls & dead loops) even in cyclic CFGs!
+        enum class SccpKind : uint8_t { Top = 0, Const = 1, Bottom = 2 };
+        struct SccpVal {
+            SccpKind kind = SccpKind::Top;
+            uint64_t val = 0;
+            uint32_t bit_size = 32;
+        };
+        auto sccp_int_bits = [&](uint32_t tid) -> uint32_t {
+            if (tid >= cur_mod_->types.size()) return 0u;
+            const AirType &t = cur_mod_->types[tid];
+            if (t.kind != TypeKind::Integer || t.bit_width == 0u || t.bit_width > 64u) return 0u;
+            return t.bit_width;
+        };
+        auto sccp_sext = [](uint64_t v, uint32_t bs) -> int64_t {
+            if (bs == 0u || bs >= 64u) return static_cast<int64_t>(v);
+            const uint64_t m = (uint64_t(1) << bs) - 1u;
+            v &= m;
+            if (v & (uint64_t(1) << (bs - 1u))) v |= ~m;
+            return static_cast<int64_t>(v);
+        };
+        auto sccp_meet = [](const SccpVal &a, const SccpVal &b) -> SccpVal {
+            if (a.kind == SccpKind::Top) return b;
+            if (b.kind == SccpKind::Top) return a;
+            if (a.kind == SccpKind::Bottom || b.kind == SccpKind::Bottom) {
+                return SccpVal{SccpKind::Bottom, 0, a.bit_size};
+            }
+            if (a.val == b.val && a.bit_size == b.bit_size) return a;
+            return SccpVal{SccpKind::Bottom, 0, a.bit_size};
+        };
+
+        std::unordered_map<uint32_t, SccpVal> sccp_vals;
+        std::unordered_map<uint32_t, uint32_t> sccp_global_ptr;
+        auto resolve_sccp_global = [&](auto &self, uint32_t vid, int depth) -> uint32_t {
+            if (depth > 8) return UINT32_MAX;
+            if (cur_mod_->lookup_global(vid)) return vid;
+            if (auto it = sccp_global_ptr.find(vid); it != sccp_global_ptr.end()) return it->second;
+            if (const AirConstant *c = cur_mod_->lookup_constant(&fn, vid)) {
+                if (c->kind == ValueKind::ConstExprCast && !c->elems.empty()) {
+                    return self(self, c->elems[0], depth + 1);
+                }
+                if (c->kind == ValueKind::ConstExprGep && !c->elems.empty()) {
+                    bool all_zero = true;
+                    for (size_t i = 1; i < c->elems.size(); ++i) {
+                        const AirConstant *ic = cur_mod_->lookup_constant(&fn, c->elems[i]);
+                        if (!ic || (ic->kind != ValueKind::ConstNull &&
+                                    !(ic->kind == ValueKind::ConstInt && ic->int_val == 0))) {
+                            all_zero = false;
+                            break;
+                        }
+                    }
+                    if (all_zero) return self(self, c->elems[0], depth + 1);
+                }
+            }
+            return UINT32_MAX;
+        };
+
+        // Track any non-FC globals potentially written inside `fn` (including through Cast/Gep/Select/Phi)
+        // so const_global_shadow_ folds stay 100% sound.
+        std::unordered_map<uint32_t, std::unordered_set<uint32_t>> pre_gptr;
+        auto collect_pre_g = [&](uint32_t vid, std::unordered_set<uint32_t> &dst) {
+            const uint32_t g = resolve_sccp_global(resolve_sccp_global, vid, 0);
+            if (g != UINT32_MAX) dst.insert(g);
+            if (auto it = pre_gptr.find(vid); it != pre_gptr.end()) {
+                dst.insert(it->second.begin(), it->second.end());
+            }
+        };
+        for (int pass = 0; pass < 4; ++pass) {
+            bool ch = false;
+            for (uint32_t bi = 0; bi < nbb; ++bi) {
+                for (const auto &inst : fn.blocks[bi].insts) {
+                    if (inst.value_id == 0u) continue;
+                    std::unordered_set<uint32_t> tmp;
+                    if ((inst.kind == InstKind::Cast || inst.kind == InstKind::Gep) && !inst.operands.empty()) {
+                        collect_pre_g(inst.operands[0], tmp);
+                    } else if (inst.kind == InstKind::Select && inst.operands.size() >= 3u) {
+                        collect_pre_g(inst.operands[1], tmp);
+                        collect_pre_g(inst.operands[2], tmp);
+                    } else if (inst.kind == InstKind::Phi) {
+                        for (const auto &inc : inst.phi) collect_pre_g(inc.val_id, tmp);
+                    }
+                    if (!tmp.empty()) {
+                        auto &dst = pre_gptr[inst.value_id];
+                        const size_t before = dst.size();
+                        dst.insert(tmp.begin(), tmp.end());
+                        if (dst.size() != before) ch = true;
+                    }
+                }
+            }
+            if (!ch) break;
+        }
+        std::unordered_set<uint32_t> sccp_mutated_globals;
+        auto mark_mut_g = [&](uint32_t vid) { collect_pre_g(vid, sccp_mutated_globals); };
+        for (uint32_t bi = 0; bi < nbb; ++bi) {
+            for (const auto &inst : fn.blocks[bi].insts) {
+                if ((inst.kind == InstKind::Store || inst.kind == InstKind::AtomicRmw ||
+                     inst.kind == InstKind::CmpXchg) &&
+                    !inst.operands.empty()) {
+                    mark_mut_g(inst.operands[0]);
+                } else if (inst.kind == InstKind::Call) {
+                    const AirFunction *cf = cur_mod_->lookup_function(inst.callee_val_id);
+                    if (!cf || cf->name != "air.is_function_constant_defined") {
+                        for (uint32_t op : inst.operands) mark_mut_g(op);
+                    }
+                }
+            }
+        }
+
+        auto try_eval_sccp_global = [&](uint32_t gvid, uint32_t dst_tid, SccpVal &out_sv) -> bool {
+            const uint32_t bs = sccp_int_bits(dst_tid);
+            if (bs == 0u) return false;
+            const uint32_t nbytes = (bs == 1u) ? 1u : std::max<uint32_t>(1u, (bs + 7u) / 8u);
+            const uint64_t mask = mask_for_bits(bs);
+
+            // 1. Direct function constant global (always immutable)
+            if (auto fcit = cur_mod_->global_to_fc_index.find(gvid); fcit != cur_mod_->global_to_fc_index.end()) {
+                auto it = cur_func_constants_->find(fcit->second);
+                uint64_t raw = 0u;
+                if (it != cur_func_constants_->end()) {
+                    const FuncConstBinding &fb = it->second;
+                    const size_t valid = (fb.size > 0 && fb.size <= sizeof(fb.data))
+                                             ? static_cast<size_t>(fb.size)
+                                             : sizeof(fb.data);
+                    const size_t cp = std::min<size_t>(std::min<size_t>(nbytes, 8u), valid);
+                    if (cp > 0) std::memcpy(&raw, fb.data, cp);
+                }
+                const uint64_t v = (bs == 1u) ? ((raw & 0xFFu) ? 1u : 0u) : (raw & mask);
+                out_sv = SccpVal{SccpKind::Const, v, bs};
+                return true;
+            }
+            if (in_static_init_ || sccp_mutated_globals.count(gvid)) return false;
+
+            // 2. Derived static_init global tracked in const_global_shadow_ (e.g. __metal_implicit_fc_pred_*)
+            const std::pair<const AirModule *, uint32_t> gkey{cur_mod_, gvid};
+            if (auto pit = const_global_ptrs_.find(gkey); pit != const_global_ptrs_.end() && pit->second.local_var) {
+                auto sit = const_global_shadow_.find(pit->second.local_var);
+                if (sit != const_global_shadow_.end() && static_cast<size_t>(nbytes) <= sit->second.size() * 4u) {
+                    uint64_t raw = 0u;
+                    for (uint32_t bi = 0; bi < nbytes && bi < 8u; ++bi) {
+                        const uint32_t w = sit->second[bi / 4u];
+                        const uint8_t b = static_cast<uint8_t>((w >> ((bi % 4u) * 8u)) & 0xFFu);
+                        raw |= static_cast<uint64_t>(b) << (bi * 8u);
+                    }
+                    const uint64_t v = (bs == 1u) ? ((raw & 0xFFu) ? 1u : 0u) : (raw & mask);
+                    out_sv = SccpVal{SccpKind::Const, v, bs};
+                    return true;
+                }
+                return false;
+            }
+
+            // 3. Immutable static constant global with scalar integer initializer
+            const AirGlobalVar *gv = cur_mod_->lookup_global(gvid);
+            if (gv && gv->is_const && gv->init_val_id > 0) {
+                if (const AirConstant *ic = cur_mod_->lookup_constant(nullptr, gv->init_val_id - 1u)) {
+                    if (ic->kind == ValueKind::ConstNull) {
+                        out_sv = SccpVal{SccpKind::Const, 0u, bs};
+                        return true;
+                    }
+                    if (ic->kind == ValueKind::ConstInt) {
+                        const uint64_t raw = static_cast<uint64_t>(ic->int_val);
+                        const uint64_t v = (bs == 1u) ? ((raw & 0xFFu) ? 1u : 0u) : (raw & mask);
+                        out_sv = SccpVal{SccpKind::Const, v, bs};
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        // Seed SCCP from constant incoming arguments in `vals` (enables FC pruning inside inlined helpers!).
+        for (const auto &[vid, av] : vals) {
+            if (!av.is_ptr && !av.is_agg && av.ssa && av.ssa->num_components == 1) {
+                uint64_t cv = 0;
+                if (eval_const_u64(av.ssa, cv)) {
+                    uint32_t bs = sccp_int_bits(av.type_id);
+                    if (bs == 0u && av.ssa->bit_size >= 1u && av.ssa->bit_size <= 64u) bs = av.ssa->bit_size;
+                    if (bs > 0u) {
+                        sccp_vals[vid] = SccpVal{SccpKind::Const, cv & mask_for_bits(bs), bs};
+                        continue;
+                    }
+                }
+            }
+            sccp_vals[vid] = SccpVal{SccpKind::Bottom, 0, 32};
+        }
+
+        auto get_sccp_val = [&](uint32_t vid) -> SccpVal {
+            if (auto it = sccp_vals.find(vid); it != sccp_vals.end()) return it->second;
+            if (const AirConstant *c = cur_mod_->lookup_constant(&fn, vid)) {
+                const uint32_t bs = sccp_int_bits(c->type_id);
+                if (bs > 0u) {
+                    if (c->kind == ValueKind::ConstInt) {
+                        return SccpVal{SccpKind::Const, static_cast<uint64_t>(c->int_val) & mask_for_bits(bs), bs};
+                    }
+                    if (c->kind == ValueKind::ConstNull) {
+                        return SccpVal{SccpKind::Const, 0u, bs};
+                    }
+                }
+                return SccpVal{SccpKind::Bottom, 0, 32};
+            }
+            if (def_bb.count(vid)) return SccpVal{SccpKind::Top, 0, 32};
+            return SccpVal{SccpKind::Bottom, 0, 32};
+        };
+
+        auto update_sccp_val = [&](uint32_t vid, const SccpVal &nv) -> bool {
+            if (vid == 0u || nv.kind == SccpKind::Top) return false;
+            auto it = sccp_vals.find(vid);
+            if (it == sccp_vals.end()) {
+                sccp_vals.emplace(vid, nv);
+                return true;
+            }
+            const SccpVal merged = sccp_meet(it->second, nv);
+            if (merged.kind != it->second.kind || merged.val != it->second.val || merged.bit_size != it->second.bit_size) {
+                it->second = merged;
+                return true;
+            }
+            return false;
+        };
+
+        std::vector<uint8_t> sccp_bb_exec(nbb, 0);
+        std::set<std::pair<uint32_t, uint32_t>> sccp_exec_edges;
+        if (nbb > 0) sccp_bb_exec[0] = 1;
+
+        auto mark_sccp_edge = [&](uint32_t u, uint32_t v) -> bool {
+            if (v >= nbb) return false;
+            bool ch = sccp_exec_edges.insert({u, v}).second;
+            if (!sccp_bb_exec[v]) {
+                sccp_bb_exec[v] = 1;
+                ch = true;
+            }
+            return ch;
+        };
+
+        const size_t sccp_max_iters = std::min<size_t>(nbb * 16u + 64u, 2048u);
+        bool sccp_converged = false;
+        for (size_t iter = 0; iter < sccp_max_iters; ++iter) {
+            bool changed = false;
+            for (uint32_t bi = 0; bi < nbb; ++bi) {
+                if (!sccp_bb_exec[bi]) continue;
+                for (const auto &inst : fn.blocks[bi].insts) {
+                    switch (inst.kind) {
+                        case InstKind::Phi: {
+                            const uint32_t bs = sccp_int_bits(inst.type_id);
+                            if (bs == 0u) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
+                                break;
+                            }
+                            SccpVal acc{SccpKind::Top, 0, bs};
+                            for (const auto &inc : inst.phi) {
+                                if (!sccp_exec_edges.count({inc.bb_idx, bi})) continue;
+                                SccpVal iv = get_sccp_val(inc.val_id);
+                                if (iv.kind == SccpKind::Const) {
+                                    iv.bit_size = bs;
+                                    iv.val &= mask_for_bits(bs);
+                                }
+                                acc = sccp_meet(acc, iv);
+                            }
+                            changed |= update_sccp_val(inst.value_id, acc);
+                            break;
+                        }
+                        case InstKind::Load: {
+                            SccpVal lv{SccpKind::Bottom, 0, 32};
+                            if (!inst.operands.empty()) {
+                                const uint32_t g = resolve_sccp_global(resolve_sccp_global, inst.operands[0], 0);
+                                if (g != UINT32_MAX) {
+                                    (void)try_eval_sccp_global(g, inst.type_id, lv);
+                                }
+                            }
+                            changed |= update_sccp_val(inst.value_id, lv);
+                            break;
+                        }
+                        case InstKind::Gep: {
+                            if (!inst.operands.empty() && inst.value_id != 0u) {
+                                const uint32_t g = resolve_sccp_global(resolve_sccp_global, inst.operands[0], 0);
+                                if (g != UINT32_MAX) {
+                                    bool all_zero = true;
+                                    for (size_t i = 1; i < inst.operands.size(); ++i) {
+                                        const SccpVal iv = get_sccp_val(inst.operands[i]);
+                                        if (iv.kind != SccpKind::Const || iv.val != 0u) {
+                                            all_zero = false;
+                                            break;
+                                        }
+                                    }
+                                    if (all_zero && sccp_global_ptr.emplace(inst.value_id, g).second) changed = true;
+                                }
+                            }
+                            changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
+                            break;
+                        }
+                        case InstKind::Cast: {
+                            if ((inst.opcode == 11 || inst.opcode == 12 || inst.opcode == 0xFFFFu) &&
+                                !inst.operands.empty() && inst.value_id != 0u) {
+                                const uint32_t g = resolve_sccp_global(resolve_sccp_global, inst.operands[0], 0);
+                                if (g != UINT32_MAX && sccp_global_ptr.emplace(inst.value_id, g).second) changed = true;
+                            }
+                            const uint32_t dbs = sccp_int_bits(inst.type_id);
+                            if (dbs == 0u || inst.operands.empty()) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
+                                break;
+                            }
+                            const SccpVal sv = get_sccp_val(inst.operands[0]);
+                            if (sv.kind == SccpKind::Top) break;
+                            if (sv.kind == SccpKind::Bottom) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, dbs});
+                                break;
+                            }
+                            SccpVal out{SccpKind::Bottom, 0, dbs};
+                            const uint64_t dm = mask_for_bits(dbs);
+                            if (inst.opcode == 0 || inst.opcode == 1 || inst.opcode == 0xFFFFu ||
+                                (inst.opcode == 11 && sv.bit_size == dbs)) {
+                                out = SccpVal{SccpKind::Const, sv.val & dm, dbs};
+                            } else if (inst.opcode == 2) {
+                                out = SccpVal{SccpKind::Const, static_cast<uint64_t>(sccp_sext(sv.val, sv.bit_size)) & dm, dbs};
+                            }
+                            changed |= update_sccp_val(inst.value_id, out);
+                            break;
+                        }
+                        case InstKind::BinOp: {
+                            const uint32_t bs = sccp_int_bits(inst.type_id);
+                            if (bs == 0u || inst.operands.size() < 2u) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
+                                break;
+                            }
+                            const uint64_t mask = mask_for_bits(bs);
+                            const SccpVal a = get_sccp_val(inst.operands[0]);
+                            const SccpVal b = get_sccp_val(inst.operands[1]);
+                            // Short-circuit identities (e.g. `hasColorProgram && runtimeCond` -> false)
+                            if (inst.opcode == 10 &&
+                                ((a.kind == SccpKind::Const && (a.val & mask) == 0u) ||
+                                 (b.kind == SccpKind::Const && (b.val & mask) == 0u))) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Const, 0u, bs});
+                                break;
+                            }
+                            if (inst.opcode == 11 &&
+                                ((a.kind == SccpKind::Const && (a.val & mask) == mask) ||
+                                 (b.kind == SccpKind::Const && (b.val & mask) == mask))) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Const, mask, bs});
+                                break;
+                            }
+                            if (inst.opcode == 2 &&
+                                ((a.kind == SccpKind::Const && (a.val & mask) == 0u) ||
+                                 (b.kind == SccpKind::Const && (b.val & mask) == 0u))) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Const, 0u, bs});
+                                break;
+                            }
+                            if (a.kind == SccpKind::Bottom || b.kind == SccpKind::Bottom) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, bs});
+                                break;
+                            }
+                            if (a.kind == SccpKind::Top || b.kind == SccpKind::Top) break;
+                            const uint64_t ua = a.val & mask, ub = b.val & mask;
+                            bool ok = true;
+                            uint64_t rv = 0u;
+                            switch (inst.opcode) {
+                                case 0: rv = (ua + ub) & mask; break;
+                                case 1: rv = (ua - ub) & mask; break;
+                                case 2: rv = (ua * ub) & mask; break;
+                                case 3: if (ub == 0u) ok = false; else rv = (ua / ub) & mask; break;
+                                case 4: {
+                                    const int64_t sa = sccp_sext(ua, bs), sb = sccp_sext(ub, bs);
+                                    if (sb == 0 || (sb == -1 && sa == std::numeric_limits<int64_t>::min())) ok = false;
+                                    else rv = static_cast<uint64_t>(sa / sb) & mask;
+                                    break;
+                                }
+                                case 5: if (ub == 0u) ok = false; else rv = (ua % ub) & mask; break;
+                                case 6: {
+                                    const int64_t sa = sccp_sext(ua, bs), sb = sccp_sext(ub, bs);
+                                    if (sb == 0 || (sb == -1 && sa == std::numeric_limits<int64_t>::min())) ok = false;
+                                    else rv = static_cast<uint64_t>(sa % sb) & mask;
+                                    break;
+                                }
+                                case 7: if (ub >= bs) ok = false; else rv = (ua << ub) & mask; break;
+                                case 8: if (ub >= bs) ok = false; else rv = (ua >> ub) & mask; break;
+                                case 9: if (ub >= bs) ok = false; else rv = static_cast<uint64_t>(sccp_sext(ua, bs) >> ub) & mask; break;
+                                case 10: rv = (ua & ub) & mask; break;
+                                case 11: rv = (ua | ub) & mask; break;
+                                case 12: rv = (ua ^ ub) & mask; break;
+                                default: ok = false; break;
+                            }
+                            changed |= update_sccp_val(
+                                inst.value_id, ok ? SccpVal{SccpKind::Const, rv, bs} : SccpVal{SccpKind::Bottom, 0, bs});
+                            break;
+                        }
+                        case InstKind::Cmp: {
+                            if (inst.opcode < 32 || inst.opcode > 41 || inst.operands.size() < 2u ||
+                                sccp_int_bits(inst.type_id) != 1u) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 1});
+                                break;
+                            }
+                            const SccpVal a = get_sccp_val(inst.operands[0]);
+                            const SccpVal b = get_sccp_val(inst.operands[1]);
+                            if (a.kind == SccpKind::Bottom || b.kind == SccpKind::Bottom) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 1});
+                                break;
+                            }
+                            if (a.kind == SccpKind::Top || b.kind == SccpKind::Top) break;
+                            const uint32_t bs = a.bit_size;
+                            if (bs == 0u || bs != b.bit_size) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 1});
+                                break;
+                            }
+                            const uint64_t m = mask_for_bits(bs);
+                            const uint64_t ua = a.val & m, ub = b.val & m;
+                            const int64_t sa = sccp_sext(ua, bs), sb = sccp_sext(ub, bs);
+                            bool r = false;
+                            switch (inst.opcode) {
+                                case 32: r = (ua == ub); break;
+                                case 33: r = (ua != ub); break;
+                                case 34: r = (ua > ub); break;
+                                case 35: r = (ua >= ub); break;
+                                case 36: r = (ua < ub); break;
+                                case 37: r = (ua <= ub); break;
+                                case 38: r = (sa > sb); break;
+                                case 39: r = (sa >= sb); break;
+                                case 40: r = (sa < sb); break;
+                                case 41: r = (sa <= sb); break;
+                                default: break;
+                            }
+                            changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Const, r ? 1u : 0u, 1});
+                            break;
+                        }
+                        case InstKind::Select: {
+                            const uint32_t bs = sccp_int_bits(inst.type_id);
+                            if (bs == 0u || inst.operands.size() < 3u) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
+                                break;
+                            }
+                            const SccpVal cv = get_sccp_val(inst.operands[0]);
+                            if (cv.kind == SccpKind::Top) break;
+                            if (cv.kind == SccpKind::Const) {
+                                SccpVal picked = get_sccp_val((cv.val & 1u) ? inst.operands[1] : inst.operands[2]);
+                                if (picked.kind == SccpKind::Const) {
+                                    picked.bit_size = bs;
+                                    picked.val &= mask_for_bits(bs);
+                                }
+                                changed |= update_sccp_val(inst.value_id, picked);
+                            } else {
+                                const SccpVal tv = get_sccp_val(inst.operands[1]);
+                                const SccpVal fv = get_sccp_val(inst.operands[2]);
+                                changed |= update_sccp_val(inst.value_id, sccp_meet(tv, fv));
+                            }
+                            break;
+                        }
+                        case InstKind::Call: {
+                            const AirFunction *cf = cur_mod_->lookup_function(inst.callee_val_id);
+                            if (cf && cf->name == "air.is_function_constant_defined") {
+                                if (!inst.operands.empty()) {
+                                    const uint32_t g = resolve_sccp_global(resolve_sccp_global, inst.operands[0], 0);
+                                    if (g != UINT32_MAX) {
+                                        auto fcit = cur_mod_->global_to_fc_index.find(g);
+                                        const bool defined = (fcit != cur_mod_->global_to_fc_index.end()) &&
+                                                             (cur_func_constants_->find(fcit->second) !=
+                                                              cur_func_constants_->end());
+                                        changed |= update_sccp_val(
+                                            inst.value_id, SccpVal{SccpKind::Const, defined ? 1u : 0u, 1});
+                                        break;
+                                    }
+                                }
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 1});
+                                break;
+                            }
+                            if (cf && starts_with(cf->name, "air.normalize_function_constant_predicate")) {
+                                const uint32_t dbs = sccp_int_bits(inst.type_id);
+                                if (dbs > 0u && !inst.operands.empty()) {
+                                    const SccpVal sv = get_sccp_val(inst.operands[0]);
+                                    if (sv.kind == SccpKind::Top) break;
+                                    if (sv.kind == SccpKind::Const) {
+                                        changed |= update_sccp_val(
+                                            inst.value_id, SccpVal{SccpKind::Const, (sv.val != 0u) ? 1u : 0u, dbs});
+                                        break;
+                                    }
+                                }
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, dbs ? dbs : 1u});
+                                break;
+                            }
+                            if (inst.value_id != 0u) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
+                            }
+                            break;
+                        }
+                        case InstKind::Br: {
+                            if (!inst.br_is_cond) {
+                                changed |= mark_sccp_edge(bi, inst.br_true_bb);
+                            } else {
+                                const SccpVal cv = get_sccp_val(inst.br_cond_val);
+                                if (cv.kind == SccpKind::Const) {
+                                    changed |= mark_sccp_edge(bi, (cv.val & 1u) ? inst.br_true_bb : inst.br_false_bb);
+                                } else if (cv.kind == SccpKind::Bottom) {
+                                    changed |= mark_sccp_edge(bi, inst.br_true_bb);
+                                    changed |= mark_sccp_edge(bi, inst.br_false_bb);
+                                }
+                            }
+                            break;
+                        }
+                        case InstKind::Switch: {
+                            if (inst.operands.empty()) {
+                                changed |= mark_sccp_edge(bi, inst.br_false_bb);
+                                break;
+                            }
+                            const SccpVal sv = get_sccp_val(inst.operands[0]);
+                            if (sv.kind == SccpKind::Const) {
+                                const uint64_t sm = mask_for_bits(sv.bit_size);
+                                uint32_t target = inst.br_false_bb;
+                                for (const auto &sc : inst.sw_cases) {
+                                    if ((sc.val & sm) == (sv.val & sm)) {
+                                        target = sc.bb_idx;
+                                        break;
+                                    }
+                                }
+                                changed |= mark_sccp_edge(bi, target);
+                            } else if (sv.kind == SccpKind::Bottom) {
+                                changed |= mark_sccp_edge(bi, inst.br_false_bb);
+                                for (const auto &sc : inst.sw_cases) changed |= mark_sccp_edge(bi, sc.bb_idx);
+                            }
+                            break;
+                        }
+                        default:
+                            if (inst.value_id != 0u) {
+                                changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
+                            }
+                            break;
+                    }
+                }
+            }
+            if (!changed) {
+                // Soundness guard: if any executable terminator still references a Top value
+                // (e.g., self-referential unseeded PHI), promote it to Bottom and continue.
+                bool promoted = false;
+                for (uint32_t bi = 0; bi < nbb; ++bi) {
+                    if (!sccp_bb_exec[bi] || fn.blocks[bi].insts.empty()) continue;
+                    const auto &term = fn.blocks[bi].insts.back();
+                    if (term.kind == InstKind::Br && term.br_is_cond &&
+                        get_sccp_val(term.br_cond_val).kind == SccpKind::Top) {
+                        promoted |= update_sccp_val(term.br_cond_val, SccpVal{SccpKind::Bottom, 0, 1});
+                    } else if (term.kind == InstKind::Switch && !term.operands.empty() &&
+                               get_sccp_val(term.operands[0]).kind == SccpKind::Top) {
+                        promoted |= update_sccp_val(term.operands[0], SccpVal{SccpKind::Bottom, 0, 32});
+                    }
+                }
+                if (!promoted) {
+                    sccp_converged = true;
+                    break;
+                }
+            }
+        }
+
         // Check reachability from BB0 & run Kahn's topological sort to detect acyclic DAGs!
         // Acyclic DAGs (including 754-block QuartzCore uber-shaders!) emit as a flat, depth-1
         // sequence of `if (pc == bi)` with NO nir_loop, so nir_lower_vars_to_ssa + nir_opt_dead_cf
@@ -8336,9 +9534,12 @@ private:
         std::vector<std::vector<uint32_t>> cfg_succs(nbb);
         for (uint32_t bi = 0; bi < nbb; ++bi) {
             if (fn.blocks[bi].insts.empty()) continue;
+            if (sccp_converged && !sccp_bb_exec[bi]) continue;
             const auto &term = fn.blocks[bi].insts.back();
             auto add_s = [&](uint32_t s) {
-                if (s < nbb && std::find(cfg_succs[bi].begin(), cfg_succs[bi].end(), s) == cfg_succs[bi].end()) {
+                if (s >= nbb) return;
+                if (sccp_converged && !sccp_exec_edges.count({bi, s})) return;
+                if (std::find(cfg_succs[bi].begin(), cfg_succs[bi].end(), s) == cfg_succs[bi].end()) {
                     cfg_succs[bi].push_back(s);
                 }
             };
@@ -8376,6 +9577,8 @@ private:
             }
         }
         const bool is_dag = (topo.size() == bfs.size());
+        cur_fn_is_dag_ = is_dag;
+        cur_fn_live_bbs_ = static_cast<uint32_t>(bfs.size());
         std::vector<uint8_t> live_bb(nbb, 0);
         std::vector<uint8_t> bb_is_dynamic(nbb, 0);
         if (nbb > 0) {
@@ -8502,7 +9705,15 @@ private:
                         AirVal cond = get_val(fn, bb_vals, inst.br_cond_val);
                         nir_def *c1 = cond.ssa ? cond.ssa : nir_imm_false(&b_);
                         bool const_cond = false;
-                        if (eval_const_bool(c1, const_cond)) {
+                        bool have_const_cond = eval_const_bool(c1, const_cond);
+                        if (!have_const_cond && sccp_converged) {
+                            const SccpVal scv = get_sccp_val(inst.br_cond_val);
+                            if (scv.kind == SccpKind::Const) {
+                                const_cond = (scv.val & 1u) != 0;
+                                have_const_cond = true;
+                            }
+                        }
+                        if (have_const_cond) {
                             const uint32_t target = const_cond ? inst.br_true_bb : inst.br_false_bb;
                             if (target < nbb) {
                                 live_bb[target] = 1;
@@ -8533,7 +9744,15 @@ private:
                     AirVal sv = get_val(fn, bb_vals, inst.operands[0]);
                     nir_def *sval = sv.ssa ? sv.ssa : nir_imm_int(&b_, 0);
                     uint64_t const_sv = 0;
-                    if (eval_const_u64(sval, const_sv)) {
+                    bool have_const_sv = eval_const_u64(sval, const_sv);
+                    if (!have_const_sv && sccp_converged && !inst.operands.empty()) {
+                        const SccpVal ssv = get_sccp_val(inst.operands[0]);
+                        if (ssv.kind == SccpKind::Const) {
+                            const_sv = ssv.val;
+                            have_const_sv = true;
+                        }
+                    }
+                    if (have_const_sv) {
                         uint32_t target = inst.br_false_bb;
                         const uint64_t sm = mask_for_bits(sval->bit_size);
                         for (const auto &sc : inst.sw_cases) {
