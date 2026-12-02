@@ -115,27 +115,193 @@ impl Default for ComputePipelineReflectionPayload {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Index range into one of a `CommandPlan`'s side arenas (`PlanArenas`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ArenaRange {
+    start: u32,
+    len: u32,
+}
+
+impl ArenaRange {
+    #[inline]
+    fn of<T>(self, arena: &[T]) -> &[T] {
+        let s = self.start as usize;
+        &arena[s..s + self.len as usize]
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        self.len as usize
+    }
+}
+
+/// Appends `items` to `arena` and returns the range they occupy.
+#[inline]
+fn push_range<T: Copy>(arena: &mut Vec<T>, items: &[T]) -> ArenaRange {
+    let start = arena.len() as u32;
+    arena.extend_from_slice(items);
+    ArenaRange { start, len: items.len() as u32 }
+}
+
+/// Validates an explicit bindless table slice: slot `0..8`, at least one 4 KiB page,
+/// 4 KiB-aligned offset and size (A740 minimal bindless table).
+fn check_bindless_slice(slot: u32, offset: u64, slice_bytes: u64) -> Result<(), PlanError> {
+    const MIN_BINDLESS_SLICE_BYTES: u64 = 4096;
+    if slot >= 8 || slice_bytes < MIN_BINDLESS_SLICE_BYTES {
+        return Err(EmitStatus::InvalidArgument.into());
+    }
+    if ((offset | slice_bytes) & 0xFFFu64) != 0 {
+        return Err(EmitStatus::InvalidAlignment.into());
+    }
+    Ok(())
+}
+
+/// Render-pipeline bind payload, kept out of line so `PlannedOp` stays small and `Copy`.
+#[derive(Debug, Clone, Copy)]
+struct PlannedRenderPipeline {
+    pso: RenderPipelineState,
+    mrt_ext: Option<RenderPipelineMrtExt>,
+    linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+    ext2: Option<NmRenderPipelineExt2Payload>,
+    ext2_bos: ArenaRange,
+    fill_mode: u32,
+    sds_va: u64,
+    sds_dwords: u32,
+    sds_bo: Option<NmResourceToken>,
+}
+
+/// Compute-pipeline bind payload, kept out of line for the same reason.
+#[derive(Debug, Clone, Copy)]
+struct PlannedComputePipeline {
+    shader_token: NmResourceToken,
+    shader_offset: u64,
+    constlen_vec4s: u32,
+    full_regs: u32,
+    half_regs: u32,
+    branchstack: u32,
+    reflection: Option<ComputePipelineReflectionPayload>,
+    pvtmem_bo: Option<NmResourceToken>,
+}
+
+/// Variable-length and large op payloads of one `CommandPlan`. `PlannedOp`s refer to them by
+/// index or `ArenaRange`, so recording an op never allocates once a pooled plan is warm, and
+/// `reset_for_reuse` keeps every capacity for the next command buffer.
+#[derive(Debug, Default)]
+struct PlanArenas {
+    pass_descs: Vec<RenderPassDescriptor>,
+    /// Color-attachment vectors of reset pass descriptors, reused by `begin_render_pass_from_parts`.
+    spare_color_vecs: Vec<Vec<RenderPassAttachment>>,
+    render_pipelines: Vec<PlannedRenderPipeline>,
+    compute_pipelines: Vec<PlannedComputePipeline>,
+    viewports: Vec<(ViewportRect, ScissorRect, u32)>,
+    vb_bindings: Vec<VertexBufferBindingSpec>,
+    vb_sizes: Vec<u64>,
+    vb_attrs: Vec<VertexAttributeSpec>,
+    bytes: Vec<u8>,
+    resource_refs: Vec<(NmResourceToken, u32)>,
+    tokens: Vec<NmResourceToken>,
+    /// Scratch for GMEM pass fusion, which rebuilds the op list into it.
+    spare_ops: Vec<PlannedOp>,
+    spare_pass_ids: Vec<u32>,
+}
+
+/// Arena lengths captured at the start of `run_transactional`, restored on rollback.
+#[derive(Debug, Clone, Copy)]
+struct ArenaMark {
+    pass_descs: usize,
+    render_pipelines: usize,
+    compute_pipelines: usize,
+    viewports: usize,
+    vb_bindings: usize,
+    vb_sizes: usize,
+    vb_attrs: usize,
+    bytes: usize,
+    resource_refs: usize,
+    tokens: usize,
+}
+
+/// A pooled plan keeps at most this many bytes per arena across `reset_for_reuse`; a larger one
+/// (left by an unusually big command buffer) is shrunk so one spike does not pin memory forever.
+const MAX_RETAINED_ARENA_BYTES: usize = 256 * 1024;
+const MAX_SPARE_COLOR_VECS: usize = 8;
+
+#[inline]
+fn clear_and_cap<T>(v: &mut Vec<T>) {
+    v.clear();
+    let elem = core::mem::size_of::<T>().max(1);
+    if v.capacity().saturating_mul(elem) > MAX_RETAINED_ARENA_BYTES {
+        v.shrink_to(MAX_RETAINED_ARENA_BYTES / elem / 4);
+    }
+}
+
+impl PlanArenas {
+    fn mark(&self) -> ArenaMark {
+        ArenaMark {
+            pass_descs: self.pass_descs.len(),
+            render_pipelines: self.render_pipelines.len(),
+            compute_pipelines: self.compute_pipelines.len(),
+            viewports: self.viewports.len(),
+            vb_bindings: self.vb_bindings.len(),
+            vb_sizes: self.vb_sizes.len(),
+            vb_attrs: self.vb_attrs.len(),
+            bytes: self.bytes.len(),
+            resource_refs: self.resource_refs.len(),
+            tokens: self.tokens.len(),
+        }
+    }
+
+    fn truncate_to(&mut self, m: ArenaMark) {
+        self.pass_descs.truncate(m.pass_descs);
+        self.render_pipelines.truncate(m.render_pipelines);
+        self.compute_pipelines.truncate(m.compute_pipelines);
+        self.viewports.truncate(m.viewports);
+        self.vb_bindings.truncate(m.vb_bindings);
+        self.vb_sizes.truncate(m.vb_sizes);
+        self.vb_attrs.truncate(m.vb_attrs);
+        self.bytes.truncate(m.bytes);
+        self.resource_refs.truncate(m.resource_refs);
+        self.tokens.truncate(m.tokens);
+    }
+
+    fn clear(&mut self) {
+        for mut pd in self.pass_descs.drain(..) {
+            if self.spare_color_vecs.len() < MAX_SPARE_COLOR_VECS && pd.color_attachments.capacity() <= 8 {
+                pd.color_attachments.clear();
+                self.spare_color_vecs.push(pd.color_attachments);
+            }
+        }
+        clear_and_cap(&mut self.pass_descs);
+        clear_and_cap(&mut self.render_pipelines);
+        clear_and_cap(&mut self.compute_pipelines);
+        clear_and_cap(&mut self.viewports);
+        clear_and_cap(&mut self.vb_bindings);
+        clear_and_cap(&mut self.vb_sizes);
+        clear_and_cap(&mut self.vb_attrs);
+        clear_and_cap(&mut self.bytes);
+        clear_and_cap(&mut self.resource_refs);
+        clear_and_cap(&mut self.tokens);
+        clear_and_cap(&mut self.spare_ops);
+        clear_and_cap(&mut self.spare_pass_ids);
+    }
+}
+
+/// One recorded encoder command. `Copy` and small: variable-length or large payloads live in the
+/// owning plan's `PlanArenas` and are referenced by index / `ArenaRange`.
+#[derive(Debug, Clone, Copy)]
 enum PlannedOp {
     BeginPass {
         pass_id: u32,
         unsplittable: bool,
-        desc: Option<RenderPassDescriptor>,
+        /// Index into `PlanArenas::pass_descs`.
+        desc: Option<u32>,
         array_len: u32,
     },
     EndPass {
         pass_id: u32,
     },
     BindRenderPipeline {
-        pso: RenderPipelineState,
-        mrt_ext: Option<RenderPipelineMrtExt>,
-        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
-        ext2: Option<NmRenderPipelineExt2Payload>,
-        ext2_bos: Vec<NmResourceToken>,
-        fill_mode: u32,
-        sds_va: u64,
-        sds_dwords: u32,
-        sds_bo: Option<NmResourceToken>,
+        /// Index into `PlanArenas::render_pipelines`.
+        pipeline: u32,
     },
     SetViewportScissor {
         viewport: ViewportRect,
@@ -143,12 +309,13 @@ enum PlannedOp {
         viewport_index: u32,
     },
     SetViewportsScissors {
-        entries: Vec<(ViewportRect, ScissorRect, u32)>,
+        entries: ArenaRange,
     },
     SetVertexBuffers {
-        bindings: Vec<VertexBufferBindingSpec>,
-        binding_sizes: Vec<u64>,
-        attrs: Vec<VertexAttributeSpec>,
+        bindings: ArenaRange,
+        /// Empty when the caller gave no binding sizes.
+        binding_sizes: ArenaRange,
+        attrs: ArenaRange,
     },
     SetDepthStencilState {
         ds: DepthStencilState,
@@ -166,21 +333,21 @@ enum PlannedOp {
     SetGraphicsConstants {
         stage: u32,
         dst_off_vec4s: u32,
-        bytes: Vec<u8>,
+        bytes: ArenaRange,
     },
     SetGraphicsBindless {
         slot: u32,
         pool: NmResourceToken,
         offset: u64,
         slice_bytes: u64,
-        referenced_resources: Vec<(NmResourceToken, u32)>,
+        referenced_resources: ArenaRange,
     },
     SetComputeBindless {
         slot: u32,
         pool: NmResourceToken,
         offset: u64,
         slice_bytes: u64,
-        referenced_resources: Vec<(NmResourceToken, u32)>,
+        referenced_resources: ArenaRange,
     },
     SetShaderUbo {
         stage: u32,
@@ -231,21 +398,15 @@ enum PlannedOp {
         prim_restart_index: u32,
     },
     BindComputePipeline {
-        shader_token: NmResourceToken,
-        shader_offset: u64,
-        constlen_vec4s: u32,
-        full_regs: u32,
-        half_regs: u32,
-        branchstack: u32,
-        reflection: Option<ComputePipelineReflectionPayload>,
-        pvtmem_bo: Option<NmResourceToken>,
+        /// Index into `PlanArenas::compute_pipelines`.
+        pipeline: u32,
     },
     DispatchCompute {
         groups: [u32; 3],
         local_size: [u32; 3],
         bindless_pool: Option<NmResourceToken>,
-        bound_resources: Vec<(NmResourceToken, u32)>,
-        push_constants: Vec<u8>,
+        bound_resources: ArenaRange,
+        push_constants: ArenaRange,
     },
     DispatchComputeIndirect {
         indirect_buffer: NmResourceToken,
@@ -253,8 +414,8 @@ enum PlannedOp {
         local_size: [u32; 3],
         num_workgroups_constid: u32,
         bindless_pool: Option<NmResourceToken>,
-        bound_resources: Vec<(NmResourceToken, u32)>,
-        push_constants: Vec<u8>,
+        bound_resources: ArenaRange,
+        push_constants: ArenaRange,
         scratch_buffer: Option<(NmResourceToken, u64)>,
     },
     BlitFillBuffer {
@@ -354,7 +515,10 @@ pub struct CommandPlan {
     batch_flags: u32,
     active_pass_id: u32,
     next_pass_id: u32,
+    /// `PlanArenas::pass_descs` index of the open pass's descriptor, if it has one.
+    active_pass_desc: Option<u32>,
     ops: Vec<PlannedOp>,
+    arenas: PlanArenas,
     explicit_leases: ResourceLeaseSet,
     /// Per-render-pass `useResource:` / `useHeap:` declarations (#250.2) for exact self-feedback,
     /// UAV-write, and resolve-WAR hazard tracking across GMEM pass fusion.
@@ -377,7 +541,9 @@ impl CommandPlan {
             batch_flags,
             active_pass_id: 0,
             next_pass_id: 1,
+            active_pass_desc: None,
             ops: Vec::new(),
+            arenas: PlanArenas::default(),
             explicit_leases: ResourceLeaseSet::default(),
             pass_use_resources: BTreeMap::new(),
             max_ib_dwords: 16384,
@@ -386,6 +552,30 @@ impl CommandPlan {
             chip_id: native_metal_schema::ADRENO740_CHIP_ID,
             committed: false,
         }
+    }
+
+    /// Readies a used (frozen or abandoned) plan for the next command buffer, keeping the
+    /// capacity of its op list and side arenas so a pooled plan records without allocating.
+    /// Chip ID and IB limits are kept; everything recorded is dropped.
+    pub fn reset_for_reuse(
+        &mut self,
+        batch_id: u64,
+        backend_kind: BackendKind,
+        feature_bits: u64,
+        batch_flags: u32,
+    ) {
+        self.batch_id = batch_id;
+        self.backend_kind = backend_kind;
+        self.feature_bits = feature_bits;
+        self.batch_flags = batch_flags;
+        self.active_pass_id = 0;
+        self.next_pass_id = 1;
+        self.active_pass_desc = None;
+        clear_and_cap(&mut self.ops);
+        self.arenas.clear();
+        self.explicit_leases.clear();
+        self.pass_use_resources.clear();
+        self.committed = false;
     }
 
     /// Configure target GPU chip ID (e.g. `ADRENO750_CHIP_ID = 0x43051401`) so GMEM tile
@@ -411,6 +601,7 @@ impl CommandPlan {
         F: FnOnce(&mut Self) -> Result<R, E>,
     {
         let ops_len = self.ops.len();
+        let arena_mark = self.arenas.mark();
         self.explicit_leases.begin_tx();
         match f(self) {
             Ok(v) => {
@@ -419,6 +610,7 @@ impl CommandPlan {
             }
             Err(e) => {
                 self.ops.truncate(ops_len);
+                self.arenas.truncate_to(arena_mark);
                 self.explicit_leases.rollback_tx();
                 Err(e)
             }
@@ -443,6 +635,7 @@ impl CommandPlan {
         let pid = self.next_pass_id;
         self.next_pass_id += 1;
         self.active_pass_id = pid;
+        self.active_pass_desc = None;
         self.ops.push(PlannedOp::BeginPass {
             pass_id: pid,
             unsplittable,
@@ -487,29 +680,68 @@ impl CommandPlan {
         let pid = self.next_pass_id;
         self.next_pass_id += 1;
         self.active_pass_id = pid;
+        let desc_idx = self.arenas.pass_descs.len() as u32;
+        self.arenas.pass_descs.push(desc);
+        self.active_pass_desc = Some(desc_idx);
         self.ops.push(PlannedOp::BeginPass {
             pass_id: pid,
             unsplittable,
-            desc: Some(desc),
+            desc: Some(desc_idx),
             array_len,
         });
         Ok(pid)
+    }
+
+    /// `begin_render_pass_with_desc_array_len` from attachment parts: the descriptor's color
+    /// list reuses a vector kept by `reset_for_reuse`, so a pooled plan opens a pass without
+    /// allocating.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_render_pass_from_parts(
+        &mut self,
+        colors: &[RenderPassAttachment],
+        depth_stencil_attachment: Option<RenderPassAttachment>,
+        render_width: u32,
+        render_height: u32,
+        sample_count: u32,
+        render_mode: RenderMode,
+        stencil_clear_value: u32,
+        stencil_flags: u32,
+        unsplittable: bool,
+        array_len: u32,
+    ) -> Result<u32, PlanError> {
+        if self.active_pass_id != 0 {
+            return Err(PlanError::PassAlreadyOpen(self.active_pass_id));
+        }
+        if colors.len() > 8 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        let mut color_attachments = self.arenas.spare_color_vecs.pop().unwrap_or_default();
+        color_attachments.clear();
+        color_attachments.extend_from_slice(colors);
+        let desc = RenderPassDescriptor {
+            color_attachments,
+            depth_stencil_attachment,
+            render_width,
+            render_height,
+            sample_count,
+            render_mode,
+            stencil_clear_value,
+            stencil_flags,
+        };
+        self.begin_render_pass_with_desc_array_len(desc, unsplittable, array_len)
     }
 
     fn active_pass_desc_mut(&mut self) -> Result<&mut RenderPassDescriptor, PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
-        let pid = self.active_pass_id;
-        for op in self.ops.iter_mut().rev() {
-            if let PlannedOp::BeginPass { pass_id, desc, .. } = op {
-                if *pass_id == pid {
-                    return desc.as_mut().ok_or(PlanError::Emit(EmitStatus::InvalidArgument));
-                }
-                break;
-            }
-        }
-        Err(PlanError::PassNotOpen)
+        let idx = self
+            .active_pass_desc
+            .ok_or(PlanError::Emit(EmitStatus::InvalidArgument))?;
+        self.arenas
+            .pass_descs
+            .get_mut(idx as usize)
+            .ok_or(PlanError::PassNotOpen)
     }
 
     /// Deferred `MTLRenderCommandEncoder::setColorStoreAction:atIndex:` before `endEncoding`.
@@ -624,7 +856,7 @@ impl CommandPlan {
         mrt_ext: Option<RenderPipelineMrtExt>,
         linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
     ) -> Result<(), PlanError> {
-        self.bind_render_pipeline_full_ext2(pso, mrt_ext, linkage_ext, None, Vec::new(), 0)
+        self.bind_render_pipeline_sds_slice(pso, mrt_ext, linkage_ext, None, &[], 0, 0, 0, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -637,8 +869,8 @@ impl CommandPlan {
         ext2_bos: Vec<NmResourceToken>,
         fill_mode: u32,
     ) -> Result<(), PlanError> {
-        self.bind_render_pipeline_full_ext2_sds(
-            pso, mrt_ext, linkage_ext, ext2, ext2_bos, fill_mode, 0, 0, None,
+        self.bind_render_pipeline_sds_slice(
+            pso, mrt_ext, linkage_ext, ext2, &ext2_bos, fill_mode, 0, 0, None,
         )
     }
 
@@ -655,6 +887,26 @@ impl CommandPlan {
         sds_dwords: u32,
         sds_bo: Option<NmResourceToken>,
     ) -> Result<(), PlanError> {
+        self.bind_render_pipeline_sds_slice(
+            pso, mrt_ext, linkage_ext, ext2, &ext2_bos, fill_mode, sds_va, sds_dwords, sds_bo,
+        )
+    }
+
+    /// `bind_render_pipeline_full_ext2_sds` taking the private-memory BOs as a slice (no
+    /// allocation on a warm plan).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_render_pipeline_sds_slice(
+        &mut self,
+        pso: RenderPipelineState,
+        mrt_ext: Option<RenderPipelineMrtExt>,
+        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+        ext2: Option<NmRenderPipelineExt2Payload>,
+        ext2_bos: &[NmResourceToken],
+        fill_mode: u32,
+        sds_va: u64,
+        sds_dwords: u32,
+        sds_bo: Option<NmResourceToken>,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
@@ -665,7 +917,7 @@ impl CommandPlan {
         }
         self.explicit_leases.add(pso.vs_shader, ACCESS_EXEC);
         self.explicit_leases.add(pso.fs_shader, ACCESS_EXEC);
-        for &tok in &ext2_bos {
+        for &tok in ext2_bos {
             if tok.id != 0 {
                 self.explicit_leases.add(tok, ACCESS_READ | ACCESS_WRITE);
             }
@@ -675,7 +927,9 @@ impl CommandPlan {
                 self.explicit_leases.add(tok, ACCESS_READ);
             }
         }
-        self.ops.push(PlannedOp::BindRenderPipeline {
+        let ext2_bos = push_range(&mut self.arenas.tokens, ext2_bos);
+        let pipeline = self.arenas.render_pipelines.len() as u32;
+        self.arenas.render_pipelines.push(PlannedRenderPipeline {
             pso,
             mrt_ext,
             linkage_ext,
@@ -686,6 +940,7 @@ impl CommandPlan {
             sds_dwords,
             sds_bo,
         });
+        self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
         Ok(())
     }
 
@@ -710,12 +965,20 @@ impl CommandPlan {
         &mut self,
         entries: Vec<(ViewportRect, ScissorRect, u32)>,
     ) -> Result<(), PlanError> {
+        self.set_viewports_and_scissors_slice(&entries)
+    }
+
+    pub fn set_viewports_and_scissors_slice(
+        &mut self,
+        entries: &[(ViewportRect, ScissorRect, u32)],
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
         if entries.is_empty() || entries.len() > 16 {
             return Err(EmitStatus::InvalidArgument.into());
         }
+        let entries = push_range(&mut self.arenas.viewports, entries);
         self.ops.push(PlannedOp::SetViewportsScissors { entries });
         Ok(())
     }
@@ -725,7 +988,7 @@ impl CommandPlan {
         bindings: Vec<VertexBufferBindingSpec>,
         attrs: Vec<VertexAttributeSpec>,
     ) -> Result<(), PlanError> {
-        self.set_vertex_buffers_with_sizes(bindings, Vec::new(), attrs)
+        self.set_vertex_buffers_slice(&bindings, &[], &attrs)
     }
 
     pub fn set_vertex_buffers_with_sizes(
@@ -733,6 +996,17 @@ impl CommandPlan {
         bindings: Vec<VertexBufferBindingSpec>,
         binding_sizes: Vec<u64>,
         attrs: Vec<VertexAttributeSpec>,
+    ) -> Result<(), PlanError> {
+        self.set_vertex_buffers_slice(&bindings, &binding_sizes, &attrs)
+    }
+
+    /// `set_vertex_buffers_with_sizes` taking slices (no allocation on a warm plan); an empty
+    /// `binding_sizes` means the sizes are unknown.
+    pub fn set_vertex_buffers_slice(
+        &mut self,
+        bindings: &[VertexBufferBindingSpec],
+        binding_sizes: &[u64],
+        attrs: &[VertexAttributeSpec],
     ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
@@ -743,9 +1017,12 @@ impl CommandPlan {
         if !binding_sizes.is_empty() && binding_sizes.len() != bindings.len() {
             return Err(EmitStatus::InvalidArgument.into());
         }
-        for b in &bindings {
+        for b in bindings {
             self.explicit_leases.add(b.buffer, ACCESS_READ);
         }
+        let bindings = push_range(&mut self.arenas.vb_bindings, bindings);
+        let binding_sizes = push_range(&mut self.arenas.vb_sizes, binding_sizes);
+        let attrs = push_range(&mut self.arenas.vb_attrs, attrs);
         self.ops.push(PlannedOp::SetVertexBuffers {
             bindings,
             binding_sizes,
@@ -776,10 +1053,21 @@ impl CommandPlan {
         dst_off_vec4s: u32,
         bytes: Vec<u8>,
     ) -> Result<(), PlanError> {
+        self.set_graphics_constants_slice(stage, dst_off_vec4s, &bytes)
+    }
+
+    /// `set_graphics_constants` taking a slice (no allocation on a warm plan).
+    pub fn set_graphics_constants_slice(
+        &mut self,
+        stage: u32,
+        dst_off_vec4s: u32,
+        bytes: &[u8],
+    ) -> Result<(), PlanError> {
         // stage == 5 (SB6_CS_SHADER) is valid outside a render pass for CS imm_words (#203.2).
         if stage != 5 && self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
+        let bytes = push_range(&mut self.arenas.bytes, bytes);
         self.ops.push(PlannedOp::SetGraphicsConstants {
             stage,
             dst_off_vec4s,
@@ -793,7 +1081,7 @@ impl CommandPlan {
         slot: u32,
         pool: NmResourceToken,
     ) -> Result<(), PlanError> {
-        self.set_graphics_bindless_with_refs(slot, pool, Vec::new())
+        self.set_graphics_bindless_with_refs_iter(slot, pool, core::iter::empty())
     }
 
     /// Contract 4 Rules 3 & 5 (#203.4): register all buffers/textures reachable through the
@@ -804,23 +1092,27 @@ impl CommandPlan {
         pool: NmResourceToken,
         referenced_resources: Vec<(NmResourceToken, u32)>,
     ) -> Result<(), PlanError> {
+        self.set_graphics_bindless_with_refs_iter(slot, pool, referenced_resources)
+    }
+
+    /// `set_graphics_bindless_with_refs` taking the references as an iterator (no allocation
+    /// on a warm plan).
+    pub fn set_graphics_bindless_with_refs_iter<I>(
+        &mut self,
+        slot: u32,
+        pool: NmResourceToken,
+        referenced_resources: I,
+    ) -> Result<(), PlanError>
+    where
+        I: IntoIterator<Item = (NmResourceToken, u32)>,
+    {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
         if slot >= 8 {
             return Err(EmitStatus::InvalidArgument.into());
         }
-        self.explicit_leases.add(pool, ACCESS_READ);
-        for &(tok, access) in &referenced_resources {
-            self.explicit_leases.add(tok, access);
-        }
-        self.ops.push(PlannedOp::SetGraphicsBindless {
-            slot,
-            pool,
-            offset: 0,
-            slice_bytes: 0,
-            referenced_resources,
-        });
+        self.push_bindless(true, slot, pool, 0, 0, referenced_resources);
         Ok(())
     }
 
@@ -832,27 +1124,27 @@ impl CommandPlan {
         slice_bytes: u64,
         referenced_resources: Vec<(NmResourceToken, u32)>,
     ) -> Result<(), PlanError> {
-        const MIN_BINDLESS_SLICE_BYTES: u64 = 4096; // A740 4 KiB page-aligned minimal bindless table
+        self.set_graphics_bindless_at_iter(slot, pool, offset, slice_bytes, referenced_resources)
+    }
+
+    /// `set_graphics_bindless_at` taking the references as an iterator (no allocation on a
+    /// warm plan).
+    pub fn set_graphics_bindless_at_iter<I>(
+        &mut self,
+        slot: u32,
+        pool: NmResourceToken,
+        offset: u64,
+        slice_bytes: u64,
+        referenced_resources: I,
+    ) -> Result<(), PlanError>
+    where
+        I: IntoIterator<Item = (NmResourceToken, u32)>,
+    {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
-        if slot >= 8 || slice_bytes < MIN_BINDLESS_SLICE_BYTES {
-            return Err(EmitStatus::InvalidArgument.into());
-        }
-        if ((offset | slice_bytes) & 0xFFFu64) != 0 {
-            return Err(EmitStatus::InvalidAlignment.into());
-        }
-        self.explicit_leases.add(pool, ACCESS_READ);
-        for &(tok, access) in &referenced_resources {
-            self.explicit_leases.add(tok, access);
-        }
-        self.ops.push(PlannedOp::SetGraphicsBindless {
-            slot,
-            pool,
-            offset,
-            slice_bytes,
-            referenced_resources,
-        });
+        check_bindless_slice(slot, offset, slice_bytes)?;
+        self.push_bindless(true, slot, pool, offset, slice_bytes, referenced_resources);
         Ok(())
     }
 
@@ -861,7 +1153,7 @@ impl CommandPlan {
         slot: u32,
         pool: NmResourceToken,
     ) -> Result<(), PlanError> {
-        self.set_compute_bindless_with_refs(slot, pool, Vec::new())
+        self.set_compute_bindless_with_refs_iter(slot, pool, core::iter::empty())
     }
 
     /// Contract 4 Rules 3 & 5 (#203.4): register all compute bindless buffers & storage textures
@@ -872,20 +1164,23 @@ impl CommandPlan {
         pool: NmResourceToken,
         referenced_resources: Vec<(NmResourceToken, u32)>,
     ) -> Result<(), PlanError> {
+        self.set_compute_bindless_with_refs_iter(slot, pool, referenced_resources)
+    }
+
+    /// `set_compute_bindless_with_refs` taking the references as an iterator.
+    pub fn set_compute_bindless_with_refs_iter<I>(
+        &mut self,
+        slot: u32,
+        pool: NmResourceToken,
+        referenced_resources: I,
+    ) -> Result<(), PlanError>
+    where
+        I: IntoIterator<Item = (NmResourceToken, u32)>,
+    {
         if slot >= 8 {
             return Err(EmitStatus::InvalidArgument.into());
         }
-        self.explicit_leases.add(pool, ACCESS_READ);
-        for &(tok, access) in &referenced_resources {
-            self.explicit_leases.add(tok, access);
-        }
-        self.ops.push(PlannedOp::SetComputeBindless {
-            slot,
-            pool,
-            offset: 0,
-            slice_bytes: 0,
-            referenced_resources,
-        });
+        self.push_bindless(false, slot, pool, 0, 0, referenced_resources);
         Ok(())
     }
 
@@ -897,25 +1192,66 @@ impl CommandPlan {
         slice_bytes: u64,
         referenced_resources: Vec<(NmResourceToken, u32)>,
     ) -> Result<(), PlanError> {
-        const MIN_BINDLESS_SLICE_BYTES: u64 = 4096; // A740 4 KiB page-aligned minimal bindless table
-        if slot >= 8 || slice_bytes < MIN_BINDLESS_SLICE_BYTES {
-            return Err(EmitStatus::InvalidArgument.into());
-        }
-        if ((offset | slice_bytes) & 0xFFFu64) != 0 {
-            return Err(EmitStatus::InvalidAlignment.into());
-        }
-        self.explicit_leases.add(pool, ACCESS_READ);
-        for &(tok, access) in &referenced_resources {
-            self.explicit_leases.add(tok, access);
-        }
-        self.ops.push(PlannedOp::SetComputeBindless {
-            slot,
-            pool,
-            offset,
-            slice_bytes,
-            referenced_resources,
-        });
+        self.set_compute_bindless_at_iter(slot, pool, offset, slice_bytes, referenced_resources)
+    }
+
+    /// `set_compute_bindless_at` taking the references as an iterator.
+    pub fn set_compute_bindless_at_iter<I>(
+        &mut self,
+        slot: u32,
+        pool: NmResourceToken,
+        offset: u64,
+        slice_bytes: u64,
+        referenced_resources: I,
+    ) -> Result<(), PlanError>
+    where
+        I: IntoIterator<Item = (NmResourceToken, u32)>,
+    {
+        check_bindless_slice(slot, offset, slice_bytes)?;
+        self.push_bindless(false, slot, pool, offset, slice_bytes, referenced_resources);
         Ok(())
+    }
+
+    /// Records a validated bindless table bind: leases the pool and every referenced resource
+    /// and stores the references in the plan's arena.
+    fn push_bindless<I>(
+        &mut self,
+        graphics: bool,
+        slot: u32,
+        pool: NmResourceToken,
+        offset: u64,
+        slice_bytes: u64,
+        referenced_resources: I,
+    ) where
+        I: IntoIterator<Item = (NmResourceToken, u32)>,
+    {
+        self.explicit_leases.add(pool, ACCESS_READ);
+        let start = self.arenas.resource_refs.len() as u32;
+        for (tok, access) in referenced_resources {
+            self.explicit_leases.add(tok, access);
+            self.arenas.resource_refs.push((tok, access));
+        }
+        let referenced_resources = ArenaRange {
+            start,
+            len: self.arenas.resource_refs.len() as u32 - start,
+        };
+        self.ops.push(if graphics {
+            PlannedOp::SetGraphicsBindless {
+                slot,
+                pool,
+                offset,
+                slice_bytes,
+                referenced_resources,
+            }
+        } else {
+            PlannedOp::SetComputeBindless {
+                slot,
+                pool,
+                offset,
+                slice_bytes,
+                referenced_resources,
+            }
+        });
     }
 
     /// Returns true if any previously recorded op in this plan has declared a GPU write lease
@@ -1227,7 +1563,8 @@ impl CommandPlan {
                 self.explicit_leases.add(pbo, ACCESS_READ | ACCESS_WRITE);
             }
         }
-        self.ops.push(PlannedOp::BindComputePipeline {
+        let pipeline = self.arenas.compute_pipelines.len() as u32;
+        self.arenas.compute_pipelines.push(PlannedComputePipeline {
             shader_token,
             shader_offset,
             constlen_vec4s,
@@ -1237,6 +1574,7 @@ impl CommandPlan {
             reflection,
             pvtmem_bo,
         });
+        self.ops.push(PlannedOp::BindComputePipeline { pipeline });
     }
 
     pub fn dispatch_compute(
@@ -1247,12 +1585,26 @@ impl CommandPlan {
         bound_resources: Vec<(NmResourceToken, u32)>,
         push_constants: Vec<u8>,
     ) {
+        self.dispatch_compute_slice(groups, local_size, bindless_pool, &bound_resources, &push_constants);
+    }
+
+    /// `dispatch_compute` taking slices (no allocation on a warm plan).
+    pub fn dispatch_compute_slice(
+        &mut self,
+        groups: [u32; 3],
+        local_size: [u32; 3],
+        bindless_pool: Option<NmResourceToken>,
+        bound_resources: &[(NmResourceToken, u32)],
+        push_constants: &[u8],
+    ) {
         if let Some(pool) = bindless_pool {
             self.explicit_leases.add(pool, ACCESS_READ);
         }
-        for &(tok, mask) in &bound_resources {
+        for &(tok, mask) in bound_resources {
             self.explicit_leases.add(tok, mask);
         }
+        let bound_resources = push_range(&mut self.arenas.resource_refs, bound_resources);
+        let push_constants = push_range(&mut self.arenas.bytes, push_constants);
         self.ops.push(PlannedOp::DispatchCompute {
             groups,
             local_size,
@@ -1316,6 +1668,8 @@ impl CommandPlan {
         for &(tok, mask) in &bound_resources {
             self.explicit_leases.add(tok, mask);
         }
+        let bound_resources = push_range(&mut self.arenas.resource_refs, &bound_resources);
+        let push_constants = push_range(&mut self.arenas.bytes, &push_constants);
         self.ops.push(PlannedOp::DispatchComputeIndirect {
             indirect_buffer,
             indirect_offset,
@@ -1575,7 +1929,7 @@ impl CommandPlan {
     /// Freeze plan, resolve resources/hazards/cache actions, and build a strictly validated
     /// binary `CommandBatch` (including CRC32 re-verification).
     pub fn freeze_to_batch(
-        self,
+        mut self,
         registry: &ResourceRegistry,
         cache_tracker: &mut CacheOwnershipTracker,
         min_fence_generation: u64,
@@ -1587,7 +1941,19 @@ impl CommandPlan {
     /// runs all structural/bounds/generation/reloc/fence validations before mutating cache state,
     /// skipping only the redundant second CRC32 re-scan.
     pub fn freeze_to_batch_inprocess(
-        self,
+        mut self,
+        registry: &ResourceRegistry,
+        cache_tracker: &mut CacheOwnershipTracker,
+        min_fence_generation: u64,
+    ) -> Result<FrozenBatch, PlanError> {
+        self.freeze_to_batch_opts(registry, cache_tracker, min_fence_generation, true)
+    }
+
+    /// `freeze_to_batch_inprocess` without consuming the plan, so a pool can keep the plan's
+    /// op list and arenas: the plan is left committed (its leases move into the `FrozenBatch`)
+    /// until `reset_for_reuse`.
+    pub fn freeze_to_batch_inprocess_in_place(
+        &mut self,
         registry: &ResourceRegistry,
         cache_tracker: &mut CacheOwnershipTracker,
         min_fence_generation: u64,
@@ -1596,7 +1962,7 @@ impl CommandPlan {
     }
 
     fn freeze_to_batch_opts(
-        mut self,
+        &mut self,
         registry: &ResourceRegistry,
         cache_tracker: &mut CacheOwnershipTracker,
         min_fence_generation: u64,
@@ -1722,12 +2088,13 @@ impl CommandPlan {
                         || (va != 0 && end > va && tva != 0 && tend > tva && va < tend && tva < end)
                 })
             };
+            let arenas = &self.arenas;
             for op in &self.ops {
                 match op {
                     PlannedOp::BeginPass { pass_id, desc, .. } => {
                         scan_pid = *pass_id;
                         scan_targets.clear();
-                        if let Some(rp) = desc {
+                        if let Some(rp) = desc.map(|i| &arenas.pass_descs[i as usize]) {
                             for a in &rp.color_attachments {
                                 if a.texture.id == 0 {
                                     continue;
@@ -1766,6 +2133,7 @@ impl CommandPlan {
                         referenced_resources,
                         ..
                     } if scan_pid != 0 => {
+                        let referenced_resources = referenced_resources.of(&arenas.resource_refs);
                         if referenced_resources
                             .iter()
                             .any(|&(tok, _)| matches_target(tok, &scan_targets))
@@ -1786,6 +2154,7 @@ impl CommandPlan {
                     }
                     PlannedOp::SetVertexBuffers { bindings, .. } if scan_pid != 0 => {
                         if bindings
+                            .of(&arenas.vb_bindings)
                             .iter()
                             .any(|b| matches_target(b.buffer, &scan_targets))
                         {
@@ -1815,7 +2184,8 @@ impl CommandPlan {
                             pass_has_self_feedback.insert(scan_pid, true);
                         }
                     }
-                    PlannedOp::BindRenderPipeline { pso, .. } if scan_pid != 0 => {
+                    PlannedOp::BindRenderPipeline { pipeline } if scan_pid != 0 => {
+                        let pso = &arenas.render_pipelines[*pipeline as usize].pso;
                         if ((pso.fs_flags >> 8) & 0xFF) != 0 {
                             pass_has_fb_fetch_barrier.insert(scan_pid, true);
                         }
@@ -1845,6 +2215,7 @@ impl CommandPlan {
         if allow_gmem_batch {
             telemetry.gmem_fused_pass_count = fuse_legal_intra_cb_gmem_passes(
                 &mut self.ops,
+                &mut self.arenas,
                 registry,
                 self.chip_id,
                 allow_gmem_batch,
@@ -1894,7 +2265,13 @@ impl CommandPlan {
             Ok(())
         };
 
-        for op in self.ops {
+        let arenas = &self.arenas;
+        // Per-op relocation scratch, reused across ops instead of a new list per draw.
+        let mut ext2_relocs: Vec<(u32, u64)> = Vec::new();
+        let mut vb_relocs: Vec<(u32, u64, u64)> = Vec::new();
+        let mut ref_indices: Vec<(u32, u32)> = Vec::new();
+        let mut bound_indices: Vec<(u32, u32)> = Vec::new();
+        for &op in self.ops.iter() {
             let base_flags = if cur_pass_unsplittable {
                 command_flags::IN_UNSPLITTABLE_PASS
             } else {
@@ -1913,7 +2290,7 @@ impl CommandPlan {
                     let mut pay_off = 0u32;
                     let mut pay_len = 0u32;
                     let mut att_relocs: Vec<(u32, u64)> = Vec::new();
-                    if let Some(rp) = desc {
+                    if let Some(rp) = desc.map(|i| &arenas.pass_descs[i as usize]) {
                         let mut pl = NmRenderPassBeginPayload {
                             color_count: rp.color_attachments.len() as u32,
                             has_depth_stencil: u32::from(rp.depth_stencil_attachment.is_some()),
@@ -2512,17 +2889,19 @@ impl CommandPlan {
                     cur_pass_id = 0;
                     cur_pass_unsplittable = false;
                 }
-                PlannedOp::BindRenderPipeline {
-                    pso,
-                    mrt_ext,
-                    linkage_ext,
-                    ext2,
-                    ext2_bos,
-                    fill_mode,
-                    sds_va,
-                    sds_dwords,
-                    sds_bo,
-                } => {
+                PlannedOp::BindRenderPipeline { pipeline } => {
+                    let PlannedRenderPipeline {
+                        pso,
+                        mrt_ext,
+                        linkage_ext,
+                        ext2,
+                        ext2_bos,
+                        fill_mode,
+                        sds_va,
+                        sds_dwords,
+                        sds_bo,
+                    } = arenas.render_pipelines[pipeline as usize];
+                    let ext2_bos = ext2_bos.of(&arenas.tokens);
                     let vs_idx = ensure_res(pso.vs_shader, &mut resources, &mut res_index_by_id)?;
                     let fs_idx = ensure_res(pso.fs_shader, &mut resources, &mut res_index_by_id)?;
                     let vs_desc = resources[vs_idx as usize];
@@ -2548,8 +2927,8 @@ impl CommandPlan {
                         }
                         sds_reloc = Some((sidx, off, sds_va));
                     }
-                    let mut ext2_relocs: Vec<(u32, u64)> = Vec::new();
-                    for tok in ext2_bos {
+                    ext2_relocs.clear();
+                    for &tok in ext2_bos {
                         if tok.id != 0 {
                             let ridx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
                             let rva = resources[ridx as usize].gpu_addr.va;
@@ -2668,7 +3047,7 @@ impl CommandPlan {
                             reserved: 0,
                         });
                     }
-                    for (ridx, rva) in ext2_relocs {
+                    for &(ridx, rva) in &ext2_relocs {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
                             resource_index: ridx,
@@ -2708,6 +3087,7 @@ impl CommandPlan {
                     });
                 }
                 PlannedOp::SetViewportsScissors { entries } => {
+                    let entries = entries.of(&arenas.viewports);
                     if entries.is_empty() || entries.len() > 16 {
                         return Err(EmitStatus::InvalidArgument.into());
                     }
@@ -2716,7 +3096,7 @@ impl CommandPlan {
                     }
                     let pay_off = payload.len() as u32;
                     let count = entries.len() as u32;
-                    for (vp, sc, idx) in entries {
+                    for &(vp, sc, idx) in entries {
                         let mut pl = vp.to_payload(sc, idx);
                         pl.viewport_count = count;
                         let raw = unsafe {
@@ -2744,6 +3124,9 @@ impl CommandPlan {
                     binding_sizes,
                     attrs,
                 } => {
+                    let bindings = bindings.of(&arenas.vb_bindings);
+                    let binding_sizes = binding_sizes.of(&arenas.vb_sizes);
+                    let attrs = attrs.of(&arenas.vb_attrs);
                     let mut pl = NmVertexInputPayload {
                         binding_count: bindings.len() as u32,
                         attr_count: attrs.len() as u32,
@@ -2751,7 +3134,7 @@ impl CommandPlan {
                         reserved1: 0,
                         ..NmVertexInputPayload::default()
                     };
-                    let mut vb_relocs: Vec<(u32, u64, u64)> = Vec::new();
+                    vb_relocs.clear();
                     for (i, b) in bindings.iter().enumerate() {
                         let ridx = ensure_res(b.buffer, &mut resources, &mut res_index_by_id)?;
                         let rdesc = resources[ridx as usize];
@@ -2818,7 +3201,7 @@ impl CommandPlan {
                         payload_bytes: raw.len() as u32,
                         inline_args: [bindings.len() as u64, attrs.len() as u64, 0, 0, 0],
                     });
-                    for (ridx, off, va) in vb_relocs {
+                    for &(ridx, off, va) in &vb_relocs {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
                             resource_index: ridx,
@@ -2900,6 +3283,7 @@ impl CommandPlan {
                     dst_off_vec4s,
                     bytes,
                 } => {
+                    let bytes = bytes.of(&arenas.bytes);
                     while payload.len() % 4 != 0 {
                         payload.push(0);
                     }
@@ -2927,6 +3311,7 @@ impl CommandPlan {
                     slice_bytes,
                     referenced_resources,
                 } => {
+                    let referenced_resources = referenced_resources.of(&arenas.resource_refs);
                     if (offset & 0xFFFu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
@@ -2956,8 +3341,8 @@ impl CommandPlan {
                         stage_mask::VERTEX | stage_mask::FRAGMENT,
                         ACCESS_READ,
                     );
-                    let mut ref_indices: Vec<(u32, u32)> = Vec::with_capacity(referenced_resources.len());
-                    for &(tok, access) in &referenced_resources {
+                    ref_indices.clear();
+                    for &(tok, access) in referenced_resources {
                         let idx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
                         ref_indices.push((idx, access));
                         emit_barrier_if_needed(
@@ -2989,7 +3374,7 @@ impl CommandPlan {
                         access_flags: ACCESS_READ,
                         reserved: 0,
                     });
-                    for (idx, access) in ref_indices {
+                    for &(idx, access) in &ref_indices {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
                             resource_index: idx,
@@ -3007,6 +3392,7 @@ impl CommandPlan {
                     slice_bytes,
                     referenced_resources,
                 } => {
+                    let referenced_resources = referenced_resources.of(&arenas.resource_refs);
                     if (offset & 0xFFFu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
@@ -3036,8 +3422,8 @@ impl CommandPlan {
                         stage_mask::COMPUTE,
                         ACCESS_READ,
                     );
-                    let mut ref_indices: Vec<(u32, u32)> = Vec::with_capacity(referenced_resources.len());
-                    for &(tok, access) in &referenced_resources {
+                    ref_indices.clear();
+                    for &(tok, access) in referenced_resources {
                         let idx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
                         ref_indices.push((idx, access));
                         emit_barrier_if_needed(
@@ -3069,7 +3455,7 @@ impl CommandPlan {
                         access_flags: ACCESS_READ,
                         reserved: 0,
                     });
-                    for (idx, access) in ref_indices {
+                    for &(idx, access) in &ref_indices {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
                             resource_index: idx,
@@ -3444,16 +3830,17 @@ impl CommandPlan {
                         reserved: 0,
                     });
                 }
-                PlannedOp::BindComputePipeline {
-                    shader_token,
-                    shader_offset,
-                    constlen_vec4s,
-                    full_regs,
-                    half_regs,
-                    branchstack,
-                    reflection,
-                    pvtmem_bo,
-                } => {
+                PlannedOp::BindComputePipeline { pipeline } => {
+                    let PlannedComputePipeline {
+                        shader_token,
+                        shader_offset,
+                        constlen_vec4s,
+                        full_regs,
+                        half_regs,
+                        branchstack,
+                        reflection,
+                        pvtmem_bo,
+                    } = arenas.compute_pipelines[pipeline as usize];
                     let r_idx = ensure_res(shader_token, &mut resources, &mut res_index_by_id)?;
                     let desc = resources[r_idx as usize];
                     let va = desc
@@ -3546,6 +3933,8 @@ impl CommandPlan {
                     bound_resources,
                     push_constants,
                 } => {
+                    let bound_resources = bound_resources.of(&arenas.resource_refs);
+                    let push_constants = push_constants.of(&arenas.bytes);
                     let mut bindless_va = 0u64;
                     let mut bindless_ridx = None;
                     if let Some(pool) = bindless_pool {
@@ -3562,8 +3951,8 @@ impl CommandPlan {
                             ACCESS_READ,
                         );
                     }
-                    let mut bound_indices: Vec<(u32, u32)> = Vec::with_capacity(bound_resources.len());
-                    for &(tok, mask) in &bound_resources {
+                    bound_indices.clear();
+                    for &(tok, mask) in bound_resources {
                         let ridx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
                         bound_indices.push((ridx, mask));
                         emit_barrier_if_needed(
@@ -3611,7 +4000,7 @@ impl CommandPlan {
                             reserved: 0,
                         });
                     }
-                    for (ridx, mask) in bound_indices {
+                    for &(ridx, mask) in &bound_indices {
                         let va = resources[ridx as usize].gpu_addr.va;
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
@@ -3633,6 +4022,8 @@ impl CommandPlan {
                     push_constants,
                     scratch_buffer,
                 } => {
+                    let bound_resources = bound_resources.of(&arenas.resource_refs);
+                    let push_constants = push_constants.of(&arenas.bytes);
                     let ind_idx = ensure_res(indirect_buffer, &mut resources, &mut res_index_by_id)?;
                     let ind_desc = resources[ind_idx as usize];
                     if (indirect_offset & 3) != 0 {
@@ -3702,8 +4093,8 @@ impl CommandPlan {
                             ACCESS_READ,
                         );
                     }
-                    let mut bound_indices: Vec<(u32, u32)> = Vec::with_capacity(bound_resources.len());
-                    for &(tok, mask) in &bound_resources {
+                    bound_indices.clear();
+                    for &(tok, mask) in bound_resources {
                         let ridx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
                         bound_indices.push((ridx, mask));
                         emit_barrier_if_needed(
@@ -3767,7 +4158,7 @@ impl CommandPlan {
                             reserved: 0,
                         });
                     }
-                    for (ridx, mask) in bound_indices {
+                    for &(ridx, mask) in &bound_indices {
                         let va = resources[ridx as usize].gpu_addr.va;
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
@@ -4714,7 +5105,7 @@ impl CommandPlan {
             batch_id: self.batch_id,
             address_space_generation: as_gen,
             batch_bytes,
-            leases: self.explicit_leases,
+            leases: core::mem::take(&mut self.explicit_leases),
             required_cache_actions: cache_actions,
             command_count: commands.len(),
             telemetry,
@@ -5118,6 +5509,7 @@ fn try_merge_gmem_pass_descs(
 
 fn pass_has_uav_write(
     ops: &[PlannedOp],
+    arenas: &PlanArenas,
     use_resources: Option<&[(NmResourceToken, u32)]>,
 ) -> bool {
     if let Some(used) = use_resources {
@@ -5130,6 +5522,7 @@ fn pass_has_uav_write(
             referenced_resources,
             ..
         } => referenced_resources
+            .of(&arenas.resource_refs)
             .iter()
             .any(|&(_, acc)| (acc & ACCESS_WRITE) != 0),
         _ => false,
@@ -5152,11 +5545,15 @@ fn pass_has_sync_or_non_render_op(ops: &[PlannedOp]) -> bool {
 
 /// `#250.3A`: Seam reset restores viewport 0 only; decline chaining after any pass that
 /// programs viewports `1..15` (`SetViewportsScissors` with `len > 1` or `viewport_index != 0`).
-fn pass_uses_multi_viewport(ops: &[PlannedOp]) -> bool {
+fn pass_uses_multi_viewport(ops: &[PlannedOp], arenas: &PlanArenas) -> bool {
     ops.iter().any(|op| match op {
         PlannedOp::SetViewportScissor { viewport_index, .. } => *viewport_index != 0,
         PlannedOp::SetViewportsScissors { entries } => {
-            entries.len() > 1 || entries.iter().any(|&(_, _, idx)| idx != 0)
+            entries.len() > 1
+                || entries
+                    .of(&arenas.viewports)
+                    .iter()
+                    .any(|&(_, _, idx)| idx != 0)
         }
         _ => false,
     })
@@ -5164,6 +5561,7 @@ fn pass_uses_multi_viewport(ops: &[PlannedOp]) -> bool {
 
 fn pass_body_references_any_target(
     ops: &[PlannedOp],
+    arenas: &PlanArenas,
     fused_pass_ids: &[u32],
     pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
     targets: &[(u64, u64, u64)],
@@ -5197,12 +5595,14 @@ fn pass_body_references_any_target(
             referenced_resources,
             ..
         } => referenced_resources
+            .of(&arenas.resource_refs)
             .iter()
             .any(|&(tok, _)| matches_target(tok)),
         PlannedOp::SetShaderUbo { buffer, .. } => matches_target(*buffer),
-        PlannedOp::SetVertexBuffers { bindings, .. } => {
-            bindings.iter().any(|b| matches_target(b.buffer))
-        }
+        PlannedOp::SetVertexBuffers { bindings, .. } => bindings
+            .of(&arenas.vb_bindings)
+            .iter()
+            .any(|b| matches_target(b.buffer)),
         PlannedOp::DrawIndexedPrimitives { index_buffer, .. } => matches_target(*index_buffer),
         PlannedOp::DrawPrimitivesIndirect {
             indirect_buffer, ..
@@ -5221,8 +5621,10 @@ fn pass_body_references_any_target(
 /// `ensure_budget` upper bounds. Because every component is `>=` actual emitted words/BOs/relocs,
 /// any fusion accepted here is guaranteed to fit inside `pm4-a740` GMEM without overflowing to
 /// Sysmem or failing with `NM_EMIT_ERR_OUT_OF_CAPACITY`.
+#[allow(clippy::too_many_arguments)]
 fn estimate_fused_gmem_ib_budget(
     desc: &RenderPassDescriptor,
+    arenas: &PlanArenas,
     body_ops: &[PlannedOp],
     extra_ops: &[PlannedOp],
     seam_count: u64,
@@ -5296,12 +5698,13 @@ fn estimate_fused_gmem_ib_budget(
     let mut seen_first_draw = false;
     let mut account_op = |op: &PlannedOp, in_first_span: bool| {
         match op {
-            PlannedOp::BindRenderPipeline { pso, ext2_bos, .. } => {
+            PlannedOp::BindRenderPipeline { pipeline } => {
+                let rp = &arenas.render_pipelines[*pipeline as usize];
                 body_words = body_words.saturating_add(380);
-                bos.insert(pso.vs_shader.id);
-                bos.insert(pso.fs_shader.id);
+                bos.insert(rp.pso.vs_shader.id);
+                bos.insert(rp.pso.fs_shader.id);
                 relocs = relocs.saturating_add(2);
-                for tok in ext2_bos {
+                for tok in rp.ext2_bos.of(&arenas.tokens) {
                     if tok.id != 0 {
                         bos.insert(tok.id);
                         relocs = relocs.saturating_add(1);
@@ -5318,13 +5721,16 @@ fn estimate_fused_gmem_ib_budget(
             PlannedOp::SetViewportsScissors { entries } => {
                 body_words = body_words.saturating_add(28u64 * (entries.len() as u64) + 16);
                 any_vp = true;
-                if in_first_span && !seen_first_draw && entries.iter().any(|&(_, _, idx)| idx == 0) {
+                if in_first_span
+                    && !seen_first_draw
+                    && entries.of(&arenas.viewports).iter().any(|&(_, _, idx)| idx == 0)
+                {
                     vp0_before_first_draw = true;
                 }
             }
             PlannedOp::SetVertexBuffers { bindings, .. } => {
                 body_words = body_words.saturating_add(200);
-                for b in bindings {
+                for b in bindings.of(&arenas.vb_bindings) {
                     bos.insert(b.buffer.id);
                     relocs = relocs.saturating_add(1);
                 }
@@ -5353,7 +5759,7 @@ fn estimate_fused_gmem_ib_budget(
                 body_words = body_words.saturating_add(8);
                 bos.insert(pool.id);
                 relocs = relocs.saturating_add(1);
-                for &(tok, _) in referenced_resources {
+                for &(tok, _) in referenced_resources.of(&arenas.resource_refs) {
                     bos.insert(tok.id);
                     relocs = relocs.saturating_add(1);
                 }
@@ -5433,8 +5839,10 @@ fn estimate_fused_gmem_ib_budget(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn fuse_legal_intra_cb_gmem_passes(
     ops: &mut Vec<PlannedOp>,
+    arenas: &mut PlanArenas,
     registry: &ResourceRegistry,
     chip_id: u32,
     allow_gmem_batch: bool,
@@ -5450,8 +5858,24 @@ fn fuse_legal_intra_cb_gmem_passes(
     const MAX_FUSED_PASS_OPS: usize = 192;
     const MAX_FUSED_PASS_DRAWS: usize = 48;
 
-    let orig = core::mem::take(ops);
-    let mut out: Vec<PlannedOp> = Vec::with_capacity(orig.len());
+    // Fusion needs an EndPass immediately followed by a described BeginPass. Without one the
+    // rewrite below reproduces `ops` unchanged, so skip it (the common single-pass case).
+    let has_adjacent_passes = ops.windows(2).any(|w| {
+        matches!(
+            (w[0], w[1]),
+            (PlannedOp::EndPass { .. }, PlannedOp::BeginPass { desc: Some(_), .. })
+        )
+    });
+    if !has_adjacent_passes {
+        return 0;
+    }
+
+    // Rebuild into the plan's spare op list; the old list becomes the spare afterwards.
+    let mut out = core::mem::take(&mut arenas.spare_ops);
+    out.clear();
+    out.reserve(ops.len());
+    let orig: &[PlannedOp] = ops;
+    let mut fused_pass_ids = core::mem::take(&mut arenas.spare_pass_ids);
     let mut fused_count = 0u64;
     let mut idx = 0usize;
 
@@ -5459,14 +5883,15 @@ fn fuse_legal_intra_cb_gmem_passes(
         let PlannedOp::BeginPass {
             pass_id: pid1,
             unsplittable: unspl1,
-            desc: Some(ref d1),
+            desc: Some(d1_idx),
             array_len: arr1,
         } = orig[idx]
         else {
-            out.push(orig[idx].clone());
+            out.push(orig[idx]);
             idx += 1;
             continue;
         };
+        let d1 = &arenas.pass_descs[d1_idx as usize];
 
         // Locate matching EndPass for pass 1.
         let mut end1 = idx + 1;
@@ -5485,10 +5910,13 @@ fn fuse_legal_intra_cb_gmem_passes(
             || pass_uses_fb_fetch.get(&pid1).copied().unwrap_or(false);
         let p1_body = &orig[(idx + 1)..end1];
         let p1_has_sync = pass_has_sync_or_non_render_op(p1_body);
-        let p1_has_uav_write =
-            pass_has_uav_write(p1_body, pass_use_resources.get(&pid1).map(|v| v.as_slice()));
+        let p1_has_uav_write = pass_has_uav_write(
+            p1_body,
+            arenas,
+            pass_use_resources.get(&pid1).map(|v| v.as_slice()),
+        );
         // #250.3A: Seam resets viewport 0 only; never fuse a follow-on pass after multi-viewport P1!
-        let p1_multi_vp = pass_uses_multi_viewport(p1_body);
+        let p1_multi_vp = pass_uses_multi_viewport(p1_body, arenas);
         if p1_has_sync
             || p1_has_uav_write
             || p1_multi_vp
@@ -5500,11 +5928,17 @@ fn fuse_legal_intra_cb_gmem_passes(
             continue;
         }
 
-        let mut merged_desc = d1.clone();
+        // The fused pass is written straight into `out`: its BeginPass slot is patched once the
+        // merged descriptor is known, and `out[body_start..]` is the merged body so far.
+        let begin_slot = out.len();
+        out.push(orig[idx]);
+        let body_start = out.len();
+        out.extend_from_slice(p1_body);
+        let mut merged_desc: Option<RenderPassDescriptor> = None;
         let mut merged_unspl = unspl1;
-        let mut merged_body: Vec<PlannedOp> = p1_body.to_vec();
-        let mut merged_draws = merged_body.iter().filter(|o| is_draw_op(o)).count();
-        let mut fused_pass_ids: Vec<u32> = vec![pid1];
+        let mut merged_draws = p1_body.iter().filter(|o| is_draw_op(o)).count();
+        fused_pass_ids.clear();
+        fused_pass_ids.push(pid1);
         let mut cur_end = end1;
 
         // Greedily fuse immediately adjacent legal GMEM passes (P1 + P2 + P3 ...) with ZERO
@@ -5514,7 +5948,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             let PlannedOp::BeginPass {
                 pass_id: pid2,
                 unsplittable: unspl2,
-                desc: Some(ref d2),
+                desc: Some(d2_idx),
                 array_len: arr2,
             } = orig[next_begin]
             else {
@@ -5523,6 +5957,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             if arr1 != arr2 {
                 break;
             }
+            let d2 = &arenas.pass_descs[d2_idx as usize];
             let mut end2 = next_begin + 1;
             while end2 < orig.len() {
                 if matches!(orig[end2], PlannedOp::EndPass { .. }) {
@@ -5536,20 +5971,24 @@ fn fuse_legal_intra_cb_gmem_passes(
             let p2_body = &orig[(next_begin + 1)..end2];
             let p2_has_sync = pass_has_sync_or_non_render_op(p2_body);
             // Block BOTH P1 and P2 UAV writes (bindless + useResource/useHeap) for RAW/WAW/WAR safety!
-            let p2_has_uav_write =
-                pass_has_uav_write(p2_body, pass_use_resources.get(&pid2).map(|v| v.as_slice()));
-            let p2_multi_vp = pass_uses_multi_viewport(p2_body);
+            let p2_has_uav_write = pass_has_uav_write(
+                p2_body,
+                arenas,
+                pass_use_resources.get(&pid2).map(|v| v.as_slice()),
+            );
+            let p2_multi_vp = pass_uses_multi_viewport(p2_body, arenas);
             let p2_draws = p2_body.iter().filter(|o| is_draw_op(o)).count();
             let fb2 = pass_has_self_feedback.get(&pid2).copied().unwrap_or(false)
                 || pass_uses_fb_fetch.get(&pid2).copied().unwrap_or(false);
             // P2 is not checked for GMEM on its own: its Load is replaced by P1's load action in
             // the merged descriptor, which try_merge_gmem_pass_descs checks (e.g. a Load+Store P2 on
             // an unpadded linear target fuses behind a Clear+Store P1).
+            let merged_body_len = out.len() - body_start;
             if p2_has_sync
                 || p2_has_uav_write
                 || fb2
                 || d2.render_mode != RenderMode::Gmem
-                || merged_body.len() + 5 + p2_body.len() > MAX_FUSED_PASS_OPS
+                || merged_body_len + 5 + p2_body.len() > MAX_FUSED_PASS_OPS
                 || merged_draws + p2_draws > MAX_FUSED_PASS_DRAWS
             {
                 break;
@@ -5572,7 +6011,8 @@ fn fuse_legal_intra_cb_gmem_passes(
                 })
                 .collect();
             if pass_body_references_any_target(
-                &merged_body,
+                &out[body_start..],
+                arenas,
                 &fused_pass_ids,
                 pass_use_resources,
                 &p2_resolve_targets,
@@ -5580,8 +6020,9 @@ fn fuse_legal_intra_cb_gmem_passes(
             ) {
                 break;
             }
+            let cur_desc = merged_desc.as_ref().unwrap_or(d1);
             let Some((next_merged, bin_w, bin_h)) = try_merge_gmem_pass_descs(
-                &merged_desc,
+                cur_desc,
                 d2,
                 registry,
                 chip_id,
@@ -5593,15 +6034,15 @@ fn fuse_legal_intra_cb_gmem_passes(
 
             // #250.1: Enforce conservative tile-multiplied IB dword + BO + reloc upper-bound
             // guard BEFORE accepting fusion so planner fusion NEVER overflows emitter IB limits!
-            let mut cand_pass_ids = fused_pass_ids.clone();
-            cand_pass_ids.push(pid2);
+            fused_pass_ids.push(pid2);
             let (cand_body_dw, cand_total_dw, cand_bos, cand_relocs) =
                 estimate_fused_gmem_ib_budget(
                     &next_merged,
-                    &merged_body,
+                    arenas,
+                    &out[body_start..],
                     p2_body,
                     1,
-                    &cand_pass_ids,
+                    &fused_pass_ids,
                     pass_use_resources,
                     bin_w,
                     bin_h,
@@ -5611,6 +6052,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                 || cand_bos > max_ib_bo_refs as usize
                 || cand_relocs > max_ib_relocs
             {
+                fused_pass_ids.pop();
                 break;
             }
 
@@ -5619,13 +6061,13 @@ fn fuse_legal_intra_cb_gmem_passes(
             // FsPrefetch state ever leaks from P1 into P2!
             let w = next_merged.render_width;
             let h = next_merged.render_height;
-            merged_body.push(PlannedOp::SetDepthStencilState {
+            out.push(PlannedOp::SetDepthStencilState {
                 ds: DepthStencilState::default(),
             });
-            merged_body.push(PlannedOp::SetBlendColor {
+            out.push(PlannedOp::SetBlendColor {
                 rgba: [0.0, 0.0, 0.0, 0.0],
             });
-            merged_body.push(PlannedOp::SetDepthBias {
+            out.push(PlannedOp::SetDepthBias {
                 depth_bias: 0.0,
                 slope_scale: 0.0,
                 clamp: 0.0,
@@ -5634,7 +6076,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                     | native_metal_schema::depth_bias_flags::HAS_CULL_STATE
                     | native_metal_schema::depth_bias_flags::FRONT_CW,
             });
-            merged_body.push(PlannedOp::SetViewportScissor {
+            out.push(PlannedOp::SetViewportScissor {
                 viewport: ViewportRect {
                     origin_x: 0.0,
                     origin_y: 0.0,
@@ -5651,14 +6093,13 @@ fn fuse_legal_intra_cb_gmem_passes(
                 },
                 viewport_index: 0,
             });
-            merged_body.push(PlannedOp::SetFsPrefetch {
+            out.push(PlannedOp::SetFsPrefetch {
                 payload: NmFsPrefetchPayload::default(),
             });
-            merged_body.extend_from_slice(p2_body);
-            merged_desc = next_merged;
+            out.extend_from_slice(p2_body);
+            merged_desc = Some(next_merged);
             merged_unspl = merged_unspl || unspl2;
             merged_draws += p2_draws;
-            fused_pass_ids = cand_pass_ids;
             cur_end = end2;
             fused_count += 1;
             // #250.3A: If P2 used multi-viewport, stop chaining further passes after P2 so P3
@@ -5668,18 +6109,26 @@ fn fuse_legal_intra_cb_gmem_passes(
             }
         }
 
-        out.push(PlannedOp::BeginPass {
+        let desc = match merged_desc {
+            Some(m) => {
+                let i = arenas.pass_descs.len() as u32;
+                arenas.pass_descs.push(m);
+                i
+            }
+            None => d1_idx,
+        };
+        out[begin_slot] = PlannedOp::BeginPass {
             pass_id: pid1,
             unsplittable: merged_unspl,
-            desc: Some(merged_desc),
+            desc: Some(desc),
             array_len: arr1,
-        });
-        out.extend(merged_body);
+        };
         out.push(PlannedOp::EndPass { pass_id: pid1 });
         idx = cur_end + 1;
     }
 
-    *ops = out;
+    arenas.spare_pass_ids = fused_pass_ids;
+    arenas.spare_ops = core::mem::replace(ops, out);
     fused_count
 }
 
@@ -6299,5 +6748,279 @@ mod deferred_store_action_tests {
         let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         let pl = extract_begin_pass_payload(&frozen.batch_bytes);
         assert_eq!(pl.render_mode, RenderMode::Sysmem as u32);
+    }
+}
+
+#[cfg(test)]
+mod plan_arena_tests {
+    use super::*;
+    use crate::resource::MemoryLimits;
+    use native_metal_schema::{
+        visibility_flags, BlendFactor, BlendOp, CoherencyMode, CullMode, NmGpuAddress,
+        ResourceKind, VertexFormat, ADRENO740_VA_START,
+    };
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Counts heap allocations made by the current thread (tests run on their own threads).
+    struct CountingAlloc;
+    std::thread_local! {
+        static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    }
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { System.realloc(p, l, n) }
+        }
+    }
+    #[global_allocator]
+    static COUNTING: CountingAlloc = CountingAlloc;
+
+    fn allocs() -> u64 {
+        ALLOCS.with(|c| c.get())
+    }
+
+    struct Toks {
+        rt: NmResourceToken,
+        vs: NmResourceToken,
+        fs: NmResourceToken,
+        vb: NmResourceToken,
+        ubo: NmResourceToken,
+        pool: NmResourceToken,
+        tex: NmResourceToken,
+    }
+
+    fn register(reg: &mut ResourceRegistry, id: u64, kind: ResourceKind, size: u64, w: u32, h: u32) -> NmResourceToken {
+        let mut vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        vis.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+        let tex = kind == ResourceKind::Texture2D;
+        reg.register_resource(
+            NmResourceDescriptor {
+                token: NmResourceToken { id, generation: 1, kind: kind as u16, flags: 0 },
+                gpu_addr: NmGpuAddress {
+                    va: ADRENO740_VA_START + id * 0x10_0000,
+                    address_space_generation: 1,
+                    size_bytes: size,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: vis,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: if tex { PixelFormat::Bgra8Unorm as u16 } else { 0 },
+                width: w,
+                height: h,
+                stride_bytes: if tex { w * 4 } else { size as u32 },
+            },
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn setup() -> (ResourceRegistry, Toks) {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let toks = Toks {
+            rt: register(&mut reg, 1, ResourceKind::Texture2D, 256 * 256 * 4, 256, 256),
+            vs: register(&mut reg, 2, ResourceKind::ShaderBinary, 4096, 4096, 1),
+            fs: register(&mut reg, 3, ResourceKind::ShaderBinary, 4096, 4096, 1),
+            vb: register(&mut reg, 4, ResourceKind::Buffer, 65536, 65536, 1),
+            ubo: register(&mut reg, 5, ResourceKind::Buffer, 65536, 65536, 1),
+            pool: register(&mut reg, 6, ResourceKind::DescriptorPool, 65536, 65536, 1),
+            tex: register(&mut reg, 7, ResourceKind::Texture2D, 64 * 64 * 4, 64, 64),
+        };
+        (reg, toks)
+    }
+
+    fn pso(t: &Toks) -> RenderPipelineState {
+        RenderPipelineState {
+            vs_shader: t.vs,
+            vs_offset: 0,
+            vs_constlen_vec4s: 4,
+            vs_instrlen: 1,
+            vs_full_regs: 4,
+            vs_half_regs: 0,
+            vs_branchstack: 0,
+            vs_flags: 0,
+            fs_shader: t.fs,
+            fs_offset: 0,
+            fs_constlen_vec4s: 4,
+            fs_instrlen: 1,
+            fs_full_regs: 4,
+            fs_half_regs: 0,
+            fs_branchstack: 0,
+            fs_flags: 0,
+            vpc_stride: 4,
+            pos_loc: 0,
+            psize_loc: 0xFC,
+            num_nonpos_var: 0,
+            vs_out_count: 1,
+            vfd_vertex_regid: 0xFC,
+            vfd_instance_regid: 0xFC,
+            ps_ij_persp_pixel_regid: 0xFC,
+            vs_out_reg: [0; 4],
+            vs_vpc_dst: [0; 4],
+            cull_mode: CullMode::None,
+            front_facing_cw: false,
+            sample_count: 1,
+            color_write_mask: 0xF,
+            blend_enable: false,
+            src_rgb_factor: BlendFactor::One,
+            dst_rgb_factor: BlendFactor::Zero,
+            rgb_blend_op: BlendOp::Add,
+            src_alpha_factor: BlendFactor::One,
+            dst_alpha_factor: BlendFactor::Zero,
+            alpha_blend_op: BlendOp::Add,
+            mrt0_format: PixelFormat::Bgra8Unorm as u16,
+            ps_output_regid: 0,
+            ps_sysval_regs: 0,
+        }
+    }
+
+    /// Two adjacent GMEM passes on one target (a fusion candidate), `draws` draws each, recorded
+    /// only through the slice / iterator entry points.
+    fn record(plan: &mut CommandPlan, t: &Toks, draws: u32) {
+        let pso = pso(t);
+        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: false }];
+        let attrs = [
+            VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float2, dst_regid: 0 },
+            VertexAttributeSpec { buffer_index: 0, offset: 8, format: VertexFormat::Float2, dst_regid: 4 },
+        ];
+        let refs = [(t.tex, ACCESS_READ), (t.ubo, ACCESS_READ)];
+        let consts = [7u8; 64];
+        let color = [RenderPassAttachment {
+            texture: t.rt,
+            resolve_texture: None,
+            load_action: LoadAction::Load,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+        for _pass in 0..2 {
+            plan.begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Gmem, 0, 0, false, 0)
+                .unwrap();
+            for d in 0..draws {
+                if d % 4 == 0 {
+                    plan.bind_render_pipeline_sds_slice(pso, None, None, None, &[], 0, 0, 0, None)
+                        .unwrap();
+                }
+                plan.set_viewport_and_scissor(
+                    ViewportRect { origin_x: 0.0, origin_y: 0.0, width: 256.0, height: 256.0, znear: 0.0, zfar: 1.0 },
+                    ScissorRect { x: (d * 8) % 192, y: 0, width: 64, height: 64 },
+                    0,
+                )
+                .unwrap();
+                plan.set_graphics_bindless_at_iter(0, t.pool, u64::from(d % 16) * 4096, 4096, refs.iter().copied())
+                    .unwrap();
+                plan.set_graphics_constants_slice(0, 0, &consts).unwrap();
+                plan.set_graphics_constants_slice(4, 0, &consts[..16]).unwrap();
+                plan.set_vertex_buffers_slice(&vb, &[65536], &attrs).unwrap();
+                plan.draw_primitives(PrimitiveType::TriangleStrip, d * 4, 4, 1, 0).unwrap();
+            }
+            plan.end_render_pass().unwrap();
+        }
+    }
+
+    fn new_plan() -> CommandPlan {
+        CommandPlan::new(
+            7,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+        )
+    }
+
+    #[test]
+    fn planned_op_is_a_small_copy_record() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<PlannedOp>();
+        // Large payloads (pipelines, pass descriptors) live in the plan's arenas.
+        assert!(core::mem::size_of::<PlannedOp>() <= 128, "{}", core::mem::size_of::<PlannedOp>());
+    }
+
+    #[test]
+    fn pooled_plan_records_without_allocating_and_freezes_like_a_fresh_plan() {
+        let (reg, t) = setup();
+
+        // 12 draws per pass keeps the fused pass under the fusion op/draw budget.
+        let mut fresh = new_plan();
+        record(&mut fresh, &t, 12);
+        let mut cache = CacheOwnershipTracker::default();
+        let expect = fresh.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        assert_eq!(expect.telemetry.gmem_fused_pass_count, 1, "the two passes fuse");
+
+        // Warm a plan, then reuse it: recording the same command buffer allocates nothing and
+        // the frozen batch is byte-identical to the fresh plan's.
+        let mut pooled = new_plan();
+        record(&mut pooled, &t, 12);
+        let mut cache = CacheOwnershipTracker::default();
+        pooled.freeze_to_batch_inprocess_in_place(&reg, &mut cache, 1).unwrap();
+        pooled.reset_for_reuse(7, BackendKind::XnuAdreno, 0, batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING);
+        let before = allocs();
+        record(&mut pooled, &t, 12);
+        let record_allocs = allocs() - before;
+        let mut cache = CacheOwnershipTracker::default();
+        let got = pooled.freeze_to_batch_inprocess_in_place(&reg, &mut cache, 1).unwrap();
+        assert_eq!(got.batch_bytes, expect.batch_bytes);
+        assert_eq!(got.leases.len(), expect.leases.len());
+        // Only the lease set (a B-tree) allocates while recording, independent of draw count.
+        assert!(record_allocs <= 4, "recording 24 draws into a warm plan allocated {record_allocs} times");
+
+        // Freezing allocates a fixed number of buffers, not a number proportional to draws.
+        let freeze_allocs = |draws: u32, plan: &mut CommandPlan| {
+            plan.reset_for_reuse(7, BackendKind::XnuAdreno, 0, batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING);
+            record(plan, &t, draws);
+            let mut cache = CacheOwnershipTracker::default();
+            let before = allocs();
+            let f = plan.freeze_to_batch_inprocess_in_place(&reg, &mut cache, 1).unwrap();
+            let n = allocs() - before;
+            drop(f);
+            n
+        };
+        let mut warm = new_plan();
+        freeze_allocs(12, &mut warm);
+        let small = freeze_allocs(2, &mut warm);
+        let large = freeze_allocs(12, &mut warm);
+        assert_eq!(small, large, "freeze allocations must not grow with draw count");
+    }
+
+    #[test]
+    fn rolled_back_transaction_drops_its_arena_payloads() {
+        let (reg, t) = setup();
+        let mut plan = new_plan();
+        let color = [RenderPassAttachment {
+            texture: t.rt,
+            resolve_texture: None,
+            load_action: LoadAction::Clear,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+        plan.begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Sysmem, 0, 0, false, 0)
+            .unwrap();
+        let ops_before = plan.ops.len();
+        let mark = plan.arenas.mark();
+        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: false }];
+        let res: Result<(), PlanError> = plan.run_transactional(|p| {
+            p.bind_render_pipeline_sds_slice(pso(&t), None, None, None, &[], 0, 0, 0, None)?;
+            p.set_vertex_buffers_slice(&vb, &[], &[])?;
+            p.set_graphics_constants_slice(0, 0, &[1u8; 16])?;
+            p.set_graphics_bindless_at_iter(0, t.pool, 64, 4096, [(t.tex, ACCESS_READ)])
+        });
+        assert!(res.is_err(), "misaligned bindless slice must fail the bundle");
+        assert_eq!(plan.ops.len(), ops_before);
+        let after = plan.arenas.mark();
+        assert_eq!(after.render_pipelines, mark.render_pipelines);
+        assert_eq!(after.vb_bindings, mark.vb_bindings);
+        assert_eq!(after.bytes, mark.bytes);
+        assert_eq!(after.resource_refs, mark.resource_refs);
+        plan.end_render_pass().unwrap();
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        assert_eq!(frozen.leases.len(), 1, "only the render target stays leased");
     }
 }

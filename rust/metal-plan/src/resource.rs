@@ -226,6 +226,13 @@ impl ResourceLeaseSet {
             .or_insert((token, access_mask));
     }
 
+    /// Drops every lease and any open transaction, keeping the undo log's capacity.
+    pub fn clear(&mut self) {
+        self.leases.clear();
+        self.tx_active = false;
+        self.tx_undo.clear();
+    }
+
     pub fn begin_tx(&mut self) {
         self.tx_undo.clear();
         self.tx_active = true;
