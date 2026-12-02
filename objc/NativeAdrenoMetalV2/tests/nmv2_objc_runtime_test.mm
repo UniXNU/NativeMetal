@@ -16,6 +16,7 @@
 #import <Metal/Metal.h>
 #import <OSLog/OSLog.h>
 #include <os/log.h>
+#import <IOSurface/IOSurface.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -674,6 +675,64 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
     printf("PASS: all 5 client-storage / tight-last-row linear texture geometries green\n");
 }
 
+// Shared texture handles (QuartzCore, CoreImage, IconRendering, SkyLight, VideoToolbox use them). _MTLDevice's
+// -newSharedTextureWithDescriptor: asks the driver for the IOSurface creation properties
+// (-copyIOSurfaceSharedTextureProperties:), which raised NSInvalidArgumentException before; it then wraps the
+// surface in Metal's own MTLSharedTextureHandle (the class other processes decode) and imports it through
+// -newSharedTextureWithHandle: -> -newTextureWithDescriptor:iosurface:plane:. The handle resolves its device by
+// registry ID among the devices Metal enumerates, which the host test device is not, so the test borrows the
+// registry ID of the host's own GPU device; on the tablet the ID is this driver's accelerator.
+extern "C" void nm_v2_host_test_set_registry_id(id<MTLDevice> device, uint64_t registryID);
+
+static void test_shared_texture_handle_roundtrip(id<MTLDevice> dev) {
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsSharedTextureHandles")));
+    id<MTLDevice> hostGpu = MTLCreateSystemDefaultDevice();
+    if (!hostGpu) {
+        printf("SKIP: shared texture handles (no host Metal device to resolve the handle's registry ID)\n");
+        return;
+    }
+    const uint64_t savedRegistryID = dev.registryID;
+    nm_v2_host_test_set_registry_id(dev, hostGpu.registryID);
+
+    MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                   width:96
+                                                                                  height:40
+                                                                               mipmapped:NO];
+    sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    sd.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex = nil;
+    @try {
+        tex = [dev newSharedTextureWithDescriptor:sd];
+    } @catch (NSException *e) {
+        fprintf(stderr, "newSharedTextureWithDescriptor: raised %s\n", e.reason.UTF8String);
+        std::abort();
+    }
+    assert(tex != nil && [(id)tex isKindOfClass:objc_getClass("NMV2Texture")]);
+    assert(tex.isShareable && tex.width == 96 && tex.height == 40 && tex.pixelFormat == MTLPixelFormatBGRA8Unorm);
+    assert(tex.iosurface != nullptr && IOSurfaceGetBytesPerRow(tex.iosurface) >= 96u * 4u);
+    tex.label = @"shared-tex";
+
+    MTLSharedTextureHandle *handle = [tex newSharedTextureHandle];
+    assert(handle != nil && [handle class] == [MTLSharedTextureHandle class]);
+    assert([handle.label isEqualToString:@"shared-tex"]);
+
+    id<MTLTexture> imported = [dev newSharedTextureWithHandle:handle];
+    assert(imported != nil && [(id)imported isKindOfClass:objc_getClass("NMV2Texture")]);
+    assert(imported.width == 96 && imported.height == 40 && imported.pixelFormat == MTLPixelFormatBGRA8Unorm);
+    assert(imported.textureType == MTLTextureType2D && imported.iosurface == tex.iosurface);
+
+    // Descriptors the driver cannot place in a linear IOSurface give nil, not an exception.
+    MTLTextureDescriptor *mips = [sd copy];
+    mips.mipmapLevelCount = 3;
+    assert([dev newSharedTextureWithDescriptor:mips] == nil);
+
+    // Textures without an IOSurface have no handle.
+    id<MTLTexture> plain = [dev newTextureWithDescriptor:sd];
+    assert(plain != nil && !plain.isShareable && [plain newSharedTextureHandle] == nil);
+
+    nm_v2_host_test_set_registry_id(dev, savedRegistryID);
+    printf("PASS: shared texture create / handle / import through Metal's MTLSharedTextureHandle\n");
+}
 
 // Driver diagnostics go to the unified log under subsystem org.unixnu.nativemetal, where they are readable
 // from sandboxed clients too (`log show --predicate 'subsystem == "org.unixnu.nativemetal"'`). Each distinct
@@ -987,6 +1046,7 @@ int main() {
         NMV2_RUN_TEST(test_linked_functions_groups_collection_and_dedup, dev);
         NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
         NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
+        NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;

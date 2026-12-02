@@ -7805,6 +7805,11 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 }
 @end
 
+// Metal SPI: the shared texture handle around an IOSurface, as -[IOGPUMetalTexture newSharedTextureHandle] makes it.
+@interface MTLSharedTextureHandle (NMV2SharedTextureHandleSPI)
+- (instancetype)initWithIOSurface:(IOSurfaceRef)ioSurface label:(NSString *)label;
+@end
+
 @implementation NMV2Texture
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalTexture"; }
 - (instancetype)init {
@@ -8824,15 +8829,18 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         _iosurface = nullptr;
     }
 }
-// Remote (cross-GPU) views and shared texture handles are not supported
-// (supportsSharedTextureHandles == NO).
+// Remote (cross-GPU) views are not supported.
 - (id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)device {
     (void)device;
     return nil;
 }
+// A shared texture handle is Metal's own MTLSharedTextureHandle around the backing IOSurface: it encodes the
+// surface for XPC, and the receiving device rebuilds the texture with -newSharedTextureWithHandle: (_MTLDevice
+// reads back the description -newSharedTextureWithDescriptor: stored on the surface). Views and plane > 0
+// imports have no handle of their own.
 - (MTLSharedTextureHandle *)newSharedTextureHandle {
-    NM_V2_NOTE_UNSUPPORTED("");
-    return nil;
+    if (!_iosurface || _iosurfacePlane != 0 || _parentTexture || _parentBuffer) return nil;
+    return [[MTLSharedTextureHandle alloc] initWithIOSurface:_iosurface label:self.label];
 }
 @end
 
@@ -21375,6 +21383,34 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     return YES;
 }
 
+// Shareable textures. _MTLDevice's -newSharedTextureWithDescriptor: asks the driver for the IOSurface creation
+// properties, adds the kMetalTexture* description and this device's registry ID, creates the surface and imports
+// it with -newTextureWithDescriptor:iosurface:plane:; its -newSharedTextureWithHandle: reads that description back.
+// Describe a linear surface the import below accepts: 2D, one level, one slice, one sample, an uncompressed
+// format. Anything else returns nil, and so does -newSharedTextureWithDescriptor:.
+// The caller adds its own keys to the returned dictionary, so it must be mutable.
+- (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)desc {
+    if (!desc || desc.width == 0 || desc.height == 0 || desc.textureType != MTLTextureType2D ||
+        desc.mipmapLevelCount > 1 || desc.sampleCount > 1 || desc.arrayLength > 1 || desc.depth > 1) {
+        return nil;
+    }
+    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+    const uint32_t bpp = (fmt != NM_FMT_NONE) ? nm_v2_bytes_per_pixel(fmt) : 0u;
+    const NSUInteger bpr = [self requiredLinearTextureBytesPerRowForDescriptor:desc];
+    const uint64_t rows = nm_v2_linear_alloc_height(desc, 1);
+    if (bpp == 0u || bpr == 0 || rows == 0 || bpr < (NSUInteger)bpp * desc.width ||
+        rows > (uint64_t)UINT32_MAX / (uint64_t)bpr) {
+        return nil;
+    }
+    return [@{
+        (id)kIOSurfaceWidth: @(desc.width),
+        (id)kIOSurfaceHeight: @(desc.height),
+        (id)kIOSurfaceBytesPerElement: @(bpp),
+        (id)kIOSurfaceBytesPerRow: @(bpr),
+        (id)kIOSurfaceAllocSize: @((uint64_t)bpr * rows),
+    } mutableCopy];
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                  iosurface:(IOSurfaceRef)iosurface
                                      plane:(NSUInteger)plane {
@@ -24495,7 +24531,6 @@ static void nm_v2_fill_base_limits(id device);
 - (BOOL)supports3DBCTextures { return NO; }
 - (BOOL)supportsBinaryLibraries { return NO; }
 - (BOOL)supportsStatefulDynamicLibraries { return NO; }
-- (BOOL)supportsSharedTextureHandles { return NO; }
 // Render passes refuse depth/stencil resolveTexture.
 - (BOOL)supportsMSAADepthResolve { return NO; }
 - (BOOL)supportsMSAADepthResolveFilter { return NO; }
@@ -24829,6 +24864,13 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
 @end
 
 #ifdef NM_V2_HOST_TEST
+// Shared texture handles resolve their device from the registry ID stored on the IOSurface among the devices
+// Metal enumerates. The host test device is not one of them; a test points it at the registry ID of one that is.
+extern "C" void nm_v2_host_test_set_registry_id(id<MTLDevice> device, uint64_t registryID) {
+    NMV2DeviceState *state = nm_v2_state(device);
+    if (state) state->_registryID = registryID;
+}
+
 // Entry point for `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm`: builds the same
 // `NMV2MetalDevice` the plugin publishes, on top of the `host-mock` FFI (no IOKit service, no
 // publish marker), so the ObjC++ runtime can be exercised on a host Mac.
