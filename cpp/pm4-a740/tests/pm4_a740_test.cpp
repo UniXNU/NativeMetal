@@ -739,7 +739,15 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         assert(neg_w.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
         NmRenderPassBeginPayload bad_lin_ds = rp;
         bad_lin_ds.depth_stencil.layout = NM_LAYOUT_LINEAR;
+        (void)nm_pm4_a740_take_last_failure(nullptr, 0, nullptr, nullptr);
         assert(nm::pm4::emit_sysmem_render_pass_begin(neg_w, bad_lin_ds) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        {
+            // The failing check is recorded as "file:line" for hardware logs, then cleared.
+            char site[96] = {};
+            assert(nm_pm4_a740_take_last_failure(site, sizeof(site), nullptr, nullptr) == 1);
+            assert(std::strncmp(site, "sysmem_3d.cpp:", 14) == 0);
+            assert(nm_pm4_a740_take_last_failure(site, sizeof(site), nullptr, nullptr) == 0);
+        }
 
         NmRenderPassBeginPayload bad_lin_s8 = rp;
         bad_lin_s8.depth_stencil.pixel_format = NM_FMT_STENCIL8;
@@ -1300,7 +1308,14 @@ void test_layer15_a740_bindless_descriptors() {
         assert(nm_a740_pack_texture_descriptor(&yuv, desc) == NM_EMIT_OK);
 
         yuv.layout = NM_LAYOUT_UBWC_4;
+        (void)nm_pm4_a740_take_last_failure(nullptr, 0, nullptr, nullptr);
         assert(nm_a740_pack_texture_descriptor(&yuv, desc) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        {
+            char site[96] = {};
+            assert(nm_pm4_a740_take_last_failure(site, sizeof(site), nullptr, nullptr) == 1);
+            assert(std::strncmp(site, "descriptors_a740.cpp:", 21) == 0);
+            assert(nm_pm4_a740_take_last_failure(site, sizeof(site), nullptr, nullptr) == 0);
+        }
     }
 
     // 3. 64B A740 SSBO buffer descriptor (FMT6_16_UINT + A7XX SSBO emulation words 7,8,11,12, #203.1)

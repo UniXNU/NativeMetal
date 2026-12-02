@@ -3,6 +3,7 @@
 // Cross-checked bit-for-bit against pinned Mesa 85fda3b36405 (`fd6_layout.c`, `fd6_view.cc`)
 // and golden A740 captures (`01_desktop_idle__pid169__sub1.txt:804,995`).
 
+#include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/ubwc_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 
@@ -209,11 +210,11 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     if (width < NM_A740_UBWC_MIN_WIDTH) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t samples = sample_count ? sample_count : 1u;
     if (samples != 1u && samples != 2u && samples != 4u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t mips = mip_levels ? mip_levels : 1u;
     const uint32_t nlayers = layers ? layers : 1u;
@@ -223,16 +224,16 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
     // Contract 7 strict honesty: Phase 3 Layer 3 UBWC 4.0 supports single-mip (mips == 1)
     // surfaces; multi-mip UBWC requires per-mip linear fallback tables when mip width < 16.
     if (mips > 1u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
 
     const uint32_t base_cpp = base_cpp_ubwc(pixel_format);
     if (base_cpp == 0u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     uint32_t bw = 0u, bh = 0u;
     if (!get_ubwc_blocksize(pixel_format, base_cpp, samples, bw, bh)) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t cpp = base_cpp * samples;
     const uint32_t cpp_shift = ctz_u32(cpp);
@@ -374,7 +375,7 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
     }
     const uint32_t samples = sample_count ? sample_count : 1u;
     if (samples != 1u && samples != 2u && samples != 4u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t nlayers = layers ? layers : 1u;
     if (nlayers > 2048u) {
@@ -382,7 +383,7 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
     }
     const uint32_t base_cpp = base_cpp_tiled63(pixel_format);
     if (base_cpp == 0u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t cpp = base_cpp * samples;
     const uint32_t cpp_shift = ctz_u32(cpp);

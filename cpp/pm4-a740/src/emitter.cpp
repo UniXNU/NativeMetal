@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
@@ -413,6 +414,7 @@ void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *dat
 static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
                                             uint64_t expected_as_generation, const IbLimits &limits,
                                             int verify_checksum, SegmentedBatch &out) {
+    emit_fail_reset();
     NmEmitStatus st = nm_command_batch_validate_opts(batch_bytes, batch_len, expected_as_generation,
                                                      verify_checksum);
     if (st != NM_EMIT_OK) {
@@ -1128,6 +1130,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
     for (uint32_t ci = 0; ci < hdr.command_count; ++ci) {
         const auto &cmd = commands[ci];
+        emit_set_current_command(ci, cmd.opcode);
         if (gmem_ccu_active && cmd.opcode != NM_CMD_BEGIN_PASS) {
             st = ensure_sysmem_ccu_mode();
             if (st != NM_EMIT_OK) return st;
@@ -1165,7 +1168,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     NmRenderPassBeginPayload rp{};
                     std::memcpy(&rp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(rp));
                     if (rp.color_count > 8u) {
-                        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                     }
 
                     // Parse trailing resolve targets ordered by ascending color attachment index
@@ -2076,13 +2079,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             if (can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
                             } else {
-                                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                             }
                         } else if (plan.total_tiles > 1u && pass_body_unsafe_for_multitile_gmem(ci, cur_end_ci)) {
                             if (can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
                             } else {
-                                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                             }
                         } else if (gmem_budget.combined_words + 72ULL > UINT32_MAX ||
                                    gmem_budget.combined_words + 72ULL > limits.max_dwords_per_ib) {
@@ -2098,7 +2101,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
                                 if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask,
                                                                gmem_fb_desc_words, gmem_fb_tex_count)) {
-                                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                                 }
                                 const uint64_t extra_tile_dw =
                                     static_cast<uint64_t>(plan.total_tiles) * 24ULL;
@@ -2356,12 +2359,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                             const uint32_t sys_fb_mask = scan_pass_fb_fetch_mask(ci, sys_end);
                             if (rp.reserved > 1u && (sys_fb_mask != 0u || sys_has_fb_fetch_barrier)) {
-                                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                             }
                             if (sys_fb_mask != 0u) {
                                 if (!pack_fb_fetch_descriptors(rp, nullptr, sys_fb_mask,
                                                                sys_fb_desc_words, sys_fb_tex_count)) {
-                                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                                 }
                                 sys_fb_raster_order = true;
                             }
@@ -3123,7 +3126,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 bool srgb = false;
                 const enum a6xx_format hw_fmt = map_pixel_format(fmt, swap, ifmt, srgb);
                 if (hw_fmt == FMT6_NONE) {
-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                 }
                 bool ubwc_flags = false;
                 const enum a6xx_tile_mode tile_mode = map_tile_mode(layout, ubwc_flags);
@@ -3269,7 +3272,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const enum a6xx_format hw_fmt = map_pixel_format(cp.pixel_format, fmt_swap, fmt_ifmt, fmt_srgb);
                 const uint32_t bpp = pixel_format_bpp(cp.pixel_format);
                 if (hw_fmt == FMT6_NONE || bpp == 0u) {
-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                 }
                 const uint64_t row_bytes = static_cast<uint64_t>(cp.copy_width) * static_cast<uint64_t>(bpp);
                 if (cp.buf_bytes_per_row < row_bytes ||
@@ -3527,7 +3530,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const auto raw_src_fmt = map_pixel_format(src_fmt, src_swap, src_ifmt, src_srgb);
                 const auto raw_dst_fmt = map_pixel_format(dst_fmt, dst_swap, dst_ifmt, dst_srgb);
                 if (raw_src_fmt == FMT6_NONE || raw_dst_fmt == FMT6_NONE) {
-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                 }
                 // Mesa tu_clear_blit.cc:2289-2294 (#240.4): reinterpret same-format raw SNORM8
                 // texture copies as UNORM8 so hardware does not clamp 0x80 -> 0x81.
@@ -3727,7 +3730,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 NmMipmapGenPayload mp{};
                 std::memcpy(&mp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(mp));
                 if (mp.layout != NM_LAYOUT_LINEAR) {
-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                 }
                 if (mp.mip_levels < 2u || mp.mip_levels > 15u || mp.array_layers == 0u ||
                     mp.width0 == 0u || mp.height0 == 0u) {
@@ -3741,7 +3744,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 bool srgb = false;
                 const enum a6xx_format hw_dst_fmt = map_pixel_format(mp.pixel_format, sw, ifmt, srgb);
                 if (hw_dst_fmt == FMT6_NONE) {
-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                 }
                 const enum a6xx_format hw_src_fmt = (hw_dst_fmt == FMT6_10_10_10_2_UNORM_DEST)
                     ? FMT6_10_10_10_2_UNORM
@@ -3978,7 +3981,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 // Contract 7 (#237.4): CP_WAIT_REG_MEM(WRITE_GE) polls 32 bits only — honestly reject
                 // gpu_poll for 64-bit event values > UINT32_MAX rather than silently truncating to lo32!
                 if (event_va != 0ULL && gpu_poll && event_val > UINT32_MAX) {
-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                 }
                 st = writer.ensure_budget(28, n_bos + (event_va ? 1u : 0u), n_relocs, NM_IB_SEG_HAS_POST_BARRIER);
                 if (st != NM_EMIT_OK) return st;
@@ -4373,6 +4376,19 @@ void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats) {
     out_stats->max_tiles_seen = nm::pm4::g_fb_guard_max_tiles.load(std::memory_order_relaxed);
     out_stats->max_draws_seen = nm::pm4::g_fb_guard_max_draws.load(std::memory_order_relaxed);
     out_stats->max_barriers_seen = nm::pm4::g_fb_guard_max_barriers.load(std::memory_order_relaxed);
+}
+
+int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
+                                  uint32_t *opcode_out) {
+    const auto &f = nm::pm4::g_emit_fail_site;
+    if (f.file == nullptr) return 0;
+    if (site_out && site_cap > 0) {
+        std::snprintf(site_out, site_cap, "%s:%d", f.file, f.line);
+    }
+    if (cmd_index_out) *cmd_index_out = f.cmd_index;
+    if (opcode_out) *opcode_out = f.opcode;
+    nm::pm4::emit_fail_reset();
+    return 1;
 }
 
 } // extern "C"
