@@ -278,9 +278,8 @@ public:
 
 private:
     static constexpr uint32_t kPostBarrierReserveDwords = 24;
-    static constexpr uint32_t kScratchPostBarrierReserveDwords = 6;
     [[nodiscard]] uint32_t post_barrier_reserve() const {
-        return limits_.emit_ib1_preamble ? kPostBarrierReserveDwords : kScratchPostBarrierReserveDwords;
+        return limits_.emit_ib1_preamble ? kPostBarrierReserveDwords : 0u;
     }
     [[nodiscard]] uint32_t post_barrier_reserve_dwords() const {
         return post_barrier_reserve();
