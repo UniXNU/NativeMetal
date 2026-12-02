@@ -97,6 +97,74 @@ struct PersistentComputeState {
     NmResourceToken bindless_tokens[8] = {};
 };
 
+// Lookup index over a caller-owned, append-only array of NmResourceToken (matched on id and
+// generation). Up to kLinearMax entries are scanned linearly, which needs no allocation and is
+// the common case (scratch writers, small passes). Past that an open-addressing table of
+// positions is built from the array and grown by rehash, so lookups stay O(1) up to the desktop
+// limit of 4096 BO refs per IB instead of scanning every earlier ref.
+class TokenIndex {
+public:
+    static constexpr uint32_t kLinearMax = 32u;
+
+    // Forget all entries; the table keeps its capacity for the next build.
+    void reset() { indexed_ = 0u; }
+
+    // Position of `tok` in base[0..count), or UINT32_MAX. `count` must be the number of entries
+    // reported through note_appended() since the last reset().
+    [[nodiscard]] uint32_t find(const NmResourceToken *base, uint32_t count,
+                                const NmResourceToken &tok) const {
+        if (indexed_ == 0u || indexed_ != count) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (base[i].id == tok.id && base[i].generation == tok.generation) return i;
+            }
+            return UINT32_MAX;
+        }
+        const uint32_t mask = static_cast<uint32_t>(slots_.size()) - 1u;
+        for (uint32_t s = hash(tok) & mask;; s = (s + 1u) & mask) {
+            const uint32_t v = slots_[s];
+            if (v == 0u) return UINT32_MAX;
+            const NmResourceToken &e = base[v - 1u];
+            if (e.id == tok.id && e.generation == tok.generation) return v - 1u;
+        }
+    }
+
+    // base[count - 1] was just appended (and is not a duplicate of an earlier entry).
+    void note_appended(const NmResourceToken *base, uint32_t count) {
+        if (count <= kLinearMax) return;
+        if (indexed_ + 1u != count || static_cast<uint64_t>(count) * 2u > slots_.size()) {
+            rebuild(base, count);
+            return;
+        }
+        insert(base, count - 1u);
+        indexed_ = count;
+    }
+
+private:
+    static uint32_t hash(const NmResourceToken &tok) {
+        uint64_t x = tok.id ^ (static_cast<uint64_t>(tok.generation) * 0x9E3779B97F4A7C15ULL);
+        x ^= x >> 30u;
+        x *= 0xBF58476D1CE4E5B9ULL;
+        x ^= x >> 27u;
+        return static_cast<uint32_t>(x ^ (x >> 31u));
+    }
+    void insert(const NmResourceToken *base, uint32_t pos) {
+        const uint32_t mask = static_cast<uint32_t>(slots_.size()) - 1u;
+        uint32_t s = hash(base[pos]) & mask;
+        while (slots_[s] != 0u) s = (s + 1u) & mask;
+        slots_[s] = pos + 1u;
+    }
+    void rebuild(const NmResourceToken *base, uint32_t count) {
+        size_t cap = 2u * kLinearMax;
+        while (cap < static_cast<size_t>(count) * 4u) cap *= 2u;
+        slots_.assign(cap, 0u);
+        for (uint32_t i = 0; i < count; ++i) insert(base, i);
+        indexed_ = count;
+    }
+
+    std::vector<uint32_t> slots_; // position + 1, 0 = empty
+    uint32_t indexed_ = 0u;       // entries in slots_; 0 while below kLinearMax
+};
+
 struct SegmentedBatch {
     std::vector<uint32_t> words;
     std::vector<NmIbSegmentDesc> segments;
@@ -159,6 +227,9 @@ public:
     void set_compute_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token);
     [[nodiscard]] const PersistentComputeState &compute_state() const { return compute_state_; }
     [[nodiscard]] uint32_t segment_count() const { return static_cast<uint32_t>(batch_.segments.size()); }
+    // IB1 words emitted so far across all segments. A record-only scratch writer (one segment,
+    // no preamble) uses it to mark word offsets inside a recorded GMEM draw body.
+    [[nodiscard]] uint32_t word_count() const { return static_cast<uint32_t>(batch_.words.size()); }
 
     // Safe packet emission helpers (all bounds-checked against current segment budget).
     NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count);
@@ -200,7 +271,11 @@ public:
     NmEmitStatus finish(SegmentedBatch &out);
 
 private:
-    static constexpr uint32_t kPostBarrierReserveDwords = 6;
+    static constexpr uint32_t kPostBarrierReserveDwords = 24;
+    static constexpr uint32_t kScratchPostBarrierReserveDwords = 6;
+    [[nodiscard]] uint32_t post_barrier_reserve() const {
+        return limits_.emit_ib1_preamble ? kPostBarrierReserveDwords : kScratchPostBarrierReserveDwords;
+    }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
     static constexpr uint32_t kIb1PreambleDwordsA750 = 386;
@@ -222,7 +297,11 @@ private:
 
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier);
-    NmEmitStatus push_word(uint32_t word);
+    // Account `count` IB1 words on the open segment with one capacity check for the whole packet;
+    // nothing is accounted when no segment is open or the words do not fit. The caller then
+    // appends exactly `count` words to batch_.words.
+    NmEmitStatus claim_ib1_words(uint32_t count);
+    void append_claimed_words(const uint32_t *words, uint32_t count);
     uint32_t current_segment_dwords() const;
     uint32_t current_segment_ib2_dwords() const;
     uint32_t current_segment_bo_refs() const;
@@ -236,6 +315,7 @@ private:
     uint32_t active_pass_id_ = 0;
     bool pass_unsplittable_ = false;
     PersistentComputeState compute_state_{};
+    TokenIndex seg_bo_index_{}; // over batch_.bo_refs of the open segment
 };
 
 // Top-level batch emitter (Contract 2 -> Contract 3).
@@ -272,6 +352,19 @@ constexpr uint32_t NM_DYN_RESET_FS_PREFETCH   = 1u << 4; //  2 dwords
 constexpr uint32_t NM_DYN_RESET_PRIM_RESTART  = 1u << 5; //  4 dwords
 constexpr uint32_t NM_DYN_RESET_ALL           = 0x3Fu;   // 63 dwords
 
+// Optional render-area clip for the per-tile GMEM load / store / clear rectangles of a pass,
+// [x0, x1) x [y0, y1) in render-target pixels. x0/x1 are multiples of NM_A740_GMEM_ALIGN_W (16),
+// y0/y1 multiples of NM_A740_GMEM_ALIGN_H (4) (coarser for UBWC blocks), x1 <= resolve_w_aligned
+// and y1 <= resolve_h_aligned. The emitter derives it from the union of the pass's scissors when
+// nothing outside that union can change (every stored attachment is Load+Store, no resolves),
+// the way freedreno's gallium driver limits restore/resolve to the batch's max_scissor.
+struct NmA740GmemClipRect {
+    uint32_t x0 = 0u;
+    uint32_t y0 = 0u;
+    uint32_t x1 = 0u;
+    uint32_t y1 = 0u;
+};
+
 // Phase 3 Layer 2 + Layer 5 + Layer 7 + OPT-NM1: A740 GMEM Binning & Resolve emission helpers
 // (gmem_a740.cpp), cross-checked against Mesa 85fda3b36405 and golden capture 05_ycbcr_video__pid661__sub1.
 NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
@@ -286,16 +379,22 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   uint32_t ty,
                                   uint32_t dynamic_reset_mask = NM_DYN_RESET_ALL,
                                   uint32_t fb_fetch_desc_off = 0u,
-                                  uint32_t fb_fetch_tex_count = 0u);
+                                  uint32_t fb_fetch_tex_count = 0u,
+                                  bool emit_fb_fetch_load = true,
+                                  const NmA740GmemClipRect *clip = nullptr);
 NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
                                 const NmRenderPassBeginPayload &rp,
                                 const NmA740GmemTilePlan &plan,
-                                const NmRenderPassAttachmentDesc *resolve_color0 = nullptr);
+                                const NmRenderPassAttachmentDesc *resolve_color0 = nullptr,
+                                const NmA740GmemClipRect *clip = nullptr);
+// `clip` must be the same rectangle passed to emit_gmem_tile_begin for this tile; it is rejected
+// (NM_EMIT_ERR_INVALID_ARGUMENT) together with MSAA resolves, which store the whole render area.
 NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     const NmRenderPassBeginPayload &rp,
                                     const NmA740GmemTilePlan &plan,
                                     const NmRenderPassAttachmentDesc *resolve_colors,
-                                    uint32_t resolve_mask);
+                                    uint32_t resolve_mask,
+                                    const NmA740GmemClipRect *clip = nullptr);
 NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer);
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
@@ -330,6 +429,9 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
 NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);
 NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_w, uint32_t render_h,
                                               uint32_t reset_mask = NM_DYN_RESET_ALL);
+// Shared-exponent RGB9E5 packing of a float clear colour (Mesa util/format_rgb9e5.h
+// float3_to_rgb9e5): used for GMEM BLIT_EVENT_CLEAR and SYSMEM R32_UINT A2D clears.
+uint32_t pack_rgb9e5(float r, float g, float b);
 NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
                                      const uint8_t *data, uint32_t byte_len);
 NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va);
