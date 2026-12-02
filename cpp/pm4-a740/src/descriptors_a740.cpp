@@ -13,6 +13,38 @@
 
 namespace {
 
+bool is_bc_compressed_format(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_BC1_RGBA:
+        case NM_FMT_BC1_RGBA_SRGB:
+        case NM_FMT_BC2_RGBA:
+        case NM_FMT_BC2_RGBA_SRGB:
+        case NM_FMT_BC3_RGBA:
+        case NM_FMT_BC3_RGBA_SRGB:
+        case NM_FMT_BC4_R_UNORM:
+        case NM_FMT_BC4_R_SNORM:
+        case NM_FMT_BC5_RG_UNORM:
+        case NM_FMT_BC5_RG_SNORM:
+        case NM_FMT_BC6H_RGB_FLOAT:
+        case NM_FMT_BC6H_RGB_UFLOAT:
+        case NM_FMT_BC7_RGBA_UNORM:
+        case NM_FMT_BC7_RGBA_UNORM_SRGB:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void tex_format_block_dim(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_out) {
+    if (is_bc_compressed_format(fmt)) {
+        bw_out = 4u;
+        bh_out = 4u;
+    } else {
+        bw_out = 1u;
+        bh_out = 1u;
+    }
+}
+
 bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
                     enum a3xx_color_swap &swap, bool &srgb, bool &is_ycbcr_2plane) {
     swap = WZYX;
@@ -204,6 +236,53 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
         case NM_FMT_BGRG422:
             hw_fmt = FMT6_G8R8B8R8_422_UNORM;
             return true;
+        // Desktop BC1-BC7 4x4 block-compressed formats (Mesa 85fda3b36405 fd6_format_table.c:308-329).
+        case NM_FMT_BC1_RGBA:
+            hw_fmt = FMT6_DXT1;
+            return true;
+        case NM_FMT_BC1_RGBA_SRGB:
+            hw_fmt = FMT6_DXT1;
+            srgb = true;
+            return true;
+        case NM_FMT_BC2_RGBA:
+            hw_fmt = FMT6_DXT3;
+            return true;
+        case NM_FMT_BC2_RGBA_SRGB:
+            hw_fmt = FMT6_DXT3;
+            srgb = true;
+            return true;
+        case NM_FMT_BC3_RGBA:
+            hw_fmt = FMT6_DXT5;
+            return true;
+        case NM_FMT_BC3_RGBA_SRGB:
+            hw_fmt = FMT6_DXT5;
+            srgb = true;
+            return true;
+        case NM_FMT_BC4_R_UNORM:
+            hw_fmt = FMT6_RGTC1_UNORM_FAST;
+            return true;
+        case NM_FMT_BC4_R_SNORM:
+            hw_fmt = FMT6_RGTC1_SNORM_FAST;
+            return true;
+        case NM_FMT_BC5_RG_UNORM:
+            hw_fmt = FMT6_RGTC2_UNORM_FAST;
+            return true;
+        case NM_FMT_BC5_RG_SNORM:
+            hw_fmt = FMT6_RGTC2_SNORM_FAST;
+            return true;
+        case NM_FMT_BC6H_RGB_FLOAT:
+            hw_fmt = FMT6_BPTC_FLOAT;
+            return true;
+        case NM_FMT_BC6H_RGB_UFLOAT:
+            hw_fmt = FMT6_BPTC_UFLOAT;
+            return true;
+        case NM_FMT_BC7_RGBA_UNORM:
+            hw_fmt = FMT6_BPTC;
+            return true;
+        case NM_FMT_BC7_RGBA_UNORM_SRGB:
+            hw_fmt = FMT6_BPTC;
+            srgb = true;
+            return true;
         case NM_FMT_YCBCR_420V:
         case NM_FMT_YCBCR_420F:
             hw_fmt = FMT6_R8_G8B8_2PLANE_420_UNORM;
@@ -305,10 +384,24 @@ uint32_t tex_format_cpp(uint16_t fmt) {
         case NM_FMT_RGBA16_SNORM:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA16_SINT:
-        case NM_FMT_RGBA16_FLOAT:          return 8u;
+        case NM_FMT_RGBA16_FLOAT:
+        case NM_FMT_BC1_RGBA:
+        case NM_FMT_BC1_RGBA_SRGB:
+        case NM_FMT_BC4_R_UNORM:
+        case NM_FMT_BC4_R_SNORM:           return 8u;
         case NM_FMT_RGBA32_UINT:
         case NM_FMT_RGBA32_SINT:
-        case NM_FMT_RGBA32_FLOAT:          return 16u;
+        case NM_FMT_RGBA32_FLOAT:
+        case NM_FMT_BC2_RGBA:
+        case NM_FMT_BC2_RGBA_SRGB:
+        case NM_FMT_BC3_RGBA:
+        case NM_FMT_BC3_RGBA_SRGB:
+        case NM_FMT_BC5_RG_UNORM:
+        case NM_FMT_BC5_RG_SNORM:
+        case NM_FMT_BC6H_RGB_FLOAT:
+        case NM_FMT_BC6H_RGB_UFLOAT:
+        case NM_FMT_BC7_RGBA_UNORM:
+        case NM_FMT_BC7_RGBA_UNORM_SRGB:   return 16u;
         default:                           return 0u;
     }
 }
@@ -358,6 +451,12 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
         case NM_FMT_RG32_FLOAT:
         case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_RGB9E5_FLOAT:
+        case NM_FMT_BC4_R_UNORM:
+        case NM_FMT_BC4_R_SNORM:
+        case NM_FMT_BC5_RG_UNORM:
+        case NM_FMT_BC5_RG_SNORM:
+        case NM_FMT_BC6H_RGB_FLOAT:
+        case NM_FMT_BC6H_RGB_UFLOAT:
             base[3] = A6XX_TEX_ONE;
             break;
         case NM_FMT_GBGR422:
@@ -409,11 +508,14 @@ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
     std::memset(out_layout, 0, sizeof(*out_layout));
 
     // Exact Mesa 85fda3b36405 fd6_layout.c & freedreno_layout.h `fdl_pitch`:
-    // pitchalign_shift = 6 (64B), pitch0 = align(width0 * cpp, 64) (or caller pitch0_override),
-    // pitch(L) = align(max(pitch0 >> L, 1), 64), last-level height aligned up to 4.
+    // pitchalign_shift = 6 (64B), pitch0 = align(nblocksx0 * cpp, 64) (or caller pitch0_override),
+    // pitch(L) = align(max(pitch0 >> L, 1), 64), last-level nblocksy aligned up to 4.
+    uint32_t bw = 1u, bh = 1u;
+    tex_format_block_dim(pixel_format, bw, bh);
     constexpr uint32_t kPitchAlignShift = 6u;
     constexpr uint32_t kPitchAlign = 1u << kPitchAlignShift;
-    const uint64_t raw_pitch0 = static_cast<uint64_t>(width0) * static_cast<uint64_t>(cpp);
+    const uint32_t nblocksx0 = (width0 + bw - 1u) / bw;
+    const uint64_t raw_pitch0 = static_cast<uint64_t>(nblocksx0) * static_cast<uint64_t>(cpp);
     const uint64_t min_pitch0_64 = (raw_pitch0 + (kPitchAlign - 1u)) & ~static_cast<uint64_t>(kPitchAlign - 1u);
     if (min_pitch0_64 == 0 || min_pitch0_64 > 0x0FFFFFC0ULL) {
         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
@@ -432,7 +534,8 @@ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
     uint64_t offset = 0u;
     for (uint32_t lvl = 0; lvl < mip_levels; ++lvl) {
         const uint32_t h_raw = std::max<uint32_t>(1u, height0 >> lvl);
-        const uint32_t h_eff = (lvl == mip_levels - 1u) ? ((h_raw + 3u) & ~3u) : h_raw;
+        const uint32_t nblocksy = (h_raw + bh - 1u) / bh;
+        const uint32_t h_eff = (lvl == mip_levels - 1u) ? ((nblocksy + 3u) & ~3u) : nblocksy;
         const uint32_t min_p = std::max<uint32_t>(1u, pitch0 >> lvl);
         const uint32_t pitch_l = (min_p + (kPitchAlign - 1u)) & ~(kPitchAlign - 1u);
         const uint64_t size_l = static_cast<uint64_t>(pitch_l) * static_cast<uint64_t>(h_eff);
@@ -589,6 +692,8 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
 
+    const bool is_bc = is_bc_compressed_format(params->pixel_format);
+
     // Typed texture buffer (MTLTextureTypeTextureBuffer): encode A6XX_TEX_BUFFER using
     // Mesa fd6_view.cc:601-618 (NUM_ELEMENTS split across WIDTH[14:0]/HEIGHT[29:15],
     // STRUCTSIZETEXELS=1, STARTOFFSETTEXELS=(va & 0x3f)/elem_size, 64B-aligned base IOVA).
@@ -596,7 +701,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         const uint32_t elem_size = tex_format_cpp(params->pixel_format);
         const uint32_t samples = params->sample_count ? params->sample_count : 1u;
         const uint32_t mips = params->mip_levels ? params->mip_levels : 1u;
-        if (is_ycbcr_2plane || elem_size == 0u || params->layout != NM_LAYOUT_LINEAR ||
+        if (is_ycbcr_2plane || is_bc || elem_size == 0u || params->layout != NM_LAYOUT_LINEAR ||
             samples > 1u || mips > 1u) {
             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
@@ -643,6 +748,16 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     if (params->stride_bytes == 0 || (params->stride_bytes & 0x3Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
+    uint32_t bw = 1u, bh = 1u;
+    tex_format_block_dim(params->pixel_format, bw, bh);
+    if (is_bc) {
+        const uint64_t min_row =
+            static_cast<uint64_t>((params->width + bw - 1u) / bw) *
+            static_cast<uint64_t>(tex_format_cpp(params->pixel_format));
+        if (params->stride_bytes < min_row) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+    }
     if (is_ycbcr_2plane) {
         if (is_ubwc) {
             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
@@ -669,6 +784,9 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     }
 
     const uint32_t samples = params->sample_count ? params->sample_count : 1u;
+    if (is_bc && samples > 1u) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
     enum a3xx_msaa_samples msaa = MSAA_ONE;
     switch (samples) {
         case 1: msaa = MSAA_ONE; break;
@@ -762,8 +880,9 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
             return NM_EMIT_ERR_INVALID_ALIGNMENT;
         }
     }
+    const uint32_t nblocksy0 = (params->height + bh - 1u) / bh;
     uint64_t default_array_pitch =
-        ((static_cast<uint64_t>(params->stride_bytes) * static_cast<uint64_t>(params->height)) + 4095ULL) &
+        ((static_cast<uint64_t>(params->stride_bytes) * static_cast<uint64_t>(nblocksy0)) + 4095ULL) &
         ~4095ULL;
     if (!is_ubwc && !is_tiled63 && !is_ycbcr_2plane && eff_array_pitch_param == 0u && mips > 1u) {
         NmA740LinearMipLayout mip_l{};
@@ -821,7 +940,8 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
          params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
          params->pixel_format == NM_FMT_STENCIL8 ||
          params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
-    if (is_depth_stencil_fmt && (is_ubwc || is_tiled63)) {
+    if ((is_depth_stencil_fmt && (is_ubwc || is_tiled63)) ||
+        (is_bc && is_tiled63 && params->width < 16u)) {
         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
     }
     out_dwords[4] = static_cast<uint32_t>(pixel_va & 0xFFFFFFFFULL);
