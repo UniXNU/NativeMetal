@@ -561,11 +561,11 @@ void test_164_hardware_and_split_regressions() {
         fill.resource_start = 3;
         fill.resource_count = 1;
         fill.inline_args[0] = ress[3].gpu_addr.va;
-        fill.inline_args[1] = 1024; // 256 dwords -> 4 chunks of 64 dwords
+        fill.inline_args[1] = 448; // 112 dwords (<512B A2D threshold) -> 2 CP_MEM_WRITE chunks (64 + 48 dwords)
         fill.inline_args[2] = 0xDEADBEEFULL;
         std::vector<NmRelocEntry> rels = {NmRelocEntry{0, 3, 0, ress[3].gpu_addr.va, 2, 0}};
         auto b = build_batch(as_gen, {fill}, ress, rels, {}, {});
-        NmPm4EmitConfig split_cfg{460, 64, 64, 16}; // Forces split between chunks!
+        NmPm4EmitConfig split_cfg{440, 64, 64, 16}; // Forces split between chunks!
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &split_cfg, &res) == NM_EMIT_OK);
         assert(res.segment_count >= 2);
@@ -6605,10 +6605,10 @@ void test_stage_b_run8_stencil8_d32s8_and_backface_stencil() {
             }
             i += 1u + cnt;
         }
-        // After RM6_DIRECT_RENDER: END_PASS emits CCU_CLEAN_COLOR only (no CCU_INVALIDATE_COLOR),
-        // so ccu_clean_after_direct >= 2 && ccu_inv_after_direct >= 1 uniquely proves the mid-pass
-        // NM_CMD_BARRIER itself emitted both CCU_CLEAN_COLOR and CCU_INVALIDATE_COLOR!
-        assert(!saw_gmem_tile && saw_direct && ccu_clean_after_direct >= 2u && ccu_inv_after_direct >= 1u);
+        // After RM6_DIRECT_RENDER: the mid-pass NM_CMD_BARRIER emits CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR;
+        // because there are no draws between bar and END_PASS, IbWriter barrier coalescing folds END_PASS's
+        // trailing clean+invalidate into it.
+        assert(!saw_gmem_tile && saw_direct && ccu_clean_after_direct >= 1u && ccu_inv_after_direct >= 1u);
         nm_pm4_a740_result_free(&res);
     }
 
@@ -10156,12 +10156,12 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
         cfg.p2_steps = {draw};
         expect_full(run(cfg, desk, plan), plan);
     }
-    // 6. With the default 16K-dword IB limit and an inline body, 128 dirty-rect draws over all 9 tiles
+    // 6. With the default 16K-dword IB limit and an inline body, 200 dirty-rect draws over all 9 tiles
     //    exceed the budget (SYSMEM fallback); the 4 clipped tiles fit, so the pass stays in GMEM.
     {
         Cfg cfg{};
         cfg.steps = {dirty};
-        for (uint32_t d = 0; d < 128u; ++d) cfg.steps.push_back(draw);
+        for (uint32_t d = 0; d < 200u; ++d) cfg.steps.push_back(draw);
         NmA740GmemTilePlan plan{};
         const Scan s = run(cfg, nm::pm4::IbLimits{}, plan);
         expect_clip(s, plan, cfg, 992u, 700u, 1408u, 1000u);
@@ -10960,35 +10960,58 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             std::vector<uint8_t> pl(sizeof(rp));
             std::memcpy(pl.data(), &rp, sizeof(rp));
 
+            NmRenderPipelinePayload pipe_pl{};
+            pipe_pl.vs_va = 0x0000000192100000ULL;
+            pipe_pl.vs_instrlen = 1u;
+            pipe_pl.fs_va = 0x0000000192200000ULL;
+            pipe_pl.fs_instrlen = 1u;
+            pipe_pl.mrt0_format = NM_FMT_BGRA8_UNORM;
+            pipe_pl.color_write_mask = 0xFu;
+            const uint32_t pipe_off = static_cast<uint32_t>(pl.size());
+            pl.resize(pipe_off + sizeof(pipe_pl));
+            std::memcpy(pl.data() + pipe_off, &pipe_pl, sizeof(pipe_pl));
+
             NmCommandRecord bp{};
             bp.opcode = NM_CMD_BEGIN_PASS;
             bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
             bp.pass_id = 1;
             bp.resource_start = 0;
             bp.resource_count = 1;
-            bp.payload_bytes = static_cast<uint32_t>(pl.size());
+            bp.payload_bytes = sizeof(rp);
             bp.inline_args[0] = 1;
             bp.inline_args[1] = 1;
+            NmCommandRecord bind{};
+            bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bind.pass_id = 1;
+            bind.payload_offset = pipe_off;
+            bind.payload_bytes = sizeof(pipe_pl);
             NmCommandRecord sf{};
             sf.opcode = NM_CMD_SIGNAL_FENCE;
             sf.pass_id = 1;
+            NmCommandRecord dr{};
+            dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+            dr.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            dr.pass_id = 1;
+            dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            dr.inline_args[1] = 3ULL << 32u;
+            dr.inline_args[2] = 1ULL;
             NmCommandRecord ep{};
             ep.opcode = NM_CMD_END_PASS;
             ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
             ep.pass_id = 1;
             ep.inline_args[0] = 1;
 
-            std::vector<NmCommandRecord> cmds = with_fence ? std::vector<NmCommandRecord>{bp, sf, ep}
-                                                           : std::vector<NmCommandRecord>{bp, ep};
+            std::vector<NmCommandRecord> cmds = with_fence
+                ? std::vector<NmCommandRecord>{bp, bind, sf, dr, ep}
+                : std::vector<NmCommandRecord>{bp, bind, dr, ep};
             auto b = build_batch(as_gen, cmds, ress, {}, {}, pl);
             NmPm4EmitConfig cfg{16384, 256, 1024, 128, NM_ADRENO740_CHIP_ID, 0u};
             NmPm4SegmentedResult res{};
             assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
             uint32_t clean_cnt = 0u;
             bool after_direct = false;
-            // Exclude the 10-dword IB1 close tail so we count strictly inside the pass.
-            const uint32_t scan_end = res.word_count - 10u;
-            for (uint32_t i = 0; i < scan_end;) {
+            for (uint32_t i = 0; i < res.word_count;) {
                 const uint32_t hdr = res.words[i];
                 const uint32_t type = hdr >> 28u;
                 const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);

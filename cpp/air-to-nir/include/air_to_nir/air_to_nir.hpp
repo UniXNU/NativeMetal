@@ -47,6 +47,7 @@ struct LoweringOptions {
     bool allow_fp16 = true;
     bool bindless = true;
     bool fs_desc_set_1 = false;
+    bool tier2_argbuf = false;
     bool capture_nir = false;
     bool capture_disasm = false;
     uint32_t raster_sample_count = 1u;

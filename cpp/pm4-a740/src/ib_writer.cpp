@@ -156,19 +156,13 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier) {
     if (!segment_open_ || batch_.segments.empty()) {
         return NM_EMIT_OK;
     }
-    if (limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
+    if (emit_post_barrier && limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
         // Mesa tu_EndCommandBuffer: clean CCU color/depth, A7XX blit cache (CCU_RESOLVE_CLEAN),
         // and UCHE (CACHE_FLUSH7 on A740 / CACHE_CLEAN on A750) + waits before the next segment's
         // ensure_a740_3d_static_init() or kernel fence invalidates CCU/UCHE.
         // IB2 scratch writers (emit_ib1_preamble == false) stay barrier-free.
         batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
         NmEmitStatus st = emit_a740_barrier(true, false, true);
-        if (st != NM_EMIT_OK) return st;
-    } else if (emit_post_barrier && batch_.segments.back().word_count > 0) {
-        batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
-        NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
-        st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
     }
     segment_open_ = false;
@@ -1208,7 +1202,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
     );
     // Mesa tu_shader.cc:2225,2238 & golden 07_api_boundary__pid2909__sub5.txt:2997 (A-P0.4):
     // always emit SP_PS_WAVE_CNTL = THREAD64 and SP_CS_HYSTERESIS(A7XX, 0) alongside compute pipeline state.
-    const auto cs_hysteresis = SP_CS_HYSTERESIS(A7XX, 0);
+    const auto cs_hysteresis = SP_CS_HYSTERESIS(A7XX, .dword = 0);
     const auto ps_wave_cs = SP_PS_WAVE_CNTL(
         A7XX,
         .threadsize = THREAD64,

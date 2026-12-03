@@ -1642,39 +1642,61 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             return NM_EMIT_ERR_UNSPLITTABLE_PASS;
                         }
 
-                        // Pre-VSC Adreno 750 early SYSMEM short-circuit (BEFORE recording GMEM
-                        // preamble/body scratch IBs or O(N^2) BO dedup!): without HW VSC tile-visibility
-                        // culling, 1x non-MSAA non-FB-fetch passes backed by persistent DDR surfaces
-                        // (any TILE6_3 / UBWC_4 attachment OR multi-tile > 1) execute faster directly
-                        // in SYSMEM (3 MiB full CCU, zero N-tile VS replay, zero CCU mode switches)
-                        // and avoid double-emitting the pass body on CPU!
+                        // Pre-VSC early SYSMEM short-circuit (BEFORE recording GMEM preamble/body
+                        // scratch IBs or O(N^2) BO dedup):
+                        // - On Adreno 750 (3 MiB CCU, or when NATIVE_METAL_PREFER_SYSMEM_1X=1),
+                        //   1x non-MSAA non-FB-fetch passes backed by persistent tiled/UBWC or
+                        //   multi-tile surfaces execute directly in SYSMEM.
+                        // - On Adreno 740, keep 2D/desktop BGRA8 GMEM passes (including GMEM pass
+                        //   fusion and 3K UBWC fillrate) in GMEM, while early-demoting heavy
+                        //   multi-tile 3D depth passes (>=16 draws) and multi-tile HDR float
+                        //   passes so AAA titles get Hardware Sysmem LRZ without N-tile VS replay.
                         static const bool sPreferGmemTiled1xEarly = []() {
                             const char *e = getenv("NATIVE_METAL_PREFER_GMEM_1X");
+                            return e && e[0] != '\0' && e[0] != '0';
+                        }();
+                        static const bool sPreferSysmem1xA740 = []() {
+                            const char *e = getenv("NATIVE_METAL_PREFER_SYSMEM_1X");
                             return e && e[0] != '\0' && e[0] != '0';
                         }();
                         if (!sPreferGmemTiled1xEarly &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !raster_order_feedback &&
                             can_fallback_to_sysmem(rp)) {
+                            const bool is_a750_chip = (limits.chip_id == NM_ADRENO750_CHIP_ID);
                             bool has_fb_fetch = (scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u);
-                            if (!has_fb_fetch) {
-                                for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
-                                    if (commands[j].opcode == NM_CMD_BARRIER &&
-                                        commands[j].inline_args[0] == 1ULL) {
-                                        has_fb_fetch = true;
-                                        break;
-                                    }
+                            uint32_t early_draws = 0u;
+                            for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
+                                const uint16_t op = commands[j].opcode;
+                                if (op == NM_CMD_BARRIER && commands[j].inline_args[0] == 1ULL) {
+                                    has_fb_fetch = true;
+                                    break;
+                                }
+                                if (op == NM_CMD_DRAW_PRIMITIVES ||
+                                    op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+                                    op == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+                                    op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+                                    ++early_draws;
                                 }
                             }
                             if (!has_fb_fetch) {
                                 bool has_tiled_or_ubwc = false;
+                                bool has_hdr_float_color = false;
                                 for (uint32_t k = 0; k < rp.color_count; ++k) {
                                     const auto &att = rp.colors[k];
                                     if (att.pixel_format == NM_FMT_NONE) continue;
                                     if (att.layout == NM_LAYOUT_TILED_6_3 ||
                                         att.layout == NM_LAYOUT_UBWC_4) {
                                         has_tiled_or_ubwc = true;
-                                        break;
+                                    }
+                                    if (att.pixel_format == NM_FMT_RGBA16_FLOAT ||
+                                        att.pixel_format == NM_FMT_RG11B10_FLOAT ||
+                                        att.pixel_format == NM_FMT_RGBA32_FLOAT ||
+                                        att.pixel_format == NM_FMT_RG16_FLOAT ||
+                                        att.pixel_format == NM_FMT_R16_FLOAT ||
+                                        att.pixel_format == NM_FMT_RG32_FLOAT ||
+                                        att.pixel_format == NM_FMT_R32_FLOAT) {
+                                        has_hdr_float_color = true;
                                     }
                                 }
                                 if (!has_tiled_or_ubwc && rp.has_depth_stencil &&
@@ -1682,7 +1704,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                      rp.depth_stencil.layout == NM_LAYOUT_UBWC_4)) {
                                     has_tiled_or_ubwc = true;
                                 }
-                                if (has_tiled_or_ubwc || plan.total_tiles > 1u) {
+                                if (is_a750_chip || sPreferSysmem1xA740) {
+                                    if (has_tiled_or_ubwc || plan.total_tiles > 1u) {
+                                        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                                    }
+                                } else if (plan.total_tiles > 1u &&
+                                           ((rp.has_depth_stencil && early_draws >= 16u) ||
+                                            has_hdr_float_color)) {
                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                 }
                             }

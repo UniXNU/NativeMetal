@@ -2703,6 +2703,19 @@ private:
                     return true;
                 }
             }
+            if (opts_.tier2_argbuf && ptr.local_var && !ptr.local_is_scalar_or_vec) {
+                nir_def *widx = nir_ushr_imm(&b_, off, 2);
+                nir_def *w0 = nir_load_deref(&b_, nir_build_deref_array(&b_, nir_build_deref_var(&b_, ptr.local_var), widx));
+                nir_def *w1 = nir_load_deref(&b_, nir_build_deref_array(&b_, nir_build_deref_var(&b_, ptr.local_var), nir_iadd_imm(&b_, widx, 1)));
+                out.is_ptr = true;
+                out.ptr = PointerRef{};
+                out.ptr.kind = PtrKind::GlobalAddr;
+                out.ptr.global_va = nir_pack_64_2x32_split(&b_, w0, w1);
+                out.ptr.pointee_tid = ptid;
+                out.ptr.byte_offset = nir_imm_int(&b_, 0);
+                out.ptr.is_constant_space = (cur_mod_->types[res_tid].addr_space == 2u);
+                return true;
+            }
             out = make_zero_val(res_tid);
             return true;
         }
@@ -2830,7 +2843,7 @@ private:
                 out.ptr = build_selected_ptr_tree_rec(elems, 0u, elems.size(), elem_idx, nir_imm_int(&b_, 0), ptid);
                 return true;
             }
-            if (ptr.kind == PtrKind::ArgumentBuffer && ptr.argbuf_fields && !ptr.argbuf_fields->empty()) {
+            if (!opts_.tier2_argbuf && ptr.kind == PtrKind::ArgumentBuffer && ptr.argbuf_fields && !ptr.argbuf_fields->empty()) {
                 nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
                 uint64_t bo = 0;
                 if (eval_const_u64(off, bo)) {
@@ -3292,6 +3305,15 @@ private:
                 idx.align_mul = std::max(4u, align);
                 idx.align_offset = 0;
                 _nir_build_store_shared(&b_, pair, sh_off, idx);
+                return true;
+            }
+            if (opts_.tier2_argbuf && ptr.kind == PtrKind::LocalAlloca && ptr.local_var && !ptr.local_is_scalar_or_vec) {
+                nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+                nir_def *widx = nir_ushr_imm(&b_, off, 2);
+                nir_store_deref(&b_, nir_build_deref_array(&b_, nir_build_deref_var(&b_, ptr.local_var), widx),
+                                nir_channel(&b_, pair, 0), 0x1u);
+                nir_store_deref(&b_, nir_build_deref_array(&b_, nir_build_deref_var(&b_, ptr.local_var), nir_iadd_imm(&b_, widx, 1)),
+                                nir_channel(&b_, pair, 1), 0x1u);
                 return true;
             }
         }
@@ -4700,7 +4722,7 @@ private:
                         }
                     }
                 }
-            } else if (dst_p.kind == PtrKind::LocalAlloca && dst_p.local_var &&
+            } else if (!opts_.tier2_argbuf && dst_p.kind == PtrKind::LocalAlloca && dst_p.local_var &&
                        src_p.kind == PtrKind::ArgumentBuffer && src_p.argbuf_fields) {
                 nir_def *soff = src_p.byte_offset ? src_p.byte_offset : nir_imm_int(&b_, 0);
                 uint64_t sbo = 0;
@@ -4769,17 +4791,28 @@ private:
             nir_demote(&b_);
             return true;
         }
-        if (starts_with(name, "air.dfdx.") && !args.empty() && args[0].ssa) {
-            out.ssa = nir_ddx(&b_, args[0].ssa);
-            return true;
-        }
-        if (starts_with(name, "air.dfdy.") && !args.empty() && args[0].ssa) {
-            out.ssa = nir_ddy(&b_, args[0].ssa);
-            return true;
-        }
-        if (starts_with(name, "air.fwidth.") && !args.empty() && args[0].ssa) {
-            out.ssa = nir_fadd(&b_, nir_fabs(&b_, nir_ddx(&b_, args[0].ssa)),
-                               nir_fabs(&b_, nir_ddy(&b_, args[0].ssa)));
+        const bool derivative_x = starts_with(name, "air.dfdx.") || starts_with(name, "air.fast_dfdx.");
+        const bool derivative_y = starts_with(name, "air.dfdy.") || starts_with(name, "air.fast_dfdy.");
+        if ((derivative_x || derivative_y || starts_with(name, "air.fwidth.")) &&
+            !args.empty() && args[0].ssa) {
+            // Mesa ir3 hardcodes cat5.type = TYPE_F32 for DSX/DSY/DSXPP/DSYPP instructions;
+            // widen FP16 inputs to FP32 before taking derivatives and narrow back, and use
+            // fine derivatives in fragment shaders (matching Metal dfdx/dfdy semantics).
+            nir_def *value = args[0].ssa;
+            const bool widen_f16 = (value->bit_size == 16);
+            nir_def *src = widen_f16 ? nir_f2f32(&b_, value) : value;
+            const bool fine = (entry_.stage == AirStage::Fragment);
+            nir_def *deriv = nullptr;
+            if (derivative_x) {
+                deriv = fine ? nir_ddx_fine(&b_, src) : nir_ddx(&b_, src);
+            } else if (derivative_y) {
+                deriv = fine ? nir_ddy_fine(&b_, src) : nir_ddy(&b_, src);
+            } else {
+                nir_def *dx = fine ? nir_ddx_fine(&b_, src) : nir_ddx(&b_, src);
+                nir_def *dy = fine ? nir_ddy_fine(&b_, src) : nir_ddy(&b_, src);
+                deriv = nir_fadd(&b_, nir_fabs(&b_, dx), nir_fabs(&b_, dy));
+            }
+            out.ssa = widen_f16 ? nir_f2f16(&b_, deriv) : deriv;
             return true;
         }
 
@@ -8079,7 +8112,7 @@ private:
                                                 if (alloca_state.has_dyn_store.insert(dkey).second) m = true;
                                                 if (m) { ++alloca_state.mutations; changed = true; }
                                             }
-                                        } else if (sp.kind == PtrKind::ArgumentBuffer && sp.argbuf_fields) {
+                                        } else if (!opts_.tier2_argbuf && sp.kind == PtrKind::ArgumentBuffer && sp.argbuf_fields) {
                                             for (const auto &f : *sp.argbuf_fields) {
                                                 if (f.kind == AirArgKind::Unknown) continue;
                                                 const uint32_t span = std::max(std::max(1u, f.array_length) * 8u, f.byte_size);
@@ -8428,7 +8461,7 @@ private:
                                         }
                                     }
                                 }
-                            } else if (base_p.kind == PtrKind::ArgumentBuffer) {
+                            } else if (!opts_.tier2_argbuf && base_p.kind == PtrKind::ArgumentBuffer) {
                                 uint64_t ab_bo = load_bo;
                                 bool ab_const = is_const_off;
                                 uint32_t ab_root = root_vid;
@@ -10209,7 +10242,10 @@ private:
                        starts_with(name, "air.simdgroup_") ||
                        starts_with(name, "air.quad_") ||
                        starts_with(name, "air.dfdx") ||
-                       starts_with(name, "air.dfdy");
+                       starts_with(name, "air.fast_dfdx") ||
+                       starts_with(name, "air.dfdy") ||
+                       starts_with(name, "air.fast_dfdy") ||
+                       starts_with(name, "air.fwidth");
             };
             std::unordered_map<const AirFunction *, uint8_t> fn_conv_memo; // 1=visiting, 2=no, 3=yes
             std::unordered_set<const StitchGraphDef *> sg_conv_vis;
