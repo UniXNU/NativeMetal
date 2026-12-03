@@ -3353,6 +3353,155 @@ static void test_depth_stencil_buffer_texture_copies(id<MTLDevice> dev) {
     }
 }
 
+
+static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. vendorName must include NVIDIA so AppleMetalOpenGLRenderer selects the safe 0x140 cap table
+        // without hitting MTLReleaseAssertionFailure, while public name stays honest Qualcomm Adreno 740.
+        NSString *vendor = ((NSString *(*)(id, SEL))objc_msgSend)(dev, sel_registerName("vendorName"));
+        assert(vendor != nil && [vendor rangeOfString:@"Qualcomm"].location != NSNotFound);
+        assert([vendor rangeOfString:@"NVIDIA"].location != NSNotFound);
+        assert([dev.name rangeOfString:@"Qualcomm Adreno 740"].location != NSNotFound);
+        assert(![dev supportsFamily:MTLGPUFamilyApple5]);
+        assert(![dev supportsFamily:MTLGPUFamilyApple7]);
+
+        // 2. Device & CommandQueue & Encoder GL-over-Metal SPI selectors.
+        assert([dev respondsToSelector:sel_registerName("newGLDrawable")]);
+        assert([dev respondsToSelector:sel_registerName("getSurfaceMode:width:height:forId:")]);
+        assert([dev respondsToSelector:sel_registerName("setCommandDataCorruptModeSPI:")]);
+        assert([dev respondsToSelector:sel_registerName("setQosLevel:")]);
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(dev, sel_registerName("setCommandDataCorruptModeSPI:"), 0);
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(dev, sel_registerName("setQosLevel:"), 1);
+
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        assert([q respondsToSelector:sel_registerName("setCommandDataCorruptModeSPI:")]);
+        assert([q respondsToSelector:sel_registerName("setQosLevel:")]);
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(q, sel_registerName("setCommandDataCorruptModeSPI:"), 0);
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(q, sel_registerName("setQosLevel:"), 1);
+
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:64 height:64 mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        assert(tex != nil);
+        assert(![tex respondsToSelector:sel_registerName("generateMipmapLevel:slice:")]);
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = tex;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> rce = [cb renderCommandEncoderWithDescriptor:rpd];
+        assert(rce != nil);
+        const char *rceRequiredSels[] = {
+            "setCommandDataCorruptModeSPI:",
+            "setColorResolveTexture:slice:depthPlane:level:atIndex:",
+            "setDepthResolveTexture:slice:depthPlane:level:",
+            "setStencilResolveTexture:slice:depthPlane:level:",
+            "setSampleCoverage:",
+            "setSampleCoverageInvert:",
+            "setSampleCoverage:invert:",
+            "setSampleMask:",
+            "setSamplePositions:count:",
+            "setDepthStencilWriteDisabled:",
+        };
+        for (const char *s : rceRequiredSels) {
+            assert([rce respondsToSelector:sel_registerName(s)]);
+        }
+        // Must NOT advertise yInvert resolve SPIs so AppleMetalOpenGLRenderer keeps its shader blit fallback.
+        const char *rceForbiddenSels[] = {
+            "setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex:",
+            "setDepthResolveTexture:slice:depthPlane:level:yInvert:",
+            "setStencilResolveTexture:slice:depthPlane:level:yInvert:",
+        };
+        for (const char *s : rceForbiddenSels) {
+            assert(![rce respondsToSelector:sel_registerName(s)]);
+        }
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(rce, sel_registerName("setCommandDataCorruptModeSPI:"), 0);
+        ((void (*)(id, SEL, float))objc_msgSend)(rce, sel_registerName("setSampleCoverage:"), 1.0f);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(rce, sel_registerName("setDepthStencilWriteDisabled:"), NO);
+        [rce endEncoding];
+
+        id<MTLBlitCommandEncoder> bce = [cb blitCommandEncoder];
+        assert(bce != nil);
+        assert(![bce respondsToSelector:sel_registerName("generateMipmapLevel:slice:")]);
+        [bce endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+
+        // 3. NMV2GLDrawable lifecycle, 256B-aligned BGRA & RGhA IOSurfaces, +1 CF retain, reuse, mode change, clamp, clear.
+        id drawable = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("newGLDrawable"));
+        assert(drawable != nil);
+        SEL setSurfSel = sel_registerName(
+            "setDrawableSurface:mode:colorDepthMode:face:level:volatile:fixedSource:scaleOptions:scaledWidth:scaledHeight:");
+        typedef int (*SetSurfFn)(id, SEL, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+        int rc = ((SetSurfFn)objc_msgSend)(drawable, setSurfSel, 42u, 0x24ULL, 0x0au, 0u, 0u, 0u, 1u, 0u, 300u, 200u);
+        assert(rc == 0);
+        assert(((uint32_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("width")) == 300u);
+        assert(((uint32_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("height")) == 200u);
+        assert(((uint64_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("windowMode")) == 0x24ULL);
+
+        typedef IOSurfaceRef (*LookupFn)(id, SEL, uint64_t);
+        IOSurfaceRef s0 = ((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 0ULL);
+        IOSurfaceRef s1 = ((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 1ULL);
+        IOSurfaceRef s2 = ((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 2ULL);
+        assert(s0 != nullptr && s1 != nullptr && s2 == nullptr && s0 != s1);
+        assert(IOSurfaceGetWidth(s0) == 300u && IOSurfaceGetHeight(s0) == 200u);
+        assert((IOSurfaceGetBytesPerRow(s0) % 256u) == 0u);
+        assert(IOSurfaceGetPixelFormat(s0) == 'BGRA');
+
+        // Same geometry & mode reuses existing IOSurface without reallocating.
+        rc = ((SetSurfFn)objc_msgSend)(drawable, setSurfSel, 42u, 0x24ULL, 0x0au, 0u, 0u, 0u, 1u, 0u, 300u, 200u);
+        assert(rc == 0);
+        IOSurfaceRef s0Same = ((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 0ULL);
+        assert(s0Same == s0);
+        CFRelease(s0Same);
+
+        // Mode change must NOT hit fast-reuse; updates windowMode and replaces surfaces atomically.
+        rc = ((SetSurfFn)objc_msgSend)(drawable, setSurfSel, 42u, 0x4024ULL, 0x0au, 0u, 0u, 0u, 1u, 0u, 300u, 200u);
+        assert(rc == 0);
+        assert(((uint64_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("windowMode")) == 0x4024ULL);
+        IOSurfaceRef s0Mode = ((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 0ULL);
+        assert(s0Mode != nullptr && s0Mode != s0);
+        CFRelease(s0Mode);
+        CFRelease(s0);
+        CFRelease(s1);
+
+        // Resize + 16-bit float color depth ('RGhA', 8 Bpp).
+        rc = ((SetSurfFn)objc_msgSend)(drawable, setSurfSel, 42u, 0x24ULL, 0x0bu, 0u, 0u, 0u, 1u, 0u, 513u, 257u);
+        assert(rc == 0);
+        IOSurfaceRef s0F16 = ((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 0ULL);
+        assert(s0F16 != nullptr);
+        assert(IOSurfaceGetWidth(s0F16) == 513u && IOSurfaceGetHeight(s0F16) == 257u);
+        assert((IOSurfaceGetBytesPerRow(s0F16) % 256u) == 0u);
+        assert(IOSurfaceGetBytesPerElement(s0F16) == 8u);
+        assert(IOSurfaceGetPixelFormat(s0F16) == 'RGhA');
+        CFRelease(s0F16);
+
+        // Dimension clamp to 16384 max (16385x1 -> 16384x1, 64 KiB allocation).
+        rc = ((SetSurfFn)objc_msgSend)(drawable, setSurfSel, 43u, 0x24ULL, 0x0au, 0u, 0u, 0u, 1u, 0u, 16385u, 1u);
+        assert(rc == 0);
+        assert(((uint32_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("width")) == 16384u);
+        assert(((uint32_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("height")) == 1u);
+
+        // Swap rect, swap interval, shared event signaling, clearDrawable.
+        assert(((int (*)(id, SEL, uint32_t, uint32_t, uint32_t, uint32_t))objc_msgSend)(
+            drawable, sel_registerName("setSwapRectX:y:w:h:"), 0u, 0u, 513u, 257u) == 0);
+        assert(((int (*)(id, SEL, int32_t, int32_t))objc_msgSend)(
+            drawable, sel_registerName("setSwapInterval:limit:"), 0, 1) == 0);
+        id<MTLSharedEvent> ev = [dev newSharedEvent];
+        assert(ev != nil);
+        assert(((int (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend)(
+            drawable, sel_registerName("signalSharedEvent:value:operation:"), ev, 77ULL, 0ULL) == 0);
+        assert(ev.signaledValue == 77ULL);
+        assert(((int (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("clearDrawable")) == 0);
+        assert(((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 0ULL) == nullptr);
+        assert(((uint32_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("width")) == 0u);
+    }
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -3399,6 +3548,7 @@ int main() {
         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
 #endif
         NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
+        NMV2_RUN_TEST(test_r11_gl_drawable_vendor_and_spi_surface, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

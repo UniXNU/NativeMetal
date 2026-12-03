@@ -1761,7 +1761,7 @@ static constexpr uint64_t kNMV2OwnedPoolBufBucketAlign = 64ULL * 1024ULL;
 static constexpr uint64_t kNMV2OwnedPoolMaxSingleBytes = 8ULL * 1024ULL * 1024ULL;
 static constexpr size_t kNMV2OwnedPoolMaxCount = 256u;
 static constexpr size_t kNMV2OwnedPoolMaxPending = 128u;
-static constexpr uint64_t kNMV2OwnedPoolIdleTtlNs = 1000ULL * 1000ULL * 1000ULL;
+static constexpr uint64_t kNMV2OwnedPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
 static inline BOOL nm_v2_is_window_server_proc(void) {
     static BOOL sIsWs = NO;
     static dispatch_once_t sOnce;
@@ -1772,21 +1772,21 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
     return sIsWs;
 }
 static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
-    return 32ULL * 1024ULL * 1024ULL;
+    return 64ULL * 1024ULL * 1024ULL;
 }
-// Dedicated bounded owned TEXTURE_2D BO reuse pool (R9: 32 MiB single-RT / 32 MiB total / 64 count
-// for both WindowServer and active GPU clients such as Chrome 158 Skia Graphite RTs ~17-20 MiB to
-// eliminate per-frame BoAlloc/BoMap/BoUnmap SMMU churn while capping idle Wired RAM with 1.0s TTL).
+// Dedicated bounded owned TEXTURE_2D BO reuse pool (R11: 32 MiB single-RT / 64 MiB total / 64 count
+// with 1.5s TTL so active Chrome/Minecraft staging and RT traffic stays warm without per-frame
+// BoAlloc/BoMap/BoUnmap churn while still draining cleanly to 0 MiB at idle and on PROC_LIMIT_WARN).
 static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
 static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
-    return 32ULL * 1024ULL * 1024ULL;
+    return 64ULL * 1024ULL * 1024ULL;
 }
 static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
     return (kNMV2OwnedTexPoolMaxSingleBytes < maxPool) ? kNMV2OwnedTexPoolMaxSingleBytes : maxPool;
 }
 static constexpr size_t kNMV2OwnedTexPoolMaxCount = 64u;
-static constexpr uint64_t kNMV2OwnedTexPoolIdleTtlNs = 1000ULL * 1000ULL * 1000ULL;
+static constexpr uint64_t kNMV2OwnedTexPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
 static constexpr uint64_t kNMV2VolatileIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
 
 struct NMV2PooledOwnedBo {
@@ -2061,6 +2061,8 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
     NMV2Lock _ioSurfaceTimerUnfairLock;
     NMV2BackendBox *_backendBox;
     io_service_t _acceleratorPort;
+    NMV2Lock _glSurfaceLock;
+    io_connect_t _glSurfaceConnect;
     id _acceleratorService;
     __weak id _deviceWrapper;
     NmV2Device *_dev;
@@ -7129,9 +7131,321 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
     _ioSurfaceMaintQueue = nil;
     _ioSurfaceTimerLock = nil;
     _pipelineCache = nil;
+    {
+        NMV2UnfairGuard glGuard(&_glSurfaceLock);
+        if (_glSurfaceConnect) {
+            IOServiceClose(_glSurfaceConnect);
+            _glSurfaceConnect = 0;
+        }
+    }
     // `_backendBox` owns `_dev` and back-pointer-free deferred IOSurface/deallocator releases.
     _dev = nullptr;
     _acceleratorPort = 0;
+}
+@end
+
+// ============================================================================
+// OpenGL-over-Metal (AppleMetalOpenGLRenderer) GL Drawable Bridge
+// ============================================================================
+static constexpr uint32_t kNMV2GlSelBrokerQuery = 20u;
+static constexpr uint32_t kNMV2GlSelBrokerRegPorts = 21u;
+static constexpr uint32_t kNMV2GlSelBrokerUnreg = 22u;
+static constexpr uint32_t kNMV2GlMaxDrawableDim = 16384u;
+
+static inline NMV2DeviceState *nm_v2_state(id device);
+
+static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
+    if (!st || !st->_acceleratorPort) return 0;
+    NMV2UnfairGuard guard(&st->_glSurfaceLock);
+    if (st->_glSurfaceConnect) return st->_glSurfaceConnect;
+    io_connect_t conn = 0;
+    if (IOServiceOpen(st->_acceleratorPort, mach_task_self(), 0u, &conn) == KERN_SUCCESS && conn) {
+        st->_glSurfaceConnect = conn;
+    }
+    return st->_glSurfaceConnect;
+}
+
+@interface NMV2GLDrawable : NSObject {
+@public
+    NMV2Lock _lock;
+    id _device;
+    NMV2DeviceState *_st;
+    uint32_t _sid;
+    uint64_t _regGen;
+    uint32_t _width;
+    uint32_t _height;
+    uint32_t _surfaceWidth;
+    uint32_t _surfaceHeight;
+    uint32_t _colorDepthMode;
+    uint64_t _windowMode;
+    IOSurfaceRef _surfs[2];
+    mach_port_t _ports[2];
+    int32_t _swapInterval;
+    int32_t _swapLimit;
+    uint32_t _swapRect[4];
+}
+- (instancetype)initWithDevice:(id)device;
+- (int)clearDrawable;
+- (uint32_t)width;
+- (uint32_t)height;
+- (uint32_t)surfaceWidth;
+- (uint32_t)surfaceHeight;
+- (uint64_t)windowMode;
+- (int)setSwapRectX:(uint32_t)x y:(uint32_t)y w:(uint32_t)w h:(uint32_t)h;
+- (int)setSwapInterval:(int32_t)interval limit:(int32_t)limit;
+- (int)signalSharedEvent:(id)sharedEvent value:(uint64_t)value operation:(uint64_t)operation;
+- (int)setDrawableSurface:(uint32_t)sid
+                     mode:(uint64_t)mode
+           colorDepthMode:(uint32_t)colorDepthMode
+                     face:(uint32_t)face
+                    level:(uint32_t)level
+                 volatile:(uint32_t)isVolatile
+              fixedSource:(uint32_t)fixedSource
+             scaleOptions:(uint32_t)scaleOptions
+              scaledWidth:(uint32_t)scaledWidth
+             scaledHeight:(uint32_t)scaledHeight;
+- (IOSurfaceRef)lookupIOSurfaceAtIndex:(uint64_t)index CF_RETURNS_RETAINED;
+@end
+
+@implementation NMV2GLDrawable
+- (instancetype)initWithDevice:(id)device {
+    self = [super init];
+    if (!self) return nil;
+    _device = device;
+    _st = nm_v2_state(device);
+    _swapInterval = 1;
+    return self;
+}
+- (void)_clearLocked {
+    if (_sid && _regGen) {
+        io_connect_t conn = nm_v2_device_gl_connect(_st);
+        if (conn) {
+            const uint64_t unregIn[2] = { (uint64_t)_sid, _regGen };
+            (void)IOConnectCallScalarMethod(conn, kNMV2GlSelBrokerUnreg, unregIn, 2u, nullptr, nullptr);
+        }
+    }
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (_ports[i] != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), _ports[i]);
+            _ports[i] = MACH_PORT_NULL;
+        }
+        if (_surfs[i] != nullptr) {
+            CFRelease(_surfs[i]);
+            _surfs[i] = nullptr;
+        }
+    }
+    _sid = 0u;
+    _regGen = 0ULL;
+    _width = 0u;
+    _height = 0u;
+    _surfaceWidth = 0u;
+    _surfaceHeight = 0u;
+    _colorDepthMode = 0u;
+    _windowMode = 0ULL;
+}
+- (void)dealloc {
+    NMV2UnfairGuard guard(&_lock);
+    [self _clearLocked];
+}
+- (int)clearDrawable {
+    NMV2UnfairGuard guard(&_lock);
+    [self _clearLocked];
+    return 0;
+}
+- (uint32_t)width {
+    NMV2UnfairGuard guard(&_lock);
+    return _width;
+}
+- (uint32_t)height {
+    NMV2UnfairGuard guard(&_lock);
+    return _height;
+}
+- (uint32_t)surfaceWidth {
+    NMV2UnfairGuard guard(&_lock);
+    return _surfaceWidth;
+}
+- (uint32_t)surfaceHeight {
+    NMV2UnfairGuard guard(&_lock);
+    return _surfaceHeight;
+}
+- (uint64_t)windowMode {
+    NMV2UnfairGuard guard(&_lock);
+    return _windowMode;
+}
+- (int)setSwapRectX:(uint32_t)x y:(uint32_t)y w:(uint32_t)w h:(uint32_t)h {
+    NMV2UnfairGuard guard(&_lock);
+    _swapRect[0] = x;
+    _swapRect[1] = y;
+    _swapRect[2] = w;
+    _swapRect[3] = h;
+    return 0;
+}
+- (int)setSwapInterval:(int32_t)interval limit:(int32_t)limit {
+    NMV2UnfairGuard guard(&_lock);
+    _swapInterval = interval;
+    _swapLimit = limit;
+    return 0;
+}
+- (int)signalSharedEvent:(id)sharedEvent value:(uint64_t)value operation:(uint64_t)operation {
+    (void)operation;
+    if (sharedEvent && [sharedEvent respondsToSelector:@selector(setSignaledValue:)]) {
+        [(id<MTLSharedEvent>)sharedEvent setSignaledValue:value];
+    }
+    return 0;
+}
+- (int)setDrawableSurface:(uint32_t)sid
+                     mode:(uint64_t)mode
+           colorDepthMode:(uint32_t)colorDepthMode
+                     face:(uint32_t)face
+                    level:(uint32_t)level
+                 volatile:(uint32_t)isVolatile
+              fixedSource:(uint32_t)fixedSource
+             scaleOptions:(uint32_t)scaleOptions
+              scaledWidth:(uint32_t)scaledWidth
+             scaledHeight:(uint32_t)scaledHeight {
+    (void)face;
+    (void)level;
+    (void)isVolatile;
+    (void)scaleOptions;
+    NMV2UnfairGuard guard(&_lock);
+    if (sid == 0u) {
+        [self _clearLocked];
+        return 0;
+    }
+    io_connect_t conn = nm_v2_device_gl_connect(_st);
+    if (!conn && !kNMV2AllowNullAcceleratorPort) {
+        return (int)kIOReturnNotReady;
+    }
+    uint32_t kw = 0u, kh = 0u;
+    uint64_t kmode = 0ULL;
+    if (conn) {
+        const uint64_t inSid = (uint64_t)sid;
+        uint64_t out[4] = {};
+        uint32_t outCnt = 4u;
+        if (IOConnectCallScalarMethod(conn, kNMV2GlSelBrokerQuery, &inSid, 1u, out, &outCnt) == KERN_SUCCESS &&
+            outCnt >= 4u && out[0] != 0ULL) {
+            kw = (uint32_t)out[1];
+            kh = (uint32_t)out[2];
+            kmode = out[3];
+        }
+    }
+    uint32_t backingW = (fixedSource && scaledWidth > 0u) ? scaledWidth : (kw > 0u ? kw : scaledWidth);
+    uint32_t backingH = (fixedSource && scaledHeight > 0u) ? scaledHeight : (kh > 0u ? kh : scaledHeight);
+    if (backingW == 0u) backingW = 1u;
+    if (backingH == 0u) backingH = 1u;
+    if (backingW > kNMV2GlMaxDrawableDim) backingW = kNMV2GlMaxDrawableDim;
+    if (backingH > kNMV2GlMaxDrawableDim) backingH = kNMV2GlMaxDrawableDim;
+    const uint32_t surfW = (kw > 0u && kw <= kNMV2GlMaxDrawableDim) ? kw : backingW;
+    const uint32_t surfH = (kh > 0u && kh <= kNMV2GlMaxDrawableDim) ? kh : backingH;
+    const uint64_t effMode = mode ? mode : kmode;
+
+    if (_sid == sid && _width == backingW && _height == backingH &&
+        _colorDepthMode == colorDepthMode && _windowMode == effMode &&
+        _surfs[0] != nullptr && _surfs[1] != nullptr && (!conn || _regGen != 0ULL)) {
+        _surfaceWidth = surfW;
+        _surfaceHeight = surfH;
+        return 0;
+    }
+
+    uint32_t pixelFormat = 'BGRA';
+    uint32_t bpp = 4u;
+    if (colorDepthMode == 0x0bu || colorDepthMode == 0x0cu) {
+        pixelFormat = 'RGhA';
+        bpp = 8u;
+    } else if (colorDepthMode == 0x0du) {
+        pixelFormat = 'RGfA';
+        bpp = 16u;
+    } else if (colorDepthMode == 0x0fu) {
+        pixelFormat = 'R10k';
+        bpp = 4u;
+    }
+    const size_t rawRow = (size_t)backingW * (size_t)bpp;
+    const size_t bytesPerRow = (rawRow + 255u) & ~(size_t)255u;
+    if (bytesPerRow == 0u || bytesPerRow > (SIZE_MAX / (size_t)backingH)) {
+        return (int)kIOReturnNoMemory;
+    }
+    const size_t allocSize = bytesPerRow * (size_t)backingH;
+    NSDictionary *props = @{
+        (__bridge NSString *)kIOSurfaceWidth: @(backingW),
+        (__bridge NSString *)kIOSurfaceHeight: @(backingH),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @(bpp),
+        (__bridge NSString *)kIOSurfaceBytesPerRow: @(bytesPerRow),
+        (__bridge NSString *)kIOSurfaceAllocSize: @(allocSize),
+        (__bridge NSString *)kIOSurfacePixelFormat: @(pixelFormat),
+    };
+
+    IOSurfaceRef newSurfs[2] = { nullptr, nullptr };
+    mach_port_t newPorts[2] = { MACH_PORT_NULL, MACH_PORT_NULL };
+    auto dropNew = [&]() {
+        for (unsigned i = 0; i < 2u; ++i) {
+            if (newPorts[i] != MACH_PORT_NULL) {
+                mach_port_deallocate(mach_task_self(), newPorts[i]);
+                newPorts[i] = MACH_PORT_NULL;
+            }
+            if (newSurfs[i] != nullptr) {
+                CFRelease(newSurfs[i]);
+                newSurfs[i] = nullptr;
+            }
+        }
+    };
+    for (unsigned i = 0; i < 2u; ++i) {
+        newSurfs[i] = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (!newSurfs[i]) {
+            dropNew();
+            return (int)kIOReturnNoMemory;
+        }
+        newPorts[i] = IOSurfaceCreateMachPort(newSurfs[i]);
+        if (newPorts[i] == MACH_PORT_NULL) {
+            dropNew();
+            return (int)kIOReturnNoMemory;
+        }
+    }
+
+    uint64_t newGen = 0ULL;
+    if (conn) {
+        const uint64_t regIn[4] = { (uint64_t)sid, (uint64_t)newPorts[0], (uint64_t)newPorts[1], effMode };
+        uint64_t outGen = 0ULL;
+        uint32_t outCnt = 1u;
+        const kern_return_t kr = IOConnectCallScalarMethod(conn, kNMV2GlSelBrokerRegPorts, regIn, 4u, &outGen, &outCnt);
+        if (kr != KERN_SUCCESS || outCnt < 1u || outGen == 0ULL) {
+            dropNew();
+            return (int)(kr != KERN_SUCCESS ? kr : kIOReturnError);
+        }
+        newGen = outGen;
+    } else {
+        newGen = _regGen + 1ULL;
+    }
+
+    // Atomic replacement succeeded: unregister any prior distinct sid before releasing old ports/IOSurfaces.
+    if (_sid != 0u && _sid != sid && _regGen != 0ULL && conn) {
+        const uint64_t unregIn[2] = { (uint64_t)_sid, _regGen };
+        (void)IOConnectCallScalarMethod(conn, kNMV2GlSelBrokerUnreg, unregIn, 2u, nullptr, nullptr);
+    }
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (_ports[i] != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), _ports[i]);
+        }
+        if (_surfs[i] != nullptr) {
+            CFRelease(_surfs[i]);
+        }
+        _surfs[i] = newSurfs[i];
+        _ports[i] = newPorts[i];
+    }
+    _sid = sid;
+    _regGen = newGen;
+    _width = backingW;
+    _height = backingH;
+    _surfaceWidth = surfW;
+    _surfaceHeight = surfH;
+    _colorDepthMode = colorDepthMode;
+    _windowMode = effMode;
+    return 0;
+}
+- (IOSurfaceRef)lookupIOSurfaceAtIndex:(uint64_t)index CF_RETURNS_RETAINED {
+    NMV2UnfairGuard guard(&_lock);
+    if (index >= 2u || !_surfs[index]) return nullptr;
+    CFRetain(_surfs[index]);
+    return _surfs[index];
 }
 @end
 
@@ -16363,6 +16677,8 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     }
     return cb;
 }
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+- (void)setQosLevel:(NSUInteger)level { (void)level; }
 @end
 
 @implementation NMV2CommandBuffer
@@ -25516,6 +25832,29 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     (void)threadsPerTile;
     [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tile shaders (dispatchThreadsPerTile) are unsupported"];
 }
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
+    (void)slice; (void)depthPlane; (void)level; (void)index;
+    if (texture) {
+        static dispatch_once_t sOnce;
+        dispatch_once(&sOnce, ^{
+            os_log(nm_v2_os_log(),
+                "nmv2-gl-spi: setColorResolveTexture:slice:depthPlane:level:atIndex: called with non-nil texture");
+        });
+    }
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+    (void)texture; (void)slice; (void)depthPlane; (void)level;
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+    (void)texture; (void)slice; (void)depthPlane; (void)level;
+}
+- (void)setSampleCoverage:(float)coverage { (void)coverage; }
+- (void)setSampleCoverageInvert:(BOOL)invert { (void)invert; }
+- (void)setSampleCoverage:(float)coverage invert:(BOOL)invert { (void)coverage; (void)invert; }
+- (void)setSampleMask:(NSUInteger)mask { (void)mask; }
+- (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
+- (void)setDepthStencilWriteDisabled:(BOOL)disabled { (void)disabled; }
 @end
 
 @implementation NMV2DeferredRenderCommandEncoder
@@ -25931,6 +26270,29 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)endEncoding {
     _ended = YES;
 }
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
+    (void)slice; (void)depthPlane; (void)level; (void)index;
+    if (texture) {
+        static dispatch_once_t sOnce;
+        dispatch_once(&sOnce, ^{
+            os_log(nm_v2_os_log(),
+                "nmv2-gl-spi: setColorResolveTexture:slice:depthPlane:level:atIndex: called with non-nil texture");
+        });
+    }
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+    (void)texture; (void)slice; (void)depthPlane; (void)level;
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+    (void)texture; (void)slice; (void)depthPlane; (void)level;
+}
+- (void)setSampleCoverage:(float)coverage { (void)coverage; }
+- (void)setSampleCoverageInvert:(BOOL)invert { (void)invert; }
+- (void)setSampleCoverage:(float)coverage invert:(BOOL)invert { (void)coverage; (void)invert; }
+- (void)setSampleMask:(NSUInteger)mask { (void)mask; }
+- (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
+- (void)setDepthStencilWriteDisabled:(BOOL)disabled { (void)disabled; }
 @end
 
 @implementation NMV2ParallelRenderCommandEncoder
@@ -26120,7 +26482,27 @@ static inline Class nm_v2_device_superclass(void) {
         ? @"Qualcomm Adreno 750"
         : @"Qualcomm Adreno 740";
 }
-- (NSString *)vendorName { return @"Qualcomm"; }
+- (NSString *)vendorName { return @"Qualcomm (NVIDIA-compat)"; }
+- (id)newGLDrawable {
+    return [[NMV2GLDrawable alloc] initWithDevice:self];
+}
+- (int)getSurfaceMode:(uint64_t *)mode width:(uint32_t *)width height:(uint32_t *)height forId:(uint32_t)sid {
+    NMV2DeviceState *st = nm_v2_state(self);
+    io_connect_t conn = nm_v2_device_gl_connect(st);
+    if (!conn) return (int)kIOReturnNotReady;
+    const uint64_t inSid = (uint64_t)sid;
+    uint64_t out[4] = {};
+    uint32_t outCnt = 4u;
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, kNMV2GlSelBrokerQuery, &inSid, 1u, out, &outCnt);
+    if (kr != KERN_SUCCESS) return (int)kr;
+    if (outCnt < 4u || out[0] == 0ULL) return (int)kIOReturnNotFound;
+    if (width) *width = (uint32_t)out[1];
+    if (height) *height = (uint32_t)out[2];
+    if (mode) *mode = out[3];
+    return 0;
+}
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+- (void)setQosLevel:(NSUInteger)level { (void)level; }
 - (NSString *)familyName {
     NMV2DeviceState *st = nm_v2_state(self);
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
