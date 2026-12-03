@@ -2400,11 +2400,11 @@ static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
     return !(env && env[0] == '0');
 }
 static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
-    return nm_v2_is_window_server_proc() ? (96ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
+    return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
 }
 static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
     return nm_v2_is_window_server_proc()
-        ? (1000ULL * 1000ULL * 1000ULL)
+        ? (1500ULL * 1000ULL * 1000ULL)
         : (750ULL * 1000ULL * 1000ULL);
 }
 static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
@@ -2535,10 +2535,21 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
             // Resume immediately so dealloc can always safely dispatch_source_cancel without trapping.
             dispatch_resume(_ioSurfaceSweepTimer);
         }
+        // Listen for both system memory pressure and per-process jetsam/inactive limit warnings
+        // (libdispatch private PROC_LIMIT_WARN=0x10 | PROC_LIMIT_CRITICAL=0x20, matching Switch GpuMemoryRelease).
+        static constexpr unsigned long kNMV2MemPressureSystem =
+            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL;
+        static constexpr unsigned long kNMV2MemPressureProcLimit = 0x10UL | 0x20UL;
         _ioSurfaceMemPressureSource = dispatch_source_create(
             DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
-            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            kNMV2MemPressureSystem | kNMV2MemPressureProcLimit,
             _ioSurfaceMaintQueue);
+        if (!_ioSurfaceMemPressureSource) {
+            _ioSurfaceMemPressureSource = dispatch_source_create(
+                DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                kNMV2MemPressureSystem,
+                _ioSurfaceMaintQueue);
+        }
         if (_ioSurfaceMemPressureSource) {
             __weak NMV2DeviceState *weakSelf = self;
             dispatch_source_set_event_handler(_ioSurfaceMemPressureSource, ^{
