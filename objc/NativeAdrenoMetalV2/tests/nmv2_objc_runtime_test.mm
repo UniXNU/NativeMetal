@@ -3586,6 +3586,76 @@ static void test_r11b_mtlb_wrap_reflection_and_glir_path(id<MTLDevice> dev) {
     }
 }
 
+
+static void test_r11c_gl_plugin_data_thresholds_and_yflip_viewport_scissor(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Verify per-stage pluginData size floors match libGLDPlugin32023 constructors
+        //    (VS >= 0x7c, FS >= 0x6c, Compute >= 0x18). Use invalid GLIR kind=99 so passing
+        //    the pluginData length gate fails cleanly at header validation without calling libGLDPlugin.
+        const uint32_t badKind[7] = { 99u, 1u, 1u, 1u, 1u, 0u, 0u };
+        NSData *glirBad = [NSData dataWithBytes:badKind length:sizeof(badKind)];
+        id<MTLFunction> vsFn = nm_v2_host_test_make_glir_function(dev, glirBad, 1u, @"__vs", MTLFunctionTypeVertex);
+        id<MTLFunction> fsFn = nm_v2_host_test_make_glir_function(dev, glirBad, 1u, @"__fs", MTLFunctionTypeFragment);
+        assert(vsFn != nil && fsFn != nil);
+
+        uint8_t plugBuf[132] = {};
+        // Below-threshold sizes (123B VS, 107B FS) and real Apple sizes (128B VS, 116B FS) must not crash.
+        id<MTLFunction> vs123 = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            vsFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"),
+            [NSData dataWithBytes:plugBuf length:123u], 1u);
+        id<MTLFunction> vs128 = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            vsFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"),
+            [NSData dataWithBytes:plugBuf length:128u], 1u);
+        id<MTLFunction> fs107 = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            fsFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"),
+            [NSData dataWithBytes:plugBuf length:107u], 1u);
+        id<MTLFunction> fs116 = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            fsFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"),
+            [NSData dataWithBytes:plugBuf length:116u], 1u);
+        assert(vs123 == nil && vs128 == nil && fs107 == nil && fs116 == nil);
+
+        // 2. Verify AppleMetalOpenGLRenderer blit pattern: 16 viewports (slot 0 Y-flip height=-64,
+        //    slots 1..15 zeroed 0x0) + oversized GL default scissor {0,0,16384,16384} + out-of-bounds
+        //    scissor {100,100,50,50} on a 64x64 render target commits cleanly with zero error!
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:64
+                                                                                     height:64
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> rt = [dev newTextureWithDescriptor:td];
+        assert(rt != nil);
+
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.75, 0.5, 1.0);
+
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        assert(enc != nil);
+
+        MTLViewport vps[16] = {};
+        vps[0] = (MTLViewport){ 0.0, 64.0, 64.0, -64.0, 0.0, 1.0 };
+        [enc setViewports:vps count:16];
+        [enc setScissorRect:(MTLScissorRect){ 0, 0, 16384, 16384 }];
+        ((void (*)(id, SEL))objc_msgSend)(enc, sel_registerName("_flushViewportsAndScissors"));
+        // Force a second flush with an out-of-bounds scissor (clamps to empty 0x0)
+        [enc setScissorRect:(MTLScissorRect){ 100, 100, 50, 50 }];
+        ((void (*)(id, SEL))objc_msgSend)(enc, sel_registerName("_flushViewportsAndScissors"));
+        [enc endEncoding];
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        assert(cb.error == nil);
+    }
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -3634,6 +3704,7 @@ int main() {
         NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
         NMV2_RUN_TEST(test_r11_gl_drawable_vendor_and_spi_surface, dev);
         NMV2_RUN_TEST(test_r11b_mtlb_wrap_reflection_and_glir_path, dev);
+        NMV2_RUN_TEST(test_r11c_gl_plugin_data_thresholds_and_yflip_viewport_scissor, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

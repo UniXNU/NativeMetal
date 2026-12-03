@@ -13051,6 +13051,134 @@ static void test_r6_a740_high_tile_demote_and_pass_emit_stats() {
     std::printf("PASS: R6 A740 high-tile pre-VSC SYSMEM demote + post-emitter pass stats\n");
 }
 
+
+static void test_r11c_gl_yflip_empty_viewport_and_scissor() {
+    using namespace nm::pm4;
+
+    // 1. OpenGL Y-flip blit pattern: 16 viewports where slot [0] has origin_y=480, height=-480
+    //    and slots [1..15] are zeroed (0x0), plus slot [1] empty scissor (0x0).
+    {
+        NmViewportScissorPayload vps[16]{};
+        vps[0].origin_x = 0.0f;
+        vps[0].origin_y = 480.0f;
+        vps[0].width = 640.0f;
+        vps[0].height = -480.0f;
+        vps[0].znear = 0.25f;
+        vps[0].zfar = 0.75f;
+        vps[0].scissor_x = 0u;
+        vps[0].scissor_y = 0u;
+        vps[0].scissor_w = 640u;
+        vps[0].scissor_h = 480u;
+        vps[0].viewport_index = 0u;
+        vps[0].viewport_count = 16u;
+        for (uint32_t i = 1u; i < 16u; ++i) {
+            vps[i].viewport_index = i;
+            vps[i].viewport_count = 16u;
+            if (i != 1u) {
+                vps[i].scissor_w = 640u;
+                vps[i].scissor_h = 480u;
+            }
+        }
+        IbLimits lim{};
+        lim.emit_ib1_preamble = false;
+        IbWriter w(lim);
+        assert(w.ensure_budget(512u, 0u, 0u, 0u) == NM_EMIT_OK);
+        const NmEmitStatus st = emit_viewports_scissors_state(w, vps, 16u, 640u, 480u);
+        assert(st == NM_EMIT_OK);
+        SegmentedBatch sb{};
+        assert(w.finish(sb) == NM_EMIT_OK);
+        const auto &words = sb.words;
+        assert(!words.empty());
+
+        auto find_bunch_reg = [&](uint32_t reg, uint32_t &out_val) -> bool {
+            // Walk CP_CONTEXT_REG_BUNCH (opcode 0x5c) pairs at word 0..
+            for (size_t i = 0; i < words.size(); ) {
+                const uint32_t h = words[i];
+                const uint32_t typ = h >> 28u;
+                if (typ == 7u) {
+                    const uint32_t cnt = h & 0x7FFFu;
+                    const uint32_t op = (h >> 16u) & 0x7Fu;
+                    if (op == 0x5cu && i + 1u + cnt <= words.size()) {
+                        for (uint32_t k = 0u; k + 1u < cnt; k += 2u) {
+                            if (words[i + 1u + k] == reg) {
+                                out_val = words[i + 1u + k + 1u];
+                                return true;
+                            }
+                        }
+                    }
+                    i += 1u + cnt;
+                } else if (typ == 4u) {
+                    const uint32_t cnt = h & 0x7Fu;
+                    const uint32_t base = (h >> 8u) & 0x3FFFFu;
+                    if (reg >= base && reg < base + cnt && i + 1u + (reg - base) < words.size()) {
+                        out_val = words[i + 1u + (reg - base)];
+                        return true;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    break;
+                }
+            }
+            return false;
+        };
+
+        auto fbits = [](float f) -> uint32_t {
+            uint32_t u = 0u;
+            std::memcpy(&u, &f, sizeof(u));
+            return u;
+        };
+
+        uint32_t v = 0u;
+        // Slot 0: yscale = -(-480)*0.5 = +240, yoffset = 480 + (-480)*0.5 = 240
+        assert(find_bunch_reg(GRAS_CL_VIEWPORT_YSCALE(A7XX, 0).reg, v) && v == fbits(240.0f));
+        assert(find_bunch_reg(GRAS_CL_VIEWPORT_YOFFSET(A7XX, 0).reg, v) && v == fbits(240.0f));
+        // Slot 0 viewport scissor: [0, 0] .. [639, 479]
+        assert(find_bunch_reg(GRAS_SC_VIEWPORT_SCISSOR_TL(A7XX, 0).reg, v) &&
+               v == static_cast<uint32_t>(GRAS_SC_VIEWPORT_SCISSOR_TL(A7XX, 0, .x = 0, .y = 0).value));
+        assert(find_bunch_reg(GRAS_SC_VIEWPORT_SCISSOR_BR(A7XX, 0).reg, v) &&
+               v == static_cast<uint32_t>(GRAS_SC_VIEWPORT_SCISSOR_BR(A7XX, 0, .x = 639, .y = 479).value));
+        // Slot 1 empty viewport scissor: TL=(1,1), BR=(0,0)
+        assert(find_bunch_reg(GRAS_SC_VIEWPORT_SCISSOR_TL(A7XX, 1).reg, v) &&
+               v == static_cast<uint32_t>(GRAS_SC_VIEWPORT_SCISSOR_TL(A7XX, 1, .x = 1, .y = 1).value));
+        assert(find_bunch_reg(GRAS_SC_VIEWPORT_SCISSOR_BR(A7XX, 1).reg, v) &&
+               v == static_cast<uint32_t>(GRAS_SC_VIEWPORT_SCISSOR_BR(A7XX, 1, .x = 0, .y = 0).value));
+        // Slot 1 empty screen scissor: TL=(1,1), BR=(0,0)
+        assert(find_bunch_reg(GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 1).reg, v) &&
+               v == static_cast<uint32_t>(GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 1, .x = 1, .y = 1).value));
+        assert(find_bunch_reg(GRAS_SC_SCREEN_SCISSOR_BR(A7XX, 1).reg, v) &&
+               v == static_cast<uint32_t>(GRAS_SC_SCREEN_SCISSOR_BR(A7XX, 1, .x = 0, .y = 0).value));
+        // Active slot 0 zclamp [0.25, 0.75] must not be corrupted by zeroed slots [1..15]
+        assert(find_bunch_reg(RB_VIEWPORT_ZCLAMP_MIN(A7XX).reg, v) && v == fbits(0.25f));
+        assert(find_bunch_reg(RB_VIEWPORT_ZCLAMP_MAX(A7XX).reg, v) && v == fbits(0.75f));
+    }
+
+    // 2. Negative width (X-flip) + non-finite rejection
+    {
+        NmViewportScissorPayload vp{};
+        vp.origin_x = 640.0f;
+        vp.origin_y = 0.0f;
+        vp.width = -640.0f;
+        vp.height = 480.0f;
+        vp.znear = 0.0f;
+        vp.zfar = 1.0f;
+        vp.scissor_w = 640u;
+        vp.scissor_h = 480u;
+        vp.viewport_count = 1u;
+        IbLimits lim{};
+        lim.emit_ib1_preamble = false;
+        IbWriter w(lim);
+        assert(w.ensure_budget(256u, 0u, 0u, 0u) == NM_EMIT_OK);
+        assert(emit_viewports_scissors_state(w, &vp, 1u, 640u, 480u) == NM_EMIT_OK);
+
+        vp.height = std::numeric_limits<float>::quiet_NaN();
+        IbWriter w2(lim);
+        assert(w2.ensure_budget(256u, 0u, 0u, 0u) == NM_EMIT_OK);
+        assert(emit_viewports_scissors_state(w2, &vp, 1u, 640u, 480u) == NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+
+    std::printf("PASS: test_r11c_gl_yflip_empty_viewport_and_scissor\n");
+}
+
 int main(int argc, char **argv) {
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
@@ -13111,6 +13239,7 @@ int main(int argc, char **argv) {
     test_r4_primid_logic_op_and_heavy_3d_sysmem();
     test_r5_chrome_msaa4x_clear_sysmem_fallback_prepass();
     test_r6_a740_high_tile_demote_and_pass_emit_stats();
+    test_r11c_gl_yflip_empty_viewport_and_scissor();
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

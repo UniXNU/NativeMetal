@@ -262,7 +262,13 @@ pub fn calc_guardband_a740(offset: f32, scale: f32) -> u32 {
     const GB_MIN: f32 = -32768.0;
     const GB_MAX: f32 = 32767.0;
 
+    if !offset.is_finite() || !scale.is_finite() {
+        return MAX_GB;
+    }
     let abs_scale = scale.abs();
+    if !(abs_scale > 0.0) {
+        return MAX_GB;
+    }
     let gb_min_ndc = (GB_MIN - offset) / abs_scale;
     let gb_max_ndc = (GB_MAX - offset) / abs_scale;
     let gb_adj = (-gb_min_ndc).min(gb_max_ndc);

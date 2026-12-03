@@ -9720,6 +9720,7 @@ static NSData *nm_v2_wrap_air_bitcode_as_mtlb(const uint8_t *bcBytes,
     const uint64_t bcSecLen = (uint64_t)bcLen;
     if (bcSecOff > UINT64_MAX - bcSecLen) return nil;
     const uint64_t totalSize = bcSecOff + bcSecLen;
+    if (totalSize > kNMV2MaxAirBitcodeBytes) return nil;
 
     std::vector<uint8_t> mtlb;
     mtlb.reserve((size_t)totalSize);
@@ -9877,16 +9878,19 @@ static NSData *nm_v2_compile_glir_to_air_mtlb(NSData *glirData,
         if (outError) *outError = @"GLIR buffer empty or oversized";
         return nil;
     }
-    // Route strictly by bitcodeType: macOS GL/GLCoreIR (1) requires non-null pluginData >= 0x88B
-    // because libGLDPlugin's GLDVertexShader/GLDFragmentShader dereference pluginData + 0x8..0x84.
+    // Route strictly by bitcodeType: macOS GL/GLCoreIR (1) pluginData lengths match libGLDPlugin32023's
+    // GLD*Shader constructors: VS >= 0x7c (real 128B/132B), FS >= 0x6c (real 116B), Compute >= 0x18 (real 32B).
     if (bitcodeType != 1u && bitcodeType != 3u) {
         if (outError) *outError = [NSString stringWithFormat:@"unsupported GLIR bitcodeType=%u", (unsigned)bitcodeType];
         return nil;
     }
-    if (bitcodeType == 1u && (!pluginData || pluginData.length < 0x88u)) {
+    const size_t minPlug =
+        (fnType == MTLFunctionTypeVertex) ? 0x7cu :
+        (fnType == MTLFunctionTypeFragment) ? 0x6cu : 0x18u;
+    if (bitcodeType == 1u && (!pluginData || pluginData.length < minPlug)) {
         if (outError) {
-            *outError = [NSString stringWithFormat:@"GLIR bitcodeType=1 requires pluginData >= 0x88 bytes (got %zu)",
-                         (size_t)(pluginData ? pluginData.length : 0u)];
+            *outError = [NSString stringWithFormat:@"GLIR bitcodeType=1 requires pluginData >= 0x%zx bytes (got %zu)",
+                         minPlug, (size_t)(pluginData ? pluginData.length : 0u)];
         }
         return nil;
     }
@@ -24346,10 +24350,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         entries[i].height = (float)vp.height;
         entries[i].znear = (float)vp.znear;
         entries[i].zfar = (float)vp.zfar;
-        entries[i].scissor_x = (uint32_t)sc.x;
-        entries[i].scissor_y = (uint32_t)sc.y;
-        entries[i].scissor_w = (uint32_t)sc.width;
-        entries[i].scissor_h = (uint32_t)sc.height;
+        uint64_t sx = (uint64_t)sc.x;
+        uint64_t sy = (uint64_t)sc.y;
+        uint64_t sw = (uint64_t)sc.width;
+        uint64_t sh = (uint64_t)sc.height;
+        if (_renderWidth > 0u && _renderHeight > 0u) {
+            if (sx >= (uint64_t)_renderWidth || sy >= (uint64_t)_renderHeight || sw == 0u || sh == 0u) {
+                sx = 0u;
+                sy = 0u;
+                sw = 0u;
+                sh = 0u;
+            } else {
+                const uint64_t maxW = (uint64_t)_renderWidth - sx;
+                const uint64_t maxH = (uint64_t)_renderHeight - sy;
+                if (sw > maxW) sw = maxW;
+                if (sh > maxH) sh = maxH;
+            }
+        }
+        entries[i].scissor_x = (uint32_t)sx;
+        entries[i].scissor_y = (uint32_t)sy;
+        entries[i].scissor_w = (uint32_t)sw;
+        entries[i].scissor_h = (uint32_t)sh;
         entries[i].viewport_index = i;
         entries[i].reserved = 0u;
     }
@@ -31380,10 +31401,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     uint32_t missingLinked = vsMissingLinked + fsMissingLinked;
 
 #if NM_V2_HAS_AIR_COMPILER
-    const BOOL vsHasAirSource =
-        (vsFn->_metallibData && vsFn->_metallibData.length > 0) ||
-        (vsFn->_glirData && vsFn->_glirData.length > 0) ||
-        (vsFn->_isStitched && vsFn->_stitchData != nil && !vsFn->_stitchData->_nodes.empty());
+    auto fnHasAirSource = [](NMV2Function *fn) -> BOOL {
+        if (!fn) return NO;
+        BOOL has = NO;
+        NMV2_LOCK(fn) {
+            has = (fn->_metallibData && fn->_metallibData.length > 0) ||
+                  (fn->_glirData && fn->_glirData.length > 0) ||
+                  (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
+        }
+        return has;
+    };
+    const BOOL vsHasAirSource = fnHasAirSource(vsFn);
     if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 && vsHasAirSource) {
         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
         if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
@@ -31406,10 +31434,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
     }
     if (!synthesizedEmptyDepthFs) {
-        const BOOL fsHasAirSource =
-            (fsFn->_metallibData && fsFn->_metallibData.length > 0) ||
-            (fsFn->_glirData && fsFn->_glirData.length > 0) ||
-            (fsFn->_isStitched && fsFn->_stitchData != nil && !fsFn->_stitchData->_nodes.empty());
+        const BOOL fsHasAirSource = fnHasAirSource(fsFn);
         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount);
         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
