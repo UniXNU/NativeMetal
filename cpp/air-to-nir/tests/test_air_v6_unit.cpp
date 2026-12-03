@@ -4407,6 +4407,114 @@ bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3) {
     return true;
 }
 
+static bool test_v23_argbuf_layout_nested_and_imageio() {
+    using namespace nm_refl_fixture;
+    // 1. Plain buffer at index 0 must be refused cleanly by nm_air_metallib_inspect_argument_buffer.
+    {
+        const std::vector<uint8_t> mtlb = build_synthetic_mtlb({
+            {"cikl_gainmap_fs", 1, kBcCiklReflection, sizeof(kBcCiklReflection), true},
+        });
+        NmAirInspectedArgBuf ab{};
+        const NmAirStatus st = nm_air_metallib_inspect_argument_buffer(
+            mtlb.data(), mtlb.size(), "cikl_gainmap_fs", 0u, nullptr, 0u, &ab);
+        if (st == NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] v23 plain buffer unexpectedly accepted as argument buffer\n");
+            nm_air_free_inspected_argument_buffer(&ab);
+            return false;
+        }
+        nm_air_free_inspected_argument_buffer(&ab);
+    }
+
+    // 2. Optional real ImageIO HDR converter metallib (set NM_TEST_IMAGEIO_METALLIB to verify the
+    //    4 xdr::convert_image_to_image_* kernels using buffers 1, 3, 6, 8 with nested prefix
+    //    air.struct_type_info, indirect_constant [[id(3)]], and up to id(37)).
+    const char *imageio_path = std::getenv("NM_TEST_IMAGEIO_METALLIB");
+    std::ifstream ifs;
+    if (imageio_path && imageio_path[0]) {
+        ifs.open(imageio_path, std::ios::binary);
+    }
+    if (ifs.is_open() && ifs.good()) {
+        const std::vector<uint8_t> ml((std::istreambuf_iterator<char>(ifs)),
+                                      std::istreambuf_iterator<char>());
+        struct ExpectedBuf {
+            uint32_t buf_idx;
+            uint32_t encoded_len;
+            uint32_t alignment;
+            bool has_slot3_const;
+            uint32_t slot3_off;
+            uint32_t slot3_sz;
+            uint32_t min_max_id;
+        };
+        const ExpectedBuf expected[] = {
+            {1u, 144u, 16u, true,  16u, 4u,  3u},
+            {3u, 128u, 16u, false,  0u, 0u,  0u},
+            {6u, 384u, 16u, true,  20u, 4u, 37u},
+            {8u, 384u, 16u, true,  64u, 4u,  3u},
+        };
+        const char *kernels[] = {
+            "xdr::convert_image_to_image_reduce",
+            "xdr::convert_image_to_image_block",
+            "xdr::convert_image_to_image_quad_loop",
+            "xdr::convert_image_to_image_loop",
+        };
+        for (const char *kname : kernels) {
+            for (const ExpectedBuf &exp : expected) {
+                NmAirInspectedArgBuf ab{};
+                const NmAirStatus st = nm_air_metallib_inspect_argument_buffer(
+                    ml.data(), ml.size(), kname, exp.buf_idx, nullptr, 0u, &ab);
+                if (st != NM_AIR_OK || ab.layout_count == 0u || !ab.layouts) {
+                    std::fprintf(stderr, "[FAIL] v23 %s buf=%u inspect failed st=%d\n",
+                                 kname, exp.buf_idx, st);
+                    nm_air_free_inspected_argument_buffer(&ab);
+                    return false;
+                }
+                const NmAirArgBufLayout &root = ab.layouts[0];
+                if (root.encoded_length != exp.encoded_len || root.alignment != exp.alignment) {
+                    std::fprintf(stderr, "[FAIL] v23 %s buf=%u got %u/%u expected %u/%u\n",
+                                 kname, exp.buf_idx, root.encoded_length, root.alignment,
+                                 exp.encoded_len, exp.alignment);
+                    nm_air_free_inspected_argument_buffer(&ab);
+                    return false;
+                }
+                bool found3 = false;
+                uint32_t s3_off = 0u, s3_sz = 0u, s3_kind = 999u, max_id = 0u;
+                for (uint32_t i = 0u; i < root.slot_count; ++i) {
+                    const NmAirArgBufSlot &s = ab.slots[root.slot_start + i];
+                    max_id = std::max(max_id, s.argument_index);
+                    if (s.argument_index == 3u) {
+                        found3 = true;
+                        s3_kind = s.kind;
+                        s3_off = s.byte_offset;
+                        s3_sz = s.byte_size;
+                    }
+                }
+                if (found3 != exp.has_slot3_const ||
+                    (found3 && (s3_kind != NM_AIR_ARGBUF_CONSTANT ||
+                                s3_off != exp.slot3_off || s3_sz < exp.slot3_sz)) ||
+                    max_id < exp.min_max_id) {
+                    std::fprintf(stderr,
+                                 "[FAIL] v23 %s buf=%u slot3 found=%d kind=%u off=%u sz=%u max_id=%u (exp found=%d off=%u sz>=%u max>=%u)\n",
+                                 kname, exp.buf_idx, found3 ? 1 : 0, s3_kind, s3_off, s3_sz, max_id,
+                                 exp.has_slot3_const ? 1 : 0, exp.slot3_off, exp.slot3_sz, exp.min_max_id);
+                    nm_air_free_inspected_argument_buffer(&ab);
+                    return false;
+                }
+                nm_air_free_inspected_argument_buffer(&ab);
+            }
+            NmAirInspectedArgBuf bad{};
+            if (nm_air_metallib_inspect_argument_buffer(ml.data(), ml.size(), kname, 99u, nullptr, 0u, &bad) == NM_AIR_OK) {
+                std::fprintf(stderr, "[FAIL] v23 %s buf=99 unexpectedly succeeded\n", kname);
+                nm_air_free_inspected_argument_buffer(&bad);
+                return false;
+            }
+            nm_air_free_inspected_argument_buffer(&bad);
+        }
+        std::printf("[PASS] v23 ImageIO.metallib xdr::convert_image_to_image_{reduce,block,quad_loop,loop} argbuf layouts match (144/128/384/384, slot3 @16/@20/@64, id<=37+)\n");
+    } else {
+        std::printf("[PASS] v23 synthetic plain-buffer argbuf rejection verified (NM_TEST_IMAGEIO_METALLIB not set)\n");
+    }
+    return true;
+}
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -4458,6 +4566,7 @@ int main() {
     if (!test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(ir3)) ++failures;
     if (!test_v21_tier2_argbuf_global_addr_no_tier1_hijack(ir3)) ++failures;
     if (!test_v22_fp16_and_fast_derivatives(ir3)) ++failures;
+    if (!test_v23_argbuf_layout_nested_and_imageio()) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
