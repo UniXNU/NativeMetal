@@ -374,7 +374,9 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
             nir_opt_combine_stores(nir, nir_var_function_temp);
             nir_lower_vars_to_ssa(nir);
             nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
-            if (exceeds_ir3_spill_matrix_budget(nir, kIr3PreFinalizeBlockDefLimit, "post-unroll", budget_err)) {
+            const uint64_t pre_limit = ir3_spill_matrix_limit_for_stage(
+                nir->info.stage == MESA_SHADER_COMPUTE, false);
+            if (exceeds_ir3_spill_matrix_budget(nir, pre_limit, "post-unroll", budget_err)) {
                 return false;
             }
         }
@@ -422,7 +424,9 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
     nir_opt_sink(nir, static_cast<nir_move_options>(
                           nir_move_const_undef | nir_move_copies | nir_move_load_ubo));
 
-    if (exceeds_ir3_spill_matrix_budget(nir, kIr3PreFinalizeBlockDefLimit, "pre-finalize", budget_err)) {
+    const uint64_t pre_limit = ir3_spill_matrix_limit_for_stage(
+        nir->info.stage == MESA_SHADER_COMPUTE, false);
+    if (exceeds_ir3_spill_matrix_budget(nir, pre_limit, "pre-finalize", budget_err)) {
         return false;
     }
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
@@ -651,7 +655,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // ir3_shader_from_nir -> ir3_ra -> ir3_spill::compute_next_distance() allocates
     // 2 * sizeof(unsigned) * block_count * definitions_count (~8B per pair).
     std::string spill_budget_err;
-    if (exceeds_ir3_spill_matrix_budget(nir, kIr3PostFinalizeBlockDefLimit, "post-finalize", spill_budget_err)) {
+    const uint64_t post_limit = ir3_spill_matrix_limit_for_stage(
+        nir->info.stage == MESA_SHADER_COMPUTE, true);
+    if (exceeds_ir3_spill_matrix_budget(nir, post_limit, "post-finalize", spill_budget_err)) {
         ralloc_free(nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = std::move(spill_budget_err);

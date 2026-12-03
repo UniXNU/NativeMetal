@@ -5084,8 +5084,23 @@ int main() {
         if (ir3_spill_matrix_exceeds_budget(1510u, 35469u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;    // MPSMatrix pre-fin (~53.6M)
         if (!ir3_spill_matrix_exceeds_budget(UINT64_MAX, 2u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // Overflow-safe
         if (!ir3_spill_matrix_exceeds_budget(2u, UINT64_MAX, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // Overflow-safe
+        // R9m stage-aware graphics budget: QuartzCore WindowServer fixed_frag_lph_cph (fc_generic=1:
+        // pre 4699*31625=148.6M, post 3085*25976=80.1M; worst-case all-1s: pre 168.1M, post 207.3M)
+        // MUST pass while compute MXI astc_enc_4x4/8x8 stay tightly rejected.
+        const uint64_t cs_pre = ir3_spill_matrix_limit_for_stage(true, false);
+        const uint64_t cs_post = ir3_spill_matrix_limit_for_stage(true, true);
+        const uint64_t gfx_pre = ir3_spill_matrix_limit_for_stage(false, false);
+        const uint64_t gfx_post = ir3_spill_matrix_limit_for_stage(false, true);
+        if (cs_pre != kIr3PreFinalizeBlockDefLimit || cs_post != kIr3PostFinalizeBlockDefLimit) guard_ok = false;
+        if (gfx_pre != kIr3GfxPreFinalizeBlockDefLimit || gfx_post != kIr3GfxPostFinalizeBlockDefLimit) guard_ok = false;
+        if (ir3_spill_matrix_exceeds_budget(4699u, 31625u, gfx_pre)) guard_ok = false;     // QuartzCore fixed_frag_lph_cph fc_generic=1 pre
+        if (ir3_spill_matrix_exceeds_budget(3085u, 25976u, gfx_post)) guard_ok = false;    // QuartzCore fixed_frag_lph_cph fc_generic=1 post
+        if (ir3_spill_matrix_exceeds_budget(5047u, 33312u, gfx_pre)) guard_ok = false;     // QuartzCore all-1s pre
+        if (ir3_spill_matrix_exceeds_budget(4543u, 45625u, gfx_post)) guard_ok = false;    // QuartzCore all-1s post
+        if (!ir3_spill_matrix_exceeds_budget(9029u, 387006u, gfx_pre)) guard_ok = false;   // Multi-GiB gfx bomb still rejected
+        if (!ir3_spill_matrix_exceeds_budget(3014u, 104095u, gfx_post)) guard_ok = false;  // >256M post still rejected
         if (guard_ok) {
-            std::printf("[PASS] r8b_ir3_spill_matrix_budget_guard: boundaries, MXI rejection, MPSMatrix/RenderBox pass, overflow-safe\n");
+            std::printf("[PASS] r8b_ir3_spill_matrix_budget_guard: compute/gfx stage budgets, QuartzCore fixed_frag_* pass, MXI rejection, overflow-safe\n");
         } else {
             std::fprintf(stderr, "[FAIL] r8b_ir3_spill_matrix_budget_guard\n");
             ++failures;
