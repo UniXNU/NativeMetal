@@ -2388,6 +2388,62 @@ static void test_depth_stencil_buffer_texture_copies(id<MTLDevice> dev) {
             assert(cb.status == MTLCommandBufferStatusError && cb.error != nil);
         }
     }
+    printf("PASS: depth/stencil buffer-texture copies green\n");
+}
+
+static void test_argument_encoder_tier2_encoding(id<MTLDevice> dev) {
+    MTLArgumentDescriptor *dBuf = [MTLArgumentDescriptor argumentDescriptor];
+    dBuf.dataType = MTLDataTypePointer;
+    dBuf.index = 0;
+    MTLArgumentDescriptor *dTex = [MTLArgumentDescriptor argumentDescriptor];
+    dTex.dataType = MTLDataTypeTexture;
+    dTex.index = 1;
+    MTLArgumentDescriptor *dSmp = [MTLArgumentDescriptor argumentDescriptor];
+    dSmp.dataType = MTLDataTypeSampler;
+    dSmp.index = 2;
+    MTLArgumentDescriptor *dConst = [MTLArgumentDescriptor argumentDescriptor];
+    dConst.dataType = MTLDataTypeUInt4;
+    dConst.index = 3;
+
+    id<MTLArgumentEncoder> enc = [dev newArgumentEncoderWithArguments:@[dBuf, dTex, dSmp, dConst]];
+    assert(enc != nil);
+    assert(enc.alignment == 16);
+    assert(enc.encodedLength == 48); // 0:ptr(8), 8:tex(8), 16:smp(8), 32:uint4(16) -> 48
+
+    id<MTLBuffer> argBuf = [dev newBufferWithLength:enc.encodedLength * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dataBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:16 height:16 mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:sd];
+    assert(argBuf && dataBuf && tex && smp);
+
+    [enc setArgumentBuffer:argBuf startOffset:0 arrayElement:1];
+    [enc setBuffer:dataBuf offset:32 atIndex:0];
+    [enc setTexture:tex atIndex:1];
+    [enc setSamplerState:smp atIndex:2];
+    uint32_t *cptr = (uint32_t *)[enc constantDataAtIndex:3];
+    assert(cptr != nullptr);
+    cptr[0] = 0x11223344u;
+    cptr[1] = 0x55667788u;
+    cptr[2] = 0x99AABBCCu;
+    cptr[3] = 0xDDEEFF00u;
+
+    const uint8_t *base = (const uint8_t *)argBuf.contents + enc.encodedLength;
+    uint64_t wBuf = 0, wTex = 0, wSmp = 0;
+    memcpy(&wBuf, base + 0, 8);
+    memcpy(&wTex, base + 8, 8);
+    memcpy(&wSmp, base + 16, 8);
+    assert(wBuf == dataBuf.gpuAddress + 32ULL);
+    assert(wTex == tex.gpuResourceID._impl && wTex != 0ULL);
+    assert(wSmp == smp.gpuResourceID._impl && wSmp != 0ULL);
+    uint32_t cvals[4] = {};
+    memcpy(cvals, base + 32, 16);
+    assert(cvals[0] == 0x11223344u && cvals[3] == 0xDDEEFF00u);
+    assert([enc constantDataAtIndex:99] == nullptr);
+    printf("PASS: Tier-2 MTLArgumentEncoder layout and handle/constant encoding green\n");
 }
 
 int main() {
@@ -2429,6 +2485,7 @@ int main() {
         NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
         NMV2_RUN_TEST(test_bc1_to_bc7_textures_uploads_and_blits, dev);
         NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
+        NMV2_RUN_TEST(test_argument_encoder_tier2_encoding, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
