@@ -65,6 +65,16 @@ extern "C" uint32_t nm_v2_host_test_texture_iosurface_root_access_mask(id<MTLTex
 extern "C" BOOL nm_v2_host_test_has_air_compiler(id<MTLDevice> device);
 extern "C" BOOL nm_v2_host_test_touch_air_compiler(id<MTLDevice> device);
 extern "C" uint64_t nm_v2_host_test_owned_tex_pool_count(id<MTLDevice> device);
+#include <CommonCrypto/CommonDigest.h>
+extern "C" NSData *nm_v2_host_test_wrap_air_bitcode_as_mtlb(const uint8_t *bytes, size_t len,
+                                                            NSString *name, MTLFunctionType fnType);
+extern "C" id nm_v2_host_test_make_render_pipeline_reflection(NSData *vsPluginRet, NSData *fsPluginRet);
+extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> device,
+                                                              NSData *glirData,
+                                                              uint8_t bitcodeType,
+                                                              NSString *name,
+                                                              MTLFunctionType fnType);
+
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
 extern "C" BOOL nm_v2_host_test_texture_pack_a740_desc(id<MTLTexture> tex, uint32_t outDwords[16]);
 extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
@@ -3451,6 +3461,8 @@ static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
         assert(IOSurfaceGetWidth(s0) == 300u && IOSurfaceGetHeight(s0) == 200u);
         assert((IOSurfaceGetBytesPerRow(s0) % 256u) == 0u);
         assert(IOSurfaceGetPixelFormat(s0) == 'BGRA');
+        assert(!IOSurfaceIsInUse(s0) && !IOSurfaceIsInUse(s1));
+        assert(IOSurfaceGetUseCount(s0) == 0 && IOSurfaceGetUseCount(s1) == 0);
 
         // Same geometry & mode reuses existing IOSurface without reallocating.
         rc = ((SetSurfFn)objc_msgSend)(drawable, setSurfSel, 42u, 0x24ULL, 0x0au, 0u, 0u, 0u, 1u, 0u, 300u, 200u);
@@ -3502,6 +3514,78 @@ static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
     }
 }
 
+
+static void test_r11b_mtlb_wrap_reflection_and_glir_path(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Verify MTLB container wrapper layout + SHA-256 + bounds match mtlb_parser.cpp.
+        const uint8_t fakeBc[16] = { 'B', 'C', 0xC0, 0xDE, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+        NSData *mtlb = nm_v2_host_test_wrap_air_bitcode_as_mtlb(fakeBc, sizeof(fakeBc), @"__main", MTLFunctionTypeFragment);
+        assert(mtlb != nil && mtlb.length >= 88u + 4u + sizeof(fakeBc));
+        const uint8_t *b = (const uint8_t *)mtlb.bytes;
+        assert(b[0] == 'M' && b[1] == 'T' && b[2] == 'L' && b[3] == 'B');
+        uint64_t declaredSz = 0, fnOff = 0, fnLen = 0, bcOff = 0, bcLen = 0;
+        memcpy(&declaredSz, b + 16, 8);
+        memcpy(&fnOff, b + 24, 8);
+        memcpy(&fnLen, b + 32, 8);
+        memcpy(&bcOff, b + 72, 8);
+        memcpy(&bcLen, b + 80, 8);
+        assert(declaredSz == mtlb.length);
+        assert(fnOff == 88ULL);
+        assert(bcOff == 88ULL + 4ULL + fnLen);
+        assert(bcLen == sizeof(fakeBc));
+        uint32_t fnCount = 0;
+        memcpy(&fnCount, b + fnOff, 4);
+        assert(fnCount == 1u);
+        assert(memcmp(b + bcOff, fakeBc, sizeof(fakeBc)) == 0);
+        // Verify HASH tag inside function record matches CC_SHA256(fakeBc).
+        uint8_t wantSha[32] = {};
+        CC_SHA256(fakeBc, (CC_LONG)sizeof(fakeBc), wantSha);
+        const uint8_t *hashTag = (const uint8_t *)memmem(b + fnOff + 4, (size_t)fnLen, "HASH", 4);
+        assert(hashTag != nullptr);
+        uint16_t hashLen = 0;
+        memcpy(&hashLen, hashTag + 4, 2);
+        assert(hashLen == 32u && memcmp(hashTag + 6, wantSha, 32u) == 0);
+        // Reject non-LLVM-bitcode, truncated 0x0B17C0DE wrapper, and unknown MTLFunctionType cleanly.
+        const uint8_t bogus[8] = { 3, 0, 0, 0, 0x58, 0, 0, 0 };
+        assert(nm_v2_host_test_wrap_air_bitcode_as_mtlb(bogus, sizeof(bogus), @"__main", MTLFunctionTypeVertex) == nil);
+        const uint8_t badWrap[20] = { 0xDE, 0xC0, 0x17, 0x0B, 0, 0, 0, 0, 20, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0 };
+        assert(nm_v2_host_test_wrap_air_bitcode_as_mtlb(badWrap, sizeof(badWrap), @"__main", MTLFunctionTypeVertex) == nil);
+        assert(nm_v2_host_test_wrap_air_bitcode_as_mtlb(fakeBc, sizeof(fakeBc), @"__main", (MTLFunctionType)99) == nil);
+
+        // 2. Verify NMV2RenderPipelineReflection pluginReturnData + usageFlags SPIs.
+        NSData *vsRet = [@"vs-bplist" dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *fsRet = [@"fs-bplist" dataUsingEncoding:NSUTF8StringEncoding];
+        id refl = nm_v2_host_test_make_render_pipeline_reflection(vsRet, fsRet);
+        assert(refl != nil);
+        assert([refl respondsToSelector:sel_registerName("vertexPluginReturnData")]);
+        assert([refl respondsToSelector:sel_registerName("fragmentPluginReturnData")]);
+        assert([refl respondsToSelector:sel_registerName("usageFlags")]);
+        NSData *gotVs = ((NSData *(*)(id, SEL))objc_msgSend)(refl, sel_registerName("vertexPluginReturnData"));
+        NSData *gotFs = ((NSData *(*)(id, SEL))objc_msgSend)(refl, sel_registerName("fragmentPluginReturnData"));
+        uint64_t gotFlags = ((uint64_t (*)(id, SEL))objc_msgSend)(refl, sel_registerName("usageFlags"));
+        assert([gotVs isEqualToData:vsRet] && [gotFs isEqualToData:fsRet] && gotFlags == 0ULL);
+
+        // 3. Verify GLIR function wrapper rejects nil/truncated pluginData on valid-framed 28B kind=3 header
+        //    without crashing libGLDPlugin, and rejects invalid bitcodeType cleanly.
+        const uint32_t validKind3[7] = { 3u, 1u, 1u, 1u, 1u, 0u, 0u };
+        NSData *glir28 = [NSData dataWithBytes:validKind3 length:sizeof(validKind3)];
+        id<MTLFunction> glFn = nm_v2_host_test_make_glir_function(dev, glir28, 1u, @"__main", MTLFunctionTypeVertex);
+        assert(glFn != nil && [glFn.name isEqualToString:@"__main"]);
+        id<MTLFunction> specNil = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            glFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"), nil, 1u);
+        assert(specNil == nil);
+        const uint8_t shortPlug[32] = {};
+        id<MTLFunction> specShort = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            glFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"),
+            [NSData dataWithBytes:shortPlug length:sizeof(shortPlug)], 1u);
+        assert(specShort == nil);
+        id<MTLFunction> specBadType = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            glFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"),
+            [NSData dataWithBytes:shortPlug length:sizeof(shortPlug)], 9u);
+        assert(specBadType == nil);
+    }
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -3549,6 +3633,7 @@ int main() {
 #endif
         NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
         NMV2_RUN_TEST(test_r11_gl_drawable_vendor_and_spi_surface, dev);
+        NMV2_RUN_TEST(test_r11b_mtlb_wrap_reflection_and_glir_path, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

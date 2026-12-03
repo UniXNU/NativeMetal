@@ -7154,6 +7154,20 @@ static constexpr uint32_t kNMV2GlMaxDrawableDim = 16384u;
 
 static inline NMV2DeviceState *nm_v2_state(id device);
 
+static mach_port_t nm_v2_iosurface_create_mach_port_no_usecount(IOSurfaceRef surf) {
+    if (!surf) return MACH_PORT_NULL;
+    using CreatePortWithOptsFn = mach_port_t (*)(IOSurfaceRef, uint64_t);
+    static CreatePortWithOptsFn sFn = nullptr;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        sFn = (CreatePortWithOptsFn)dlsym(RTLD_DEFAULT, "IOSurfaceCreateMachPortWithOptions");
+    });
+    // Option bit 1 (0x2): IOSurfaceSendRight::init skips increment_use_count_for_category(0) so
+    // IOSurfaceIsInUse() remains 0 until WindowServer/CAImageQueue actively holds a presented frame.
+    if (sFn) return sFn(surf, 2ULL);
+    return IOSurfaceCreateMachPort(surf);
+}
+
 static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
     if (!st || !st->_acceleratorPort) return 0;
     NMV2UnfairGuard guard(&st->_glSurfaceLock);
@@ -7394,7 +7408,7 @@ static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
             dropNew();
             return (int)kIOReturnNoMemory;
         }
-        newPorts[i] = IOSurfaceCreateMachPort(newSurfs[i]);
+        newPorts[i] = nm_v2_iosurface_create_mach_port_no_usecount(newSurfs[i]);
         if (newPorts[i] == MACH_PORT_NULL) {
             dropNew();
             return (int)kIOReturnNoMemory;
@@ -8053,6 +8067,8 @@ struct NMV2FlatStitchNode {
 @public
     NSArray<NMV2Argument *> *_vertexArguments;
     NSArray<NMV2Argument *> *_fragmentArguments;
+    NSData *_vertexPluginReturnData;
+    NSData *_fragmentPluginReturnData;
 }
 @end
 @implementation NMV2RenderPipelineReflection
@@ -8065,19 +8081,21 @@ struct NMV2FlatStitchNode {
 - (NSArray *)objectBindings { return @[]; }
 - (NSArray *)meshBindings { return @[]; }
 - (NSDictionary *)performanceStatistics { return @{}; }
-- (NSData *)fragmentPluginReturnData { return nil; }
-- (NSData *)vertexPluginReturnData { return nil; }
+- (NSData *)fragmentPluginReturnData { return _fragmentPluginReturnData; }
+- (NSData *)vertexPluginReturnData { return _vertexPluginReturnData; }
+- (uint64_t)usageFlags { return 0ULL; }
 @end
 
 @interface NMV2ComputePipelineReflection : MTLComputePipelineReflection {
 @public
     NSArray<NMV2Argument *> *_arguments;
+    NSData *_pluginReturnData;
 }
 @end
 @implementation NMV2ComputePipelineReflection
 - (NSArray *)arguments { return _arguments ?: @[]; }
 - (NSArray *)bindings { return _arguments ?: @[]; }
-- (NSData *)pluginReturnData { return nil; }
+- (NSData *)pluginReturnData { return _pluginReturnData; }
 @end
 
 @interface NMV2FunctionReflection : MTLFunctionReflection {
@@ -8110,6 +8128,11 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
     NSData *_metallibData; // Optional raw MTLB/FAT32 bytes for on-demand air-to-nir compilation
     NSArray *_dependentLibraries; // MTLCompileOptions.libraries of the owning library (linked at compile)
     id _appleFunction; // Retained Apple _MTLFunctionInternal when bridged from GLCoreIR SPI
+    NSData *_glirData; // Raw Apple GLCoreIR/GLIR/GLESIR bytecode awaiting libGLDPlugin -> AIR compilation
+    NSData *_glirPluginData; // Optional pluginData passed via newFunctionWithPluginData:bitcodeType:
+    NSData *_pluginReturnData; // Serialized binary plist returned by libGLDPlugin for pipeline reflection
+    uint8_t _glirBitcodeType;
+    BOOL _glirCompiled;
     NSData *_specializedBitcodeData; // Cached wrapped AIR bitcode specialized via Apple _MTLLibrary for DAG stitching
     BOOL _isStitched;
     NMV2StitchGraphData *_stitchData;
@@ -8209,6 +8232,8 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
 @property(copy, nullable) NSString *label;
 - (const void *)bitCodeHash;
 - (void)_ensureFunctionConstantMetadata;
+- (BOOL)_ensureGlirCompiled:(NSError **)error;
+- (NSData *)_pluginReturnDataLocked;
 - (NSArray<NMV2Argument *> *)_airReflectionArguments;
 @end
 
@@ -9569,6 +9594,413 @@ static inline BOOL nm_v2_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len) {
     return (bytes[0] == 'B' && bytes[1] == 'C' && bytes[2] == 0xC0u && bytes[3] == 0xDEu) ||
            (bytes[0] == 0xDEu && bytes[1] == 0xC0u && bytes[2] == 0x17u && bytes[3] == 0x0Bu);
 }
+
+static constexpr size_t kNMV2MaxAirBitcodeBytes = 256u << 20;
+
+static inline BOOL nm_v2_is_mtlb_or_fat(const uint8_t *bytes, size_t len) {
+    if (!bytes || len < 4u) return NO;
+    const BOOL isMtlb = (bytes[0] == 'M' && bytes[1] == 'T' && bytes[2] == 'L' && bytes[3] == 'B');
+    const BOOL isFat = (bytes[0] == 0xCAu && bytes[1] == 0xFEu && bytes[2] == 0xBAu && bytes[3] == 0xBEu);
+    return isMtlb || isFat;
+}
+
+static inline BOOL nm_v2_validate_llvm_bitcode(const uint8_t *bytes, size_t len) {
+    if (!bytes || len < 4u || len > kNMV2MaxAirBitcodeBytes) return NO;
+    if (bytes[0] == 'B' && bytes[1] == 'C' && bytes[2] == 0xC0u && bytes[3] == 0xDEu) {
+        return YES;
+    }
+    if (bytes[0] == 0xDEu && bytes[1] == 0xC0u && bytes[2] == 0x17u && bytes[3] == 0x0Bu) {
+        if (len < 20u) return NO;
+        uint32_t bcOff = 0u, bcLen = 0u;
+        memcpy(&bcOff, bytes + 8u, 4u);
+        memcpy(&bcLen, bytes + 12u, 4u);
+        if (bcOff < 20u || bcLen < 4u || (size_t)bcOff > len || (size_t)bcLen > len - (size_t)bcOff) {
+            return NO;
+        }
+        const uint8_t *inner = bytes + bcOff;
+        return (inner[0] == 'B' && inner[1] == 'C' && inner[2] == 0xC0u && inner[3] == 0xDEu);
+    }
+    return NO;
+}
+
+static NSData *nm_v2_extract_contiguous_data(id obj) {
+    if (!obj || ![obj isKindOfClass:[NSData class]]) return nil;
+    NSData *d = (NSData *)obj;
+    if (d.length == 0u) return [NSData data];
+    NSMutableData *out = [NSMutableData dataWithCapacity:d.length];
+    [d enumerateByteRangesUsingBlock:^(const void *bytes, NSRange byteRange, BOOL *stop) {
+        (void)stop;
+        if (bytes && byteRange.length > 0u) {
+            [out appendBytes:bytes length:byteRange.length];
+        }
+    }];
+    return out;
+}
+
+static BOOL nm_v2_mtlb_fn_type(MTLFunctionType fnType, uint8_t *outType) {
+    if (!outType) return NO;
+    switch (fnType) {
+        case MTLFunctionTypeVertex: *outType = 0u; return YES;
+        case MTLFunctionTypeFragment: *outType = 1u; return YES;
+        case MTLFunctionTypeKernel: *outType = 2u; return YES;
+        case MTLFunctionTypeVisible: *outType = 4u; return YES;
+        case MTLFunctionTypeIntersection: *outType = 6u; return YES;
+        case MTLFunctionTypeMesh: *outType = 7u; return YES;
+        case MTLFunctionTypeObject: *outType = 8u; return YES;
+        default: return NO;
+    }
+}
+
+// Wrap raw LLVM/AIR bitcode (BC\xC0\xDE or validated 0x0B17C0DE wrapper) into a minimal valid
+// single-function MTLB container matching cpp/air-to-nir/src/mtlb_parser.cpp (keeps air-to-nir v25 untouched).
+static NSData *nm_v2_wrap_air_bitcode_as_mtlb(const uint8_t *bcBytes,
+                                              size_t bcLen,
+                                              NSString *fnName,
+                                              MTLFunctionType fnType) {
+    if (!nm_v2_validate_llvm_bitcode(bcBytes, bcLen)) return nil;
+    uint8_t mtype = 0u;
+    if (!nm_v2_mtlb_fn_type(fnType, &mtype)) return nil;
+    const char *nameUtf8 = (fnName.length > 0u) ? fnName.UTF8String : "__main";
+    const size_t nameLen = strnlen(nameUtf8, 4096u);
+    if (nameLen == 0u || nameLen >= 4096u) return nil;
+
+    auto pushLe16 = [](std::vector<uint8_t> &v, uint16_t x) {
+        v.push_back((uint8_t)(x & 0xFFu));
+        v.push_back((uint8_t)((x >> 8) & 0xFFu));
+    };
+    auto pushLe32 = [](std::vector<uint8_t> &v, uint32_t x) {
+        for (int i = 0; i < 4; ++i) v.push_back((uint8_t)((x >> (i * 8)) & 0xFFu));
+    };
+    auto pushLe64 = [](std::vector<uint8_t> &v, uint64_t x) {
+        for (int i = 0; i < 8; ++i) v.push_back((uint8_t)((x >> (i * 8)) & 0xFFu));
+    };
+    auto pushTag = [&](std::vector<uint8_t> &v, const char tag[4], const void *payload, uint16_t plen) {
+        v.insert(v.end(), (const uint8_t *)tag, (const uint8_t *)tag + 4);
+        pushLe16(v, plen);
+        if (plen > 0u && payload) {
+            const uint8_t *p = (const uint8_t *)payload;
+            v.insert(v.end(), p, p + plen);
+        }
+    };
+
+    uint8_t bcSha[32] = {};
+    CC_SHA256(bcBytes, (CC_LONG)bcLen, bcSha);
+
+    std::vector<uint8_t> rec;
+    rec.reserve(128u + nameLen);
+    pushLe32(rec, 0u); // placeholder for rec_size
+    {
+        std::vector<uint8_t> nameBuf(nameUtf8, nameUtf8 + nameLen);
+        nameBuf.push_back(0u);
+        pushTag(rec, "NAME", nameBuf.data(), (uint16_t)nameBuf.size());
+    }
+    pushTag(rec, "TYPE", &mtype, 1u);
+    pushTag(rec, "HASH", bcSha, 32u);
+    {
+        uint8_t mdsz[8];
+        const uint64_t sz64 = (uint64_t)bcLen;
+        memcpy(mdsz, &sz64, 8u);
+        pushTag(rec, "MDSZ", mdsz, 8u);
+    }
+    {
+        uint8_t offt[24] = {};
+        pushTag(rec, "OFFT", offt, 24u);
+    }
+    {
+        const uint16_t vers[4] = { 2u, 6u, 3u, 1u };
+        pushTag(rec, "VERS", vers, 8u);
+    }
+    rec.insert(rec.end(), (const uint8_t *)"ENDT", (const uint8_t *)"ENDT" + 4);
+    const uint32_t recSize = (uint32_t)rec.size();
+    memcpy(rec.data(), &recSize, 4u);
+
+    const uint64_t fnSecOff = 88ULL;
+    const uint64_t fnSecLen = (uint64_t)recSize;
+    const uint64_t bcSecOff = fnSecOff + 4ULL + fnSecLen;
+    const uint64_t bcSecLen = (uint64_t)bcLen;
+    if (bcSecOff > UINT64_MAX - bcSecLen) return nil;
+    const uint64_t totalSize = bcSecOff + bcSecLen;
+
+    std::vector<uint8_t> mtlb;
+    mtlb.reserve((size_t)totalSize);
+    mtlb.insert(mtlb.end(), (const uint8_t *)"MTLB", (const uint8_t *)"MTLB" + 4);
+    pushLe16(mtlb, 0x8001u); // macOS platform
+    pushLe16(mtlb, 2u);      // version_major
+    pushLe16(mtlb, 7u);      // version_minor
+    mtlb.push_back(0u);      // file_type
+    mtlb.push_back(0x81u);   // os_id
+    pushLe16(mtlb, 15u);     // os_major
+    pushLe16(mtlb, 0u);      // os_minor
+    pushLe64(mtlb, totalSize);
+    pushLe64(mtlb, fnSecOff);
+    pushLe64(mtlb, fnSecLen);
+    pushLe64(mtlb, 0ULL);
+    pushLe64(mtlb, 0ULL);
+    pushLe64(mtlb, 0ULL);
+    pushLe64(mtlb, 0ULL);
+    pushLe64(mtlb, bcSecOff);
+    pushLe64(mtlb, bcSecLen);
+    pushLe32(mtlb, 1u);
+    mtlb.insert(mtlb.end(), rec.begin(), rec.end());
+    mtlb.insert(mtlb.end(), bcBytes, bcBytes + bcLen);
+    return [NSData dataWithBytes:mtlb.data() length:mtlb.size()];
+}
+
+static void *nm_v2_glir_stack_trampoline(void *arg) {
+    @autoreleasepool {
+        ((__bridge void (^)(void))arg)();
+    }
+    return nullptr;
+}
+
+static void nm_v2_glir_run_large_stack(void (^body)(void)) {
+    pthread_attr_t attr;
+    pthread_t th;
+    if (pthread_attr_init(&attr) != 0) {
+        body();
+        return;
+    }
+    const bool made = (pthread_attr_setstacksize(&attr, 16u << 20) == 0) &&
+                      (pthread_create(&th, &attr, nm_v2_glir_stack_trampoline, (__bridge void *)body) == 0);
+    pthread_attr_destroy(&attr);
+    if (made) {
+        pthread_join(th, nullptr);
+    } else {
+        body();
+    }
+}
+
+struct NMV2GlirCodegenAPI {
+    void *(*llvmCtxCreate)(void);
+    void *(*llvmWriteBC)(void *mod);
+    const char *(*llvmBufStart)(void *mb);
+    size_t (*llvmBufSize)(void *mb);
+    void (*llvmDispMB)(void *mb);
+    void (*llvmDispMod)(void *mod);
+    void (*llvmDispCtx)(void *ctx);
+    void *(*gldGenPR)(void *ctx, const void *glir, size_t glirLen,
+                      const void *plugin, size_t pluginLen,
+                      void **outRet, size_t *outRetLen);
+    void *(*glesGen)(void *ctx, const void *glir, size_t glirLen);
+    BOOL llvmReady;
+};
+
+static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
+    static NMV2GlirCodegenAPI sApi{};
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        std::vector<std::string> vers;
+        char rp[PATH_MAX] = {};
+        if (realpath("/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/Current", rp)) {
+            const char *slash = strrchr(rp, '/');
+            if (slash && slash[1] != '\0') vers.emplace_back(slash + 1);
+        }
+        for (const char *fb : {"32023", "32024", "32025"}) {
+            if (std::find(vers.begin(), vers.end(), fb) == vers.end()) vers.emplace_back(fb);
+        }
+
+        // Pair libLLVM.dylib with libGLDPlugin<ver>.dylib (and libGLVMPlugin<ver>.dylib) from the
+        // exact same <ver>, using RTLD_NOW | RTLD_LOCAL so Apple's LLVM never pollutes the process namespace.
+        std::string matchedVer;
+        void *hLlvm = nullptr;
+        void *hGld = nullptr;
+        for (const auto &v : vers) {
+            std::string llvmPath = "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/" + v + "/Libraries/libLLVM.dylib";
+            void *candLlvm = dlopen(llvmPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (!candLlvm) continue;
+            auto ctxC = (void *(*)(void))dlsym(candLlvm, "LLVMContextCreate");
+            auto wBC = (void *(*)(void *))dlsym(candLlvm, "LLVMWriteBitcodeToMemoryBuffer");
+            auto bStart = (const char *(*)(void *))dlsym(candLlvm, "LLVMGetBufferStart");
+            auto bSize = (size_t (*)(void *))dlsym(candLlvm, "LLVMGetBufferSize");
+            auto dMB = (void (*)(void *))dlsym(candLlvm, "LLVMDisposeMemoryBuffer");
+            auto dMod = (void (*)(void *))dlsym(candLlvm, "LLVMDisposeModule");
+            auto dCtx = (void (*)(void *))dlsym(candLlvm, "LLVMContextDispose");
+            if (!ctxC || !wBC || !bStart || !bSize || !dMB || !dMod || !dCtx) continue;
+
+            // Load libGLDPlugin<ver>.dylib directly via dlopen (dyld shared cache; do NOT call access()).
+            std::string gldPath = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/libGLDPlugin" + v + ".dylib";
+            void *candGld = dlopen(gldPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (candGld) {
+                auto initFn = (void (*)(void))dlsym(candGld, "oglCodeGenServiceInitialize");
+                auto genPR = (void *(*)(void *, const void *, size_t, const void *, size_t, void **, size_t *))
+                    dlsym(candGld, "oglCodeGenServiceGenerateIRWithPluginDataAndPluginReturnData");
+                if (initFn && genPR) {
+                    initFn();
+                    matchedVer = v;
+                    hLlvm = candLlvm;
+                    hGld = candGld;
+                    sApi.llvmCtxCreate = ctxC;
+                    sApi.llvmWriteBC = wBC;
+                    sApi.llvmBufStart = bStart;
+                    sApi.llvmBufSize = bSize;
+                    sApi.llvmDispMB = dMB;
+                    sApi.llvmDispMod = dMod;
+                    sApi.llvmDispCtx = dCtx;
+                    sApi.gldGenPR = genPR;
+                    sApi.llvmReady = YES;
+                    break;
+                }
+            }
+        }
+
+        // Pair libGLVMPlugin<matchedVer>.dylib for bitcodeType == 3 (GLESIR) using the exact same <ver>.
+        if (sApi.llvmReady && !matchedVer.empty()) {
+            std::string glesPath = "/System/Library/Frameworks/OpenGL.framework/Libraries/libGLVMPlugin" + matchedVer + ".dylib";
+            void *hGles = dlopen(glesPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (hGles) {
+                auto initFn = (void (*)(void))dlsym(hGles, "oglCodeGenServiceInitialize");
+                auto genFn = (void *(*)(void *, const void *, size_t))dlsym(hGles, "oglCodeGenServiceGenerateIR");
+                if (initFn && genFn) {
+                    initFn();
+                    sApi.glesGen = genFn;
+                }
+            }
+        }
+
+        nm_v2_diag_logf("GLIR codegen init ready=%d ver=%s llvm=%p gld=%p gldPR=%p gles=%p",
+                        (int)sApi.llvmReady, matchedVer.c_str(), hLlvm, hGld,
+                        (void *)sApi.gldGenPR, (void *)sApi.glesGen);
+    });
+    return sApi;
+}
+
+static NSData *nm_v2_compile_glir_to_air_mtlb(NSData *glirData,
+                                              NSData *pluginData,
+                                              uint8_t bitcodeType,
+                                              NSString *fnName,
+                                              MTLFunctionType fnType,
+                                              NSData *__autoreleasing *outPluginReturnData,
+                                              NSString *__autoreleasing *outError) {
+    if (outPluginReturnData) *outPluginReturnData = nil;
+    if (outError) *outError = nil;
+    if (!glirData || glirData.length < 4u || glirData.length > kNMV2MaxAirBitcodeBytes) {
+        if (outError) *outError = @"GLIR buffer empty or oversized";
+        return nil;
+    }
+    // Route strictly by bitcodeType: macOS GL/GLCoreIR (1) requires non-null pluginData >= 0x88B
+    // because libGLDPlugin's GLDVertexShader/GLDFragmentShader dereference pluginData + 0x8..0x84.
+    if (bitcodeType != 1u && bitcodeType != 3u) {
+        if (outError) *outError = [NSString stringWithFormat:@"unsupported GLIR bitcodeType=%u", (unsigned)bitcodeType];
+        return nil;
+    }
+    if (bitcodeType == 1u && (!pluginData || pluginData.length < 0x88u)) {
+        if (outError) {
+            *outError = [NSString stringWithFormat:@"GLIR bitcodeType=1 requires pluginData >= 0x88 bytes (got %zu)",
+                         (size_t)(pluginData ? pluginData.length : 0u)];
+        }
+        return nil;
+    }
+
+    // Validate GLIR/GLCoreIR framing before invoking libGLDPlugin/libGLVMPlugin.
+    {
+        const uint8_t *gb = (const uint8_t *)glirData.bytes;
+        const size_t glen = glirData.length;
+        uint32_t kind = 0u;
+        memcpy(&kind, gb, 4u);
+        BOOL validHeader = NO;
+        if (kind == 0u) {
+            validHeader = (glen >= 8u && nm_v2_validate_llvm_bitcode(gb + 4u, glen - 4u));
+        } else if (kind == 1u || kind == 2u || kind == 4u) {
+            validHeader = (glen >= 16u);
+        } else if (kind == 3u) {
+            // _glpGenerateLLVMIRModule header at gb+4 (24B): { int32 num_ops, c1, c2, c3, uint32 flags, reserved }.
+            if (glen >= 28u) {
+                int32_t numOps = 0, c1 = 0, c2 = 0, c3 = 0;
+                memcpy(&numOps, gb + 4u, 4u);
+                memcpy(&c1, gb + 8u, 4u);
+                memcpy(&c2, gb + 12u, 4u);
+                memcpy(&c3, gb + 16u, 4u);
+                static constexpr int32_t kMaxGlCoreCount = 1 << 20;
+                validHeader = (numOps >= 0 && numOps <= kMaxGlCoreCount &&
+                               c1 >= 1 && c1 <= kMaxGlCoreCount &&
+                               c2 >= 1 && c2 <= kMaxGlCoreCount &&
+                               c3 >= 1 && c3 <= kMaxGlCoreCount);
+            }
+        } else if (kind == 0x0b17c0deu) {
+            validHeader = nm_v2_validate_llvm_bitcode(gb, glen);
+        }
+        if (!validHeader) {
+            if (outError) {
+                *outError = [NSString stringWithFormat:@"GLIR header invalid (kind=0x%x len=%zu)", kind, glen];
+            }
+            return nil;
+        }
+    }
+
+    const NMV2GlirCodegenAPI &api = nm_v2_glir_codegen_api();
+    if (!api.llvmReady) {
+        if (outError) *outError = @"paired libLLVM/libGLDPlugin GLIR codegen unavailable";
+        return nil;
+    }
+    if (bitcodeType == 1u && !api.gldGenPR) {
+        if (outError) *outError = @"libGLDPlugin oglCodeGenServiceGenerateIRWithPluginDataAndPluginReturnData unavailable";
+        return nil;
+    }
+    if (bitcodeType == 3u && !api.glesGen) {
+        if (outError) *outError = @"libGLVMPlugin GLESIR codegen unavailable";
+        return nil;
+    }
+
+    static std::mutex sGlirMutex;
+    __block NSData *outMtlb = nil;
+    __block NSData *outRet = nil;
+    __block NSString *errMsg = nil;
+    {
+        std::lock_guard<std::mutex> guard(sGlirMutex);
+        nm_v2_glir_run_large_stack(^{
+            void *ctx = api.llvmCtxCreate();
+            if (!ctx) {
+                errMsg = @"LLVMContextCreate failed";
+                return;
+            }
+            void *retPtr = nullptr;
+            size_t retLen = 0u;
+            void *mod = nullptr;
+            const void *glirPtr = glirData.bytes;
+            const size_t glirLen = glirData.length;
+            const void *plugPtr = (pluginData && pluginData.length > 0u) ? pluginData.bytes : nullptr;
+            const size_t plugLen = plugPtr ? pluginData.length : 0u;
+
+            if (bitcodeType == 3u) {
+                mod = api.glesGen(ctx, glirPtr, glirLen);
+            } else {
+                mod = api.gldGenPR(ctx, glirPtr, glirLen, plugPtr, plugLen, &retPtr, &retLen);
+            }
+            if (retPtr) {
+                if (retLen > 0u) {
+                    outRet = [NSData dataWithBytes:retPtr length:retLen];
+                }
+                free(retPtr);
+            }
+            if (!mod) {
+                errMsg = [NSString stringWithFormat:@"GLIR->AIR codegen failed (type=%u len=%zu plug=%zu)",
+                          (unsigned)bitcodeType, glirLen, plugLen];
+                api.llvmDispCtx(ctx);
+                return;
+            }
+            void *mb = api.llvmWriteBC(mod);
+            if (!mb) {
+                errMsg = @"LLVMWriteBitcodeToMemoryBuffer failed";
+                api.llvmDispMod(mod);
+                api.llvmDispCtx(ctx);
+                return;
+            }
+            const uint8_t *bcPtr = (const uint8_t *)api.llvmBufStart(mb);
+            const size_t bcLen = api.llvmBufSize(mb);
+            outMtlb = nm_v2_wrap_air_bitcode_as_mtlb(bcPtr, bcLen, fnName, fnType);
+            if (!outMtlb) {
+                errMsg = [NSString stringWithFormat:@"MTLB wrap failed for GLIR AIR bitcode (len=%zu)", bcLen];
+            }
+            api.llvmDispMB(mb);
+            api.llvmDispMod(mod);
+            api.llvmDispCtx(ctx);
+        });
+    }
+    if (outPluginReturnData) *outPluginReturnData = outRet;
+    if (outError) *outError = errMsg;
+    return outMtlb;
+}
+
 static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s, BOOL purged) {
     if (purged) return MTLPurgeableStateEmpty;
     return (s != 0) ? s : MTLPurgeableStateNonVolatile;
@@ -13845,6 +14277,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           NSArray *preloadedLibraries = nil,
                                           const uint32_t *localSizeOverride = nullptr) {
     if (outDeferred) *outDeferred = NO;
+    if (fn && ![fn _ensureGlirCompiled:error]) {
+        return NO;
+    }
     const BOOL hasLocalOverride =
         (localSizeOverride != nullptr) &&
         (localSizeOverride[0] != 0u || localSizeOverride[1] != 0u || localSizeOverride[2] != 0u);
@@ -14742,7 +15177,52 @@ struct NMV2ReflectionObjectBuilder {
 - (NSInteger)patchControlPointCount { return 0; }
 - (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
 - (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
+- (NSData *)_pluginReturnDataLocked {
+    NMV2_LOCK(self) {
+        return _pluginReturnData;
+    }
+}
+- (BOOL)_ensureGlirCompiled:(NSError **)error {
+    NSData *glir = nil;
+    NSData *plug = nil;
+    NSString *fnName = nil;
+    MTLFunctionType fnType = (MTLFunctionType)0;
+    uint8_t bcType = 1u;
+    NMV2_LOCK(self) {
+        if (_glirCompiled || !_glirData || _metallibData.length > 0u) return YES;
+        glir = _glirData;
+        plug = _glirPluginData;
+        fnName = _name;
+        fnType = _functionType;
+        bcType = _glirBitcodeType ? _glirBitcodeType : 1u;
+    }
+    NSData *retData = nil;
+    NSString *errMsg = nil;
+    NSData *mtlb = nm_v2_compile_glir_to_air_mtlb(glir, plug, bcType, fnName, fnType, &retData, &errMsg);
+    if (!mtlb) {
+        nm_v2_oslog_err("GLIR compile failed fn=%s type=%u: %s",
+                        fnName.UTF8String ?: "?", (unsigned)bcType, errMsg.UTF8String ?: "unknown");
+        if (error) {
+            *error = nm_make_error(NM_V2_ERR_EMIT, errMsg ?: @"GLIR->AIR compile failed");
+        }
+        return NO;
+    }
+    uint8_t digest[32] = {};
+    if (mtlb.length <= kNMV2MaxAirBitcodeBytes) {
+        CC_SHA256(mtlb.bytes, (CC_LONG)mtlb.length, digest);
+    }
+    NMV2_LOCK(self) {
+        if (!_glirCompiled) {
+            _metallibData = mtlb;
+            _pluginReturnData = retData;
+            memcpy(_bitCodeHash, digest, sizeof(_bitCodeHash));
+            _glirCompiled = YES;
+        }
+    }
+    return YES;
+}
 - (void)_ensureFunctionConstantMetadata {
+    [self _ensureGlirCompiled:nil];
     NMV2_LOCK(self) {
         if (_hasFunctionConstantMetadata) return;
         if (!_metallibData || _metallibData.length == 0 || !_name || _name.length == 0) {
@@ -14848,6 +15328,7 @@ struct NMV2ReflectionObjectBuilder {
 // function (inspection reads metadata only: no Mesa compile, no shader cache entry). Functions without
 // AIR (stitched graphs, driver-internal stubs) report no arguments.
 - (NSArray<NMV2Argument *> *)_airReflectionArguments {
+    [self _ensureGlirCompiled:nil];
     NSData *mlData = nil;
     NSString *fnName = nil;
     MTLFunctionConstantValues *fcSnap = nil;
@@ -14901,9 +15382,33 @@ struct NMV2ReflectionObjectBuilder {
 }
 static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src);
 - (id<MTLFunction>)newFunctionWithPluginData:(id)pluginData bitcodeType:(uint8_t)bitcodeType {
+    NSData *glir = nil;
+    uint8_t baseBcType = 0u;
+    id appleFn = nil;
+    NMV2_LOCK(self) {
+        glir = _glirData;
+        baseBcType = _glirBitcodeType;
+        appleFn = _appleFunction;
+    }
+    if (glir != nil) {
+        NMV2Function *specialized = [[NMV2Function alloc] init];
+        specialized->_device = _device;
+        specialized->_parentLibrary = _parentLibrary;
+        specialized->_name = [_name copy];
+        specialized->_functionType = _functionType;
+        specialized->_options = _options;
+        specialized->_appleFunction = appleFn;
+        specialized->_label = [_label copy];
+        specialized->_glirData = glir;
+        specialized->_glirPluginData = nm_v2_extract_contiguous_data(pluginData);
+        specialized->_glirBitcodeType = bitcodeType ? bitcodeType : (baseBcType ? baseBcType : 1u);
+        specialized->_glirCompiled = NO;
+        if (![specialized _ensureGlirCompiled:nil]) {
+            return nil;
+        }
+        return specialized;
+    }
     if (pluginData != nil) {
-        id appleFn = nil;
-        NMV2_LOCK(self) { appleFn = _appleFunction; }
         SEL sel = @selector(newFunctionWithPluginData:bitcodeType:);
         if (appleFn && [appleFn respondsToSelector:sel]) {
             id specialized = CFBridgingRelease(
@@ -14980,6 +15485,11 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
     NMV2_LOCK(src) {
         fn->_appleFunction = src->_appleFunction;
+        fn->_glirData = src->_glirData;
+        fn->_glirPluginData = src->_glirPluginData;
+        fn->_pluginReturnData = src->_pluginReturnData;
+        fn->_glirBitcodeType = src->_glirBitcodeType;
+        fn->_glirCompiled = src->_glirCompiled;
         fn->_specializedBitcodeData = src->_specializedBitcodeData;
         fn->_functionConstantsDictionary = src->_functionConstantsDictionary;
         fn->_declaredFunctionConstantIndices = src->_declaredFunctionConstantIndices;
@@ -15484,6 +15994,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (id)reflection {
     NMV2ComputePipelineReflection *refl = [[NMV2ComputePipelineReflection alloc] init];
     refl->_arguments = _function ? [_function _airReflectionArguments] : @[];
+    refl->_pluginReturnData = _function ? [_function _pluginReturnDataLocked] : nil;
     return refl;
 }
 - (id)debugInstrumentationData { return nil; }
@@ -15654,6 +16165,8 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     NMV2RenderPipelineReflection *refl = [[NMV2RenderPipelineReflection alloc] init];
     refl->_vertexArguments = _vertexFunction ? [_vertexFunction _airReflectionArguments] : @[];
     refl->_fragmentArguments = _fragmentFunction ? [_fragmentFunction _airReflectionArguments] : @[];
+    refl->_vertexPluginReturnData = _vertexFunction ? [_vertexFunction _pluginReturnDataLocked] : nil;
+    refl->_fragmentPluginReturnData = _fragmentFunction ? [_fragmentFunction _pluginReturnDataLocked] : nil;
     return refl;
 }
 - (BOOL)usesMeshShaderEmulation { return NO; }
@@ -29527,12 +30040,51 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     if (effType == 0 && [appleFn respondsToSelector:@selector(functionType)]) {
         effType = ((MTLFunctionType (*)(id, SEL))objc_msgSend)(appleFn, @selector(functionType));
     }
+    NSData *contigData = nm_v2_extract_contiguous_data(bcData);
+    if (!contigData || contigData.length < 4u || contigData.length > kNMV2MaxAirBitcodeBytes) return nil;
+    uint8_t bcType = 0u;
+    SEL selBcType = NSSelectorFromString(@"bitcodeType");
+    if ([appleFn respondsToSelector:selBcType]) {
+        bcType = ((uint8_t (*)(id, SEL))objc_msgSend)(appleFn, selBcType);
+    }
+    if (bcType == 0u && srcName) {
+        if (strstr(srcName, "GLESIR") != nullptr) bcType = 3u;
+        else if (strstr(srcName, "GLCoreIR") != nullptr || strstr(srcName, "GLIR") != nullptr) bcType = 1u;
+    }
+    NSData *plugData = nil;
+    SEL selPlug = NSSelectorFromString(@"pluginData");
+    if ([appleFn respondsToSelector:selPlug]) {
+        plugData = nm_v2_extract_contiguous_data(((id (*)(id, SEL))objc_msgSend)(appleFn, selPlug));
+    }
     NMV2Function *fn = [[NMV2Function alloc] init];
     fn->_device = (id<MTLDevice>)self;
-    fn->_name = (fnName.length > 0) ? [fnName copy] : @"main0";
+    fn->_name = (fnName.length > 0) ? [fnName copy] : @"__main";
     fn->_functionType = effType;
-    fn->_metallibData = bcData;
     fn->_appleFunction = appleFn;
+    const uint8_t *rawBytes = (const uint8_t *)contigData.bytes;
+    const size_t rawLen = contigData.length;
+    if (nm_v2_is_mtlb_or_fat(rawBytes, rawLen)) {
+        fn->_metallibData = contigData;
+    } else if (nm_v2_is_raw_llvm_bitcode(rawBytes, rawLen)) {
+        NSData *wrapped = nm_v2_wrap_air_bitcode_as_mtlb(rawBytes, rawLen, fn->_name, effType);
+        if (!wrapped) {
+            nm_v2_oslog_err("%s: failed to wrap raw AIR bitcode as MTLB for fn=%s (len=%zu)",
+                            srcName ?: "wrapAppleFunction", fn->_name.UTF8String ?: "?", rawLen);
+            return nil;
+        }
+        fn->_metallibData = wrapped;
+    } else {
+        fn->_glirData = contigData;
+        fn->_glirPluginData = plugData;
+        fn->_glirBitcodeType = bcType ? bcType : 1u;
+        fn->_glirCompiled = NO;
+        if (plugData != nil && ![fn _ensureGlirCompiled:nil]) {
+            return nil;
+        }
+    }
+    if (fn->_metallibData.length > 0u && fn->_metallibData.length <= kNMV2MaxAirBitcodeBytes) {
+        CC_SHA256(fn->_metallibData.bytes, (CC_LONG)fn->_metallibData.length, fn->_bitCodeHash);
+    }
     return fn;
 }
 
@@ -30377,6 +30929,12 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
     fn->_usesBufferVaTable = src->_usesBufferVaTable;
     NMV2_LOCK(src) {
+        fn->_appleFunction = src->_appleFunction;
+        fn->_glirData = src->_glirData;
+        fn->_glirPluginData = src->_glirPluginData;
+        fn->_pluginReturnData = src->_pluginReturnData;
+        fn->_glirBitcodeType = src->_glirBitcodeType;
+        fn->_glirCompiled = src->_glirCompiled;
         fn->_specializedBitcodeData = src->_specializedBitcodeData;
     }
     [fn _copyFunctionConstantMetadataFrom:src];
@@ -30458,6 +31016,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 #if NM_V2_HAS_AIR_COMPILER
     const BOOL hasAirSource =
         (fn->_metallibData && fn->_metallibData.length > 0) ||
+        (fn->_glirData && fn->_glirData.length > 0) ||
         (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
     const BOOL needsCloneCompile =
         hasAirSource && (hasLocalOverride || (resolvedLinked.count > 0 && missingLinked == 0));
@@ -30823,6 +31382,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 #if NM_V2_HAS_AIR_COMPILER
     const BOOL vsHasAirSource =
         (vsFn->_metallibData && vsFn->_metallibData.length > 0) ||
+        (vsFn->_glirData && vsFn->_glirData.length > 0) ||
         (vsFn->_isStitched && vsFn->_stitchData != nil && !vsFn->_stitchData->_nodes.empty());
     if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 && vsHasAirSource) {
         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
@@ -30848,6 +31408,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (!synthesizedEmptyDepthFs) {
         const BOOL fsHasAirSource =
             (fsFn->_metallibData && fsFn->_metallibData.length > 0) ||
+            (fsFn->_glirData && fsFn->_glirData.length > 0) ||
             (fsFn->_isStitched && fsFn->_stitchData != nil && !fsFn->_stitchData->_nodes.empty());
         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount);
         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
@@ -32355,6 +32916,35 @@ extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device) {
 
 extern "C" BOOL nm_v2_host_test_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len) {
     return nm_v2_is_raw_llvm_bitcode(bytes, len);
+}
+
+extern "C" NSData *nm_v2_host_test_wrap_air_bitcode_as_mtlb(const uint8_t *bytes, size_t len,
+                                                            NSString *name, MTLFunctionType fnType) {
+    return nm_v2_wrap_air_bitcode_as_mtlb(bytes, len, name, fnType);
+}
+
+extern "C" id nm_v2_host_test_make_render_pipeline_reflection(NSData *vsPluginRet, NSData *fsPluginRet) {
+    NMV2RenderPipelineReflection *refl = [[NMV2RenderPipelineReflection alloc] init];
+    refl->_vertexArguments = @[];
+    refl->_fragmentArguments = @[];
+    refl->_vertexPluginReturnData = vsPluginRet;
+    refl->_fragmentPluginReturnData = fsPluginRet;
+    return refl;
+}
+
+extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> device,
+                                                              NSData *glirData,
+                                                              uint8_t bitcodeType,
+                                                              NSString *name,
+                                                              MTLFunctionType fnType) {
+    NMV2Function *fn = [[NMV2Function alloc] init];
+    fn->_device = device;
+    fn->_name = [name copy] ?: @"__main";
+    fn->_functionType = fnType;
+    fn->_glirData = nm_v2_extract_contiguous_data(glirData);
+    fn->_glirBitcodeType = bitcodeType;
+    fn->_glirCompiled = NO;
+    return fn;
 }
 
 extern "C" uint16_t nm_v2_host_test_texture_layout(id<MTLTexture> tex) {
