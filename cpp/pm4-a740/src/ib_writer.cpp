@@ -11,8 +11,29 @@ IbWriter::IbWriter(IbLimits limits) : limits_(limits) {
         limits_.max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
     }
     batch_.words.reserve(4096);
-    batch_.bo_refs.reserve(64);
-    batch_.relocs.reserve(128);
+    if (!limits_.skip_reloc_tables) {
+        batch_.bo_refs.reserve(64);
+        batch_.relocs.reserve(128);
+    }
+}
+
+IbWriter::IbWriter(IbLimits limits, SegmentedBatch &&recycled)
+    : limits_(limits), batch_(std::move(recycled)) {
+    if (limits_.max_segments == 0 || limits_.max_segments > NM_MAX_IB_SEGMENTS_PER_SUBMIT) {
+        limits_.max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
+    }
+    batch_.words.clear();
+    batch_.segments.clear();
+    batch_.bo_refs.clear();
+    batch_.relocs.clear();
+    batch_.fences.clear();
+    batch_.ib2_words.clear();
+    batch_.ib2_patches.clear();
+    if (batch_.words.capacity() < 4096) batch_.words.reserve(4096);
+    if (!limits_.skip_reloc_tables) {
+        if (batch_.bo_refs.capacity() < 64) batch_.bo_refs.reserve(64);
+        if (batch_.relocs.capacity() < 128) batch_.relocs.reserve(128);
+    }
 }
 
 uint32_t IbWriter::current_segment_dwords() const {

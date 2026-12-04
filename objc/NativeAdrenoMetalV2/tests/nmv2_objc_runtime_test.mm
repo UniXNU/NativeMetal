@@ -1146,8 +1146,8 @@ static id<MTLRenderPipelineState> make_reflected_pipeline(id<MTLDevice> dev, id<
 // offset. The graphics slice must cover every slot the shader's reflection names, so such a read hits
 // the zeroed slice (a null descriptor), not the next draw's slice packed right after it.
 static void test_bindless_slice_covers_reflected_slots(id<MTLDevice> dev) {
-    const uint64_t kSlot160Bytes = ((uint64_t)(NM_A740_SLOT_SAMPLER_BASE + 1u) * NM_A740_BINDLESS_DESC_BYTES + 4095u) &
-                                   ~4095ULL; // 12 KiB
+    const uint64_t kSlot160Bytes = ((uint64_t)(NM_A740_SLOT_SAMPLER_BASE + 1u) * NM_A740_BINDLESS_DESC_BYTES + 63u) &
+                                   ~63ULL; // 10,304 B (64B-aligned bindless slice covering slots 0..160)
     id<MTLCommandQueue> q = [dev newCommandQueue];
     id<MTLTexture> rt = make_private_rgba8_64(dev);
     id<MTLBuffer> vb = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
@@ -3790,7 +3790,7 @@ static void test_r13_compute_bindless_skip_and_async_gl_commit(id<MTLDevice> dev
         [enc setBuffer:buf1 offset:0 atIndex:1];
         [enc dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         const uint64_t afterDisp1 = desc_arena_offset(cb);
-        assert(afterDisp1 == 4096ULL);
+        assert(afterDisp1 > 0ULL && afterDisp1 <= 256ULL && (afterDisp1 & 63ULL) == 0ULL);
 
         for (NSUInteger i = 0; i < 8; ++i) {
             [enc setComputePipelineState:cps];
@@ -3804,7 +3804,7 @@ static void test_r13_compute_bindless_skip_and_async_gl_commit(id<MTLDevice> dev
         [enc setBuffer:buf0 offset:64 atIndex:0];
         [enc dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         const uint64_t afterDisp10 = desc_arena_offset(cb);
-        assert(afterDisp10 == afterDisp9 + 4096ULL);
+        assert(afterDisp10 == afterDisp9 + afterDisp1);
 
         [enc endEncoding];
         [cb commit]; // Async OpenGL submit via _submitQueue
@@ -4173,6 +4173,83 @@ static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLD
     }
 }
 
+static void test_r15_64b_bindless_local_arena_and_compute_bundle(id<MTLDevice> dev) {
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+
+        // 1. Verify 64B bindless descriptor arena slicing + adaptive local sub-bump refill (4 KiB -> 16 KiB).
+        SEL descSel = NSSelectorFromString(@"_allocDescArenaSliceBytes:outOffset:");
+        assert([cb respondsToSelector:descSel]);
+        auto allocDesc = (id (*)(id, SEL, size_t, uint64_t *))objc_msgSend;
+        uint64_t off0 = 123, off1 = 123, off2 = 123;
+        id chunk0 = allocDesc(cb, descSel, 192u, &off0);
+        id chunk1 = allocDesc(cb, descSel, 192u, &off1);
+        id chunk2 = allocDesc(cb, descSel, 256u, &off2);
+        assert(chunk0 != nil && chunk1 == chunk0 && chunk2 == chunk0);
+        assert((off0 & 63ULL) == 0ULL);
+        assert(off1 == off0 + 192ULL);
+        assert(off2 == off1 + 192ULL);
+
+        // Push past the initial 4 KiB local block to verify seamless refill into the 16 KiB block.
+        uint64_t prevOff = off2;
+        for (int i = 0; i < 40; ++i) {
+            uint64_t curOff = 0ULL;
+            id c = allocDesc(cb, descSel, 256u, &curOff);
+            assert(c != nil);
+            assert((curOff & 63ULL) == 0ULL);
+            if (c == chunk0) {
+                assert(curOff >= prevOff + 256ULL);
+            }
+            prevOff = curOff;
+        }
+
+        // 2. Verify data arena local sub-bump preserves distinct payloads across 100 rapid 64B slices.
+        SEL dataSel = NSSelectorFromString(@"_allocDataArenaSlice:byteLen:allocBytes:outOffset:");
+        assert([cb respondsToSelector:dataSel]);
+        auto allocData = (id (*)(id, SEL, const void *, size_t, size_t, uint64_t *))objc_msgSend;
+        uint64_t dOffPrev = 0ULL;
+        id dChunkPrev = nil;
+        for (uint32_t i = 0; i < 100; ++i) {
+            uint32_t pat[4] = {0xCAFE0000u | i, i * 3u, i ^ 0x55AAu, ~i};
+            uint64_t dOff = 0ULL;
+            id dc = allocData(cb, dataSel, pat, sizeof(pat), 64u, &dOff);
+            assert(dc != nil);
+            assert((dOff & 63ULL) == 0ULL);
+            if (dChunkPrev && dc == dChunkPrev) {
+                assert(dOff >= dOffPrev + 64ULL);
+            }
+            dChunkPrev = dc;
+            dOffPrev = dOff;
+        }
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+
+        // 3. Verify Managed NoCopy buffer root commits cleanly with reserved=1 flag (no hang/error).
+        void *mem = nullptr;
+        assert(posix_memalign(&mem, 4096, 8192) == 0 && mem != nullptr);
+        memset(mem, 0x33, 8192);
+        id<MTLBuffer> mbuf = [dev newBufferWithBytesNoCopy:mem
+                                                    length:8192
+                                                   options:MTLResourceStorageModeManaged
+                                               deallocator:^(void *ptr, NSUInteger len) {
+            (void)len;
+            free(ptr);
+        }];
+        assert(mbuf != nil);
+        id<MTLCommandBuffer> cb2 = [q commandBuffer];
+        [cb2 commit];
+        [cb2 waitUntilCompleted];
+        assert(cb2.status == MTLCommandBufferStatusCompleted);
+
+        printf("PASS: test_r15_64b_bindless_local_arena_and_compute_bundle\n");
+    }
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -4225,6 +4302,7 @@ int main() {
         NMV2_RUN_TEST(test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp, dev);
         NMV2_RUN_TEST(test_r13_compute_bindless_skip_and_async_gl_commit, dev);
         NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
+        NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

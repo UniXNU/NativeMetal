@@ -3546,7 +3546,7 @@ NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t 
 
 NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va,
                                     bool emit_update_cntl) {
-    if (slot >= 8 || bindless_va == 0 || (bindless_va & 0xFFFu) != 0) {
+    if (slot >= 8 || bindless_va == 0 || (bindless_va & 0x3Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     const auto bl = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A7XX>(
@@ -3562,7 +3562,7 @@ NmEmitStatus emit_graphics_bindless_update(IbWriter &writer) {
 }
 
 NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va) {
-    if (slot >= 8 || bindless_va == 0 || (bindless_va & 0xFFFu) != 0) {
+    if (slot >= 8 || bindless_va == 0 || (bindless_va & 0x3Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     const auto bl = __SP_CS_BINDLESS_BASE_DESCRIPTOR<A7XX>(

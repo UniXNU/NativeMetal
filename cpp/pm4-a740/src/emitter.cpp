@@ -609,40 +609,47 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         size_t size() const { return len; }
         bool empty() const { return len == 0; }
     };
-    std::vector<uint32_t> reloc_offsets(hdr.command_count + 1u, 0u);
+    std::vector<uint32_t> reloc_offsets;
     std::vector<NmRelocEntry> reloc_sorted;
-    const NmRelocEntry *reloc_base = relocs;
-    bool relocs_monotonic = true;
-    for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
-        const uint32_t ci = relocs[i].command_index;
-        reloc_offsets[ci + 1u] += 1u;
-        if (i > 0 && ci < relocs[i - 1u].command_index) {
-            relocs_monotonic = false;
-        }
-    }
-    for (uint32_t c = 0; c < hdr.command_count; ++c) {
-        reloc_offsets[c + 1u] += reloc_offsets[c];
-    }
-    if (!relocs_monotonic && hdr.reloc_count > 0) {
-        reloc_sorted.resize(hdr.reloc_count);
-        std::vector<uint32_t> cursor(reloc_offsets.begin(), reloc_offsets.begin() + hdr.command_count);
+    const NmRelocEntry *reloc_base = nullptr;
+    if (!limits.skip_reloc_tables) {
+        reloc_offsets.assign(hdr.command_count + 1u, 0u);
+        reloc_base = relocs;
+        bool relocs_monotonic = true;
         for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
             const uint32_t ci = relocs[i].command_index;
-            reloc_sorted[cursor[ci]++] = relocs[i];
+            reloc_offsets[ci + 1u] += 1u;
+            if (i > 0 && ci < relocs[i - 1u].command_index) {
+                relocs_monotonic = false;
+            }
         }
-        reloc_base = reloc_sorted.data();
+        for (uint32_t c = 0; c < hdr.command_count; ++c) {
+            reloc_offsets[c + 1u] += reloc_offsets[c];
+        }
+        if (!relocs_monotonic && hdr.reloc_count > 0) {
+            reloc_sorted.resize(hdr.reloc_count);
+            std::vector<uint32_t> cursor(reloc_offsets.begin(), reloc_offsets.begin() + hdr.command_count);
+            for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
+                const uint32_t ci = relocs[i].command_index;
+                reloc_sorted[cursor[ci]++] = relocs[i];
+            }
+            reloc_base = reloc_sorted.data();
+        }
     }
     struct RelocsByCmd {
         const NmRelocEntry *base;
         const uint32_t *offsets;
         RelocSpan operator[](uint32_t idx) const {
+            if (!offsets) return RelocSpan{nullptr, 0u};
             const uint32_t start = offsets[idx];
             const uint32_t end = offsets[idx + 1u];
             return RelocSpan{base ? (base + start) : nullptr, end - start};
         }
-    } relocs_by_cmd{reloc_base, reloc_offsets.data()};
+    } relocs_by_cmd{reloc_base, reloc_offsets.empty() ? nullptr : reloc_offsets.data()};
 
-    IbWriter writer(limits);
+    IbWriter writer(limits, std::move(out));
+    writer.reserve_words(std::min<size_t>(
+        std::max<size_t>(4096u, static_cast<size_t>(hdr.command_count) * 24u), 65536u));
     for (uint32_t fi = 0; fi < hdr.fence_count; ++fi) {
         writer.add_fence(fences[fi]);
     }
@@ -765,7 +772,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
     auto find_token_for_va = [&](uint32_t idx, uint64_t va) -> NmResourceToken {
         NmResourceToken empty{};
-        if (va == 0ULL) return empty;
+        if (limits.skip_reloc_tables || va == 0ULL) return empty;
         const auto &c = commands[idx];
         for (uint32_t r = 0; r < c.resource_count; ++r) {
             const auto &rd = resources[c.resource_start + r];
@@ -3812,7 +3819,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (gsx > UINT32_MAX || gsy > UINT32_MAX || gsz > UINT32_MAX) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                if (bindless_va != 0 && (bindless_va & 0xFFFu) != 0) {
+                if (bindless_va != 0 && (bindless_va & 0x3Fu) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
 
@@ -3962,7 +3969,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz) > 1024ULL) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                if (bindless_va != 0 && (bindless_va & 0xFFFULL) != 0ULL) {
+                if (bindless_va != 0 && (bindless_va & 0x3FULL) != 0ULL) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
 
@@ -5737,7 +5744,8 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
             limits.lrz_tracker = config->lrz_tracker;
         }
 
-        nm::pm4::SegmentedBatch batch;
+        static thread_local nm::pm4::SegmentedBatch tls_batch;
+        nm::pm4::SegmentedBatch &batch = tls_batch;
         NmEmitStatus st = nm::pm4::emit_command_batch_opts(
             batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, batch);
         if (st != NM_EMIT_OK) {
@@ -5784,6 +5792,20 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
             !alloc_copy(batch.ib2_patches, out_result->ib2_patches, out_result->ib2_patch_count)) {
             nm_pm4_a740_result_free(out_result);
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
+        }
+        // Cap retained TLS scratch capacity (<= 2 MiB words / 1 MiB IB2) so occasional huge
+        // frames do not pin excess memory permanently on idle threads.
+        if (batch.words.capacity() > 524288u) {
+            std::vector<uint32_t>().swap(batch.words);
+        }
+        if (batch.ib2_words.capacity() > 262144u) {
+            std::vector<uint32_t>().swap(batch.ib2_words);
+        }
+        if (batch.bo_refs.capacity() > 4096u) {
+            decltype(batch.bo_refs)().swap(batch.bo_refs);
+        }
+        if (batch.relocs.capacity() > 8192u) {
+            decltype(batch.relocs)().swap(batch.relocs);
         }
         return NM_EMIT_OK;
 #if defined(__EXCEPTIONS) && __EXCEPTIONS

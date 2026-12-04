@@ -13240,6 +13240,44 @@ int main(int argc, char **argv) {
     test_r5_chrome_msaa4x_clear_sysmem_fallback_prepass();
     test_r6_a740_high_tile_demote_and_pass_emit_stats();
     test_r11c_gl_yflip_empty_viewport_and_scissor();
+    {
+        // R15-2: Verify NM_CMD_DISPATCH_COMPUTE_INDIRECT accepts 64B-aligned bindless VA
+        // (not 4 KiB-aligned) and rejects 32B-aligned bindless VA.
+        auto run_ind_cs = [](uint64_t bindless_off) -> NmEmitStatus {
+            std::vector<NmResourceDescriptor> ress(2);
+            ress[0] = make_res(1, NM_RES_SHADER_BINARY, 0x20000000ULL, 4096, 1);
+            ress[1] = make_res(2, NM_RES_BUFFER, 0x20010000ULL, 4096, 1);
+            std::vector<NmCommandRecord> cmds;
+            NmCommandRecord pipe{};
+            pipe.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+            pipe.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            pipe.resource_start = 0;
+            pipe.resource_count = 1;
+            pipe.inline_args[0] = ress[0].gpu_addr.va;
+            pipe.inline_args[1] = 4;
+            pipe.inline_args[2] = 4;
+            pipe.inline_args[3] = 2;
+            pipe.inline_args[4] = 1;
+            cmds.push_back(pipe);
+            NmCommandRecord ind{};
+            ind.opcode = NM_CMD_DISPATCH_COMPUTE_INDIRECT;
+            ind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ind.resource_start = 1;
+            ind.resource_count = 1;
+            ind.inline_args[0] = ress[1].gpu_addr.va;
+            ind.inline_args[1] = 8ULL | (8ULL << 32u);
+            ind.inline_args[2] = 1ULL | (0xFCULL << 32u);
+            ind.inline_args[3] = 0x20020000ULL + bindless_off;
+            cmds.push_back(ind);
+            auto bytes = build_batch(1, cmds, ress, {}, {}, {});
+            nm::pm4::SegmentedBatch out;
+            return nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, nm::pm4::IbLimits{}, out);
+        };
+        assert(run_ind_cs(64ULL) == NM_EMIT_OK);
+        assert(run_ind_cs(192ULL) == NM_EMIT_OK);
+        assert(run_ind_cs(32ULL) == NM_EMIT_ERR_INVALID_ALIGNMENT);
+        std::printf("PASS: R15 indirect compute dispatch 64B bindless alignment\n");
+    }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

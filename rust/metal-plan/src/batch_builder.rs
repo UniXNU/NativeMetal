@@ -143,14 +143,15 @@ fn push_range<T: Copy>(arena: &mut Vec<T>, items: &[T]) -> ArenaRange {
     ArenaRange { start, len: items.len() as u32 }
 }
 
-/// Validates an explicit bindless table slice: slot `0..8`, at least one 4 KiB page,
-/// 4 KiB-aligned offset and size (A740 minimal bindless table).
+/// Validates an explicit bindless table slice: slot `0..8`, at least one 64 B descriptor,
+/// 64 B-aligned offset and size (Adreno 740 `SP_*_BINDLESS_BASE` 64B descriptor alignment,
+/// matching Mesa Turnip `FDL6_TEX_CONST_DWORDS = 16 dwords`).
 fn check_bindless_slice(slot: u32, offset: u64, slice_bytes: u64) -> Result<(), PlanError> {
-    const MIN_BINDLESS_SLICE_BYTES: u64 = 4096;
+    const MIN_BINDLESS_SLICE_BYTES: u64 = 64;
     if slot >= 8 || slice_bytes < MIN_BINDLESS_SLICE_BYTES {
         return Err(EmitStatus::InvalidArgument.into());
     }
-    if ((offset | slice_bytes) & 0xFFFu64) != 0 {
+    if ((offset | slice_bytes) & 0x3Fu64) != 0 {
         return Err(EmitStatus::InvalidAlignment.into());
     }
     Ok(())
@@ -594,6 +595,12 @@ impl CommandPlan {
     #[inline]
     pub fn reserve_explicit_leases(&mut self, lease_cap: usize, undo_cap: usize) {
         self.explicit_leases.reserve(lease_cap, undo_cap);
+    }
+
+    #[inline]
+    pub fn set_explicit_leases(&mut self, mut leases: ResourceLeaseSet) {
+        leases.clear();
+        self.explicit_leases = leases;
     }
 
     /// Configure target emitter IB budget limits so planner-level GMEM pass fusion matches
@@ -2490,7 +2497,11 @@ impl CommandPlan {
         let mut vb_relocs: Vec<(u32, u64, u64)> = Vec::new();
         let mut ref_indices: Vec<(u32, u32)> = Vec::new();
         let mut bound_indices: Vec<(u32, u32)> = Vec::new();
+        let mut last_ib_read: Option<(NmResourceToken, u32)> = None;
         for (op_idx, &op) in self.ops.iter().enumerate() {
+            if !matches!(op, PlannedOp::DrawIndexedPrimitives { .. }) {
+                last_ib_read = None;
+            }
             let base_flags = if cur_pass_unsplittable {
                 command_flags::IN_UNSPLITTABLE_PASS
             } else {
@@ -2587,6 +2598,7 @@ impl CommandPlan {
                                             }
                                         }
                                     }
+                                    let mut last_hoist_ib: Option<NmResourceToken> = None;
                                     for inner in &self.ops[op_idx + 1..] {
                                         match inner {
                                             PlannedOp::EndPass { .. }
@@ -2640,8 +2652,11 @@ impl CommandPlan {
                                                 index_buffer,
                                                 ..
                                             } => {
-                                                if !aliases_pass_attachment(*index_buffer) {
-                                                    f(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+                                                if last_hoist_ib != Some(*index_buffer) {
+                                                    last_hoist_ib = Some(*index_buffer);
+                                                    if !aliases_pass_attachment(*index_buffer) {
+                                                        f(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+                                                    }
                                                 }
                                             }
                                             PlannedOp::DrawPrimitivesIndirect {
@@ -3769,7 +3784,7 @@ impl CommandPlan {
                     referenced_resources,
                 } => {
                     let referenced_resources = referenced_resources.of(&arenas.resource_refs);
-                    if (offset & 0xFFFu64) != 0 {
+                    if (offset & 0x3Fu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
                     let ridx = ensure_res(pool, &mut resources, res_index_by_id)?;
@@ -3786,7 +3801,7 @@ impl CommandPlan {
                         .va
                         .checked_add(offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
-                    if (va & 0xFFFu64) != 0 {
+                    if (va & 0x3Fu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
                     emit_barrier_if_needed(
@@ -3850,7 +3865,7 @@ impl CommandPlan {
                     referenced_resources,
                 } => {
                     let referenced_resources = referenced_resources.of(&arenas.resource_refs);
-                    if (offset & 0xFFFu64) != 0 {
+                    if (offset & 0x3Fu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
                     let ridx = ensure_res(pool, &mut resources, res_index_by_id)?;
@@ -3867,7 +3882,7 @@ impl CommandPlan {
                         .va
                         .checked_add(offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
-                    if (va & 0xFFFu64) != 0 {
+                    if (va & 0x3Fu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
                     emit_barrier_if_needed(
@@ -4032,7 +4047,16 @@ impl CommandPlan {
                     prim_restart_flags,
                     prim_restart_index,
                 } => {
-                    let ridx = ensure_res(index_buffer, &mut resources, res_index_by_id)?;
+                    let same_ib = matches!(last_ib_read, Some((tok, _)) if tok == index_buffer);
+                    let ridx = if let Some((tok, cached_ridx)) = last_ib_read {
+                        if tok == index_buffer {
+                            cached_ridx
+                        } else {
+                            ensure_res(index_buffer, &mut resources, res_index_by_id)?
+                        }
+                    } else {
+                        ensure_res(index_buffer, &mut resources, res_index_by_id)?
+                    };
                     let rdesc = resources[ridx as usize];
                     let elem_bytes = match index_type {
                         IndexType::UInt16 => 2u64,
@@ -4056,16 +4080,20 @@ impl CommandPlan {
                     if (idx_va % elem_bytes) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
-                    // C1-P1.1: register direct IBO read hazard for compute->draw visibility.
-                    emit_barrier_if_needed(
-                        hazards,
-                        &mut commands,
-                        cur_pass_id,
-                        cur_pass_unsplittable,
-                        index_buffer,
-                        stage_mask::VERTEX,
-                        ACCESS_READ,
-                    );
+                    // C1-P1.1 / R15-3: consecutive DrawIndexedPrimitives reading the exact same
+                    // index buffer with zero intervening ops cannot introduce a new hazard.
+                    if !same_ib {
+                        emit_barrier_if_needed(
+                            hazards,
+                            &mut commands,
+                            cur_pass_id,
+                            cur_pass_unsplittable,
+                            index_buffer,
+                            stage_mask::VERTEX,
+                            ACCESS_READ,
+                        );
+                        last_ib_read = Some((index_buffer, ridx));
+                    }
                     let (pay_off, pay_len) = if prim_restart_flags != 0 {
                         while payload.len() % 4 != 0 {
                             payload.push(0);
@@ -5648,7 +5676,29 @@ impl CommandPlan {
                 return Err(PlanError::Emit(EmitStatus::OutOfCapacity));
             }
             for (desc, access) in pending_cache_prep.drain(..) {
-                let act = cache_tracker.prepare_for_gpu(&desc, access);
+                let is_managed_nocopy = if scratch.managed_root_ids.is_empty() {
+                    false
+                } else if scratch.managed_root_ids.contains(&desc.token.id) {
+                    true
+                } else {
+                    let mut cur = desc.token;
+                    let mut found = false;
+                    for _ in 0..8 {
+                        if let Ok(meta) = registry.get_live(cur) {
+                            if let Some(p) = meta.parent_token {
+                                if scratch.managed_root_ids.contains(&p.id) {
+                                    found = true;
+                                    break;
+                                }
+                                cur = p;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    found
+                };
+                let act = cache_tracker.prepare_for_gpu_with_managed(&desc, access, is_managed_nocopy);
                 match act {
                     CacheAction::MakeGpuVisible(_) => {
                         telemetry.cache_clean_calls += 1;
@@ -5733,6 +5783,9 @@ pub struct PrepareScratch {
     pass_flags: Vec<u8>,
     pass_draw_counts: Vec<u32>,
     scan_targets: Vec<(u64, u64, u64)>,
+    /// R15-1: Verified `StorageModeManaged`-only NoCopy root BO token IDs for this commit.
+    /// Populated under device lock by the FFI caller right before `prepare_inprocess_in_place_with_scratch`.
+    pub managed_root_ids: crate::FxHashSet<u64>,
 }
 
 impl PrepareScratch {
@@ -6909,6 +6962,12 @@ pub struct PreparedSubmit {
     leases: ResourceLeaseSet,
 }
 
+impl PreparedSubmit {
+    pub fn leases(&self) -> &ResourceLeaseSet {
+        &self.leases
+    }
+}
+
 impl BatchLifecycleManager {
     pub fn new(max_inflight: usize) -> Self {
         Self {
@@ -6933,6 +6992,21 @@ impl BatchLifecycleManager {
             batch_id: frozen.batch_id,
             leases: expanded,
         })
+    }
+
+    /// R15-3 zero-alloc variant: consumes `leases` in place (expanding any ancestors in place)
+    /// so `prepare_submit` allocates zero `FxHashMap`s in steady state.
+    pub fn prepare_submit_in_place(
+        &self,
+        registry: &ResourceRegistry,
+        batch_id: u64,
+        mut leases: ResourceLeaseSet,
+    ) -> Result<PreparedSubmit, PlanError> {
+        if self.inflight.len() >= self.max_inflight {
+            return Err(PlanError::InflightLimitExceeded(self.max_inflight));
+        }
+        registry.prepare_leases_in_place(&mut leases)?;
+        Ok(PreparedSubmit { batch_id, leases })
     }
 
     /// Infallibly bind a pre-validated submission to its kernel fence token.
@@ -6967,17 +7041,36 @@ impl BatchLifecycleManager {
         registry: &mut ResourceRegistry,
         completed_fence: NmFenceToken,
     ) -> Vec<NmResourceToken> {
+        let mut unused_pool = Vec::new();
+        self.on_gpu_completion_recycling(registry, completed_fence, &mut unused_pool, 0)
+    }
+
+    /// R15-3 recycling variant: retires completed batches in-place (zero VecDeque alloc) and
+    /// returns released `ResourceLeaseSet`s to `lease_pool` for reuse in `checkout_plan`.
+    pub fn on_gpu_completion_recycling(
+        &mut self,
+        registry: &mut ResourceRegistry,
+        completed_fence: NmFenceToken,
+        lease_pool: &mut Vec<ResourceLeaseSet>,
+        max_pool: usize,
+    ) -> Vec<NmResourceToken> {
         let mut retired = Vec::new();
-        let mut remaining = VecDeque::with_capacity(self.inflight.len());
-        while let Some(batch) = self.inflight.pop_front() {
-            if batch.fence.is_reached_by(&completed_fence) {
-                let mut freed = registry.release_leases_on_completion(&batch.leases, completed_fence);
-                retired.append(&mut freed);
-            } else {
-                remaining.push_back(batch);
+        let count = self.inflight.len();
+        for _ in 0..count {
+            if let Some(mut batch) = self.inflight.pop_front() {
+                if batch.fence.is_reached_by(&completed_fence) {
+                    let mut freed =
+                        registry.release_leases_on_completion(&batch.leases, completed_fence);
+                    retired.append(&mut freed);
+                    if lease_pool.len() < max_pool && batch.leases.capacity() <= 1024 {
+                        batch.leases.clear();
+                        lease_pool.push(batch.leases);
+                    }
+                } else {
+                    self.inflight.push_back(batch);
+                }
             }
         }
-        self.inflight = remaining;
         retired
     }
 
@@ -7753,7 +7846,7 @@ mod plan_arena_tests {
             p.bind_render_pipeline_sds_slice(pso(&t), None, None, None, &[], 0, 0, 0, None)?;
             p.set_vertex_buffers_slice(&vb, &[], &[])?;
             p.set_graphics_constants_slice(0, 0, &[1u8; 16])?;
-            p.set_graphics_bindless_at_iter(0, t.pool, 64, 4096, [(t.tex, ACCESS_READ)])
+            p.set_graphics_bindless_at_iter(0, t.pool, 32, 4096, [(t.tex, ACCESS_READ)])
         });
         assert!(res.is_err(), "misaligned bindless slice must fail the bundle");
         assert_eq!(plan.ops.len(), ops_before);

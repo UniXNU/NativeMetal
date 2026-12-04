@@ -835,6 +835,66 @@ int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev,
                                      uint32_t *out_dwords,
                                      uint32_t max_dwords,
                                      uint32_t *out_written_dwords);
+enum {
+    NM_V2_COMPUTE_BUNDLE_BINDLESS   = 1u << 0,
+    NM_V2_COMPUTE_BUNDLE_CONSTS_UBO = 1u << 1,
+    NM_V2_COMPUTE_BUNDLE_IMM_CONSTS = 1u << 2,
+    NM_V2_COMPUTE_BUNDLE_DP_CONSTS  = 1u << 3,
+    NM_V2_COMPUTE_BUNDLE_DISPATCH   = 1u << 4,
+};
+
+typedef struct NmV2ComputeBundle {
+    uint32_t flags;
+    uint32_t bl_slot;
+    uint64_t bl_pool_id;
+    uint32_t bl_pool_gen;
+    uint16_t bl_pool_kind;
+    uint16_t bl_pool_flags;
+    uint64_t bl_offset;
+    uint64_t bl_slice_bytes;
+    const uint64_t *bl_ref_ids;
+    const uint32_t *bl_ref_gens;
+    const uint16_t *bl_ref_kinds;
+    const uint16_t *bl_ref_flags;
+    const uint8_t *bl_ref_writes;
+    uint32_t bl_ref_count;
+    uint32_t ubo_idx;
+    uint64_t ubo_id;
+    uint32_t ubo_gen;
+    uint16_t ubo_kind;
+    uint16_t ubo_flags;
+    uint64_t ubo_offset;
+    uint64_t ubo_size;
+    uint32_t imm_dst_off_vec4s;
+    uint32_t imm_byte_len;
+    const uint8_t *imm_data;
+    uint32_t dp_dst_off_vec4s;
+    uint32_t dp_byte_len;
+    const uint8_t *dp_data;
+    uint32_t gx;
+    uint32_t gy;
+    uint32_t gz;
+    uint32_t lx;
+    uint32_t ly;
+    uint32_t lz;
+    uint32_t last_lx;
+    uint32_t last_ly;
+    uint32_t last_lz;
+    const uint64_t *bound_ids;
+    const uint32_t *bound_gens;
+    const uint16_t *bound_kinds;
+    const uint64_t *bound_offsets;
+    const uint32_t *bound_slots;
+    const uint8_t *bound_is_write;
+    uint32_t bound_count;
+    uint32_t push_const_bytes;
+    const uint8_t *push_consts;
+} NmV2ComputeBundle;
+
+int32_t nm_v2_batch_commit_compute_bundle(
+    NmV2CommandBatch *batch,
+    const NmV2ComputeBundle *bundle);
+
 typedef struct NmV2DrawIndexedItem {
     uint32_t primitive_type;
     uint32_t index_count;

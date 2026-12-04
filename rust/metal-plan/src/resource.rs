@@ -302,6 +302,11 @@ impl ResourceLeaseSet {
     }
 
     #[inline]
+    pub fn capacity(&self) -> usize {
+        self.leases.capacity()
+    }
+
+    #[inline]
     pub fn reserve(&mut self, lease_cap: usize, undo_cap: usize) {
         if self.leases.capacity() < lease_cap {
             self.leases.reserve(lease_cap - self.leases.len());
@@ -798,6 +803,49 @@ impl ResourceRegistry {
             }
         }
         Ok(expanded)
+    }
+
+    /// R15-3 zero-alloc variant: validates live liveness & active_leases overflow and expands
+    /// any ancestor `parent_token` chain IN PLACE on `leases` (zero `FxHashMap` alloc/copy in
+    /// the 99.9% no-parent case!).
+    pub fn prepare_leases_in_place(
+        &self,
+        leases: &mut ResourceLeaseSet,
+    ) -> Result<(), ResourceError> {
+        let mut ancestors: Vec<(NmResourceToken, u32)> = Vec::new();
+        for (token, access) in leases.iter() {
+            let first = self.get_live(token)?;
+            first
+                .active_leases
+                .checked_add(1)
+                .ok_or(ResourceError::QuotaExceeded("active_leases overflow"))?;
+            let mut slow = first.parent_token;
+            if slow.is_some() {
+                let mut fast = slow.and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+                while let Some(anc) = slow {
+                    if anc == token {
+                        break;
+                    }
+                    let anc_res = self.get_live(anc)?;
+                    anc_res
+                        .active_leases
+                        .checked_add(1)
+                        .ok_or(ResourceError::QuotaExceeded("active_leases overflow"))?;
+                    ancestors.push((anc, access));
+                    if fast == Some(anc) {
+                        break;
+                    }
+                    slow = anc_res.parent_token;
+                    fast = fast
+                        .and_then(|t| self.get_any(t).and_then(|r| r.parent_token))
+                        .and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+                }
+            }
+        }
+        for (anc, access) in ancestors {
+            leases.insert_no_tx(anc, access);
+        }
+        Ok(())
     }
 
     pub fn commit_prepared_leases(

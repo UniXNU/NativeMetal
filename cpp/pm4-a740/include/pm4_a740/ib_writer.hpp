@@ -184,6 +184,10 @@ struct SegmentedBatch {
 class IbWriter {
 public:
     explicit IbWriter(IbLimits limits = IbLimits{});
+    IbWriter(IbLimits limits, SegmentedBatch &&recycled);
+    void reserve_words(size_t n) {
+        if (n > batch_.words.capacity()) batch_.words.reserve(n);
+    }
 
     // Begin/End pass tracking for Contract 3 unsplittable-pass enforcement.
     NmEmitStatus begin_pass(uint32_t pass_id, bool unsplittable);

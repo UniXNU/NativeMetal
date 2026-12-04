@@ -52,6 +52,15 @@ impl CacheOwnershipTracker {
     }
 
     pub fn prepare_for_gpu(&mut self, desc: &NmResourceDescriptor, gpu_access: u32) -> CacheAction {
+        self.prepare_for_gpu_with_managed(desc, gpu_access, false)
+    }
+
+    pub fn prepare_for_gpu_with_managed(
+        &mut self,
+        desc: &NmResourceDescriptor,
+        gpu_access: u32,
+        is_verified_managed_nocopy: bool,
+    ) -> CacheAction {
         let owner = self.owners.get(&desc.token.id).copied().unwrap_or(CacheOwner::Clean);
         let needs_clean = (desc.visibility.capability_flags
             & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
@@ -59,11 +68,22 @@ impl CacheOwnershipTracker {
             || desc.visibility.coherency_mode == CoherencyMode::HostImportExplicitMaint as u32;
 
         // Non-IOSurface host-imported buffers (`newBufferWithBytesNoCopy:` & buffer-backed
-        // textures) are CPU write-back cached and GPU non-cacheable on Adreno 750, and Metal
+        // textures) are CPU write-back cached and GPU non-cacheable on Adreno 740/750. Metal
         // `StorageModeShared` callers (WebKit/CoreGraphics/CoreAnimation) can write directly to
-        // their host pointer across submits without calling `didModifyRange:`. Always clean CPU
-        // dcache (`dc cvac`) before GPU read/exec unless the GPU is the latest dirty owner
-        // (`GpuDirty`). External IOSurfaces already use kernel `IOSurfaceGetSeed` tracking.
+        // their host pointer across submits without calling `didModifyRange:`, so they clean CPU
+        // dcache (`dc cvac`) before GPU read/exec unless the GPU is the latest dirty owner.
+        // R15-1: Verified `StorageModeManaged`-only NoCopy roots (`is_verified_managed_nocopy`)
+        // are initialized `CpuDirty` on import and explicitly marked `CpuDirty` on every
+        // `didModifyRange:`, so clean/unmodified frames skip redundant 16 MiB userspace `dc cvac`.
+        // External IOSurfaces already use kernel `IOSurfaceGetSeed` tracking.
+        // For verified Managed NoCopy roots/views, defer BOTH `MakeGpuVisible` and `GpuDirty`
+        // strictly to Phase 3 (under `d.inner` lock: `root_cleaned_cpu_gen` updates ONLY AFTER
+        // `backend.make_gpu_visible` returns `Ok(())`, and `GpuDirty` updates ONLY AFTER
+        // `backend.submit` returns `Ok(fence)`), so aborted/failed commits never corrupt state.
+        if is_verified_managed_nocopy {
+            return CacheAction::None;
+        }
+
         let is_non_iosurface_host_import = needs_clean
             && desc.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16;
         let action = if needs_clean
@@ -201,6 +221,7 @@ struct HeapHazardState {
 pub struct HazardTracker {
     root_states: FxHashMap<(u64, u32, u16, u16), AccessSummary>,
     heap_states: FxHashMap<(u64, u32), HeapHazardState>,
+    heap_state_pool: Vec<HeapHazardState>,
 }
 
 impl HazardTracker {
@@ -269,7 +290,58 @@ impl HazardTracker {
 
         match registry.alias_domain(token) {
             AliasDomain::WholeRoot(root) => {
-                let entry = self.root_states.entry(Self::root_key(root)).or_default();
+                let rkey = Self::root_key(root);
+                if !push_access && !clear_history {
+                    if let Some(entry) = self.root_states.get(&rkey) {
+                        entry.check_hazard(
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
+                    }
+                    if !self.heap_states.is_empty() {
+                        if let Some(state) = self.heap_states.get(&Self::heap_key(root)) {
+                            state.whole.check_hazard(
+                                cur_reads,
+                                cur_writes,
+                                &mut src_stages,
+                                &mut flush_gpu_writes,
+                                &mut invalidate_gpu_reads,
+                            );
+                            for summary in state.ranges.values() {
+                                summary.check_hazard(
+                                    cur_reads,
+                                    cur_writes,
+                                    &mut src_stages,
+                                    &mut flush_gpu_writes,
+                                    &mut invalidate_gpu_reads,
+                                );
+                            }
+                            for (_, summary) in state.zero_ranges.values() {
+                                summary.check_hazard(
+                                    cur_reads,
+                                    cur_writes,
+                                    &mut src_stages,
+                                    &mut flush_gpu_writes,
+                                    &mut invalidate_gpu_reads,
+                                );
+                            }
+                        }
+                    }
+                    return if src_stages != 0 {
+                        Some(BarrierRequirement {
+                            src_stages,
+                            dst_stages: stage_mask,
+                            flush_gpu_writes,
+                            invalidate_gpu_reads,
+                        })
+                    } else {
+                        None
+                    };
+                }
+                let entry = self.root_states.entry(rkey).or_default();
                 entry.check_hazard(
                     cur_reads,
                     cur_writes,
@@ -326,7 +398,12 @@ impl HazardTracker {
                 }
             }
             AliasDomain::WholeHeap(heap_tok) => {
-                let state = self.heap_states.entry(Self::heap_key(heap_tok)).or_default();
+                let hkey = Self::heap_key(heap_tok);
+                let pool = &mut self.heap_state_pool;
+                let state = self
+                    .heap_states
+                    .entry(hkey)
+                    .or_insert_with(|| pool.pop().unwrap_or_default());
                 state.whole.check_hazard(
                     cur_reads,
                     cur_writes,
@@ -374,10 +451,12 @@ impl HazardTracker {
                 }
             }
             AliasDomain::HeapUnrangedChild { heap_token, .. } => {
+                let hkey = Self::heap_key(heap_token);
+                let pool = &mut self.heap_state_pool;
                 let state = self
                     .heap_states
-                    .entry(Self::heap_key(heap_token))
-                    .or_default();
+                    .entry(hkey)
+                    .or_insert_with(|| pool.pop().unwrap_or_default());
                 state.whole.check_hazard(
                     cur_reads,
                     cur_writes,
@@ -425,10 +504,12 @@ impl HazardTracker {
                         &mut invalidate_gpu_reads,
                     );
                 }
+                let hkey = Self::heap_key(hr.heap_token);
+                let pool = &mut self.heap_state_pool;
                 let state = self
                     .heap_states
-                    .entry(Self::heap_key(hr.heap_token))
-                    .or_default();
+                    .entry(hkey)
+                    .or_insert_with(|| pool.pop().unwrap_or_default());
                 state.whole.check_hazard(
                     cur_reads,
                     cur_writes,
@@ -568,7 +649,19 @@ impl HazardTracker {
 
     pub fn clear(&mut self) {
         self.root_states.clear();
-        self.heap_states.clear();
+        for (_, mut st) in self.heap_states.drain() {
+            if self.heap_state_pool.len() < 16
+                && st.ranges.capacity() <= 1024
+                && st.zero_ranges.capacity() <= 256
+                && st.unranged_children.capacity() <= 256
+            {
+                st.whole = AccessSummary::default();
+                st.ranges.clear();
+                st.zero_ranges.clear();
+                st.unranged_children.clear();
+                self.heap_state_pool.push(st);
+            }
+        }
     }
 }
 

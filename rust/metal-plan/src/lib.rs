@@ -4230,10 +4230,16 @@ mod tests {
         }
         assert!(saw_cs_bl && saw_gfx_bl && saw_vbo);
 
-        // 2. Reject unaligned bindless offset (64B != 4K).
+        // 2. Accept 64B-aligned bindless slice (Adreno 740 hardware granularity), reject 32B.
+        let mut ok_64 = CommandPlan::new(9910, BackendKind::XnuAdreno, 0, 0);
+        assert!(ok_64
+            .set_compute_bindless_at(0, desc_arena, 64, 256, vec![])
+            .is_ok());
+        assert!(ok_64.freeze_to_batch(&reg, &mut cache, 2).is_ok());
+
         let mut bad_align = CommandPlan::new(9911, BackendKind::XnuAdreno, 0, 0);
         assert!(bad_align
-            .set_compute_bindless_at(0, desc_arena, 64, 16384, vec![])
+            .set_compute_bindless_at(0, desc_arena, 32, 256, vec![])
             .is_err());
 
         // 3. Reject tiny (<16 KiB) or out-of-bounds bindless slice.
