@@ -19,7 +19,18 @@ namespace {
 
 constexpr uint32_t kPrecompileSemanticFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
-    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 | NM_AIR_FLAG_TIER2_ARGBUF;
+    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
+
+bool precompile_single_sample_enabled() {
+    const char *env = std::getenv("NATIVE_METAL_SINGLE_SAMPLE");
+    return !(env && std::strcmp(env, "0") == 0);
+}
+
+bool precompile_tier2_argbuf_enabled() {
+    const char *env = std::getenv("NATIVE_METAL_TIER2_ARGBUF");
+    return (env && env[0] != '\0' && env[0] != '0');
+}
 
 bool read_file(const char *path, std::vector<uint8_t> &out) {
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
@@ -457,9 +468,15 @@ int main(int argc, char **argv) {
         req.metallib_bytes = blob.data();
         req.metallib_size = blob.size();
         req.function_name = fns[i].name;
-        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_TIER2_ARGBUF;
+        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
         if (fs_desc_set_1 && fns[i].stage == NM_AIR_STAGE_FRAGMENT) {
             req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
+        }
+        if (precompile_single_sample_enabled()) {
+            req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+        }
+        if (precompile_tier2_argbuf_enabled()) {
+            req.flags |= NM_AIR_FLAG_TIER2_ARGBUF;
         }
         req.func_constants = nullptr;
         req.func_constant_count = 0u;
@@ -511,12 +528,19 @@ int main(int argc, char **argv) {
         auto sit = fn_stage_by_name.find(me.fn);
         if (sit == fn_stage_by_name.end()) continue;
 
-        uint32_t req_flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_TIER2_ARGBUF;
+        uint32_t req_flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
         if (fs_desc_set_1 && sit->second == NM_AIR_STAGE_FRAGMENT) {
             req_flags |= NM_AIR_FLAG_FS_DESC_SET_1;
         }
+        if (precompile_tier2_argbuf_enabled()) {
+            req_flags |= NM_AIR_FLAG_TIER2_ARGBUF;
+        }
         if (me.has_flags) {
             req_flags = me.flags & kPrecompileSemanticFlagsMask;
+        }
+        if (precompile_single_sample_enabled()) {
+            req_flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+            req_flags &= ~(NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4);
         }
 
         const std::string dedup = canonical_manifest_key(me, req_flags);

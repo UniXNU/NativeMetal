@@ -1639,8 +1639,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     }
 
     if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v22-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v22-a750r3 compiler revision for cache invalidation, got '%s'\n",
+                    "air-to-nir-v25-a740a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v25-a740a750r3 compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
     }
@@ -4234,6 +4234,384 @@ bool test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(struct ir3_compil
 
 } // namespace
 
+// R3 audit unit test: BF16 ConstDataSeq -> fpext fails closed (even with unused sibling),
+// and single dynamic [[threadgroup(0)]] parameter keeps shared_size_bytes == 0 (no fake 4096 B).
+bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
+    // (a) Unused BF16 sibling compiles clean, while BF16 ConstDataSeq -> fpext entrypoint fails closed.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tbf16 = static_cast<uint32_t>(mb.mod.types.size());
+        { AirType t{}; t.kind = TypeKind::BFloat16; t.bit_width = 16; mb.mod.types.push_back(t); }
+        const uint32_t tv2bf16 = mb.t_vec(tbf16, 2);
+        const uint32_t tv2f32 = mb.t_vec(tf32, 2);
+        const uint32_t tp_out = mb.t_ptr(tf32, 1);
+
+        // Sibling unused function taking BFloat16
+        const uint32_t sib_t = mb.t_fn(tbf16, {tbf16});
+        const uint32_t sib_f = mb.add_func("unused_bf16_helper", sib_t, false);
+        mb.begin_func_body(sib_f, 1);
+        AirInst sret{}; sret.kind = InstKind::Ret; sret.type_id = tv; sret.operands = {mb.mod.functions[sib_f].arg_value_ids[0]};
+        mb.emit(sib_f, 0, sret, false);
+
+        // Clean FP32 kernel in the same module (must PASS despite BF16 sibling!)
+        const uint32_t ok_t = mb.t_fn(tv, {tp_out, ti32});
+        const uint32_t ok_f = mb.add_func("clean_fp32_with_bf16_sibling_cs", ok_t, false);
+        const uint32_t cf1 = mb.add_const_float(tf32, 1.0f);
+        mb.begin_func_body(ok_f, 1);
+        const auto &ok_args = mb.mod.functions[ok_f].arg_value_ids;
+        AirInst ogep{}; ogep.kind = InstKind::Gep; ogep.type_id = tp_out; ogep.aux_type_id = tf32; ogep.operands = {ok_args[0], ok_args[1]};
+        const uint32_t op = mb.emit(ok_f, 0, ogep);
+        AirInst ost{}; ost.kind = InstKind::Store; ost.type_id = tv; ost.operands = {op, cf1}; ost.alignment = 4;
+        mb.emit(ok_f, 0, ost, false);
+        AirInst oret{}; oret.kind = InstKind::Ret; oret.type_id = tv;
+        mb.emit(ok_f, 0, oret, false);
+
+        // BF16 ConstDataSeq -> fpext -> extractelement -> store (must FAIL CLOSED!)
+        const uint32_t bad_t = mb.t_fn(tv, {tp_out, ti32});
+        const uint32_t bad_f = mb.add_func("bf16_constvec_fpext_cs", bad_t, false);
+        AirConstant cbf{};
+        cbf.type_id = tv2bf16;
+        cbf.kind = ValueKind::ConstDataSeq;
+        cbf.data = {0x3F80u, 0x4000u};
+        const uint32_t cbf_idx = static_cast<uint32_t>(mb.mod.constants.size());
+        mb.mod.constants.push_back(std::move(cbf));
+        const uint32_t cbf_vid = static_cast<uint32_t>(mb.mod.values.size());
+        mb.mod.values.push_back(AirValueRef{ValueKind::ConstDataSeq, tv2bf16, cbf_idx});
+        const uint32_t c_zero = mb.add_const_int(ti32, 0);
+        mb.begin_func_body(bad_f, 1);
+        const auto &b_args = mb.mod.functions[bad_f].arg_value_ids;
+        AirInst ext{}; ext.kind = InstKind::Cast; ext.type_id = tv2f32; ext.opcode = 7; /* FPExt */ ext.operands = {cbf_vid};
+        const uint32_t ev = mb.emit(bad_f, 0, ext);
+        AirInst ee{}; ee.kind = InstKind::ExtractElement; ee.type_id = tf32; ee.operands = {ev, c_zero};
+        const uint32_t s0 = mb.emit(bad_f, 0, ee);
+        AirInst bgep{}; bgep.kind = InstKind::Gep; bgep.type_id = tp_out; bgep.aux_type_id = tf32; bgep.operands = {b_args[0], b_args[1]};
+        const uint32_t bp = mb.emit(bad_f, 0, bgep);
+        AirInst bst{}; bst.kind = InstKind::Store; bst.type_id = tv; bst.operands = {bp, s0}; bst.alignment = 4;
+        mb.emit(bad_f, 0, bst, false);
+        AirInst bret{}; bret.kind = InstKind::Ret; bret.type_id = tv;
+        mb.emit(bad_f, 0, bret, false);
+
+        AirEntryPointMeta ep_ok{};
+        ep_ok.stage = AirStage::Compute;
+        ep_ok.func_val_id = mb.mod.functions[ok_f].value_id;
+        ep_ok.func_name = "clean_fp32_with_bf16_sibling_cs";
+        ep_ok.reqd_workgroup_size[0] = 64; ep_ok.reqd_workgroup_size[1] = 1; ep_ok.reqd_workgroup_size[2] = 1;
+        ep_ok.inputs = {make_buf_arg(0, 0, 1), make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
+        LoweringOptions opts{};
+        LoweringResult rok = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep_ok, opts);
+        if (rok.status != NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] r3 bf16 unused sibling blocked clean fp32 kernel: st=%d err=%s\n",
+                         rok.status, rok.error_detail.c_str());
+            return false;
+        }
+
+        AirEntryPointMeta ep_bad = ep_ok;
+        ep_bad.func_val_id = mb.mod.functions[bad_f].value_id;
+        ep_bad.func_name = "bf16_constvec_fpext_cs";
+        LoweringResult rbad = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep_bad, opts);
+        if (rbad.status != NM_AIR_ERR_UNSUPPORTED_OPCODE) {
+            std::fprintf(stderr, "[FAIL] r3 bf16 ConstDataSeq->fpext did not fail closed: st=%d err=%s\n",
+                         rbad.status, rbad.error_detail.c_str());
+            return false;
+        }
+    }
+    // (b) Single dynamic [[threadgroup(0)]] parameter (buffer_size==0) keeps shared_size_bytes == 0 (not 4096).
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_tg = mb.t_ptr(tf32, 3);
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_tg, tp_dev, ti32});
+        const uint32_t fidx = mb.add_func("dyn_tg_single_cs", fn_t, false);
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = tp_tg; g0.aux_type_id = tf32; g0.operands = {args[0], args[2]};
+        const uint32_t ptg = mb.emit(fidx, 0, g0);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {ptg}; ld.alignment = 4;
+        const uint32_t v = mb.emit(fidx, 0, ld);
+        AirInst g1{}; g1.kind = InstKind::Gep; g1.type_id = tp_dev; g1.aux_type_id = tf32; g1.operands = {args[1], args[2]};
+        const uint32_t pdev = mb.emit(fidx, 0, g1);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {pdev, v}; st.alignment = 4;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirArgMeta tg_arg{};
+        tg_arg.arg_index = 0; tg_arg.kind = AirArgKind::Buffer; tg_arg.location_index = 0;
+        tg_arg.has_location_index = true; tg_arg.address_space = 3; tg_arg.buffer_size = 0;
+        tg_arg.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE; tg_arg.arg_name = "tg0";
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "dyn_tg_single_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {tg_arg, make_buf_arg(1, 0, 1), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
+        LoweringOptions opts{};
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.reflection.shared_size_bytes != 0u) {
+            std::fprintf(stderr, "[FAIL] r3 single dyn [[threadgroup(0)]] expected shared_size=0, got st=%d shared=%u err=%s\n",
+                         res.status, res.reflection.shared_size_bytes, res.error_detail.c_str());
+            return false;
+        }
+    }
+    std::printf("[PASS] r3 BF16 unused-sibling + ConstDataSeq->fpext fail-closed + single dyn [[threadgroup(0)]] shared_size=0\n");
+    return true;
+}
+
+
+// R5: Fragment AirArgKind::PrimitiveId lowers as flat VARYING_SLOT_PRIMITIVE_ID VPC input
+// (fs_primid_loc != 0xFF), unsupported Adreno FP atomics fail closed (no ir3_a6xx UNREACHABLE),
+// AND air_cache.cpp pack pread mode handles HIT/MISS/post-truncate CORRUPT without SIGBUS.
+bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
+    // Part A: FS reading [[primitive_id]] must emit VARYING_SLOT_PRIMITIVE_ID -> valid fs_primid_loc.
+    {
+        ModBuilder mb;
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t fn_t = mb.t_fn(tv4f, {ti32});
+        const uint32_t fn_id = mb.add_func("r5_primid_fs", fn_t, false);
+        mb.begin_func_body(fn_id, 1);
+        const uint32_t pid_val = mb.mod.functions[fn_id].arg_value_ids[0];
+        AirInst cvt{}; cvt.kind = InstKind::Cast; cvt.opcode = 4; /* UIToFP */ cvt.type_id = tf32; cvt.operands = {pid_val};
+        const uint32_t f_pid = mb.emit(fn_id, 0, cvt);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t cz4 = mb.add_const_null(tv4f);
+        AirInst ie{}; ie.kind = InstKind::InsertElement; ie.type_id = tv4f; ie.operands = {cz4, f_pid, c0};
+        const uint32_t out_v = mb.emit(fn_id, 0, ie);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {out_v};
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_primid_fs";
+        AirArgMeta a0{};
+        a0.arg_index = 0;
+        a0.kind = AirArgKind::PrimitiveId;
+        ep.inputs = {a0};
+        AirOutputMeta o0{};
+        o0.kind = AirOutputKind::RenderTarget;
+        o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts{};
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] r5_primid_fs compile failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        if (res.reflection.fs_primid_loc == 0xFFu) {
+            std::fprintf(stderr, "[FAIL] r5_primid_fs expected valid fs_primid_loc != 0xFF, got 0x%02x\n",
+                         res.reflection.fs_primid_loc);
+            return false;
+        }
+        std::printf("[PASS] r5_primid_fs: FS [[primitive_id]] lowered to VPC slot loc=%u\n",
+                    res.reflection.fs_primid_loc);
+    }
+    // Part A2: Regular smooth float4 varying + FS [[primitive_id]] must NOT collide on VPC slot.
+    {
+        ModBuilder mb;
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t fn_t = mb.t_fn(tv4f, {tv4f, ti32});
+        const uint32_t fn_id = mb.add_func("r5_smooth_plus_primid_fs", fn_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        AirInst cvt{}; cvt.kind = InstKind::Cast; cvt.opcode = 4; /* UIToFP */ cvt.type_id = tf32; cvt.operands = {args[1]};
+        const uint32_t f_pid = mb.emit(fn_id, 0, cvt);
+        AirInst ee{}; ee.kind = InstKind::ExtractElement; ee.type_id = tf32; ee.operands = {args[0], c0};
+        const uint32_t c_x = mb.emit(fn_id, 0, ee);
+        AirInst add{}; add.kind = InstKind::BinOp; add.opcode = 0; /* FAdd */ add.type_id = tf32; add.operands = {c_x, f_pid};
+        const uint32_t sum_x = mb.emit(fn_id, 0, add);
+        AirInst ie{}; ie.kind = InstKind::InsertElement; ie.type_id = tv4f; ie.operands = {args[0], sum_x, c0};
+        const uint32_t out_v = mb.emit(fn_id, 0, ie);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {out_v};
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_smooth_plus_primid_fs";
+        AirArgMeta a0{};
+        a0.arg_index = 0;
+        a0.kind = AirArgKind::FragmentInput;
+        a0.interp = AirInterpMode::Smooth;
+        a0.stage_io_tag = "user(color)";
+        AirArgMeta a1{};
+        a1.arg_index = 1;
+        a1.kind = AirArgKind::PrimitiveId;
+        ep.inputs = {a0, a1};
+        AirOutputMeta o0{};
+        o0.kind = AirOutputKind::RenderTarget;
+        o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts{};
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.reflection.fs_primid_loc == 0xFFu ||
+            res.reflection.fs_primid_loc < 4u) {
+            std::fprintf(stderr, "[FAIL] r5_smooth_plus_primid_fs st=%d primid_loc=%u err=%s\n",
+                         res.status, res.reflection.fs_primid_loc, res.error_detail.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_smooth_plus_primid_fs: smooth float4 + [[primitive_id]] distinct VPC slot loc=%u\n",
+                    res.reflection.fs_primid_loc);
+    }
+
+    // Part B: Unsupported Adreno FP atomic (air.atomic.global.add.f.f32) must fail closed
+    // with NM_AIR_ERR_UNSUPPORTED_INTRINSIC instead of triggering ir3_a6xx.c UNREACHABLE("boo").
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev, ti32});
+        const uint32_t fn_id = mb.add_func("r5_fp_atomic_cs", fn_t, false);
+        const uint32_t c1f = mb.add_const_float(tf32, 1.0f);
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tp_dev; gep.aux_type_id = tf32; gep.operands = {args[0], args[1]};
+        const uint32_t ptr = mb.emit(fn_id, 0, gep);
+        AirInst armw{}; armw.kind = InstKind::AtomicRmw; armw.opcode = 11; /* FAdd -> nir_atomic_op_fadd */
+        armw.type_id = tf32; armw.operands = {ptr, c1f};
+        (void)mb.emit(fn_id, 0, armw);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_fp_atomic_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {make_buf_arg(0, 0, 1), make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts{};
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
+            std::fprintf(stderr, "[FAIL] r5_fp_atomic_cs expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_fp_atomic_cs: Adreno FP atomic fails closed (%s)\n", res.error_detail.c_str());
+    }
+
+    // Part C: air_cache.cpp pack pread (allow_mmap=0) HIT, MISS, and post-open truncate CORRUPT.
+    {
+        char tmpdir[] = "/tmp/nm-r5-pack-XXXXXX";
+        if (!mkdtemp(tmpdir)) {
+            std::fprintf(stderr, "[FAIL] r5 pack mkdtemp failed\n");
+            return false;
+        }
+        const std::string cdir(tmpdir);
+        NmAirCompiledShader orig{};
+        static uint8_t dummy_ir3[32] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+        orig.ir3_bytes = dummy_ir3;
+        orig.ir3_byte_count = sizeof(dummy_ir3);
+        orig.reflection.binary_bytes = sizeof(dummy_ir3);
+        orig.reflection.stage = NM_AIR_STAGE_FRAGMENT;
+        orig.reflection.chip_id = NM_AIR_CHIP_ADRENO_740;
+        orig.reflection.fs_primid_loc = 4u;
+        orig.reflection.fs_viewid_loc = 0xFFu;
+        orig.reflection.constlen_vec4s = 1u;
+        orig.reflection.instrlen_blocks = 1u;
+
+        NmAirCacheKey key{};
+        for (size_t i = 0; i < NM_AIR_CACHE_KEY_BYTES; ++i) {
+            key.bytes[i] = static_cast<uint8_t>(0xA0u + i);
+            std::snprintf(key.hex + i * 2, 3, "%02x", key.bytes[i]);
+        }
+        key.hex[NM_AIR_CACHE_KEY_HEX_LEN - 1] = '\0';
+
+        if (nm_air_cache_store(cdir.c_str(), &key, &orig) != NM_AIR_CACHE_STORED) {
+            std::fprintf(stderr, "[FAIL] r5 pack nm_air_cache_store failed\n");
+            return false;
+        }
+        const std::string blob_path = cdir + "/" + std::string(key.hex, 2) + "/" +
+                                      std::string(key.hex + 2, 2) + "/" + std::string(key.hex) + ".nmir3";
+        std::vector<uint8_t> blob;
+        {
+            FILE *fp = std::fopen(blob_path.c_str(), "rb");
+            if (!fp) return false;
+            std::fseek(fp, 0, SEEK_END);
+            long sz = std::ftell(fp);
+            std::fseek(fp, 0, SEEK_SET);
+            blob.resize(static_cast<size_t>(sz));
+            if (std::fread(blob.data(), 1, blob.size(), fp) != blob.size()) { std::fclose(fp); return false; }
+            std::fclose(fp);
+        }
+        const std::string pack_path = cdir + "/test-r5.nmpack";
+        std::vector<uint8_t> pack(16u + 48u + blob.size(), 0u);
+        std::memcpy(pack.data(), "NMAIRPK1", 8);
+        pack[8] = 1u;
+        std::memcpy(pack.data() + 16u, key.bytes, NM_AIR_CACHE_KEY_BYTES);
+        const uint64_t off = 64u;
+        const uint64_t sz = blob.size();
+        for (int i = 0; i < 8; ++i) pack[16u + 32u + i] = static_cast<uint8_t>((off >> (i * 8)) & 0xFFu);
+        for (int i = 0; i < 8; ++i) pack[16u + 40u + i] = static_cast<uint8_t>((sz >> (i * 8)) & 0xFFu);
+        std::memcpy(pack.data() + 64u, blob.data(), blob.size());
+        {
+            FILE *fp = std::fopen(pack_path.c_str(), "wb");
+            if (!fp || std::fwrite(pack.data(), 1, pack.size(), fp) != pack.size()) {
+                if (fp) std::fclose(fp);
+                return false;
+            }
+            std::fclose(fp);
+        }
+
+        // 1. HIT via allow_mmap=0 (index-only + pread)
+        NmAirCompiledShader loaded{};
+        if (nm_air_cache_load_pack_ex(pack_path.c_str(), NM_AIR_CHIP_ADRENO_740, &key, 0, &loaded) != NM_AIR_CACHE_HIT) {
+            std::fprintf(stderr, "[FAIL] r5 pack pread HIT failed\n");
+            return false;
+        }
+        const bool match_ok = (loaded.ir3_byte_count == sizeof(dummy_ir3) &&
+                               std::memcmp(loaded.ir3_bytes, dummy_ir3, sizeof(dummy_ir3)) == 0 &&
+                               loaded.reflection.fs_primid_loc == 4u);
+        nm_air_shader_free(&loaded);
+        if (!match_ok) {
+            std::fprintf(stderr, "[FAIL] r5 pack pread payload mismatch\n");
+            return false;
+        }
+
+        // 2. MISS for unknown key
+        NmAirCacheKey miss_key = key;
+        miss_key.bytes[0] ^= 0xFFu;
+        for (size_t i = 0; i < NM_AIR_CACHE_KEY_BYTES; ++i) {
+            std::snprintf(miss_key.hex + i * 2, 3, "%02x", miss_key.bytes[i]);
+        }
+        miss_key.hex[NM_AIR_CACHE_KEY_HEX_LEN - 1] = '\0';
+        if (nm_air_cache_load_pack_ex(pack_path.c_str(), NM_AIR_CHIP_ADRENO_740, &miss_key, 0, &loaded) != NM_AIR_CACHE_MISS) {
+            std::fprintf(stderr, "[FAIL] r5 pack pread MISS check failed\n");
+            return false;
+        }
+
+        // 3. Truncate pack payload on disk AFTER open -> pread must return CORRUPT (zero SIGBUS!)
+        if (::truncate(pack_path.c_str(), 80) != 0) {
+            std::fprintf(stderr, "[FAIL] r5 pack truncate failed\n");
+            return false;
+        }
+        if (nm_air_cache_load_pack_ex(pack_path.c_str(), NM_AIR_CHIP_ADRENO_740, &key, 0, &loaded) != NM_AIR_CACHE_ERR_CORRUPT) {
+            std::fprintf(stderr, "[FAIL] r5 pack truncated pread expected CORRUPT\n");
+            return false;
+        }
+        (void)std::remove(pack_path.c_str());
+        (void)std::remove(blob_path.c_str());
+        std::printf("[PASS] r5_pack_pread: index-only HIT, MISS, and post-truncate CORRUPT (zero SIGBUS)\n");
+    }
+    return true;
+}
+
 static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compiler *ir3) {
     ModBuilder mb;
     const uint32_t tv = mb.t_void();
@@ -4456,6 +4834,279 @@ int main() {
     if (!test_readonly_ssbo_can_reorder(ir3)) ++failures;
     if (!test_inspect_reflection_struct_array_and_unused()) ++failures;
     if (!test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(ir3)) ++failures;
+    if (!test_r3_bf16_and_dyn_tg_layout(ir3)) ++failures;
+    if (!test_r5_fs_primid_vpc_and_pack_pread(ir3)) ++failures;
+    // R7: single_sample lowers texture2d_ms reads (txf_ms -> txf/2D) & get_num_samples -> 1,
+    // and NM_AIR_FLAG_SINGLE_SAMPLE yields a distinct cache key from MSAA mode.
+    {
+        auto run_ms_read = [&](bool single_sample, std::string &out_nir) -> bool {
+            ModBuilder mb;
+            const uint32_t ti32 = mb.t_int(32);
+            const uint32_t tf32 = mb.t_float();
+            const uint32_t tv2i = mb.t_vec(ti32, 2);
+            const uint32_t tv4f = mb.t_vec(tf32, 4);
+            const uint32_t ttex_op = mb.t_opaque("struct._texture2d_ms_t");
+            const uint32_t tp_tex = mb.t_ptr(ttex_op, 1);
+            const uint32_t read_t = mb.t_fn(tv4f, {tp_tex, tv2i, ti32});
+            const uint32_t getns_t = mb.t_fn(ti32, {tp_tex});
+            const uint32_t fn_t = mb.t_fn(tv4f, {tp_tex});
+            const uint32_t ridx = mb.add_func("air.read_texture_2d_ms.v4f32", read_t, true);
+            const uint32_t nidx = mb.add_func("air.get_num_samples_texture_2d_ms.i32", getns_t, true);
+            const uint32_t fidx = mb.add_func("r7_ms_read_fs", fn_t, false);
+
+            mb.begin_func_body(fidx, 1);
+            const uint32_t tex_val = mb.mod.functions[fidx].arg_value_ids[0];
+            const uint32_t c_coord = mb.add_const_null(tv2i);
+            const uint32_t c_samp = mb.add_const_int(ti32, 2);
+            AirInst rcall{}; rcall.kind = InstKind::Call; rcall.type_id = tv4f;
+            rcall.callee_val_id = mb.mod.functions[ridx].value_id;
+            rcall.operands = {tex_val, c_coord, c_samp};
+            const uint32_t col = mb.emit(fidx, 0, rcall);
+            AirInst ncall{}; ncall.kind = InstKind::Call; ncall.type_id = ti32;
+            ncall.callee_val_id = mb.mod.functions[nidx].value_id;
+            ncall.operands = {tex_val};
+            const uint32_t ns_i = mb.emit(fidx, 0, ncall);
+            AirInst cvt{}; cvt.kind = InstKind::Cast; cvt.opcode = 4; /* UIToFP */ cvt.type_id = tf32; cvt.operands = {ns_i};
+            const uint32_t ns_f = mb.emit(fidx, 0, cvt);
+            const uint32_t c3 = mb.add_const_int(ti32, 3);
+            AirInst ins{}; ins.kind = InstKind::InsertElement; ins.type_id = tv4f; ins.operands = {col, ns_f, c3};
+            const uint32_t out_v = mb.emit(fidx, 0, ins);
+            AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {out_v};
+            mb.emit(fidx, 0, ret, false);
+
+            AirEntryPointMeta ep{};
+            ep.stage = AirStage::Fragment;
+            ep.func_val_id = mb.mod.functions[fidx].value_id;
+            ep.func_name = "r7_ms_read_fs";
+            AirArgMeta ta{};
+            ta.arg_index = 0;
+            ta.kind = AirArgKind::Texture;
+            ta.location_index = 0;
+            ta.tex_dim = 6u;
+            ep.inputs = {ta};
+            AirOutputMeta o0{};
+            o0.kind = AirOutputKind::RenderTarget;
+            o0.rt_index = 0;
+            ep.outputs = {o0};
+
+            LoweringOptions opts{};
+            opts.single_sample = single_sample;
+            opts.raster_sample_count = single_sample ? 1u : 4u;
+            opts.capture_nir = true;
+            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            out_nir = res.nir_text;
+            if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+                std::fprintf(stderr, "[FAIL] r7_ms_read_fs(single=%d): st=%d err=%s\n",
+                             (int)single_sample, res.status, res.error_detail.c_str());
+                return false;
+            }
+            return true;
+        };
+        std::string nir_msaa, nir_ss;
+        bool r7_ok = run_ms_read(false, nir_msaa) && run_ms_read(true, nir_ss);
+        if (r7_ok) {
+            if (nir_msaa.find("txf_ms") == std::string::npos) {
+                std::fprintf(stderr, "[FAIL] r7_ms_read_fs(single=0) missing txf_ms:\n%s\n", nir_msaa.c_str());
+                r7_ok = false;
+            }
+            if (nir_ss.find("txf_ms") != std::string::npos || nir_ss.find("txf ") == std::string::npos) {
+                std::fprintf(stderr, "[FAIL] r7_ms_read_fs(single=1) did not lower txf_ms -> txf:\n%s\n", nir_ss.c_str());
+                r7_ok = false;
+            }
+        }
+        // Cache key distinction between single-sample and MSAA modes.
+        if (r7_ok) {
+            using namespace nm_test_fixture;
+            const std::vector<uint8_t> mtlb = build_synthetic_mtlb({
+                {"fc_spec_fs", 1, kBcFcSpecialized, sizeof(kBcFcSpecialized), true},
+            });
+            NmAirCompileRequest r_msaa{};
+            r_msaa.metallib_bytes = mtlb.data();
+            r_msaa.metallib_size = mtlb.size();
+            r_msaa.function_name = "fc_spec_fs";
+            r_msaa.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+            NmAirCompileRequest r_ss = r_msaa;
+            r_ss.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+            NmAirCacheKey k_msaa{}, k_ss{};
+            if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r_msaa, &k_msaa) != NM_AIR_OK ||
+                nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r_ss, &k_ss) != NM_AIR_OK) {
+                r7_ok = false;
+            }
+            if (r7_ok && std::memcmp(k_msaa.bytes, k_ss.bytes, sizeof(k_msaa.bytes)) == 0) {
+                std::fprintf(stderr, "[FAIL] r7 cache key identical with and without NM_AIR_FLAG_SINGLE_SAMPLE\n");
+                r7_ok = false;
+            }
+        }
+        // SHOULD-FIX #2a: single_sample lowers SampleId -> 0 and SampleMask -> 1.
+        if (r7_ok) {
+            ModBuilder mb;
+            const uint32_t ti32 = mb.t_int(32);
+            const uint32_t tf32 = mb.t_float();
+            const uint32_t tv4f = mb.t_vec(tf32, 4);
+            const uint32_t fn_t = mb.t_fn(tv4f, {ti32, ti32});
+            const uint32_t fidx = mb.add_func("r7_sample_sysvals_fs", fn_t, false);
+            mb.begin_func_body(fidx, 1);
+            const uint32_t sid = mb.mod.functions[fidx].arg_value_ids[0];
+            const uint32_t smask = mb.mod.functions[fidx].arg_value_ids[1];
+            AirInst add{}; add.kind = InstKind::BinOp; add.opcode = 0; /* Add */ add.type_id = ti32; add.operands = {sid, smask};
+            const uint32_t sum = mb.emit(fidx, 0, add);
+            AirInst cvt{}; cvt.kind = InstKind::Cast; cvt.opcode = 4; /* UIToFP */ cvt.type_id = tf32; cvt.operands = {sum};
+            const uint32_t fsum = mb.emit(fidx, 0, cvt);
+            const uint32_t cz4 = mb.add_const_null(tv4f);
+            const uint32_t c0 = mb.add_const_int(ti32, 0);
+            AirInst ins{}; ins.kind = InstKind::InsertElement; ins.type_id = tv4f; ins.operands = {cz4, fsum, c0};
+            const uint32_t out_v = mb.emit(fidx, 0, ins);
+            AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {out_v};
+            mb.emit(fidx, 0, ret, false);
+
+            AirEntryPointMeta ep{};
+            ep.stage = AirStage::Fragment;
+            ep.func_val_id = mb.mod.functions[fidx].value_id;
+            ep.func_name = "r7_sample_sysvals_fs";
+            AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::SampleId;
+            AirArgMeta a1{}; a1.arg_index = 1; a1.kind = AirArgKind::SampleMask;
+            ep.inputs = {a0, a1};
+            AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+            ep.outputs = {o0};
+
+            LoweringOptions opts{};
+            opts.single_sample = true;
+            opts.capture_nir = true;
+            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+                res.nir_text.find("load_sample_id") != std::string::npos ||
+                res.nir_text.find("load_sample_mask_in") != std::string::npos) {
+                std::fprintf(stderr, "[FAIL] r7_sample_sysvals_fs did not lower SampleId/SampleMask:\n%s\n",
+                             res.nir_text.c_str());
+                r7_ok = false;
+            }
+        }
+        // MUST-FIX #2a regression test: two sibling callees foo(bufA) & bar(bufB) each allocate a local
+        // alloca holding a pointer and call shared helper load_ptr(&local). Monotonic next_synth_id
+        // guarantees bar() does NOT collide with foo()'s callee_memo entry and preserves both buffers!
+        if (r7_ok) {
+            ModBuilder mb;
+            const uint32_t tv = mb.t_void();
+            const uint32_t ti32 = mb.t_int(32);
+            const uint32_t tp_dev = mb.t_ptr(ti32, 1);
+            const uint32_t tp_loc_p = mb.t_ptr(tp_dev, 0);
+            const uint32_t helper_t = mb.t_fn(tp_dev, {tp_loc_p});
+            const uint32_t sib_t = mb.t_fn(tp_dev, {tp_dev});
+            const uint32_t main_t = mb.t_fn(tv, {tp_dev, tp_dev});
+
+            const uint32_t hidx = mb.add_func("r7_load_local_ptr", helper_t, false);
+            const uint32_t foo_idx = mb.add_func("r7_sib_foo", sib_t, false);
+            const uint32_t bar_idx = mb.add_func("r7_sib_bar", sib_t, false);
+            const uint32_t fidx = mb.add_func("r7_sib_memo_cs", main_t, false);
+            const uint32_t c1_cnt = mb.add_const_int(ti32, 1);
+            const uint32_t c11 = mb.add_const_int(ti32, 11);
+            const uint32_t c22 = mb.add_const_int(ti32, 22);
+
+            mb.begin_func_body(hidx, 1);
+            {
+                const uint32_t p_arg = mb.mod.functions[hidx].arg_value_ids[0];
+                AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tp_dev; ld.operands = {p_arg}; ld.alignment = 8;
+                const uint32_t v = mb.emit(hidx, 0, ld);
+                AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tp_dev; ret.operands = {v};
+                mb.emit(hidx, 0, ret, false);
+            }
+            auto fill_sibling = [&](uint32_t sidx) {
+                mb.begin_func_body(sidx, 1);
+                const uint32_t buf_arg = mb.mod.functions[sidx].arg_value_ids[0];
+                AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_loc_p; al.aux_type_id = tp_dev; al.operands = {c1_cnt}; al.alignment = 8;
+                const uint32_t slot = mb.emit(sidx, 0, al);
+                AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {slot, buf_arg}; st.alignment = 8;
+                mb.emit(sidx, 0, st, false);
+                AirInst call{}; call.kind = InstKind::Call; call.type_id = tp_dev;
+                call.callee_val_id = mb.mod.functions[hidx].value_id;
+                call.operands = {slot};
+                const uint32_t rv = mb.emit(sidx, 0, call);
+                AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tp_dev; ret.operands = {rv};
+                mb.emit(sidx, 0, ret, false);
+            };
+            fill_sibling(foo_idx);
+            fill_sibling(bar_idx);
+
+            mb.begin_func_body(fidx, 1);
+            const uint32_t bufA = mb.mod.functions[fidx].arg_value_ids[0];
+            const uint32_t bufB = mb.mod.functions[fidx].arg_value_ids[1];
+            AirInst cfoo{}; cfoo.kind = InstKind::Call; cfoo.type_id = tp_dev;
+            cfoo.callee_val_id = mb.mod.functions[foo_idx].value_id; cfoo.operands = {bufA};
+            const uint32_t pA = mb.emit(fidx, 0, cfoo);
+            AirInst cbar{}; cbar.kind = InstKind::Call; cbar.type_id = tp_dev;
+            cbar.callee_val_id = mb.mod.functions[bar_idx].value_id; cbar.operands = {bufB};
+            const uint32_t pB = mb.emit(fidx, 0, cbar);
+            AirInst stA{}; stA.kind = InstKind::Store; stA.type_id = tv; stA.operands = {pA, c11}; stA.alignment = 4;
+            mb.emit(fidx, 0, stA, false);
+            AirInst stB{}; stB.kind = InstKind::Store; stB.type_id = tv; stB.operands = {pB, c22}; stB.alignment = 4;
+            mb.emit(fidx, 0, stB, false);
+            AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+            mb.emit(fidx, 0, ret, false);
+
+            AirEntryPointMeta ep{};
+            ep.stage = AirStage::Compute;
+            ep.func_val_id = mb.mod.functions[fidx].value_id;
+            ep.func_name = "r7_sib_memo_cs";
+            ep.inputs = {make_buf_arg(0, 0, 1), make_buf_arg(1, 1, 1)};
+
+            LoweringOptions opts{};
+            opts.capture_nir = true;
+            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            bool saw_slot0 = false, saw_slot1 = false;
+            for (const auto &b : res.meta.bindings) {
+                if (b.metal_index == 0u && (b.access & NM_AIR_ACCESS_WRITE)) saw_slot0 = true;
+                if (b.metal_index == 1u && (b.access & NM_AIR_ACCESS_WRITE)) saw_slot1 = true;
+            }
+            if (res.status != NM_AIR_OK || !saw_slot0 || !saw_slot1) {
+                std::fprintf(stderr, "[FAIL] r7_sib_memo_cs memo collision! st=%d err=%s slot0_w=%d slot1_w=%d\n%s\n",
+                             res.status, res.error_detail.c_str(), (int)saw_slot0, (int)saw_slot1, res.nir_text.c_str());
+                r7_ok = false;
+            }
+        }
+        if (r7_ok) {
+            std::printf("[PASS] r7_single_sample_2d_ms_and_cache_key: txf_ms->txf/2D, SampleId/Mask, monotonic synth memo, distinct cache key\n");
+        } else {
+            ++failures;
+        }
+    }
+
+    // 14. IR3 spill-matrix complexity budget helper boundary & uint64 overflow test (#387)
+    {
+        bool guard_ok = true;
+        if (ir3_spill_matrix_exceeds_budget(0u, 1000000u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;
+        if (ir3_spill_matrix_exceeds_budget(1000000u, 0u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;
+        if (ir3_spill_matrix_exceeds_budget(185u, 47944u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // MPSMatrix max (~8.87M)
+        if (ir3_spill_matrix_exceeds_budget(481u, 18190u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // RenderBox max (~8.75M)
+        if (ir3_spill_matrix_exceeds_budget(4096u, 4096u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // Exact 16M boundary
+        if (!ir3_spill_matrix_exceeds_budget(4096u, 4097u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // Just over 16M
+        if (!ir3_spill_matrix_exceeds_budget(3014u, 104095u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // MXI 4x4 (~313M)
+        if (!ir3_spill_matrix_exceeds_budget(9029u, 387006u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;  // MXI 8x8 (~3.49B)
+        if (ir3_spill_matrix_exceeds_budget(1510u, 35469u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;    // MPSMatrix pre-fin (~53.6M)
+        if (!ir3_spill_matrix_exceeds_budget(UINT64_MAX, 2u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // Overflow-safe
+        if (!ir3_spill_matrix_exceeds_budget(2u, UINT64_MAX, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // Overflow-safe
+        // R9m stage-aware graphics budget: QuartzCore WindowServer fixed_frag_lph_cph (fc_generic=1:
+        // pre 4699*31625=148.6M, post 3085*25976=80.1M; worst-case all-1s: pre 168.1M, post 207.3M)
+        // MUST pass while compute MXI astc_enc_4x4/8x8 stay tightly rejected.
+        const uint64_t cs_pre = ir3_spill_matrix_limit_for_stage(true, false);
+        const uint64_t cs_post = ir3_spill_matrix_limit_for_stage(true, true);
+        const uint64_t gfx_pre = ir3_spill_matrix_limit_for_stage(false, false);
+        const uint64_t gfx_post = ir3_spill_matrix_limit_for_stage(false, true);
+        if (cs_pre != kIr3PreFinalizeBlockDefLimit || cs_post != kIr3PostFinalizeBlockDefLimit) guard_ok = false;
+        if (gfx_pre != kIr3GfxPreFinalizeBlockDefLimit || gfx_post != kIr3GfxPostFinalizeBlockDefLimit) guard_ok = false;
+        if (ir3_spill_matrix_exceeds_budget(4699u, 31625u, gfx_pre)) guard_ok = false;     // QuartzCore fixed_frag_lph_cph fc_generic=1 pre
+        if (ir3_spill_matrix_exceeds_budget(3085u, 25976u, gfx_post)) guard_ok = false;    // QuartzCore fixed_frag_lph_cph fc_generic=1 post
+        if (ir3_spill_matrix_exceeds_budget(5047u, 33312u, gfx_pre)) guard_ok = false;     // QuartzCore all-1s pre
+        if (ir3_spill_matrix_exceeds_budget(4543u, 45625u, gfx_post)) guard_ok = false;    // QuartzCore all-1s post
+        if (!ir3_spill_matrix_exceeds_budget(9029u, 387006u, gfx_pre)) guard_ok = false;   // Multi-GiB gfx bomb still rejected
+        if (!ir3_spill_matrix_exceeds_budget(3014u, 104095u, gfx_post)) guard_ok = false;  // >256M post still rejected
+        if (guard_ok) {
+            std::printf("[PASS] r8b_ir3_spill_matrix_budget_guard: compute/gfx stage budgets, QuartzCore fixed_frag_* pass, MXI rejection, overflow-safe\n");
+        } else {
+            std::fprintf(stderr, "[FAIL] r8b_ir3_spill_matrix_budget_guard\n");
+            ++failures;
+        }
+    }
+
     if (!test_v21_tier2_argbuf_global_addr_no_tier1_hijack(ir3)) ++failures;
     if (!test_v22_fp16_and_fast_derivatives(ir3)) ++failures;
 

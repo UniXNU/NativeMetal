@@ -12,6 +12,15 @@
 #include <fcntl.h>
 #include <map>
 #include <string>
+#include <memory>
+#include <mutex>
+#include <sys/mman.h>
+#ifdef __APPLE__
+#include <sys/param.h>
+#include <sys/mount.h>
+#else
+#include <sys/statvfs.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -22,7 +31,8 @@ constexpr uint32_t kCacheMagic = 0x43414D4Eu; // "NMAC" LE
 constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
 constexpr uint32_t kSemanticCompileFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
-    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 | NM_AIR_FLAG_TIER2_ARGBUF;
+    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
 
 std::atomic<uint64_t> g_tmp_seq{1};
 
@@ -896,45 +906,15 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     return NM_AIR_CACHE_STORED;
 }
 
-NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
-                                   uint32_t chip_id,
-                                   const NmAirCacheKey *key,
-                                   NmAirCompiledShader *out_shader) {
-    if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !out_shader) {
-        return NM_AIR_CACHE_ERR_INVALID;
-    }
-    std::memset(out_shader, 0, sizeof(*out_shader));
-
-    const std::string final_path = cache_entry_path(cache_dir, *key);
-    const int fd = ::open(final_path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
-    }
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        (void)::close(fd);
-        return NM_AIR_CACHE_ERR_IO;
-    }
-    if (st.st_size < 128 || static_cast<size_t>(st.st_size) > kMaxCacheFileBytes) {
-        (void)::close(fd);
+static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
+                                          size_t raw_size,
+                                          uint32_t chip_id,
+                                          const NmAirCacheKey *key,
+                                          NmAirCompiledShader *out_shader) {
+    if (!raw_data || raw_size < 128 || raw_size > kMaxCacheFileBytes) {
         return NM_AIR_CACHE_ERR_CORRUPT;
     }
-    std::vector<uint8_t> raw(static_cast<size_t>(st.st_size));
-    size_t got = 0;
-    while (got < raw.size()) {
-        ssize_t n = ::read(fd, raw.data() + got, raw.size() - got);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            (void)::close(fd);
-            return NM_AIR_CACHE_ERR_IO;
-        }
-        if (n == 0) break;
-        got += static_cast<size_t>(n);
-    }
-    (void)::close(fd);
-    if (got != raw.size()) return NM_AIR_CACHE_ERR_CORRUPT;
-
-    Reader rd{raw.data(), raw.size(), 0};
+    Reader rd{raw_data, raw_size, 0};
     uint32_t magic = 0, fmt_ver = 0, cabi_ver = 0, file_chip = 0;
     uint32_t payload_bytes = 0, rev_len = 0, ir3_len = 0;
     uint32_t n_bind = 0, n_in = 0, n_out = 0, n_fc = 0, n_ubo = 0, n_ismp = 0, n_imm = 0;
@@ -953,14 +933,14 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
     }
     if (std::memcmp(file_key, key->bytes, 32) != 0) return NM_AIR_CACHE_ERR_MISMATCH;
     if (rsv0 != 0u || rsv1 != 0u) return NM_AIR_CACHE_ERR_CORRUPT;
-    if (payload_bytes != raw.size() - 128u || ir3_len == 0 || ir3_len > payload_bytes || rev_len > 256u) {
+    if (payload_bytes != raw_size - 128u || ir3_len == 0 || ir3_len > payload_bytes || rev_len > 256u) {
         return NM_AIR_CACHE_ERR_CORRUPT;
     }
 
     std::vector<uint8_t> auth_buf;
     auth_buf.reserve(96 + payload_bytes);
-    put_bytes(auth_buf, raw.data(), 96);
-    put_bytes(auth_buf, raw.data() + 128, payload_bytes);
+    put_bytes(auth_buf, raw_data, 96);
+    put_bytes(auth_buf, raw_data + 128, payload_bytes);
     uint8_t calc_sha[32]{};
     nm::air::sha256_bytes(auth_buf.data(), auth_buf.size(), calc_sha);
     if (std::memcmp(calc_sha, file_sha, 32) != 0) return NM_AIR_CACHE_ERR_CORRUPT;
@@ -1080,8 +1060,293 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
         if (!rd.get_u32(r.imm_words[i])) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
     }
 
-    if (rd.pos != raw.size()) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+    if (rd.pos != raw_size) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
     return NM_AIR_CACHE_HIT;
+}
+
+NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
+                                   uint32_t chip_id,
+                                   const NmAirCacheKey *key,
+                                   NmAirCompiledShader *out_shader) {
+    if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !out_shader) {
+        return NM_AIR_CACHE_ERR_INVALID;
+    }
+    std::memset(out_shader, 0, sizeof(*out_shader));
+
+    const std::string final_path = cache_entry_path(cache_dir, *key);
+    const int fd = ::open(final_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        (void)::close(fd);
+        return NM_AIR_CACHE_ERR_IO;
+    }
+    if (st.st_size < 128 || static_cast<size_t>(st.st_size) > kMaxCacheFileBytes) {
+        (void)::close(fd);
+        return NM_AIR_CACHE_ERR_CORRUPT;
+    }
+    std::vector<uint8_t> raw(static_cast<size_t>(st.st_size));
+    size_t got = 0;
+    while (got < raw.size()) {
+        ssize_t n = ::read(fd, raw.data() + got, raw.size() - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            (void)::close(fd);
+            return NM_AIR_CACHE_ERR_IO;
+        }
+        if (n == 0) break;
+        got += static_cast<size_t>(n);
+    }
+    (void)::close(fd);
+    if (got != raw.size()) return NM_AIR_CACHE_ERR_CORRUPT;
+    return decode_cache_blob(raw.data(), raw.size(), chip_id, key, out_shader);
+}
+
+namespace {
+struct MappedAirPack {
+    std::string path;
+    // For writable / non-mmap packs, keep ONLY the compact header+index table (~376 KiB for 7,837
+    // shaders) in process RAM and pread() individual ~4 KiB shader payloads on hit via `fd`.
+    // Avoids allocating a 36+ MiB private anonymous heap copy in every Metal process while staying
+    // 100% immune to SIGBUS if the underlying file is modified or truncated.
+    std::unique_ptr<std::vector<uint8_t>> index_buf;
+    const uint8_t *index_base = nullptr;
+    const uint8_t *mapped_base = nullptr; // non-null only for read-only MNT_RDONLY mmap
+    int fd = -1;                          // open O_RDONLY|O_CLOEXEC fd when mapped_base == nullptr
+    size_t file_size = 0;
+    uint32_t count = 0;
+
+    MappedAirPack() = default;
+    MappedAirPack(const MappedAirPack &) = delete;
+    MappedAirPack &operator=(const MappedAirPack &) = delete;
+    ~MappedAirPack() {
+        if (fd >= 0) {
+            (void)::close(fd);
+            fd = -1;
+        }
+        if (mapped_base != nullptr && file_size > 0) {
+            (void)::munmap(const_cast<uint8_t *>(mapped_base), file_size);
+            mapped_base = nullptr;
+        }
+    }
+};
+
+constexpr size_t kPackHeaderBytes = 16u;
+constexpr size_t kPackEntryBytes = 48u;
+constexpr uint32_t kPackMaxEntries = 1u << 20;
+constexpr size_t kPackMaxFileBytes = 256u * 1024u * 1024u;
+
+static uint32_t rd_le32(const uint8_t *p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+static uint64_t rd_le64(const uint8_t *p) {
+    return uint64_t(rd_le32(p)) | (uint64_t(rd_le32(p + 4)) << 32);
+}
+
+static NmAirCacheStatus pread_all(int fd, uint8_t *dst, size_t len, uint64_t off) {
+    size_t got = 0;
+    while (got < len) {
+        const ssize_t n = ::pread(fd, dst + got, len - got, static_cast<off_t>(off + got));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return NM_AIR_CACHE_ERR_IO;
+        }
+        if (n == 0) {
+            return NM_AIR_CACHE_ERR_CORRUPT;
+        }
+        got += static_cast<size_t>(n);
+    }
+    return NM_AIR_CACHE_HIT;
+}
+
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) : fd(f) {}
+    ~ScopedFd() {
+        if (fd >= 0) (void)::close(fd);
+    }
+    ScopedFd(const ScopedFd &) = delete;
+    ScopedFd &operator=(const ScopedFd &) = delete;
+    int release() {
+        int r = fd;
+        fd = -1;
+        return r;
+    }
+};
+
+static constexpr size_t kMaxCachedPacks = 8u;
+
+static NmAirCacheStatus get_mapped_pack(const char *pack_path,
+                                        bool allow_mmap,
+                                        std::shared_ptr<const MappedAirPack> &out_pack) {
+    static std::mutex s_pack_mu;
+    static std::vector<std::shared_ptr<MappedAirPack>> s_packs;
+    std::lock_guard<std::mutex> lk(s_pack_mu);
+    for (const auto &p : s_packs) {
+        if (p->path == pack_path && (allow_mmap || p->fd >= 0)) {
+            out_pack = p;
+            return NM_AIR_CACHE_HIT;
+        }
+    }
+    ScopedFd fd_guard(::open(pack_path, O_RDONLY | O_CLOEXEC));
+    if (fd_guard.fd < 0) {
+        return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
+    }
+    struct stat st{};
+    if (::fstat(fd_guard.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return NM_AIR_CACHE_ERR_IO;
+    }
+    if (st.st_size < static_cast<off_t>(kPackHeaderBytes) ||
+        static_cast<uint64_t>(st.st_size) > kPackMaxFileBytes) {
+        return NM_AIR_CACHE_ERR_CORRUPT;
+    }
+    const size_t file_size = static_cast<size_t>(st.st_size);
+    // Only mmap when the already-open fd resides on a read-only mount (MNT_RDONLY / ST_RDONLY),
+    // avoiding path-based TOCTOU and SIGBUS on mutable/truncatable filesystems.
+    bool ro_mount = false;
+#ifdef __APPLE__
+    struct statfs sfs{};
+    if (::fstatfs(fd_guard.fd, &sfs) == 0 && (sfs.f_flags & MNT_RDONLY) != 0u) {
+        ro_mount = true;
+    }
+#else
+    struct statvfs svfs{};
+    if (::fstatvfs(fd_guard.fd, &svfs) == 0 && (svfs.f_flag & ST_RDONLY) != 0ul) {
+        ro_mount = true;
+    }
+#endif
+    const bool use_pread_index = (!allow_mmap || !ro_mount);
+    auto entry = std::make_shared<MappedAirPack>();
+    entry->path = pack_path;
+    entry->file_size = file_size;
+
+    if (use_pread_index) {
+#ifdef F_RDAHEAD
+        // Disable speculative multi-hundred-KiB kernel read-ahead on random 4 KiB shader preads.
+        (void)::fcntl(fd_guard.fd, F_RDAHEAD, 0);
+#endif
+        uint8_t hdr[kPackHeaderBytes]{};
+        const NmAirCacheStatus hst = pread_all(fd_guard.fd, hdr, kPackHeaderBytes, 0u);
+        if (hst != NM_AIR_CACHE_HIT) {
+            return hst;
+        }
+        if (std::memcmp(hdr, "NMAIRPK1", 8) != 0) {
+            return NM_AIR_CACHE_ERR_CORRUPT;
+        }
+        const uint32_t count = rd_le32(hdr + 8);
+        const uint32_t rsv = rd_le32(hdr + 12);
+        if (rsv != 0u || count > kPackMaxEntries ||
+            static_cast<uint64_t>(count) * kPackEntryBytes > file_size - kPackHeaderBytes) {
+            return NM_AIR_CACHE_ERR_CORRUPT;
+        }
+        const size_t index_bytes = kPackHeaderBytes + static_cast<size_t>(count) * kPackEntryBytes;
+        auto idx_buf = std::make_unique<std::vector<uint8_t>>(index_bytes);
+        std::memcpy(idx_buf->data(), hdr, kPackHeaderBytes);
+        if (count > 0u) {
+            const NmAirCacheStatus ist = pread_all(
+                fd_guard.fd, idx_buf->data() + kPackHeaderBytes, index_bytes - kPackHeaderBytes, kPackHeaderBytes);
+            if (ist != NM_AIR_CACHE_HIT) {
+                return ist;
+            }
+        }
+        entry->index_buf = std::move(idx_buf);
+        entry->index_base = entry->index_buf->data();
+        entry->mapped_base = nullptr;
+        entry->fd = fd_guard.release();
+        entry->count = count;
+    } else {
+        void *mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd_guard.fd, 0);
+        if (mapped == MAP_FAILED) {
+            return NM_AIR_CACHE_ERR_IO;
+        }
+        const uint8_t *base = static_cast<const uint8_t *>(mapped);
+        if (std::memcmp(base, "NMAIRPK1", 8) != 0) {
+            (void)::munmap(mapped, file_size);
+            return NM_AIR_CACHE_ERR_CORRUPT;
+        }
+        const uint32_t count = rd_le32(base + 8);
+        const uint32_t rsv = rd_le32(base + 12);
+        if (rsv != 0u || count > kPackMaxEntries ||
+            static_cast<uint64_t>(count) * kPackEntryBytes > file_size - kPackHeaderBytes) {
+            (void)::munmap(mapped, file_size);
+            return NM_AIR_CACHE_ERR_CORRUPT;
+        }
+        entry->index_base = base;
+        entry->mapped_base = base;
+        entry->fd = -1;
+        entry->count = count;
+    }
+    // Replace any existing entry for the same path and keep s_packs bounded so distinct paths never leak fds.
+    s_packs.erase(
+        std::remove_if(s_packs.begin(), s_packs.end(),
+                       [&](const std::shared_ptr<MappedAirPack> &p) { return p->path == pack_path; }),
+        s_packs.end());
+    if (s_packs.size() >= kMaxCachedPacks) {
+        s_packs.erase(s_packs.begin());
+    }
+    s_packs.push_back(entry);
+    out_pack = std::move(entry);
+    return NM_AIR_CACHE_HIT;
+}
+} // namespace
+
+NmAirCacheStatus nm_air_cache_load_pack_ex(const char *pack_path,
+                                           uint32_t chip_id,
+                                           const NmAirCacheKey *key,
+                                           int allow_mmap,
+                                           NmAirCompiledShader *out_shader) {
+    if (!pack_path || !pack_path[0] || !valid_hex_key(key) || !out_shader) {
+        return NM_AIR_CACHE_ERR_INVALID;
+    }
+    std::memset(out_shader, 0, sizeof(*out_shader));
+    std::shared_ptr<const MappedAirPack> pack;
+    NmAirCacheStatus pst = get_mapped_pack(pack_path, allow_mmap != 0, pack);
+    if (pst != NM_AIR_CACHE_HIT) return pst;
+    if (!pack || pack->count == 0u) return NM_AIR_CACHE_MISS;
+
+    const size_t file_size = pack->file_size;
+    const uint32_t count = pack->count;
+    const uint64_t table_end = kPackHeaderBytes + static_cast<uint64_t>(count) * kPackEntryBytes;
+    uint32_t lo = 0, hi = count;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        const uint8_t *ent = pack->index_base + kPackHeaderBytes + static_cast<size_t>(mid) * kPackEntryBytes;
+        const int cmp = std::memcmp(ent, key->bytes, NM_AIR_CACHE_KEY_BYTES);
+        if (cmp < 0) {
+            lo = mid + 1u;
+        } else if (cmp > 0) {
+            hi = mid;
+        } else {
+            const uint64_t off = rd_le64(ent + 32);
+            const uint64_t sz = rd_le64(ent + 40);
+            if (off < table_end || sz < 128u || sz > kMaxCacheFileBytes ||
+                off > file_size || sz > file_size - off) {
+                return NM_AIR_CACHE_ERR_CORRUPT;
+            }
+            // Read/copy matched blob once into a local snapshot so SHA-256 verification and
+            // deserialization operate on immutable bytes with zero TOCTOU or SIGBUS risk.
+            std::vector<uint8_t> blob_copy(static_cast<size_t>(sz));
+            if (pack->mapped_base != nullptr) {
+                std::memcpy(blob_copy.data(), pack->mapped_base + off, static_cast<size_t>(sz));
+            } else if (pack->fd >= 0) {
+                const NmAirCacheStatus rst = pread_all(pack->fd, blob_copy.data(), static_cast<size_t>(sz), off);
+                if (rst != NM_AIR_CACHE_HIT) return rst;
+            } else {
+                return NM_AIR_CACHE_ERR_IO;
+            }
+            return decode_cache_blob(blob_copy.data(), blob_copy.size(), chip_id, key, out_shader);
+        }
+    }
+    return NM_AIR_CACHE_MISS;
+}
+
+NmAirCacheStatus nm_air_cache_load_pack(const char *pack_path,
+                                        uint32_t chip_id,
+                                        const NmAirCacheKey *key,
+                                        NmAirCompiledShader *out_shader) {
+    return nm_air_cache_load_pack_ex(pack_path, chip_id, key, 0, out_shader);
 }
 
 NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,

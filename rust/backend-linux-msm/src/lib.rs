@@ -288,6 +288,11 @@ impl LinuxMsmBackend {
     }
 
     /// Write CPU bytes into a mapped BO at `offset` and ensure GPU visibility.
+    #[cfg(not(target_os = "linux"))]
+    pub fn write_bo(&mut self, _token: NmResourceToken, _offset: u64, _data: &[u8]) -> Result<(), LinuxMsmError> {
+        Err(LinuxMsmError::UnsupportedPlatform)
+    }
+
     #[cfg(target_os = "linux")]
     pub fn write_bo(&mut self, token: NmResourceToken, offset: u64, data: &[u8]) -> Result<(), LinuxMsmError> {
         let bo = self.bos.get(&token.id).ok_or(LinuxMsmError::UnknownBo(token))?;
@@ -310,6 +315,11 @@ impl LinuxMsmBackend {
     }
 
     /// Read GPU-written bytes from a mapped BO at `offset` after ensuring CPU visibility.
+    #[cfg(not(target_os = "linux"))]
+    pub fn read_bo(&mut self, _token: NmResourceToken, _offset: u64, _len: usize) -> Result<Vec<u8>, LinuxMsmError> {
+        Err(LinuxMsmError::UnsupportedPlatform)
+    }
+
     #[cfg(target_os = "linux")]
     pub fn read_bo(&mut self, token: NmResourceToken, offset: u64, len: usize) -> Result<Vec<u8>, LinuxMsmError> {
         let bo = self.bos.get(&token.id).ok_or(LinuxMsmError::UnknownBo(token))?;
@@ -331,6 +341,11 @@ impl LinuxMsmBackend {
         Ok(out)
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn free_bo(&mut self, _token: NmResourceToken) -> Result<(), LinuxMsmError> {
+        Err(LinuxMsmError::UnsupportedPlatform)
+    }
+
     #[cfg(target_os = "linux")]
     pub fn free_bo(&mut self, token: NmResourceToken) -> Result<(), LinuxMsmError> {
         let bo = self.bos.remove(&token.id).ok_or(LinuxMsmError::UnknownBo(token))?;
@@ -338,6 +353,15 @@ impl LinuxMsmBackend {
     }
 
     /// Submit one or more A740 PM4 indirect buffers referencing existing BOs via `DRM_IOCTL_MSM_GEM_SUBMIT`.
+    #[cfg(not(target_os = "linux"))]
+    pub fn submit_ibs(
+        &mut self,
+        _ibs: &[MsmIbSubmitSlice<'_>],
+        _bo_refs: &[MsmBoRef],
+    ) -> Result<NmFenceToken, LinuxMsmError> {
+        Err(LinuxMsmError::UnsupportedPlatform)
+    }
+
     #[cfg(target_os = "linux")]
     pub fn submit_ibs(
         &mut self,

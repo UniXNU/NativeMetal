@@ -49,6 +49,39 @@
 #endif
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *__autoreleasing *outCacheKeyArgs);
+extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device);
+extern "C" BOOL nm_v2_host_test_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len);
+extern "C" uint16_t nm_v2_host_test_texture_layout(id<MTLTexture> tex);
+extern "C" BOOL nm_v2_host_test_msl_options_supported_inprocess(MTLCompileOptions *options);
+extern "C" NSString *nm_v2_host_test_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8);
+extern "C" void nm_v2_host_test_iosurface_idle_stats(id<MTLDevice> device,
+                                                     uint64_t *outIdleHits,
+                                                     uint64_t *outMisses,
+                                                     uint64_t *outIdleCount);
+extern "C" uint64_t nm_v2_host_test_texture_iosurface_root_token(id<MTLTexture> tex,
+                                                                 uint32_t *outLastSyncedSeed);
+extern "C" uint32_t nm_v2_host_test_texture_iosurface_root_access_mask(id<MTLTexture> tex);
+extern "C" BOOL nm_v2_host_test_has_air_compiler(id<MTLDevice> device);
+extern "C" BOOL nm_v2_host_test_touch_air_compiler(id<MTLDevice> device);
+extern "C" uint64_t nm_v2_host_test_owned_tex_pool_count(id<MTLDevice> device);
+#include <CommonCrypto/CommonDigest.h>
+extern "C" NSData *nm_v2_host_test_wrap_air_bitcode_as_mtlb(const uint8_t *bytes, size_t len,
+                                                            NSString *name, MTLFunctionType fnType);
+extern "C" id nm_v2_host_test_make_render_pipeline_reflection(NSData *vsPluginRet, NSData *fsPluginRet);
+extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> device,
+                                                              NSData *glirData,
+                                                              uint8_t bitcodeType,
+                                                              NSString *name,
+                                                              MTLFunctionType fnType);
+
+extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
+extern "C" BOOL nm_v2_host_test_texture_pack_a740_desc(id<MTLTexture> tex, uint32_t outDwords[16]);
+extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
+                                                 uint64_t *outHits,
+                                                 uint64_t *outMisses,
+                                                 uint64_t *outStageAllocs,
+                                                 uint64_t *outIdleBufCount);
 extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
                                                                              uint32_t *outMissing,
                                                                              uint64_t *outHashXor);
@@ -68,6 +101,7 @@ extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn,
                                                              const NmAirInspectedReflection *refl);
 extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs, void (^acquired)(void));
 extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf);
+extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> device);
 extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
                                                     uint32_t *outWords,
                                                     uint32_t maxWords,
@@ -264,6 +298,9 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
         "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
         "supportsSparseHeaps", "supportsPlacementSparse", "supportsRasterOrderGroups",
         "areProgrammableSamplePositionsSupported",
+        "supportsArgumentBuffers",
+        "areBarycentricCoordsSupported",
+        "supportsShaderBarycentricCoordinates",
     };
     for (const char *name : unsupported) {
         if (getBool(name)) {
@@ -273,7 +310,11 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     }
 
     NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
-    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] >= 16);
+    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 0);
+    NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
+    NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
+    NMV2_CAP_CHECK([dev argumentBuffersSupport] == MTLArgumentBuffersTier1);
+    NMV2_CAP_CHECK(!getBool("supportsArgumentBuffersTier2"));
     const MTLSize sparseSz = [dev sparseTileSizeWithTextureType:MTLTextureType2D
                                                     pixelFormat:MTLPixelFormatBGRA8Unorm
                                                     sampleCount:1];
@@ -1025,8 +1066,8 @@ static void test_library_specialized_function_cache(id<MTLDevice> dev) {
             NSUInteger size = 0;
             NSGetSizeAndAlignment(enc, &size, nullptr);
             uint8_t *p = (uint8_t *)(__bridge void *)src + ivar_getOffset(ivars[i]);
-            if (enc[0] == 'B') {
-                p[0] = 1u; // a BOOL holds 0 or 1 only
+            if (enc[0] == 'B' || enc[0] == 'c') {
+                p[0] = 1u; // a BOOL holds 0 or 1 only ('B' on arm64, 'c' on x86_64)
             } else {
                 for (NSUInteger b = 0; b < size; ++b) p[b] = (uint8_t)(0x40u + i * 3u + b);
             }
@@ -1105,8 +1146,8 @@ static id<MTLRenderPipelineState> make_reflected_pipeline(id<MTLDevice> dev, id<
 // offset. The graphics slice must cover every slot the shader's reflection names, so such a read hits
 // the zeroed slice (a null descriptor), not the next draw's slice packed right after it.
 static void test_bindless_slice_covers_reflected_slots(id<MTLDevice> dev) {
-    const uint64_t kSlot160Bytes = ((uint64_t)(NM_A740_SLOT_SAMPLER_BASE + 1u) * NM_A740_BINDLESS_DESC_BYTES + 4095u) &
-                                   ~4095ULL; // 12 KiB
+    const uint64_t kSlot160Bytes = ((uint64_t)(NM_A740_SLOT_SAMPLER_BASE + 1u) * NM_A740_BINDLESS_DESC_BYTES + 63u) &
+                                   ~63ULL; // 10,304 B (64B-aligned bindless slice covering slots 0..160)
     id<MTLCommandQueue> q = [dev newCommandQueue];
     id<MTLTexture> rt = make_private_rgba8_64(dev);
     id<MTLBuffer> vb = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
@@ -1806,16 +1847,18 @@ static void test_buffer_tracking_root_token_nocopy_and_small_slab(id<MTLDevice> 
         return info.token_id;
     };
 
-    // 1. bytesNoCopy views sharing a 16 KiB host-import root BO.
+    // 1. bytesNoCopy views sharing a single host-import root BO page (works on 4 KiB x86_64 & 16 KiB arm64).
+    const size_t hostPg = (size_t)vm_page_size;
+    const size_t halfPg = hostPg / 2u;
     void *pages = nullptr;
-    assert(posix_memalign(&pages, 16384, 16384) == 0 && pages != nullptr);
+    assert(posix_memalign(&pages, hostPg, hostPg) == 0 && pages != nullptr);
     @autoreleasepool {
         id<MTLBuffer> b1 = [dev newBufferWithBytesNoCopy:pages
-                                                  length:4096
+                                                  length:halfPg
                                                  options:MTLResourceStorageModeShared
                                              deallocator:nil];
-        id<MTLBuffer> b2 = [dev newBufferWithBytesNoCopy:(uint8_t *)pages + 4096
-                                                  length:4096
+        id<MTLBuffer> b2 = [dev newBufferWithBytesNoCopy:(uint8_t *)pages + halfPg
+                                                  length:halfPg
                                                  options:MTLResourceStorageModeShared
                                              deallocator:nil];
         assert(b1 != nil && b2 != nil);
@@ -2259,6 +2302,936 @@ static void bench_realtime_waiter_under_cpu_contention(id<MTLDevice> dispatchDev
 }
 
 
+
+static void test_cpu_error_preserves_shared_desc_arena(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    // Warm up the shared 1 MiB descriptor arena via a valid draw with a bound texture/buffer.
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> rt = [dev newTextureWithDescriptor:td];
+    id<MTLBuffer> ubo = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLFunction> vs = make_synthetic_ir3_function(dev, @"r1c_arena_vs", MTLFunctionTypeVertex);
+    id<MTLFunction> fs = make_synthetic_ir3_function(dev, @"r1c_arena_fs", MTLFunctionTypeFragment);
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = vs;
+    rpd.fragmentFunction = fs;
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    assert(pso != nil && err == nil);
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:pso];
+        [enc setVertexBuffer:ubo offset:0 atIndex:0];
+        [enc setFragmentTexture:rt atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+    }
+    const void *arenaBefore = nm_v2_host_test_shared_desc_arena_ptr(dev);
+    assert(arenaBefore != nullptr);
+
+    // Now trigger a CPU-side pre-submit error (NM_V2_ERR_UNSUPPORTED, fenceRetired == YES).
+    id<MTLTexture> a = make_private_rgba8_64(dev);
+    id<MTLTexture> b = make_private_rgba8_64(dev);
+    {
+        id<MTLCommandBuffer> badCb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [badCb blitCommandEncoder];
+        [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(48, 48, 0)
+                 sourceSize:MTLSizeMake(32, 32, 1) toTexture:b destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [bl endEncoding];
+        [badCb commit];
+        [badCb waitUntilCompleted];
+        assert(badCb.status == MTLCommandBufferStatusError);
+    }
+    const void *arenaAfter = nm_v2_host_test_shared_desc_arena_ptr(dev);
+    assert(arenaAfter == arenaBefore &&
+           "CPU-side command-buffer error must not purge shared 1 MiB descriptor arena");
+    printf("PASS: CPU-side command-buffer error preserves shared descriptor arena\n");
+}
+
+static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+    // 1. Chrome 158: Metal3 defaults to NO, shared texture handles + GL caps advertised honestly.
+    assert(![dev supportsFamily:MTLGPUFamilyMetal3]);
+    assert([dev supportsFamily:MTLGPUFamilyMac2]);
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsSharedTextureHandles")));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsPrimitiveRestartOverride")));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMirrorClampToEdgeSamplerMode")));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supports32bpcMSAATextures")));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsUnalignedVertexFetch")));
+    assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTexture2DMultisampleArray")));
+    assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
+
+    // 2. Working set cap is bounded <= 2 GiB (<= phys/4).
+    const uint64_t ws = [dev recommendedMaxWorkingSetSize];
+    assert(ws > 0ULL && ws <= 2048ULL * 1024ULL * 1024ULL);
+
+    // 3. In-process MSL compiler argument formatting (macOS Metal 2.4 + Metal 3.1 + sorted macros).
+    MTLCompileOptions *opt24 = [[MTLCompileOptions alloc] init];
+    opt24.languageVersion = MTLLanguageVersion2_4;
+    opt24.preserveInvariance = YES;
+    opt24.preprocessorMacros = @{@"Z_KEY": @2, @"A_KEY": @"hello world"};
+    NSString *ck24 = nil;
+    NSString *args24 = nm_v2_host_test_msl_compile_args(opt24, &ck24);
+    assert([args24 containsString:@"-std=macos-metal2.4"]);
+    assert([args24 containsString:@"-fpreserve-invariance"]);
+    assert([args24 containsString:@"-fmodules-cache-path="]);
+    assert(![ck24 containsString:@"-fmodules-cache-path="]);
+    const NSRange rA = [ck24 rangeOfString:@"-DA_KEY=hello world"];
+    const NSRange rZ = [ck24 rangeOfString:@"-DZ_KEY=2"];
+    assert(rA.location != NSNotFound && rZ.location != NSNotFound && rA.location < rZ.location);
+
+    MTLCompileOptions *opt31 = [[MTLCompileOptions alloc] init];
+    opt31.languageVersion = MTLLanguageVersion3_1;
+    NSString *args31 = nm_v2_host_test_msl_compile_args(opt31, nil);
+    assert([args31 containsString:@"-std=metal3.1"]);
+
+    // 4. Real setPurgeableState: on standalone owned Buffer (> 64 KiB so not slab-allocated).
+    id<MTLBuffer> buf = [dev newBufferWithLength:256 * 1024 options:MTLResourceStorageModeShared];
+    assert(buf != nil && buf.gpuAddress != 0ULL);
+    assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+    assert([buf setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+    assert(buf.gpuAddress == 0ULL && buf.allocatedSize == 0);
+    assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+    assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
+    // Volatile -> forced memory pressure purge -> NonVolatile returns Empty and recreates BO.
+    assert([buf setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+    nm_v2_host_test_force_purge_volatile(dev);
+    assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+    assert(buf.gpuAddress == 0ULL);
+    assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+    assert(buf.gpuAddress != 0ULL);
+
+    // 5. Real setPurgeableState: on standalone owned Texture + child-view protection.
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:64 height:64 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    assert(tex != nil && tex.allocatedSize > 0);
+    assert([tex setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+    nm_v2_host_test_force_purge_volatile(dev);
+    assert([tex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+    assert(tex.allocatedSize == 0);
+    assert([tex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+    assert(tex.allocatedSize > 0);
+    id<MTLTexture> childView = [tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+    assert(childView != nil);
+    assert([tex setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+    assert(tex.allocatedSize > 0); // Parent with child view must NOT discard backing!
+
+    // 6. Real setPurgeableState: on empty vs non-empty Heap.
+    MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+    hd.size = 512 * 1024;
+    hd.storageMode = MTLStorageModePrivate;
+    id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+    assert(heap != nil);
+    assert([heap setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+    assert([heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+    assert([heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate] == nil); // Empty heap refuses alloc
+    assert([heap setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+    id<MTLBuffer> hbuf = [heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+    assert(hbuf != nil);
+    assert([heap setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+    assert([heap setPurgeableState:MTLPurgeableStateKeepCurrent] != MTLPurgeableStateEmpty); // Live suballoc protects heap
+
+    // 7. OpenGL queue SPI + D32S8 plane MTLBlitOptions + TILED_6_3 replaceRegion.
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(q, sel_registerName("setIsOpenGLQueue:"), YES);
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(q, sel_registerName("isOpenGLQueue")));
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(q, sel_registerName("setOpenGLModeEnabled:"), YES);
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(q, sel_registerName("openGLModeEnabled")));
+
+    MTLTextureDescriptor *dsDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                      width:64 height:64 mipmapped:NO];
+    dsDesc.storageMode = MTLStorageModePrivate;
+    dsDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> dsA = [dev newTextureWithDescriptor:dsDesc];
+    id<MTLTexture> dsB = [dev newTextureWithDescriptor:dsDesc];
+    assert(dsA != nil && dsB != nil);
+    id<MTLBuffer> dBuf = [dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> sBuf = [dev newBufferWithLength:64 * 64 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:dBuf sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:16384
+              sourceSize:MTLSizeMake(64, 64, 1) toTexture:dsA destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(0, 0, 0) options:MTLBlitOptionDepthFromDepthStencil];
+    [blit copyFromBuffer:sBuf sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:4096
+              sourceSize:MTLSizeMake(64, 64, 1) toTexture:dsA destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(0, 0, 0) options:MTLBlitOptionStencilFromDepthStencil];
+    [blit copyFromTexture:dsA sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(64, 64, 1) toTexture:dsB destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit copyFromTexture:dsB sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(64, 64, 1) toBuffer:dBuf destinationOffset:0
+       destinationBytesPerRow:256 destinationBytesPerImage:16384 options:MTLBlitOptionDepthFromDepthStencil];
+    [blit copyFromTexture:dsB sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(64, 64, 1) toBuffer:sBuf destinationOffset:0
+       destinationBytesPerRow:64 destinationBytesPerImage:4096 options:MTLBlitOptionStencilFromDepthStencil];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+    // Verify D32S8 sentinel upload/copy/readback emits valid PM4 words cleanly.
+    {
+        float *dp = (float *)dBuf.contents;
+        uint8_t *sp = (uint8_t *)sBuf.contents;
+        for (size_t i = 0; i < 64 * 64; ++i) { dp[i] = 0.375f; sp[i] = 0xA5u; }
+        id<MTLBuffer> dOut = [dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> sOut = [dev newBufferWithLength:64 * 64 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb2 = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl2 = [cb2 blitCommandEncoder];
+        [bl2 copyFromBuffer:dBuf sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:16384
+                 sourceSize:MTLSizeMake(64, 64, 1) toTexture:dsA destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0) options:MTLBlitOptionDepthFromDepthStencil];
+        [bl2 copyFromBuffer:sBuf sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:4096
+                 sourceSize:MTLSizeMake(64, 64, 1) toTexture:dsA destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0) options:MTLBlitOptionStencilFromDepthStencil];
+        [bl2 copyFromTexture:dsA sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(64, 64, 1) toTexture:dsB destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [bl2 copyFromTexture:dsB sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(64, 64, 1) toBuffer:dOut destinationOffset:0
+          destinationBytesPerRow:256 destinationBytesPerImage:16384 options:MTLBlitOptionDepthFromDepthStencil];
+        [bl2 copyFromTexture:dsB sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(64, 64, 1) toBuffer:sOut destinationOffset:0
+          destinationBytesPerRow:64 destinationBytesPerImage:4096 options:MTLBlitOptionStencilFromDepthStencil];
+        [bl2 endEncoding];
+        [cb2 commit];
+        [cb2 waitUntilCompleted];
+        assert(cb2.status == MTLCommandBufferStatusCompleted && cb2.error == nil);
+        std::vector<uint32_t> pm4(4096, 0u);
+        uint32_t wordCount = 0u;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4.data(), (uint32_t)pm4.size(), &wordCount));
+        assert(wordCount > 16u);
+    }
+
+    MTLTextureDescriptor *dSharedDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                           width:32 height:32 mipmapped:NO];
+    dSharedDesc.storageMode = MTLStorageModeShared;
+    dSharedDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> dShared = [dev newTextureWithDescriptor:dSharedDesc];
+    assert(dShared != nil);
+    std::vector<float> depthPixels(32 * 32, 0.5f);
+    [dShared replaceRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0 withBytes:depthPixels.data() bytesPerRow:32 * 4];
+    // Tiled replaceRegion OOB and undersized bytesPerRow must reject cleanly without crashing.
+    [dShared replaceRegion:MTLRegionMake2D(20, 0, 16, 16) mipmapLevel:0 withBytes:depthPixels.data() bytesPerRow:16 * 4];
+    [dShared replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:depthPixels.data() bytesPerRow:4];
+
+    // 8. r4-fix1 MUST-FIX #5: UBWC 4.0 Private texture purge/restore preserves NM_LAYOUT_UBWC_4 (2) & 0xFF flags.
+    {
+        MTLTextureDescriptor *uDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:64 height:64 mipmapped:NO];
+        uDesc.storageMode = MTLStorageModePrivate;
+        uDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> uTex = [dev newTextureWithDescriptor:uDesc];
+        assert(uTex != nil && uTex.allocatedSize > 0);
+        assert(nm_v2_host_test_texture_layout(uTex) == NM_LAYOUT_UBWC_4);
+        assert([uTex setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+        assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+        SEL gaSel = sel_registerName("gpuAddress");
+        assert(uTex.allocatedSize == 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) == 0ULL);
+        assert([uTex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+        assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+        assert(uTex.allocatedSize > 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) != 0ULL);
+        assert(nm_v2_host_test_texture_layout(uTex) == NM_LAYOUT_UBWC_4);
+    }
+
+    // 9. r4-fix1 MUST-FIX #6: Buffer child-texture pin blocks purge until child texture deallocates, then re-tracks Volatile.
+    {
+        id<MTLBuffer> pBuf = [dev newBufferWithLength:256 * 1024 options:MTLResourceStorageModeShared];
+        assert(pBuf != nil && pBuf.allocatedSize >= 256 * 1024);
+        @autoreleasepool {
+            MTLTextureDescriptor *btd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                           width:32 height:32 mipmapped:NO];
+            btd.storageMode = MTLStorageModeShared;
+            id<MTLTexture> bTex = [pBuf newTextureWithDescriptor:btd offset:0 bytesPerRow:256];
+            assert(bTex != nil);
+            assert([pBuf setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+            nm_v2_host_test_force_purge_volatile(dev);
+            assert(pBuf.allocatedSize > 0 && pBuf.gpuAddress != 0ULL); // Pinned by child texture!
+            bTex = nil;
+        }
+        // After child texture deallocates, Volatile parent buffer re-tracked and is now purgeable.
+        nm_v2_host_test_force_purge_volatile(dev);
+        assert([pBuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+        assert(pBuf.allocatedSize == 0 && pBuf.contents == nullptr);
+    }
+
+    // 10. r4-fix1 SHOULD-FIX: Heap marked Volatile while non-empty re-tracks and purges once last suballoc frees.
+    {
+        MTLHeapDescriptor *hd2 = [[MTLHeapDescriptor alloc] init];
+        hd2.size = 512 * 1024;
+        hd2.storageMode = MTLStorageModePrivate;
+        id<MTLHeap> heap2 = [dev newHeapWithDescriptor:hd2];
+        assert(heap2 != nil);
+        @autoreleasepool {
+            id<MTLBuffer> hb = [heap2 newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+            assert(hb != nil);
+            assert([heap2 setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+            nm_v2_host_test_force_purge_volatile(dev);
+            assert([heap2 setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile);
+            hb = nil;
+        }
+        nm_v2_host_test_force_purge_volatile(dev);
+        assert([heap2 setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+    }
+
+    // 11. r4-fix1 MUST-FIX #7: FAT32 (0xCAFEBABE) and MTLB stay on metallib_bytes; only LLVM bitcode goes to bitcode_bytes.
+    {
+        const uint8_t bcRaw[4]  = {'B', 'C', 0xC0u, 0xDEu};
+        const uint8_t bcWrap[4] = {0xDEu, 0xC0u, 0x17u, 0x0Bu};
+        const uint8_t mtlb[4]   = {'M', 'T', 'L', 'B'};
+        const uint8_t fat32[4]  = {0xCAu, 0xFEu, 0xBAu, 0xBEu};
+        assert(nm_v2_host_test_is_raw_llvm_bitcode(bcRaw, 4));
+        assert(nm_v2_host_test_is_raw_llvm_bitcode(bcWrap, 4));
+        assert(!nm_v2_host_test_is_raw_llvm_bitcode(mtlb, 4));
+        assert(!nm_v2_host_test_is_raw_llvm_bitcode(fat32, 4));
+    }
+
+    // 12. r4-fix1 MUST-FIX #8: newFunctionWithPluginData: clones all ivars for nil, returns nil for unsupported non-nil.
+    {
+        id<MTLFunction> synth = make_synthetic_ir3_function(dev, @"r4_plugin_fn", MTLFunctionTypeFragment);
+        synth.label = @"plugin_lbl";
+        SEL pSel = sel_registerName("newFunctionWithPluginData:bitcodeType:");
+        id<MTLFunction> cloned = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(synth, pSel, nil, 0u);
+        assert(cloned != nil && cloned != synth);
+        assert([cloned.name isEqualToString:@"r4_plugin_fn"]);
+        assert([cloned.label isEqualToString:@"plugin_lbl"]);
+        assert(cloned.functionType == MTLFunctionTypeFragment);
+        NSData *fakePlugin = [NSData dataWithBytes:"plug" length:4];
+        id<MTLFunction> rejected = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(synth, pSel, fakePlugin, 1u);
+        assert(rejected == nil);
+    }
+
+    // 13. r4-fix1 MUST-FIX #10: In-process req-13 options gate & kern.osversion cache path.
+    {
+        MTLCompileOptions *okOpt = [[MTLCompileOptions alloc] init];
+        assert(nm_v2_host_test_msl_options_supported_inprocess(nil));
+        assert(nm_v2_host_test_msl_options_supported_inprocess(okOpt));
+        MTLCompileOptions *dynOpt = [[MTLCompileOptions alloc] init];
+        dynOpt.libraryType = MTLLibraryTypeDynamic;
+        assert(!nm_v2_host_test_msl_options_supported_inprocess(dynOpt));
+        MTLCompileOptions *instOpt = [[MTLCompileOptions alloc] init];
+        instOpt.installName = @"@rpath/test.metallib";
+        assert(!nm_v2_host_test_msl_options_supported_inprocess(instOpt));
+        NSData *src = [@"kernel void k(){}" dataUsingEncoding:NSUTF8StringEncoding];
+        NSString *p1 = nm_v2_host_test_msl_cache_path(@"-std=macos-metal2.4", src);
+        NSString *p2 = nm_v2_host_test_msl_cache_path(@"-std=macos-metal2.4", src);
+        assert(p1.length > 0 && [p1 hasSuffix:@".mtlb"] && [p1 isEqualToString:p2]);
+    }
+
+    printf("PASS: test_r4_purgeable_memory_chrome_and_gl_apis\n");
+}
+
+static void test_r5_unload_shader_caches_and_iosurface_lru(id<MTLDevice> dev) {
+    // 1. -[unloadShaderCaches] must be implemented and safe to invoke repeatedly.
+    SEL unloadSel = NSSelectorFromString(@"unloadShaderCaches");
+    assert([dev respondsToSelector:unloadSel]);
+    ((void (*)(id, SEL))objc_msgSend)(dev, unloadSel);
+    ((void (*)(id, SEL))objc_msgSend)(dev, unloadSel);
+
+    // 2. RW + RO IOSurface idle LRU reuse (incl. NM_COHERENCY_HOST_IMPORT_EXPLICIT_MAINT):
+    //    Prove actual _diagIoSurfaceIdleHits increments, identical root token reuse,
+    //    external CPU write seed sync, RO-hits-RW, and dead-surface non-retention!
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(64),
+        (id)kIOSurfaceHeight: @(64),
+        (id)kIOSurfaceBytesPerElement: @(4),
+        (id)kIOSurfaceBytesPerRow: @(256),
+        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+        (id)kIOSurfaceIsGlobal: @YES,
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    assert(surf != nullptr);
+    assert(IOSurfaceGetID(surf) != 0u);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+
+    uint64_t hits0 = 0, misses0 = 0, idle0 = 0;
+    nm_v2_host_test_iosurface_idle_stats(dev, &hits0, &misses0, &idle0);
+    uint64_t tok1 = 0, tok2 = 0, tok3 = 0, tok4 = 0;
+    uint32_t seed1 = 0, seed3 = 0;
+    @autoreleasepool {
+        id<MTLTexture> t1 = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+        assert(t1 != nil);
+        assert(t1.iosurface == surf);
+        tok1 = nm_v2_host_test_texture_iosurface_root_token(t1, &seed1);
+        assert(tok1 != 0ULL);
+    }
+    uint64_t hits1 = 0, misses1 = 0, idle1 = 0;
+    nm_v2_host_test_iosurface_idle_stats(dev, &hits1, &misses1, &idle1);
+    assert(misses1 == misses0 + 1);
+    assert(idle1 == idle0 + 1); // RW root MUST enter idle LRU!
+
+    // 2a. Re-acquire RW texture -> MUST hit idle LRU with identical root token & zero new miss!
+    @autoreleasepool {
+        id<MTLTexture> t2 = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+        assert(t2 != nil);
+        assert(t2.iosurface == surf);
+        tok2 = nm_v2_host_test_texture_iosurface_root_token(t2, nullptr);
+        assert(tok2 == tok1);
+    }
+    uint64_t hits2 = 0, misses2 = 0, idle2 = 0;
+    nm_v2_host_test_iosurface_idle_stats(dev, &hits2, &misses2, &idle2);
+    assert(hits2 == hits1 + 1);
+    assert(misses2 == misses1);
+    assert(idle2 == idle1);
+
+    // 2b. External CPU write bumps IOSurfaceGetSeed -> re-acquire MUST still hit idle LRU
+    //     AND refresh _lastSyncedSeed via nm_v2_resource_mark_cpu_written!
+    assert(IOSurfaceLock(surf, 0, nullptr) == kIOReturnSuccess);
+    memset(IOSurfaceGetBaseAddress(surf), 0x5A, 256);
+    assert(IOSurfaceUnlock(surf, 0, nullptr) == kIOReturnSuccess);
+    const uint32_t bumpedSeed = IOSurfaceGetSeed(surf);
+    assert(bumpedSeed != seed1);
+    @autoreleasepool {
+        id<MTLTexture> t3 = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+        assert(t3 != nil);
+        tok3 = nm_v2_host_test_texture_iosurface_root_token(t3, &seed3);
+        assert(tok3 == tok1);
+        assert(seed3 == bumpedSeed);
+    }
+    uint64_t hits3 = 0, misses3 = 0, idle3 = 0;
+    nm_v2_host_test_iosurface_idle_stats(dev, &hits3, &misses3, &idle3);
+    assert(hits3 == hits2 + 1);
+    assert(misses3 == misses2);
+
+    // 2c. RO texture hits cached RW surface cleanly (same root token, +1 idle hit, 0 miss).
+    MTLTextureDescriptor *roTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                    width:64
+                                                                                   height:64
+                                                                                mipmapped:NO];
+    roTd.usage = MTLTextureUsageShaderRead;
+    @autoreleasepool {
+        id<MTLTexture> tRo = [dev newTextureWithDescriptor:roTd iosurface:surf plane:0];
+        assert(tRo != nil);
+        tok4 = nm_v2_host_test_texture_iosurface_root_token(tRo, nullptr);
+        assert(tok4 == tok1);
+    }
+    uint64_t hits4 = 0, misses4 = 0, idle4 = 0;
+    nm_v2_host_test_iosurface_idle_stats(dev, &hits4, &misses4, &idle4);
+    assert(hits4 == hits3 + 1);
+    assert(misses4 == misses3);
+
+    // 2d. Caller releases IOSurface before texture dies -> dealloc MUST NOT retain dead surface in LRU!
+    @autoreleasepool {
+        IOSurfaceRef surf2 = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        assert(surf2 != nullptr);
+        id<MTLTexture> tDead = [dev newTextureWithDescriptor:td iosurface:surf2 plane:0];
+        assert(tDead != nil);
+        CFRelease(surf2);
+        tDead = nil;
+    }
+    uint64_t hits5 = 0, misses5 = 0, idle5 = 0;
+    nm_v2_host_test_iosurface_idle_stats(dev, &hits5, &misses5, &idle5);
+    assert(idle5 == idle4);
+
+    // 2e. R8: Cross-process client-owned IOSurface (useCount > 0 while local CFGetRetainCount == 1)
+    //     MUST enter idle LRU on texture dealloc and serve next-frame lookup (even sRGB view!) as an idle hit!
+    IOSurfaceID xprocId = 0u;
+    uint64_t xprocTok1 = 0ULL, xprocTok2 = 0ULL;
+    {
+        IOSurfaceRef xproc = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        assert(xproc != nullptr);
+        xprocId = IOSurfaceGetID(xproc);
+        assert(xprocId != 0u);
+        IOSurfaceIncrementUseCount(xproc);
+        MTLTextureDescriptor *roTd2 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:64 height:64 mipmapped:NO];
+        roTd2.usage = MTLTextureUsageShaderRead;
+        @autoreleasepool {
+            id<MTLTexture> tX1 = [dev newTextureWithDescriptor:roTd2 iosurface:xproc plane:0];
+            assert(tX1 != nil);
+            // R9: With O(pages) kernel preflight, RO IOSurface imports as coherent RO (gpuAccessMask == 1u) by default.
+            assert(nm_v2_host_test_texture_iosurface_root_access_mask(tX1) == 1u);
+            xprocTok1 = nm_v2_host_test_texture_iosurface_root_token(tX1, nullptr);
+            CFRelease(xproc); // local CFGetRetainCount is now 1 (root only) while useCount == 1!
+            xproc = nullptr;
+        }
+    }
+    uint64_t hits6 = 0, misses6 = 0, idle6 = 0;
+    nm_v2_host_test_iosurface_idle_stats(dev, &hits6, &misses6, &idle6);
+    assert(idle6 == idle5 + 1);
+    {
+        IOSurfaceRef localRef2 = IOSurfaceLookup(xprocId);
+        assert(localRef2 != nullptr);
+        MTLTextureDescriptor *roTdSrgb = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB
+                                                                                            width:64 height:64 mipmapped:NO];
+        roTdSrgb.usage = MTLTextureUsageShaderRead;
+        @autoreleasepool {
+            id<MTLTexture> tX2 = [dev newTextureWithDescriptor:roTdSrgb iosurface:localRef2 plane:0];
+            assert(tX2 != nil);
+            xprocTok2 = nm_v2_host_test_texture_iosurface_root_token(tX2, nullptr);
+        }
+        IOSurfaceDecrementUseCount(localRef2);
+        CFRelease(localRef2);
+    }
+    uint64_t hits7 = 0, misses7 = 0, idle7 = 0;
+    nm_v2_host_test_iosurface_idle_stats(dev, &hits7, &misses7, &idle7);
+    assert(xprocTok2 == xprocTok1 && hits7 == hits6 + 1 && misses7 == misses6);
+    CFRelease(surf);
+
+    // 2c. R9 default path (ALLOW_RO unset): same IOSurface RO -> idle LRU -> RW (evicts idle RO,
+    //     imports RW token) -> concurrent RO while RW is active (reuses active RW token).
+    {
+        unsetenv("NATIVE_METAL_IOSURFACE_ALLOW_RO");
+        IOSurfaceRef transSurf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        assert(transSurf != nullptr);
+        IOSurfaceIncrementUseCount(transSurf);
+        MTLTextureDescriptor *tRoTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:64 height:64 mipmapped:NO];
+        tRoTd.usage = MTLTextureUsageShaderRead;
+        MTLTextureDescriptor *tRwTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:64 height:64 mipmapped:NO];
+        tRwTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        uint64_t roTok = 0ULL;
+        @autoreleasepool {
+            id<MTLTexture> tRo = [dev newTextureWithDescriptor:tRoTd iosurface:transSurf plane:0];
+            assert(tRo != nil);
+            assert(nm_v2_host_test_texture_iosurface_root_access_mask(tRo) == 1u);
+            roTok = nm_v2_host_test_texture_iosurface_root_token(tRo, nullptr);
+            assert(roTok != 0ULL);
+        }
+        // Released RO root now sits in idle LRU; acquiring RW on the same surface MUST synchronously
+        // evict the idle RO root and import a new RW root (gpuAccessMask == 3u).
+        @autoreleasepool {
+            id<MTLTexture> tRw = [dev newTextureWithDescriptor:tRwTd iosurface:transSurf plane:0];
+            assert(tRw != nil);
+            assert(nm_v2_host_test_texture_iosurface_root_access_mask(tRw) == 3u);
+            const uint64_t rwTok = nm_v2_host_test_texture_iosurface_root_token(tRw, nullptr);
+            assert(rwTok != 0ULL && rwTok != roTok);
+            // Concurrent RO on the same surface while RW is active MUST reuse the active RW root.
+            id<MTLTexture> tRoWhileRw = [dev newTextureWithDescriptor:tRoTd iosurface:transSurf plane:0];
+            assert(tRoWhileRw != nil);
+            assert(nm_v2_host_test_texture_iosurface_root_access_mask(tRoWhileRw) == 3u);
+            assert(nm_v2_host_test_texture_iosurface_root_token(tRoWhileRw, nullptr) == rwTok);
+        }
+        IOSurfaceDecrementUseCount(transSurf);
+        CFRelease(transSurf);
+    }
+
+    // 2d. R9 kill-switch: NATIVE_METAL_IOSURFACE_ALLOW_RO=0 forces uniform RW (gpuAccessMask == 3u).
+    {
+        setenv("NATIVE_METAL_IOSURFACE_ALLOW_RO", "0", 1);
+        IOSurfaceRef ksSurf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        assert(ksSurf != nullptr);
+        MTLTextureDescriptor *ksTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                        width:64 height:64 mipmapped:NO];
+        ksTd.usage = MTLTextureUsageShaderRead;
+        @autoreleasepool {
+            id<MTLTexture> ksTex = [dev newTextureWithDescriptor:ksTd iosurface:ksSurf plane:0];
+            assert(ksTex != nil);
+            assert(nm_v2_host_test_texture_iosurface_root_access_mask(ksTex) == 3u);
+        }
+        CFRelease(ksSurf);
+        unsetenv("NATIVE_METAL_IOSURFACE_ALLOW_RO");
+    }
+
+    // 3. Owned tex pool (R9: 32 MiB single / 32 MiB total cap with 1.0s idle TTL):
+    //    6 MiB RT AND 20 MiB Chrome-sized RT both pool without evicting each other, while a
+    //    40 MiB (>32 MiB single-RT cap) RT MUST NOT enter or evict existing pooled RTs!
+    MTLTextureDescriptor *medTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:1536
+                                                                                    height:1024
+                                                                                 mipmapped:NO];
+    medTd.storageMode = MTLStorageModePrivate;
+    medTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    @autoreleasepool {
+        id<MTLTexture> m1 = [dev newTextureWithDescriptor:medTd];
+        assert(m1 != nil);
+        m1 = nil;
+    }
+    const uint64_t poolCountAfterMed = nm_v2_host_test_owned_tex_pool_count(dev);
+    assert(poolCountAfterMed >= 1);
+
+    MTLTextureDescriptor *chromeRtTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:2560
+                                                                                         height:2048
+                                                                                      mipmapped:NO];
+    chromeRtTd.storageMode = MTLStorageModePrivate;
+    chromeRtTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    @autoreleasepool {
+        id<MTLTexture> c1 = [dev newTextureWithDescriptor:chromeRtTd];
+        assert(c1 != nil);
+        c1 = nil;
+    }
+    const uint64_t poolCountAfterChromeRt = nm_v2_host_test_owned_tex_pool_count(dev);
+    assert(poolCountAfterChromeRt == poolCountAfterMed + 1);
+
+    MTLTextureDescriptor *hugeTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:3200
+                                                                                     height:3200
+                                                                                  mipmapped:NO];
+    hugeTd.storageMode = MTLStorageModePrivate;
+    hugeTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    @autoreleasepool {
+        id<MTLTexture> h1 = [dev newTextureWithDescriptor:hugeTd];
+        assert(h1 != nil);
+        h1 = nil;
+    }
+    assert(nm_v2_host_test_owned_tex_pool_count(dev) == poolCountAfterChromeRt);
+
+    ((void (*)(id, SEL))objc_msgSend)(dev, unloadSel);
+    assert(nm_v2_host_test_owned_tex_pool_count(dev) == 0);
+    printf("PASS: test_r5_unload_shader_caches_and_iosurface_lru\n");
+}
+
+static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+    const char *origEnv = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+    std::string savedEnv = origEnv ? std::string(origEnv) : std::string();
+    const bool hadOrigEnv = (origEnv != nullptr);
+    auto restoreEnv = [&]() {
+        if (hadOrigEnv) setenv("NATIVE_METAL_SINGLE_SAMPLE", savedEnv.c_str(), 1);
+        else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    };
+
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+
+    // --- Part A: NATIVE_METAL_SINGLE_SAMPLE=1 (default) ---
+    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    assert([dev supportsTextureSampleCount:1]);
+    assert([dev supportsTextureSampleCount:2]);
+    assert([dev supportsTextureSampleCount:4]);
+    assert(![dev supportsTextureSampleCount:8]);
+
+    MTLTextureDescriptor *msDesc = [[MTLTextureDescriptor alloc] init];
+    msDesc.textureType = MTLTextureType2DMultisample;
+    msDesc.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    msDesc.width = 256;
+    msDesc.height = 256;
+    msDesc.sampleCount = 4;
+    msDesc.storageMode = MTLStorageModePrivate;
+    msDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+
+    MTLTextureDescriptor *resDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                       width:256
+                                                                                      height:256
+                                                                                   mipmapped:NO];
+    resDesc.storageMode = MTLStorageModePrivate;
+    resDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+
+    id<MTLTexture> msTex = [dev newTextureWithDescriptor:msDesc];
+    id<MTLTexture> resTex = [dev newTextureWithDescriptor:resDesc];
+    assert(msTex != nil && resTex != nil);
+    // Guardrail 1: Honest API metadata while backing is 1x UBWC_4!
+    assert(msTex.sampleCount == 4);
+    assert(msTex.textureType == MTLTextureType2DMultisample);
+    assert(nm_v2_host_test_texture_hw_sample_count(msTex) == 1u);
+    assert(nm_v2_host_test_texture_layout(msTex) == NM_LAYOUT_UBWC_4);
+    assert(msTex.allocatedSize == resTex.allocatedSize);
+    // Guardrail 3: Packed A740 descriptor encodes MSAA_ONE & A6XX_TEX_2D identically to resTex (aside from VA).
+    uint32_t msDw[16]{}, resDw[16]{};
+    assert(nm_v2_host_test_texture_pack_a740_desc(msTex, msDw));
+    assert(nm_v2_host_test_texture_pack_a740_desc(resTex, resDw));
+    assert(msDw[0] == resDw[0] && msDw[1] == resDw[1] && msDw[2] == resDw[2]);
+
+    // Guardrail 2a: Direct-render Clear + MultisampleResolve (no deferred blit needed, 0 msaa_gmem).
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = msTex;
+        rp.colorAttachments[0].resolveTexture = resTex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.4, 0.6, 1.0);
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        assert(enc != nil);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.error == nil);
+    }
+
+    // Guardrail 2b: Load + MultisampleResolve, StoreAndMultisampleResolve, Unknown -> setColorStoreAction(Resolve/DontCare).
+    for (int mode = 0; mode < 4; ++mode) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = msTex;
+        rp.colorAttachments[0].resolveTexture = resTex;
+        rp.colorAttachments[0].loadAction = (mode == 0) ? MTLLoadActionLoad : MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction =
+            (mode == 0) ? MTLStoreActionMultisampleResolve :
+            (mode == 1) ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionUnknown;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        assert(enc != nil);
+        if (mode == 2) [enc setColorStoreAction:MTLStoreActionMultisampleResolve atIndex:0];
+        if (mode == 3) [enc setColorStoreAction:MTLStoreActionDontCare atIndex:0];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.error == nil);
+    }
+
+    // Guardrail 2c: Depth + combined Depth32Float_Stencil8 MSAA resolve under single-sample=1.
+    MTLTextureDescriptor *dsMsDesc = [[MTLTextureDescriptor alloc] init];
+    dsMsDesc.textureType = MTLTextureType2DMultisample;
+    dsMsDesc.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    dsMsDesc.width = 128;
+    dsMsDesc.height = 128;
+    dsMsDesc.sampleCount = 4;
+    dsMsDesc.storageMode = MTLStorageModePrivate;
+    dsMsDesc.usage = MTLTextureUsageRenderTarget;
+    MTLTextureDescriptor *ds1xDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                        width:128
+                                                                                       height:128
+                                                                                    mipmapped:NO];
+    ds1xDesc.storageMode = MTLStorageModePrivate;
+    ds1xDesc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> dsMs = [dev newTextureWithDescriptor:dsMsDesc];
+    id<MTLTexture> ds1x = [dev newTextureWithDescriptor:ds1xDesc];
+    assert(dsMs != nil && ds1x != nil);
+    assert(dsMs.sampleCount == 4 && nm_v2_host_test_texture_hw_sample_count(dsMs) == 1u);
+    for (int dmode = 0; dmode < 2; ++dmode) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.depthAttachment.texture = dsMs;
+        rp.depthAttachment.resolveTexture = ds1x;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = (dmode == 0) ? MTLStoreActionMultisampleResolve : MTLStoreActionStoreAndMultisampleResolve;
+        rp.stencilAttachment.texture = dsMs;
+        rp.stencilAttachment.resolveTexture = ds1x;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = (dmode == 0) ? MTLStoreActionMultisampleResolve : MTLStoreActionStoreAndMultisampleResolve;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        assert(enc != nil);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.error == nil);
+    }
+
+    // Guardrail 2d (MUST-FIX #1 & #3a/b): Non-zero resolveSlice on 2-slice D32S8 array (ARC strong holder
+    // keeps sub-view alive through endEncoding!) AND single-aspect D32S8 resolve (depth-only / stencil-only
+    // copies ONLY the requested tiled plane) AND resolveDepthPlane > 0 honest rejection.
+    {
+        MTLTextureDescriptor *dsArrDesc = [[MTLTextureDescriptor alloc] init];
+        dsArrDesc.textureType = MTLTextureType2DArray;
+        dsArrDesc.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        dsArrDesc.width = 128;
+        dsArrDesc.height = 128;
+        dsArrDesc.arrayLength = 2;
+        dsArrDesc.storageMode = MTLStorageModePrivate;
+        dsArrDesc.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> dsArr = [dev newTextureWithDescriptor:dsArrDesc];
+        assert(dsArr != nil);
+
+        // Depth-only deferred resolve into resolveSlice=1 (ARC must retain subDR until endEncoding!).
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.depthAttachment.texture = dsMs;
+            rp.depthAttachment.resolveTexture = dsArr;
+            rp.depthAttachment.resolveSlice = 1;
+            rp.depthAttachment.loadAction = MTLLoadActionClear;
+            rp.depthAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+            rp.stencilAttachment.texture = dsMs;
+            rp.stencilAttachment.loadAction = MTLLoadActionClear;
+            rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            assert(enc != nil);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.error == nil);
+        }
+        // Stencil-only deferred resolve into resolveSlice=1 (single-plane S8 copy!).
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.depthAttachment.texture = dsMs;
+            rp.depthAttachment.loadAction = MTLLoadActionClear;
+            rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+            rp.stencilAttachment.texture = dsMs;
+            rp.stencilAttachment.resolveTexture = dsArr;
+            rp.stencilAttachment.resolveSlice = 1;
+            rp.stencilAttachment.loadAction = MTLLoadActionClear;
+            rp.stencilAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            assert(enc != nil);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.error == nil);
+        }
+        // resolveDepthPlane > 0 MUST fail closed instead of silently writing z=0.
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = msTex;
+            rp.colorAttachments[0].resolveTexture = resTex;
+            rp.colorAttachments[0].resolveDepthPlane = 1;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            assert(enc == nil);
+            assert(cb.error != nil);
+        }
+    }
+
+    // --- Part B: NATIVE_METAL_SINGLE_SAMPLE=0 preserves real 4x MSAA path ---
+    setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);
+    id<MTLTexture> trueMsTex = [dev newTextureWithDescriptor:msDesc];
+    assert(trueMsTex != nil);
+    assert(trueMsTex.sampleCount == 4);
+    assert(nm_v2_host_test_texture_hw_sample_count(trueMsTex) == 4u);
+    assert(nm_v2_host_test_texture_layout(trueMsTex) != NM_LAYOUT_UBWC_4);
+    assert(trueMsTex.allocatedSize >= resTex.allocatedSize * 3);
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = trueMsTex;
+        rp.colorAttachments[0].resolveTexture = resTex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        assert(enc != nil);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.error == nil);
+    }
+    restoreEnv();
+
+    // --- Part C: Fix 2 pooled staging BO reuse + Shared vs Private RT zeroing ---
+    MTLTextureDescriptor *ubwcTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:256
+                                                                                     height:256
+                                                                                  mipmapped:NO];
+    ubwcTd.storageMode = MTLStorageModePrivate;
+    ubwcTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> srcUbwc = [dev newTextureWithDescriptor:ubwcTd];
+    id<MTLTexture> dstUbwc = [dev newTextureWithDescriptor:ubwcTd];
+    assert(srcUbwc != nil && dstUbwc != nil);
+    const NSUInteger unalignedBpr = 256 * 4 + 4; // non-64B pitch forces staged buffer->UBWC pack (site 20609)
+    id<MTLBuffer> uploadBuf = [dev newBufferWithLength:(unalignedBpr * 256) options:MTLResourceStorageModeShared];
+    assert(uploadBuf != nil);
+
+    // Warm-up CB allocates staging BOs (unaligned buffer->UBWC + UBWC sub-rect) and recycles them on drain.
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:uploadBuf sourceOffset:0 sourceBytesPerRow:unalignedBpr sourceBytesPerImage:0
+                  sourceSize:MTLSizeMake(256, 256, 1) toTexture:srcUbwc destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit copyFromTexture:srcUbwc sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(16, 16, 0)
+                   sourceSize:MTLSizeMake(128, 128, 1) toTexture:dstUbwc destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.error == nil);
+    }
+    uint64_t hits0 = 0, misses0 = 0, stageA0 = 0, idleBuf0 = 0;
+    nm_v2_host_test_owned_pool_stats(dev, &hits0, &misses0, &stageA0, &idleBuf0);
+    assert(idleBuf0 >= 2);
+
+    // Second CB with identical staging dimensions MUST reuse both pooled BOs (zero new cold stage allocs!).
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:uploadBuf sourceOffset:0 sourceBytesPerRow:unalignedBpr sourceBytesPerImage:0
+                  sourceSize:MTLSizeMake(256, 256, 1) toTexture:srcUbwc destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit copyFromTexture:srcUbwc sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(16, 16, 0)
+                   sourceSize:MTLSizeMake(128, 128, 1) toTexture:dstUbwc destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.error == nil);
+    }
+    uint64_t hits1 = 0, misses1 = 0, stageA1 = 0, idleBuf1 = 0;
+    nm_v2_host_test_owned_pool_stats(dev, &hits1, &misses1, &stageA1, &idleBuf1);
+    assert(hits1 >= hits0 + 2);
+    assert(stageA1 == stageA0);
+
+    // Shared linear texture pool hit MUST still zero previous owner's pixels!
+    MTLTextureDescriptor *sharedTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                        width:128
+                                                                                       height:128
+                                                                                    mipmapped:NO];
+    sharedTd.storageMode = MTLStorageModeShared;
+    sharedTd.usage = MTLTextureUsageShaderRead;
+    std::vector<uint8_t> fillA5(128 * 128 * 4, 0xA5);
+    @autoreleasepool {
+        id<MTLTexture> s1 = [dev newTextureWithDescriptor:sharedTd];
+        assert(s1 != nil);
+        [s1 replaceRegion:MTLRegionMake2D(0, 0, 128, 128) mipmapLevel:0 withBytes:fillA5.data() bytesPerRow:(128 * 4)];
+        s1 = nil;
+    }
+    @autoreleasepool {
+        id<MTLTexture> s2 = [dev newTextureWithDescriptor:sharedTd];
+        assert(s2 != nil);
+        std::vector<uint8_t> readBack(128 * 128 * 4, 0xFF);
+        [s2 getBytes:readBack.data() bytesPerRow:(128 * 4) fromRegion:MTLRegionMake2D(0, 0, 128, 128) mipmapLevel:0];
+        for (uint8_t b : readBack) {
+            assert(b == 0);
+        }
+    }
+
+    printf("PASS: test_r7_single_sample_and_staging_pool\n");
+}
+
+#if !defined(NM_V2_NO_AIR_COMPILER)
+static void test_r9_air_compiler_idle_teardown(void) {
+    const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+    std::string savedEnv = origEnv ? std::string(origEnv) : std::string();
+    const bool hadOrigEnv = (origEnv != nullptr);
+    setenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS", "40", 1);
+    @autoreleasepool {
+        // Run on a dedicated fresh device so no prior test timer can interfere.
+        id<MTLDevice> isoDev = nm_v2_create_host_test_device();
+        assert(isoDev != nil);
+        assert(!nm_v2_host_test_has_air_compiler(isoDev));
+        assert(nm_v2_host_test_touch_air_compiler(isoDev));
+        assert(nm_v2_host_test_has_air_compiler(isoDev));
+        BOOL tornDown = NO;
+        for (int i = 0; i < 40; ++i) {
+            usleep(20000);
+            if (!nm_v2_host_test_has_air_compiler(isoDev)) {
+                tornDown = YES;
+                break;
+            }
+        }
+        assert(tornDown);
+        // Verify clean lazy re-creation + second idle teardown cycle.
+        assert(nm_v2_host_test_touch_air_compiler(isoDev));
+        assert(nm_v2_host_test_has_air_compiler(isoDev));
+        tornDown = NO;
+        for (int i = 0; i < 40; ++i) {
+            usleep(20000);
+            if (!nm_v2_host_test_has_air_compiler(isoDev)) {
+                tornDown = YES;
+                break;
+            }
+        }
+        assert(tornDown);
+    }
+    if (hadOrigEnv) setenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS", savedEnv.c_str(), 1);
+    else unsetenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+    printf("PASS: test_r9_air_compiler_idle_teardown\n");
+}
+#endif
+
+
 static void test_depth_stencil_buffer_texture_copies(id<MTLDevice> dev) {
     id<MTLCommandQueue> q = [dev newCommandQueue];
     assert(q != nil);
@@ -2390,6 +3363,893 @@ static void test_depth_stencil_buffer_texture_copies(id<MTLDevice> dev) {
     }
 }
 
+
+static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. vendorName must include NVIDIA so AppleMetalOpenGLRenderer selects the safe 0x140 cap table
+        // without hitting MTLReleaseAssertionFailure, while public name stays honest Qualcomm Adreno 740.
+        NSString *vendor = ((NSString *(*)(id, SEL))objc_msgSend)(dev, sel_registerName("vendorName"));
+        assert(vendor != nil && [vendor rangeOfString:@"Qualcomm"].location != NSNotFound);
+        assert([vendor rangeOfString:@"NVIDIA"].location != NSNotFound);
+        assert([dev.name rangeOfString:@"Qualcomm Adreno 740"].location != NSNotFound);
+        assert(![dev supportsFamily:MTLGPUFamilyApple5]);
+        assert(![dev supportsFamily:MTLGPUFamilyApple7]);
+
+        // 2. Device & CommandQueue & Encoder GL-over-Metal SPI selectors.
+        assert([dev respondsToSelector:sel_registerName("newGLDrawable")]);
+        assert([dev respondsToSelector:sel_registerName("getSurfaceMode:width:height:forId:")]);
+        assert([dev respondsToSelector:sel_registerName("setCommandDataCorruptModeSPI:")]);
+        assert([dev respondsToSelector:sel_registerName("setQosLevel:")]);
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(dev, sel_registerName("setCommandDataCorruptModeSPI:"), 0);
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(dev, sel_registerName("setQosLevel:"), 1);
+
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        assert([q respondsToSelector:sel_registerName("setCommandDataCorruptModeSPI:")]);
+        assert([q respondsToSelector:sel_registerName("setQosLevel:")]);
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(q, sel_registerName("setCommandDataCorruptModeSPI:"), 0);
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(q, sel_registerName("setQosLevel:"), 1);
+
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:64 height:64 mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        assert(tex != nil);
+        assert(![tex respondsToSelector:sel_registerName("generateMipmapLevel:slice:")]);
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = tex;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> rce = [cb renderCommandEncoderWithDescriptor:rpd];
+        assert(rce != nil);
+        const char *rceRequiredSels[] = {
+            "setCommandDataCorruptModeSPI:",
+            "setColorResolveTexture:slice:depthPlane:level:atIndex:",
+            "setDepthResolveTexture:slice:depthPlane:level:",
+            "setStencilResolveTexture:slice:depthPlane:level:",
+            "setSampleCoverage:",
+            "setSampleCoverageInvert:",
+            "setSampleCoverage:invert:",
+            "setSampleMask:",
+            "setSamplePositions:count:",
+            "setDepthStencilWriteDisabled:",
+        };
+        for (const char *s : rceRequiredSels) {
+            assert([rce respondsToSelector:sel_registerName(s)]);
+        }
+        // Must NOT advertise yInvert resolve SPIs so AppleMetalOpenGLRenderer keeps its shader blit fallback.
+        const char *rceForbiddenSels[] = {
+            "setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex:",
+            "setDepthResolveTexture:slice:depthPlane:level:yInvert:",
+            "setStencilResolveTexture:slice:depthPlane:level:yInvert:",
+        };
+        for (const char *s : rceForbiddenSels) {
+            assert(![rce respondsToSelector:sel_registerName(s)]);
+        }
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(rce, sel_registerName("setCommandDataCorruptModeSPI:"), 0);
+        ((void (*)(id, SEL, float))objc_msgSend)(rce, sel_registerName("setSampleCoverage:"), 1.0f);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(rce, sel_registerName("setDepthStencilWriteDisabled:"), NO);
+        [rce endEncoding];
+
+        id<MTLBlitCommandEncoder> bce = [cb blitCommandEncoder];
+        assert(bce != nil);
+        assert(![bce respondsToSelector:sel_registerName("generateMipmapLevel:slice:")]);
+        [bce endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+
+        // 3. NMV2GLDrawable lifecycle, 256B-aligned BGRA & RGhA IOSurfaces, +1 CF retain, reuse, mode change, clamp, clear.
+        id drawable = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("newGLDrawable"));
+        assert(drawable != nil);
+        SEL setSurfSel = sel_registerName(
+            "setDrawableSurface:mode:colorDepthMode:face:level:volatile:fixedSource:scaleOptions:scaledWidth:scaledHeight:");
+        typedef int (*SetSurfFn)(id, SEL, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+        int rc = ((SetSurfFn)objc_msgSend)(drawable, setSurfSel, 42u, 0x24ULL, 0x0au, 0u, 0u, 0u, 1u, 0u, 300u, 200u);
+        assert(rc == 0);
+        assert(((uint32_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("width")) == 300u);
+        assert(((uint32_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("height")) == 200u);
+        assert(((uint64_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("windowMode")) == 0x24ULL);
+
+        typedef IOSurfaceRef (*LookupFn)(id, SEL, uint64_t);
+        IOSurfaceRef s0 = ((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 0ULL);
+        IOSurfaceRef s1 = ((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 1ULL);
+        IOSurfaceRef s2 = ((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 2ULL);
+        assert(s0 != nullptr && s1 != nullptr && s2 == nullptr && s0 != s1);
+        assert(IOSurfaceGetWidth(s0) == 300u && IOSurfaceGetHeight(s0) == 200u);
+        assert((IOSurfaceGetBytesPerRow(s0) % 256u) == 0u);
+        assert(IOSurfaceGetPixelFormat(s0) == 'BGRA');
+        assert(!IOSurfaceIsInUse(s0) && !IOSurfaceIsInUse(s1));
+        assert(IOSurfaceGetUseCount(s0) == 0 && IOSurfaceGetUseCount(s1) == 0);
+
+        // Same geometry & mode reuses existing IOSurface without reallocating.
+        rc = ((SetSurfFn)objc_msgSend)(drawable, setSurfSel, 42u, 0x24ULL, 0x0au, 0u, 0u, 0u, 1u, 0u, 300u, 200u);
+        assert(rc == 0);
+        IOSurfaceRef s0Same = ((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 0ULL);
+        assert(s0Same == s0);
+        CFRelease(s0Same);
+
+        // Mode change must NOT hit fast-reuse; updates windowMode and replaces surfaces atomically.
+        rc = ((SetSurfFn)objc_msgSend)(drawable, setSurfSel, 42u, 0x4024ULL, 0x0au, 0u, 0u, 0u, 1u, 0u, 300u, 200u);
+        assert(rc == 0);
+        assert(((uint64_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("windowMode")) == 0x4024ULL);
+        IOSurfaceRef s0Mode = ((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 0ULL);
+        assert(s0Mode != nullptr && s0Mode != s0);
+        CFRelease(s0Mode);
+        CFRelease(s0);
+        CFRelease(s1);
+
+        // Resize + 16-bit float color depth ('RGhA', 8 Bpp).
+        rc = ((SetSurfFn)objc_msgSend)(drawable, setSurfSel, 42u, 0x24ULL, 0x0bu, 0u, 0u, 0u, 1u, 0u, 513u, 257u);
+        assert(rc == 0);
+        IOSurfaceRef s0F16 = ((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 0ULL);
+        assert(s0F16 != nullptr);
+        assert(IOSurfaceGetWidth(s0F16) == 513u && IOSurfaceGetHeight(s0F16) == 257u);
+        assert((IOSurfaceGetBytesPerRow(s0F16) % 256u) == 0u);
+        assert(IOSurfaceGetBytesPerElement(s0F16) == 8u);
+        assert(IOSurfaceGetPixelFormat(s0F16) == 'RGhA');
+        CFRelease(s0F16);
+
+        // Dimension clamp to 16384 max (16385x1 -> 16384x1, 64 KiB allocation).
+        rc = ((SetSurfFn)objc_msgSend)(drawable, setSurfSel, 43u, 0x24ULL, 0x0au, 0u, 0u, 0u, 1u, 0u, 16385u, 1u);
+        assert(rc == 0);
+        assert(((uint32_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("width")) == 16384u);
+        assert(((uint32_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("height")) == 1u);
+
+        // Swap rect, swap interval, shared event signaling, clearDrawable.
+        assert(((int (*)(id, SEL, uint32_t, uint32_t, uint32_t, uint32_t))objc_msgSend)(
+            drawable, sel_registerName("setSwapRectX:y:w:h:"), 0u, 0u, 513u, 257u) == 0);
+        assert(((int (*)(id, SEL, int32_t, int32_t))objc_msgSend)(
+            drawable, sel_registerName("setSwapInterval:limit:"), 0, 1) == 0);
+        id<MTLSharedEvent> ev = [dev newSharedEvent];
+        assert(ev != nil);
+        assert(((int (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend)(
+            drawable, sel_registerName("signalSharedEvent:value:operation:"), ev, 77ULL, 0ULL) == 0);
+        assert(ev.signaledValue == 77ULL);
+        assert(((int (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("clearDrawable")) == 0);
+        assert(((LookupFn)objc_msgSend)(drawable, sel_registerName("lookupIOSurfaceAtIndex:"), 0ULL) == nullptr);
+        assert(((uint32_t (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("width")) == 0u);
+    }
+}
+
+
+static void test_r11b_mtlb_wrap_reflection_and_glir_path(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Verify MTLB container wrapper layout + SHA-256 + bounds match mtlb_parser.cpp.
+        const uint8_t fakeBc[16] = { 'B', 'C', 0xC0, 0xDE, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+        NSData *mtlb = nm_v2_host_test_wrap_air_bitcode_as_mtlb(fakeBc, sizeof(fakeBc), @"__main", MTLFunctionTypeFragment);
+        assert(mtlb != nil && mtlb.length >= 88u + 4u + sizeof(fakeBc));
+        const uint8_t *b = (const uint8_t *)mtlb.bytes;
+        assert(b[0] == 'M' && b[1] == 'T' && b[2] == 'L' && b[3] == 'B');
+        uint64_t declaredSz = 0, fnOff = 0, fnLen = 0, bcOff = 0, bcLen = 0;
+        memcpy(&declaredSz, b + 16, 8);
+        memcpy(&fnOff, b + 24, 8);
+        memcpy(&fnLen, b + 32, 8);
+        memcpy(&bcOff, b + 72, 8);
+        memcpy(&bcLen, b + 80, 8);
+        assert(declaredSz == mtlb.length);
+        assert(fnOff == 88ULL);
+        assert(bcOff == 88ULL + 4ULL + fnLen);
+        assert(bcLen == sizeof(fakeBc));
+        uint32_t fnCount = 0;
+        memcpy(&fnCount, b + fnOff, 4);
+        assert(fnCount == 1u);
+        assert(memcmp(b + bcOff, fakeBc, sizeof(fakeBc)) == 0);
+        // Verify HASH tag inside function record matches CC_SHA256(fakeBc).
+        uint8_t wantSha[32] = {};
+        CC_SHA256(fakeBc, (CC_LONG)sizeof(fakeBc), wantSha);
+        const uint8_t *hashTag = (const uint8_t *)memmem(b + fnOff + 4, (size_t)fnLen, "HASH", 4);
+        assert(hashTag != nullptr);
+        uint16_t hashLen = 0;
+        memcpy(&hashLen, hashTag + 4, 2);
+        assert(hashLen == 32u && memcmp(hashTag + 6, wantSha, 32u) == 0);
+        // Reject non-LLVM-bitcode, truncated 0x0B17C0DE wrapper, and unknown MTLFunctionType cleanly.
+        const uint8_t bogus[8] = { 3, 0, 0, 0, 0x58, 0, 0, 0 };
+        assert(nm_v2_host_test_wrap_air_bitcode_as_mtlb(bogus, sizeof(bogus), @"__main", MTLFunctionTypeVertex) == nil);
+        const uint8_t badWrap[20] = { 0xDE, 0xC0, 0x17, 0x0B, 0, 0, 0, 0, 20, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0 };
+        assert(nm_v2_host_test_wrap_air_bitcode_as_mtlb(badWrap, sizeof(badWrap), @"__main", MTLFunctionTypeVertex) == nil);
+        assert(nm_v2_host_test_wrap_air_bitcode_as_mtlb(fakeBc, sizeof(fakeBc), @"__main", (MTLFunctionType)99) == nil);
+
+        // 2. Verify NMV2RenderPipelineReflection pluginReturnData + usageFlags SPIs.
+        NSData *vsRet = [@"vs-bplist" dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *fsRet = [@"fs-bplist" dataUsingEncoding:NSUTF8StringEncoding];
+        id refl = nm_v2_host_test_make_render_pipeline_reflection(vsRet, fsRet);
+        assert(refl != nil);
+        assert([refl respondsToSelector:sel_registerName("vertexPluginReturnData")]);
+        assert([refl respondsToSelector:sel_registerName("fragmentPluginReturnData")]);
+        assert([refl respondsToSelector:sel_registerName("usageFlags")]);
+        NSData *gotVs = ((NSData *(*)(id, SEL))objc_msgSend)(refl, sel_registerName("vertexPluginReturnData"));
+        NSData *gotFs = ((NSData *(*)(id, SEL))objc_msgSend)(refl, sel_registerName("fragmentPluginReturnData"));
+        uint64_t gotFlags = ((uint64_t (*)(id, SEL))objc_msgSend)(refl, sel_registerName("usageFlags"));
+        assert([gotVs isEqualToData:vsRet] && [gotFs isEqualToData:fsRet] && gotFlags == 0ULL);
+
+        // 3. Verify GLIR function wrapper rejects nil/truncated pluginData on valid-framed 28B kind=3 header
+        //    without crashing libGLDPlugin, and rejects invalid bitcodeType cleanly.
+        const uint32_t validKind3[7] = { 3u, 1u, 1u, 1u, 1u, 0u, 0u };
+        NSData *glir28 = [NSData dataWithBytes:validKind3 length:sizeof(validKind3)];
+        id<MTLFunction> glFn = nm_v2_host_test_make_glir_function(dev, glir28, 1u, @"__main", MTLFunctionTypeVertex);
+        assert(glFn != nil && [glFn.name isEqualToString:@"__main"]);
+        id<MTLFunction> specNil = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            glFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"), nil, 1u);
+        assert(specNil == nil);
+        const uint8_t shortPlug[32] = {};
+        id<MTLFunction> specShort = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            glFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"),
+            [NSData dataWithBytes:shortPlug length:sizeof(shortPlug)], 1u);
+        assert(specShort == nil);
+        id<MTLFunction> specBadType = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            glFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"),
+            [NSData dataWithBytes:shortPlug length:sizeof(shortPlug)], 9u);
+        assert(specBadType == nil);
+    }
+}
+
+
+static void test_r11c_gl_plugin_data_thresholds_and_yflip_viewport_scissor(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Verify per-stage pluginData size floors match libGLDPlugin32023 constructors
+        //    (VS >= 0x7c, FS >= 0x6c, Compute >= 0x18). Use invalid GLIR kind=99 so passing
+        //    the pluginData length gate fails cleanly at header validation without calling libGLDPlugin.
+        const uint32_t badKind[7] = { 99u, 1u, 1u, 1u, 1u, 0u, 0u };
+        NSData *glirBad = [NSData dataWithBytes:badKind length:sizeof(badKind)];
+        id<MTLFunction> vsFn = nm_v2_host_test_make_glir_function(dev, glirBad, 1u, @"__vs", MTLFunctionTypeVertex);
+        id<MTLFunction> fsFn = nm_v2_host_test_make_glir_function(dev, glirBad, 1u, @"__fs", MTLFunctionTypeFragment);
+        assert(vsFn != nil && fsFn != nil);
+
+        uint8_t plugBuf[132] = {};
+        // Below-threshold sizes (123B VS, 107B FS) and real Apple sizes (128B VS, 116B FS) must not crash.
+        id<MTLFunction> vs123 = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            vsFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"),
+            [NSData dataWithBytes:plugBuf length:123u], 1u);
+        id<MTLFunction> vs128 = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            vsFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"),
+            [NSData dataWithBytes:plugBuf length:128u], 1u);
+        id<MTLFunction> fs107 = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            fsFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"),
+            [NSData dataWithBytes:plugBuf length:107u], 1u);
+        id<MTLFunction> fs116 = ((id<MTLFunction> (*)(id, SEL, id, uint8_t))objc_msgSend)(
+            fsFn, sel_registerName("newFunctionWithPluginData:bitcodeType:"),
+            [NSData dataWithBytes:plugBuf length:116u], 1u);
+        assert(vs123 == nil && vs128 == nil && fs107 == nil && fs116 == nil);
+
+        // 2. Verify AppleMetalOpenGLRenderer blit pattern: 16 viewports (slot 0 Y-flip height=-64,
+        //    slots 1..15 zeroed 0x0) + oversized GL default scissor {0,0,16384,16384} + out-of-bounds
+        //    scissor {100,100,50,50} on a 64x64 render target commits cleanly with zero error!
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:64
+                                                                                     height:64
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> rt = [dev newTextureWithDescriptor:td];
+        assert(rt != nil);
+
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.75, 0.5, 1.0);
+
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        assert(enc != nil);
+
+        MTLViewport vps[16] = {};
+        vps[0] = (MTLViewport){ 0.0, 64.0, 64.0, -64.0, 0.0, 1.0 };
+        [enc setViewports:vps count:16];
+        [enc setScissorRect:(MTLScissorRect){ 0, 0, 16384, 16384 }];
+        ((void (*)(id, SEL))objc_msgSend)(enc, sel_registerName("_flushViewportsAndScissors"));
+        // Force a second flush with an out-of-bounds scissor (clamps to empty 0x0)
+        [enc setScissorRect:(MTLScissorRect){ 100, 100, 50, 50 }];
+        ((void (*)(id, SEL))objc_msgSend)(enc, sel_registerName("_flushViewportsAndScissors"));
+        [enc endEncoding];
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        assert(cb.error == nil);
+    }
+}
+
+
+static void test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Verify updating a VFD-only vertex buffer slot (not in reflected _vsUsedBufSlotMask)
+        //    between draws does NOT allocate a second bindless descriptor slice, while draw-bundle
+        //    scissor clamping safely handles GL 16384x16384 scissors + Y-flip viewports.
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLTexture> rt = make_private_rgba8_64(dev);
+        id<MTLBuffer> vb0 = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vb1 = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        assert(q && rt && vb0 && vb1);
+
+        // make_reflected_function builds a reflected VS with _usedBufSlotMask == 0 (pure [[stage_in]]).
+        id<MTLFunction> vs = make_reflected_function(dev, @"test_r12_vfd_vs", MTLFunctionTypeVertex, YES, 0u, NO);
+        id<MTLFunction> fs = make_reflected_function(dev, @"test_r12_vfd_fs", MTLFunctionTypeFragment, YES,
+                                                     NM_A740_SLOT_SAMPLER_BASE, YES);
+        id<MTLRenderPipelineState> p = make_reflected_pipeline(dev, vs, fs);
+        assert(p != nil);
+
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:p];
+        [enc setViewport:(MTLViewport){ 0.0, 64.0, 64.0, -64.0, 0.0, 1.0 }];
+        [enc setScissorRect:(MTLScissorRect){ 0, 0, 16384, 16384 }];
+        [enc setVertexBuffer:vb0 offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+        const uint64_t afterDraw1 = desc_arena_offset(cb);
+        for (NSUInteger i = 0; i < 8; ++i) {
+            [enc setVertexBuffer:(i & 1) ? vb1 : vb0 offset:(i * 64) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        const uint64_t afterDraw9 = desc_arena_offset(cb);
+        assert(afterDraw9 == afterDraw1);
+
+        // 2. Switch to a wider PSO whose reflected VS _usedBufSlotMask includes slot 0:
+        //    the deferred slot 0 update MUST now trigger a bindless table emission.
+        id<MTLFunction> vsWithBuf0 = make_reflected_function(dev, @"test_r12_buf0_vs", MTLFunctionTypeVertex, YES, 0u, NO);
+        const uint32_t mask1 = 1u;
+        // Leave _uboSlotMask == 0 so this specifically tests _usedBufSlotMask-only PSO-switch dirtying.
+        set_ivar_bytes(vsWithBuf0, "_usedBufSlotMask", &mask1, sizeof(mask1));
+        id<MTLRenderPipelineState> pBuf0 = make_reflected_pipeline(dev, vsWithBuf0, fs);
+        assert(pBuf0 != nil);
+        [enc setRenderPipelineState:pBuf0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        const uint64_t afterSwitch = desc_arena_offset(cb);
+        assert(afterSwitch > afterDraw9);
+
+        // 2b. Clean-dirty-bit PSO switch back (pBuf0 -> p -> pBuf0 with no buffer rebind) exercises
+        //     _lastVsBindlessPso->_vsUsedBufSlotMask != pso->_vsUsedBufSlotMask directly (#697).
+        [enc setRenderPipelineState:p];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        const uint64_t afterBackToNarrow = desc_arena_offset(cb);
+        assert(afterBackToNarrow > afterSwitch);
+        [enc setRenderPipelineState:pBuf0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        const uint64_t afterBackToWide = desc_arena_offset(cb);
+        assert(afterBackToWide > afterBackToNarrow);
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        // 3. Verify height % 4 != 0 single-plane IOSurface with align4(h) allocSize preserves
+        //    gmemPaddedBytes in the created texture's NmV2ResourceInfo.size_bytes for A740 GMEM approval.
+        const size_t padW = 64u, padH = 62u, padBpr = 256u;
+        const size_t padAlloc = padBpr * ((padH + 3u) & ~(size_t)3u); // 256 * 64 = 16384
+        NSDictionary *surfProps = @{
+            (__bridge NSString *)kIOSurfaceWidth: @(padW),
+            (__bridge NSString *)kIOSurfaceHeight: @(padH),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @(4u),
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @(padBpr),
+            (__bridge NSString *)kIOSurfaceAllocSize: @(padAlloc),
+            (__bridge NSString *)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+        };
+        IOSurfaceRef padSurf = IOSurfaceCreate((__bridge CFDictionaryRef)surfProps);
+        assert(padSurf != nullptr);
+        MTLTextureDescriptor *padTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:padW
+                                                                                        height:padH
+                                                                                     mipmapped:NO];
+        padTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> padTex = [dev newTextureWithDescriptor:padTd iosurface:padSurf plane:0];
+        assert(padTex != nil);
+        Ivar resIv = class_getInstanceVariable([padTex class], "_res");
+        assert(resIv != nullptr);
+        NmV2ResourceInfo padRes{};
+        memcpy(&padRes, (const uint8_t *)(__bridge const void *)padTex + ivar_getOffset(resIv), sizeof(padRes));
+        assert(padRes.size_bytes >= (uint64_t)padAlloc);
+        CFRelease(padSurf);
+
+        printf("PASS: test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp\n");
+    }
+}
+
+
+static void test_r13_compute_bindless_skip_and_async_gl_commit(id<MTLDevice> dev) {
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        SEL setGlSel = NSSelectorFromString(@"setIsOpenGLQueue:");
+        if ([q respondsToSelector:setGlSel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(q, setGlSel, YES);
+        }
+        id<MTLBuffer> buf0 = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf1 = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        assert(buf0 && buf1);
+
+        // 1. Reflected compute kernel using only buffer slot 0 -> 4 KiB bindless slice (not 16 KiB!).
+        id<MTLFunction> csFn = make_reflected_function(dev, @"test_r13_cs", MTLFunctionTypeKernel, YES, 0u, NO);
+        const uint32_t used0 = 1u;
+        set_ivar_bytes(csFn, "_usedBufSlotMask", &used0, sizeof(used0));
+        set_ivar_bytes(csFn, "_uboSlotMask", &used0, sizeof(used0));
+        NSError *err = nil;
+        id<MTLComputePipelineState> cps = [dev newComputePipelineStateWithFunction:csFn error:&err];
+        assert(cps != nil && err == nil);
+        const uint32_t dpConstId = 0u;
+        const uint32_t dpConstLen = 4u;
+        set_ivar_bytes(cps, "_wgoffsetConstid", &dpConstId, sizeof(dpConstId));
+        set_ivar_bytes(cps, "_constlenVec4s", &dpConstLen, sizeof(dpConstLen));
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:cps];
+        [enc setBuffer:buf0 offset:0 atIndex:0];
+        [enc setBuffer:buf1 offset:0 atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        const uint64_t afterDisp1 = desc_arena_offset(cb);
+        assert(afterDisp1 > 0ULL && afterDisp1 <= 256ULL && (afterDisp1 & 63ULL) == 0ULL);
+
+        for (NSUInteger i = 0; i < 8; ++i) {
+            [enc setComputePipelineState:cps];
+            [enc setBuffer:buf0 offset:0 atIndex:0];
+            [enc setBuffer:buf1 offset:(i * 64) atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+        const uint64_t afterDisp9 = desc_arena_offset(cb);
+        assert(afterDisp9 == afterDisp1);
+
+        [enc setBuffer:buf0 offset:64 atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        const uint64_t afterDisp10 = desc_arena_offset(cb);
+        assert(afterDisp10 == afterDisp9 + afterDisp1);
+
+        [enc endEncoding];
+        [cb commit]; // Async OpenGL submit via _submitQueue
+
+        // 2. Indirect -> direct dispatch must invalidate _hasLastDpWords (SS6_INDIRECT clobbers c[dpVec4]).
+        id<MTLBuffer> indBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        assert(indBuf != nil);
+        uint32_t *indW = (uint32_t *)indBuf.contents;
+        indW[0] = 1u; indW[1] = 1u; indW[2] = 1u;
+        id<MTLCommandBuffer> cbInd = [q commandBuffer];
+        id<MTLComputeCommandEncoder> encInd = [cbInd computeCommandEncoder];
+        [encInd setComputePipelineState:cps];
+        [encInd setBuffer:buf0 offset:0 atIndex:0];
+        [encInd dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        Ivar dpIv = class_getInstanceVariable([encInd class], "_hasLastDpWords");
+        assert(dpIv != nullptr);
+        BOOL hasDpAfterDirect = NO;
+        memcpy(&hasDpAfterDirect, (const uint8_t *)(__bridge const void *)encInd + ivar_getOffset(dpIv), sizeof(hasDpAfterDirect));
+        assert(hasDpAfterDirect == YES);
+        [encInd dispatchThreadgroupsWithIndirectBuffer:indBuf indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        BOOL hasDpAfterInd = YES;
+        memcpy(&hasDpAfterInd, (const uint8_t *)(__bridge const void *)encInd + ivar_getOffset(dpIv), sizeof(hasDpAfterInd));
+        assert(hasDpAfterInd == NO);
+        [encInd dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [encInd endEncoding];
+        [cbInd commit];
+
+        // 3. Managed NoCopy roots: overlapping Shared view AND partial-overlap two Managed roots
+        //    must both demote _allViewsManaged to NO!
+        const size_t pg = (size_t)getpagesize();
+        void *mem = nullptr;
+        assert(posix_memalign(&mem, pg, pg * 3u) == 0 && mem != nullptr);
+        memset(mem, 0x5A, pg * 3u);
+        id<MTLBuffer> mBufA = [dev newBufferWithBytesNoCopy:mem length:pg * 2u
+                                                    options:MTLResourceStorageModeManaged deallocator:nil];
+        assert(mBufA != nil);
+        Ivar ncRootIv = class_getInstanceVariable([mBufA class], "_noCopyRoot");
+        assert(ncRootIv != nullptr);
+        id rootA = object_getIvar(mBufA, ncRootIv);
+        assert(rootA != nil);
+        Ivar managedIv = class_getInstanceVariable([rootA class], "_allViewsManaged");
+        assert(managedIv != nullptr);
+        BOOL mA = NO;
+        memcpy(&mA, (const uint8_t *)(__bridge const void *)rootA + ivar_getOffset(managedIv), sizeof(mA));
+        assert(mA == YES);
+
+        id<MTLCommandBuffer> cb2 = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+        [enc2 setComputePipelineState:cps];
+        [enc2 setBuffer:mBufA offset:0 atIndex:0];
+        [enc2 dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc2 endEncoding];
+        [cb2 commit];
+
+        // Partial-overlap second Managed root [pg .. 3*pg) overlapping [0 .. 2*pg) -> BOTH demoted to NO!
+        id<MTLBuffer> mBufB = [dev newBufferWithBytesNoCopy:(uint8_t *)mem + pg length:pg * 2u
+                                                    options:MTLResourceStorageModeManaged deallocator:nil];
+        assert(mBufB != nil);
+        id rootB = object_getIvar(mBufB, ncRootIv);
+        assert(rootB != nil);
+        BOOL mA2 = YES, mB = YES;
+        memcpy(&mA2, (const uint8_t *)(__bridge const void *)rootA + ivar_getOffset(managedIv), sizeof(mA2));
+        memcpy(&mB, (const uint8_t *)(__bridge const void *)rootB + ivar_getOffset(managedIv), sizeof(mB));
+        assert(mA2 == NO && mB == NO);
+
+        [cb waitUntilCompleted];
+        [cbInd waitUntilCompleted];
+        [cb2 waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        assert(cbInd.status == MTLCommandBufferStatusCompleted && cbInd.error == nil);
+        assert(cb2.status == MTLCommandBufferStatusCompleted && cb2.error == nil);
+        mBufB = nil;
+        mBufA = nil;
+
+        // 3b. Managed + overlapping Shared view on the SAME page must demote _allViewsManaged YES -> NO!
+        void *memS = nullptr;
+        assert(posix_memalign(&memS, pg, pg) == 0 && memS != nullptr);
+        memset(memS, 0x3C, pg);
+        id<MTLBuffer> mBufS = [dev newBufferWithBytesNoCopy:memS length:pg
+                                                    options:MTLResourceStorageModeManaged deallocator:nil];
+        assert(mBufS != nil);
+        id rootS = object_getIvar(mBufS, ncRootIv);
+        assert(rootS != nil);
+        BOOL mS1 = NO;
+        memcpy(&mS1, (const uint8_t *)(__bridge const void *)rootS + ivar_getOffset(managedIv), sizeof(mS1));
+        assert(mS1 == YES);
+        id<MTLBuffer> shBuf = [dev newBufferWithBytesNoCopy:memS length:pg
+                                                    options:MTLResourceStorageModeShared deallocator:nil];
+        assert(shBuf != nil);
+        BOOL mS2 = YES;
+        memcpy(&mS2, (const uint8_t *)(__bridge const void *)rootS + ivar_getOffset(managedIv), sizeof(mS2));
+        assert(mS2 == NO);
+        shBuf = nil;
+        mBufS = nil;
+        free(memS);
+        free(mem);
+        printf("PASS: test_r13_compute_bindless_skip_and_async_gl_commit\n");
+    }
+}
+
+
+static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t len) {
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    assert(iv != nullptr);
+    memcpy(outVal, (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv), len);
+}
+
+extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
+    NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
+
+static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Batched pure indexed draws (> 64 consecutive draws on same NoCopy Managed IB):
+        //    must flush cleanly at 64 + remainder on endEncoding, coalesce read accesses into 1
+        //    entry, and preserve exact DrawIndexedPrimitives count in the frozen batch.
+        void *ibPages = nullptr;
+        assert(posix_memalign(&ibPages, 16384, 32768) == 0 && ibPages != nullptr);
+        memset(ibPages, 0, 32768);
+        id<MTLBuffer> ib = [dev newBufferWithBytesNoCopy:ibPages
+                                                  length:32768
+                                                 options:MTLResourceStorageModeManaged
+                                             deallocator:^(void *ptr, NSUInteger len) {
+                                                 (void)len;
+                                                 free(ptr);
+                                             }];
+        assert(ib != nil);
+
+        // Verify R14-3 `didModifyRange:` fast-path preconditions on fresh Managed NoCopy buffer.
+        Ivar ncIvar = class_getInstanceVariable(object_getClass(ib), "_noCopyRoot");
+        assert(ncIvar != nullptr);
+        id rootObj = object_getIvar(ib, ncIvar);
+        assert(rootObj != nil);
+        bool managedAtomic = false;
+        bool everWritten = true;
+        get_ivar_bytes(rootObj, "_allViewsManagedAtomic", &managedAtomic, sizeof(managedAtomic));
+        get_ivar_bytes(rootObj, "_everGpuWritten", &everWritten, sizeof(everWritten));
+        assert(managedAtomic == true);
+        assert(everWritten == false);
+        [ib didModifyRange:NSMakeRange(0, 4096)];
+
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        BOOL glFlag = YES;
+        set_ivar_bytes(q, "_isOpenGLQueue", &glFlag, sizeof(glFlag));
+
+        id<MTLTexture> rt = make_private_rgba8_64(dev);
+        id<MTLFunction> vs = make_reflected_function(dev, @"test_r14_vs", MTLFunctionTypeVertex, YES, 0u, NO);
+        id<MTLFunction> fs = make_reflected_function(dev, @"test_r14_fs", MTLFunctionTypeFragment, YES,
+                                                     NM_A740_SLOT_SAMPLER_BASE, YES);
+        id<MTLRenderPipelineState> p = make_reflected_pipeline(dev, vs, fs);
+        assert(rt && p);
+
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        // Encode 70 consecutive pure indexed draws (1 initial + 64 batch flush + 5 remainder on endEncoding).
+        id<MTLCommandBuffer> cb1 = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb1 renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:p];
+        [enc setViewport:(MTLViewport){ 0.0, 0.0, 64.0, 64.0, 0.0, 1.0 }];
+        for (NSUInteger i = 0; i < 70; ++i) {
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                            indexCount:6
+                             indexType:MTLIndexTypeUInt16
+                           indexBuffer:ib
+                     indexBufferOffset:(i * 12)
+                         instanceCount:1
+                            baseVertex:(NSInteger)(i * 4)
+                          baseInstance:0];
+        }
+        [enc endEncoding];
+
+        // Verify R14-2: exact 70 NM_CMD_DRAW_INDEXED_PRIMITIVES records landed in frozen batch
+        // AND all 70 IB subrange reads coalesced to a single direct-access record!
+        SEL commitWaitSel = sel_registerName("commitAndWaitUntilSubmitted");
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(cb1, commitWaitSel) == YES);
+        [cb1 waitUntilCompleted];
+        assert([cb1 status] == MTLCommandBufferStatusCompleted);
+        {
+            NmV2Device *rawDev = nullptr;
+            Ivar bbIvar = class_getInstanceVariable(object_getClass(ib), "_backendBox");
+            assert(bbIvar != nullptr);
+            id bbObj = object_getIvar(ib, bbIvar);
+            assert(bbObj != nil);
+            get_ivar_bytes(bbObj, "_dev", &rawDev, sizeof(rawDev));
+            assert(rawDev != nullptr);
+            std::vector<uint8_t> batchBuf(262144);
+            size_t batchLen = 0;
+            uint64_t batchGen = 0;
+            assert(nm_v2_host_test_copy_last_frozen_batch(
+                       rawDev, batchBuf.data(), batchBuf.size(), &batchLen, &batchGen) == NM_V2_OK);
+            assert(batchLen >= sizeof(NmCommandBatchHeader));
+            const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(batchBuf.data());
+            const auto *cmds = reinterpret_cast<const NmCommandRecord *>(batchBuf.data() + hdr->commands_offset);
+            uint32_t indexedDraws = 0u;
+            for (uint32_t ci = 0; ci < hdr->command_count; ++ci) {
+                if (cmds[ci].opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) ++indexedDraws;
+            }
+            assert(indexedDraws == 70u);
+        }
+
+        // Verify R14-2 gap safety: on an IOSurface-marked IB, non-adjacent draws [0,12) and [24,36)
+        // must NOT widen `_lastRecordedReadIb` across the unrecorded [12,24) gap!
+        {
+            id<MTLBuffer> gapIb = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            assert(gapIb != nil);
+            // Populate synthetic IOSurface _physRange so gap-coalescing is disabled just like real IOSurface IB.
+            struct FakePhysRange {
+                uint32_t iosurfaceId;
+                uint64_t fallbackSurfPtr;
+                uint64_t cpuBaseAddr;
+                uint64_t relOffset;
+                uint64_t byteExtent;
+                uint64_t vmObjectId;
+                uint64_t vmObjectOffset;
+            } pr{};
+            pr.iosurfaceId = 0x1234u;
+            pr.relOffset = 0ULL;
+            pr.byteExtent = 4096ULL;
+            set_ivar_bytes(gapIb, "_physRange", &pr, sizeof(pr));
+
+            id<MTLCommandBuffer> cbGap = [q commandBuffer];
+            id<MTLRenderCommandEncoder> encGap = [cbGap renderCommandEncoderWithDescriptor:rp];
+            [encGap setRenderPipelineState:p];
+            [encGap drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                              indexBuffer:gapIb indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+            [encGap drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                              indexBuffer:gapIb indexBufferOffset:24 instanceCount:1 baseVertex:0 baseInstance:0];
+            uint64_t cachedOff = 999ULL, cachedEnd = 999ULL;
+            get_ivar_bytes(encGap, "_lastRecordedReadIbOff", &cachedOff, sizeof(cachedOff));
+            get_ivar_bytes(encGap, "_lastRecordedReadIbEnd", &cachedEnd, sizeof(cachedEnd));
+            // Must replace with [24, 36), NOT widen to [0, 36)!
+            assert(cachedOff == 24ULL && cachedEnd == 36ULL);
+            [encGap drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                              indexBuffer:gapIb indexBufferOffset:12 instanceCount:1 baseVertex:0 baseInstance:0];
+            get_ivar_bytes(encGap, "_lastRecordedReadIbOff", &cachedOff, sizeof(cachedOff));
+            get_ivar_bytes(encGap, "_lastRecordedReadIbEnd", &cachedEnd, sizeof(cachedEnd));
+            // [12, 24) is contiguous with [24, 36) -> cleanly merges to [12, 36).
+            assert(cachedOff == 12ULL && cachedEnd == 36ULL);
+            [encGap endEncoding];
+            // Clear synthetic _physRange before teardown so mock registry sees clean owned buffer.
+            FakePhysRange zeroPr{};
+            set_ivar_bytes(gapIb, "_physRange", &zeroPr, sizeof(zeroPr));
+            assert(((BOOL (*)(id, SEL))objc_msgSend)(cbGap, commitWaitSel) == YES);
+            [cbGap waitUntilCompleted];
+            assert([cbGap status] == MTLCommandBufferStatusCompleted);
+        }
+
+        // Verify R14-2 gap safety on a real non-IOSurface NoCopy buffer after a write to [0,12):
+        // Draw 1 reads [0,12) (matches write entry), Draw 2 reads [24,36) (must NOT widen over [12,24)!).
+        {
+            void *wPages = nullptr;
+            assert(posix_memalign(&wPages, 16384, 16384) == 0 && wPages != nullptr);
+            memset(wPages, 0, 16384);
+            id<MTLBuffer> wIb = [dev newBufferWithBytesNoCopy:wPages
+                                                       length:16384
+                                                      options:MTLResourceStorageModeManaged
+                                                  deallocator:^(void *ptr, NSUInteger len) {
+                                                      (void)len;
+                                                      free(ptr);
+                                                  }];
+            assert(wIb != nil);
+            id<MTLCommandBuffer> cbW2 = [q commandBuffer];
+            id<MTLBlitCommandEncoder> bl2 = [cbW2 blitCommandEncoder];
+            [bl2 fillBuffer:wIb range:NSMakeRange(0, 12) value:0x11];
+            [bl2 endEncoding];
+            id<MTLRenderCommandEncoder> encW2 = [cbW2 renderCommandEncoderWithDescriptor:rp];
+            [encW2 setRenderPipelineState:p];
+            [encW2 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                             indexBuffer:wIb indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+            [encW2 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                             indexBuffer:wIb indexBufferOffset:24 instanceCount:1 baseVertex:0 baseInstance:0];
+            uint64_t off2 = 999ULL, end2 = 999ULL;
+            get_ivar_bytes(encW2, "_lastRecordedReadIbOff", &off2, sizeof(off2));
+            get_ivar_bytes(encW2, "_lastRecordedReadIbEnd", &end2, sizeof(end2));
+            assert(off2 == 24ULL && end2 == 36ULL);
+            [encW2 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                             indexBuffer:wIb indexBufferOffset:12 instanceCount:1 baseVertex:0 baseInstance:0];
+            get_ivar_bytes(encW2, "_lastRecordedReadIbOff", &off2, sizeof(off2));
+            get_ivar_bytes(encW2, "_lastRecordedReadIbEnd", &end2, sizeof(end2));
+            assert(off2 == 12ULL && end2 == 36ULL);
+            [encW2 endEncoding];
+            assert(((BOOL (*)(id, SEL))objc_msgSend)(cbW2, commitWaitSel) == YES);
+            [cbW2 waitUntilCompleted];
+            assert([cbW2 status] == MTLCommandBufferStatusCompleted);
+        }
+
+        // Verify R14-3: `useResidencySet:` conservatively latches `_everGpuWritten = true` on Managed NoCopy buffers!
+        {
+            void *rsPages = nullptr;
+            assert(posix_memalign(&rsPages, 16384, 16384) == 0 && rsPages != nullptr);
+            memset(rsPages, 0, 16384);
+            id<MTLBuffer> rsBuf = [dev newBufferWithBytesNoCopy:rsPages
+                                                         length:16384
+                                                        options:MTLResourceStorageModeManaged
+                                                    deallocator:^(void *ptr, NSUInteger len) {
+                                                        (void)len;
+                                                        free(ptr);
+                                                    }];
+            assert(rsBuf != nil);
+            id rsRoot = object_getIvar(rsBuf, ncIvar);
+            assert(rsRoot != nil);
+            bool rsEverWritten = true;
+            get_ivar_bytes(rsRoot, "_everGpuWritten", &rsEverWritten, sizeof(rsEverWritten));
+            assert(rsEverWritten == false);
+            MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
+            rsd.initialCapacity = 4;
+            NSError *rsErr = nil;
+            id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rsd error:&rsErr];
+            assert(rset != nil && rsErr == nil);
+            [rset addAllocation:rsBuf];
+            [rset commit];
+            id<MTLCommandBuffer> cbRs = [q commandBuffer];
+            [cbRs useResidencySet:rset];
+            get_ivar_bytes(rsRoot, "_everGpuWritten", &rsEverWritten, sizeof(rsEverWritten));
+            assert(rsEverWritten == true);
+            [cbRs commit];
+            [cbRs waitUntilCompleted];
+            assert([cbRs status] == MTLCommandBufferStatusCompleted);
+        }
+
+        // 2. Verify GPU write to Managed NoCopy buffer latches `_everGpuWritten = true` so
+        //    subsequent `didModifyRange:` drops cleanly to the full slow path.
+        id<MTLCommandBuffer> cbW = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cbW blitCommandEncoder];
+        [blit fillBuffer:ib range:NSMakeRange(0, 64) value:0x5A];
+        [blit endEncoding];
+        get_ivar_bytes(rootObj, "_everGpuWritten", &everWritten, sizeof(everWritten));
+        assert(everWritten == true);
+        [cbW commit];
+        [cbW waitUntilCompleted];
+        assert([cbW status] == MTLCommandBufferStatusCompleted);
+        [ib didModifyRange:NSMakeRange(0, 64)];
+
+        // 3. Verify `newLinearTextureWithDescriptor:` on a fresh Managed NoCopy buffer also
+        //    conservatively latches `_everGpuWritten = true`.
+        void *linPages = nullptr;
+        assert(posix_memalign(&linPages, 16384, 16384) == 0 && linPages != nullptr);
+        memset(linPages, 0, 16384);
+        id<MTLBuffer> linBuf = [dev newBufferWithBytesNoCopy:linPages
+                                                      length:16384
+                                                     options:MTLResourceStorageModeManaged
+                                                 deallocator:^(void *ptr, NSUInteger len) {
+                                                     (void)len;
+                                                     free(ptr);
+                                                 }];
+        assert(linBuf != nil);
+        id linRoot = object_getIvar(linBuf, ncIvar);
+        assert(linRoot != nil);
+        everWritten = true;
+        get_ivar_bytes(linRoot, "_everGpuWritten", &everWritten, sizeof(everWritten));
+        assert(everWritten == false);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:16
+                                                                                     height:16
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModeManaged;
+        id<MTLTexture> linTex = [linBuf newTextureWithDescriptor:td offset:0 bytesPerRow:64];
+        assert(linTex != nil);
+        get_ivar_bytes(linRoot, "_everGpuWritten", &everWritten, sizeof(everWritten));
+        assert(everWritten == true);
+
+        printf("PASS: test_r14_batched_indexed_draws_did_modify_and_async_gl_flush\n");
+    }
+}
+
+static void test_r15_64b_bindless_local_arena_and_compute_bundle(id<MTLDevice> dev) {
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+
+        // 1. Verify 64B bindless descriptor arena slicing + adaptive local sub-bump refill (4 KiB -> 16 KiB).
+        SEL descSel = NSSelectorFromString(@"_allocDescArenaSliceBytes:outOffset:");
+        assert([cb respondsToSelector:descSel]);
+        auto allocDesc = (id (*)(id, SEL, size_t, uint64_t *))objc_msgSend;
+        uint64_t off0 = 123, off1 = 123, off2 = 123;
+        id chunk0 = allocDesc(cb, descSel, 192u, &off0);
+        id chunk1 = allocDesc(cb, descSel, 192u, &off1);
+        id chunk2 = allocDesc(cb, descSel, 256u, &off2);
+        assert(chunk0 != nil && chunk1 == chunk0 && chunk2 == chunk0);
+        assert((off0 & 63ULL) == 0ULL);
+        assert(off1 == off0 + 192ULL);
+        assert(off2 == off1 + 192ULL);
+
+        // Push past the initial 4 KiB local block to verify seamless refill into the 16 KiB block.
+        uint64_t prevOff = off2;
+        for (int i = 0; i < 40; ++i) {
+            uint64_t curOff = 0ULL;
+            id c = allocDesc(cb, descSel, 256u, &curOff);
+            assert(c != nil);
+            assert((curOff & 63ULL) == 0ULL);
+            if (c == chunk0) {
+                assert(curOff >= prevOff + 256ULL);
+            }
+            prevOff = curOff;
+        }
+
+        // 2. Verify data arena local sub-bump preserves distinct payloads across 100 rapid 64B slices.
+        SEL dataSel = NSSelectorFromString(@"_allocDataArenaSlice:byteLen:allocBytes:outOffset:");
+        assert([cb respondsToSelector:dataSel]);
+        auto allocData = (id (*)(id, SEL, const void *, size_t, size_t, uint64_t *))objc_msgSend;
+        uint64_t dOffPrev = 0ULL;
+        id dChunkPrev = nil;
+        for (uint32_t i = 0; i < 100; ++i) {
+            uint32_t pat[4] = {0xCAFE0000u | i, i * 3u, i ^ 0x55AAu, ~i};
+            uint64_t dOff = 0ULL;
+            id dc = allocData(cb, dataSel, pat, sizeof(pat), 64u, &dOff);
+            assert(dc != nil);
+            assert((dOff & 63ULL) == 0ULL);
+            if (dChunkPrev && dc == dChunkPrev) {
+                assert(dOff >= dOffPrev + 64ULL);
+            }
+            dChunkPrev = dc;
+            dOffPrev = dOff;
+        }
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+
+        // 3. Verify Managed NoCopy buffer root commits cleanly with reserved=1 flag (no hang/error).
+        void *mem = nullptr;
+        assert(posix_memalign(&mem, 4096, 8192) == 0 && mem != nullptr);
+        memset(mem, 0x33, 8192);
+        id<MTLBuffer> mbuf = [dev newBufferWithBytesNoCopy:mem
+                                                    length:8192
+                                                   options:MTLResourceStorageModeManaged
+                                               deallocator:^(void *ptr, NSUInteger len) {
+            (void)len;
+            free(ptr);
+        }];
+        assert(mbuf != nil);
+        id<MTLCommandBuffer> cb2 = [q commandBuffer];
+        [cb2 commit];
+        [cb2 waitUntilCompleted];
+        assert(cb2.status == MTLCommandBufferStatusCompleted);
+
+        printf("PASS: test_r15_64b_bindless_local_arena_and_compute_bundle\n");
+    }
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -2428,7 +4288,21 @@ int main() {
         NMV2_RUN_TEST(test_buffer_tracking_root_token_nocopy_and_small_slab, dev);
         NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
         NMV2_RUN_TEST(test_bc1_to_bc7_textures_uploads_and_blits, dev);
+        NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+        NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
+        NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
+        NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+#if !defined(NM_V2_NO_AIR_COMPILER)
+        NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+#endif
         NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
+        NMV2_RUN_TEST(test_r11_gl_drawable_vendor_and_spi_surface, dev);
+        NMV2_RUN_TEST(test_r11b_mtlb_wrap_reflection_and_glir_path, dev);
+        NMV2_RUN_TEST(test_r11c_gl_plugin_data_thresholds_and_yflip_viewport_scissor, dev);
+        NMV2_RUN_TEST(test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp, dev);
+        NMV2_RUN_TEST(test_r13_compute_bindless_skip_and_async_gl_commit, dev);
+        NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
+        NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

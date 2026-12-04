@@ -47,6 +47,7 @@ struct LoweringOptions {
     bool allow_fp16 = true;
     bool bindless = true;
     bool fs_desc_set_1 = false;
+    bool single_sample = false;
     bool tier2_argbuf = false;
     bool capture_nir = false;
     bool capture_disasm = false;
@@ -152,6 +153,36 @@ inline uint32_t encode_air_fc_type_str(const std::string &raw) {
     else if (s == "half") base = NM_AIR_FC_HALF;
     else if (s == "float") base = NM_AIR_FC_FLOAT;
     return NM_AIR_FC_MAKE_TYPE(base, comps);
+}
+
+// Mesa freedreno/ir3/ir3_spill.c:compute_next_distance() allocates
+// 2 * sizeof(unsigned) * block_count * definitions_count bytes (~8B per block*def pair)
+// for spill distance tracking. Bound pathological CFG/SSA expansion (e.g. MXI.framework
+// astc_enc_8x8 expanding after indirect-deref lowering to ~9029 blocks * 387006 defs ~= 26.7 GiB)
+// before post-lowering optimization and before ir3_shader_from_nir / ir3_ra / ir3_spill.
+// Compute kernels (e.g. MXI astc_enc_4x4/8x8) heavily spill under ir3_ra and spike multi-GiB
+// spill matrices when blocks * defs exceeds these tight limits.
+inline constexpr uint64_t kIr3PreFinalizeBlockDefLimit = 128000000ull;
+inline constexpr uint64_t kIr3PostFinalizeBlockDefLimit = 16777216ull;
+// Graphics uber-shaders (e.g. QuartzCore WindowServer fixed_frag_lph_cph with fc_generic=1:
+// pre-finalize 4699*31625 = 148.6M, post-finalize 3085*25976 = 80.1M, peak RSS 462 MiB) have
+// mutually exclusive branches with low register pressure and compile cleanly without spill OOM.
+inline constexpr uint64_t kIr3GfxPreFinalizeBlockDefLimit = 384000000ull;
+inline constexpr uint64_t kIr3GfxPostFinalizeBlockDefLimit = 256000000ull;
+
+inline constexpr uint64_t ir3_spill_matrix_limit_for_stage(bool is_compute,
+                                                           bool is_post_finalize) noexcept {
+    if (is_compute) {
+        return is_post_finalize ? kIr3PostFinalizeBlockDefLimit : kIr3PreFinalizeBlockDefLimit;
+    }
+    return is_post_finalize ? kIr3GfxPostFinalizeBlockDefLimit : kIr3GfxPreFinalizeBlockDefLimit;
+}
+
+inline bool ir3_spill_matrix_exceeds_budget(uint64_t num_blocks,
+                                            uint64_t num_defs,
+                                            uint64_t limit) noexcept {
+    if (limit == 0u || num_blocks == 0u || num_defs == 0u) return false;
+    return num_defs > (limit / num_blocks);
 }
 
 // Compiles a parsed AirModule entry function all the way through Mesa NIR -> A740 IR3.

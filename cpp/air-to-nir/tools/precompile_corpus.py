@@ -18,22 +18,54 @@ import time
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 AIR_DIR = os.path.join(REPO_ROOT, "cpp", "air-to-nir")
-DEFAULT_MANIFEST = "/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/02_shaders/static_metallibs/manifest.json"
+DEFAULT_MANIFEST = "/home/rinnrei/Project/23-Temp/Archive/sheng-gpu-golden-capture/02_shaders/static_metallibs/manifest.json"
 
 
 def find_mesa_host(mesa_src, mesa_build):
     if mesa_src and mesa_build and os.path.isfile(os.path.join(mesa_build, "src/compiler/nir/libnir.a")):
         return mesa_src, mesa_build
-    cand_src = "/tmp/mesa-host-85fda3b36405/src"
-    cand_bld = "/tmp/mesa-host-85fda3b36405/build"
-    if os.path.isfile(os.path.join(cand_bld, "src/compiler/nir/libnir.a")):
-        return cand_src, cand_bld
+    cands = [
+        (os.path.abspath(os.path.join(REPO_ROOT, "..", "UniXNU", ".cache", "mesa-work")),
+         os.path.abspath(os.path.join(REPO_ROOT, "..", "UniXNU", "build", "mesa-tu"))),
+        ("/tmp/mesa-host-85fda3b36405/src", "/tmp/mesa-host-85fda3b36405/build"),
+    ]
+    for cand_src, cand_bld in cands:
+        if os.path.isfile(os.path.join(cand_bld, "src/compiler/nir/libnir.a")):
+            return cand_src, cand_bld
     return None, None
 
 
 def build_worker(mesa_src, mesa_bld, out_bin):
+    is_darwin = sys.platform == "darwin"
+    cxx = "clang++" if is_darwin else "g++"
+    mesa_libs = [
+        os.path.join(mesa_bld, "src/freedreno/ir3/libfreedreno_ir3.a"),
+        os.path.join(mesa_bld, "src/freedreno/isa/libir3encode.a"),
+        os.path.join(mesa_bld, "src/freedreno/isa/libir3decode.a"),
+        os.path.join(mesa_bld, "src/freedreno/common/libfreedreno_common.a"),
+        os.path.join(mesa_bld, "src/compiler/nir/libnir.a"),
+        os.path.join(mesa_bld, "src/compiler/isaspec/libisaspec.a"),
+        os.path.join(mesa_bld, "src/compiler/libcompiler.a"),
+        os.path.join(mesa_bld, "src/util/libmesa_util.a"),
+        os.path.join(mesa_bld, "src/c11/impl/libmesa_util_c11.a"),
+        os.path.join(mesa_bld, "src/util/libmesa_util_simd.a"),
+        os.path.join(mesa_bld, "src/util/blake3/libblake3.a"),
+    ]
+    link_tail = []
+    if is_darwin:
+        link_tail.extend(mesa_libs)
+        link_tail.extend(["-lpthread", "-lm", "-lz"])
+        for zdir in ("/opt/homebrew/lib", "/usr/local/lib"):
+            if os.path.exists(os.path.join(zdir, "libzstd.dylib")) or os.path.exists(os.path.join(zdir, "libzstd.a")):
+                link_tail.extend([f"-L{zdir}", "-lzstd"])
+                break
+    else:
+        link_tail.append("-Wl,--start-group")
+        link_tail.extend(mesa_libs)
+        link_tail.append("-Wl,--end-group")
+        link_tail.extend(["-lpthread", "-lm", "-ldl", "-lz"])
     cmd = [
-        "g++", "-std=c++20", "-O2", "-DNDEBUG", "-Wall", "-Wextra", "-Werror",
+        cxx, "-std=c++20", "-O2", "-DNDEBUG", "-Wall", "-Wextra", "-Werror",
         "-DHAVE_FUNC_ATTRIBUTE_PACKED=1", "-DNM_AIR_HAS_MESA=1",
         "-DUTIL_ARCH_LITTLE_ENDIAN=1", "-DUTIL_ARCH_BIG_ENDIAN=0",
         "-DHAVE_PTHREAD=1", "-DHAVE_TIMESPEC_GET=1", "-DHAVE_STRUCT_TIMESPEC=1",
@@ -59,20 +91,7 @@ def build_worker(mesa_src, mesa_bld, out_bin):
         os.path.join(AIR_DIR, "src", "air_to_nir_cabi.cpp"),
         os.path.join(AIR_DIR, "src", "air_cache.cpp"),
         os.path.join(AIR_DIR, "tools", "nm_air_precompile.cpp"),
-        "-Wl,--start-group",
-        os.path.join(mesa_bld, "src/freedreno/ir3/libfreedreno_ir3.a"),
-        os.path.join(mesa_bld, "src/freedreno/isa/libir3encode.a"),
-        os.path.join(mesa_bld, "src/freedreno/isa/libir3decode.a"),
-        os.path.join(mesa_bld, "src/freedreno/common/libfreedreno_common.a"),
-        os.path.join(mesa_bld, "src/compiler/nir/libnir.a"),
-        os.path.join(mesa_bld, "src/compiler/isaspec/libisaspec.a"),
-        os.path.join(mesa_bld, "src/compiler/libcompiler.a"),
-        os.path.join(mesa_bld, "src/util/libmesa_util.a"),
-        os.path.join(mesa_bld, "src/c11/impl/libmesa_util_c11.a"),
-        os.path.join(mesa_bld, "src/util/libmesa_util_simd.a"),
-        os.path.join(mesa_bld, "src/util/blake3/libblake3.a"),
-        "-Wl,--end-group",
-        "-lpthread", "-lm", "-ldl", "-lz",
+        *link_tail,
         "-o", out_bin,
     ]
     subprocess.check_call(cmd)
@@ -89,6 +108,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--fs-desc-set-1", action="store_true")
+    ap.add_argument("--chip", default="a740", help="Target GPU chip id (default: a740)")
+    ap.add_argument("--fc-manifest", action="append", default=[], help="Runtime function-constant manifest JSON (repeatable)")
     args = ap.parse_args()
 
     mesa_src, mesa_bld = find_mesa_host(args.mesa_src, args.mesa_build)
@@ -126,6 +147,10 @@ def main():
                 cmd += ["--cache-dir", args.cache_dir]
             if args.fs_desc_set_1:
                 cmd += ["--fs-desc-set-1"]
+            if args.chip:
+                cmd += ["--chip", args.chip]
+            for fc in args.fc_manifest:
+                cmd += ["--fc-manifest", fc]
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=args.timeout)
                 if r.returncode != 0:

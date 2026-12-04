@@ -816,7 +816,7 @@ fn read_struct_copy<T: Copy>(bytes: &[u8], offset: usize) -> Result<T, EmitStatu
 
 /// Internal serializer shared by `serialize_command_batch` and `serialize_command_batch_inprocess`.
 #[allow(clippy::too_many_arguments)]
-fn serialize_command_batch_opts(
+fn serialize_command_batch_opts_into(
     backend_kind: BackendKind,
     feature_bits: u64,
     flags: u32,
@@ -828,7 +828,8 @@ fn serialize_command_batch_opts(
     fences: &[NmFenceDependency],
     payload: &[u8],
     verify_checksum: bool,
-) -> Result<Vec<u8>, EmitStatus> {
+    out: &mut Vec<u8>,
+) -> Result<(), EmitStatus> {
     if backend_kind == BackendKind::Invalid {
         return Err(EmitStatus::InvalidArgument);
     }
@@ -916,8 +917,11 @@ fn serialize_command_batch_opts(
         reserved: 0,
     };
 
-    let mut out = Vec::with_capacity(total_bytes);
-    push_struct_bytes(&mut out, &hdr);
+    out.clear();
+    if out.capacity() < total_bytes {
+        out.reserve(total_bytes - out.len());
+    }
+    push_struct_bytes(out, &hdr);
     out.resize(commands_offset, 0);
     if !commands.is_empty() {
         // SAFETY: NmCommandRecord is #[repr(C)] POD with no padding-dependent invariants.
@@ -951,11 +955,43 @@ fn serialize_command_batch_opts(
     out.extend_from_slice(payload);
 
     if verify_checksum {
-        let crc = compute_batch_checksum(&out);
+        let crc = compute_batch_checksum(out);
         let csum_off = offset_of!(NmCommandBatchHeader, checksum);
         out[csum_off..csum_off + 4].copy_from_slice(&crc.to_le_bytes());
-        validate_command_batch_opts(&out, address_space_generation, true)?;
+        validate_command_batch_opts(out, address_space_generation, true)?;
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serialize_command_batch_opts(
+    backend_kind: BackendKind,
+    feature_bits: u64,
+    flags: u32,
+    address_space_generation: u64,
+    batch_id: u64,
+    commands: &[NmCommandRecord],
+    resources: &[NmResourceDescriptor],
+    relocs: &[NmRelocEntry],
+    fences: &[NmFenceDependency],
+    payload: &[u8],
+    verify_checksum: bool,
+) -> Result<Vec<u8>, EmitStatus> {
+    let mut out = Vec::new();
+    serialize_command_batch_opts_into(
+        backend_kind,
+        feature_bits,
+        flags,
+        address_space_generation,
+        batch_id,
+        commands,
+        resources,
+        relocs,
+        fences,
+        payload,
+        verify_checksum,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -1016,6 +1052,36 @@ pub fn serialize_command_batch_inprocess(
         fences,
         payload,
         false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn serialize_command_batch_inprocess_into(
+    backend_kind: BackendKind,
+    feature_bits: u64,
+    flags: u32,
+    address_space_generation: u64,
+    batch_id: u64,
+    commands: &[NmCommandRecord],
+    resources: &[NmResourceDescriptor],
+    relocs: &[NmRelocEntry],
+    fences: &[NmFenceDependency],
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), EmitStatus> {
+    serialize_command_batch_opts_into(
+        backend_kind,
+        feature_bits,
+        flags,
+        address_space_generation,
+        batch_id,
+        commands,
+        resources,
+        relocs,
+        fences,
+        payload,
+        false,
+        out,
     )
 }
 

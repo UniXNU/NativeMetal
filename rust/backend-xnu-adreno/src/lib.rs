@@ -12,6 +12,7 @@ pub mod transport;
 
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
 use native_metal_schema::{
@@ -154,6 +155,7 @@ struct PooledIbBo {
     as_generation: u64,
     cpu_token: u32,
     cpu_ptr: *mut u8,
+    retired_at: Instant,
 }
 
 unsafe impl Send for PooledIbBo {}
@@ -170,8 +172,28 @@ struct QuarantinedRawBo {
 unsafe impl Send for QuarantinedRawBo {}
 
 const MAX_POOLED_IB_BOS: usize = 24;
+#[cfg(any(test, not(target_os = "macos")))]
 const MAX_POOLED_IB_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_SINGLE_POOLED_IB_BYTES: u64 = 1024 * 1024;
+#[cfg(all(target_os = "macos", not(test)))]
+const MAX_POOLED_IB_BYTES_WS: u64 = 4 * 1024 * 1024;
+#[cfg(all(target_os = "macos", not(test)))]
+const MAX_POOLED_IB_BYTES_CLIENT: u64 = 8 * 1024 * 1024;
+const MAX_SINGLE_POOLED_IB_BYTES: u64 = 4 * 1024 * 1024;
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn is_window_server_process() -> bool {
+    static IS_WS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_WS.get_or_init(|| unsafe {
+        unsafe extern "C" {
+            fn getprogname() -> *const core::ffi::c_char;
+        }
+        let p = getprogname();
+        if p.is_null() {
+            return false;
+        }
+        core::ffi::CStr::from_ptr(p).to_bytes() == b"WindowServer"
+    })
+}
 
 /// Coalescing free-list IOVA allocator preventing VA exhaustion across 1000x/desktop loops (#179.3).
 #[derive(Debug, Clone)]
@@ -321,7 +343,8 @@ fn arm64_clean_invalidate_dcache_range(ptr: *const u8, len: usize) {
 }
 
 const PM4_RING_BYTES: usize = 4 * 1024 * 1024;
-const PM4_RING_MAX_SUBMIT_BYTES: usize = 1024 * 1024;
+const PM4_RING_INITIAL_BYTES_CLIENT: usize = 256 * 1024;
+const PM4_RING_MAX_SUBMIT_BYTES: usize = 2 * 1024 * 1024;
 const PM4_RING_MIN_FREE_IOVA: u64 = 16 * 1024 * 1024;
 
 struct Pm4RingSpan {
@@ -340,6 +363,7 @@ struct Pm4RingArena {
     tail: usize,
     in_flight: VecDeque<Pm4RingSpan>,
     pending_purge: bool,
+    last_used: Instant,
 }
 
 // SAFETY: Access to `Pm4RingArena` is strictly serialized under `XnuAdrenoBackend` (`&mut self`).
@@ -371,13 +395,18 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     quarantined_raw_bos: BTreeMap<u64, QuarantinedRawBo>,
     last_failed_rollback_token: Option<NmResourceToken>,
     retired_ib_bytes: u64,
+    max_pooled_ib_bytes: u64,
     pm4_ring: Option<Pm4RingArena>,
     pm4_ring_enabled: bool,
+    pm4_ring_initial_bytes: usize,
+    pm4_ring_promoted: bool,
+    is_ws_process: bool,
     pub pm4_ring_hits: u64,
     pub pm4_ring_fallbacks: u64,
     pub ib_pool_hits: u64,
     pub ib_pool_misses: u64,
     pub cpu_clean_count: u64,
+    pub cpu_clean_bytes: u64,
     pub cpu_invalidate_count: u64,
     pub status_page_poll_hits: u64,
     pub status_page_wait_hits: u64,
@@ -496,6 +525,18 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             };
         let manifest_submit_supported = (params.flags & params_flags::SUBMIT_MANIFEST) != 0;
         let pm4_ring_enabled = std::env::var("NM_V2_DISABLE_PM4_RING").as_deref() != Ok("1");
+        #[cfg(all(target_os = "macos", not(test)))]
+        let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) = {
+            let ws = is_window_server_process();
+            if ws {
+                (true, PM4_RING_BYTES, MAX_POOLED_IB_BYTES_WS)
+            } else {
+                (false, PM4_RING_INITIAL_BYTES_CLIENT, MAX_POOLED_IB_BYTES_CLIENT)
+            }
+        };
+        #[cfg(any(not(target_os = "macos"), test))]
+        let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) =
+            (false, PM4_RING_BYTES, MAX_POOLED_IB_BYTES);
 
         Ok(Self {
             transport,
@@ -514,13 +555,18 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             quarantined_raw_bos: BTreeMap::new(),
             last_failed_rollback_token: None,
             retired_ib_bytes: 0,
+            max_pooled_ib_bytes,
             pm4_ring: None,
             pm4_ring_enabled,
+            pm4_ring_initial_bytes,
+            pm4_ring_promoted: false,
+            is_ws_process,
             pm4_ring_hits: 0,
             pm4_ring_fallbacks: 0,
             ib_pool_hits: 0,
             ib_pool_misses: 0,
             cpu_clean_count: 0,
+            cpu_clean_bytes: 0,
             cpu_invalidate_count: 0,
             status_page_poll_hits: 0,
             status_page_wait_hits: 0,
@@ -540,6 +586,43 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn status_page_active(&self) -> bool {
         self.status_page.is_some() && self.status_epoch_valid
+    }
+
+    /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
+    /// (clamped to `[0, bo.size_bytes]`) for a CPU-modified BO (e.g., `didModifyRange:` on a
+    /// 16 MiB Sodium Managed NoCopy VBO modifying 4 KiB -> 64 `dc cvac` instead of 262,144!).
+    pub fn make_gpu_visible_range(
+        &mut self,
+        token: NmResourceToken,
+        byte_offset: u64,
+        byte_len: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        let bo = self
+            .bos
+            .get(&token.id)
+            .filter(|b| b.token == token)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        if bo.as_generation != self.address_space_generation {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "BO belongs to lost address-space generation",
+            ));
+        }
+        if (bo.descriptor.visibility.capability_flags
+            & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
+            != 0
+        {
+            if let Some(ptr) = bo.cpu_ptr {
+                if byte_offset < bo.size_bytes && byte_len > 0 {
+                    let avail = bo.size_bytes - byte_offset;
+                    let clean_len = byte_len.min(avail);
+                    let clean_ptr = unsafe { ptr.add(byte_offset as usize) };
+                    arm64_clean_dcache_range(clean_ptr, clean_len as usize);
+                    self.cpu_clean_count += 1;
+                    self.cpu_clean_bytes = self.cpu_clean_bytes.saturating_add(clean_len);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Raw RO shared status-page pointer (immutable for device lifetime) for lock-free pre-wait peeks.
@@ -863,7 +946,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         // freeing every evicted entry using its exact `evicted.size_bytes`.
         while !self.retired_ib_bos.is_empty()
             && (self.retired_ib_bos.len() >= MAX_POOLED_IB_BOS
-                || self.retired_ib_bytes.saturating_add(ib.size_bytes) > MAX_POOLED_IB_BYTES)
+                || self.retired_ib_bytes.saturating_add(ib.size_bytes) > self.max_pooled_ib_bytes)
         {
             let evicted = self.retired_ib_bos.remove(0);
             self.retired_ib_bytes = self.retired_ib_bytes.saturating_sub(evicted.size_bytes);
@@ -877,7 +960,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             );
         }
         if self.retired_ib_bos.len() < MAX_POOLED_IB_BOS
-            && self.retired_ib_bytes.saturating_add(ib.size_bytes) <= MAX_POOLED_IB_BYTES
+            && self.retired_ib_bytes.saturating_add(ib.size_bytes) <= self.max_pooled_ib_bytes
         {
             self.retired_ib_bytes += ib.size_bytes;
             self.retired_ib_bos.push(PooledIbBo {
@@ -887,6 +970,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 as_generation: ib.as_generation,
                 cpu_token: tok,
                 cpu_ptr: ptr,
+                retired_at: Instant::now(),
             });
         } else {
             self.release_or_quarantine_ib(
@@ -900,18 +984,34 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
     }
 
-    /// PERF-2: Lazy 4 MiB persistent coherent PM4 ring arena (`nm04a`).
-    fn ensure_pm4_ring(&mut self) -> bool {
+    /// PERF-2 + R5: Lazy adaptive persistent coherent PM4 ring arena (`256 KiB` initial for light
+    /// clients, promoted on demand to `4 MiB`; `4 MiB` immediate for WindowServer).
+    fn ensure_pm4_ring_for_bytes(&mut self, needed_bytes: usize) -> bool {
         if !self.pm4_ring_enabled {
             return false;
         }
-        if let Some(ref ring) = self.pm4_ring {
-            if ring.as_generation == self.address_space_generation && !ring.pending_purge {
+        let target_bytes = if self.pm4_ring_promoted || needed_bytes > (self.pm4_ring_initial_bytes / 2) {
+            PM4_RING_BYTES
+        } else {
+            self.pm4_ring_initial_bytes
+        };
+        if let Some(ref mut ring) = self.pm4_ring {
+            let needs_upgrade = ring.size_bytes < target_bytes && needed_bytes >= ring.size_bytes / 2;
+            if ring.as_generation == self.address_space_generation
+                && !ring.pending_purge
+                && !needs_upgrade
+            {
                 return true;
+            }
+            if needs_upgrade {
+                self.pm4_ring_promoted = true;
             }
             if ring.in_flight.is_empty() {
                 self.purge_pm4_ring(true);
             } else {
+                if needs_upgrade {
+                    ring.pending_purge = true;
+                }
                 return false;
             }
         }
@@ -921,7 +1021,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         if self.iova_alloc.free_bytes() < PM4_RING_MIN_FREE_IOVA {
             return false;
         }
-        let ring_sz = PM4_RING_BYTES as u64;
+        if target_bytes >= PM4_RING_BYTES && self.pm4_ring_initial_bytes < PM4_RING_BYTES {
+            self.pm4_ring_promoted = true;
+        }
+        let ring_bytes = target_bytes;
+        let ring_sz = ring_bytes as u64;
         let alloc_req = NativeAdrenoAbiBoAlloc {
             bytes: ring_sz,
             align_log2: 12,
@@ -978,7 +1082,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             return false;
         }
         let (ptr, _mapped_len) = match self.transport.map_cpu_view(cmap_rep.token) {
-            Ok(v) if !v.0.is_null() && v.1 >= PM4_RING_BYTES => v,
+            Ok(v) if !v.0.is_null() && v.1 >= ring_bytes => v,
             Ok(v) => {
                 self.release_or_quarantine_ib(
                     handle,
@@ -1005,13 +1109,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.pm4_ring = Some(Pm4RingArena {
             handle,
             iova: map_rep.iova,
-            size_bytes: PM4_RING_BYTES,
+            size_bytes: ring_bytes,
             as_generation: self.address_space_generation,
             cpu_token: cmap_rep.token,
             cpu_ptr: ptr,
             tail: 0,
             in_flight: VecDeque::new(),
             pending_purge: false,
+            last_used: Instant::now(),
         });
         true
     }
@@ -1029,6 +1134,96 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn pm4_ring_active(&self) -> bool {
         self.pm4_ring.is_some()
+    }
+
+    pub fn pm4_ring_size_bytes(&self) -> usize {
+        self.pm4_ring.as_ref().map(|r| r.size_bytes).unwrap_or(0)
+    }
+
+    /// Reclaims idle `retired_ib_bos` older than `idle_ttl` and (for non-WindowServer clients)
+    /// idle `pm4_ring` arenas with zero in-flight spans after `max(idle_ttl, 5s)`.
+    pub fn sweep_idle_pools(&mut self, idle_ttl: Duration) -> usize {
+        self.retire_pm4_ring_from_status_page();
+        self.retry_quarantined_ibs();
+        let now = Instant::now();
+        let mut freed = 0usize;
+        let mut kept = Vec::with_capacity(self.retired_ib_bos.len());
+        let mut evicted = Vec::new();
+        for b in self.retired_ib_bos.drain(..) {
+            if now.saturating_duration_since(b.retired_at) >= idle_ttl {
+                self.retired_ib_bytes = self.retired_ib_bytes.saturating_sub(b.size_bytes);
+                evicted.push(b);
+            } else {
+                kept.push(b);
+            }
+        }
+        self.retired_ib_bos = kept;
+        for b in evicted {
+            freed += 1;
+            self.release_or_quarantine_ib(
+                b.handle,
+                Some(b.cpu_token),
+                Some(b.cpu_ptr),
+                b.iova,
+                b.size_bytes,
+                b.as_generation,
+            );
+        }
+        if !self.is_ws_process {
+            let ring_ttl = if idle_ttl.is_zero() {
+                Duration::ZERO
+            } else {
+                idle_ttl.max(Duration::from_secs(5))
+            };
+            let ring_idle = self
+                .pm4_ring
+                .as_ref()
+                .is_some_and(|r| r.in_flight.is_empty() && now.saturating_duration_since(r.last_used) >= ring_ttl);
+            if ring_idle {
+                self.purge_pm4_ring(false);
+                // Allow returning to compact 256 KiB after full idle reclamation.
+                self.pm4_ring_promoted = false;
+                freed += 1;
+            }
+        }
+        freed
+    }
+
+    /// Returns milliseconds until the next idle pool item (`retired_ib_bos` or non-WS `pm4_ring`)
+    /// or quarantined/in-flight resource should be checked again, or `None` if all idle pools are empty.
+    pub fn next_idle_sweep_retry_ms(&self, idle_ttl: Duration) -> Option<u64> {
+        let now = Instant::now();
+        let mut next_ms: Option<u64> = None;
+        let mut fold = |ms: u64| {
+            let clamped = ms.max(100);
+            next_ms = Some(match next_ms {
+                Some(cur) => cur.min(clamped),
+                None => clamped,
+            });
+        };
+        for b in &self.retired_ib_bos {
+            let rem = idle_ttl.saturating_sub(now.saturating_duration_since(b.retired_at));
+            fold(rem.as_millis() as u64);
+        }
+        if !self.quarantined_ibs.is_empty() {
+            fold(500);
+        }
+        if !self.is_ws_process {
+            if let Some(r) = self.pm4_ring.as_ref() {
+                if !r.in_flight.is_empty() {
+                    fold(500);
+                } else {
+                    let ring_ttl = if idle_ttl.is_zero() {
+                        Duration::ZERO
+                    } else {
+                        idle_ttl.max(Duration::from_secs(5))
+                    };
+                    let rem = ring_ttl.saturating_sub(now.saturating_duration_since(r.last_used));
+                    fold(rem.as_millis() as u64);
+                }
+            }
+        }
+        next_ms
     }
 
     fn purge_pm4_ring(&mut self, force: bool) {
@@ -1278,6 +1473,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 as_generation,
                 cpu_token: rem_tok,
                 cpu_ptr: rem_ptr,
+                retired_at: Instant::now(),
             });
         }
     }
@@ -1926,7 +2122,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
         // PERF-2: Try persistent 4 MiB PM4 ring first (0 BO_ALLOC / 0 BO_MAP / 0 BO_FREE).
         let mut ring_commit: Option<(usize, usize, usize)> = None; // (slice_start, len, new_tail)
-        if total_ring_bytes <= PM4_RING_MAX_SUBMIT_BYTES && self.ensure_pm4_ring() {
+        if total_ring_bytes <= PM4_RING_MAX_SUBMIT_BYTES && self.ensure_pm4_ring_for_bytes(total_ring_bytes) {
             if let Some((slice_start, new_tail)) = self.reserve_pm4_ring_slice(total_ring_bytes) {
                 let (ring_handle, ring_iova, ring_ptr) = {
                     let r = self.pm4_ring.as_ref().unwrap();
@@ -1980,6 +2176,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 }
                 ring_commit = Some((slice_start, total_ring_bytes, new_tail));
             } else {
+                // If a compact 256 KiB client ring ran out of space while in-flight, schedule
+                // promotion to 4 MiB once drained so sustained workloads avoid repeated fallbacks.
+                if let Some(ref mut r) = self.pm4_ring {
+                    if r.size_bytes < PM4_RING_BYTES {
+                        self.pm4_ring_promoted = true;
+                        r.pending_purge = true;
+                    }
+                }
                 self.pm4_ring_fallbacks += 1;
             }
         } else if self.pm4_ring_enabled && self.pm4_ring.is_some() {
@@ -2331,6 +2535,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.pm4_ring_hits += 1;
             if let Some(ref mut ring) = self.pm4_ring {
                 ring.tail = new_tail;
+                ring.last_used = Instant::now();
                 ring.in_flight.push_back(Pm4RingSpan {
                     fence,
                     start: slice_start,
@@ -2796,28 +3001,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
     }
 
     fn make_gpu_visible(&mut self, token: NmResourceToken) -> Result<(), Self::Error> {
-        let bo = self
-            .bos
-            .get(&token.id)
-            .filter(|b| b.token == token)
-            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
-        if bo.as_generation != self.address_space_generation {
-            return Err(XnuAdrenoError::InvalidArgument(
-                "BO belongs to lost address-space generation",
-            ));
-        }
-        // Explicit ARM64 cache clean ONLY when required by visibility contract
-        // (HostImport / IOSurface or non-coherent BOs); ZERO cost on OwnedCoherent!
-        if (bo.descriptor.visibility.capability_flags
-            & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
-            != 0
-        {
-            if let Some(ptr) = bo.cpu_ptr {
-                arm64_clean_dcache_range(ptr, bo.size_bytes as usize);
-                self.cpu_clean_count += 1;
-            }
-        }
-        Ok(())
+        self.make_gpu_visible_range(token, 0, u64::MAX)
     }
 
     fn make_cpu_visible(&mut self, token: NmResourceToken) -> Result<(), Self::Error> {
@@ -3313,8 +3497,8 @@ mod tests {
         assert_eq!(backend.pooled_ib_count(), 8);
         backend.purge_ib_pool();
 
-        // 1 MiB + 4 KiB exceeds MAX_SINGLE_POOLED_IB_BYTES -> never enters pool.
-        let ib_over = vec![0x7010_0001u32; (1024 * 1024 + 4096) / 4];
+        // MAX_SINGLE_POOLED_IB_BYTES + 4 KiB exceeds cap -> never enters pool.
+        let ib_over = vec![0x7010_0001u32; ((MAX_SINGLE_POOLED_IB_BYTES as usize) + 4096) / 4];
         let f_over = backend.submit_ibs(&[&ib_over], None, 1_000_000).unwrap();
         assert!(backend.wait(f_over, 1_000_000).unwrap());
         let _ = backend.retire(f_over).unwrap();
@@ -4212,4 +4396,45 @@ mod tests {
         assert_ne!(t.last_manifest_flags & manifest_flags::COMPLETE, 0);
         assert_eq!(br.manifest_flex_submit_count, 0);
     }
+
+    #[test]
+    fn r5_adaptive_pm4_ring_promotes_and_sweeps_idle_pools() {
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::STATUS_PAGE | params_flags::SUBMIT_MANIFEST;
+        tr.auto_retire_status_page = false;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        backend.pm4_ring_initial_bytes = PM4_RING_INITIAL_BYTES_CLIENT;
+        backend.max_pooled_ib_bytes = 2 * 1024 * 1024;
+        backend.is_ws_process = false;
+
+        // 1. Small submit allocates compact 256 KiB ring BO (not 4 MiB).
+        let small_ib = [0x7010_0001u32; 64];
+        let f1 = backend.submit_ibs(&[&small_ib], None, 1_000_000).unwrap();
+        assert!(backend.pm4_ring_active());
+        assert_eq!(backend.pm4_ring_size_bytes(), PM4_RING_INITIAL_BYTES_CLIENT);
+        backend
+            .transport_mut()
+            .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, f1.value as u32, f1.value as u32, [f1.value as u32, 0], 0, 0);
+        backend.retire_pm4_ring_from_status_page();
+        assert_eq!(backend.pm4_ring_in_flight_count(), 0);
+
+        // 2. Large (>128 KiB) submit promotes idle compact ring smoothly to 4 MiB.
+        let big_ib = vec![0x7010_0001u32; (192 * 1024) / 4];
+        let f2 = backend.submit_ibs(&[&big_ib], None, 1_000_000).unwrap();
+        assert_eq!(backend.pm4_ring_size_bytes(), PM4_RING_BYTES);
+        backend
+            .transport_mut()
+            .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, f2.value as u32, f2.value as u32, [f2.value as u32, 0], 0, 0);
+
+        // 3. Idle sweep reclaims non-WS ring and resets promotion back to compact 256 KiB.
+        let freed = backend.sweep_idle_pools(Duration::ZERO);
+        assert!(freed >= 1);
+        assert!(!backend.pm4_ring_active());
+        assert_eq!(backend.transport().live_bo_count(), 0);
+
+        let f3 = backend.submit_ibs(&[&small_ib], None, 1_000_000).unwrap();
+        assert_eq!(backend.pm4_ring_size_bytes(), PM4_RING_INITIAL_BYTES_CLIENT);
+        let _ = f3;
+    }
 }
+

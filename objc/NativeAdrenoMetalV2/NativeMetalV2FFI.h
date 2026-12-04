@@ -97,6 +97,7 @@ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
 int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
 int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
 int32_t nm_v2_device_purge_pools(NmV2Device *dev);
+int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
 int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
@@ -158,6 +159,10 @@ int32_t nm_v2_resource_destroy_ex(NmV2Device *dev, uint64_t token_id, uint32_t t
 int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
                                         uint32_t token_generation, uint16_t token_kind,
                                         uint16_t token_flags);
+int32_t nm_v2_resource_mark_cpu_written_range(NmV2Device *dev, uint64_t token_id,
+                                              uint32_t token_generation, uint16_t token_kind,
+                                              uint16_t token_flags,
+                                              uint64_t byte_offset, uint64_t byte_len);
 int32_t nm_v2_resource_prepare_cpu_read(NmV2Device *dev, uint64_t token_id,
                                         uint32_t token_generation, uint16_t token_kind,
                                         uint16_t token_flags);
@@ -638,6 +643,9 @@ int32_t nm_v2_batch_bind_render_pipeline_full(NmV2CommandBatch *batch,
 #define NM_V2_RP_EXT2_ALPHA_TO_COVERAGE  (1u << 3)
 #define NM_V2_RP_EXT2_ALPHA_TO_ONE       (1u << 4)
 #define NM_V2_RP_EXT2_RASTER_DISCARD     (1u << 5)
+#define NM_V2_RP_EXT2_LOGIC_OP_ENABLE    (1u << 6)
+#define NM_V2_RP_EXT2_LOGIC_OP_SHIFT     8u
+#define NM_V2_RP_EXT2_LOGIC_OP_MASK      (0xFu << NM_V2_RP_EXT2_LOGIC_OP_SHIFT)
 
 typedef struct NmV2RenderPipelineExt2 {
     uint64_t vs_pvtmem_va;
@@ -816,6 +824,13 @@ int32_t nm_v2_resource_try_retire_for_reuse(NmV2Device *dev,
                                             uint64_t token_id, uint32_t token_gen,
                                             uint16_t token_kind, uint16_t token_flags,
                                             uint32_t *out_reusable);
+int32_t nm_v2_resources_try_retire_for_reuse_batch(NmV2Device *dev,
+                                                   const uint64_t *token_ids,
+                                                   const uint32_t *token_gens,
+                                                   const uint16_t *token_kinds,
+                                                   const uint16_t *token_flags,
+                                                   uint32_t count,
+                                                   uint32_t *out_reusable);
 int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev,
                                      const NmV2RenderPipelineDesc *desc,
                                      const NmV2RenderPipelineMrtExt *mrt_ext,
@@ -824,6 +839,87 @@ int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev,
                                      uint32_t *out_dwords,
                                      uint32_t max_dwords,
                                      uint32_t *out_written_dwords);
+enum {
+    NM_V2_COMPUTE_BUNDLE_BINDLESS   = 1u << 0,
+    NM_V2_COMPUTE_BUNDLE_CONSTS_UBO = 1u << 1,
+    NM_V2_COMPUTE_BUNDLE_IMM_CONSTS = 1u << 2,
+    NM_V2_COMPUTE_BUNDLE_DP_CONSTS  = 1u << 3,
+    NM_V2_COMPUTE_BUNDLE_DISPATCH   = 1u << 4,
+};
+
+typedef struct NmV2ComputeBundle {
+    uint32_t flags;
+    uint32_t bl_slot;
+    uint64_t bl_pool_id;
+    uint32_t bl_pool_gen;
+    uint16_t bl_pool_kind;
+    uint16_t bl_pool_flags;
+    uint64_t bl_offset;
+    uint64_t bl_slice_bytes;
+    const uint64_t *bl_ref_ids;
+    const uint32_t *bl_ref_gens;
+    const uint16_t *bl_ref_kinds;
+    const uint16_t *bl_ref_flags;
+    const uint8_t *bl_ref_writes;
+    uint32_t bl_ref_count;
+    uint32_t ubo_idx;
+    uint64_t ubo_id;
+    uint32_t ubo_gen;
+    uint16_t ubo_kind;
+    uint16_t ubo_flags;
+    uint64_t ubo_offset;
+    uint64_t ubo_size;
+    uint32_t imm_dst_off_vec4s;
+    uint32_t imm_byte_len;
+    const uint8_t *imm_data;
+    uint32_t dp_dst_off_vec4s;
+    uint32_t dp_byte_len;
+    const uint8_t *dp_data;
+    uint32_t gx;
+    uint32_t gy;
+    uint32_t gz;
+    uint32_t lx;
+    uint32_t ly;
+    uint32_t lz;
+    uint32_t last_lx;
+    uint32_t last_ly;
+    uint32_t last_lz;
+    const uint64_t *bound_ids;
+    const uint32_t *bound_gens;
+    const uint16_t *bound_kinds;
+    const uint64_t *bound_offsets;
+    const uint32_t *bound_slots;
+    const uint8_t *bound_is_write;
+    uint32_t bound_count;
+    uint32_t push_const_bytes;
+    const uint8_t *push_consts;
+} NmV2ComputeBundle;
+
+int32_t nm_v2_batch_commit_compute_bundle(
+    NmV2CommandBatch *batch,
+    const NmV2ComputeBundle *bundle);
+
+typedef struct NmV2DrawIndexedItem {
+    uint32_t primitive_type;
+    uint32_t index_count;
+    uint32_t index_type;
+    uint32_t instance_count;
+    int32_t base_vertex;
+    uint32_t base_instance;
+    uint32_t prim_restart_flags;
+    uint32_t prim_restart_index;
+    uint64_t index_buffer_offset;
+    uint64_t index_token_id;
+    uint32_t index_token_gen;
+    uint16_t index_token_kind;
+    uint16_t index_token_flags;
+} NmV2DrawIndexedItem;
+
+int32_t nm_v2_batch_draw_indexed_multi(
+    NmV2CommandBatch *batch,
+    const NmV2DrawIndexedItem *items,
+    uint32_t count);
+
 int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle);
 int32_t nm_v2_batch_dispatch_compute_indirect_ex(NmV2CommandBatch *batch,
                                                  uint64_t ind_id, uint32_t ind_gen,
