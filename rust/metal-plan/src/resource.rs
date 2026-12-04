@@ -1,7 +1,7 @@
 //! Rules 1, 2, 3, 4, 7, 8: Resource lifecycle, Heap aliasing, Bindless descriptor pool,
 //! `useResource`/`useHeap` residency leases, completion-gated retirement, and bounded memory pools.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::FxHashMap;
 
@@ -90,6 +90,83 @@ pub enum AliasDomain {
     HeapRange(HeapSubRange),
 }
 
+/// Inline-first per-domain fence tracker (R14-1A): 99.9% of resources are only touched on
+/// one fence domain (`first`), avoiding a heap-allocated `BTreeMap` per resource on every commit
+/// and completion retirement. Multi-domain resources spill cleanly into `extra`.
+#[derive(Debug, Default, Clone)]
+pub struct LastUseFences {
+    first: Option<(u64, NmFenceToken)>,
+    extra: Option<Box<FxHashMap<u64, NmFenceToken>>>,
+}
+
+impl LastUseFences {
+    #[inline]
+    pub fn record(&mut self, domain_key: u64, fence: NmFenceToken) {
+        if let Some((dk, ref mut existing)) = self.first {
+            if dk == domain_key {
+                if fence.value > existing.value {
+                    *existing = fence;
+                }
+                return;
+            }
+        } else if self.extra.is_none() {
+            self.first = Some((domain_key, fence));
+            return;
+        }
+        let map = self.extra.get_or_insert_with(|| Box::new(FxHashMap::default()));
+        map.entry(domain_key)
+            .and_modify(|existing| {
+                if fence.value > existing.value {
+                    *existing = fence;
+                }
+            })
+            .or_insert(fence);
+    }
+
+    #[inline]
+    pub fn retain_unreached(&mut self, completed_fence: &NmFenceToken) {
+        if let Some((_, f)) = self.first {
+            if f.is_reached_by(completed_fence) {
+                self.first = None;
+            }
+        }
+        if let Some(ref mut map) = self.extra {
+            map.retain(|_, f| !f.is_reached_by(completed_fence));
+            if self.first.is_none() && map.len() == 1 {
+                if let Some((k, v)) = map.drain().next() {
+                    self.first = Some((k, v));
+                }
+            }
+            if map.is_empty() {
+                self.extra = None;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.first.is_none() && self.extra.as_ref().map_or(true, |m| m.is_empty())
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.first = None;
+        self.extra = None;
+    }
+
+    #[inline]
+    pub fn for_each_fence(&self, mut f: impl FnMut(NmFenceToken)) {
+        if let Some((_, fence)) = self.first {
+            f(fence);
+        }
+        if let Some(ref map) = self.extra {
+            for &fence in map.values() {
+                f(fence);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagedResource {
     pub descriptor: NmResourceDescriptor,
@@ -97,7 +174,7 @@ pub struct ManagedResource {
     pub active_leases: u32,
     /// Per-domain max in-flight fence (`(domain_kind << 32) | domain_id -> NmFenceToken`),
     /// preventing cross-queue fence ordering confusion during out-of-order retirement.
-    pub last_use_fences: BTreeMap<u64, NmFenceToken>,
+    pub last_use_fences: LastUseFences,
     pub parent_token: Option<NmResourceToken>,
     pub heap_range: Option<HeapSubRange>,
     /// Precomputed root ancestor along the immutable `parent_token` chain (zero hot-path walk).
@@ -216,6 +293,34 @@ pub struct ResourceLeaseSet {
 }
 
 impl ResourceLeaseSet {
+    pub fn with_capacity(lease_cap: usize, undo_cap: usize) -> Self {
+        Self {
+            leases: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
+            tx_active: false,
+            tx_undo: Vec::with_capacity(undo_cap),
+        }
+    }
+
+    #[inline]
+    pub fn reserve(&mut self, lease_cap: usize, undo_cap: usize) {
+        if self.leases.capacity() < lease_cap {
+            self.leases.reserve(lease_cap - self.leases.len());
+        }
+        if self.tx_undo.capacity() < undo_cap {
+            self.tx_undo.reserve(undo_cap - self.tx_undo.len());
+        }
+    }
+
+    #[inline]
+    pub fn insert_no_tx(&mut self, token: NmResourceToken, access_mask: u32) {
+        debug_assert!(!self.tx_active);
+        let key = (token.id, token.generation);
+        self.leases
+            .entry(key)
+            .and_modify(|(_, mask)| *mask |= access_mask)
+            .or_insert((token, access_mask));
+    }
+
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
         let key = (token.id, token.generation);
         if self.tx_active {
@@ -460,7 +565,7 @@ impl ResourceRegistry {
                 descriptor,
                 state: ResourceLifecycleState::Live,
                 active_leases: 0,
-                last_use_fences: BTreeMap::new(),
+                last_use_fences: LastUseFences::default(),
                 parent_token,
                 heap_range,
                 root_token,
@@ -704,15 +809,7 @@ impl ResourceRegistry {
         for (token, _) in expanded.iter() {
             if let Some(entry) = self.resources.get_mut(&token.id) {
                 entry.active_leases = entry.active_leases.saturating_add(1);
-                entry
-                    .last_use_fences
-                    .entry(dkey)
-                    .and_modify(|existing| {
-                        if submit_fence.value > existing.value {
-                            *existing = submit_fence;
-                        }
-                    })
-                    .or_insert(submit_fence);
+                entry.last_use_fences.record(dkey, submit_fence);
             }
         }
     }
@@ -756,12 +853,12 @@ impl ResourceRegistry {
             Ok(true) // Immediately freed because zero GPU leases exist
         } else {
             entry.state = ResourceLifecycleState::PendingDestroy;
-            for &fence in entry.last_use_fences.values() {
+            entry.last_use_fences.for_each_fence(|fence| {
                 self.pending_retire_records.push_back(NmRetireRecord {
                     fence,
                     resource_token: token,
                 });
-            }
+            });
             Ok(false) // Deferred until GPU completion
         }
     }
@@ -780,9 +877,7 @@ impl ResourceRegistry {
             if let Some(entry) = self.resources.get_mut(&token.id) {
                 if entry.descriptor.token == token {
                     entry.active_leases = entry.active_leases.saturating_sub(1);
-                    entry
-                        .last_use_fences
-                        .retain(|_, f| !f.is_reached_by(&completed_fence));
+                    entry.last_use_fences.retain_unreached(&completed_fence);
                     if entry.state == ResourceLifecycleState::PendingDestroy
                         && entry.active_leases == 0
                         && entry.last_use_fences.is_empty()

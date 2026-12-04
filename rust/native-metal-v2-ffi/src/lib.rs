@@ -425,6 +425,12 @@ struct DeviceInner {
     /// Frozen plans kept for the next `nm_v2_batch_create`, so recording a command buffer
     /// reuses a warm op list and arenas instead of growing new ones.
     plan_pool: Vec<CommandPlan>,
+    /// R14-1A: Reusable scratch state for Phase 1 `prepare_inprocess_in_place_with_scratch`.
+    prepare_scratch: metal_plan::PrepareScratch,
+    /// R14-1A: Pooled wire `Vec<u8>` buffers (capped <= 2 MiB, <= 4 entries) for Phase 2 serialize.
+    wire_buf_pool: Vec<Vec<u8>>,
+    /// R14-1A: Pooled Phase 1/2 `PreparedVecs` (capped <= 4 entries) eliminating per-commit Vec allocs.
+    prepared_vecs_pool: Vec<metal_plan::PreparedVecs>,
     /// Host-mock test inspection buffer holding the most recently committed frozen CommandBatch.
     #[cfg(any(test, feature = "host-mock"))]
     last_frozen_batch_bytes: Vec<u8>,
@@ -434,6 +440,8 @@ struct DeviceInner {
 
 /// Plans kept by `DeviceInner::plan_pool` (one per command buffer that can be encoding at once).
 const MAX_POOLED_PLANS: usize = 8;
+const MAX_POOLED_WIRE_BUFS: usize = 4;
+const MAX_POOLED_WIRE_BUF_CAP: usize = 2 * 1024 * 1024;
 const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
     | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
     | native_metal_schema::batch_flags::ALLOW_UBWC;
@@ -455,6 +463,7 @@ impl DeviceInner {
             DESKTOP_MAX_BO_REFS_PER_IB,
             DESKTOP_MAX_RELOCS_PER_IB,
         );
+        plan.reserve_explicit_leases(64, 32);
         plan.set_chip_id(self.backend.device_info().chip_id);
         plan
     }
@@ -464,6 +473,31 @@ impl DeviceInner {
         if self.plan_pool.len() < MAX_POOLED_PLANS {
             plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
             self.plan_pool.push(plan);
+        }
+    }
+
+    fn checkout_wire_buf(&mut self) -> Vec<u8> {
+        self.wire_buf_pool.pop().unwrap_or_default()
+    }
+
+    fn checkin_wire_buf(&mut self, mut buf: Vec<u8>) {
+        if self.wire_buf_pool.len() < MAX_POOLED_WIRE_BUFS
+            && buf.capacity() > 0
+            && buf.capacity() <= MAX_POOLED_WIRE_BUF_CAP
+        {
+            buf.clear();
+            self.wire_buf_pool.push(buf);
+        }
+    }
+
+    fn checkout_prepared_vecs(&mut self) -> metal_plan::PreparedVecs {
+        self.prepared_vecs_pool.pop().unwrap_or_default()
+    }
+
+    fn checkin_prepared_vecs(&mut self, mut vecs: metal_plan::PreparedVecs) {
+        if self.prepared_vecs_pool.len() < MAX_POOLED_WIRE_BUFS && vecs.fits_pool_budget() {
+            vecs.clear_for_pool();
+            self.prepared_vecs_pool.push(vecs);
         }
     }
 }
@@ -789,6 +823,9 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
             plan_pool: Vec::new(),
+            prepare_scratch: metal_plan::PrepareScratch::default(),
+            wire_buf_pool: Vec::new(),
+            prepared_vecs_pool: Vec::new(),
             #[cfg(any(test, feature = "host-mock"))]
             last_frozen_batch_bytes: Vec::new(),
             #[cfg(any(test, feature = "host-mock"))]
@@ -6049,6 +6086,95 @@ fn parse_bindless_slot(
 
 /// Collapses all per-draw state updates + draw call into a single FFI boundary & `CommandPlan`
 /// lock acquisition (`nm04a` Pillar 4), producing a byte-identical `CommandBatch` to unbundled calls.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NmV2DrawIndexedItem {
+    pub primitive_type: u32,
+    pub index_count: u32,
+    pub index_type: u32,
+    pub instance_count: u32,
+    pub base_vertex: i32,
+    pub base_instance: u32,
+    pub prim_restart_flags: u32,
+    pub prim_restart_index: u32,
+    pub index_buffer_offset: u64,
+    pub index_token_id: u64,
+    pub index_token_gen: u32,
+    pub index_token_kind: u16,
+    pub index_token_flags: u16,
+}
+
+#[inline]
+fn map_index_type(raw: u32) -> Option<IndexType> {
+    match raw {
+        0 => Some(IndexType::UInt16),
+        1 => Some(IndexType::UInt32),
+        _ => None,
+    }
+}
+
+/// R14-2: Commit N consecutive pure indexed draws (no state changes between draws) in a single
+/// FFI call and a single `b.plan` lock acquisition with deduplicated index-buffer lease tracking.
+///
+/// # Safety
+/// `batch` must be a valid `NmV2CommandBatch` pointer owned by the caller, and when `count > 0`,
+/// `items` must be non-null and valid for reads of `count` contiguous `NmV2DrawIndexedItem` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_draw_indexed_multi(
+    batch: *mut NmV2CommandBatch,
+    items: *const NmV2DrawIndexedItem,
+    count: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if count == 0 {
+            return NM_V2_OK;
+        }
+        if items.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(items, count as usize) };
+        // Pre-validate all entries before taking lock so a bad entry never partially mutates.
+        for it in slice {
+            if it.index_token_id == 0 || map_index_type(it.index_type).is_none() {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            if map_prim_type(it.primitive_type).is_none() {
+                return NM_V2_ERR_UNSUPPORTED;
+            }
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let iter = slice.iter().map(|it| {
+            (
+                map_prim_type(it.primitive_type).unwrap(),
+                token_from_raw(
+                    it.index_token_id,
+                    it.index_token_gen,
+                    it.index_token_kind,
+                    it.index_token_flags,
+                ),
+                it.index_buffer_offset,
+                map_index_type(it.index_type).unwrap(),
+                it.index_count,
+                it.instance_count,
+                it.base_vertex,
+                it.base_instance,
+                it.prim_restart_flags,
+                it.prim_restart_index,
+            )
+        });
+        match p.draw_indexed_primitives_multi(slice.len(), iter) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_commit_draw_bundle(
     batch: *mut NmV2CommandBatch,
@@ -6062,6 +6188,57 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
         let f = bnd.flags;
         if (f & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) != 0 && (f & NM_V2_DRAW_BUNDLE_DRAW_INDEXED) != 0 {
             return NM_V2_ERR_INVALID_ARG;
+        }
+        // R14-2 fast-path: single-op direct/indexed draw needs no transactional undo log
+        // (eliminates extra FxHashMap::get + tx_undo.push/realloc on repeated draws!).
+        if f == NM_V2_DRAW_BUNDLE_DRAW_INDEXED {
+            if bnd.draw_idx_id == 0 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let Some(pt) = map_prim_type(bnd.draw_prim_type) else {
+                return NM_V2_ERR_UNSUPPORTED;
+            };
+            let Some(it) = map_index_type(bnd.draw_index_type) else {
+                return NM_V2_ERR_INVALID_ARG;
+            };
+            let b = unsafe { &*batch };
+            let Ok(mut p) = b.plan.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            return match p.draw_indexed_primitives_ex(
+                pt,
+                token_from_raw(bnd.draw_idx_id, bnd.draw_idx_gen, bnd.draw_idx_kind, bnd.draw_idx_flags),
+                bnd.draw_idx_offset,
+                it,
+                bnd.draw_count,
+                bnd.draw_instance_count,
+                bnd.draw_vertex_offset,
+                bnd.draw_base_instance,
+                bnd.draw_prim_restart_flags,
+                bnd.draw_prim_restart_index,
+            ) {
+                Ok(()) => NM_V2_OK,
+                Err(_) => NM_V2_ERR_PLAN,
+            };
+        }
+        if f == NM_V2_DRAW_BUNDLE_DRAW_DIRECT {
+            let Some(pt) = map_prim_type(bnd.draw_prim_type) else {
+                return NM_V2_ERR_UNSUPPORTED;
+            };
+            let b = unsafe { &*batch };
+            let Ok(mut p) = b.plan.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            return match p.draw_primitives(
+                pt,
+                bnd.draw_vertex_start,
+                bnd.draw_count,
+                bnd.draw_instance_count,
+                bnd.draw_base_instance,
+            ) {
+                Ok(()) => NM_V2_OK,
+                Err(_) => NM_V2_ERR_PLAN,
+            };
         }
 
         // Pre-validate & unpack all optional sections BEFORE acquiring `b.plan` lock.
@@ -6686,21 +6863,29 @@ fn batch_commit_impl(
         // Phase 1 (locked): drain queued CPU writes, resolve registry/hazards/cache ownership
         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the 2 MiB LRZ BO.
-        let (as_gen, prepared, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals) = {
+        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals) = {
             let Ok(mut g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
             };
             d.drain_pending_cpu_writes(&mut g);
             g.last_error.clear();
             let as_gen = g.backend.address_space_generation();
+            let prepared_vecs = g.checkout_prepared_vecs();
             let prepared_res = {
                 let DeviceInner {
                     ref registry,
                     ref mut cache,
+                    ref mut prepare_scratch,
                     ..
                 } = *g;
                 let _ = metal_plan::take_last_reject_detail();
-                taken_plan.prepare_inprocess_in_place(registry, cache, as_gen)
+                taken_plan.prepare_inprocess_in_place_with_scratch(
+                    registry,
+                    cache,
+                    as_gen,
+                    prepare_scratch,
+                    prepared_vecs,
+                )
             };
             // The prepared batch owns everything it needs; keep the plan's buffers for the next batch.
             g.checkin_plan(taken_plan);
@@ -6809,7 +6994,8 @@ fn batch_commit_impl(
             if lrz_va != 0 {
                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
             }
-            (as_gen, prepared, lrz_va, lrz_bytes, lrz_reset, lrz_invals)
+            let wire_buf = g.checkout_wire_buf();
+            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals)
         };
         struct LrzCommitPin<'a> {
             inner: &'a std::sync::Mutex<DeviceInner>,
@@ -6837,8 +7023,8 @@ fn batch_commit_impl(
         // Phase 2 (UNLOCKED): Serialize wire batch AND emit A740/A750 PM4 IB segments via C++
         // `pm4-a740` completely outside `d.inner.lock()` so concurrent worker threads
         // (`resource_alloc`, `wait_fence`, `prepare_cpu_read`) are never stalled!
-        let frozen = match prepared.serialize_inprocess() {
-            Ok(f) => f,
+        let (mut frozen, recycled_vecs) = match prepared.serialize_inprocess_into(wire_buf) {
+            Ok(pair) => pair,
             Err(e) => {
                 if let Ok(mut g) = d.inner.lock() {
                     g.last_error = format!("serialize_inprocess failed: {:?}", e);
@@ -7443,6 +7629,8 @@ fn batch_commit_impl(
             .telemetry
             .cache_clean_bytes
             .saturating_add(frozen.telemetry.cache_clean_bytes);
+        g.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
+        g.checkin_prepared_vecs(recycled_vecs);
         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
         NM_V2_OK
@@ -13558,6 +13746,187 @@ mod tests {
             assert!(g.pending_lrz_bo_frees.is_empty(), "old LRZ BO must free once pin drops");
             assert!(g.backend.bo_descriptor(old_lrz_tok).is_none());
         }
+
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_r14_draw_indexed_multi_wire_pool_and_last_use_fences() {
+        // 1. Verify `LastUseFences` inline fast-path + multi-domain overflow & retirement.
+        let mut luf = metal_plan::LastUseFences::default();
+        assert!(luf.is_empty());
+        let f_d1_5 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 1, 1, 5);
+        let f_d1_9 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 1, 1, 9);
+        let f_d2_3 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 2, 1, 3);
+        let f_d3_7 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 3, 1, 7);
+        luf.record(1, f_d1_5);
+        luf.record(1, f_d1_9);
+        let mut seen = Vec::new();
+        luf.for_each_fence(|f| seen.push((f.ctx_id, f.value)));
+        assert_eq!(seen, vec![(1, 9)]);
+        luf.record(2, f_d2_3);
+        luf.record(3, f_d3_7);
+        seen.clear();
+        luf.for_each_fence(|f| seen.push((f.ctx_id, f.value)));
+        seen.sort();
+        assert_eq!(seen, vec![(1, 9), (2, 3), (3, 7)]);
+        luf.retain_unreached(&NmFenceToken::new(BackendKind::XnuAdreno as u32, 1, 1, 10));
+        luf.retain_unreached(&NmFenceToken::new(BackendKind::XnuAdreno as u32, 2, 1, 3));
+        assert!(!luf.is_empty());
+        seen.clear();
+        luf.for_each_fence(|f| seen.push((f.ctx_id, f.value)));
+        assert_eq!(seen, vec![(3, 7)]);
+        luf.retain_unreached(&NmFenceToken::new(BackendKind::XnuAdreno as u32, 3, 1, 7));
+        assert!(luf.is_empty());
+
+        // 2. Verify `nm_v2_batch_draw_indexed_multi` produces a byte-identical CommandBatch
+        //    to N single `nm_v2_batch_commit_draw_bundle` calls, rejects invalid items without
+        //    partial mutation, and exercises `PrepareScratch` + `wire_buf_pool` reuse across commits.
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut rt = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                64 * 64 * 4,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                64,
+                64,
+                64 * 4,
+                0,
+                &mut rt
+            ),
+            NM_V2_OK
+        );
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.render_width = 64;
+        rp.render_height = 64;
+        rp.color_count = 1;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Gmem as u32;
+        rp.colors[0].token_id = rt.token_id;
+        rp.colors[0].token_generation = rt.token_generation;
+        rp.colors[0].token_kind = rt.token_kind;
+        rp.colors[0].token_flags = rt.token_flags;
+        rp.colors[0].load_action = LoadAction::Clear as u32;
+        rp.colors[0].store_action = StoreAction::Store as u32;
+        let mut ib_info = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut ib_info),
+            NM_V2_OK
+        );
+
+        let items = [
+            NmV2DrawIndexedItem {
+                primitive_type: 3, // TriangleList
+                index_count: 6,
+                index_type: 0, // UInt16
+                instance_count: 1,
+                base_vertex: 0,
+                base_instance: 0,
+                prim_restart_flags: 0,
+                prim_restart_index: 0xFFFF,
+                index_buffer_offset: 0,
+                index_token_id: ib_info.token_id,
+                index_token_gen: ib_info.token_generation,
+                index_token_kind: ib_info.token_kind,
+                index_token_flags: ib_info.token_flags,
+            },
+            NmV2DrawIndexedItem {
+                primitive_type: 3,
+                index_count: 12,
+                index_type: 1, // UInt32
+                instance_count: 2,
+                base_vertex: 4,
+                base_instance: 1,
+                prim_restart_flags: 1,
+                prim_restart_index: 0xFFFF_FFFF,
+                index_buffer_offset: 64,
+                index_token_id: ib_info.token_id,
+                index_token_gen: ib_info.token_generation,
+                index_token_kind: ib_info.token_kind,
+                index_token_flags: ib_info.token_flags,
+            },
+        ];
+
+        // Batch A: two single draw bundles
+        let mut b_a: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b_a), NM_V2_OK);
+        assert_eq!(nm_v2_batch_begin_render_pass(b_a, &rp), NM_V2_OK);
+        for it in &items {
+            let mut bnd: NmV2DrawBundle = unsafe { core::mem::zeroed() };
+            bnd.flags = NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
+            bnd.draw_prim_type = it.primitive_type;
+            bnd.draw_count = it.index_count;
+            bnd.draw_index_type = it.index_type;
+            bnd.draw_instance_count = it.instance_count;
+            bnd.draw_vertex_offset = it.base_vertex;
+            bnd.draw_base_instance = it.base_instance;
+            bnd.draw_prim_restart_flags = it.prim_restart_flags;
+            bnd.draw_prim_restart_index = it.prim_restart_index;
+            bnd.draw_idx_offset = it.index_buffer_offset;
+            bnd.draw_idx_id = it.index_token_id;
+            bnd.draw_idx_gen = it.index_token_gen;
+            bnd.draw_idx_kind = it.index_token_kind;
+            bnd.draw_idx_flags = it.index_token_flags;
+            assert_eq!(nm_v2_batch_commit_draw_bundle(b_a, &bnd), NM_V2_OK);
+        }
+        assert_eq!(nm_v2_batch_end_render_pass(b_a), NM_V2_OK);
+        let mut fence_a = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b_a, &mut fence_a), NM_V2_OK);
+        let mut bytes_a = vec![0u8; 65536];
+        let mut len_a = 0usize;
+        let mut gen_a = 0u64;
+        assert_eq!(
+            nm_v2_host_test_copy_last_frozen_batch(dev, bytes_a.as_mut_ptr(), bytes_a.len(), &mut len_a, &mut gen_a),
+            NM_V2_OK
+        );
+        bytes_a.truncate(len_a);
+        nm_v2_batch_destroy(b_a);
+
+        // Verify wire_buf_pool AND prepared_vecs_pool now hold 1 warm entry after commit A!
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.wire_buf_pool.len(), 1, "commit must return wire buffer to pool");
+            assert_eq!(g.prepared_vecs_pool.len(), 1, "commit must return prepared_vecs to pool");
+        }
+
+        // Batch B: single `nm_v2_batch_draw_indexed_multi` call (plus bad-item rejection check)
+        let mut b_b: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b_b), NM_V2_OK);
+        assert_eq!(nm_v2_batch_begin_render_pass(b_b, &rp), NM_V2_OK);
+        let mut bad_items = items;
+        bad_items[1].index_token_id = 0;
+        assert_eq!(
+            unsafe { nm_v2_batch_draw_indexed_multi(b_b, bad_items.as_ptr(), bad_items.len() as u32) },
+            NM_V2_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe { nm_v2_batch_draw_indexed_multi(b_b, items.as_ptr(), items.len() as u32) },
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_end_render_pass(b_b), NM_V2_OK);
+        let mut fence_b = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b_b, &mut fence_b), NM_V2_OK);
+        let mut bytes_b = vec![0u8; 65536];
+        let mut len_b = 0usize;
+        let mut gen_b = 0u64;
+        assert_eq!(
+            nm_v2_host_test_copy_last_frozen_batch(dev, bytes_b.as_mut_ptr(), bytes_b.len(), &mut len_b, &mut gen_b),
+            NM_V2_OK
+        );
+        bytes_b.truncate(len_b);
+        nm_v2_batch_destroy(b_b);
+
+        // Zero out batch_id (bytes 40..48 of NmCommandBatchHeader) so CommandBatch payload/cmds compare byte-for-byte!
+        assert_eq!(bytes_a.len(), bytes_b.len());
+        let id_off = core::mem::offset_of!(native_metal_schema::NmCommandBatchHeader, batch_id);
+        bytes_a[id_off..id_off + 8].fill(0);
+        bytes_b[id_off..id_off + 8].fill(0);
+        assert_eq!(bytes_a, bytes_b, "nm_v2_batch_draw_indexed_multi MUST match N single draws byte-for-byte");
 
         nm_v2_device_destroy(dev);
     }

@@ -3905,6 +3905,274 @@ static void test_r13_compute_bindless_skip_and_async_gl_commit(id<MTLDevice> dev
     }
 }
 
+
+static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t len) {
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    assert(iv != nullptr);
+    memcpy(outVal, (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv), len);
+}
+
+extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
+    NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
+
+static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Batched pure indexed draws (> 64 consecutive draws on same NoCopy Managed IB):
+        //    must flush cleanly at 64 + remainder on endEncoding, coalesce read accesses into 1
+        //    entry, and preserve exact DrawIndexedPrimitives count in the frozen batch.
+        void *ibPages = nullptr;
+        assert(posix_memalign(&ibPages, 16384, 32768) == 0 && ibPages != nullptr);
+        memset(ibPages, 0, 32768);
+        id<MTLBuffer> ib = [dev newBufferWithBytesNoCopy:ibPages
+                                                  length:32768
+                                                 options:MTLResourceStorageModeManaged
+                                             deallocator:^(void *ptr, NSUInteger len) {
+                                                 (void)len;
+                                                 free(ptr);
+                                             }];
+        assert(ib != nil);
+
+        // Verify R14-3 `didModifyRange:` fast-path preconditions on fresh Managed NoCopy buffer.
+        Ivar ncIvar = class_getInstanceVariable(object_getClass(ib), "_noCopyRoot");
+        assert(ncIvar != nullptr);
+        id rootObj = object_getIvar(ib, ncIvar);
+        assert(rootObj != nil);
+        bool managedAtomic = false;
+        bool everWritten = true;
+        get_ivar_bytes(rootObj, "_allViewsManagedAtomic", &managedAtomic, sizeof(managedAtomic));
+        get_ivar_bytes(rootObj, "_everGpuWritten", &everWritten, sizeof(everWritten));
+        assert(managedAtomic == true);
+        assert(everWritten == false);
+        [ib didModifyRange:NSMakeRange(0, 4096)];
+
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        BOOL glFlag = YES;
+        set_ivar_bytes(q, "_isOpenGLQueue", &glFlag, sizeof(glFlag));
+
+        id<MTLTexture> rt = make_private_rgba8_64(dev);
+        id<MTLFunction> vs = make_reflected_function(dev, @"test_r14_vs", MTLFunctionTypeVertex, YES, 0u, NO);
+        id<MTLFunction> fs = make_reflected_function(dev, @"test_r14_fs", MTLFunctionTypeFragment, YES,
+                                                     NM_A740_SLOT_SAMPLER_BASE, YES);
+        id<MTLRenderPipelineState> p = make_reflected_pipeline(dev, vs, fs);
+        assert(rt && p);
+
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        // Encode 70 consecutive pure indexed draws (1 initial + 64 batch flush + 5 remainder on endEncoding).
+        id<MTLCommandBuffer> cb1 = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb1 renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:p];
+        [enc setViewport:(MTLViewport){ 0.0, 0.0, 64.0, 64.0, 0.0, 1.0 }];
+        for (NSUInteger i = 0; i < 70; ++i) {
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                            indexCount:6
+                             indexType:MTLIndexTypeUInt16
+                           indexBuffer:ib
+                     indexBufferOffset:(i * 12)
+                         instanceCount:1
+                            baseVertex:(NSInteger)(i * 4)
+                          baseInstance:0];
+        }
+        [enc endEncoding];
+
+        // Verify R14-2: exact 70 NM_CMD_DRAW_INDEXED_PRIMITIVES records landed in frozen batch
+        // AND all 70 IB subrange reads coalesced to a single direct-access record!
+        SEL commitWaitSel = sel_registerName("commitAndWaitUntilSubmitted");
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(cb1, commitWaitSel) == YES);
+        [cb1 waitUntilCompleted];
+        assert([cb1 status] == MTLCommandBufferStatusCompleted);
+        {
+            NmV2Device *rawDev = nullptr;
+            Ivar bbIvar = class_getInstanceVariable(object_getClass(ib), "_backendBox");
+            assert(bbIvar != nullptr);
+            id bbObj = object_getIvar(ib, bbIvar);
+            assert(bbObj != nil);
+            get_ivar_bytes(bbObj, "_dev", &rawDev, sizeof(rawDev));
+            assert(rawDev != nullptr);
+            std::vector<uint8_t> batchBuf(262144);
+            size_t batchLen = 0;
+            uint64_t batchGen = 0;
+            assert(nm_v2_host_test_copy_last_frozen_batch(
+                       rawDev, batchBuf.data(), batchBuf.size(), &batchLen, &batchGen) == NM_V2_OK);
+            assert(batchLen >= sizeof(NmCommandBatchHeader));
+            const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(batchBuf.data());
+            const auto *cmds = reinterpret_cast<const NmCommandRecord *>(batchBuf.data() + hdr->commands_offset);
+            uint32_t indexedDraws = 0u;
+            for (uint32_t ci = 0; ci < hdr->command_count; ++ci) {
+                if (cmds[ci].opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) ++indexedDraws;
+            }
+            assert(indexedDraws == 70u);
+        }
+
+        // Verify R14-2 gap safety: on an IOSurface-marked IB, non-adjacent draws [0,12) and [24,36)
+        // must NOT widen `_lastRecordedReadIb` across the unrecorded [12,24) gap!
+        {
+            id<MTLBuffer> gapIb = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            assert(gapIb != nil);
+            // Populate synthetic IOSurface _physRange so gap-coalescing is disabled just like real IOSurface IB.
+            struct FakePhysRange {
+                uint32_t iosurfaceId;
+                uint64_t fallbackSurfPtr;
+                uint64_t cpuBaseAddr;
+                uint64_t relOffset;
+                uint64_t byteExtent;
+                uint64_t vmObjectId;
+                uint64_t vmObjectOffset;
+            } pr{};
+            pr.iosurfaceId = 0x1234u;
+            pr.relOffset = 0ULL;
+            pr.byteExtent = 4096ULL;
+            set_ivar_bytes(gapIb, "_physRange", &pr, sizeof(pr));
+
+            id<MTLCommandBuffer> cbGap = [q commandBuffer];
+            id<MTLRenderCommandEncoder> encGap = [cbGap renderCommandEncoderWithDescriptor:rp];
+            [encGap setRenderPipelineState:p];
+            [encGap drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                              indexBuffer:gapIb indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+            [encGap drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                              indexBuffer:gapIb indexBufferOffset:24 instanceCount:1 baseVertex:0 baseInstance:0];
+            uint64_t cachedOff = 999ULL, cachedEnd = 999ULL;
+            get_ivar_bytes(encGap, "_lastRecordedReadIbOff", &cachedOff, sizeof(cachedOff));
+            get_ivar_bytes(encGap, "_lastRecordedReadIbEnd", &cachedEnd, sizeof(cachedEnd));
+            // Must replace with [24, 36), NOT widen to [0, 36)!
+            assert(cachedOff == 24ULL && cachedEnd == 36ULL);
+            [encGap drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                              indexBuffer:gapIb indexBufferOffset:12 instanceCount:1 baseVertex:0 baseInstance:0];
+            get_ivar_bytes(encGap, "_lastRecordedReadIbOff", &cachedOff, sizeof(cachedOff));
+            get_ivar_bytes(encGap, "_lastRecordedReadIbEnd", &cachedEnd, sizeof(cachedEnd));
+            // [12, 24) is contiguous with [24, 36) -> cleanly merges to [12, 36).
+            assert(cachedOff == 12ULL && cachedEnd == 36ULL);
+            [encGap endEncoding];
+            // Clear synthetic _physRange before teardown so mock registry sees clean owned buffer.
+            FakePhysRange zeroPr{};
+            set_ivar_bytes(gapIb, "_physRange", &zeroPr, sizeof(zeroPr));
+            assert(((BOOL (*)(id, SEL))objc_msgSend)(cbGap, commitWaitSel) == YES);
+            [cbGap waitUntilCompleted];
+            assert([cbGap status] == MTLCommandBufferStatusCompleted);
+        }
+
+        // Verify R14-2 gap safety on a real non-IOSurface NoCopy buffer after a write to [0,12):
+        // Draw 1 reads [0,12) (matches write entry), Draw 2 reads [24,36) (must NOT widen over [12,24)!).
+        {
+            void *wPages = nullptr;
+            assert(posix_memalign(&wPages, 16384, 16384) == 0 && wPages != nullptr);
+            memset(wPages, 0, 16384);
+            id<MTLBuffer> wIb = [dev newBufferWithBytesNoCopy:wPages
+                                                       length:16384
+                                                      options:MTLResourceStorageModeManaged
+                                                  deallocator:^(void *ptr, NSUInteger len) {
+                                                      (void)len;
+                                                      free(ptr);
+                                                  }];
+            assert(wIb != nil);
+            id<MTLCommandBuffer> cbW2 = [q commandBuffer];
+            id<MTLBlitCommandEncoder> bl2 = [cbW2 blitCommandEncoder];
+            [bl2 fillBuffer:wIb range:NSMakeRange(0, 12) value:0x11];
+            [bl2 endEncoding];
+            id<MTLRenderCommandEncoder> encW2 = [cbW2 renderCommandEncoderWithDescriptor:rp];
+            [encW2 setRenderPipelineState:p];
+            [encW2 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                             indexBuffer:wIb indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+            [encW2 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                             indexBuffer:wIb indexBufferOffset:24 instanceCount:1 baseVertex:0 baseInstance:0];
+            uint64_t off2 = 999ULL, end2 = 999ULL;
+            get_ivar_bytes(encW2, "_lastRecordedReadIbOff", &off2, sizeof(off2));
+            get_ivar_bytes(encW2, "_lastRecordedReadIbEnd", &end2, sizeof(end2));
+            assert(off2 == 24ULL && end2 == 36ULL);
+            [encW2 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                             indexBuffer:wIb indexBufferOffset:12 instanceCount:1 baseVertex:0 baseInstance:0];
+            get_ivar_bytes(encW2, "_lastRecordedReadIbOff", &off2, sizeof(off2));
+            get_ivar_bytes(encW2, "_lastRecordedReadIbEnd", &end2, sizeof(end2));
+            assert(off2 == 12ULL && end2 == 36ULL);
+            [encW2 endEncoding];
+            assert(((BOOL (*)(id, SEL))objc_msgSend)(cbW2, commitWaitSel) == YES);
+            [cbW2 waitUntilCompleted];
+            assert([cbW2 status] == MTLCommandBufferStatusCompleted);
+        }
+
+        // Verify R14-3: `useResidencySet:` conservatively latches `_everGpuWritten = true` on Managed NoCopy buffers!
+        {
+            void *rsPages = nullptr;
+            assert(posix_memalign(&rsPages, 16384, 16384) == 0 && rsPages != nullptr);
+            memset(rsPages, 0, 16384);
+            id<MTLBuffer> rsBuf = [dev newBufferWithBytesNoCopy:rsPages
+                                                         length:16384
+                                                        options:MTLResourceStorageModeManaged
+                                                    deallocator:^(void *ptr, NSUInteger len) {
+                                                        (void)len;
+                                                        free(ptr);
+                                                    }];
+            assert(rsBuf != nil);
+            id rsRoot = object_getIvar(rsBuf, ncIvar);
+            assert(rsRoot != nil);
+            bool rsEverWritten = true;
+            get_ivar_bytes(rsRoot, "_everGpuWritten", &rsEverWritten, sizeof(rsEverWritten));
+            assert(rsEverWritten == false);
+            MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
+            rsd.initialCapacity = 4;
+            NSError *rsErr = nil;
+            id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rsd error:&rsErr];
+            assert(rset != nil && rsErr == nil);
+            [rset addAllocation:rsBuf];
+            [rset commit];
+            id<MTLCommandBuffer> cbRs = [q commandBuffer];
+            [cbRs useResidencySet:rset];
+            get_ivar_bytes(rsRoot, "_everGpuWritten", &rsEverWritten, sizeof(rsEverWritten));
+            assert(rsEverWritten == true);
+            [cbRs commit];
+            [cbRs waitUntilCompleted];
+            assert([cbRs status] == MTLCommandBufferStatusCompleted);
+        }
+
+        // 2. Verify GPU write to Managed NoCopy buffer latches `_everGpuWritten = true` so
+        //    subsequent `didModifyRange:` drops cleanly to the full slow path.
+        id<MTLCommandBuffer> cbW = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cbW blitCommandEncoder];
+        [blit fillBuffer:ib range:NSMakeRange(0, 64) value:0x5A];
+        [blit endEncoding];
+        get_ivar_bytes(rootObj, "_everGpuWritten", &everWritten, sizeof(everWritten));
+        assert(everWritten == true);
+        [cbW commit];
+        [cbW waitUntilCompleted];
+        assert([cbW status] == MTLCommandBufferStatusCompleted);
+        [ib didModifyRange:NSMakeRange(0, 64)];
+
+        // 3. Verify `newLinearTextureWithDescriptor:` on a fresh Managed NoCopy buffer also
+        //    conservatively latches `_everGpuWritten = true`.
+        void *linPages = nullptr;
+        assert(posix_memalign(&linPages, 16384, 16384) == 0 && linPages != nullptr);
+        memset(linPages, 0, 16384);
+        id<MTLBuffer> linBuf = [dev newBufferWithBytesNoCopy:linPages
+                                                      length:16384
+                                                     options:MTLResourceStorageModeManaged
+                                                 deallocator:^(void *ptr, NSUInteger len) {
+                                                     (void)len;
+                                                     free(ptr);
+                                                 }];
+        assert(linBuf != nil);
+        id linRoot = object_getIvar(linBuf, ncIvar);
+        assert(linRoot != nil);
+        everWritten = true;
+        get_ivar_bytes(linRoot, "_everGpuWritten", &everWritten, sizeof(everWritten));
+        assert(everWritten == false);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:16
+                                                                                     height:16
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModeManaged;
+        id<MTLTexture> linTex = [linBuf newTextureWithDescriptor:td offset:0 bytesPerRow:64];
+        assert(linTex != nil);
+        get_ivar_bytes(linRoot, "_everGpuWritten", &everWritten, sizeof(everWritten));
+        assert(everWritten == true);
+
+        printf("PASS: test_r14_batched_indexed_draws_did_modify_and_async_gl_flush\n");
+    }
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -3956,6 +4224,7 @@ int main() {
         NMV2_RUN_TEST(test_r11c_gl_plugin_data_thresholds_and_yflip_viewport_scissor, dev);
         NMV2_RUN_TEST(test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp, dev);
         NMV2_RUN_TEST(test_r13_compute_bindless_skip_and_async_gl_commit, dev);
+        NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

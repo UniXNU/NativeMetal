@@ -835,6 +835,27 @@ int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev,
                                      uint32_t *out_dwords,
                                      uint32_t max_dwords,
                                      uint32_t *out_written_dwords);
+typedef struct NmV2DrawIndexedItem {
+    uint32_t primitive_type;
+    uint32_t index_count;
+    uint32_t index_type;
+    uint32_t instance_count;
+    int32_t base_vertex;
+    uint32_t base_instance;
+    uint32_t prim_restart_flags;
+    uint32_t prim_restart_index;
+    uint64_t index_buffer_offset;
+    uint64_t index_token_id;
+    uint32_t index_token_gen;
+    uint16_t index_token_kind;
+    uint16_t index_token_flags;
+} NmV2DrawIndexedItem;
+
+int32_t nm_v2_batch_draw_indexed_multi(
+    NmV2CommandBatch *batch,
+    const NmV2DrawIndexedItem *items,
+    uint32_t count);
+
 int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle);
 int32_t nm_v2_batch_dispatch_compute_indirect_ex(NmV2CommandBatch *batch,
                                                  uint64_t ind_id, uint32_t ind_gen,
