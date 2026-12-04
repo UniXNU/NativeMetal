@@ -9,6 +9,7 @@
 #include "pm4_a740/ubwc_a740.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace {
@@ -45,6 +46,35 @@ void tex_format_block_dim(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_out) {
     }
 }
 
+inline bool is_a840_chip(uint32_t chip_id) {
+    return (chip_id & 0xffffff00u) == 0x44050a00u;
+}
+
+// Mesa a8xx_enums.xml `enum a8xx_tex_swiz` & fdl/fd6_format_table.h `fdl8_swiz`:
+//   0=IDENTITY, 1=ZERO, 2=ONE, 3=X, 4=Y, 5=Z, 6=W
+inline uint32_t a6xx_swiz_to_a8xx(enum a6xx_tex_swiz s) {
+    switch (s) {
+        case A6XX_TEX_X:    return 3u;
+        case A6XX_TEX_Y:    return 4u;
+        case A6XX_TEX_Z:    return 5u;
+        case A6XX_TEX_W:    return 6u;
+        case A6XX_TEX_ZERO: return 1u;
+        case A6XX_TEX_ONE:  return 2u;
+        default:            return 0u;
+    }
+}
+
+inline uint32_t pack_ufixed_12_8(float v) {
+    const float c = std::clamp(v, 0.0f, 4095.0f / 256.0f);
+    const long r = std::lround(c * 256.0f);
+    return static_cast<uint32_t>(std::clamp<long>(r, 0L, 4095L));
+}
+
+inline uint32_t pack_sfixed_13_8(float v) {
+    const float c = std::clamp(v, -16.0f, 4095.0f / 256.0f);
+    const long r = std::lround(c * 256.0f);
+    return static_cast<uint32_t>(static_cast<int32_t>(std::clamp<long>(r, -4096L, 4095L))) & 0x1FFFu;
+}
 bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
                     enum a3xx_color_swap &swap, bool &srgb, bool &is_ycbcr_2plane) {
     swap = WZYX;
@@ -544,7 +574,7 @@ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
     if (!out_layout || width0 == 0 || height0 == 0 || width0 > 16384u || height0 > 16384u ||
         mip_levels == 0 || mip_levels > NM_A740_MAX_MIP_LEVELS ||
         array_layers == 0 || array_layers > 2048u) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     const bool is_bc = is_bc_tex_format(pixel_format);
     const uint32_t bw = is_bc ? 4u : 1u;
@@ -618,10 +648,10 @@ NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0
         width0, height0, pixel_format, mip_levels, array_layers, 0u, out_layout);
 }
 
-NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
-                                            uint32_t out_dwords[16]) {
+static NmEmitStatus pack_buffer_descriptor_impl(uint64_t gpu_va, uint64_t size_bytes,
+                                                bool is_a840, uint32_t out_dwords[16]) {
     if (!out_dwords || gpu_va == 0 || size_bytes == 0 || size_bytes > UINT32_MAX) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     if ((gpu_va & 0x1ULL) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -629,22 +659,42 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
 
     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
 
-    // Match Mesa 85fda3b36405 tu_descriptor_set.cc:1140-1151 & fd6_view.cc:601-630:
-    // On A740 (storage_16bit=true, has_isam_v=true), primary SSBO descriptor uses FMT6_16_UINT
+    // Match Mesa 85fda3b36405 tu_descriptor_set.cc:1140-1151 & fd6_view.cc:601-642:
+    // On A740/A840 (storage_16bit=true, has_isam_v=true), primary SSBO descriptor uses FMT6_16_UINT
     // (elem_size=2) so 16-bit (ldib.u16/stib.u16), 32-bit (ldib.u32), and 64-bit atomics all
     // bounds-check the full buffer without clipping half4 SSBOs (#203.1).
     constexpr uint32_t kElemSize = 2u;
-    const uint64_t base_iova = gpu_va & ~0x3FULL;
-    const uint32_t texel_offset = static_cast<uint32_t>((gpu_va & 0x3FULL) / kElemSize);
-    // For 4B-aligned VAs (all page-aligned MTLBuffers & aligned slices), round 16-bit element count
-    // up to an even count (4B granularity) so 8-bit/align-1 SSBO stores lowered by air-to-nir-v9 to
-    // 32-bit ssbo_atomic RMW on 1..3B / non-4B-multiple tail buffers never fail TPL1 bounds checks.
-    // Because gpu_va % 4 == 0 and GPU BOs are 4 KiB page-aligned, rounding up to 4B never crosses a page.
     const uint64_t raw_elems = ((gpu_va & 3ULL) == 0ULL)
         ? (((size_bytes + 3ULL) / 4ULL) * 2ULL)
         : ((size_bytes + 1ULL) / kElemSize);
     const uint32_t elements = std::max<uint32_t>(
-        1u, static_cast<uint32_t>(std::min<uint64_t>(raw_elems, UINT32_MAX)));
+        1u, static_cast<uint32_t>(std::min<uint64_t>(raw_elems, (1ULL << 29u) - 1ULL)));
+
+    if (is_a840) {
+        // Mesa fdl/fd6_view.cc:631-642 & a8xx_descriptors.xml (DESC_BUFFER):
+        // A8XX buffer descriptors take an exact byte address in DW0..1 (no STARTOFFSETTEXELS).
+        out_dwords[0] = static_cast<uint32_t>(gpu_va & 0xFFFFFFFFULL);
+        out_dwords[1] =
+            static_cast<uint32_t>((gpu_va >> 32u) & 0x1FFFFULL) |
+            (static_cast<uint32_t>(A6XX_TEX_BUFFER) << 17u) |
+            (1u << 20u); // STRUCTSIZETEXELS = 1
+        out_dwords[2] =
+            (elements & 0x7FFFu) |
+            (((elements >> 15u) & 0x7FFFu) << 15u) |
+            (static_cast<uint32_t>(MSAA_ONE) << 30u);
+        out_dwords[3] =
+            (static_cast<uint32_t>(FMT6_16_UINT) & 0xFFu) |
+            (static_cast<uint32_t>(WZYX) << 8u) |
+            (a6xx_swiz_to_a8xx(A6XX_TEX_X) << 10u) |
+            (a6xx_swiz_to_a8xx(A6XX_TEX_ZERO) << 13u) |
+            (a6xx_swiz_to_a8xx(A6XX_TEX_ZERO) << 16u) |
+            (a6xx_swiz_to_a8xx(A6XX_TEX_ONE) << 19u);
+        out_dwords[4] = static_cast<uint32_t>(TILE6_LINEAR);
+        return NM_EMIT_OK;
+    }
+
+    const uint64_t base_iova = gpu_va & ~0x3FULL;
+    const uint32_t texel_offset = static_cast<uint32_t>((gpu_va & 0x3FULL) / kElemSize);
 
     out_dwords[0] =
         A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
@@ -677,10 +727,25 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
     return NM_EMIT_OK;
 }
 
+NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                            uint32_t out_dwords[16]) {
+    return pack_buffer_descriptor_impl(gpu_va, size_bytes, false, out_dwords);
+}
+
+NmEmitStatus nm_a840_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                            uint32_t out_dwords[16]) {
+    return pack_buffer_descriptor_impl(gpu_va, size_bytes, true, out_dwords);
+}
+
+NmEmitStatus nm_pm4_pack_buffer_descriptor(uint32_t chip_id, uint64_t gpu_va, uint64_t size_bytes,
+                                           uint32_t out_dwords[16]) {
+    return pack_buffer_descriptor_impl(gpu_va, size_bytes, is_a840_chip(chip_id), out_dwords);
+}
+
 NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
                                          uint32_t out_dwords[16]) {
     if (!out_dwords || gpu_va == 0 || size_bytes == 0) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     if ((gpu_va & 0xFULL) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -698,17 +763,13 @@ NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
     return NM_EMIT_OK;
 }
 
-NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *params,
-                                             uint32_t out_dwords[16]) {
-    return nm_a740_pack_texture_descriptor_ex(params, nullptr, 0.0f, out_dwords);
-}
-
-NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *params,
-                                                const uint8_t swizzle_rgba[4],
-                                                float min_lod_clamp,
-                                                uint32_t out_dwords[16]) {
+static NmEmitStatus pack_texture_descriptor_impl(const NmA740TextureDescParams *params,
+                                                 const uint8_t swizzle_rgba[4],
+                                                 float min_lod_clamp,
+                                                 bool is_a840,
+                                                 uint32_t out_dwords[16]) {
     if (!params || !out_dwords || params->gpu_va == 0 || params->width == 0 || params->height == 0) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     enum a6xx_tex_swiz base_swiz[4];
     format_default_swizzle(params->pixel_format, base_swiz);
@@ -721,13 +782,13 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
             !map_swizzle_channel(swizzle_rgba[1], base_swiz, 1, swiz_y) ||
             !map_swizzle_channel(swizzle_rgba[2], base_swiz, 2, swiz_z) ||
             !map_swizzle_channel(swizzle_rgba[3], base_swiz, 3, swiz_w)) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
         }
     }
     if (params->layout != NM_LAYOUT_LINEAR &&
         params->layout != NM_LAYOUT_TILED_6_3 &&
         params->layout != NM_LAYOUT_UBWC_4) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
 
     enum a6xx_format hw_fmt = FMT6_NONE;
@@ -741,8 +802,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     const bool is_bc = is_bc_compressed_format(params->pixel_format);
 
     // Typed texture buffer (MTLTextureTypeTextureBuffer): encode A6XX_TEX_BUFFER using
-    // Mesa fd6_view.cc:601-618 (NUM_ELEMENTS split across WIDTH[14:0]/HEIGHT[29:15],
-    // STRUCTSIZETEXELS=1, STARTOFFSETTEXELS=(va & 0x3f)/elem_size, 64B-aligned base IOVA).
+    // Mesa fd6_view.cc:601-642.
     if (params->tex_type == NM_A740_TEX_BUFFER) {
         const uint32_t elem_size = tex_format_cpp(params->pixel_format);
         const uint32_t samples = params->sample_count ? params->sample_count : 1u;
@@ -756,11 +816,33 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         }
         const uint32_t elements = params->width;
         if (elements == 0u || elements > (1u << 27u)) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+        }
+        std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+        if (is_a840) {
+            out_dwords[0] = static_cast<uint32_t>(params->gpu_va & 0xFFFFFFFFULL);
+            out_dwords[1] =
+                static_cast<uint32_t>((params->gpu_va >> 32u) & 0x1FFFFULL) |
+                (static_cast<uint32_t>(A6XX_TEX_BUFFER) << 17u) |
+                (1u << 20u); // STRUCTSIZETEXELS = 1
+            out_dwords[2] =
+                (elements & 0x7FFFu) |
+                (((elements >> 15u) & 0x7FFFu) << 15u) |
+                (static_cast<uint32_t>(MSAA_ONE) << 30u);
+            out_dwords[3] =
+                (static_cast<uint32_t>(hw_fmt) & 0xFFu) |
+                ((static_cast<uint32_t>(swap) & 3u) << 8u) |
+                (a6xx_swiz_to_a8xx(swiz_x) << 10u) |
+                (a6xx_swiz_to_a8xx(swiz_y) << 13u) |
+                (a6xx_swiz_to_a8xx(swiz_z) << 16u) |
+                (a6xx_swiz_to_a8xx(swiz_w) << 19u);
+            out_dwords[4] =
+                static_cast<uint32_t>(TILE6_LINEAR) |
+                (srgb ? (1u << 5u) : 0u);
+            return NM_EMIT_OK;
         }
         const uint64_t base_iova = params->gpu_va & ~0x3FULL;
         const uint32_t texel_offset = static_cast<uint32_t>((params->gpu_va & 0x3FULL) / elem_size);
-        std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
         out_dwords[0] =
             A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
             (srgb ? A6XX_TEX_MEMOBJ_0_SRGB : 0u) |
@@ -788,7 +870,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     if (params->width > 16384u || params->height > 16384u) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
 
     if (params->stride_bytes == 0 || (params->stride_bytes & 0x3Fu) != 0) {
@@ -826,7 +908,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         case NM_A740_TEX_CUBE:     hw_type = A6XX_TEX_CUBE; break;
         case NM_A740_TEX_3D:       hw_type = A6XX_TEX_3D; break;
         case NM_A740_TEX_BUFFER:   hw_type = A6XX_TEX_BUFFER; break;
-        default:                   return NM_EMIT_ERR_INVALID_ARGUMENT;
+        default:                   return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
 
     const uint32_t samples = params->sample_count ? params->sample_count : 1u;
@@ -844,19 +926,19 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
 
     const uint32_t mips = params->mip_levels ? params->mip_levels : 1u;
     if (mips > 15u || (is_ycbcr_2plane && mips > 1u)) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
 
     const uint32_t total_layers = params->depth_or_layers ? params->depth_or_layers : 1u;
     uint32_t depth = total_layers;
     if (params->tex_type == NM_A740_TEX_CUBE) {
         if ((depth % 6u) != 0) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
         }
         depth /= 6u;
     }
     if (depth == 0 || depth > 2048u) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
 
     NmA740Ubwc4Layout ubwc{};
@@ -948,6 +1030,68 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
 
     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
 
+    const bool is_depth_stencil_fmt =
+        (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
+         params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
+         params->pixel_format == NM_FMT_STENCIL8 ||
+         params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+    const float clamped_lod = std::clamp(min_lod_clamp, 0.0f, 15.996f);
+
+    if (is_a840) {
+        // Match Mesa 85fda3b36405 `fdl/fd6_view.cc:349-431` & `a8xx_descriptors.xml` bit-for-bit.
+        out_dwords[0] = static_cast<uint32_t>(pixel_va & 0xFFFFFFC0ULL);
+        out_dwords[1] =
+            static_cast<uint32_t>((pixel_va >> 32u) & 0x1FFFFULL) |
+            ((static_cast<uint32_t>(hw_type) & 7u) << 17u) |
+            ((depth & 0xFFFu) << 20u);
+        out_dwords[2] =
+            (params->width & 0x7FFFu) |
+            ((params->height & 0x7FFFu) << 15u) |
+            ((static_cast<uint32_t>(msaa) & 3u) << 30u);
+        out_dwords[3] =
+            (static_cast<uint32_t>(hw_fmt) & 0xFFu) |
+            ((static_cast<uint32_t>(eff_swap) & 3u) << 8u) |
+            (a6xx_swiz_to_a8xx(swiz_x) << 10u) |
+            (a6xx_swiz_to_a8xx(swiz_y) << 13u) |
+            (a6xx_swiz_to_a8xx(swiz_z) << 16u) |
+            (a6xx_swiz_to_a8xx(swiz_w) << 19u);
+        out_dwords[4] =
+            (static_cast<uint32_t>(tile) & 3u) |
+            (((is_depth_stencil_fmt && (is_ubwc || is_tiled63)) ||
+              (is_bc && is_tiled63 && params->width < 16u)) ? (1u << 4u) : 0u) |
+            (srgb ? (1u << 5u) : 0u);
+        out_dwords[5] = 0u;
+        // A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET is in BITS (`pitch * 8`), per fd6_view.cc:365.
+        out_dwords[6] =
+            ((params->stride_bytes * 8u) & 0xFFFFFFu) |
+            ((pitchalign_rel & 0xFu) << 24u) |
+            (((mips - 1u) & 0xFu) << 28u);
+
+        if (is_ycbcr_2plane) {
+            out_dwords[4] |= static_cast<uint32_t>(params->plane1_gpu_va & 0xFFFFFFC0ULL);
+            out_dwords[5] |= static_cast<uint32_t>((params->plane1_gpu_va >> 32u) & 0x1FFFFULL);
+            // UV_OFFSET_H (0.25 in ufixed2 = 1 at bits 25:24), UV_OFFSET_V (bits 27:26)
+            if (params->chroma_midpoint_x) out_dwords[7] |= (1u << 24u);
+            if (params->chroma_midpoint_y) out_dwords[7] |= (1u << 26u);
+            out_dwords[9] = (((params->plane1_stride_bytes >> 6u) & 0x3FFu) << 17u);
+        } else {
+            out_dwords[7] = ((array_pitch >> 12u) & 0x7FFFFFu);
+            out_dwords[9] = (pack_ufixed_12_8(clamped_lod) << 19u);
+            if (is_ubwc) {
+                const uint64_t flag_va = params->gpu_va;
+                out_dwords[4] |= (1u << 2u) | static_cast<uint32_t>(flag_va & 0xFFFFFFC0ULL);
+                out_dwords[5] |=
+                    static_cast<uint32_t>((flag_va >> 32u) & 0x1FFFFULL) |
+                    (((ubwc.flag_pitch >> 6u) & 0xFFu) << 17u);
+                out_dwords[8] =
+                    ((ubwc.flag_layer_size >> 12u) & 0x7FFFu) |
+                    ((ubwc.flag_logw & 0xFu) << 24u) |
+                    ((ubwc.flag_logh & 0xFu) << 28u);
+            }
+        }
+        return NM_EMIT_OK;
+    }
+
     // Match golden `05_ycbcr_video__pid661__sub1.txt:2610-2645` and Mesa `fd6_view.cc:252-339`.
     uint32_t w0 =
         A6XX_TEX_MEMOBJ_0_TILE_MODE(tile) |
@@ -1021,11 +1165,6 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     }
     // Mesa fd6_layout.c:163-165 & fd6_view.cc:278-279 (#240.5):
     // Set TILE_ALL on all tiled/UBWC depth/stencil surfaces (D16, D32F, S8, D32FS8).
-    const bool is_depth_stencil_fmt =
-        (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
-         params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
-         params->pixel_format == NM_FMT_STENCIL8 ||
-         params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
     if ((is_depth_stencil_fmt && (is_ubwc || is_tiled63)) ||
         (is_bc && is_tiled63 && params->width < 16u)) {
         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
@@ -1040,7 +1179,6 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         out_dwords[7] = static_cast<uint32_t>(params->plane1_gpu_va & 0xFFFFFFFFULL);
         out_dwords[8] = static_cast<uint32_t>((params->plane1_gpu_va >> 32u) & 0x1FFFFULL);
     } else {
-        const float clamped_lod = std::clamp(min_lod_clamp, 0.0f, 15.996f);
         out_dwords[6] = A6XX_TEX_MEMOBJ_6_MIN_LOD_CLAMP(clamped_lod);
         if (is_ubwc) {
             const uint64_t flag_va = params->gpu_va;
@@ -1056,10 +1194,47 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     return NM_EMIT_OK;
 }
 
-NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
+NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *params,
                                              uint32_t out_dwords[16]) {
+    return pack_texture_descriptor_impl(params, nullptr, 0.0f, false, out_dwords);
+}
+
+NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *params,
+                                                const uint8_t swizzle_rgba[4],
+                                                float min_lod_clamp,
+                                                uint32_t out_dwords[16]) {
+    return pack_texture_descriptor_impl(params, swizzle_rgba, min_lod_clamp, false, out_dwords);
+}
+
+NmEmitStatus nm_a840_pack_texture_descriptor(const NmA740TextureDescParams *params,
+                                             uint32_t out_dwords[16]) {
+    return pack_texture_descriptor_impl(params, nullptr, 0.0f, true, out_dwords);
+}
+
+NmEmitStatus nm_a840_pack_texture_descriptor_ex(const NmA740TextureDescParams *params,
+                                                const uint8_t swizzle_rgba[4],
+                                                float min_lod_clamp,
+                                                uint32_t out_dwords[16]) {
+    return pack_texture_descriptor_impl(params, swizzle_rgba, min_lod_clamp, true, out_dwords);
+}
+
+NmEmitStatus nm_pm4_pack_texture_descriptor(uint32_t chip_id, const NmA740TextureDescParams *params,
+                                            uint32_t out_dwords[16]) {
+    return pack_texture_descriptor_impl(params, nullptr, 0.0f, is_a840_chip(chip_id), out_dwords);
+}
+
+NmEmitStatus nm_pm4_pack_texture_descriptor_ex(uint32_t chip_id, const NmA740TextureDescParams *params,
+                                               const uint8_t swizzle_rgba[4],
+                                               float min_lod_clamp,
+                                               uint32_t out_dwords[16]) {
+    return pack_texture_descriptor_impl(params, swizzle_rgba, min_lod_clamp, is_a840_chip(chip_id), out_dwords);
+}
+
+static NmEmitStatus pack_sampler_descriptor_impl(const NmA740SamplerDescParams *params,
+                                                 bool is_a840,
+                                                 uint32_t out_dwords[16]) {
     if (!params || !out_dwords) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
 
     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
@@ -1088,6 +1263,33 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
         default:                          fast_bc = A6XX_BORDER_COLOR_0_0_0_0; break;
     }
 
+    if (is_a840) {
+        // Match Mesa 85fda3b36405 `tu_sampler.cc:92-125` & `a8xx_descriptors.xml` bit-for-bit.
+        out_dwords[0] =
+            (mip_linear ? 1u : 0u) |
+            (mip_none ? (1u << 1u) : 0u) |
+            ((static_cast<uint32_t>(mag) & 3u) << 2u) |
+            ((static_cast<uint32_t>(min) & 3u) << 4u) |
+            ((static_cast<uint32_t>(map_addr_mode(params->addr_s)) & 7u) << 6u) |
+            ((static_cast<uint32_t>(map_addr_mode(params->addr_t)) & 7u) << 9u) |
+            ((static_cast<uint32_t>(map_addr_mode(params->addr_r)) & 7u) << 12u) |
+            (pack_sfixed_13_8(lod_bias) << 16u) |
+            ((static_cast<uint32_t>(aniso) & 7u) << 29u);
+        out_dwords[1] =
+            pack_ufixed_12_8(max_lod) |
+            (pack_ufixed_12_8(min_lod) << 12u) |
+            (params->compare_enable
+                 ? ((static_cast<uint32_t>(map_sampler_compare(params->compare_func)) & 7u) << 26u)
+                 : 0u) |
+            (params->chroma_linear ? (1u << 29u) : 0u) |
+            (params->unnormalized_coords ? (1u << 31u) : 0u);
+        out_dwords[2] =
+            1u | // FASTBORDERCOLOREN
+            ((static_cast<uint32_t>(fast_bc) & 3u) << 1u);
+        out_dwords[3] = 0u;
+        return NM_EMIT_OK;
+    }
+
     // Match Mesa 85fda3b36405 `tu_sampler.cc:126-163` for A6xx/A7xx.
     out_dwords[0] =
         (mip_linear ? A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR : 0u) |
@@ -1114,6 +1316,21 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
         (params->chroma_linear ? A6XX_TEX_SAMP_2_CHROMA_LINEAR : 0u);
     out_dwords[3] = 0u;
     return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
+                                             uint32_t out_dwords[16]) {
+    return pack_sampler_descriptor_impl(params, false, out_dwords);
+}
+
+NmEmitStatus nm_a840_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
+                                             uint32_t out_dwords[16]) {
+    return pack_sampler_descriptor_impl(params, true, out_dwords);
+}
+
+NmEmitStatus nm_pm4_pack_sampler_descriptor(uint32_t chip_id, const NmA740SamplerDescParams *params,
+                                            uint32_t out_dwords[16]) {
+    return pack_sampler_descriptor_impl(params, is_a840_chip(chip_id), out_dwords);
 }
 
 } // extern "C"

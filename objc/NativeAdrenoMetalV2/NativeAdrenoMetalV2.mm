@@ -980,6 +980,34 @@ static inline NSString *nm_v2_hex16(const uint8_t digest[16]) {
     return [NSString stringWithUTF8String:buf];
 }
 
+static io_service_t gNmv2DiagAccelPort = 0;
+
+static void nm_v2_send_kernel_line(uint32_t startCode, const char *msg) {
+    if (!msg || !msg[0] || !gNmv2DiagAccelPort) return;
+    io_connect_t c = 0;
+    (void)IOServiceOpen(gNmv2DiagAccelPort, mach_task_self(), (0x4147u << 16) | startCode, &c);
+    for (size_t i = 0; msg[i] && i < 62u; ++i) {
+        const uint8_t ch = static_cast<uint8_t>(msg[i]);
+        const uint32_t safe = (ch >= 0x20u && ch < 0x7fu) ? ch : (uint32_t)' ';
+        (void)IOServiceOpen(gNmv2DiagAccelPort, mach_task_self(), (0x4147u << 16) | 0x7000u | safe, &c);
+    }
+}
+
+static std::atomic<bool> gNmv2KernelReportSent{false};
+
+static void nm_v2_report_kernel_pair(const char *r1, const char *r2) {
+    if (!gNmv2DiagAccelPort) return;
+    if (gNmv2KernelReportSent.exchange(true, std::memory_order_relaxed)) return;
+    if (r1 && r1[0]) nm_v2_send_kernel_line(0x7ffeu, r1);
+    if (r2 && r2[0]) nm_v2_send_kernel_line(0x7fffu, r2);
+}
+
+static void nm_v2_report_kernel_once(const char *msg) {
+    if (!msg || !msg[0] || !gNmv2DiagAccelPort) return;
+    if (gNmv2KernelReportSent.exchange(true, std::memory_order_relaxed)) return;
+    nm_v2_send_kernel_line(0x7ffeu, msg);
+}
+
 // Bounded (<= 64 KiB) lock-safe runtime diagnostic log (#354) persisted to
 // /private/var/tmp/NativeAdrenoMetal.cache/runtime-stderr.log (or NATIVE_METAL_DIAG_LOG).
 static void nm_v2_diag_logf(const char *fmt, ...) {
@@ -1001,6 +1029,9 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
     const int n = vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     if (n <= 0) return;
+    if (strstr(msg, "-> nil") || strstr(msg, "failed")) {
+        nm_v2_report_kernel_once(msg);
+    }
 
     char line[1152];
     const int ln = snprintf(line, sizeof(line), "[NM-V2 pid=%d] %s\n", (int)getpid(), msg);
@@ -1056,6 +1087,9 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
     if (n <= 0) return;
     // Driver messages carry formats, sizes, selectors and error text only, so they are public.
     os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
+    nm_v2_report_kernel_once(msg);
+    fprintf(stderr, "nmv2-err #%u: %s\n", seq, msg);
+    fflush(stderr);
 }
 
 // Log each distinct (code, message) error once per process, so a refusal is visible even when the
@@ -1187,7 +1221,10 @@ static constexpr BOOL kNMV2AllowNullAcceleratorPort = NO;
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     self = [super init];
     if (!self || (!port && !kNMV2AllowNullAcceleratorPort)) return nil;
-    if (port) IOObjectRetain(port);
+    if (port) {
+        IOObjectRetain(port);
+        if (!gNmv2DiagAccelPort) gNmv2DiagAccelPort = port;
+    }
     _acceleratorPort = port;
     _didModifyFastLock = OS_UNFAIR_LOCK_INIT;
     _liveShadowRootCount.store(0u, std::memory_order_relaxed);
@@ -7912,6 +7949,11 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
     return (NMV2DeviceState *)objc_getAssociatedObject(device, &kNMV2DeviceStateKey);
 }
 
+static inline uint32_t nm_v2_chip_id(id device) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    return (st && st->_devInfo.chip_id) ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID;
+}
+
 static inline NmV2Device *nm_v2_dev_ptr(id device, NMV2BackendBox *box) {
     if (box && box->_dev) return box->_dev;
     NMV2DeviceState *st = nm_v2_state(device);
@@ -8921,7 +8963,7 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
     sp.lod_max_clamp = lodMax;
     sp.lod_bias = bias;
     NMV2SamplerState *o = [[NMV2SamplerState alloc] init];
-    if (nm_a740_pack_sampler_descriptor(&sp, o->_a740Descriptor) != NM_EMIT_OK) return sampler;
+    if (nm_pm4_pack_sampler_descriptor(nm_v2_chip_id(src->_device), &sp, o->_a740Descriptor) != NM_EMIT_OK) return sampler;
     o->_device = src->_device;
     o->_params = sp;
     o->_hasParams = YES;
@@ -12759,7 +12801,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     // Pack into a local buffer: encoders on different threads can pack the same texture at once, and
     // must never write the shared cache while another thread copies it.
     uint32_t localDesc[16];
-    if (nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, localDesc) != NM_EMIT_OK) {
+    if (nm_pm4_pack_texture_descriptor_ex(nm_v2_chip_id(_device), &p, _swizzle, _minLodClamp, localDesc) != NM_EMIT_OK) {
         return NO;
     }
     uint8_t expected = 0u;
@@ -15352,7 +15394,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             sp.lod_max_clamp = is.lod_max;
             NMV2InlineSamplerSlot &outSlot = fn->_inlineSamplers[fn->_inlineSamplerCount];
             outSlot.slot = is.desc_slot;
-            if (nm_a740_pack_sampler_descriptor(&sp, outSlot.dwords) == NM_EMIT_OK) {
+            if (nm_pm4_pack_sampler_descriptor(cacheChipId, &sp, outSlot.dwords) == NM_EMIT_OK) {
                 fn->_inlineSamplerCount += 1;
             }
         }
@@ -19864,6 +19906,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         if (commitRc != NM_V2_OK) {
             char errBuf[512];
             const char *detail = nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf));
+            // Report the exact tail of detail (which has status/site/ci/op) to kernel report1/report2!
+            const char *stPos = detail ? strstr(detail, "status=") : nullptr;
+            const char *r1Src = stPos ? stPos : (detail ? detail : "none");
+            const char *sitePos = detail ? strstr(detail, "site=") : nullptr;
+            const char *r2Src = sitePos ? sitePos : (strlen(r1Src) > 60 ? r1Src + 60 : "");
+            nm_v2_report_kernel_pair(r1Src, r2Src);
             nm_v2_oslog_err("submit #%llu rc=%d draws=%u dispatches=%u segs=%lu detail=%s",
                             (unsigned long long)subNo, commitRc,
                             _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count, detail);
@@ -20177,6 +20225,27 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
     _gpuTsState = 2u;
 }
+static thread_local bool gNmV2InScanoutThread = false;
+static NMV2Lock gNmV2LastWsCbLock{};
+static __weak id gNmV2LastWsCommitCb = nil;
+
+static inline void nm_v2_note_ws_commit_cb(id cb) {
+    if (!cb || gNmV2InScanoutThread || !nm_v2_use_realtime_executors()) return;
+    NMV2_LOCK_RAW(gNmV2LastWsCbLock) {
+        gNmV2LastWsCommitCb = cb;
+    }
+}
+
+static inline void nm_v2_wait_ws_commit_cb(void) {
+    id<MTLCommandBuffer> cb = nil;
+    NMV2_LOCK_RAW(gNmV2LastWsCbLock) {
+        cb = (id<MTLCommandBuffer>)gNmV2LastWsCommitCb;
+    }
+    if (cb) {
+        [cb waitUntilScheduled];
+    }
+}
+
 - (void)commit {
     if (_gpuTsState == 1u) [self _nmGpuTsEnd];
     if (_queue) {
@@ -20203,6 +20272,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             inlineCommitEnabled &&
             !(_hasGpuCommands && !nm_v2_is_window_server_proc() && isHeavyOrGl);
         [_queue _commitBuffer:self preferInline:preferInline];
+        nm_v2_note_ws_commit_cb((id)self);
         return;
     }
     [self _runCommitTimeUboCopies];
@@ -24420,7 +24490,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     const NmEmitStatus pst = isUbo
                         ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, b, _boundOffsets[slot], sz,
                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &boundRes, &boundOff)
-                        : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+                        : nm_pm4_pack_buffer_descriptor(nm_v2_chip_id(_cmdBuf->_device), va, sz,
+                                                        slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
                     if (pst != NM_EMIT_OK) {
                         NMV2_LOCK(_cmdBuf) {
                             _cmdBuf->_error = nm_make_error(
@@ -24484,8 +24555,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     const NmEmitStatus pst = isUbo
                         ? nm_a740_pack_ubo_descriptor(tbVa, sz,
                                                       slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
-                        : nm_a740_pack_buffer_descriptor(tbVa, sz,
-                                                         slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+                        : nm_pm4_pack_buffer_descriptor(nm_v2_chip_id(_cmdBuf->_device), tbVa, sz,
+                                                        slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
                     if (pst != NM_EMIT_OK) {
                         NMV2_LOCK(_cmdBuf) {
                             _cmdBuf->_error = nm_make_error(
@@ -24659,7 +24730,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
     NMV2DeviceState *constDevSt = needCsBindless
         ? (_cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device)) : nil;
-    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
+    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID ||
+                                       NM_IS_ADRENO840_CHIP_ID(constDevSt->_devInfo.chip_id));
     const BOOL needConstsUpload = pipelineJustChanged || (isA750 && needCsBindless);
 
     uint32_t dpWords[16] = {};
@@ -26347,7 +26419,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                                   nullptr, YES)
                         : (isUbo
                             ? nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
-                            : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
+                            : nm_pm4_pack_buffer_descriptor(nm_v2_chip_id(_cmdBuf->_device), va, sz,
+                                                            slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
                     if (pst != NM_EMIT_OK) {
                         [self _recordError:NM_V2_ERR_INVALID_ARG
                                    message:[NSString stringWithFormat:@"graphics set %u buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
@@ -26530,7 +26603,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
     const BOOL emittedBindless = needVsBindless || needFsBindless;
     NMV2DeviceState *constDevSt = emittedBindless ? nm_v2_state(_cmdBuf->_device) : nil;
-    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
+    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID ||
+                                       NM_IS_ADRENO840_CHIP_ID(constDevSt->_devInfo.chip_id));
     if (pipelineJustChanged || (isA750 && emittedBindless)) {
         if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
             bnd.flags |= NM_V2_DRAW_BUNDLE_VS_UBO;
@@ -28182,6 +28256,7 @@ static inline Class nm_v2_device_superclass(void) {
 
 - (NSString *)name {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && NM_IS_ADRENO840_CHIP_ID(st->_devInfo.chip_id)) return @"Qualcomm Adreno 840 (NativeMetal V2)";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
         ? @"Qualcomm Adreno 750 (NativeMetal V2)"
         : @"Qualcomm Adreno 740 (NativeMetal V2)";
@@ -28230,6 +28305,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (uint64_t)featureProfile { return 10002; }
 - (NSString *)productName {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && NM_IS_ADRENO840_CHIP_ID(st->_devInfo.chip_id)) return @"Qualcomm Adreno 840";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
         ? @"Qualcomm Adreno 750"
         : @"Qualcomm Adreno 740";
@@ -28257,6 +28333,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (void)setQosLevel:(NSUInteger)level { (void)level; }
 - (NSString *)familyName {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && NM_IS_ADRENO840_CHIP_ID(st->_devInfo.chip_id)) return @"Adreno840";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
@@ -29197,9 +29274,14 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     //   eligible, otherwise ALWAYS allocate Depth/Stencil as NM_LAYOUT_TILED_6_3.
     // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
     //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
+    // Adreno 840 (SM8850P) hardware is configured for UBWC 6.0 (HBB 16), which is incompatible
+    // with the Adreno 740 UBWC 4.0 flag-plane layout in ubwc_a740.cpp; keep A840 Private 2D
+    // color textures Linear (and Depth/Stencil TILED_6_3 without UBWC flags).
+    const BOOL isA840 = ((st->_devInfo.chip_id & 0xffffff00u) == 0x44050a00u);
     NmA740Ubwc4Layout ubwc{};
     const BOOL ubwcEligible =
         !sDisableUbwc &&
+        !isA840 &&
         is2dOrMsaa &&
         mips == 1 && layers == 1 &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
@@ -33214,6 +33296,31 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         NmAirVsFsLinkage link{};
         const NmAirStatus linkSt = nm_air_link_vs_fs(&vsFn->_airCompiled.reflection, fsReflPtr, &link);
         if (linkSt != NM_AIR_OK) {
+            // Capture exact VS/FS linkage failure details into kernel report1/report2 for diagnosis.
+            const NmAirReflection &vr = vsFn->_airCompiled.reflection;
+            char r1[64]{}, r2[64]{};
+            snprintf(r1, sizeof(r1), "LNK st=%d cl=%u+%u %.16s/%.16s",
+                     (int)linkSt, vr.constlen_vec4s, fsReflPtr->constlen_vec4s,
+                     vsFn->_name.UTF8String ?: "?", fsFn->_name.UTF8String ?: "?");
+            const char *missName = "none";
+            uint32_t missSlot = 0;
+            for (uint32_t fi = 0; fi < fsReflPtr->input_count && fsReflPtr->inputs; ++fi) {
+                const NmAirIoSlot &in = fsReflPtr->inputs[fi];
+                if (!in.bary || !in.compmask || in.inloc >= fsReflPtr->total_in) continue;
+                bool matched = false;
+                for (uint32_t vk = 0; vk < vr.output_count && vr.outputs; ++vk) {
+                    if ((in.name[0] && strcmp(vr.outputs[vk].name, in.name) == 0) ||
+                        (!in.name[0] && vr.outputs[vk].slot == in.slot)) {
+                        matched = true; break;
+                    }
+                }
+                if (!matched) { missName = in.name[0] ? in.name : "?"; missSlot = in.slot; break; }
+            }
+            const char *v0 = (vr.output_count > 0 && vr.outputs && vr.outputs[0].name[0]) ? vr.outputs[0].name : "-";
+            const char *v1 = (vr.output_count > 1 && vr.outputs && vr.outputs[1].name[0]) ? vr.outputs[1].name : "-";
+            snprintf(r2, sizeof(r2), "fi=%u(%s@%u) vo=%u(%s,%s)",
+                     fsReflPtr->input_count, missName, missSlot, vr.output_count, v0, v1);
+            nm_v2_report_kernel_pair(r1, r2);
             // D1-P0.1: NEVER silently fall back to broken legacy 4-slot linkage when AIR VS-FS link fails!
             nm_v2_diag_logf("nm_air_link_vs_fs FAILED status=%d vs=%s fs=%s",
                             (int)linkSt, vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
@@ -33504,7 +33611,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         sp.lod_max_clamp = descriptor.lodMaxClamp;
         s->_label = [descriptor.label copy];
     }
-    if (nm_a740_pack_sampler_descriptor(&sp, s->_a740Descriptor) != NM_EMIT_OK) {
+    if (nm_pm4_pack_sampler_descriptor(nm_v2_chip_id(self), &sp, s->_a740Descriptor) != NM_EMIT_OK) {
         return nil;
     }
     s->_params = sp;
@@ -33957,6 +34064,269 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
     return deviceObj;
 }
 
+#ifndef NM_V2_HOST_TEST
+namespace {
+struct NmV2GopModeWire { uint32_t version, format; uint64_t width, height, stride, bytes; };
+struct NmV2GopWaitWire { uint64_t timeout_ms; };
+struct NmV2GopSwapWire { uint64_t sequence, address, bytes, stride; uint32_t width, height, format, reserved; };
+struct NmV2GopCompleteWire { uint64_t sequence; uint32_t status, reserved; };
+
+struct NmV2ScanoutArgs {
+    io_service_t port;
+    CFTypeRef deviceRef;
+};
+
+static kern_return_t nm_v2_handoff_call(io_connect_t conn, uint32_t selector, uint32_t op,
+                                        const void *inBuf, size_t inLen, void *outBuf, size_t outLen) {
+    uint8_t req[8 + 64];
+    if (inLen > 64) return kIOReturnBadArgument;
+    const uint32_t hdr[2] = { 0x4e544e4cu /* 'NTNL' */, 0x7000u + op };
+    memcpy(req, hdr, 8);
+    if (inBuf && inLen) memcpy(req + 8, inBuf, inLen);
+    size_t outSz = outLen;
+    return IOConnectCallStructMethod(conn, selector, req, 8 + inLen, outBuf, outBuf ? &outSz : nullptr);
+}
+
+static void *nm_v2_gpu_scanout_thread(void *rawArgs) {
+    gNmV2InScanoutThread = true;
+    pthread_setname_np("nm-v2-gpu-scanout");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    NmV2ScanoutArgs *args = static_cast<NmV2ScanoutArgs *>(rawArgs);
+    const io_service_t port = args->port;
+    id<MTLDevice> device = (__bridge_transfer id<MTLDevice>)args->deviceRef;
+    delete args;
+
+    @autoreleasepool {
+        io_connect_t conn = 0;
+        const kern_return_t openKr = IOServiceOpen(port, mach_task_self(), 0x4148u, &conn);
+        if (openKr != KERN_SUCCESS || !conn) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "gpres open fail kr=0x%x", (unsigned)openKr);
+            nm_v2_send_kernel_line(0x7fffu, msg);
+            IOObjectRelease(port);
+            return nullptr;
+        }
+        // Probe admitted tunnel selector (selector 7 first, then 0..31).
+        uint32_t sel = 0xffffffffu;
+        const uint32_t probe[2] = { 0x4e544e4cu, 0xffffffffu };
+        auto trySel = [&](uint32_t s) -> bool {
+            size_t outSz = 0;
+            return IOConnectCallStructMethod(conn, s, probe, sizeof(probe), nullptr, &outSz) == KERN_SUCCESS;
+        };
+        if (trySel(7u)) {
+            sel = 7u;
+        } else {
+            for (uint32_t s = 0; s < 32u; ++s) {
+                if (trySel(s)) { sel = s; break; }
+            }
+        }
+        if (sel == 0xffffffffu) {
+            nm_v2_send_kernel_line(0x7fffu, "gpres no tunnel selector");
+            IOServiceClose(conn);
+            IOObjectRelease(port);
+            return nullptr;
+        }
+
+        // Query GOP scanout mode (retry briefly if presenter is finishing start).
+        NmV2GopModeWire mode{};
+        kern_return_t modeKr = kIOReturnNotReady;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            modeKr = nm_v2_handoff_call(conn, sel, 0u /* NGP_METHOD_MODE */, nullptr, 0, &mode, sizeof(mode));
+            if (modeKr == KERN_SUCCESS) break;
+            usleep(100000);
+        }
+        if (modeKr != KERN_SUCCESS || mode.version != 1u || mode.format != 1u /* NGP_BGRX8888 */ ||
+            !mode.width || !mode.height || mode.stride < mode.width * 4u || mode.bytes < mode.stride * mode.height) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "gpres mode fail kr=0x%x fmt=%u", (unsigned)modeKr, (unsigned)mode.format);
+            nm_v2_send_kernel_line(0x7fffu, msg);
+            IOServiceClose(conn);
+            IOObjectRelease(port);
+            return nullptr;
+        }
+
+        mach_vm_address_t scanoutAddr = 0;
+        mach_vm_size_t scanoutLen = 0;
+        const kern_return_t mapKr = IOConnectMapMemory64(conn, 0x5343u, mach_task_self(),
+                                                         &scanoutAddr, &scanoutLen, 0x101u);
+        if (mapKr != KERN_SUCCESS || !scanoutAddr || scanoutLen < mode.bytes) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "gpres map fail kr=0x%x len=%llu", (unsigned)mapKr, (unsigned long long)scanoutLen);
+            nm_v2_send_kernel_line(0x7fffu, msg);
+            IOServiceClose(conn);
+            IOObjectRelease(port);
+            return nullptr;
+        }
+
+        const size_t pageSz = (size_t)getpagesize();
+        const size_t alignedScanout = (size_t)((mode.bytes + pageSz - 1) & ~(pageSz - 1));
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        id<MTLBuffer> targetBuf = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)scanoutAddr
+                                                            length:alignedScanout
+                                                           options:MTLResourceStorageModeShared
+                                                       deallocator:nil];
+        if (!queue || !targetBuf) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "gpres target nil q=%d t=%d", queue != nil, targetBuf != nil);
+            nm_v2_send_kernel_line(0x7fffu, msg);
+            IOServiceClose(conn);
+            IOObjectRelease(port);
+            return nullptr;
+        }
+
+        nm_v2_send_kernel_line(0x7fffu, "gpres ready (A2D GPU scanout)");
+
+        struct CachedSrc {
+            uint32_t mapId;
+            uint32_t w, h;
+            uint64_t stride;
+            uint64_t used;
+            __strong id buf;
+            __strong id tex;
+        };
+        CachedSrc cache[4] = {};
+        uint64_t useSeq = 0;
+        uint64_t framesOk = 0, framesFail = 0, totalUs = 0, maxUs = 0;
+
+        for (;;) {
+            @autoreleasepool {
+                NmV2GopWaitWire waitReq{ 500u };
+                NmV2GopSwapWire swap{};
+                const kern_return_t wkr = nm_v2_handoff_call(conn, sel, 2u /* WAIT_SWAP */,
+                                                             &waitReq, sizeof(waitReq), &swap, sizeof(swap));
+                if (wkr != KERN_SUCCESS) {
+                    if ((unsigned)wkr == 0xe00002d6u /* kIOReturnTimeout */) continue;
+                    char msg[64];
+                    snprintf(msg, sizeof(msg), "gpres wait err=0x%x ok=%llu", (unsigned)wkr, (unsigned long long)framesOk);
+                    nm_v2_send_kernel_line(0x7fffu, msg);
+                    break;
+                }
+
+                bool ok = false;
+                const uint64_t t0Ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (swap.format == 1u /* NGP_BGRX8888 */ &&
+                    swap.address && swap.width == mode.width && swap.height == mode.height &&
+                    swap.stride >= swap.width * 4u && swap.bytes >= swap.stride * swap.height) {
+                    id<MTLTexture> srcTex = nil;
+                    if (swap.reserved != 0) {
+                        for (int i = 0; i < 4; ++i) {
+                            if (cache[i].mapId == swap.reserved && cache[i].tex &&
+                                cache[i].w == swap.width && cache[i].h == swap.height &&
+                                cache[i].stride == swap.stride) {
+                                cache[i].used = ++useSeq;
+                                srcTex = (id<MTLTexture>)cache[i].tex;
+                                break;
+                            }
+                        }
+                    }
+                    if (!srcTex) {
+                        const size_t alignedSrc = (size_t)((swap.bytes + pageSz - 1) & ~(pageSz - 1));
+                        id<MTLBuffer> srcBuf = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)swap.address
+                                                                         length:alignedSrc
+                                                                        options:MTLResourceStorageModeShared
+                                                                    deallocator:nil];
+                        if (srcBuf) {
+                            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                          width:swap.width
+                                                                                                         height:swap.height
+                                                                                                      mipmapped:NO];
+                            td.storageMode = MTLStorageModeShared;
+                            td.usage = MTLTextureUsageShaderRead;
+                            srcTex = [srcBuf newTextureWithDescriptor:td offset:0 bytesPerRow:(NSUInteger)swap.stride];
+                            if (srcTex && swap.reserved != 0) {
+                                int victim = 0;
+                                for (int i = 0; i < 4; ++i) {
+                                    if (!cache[i].tex) { victim = i; break; }
+                                    if (cache[i].used < cache[victim].used) victim = i;
+                                }
+                                cache[victim].mapId = swap.reserved;
+                                cache[victim].w = swap.width;
+                                cache[victim].h = swap.height;
+                                cache[victim].stride = swap.stride;
+                                cache[victim].used = ++useSeq;
+                                cache[victim].buf = srcBuf;
+                                cache[victim].tex = srcTex;
+                            }
+                        }
+                    }
+                    if (srcTex) {
+                        // Ensure WindowServer's latest render CB is scheduled onto the FIFO GPU ring
+                        // strictly before our A2D scanout blit reads srcTex.
+                        nm_v2_wait_ws_commit_cb();
+                        id<MTLCommandBuffer> cb = [queue commandBuffer];
+                        id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
+                        if (blit) {
+                            [blit copyFromTexture:srcTex
+                                      sourceSlice:0
+                                      sourceLevel:0
+                                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                                       sourceSize:MTLSizeMake(swap.width, swap.height, 1)
+                                         toBuffer:targetBuf
+                                destinationOffset:0
+                           destinationBytesPerRow:(NSUInteger)mode.stride
+                         destinationBytesPerImage:(NSUInteger)(mode.stride * mode.height)];
+                            [blit endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                            ok = (cb.status == MTLCommandBufferStatusCompleted);
+                        }
+                    }
+                }
+                const uint64_t dtUs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0Ns) / 1000ULL;
+                NmV2GopCompleteWire done{ swap.sequence, ok ? 0u : 0xe00002bcu, 0u };
+                (void)nm_v2_handoff_call(conn, sel, 3u /* COMPLETE_SWAP */, &done, sizeof(done), nullptr, 0);
+                if (ok) {
+                    ++framesOk;
+                    totalUs += dtUs;
+                    if (dtUs > maxUs) maxUs = dtUs;
+                    if (framesOk == 1 || framesOk == 10 || (framesOk % 25 == 0)) {
+                        char msg[64];
+                        snprintf(msg, sizeof(msg), "gpres ok=%llu avg=%lluus max=%lluus",
+                                 (unsigned long long)framesOk,
+                                 (unsigned long long)(totalUs / framesOk),
+                                 (unsigned long long)maxUs);
+                        nm_v2_send_kernel_line(0x7fffu, msg);
+                    }
+                } else {
+                    ++framesFail;
+                    if (framesFail <= 3) {
+                        char msg[64];
+                        snprintf(msg, sizeof(msg), "gpres fail=%llu fmt=%u str=%llu",
+                                 (unsigned long long)framesFail, (unsigned)swap.format,
+                                 (unsigned long long)swap.stride);
+                        nm_v2_send_kernel_line(0x7fffu, msg);
+                    }
+                }
+            }
+        }
+        IOServiceClose(conn);
+        IOObjectRelease(port);
+    }
+    return nullptr;
+}
+
+static void nm_v2_start_gpu_scanout_thread(io_service_t port, id<MTLDevice> device) {
+    static std::atomic<bool> sStarted{false};
+    const char *prog = getprogname();
+    if (!port || !device || !prog || strcmp(prog, "WindowServer") != 0) return;
+    if (sStarted.exchange(true, std::memory_order_acq_rel)) return;
+    IOObjectRetain(port);
+    auto *args = new NmV2ScanoutArgs{ port, CFBridgingRetain(device) };
+    pthread_t th{};
+    pthread_attr_t attr{};
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, nm_v2_gpu_scanout_thread, args) != 0) {
+        CFRelease(args->deviceRef);
+        IOObjectRelease(port);
+        delete args;
+        sStarted.store(false, std::memory_order_release);
+    }
+    pthread_attr_destroy(&attr);
+}
+} // namespace
+#endif
+
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -33979,7 +34349,13 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
     if (!state) {
         return nil;
     }
-    return (NativeAdrenoMetalDevice *)nm_v2_make_metal_device(state);
+    id deviceObj = nm_v2_make_metal_device(state);
+#ifndef NM_V2_HOST_TEST
+    if (deviceObj) {
+        nm_v2_start_gpu_scanout_thread(port, (id<MTLDevice>)deviceObj);
+    }
+#endif
+    return (NativeAdrenoMetalDevice *)deviceObj;
 }
 
 @end

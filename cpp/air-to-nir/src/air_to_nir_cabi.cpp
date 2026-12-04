@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr const char *kRevision = "air-to-nir-v25-a740a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevision = "air-to-nir-v25-a840+vs192fs320+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -195,7 +195,8 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    const bool is_a840 = ((chip_id & 0xffffff00u) == 0x44050a00u);
+    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750 && !is_a840) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -204,9 +205,26 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     ctx->chip_id = chip_id;
 
 #ifdef NM_AIR_HAS_MESA
-    ctx->dev_id.chip_id = chip_id;
+    if (is_a840) {
+        // Mesa freedreno_devices.py registers Adreno 840 (gen8_2_1) as 0xffff44050a31ULL.
+        // Try the full 64-bit Mesa chip_id first so ir3 receives genuine A8XX / a8xx_gen2
+        // properties (has_fs_tex_prefetch=false, has_dp2acc=false, supports_double_threadsize=false,
+        // has_dual_wave_dispatch=true, has_salu_int_narrowing_quirk=true, reg_size_vec4=128).
+        ctx->dev_id.chip_id = 0xffff00000000ULL | static_cast<uint64_t>(chip_id);
+    } else {
+        ctx->dev_id.chip_id = chip_id;
+    }
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    if (!info && is_a840) {
+        ctx->dev_id.chip_id = chip_id;
+        info = fd_dev_info_raw(&ctx->dev_id);
+    }
+    if (!info && is_a840) {
+        ctx->dev_id.chip_id = NM_AIR_CHIP_ADRENO_750;
+        info = fd_dev_info_raw(&ctx->dev_id);
+    }
+    const unsigned gen = info ? fd_dev_gen(&ctx->dev_id) : 0u;
+    if (!info || (gen != 7u && gen != 8u)) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
@@ -214,11 +232,11 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // NativeMetal PM4 uploads compute/VS driver params & immediates via ST6_CONSTANTS and
     // keeps SP_PS_OUTPUT_CONST_CNTL/MASK = 0. Disable the two A750-only compiler lowerings
     // (driver_params_ubo & alias.rt) so emitted IR3 matches NativeMetal's PM4 state contract
-    // while keeping all other FD750 ISA/hardware properties intact.
+    // while keeping all other FD750/FD840 ISA/hardware properties intact.
     ctx->dev_info.props.load_shader_consts_via_preamble = false;
     ctx->dev_info.props.has_alias_rt = false;
-    if (chip_id == NM_AIR_CHIP_ADRENO_750) {
-        // On Adreno 750 (a7xx_gen3), Mesa pairs early_preamble with load_shader_consts_via_preamble
+    if (chip_id == NM_AIR_CHIP_ADRENO_750 || is_a840) {
+        // On Adreno 750/840 (a7xx_gen3 / gen8), Mesa pairs early_preamble with load_shader_consts_via_preamble
         // (zero ST6_CONSTANTS). Because NativeMetal uploads immediates/driver-params via ST6_CONSTANTS
         // and updates SP_GFX_BINDLESS_BASE across draws of the same PSO, use standard wave-0 preambles.
         ctx->dev_info.props.has_early_preamble = false;
@@ -250,6 +268,15 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // e.g. MPSMatrix::f16f32f32MatrixMultiplyNN_NonApple) and calls abort(). Falling back to
         // standard ir3_BR avoids the RA crash cleanly and thread-safely at compiler init.
         ctx->ir3->has_predication = false;
+    }
+    // NativeMetal graphics pipelines have 2 stages (VS + FS) sharing the 512-vec4 constant file.
+    // Partition max_const_geom (192) + max_const_frag (320) == 512 so ir3_nir_opt_preamble
+    // (PR #44 ACCESS_CAN_REORDER) can never fill all 512 vec4s in FS and break VS+FS linkage.
+    // Compute pipelines keep the full max_const_compute (512 vec4s).
+    if (ctx->ir3->max_const_pipeline >= 512u) {
+        ctx->ir3->max_const_geom = 192u;
+        ctx->ir3->max_const_frag = 320u;
+        ctx->ir3->max_const_safe = 192u;
     }
     glsl_type_singleton_init_or_ref();
 #endif

@@ -134,6 +134,17 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     uint32_t out_capacity_words,
     uint32_t *out_word_count);
 
+/* Chip-aware variant for Adreno 740 / 750 / 840 (0x44050a31) register layout. */
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
+
 /* Diagnostic counters for pre-VSC GMEM framebuffer-fetch guard telemetry (`nm04a` -> `nm04b`). */
 typedef struct NmPm4FbGuardStats {
     uint64_t gmem_kept;

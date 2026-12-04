@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(5) /* v5: NmAirReflection max_waves + CS barrier occupancy flag */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(6) /* v6: v5 + genuine Adreno 840 gen8_2_1 IR3 compiler target */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 

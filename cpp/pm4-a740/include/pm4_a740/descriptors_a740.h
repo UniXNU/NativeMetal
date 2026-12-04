@@ -179,6 +179,31 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
 NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
                                              uint32_t out_dwords[16]);
 
+/* Adreno 840 (A8XX, gen8_2_1) TEX_MEMOBJ & TEX_SAMP descriptor packers matching Mesa
+ * a8xx_descriptors.xml, fdl/fd6_view.cc (CHIP >= A8XX), and vulkan/tu_sampler.cc (CHIP >= A8XX). */
+NmEmitStatus nm_a840_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                            uint32_t out_dwords[16]);
+NmEmitStatus nm_a840_pack_texture_descriptor(const NmA740TextureDescParams *params,
+                                             uint32_t out_dwords[16]);
+NmEmitStatus nm_a840_pack_texture_descriptor_ex(const NmA740TextureDescParams *params,
+                                                const uint8_t swizzle_rgba[4],
+                                                float min_lod_clamp,
+                                                uint32_t out_dwords[16]);
+NmEmitStatus nm_a840_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
+                                             uint32_t out_dwords[16]);
+
+/* Chip-dispatched helpers: route Adreno 840 (0x44050aXX) to A8XX descriptors and A740/A750 to A6XX/A7XX. */
+NmEmitStatus nm_pm4_pack_buffer_descriptor(uint32_t chip_id, uint64_t gpu_va, uint64_t size_bytes,
+                                           uint32_t out_dwords[16]);
+NmEmitStatus nm_pm4_pack_texture_descriptor(uint32_t chip_id, const NmA740TextureDescParams *params,
+                                            uint32_t out_dwords[16]);
+NmEmitStatus nm_pm4_pack_texture_descriptor_ex(uint32_t chip_id, const NmA740TextureDescParams *params,
+                                               const uint8_t swizzle_rgba[4],
+                                               float min_lod_clamp,
+                                               uint32_t out_dwords[16]);
+NmEmitStatus nm_pm4_pack_sampler_descriptor(uint32_t chip_id, const NmA740SamplerDescParams *params,
+                                            uint32_t out_dwords[16]);
+
 #ifdef __cplusplus
 }
 #endif

@@ -242,12 +242,12 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
                                           uint32_t layers,
                                           NmA740Ubwc4Layout *out_layout) {
     if (!out_layout) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     std::memset(out_layout, 0, sizeof(*out_layout));
 
     if (width == 0 || height == 0 || width > 16384u || height > 16384u) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     if (width < NM_A740_UBWC_MIN_WIDTH) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
@@ -259,7 +259,7 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
     const uint32_t mips = mip_levels ? mip_levels : 1u;
     const uint32_t nlayers = layers ? layers : 1u;
     if (nlayers > 2048u) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     // Contract 7 strict honesty: Phase 3 Layer 3 UBWC 4.0 supports single-mip (mips == 1)
     // surfaces; multi-mip UBWC requires per-mip linear fallback tables when mip width < 16.
@@ -407,11 +407,11 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
                                             uint32_t layers,
                                             NmA740Tiled63Layout *out_layout) {
     if (!out_layout) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     std::memset(out_layout, 0, sizeof(*out_layout));
     if (width == 0 || height == 0 || width > 16384u || height > 16384u) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     const uint32_t samples = sample_count ? sample_count : 1u;
     if (samples != 1u && samples != 2u && samples != 4u) {
@@ -419,7 +419,7 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
     }
     const uint32_t nlayers = layers ? layers : 1u;
     if (nlayers > 2048u) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     const uint32_t base_cpp = base_cpp_tiled63(pixel_format);
     if (base_cpp == 0u) {
@@ -535,7 +535,7 @@ NmEmitStatus nm_a740_compute_d32s8_stencil_plane(uint32_t width,
                                                  uint64_t *out_stencil_offset,
                                                  NmA740Tiled63Layout *out_stencil_layout) {
     if (!out_stencil_offset || !out_stencil_layout) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     NmA740Tiled63Layout d_layout{};
     NmEmitStatus dst = nm_a740_compute_tiled63_layout(

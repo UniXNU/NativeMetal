@@ -250,6 +250,19 @@ public:
     NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
     NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count);
 
+    // Direct (non-remapped) emission helpers for registers already encoded in native A8XX layout.
+    NmEmitStatus emit_pkt4_raw(uint32_t reg, const uint32_t *values, uint32_t count);
+    NmEmitStatus emit_reg32_raw(struct fd_reg_pair reg);
+    NmEmitStatus emit_context_reg_bunch_raw(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
+
+    // Chip-aware RB_CCU_CACHE_CNTL and bin-size (GRAS_SC_BIN_CNTL / RB_CNTL / RB_RESOLVE_CNTL_3
+    // + A8XX TPL1/SP/RB_GMEM_DIMENSION) emitters so A840 uses exact A8XX bitfields & offsets.
+    NmEmitStatus emit_ccu_cache_cntl(bool gmem);
+    NmEmitStatus emit_bin_size_regs(uint32_t bin_w, uint32_t bin_h,
+                                    enum a6xx_render_mode render_mode,
+                                    enum a6xx_buffers_location loc,
+                                    enum a6xx_lrz_feedback_mask lrz_mask);
+
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
 
@@ -269,6 +282,9 @@ public:
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+    [[nodiscard]] bool is_a840() const { return NM_IS_ADRENO840_CHIP_ID(limits_.chip_id); }
+    void set_vs_sideband_cnt(uint32_t cnt) { last_vs_sideband_cnt_ = cnt; }
+    [[nodiscard]] uint32_t vs_sideband_cnt() const { return last_vs_sideband_cnt_; }
 
     // Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true) VPC/PC attr-buf GMEM configuration
     // (Mesa 85fda3b36405 tu_cmd_buffer.cc:598-621, fd6_gmem_cache.h:97-105). No-op on A740.
@@ -291,8 +307,10 @@ private:
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
     static constexpr uint32_t kIb1PreambleDwordsA750 = 386;
+    static constexpr uint32_t kIb1PreambleDwordsA840 = 468;
     static constexpr uint32_t kStateRestoreReserveDwordsA740 = 434;
     static constexpr uint32_t kStateRestoreReserveDwordsA750 = 482;
+    static constexpr uint32_t kStateRestoreReserveDwordsA840 = 564;
     [[nodiscard]] static uint64_t ib2_padded_dwords(uint64_t count) {
         return count == 0ULL ? 0ULL : ((count + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL));
     }
@@ -301,9 +319,11 @@ private:
         return ((ib1_dw + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL)) + ib2_padded_dw;
     }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
+        if (is_a840()) return kIb1PreambleDwordsA840;
         return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
     }
     [[nodiscard]] uint32_t state_restore_reserve_dwords() const {
+        if (is_a840()) return kStateRestoreReserveDwordsA840;
         return is_a750() ? kStateRestoreReserveDwordsA750 : kStateRestoreReserveDwordsA740;
     }
 
@@ -341,6 +361,7 @@ private:
     bool pass_unsplittable_ = false;
     PersistentComputeState compute_state_{};
     TokenIndex seg_bo_index_{}; // over batch_.bo_refs of the open segment
+    uint32_t last_vs_sideband_cnt_ = 0u;
 };
 
 // Top-level batch emitter (Contract 2 -> Contract 3).
