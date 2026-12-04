@@ -177,8 +177,8 @@ const MAX_POOLED_IB_BYTES: u64 = 8 * 1024 * 1024;
 #[cfg(all(target_os = "macos", not(test)))]
 const MAX_POOLED_IB_BYTES_WS: u64 = 4 * 1024 * 1024;
 #[cfg(all(target_os = "macos", not(test)))]
-const MAX_POOLED_IB_BYTES_CLIENT: u64 = 2 * 1024 * 1024;
-const MAX_SINGLE_POOLED_IB_BYTES: u64 = 1024 * 1024;
+const MAX_POOLED_IB_BYTES_CLIENT: u64 = 8 * 1024 * 1024;
+const MAX_SINGLE_POOLED_IB_BYTES: u64 = 4 * 1024 * 1024;
 
 #[cfg(all(target_os = "macos", not(test)))]
 fn is_window_server_process() -> bool {
@@ -344,7 +344,7 @@ fn arm64_clean_invalidate_dcache_range(ptr: *const u8, len: usize) {
 
 const PM4_RING_BYTES: usize = 4 * 1024 * 1024;
 const PM4_RING_INITIAL_BYTES_CLIENT: usize = 256 * 1024;
-const PM4_RING_MAX_SUBMIT_BYTES: usize = 1024 * 1024;
+const PM4_RING_MAX_SUBMIT_BYTES: usize = 2 * 1024 * 1024;
 const PM4_RING_MIN_FREE_IOVA: u64 = 16 * 1024 * 1024;
 
 struct Pm4RingSpan {
@@ -3479,8 +3479,8 @@ mod tests {
         assert_eq!(backend.pooled_ib_count(), 8);
         backend.purge_ib_pool();
 
-        // 1 MiB + 4 KiB exceeds MAX_SINGLE_POOLED_IB_BYTES -> never enters pool.
-        let ib_over = vec![0x7010_0001u32; (1024 * 1024 + 4096) / 4];
+        // MAX_SINGLE_POOLED_IB_BYTES + 4 KiB exceeds cap -> never enters pool.
+        let ib_over = vec![0x7010_0001u32; ((MAX_SINGLE_POOLED_IB_BYTES as usize) + 4096) / 4];
         let f_over = backend.submit_ibs(&[&ib_over], None, 1_000_000).unwrap();
         assert!(backend.wait(f_over, 1_000_000).unwrap());
         let _ = backend.retire(f_over).unwrap();

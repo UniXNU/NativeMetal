@@ -2725,6 +2725,10 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
             const float xoffset = pl.origin_x + xscale;
             const float yscale = -pl.height * 0.5f;
             const float yoffset = pl.origin_y + pl.height * 0.5f;
+            if (!std::isfinite(xoffset) || !std::isfinite(yoffset) ||
+                !std::isfinite(xscale) || !std::isfinite(yscale)) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
             const uint32_t safe_h = calc_guardband_a740(xoffset, xscale);
             const uint32_t safe_v = calc_guardband_a740(yoffset, yscale);
             const uint32_t cur_h =

@@ -3656,6 +3656,96 @@ static void test_r11c_gl_plugin_data_thresholds_and_yflip_viewport_scissor(id<MT
     }
 }
 
+
+static void test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Verify updating a VFD-only vertex buffer slot (not in reflected _vsUsedBufSlotMask)
+        //    between draws does NOT allocate a second bindless descriptor slice, while draw-bundle
+        //    scissor clamping safely handles GL 16384x16384 scissors + Y-flip viewports.
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLTexture> rt = make_private_rgba8_64(dev);
+        id<MTLBuffer> vb0 = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vb1 = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        assert(q && rt && vb0 && vb1);
+
+        // make_reflected_function builds a reflected VS with _usedBufSlotMask == 0 (pure [[stage_in]]).
+        id<MTLFunction> vs = make_reflected_function(dev, @"test_r12_vfd_vs", MTLFunctionTypeVertex, YES, 0u, NO);
+        id<MTLFunction> fs = make_reflected_function(dev, @"test_r12_vfd_fs", MTLFunctionTypeFragment, YES,
+                                                     NM_A740_SLOT_SAMPLER_BASE, YES);
+        id<MTLRenderPipelineState> p = make_reflected_pipeline(dev, vs, fs);
+        assert(p != nil);
+
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:p];
+        [enc setViewport:(MTLViewport){ 0.0, 64.0, 64.0, -64.0, 0.0, 1.0 }];
+        [enc setScissorRect:(MTLScissorRect){ 0, 0, 16384, 16384 }];
+        [enc setVertexBuffer:vb0 offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+        const uint64_t afterDraw1 = desc_arena_offset(cb);
+        for (NSUInteger i = 0; i < 8; ++i) {
+            [enc setVertexBuffer:(i & 1) ? vb1 : vb0 offset:(i * 64) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        const uint64_t afterDraw9 = desc_arena_offset(cb);
+        assert(afterDraw9 == afterDraw1);
+
+        // 2. Switch to a wider PSO whose reflected VS _usedBufSlotMask includes slot 0:
+        //    the deferred slot 0 update MUST now trigger a bindless table emission.
+        id<MTLFunction> vsWithBuf0 = make_reflected_function(dev, @"test_r12_buf0_vs", MTLFunctionTypeVertex, YES, 0u, NO);
+        const uint32_t mask1 = 1u;
+        // Leave _uboSlotMask == 0 so this specifically tests _usedBufSlotMask-only PSO-switch dirtying.
+        set_ivar_bytes(vsWithBuf0, "_usedBufSlotMask", &mask1, sizeof(mask1));
+        id<MTLRenderPipelineState> pBuf0 = make_reflected_pipeline(dev, vsWithBuf0, fs);
+        assert(pBuf0 != nil);
+        [enc setRenderPipelineState:pBuf0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        const uint64_t afterSwitch = desc_arena_offset(cb);
+        assert(afterSwitch > afterDraw9);
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        // 3. Verify height % 4 != 0 single-plane IOSurface with align4(h) allocSize preserves
+        //    gmemPaddedBytes in the created texture's NmV2ResourceInfo.size_bytes for A740 GMEM approval.
+        const size_t padW = 64u, padH = 62u, padBpr = 256u;
+        const size_t padAlloc = padBpr * ((padH + 3u) & ~(size_t)3u); // 256 * 64 = 16384
+        NSDictionary *surfProps = @{
+            (__bridge NSString *)kIOSurfaceWidth: @(padW),
+            (__bridge NSString *)kIOSurfaceHeight: @(padH),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @(4u),
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @(padBpr),
+            (__bridge NSString *)kIOSurfaceAllocSize: @(padAlloc),
+            (__bridge NSString *)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+        };
+        IOSurfaceRef padSurf = IOSurfaceCreate((__bridge CFDictionaryRef)surfProps);
+        assert(padSurf != nullptr);
+        MTLTextureDescriptor *padTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:padW
+                                                                                        height:padH
+                                                                                     mipmapped:NO];
+        padTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> padTex = [dev newTextureWithDescriptor:padTd iosurface:padSurf plane:0];
+        assert(padTex != nil);
+        Ivar resIv = class_getInstanceVariable([padTex class], "_res");
+        assert(resIv != nullptr);
+        NmV2ResourceInfo padRes{};
+        memcpy(&padRes, (const uint8_t *)(__bridge const void *)padTex + ivar_getOffset(resIv), sizeof(padRes));
+        assert(padRes.size_bytes >= (uint64_t)padAlloc);
+        CFRelease(padSurf);
+
+        printf("PASS: test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp\n");
+    }
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -3705,6 +3795,7 @@ int main() {
         NMV2_RUN_TEST(test_r11_gl_drawable_vendor_and_spi_surface, dev);
         NMV2_RUN_TEST(test_r11b_mtlb_wrap_reflection_and_glir_path, dev);
         NMV2_RUN_TEST(test_r11c_gl_plugin_data_thresholds_and_yflip_viewport_scissor, dev);
+        NMV2_RUN_TEST(test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
