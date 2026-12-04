@@ -273,7 +273,37 @@ void peel_global_const_offset(nir_shader *nir) {
     }
 }
 
-void run_frontend_nir_passes(nir_shader *nir) {
+bool count_ssa_def_cb(nir_def *def, void *state) {
+    (void)def;
+    (*static_cast<uint64_t *>(state))++;
+    return true;
+}
+
+bool exceeds_ir3_spill_matrix_budget(const nir_shader *nir,
+                                     uint64_t limit,
+                                     const char *phase,
+                                     std::string &detail) {
+    nir_foreach_function_impl(impl, nir) {
+        uint64_t nblocks = 0u;
+        uint64_t ndefs = 0u;
+        nir_foreach_block(block, impl) {
+            ++nblocks;
+            nir_foreach_instr(instr, block) {
+                nir_foreach_def(instr, count_ssa_def_cb, &ndefs);
+            }
+        }
+        if (ir3_spill_matrix_exceeds_budget(nblocks, ndefs, limit)) {
+            detail = std::string("IR3 spill-matrix complexity budget exceeded (") + phase +
+                     ", blocks=" + std::to_string(nblocks) +
+                     ", defs=" + std::to_string(ndefs) +
+                     ", limit=" + std::to_string(limit) + ")";
+            return true;
+        }
+    }
+    return false;
+}
+
+bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
     promote_readonly_ssbo_can_reorder(nir);
     mark_readonly_global_loads(nir);
     nir_lower_global_vars_to_local(nir);
@@ -344,6 +374,9 @@ void run_frontend_nir_passes(nir_shader *nir) {
             nir_opt_combine_stores(nir, nir_var_function_temp);
             nir_lower_vars_to_ssa(nir);
             nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+            if (exceeds_ir3_spill_matrix_budget(nir, kIr3PreFinalizeBlockDefLimit, "post-unroll", budget_err)) {
+                return false;
+            }
         }
         progress |= nir_opt_remove_phis(nir);
         progress |= nir_opt_undef(nir);
@@ -380,6 +413,7 @@ void run_frontend_nir_passes(nir_shader *nir) {
             }
         }
     }
+
     mark_readonly_global_loads(nir);
     peel_global_const_offset(nir);
 
@@ -388,7 +422,11 @@ void run_frontend_nir_passes(nir_shader *nir) {
     nir_opt_sink(nir, static_cast<nir_move_options>(
                           nir_move_const_undef | nir_move_copies | nir_move_load_ubo));
 
+    if (exceeds_ir3_spill_matrix_budget(nir, kIr3PreFinalizeBlockDefLimit, "pre-finalize", budget_err)) {
+        return false;
+    }
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    return true;
 }
 
 // NativeMetal packs a single FMT6_16_UINT SSBO descriptor (kElemSize=2, 2B-aligned gpu_va,
@@ -524,7 +562,13 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 #ifndef NDEBUG
     nir_validate_shader(nir, "air-to-nir raw");
 #endif
-    run_frontend_nir_passes(nir);
+    std::string budget_err;
+    if (!run_frontend_nir_passes(nir, budget_err)) {
+        ralloc_free(nir);
+        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.error_detail = std::move(budget_err);
+        return res;
+    }
     lower_ssbo_sub16_and_unaligned(nir);
 #ifndef NDEBUG
     nir_validate_shader(nir, "air-to-nir post-frontend");
@@ -541,6 +585,76 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         ralloc_free(nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = std::move(ssbo_err);
+        return res;
+    }
+
+    // Hard compile-time safety invariant (R5): Adreno a6xx/a7xx ir3_a6xx.c:emit_atomic() only
+    // supports integer atomic ops; float atomics (fadd/fmin/fmax) hit UNREACHABLE("boo").
+    // Reject unsupported atomic ops cleanly before calling ir3_shader_from_nir().
+    {
+        bool unsupported_atomic = false;
+        nir_atomic_op bad_op = nir_atomic_op_iadd;
+        nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type != nir_instr_type_intrinsic) continue;
+                    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                    switch (intr->intrinsic) {
+                        case nir_intrinsic_ssbo_atomic:
+                        case nir_intrinsic_ssbo_atomic_swap:
+                        case nir_intrinsic_global_atomic:
+                        case nir_intrinsic_global_atomic_swap:
+                        case nir_intrinsic_image_atomic:
+                        case nir_intrinsic_image_atomic_swap:
+                        case nir_intrinsic_bindless_image_atomic:
+                        case nir_intrinsic_bindless_image_atomic_swap:
+                        case nir_intrinsic_shared_atomic:
+                        case nir_intrinsic_shared_atomic_swap: {
+                            const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
+                            switch (aop) {
+                                case nir_atomic_op_iadd:
+                                case nir_atomic_op_imin:
+                                case nir_atomic_op_umin:
+                                case nir_atomic_op_imax:
+                                case nir_atomic_op_umax:
+                                case nir_atomic_op_iand:
+                                case nir_atomic_op_ior:
+                                case nir_atomic_op_ixor:
+                                case nir_atomic_op_xchg:
+                                case nir_atomic_op_cmpxchg:
+                                    break;
+                                default:
+                                    unsupported_atomic = true;
+                                    bad_op = aop;
+                                    break;
+                            }
+                            break;
+                        }
+                        default:
+                            break;
+                    }
+                    if (unsupported_atomic) break;
+                }
+                if (unsupported_atomic) break;
+            }
+            if (unsupported_atomic) break;
+        }
+        if (unsupported_atomic) {
+            ralloc_free(nir);
+            res.status = NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
+            res.error_detail = "unsupported Adreno atomic op=" + std::to_string(static_cast<unsigned>(bad_op));
+            return res;
+        }
+    }
+
+    // Hard compile-time memory safety guard (#387): bound live NIR blocks * SSA defs before
+    // ir3_shader_from_nir -> ir3_ra -> ir3_spill::compute_next_distance() allocates
+    // 2 * sizeof(unsigned) * block_count * definitions_count (~8B per pair).
+    std::string spill_budget_err;
+    if (exceeds_ir3_spill_matrix_budget(nir, kIr3PostFinalizeBlockDefLimit, "post-finalize", spill_budget_err)) {
+        ralloc_free(nir);
+        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.error_detail = std::move(spill_budget_err);
         return res;
     }
 

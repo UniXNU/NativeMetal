@@ -414,6 +414,10 @@ struct DeviceInner {
     /// Lazily allocated persistent 2 MiB zeroed scratch BO for Sysmem Hardware LRZ:
     /// `(as_generation, token, gpu_va, size_bytes)`.
     lrz_scratch_bo: Option<(u64, NmResourceToken, u64, u32)>,
+    lrz_last_used: Option<std::time::Instant>,
+    /// Active commits that captured `lrz_scratch_bo` VA in Phase 1 before Phase 3 fence push.
+    lrz_commit_pins: u32,
+    pending_lrz_bo_frees: Vec<NmResourceToken>,
     /// Freed BO `(va, size_bytes)` ranges pending cross-pass LRZ slot invalidation in Phase 2.
     pending_lrz_invalidations: Vec<(u64, u64)>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
@@ -532,8 +536,30 @@ impl DeviceInner {
         }
     }
 
+    fn queue_lrz_bo_free(&mut self, tok: NmResourceToken) {
+        if !self.pending_lrz_bo_frees.contains(&tok) {
+            self.pending_lrz_bo_frees.push(tok);
+        }
+    }
+
+    fn drain_pending_lrz_bo_frees(&mut self) {
+        if self.pending_lrz_bo_frees.is_empty()
+            || self.lrz_commit_pins > 0
+            || !self.submitted_fences.is_empty()
+        {
+            return;
+        }
+        let pending = core::mem::take(&mut self.pending_lrz_bo_frees);
+        for tok in pending {
+            if self.backend.free_bo(tok).is_err() {
+                self.pending_lrz_bo_frees.push(tok);
+            }
+        }
+    }
+
     fn finish_retired_tokens(&mut self, retired_tokens: Vec<NmResourceToken>) {
         self.retry_pending_bo_frees();
+        self.drain_pending_lrz_bo_frees();
         for tok in retired_tokens {
             if self.is_view_token(tok.id) {
                 self.view_to_root.remove(&tok.id);
@@ -757,6 +783,9 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             retired_freed_ex_roots: BTreeSet::new(),
             root_cpu_write_gen: metal_plan::FxHashMap::default(),
             lrz_scratch_bo: None,
+            lrz_last_used: None,
+            lrz_commit_pins: 0,
+            pending_lrz_bo_frees: Vec::new(),
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
             plan_pool: Vec::new(),
@@ -1018,7 +1047,8 @@ pub extern "C" fn nm_v2_device_set_priority(
     })
 }
 
-/// Immediately purges cached/retired IB BOs in the backend pool (e.g. on macOS memory pressure).
+/// Immediately purges cached/retired IB BOs, idle non-WS PM4 ring, and idle LRZ BO in the backend
+/// pool (e.g. on macOS memory pressure or `-[unloadShaderCaches]`).
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
     guard_ffi(|| {
@@ -1031,9 +1061,118 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
         };
         g.poll_status_page_retire();
         g.backend.purge_ib_pool();
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        {
+            let _ = g.backend.sweep_idle_pools(std::time::Duration::ZERO);
+        }
         g.backend.retry_quarantined_raw_bos();
         g.retry_pending_bo_frees();
+        g.drain_pending_lrz_bo_frees();
+        if g.submitted_fences.is_empty() && g.lrz_commit_pins == 0 {
+            if let Some((_, tok, _, _)) = g.lrz_scratch_bo.take() {
+                if g.backend.free_bo(tok).is_err() {
+                    g.queue_failed_bo_free(tok);
+                }
+                g.lrz_last_used = None;
+            }
+        }
         g.plan_pool = Vec::new();
+        NM_V2_OK
+    })
+}
+
+/// Idle pool sweep called by the ObjC++ maintenance timer (non-blocking when `max_idle_ms > 0`,
+/// blocking immediate purge when `max_idle_ms == 0`). Writes milliseconds until the next required
+/// retry into `out_next_retry_ms` (0 if all idle pools are empty).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_sweep_idle_pools(
+    dev: *mut NmV2Device,
+    max_idle_ms: u64,
+    out_next_retry_ms: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if !out_next_retry_ms.is_null() {
+            unsafe { *out_next_retry_ms = 0 };
+        }
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let mut g = if max_idle_ms == 0 {
+            match d.inner.lock() {
+                Ok(guard) => guard,
+                Err(_) => return NM_V2_ERR_FAULT,
+            }
+        } else {
+            match d.inner.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if !out_next_retry_ms.is_null() {
+                        unsafe { *out_next_retry_ms = 500 };
+                    }
+                    return NM_V2_OK;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => return NM_V2_ERR_FAULT,
+            }
+        };
+        g.poll_status_page_retire();
+        let ttl = if max_idle_ms == 0 {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_millis(max_idle_ms.max(500))
+        };
+        let mut next_ms: Option<u64> = None;
+        let mut fold_ms = |ms: u64| {
+            let clamped = ms.max(100);
+            next_ms = Some(match next_ms {
+                Some(cur) => cur.min(clamped),
+                None => clamped,
+            });
+        };
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        {
+            let _ = g.backend.sweep_idle_pools(ttl);
+            if let Some(ms) = g.backend.next_idle_sweep_retry_ms(ttl) {
+                fold_ms(ms);
+            }
+        }
+        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+        let _ = ttl;
+        g.backend.retry_quarantined_raw_bos();
+        g.retry_pending_bo_frees();
+        g.drain_pending_lrz_bo_frees();
+        if !g.pending_bo_free_retries.is_empty() || !g.pending_lrz_bo_frees.is_empty() {
+            fold_ms(500);
+        }
+        if g.lrz_scratch_bo.is_some() {
+            if g.submitted_fences.is_empty() && g.lrz_commit_pins == 0 {
+                let lrz_ttl = if max_idle_ms == 0 {
+                    std::time::Duration::ZERO
+                } else {
+                    std::time::Duration::from_millis(max_idle_ms.max(3000))
+                };
+                let elapsed = g
+                    .lrz_last_used
+                    .map(|t| t.elapsed())
+                    .unwrap_or(lrz_ttl);
+                if elapsed >= lrz_ttl {
+                    if let Some((_, tok, _, _)) = g.lrz_scratch_bo.take() {
+                        if g.backend.free_bo(tok).is_err() {
+                            g.queue_lrz_bo_free(tok);
+                            fold_ms(500);
+                        }
+                        g.lrz_last_used = None;
+                    }
+                } else {
+                    fold_ms(lrz_ttl.saturating_sub(elapsed).as_millis() as u64);
+                }
+            } else {
+                fold_ms(500);
+            }
+        }
+        if !out_next_retry_ms.is_null() {
+            unsafe { *out_next_retry_ms = next_ms.unwrap_or(0) };
+        }
         NM_V2_OK
     })
 }
@@ -1862,9 +2001,16 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
                 else {
                     return NM_V2_ERR_UNSUPPORTED;
                 };
+                let Some(req_tiled_bytes) = u64::from(stride_bytes)
+                    .checked_mul(u64::from(t.pixel_height_aligned))
+                    .and_then(|v| v.checked_add(4095))
+                    .map(|v| v & !4095u64)
+                else {
+                    return NM_V2_ERR_INVALID_ARG;
+                };
                 if stride_bytes < t.pixel_pitch
                     || (stride_bytes % t.pitch_align_bytes) != 0
-                    || size_bytes < t.total_bo_bytes
+                    || size_bytes < t.total_bo_bytes.max(req_tiled_bytes)
                 {
                     return NM_V2_ERR_INVALID_ARG;
                 }
@@ -6128,7 +6274,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 }
             }
             if (f & NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER) != 0 {
-                p.explicit_barrier_ex(true, true, false);
+                p.explicit_barrier_ex(true, true, true);
             }
             if (f & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) != 0 {
                 if p.draw_primitives(
@@ -6477,19 +6623,29 @@ fn batch_commit_impl(
                     matches!(std::env::var("NATIVE_METAL_DISABLE_LRZ").as_deref(), Ok(v) if !v.is_empty() && v != "0")
                 });
                 if !lrz_disabled {
-                    let has_rp = prepared.telemetry.sysmem_pass_count > 0
-                        || prepared.telemetry.gmem_pass_count > 0;
+                    // Only allocate the 2 MiB wired LRZ scratch BO when a batch actually contains
+                    // a depth pass (2D desktop/UI clients with color-only passes pay 0 bytes!).
+                    let has_depth_rp = prepared.telemetry.depth_pass_count > 0;
                     let need_alloc = match g.lrz_scratch_bo {
                         Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
+                            if has_depth_rp {
+                                g.lrz_last_used = Some(std::time::Instant::now());
+                            }
                             lrz_va = va;
                             lrz_bytes = sz;
                             false
                         }
-                        _ => has_rp,
+                        _ => has_depth_rp,
                     };
                     if need_alloc {
                         if let Some((_, old_tok, _, _)) = g.lrz_scratch_bo.take() {
-                            let _ = g.backend.free_bo(old_tok);
+                            if g.lrz_commit_pins > 0
+                                || !g.submitted_fences.is_empty()
+                                || g.backend.free_bo(old_tok).is_err()
+                            {
+                                g.queue_lrz_bo_free(old_tok);
+                            }
+                            g.lrz_last_used = None;
                         }
                         const LRZ_SCRATCH_BYTES: u64 = 2 * 1024 * 1024;
                         let req = ResourceAllocRequest {
@@ -6523,14 +6679,47 @@ fn batch_commit_impl(
                             lrz_bytes = LRZ_SCRATCH_BYTES as u32;
                             lrz_reset = true;
                             g.lrz_scratch_bo = Some((as_gen, desc.token, lrz_va, lrz_bytes));
+                            g.lrz_last_used = Some(std::time::Instant::now());
                         }
                     } else if g.lrz_scratch_bo.is_some() && lrz_va == 0 {
-                        // as_gen bumped on non-render batch -> reset stale tracker slots.
+                        // as_gen bumped on non-depth batch -> reset stale tracker slots and retire stale BO safely.
+                        if let Some((_, old_tok, _, _)) = g.lrz_scratch_bo.take() {
+                            if g.lrz_commit_pins > 0
+                                || !g.submitted_fences.is_empty()
+                                || g.backend.free_bo(old_tok).is_err()
+                            {
+                                g.queue_lrz_bo_free(old_tok);
+                            }
+                            g.lrz_last_used = None;
+                        }
                         lrz_reset = true;
                     }
                 }
             }
+            if lrz_va != 0 {
+                g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
+            }
             (as_gen, prepared, lrz_va, lrz_bytes, lrz_reset, lrz_invals)
+        };
+        struct LrzCommitPin<'a> {
+            inner: &'a std::sync::Mutex<DeviceInner>,
+            active: bool,
+        }
+        impl Drop for LrzCommitPin<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.lrz_commit_pins = g.lrz_commit_pins.saturating_sub(1);
+                        g.drain_pending_lrz_bo_frees();
+                    }
+                }
+            }
+        }
+        // Declared BEFORE Phase 3's lock guard `g` so `g` drops (unlocking Mutex after inserting
+        // the fence into `submitted_fences`) strictly BEFORE `LrzCommitPin::drop` decrements pins!
+        let _lrz_commit_pin = LrzCommitPin {
+            inner: &d.inner,
+            active: lrz_scratch_va != 0,
         };
         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
         let _ = (lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals);
@@ -13052,6 +13241,214 @@ mod tests {
                 NM_V2_OK
             );
         }
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn r1c_draw_bundle_fb_fetch_barrier_sets_fb_fetch_only() {
+        let mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+
+        let mut rt = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                256 * 256 * 4,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Linear as u16,
+                256,
+                256,
+                256 * 4,
+                0,
+                &mut rt,
+            ),
+            NM_V2_OK
+        );
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs), NM_V2_OK);
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.render_width = 256;
+        rp.render_height = 256;
+        rp.sample_count = 1;
+        rp.colors[0].token_id = rt.token_id;
+        rp.colors[0].token_generation = rt.token_generation;
+        rp.colors[0].token_kind = rt.token_kind;
+        rp.colors[0].token_flags = rt.token_flags;
+        rp.colors[0].load_action = 2; // CLEAR
+        rp.colors[0].store_action = 1; // STORE
+        rp.has_depth_stencil = 0;
+        assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(batch, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
+
+        let mut pso = NmV2RenderPipelineDesc::default();
+        pso.vs_token_id = vs.token_id;
+        pso.vs_token_generation = vs.token_generation;
+        pso.vs_token_kind = vs.token_kind;
+        pso.vs_token_flags = vs.token_flags;
+        pso.vs_instrlen = 1;
+        pso.fs_token_id = fs.token_id;
+        pso.fs_token_generation = fs.token_generation;
+        pso.fs_token_kind = fs.token_kind;
+        pso.fs_token_flags = fs.token_flags;
+        pso.fs_instrlen = 1;
+        pso.fs_flags = 1u32 << 8; // fb_fetch color(0)
+        pso.sample_count = 1;
+        pso.color_write_mask = 0xF;
+        pso.mrt0_format = PixelFormat::Bgra8Unorm as u32;
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+
+        let mut bnd: NmV2DrawBundle = unsafe { core::mem::zeroed() };
+        bnd.flags = NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER | NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
+        bnd.draw_prim_type = 0; // MTLPrimitiveTypeTriangle
+        bnd.draw_count = 3;
+        bnd.draw_instance_count = 1;
+        assert_eq!(nm_v2_batch_commit_draw_bundle(batch, &bnd), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        let (frozen, as_gen) = {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            let as_gen = g.backend.address_space_generation();
+            let mut p = unsafe { &*batch }.plan.lock().unwrap();
+            let plan = core::mem::replace(&mut *p, CommandPlan::new(0, BackendKind::XnuAdreno, 0, 0));
+            let mut cache = CacheOwnershipTracker::default();
+            let f = plan.freeze_to_batch(&g.registry, &mut cache, as_gen)
+                .expect("freeze GMEM batch with draw-bundle FB-fetch barrier");
+            (f, as_gen)
+        };
+        let hdr = native_metal_schema::validate_command_batch(&frozen.batch_bytes, as_gen)
+            .expect("validate batch");
+        let rec_sz = core::mem::size_of::<native_metal_schema::NmCommandRecord>();
+        let mut barrier_flags = Vec::new();
+        for idx in 0..hdr.command_count as usize {
+            let off = hdr.commands_offset as usize + idx * rec_sz;
+            let rec: native_metal_schema::NmCommandRecord = unsafe {
+                core::ptr::read_unaligned(frozen.batch_bytes.as_ptr().add(off) as *const _)
+            };
+            if rec.opcode == native_metal_schema::CommandOpcode::Barrier as u16 {
+                barrier_flags.push(rec.inline_args[0]);
+            }
+        }
+        assert!(!barrier_flags.is_empty(), "expected NM_CMD_BARRIER from NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER");
+        assert!(
+            barrier_flags.iter().all(|&v| v == 1),
+            "every draw-bundle FB-fetch barrier must set inline_args[0] == 1 (fb_fetch_only=true), got {:?}",
+            barrier_flags
+        );
+
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn r5_lrz_pin_blocks_premature_free_and_sweep_reports_retry_ms() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        // Allocate a real mock BO to serve as a synthetic lrz_scratch_bo.
+        let mut info = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut info),
+            NM_V2_OK
+        );
+        let tok = NmResourceToken {
+            id: info.token_id,
+            generation: info.token_generation,
+            kind: info.token_kind,
+            flags: info.token_flags,
+        };
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.lrz_scratch_bo = Some((1, tok, info.gpu_va, 4096));
+            g.lrz_last_used = Some(std::time::Instant::now());
+            g.lrz_commit_pins = 1;
+        }
+
+        // 1. While lrz_commit_pins == 1, purge_pools AND 0ms sweep MUST NOT free lrz_scratch_bo,
+        //    and sweep must report non-zero retry_ms so the ObjC timer re-arms.
+        assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
+        let mut retry_ms = 0u64;
+        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 0, &mut retry_ms), NM_V2_OK);
+        assert!(retry_ms >= 100, "expected retry_ms >= 100 while pin held, got {}", retry_ms);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert!(g.lrz_scratch_bo.is_some(), "pinned LRZ BO must survive purge & sweep");
+        }
+
+        // 2. Release pin: 3000ms sweep sees unexpired LRZ BO -> retains it and reports retry_ms > 0.
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.lrz_commit_pins = 0;
+        }
+        retry_ms = 0;
+        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut retry_ms), NM_V2_OK);
+        assert!(retry_ms >= 100, "expected retry_ms > 0 for unexpired LRZ BO");
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert!(g.lrz_scratch_bo.is_some());
+        }
+
+        // 3. Immediate 0ms sweep honors Duration::ZERO -> frees unpinned LRZ BO and reports retry_ms == 0.
+        retry_ms = 999;
+        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 0, &mut retry_ms), NM_V2_OK);
+        assert_eq!(retry_ms, 0);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert!(g.lrz_scratch_bo.is_none());
+        }
+
+        // 4. Simulate as_gen bump replacing lrz_scratch_bo while a Phase-2 commit pin is active:
+        //    retry_pending_bo_frees() MUST NOT free the pinned old LRZ BO prematurely; freeing
+        //    only occurs once lrz_commit_pins drops to 0.
+        let mut info2 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut info2),
+            NM_V2_OK
+        );
+        let old_lrz_tok = NmResourceToken {
+            id: info2.token_id,
+            generation: info2.token_generation,
+            kind: info2.token_kind,
+            flags: info2.token_flags,
+        };
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.lrz_commit_pins = 1;
+            g.queue_lrz_bo_free(old_lrz_tok);
+            g.retry_pending_bo_frees();
+            g.drain_pending_lrz_bo_frees();
+            assert_eq!(g.pending_lrz_bo_frees.len(), 1, "pinned old LRZ BO must remain deferred");
+            assert!(g.backend.bo_descriptor(old_lrz_tok).is_some(), "pinned old LRZ BO must stay mapped");
+        }
+        retry_ms = 0;
+        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut retry_ms), NM_V2_OK);
+        assert!(retry_ms >= 100, "pending_lrz_bo_frees must request sweep retry while pinned");
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.lrz_commit_pins = 0;
+            g.drain_pending_lrz_bo_frees();
+            assert!(g.pending_lrz_bo_frees.is_empty(), "old LRZ BO must free once pin drops");
+            assert!(g.backend.bo_descriptor(old_lrz_tok).is_none());
+        }
+
         nm_v2_device_destroy(dev);
     }
 }

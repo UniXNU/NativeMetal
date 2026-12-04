@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr const char *kRevision = "air-to-nir-v22-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevision = "air-to-nir-v25-a740a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -62,7 +62,8 @@ uint32_t last_bit_u32(uint32_t mask) {
 
 constexpr uint32_t kHarvestSemanticFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
-    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 | NM_AIR_FLAG_TIER2_ARGBUF;
+    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
 
 std::mutex g_fc_harvest_mu;
 std::unordered_set<std::string> g_fc_harvest_seen;
@@ -244,6 +245,11 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // horizontal stripes in VideoToolbox VTMTSComputeFunction; fixed bit-for-bit by extra nops).
         ctx->ir3->delay_slots.non_alu = 6;
         ctx->ir3->delay_slots.cat3_src2_read = 0;
+        // Mesa ir3 emit_predicated_branch() hardcodes REG_P0_X across predt/predf pairs, which
+        // fails ir3_ra_validate ("more than one reaching definition" on loop-invariant predicates,
+        // e.g. MPSMatrix::f16f32f32MatrixMultiplyNN_NonApple) and calls abort(). Falling back to
+        // standard ir3_BR avoids the RA crash cleanly and thread-safely at compiler init.
+        ctx->ir3->has_predication = false;
     }
     glsl_type_singleton_init_or_ref();
 #endif
@@ -1136,12 +1142,15 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     lopts.allow_fp16 = (req->flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
     lopts.bindless = (req->flags & NM_AIR_FLAG_BINDLESS) != 0;
     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
+    lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
-    lopts.raster_sample_count = (req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
-        ? 4u
-        : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u);
+    lopts.raster_sample_count = lopts.single_sample
+        ? 1u
+        : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
+               ? 4u
+               : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u));
     for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
     if (req->func_constants && req->func_constant_count > 0) {
         for (uint32_t i = 0; i < req->func_constant_count; ++i) {

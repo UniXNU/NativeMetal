@@ -135,6 +135,17 @@ typedef struct NmPm4FbGuardStats {
 
 void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats);
 
+/* Post-emitter render-pass mode telemetry (counts actually emitted GMEM vs SYSMEM passes). */
+typedef struct NmPm4PassEmitStats {
+    uint64_t gmem_emitted;
+    uint64_t sysmem_emitted;
+    uint64_t a740_high_tile_demoted;
+} NmPm4PassEmitStats;
+
+void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
+uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
+void nm_pm4_a740_reset_pass_emit_stats(void);
+
 #ifdef __cplusplus
 }
 #endif

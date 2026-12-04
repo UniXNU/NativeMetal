@@ -493,6 +493,9 @@ typedef struct NmRenderPipelineMrtState {
 #define NM_EXT2_FLAG_ALPHA_TO_COVERAGE   (1u << 3)
 #define NM_EXT2_FLAG_ALPHA_TO_ONE        (1u << 4)
 #define NM_EXT2_FLAG_RASTER_DISCARD      (1u << 5)
+#define NM_EXT2_FLAG_LOGIC_OP_ENABLE     (1u << 6)
+#define NM_EXT2_FLAG_LOGIC_OP_SHIFT      8u
+#define NM_EXT2_FLAG_LOGIC_OP_MASK       (0xFu << NM_EXT2_FLAG_LOGIC_OP_SHIFT)
 
 typedef struct NmRenderPipelineMrtExtPayload {
     uint32_t mrt_count;

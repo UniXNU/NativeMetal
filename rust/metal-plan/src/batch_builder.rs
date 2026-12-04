@@ -547,7 +547,7 @@ impl CommandPlan {
             active_pass_id: 0,
             next_pass_id: 1,
             active_pass_desc: None,
-            ops: Vec::new(),
+            ops: Vec::with_capacity(64),
             arenas: PlanArenas::default(),
             explicit_leases: ResourceLeaseSet::default(),
             pass_use_resources: BTreeMap::new(),
@@ -2409,7 +2409,7 @@ impl CommandPlan {
         let mut vb_relocs: Vec<(u32, u64, u64)> = Vec::new();
         let mut ref_indices: Vec<(u32, u32)> = Vec::new();
         let mut bound_indices: Vec<(u32, u32)> = Vec::new();
-        for &op in self.ops.iter() {
+        for (op_idx, &op) in self.ops.iter().enumerate() {
             let base_flags = if cur_pass_unsplittable {
                 command_flags::IN_UNSPLITTABLE_PASS
             } else {
@@ -2446,6 +2446,197 @@ impl CommandPlan {
                         let samples = rp.sample_count.max(1);
                         if !matches!(samples, 1 | 2 | 4) {
                             return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                        }
+                        // Zero-allocation 2-pass pre-pass hazard hoisting:
+                        // Pass 1 (read-only `peek_prior_access`): scan `pass_use_resources` + this
+                        // pass's ops (`self.ops[op_idx + 1..]` until `EndPass`) against unmodified
+                        // pre-pass history so multiple stages/ops referencing the same resource or
+                        // overlapping heap sub-ranges ALL union into `coalesced_dst`. Tokens that
+                        // alias a current-pass render attachment are skipped so the attachment loop
+                        // below preserves its exact `COLOR_OUTPUT` / `DEPTH_STENCIL` pre-pass barrier
+                        // and self-feedback intra-pass barrier semantics.
+                        // Pass 2 (`sync_prior_access`, only if `coalesced_src != 0`): clear those
+                        // hoisted pre-pass hazards and emit ONE coalesced barrier before `BeginPass`.
+                        {
+                            let aliases_pass_attachment = |tok: NmResourceToken| -> bool {
+                                for att in &rp.color_attachments {
+                                    if att.texture.id != 0
+                                        && (att.texture == tok
+                                            || registry.resources_alias(att.texture, tok))
+                                    {
+                                        return true;
+                                    }
+                                    if let Some(res_tok) = att.resolve_texture {
+                                        if res_tok.id != 0
+                                            && (res_tok == tok
+                                                || registry.resources_alias(res_tok, tok))
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
+                                if let Some(ds) = &rp.depth_stencil_attachment {
+                                    if ds.texture.id != 0
+                                        && (ds.texture == tok
+                                            || registry.resources_alias(ds.texture, tok))
+                                    {
+                                        return true;
+                                    }
+                                    if let Some(res_tok) = ds.resolve_texture {
+                                        if res_tok.id != 0
+                                            && (res_tok == tok
+                                                || registry.resources_alias(res_tok, tok))
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
+                                false
+                            };
+                            let visit_hoist_targets =
+                                |f: &mut dyn FnMut(NmResourceToken, u32, u32)| {
+                                    if let Some(used) = self.pass_use_resources.get(&pass_id) {
+                                        for &(utok, uacc) in used {
+                                            if !aliases_pass_attachment(utok) {
+                                                f(
+                                                    utok,
+                                                    stage_mask::VERTEX | stage_mask::FRAGMENT,
+                                                    uacc,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    for inner in &self.ops[op_idx + 1..] {
+                                        match inner {
+                                            PlannedOp::EndPass { .. }
+                                            | PlannedOp::BeginPass { .. } => {
+                                                break;
+                                            }
+                                            PlannedOp::SetVertexBuffers { bindings, .. } => {
+                                                for b in bindings.of(&arenas.vb_bindings) {
+                                                    if !aliases_pass_attachment(b.buffer) {
+                                                        f(b.buffer, stage_mask::VERTEX, ACCESS_READ);
+                                                    }
+                                                }
+                                            }
+                                            PlannedOp::SetGraphicsBindless {
+                                                pool,
+                                                referenced_resources,
+                                                ..
+                                            } => {
+                                                if !aliases_pass_attachment(*pool) {
+                                                    f(
+                                                        *pool,
+                                                        stage_mask::VERTEX | stage_mask::FRAGMENT,
+                                                        ACCESS_READ,
+                                                    );
+                                                }
+                                                for &(tok, acc) in
+                                                    referenced_resources.of(&arenas.resource_refs)
+                                                {
+                                                    if !aliases_pass_attachment(tok) {
+                                                        f(
+                                                            tok,
+                                                            stage_mask::VERTEX
+                                                                | stage_mask::FRAGMENT,
+                                                            acc,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            PlannedOp::SetShaderUbo { stage, buffer, .. } => {
+                                                if !aliases_pass_attachment(*buffer) {
+                                                    let ubo_stage = match *stage {
+                                                        0 => stage_mask::VERTEX,
+                                                        4 => stage_mask::FRAGMENT,
+                                                        5 => stage_mask::COMPUTE,
+                                                        _ => stage_mask::ALL_COMMANDS,
+                                                    };
+                                                    f(*buffer, ubo_stage, ACCESS_READ);
+                                                }
+                                            }
+                                            PlannedOp::DrawIndexedPrimitives {
+                                                index_buffer,
+                                                ..
+                                            } => {
+                                                if !aliases_pass_attachment(*index_buffer) {
+                                                    f(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+                                                }
+                                            }
+                                            PlannedOp::DrawPrimitivesIndirect {
+                                                indirect_buffer,
+                                                ..
+                                            } => {
+                                                if !aliases_pass_attachment(*indirect_buffer) {
+                                                    f(
+                                                        *indirect_buffer,
+                                                        stage_mask::VERTEX,
+                                                        ACCESS_READ,
+                                                    );
+                                                }
+                                            }
+                                            PlannedOp::DrawIndexedPrimitivesIndirect {
+                                                index_buffer,
+                                                indirect_buffer,
+                                                ..
+                                            } => {
+                                                if !aliases_pass_attachment(*index_buffer) {
+                                                    f(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+                                                }
+                                                if !aliases_pass_attachment(*indirect_buffer) {
+                                                    f(
+                                                        *indirect_buffer,
+                                                        stage_mask::VERTEX,
+                                                        ACCESS_READ,
+                                                    );
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                };
+                            let mut coalesced_src = 0u32;
+                            let mut coalesced_dst = 0u32;
+                            let mut coalesced_flush = false;
+                            let mut coalesced_inv = false;
+                            visit_hoist_targets(&mut |tok, stg, acc| {
+                                if let Some(req) =
+                                    hazards.peek_prior_access(registry, tok, stg, acc)
+                                {
+                                    coalesced_src |= req.src_stages;
+                                    coalesced_dst |= req.dst_stages;
+                                    coalesced_flush |= req.flush_gpu_writes;
+                                    coalesced_inv |= req.invalidate_gpu_reads;
+                                }
+                            });
+                            if coalesced_src != 0 {
+                                visit_hoist_targets(&mut |tok, stg, acc| {
+                                    let _ = hazards.sync_prior_access(registry, tok, stg, acc);
+                                });
+                                let mut flg = command_flags::SAFE_SPLIT_POINT;
+                                if coalesced_flush {
+                                    flg |= command_flags::REQUIRES_CACHE_FLUSH;
+                                }
+                                if coalesced_inv {
+                                    flg |= command_flags::REQUIRES_CACHE_INVALIDATE;
+                                }
+                                commands.push(NmCommandRecord {
+                                    opcode: CommandOpcode::Barrier as u16,
+                                    flags: flg,
+                                    pass_id: 0,
+                                    resource_start: 0,
+                                    resource_count: 0,
+                                    payload_offset: 0,
+                                    payload_bytes: 0,
+                                    inline_args: [
+                                        u64::from(coalesced_src),
+                                        u64::from(coalesced_dst),
+                                        0,
+                                        0,
+                                        0,
+                                    ],
+                                });
+                            }
                         }
                         if let Some(used) = self.pass_use_resources.get(&pass_id) {
                             for &(utok, uacc) in used {
@@ -2997,6 +3188,11 @@ impl CommandPlan {
                                 .any(|d| d.layout == ImageLayout::Ubwc4 as u16);
                         if pass_uses_ubwc {
                             telemetry.ubwc_pass_count += 1;
+                        }
+                        if pl.has_depth_stencil != 0
+                            && pl.depth_stencil.pixel_format != PixelFormat::Stencil8 as u16
+                        {
+                            telemetry.depth_pass_count += 1;
                         }
                         while payload.len() % 8 != 0 {
                             payload.push(0);
@@ -4630,9 +4826,6 @@ impl CommandPlan {
                     if bpb == 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                     }
-                    if (bw > 1 && (origin_x % bw) != 0) || (bh > 1 && (origin_y % bh) != 0) {
-                        return Err(EmitStatus::InvalidArgument.into());
-                    }
                     let eff_w = if dst_tex_width > 0 { dst_tex_width } else { dst_desc.width };
                     let eff_h = if dst_tex_height > 0 { dst_tex_height } else { dst_desc.height };
                     let eff_stride = if dst_tex_stride > 0 { dst_tex_stride } else { dst_desc.stride_bytes };
@@ -4814,9 +5007,6 @@ impl CommandPlan {
                     let (bw, bh, bpb) = crate::layout::format_block_info(src_desc.pixel_format);
                     if bpb == 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
-                    }
-                    if (bw > 1 && (origin_x % bw) != 0) || (bh > 1 && (origin_y % bh) != 0) {
-                        return Err(EmitStatus::InvalidArgument.into());
                     }
                     let eff_w = if src_tex_width > 0 { src_tex_width } else { src_desc.width };
                     let eff_h = if src_tex_height > 0 { src_tex_height } else { src_desc.height };
@@ -5468,6 +5658,7 @@ pub struct BatchTelemetryStats {
     pub gmem_fused_pass_count: u64,
     pub sysmem_pass_count: u64,
     pub ubwc_pass_count: u64,
+    pub depth_pass_count: u64,
     pub cache_clean_calls: u64,
     pub cache_clean_bytes: u64,
     pub cache_invalidate_calls: u64,

@@ -5046,4 +5046,422 @@ mod tests {
             PlanError::Emit(EmitStatus::UnsupportedFeature)
         );
     }
+
+    #[test]
+    fn r5_chrome_blit_to_msaa4x_clear_hoists_barrier_and_tracks_depth_passes() {
+        use crate::render_pass::{RenderPassAttachment, RenderPassDescriptor};
+        use native_metal_schema::{
+            CommandOpcode, LoadAction, NmCommandBatchHeader, NmCommandRecord, PrimitiveType,
+            StoreAction,
+        };
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let stage_buf = reg
+            .register_resource(
+                make_buffer_desc(5001, ADRENO740_VA_START + 0x200_0000, 65536, 1, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let vb = reg
+            .register_resource(
+                make_buffer_desc(5002, ADRENO740_VA_START + 0x210_0000, 65536, 1, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let ubo = reg
+            .register_resource(
+                make_buffer_desc(5003, ADRENO740_VA_START + 0x220_0000, 4096, 1, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let msaa_color = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 5004,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x230_0000,
+                        size_bytes: 1024 * 64,
+                        align_bytes: 4096,
+                        address_space_generation: 1,
+                        flags: 0,
+                    },
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    layout: ImageLayout::Linear as u16,
+                    width: 64,
+                    height: 64,
+                    stride_bytes: 1024,
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 0,
+                        gpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                        capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                    },
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let d32s8_layout = crate::layout::compute_tiled63_layout(64, 64, PixelFormat::Depth32FloatStencil8 as u16, 4, 1).unwrap();
+        let msaa_ds = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 5005,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x240_0000,
+                        size_bytes: d32s8_layout.total_bo_bytes,
+                        align_bytes: 4096,
+                        address_space_generation: 1,
+                        flags: 0,
+                    },
+                    pixel_format: PixelFormat::Depth32FloatStencil8 as u16,
+                    layout: ImageLayout::Tiled6_3 as u16,
+                    width: 64,
+                    height: 64,
+                    stride_bytes: d32s8_layout.pixel_pitch,
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 0,
+                        gpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                        capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                    },
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        // 1. Blit uploads VB + UBO, then 4x MSAA CLEAR+STORE pass reads VB + UBO:
+        //    hazard barrier MUST be hoisted BEFORE BeginPass (zero mid-pass Barrier inside GMEM pass!).
+        let mut plan = CommandPlan::new(9301, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_GMEM_BINNING);
+        plan.blit_copy_buffer(stage_buf, 0, vb, 0, 1024);
+        plan.blit_copy_buffer(stage_buf, 1024, ubo, 0, 256);
+        let rp = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: msaa_color,
+                resolve_texture: None,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::Store,
+                clear_value: [0, 0, 0, 0x3F80_0000],
+            }],
+            depth_stencil_attachment: Some(RenderPassAttachment {
+                texture: msaa_ds,
+                resolve_texture: None,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::DontCare,
+                clear_value: [0x3F80_0000, 0, 0, 0],
+            }),
+            render_width: 64,
+            render_height: 64,
+            sample_count: 4,
+            render_mode: native_metal_schema::RenderMode::Gmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        plan.begin_render_pass_with_desc(rp, true).unwrap();
+        plan.set_vertex_buffers(
+            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, per_instance: false }],
+            vec![VertexAttributeSpec { buffer_index: 0, offset: 0, format: native_metal_schema::VertexFormat::Float4, dst_regid: 0 }],
+        ).unwrap();
+        plan.set_shader_ubo(0, 0, ubo, 0, 256).unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.end_render_pass().unwrap();
+
+        let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert_eq!(frozen.telemetry.gmem_pass_count, 1);
+        assert_eq!(frozen.telemetry.sysmem_pass_count, 0);
+        assert_eq!(frozen.telemetry.depth_pass_count, 1);
+        let hdr = unsafe { &*(frozen.batch_bytes.as_ptr().cast::<NmCommandBatchHeader>()) };
+        let cmds = unsafe {
+            core::slice::from_raw_parts(
+                frozen.batch_bytes.as_ptr().add(hdr.commands_offset as usize).cast::<NmCommandRecord>(),
+                hdr.command_count as usize,
+            )
+        };
+        let mut in_pass = false;
+        let mut saw_pre_barrier = false;
+        let mut saw_mid_barrier = false;
+        for c in cmds {
+            if c.opcode == CommandOpcode::BeginPass as u16 {
+                in_pass = true;
+            } else if c.opcode == CommandOpcode::EndPass as u16 {
+                in_pass = false;
+            } else if c.opcode == CommandOpcode::Barrier as u16 {
+                if in_pass {
+                    saw_mid_barrier = true;
+                } else {
+                    saw_pre_barrier = true;
+                }
+            }
+        }
+        assert!(saw_pre_barrier, "expected hoisted pre-pass Barrier before BeginPass");
+        assert!(!saw_mid_barrier, "must NOT emit bogus mid-pass Barrier inside GMEM pass for pre-pass Blit");
+
+        // 2. Color-only 2D pass reports depth_pass_count == 0 (saves LRZ BO allocation).
+        let mut plan2 = CommandPlan::new(9302, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_GMEM_BINNING);
+        let rp2 = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: msaa_color,
+                resolve_texture: None,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::Store,
+                clear_value: [0, 0, 0, 0x3F80_0000],
+            }],
+            depth_stencil_attachment: None,
+            render_width: 64,
+            render_height: 64,
+            sample_count: 1,
+            render_mode: native_metal_schema::RenderMode::Gmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        plan2.begin_render_pass_with_desc(rp2.clone(), true).unwrap();
+        plan2.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan2.end_render_pass().unwrap();
+        let frozen2 = plan2.freeze_to_batch(&reg, &mut cache, 2).unwrap();
+        assert_eq!(frozen2.telemetry.depth_pass_count, 0);
+
+        // 3. Multi-stage dst union (same UBO read in both VS & FS), pass_use_resources coalescing,
+        //    overlapping heap sub-ranges (blit writes wide [0..512], VS reads [0..256], FS reads
+        //    [256..512]), intra-pass UAV RAW barrier preservation, and self-feedback attachment.
+        let heap_tok = NmResourceToken {
+            id: 5010,
+            generation: 1,
+            kind: ResourceKind::Heap as u16,
+            flags: 0,
+        };
+        reg.register_resource(
+            NmResourceDescriptor {
+                token: heap_tok,
+                gpu_addr: NmGpuAddress {
+                    va: ADRENO740_VA_START + 0x250_0000,
+                    size_bytes: 4096,
+                    align_bytes: 4096,
+                    address_space_generation: 1,
+                    flags: 0,
+                },
+                pixel_format: PixelFormat::None as u16,
+                layout: ImageLayout::Linear as u16,
+                width: 4096,
+                height: 1,
+                stride_bytes: 4096,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                    gpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                    capability_flags: 0,
+                },
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let make_heap_buf = |reg: &mut ResourceRegistry, id: u64, off: u64, sz: u64| {
+            let tok = NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Buffer as u16,
+                flags: 0,
+            };
+            reg.register_resource(
+                NmResourceDescriptor {
+                    token: tok,
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x250_0000 + off,
+                        size_bytes: sz,
+                        align_bytes: 64,
+                        address_space_generation: 1,
+                        flags: 0,
+                    },
+                    pixel_format: PixelFormat::None as u16,
+                    layout: ImageLayout::Linear as u16,
+                    width: sz as u32,
+                    height: 1,
+                    stride_bytes: sz as u32,
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                        gpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                        capability_flags: 0,
+                    },
+                },
+                Some(heap_tok),
+                Some(crate::resource::HeapSubRange {
+                    heap_token: heap_tok,
+                    offset: off,
+                    size: sz,
+                }),
+            )
+            .unwrap();
+            tok
+        };
+        let wide_buf = make_heap_buf(&mut reg, 5011, 0, 512);
+        let lo_buf = make_heap_buf(&mut reg, 5012, 0, 256);
+        let hi_buf = make_heap_buf(&mut reg, 5013, 256, 256);
+        let make_buf = |reg: &mut ResourceRegistry, id: u64, va_off: u64| {
+            let tok = NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Buffer as u16,
+                flags: 0,
+            };
+            reg.register_resource(
+                NmResourceDescriptor {
+                    token: tok,
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + va_off,
+                        size_bytes: 4096,
+                        align_bytes: 4096,
+                        address_space_generation: 1,
+                        flags: 0,
+                    },
+                    pixel_format: PixelFormat::None as u16,
+                    layout: ImageLayout::Linear as u16,
+                    width: 4096,
+                    height: 1,
+                    stride_bytes: 4096,
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                        gpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                        capability_flags: 0,
+                    },
+                },
+                None,
+                None,
+            )
+            .unwrap();
+            tok
+        };
+        let bl_pool = make_buf(&mut reg, 5014, 0x260_0000);
+        let uav_buf = make_buf(&mut reg, 5015, 0x261_0000);
+        let use_res_buf = make_buf(&mut reg, 5016, 0x262_0000);
+
+        // 3a. Same UBO bound in VS + FS + overlapping heap aliases + pass_use_resources ->
+        //     ONE single pre-pass barrier whose dst_stages includes BOTH VERTEX and FRAGMENT,
+        //     and ZERO mid-pass barriers!
+        let mut plan3 = CommandPlan::new(9303, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_GMEM_BINNING);
+        plan3.blit_copy_buffer(stage_buf, 0, ubo, 0, 256);
+        plan3.blit_copy_buffer(stage_buf, 0, wide_buf, 0, 512);
+        plan3.blit_copy_buffer(stage_buf, 0, use_res_buf, 0, 256);
+        plan3.begin_render_pass_with_desc(rp2.clone(), true).unwrap();
+        plan3.use_resource(use_res_buf, ACCESS_READ);
+        plan3.set_shader_ubo(0, 0, ubo, 0, 256).unwrap();
+        plan3.set_shader_ubo(4, 0, ubo, 0, 256).unwrap();
+        plan3.set_shader_ubo(0, 1, lo_buf, 0, 256).unwrap();
+        plan3.set_shader_ubo(4, 1, hi_buf, 0, 256).unwrap();
+        plan3.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan3.end_render_pass().unwrap();
+        let frozen3 = plan3.freeze_to_batch(&reg, &mut cache, 3).unwrap();
+        let hdr3 = unsafe { &*(frozen3.batch_bytes.as_ptr().cast::<NmCommandBatchHeader>()) };
+        let cmds3 = unsafe {
+            core::slice::from_raw_parts(
+                frozen3.batch_bytes.as_ptr().add(hdr3.commands_offset as usize).cast::<NmCommandRecord>(),
+                hdr3.command_count as usize,
+            )
+        };
+        let mut in_p = false;
+        let mut pre_bars = Vec::new();
+        let mut mid_bars = 0usize;
+        for c in cmds3 {
+            if c.opcode == CommandOpcode::BeginPass as u16 {
+                in_p = true;
+            } else if c.opcode == CommandOpcode::EndPass as u16 {
+                in_p = false;
+            } else if c.opcode == CommandOpcode::Barrier as u16 {
+                if in_p {
+                    mid_bars += 1;
+                } else {
+                    pre_bars.push(c.inline_args[1] as u32);
+                }
+            }
+        }
+        assert_eq!(pre_bars.len(), 1, "all pre-pass hazards (incl. pass_use_resources & heap aliases) must coalesce into 1 barrier");
+        assert_ne!(pre_bars[0] & native_metal_schema::stage_mask::VERTEX, 0, "hoisted dst_stages must include VERTEX");
+        assert_ne!(pre_bars[0] & native_metal_schema::stage_mask::FRAGMENT, 0, "hoisted dst_stages must include FRAGMENT");
+        assert_eq!(mid_bars, 0, "no bogus mid-pass barriers for hoisted resources");
+
+        // 3b. Genuine intra-pass UAV RAW/WAR MUST still emit mid-pass barriers.
+        let mut plan4 = CommandPlan::new(9304, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_GMEM_BINNING);
+        plan4.begin_render_pass_with_desc(rp2.clone(), true).unwrap();
+        plan4.set_graphics_bindless_with_refs(0, bl_pool, vec![(uav_buf, ACCESS_WRITE)]).unwrap();
+        plan4.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan4.set_graphics_bindless_with_refs(0, bl_pool, vec![(uav_buf, ACCESS_READ)]).unwrap();
+        plan4.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan4.set_graphics_bindless_with_refs(0, bl_pool, vec![(uav_buf, ACCESS_WRITE)]).unwrap();
+        plan4.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan4.end_render_pass().unwrap();
+        let frozen4 = plan4.freeze_to_batch(&reg, &mut cache, 4).unwrap();
+        let hdr4 = unsafe { &*(frozen4.batch_bytes.as_ptr().cast::<NmCommandBatchHeader>()) };
+        let cmds4 = unsafe {
+            core::slice::from_raw_parts(
+                frozen4.batch_bytes.as_ptr().add(hdr4.commands_offset as usize).cast::<NmCommandRecord>(),
+                hdr4.command_count as usize,
+            )
+        };
+        let mut in_p4 = false;
+        let mut mid_uav_bars = 0usize;
+        for c in cmds4 {
+            if c.opcode == CommandOpcode::BeginPass as u16 {
+                in_p4 = true;
+            } else if c.opcode == CommandOpcode::EndPass as u16 {
+                in_p4 = false;
+            } else if c.opcode == CommandOpcode::Barrier as u16 && in_p4 {
+                mid_uav_bars += 1;
+            }
+        }
+        assert!(mid_uav_bars >= 2, "intra-pass UAV RAW + WAR must still emit mid-pass barriers (got {})", mid_uav_bars);
+
+        // 3c. Self-feedback attachment: Pass 1 writes msaa_color; Pass 2 uses msaa_color as BOTH
+        //     color attachment AND sampled bindless texture -> pre-pass barrier MUST keep COLOR_OUTPUT
+        //     dst stage, AND intra-pass feedback barrier MUST still fire inside Pass 2!
+        let mut plan5 = CommandPlan::new(9305, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_GMEM_BINNING);
+        plan5.begin_render_pass_with_desc(rp2.clone(), true).unwrap();
+        plan5.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan5.end_render_pass().unwrap();
+        plan5.begin_render_pass_with_desc(rp2, true).unwrap();
+        plan5.set_graphics_bindless_with_refs(0, bl_pool, vec![(msaa_color, ACCESS_READ)]).unwrap();
+        plan5.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan5.end_render_pass().unwrap();
+        let frozen5 = plan5.freeze_to_batch(&reg, &mut cache, 5).unwrap();
+        let hdr5 = unsafe { &*(frozen5.batch_bytes.as_ptr().cast::<NmCommandBatchHeader>()) };
+        let cmds5 = unsafe {
+            core::slice::from_raw_parts(
+                frozen5.batch_bytes.as_ptr().add(hdr5.commands_offset as usize).cast::<NmCommandRecord>(),
+                hdr5.command_count as usize,
+            )
+        };
+        let mut pass_num = 0usize;
+        let mut in_p5 = false;
+        let mut pre_p2_color_dst = false;
+        let mut mid_p2_feedback = false;
+        for c in cmds5 {
+            if c.opcode == CommandOpcode::BeginPass as u16 {
+                pass_num += 1;
+                in_p5 = true;
+            } else if c.opcode == CommandOpcode::EndPass as u16 {
+                in_p5 = false;
+            } else if c.opcode == CommandOpcode::Barrier as u16 {
+                if !in_p5 && pass_num == 1 && ((c.inline_args[1] as u32) & native_metal_schema::stage_mask::COLOR_OUTPUT) != 0 {
+                    pre_p2_color_dst = true;
+                } else if in_p5 && pass_num == 2 {
+                    mid_p2_feedback = true;
+                }
+            }
+        }
+        assert!(pre_p2_color_dst, "Pass 2 pre-pass barrier must keep COLOR_OUTPUT dst for self-feedback attachment");
+        assert!(mid_p2_feedback, "Pass 2 self-feedback bindless read of color attachment must still emit intra-pass barrier");
+    }
 }

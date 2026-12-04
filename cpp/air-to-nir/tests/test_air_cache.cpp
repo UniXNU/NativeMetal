@@ -565,6 +565,88 @@ int main(int argc, char **argv) {
         std::printf("[PASS] Adversarial tamper suite (store_guards, flip_reserved0, swap_nin_nout, zero_bytes, trunc_hdr, trailing_byte, flip_payload, warm_mtlb_sha_tamper) + atomic self-heal verified\n");
     }
 
+    // 5. Verify NMAIRPK1 single-file read-only mmap pack loader (hit, miss, corrupt magic, bad offset, bad SHA)
+    {
+        NmAirCompileRequest preq{};
+        preq.metallib_bytes = bnd.data();
+        preq.metallib_size = bnd.size();
+        preq.function_name = "tri_vs";
+        preq.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        NmAirCacheKey pkey{};
+        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &preq, &pkey) != NM_AIR_OK) {
+            std::fprintf(stderr, "FAIL: pack test compute_key failed\n");
+            return 1;
+        }
+        const std::string blob_path = cache_dir + "/" + std::string(pkey.hex, 2) + "/" +
+                                      std::string(pkey.hex + 2, 2) + "/" + std::string(pkey.hex) + ".nmir3";
+        std::vector<uint8_t> blob;
+        if (!read_file(blob_path, blob) || blob.size() < 128) {
+            std::fprintf(stderr, "FAIL: pack test missing stored blob at %s\n", blob_path.c_str());
+            return 1;
+        }
+        auto write_pack = [](const std::string &path, const std::vector<uint8_t> &bytes) -> bool {
+            FILE *f = std::fopen(path.c_str(), "wb");
+            if (!f) return false;
+            const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+            std::fclose(f);
+            return ok;
+        };
+        auto build_pack = [](const uint8_t key32[32], uint64_t off, uint64_t sz, const std::vector<uint8_t> &data) {
+            std::vector<uint8_t> out(16 + 48, 0);
+            std::memcpy(out.data(), "NMAIRPK1", 8);
+            const uint32_t cnt = 1u;
+            std::memcpy(out.data() + 8, &cnt, 4);
+            std::memcpy(out.data() + 16, key32, 32);
+            std::memcpy(out.data() + 48, &off, 8);
+            std::memcpy(out.data() + 56, &sz, 8);
+            out.insert(out.end(), data.begin(), data.end());
+            return out;
+        };
+        const std::string good_pack = cache_dir + "/good.nmpack";
+        if (!write_pack(good_pack, build_pack(pkey.bytes, 64u, blob.size(), blob))) {
+            std::fprintf(stderr, "FAIL: write good.nmpack\n");
+            return 1;
+        }
+        NmAirCompiledShader psh{};
+        if (nm_air_cache_load_pack(good_pack.c_str(), NM_AIR_CHIP_ADRENO_740, &pkey, &psh) != NM_AIR_CACHE_HIT ||
+            psh.ir3_byte_count == 0) {
+            std::fprintf(stderr, "FAIL: good.nmpack expected HIT\n");
+            return 1;
+        }
+        nm_air_shader_free(&psh);
+
+        NmAirCacheKey miss_key = pkey;
+        miss_key.bytes[0] ^= 0xFFu;
+        miss_key.hex[0] = (miss_key.hex[0] == 'a') ? 'b' : 'a';
+        if (nm_air_cache_load_pack(good_pack.c_str(), NM_AIR_CHIP_ADRENO_740, &miss_key, &psh) != NM_AIR_CACHE_MISS) {
+            std::fprintf(stderr, "FAIL: good.nmpack expected MISS\n");
+            return 1;
+        }
+        const std::string bad_magic = cache_dir + "/bad_magic.nmpack";
+        std::vector<uint8_t> bm = build_pack(pkey.bytes, 64u, blob.size(), blob);
+        bm[0] = 'X';
+        write_pack(bad_magic, bm);
+        if (nm_air_cache_load_pack(bad_magic.c_str(), NM_AIR_CHIP_ADRENO_740, &pkey, &psh) != NM_AIR_CACHE_ERR_CORRUPT) {
+            std::fprintf(stderr, "FAIL: bad_magic.nmpack expected CORRUPT\n");
+            return 1;
+        }
+        const std::string bad_off = cache_dir + "/bad_off.nmpack";
+        write_pack(bad_off, build_pack(pkey.bytes, 64u + blob.size(), blob.size(), blob));
+        if (nm_air_cache_load_pack(bad_off.c_str(), NM_AIR_CHIP_ADRENO_740, &pkey, &psh) != NM_AIR_CACHE_ERR_CORRUPT) {
+            std::fprintf(stderr, "FAIL: bad_off.nmpack expected CORRUPT\n");
+            return 1;
+        }
+        const std::string bad_sha = cache_dir + "/bad_sha.nmpack";
+        std::vector<uint8_t> bblob = blob;
+        bblob.back() ^= 0x55u;
+        write_pack(bad_sha, build_pack(pkey.bytes, 64u, bblob.size(), bblob));
+        if (nm_air_cache_load_pack(bad_sha.c_str(), NM_AIR_CHIP_ADRENO_740, &pkey, &psh) != NM_AIR_CACHE_ERR_CORRUPT) {
+            std::fprintf(stderr, "FAIL: bad_sha.nmpack expected CORRUPT\n");
+            return 1;
+        }
+        std::printf("[PASS] NMAIRPK1 read-only mmap pack loader (hit, miss, bad_magic, bad_offset, bad_sha) verified\n");
+    }
+
     nm_air_compiler_destroy(comp);
     std::printf("ALL ATOMIC PIPELINE CACHE TESTS PASSED!\n");
     return 0;

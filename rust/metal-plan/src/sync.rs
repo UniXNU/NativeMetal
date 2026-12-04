@@ -221,6 +221,45 @@ impl HazardTracker {
         stage_mask: u32,
         access_mask: u32,
     ) -> Option<BarrierRequirement> {
+        self.record_access_inner(registry, token, stage_mask, access_mask, true, true)
+    }
+
+    /// Inspect prior conflicting accesses (RAW/WAR/WAW) without clearing or mutating history.
+    /// Used in pass 1 of pre-pass hazard hoisting so multiple ops/stages referencing the same
+    /// resource or overlapping heap sub-ranges all contribute their `dst_stages` to the
+    /// coalesced pre-pass barrier.
+    pub fn peek_prior_access(
+        &mut self,
+        registry: &ResourceRegistry,
+        token: NmResourceToken,
+        stage_mask: u32,
+        access_mask: u32,
+    ) -> Option<BarrierRequirement> {
+        self.record_access_inner(registry, token, stage_mask, access_mask, false, false)
+    }
+
+    /// Synchronize against prior conflicting accesses (RAW/WAR/WAW) without recording the new access
+    /// in history — used in pass 2 of pre-pass hazard hoisting to clear pre-pass history already
+    /// satisfied by the coalesced barrier ahead of `NM_CMD_BEGIN_PASS`.
+    pub fn sync_prior_access(
+        &mut self,
+        registry: &ResourceRegistry,
+        token: NmResourceToken,
+        stage_mask: u32,
+        access_mask: u32,
+    ) -> Option<BarrierRequirement> {
+        self.record_access_inner(registry, token, stage_mask, access_mask, true, false)
+    }
+
+    fn record_access_inner(
+        &mut self,
+        registry: &ResourceRegistry,
+        token: NmResourceToken,
+        stage_mask: u32,
+        access_mask: u32,
+        clear_history: bool,
+        push_access: bool,
+    ) -> Option<BarrierRequirement> {
         let mut src_stages = 0u32;
         let mut flush_gpu_writes = false;
         let mut invalidate_gpu_reads = false;
@@ -268,7 +307,7 @@ impl HazardTracker {
                 } else {
                     false
                 };
-                if src_stages != 0 {
+                if clear_history && src_stages != 0 {
                     entry.clear_synced(cur_writes);
                     if has_subranges {
                         if let Some(state) = self.heap_states.get_mut(&Self::heap_key(root)) {
@@ -278,7 +317,9 @@ impl HazardTracker {
                         }
                     }
                 }
-                entry.record(stage_mask, cur_reads, cur_writes);
+                if push_access {
+                    entry.record(stage_mask, cur_reads, cur_writes);
+                }
             }
             AliasDomain::WholeHeap(heap_tok) => {
                 let state = self.heap_states.entry(Self::heap_key(heap_tok)).or_default();
@@ -316,7 +357,7 @@ impl HazardTracker {
                         &mut invalidate_gpu_reads,
                     );
                 }
-                if src_stages != 0 {
+                if clear_history && src_stages != 0 {
                     state.whole.clear_synced(cur_writes);
                     state.ranges.retain(|_, s| s.clear_synced(cur_writes));
                     state.zero_ranges.retain(|_, (_, s)| s.clear_synced(cur_writes));
@@ -324,7 +365,9 @@ impl HazardTracker {
                         .unranged_children
                         .retain(|_, (_, s)| s.clear_synced(cur_writes));
                 }
-                state.whole.record(stage_mask, cur_reads, cur_writes);
+                if push_access {
+                    state.whole.record(stage_mask, cur_reads, cur_writes);
+                }
             }
             AliasDomain::HeapUnrangedChild { heap_token, .. } => {
                 let state = self
@@ -349,7 +392,7 @@ impl HazardTracker {
                         );
                     }
                 }
-                if src_stages != 0 {
+                if clear_history && src_stages != 0 {
                     state.whole.clear_synced(cur_writes);
                     state.unranged_children.retain(|_, &mut (pt, ref mut s)| {
                         if pt == token || registry.resources_alias(pt, token) {
@@ -359,12 +402,14 @@ impl HazardTracker {
                         }
                     });
                 }
-                state
-                    .unranged_children
-                    .entry(Self::root_key(token))
-                    .or_insert((token, AccessSummary::default()))
-                    .1
-                    .record(stage_mask, cur_reads, cur_writes);
+                if push_access {
+                    state
+                        .unranged_children
+                        .entry(Self::root_key(token))
+                        .or_insert((token, AccessSummary::default()))
+                        .1
+                        .record(stage_mask, cur_reads, cur_writes);
+                }
             }
             AliasDomain::HeapRange(hr) => {
                 if let Some(whole_root_entry) = self.root_states.get(&Self::root_key(hr.heap_token)) {
@@ -436,7 +481,7 @@ impl HazardTracker {
                         }
                     }
                 }
-                if src_stages != 0 {
+                if clear_history && src_stages != 0 {
                     if let Some(whole_root_entry) =
                         self.root_states.get_mut(&Self::root_key(hr.heap_token))
                     {
@@ -486,19 +531,21 @@ impl HazardTracker {
                         });
                     }
                 }
-                if hr.size > 0 {
-                    state
-                        .ranges
-                        .entry((hr.offset, hr.size))
-                        .or_default()
-                        .record(stage_mask, cur_reads, cur_writes);
-                } else {
-                    state
-                        .zero_ranges
-                        .entry((Self::root_key(token), hr.offset))
-                        .or_insert((token, AccessSummary::default()))
-                        .1
-                        .record(stage_mask, cur_reads, cur_writes);
+                if push_access {
+                    if hr.size > 0 {
+                        state
+                            .ranges
+                            .entry((hr.offset, hr.size))
+                            .or_default()
+                            .record(stage_mask, cur_reads, cur_writes);
+                    } else {
+                        state
+                            .zero_ranges
+                            .entry((Self::root_key(token), hr.offset))
+                            .or_insert((token, AccessSummary::default()))
+                            .1
+                            .record(stage_mask, cur_reads, cur_writes);
+                    }
                 }
             }
         }

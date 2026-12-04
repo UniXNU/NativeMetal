@@ -1804,6 +1804,49 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     enum a6xx_format mrt_hw_fmt[8]{};
     bool mrt_srgb[8]{};
     bool mrt_active[8]{};
+    const bool logic_op_en = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_LOGIC_OP_ENABLE) != 0u);
+    // Apple Metal/OpenGL/Vulkan logic-op 0..15 -> Adreno a3xx_rop_code (4-bit reversed, Mesa tu_util.h:186).
+    static constexpr enum a3xx_rop_code kLogicOpToRop[16] = {
+        ROP_CLEAR,         // 0: Clear
+        ROP_AND,           // 1: And
+        ROP_AND_REVERSE,   // 2: AndReverse
+        ROP_COPY,          // 3: Copy
+        ROP_AND_INVERTED,  // 4: AndInverted
+        ROP_NOOP,          // 5: NoOp
+        ROP_XOR,           // 6: Xor
+        ROP_OR,            // 7: Or
+        ROP_NOR,           // 8: Nor
+        ROP_EQUIV,         // 9: Equiv
+        ROP_INVERT,        // 10: Invert
+        ROP_OR_REVERSE,    // 11: OrReverse
+        ROP_COPY_INVERTED, // 12: CopyInverted
+        ROP_OR_INVERTED,   // 13: OrInverted
+        ROP_NAND,          // 14: Nand
+        ROP_SET,           // 15: Set
+    };
+    const uint32_t logic_op_raw =
+        ext2 ? ((ext2->ext2_flags & NM_EXT2_FLAG_LOGIC_OP_MASK) >> NM_EXT2_FLAG_LOGIC_OP_SHIFT) : 3u;
+    const enum a3xx_rop_code logic_rop = logic_op_en ? kLogicOpToRop[logic_op_raw & 0xFu] : ROP_COPY;
+    const bool rop_reads_dst =
+        logic_op_en &&
+        (logic_rop != ROP_CLEAR && logic_rop != ROP_COPY &&
+         logic_rop != ROP_COPY_INVERTED && logic_rop != ROP_SET);
+    auto is_float_color_fmt = [](uint16_t pf) -> bool {
+        switch (pf) {
+            case NM_FMT_R16_FLOAT:
+            case NM_FMT_RG16_FLOAT:
+            case NM_FMT_RGBA16_FLOAT:
+            case NM_FMT_R32_FLOAT:
+            case NM_FMT_RG32_FLOAT:
+            case NM_FMT_RGBA32_FLOAT:
+            case NM_FMT_RG11B10_FLOAT:
+            case NM_FMT_RGB9E5_FLOAT:
+                return true;
+            default:
+                return false;
+        }
+    };
+    bool mrt_logic_ok[8]{};
     uint32_t blend_mask = 0u;
     for (uint32_t i = 0; i < 8u; ++i) {
         mrt_hw_fmt[i] = FMT6_NONE;
@@ -1818,7 +1861,10 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             mrt_hw_fmt[i] = fmt;
             mrt_srgb[i] = srgb;
             mrt_active[i] = true;
-            if (mrts[i].blend_enable != 0u) {
+            const bool is_float_or_srgb = srgb || is_float_color_fmt(mrts[i].pixel_format);
+            mrt_logic_ok[i] = logic_op_en && !is_float_or_srgb;
+            const bool eff_bl = (mrts[i].blend_enable != 0u) && !logic_op_en;
+            if (eff_bl || (rop_reads_dst && !is_float_or_srgb)) {
                 blend_mask |= (1u << i);
             }
         }
@@ -1855,7 +1901,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     bool need_pixlod = false;
     bool need_full_quad = false;
     const bool blend_uses_dual_src =
-        mrt_active[0] && mrts[0].blend_enable != 0u &&
+        mrt_active[0] && !logic_op_en && mrts[0].blend_enable != 0u &&
         (is_dual_src_blend_factor(mrts[0].src_rgb_factor) ||
          is_dual_src_blend_factor(mrts[0].dst_rgb_factor) ||
          is_dual_src_blend_factor(mrts[0].src_alpha_factor) ||
@@ -2163,6 +2209,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     );
     const auto pc_rast = PC_DGEN_RAST_CNTL(A7XX, .mode = poly_mode);
     const auto pc_stereo = PC_STEREO_RENDERING_CNTL(A7XX, .disablemultipos = true, .views = 1);
+    const auto pc_ps = PC_PS_CNTL(A7XX, .primitiveiden = (primid_loc != 255u));
 
     // ---- VFD system-value register IDs + reset VFD_CNTL_0 for bufferless draws (#199.1) ----
     const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = 0, .decode_cnt = 0);
@@ -2176,7 +2223,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     const auto vfd3 = A6XX_VFD_CNTL_3(.regid_dsprimid = 0xFC, .regid_dsrelpatchid = 0xFC, .regid_tessx = 0xFC, .regid_tessy = 0xFC);
     const auto vfd4 = A6XX_VFD_CNTL_4(.regid_dsviewid = 0xFC);
     const auto vfd5 = A6XX_VFD_CNTL_5(.regid_gsheader = 0xFC, .regid_gsviewid = 0xFC);
-    const auto vfd6 = A6XX_VFD_CNTL_6(.dword = 0);
+    const auto vfd6 = A6XX_VFD_CNTL_6(.primid4psen = (primid_loc != 255u));
     const auto vfd_stereo = A6XX_VFD_STEREO_RENDERING_CNTL(.disablemultipos = true, .views = 1);
 
     // ---- GRAS Raster + Interpolation + LRZ disable + Point Size + RB Blend ----
@@ -2396,6 +2443,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             vpc_stereo,
             vpc_so,
             pc_stereo,
+            pc_ps,
             vfd_stereo,
             gras_pt_mm,
             gras_pt_sz,
@@ -2488,12 +2536,14 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     if (st != NM_EMIT_OK) return st;
 
     for (uint32_t i = 0; i < 8u; ++i) {
-        const bool bl = mrt_active[i] && (mrts[i].blend_enable != 0u);
+        const bool bl = mrt_active[i] && !logic_op_en && (mrts[i].blend_enable != 0u);
+        const bool rop_en = mrt_active[i] && mrt_logic_ok[i];
         const auto rb_cntl = A6XX_RB_MRT_CONTROL(
             i,
             .color_blend_en = bl,
             .alpha_blend_en = bl,
-            .rop_code = ROP_COPY,
+            .rop_enable = rop_en,
+            .rop_code = rop_en ? logic_rop : ROP_COPY,
             .component_enable = mrt_active[i] ? (mrts[i].color_write_mask & 0xFu) : 0u,
         );
         if (bl) {

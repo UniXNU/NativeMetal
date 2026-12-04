@@ -97,6 +97,7 @@ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
 int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
 int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
 int32_t nm_v2_device_purge_pools(NmV2Device *dev);
+int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
 int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
@@ -638,6 +639,9 @@ int32_t nm_v2_batch_bind_render_pipeline_full(NmV2CommandBatch *batch,
 #define NM_V2_RP_EXT2_ALPHA_TO_COVERAGE  (1u << 3)
 #define NM_V2_RP_EXT2_ALPHA_TO_ONE       (1u << 4)
 #define NM_V2_RP_EXT2_RASTER_DISCARD     (1u << 5)
+#define NM_V2_RP_EXT2_LOGIC_OP_ENABLE    (1u << 6)
+#define NM_V2_RP_EXT2_LOGIC_OP_SHIFT     8u
+#define NM_V2_RP_EXT2_LOGIC_OP_MASK      (0xFu << NM_V2_RP_EXT2_LOGIC_OP_SHIFT)
 
 typedef struct NmV2RenderPipelineExt2 {
     uint64_t vs_pvtmem_va;
