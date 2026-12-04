@@ -2410,6 +2410,75 @@ pub extern "C" fn nm_v2_resource_try_retire_for_reuse(
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resources_try_retire_for_reuse_batch(
+    dev: *mut NmV2Device,
+    token_ids: *const u64,
+    token_gens: *const u32,
+    token_kinds: *const u16,
+    token_flags: *const u16,
+    count: u32,
+    out_reusable: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if count == 0 {
+            return NM_V2_OK;
+        }
+        if token_ids.is_null()
+            || token_gens.is_null()
+            || token_kinds.is_null()
+            || token_flags.is_null()
+            || out_reusable.is_null()
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        g.poll_status_page_retire();
+        let cur_gen = g.backend.address_space_generation();
+        let n = count as usize;
+        // Per-entry status: 0 = still busy (active leases), 1 = reusable, 2 = stale/dead (destroy now).
+        for i in 0..n {
+            let token_id = unsafe { *token_ids.add(i) };
+            let token_gen = unsafe { *token_gens.add(i) };
+            let token_kind = unsafe { *token_kinds.add(i) };
+            let token_flag = unsafe { *token_flags.add(i) };
+            let status: u32 = if token_id == 0 || g.is_view_token(token_id) {
+                2
+            } else {
+                let tok = token_from_raw(token_id, token_gen, token_kind, token_flag);
+                if g.pending_bo_free_retries.iter().any(|t| *t == tok) {
+                    2
+                } else {
+                    match g.registry.get_live(tok) {
+                        Ok(entry) => {
+                            if entry.descriptor.gpu_addr.address_space_generation != cur_gen
+                                || entry.state != metal_plan::ResourceLifecycleState::Live
+                            {
+                                2
+                            } else if entry.active_leases == 0 {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                        Err(_) => 2,
+                    }
+                }
+            };
+            unsafe {
+                *out_reusable.add(i) = status;
+            }
+        }
+        NM_V2_OK
+    })
+}
+
 /// Pre-compile immutable A740 PSO state (`CP_SET_DRAW_STATE` group 0) at PSO creation time
 /// using the exact same Rust `build_render_pipeline_args` schema conversion as inline draws.
 #[unsafe(no_mangle)]
@@ -2911,19 +2980,24 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_unaligned_ex(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let mut bound: Vec<(NmResourceToken, u32)> = Vec::new();
-        if bound_count > 0 {
-            let mut ordered: Vec<(u32, NmResourceToken, u64, u32)> =
-                Vec::with_capacity(bound_count as usize);
+        let pc_slice: &[u8] = if push_const_bytes > 0 {
+            unsafe { core::slice::from_raw_parts(push_consts, push_const_bytes as usize) }
+        } else {
+            &[]
+        };
+        let _ = bound_offsets;
+        if bound_count <= 32 {
+            let mut stack_ordered = [(0u32, token_from_raw(0, 0, 0, 0), 0u32); 32];
+            let mut n_ord = 0usize;
+            let mut sorted = true;
+            let mut prev_slot = 0u32;
             for i in 0..bound_count as usize {
                 let id = unsafe { *bound_token_ids.add(i) };
+                if id == 0 {
+                    continue;
+                }
                 let generation = unsafe { *bound_token_gens.add(i) };
                 let kind = unsafe { *bound_token_kinds.add(i) };
-                let offset = if !bound_offsets.is_null() {
-                    unsafe { *bound_offsets.add(i) }
-                } else {
-                    0
-                };
                 let slot = if !bound_slots.is_null() {
                     unsafe { *bound_slots.add(i) }
                 } else {
@@ -2934,26 +3008,62 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_unaligned_ex(
                 } else {
                     ACCESS_READ
                 };
-                if id != 0 {
-                    ordered.push((slot, token_from_raw(id, generation, kind, 0), offset, access));
+                if n_ord > 0 && slot < prev_slot {
+                    sorted = false;
                 }
+                prev_slot = slot;
+                stack_ordered[n_ord] = (slot, token_from_raw(id, generation, kind, 0), access);
+                n_ord += 1;
             }
-            ordered.sort_by_key(|&(slot, _, _, _)| slot);
-            bound.extend(ordered.iter().map(|&(_, tok, _, access)| (tok, access)));
-        }
-        let pc_slice: &[u8] = if push_const_bytes > 0 {
-            unsafe { core::slice::from_raw_parts(push_consts, push_const_bytes as usize) }
+            if !sorted {
+                stack_ordered[..n_ord].sort_by_key(|&(slot, _, _)| slot);
+            }
+            let mut stack_bound = [(token_from_raw(0, 0, 0, 0), 0u32); 32];
+            for i in 0..n_ord {
+                stack_bound[i] = (stack_ordered[i].1, stack_ordered[i].2);
+            }
+            p.dispatch_compute_unaligned_slice(
+                [gx, gy, gz],
+                [lx, ly, lz],
+                [last_lx, last_ly, last_lz],
+                None,
+                &stack_bound[..n_ord],
+                pc_slice,
+            );
         } else {
-            &[]
-        };
-        p.dispatch_compute_unaligned_slice(
-            [gx, gy, gz],
-            [lx, ly, lz],
-            [last_lx, last_ly, last_lz],
-            None,
-            &bound,
-            pc_slice,
-        );
+            let mut ordered: Vec<(u32, NmResourceToken, u32)> =
+                Vec::with_capacity(bound_count as usize);
+            for i in 0..bound_count as usize {
+                let id = unsafe { *bound_token_ids.add(i) };
+                if id == 0 {
+                    continue;
+                }
+                let generation = unsafe { *bound_token_gens.add(i) };
+                let kind = unsafe { *bound_token_kinds.add(i) };
+                let slot = if !bound_slots.is_null() {
+                    unsafe { *bound_slots.add(i) }
+                } else {
+                    i as u32
+                };
+                let access = if bound_is_write.is_null() || unsafe { *bound_is_write.add(i) } != 0 {
+                    ACCESS_READ | ACCESS_WRITE
+                } else {
+                    ACCESS_READ
+                };
+                ordered.push((slot, token_from_raw(id, generation, kind, 0), access));
+            }
+            ordered.sort_by_key(|&(slot, _, _)| slot);
+            let bound: Vec<(NmResourceToken, u32)> =
+                ordered.iter().map(|&(_, tok, access)| (tok, access)).collect();
+            p.dispatch_compute_unaligned_slice(
+                [gx, gy, gz],
+                [lx, ly, lz],
+                [last_lx, last_ly, last_lz],
+                None,
+                &bound,
+                pc_slice,
+            );
+        }
         NM_V2_OK
     })
 }
@@ -4583,16 +4693,16 @@ pub extern "C" fn nm_v2_batch_set_graphics_constants(
         if batch.is_null() || (byte_len > 0 && data.is_null()) {
             return NM_V2_ERR_INVALID_ARG;
         }
-        let bytes = if byte_len > 0 {
-            unsafe { core::slice::from_raw_parts(data, byte_len as usize).to_vec() }
+        let bytes: &[u8] = if byte_len > 0 {
+            unsafe { core::slice::from_raw_parts(data, byte_len as usize) }
         } else {
-            Vec::new()
+            &[]
         };
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.set_graphics_constants(stage, dst_off_vec4s, bytes) {
+        match p.set_graphics_constants_slice(stage, dst_off_vec4s, bytes) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }

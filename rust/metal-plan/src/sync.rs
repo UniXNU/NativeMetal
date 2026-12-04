@@ -277,7 +277,8 @@ impl HazardTracker {
                     &mut flush_gpu_writes,
                     &mut invalidate_gpu_reads,
                 );
-                let has_subranges = if let Some(state) = self.heap_states.get(&Self::heap_key(root)) {
+                let has_subranges = if !self.heap_states.is_empty() {
+                    if let Some(state) = self.heap_states.get(&Self::heap_key(root)) {
                     state.whole.check_hazard(
                         cur_reads,
                         cur_writes,
@@ -304,6 +305,9 @@ impl HazardTracker {
                         );
                     }
                     true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };

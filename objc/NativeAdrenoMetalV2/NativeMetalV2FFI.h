@@ -820,6 +820,13 @@ int32_t nm_v2_resource_try_retire_for_reuse(NmV2Device *dev,
                                             uint64_t token_id, uint32_t token_gen,
                                             uint16_t token_kind, uint16_t token_flags,
                                             uint32_t *out_reusable);
+int32_t nm_v2_resources_try_retire_for_reuse_batch(NmV2Device *dev,
+                                                   const uint64_t *token_ids,
+                                                   const uint32_t *token_gens,
+                                                   const uint16_t *token_kinds,
+                                                   const uint16_t *token_flags,
+                                                   uint32_t count,
+                                                   uint32_t *out_reusable);
 int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev,
                                      const NmV2RenderPipelineDesc *desc,
                                      const NmV2RenderPipelineMrtExt *mrt_ext,

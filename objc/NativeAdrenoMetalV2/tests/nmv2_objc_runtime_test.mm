@@ -3709,6 +3709,17 @@ static void test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp(id<MTLDevic
         const uint64_t afterSwitch = desc_arena_offset(cb);
         assert(afterSwitch > afterDraw9);
 
+        // 2b. Clean-dirty-bit PSO switch back (pBuf0 -> p -> pBuf0 with no buffer rebind) exercises
+        //     _lastVsBindlessPso->_vsUsedBufSlotMask != pso->_vsUsedBufSlotMask directly (#697).
+        [enc setRenderPipelineState:p];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        const uint64_t afterBackToNarrow = desc_arena_offset(cb);
+        assert(afterBackToNarrow > afterSwitch);
+        [enc setRenderPipelineState:pBuf0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        const uint64_t afterBackToWide = desc_arena_offset(cb);
+        assert(afterBackToWide > afterBackToNarrow);
+
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -3743,6 +3754,154 @@ static void test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp(id<MTLDevic
         CFRelease(padSurf);
 
         printf("PASS: test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp\n");
+    }
+}
+
+
+static void test_r13_compute_bindless_skip_and_async_gl_commit(id<MTLDevice> dev) {
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        SEL setGlSel = NSSelectorFromString(@"setIsOpenGLQueue:");
+        if ([q respondsToSelector:setGlSel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(q, setGlSel, YES);
+        }
+        id<MTLBuffer> buf0 = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf1 = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        assert(buf0 && buf1);
+
+        // 1. Reflected compute kernel using only buffer slot 0 -> 4 KiB bindless slice (not 16 KiB!).
+        id<MTLFunction> csFn = make_reflected_function(dev, @"test_r13_cs", MTLFunctionTypeKernel, YES, 0u, NO);
+        const uint32_t used0 = 1u;
+        set_ivar_bytes(csFn, "_usedBufSlotMask", &used0, sizeof(used0));
+        set_ivar_bytes(csFn, "_uboSlotMask", &used0, sizeof(used0));
+        NSError *err = nil;
+        id<MTLComputePipelineState> cps = [dev newComputePipelineStateWithFunction:csFn error:&err];
+        assert(cps != nil && err == nil);
+        const uint32_t dpConstId = 0u;
+        const uint32_t dpConstLen = 4u;
+        set_ivar_bytes(cps, "_wgoffsetConstid", &dpConstId, sizeof(dpConstId));
+        set_ivar_bytes(cps, "_constlenVec4s", &dpConstLen, sizeof(dpConstLen));
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:cps];
+        [enc setBuffer:buf0 offset:0 atIndex:0];
+        [enc setBuffer:buf1 offset:0 atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        const uint64_t afterDisp1 = desc_arena_offset(cb);
+        assert(afterDisp1 == 4096ULL);
+
+        for (NSUInteger i = 0; i < 8; ++i) {
+            [enc setComputePipelineState:cps];
+            [enc setBuffer:buf0 offset:0 atIndex:0];
+            [enc setBuffer:buf1 offset:(i * 64) atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+        const uint64_t afterDisp9 = desc_arena_offset(cb);
+        assert(afterDisp9 == afterDisp1);
+
+        [enc setBuffer:buf0 offset:64 atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        const uint64_t afterDisp10 = desc_arena_offset(cb);
+        assert(afterDisp10 == afterDisp9 + 4096ULL);
+
+        [enc endEncoding];
+        [cb commit]; // Async OpenGL submit via _submitQueue
+
+        // 2. Indirect -> direct dispatch must invalidate _hasLastDpWords (SS6_INDIRECT clobbers c[dpVec4]).
+        id<MTLBuffer> indBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        assert(indBuf != nil);
+        uint32_t *indW = (uint32_t *)indBuf.contents;
+        indW[0] = 1u; indW[1] = 1u; indW[2] = 1u;
+        id<MTLCommandBuffer> cbInd = [q commandBuffer];
+        id<MTLComputeCommandEncoder> encInd = [cbInd computeCommandEncoder];
+        [encInd setComputePipelineState:cps];
+        [encInd setBuffer:buf0 offset:0 atIndex:0];
+        [encInd dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        Ivar dpIv = class_getInstanceVariable([encInd class], "_hasLastDpWords");
+        assert(dpIv != nullptr);
+        BOOL hasDpAfterDirect = NO;
+        memcpy(&hasDpAfterDirect, (const uint8_t *)(__bridge const void *)encInd + ivar_getOffset(dpIv), sizeof(hasDpAfterDirect));
+        assert(hasDpAfterDirect == YES);
+        [encInd dispatchThreadgroupsWithIndirectBuffer:indBuf indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        BOOL hasDpAfterInd = YES;
+        memcpy(&hasDpAfterInd, (const uint8_t *)(__bridge const void *)encInd + ivar_getOffset(dpIv), sizeof(hasDpAfterInd));
+        assert(hasDpAfterInd == NO);
+        [encInd dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [encInd endEncoding];
+        [cbInd commit];
+
+        // 3. Managed NoCopy roots: overlapping Shared view AND partial-overlap two Managed roots
+        //    must both demote _allViewsManaged to NO!
+        const size_t pg = (size_t)getpagesize();
+        void *mem = nullptr;
+        assert(posix_memalign(&mem, pg, pg * 3u) == 0 && mem != nullptr);
+        memset(mem, 0x5A, pg * 3u);
+        id<MTLBuffer> mBufA = [dev newBufferWithBytesNoCopy:mem length:pg * 2u
+                                                    options:MTLResourceStorageModeManaged deallocator:nil];
+        assert(mBufA != nil);
+        Ivar ncRootIv = class_getInstanceVariable([mBufA class], "_noCopyRoot");
+        assert(ncRootIv != nullptr);
+        id rootA = object_getIvar(mBufA, ncRootIv);
+        assert(rootA != nil);
+        Ivar managedIv = class_getInstanceVariable([rootA class], "_allViewsManaged");
+        assert(managedIv != nullptr);
+        BOOL mA = NO;
+        memcpy(&mA, (const uint8_t *)(__bridge const void *)rootA + ivar_getOffset(managedIv), sizeof(mA));
+        assert(mA == YES);
+
+        id<MTLCommandBuffer> cb2 = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+        [enc2 setComputePipelineState:cps];
+        [enc2 setBuffer:mBufA offset:0 atIndex:0];
+        [enc2 dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc2 endEncoding];
+        [cb2 commit];
+
+        // Partial-overlap second Managed root [pg .. 3*pg) overlapping [0 .. 2*pg) -> BOTH demoted to NO!
+        id<MTLBuffer> mBufB = [dev newBufferWithBytesNoCopy:(uint8_t *)mem + pg length:pg * 2u
+                                                    options:MTLResourceStorageModeManaged deallocator:nil];
+        assert(mBufB != nil);
+        id rootB = object_getIvar(mBufB, ncRootIv);
+        assert(rootB != nil);
+        BOOL mA2 = YES, mB = YES;
+        memcpy(&mA2, (const uint8_t *)(__bridge const void *)rootA + ivar_getOffset(managedIv), sizeof(mA2));
+        memcpy(&mB, (const uint8_t *)(__bridge const void *)rootB + ivar_getOffset(managedIv), sizeof(mB));
+        assert(mA2 == NO && mB == NO);
+
+        [cb waitUntilCompleted];
+        [cbInd waitUntilCompleted];
+        [cb2 waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        assert(cbInd.status == MTLCommandBufferStatusCompleted && cbInd.error == nil);
+        assert(cb2.status == MTLCommandBufferStatusCompleted && cb2.error == nil);
+        mBufB = nil;
+        mBufA = nil;
+
+        // 3b. Managed + overlapping Shared view on the SAME page must demote _allViewsManaged YES -> NO!
+        void *memS = nullptr;
+        assert(posix_memalign(&memS, pg, pg) == 0 && memS != nullptr);
+        memset(memS, 0x3C, pg);
+        id<MTLBuffer> mBufS = [dev newBufferWithBytesNoCopy:memS length:pg
+                                                    options:MTLResourceStorageModeManaged deallocator:nil];
+        assert(mBufS != nil);
+        id rootS = object_getIvar(mBufS, ncRootIv);
+        assert(rootS != nil);
+        BOOL mS1 = NO;
+        memcpy(&mS1, (const uint8_t *)(__bridge const void *)rootS + ivar_getOffset(managedIv), sizeof(mS1));
+        assert(mS1 == YES);
+        id<MTLBuffer> shBuf = [dev newBufferWithBytesNoCopy:memS length:pg
+                                                    options:MTLResourceStorageModeShared deallocator:nil];
+        assert(shBuf != nil);
+        BOOL mS2 = YES;
+        memcpy(&mS2, (const uint8_t *)(__bridge const void *)rootS + ivar_getOffset(managedIv), sizeof(mS2));
+        assert(mS2 == NO);
+        shBuf = nil;
+        mBufS = nil;
+        free(memS);
+        free(mem);
+        printf("PASS: test_r13_compute_bindless_skip_and_async_gl_commit\n");
     }
 }
 
@@ -3796,6 +3955,7 @@ int main() {
         NMV2_RUN_TEST(test_r11b_mtlb_wrap_reflection_and_glir_path, dev);
         NMV2_RUN_TEST(test_r11c_gl_plugin_data_thresholds_and_yflip_viewport_scissor, dev);
         NMV2_RUN_TEST(test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp, dev);
+        NMV2_RUN_TEST(test_r13_compute_bindless_skip_and_async_gl_commit, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
