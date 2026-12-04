@@ -99,6 +99,16 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess(const uint8_t *batch_bytes, size_t
                                               const NmPm4EmitConfig *config,
                                               NmPm4SegmentedResult *out_result);
 
+/* Zero-copy borrowed-TLS variant for synchronous single-thread in-process commits:
+ * populates `out_result` with read-only pointers directly into the calling thread's
+ * `SegmentedBatch` scratch (zero malloc/memcpy/free). Caller MUST call
+ * `nm_pm4_a740_release_borrowed()` on the same thread before issuing another emit call. */
+NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed(const uint8_t *batch_bytes, size_t batch_len,
+                                                       uint64_t expected_as_generation,
+                                                       const NmPm4EmitConfig *config,
+                                                       NmPm4SegmentedResult *out_result);
+void nm_pm4_a740_release_borrowed(void);
+
 /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
 void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
 

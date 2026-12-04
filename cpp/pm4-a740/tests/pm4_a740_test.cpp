@@ -13277,6 +13277,37 @@ int main(int argc, char **argv) {
         assert(run_ind_cs(192ULL) == NM_EMIT_OK);
         assert(run_ind_cs(32ULL) == NM_EMIT_ERR_INVALID_ALIGNMENT);
         std::printf("PASS: R15 indirect compute dispatch 64B bindless alignment\n");
+
+        // R16-3: Verify nm_pm4_a740_emit_batch_inprocess_borrowed zero-copy TLS borrow,
+        // reentrancy guard rejection while borrowed, and clean re-use after release!
+        std::vector<NmResourceDescriptor> ress(2);
+        ress[0] = make_res(1, NM_RES_SHADER_BINARY, 0x20000000ULL, 4096, 1);
+        ress[1] = make_res(2, NM_RES_BUFFER, 0x20010000ULL, 4096, 1);
+        std::vector<NmCommandRecord> cmds;
+        NmCommandRecord pipe{};
+        pipe.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+        pipe.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        pipe.resource_start = 0;
+        pipe.resource_count = 1;
+        pipe.inline_args[0] = ress[0].gpu_addr.va;
+        pipe.inline_args[1] = 4;
+        pipe.inline_args[2] = 4;
+        pipe.inline_args[3] = 2;
+        pipe.inline_args[4] = 1;
+        cmds.push_back(pipe);
+        auto bbytes = build_batch(1, cmds, ress, {}, {}, {});
+        NmPm4EmitConfig cfg{};
+        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult bres{};
+        assert(nm_pm4_a740_emit_batch_inprocess_borrowed(bbytes.data(), bbytes.size(), 1, &cfg, &bres) == NM_EMIT_OK);
+        assert(bres.segment_count >= 1u && bres.word_count > 0u && bres.words != nullptr);
+        NmPm4SegmentedResult bres2{};
+        assert(nm_pm4_a740_emit_batch_inprocess_borrowed(bbytes.data(), bbytes.size(), 1, &cfg, &bres2) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        nm_pm4_a740_release_borrowed();
+        assert(nm_pm4_a740_emit_batch_inprocess_borrowed(bbytes.data(), bbytes.size(), 1, &cfg, &bres2) == NM_EMIT_OK);
+        assert(bres2.word_count == bres.word_count);
+        nm_pm4_a740_release_borrowed();
+        std::printf("PASS: R16 zero-copy borrowed PM4 TLS emit + reentrancy guard\n");
     }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;

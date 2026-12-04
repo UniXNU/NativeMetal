@@ -5470,4 +5470,58 @@ mod tests {
         assert!(pre_p2_color_dst, "Pass 2 pre-pass barrier must keep COLOR_OUTPUT dst for self-feedback attachment");
         assert!(mid_p2_feedback, "Pass 2 self-feedback bindless read of color attachment must still emit intra-pass barrier");
     }
+
+    #[test]
+    fn test_r16_heap_range_read_after_read_war_and_raw() {
+        use native_metal_schema::stage_mask;
+        let mut hreg = ResourceRegistry::new(1, MemoryLimits::default());
+        let heap_desc = NmResourceDescriptor {
+            token: NmResourceToken { id: 500, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+            gpu_addr: NmGpuAddress { va: 0x9000_0000, size_bytes: 65536, align_bytes: 4096, address_space_generation: 1, flags: 0 },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                capability_flags: 0,
+                gpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                cpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+            },
+            pixel_format: 0,
+            layout: ImageLayout::Linear as u16,
+            width: 65536,
+            height: 1,
+            stride_bytes: 65536,
+        };
+        let heap_tok = hreg.register_resource(heap_desc, None, None).unwrap();
+        let mut d_a = heap_desc;
+        d_a.token.id = 501;
+        d_a.gpu_addr.size_bytes = 4096;
+        let sub_a = hreg
+            .register_resource(d_a, Some(heap_tok), Some(HeapSubRange { heap_token: heap_tok, offset: 0, size: 4096 }))
+            .unwrap();
+        let mut d_b = heap_desc;
+        d_b.token.id = 502;
+        d_b.gpu_addr.va = 0x9000_1000;
+        d_b.gpu_addr.size_bytes = 4096;
+        let sub_b = hreg
+            .register_resource(d_b, Some(heap_tok), Some(HeapSubRange { heap_token: heap_tok, offset: 4096, size: 4096 }))
+            .unwrap();
+        let mut ht = HazardTracker::default();
+        assert!(ht.record_access(&hreg, sub_a, stage_mask::VERTEX, ACCESS_READ).is_none());
+        assert!(ht.record_access(&hreg, sub_b, stage_mask::VERTEX, ACCESS_READ).is_none());
+        assert!(ht.peek_prior_access(&hreg, sub_a, stage_mask::FRAGMENT, ACCESS_READ).is_none());
+        // Write to sub_a after read -> WAR hazard MUST fire!
+        assert!(ht.record_access(&hreg, sub_a, stage_mask::COMPUTE, ACCESS_WRITE).is_some());
+        // Read on sub_a after write -> RAW hazard MUST fire!
+        assert!(ht.record_access(&hreg, sub_a, stage_mask::VERTEX, ACCESS_READ).is_some());
+        // Non-overlapping sub_b read after sub_a write -> no hazard
+        assert!(ht.record_access(&hreg, sub_b, stage_mask::VERTEX, ACCESS_READ).is_none());
+        // Both sub_a & sub_b written -> sync sub_a -> read sub_b MUST still fire RAW!
+        assert!(ht.record_access(&hreg, sub_b, stage_mask::COMPUTE, ACCESS_WRITE).is_some());
+        assert!(ht.record_access(&hreg, sub_a, stage_mask::COMPUTE, ACCESS_WRITE).is_some());
+        assert!(ht.sync_prior_access(&hreg, sub_a, stage_mask::VERTEX, ACCESS_READ).is_some());
+        assert!(ht.record_access(&hreg, sub_b, stage_mask::VERTEX, ACCESS_READ).is_some());
+        // Clear & reuse pool -> clean RAR again!
+        ht.clear();
+        assert!(ht.record_access(&hreg, sub_a, stage_mask::VERTEX, ACCESS_READ).is_none());
+        assert!(ht.record_access(&hreg, sub_b, stage_mask::VERTEX, ACCESS_READ).is_none());
+    }
 }

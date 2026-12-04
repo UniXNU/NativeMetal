@@ -6689,7 +6689,7 @@ nmv2_ios_root_unlocked:
         }
         return crc;
     }
-    NmV2ImportSeed stackSeeds[64];
+    NmV2ImportSeed stackSeeds[128];
     uint32_t stackCount = 0u;
     std::vector<NmV2ImportSeed> heapSeeds;
     [_ioSurfaceRootCond lock];
@@ -6705,7 +6705,7 @@ nmv2_ios_root_unlocked:
         entry.token_id = r->_res.token_id;
         entry.seed = IOSurfaceGetSeed(r->_iosurface);
         entry.reserved = 0u;
-        if (heapSeeds.empty() && stackCount < 64u) {
+        if (heapSeeds.empty() && stackCount < 128u) {
             stackSeeds[stackCount++] = entry;
         } else {
             if (heapSeeds.empty()) {
@@ -6729,7 +6729,7 @@ nmv2_ios_root_unlocked:
             entry.token_id = nc->_res.token_id;
             entry.seed = 1u;
             entry.reserved = 1u; /* NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY */
-            if (heapSeeds.empty() && stackCount < 64u) {
+            if (heapSeeds.empty() && stackCount < 128u) {
                 stackSeeds[stackCount++] = entry;
             } else {
                 if (heapSeeds.empty()) {
@@ -10845,9 +10845,20 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
                 !_noCopyRoot->_everGpuWritten.load(std::memory_order_relaxed) &&
                 _backendBox->_liveShadowRootCount.load(std::memory_order_relaxed) == 0u &&
                 !_backendBox->_hasFaultedDirectRanges.load(std::memory_order_relaxed)) {
-                nm_v2_resource_mark_cpu_written(fastDev, _res.token_id, _res.token_generation,
-                                                _res.token_kind, _res.token_flags);
-                fastMarked = YES;
+                if (range.length == 0 && range.location <= _length) {
+                    fastMarked = YES;
+                } else if (range.location <= _length && range.length <= (_length - range.location)) {
+                    const int32_t mrc = nm_v2_resource_mark_cpu_written_range(
+                        fastDev, _res.token_id, _res.token_generation,
+                        _res.token_kind, _res.token_flags,
+                        (uint64_t)range.location, (uint64_t)range.length);
+                    fastMarked = (mrc == NM_V2_OK);
+                } else {
+                    const int32_t mrc = nm_v2_resource_mark_cpu_written(
+                        fastDev, _res.token_id, _res.token_generation,
+                        _res.token_kind, _res.token_flags);
+                    fastMarked = (mrc == NM_V2_OK);
+                }
             }
             os_unfair_lock_unlock(&_backendBox->_didModifyFastLock);
             if (fastMarked) return;
@@ -28910,8 +28921,15 @@ static inline Class nm_v2_device_superclass(void) {
         [st _releaseNoCopyRoot:root outDestroyStatus:&dropStatus];
         return nil;
     }
-    nm_v2_resource_mark_cpu_written(st->_dev, viewInfo.token_id, viewInfo.token_generation,
-                                    viewInfo.token_kind, viewInfo.token_flags);
+    if (nm_v2_resource_mark_cpu_written_range(st->_dev, viewInfo.token_id, viewInfo.token_generation,
+                                              viewInfo.token_kind, viewInfo.token_flags,
+                                              0ULL, (uint64_t)length) != NM_V2_OK) {
+        nm_v2_resource_destroy(st->_dev, viewInfo.token_id, viewInfo.token_generation,
+                               viewInfo.token_kind, viewInfo.token_flags);
+        uint32_t dropStatus = NM_V2_DESTROY_FREED;
+        [st _releaseNoCopyRoot:root outDestroyStatus:&dropStatus];
+        return nil;
+    }
     NMV2Buffer *buf = [[NMV2Buffer alloc] init];
     buf->_device = (id<MTLDevice>)self;
     buf->_backendBox = st->_backendBox;

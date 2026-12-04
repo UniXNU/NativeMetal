@@ -406,6 +406,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     pub ib_pool_hits: u64,
     pub ib_pool_misses: u64,
     pub cpu_clean_count: u64,
+    pub cpu_clean_bytes: u64,
     pub cpu_invalidate_count: u64,
     pub status_page_poll_hits: u64,
     pub status_page_wait_hits: u64,
@@ -565,6 +566,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             ib_pool_hits: 0,
             ib_pool_misses: 0,
             cpu_clean_count: 0,
+            cpu_clean_bytes: 0,
             cpu_invalidate_count: 0,
             status_page_poll_hits: 0,
             status_page_wait_hits: 0,
@@ -584,6 +586,43 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn status_page_active(&self) -> bool {
         self.status_page.is_some() && self.status_epoch_valid
+    }
+
+    /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
+    /// (clamped to `[0, bo.size_bytes]`) for a CPU-modified BO (e.g., `didModifyRange:` on a
+    /// 16 MiB Sodium Managed NoCopy VBO modifying 4 KiB -> 64 `dc cvac` instead of 262,144!).
+    pub fn make_gpu_visible_range(
+        &mut self,
+        token: NmResourceToken,
+        byte_offset: u64,
+        byte_len: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        let bo = self
+            .bos
+            .get(&token.id)
+            .filter(|b| b.token == token)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        if bo.as_generation != self.address_space_generation {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "BO belongs to lost address-space generation",
+            ));
+        }
+        if (bo.descriptor.visibility.capability_flags
+            & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
+            != 0
+        {
+            if let Some(ptr) = bo.cpu_ptr {
+                if byte_offset < bo.size_bytes && byte_len > 0 {
+                    let avail = bo.size_bytes - byte_offset;
+                    let clean_len = byte_len.min(avail);
+                    let clean_ptr = unsafe { ptr.add(byte_offset as usize) };
+                    arm64_clean_dcache_range(clean_ptr, clean_len as usize);
+                    self.cpu_clean_count += 1;
+                    self.cpu_clean_bytes = self.cpu_clean_bytes.saturating_add(clean_len);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Raw RO shared status-page pointer (immutable for device lifetime) for lock-free pre-wait peeks.
@@ -2962,28 +3001,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
     }
 
     fn make_gpu_visible(&mut self, token: NmResourceToken) -> Result<(), Self::Error> {
-        let bo = self
-            .bos
-            .get(&token.id)
-            .filter(|b| b.token == token)
-            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
-        if bo.as_generation != self.address_space_generation {
-            return Err(XnuAdrenoError::InvalidArgument(
-                "BO belongs to lost address-space generation",
-            ));
-        }
-        // Explicit ARM64 cache clean ONLY when required by visibility contract
-        // (HostImport / IOSurface or non-coherent BOs); ZERO cost on OwnedCoherent!
-        if (bo.descriptor.visibility.capability_flags
-            & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
-            != 0
-        {
-            if let Some(ptr) = bo.cpu_ptr {
-                arm64_clean_dcache_range(ptr, bo.size_bytes as usize);
-                self.cpu_clean_count += 1;
-            }
-        }
-        Ok(())
+        self.make_gpu_visible_range(token, 0, u64::MAX)
     }
 
     fn make_cpu_visible(&mut self, token: NmResourceToken) -> Result<(), Self::Error> {

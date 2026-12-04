@@ -241,14 +241,14 @@ fn emit_failure_detail(rc: i32, batch: &[u8], as_gen: u64, cfg: &NmPm4EmitConfig
 
 #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
 unsafe extern "C" {
-    fn nm_pm4_a740_emit_batch_inprocess(
+    fn nm_pm4_a740_emit_batch_inprocess_borrowed(
         batch_bytes: *const u8,
         batch_len: usize,
         expected_as_generation: u64,
         config: *const NmPm4EmitConfig,
         out_result: *mut NmPm4SegmentedResult,
     ) -> i32;
-    fn nm_pm4_a740_result_free(result: *mut NmPm4SegmentedResult);
+    fn nm_pm4_a740_release_borrowed();
     fn nm_pm4_a740_take_last_failure(
         site_out: *mut core::ffi::c_char,
         site_cap: usize,
@@ -421,6 +421,9 @@ struct DeviceInner {
     /// R15-1: Last `root_cpu_write_gen` successfully cleaned via `backend.make_gpu_visible(root)`.
     /// Updated strictly in Phase 3 AFTER `make_gpu_visible` returns `Ok(())`.
     root_cleaned_cpu_gen: metal_plan::FxHashMap<u64, u32>,
+    /// R16-1: Pending dirty byte range on a root BO for range-scoped Managed NoCopy `dc cvac`
+    /// (`None` = full BO dirty; `Some((start, end))` = union of `didModifyRange:` intervals).
+    root_dirty_byte_range: metal_plan::FxHashMap<u64, Option<(u64, u64)>>,
     /// R15-1: Reusable Phase 3 set of verified Managed NoCopy root IDs for O(1) lookup.
     managed_roots_phase3: metal_plan::FxHashSet<u64>,
     /// Lazily allocated persistent 2 MiB zeroed scratch BO for Sysmem Hardware LRZ:
@@ -445,10 +448,11 @@ struct DeviceInner {
     prepared_vecs_pool: Vec<metal_plan::PreparedVecs>,
     /// R15-3: Recycled `ResourceLeaseSet`s from retired batches (capped <= 8 entries, cap <= 1024).
     lease_set_pool: Vec<metal_plan::ResourceLeaseSet>,
-    /// R15-3: Reusable Phase 3 submit scratch buffers (eliminates per-commit Vec/HashMap allocs).
+    /// R15-3 / R16-4: Reusable Phase 3 submit scratch buffers (eliminates per-commit Vec/HashMap allocs).
     clean_roots_scratch: Vec<(NmResourceToken, Option<(u32, u64)>)>,
     scoped_imports_scratch: Vec<ScopedImportAccess>,
     scoped_idx_scratch: metal_plan::FxHashMap<u64, usize>,
+    lease_ancestors_scratch: Vec<(NmResourceToken, u32)>,
     /// Host-mock test inspection buffer holding the most recently committed frozen CommandBatch.
     #[cfg(any(test, feature = "host-mock"))]
     last_frozen_batch_bytes: Vec<u8>,
@@ -484,7 +488,7 @@ impl DeviceInner {
         if let Some(leases) = self.lease_set_pool.pop() {
             plan.set_explicit_leases(leases);
         } else {
-            plan.reserve_explicit_leases(192, 32);
+            plan.reserve_explicit_leases(256, 32);
         }
         plan.set_chip_id(self.backend.device_info().chip_id);
         plan
@@ -582,6 +586,7 @@ impl DeviceInner {
                 self.tiled_sample_counts.remove(&tok.id);
                 self.root_cpu_write_gen.remove(&tok.id);
                 self.root_cleaned_cpu_gen.remove(&tok.id);
+                self.root_dirty_byte_range.remove(&tok.id);
                 self.cache.remove(tok);
                 let key = ex_root_key(tok);
                 if self.pending_ex_roots.remove(&key) {
@@ -643,6 +648,7 @@ impl DeviceInner {
                     self.tiled_sample_counts.remove(&tok.id);
                     self.root_cpu_write_gen.remove(&tok.id);
                 self.root_cleaned_cpu_gen.remove(&tok.id);
+                self.root_dirty_byte_range.remove(&tok.id);
                     self.cache.remove(tok);
                     let key = ex_root_key(tok);
                     if self.pending_ex_roots.remove(&key) {
@@ -743,8 +749,8 @@ pub struct NmV2Device {
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     status_page_ptr: Option<usize>,
     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for lock-free-to-`inner`
-    /// `nm_v2_resource_mark_cpu_written` queuing, drained at commit / CPU-read / destroy boundaries.
-    pending_cpu_writes: Mutex<Vec<NmResourceToken>>,
+    /// `nm_v2_resource_mark_cpu_written[_range]` queuing, drained at commit / CPU-read / destroy.
+    pending_cpu_writes: Mutex<Vec<(NmResourceToken, Option<(u64, u64)>)>>,
     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     lrz_tracker: Mutex<NmPm4LrzTracker>,
@@ -762,7 +768,7 @@ impl NmV2Device {
             }
             core::mem::take(&mut *pw)
         };
-        for tok in toks {
+        for (tok, range_opt) in toks {
             let root_tok = g.root_bo_token(tok);
             let entry = g.root_cpu_write_gen.entry(root_tok.id).or_insert(0);
             *entry = entry.wrapping_add(1);
@@ -770,6 +776,60 @@ impl NmV2Device {
             g.cache.mark_cpu_written(tok);
             if root_tok != tok {
                 g.cache.mark_cpu_written(root_tok);
+            }
+            // R16-1: Merge root-relative dirty byte interval (`None` = full BO dirty).
+            let incoming: Option<(u64, u64)> = match range_opt {
+                None => None,
+                Some((off, len)) => {
+                    if len == 0 {
+                        Some((0, 0))
+                    } else if let Ok(root_meta) = g.registry.get_live(root_tok) {
+                        let root_va = root_meta.descriptor.gpu_addr.va;
+                        let root_sz = root_meta.descriptor.gpu_addr.size_bytes;
+                        let view_bounds = if root_tok == tok {
+                            Some((0u64, root_sz))
+                        } else {
+                            g.registry.get_live(tok).ok().and_then(|vm| {
+                                let base = vm.descriptor.gpu_addr.va.checked_sub(root_va)?;
+                                Some((base, vm.descriptor.gpu_addr.size_bytes))
+                            })
+                        };
+                        match view_bounds.and_then(|(base, view_sz)| {
+                            let view_end = off.checked_add(len)?;
+                            if view_end > view_sz {
+                                return None;
+                            }
+                            let root_start = base.checked_add(off)?;
+                            let root_end = root_start.checked_add(len)?;
+                            if root_end <= root_sz {
+                                Some((root_start, root_end))
+                            } else {
+                                None
+                            }
+                        }) {
+                            Some((s, e)) => Some((s, e)),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            match (g.root_dirty_byte_range.get(&root_tok.id).copied(), incoming) {
+                (Some(None), _) | (_, None) => {
+                    g.root_dirty_byte_range.insert(root_tok.id, None);
+                }
+                (None, Some((s, e))) => {
+                    if e > s {
+                        g.root_dirty_byte_range.insert(root_tok.id, Some((s, e)));
+                    }
+                }
+                (Some(Some((s1, e1))), Some((s2, e2))) => {
+                    if e2 > s2 {
+                        g.root_dirty_byte_range
+                            .insert(root_tok.id, Some((s1.min(s2), e1.max(e2))));
+                    }
+                }
             }
         }
     }
@@ -847,6 +907,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             retired_freed_ex_roots: BTreeSet::new(),
             root_cpu_write_gen: metal_plan::FxHashMap::default(),
             root_cleaned_cpu_gen: metal_plan::FxHashMap::default(),
+            root_dirty_byte_range: metal_plan::FxHashMap::default(),
             managed_roots_phase3: metal_plan::FxHashSet::default(),
             lrz_scratch_bo: None,
             lrz_last_used: None,
@@ -862,6 +923,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             clean_roots_scratch: Vec::with_capacity(32),
             scoped_imports_scratch: Vec::with_capacity(64),
             scoped_idx_scratch: metal_plan::FxHashMap::default(),
+            lease_ancestors_scratch: Vec::with_capacity(128),
             #[cfg(any(test, feature = "host-mock"))]
             last_frozen_batch_bytes: Vec::new(),
             #[cfg(any(test, feature = "host-mock"))]
@@ -1543,11 +1605,12 @@ fn resource_alloc_impl(
         return NM_V2_ERR_PLAN;
     }
     if host_import_addr != 0 {
-        // R15-1: Initial host-imported bytes (including verified Managed NoCopy roots) may sit
-        // dirty in CPU dcache at import time; leaving `root_cleaned_cpu_gen` absent (`None != Some(0)`)
-        // while marking `CpuDirty` ensures the first GPU access always runs `make_gpu_visible` once
-        // without perturbing initial `IOSurface` `P0-B1` `cpu_tag` generation (`0`).
+        // R15-1 / R16-1: Initial host-imported bytes (including verified Managed NoCopy roots) may
+        // sit dirty in CPU dcache at import time; mark full-BO dirty (`None`) and leave
+        // `root_cleaned_cpu_gen` absent (`None != Some(0)`) so the first GPU access always cleans
+        // the entire imported BO once without perturbing initial `IOSurface` `cpu_tag` gen (`0`).
         g.root_cleaned_cpu_gen.remove(&desc.token.id);
+        g.root_dirty_byte_range.insert(desc.token.id, None);
         g.cache.mark_cpu_written(desc.token);
     }
     if layout == ImageLayout::Ubwc4 as u16 {
@@ -2293,6 +2356,7 @@ fn resource_destroy_impl(
             g.tiled_sample_counts.remove(&token_id);
             g.root_cpu_write_gen.remove(&token_id);
             g.root_cleaned_cpu_gen.remove(&token_id);
+            g.root_dirty_byte_range.remove(&token_id);
             g.cache.remove(tok);
             if track_ex_status {
                 g.pending_ex_roots.remove(&key);
@@ -2349,6 +2413,7 @@ fn resource_destroy_impl(
                     g.tiled_sample_counts.remove(&token_id);
                     g.root_cpu_write_gen.remove(&token_id);
             g.root_cleaned_cpu_gen.remove(&token_id);
+            g.root_dirty_byte_range.remove(&token_id);
                     g.cache.remove(tok);
                     (NM_V2_OK, NM_V2_DESTROY_FREED)
                 }
@@ -2375,6 +2440,7 @@ fn resource_destroy_impl(
                     g.tiled_sample_counts.remove(&token_id);
                     g.root_cpu_write_gen.remove(&token_id);
             g.root_cleaned_cpu_gen.remove(&token_id);
+            g.root_dirty_byte_range.remove(&token_id);
                     g.cache.remove(tok);
                     return (NM_V2_OK, NM_V2_DESTROY_FREED);
                 }
@@ -2712,7 +2778,37 @@ pub extern "C" fn nm_v2_resource_mark_cpu_written(
             return NM_V2_ERR_FAULT;
         };
         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
-        pw.push(tok);
+        pw.push((tok, None));
+        NM_V2_OK
+    })
+}
+
+/// # Safety
+/// `dev` must be a valid live `NmV2Device` pointer created by `nm_v2_device_create` (or null,
+/// in which case `NM_V2_ERR_INVALID_ARG` is returned).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_resource_mark_cpu_written_range(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    token_generation: u32,
+    token_kind: u16,
+    token_flags: u16,
+    byte_offset: u64,
+    byte_len: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || token_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if byte_len == 0 {
+            return NM_V2_OK;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut pw) = d.pending_cpu_writes.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+        pw.push((tok, Some((byte_offset, byte_len))));
         NM_V2_OK
     })
 }
@@ -7348,7 +7444,17 @@ fn batch_commit_impl(
         };
 
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-        let mut seg_res = {
+        struct BorrowedPm4Guard(NmPm4SegmentedResult);
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        impl Drop for BorrowedPm4Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    nm_pm4_a740_release_borrowed();
+                }
+            }
+        }
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        let borrowed_pm4 = {
             static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
                 std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
@@ -7419,7 +7525,7 @@ fn batch_commit_impl(
                 _pad6: 0,
             };
             let rc = unsafe {
-                nm_pm4_a740_emit_batch_inprocess(
+                nm_pm4_a740_emit_batch_inprocess_borrowed(
                     frozen.batch_bytes.as_ptr(),
                     frozen.batch_bytes.len(),
                     as_gen,
@@ -7452,15 +7558,13 @@ fn batch_commit_impl(
                 }
                 return NM_V2_ERR_EMIT;
             }
-            seg_res
+            BorrowedPm4Guard(seg_res)
         };
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        let seg_res = &borrowed_pm4.0;
 
         // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
         let Ok(mut g) = d.inner.lock() else {
-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-            unsafe {
-                nm_pm4_a740_result_free(&mut seg_res);
-            }
             return NM_V2_ERR_FAULT;
         };
         d.drain_pending_cpu_writes(&mut g);
@@ -7604,14 +7708,26 @@ fn batch_commit_impl(
         }
         let mut clean_err: Option<(NmResourceToken, _)> = None;
         for &(root_tok, managed_info) in &clean_roots {
-            if let Err(e) = g.backend.make_gpu_visible(root_tok) {
+            let (clean_res, cleaned_bytes) = if let Some((_, sz_bytes)) = managed_info {
+                match g.root_dirty_byte_range.get(&root_tok.id).copied() {
+                    Some(Some((s, e))) if e > s => (
+                        g.backend.make_gpu_visible_range(root_tok, s, e - s),
+                        e - s,
+                    ),
+                    _ => (g.backend.make_gpu_visible(root_tok), sz_bytes),
+                }
+            } else {
+                (g.backend.make_gpu_visible(root_tok), 0)
+            };
+            if let Err(e) = clean_res {
                 clean_err = Some((root_tok, e));
                 break;
             }
-            if let Some((cur_gen, sz_bytes)) = managed_info {
+            g.root_dirty_byte_range.remove(&root_tok.id);
+            if let Some((cur_gen, _)) = managed_info {
                 g.root_cleaned_cpu_gen.insert(root_tok.id, cur_gen);
                 g.telemetry.cache_clean_calls = g.telemetry.cache_clean_calls.saturating_add(1);
-                g.telemetry.cache_clean_bytes = g.telemetry.cache_clean_bytes.saturating_add(sz_bytes);
+                g.telemetry.cache_clean_bytes = g.telemetry.cache_clean_bytes.saturating_add(cleaned_bytes);
             }
         }
         if clean_roots.capacity() <= 1024 {
@@ -7619,10 +7735,6 @@ fn batch_commit_impl(
             g.clean_roots_scratch = clean_roots;
         }
         if let Some((root_tok, e)) = clean_err {
-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-            unsafe {
-                nm_pm4_a740_result_free(&mut seg_res);
-            }
             g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
             return NM_V2_ERR_BACKEND;
         }
@@ -7638,19 +7750,29 @@ fn batch_commit_impl(
             .cache_clean_bytes
             .saturating_add(extra_clean_bytes);
 
-        // P0 Fix / R15-3: Pre-validate inflight slot capacity and resource/ancestor lease liveness
-        // IN PLACE on `frozen.leases` (zero FxHashMap alloc/copy) BEFORE submitting to the kernel.
-        let prepared_submit = match g.lifecycle.prepare_submit_in_place(
-            &g.registry,
-            frozen.batch_id,
-            core::mem::take(&mut frozen.leases),
-        ) {
+        // P0 Fix / R15-3 / R16-4: Pre-validate inflight slot capacity and resource/ancestor lease
+        // liveness IN PLACE on `frozen.leases` reusing `lease_ancestors_scratch` (zero heap allocs!).
+        let prepared_submit = {
+            let DeviceInner {
+                ref lifecycle,
+                ref registry,
+                ref mut lease_ancestors_scratch,
+                ..
+            } = *g;
+            let res = lifecycle.prepare_submit_in_place_with_scratch(
+                registry,
+                frozen.batch_id,
+                core::mem::take(&mut frozen.leases),
+                lease_ancestors_scratch,
+            );
+            if lease_ancestors_scratch.capacity() > 1024 {
+                *lease_ancestors_scratch = Vec::with_capacity(128);
+            }
+            res
+        };
+        let prepared_submit = match prepared_submit {
             Ok(p) => p,
             Err(e) => {
-                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-                unsafe {
-                    nm_pm4_a740_result_free(&mut seg_res);
-                }
                 g.last_error = format!("lifecycle.prepare_submit failed: {:?}", e);
                 return NM_V2_ERR_PLAN;
             }
@@ -7743,9 +7865,6 @@ fn batch_commit_impl(
                     let wc = seg_res.word_count;
                     let i2w = seg_res.ib2_word_count;
                     let i2p = seg_res.ib2_patch_count;
-                    unsafe {
-                        nm_pm4_a740_result_free(&mut seg_res);
-                    }
                     g.last_error = format!(
                         "pm4 emitter returned null ptrs segs={} words={} ib2_words={} ib2_patches={}",
                         sc, wc, i2w, i2p
@@ -7784,9 +7903,6 @@ fn batch_commit_impl(
                     let wc = seg_res.word_count;
                     let i2w = seg_res.ib2_word_count;
                     let i2p = seg_res.ib2_patch_count;
-                    unsafe {
-                        nm_pm4_a740_result_free(&mut seg_res);
-                    }
                     g.last_error = format!(
                         "pm4 emitter invalid segment/ib2 slice segs={} words={} ib2_words={} ib2_patches={}",
                         sc, wc, i2w, i2p
@@ -7922,9 +8038,7 @@ fn batch_commit_impl(
                     r
                 }
             };
-            unsafe {
-                nm_pm4_a740_result_free(&mut seg_res);
-            }
+            drop(borrowed_pm4);
             match submit_res {
                 Ok(f) => f,
                 Err(e) => {
@@ -14592,7 +14706,139 @@ mod tests {
         let c8 = run_cs(res_view, &managed_seed);
         assert_eq!(c8, c7, "CB1 after CB2 already cleaned this gen must not double-clean");
 
-        // Verify destroy cleans up `root_cleaned_cpu_gen`.
+        // R16-1: Range-scoped `didModifyRange:` clean ONLY cleans the modified subrange union
+        // ([256, 512) U [1024, 1280) = 1024 bytes instead of full 4096B BO!).
+        let prev_bytes = {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            g.telemetry.cache_clean_bytes
+        };
+        assert_eq!(
+            unsafe {
+                nm_v2_resource_mark_cpu_written_range(
+                    dev,
+                    res_view.token_id,
+                    res_view.token_generation,
+                    res_view.token_kind,
+                    res_view.token_flags,
+                    256,
+                    256,
+                )
+            },
+            NM_V2_OK
+        );
+        assert_eq!(
+            unsafe {
+                nm_v2_resource_mark_cpu_written_range(
+                    dev,
+                    res_view.token_id,
+                    res_view.token_generation,
+                    res_view.token_kind,
+                    res_view.token_flags,
+                    1024,
+                    256,
+                )
+            },
+            NM_V2_OK
+        );
+        let c9 = run_cs(res_view, &managed_seed);
+        assert_eq!(c9, c8 + 1);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(
+                g.telemetry.cache_clean_bytes - prev_bytes,
+                1280 - 256,
+                "R16-1 must clean only merged dirty subrange [256, 1280) = 1024 bytes"
+            );
+            assert!(!g.root_dirty_byte_range.contains_key(&res_managed.token_id));
+        }
+
+        // R16-1 MUST-FIX #1: Sub-view at non-zero offset (512..1536): in-bounds cleans 128B,
+        // while view-OOB (off=512, len=1024 > view_sz=1024) conservatively falls back to full 4096B BO!
+        let mut res_sub = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                res_managed.token_id,
+                res_managed.token_generation,
+                res_managed.token_kind,
+                res_managed.token_flags,
+                ResourceKind::Buffer as u16,
+                512,
+                1024,
+                0,
+                1024,
+                1,
+                1024,
+                &mut res_sub,
+            ),
+            NM_V2_OK
+        );
+        let prev_sub = {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            g.telemetry.cache_clean_bytes
+        };
+        assert_eq!(
+            unsafe {
+                nm_v2_resource_mark_cpu_written_range(
+                    dev,
+                    res_sub.token_id,
+                    res_sub.token_generation,
+                    res_sub.token_kind,
+                    res_sub.token_flags,
+                    64,
+                    128,
+                )
+            },
+            NM_V2_OK
+        );
+        let c10 = run_cs(res_sub, &managed_seed);
+        assert_eq!(c10, c9 + 1);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.telemetry.cache_clean_bytes - prev_sub, 128);
+        }
+        let prev_oob = {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            g.telemetry.cache_clean_bytes
+        };
+        assert_eq!(
+            unsafe {
+                nm_v2_resource_mark_cpu_written_range(
+                    dev,
+                    res_sub.token_id,
+                    res_sub.token_generation,
+                    res_sub.token_kind,
+                    res_sub.token_flags,
+                    512,
+                    1024, // exceeds view_sz=1024 even though 512+512+1024 <= root_sz=4096!
+                )
+            },
+            NM_V2_OK
+        );
+        let c11 = run_cs(res_sub, &managed_seed);
+        assert_eq!(c11, c10 + 1);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.telemetry.cache_clean_bytes - prev_oob, 4096, "view-OOB must fall back to full BO clean");
+        }
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                res_sub.token_id,
+                res_sub.token_generation,
+                res_sub.token_kind,
+                res_sub.token_flags,
+            ),
+            NM_V2_OK
+        );
+
+        // Verify destroy cleans up `root_cleaned_cpu_gen` and `root_dirty_byte_range`.
         assert_eq!(
             nm_v2_resource_destroy(
                 dev,

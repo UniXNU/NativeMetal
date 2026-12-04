@@ -2212,17 +2212,34 @@ impl CommandPlan {
         let mut cur_pass_id = 0u32;
         let mut cur_pass_unsplittable = false;
 
-        let ensure_res = |tok: NmResourceToken,
-                          resources: &mut Vec<NmResourceDescriptor>,
-                          map: &mut crate::FxHashMap<(u64, u32), u32>|
+        // R16-2: 2-slot MRU cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens.
+        let mut last_res0: ((u64, u32), u32) = ((0, 0), 0);
+        let mut last_res1: ((u64, u32), u32) = ((0, 0), 0);
+        let mut ensure_res = |tok: NmResourceToken,
+                              resources: &mut Vec<NmResourceDescriptor>,
+                              map: &mut crate::FxHashMap<(u64, u32), u32>|
          -> Result<u32, PlanError> {
-            if let Some(&idx) = map.get(&(tok.id, tok.generation)) {
+            let key = (tok.id, tok.generation);
+            if key.0 != 0 {
+                if last_res0.0 == key {
+                    return Ok(last_res0.1);
+                }
+                if last_res1.0 == key {
+                    core::mem::swap(&mut last_res0, &mut last_res1);
+                    return Ok(last_res0.1);
+                }
+            }
+            if let Some(&idx) = map.get(&key) {
+                last_res1 = last_res0;
+                last_res0 = (key, idx);
                 return Ok(idx);
             }
             let managed = registry.get_live(tok)?;
             let idx = resources.len() as u32;
             resources.push(managed.descriptor);
-            map.insert((tok.id, tok.generation), idx);
+            map.insert(key, idx);
+            last_res1 = last_res0;
+            last_res0 = (key, idx);
             Ok(idx)
         };
 
@@ -7000,12 +7017,23 @@ impl BatchLifecycleManager {
         &self,
         registry: &ResourceRegistry,
         batch_id: u64,
+        leases: ResourceLeaseSet,
+    ) -> Result<PreparedSubmit, PlanError> {
+        let mut ancestors = Vec::new();
+        self.prepare_submit_in_place_with_scratch(registry, batch_id, leases, &mut ancestors)
+    }
+
+    pub fn prepare_submit_in_place_with_scratch(
+        &self,
+        registry: &ResourceRegistry,
+        batch_id: u64,
         mut leases: ResourceLeaseSet,
+        ancestors_scratch: &mut Vec<(NmResourceToken, u32)>,
     ) -> Result<PreparedSubmit, PlanError> {
         if self.inflight.len() >= self.max_inflight {
             return Err(PlanError::InflightLimitExceeded(self.max_inflight));
         }
-        registry.prepare_leases_in_place(&mut leases)?;
+        registry.prepare_leases_in_place_with_scratch(&mut leases, ancestors_scratch)?;
         Ok(PreparedSubmit { batch_id, leases })
     }
 

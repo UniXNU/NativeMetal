@@ -812,7 +812,16 @@ impl ResourceRegistry {
         &self,
         leases: &mut ResourceLeaseSet,
     ) -> Result<(), ResourceError> {
-        let mut ancestors: Vec<(NmResourceToken, u32)> = Vec::new();
+        let mut ancestors = Vec::new();
+        self.prepare_leases_in_place_with_scratch(leases, &mut ancestors)
+    }
+
+    pub fn prepare_leases_in_place_with_scratch(
+        &self,
+        leases: &mut ResourceLeaseSet,
+        ancestors: &mut Vec<(NmResourceToken, u32)>,
+    ) -> Result<(), ResourceError> {
+        ancestors.clear();
         for (token, access) in leases.iter() {
             let first = self.get_live(token)?;
             first
@@ -842,7 +851,7 @@ impl ResourceRegistry {
                 }
             }
         }
-        for (anc, access) in ancestors {
+        for (anc, access) in ancestors.drain(..) {
             leases.insert_no_tx(anc, access);
         }
         Ok(())

@@ -210,6 +210,12 @@ struct HeapHazardState {
     zero_ranges: FxHashMap<((u64, u32, u16, u16), u64), (NmResourceToken, AccessSummary)>,
     /// Rare unranged children/views of a heap keyed by token so sibling unranged views never alias sub-ranges.
     unranged_children: FxHashMap<(u64, u32, u16, u16), (NmResourceToken, AccessSummary)>,
+    /// R16-2: Conservative flags tracking whether any entry in `ranges`/`zero_ranges`/`unranged_children`
+    /// has an unsynced write. When `false` and the current access is read-only (`!cur_writes`),
+    /// read-after-read can never trigger a hazard -> skips O(K) hash-map scan completely!
+    any_range_write: bool,
+    any_zero_write: bool,
+    any_unranged_write: bool,
 }
 
 /// Tracks RAW, WAR, WAW, and aliased-heap hazards inside a command buffer and emits minimal barriers.
@@ -310,23 +316,27 @@ impl HazardTracker {
                                 &mut flush_gpu_writes,
                                 &mut invalidate_gpu_reads,
                             );
-                            for summary in state.ranges.values() {
-                                summary.check_hazard(
-                                    cur_reads,
-                                    cur_writes,
-                                    &mut src_stages,
-                                    &mut flush_gpu_writes,
-                                    &mut invalidate_gpu_reads,
-                                );
+                            if cur_writes || state.any_range_write {
+                                for summary in state.ranges.values() {
+                                    summary.check_hazard(
+                                        cur_reads,
+                                        cur_writes,
+                                        &mut src_stages,
+                                        &mut flush_gpu_writes,
+                                        &mut invalidate_gpu_reads,
+                                    );
+                                }
                             }
-                            for (_, summary) in state.zero_ranges.values() {
-                                summary.check_hazard(
-                                    cur_reads,
-                                    cur_writes,
-                                    &mut src_stages,
-                                    &mut flush_gpu_writes,
-                                    &mut invalidate_gpu_reads,
-                                );
+                            if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
+                                for (_, summary) in state.zero_ranges.values() {
+                                    summary.check_hazard(
+                                        cur_reads,
+                                        cur_writes,
+                                        &mut src_stages,
+                                        &mut flush_gpu_writes,
+                                        &mut invalidate_gpu_reads,
+                                    );
+                                }
                             }
                         }
                     }
@@ -358,23 +368,27 @@ impl HazardTracker {
                         &mut flush_gpu_writes,
                         &mut invalidate_gpu_reads,
                     );
-                    for summary in state.ranges.values() {
-                        summary.check_hazard(
-                            cur_reads,
-                            cur_writes,
-                            &mut src_stages,
-                            &mut flush_gpu_writes,
-                            &mut invalidate_gpu_reads,
-                        );
+                    if cur_writes || state.any_range_write {
+                        for summary in state.ranges.values() {
+                            summary.check_hazard(
+                                cur_reads,
+                                cur_writes,
+                                &mut src_stages,
+                                &mut flush_gpu_writes,
+                                &mut invalidate_gpu_reads,
+                            );
+                        }
                     }
-                    for (_, summary) in state.zero_ranges.values() {
-                        summary.check_hazard(
-                            cur_reads,
-                            cur_writes,
-                            &mut src_stages,
-                            &mut flush_gpu_writes,
-                            &mut invalidate_gpu_reads,
-                        );
+                    if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
+                        for (_, summary) in state.zero_ranges.values() {
+                            summary.check_hazard(
+                                cur_reads,
+                                cur_writes,
+                                &mut src_stages,
+                                &mut flush_gpu_writes,
+                                &mut invalidate_gpu_reads,
+                            );
+                        }
                     }
                     true
                     } else {
@@ -390,6 +404,8 @@ impl HazardTracker {
                             state.whole.clear_synced(cur_writes);
                             state.ranges.retain(|_, s| s.clear_synced(cur_writes));
                             state.zero_ranges.retain(|_, (_, s)| s.clear_synced(cur_writes));
+                            state.any_range_write = false;
+                            state.any_zero_write = false;
                         }
                     }
                 }
@@ -411,32 +427,38 @@ impl HazardTracker {
                     &mut flush_gpu_writes,
                     &mut invalidate_gpu_reads,
                 );
-                for summary in state.ranges.values() {
-                    summary.check_hazard(
-                        cur_reads,
-                        cur_writes,
-                        &mut src_stages,
-                        &mut flush_gpu_writes,
-                        &mut invalidate_gpu_reads,
-                    );
+                if cur_writes || state.any_range_write {
+                    for summary in state.ranges.values() {
+                        summary.check_hazard(
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
+                    }
                 }
-                for (_, summary) in state.zero_ranges.values() {
-                    summary.check_hazard(
-                        cur_reads,
-                        cur_writes,
-                        &mut src_stages,
-                        &mut flush_gpu_writes,
-                        &mut invalidate_gpu_reads,
-                    );
+                if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
+                    for (_, summary) in state.zero_ranges.values() {
+                        summary.check_hazard(
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
+                    }
                 }
-                for (_, summary) in state.unranged_children.values() {
-                    summary.check_hazard(
-                        cur_reads,
-                        cur_writes,
-                        &mut src_stages,
-                        &mut flush_gpu_writes,
-                        &mut invalidate_gpu_reads,
-                    );
+                if !state.unranged_children.is_empty() && (cur_writes || state.any_unranged_write) {
+                    for (_, summary) in state.unranged_children.values() {
+                        summary.check_hazard(
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
+                    }
                 }
                 if clear_history && src_stages != 0 {
                     state.whole.clear_synced(cur_writes);
@@ -445,6 +467,9 @@ impl HazardTracker {
                     state
                         .unranged_children
                         .retain(|_, (_, s)| s.clear_synced(cur_writes));
+                    state.any_range_write = false;
+                    state.any_zero_write = false;
+                    state.any_unranged_write = false;
                 }
                 if push_access {
                     state.whole.record(stage_mask, cur_reads, cur_writes);
@@ -492,6 +517,9 @@ impl HazardTracker {
                         .or_insert((token, AccessSummary::default()))
                         .1
                         .record(stage_mask, cur_reads, cur_writes);
+                    if cur_writes {
+                        state.any_unranged_write = true;
+                    }
                 }
             }
             AliasDomain::HeapRange(hr) => {
@@ -505,6 +533,78 @@ impl HazardTracker {
                     );
                 }
                 let hkey = Self::heap_key(hr.heap_token);
+                if !push_access && !clear_history {
+                    if let Some(state) = self.heap_states.get(&hkey) {
+                        state.whole.check_hazard(
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
+                        if cur_writes || state.any_range_write {
+                            for (&(off, sz), summary) in &state.ranges {
+                                let overlaps = if hr.size > 0 {
+                                    heap_ranges_overlap(off, sz, hr.offset, hr.size)
+                                } else {
+                                    heap_ranges_overlap(off, sz, hr.offset, 0)
+                                        || registry.has_ancestor_with_heap_range(token, hr.heap_token, off, sz)
+                                };
+                                if overlaps {
+                                    summary.check_hazard(
+                                        cur_reads,
+                                        cur_writes,
+                                        &mut src_stages,
+                                        &mut flush_gpu_writes,
+                                        &mut invalidate_gpu_reads,
+                                    );
+                                }
+                            }
+                        }
+                        if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
+                            for (&(_, z_off), &(prev_tok, summary)) in &state.zero_ranges {
+                                let aliases = if hr.size > 0 {
+                                    heap_ranges_overlap(hr.offset, hr.size, z_off, 0)
+                                        || registry.resources_alias(prev_tok, token)
+                                } else {
+                                    prev_tok == token || registry.resources_alias(prev_tok, token)
+                                };
+                                if aliases {
+                                    summary.check_hazard(
+                                        cur_reads,
+                                        cur_writes,
+                                        &mut src_stages,
+                                        &mut flush_gpu_writes,
+                                        &mut invalidate_gpu_reads,
+                                    );
+                                }
+                            }
+                        }
+                        if !state.unranged_children.is_empty() && (cur_writes || state.any_unranged_write) {
+                            for &(prev_tok, summary) in state.unranged_children.values() {
+                                if registry.resources_alias(prev_tok, token) {
+                                    summary.check_hazard(
+                                        cur_reads,
+                                        cur_writes,
+                                        &mut src_stages,
+                                        &mut flush_gpu_writes,
+                                        &mut invalidate_gpu_reads,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    return if src_stages != 0 {
+                        Some(BarrierRequirement {
+                            src_stages,
+                            dst_stages: stage_mask,
+                            flush_gpu_writes,
+                            invalidate_gpu_reads,
+                        })
+                    } else {
+                        None
+                    };
+                }
                 let pool = &mut self.heap_state_pool;
                 let state = self
                     .heap_states
@@ -517,24 +617,26 @@ impl HazardTracker {
                     &mut flush_gpu_writes,
                     &mut invalidate_gpu_reads,
                 );
-                for (&(off, sz), summary) in &state.ranges {
-                    let overlaps = if hr.size > 0 {
-                        heap_ranges_overlap(off, sz, hr.offset, hr.size)
-                    } else {
-                        heap_ranges_overlap(off, sz, hr.offset, 0)
-                            || registry.has_ancestor_with_heap_range(token, hr.heap_token, off, sz)
-                    };
-                    if overlaps {
-                        summary.check_hazard(
-                            cur_reads,
-                            cur_writes,
-                            &mut src_stages,
-                            &mut flush_gpu_writes,
-                            &mut invalidate_gpu_reads,
-                        );
+                if cur_writes || state.any_range_write {
+                    for (&(off, sz), summary) in &state.ranges {
+                        let overlaps = if hr.size > 0 {
+                            heap_ranges_overlap(off, sz, hr.offset, hr.size)
+                        } else {
+                            heap_ranges_overlap(off, sz, hr.offset, 0)
+                                || registry.has_ancestor_with_heap_range(token, hr.heap_token, off, sz)
+                        };
+                        if overlaps {
+                            summary.check_hazard(
+                                cur_reads,
+                                cur_writes,
+                                &mut src_stages,
+                                &mut flush_gpu_writes,
+                                &mut invalidate_gpu_reads,
+                            );
+                        }
                     }
                 }
-                if !state.zero_ranges.is_empty() {
+                if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
                     for (&(_, z_off), &(prev_tok, summary)) in &state.zero_ranges {
                         let aliases = if hr.size > 0 {
                             heap_ranges_overlap(hr.offset, hr.size, z_off, 0)
@@ -553,7 +655,7 @@ impl HazardTracker {
                         }
                     }
                 }
-                if !state.unranged_children.is_empty() {
+                if !state.unranged_children.is_empty() && (cur_writes || state.any_unranged_write) {
                     for &(prev_tok, summary) in state.unranged_children.values() {
                         if registry.resources_alias(prev_tok, token) {
                             summary.check_hazard(
@@ -623,6 +725,9 @@ impl HazardTracker {
                             .entry((hr.offset, hr.size))
                             .or_default()
                             .record(stage_mask, cur_reads, cur_writes);
+                        if cur_writes {
+                            state.any_range_write = true;
+                        }
                     } else {
                         state
                             .zero_ranges
@@ -630,6 +735,9 @@ impl HazardTracker {
                             .or_insert((token, AccessSummary::default()))
                             .1
                             .record(stage_mask, cur_reads, cur_writes);
+                        if cur_writes {
+                            state.any_zero_write = true;
+                        }
                     }
                 }
             }
@@ -659,6 +767,9 @@ impl HazardTracker {
                 st.ranges.clear();
                 st.zero_ranges.clear();
                 st.unranged_children.clear();
+                st.any_range_write = false;
+                st.any_zero_write = false;
+                st.any_unranged_write = false;
                 self.heap_state_pool.push(st);
             }
         }

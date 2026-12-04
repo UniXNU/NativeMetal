@@ -609,32 +609,45 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         size_t size() const { return len; }
         bool empty() const { return len == 0; }
     };
-    std::vector<uint32_t> reloc_offsets;
-    std::vector<NmRelocEntry> reloc_sorted;
+    // R16-0: Keep CSR reloc index built via thread-local scratch (zero heap allocs) even
+    // under `skip_reloc_tables` so GMEM UAV write & pass-fusion overlap checks (`L2225`/`L2253`/`L2347`)
+    // stay 100% exact while `IbWriter` still skips output `bo_refs`/`relocs` table construction.
+    static thread_local std::vector<uint32_t> tls_reloc_offsets;
+    static thread_local std::vector<NmRelocEntry> tls_reloc_sorted;
+    static thread_local std::vector<uint32_t> tls_reloc_cursor;
     const NmRelocEntry *reloc_base = nullptr;
-    if (!limits.skip_reloc_tables) {
-        reloc_offsets.assign(hdr.command_count + 1u, 0u);
+    const uint32_t *reloc_offsets_ptr = nullptr;
+    if (hdr.reloc_count > 0 && hdr.command_count > 0) {
+        const size_t offset_len = static_cast<size_t>(hdr.command_count) + 1u;
+        if (tls_reloc_offsets.capacity() > 65536u && offset_len <= 16384u) {
+            std::vector<uint32_t>().swap(tls_reloc_offsets);
+        }
+        tls_reloc_offsets.assign(offset_len, 0u);
         reloc_base = relocs;
         bool relocs_monotonic = true;
         for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
             const uint32_t ci = relocs[i].command_index;
-            reloc_offsets[ci + 1u] += 1u;
+            tls_reloc_offsets[ci + 1u] += 1u;
             if (i > 0 && ci < relocs[i - 1u].command_index) {
                 relocs_monotonic = false;
             }
         }
         for (uint32_t c = 0; c < hdr.command_count; ++c) {
-            reloc_offsets[c + 1u] += reloc_offsets[c];
+            tls_reloc_offsets[c + 1u] += tls_reloc_offsets[c];
         }
-        if (!relocs_monotonic && hdr.reloc_count > 0) {
-            reloc_sorted.resize(hdr.reloc_count);
-            std::vector<uint32_t> cursor(reloc_offsets.begin(), reloc_offsets.begin() + hdr.command_count);
+        if (!relocs_monotonic) {
+            if (tls_reloc_sorted.capacity() > 65536u && hdr.reloc_count <= 16384u) {
+                std::vector<NmRelocEntry>().swap(tls_reloc_sorted);
+            }
+            tls_reloc_sorted.resize(hdr.reloc_count);
+            tls_reloc_cursor.assign(tls_reloc_offsets.begin(), tls_reloc_offsets.begin() + hdr.command_count);
             for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
                 const uint32_t ci = relocs[i].command_index;
-                reloc_sorted[cursor[ci]++] = relocs[i];
+                tls_reloc_sorted[tls_reloc_cursor[ci]++] = relocs[i];
             }
-            reloc_base = reloc_sorted.data();
+            reloc_base = tls_reloc_sorted.data();
         }
+        reloc_offsets_ptr = tls_reloc_offsets.data();
     }
     struct RelocsByCmd {
         const NmRelocEntry *base;
@@ -645,7 +658,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             const uint32_t end = offsets[idx + 1u];
             return RelocSpan{base ? (base + start) : nullptr, end - start};
         }
-    } relocs_by_cmd{reloc_base, reloc_offsets.empty() ? nullptr : reloc_offsets.data()};
+    } relocs_by_cmd{reloc_base, reloc_offsets_ptr};
 
     IbWriter writer(limits, std::move(out));
     writer.reserve_words(std::min<size_t>(
@@ -1918,16 +1931,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         scratch_lim.max_segments = 1;
                         scratch_lim.emit_ib1_preamble = false;
 
-                        IbWriter preamble_scratch(scratch_lim);
+                        // R16-4: Reuse thread-local SegmentedBatch scratch for GMEM preamble &
+                        // draw body (zero per-pass operator new/delete; trimmed if > 262144 words).
+                        static thread_local SegmentedBatch tls_gmem_preamble_batch;
+                        static thread_local SegmentedBatch tls_gmem_body_batch;
+                        static thread_local std::vector<uint32_t> tls_body_fb_load_offsets;
+                        if (tls_gmem_preamble_batch.words.capacity() > 65536u) {
+                            std::vector<uint32_t>().swap(tls_gmem_preamble_batch.words);
+                        }
+                        if (tls_gmem_body_batch.words.capacity() > 262144u) {
+                            std::vector<uint32_t>().swap(tls_gmem_body_batch.words);
+                        }
+                        IbWriter preamble_scratch(scratch_lim, std::move(tls_gmem_preamble_batch));
                         st = preamble_scratch.ensure_budget(640, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                         if (st != NM_EMIT_OK) return st;
                         st = emit_gmem_pass_preamble(preamble_scratch, rp, plan);
                         if (st != NM_EMIT_OK) return st;
-                        SegmentedBatch preamble_batch{};
-                        st = preamble_scratch.finish(preamble_batch);
+                        st = preamble_scratch.finish(tls_gmem_preamble_batch);
                         if (st != NM_EMIT_OK) return st;
+                        SegmentedBatch &preamble_batch = tls_gmem_preamble_batch;
 
-                        IbWriter body_scratch(scratch_lim);
+                        IbWriter body_scratch(scratch_lim, std::move(tls_gmem_body_batch));
                         st = body_scratch.ensure_budget(
                             scratch_lim.max_dwords_per_ib > 16u ? (scratch_lim.max_dwords_per_ib - 16u) : 0u,
                             0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
@@ -1936,7 +1960,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (st != NM_EMIT_OK) return st;
                         // Body word offsets right after each framebuffer-fetch pipeline bind
                         // (SB6_FS_TEX reload points for the tile loop).
-                        std::vector<uint32_t> body_fb_load_offsets;
+                        tls_body_fb_load_offsets.clear();
+                        std::vector<uint32_t> &body_fb_load_offsets = tls_body_fb_load_offsets;
                         PassInnerState gmem_pstate{};
                         gmem_pstate.rt_w = rp.render_width;
                         gmem_pstate.rt_h = rp.render_height;
@@ -1989,9 +2014,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         bool body_sds_active = (gmem_pstate.last_sds_va != 0ULL);
                         st = body_scratch.end_pass(pass_id);
                         if (st != NM_EMIT_OK) return st;
-                        SegmentedBatch body_batch{};
-                        st = body_scratch.finish(body_batch);
+                        st = body_scratch.finish(tls_gmem_body_batch);
                         if (st != NM_EMIT_OK) return st;
+                        SegmentedBatch &body_batch = tls_gmem_body_batch;
 
                         // Deduplicate BO refs & sum relocs across [ci .. end_ci] for exact budgeting.
                         PassTokenList unique_bos;
@@ -5712,12 +5737,36 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
 
 namespace {
 
+thread_local nm::pm4::SegmentedBatch g_tls_emit_batch;
+thread_local bool g_tls_emit_borrowed = false;
+
+void trim_tls_emit_batch(nm::pm4::SegmentedBatch &batch) {
+    // Cap retained TLS scratch capacity (<= 2 MiB words / 1 MiB IB2) so occasional huge
+    // frames do not pin excess memory permanently on idle threads.
+    if (batch.words.capacity() > 524288u) {
+        std::vector<uint32_t>().swap(batch.words);
+    }
+    if (batch.ib2_words.capacity() > 262144u) {
+        std::vector<uint32_t>().swap(batch.ib2_words);
+    }
+    if (batch.bo_refs.capacity() > 4096u) {
+        decltype(batch.bo_refs)().swap(batch.bo_refs);
+    }
+    if (batch.relocs.capacity() > 8192u) {
+        decltype(batch.relocs)().swap(batch.relocs);
+    }
+}
+
 NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
                                   uint64_t expected_as_generation,
                                   const NmPm4EmitConfig *config,
                                   int verify_checksum,
+                                  bool borrow_tls,
                                   NmPm4SegmentedResult *out_result) {
     if (!out_result) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (g_tls_emit_borrowed) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     std::memset(out_result, 0, sizeof(*out_result));
@@ -5744,8 +5793,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
             limits.lrz_tracker = config->lrz_tracker;
         }
 
-        static thread_local nm::pm4::SegmentedBatch tls_batch;
-        nm::pm4::SegmentedBatch &batch = tls_batch;
+        nm::pm4::SegmentedBatch &batch = g_tls_emit_batch;
         NmEmitStatus st = nm::pm4::emit_command_batch_opts(
             batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, batch);
         if (st != NM_EMIT_OK) {
@@ -5763,7 +5811,29 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
                 std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
                     "ci=%u op=%u tag=%s no_rp", g_pm4_last_ci, g_pm4_last_op, g_pm4_last_tag);
             }
+            trim_tls_emit_batch(batch);
             return st;
+        }
+
+        const bool skip_reloc_tables =
+            config && ((config->flags & NM_PM4_EMIT_FLAG_NO_RELOC_TABLES) != 0u);
+
+        if (borrow_tls) {
+            auto borrow_vec = [](auto &vec, auto *&ptr, uint32_t &cnt) {
+                cnt = static_cast<uint32_t>(vec.size());
+                ptr = vec.empty() ? nullptr : vec.data();
+            };
+            borrow_vec(batch.words, out_result->words, out_result->word_count);
+            borrow_vec(batch.segments, out_result->segments, out_result->segment_count);
+            if (!skip_reloc_tables) {
+                borrow_vec(batch.bo_refs, out_result->bo_refs, out_result->bo_ref_count);
+                borrow_vec(batch.relocs, out_result->relocs, out_result->reloc_count);
+                borrow_vec(batch.fences, out_result->fences, out_result->fence_count);
+            }
+            borrow_vec(batch.ib2_words, out_result->ib2_words, out_result->ib2_word_count);
+            borrow_vec(batch.ib2_patches, out_result->ib2_patches, out_result->ib2_patch_count);
+            g_tls_emit_borrowed = true;
+            return NM_EMIT_OK;
         }
 
         auto alloc_copy = [](auto &vec, auto *&ptr, uint32_t &cnt) -> bool {
@@ -5779,9 +5849,6 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
             return true;
         };
 
-        const bool skip_reloc_tables =
-            config && ((config->flags & NM_PM4_EMIT_FLAG_NO_RELOC_TABLES) != 0u);
-
         if (!alloc_copy(batch.words, out_result->words, out_result->word_count) ||
             !alloc_copy(batch.segments, out_result->segments, out_result->segment_count) ||
             (!skip_reloc_tables &&
@@ -5791,29 +5858,17 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
             !alloc_copy(batch.ib2_words, out_result->ib2_words, out_result->ib2_word_count) ||
             !alloc_copy(batch.ib2_patches, out_result->ib2_patches, out_result->ib2_patch_count)) {
             nm_pm4_a740_result_free(out_result);
+            trim_tls_emit_batch(batch);
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
         }
-        // Cap retained TLS scratch capacity (<= 2 MiB words / 1 MiB IB2) so occasional huge
-        // frames do not pin excess memory permanently on idle threads.
-        if (batch.words.capacity() > 524288u) {
-            std::vector<uint32_t>().swap(batch.words);
-        }
-        if (batch.ib2_words.capacity() > 262144u) {
-            std::vector<uint32_t>().swap(batch.ib2_words);
-        }
-        if (batch.bo_refs.capacity() > 4096u) {
-            decltype(batch.bo_refs)().swap(batch.bo_refs);
-        }
-        if (batch.relocs.capacity() > 8192u) {
-            decltype(batch.relocs)().swap(batch.relocs);
-        }
+        trim_tls_emit_batch(batch);
         return NM_EMIT_OK;
 #if defined(__EXCEPTIONS) && __EXCEPTIONS
     } catch (const std::bad_alloc &) {
-        nm_pm4_a740_result_free(out_result);
+        if (!borrow_tls) nm_pm4_a740_result_free(out_result);
         return NM_EMIT_ERR_OUT_OF_CAPACITY;
     } catch (...) {
-        nm_pm4_a740_result_free(out_result);
+        if (!borrow_tls) nm_pm4_a740_result_free(out_result);
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 #endif
@@ -5827,7 +5882,7 @@ NmEmitStatus nm_pm4_a740_emit_batch(const uint8_t *batch_bytes, size_t batch_len
                                     uint64_t expected_as_generation,
                                     const NmPm4EmitConfig *config,
                                     NmPm4SegmentedResult *out_result) {
-    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, 1,
+    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, 1, false,
                                 out_result);
 }
 
@@ -5835,8 +5890,23 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess(const uint8_t *batch_bytes, size_t
                                               uint64_t expected_as_generation,
                                               const NmPm4EmitConfig *config,
                                               NmPm4SegmentedResult *out_result) {
-    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, 0,
+    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, 0, false,
                                 out_result);
+}
+
+NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed(const uint8_t *batch_bytes, size_t batch_len,
+                                                       uint64_t expected_as_generation,
+                                                       const NmPm4EmitConfig *config,
+                                                       NmPm4SegmentedResult *out_result) {
+    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, 0, true,
+                                out_result);
+}
+
+void nm_pm4_a740_release_borrowed(void) {
+    if (g_tls_emit_borrowed) {
+        g_tls_emit_borrowed = false;
+        trim_tls_emit_batch(g_tls_emit_batch);
+    }
 }
 
 const char *nm_pm4_a740_last_error_detail(void) {
