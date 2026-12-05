@@ -532,6 +532,48 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
                                                NmAirInspectedReflection *out_refl);
 void        nm_air_free_inspected_reflection(NmAirInspectedReflection *refl);
 
+/* On-demand metadata-only argument-buffer layout inspection for
+ * -[MTLFunction newArgumentEncoderWithBufferIndex:] and
+ * -[MTLArgumentEncoder newArgumentEncoderForBufferAtIndex:]. */
+typedef enum NmAirArgBufFieldKind {
+    NM_AIR_ARGBUF_CONSTANT = 0,
+    NM_AIR_ARGBUF_BUFFER   = 1,
+    NM_AIR_ARGBUF_TEXTURE  = 2,
+    NM_AIR_ARGBUF_SAMPLER  = 3,
+    NM_AIR_ARGBUF_VFT      = 4,
+} NmAirArgBufFieldKind;
+
+typedef struct NmAirArgBufSlot {
+    uint32_t argument_index;  /* Flattened Metal [[id(N)]] index */
+    uint32_t kind;            /* NmAirArgBufFieldKind */
+    uint32_t byte_offset;     /* Byte offset from start of this argument buffer */
+    uint32_t byte_size;       /* Byte size (8 for resource handles; exact size for constants) */
+    uint32_t nested_layout;   /* Index into layouts[] for nested air.indirect_buffer, or UINT32_MAX */
+} NmAirArgBufSlot;
+
+typedef struct NmAirArgBufLayout {
+    uint32_t encoded_length;
+    uint32_t alignment;
+    uint32_t slot_start;
+    uint32_t slot_count;
+} NmAirArgBufLayout;
+
+typedef struct NmAirInspectedArgBuf {
+    NmAirArgBufLayout *layouts; /* layouts[0] is the root argument buffer */
+    uint32_t           layout_count;
+    NmAirArgBufSlot   *slots;
+    uint32_t           slot_count;
+} NmAirInspectedArgBuf;
+
+NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_bytes,
+                                                    size_t metallib_size,
+                                                    const char *function_name,
+                                                    uint32_t buffer_index,
+                                                    const NmAirFuncConstValue *func_constants,
+                                                    uint32_t func_constant_count,
+                                                    NmAirInspectedArgBuf *out_argbuf);
+void        nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
+
 NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                            const NmAirCompileRequest *req,
                            NmAirCompiledShader *out_shader);
