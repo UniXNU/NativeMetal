@@ -377,6 +377,147 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
 #define NM_V2_HAS_AIR_REFLECTION_TYPES 0
 #endif
 
+#if NM_V2_HAS_AIR_CACHE || NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+static BOOL nm_v2_log_cache_enabled(void) {
+    static BOOL sEnabled = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NATIVE_METAL_LOG_CACHE");
+        sEnabled = (e && e[0] != '\0' && e[0] != '0');
+    });
+    return sEnabled;
+}
+
+static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const char *metalFilePrefix) {
+    if (!dir || dir.length == 0) return NO;
+    const char *utf8 = dir.fileSystemRepresentation;
+    if (!utf8 || utf8[0] == '\0') return NO;
+    const size_t len = strlen(utf8);
+    if (len >= 960u) return NO;
+
+    BOOL isDir = NO;
+    const BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
+    if (!exists) {
+        // Pass attributes:nil so NSFileManager does not follow mkdir() with chmod(),
+        // which Seatbelt profiles like Chromium gpu.sb deny (file-write-mode).
+        NSError *mkErr = nil;
+        if (![fm createDirectoryAtPath:dir
+           withIntermediateDirectories:YES
+                            attributes:nil
+                                 error:&mkErr]) {
+            return NO;
+        }
+    } else if (!isDir) {
+        return NO;
+    }
+
+    // Verify real file creation + unlink instead of relying solely on access(W_OK|X_OK):
+    // macOS Seatbelt sandboxes (e.g. Chromium gpu.sb allow-metal-shader-cache) restrict
+    // filenames inside com.apple.metal/<subdir>/ to ^(libraries|functions)[0-9]*\.data(\.tmp)?$.
+    char probePath[1024] = {0};
+    int n = 0;
+    if (metalFilePrefix && metalFilePrefix[0] != '\0') {
+        n = snprintf(probePath, sizeof(probePath), "%s/%s%u%04u.data.tmp",
+                     utf8, metalFilePrefix, (unsigned)getpid(), (unsigned)(arc4random() % 10000u));
+    } else {
+        n = snprintf(probePath, sizeof(probePath), "%s/.nm_probe.%d.%u",
+                     utf8, (int)getpid(), (unsigned)arc4random());
+    }
+    if (n <= 0 || (size_t)n >= sizeof(probePath)) return NO;
+    const int fd = open(probePath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) return NO;
+    close(fd);
+    (void)unlink(probePath);
+    return YES;
+}
+
+static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
+                                               const char *metalSandboxPrefix,
+                                               BOOL allowTempItemsFallback,
+                                               BOOL *outMetalSandboxNaming) {
+    if (outMetalSandboxNaming) *outMetalSandboxNaming = NO;
+    if (!subName || subName.length == 0) return nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    char darwinCacheBuf[1024] = {0};
+    const size_t dcLen = confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCacheBuf, sizeof(darwinCacheBuf));
+    NSString *darwinCache = nil;
+    if (dcLen > 1 && dcLen <= sizeof(darwinCacheBuf) && darwinCacheBuf[0] != '\0') {
+        darwinCache = [fm stringWithFileSystemRepresentation:darwinCacheBuf
+                                                      length:strlen(darwinCacheBuf)];
+    }
+
+    NSString *bundleId = [NSBundle mainBundle].bundleIdentifier;
+    if (bundleId.length > 0 &&
+        ([bundleId containsString:@"/"] || [bundleId isEqualToString:@"."] || [bundleId isEqualToString:@".."])) {
+        bundleId = nil;
+    }
+
+    auto tryDir = ^BOOL(NSString *dir, const char *probePrefix, BOOL isMetalNaming) {
+        if (!dir || dir.length == 0) return NO;
+        if (nm_v2_probe_writable_dir(fm, dir, probePrefix)) {
+            if (outMetalSandboxNaming) *outMetalSandboxNaming = isMetalNaming;
+            if (nm_v2_log_cache_enabled()) {
+                fprintf(stderr, "[NM-V2 pid=%d] cache[%s] -> %s (metal_naming=%d)\n",
+                        (int)getpid(), subName.UTF8String ?: "",
+                        dir.fileSystemRepresentation ?: "", isMetalNaming ? 1 : 0);
+            }
+            return YES;
+        }
+        return NO;
+    };
+
+    // 1. Unsandboxed reboot-persistent DARWIN_USER_CACHE_DIR/<subName> first.
+    if (darwinCache.length > 0) {
+        NSString *topDir = [darwinCache stringByAppendingPathComponent:subName];
+        if (tryDir(topDir, nullptr, NO)) return topDir;
+
+        // 2. Sandbox-whitelisted Apple Metal shader cache subtree:
+        //    <DARWIN_USER_CACHE_DIR>/<bundleId>/com.apple.metal/<subName>/{libraries,functions}<N>.data(.tmp)
+        //    Explicitly granted by Chromium gpu.sb (allow-metal-shader-cache) and macOS app sandboxes.
+        if (metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
+            if (bundleId.length > 0) {
+                NSString *bundleMetal = [[[darwinCache stringByAppendingPathComponent:bundleId]
+                                          stringByAppendingPathComponent:@"com.apple.metal"]
+                                         stringByAppendingPathComponent:subName];
+                if (tryDir(bundleMetal, metalSandboxPrefix, YES)) return bundleMetal;
+            }
+            NSString *rootMetal = [[darwinCache stringByAppendingPathComponent:@"com.apple.metal"]
+                                   stringByAppendingPathComponent:subName];
+            if (tryDir(rootMetal, metalSandboxPrefix, YES)) return rootMetal;
+        }
+    }
+
+    // 3. ~/Library/Caches fallback (also reboot-persistent for unsandboxed apps).
+    NSString *userCaches =
+        NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (userCaches.length > 0) {
+        NSString *dir = [userCaches stringByAppendingPathComponent:subName];
+        if (tryDir(dir, nullptr, NO)) return dir;
+    }
+
+    // 4. NSTemporaryDirectory() (and TemporaryItems for transient Clang module caches) + /var/tmp.
+    NSString *tmp = NSTemporaryDirectory();
+    if (tmp.length > 0) {
+        NSString *dir = [tmp stringByAppendingPathComponent:subName];
+        if (tryDir(dir, nullptr, NO)) return dir;
+        if (allowTempItemsFallback) {
+            NSString *tiDir = [[tmp stringByAppendingPathComponent:@"TemporaryItems"]
+                               stringByAppendingPathComponent:subName];
+            if (tryDir(tiDir, nullptr, NO)) return tiDir;
+        }
+    }
+    NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)getuid()];
+    if (tryDir(varTmp, nullptr, NO)) return varTmp;
+
+    if (nm_v2_log_cache_enabled()) {
+        fprintf(stderr, "[NM-V2 pid=%d] cache[%s] -> NONE (sandbox denied all candidates)\n",
+                (int)getpid(), subName.UTF8String ?: "");
+    }
+    return nil;
+}
+#endif
+
 #if NM_V2_HAS_AIR_CACHE
 static const char *nm_v2_air_cache_dir(void) {
     static char sCacheDir[1024] = {0};
@@ -451,54 +592,18 @@ static const char *nm_v2_air_cache_dir(void) {
         }
 
         // Prefer reboot-persistent per-user cache directories first (_CS_DARWIN_USER_CACHE_DIR,
-        // then ~/Library/Caches) so compiled .nmir3 shader caches for large apps/games survive
-        // reboots, falling back to NSTemporaryDirectory() and /var/tmp if sandboxed/denied.
-        NSMutableArray<NSString *> *candidates = [NSMutableArray arrayWithCapacity:4];
-        char darwinCacheBuf[1024] = {0};
-        const size_t dcLen = confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCacheBuf, sizeof(darwinCacheBuf));
-        if (dcLen > 1 && dcLen <= sizeof(darwinCacheBuf) && darwinCacheBuf[0] != '\0') {
-            NSString *dc = [fm stringWithFileSystemRepresentation:darwinCacheBuf
-                                                           length:strlen(darwinCacheBuf)];
-            if (dc && dc.length > 0) {
-                [candidates addObject:[dc stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"]];
+        // sandbox-whitelisted com.apple.metalfe / com.apple.metal subtrees, then ~/Library/Caches)
+        // so compiled .nmir3 shader caches survive reboots even inside strict sandboxes like
+        // Chromium gpu.sb, falling back to NSTemporaryDirectory() and /var/tmp if needed.
+        NSString *picked = nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-air-cache",
+                                                         "functions", NO, nullptr);
+        if (picked.length > 0) {
+            const char *utf8 = picked.fileSystemRepresentation;
+            const size_t len = utf8 ? strlen(utf8) : 0u;
+            if (len > 0 && len < sizeof(sCacheDir)) {
+                memcpy(sCacheDir, utf8, len + 1u);
+                sCacheEnabled = YES;
             }
-        }
-        NSString *userCaches =
-            NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-        if (userCaches && userCaches.length > 0) {
-            [candidates addObject:[userCaches stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"]];
-        }
-        NSString *tmp = NSTemporaryDirectory();
-        if (tmp && tmp.length > 0) {
-            [candidates addObject:[tmp stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"]];
-        }
-        [candidates addObject:[NSString stringWithFormat:@"/var/tmp/NativeAdrenoMetalV2-air-cache-%u",
-                                                         (unsigned)getuid()]];
-
-        for (NSString *dir in candidates) {
-            if (!dir || dir.length == 0) continue;
-            const char *utf8 = dir.fileSystemRepresentation;
-            if (!utf8 || utf8[0] == '\0') continue;
-            const size_t len = strlen(utf8);
-            if (len >= sizeof(sCacheDir)) continue;
-
-            BOOL isDir = NO;
-            const BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
-            if (!exists) {
-                NSError *mkErr = nil;
-                if (![fm createDirectoryAtPath:dir
-                   withIntermediateDirectories:YES
-                                    attributes:@{NSFilePosixPermissions: @0700}
-                                         error:&mkErr]) {
-                    continue;
-                }
-            } else if (!isDir) {
-                continue;
-            }
-            if (access(utf8, W_OK | X_OK) != 0) continue;
-            memcpy(sCacheDir, utf8, len + 1u);
-            sCacheEnabled = YES;
-            break;
         }
     });
     return sCacheEnabled ? sCacheDir : nullptr;
@@ -32315,41 +32420,48 @@ static inline qos_class_t nm_v2_floor_live_qos(qos_class_t qos) {
     return qos < QOS_CLASS_UTILITY ? QOS_CLASS_UTILITY : qos;
 }
 
-class NMV2LargeStackWorker {
+static constexpr uint32_t kNMV2MaxCompilerWorkers = 8u;
+static constexpr uint32_t kNMV2DefaultCompilerWorkers = 4u;
+
+class NMV2LargeStackPool {
 public:
     static constexpr size_t kStackBytes = 16u << 20;
 
-    bool run(void (^body)(void), qos_class_t callerQos = qos_class_self()) {
+    explicit NMV2LargeStackPool(uint32_t maxWorkers)
+        : maxWorkers_(std::max(1u, std::min(maxWorkers, kNMV2MaxCompilerWorkers))) {}
+
+    uint32_t maxWorkers() const { return maxWorkers_; }
+
+    bool run(void (^body)(uint32_t slotIdx), qos_class_t callerQos = qos_class_self()) {
         std::unique_lock<std::mutex> g(lock_);
-        if (!started_ && !startLocked()) return false;
-
         qos_class_t reqQos = nm_v2_floor_live_qos(callerQos);
-        if (busy_) {
-            const uint64_t seq = nextSeq_++;
-            waiting_.push_back({seq, reqQos});
-            boostActiveLocked(reqQos);
-            slotFree_.wait(g, [&] { return !busy_ && isNextWaiterLocked(seq); });
-            for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
-                if (it->seq == seq) {
-                    if (it->qos > reqQos) reqQos = it->qos;
-                    waiting_.erase(it);
-                    break;
-                }
-            }
-        }
 
+        int slotIdx = acquireSlotLocked(g, reqQos);
+        if (slotIdx < 0) return false;
+
+        Slot &slot = slots_[slotIdx];
         const qos_class_t launchQos = std::max(reqQos, maxWaitingQosLocked());
-        busy_ = true;
-        activeTaskRunning_ = true;
-        block_ = body;
-        activeQos_ = launchQos;
-        done_ = false;
-        wake_.notify_one();
-        finished_.wait(g, [&] { return done_; });
+        slot.busy = true;
+        slot.activeTaskRunning = true;
+        slot.block = body;
+        slot.activeQos = launchQos;
+        slot.done = false;
+        ++activeCount_;
+        if (activeCount_ > peakActive_) peakActive_ = activeCount_;
+
+        slot.wake.notify_one();
+        if (!waiting_.empty() && (findIdleStartedLocked() >= 0 || findUnstartedLocked() >= 0)) {
+            slotFree_.notify_all();
+        }
+        slot.finished.wait(g, [&] { return slot.done; });
+
         const uint64_t doneJobs = ++jobs_;
         const uint64_t boosts = qosBoosts_;
         const uint64_t waitHits = contendedWaits_;
-        busy_ = false;
+        const uint32_t startedNow = startedCount_;
+        const uint32_t peakNow = peakActive_;
+        if (activeCount_ > 0) --activeCount_;
+        slot.busy = false;
         g.unlock();
         slotFree_.notify_all();
 
@@ -32358,9 +32470,9 @@ public:
             return e && e[0] != '\0' && e[0] != '0';
         }();
         if (sLogAll || doneJobs == 1 || (doneJobs % 16) == 0) {
-            fprintf(stderr, "[NM-V2 pid=%d] LargeStackWorker jobs=%llu reused=%llu contended=%llu qos_boosts=%llu\n",
+            fprintf(stderr, "[NM-V2 pid=%d] LargeStackPool jobs=%llu workers=%u/%u peak=%u contended=%llu qos_boosts=%llu\n",
                     (int)getpid(), (unsigned long long)doneJobs,
-                    (unsigned long long)(doneJobs > 0 ? doneJobs - 1 : 0),
+                    (unsigned)startedNow, (unsigned)maxWorkers_, (unsigned)peakNow,
                     (unsigned long long)waitHits, (unsigned long long)boosts);
         }
         return true;
@@ -32371,6 +32483,96 @@ private:
         uint64_t seq = 0;
         qos_class_t qos = QOS_CLASS_UTILITY;
     };
+
+    struct Slot {
+        NMV2LargeStackPool *pool = nullptr;
+        uint32_t index = 0;
+        pthread_t thread{};
+        bool started = false;
+        bool failed = false;
+        bool busy = false;
+        bool activeTaskRunning = false;
+        bool done = false;
+        void (^block)(uint32_t) = nullptr;
+        qos_class_t activeQos = QOS_CLASS_UTILITY;
+        std::vector<pthread_override_t> activeOverrides;
+        std::condition_variable wake;
+        std::condition_variable finished;
+    };
+
+    int findIdleStartedLocked() const {
+        for (uint32_t i = 0; i < maxWorkers_; ++i) {
+            if (slots_[i].started && !slots_[i].busy) return (int)i;
+        }
+        return -1;
+    }
+
+    int findUnstartedLocked() const {
+        for (uint32_t i = 0; i < maxWorkers_; ++i) {
+            if (!slots_[i].started && !slots_[i].failed && !slots_[i].busy) return (int)i;
+        }
+        return -1;
+    }
+
+    bool startSlotLocked(uint32_t idx) {
+        Slot &slot = slots_[idx];
+        slot.pool = this;
+        slot.index = idx;
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) != 0) {
+            slot.failed = true;
+            return false;
+        }
+        const bool ok = (pthread_attr_setstacksize(&attr, kStackBytes) == 0) &&
+                        (pthread_create(&slot.thread, &attr, &NMV2LargeStackPool::entry, &slot) == 0);
+        pthread_attr_destroy(&attr);
+        if (ok) {
+            slot.started = true;
+            ++startedCount_;
+            return true;
+        }
+        slot.failed = true;
+        return false;
+    }
+
+    int tryClaimOrStartSlotLocked() {
+        int idx = findIdleStartedLocked();
+        if (idx >= 0) return idx;
+        while ((idx = findUnstartedLocked()) >= 0) {
+            if (startSlotLocked((uint32_t)idx)) return idx;
+        }
+        return -1;
+    }
+
+    int acquireSlotLocked(std::unique_lock<std::mutex> &g, qos_class_t &reqQos) {
+        if (waiting_.empty()) {
+            int idx = tryClaimOrStartSlotLocked();
+            if (idx >= 0) return idx;
+        }
+        if (startedCount_ == 0 && findUnstartedLocked() < 0) return -1;
+
+        const uint64_t seq = nextSeq_++;
+        waiting_.push_back({seq, reqQos});
+        boostActiveLocked(reqQos);
+
+        int claimed = -1;
+        slotFree_.wait(g, [&] {
+            if (!isNextWaiterLocked(seq)) return false;
+            claimed = tryClaimOrStartSlotLocked();
+            return claimed >= 0 || (startedCount_ == 0 && findUnstartedLocked() < 0);
+        });
+        for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
+            if (it->seq == seq) {
+                if (it->qos > reqQos) reqQos = it->qos;
+                waiting_.erase(it);
+                break;
+            }
+        }
+        if (claimed < 0) {
+            slotFree_.notify_all();
+        }
+        return claimed;
+    }
 
     qos_class_t maxWaitingQosLocked() const {
         qos_class_t best = QOS_CLASS_UTILITY;
@@ -32392,48 +32594,43 @@ private:
 
     void boostActiveLocked(qos_class_t target) {
         ++contendedWaits_;
-        if (!started_ || !activeTaskRunning_ || target <= activeQos_) return;
-        activeQos_ = target;
-        if (pthread_override_t tok = pthread_override_qos_class_start_np(thread_, target, 0)) {
-            activeOverrides_.push_back(tok);
-            ++qosBoosts_;
+        for (uint32_t i = 0; i < maxWorkers_; ++i) {
+            Slot &slot = slots_[i];
+            if (!slot.started || !slot.activeTaskRunning || target <= slot.activeQos) continue;
+            slot.activeQos = target;
+            if (pthread_override_t tok = pthread_override_qos_class_start_np(slot.thread, target, 0)) {
+                slot.activeOverrides.push_back(tok);
+                ++qosBoosts_;
+            }
         }
     }
 
     static void *entry(void *arg) {
-        static_cast<NMV2LargeStackWorker *>(arg)->loop();
+        Slot *slot = static_cast<Slot *>(arg);
+        slot->pool->loop(*slot);
         return nullptr;
     }
 
-    bool startLocked() {
-        pthread_attr_t attr;
-        if (pthread_attr_init(&attr) != 0) return false;
-        const bool ok = (pthread_attr_setstacksize(&attr, kStackBytes) == 0) &&
-                        (pthread_create(&thread_, &attr, &NMV2LargeStackWorker::entry, this) == 0);
-        pthread_attr_destroy(&attr);
-        started_ = ok;
-        return ok;
-    }
-
-    void loop() {
+    void loop(Slot &slot) {
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         std::unique_lock<std::mutex> g(lock_);
         for (;;) {
-            wake_.wait(g, [&] { return block_ != nullptr; });
-            void (^work)(void) = block_;
-            const qos_class_t qos = activeQos_;
-            block_ = nullptr;
+            slot.wake.wait(g, [&] { return slot.block != nullptr; });
+            void (^work)(uint32_t) = slot.block;
+            const qos_class_t qos = slot.activeQos;
+            const uint32_t idx = slot.index;
+            slot.block = nullptr;
             g.unlock();
 
             pthread_set_qos_class_self_np(qos, 0);
             @autoreleasepool {
-                work();
+                work(idx);
             }
 
             std::vector<pthread_override_t> toEnd;
             g.lock();
-            activeTaskRunning_ = false;
-            toEnd.swap(activeOverrides_);
+            slot.activeTaskRunning = false;
+            toEnd.swap(slot.activeOverrides);
             g.unlock();
 
             for (pthread_override_t tok : toEnd) {
@@ -32442,21 +32639,18 @@ private:
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
             g.lock();
-            done_ = true;
-            finished_.notify_one();
+            slot.done = true;
+            slot.finished.notify_one();
         }
     }
 
+    uint32_t maxWorkers_ = kNMV2DefaultCompilerWorkers;
+    uint32_t startedCount_ = 0;
+    uint32_t activeCount_ = 0;
+    uint32_t peakActive_ = 0;
     std::mutex lock_;
-    std::condition_variable wake_, finished_, slotFree_;
-    pthread_t thread_{};
-    bool started_ = false;
-    bool busy_ = false;
-    bool activeTaskRunning_ = false;
-    bool done_ = false;
-    void (^block_)(void) = nullptr;
-    qos_class_t activeQos_ = QOS_CLASS_UTILITY;
-    std::vector<pthread_override_t> activeOverrides_;
+    std::condition_variable slotFree_;
+    Slot slots_[kNMV2MaxCompilerWorkers];
     std::vector<Waiting> waiting_;
     uint64_t nextSeq_ = 1;
     uint64_t jobs_ = 0;
@@ -32464,15 +32658,35 @@ private:
     uint64_t qosBoosts_ = 0;
 };
 
-static void nm_v2_on_large_stack(void (^body)(void)) {
-    static NMV2LargeStackWorker *sWorker = nullptr;
+static uint32_t nm_v2_compiler_worker_count(void) {
+    static uint32_t sCount = kNMV2DefaultCompilerWorkers;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        sWorker = new NMV2LargeStackWorker();
+        const char *env = getenv("NATIVE_METAL_COMPILER_WORKERS");
+        if (env && env[0] != '\0') {
+            char *end = nullptr;
+            const unsigned long parsed = strtoul(env, &end, 10);
+            if (end && end != env) {
+                if (parsed < 1ul) sCount = 1u;
+                else if (parsed > kNMV2MaxCompilerWorkers) sCount = kNMV2MaxCompilerWorkers;
+                else sCount = (uint32_t)parsed;
+            }
+        }
     });
-    if (!sWorker || !sWorker->run(body)) {
+    return sCount;
+}
+
+static void nm_v2_on_large_stack(void (^body)(uint32_t slotIdx)) {
+    static NMV2LargeStackPool *sPool = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sPool = new NMV2LargeStackPool(nm_v2_compiler_worker_count());
+    });
+    if (!sPool || !sPool->run(body)) {
+        static std::mutex sFallbackLock;
+        std::lock_guard<std::mutex> guard(sFallbackLock);
         @autoreleasepool {
-            body();
+            body(0u);
         }
     }
 }
@@ -32521,16 +32735,22 @@ static NSData *nm_v2_extract_function_bitcode(NSData *metallib, NSString *funcNa
     return nil;
 }
 
-// Invoke Apple's MTLCompiler.framework codegen service (e.g. request 14: CoreImage/Metal DAG stitching -> AIR MTLB).
+// Invoke Apple's MTLCompiler.framework codegen service (e.g. request 13 MSL->MTLB, request 14 DAG stitching).
+// Each NMV2LargeStackPool worker slot owns its own lazily created MTLCodeGenService handle so multi-threaded
+// shader compilers (e.g. Chromium Skia Graphite / Dawn worker pools) compile cold shaders in parallel.
 static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
                                          const std::vector<uint8_t> &request,
                                          NSString **outWarnings,
                                          NSString **outFailure) {
-    static void *sService = nullptr;
+    static void *(*sCreateFn)(const char *) = nullptr;
     static void (*sBuild)(void *, void *, uint32_t, const void *, size_t, NMV2CodeGenReply) = nullptr;
+    static std::atomic<void *> sServices[kNMV2MaxCompilerWorkers];
+    static std::mutex sSvcInitLock;
     static dispatch_once_t sOnce;
-    static std::mutex sLock;
     dispatch_once(&sOnce, ^{
+        for (uint32_t i = 0; i < kNMV2MaxCompilerWorkers; ++i) {
+            sServices[i].store(nullptr, std::memory_order_relaxed);
+        }
         static const char kFramework[] = "/System/Library/PrivateFrameworks/MTLCompiler.framework";
         std::string path = std::string(kFramework) + "/MTLCompiler";
         void *library = dlopen(path.c_str(), RTLD_NOW);
@@ -32575,12 +32795,14 @@ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
                 library = dlopen(path.c_str(), RTLD_NOW);
             }
         }
-        void *(*createFn)(const char *) = library ? (void *(*)(const char *))dlsym(library, "MTLCodeGenServiceCreate") : nullptr;
+        sCreateFn = library ? (void *(*)(const char *))dlsym(library, "MTLCodeGenServiceCreate") : nullptr;
         sBuild = library ? (void (*)(void *, void *, uint32_t, const void *, size_t, NMV2CodeGenReply))dlsym(library, "MTLCodeGenServiceBuildRequest") : nullptr;
-        sService = (createFn && sBuild) ? createFn("native-metal-v2") : nullptr;
-        nm_v2_diag_logf("MTLCompiler init path=%s service=%p build=%p", path.c_str(), sService, (void *)sBuild);
+        void *svc0 = (sCreateFn && sBuild) ? sCreateFn("native-metal-v2") : nullptr;
+        sServices[0].store(svc0, std::memory_order_release);
+        nm_v2_diag_logf("MTLCompiler init path=%s service0=%p build=%p workers=%u",
+                        path.c_str(), svc0, (void *)sBuild, nm_v2_compiler_worker_count());
     });
-    if (!sService || !sBuild) {
+    if (!sServices[0].load(std::memory_order_acquire) || !sBuild) {
         if (outFailure) *outFailure = @"MTLCompiler.framework codegen service unavailable";
         return nil;
     }
@@ -32588,34 +32810,48 @@ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
     __block NSString *warned = nil;
     __block NSString *message = nil;
     __block bool called = false;
-    {
-        std::lock_guard<std::mutex> guard(sLock);
-        nm_v2_on_large_stack(^{
-            sBuild(sService, nullptr, reqType, request.data(), request.size(),
-                   ^(int32_t status, const void *reply, size_t length, const char *why) {
-                called = true;
-                uint32_t header = 0, warning = 0;
-                if (reply && length >= 16) {
-                    memcpy(&header, (const uint8_t *)reply + 8, 4);
-                    memcpy(&warning, (const uint8_t *)reply + 12, 4);
+    nm_v2_on_large_stack(^(uint32_t slotIdx) {
+        const uint32_t safeSlot = (slotIdx < kNMV2MaxCompilerWorkers) ? slotIdx : 0u;
+        void *slotService = sServices[safeSlot].load(std::memory_order_acquire);
+        if (!slotService) {
+            std::lock_guard<std::mutex> initGuard(sSvcInitLock);
+            slotService = sServices[safeSlot].load(std::memory_order_relaxed);
+            if (!slotService && sCreateFn) {
+                slotService = sCreateFn("native-metal-v2");
+                if (slotService) {
+                    sServices[safeSlot].store(slotService, std::memory_order_release);
+                    nm_v2_diag_logf("MTLCompiler lazy slot=%u service=%p", safeSlot, slotService);
                 }
-                if (status != 0 || !reply || length < 16 || (uint64_t)header + (uint64_t)warning > length) {
-                    message = (why && *why)
-                        ? [NSString stringWithUTF8String:why]
-                        : [NSString stringWithFormat:@"MTLCompiler failed (status=%d)", status];
-                    return;
-                }
-                if (warning > 0) {
-                    warned = [[NSString alloc] initWithBytes:(const uint8_t *)reply + header
-                                                      length:warning
-                                                    encoding:NSUTF8StringEncoding];
-                }
-                metallib = [NSData dataWithBytes:(const uint8_t *)reply + header + warning
-                                          length:length - header - warning];
-            });
+            }
+        }
+        if (!slotService) {
+            message = @"MTLCompiler slot codegen service unavailable";
+            return;
+        }
+        sBuild(slotService, nullptr, reqType, request.data(), request.size(),
+               ^(int32_t status, const void *reply, size_t length, const char *why) {
+            called = true;
+            uint32_t header = 0, warning = 0;
+            if (reply && length >= 16) {
+                memcpy(&header, (const uint8_t *)reply + 8, 4);
+                memcpy(&warning, (const uint8_t *)reply + 12, 4);
+            }
+            if (status != 0 || !reply || length < 16 || (uint64_t)header + (uint64_t)warning > length) {
+                message = (why && *why)
+                    ? [NSString stringWithUTF8String:why]
+                    : [NSString stringWithFormat:@"MTLCompiler failed (status=%d)", status];
+                return;
+            }
+            if (warning > 0) {
+                warned = [[NSString alloc] initWithBytes:(const uint8_t *)reply + header
+                                                  length:warning
+                                                encoding:NSUTF8StringEncoding];
+            }
+            metallib = [NSData dataWithBytes:(const uint8_t *)reply + header + warning
+                                      length:length - header - warning];
         });
-    }
-    if (!called) message = @"MTLCompiler did not answer";
+    });
+    if (!called && !message) message = @"MTLCompiler did not answer";
     if (outWarnings) *outWarnings = warned;
     if (outFailure) *outFailure = message;
     return message ? nil : metallib;
@@ -32631,6 +32867,34 @@ static NSString *nm_v2_msl_quote_arg(NSString *text) {
     NSString *escaped = [[text stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
                          stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
     return [NSString stringWithFormat:@"\"%@\"", escaped];
+}
+
+static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
+    static NSString *sDir = nil;
+    static BOOL sMetalNaming = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
+        if (disableEnv && disableEnv[0] == '1') {
+            return;
+        }
+        BOOL metalNaming = NO;
+        sDir = [nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-cache",
+                                              "libraries", NO, &metalNaming) copy];
+        sMetalNaming = metalNaming;
+    });
+    if (outMetalSandboxNaming) *outMetalSandboxNaming = sMetalNaming;
+    return sDir;
+}
+
+static NSString *nm_v2_msl_modules_cache_dir(void) {
+    static NSString *sDir = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sDir = [nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-modules",
+                                              nullptr, YES, nullptr) copy];
+    });
+    return sDir;
 }
 
 static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options, NSString **outCacheKeyArgs) {
@@ -32687,8 +32951,10 @@ static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options, NSString **o
     if (outCacheKeyArgs) {
         *outCacheKeyArgs = [args componentsJoinedByString:@" "];
     }
-    NSString *modCacheDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nm-v2-msl-modules"];
-    [args addObject:nm_v2_msl_quote_arg([@"-fmodules-cache-path=" stringByAppendingString:modCacheDir])];
+    NSString *modCacheDir = nm_v2_msl_modules_cache_dir();
+    if (modCacheDir.length > 0) {
+        [args addObject:nm_v2_msl_quote_arg([@"-fmodules-cache-path=" stringByAppendingString:modCacheDir])];
+    }
     return [args componentsJoinedByString:@" "];
 }
 #endif
@@ -32726,10 +32992,14 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
     return YES;
 }
 
-static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
-    NSString *tmpDir = NSTemporaryDirectory();
-    if (!tmpDir || tmpDir.length == 0 || !sourceUtf8) return nil;
-    NSString *cacheDir = [tmpDir stringByAppendingPathComponent:@"nm-v2-msl-cache"];
+static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+                                                 NSData *sourceUtf8,
+                                                 uint8_t outDigest[CC_SHA256_DIGEST_LENGTH],
+                                                 BOOL *outMetalSandboxNaming) {
+    BOOL metalNaming = NO;
+    NSString *cacheDir = nm_v2_msl_cache_dir(&metalNaming);
+    if (outMetalSandboxNaming) *outMetalSandboxNaming = metalNaming;
+    if (!cacheDir || cacheDir.length == 0 || !sourceUtf8) return nil;
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     static const char kTag[] = "nm-v2-msl-v2\0";
@@ -32743,6 +33013,19 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     CC_SHA256_Update(&ctx, sourceUtf8.bytes, (CC_LONG)sourceUtf8.length);
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &ctx);
+    if (outDigest) {
+        memcpy(outDigest, digest, CC_SHA256_DIGEST_LENGTH);
+    }
+    if (metalNaming) {
+        // Match Chromium / macOS Seatbelt allow-metal-shader-cache regex:
+        //   ^<dir>/com\.apple\.metal/[^/]+/libraries[0-9]*\.data(\.tmp)?$
+        uint64_t prefix = 0;
+        for (int i = 0; i < 8; ++i) {
+            prefix |= ((uint64_t)digest[i]) << (i * 8);
+        }
+        return [cacheDir stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"libraries%llu.data", (unsigned long long)prefix]];
+    }
     char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
     static const char kHex[] = "0123456789abcdef";
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
@@ -32751,6 +33034,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     }
     hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
     return [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mtlb", hex]];
+}
+
+static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
+    return nm_v2_msl_cache_path_and_digest(cacheKeyArgs, sourceUtf8, nullptr, nullptr);
 }
 #endif
 
@@ -32796,31 +33083,59 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
 #if NM_V2_HAS_AIR_COMPILER
     // In-process MTLCompiler.framework request 13 (works inside Chromium gpu.sb / strict sandboxes
     // where MTLCompilerService XPC is denied!), gated to modeled executable options and backed by
-    // a per-TMPDIR SHA-256 AIR MTLB cache (validated before publish, evicted on corruption).
+    // a sandbox-aware persistent SHA-256 AIR MTLB cache (validated before publish, evicted on corruption).
     NSData *srcUtf8 = nm_v2_msl_options_supported_inprocess(options)
         ? [source dataUsingEncoding:NSUTF8StringEncoding]
         : nil;
     if (srcUtf8 && srcUtf8.length > 0) {
         NSString *cacheKeyArgs = nil;
         NSString *compileArgs = nm_v2_msl_compile_args(options, &cacheKeyArgs);
-        NSString *cachePath = nm_v2_msl_cache_path(cacheKeyArgs, srcUtf8);
+        uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
+        BOOL metalNaming = NO;
+        NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
         if (cachePath.length > 0) {
-            // Read non-mmapped from writable TMPDIR to avoid SIGBUS on concurrent replacement.
+            // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
             NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
             if (cached) {
+                NSData *cachedMtlb = nil;
+                if (metalNaming) {
+                    // Envelope: "NMML" (4B) + full SHA-256 digest (32B) + raw MTLB payload.
+                    constexpr NSUInteger kHdr = 4u + CC_SHA256_DIGEST_LENGTH;
+                    const uint8_t *cb = (const uint8_t *)cached.bytes;
+                    if (cached.length >= kHdr + 4u &&
+                        memcmp(cb, "NMML", 4) == 0 &&
+                        memcmp(cb + 4, cacheDigest, CC_SHA256_DIGEST_LENGTH) == 0 &&
+                        memcmp(cb + kHdr, "MTLB", 4) == 0) {
+                        cachedMtlb = [cached subdataWithRange:NSMakeRange(kHdr, cached.length - kHdr)];
+                    }
+                } else if (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0) {
+                    cachedMtlb = cached;
+                }
                 NSError *cacheErr = nil;
-                id<MTLLibrary> cachedLib = (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0)
-                    ? [self _newLibraryFromMetallibNSData:cached error:&cacheErr]
+                id<MTLLibrary> cachedLib = cachedMtlb
+                    ? [self _newLibraryFromMetallibNSData:cachedMtlb error:&cacheErr]
                     : nil;
                 if (cachedLib) {
                     if ([cachedLib isKindOfClass:[NMV2Library class]]) {
                         nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
                     }
+                    static std::atomic<uint64_t> sMslHits{0};
+                    const uint64_t hits = sMslHits.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    if (nm_v2_log_cache_enabled() && (hits == 1u || (hits % 16u) == 0u)) {
+                        fprintf(stderr, "[NM-V2 pid=%d] msl_cache hits=%llu\n",
+                                (int)getpid(), (unsigned long long)hits);
+                    }
                     return cachedLib;
                 }
-                // Evict corrupt/truncated/poisoned cache entry and fall through to cold compile once.
-                (void)unlink(cachePath.UTF8String);
+                // Evict corrupt/truncated/mismatched cache entry and fall through to cold compile once.
+                (void)unlink(cachePath.fileSystemRepresentation);
             }
+        }
+        static std::atomic<uint64_t> sMslMisses{0};
+        const uint64_t misses = sMslMisses.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (nm_v2_log_cache_enabled() && (misses == 1u || (misses % 16u) == 0u)) {
+            fprintf(stderr, "[NM-V2 pid=%d] msl_cache misses=%llu\n",
+                    (int)getpid(), (unsigned long long)misses);
         }
         NSString *warnings = nil;
         NSString *failure = nil;
@@ -32832,7 +33147,36 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         memcpy(req.data() + 8, &optionBytes, 8);
         memcpy(req.data() + 16, srcUtf8.bytes, srcUtf8.length);
         memcpy(req.data() + 16 + sourceBytes, optStr, (size_t)optionBytes);
-        NSData *metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
+        // If Clang's module cache dir exists but has not yet built its initial metal_stdlib PCM
+        // (e.g. first compile after reboot), serialize ONLY the first request-13 compile so
+        // parallel workers do not collide on LLVM LockFileManager polling for monolithic_metal.pcm.
+        static std::atomic<bool> sPcmReady{false};
+        static std::mutex sPcmInitLock;
+        NSData *metallib = nil;
+        if (!sPcmReady.load(std::memory_order_acquire)) {
+            NSString *modDir = nm_v2_msl_modules_cache_dir();
+            if (modDir.length == 0) {
+                sPcmReady.store(true, std::memory_order_release);
+                metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
+            } else {
+                NSString *tsPath = [modDir stringByAppendingPathComponent:@"modules.timestamp"];
+                if (access(tsPath.fileSystemRepresentation, R_OK) == 0) {
+                    sPcmReady.store(true, std::memory_order_release);
+                    metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
+                } else {
+                    std::unique_lock<std::mutex> pcmGuard(sPcmInitLock);
+                    if (sPcmReady.load(std::memory_order_acquire)) {
+                        pcmGuard.unlock();
+                        metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
+                    } else {
+                        metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
+                        sPcmReady.store(true, std::memory_order_release);
+                    }
+                }
+            }
+        } else {
+            metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
+        }
         if (metallib && metallib.length >= 4u) {
             id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
             if (lib) {
@@ -32845,16 +33189,55 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                 }
                 // Publish to disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
                 if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
-                    NSString *dir = [cachePath stringByDeletingLastPathComponent];
-                    [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                                              withIntermediateDirectories:YES
-                                                               attributes:nil
-                                                                    error:nil];
-                    NSString *tmpFile = [NSString stringWithFormat:@"%@.tmp.%d.%u",
-                                         cachePath, (int)getpid(), arc4random()];
-                    if ([metallib writeToFile:tmpFile atomically:NO]) {
-                        if (rename(tmpFile.UTF8String, cachePath.UTF8String) != 0) {
-                            unlink(tmpFile.UTF8String);
+                    const char *finalFs = cachePath.fileSystemRepresentation;
+                    if (metalNaming) {
+                        NSString *tmpPath = [cachePath stringByAppendingString:@".tmp"];
+                        const char *tmpFs = tmpPath.fileSystemRepresentation;
+                        int fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+                        if (fd < 0 && errno == EEXIST) {
+                            struct stat stTmp{};
+                            if (stat(tmpFs, &stTmp) == 0 && (time(nullptr) - stTmp.st_mtime) > 30) {
+                                (void)unlink(tmpFs);
+                                fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+                            }
+                        }
+                        if (fd >= 0) {
+                            uint8_t hdr[4 + CC_SHA256_DIGEST_LENGTH];
+                            memcpy(hdr, "NMML", 4);
+                            memcpy(hdr + 4, cacheDigest, CC_SHA256_DIGEST_LENGTH);
+                            auto writeAll = [](int wfd, const uint8_t *p, size_t n) -> bool {
+                                size_t off = 0;
+                                while (off < n) {
+                                    ssize_t r = write(wfd, p + off, n - off);
+                                    if (r < 0) {
+                                        if (errno == EINTR) continue;
+                                        return false;
+                                    }
+                                    off += (size_t)r;
+                                }
+                                return true;
+                            };
+                            const bool ok = writeAll(fd, hdr, sizeof(hdr)) &&
+                                            writeAll(fd, (const uint8_t *)metallib.bytes, metallib.length);
+                            const bool closed = (close(fd) == 0);
+                            if (!ok || !closed || rename(tmpFs, finalFs) != 0) {
+                                (void)unlink(tmpFs);
+                                if (nm_v2_log_cache_enabled()) {
+                                    fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed (metal_naming) path=%s errno=%d\n",
+                                            (int)getpid(), finalFs ?: "", errno);
+                                }
+                            }
+                        }
+                    } else {
+                        NSString *tmpFile = [NSString stringWithFormat:@"%@.tmp.%d.%u",
+                                             cachePath, (int)getpid(), arc4random()];
+                        if ([metallib writeToFile:tmpFile atomically:NO]) {
+                            if (rename(tmpFile.fileSystemRepresentation, finalFs) != 0) {
+                                unlink(tmpFile.fileSystemRepresentation);
+                            }
+                        } else if (nm_v2_log_cache_enabled()) {
+                            fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed path=%s\n",
+                                    (int)getpid(), finalFs ?: "");
                         }
                     }
                 }
