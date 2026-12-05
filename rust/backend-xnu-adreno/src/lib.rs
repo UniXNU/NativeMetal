@@ -2871,7 +2871,15 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         };
         let want_gpu_ro =
             is_imported && (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
-        let writeback = u32::from(!is_imported && self.owned_is_coherent());
+        // Opt-in WB inner-shareable IO coherence for non-IOSurface RW host imports
+        // (`newBufferWithBytesNoCopy:` on ordinary VM_WIMG_DEFAULT user RAM, e.g. llama.cpp /
+        // Geekbench compute buffers). External IOSurfaces keep writeback=0,shareability=2 so
+        // WindowServer and DPU scanout maintenance remain completely unchanged.
+        let want_rw_coherent_import = is_imported
+            && req.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16
+            && !want_gpu_ro
+            && self.owned_is_coherent();
+        let writeback = u32::from((!is_imported && self.owned_is_coherent()) || want_rw_coherent_import);
         let shareability = if writeback != 0 {
             map_perm::SHARE_INNER
         } else {
@@ -2895,7 +2903,23 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         let mut map_res = self
             .transport
             .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+        let mut effective_rw_coherent_import = want_rw_coherent_import && map_res.is_ok();
         if matches!(
+            map_res,
+            Err(XnuAdrenoError::IoKitError {
+                method: method::BO_MAP,
+                status: K_IORETURN_BAD_ARGUMENT,
+            })
+        ) && want_rw_coherent_import
+        {
+            // Fallback to explicit non-coherent maintenance if pages are uncached/pool/aliased.
+            effective_rw_coherent_import = false;
+            map_req.writeback = 0;
+            map_req.shareability = map_perm::SHARE_OUTER;
+            map_res = self
+                .transport
+                .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+        } else if matches!(
             map_res,
             Err(XnuAdrenoError::IoKitError {
                 method: method::BO_MAP,
@@ -2947,6 +2971,15 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     map_perm::READ,
                 )
             }
+        } else if effective_rw_coherent_import {
+            (
+                CoherencyMode::OwnedCoherent,
+                (vis_flags
+                    & !(visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                        | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU))
+                    | visibility_flags::EXTERNAL_SHARED,
+                map_perm::READ | map_perm::WRITE,
+            )
         } else if is_imported {
             (coherency, vis_flags, map_perm::READ | map_perm::WRITE)
         } else {

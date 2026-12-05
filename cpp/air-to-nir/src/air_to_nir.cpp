@@ -611,7 +611,7 @@ public:
             vb.desc_set = stage_desc_set();
             vb.desc_slot = 31u;
             vb.address_space = 2u;
-            vb.buffer_size = 256u;
+            vb.buffer_size = 384u;
             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
             meta_.bindings.push_back(vb);
         }
@@ -657,7 +657,7 @@ private:
     bool ptr_base_matches_result_ptr_type(const PointerRef &base, uint32_t res_ptr_tid) const {
         if (!cur_mod_ || res_ptr_tid >= cur_mod_->types.size()) return true;
         const AirType &rt = cur_mod_->types[res_ptr_tid];
-        if (rt.kind != TypeKind::Pointer) return true;
+        if (rt.kind != TypeKind::Pointer || rt.is_opaque_ptr) return true;
         if (base.kind == PtrKind::Invalid || base.kind == PtrKind::PredicatedOff) return true;
         const uint32_t etid = rt.elem_type;
         if (etid >= cur_mod_->types.size()) return true;
@@ -704,7 +704,6 @@ private:
                 return false;
         }
     }
-
     bool unwrap_resource_array_type(uint32_t tid,
                                     uint32_t &out_count,
                                     uint32_t &out_elem_tid,
@@ -1081,6 +1080,34 @@ private:
         const uint64_t raw_shared = static_cast<uint64_t>(b_.shader->info.shared_size);
         const uint64_t static_shared = (raw_shared + 15ULL) & ~15ULL;
         const uint64_t dyn_count = static_cast<uint64_t>(dyn_tg_base_lcs_.size());
+        if (dyn_count >= 2ULL && opts_.bindless && entry_.stage == AirStage::Compute) {
+            if (static_shared > 32768ULL || dyn_count > 32ULL) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                            "dynamic [[threadgroup(N)]] shared memory layout exceeds 32 KiB / 32-slot Adreno limit");
+            }
+            uses_buffer_va_table_ = true;
+            meta_.uses_bindless = true;
+            for (size_t k = 0; k < dyn_tg_base_lcs_.size(); ++k) {
+                nir_load_const_instr *lc = dyn_tg_base_lcs_[k];
+                if (k == 0u) {
+                    lc->value[0].u32 = static_cast<uint32_t>(static_shared);
+                    continue;
+                }
+                b_.cursor = nir_before_instr(&lc->instr);
+                nir_def *tbl = make_bindless_handle(stage_desc_set(), 31u);
+                nir_def *off = nir_imm_int(&b_, static_cast<int>(256u + k * 4u));
+                struct _nir_load_ubo_indices idx{};
+                idx.align_mul = 4u;
+                idx.align_offset = 0u;
+                idx.range_base = 0u;
+                idx.range = 384u;
+                nir_def *dyn_base = _nir_build_load_ubo(&b_, 1, 32, tbl, off, idx);
+                nir_def_rewrite_uses(&lc->def, dyn_base);
+                nir_instr_remove(&lc->instr);
+            }
+            b_.shader->info.shared_size = static_cast<uint32_t>(static_shared);
+            return true;
+        }
         const uint64_t extra_bytes = (dyn_count - 1ULL) * 4096ULL;
         if (static_shared > 32768ULL || extra_bytes > 32768ULL || static_shared + extra_bytes > 32768ULL) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
@@ -1426,7 +1453,8 @@ private:
                 if (arg.kind == AirArgKind::Texture) {
                     av.ptr.null_tex_cond = nir_imm_true(&b_);
                 }
-                av.ptr.pointee_tid = (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer)
+                av.ptr.pointee_tid = (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer &&
+                                      !cur_mod_->types[tid].is_opaque_ptr)
                                          ? cur_mod_->types[tid].elem_type
                                          : 0;
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);
@@ -1468,10 +1496,10 @@ private:
                 }
                 return true;
             }
-            // Case 2: Pointer to resource array (e.g. [N x tex*]*, { [N x tex*] }*, or tex** with array_length>=1).
-            if (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer) {
-                // An opaque pointer has no element type (elem_type 0 may even alias this very type),
-                // so it can never be taken for a pointer to a resource array.
+            // Case 2: Pointer to texture/sampler array (e.g. [N x tex*]*, { [N x tex*] }*, or tex**).
+            // (Buffer pointer-to-array is handled by local PtrKind::BufferArray below.)
+            if ((arg.kind == AirArgKind::Texture || arg.kind == AirArgKind::Sampler) &&
+                tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer) {
                 const bool is_opaque = cur_mod_->types[tid].is_opaque_ptr;
                 const uint32_t ptid = is_opaque ? 0u : cur_mod_->types[tid].elem_type;
                 uint32_t p_arr_cnt = 0, p_elem_tid = 0;
@@ -1480,11 +1508,7 @@ private:
                                            unwrap_resource_array_type(ptid, p_arr_cnt, p_elem_tid, p_wrapped);
                 const bool pt_is_ptr = !is_opaque && ptid != tid && ptid < cur_mod_->types.size() &&
                                        cur_mod_->types[ptid].kind == TypeKind::Pointer;
-                const bool is_tex_or_smp = (arg.kind == AirArgKind::Texture || arg.kind == AirArgKind::Sampler);
-                const bool is_arr_ptr =
-                    (is_tex_or_smp && (arg.array_length > 1u || pt_is_res_arr || pt_is_ptr)) ||
-                    (arg.kind == AirArgKind::Buffer && arg.array_length > 1u && (pt_is_res_arr || pt_is_ptr));
-                if (is_arr_ptr) {
+                if (arg.array_length > 1u || pt_is_res_arr || pt_is_ptr) {
                     handled = true;
                     const uint32_t count = std::min<uint32_t>(
                         std::max(1u, arg.array_length > 1u ? arg.array_length : (p_arr_cnt > 0u ? p_arr_cnt : 1u)),
@@ -1527,11 +1551,14 @@ private:
                 av.ptr.buffer_size = arg.buffer_size;
                 av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
                 av.ptr.address_space = arg.address_space;
-                av.ptr.pointee_tid = (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer)
+                const bool is_opaque_buf_ptr = (tid < cur_mod_->types.size() && cur_mod_->types[tid].is_opaque_ptr);
+                av.ptr.pointee_tid = (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer &&
+                                      !is_opaque_buf_ptr)
                                          ? cur_mod_->types[tid].elem_type
                                          : 0;
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);
                 const bool is_ptr_to_ptr =
+                    !is_opaque_buf_ptr &&
                     (av.ptr.pointee_tid < cur_mod_->types.size() &&
                      cur_mod_->types[av.ptr.pointee_tid].kind == TypeKind::Pointer);
                 const bool is_buf_array =
@@ -3208,8 +3235,14 @@ private:
             PointerRef fp_p = *ptr.sel_false;
             const bool t_ok = !t_dead && can_scalar_load_from_ptr(tp);
             const bool f_ok = !f_dead && can_scalar_load_from_ptr(fp_p);
-            if ((!t_ok && !t_dead) || (!f_ok && !f_dead) || (!t_ok && !f_ok)) {
+            if (!t_ok && !f_ok) {
                 // Fall through to honest failure below
+            } else if (t_ok && !f_ok && !f_dead) {
+                tp.byte_offset = off;
+                return lower_load(tp, res_tid, align, out);
+            } else if (f_ok && !t_ok && !t_dead) {
+                fp_p.byte_offset = off;
+                return lower_load(fp_p, res_tid, align, out);
             } else {
                 nir_variable *tmp = create_temp_var(glsl_type_for(res_tid), "sel_ld");
                 tp.byte_offset = off;
@@ -3270,7 +3303,7 @@ private:
             case PtrKind::DeviceBuffer:
             case PtrKind::ThreadgroupBuffer:
             case PtrKind::PredicatedOff:
-                return true;
+                return !p.is_resource_array_ptr;
             case PtrKind::Invalid:
                 return p.is_null_or_dead_const;
             case PtrKind::Selected:
@@ -3565,11 +3598,9 @@ private:
                 chosen.byte_offset = off;
                 return lower_store(chosen, val, align);
             }
-            const bool t_dead = ptr_tree_is_dead_or_null(*ptr.sel_true);
-            const bool f_dead = ptr_tree_is_dead_or_null(*ptr.sel_false);
             const bool t_writable = ptr_tree_has_writable_leaf(*ptr.sel_true);
             const bool f_writable = ptr_tree_has_writable_leaf(*ptr.sel_false);
-            if ((!t_writable && !t_dead) || (!f_writable && !f_dead) || (!t_writable && !f_writable)) {
+            if (!t_writable && !f_writable) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
                             "store to read-only or untracked Selected pointer (fn=" +
                                 (cur_fn_ ? cur_fn_->name : std::string("<none>")) + ")");
@@ -4995,13 +5026,13 @@ private:
             nir_demote(&b_);
             return true;
         }
+        // Mesa ir3 hardcodes cat5.type = TYPE_F32 for DSX/DSY/DSXPP/DSYPP instructions;
+        // widen FP16 inputs to FP32 before taking derivatives and narrow back, and use
+        // fine derivatives in fragment shaders (matching Metal dfdx/dfdy semantics).
         const bool derivative_x = starts_with(name, "air.dfdx.") || starts_with(name, "air.fast_dfdx.");
         const bool derivative_y = starts_with(name, "air.dfdy.") || starts_with(name, "air.fast_dfdy.");
         if ((derivative_x || derivative_y || starts_with(name, "air.fwidth.")) &&
             !args.empty() && args[0].ssa) {
-            // Mesa ir3 hardcodes cat5.type = TYPE_F32 for DSX/DSY/DSXPP/DSYPP instructions;
-            // widen FP16 inputs to FP32 before taking derivatives and narrow back, and use
-            // fine derivatives in fragment shaders (matching Metal dfdx/dfdy semantics).
             nir_def *value = args[0].ssa;
             const bool widen_f16 = (value->bit_size == 16);
             nir_def *src = widen_f16 ? nir_f2f32(&b_, value) : value;
@@ -5473,6 +5504,103 @@ private:
         }
         if (starts_with(op, "air.tan.") && a0()) {
             out.ssa = nir_fdiv(&b_, nir_fsin(&b_, a0()), nir_fcos(&b_, a0()));
+            return true;
+        }
+        // Helper for pi-scaled trigonometry: reduce x mod 2 into [-1, 1] in FP32 so half inputs
+        // never lose precision or overflow when multiplying by pi.
+        auto scaled_pi_rad32 = [&](nir_def *x) -> nir_def * {
+            nir_def *x32 = (x->bit_size == 16) ? nir_f2f32(&b_, x) : x;
+            nir_def *x_red = nir_fsub(&b_, x32,
+                                      nir_fmul_imm(&b_, nir_fround_even(&b_, nir_fmul_imm(&b_, x32, 0.5)), 2.0));
+            return nir_fmul_imm(&b_, x_red, 3.14159265358979323846);
+        };
+        if (starts_with(op, "air.sinpi.") && a0()) {
+            nir_def *x = a0();
+            nir_def *s32 = nir_fsin(&b_, scaled_pi_rad32(x));
+            out.ssa = (x->bit_size == 16) ? nir_f2f16(&b_, s32) : s32;
+            return true;
+        }
+        if (starts_with(op, "air.cospi.") && a0()) {
+            nir_def *x = a0();
+            nir_def *c32 = nir_fcos(&b_, scaled_pi_rad32(x));
+            out.ssa = (x->bit_size == 16) ? nir_f2f16(&b_, c32) : c32;
+            return true;
+        }
+        if (starts_with(op, "air.tanpi.") && a0()) {
+            nir_def *x = a0();
+            nir_def *rad = scaled_pi_rad32(x);
+            nir_def *t32 = nir_fdiv(&b_, nir_fsin(&b_, rad), nir_fcos(&b_, rad));
+            out.ssa = (x->bit_size == 16) ? nir_f2f16(&b_, t32) : t32;
+            return true;
+        }
+        if ((starts_with(op, "air.sincos.") || starts_with(op, "air.sincospi.")) && a0()) {
+            nir_def *x = a0();
+            const bool is_pi = starts_with(op, "air.sincospi.");
+            nir_def *sv = nullptr;
+            nir_def *cv = nullptr;
+            if (is_pi) {
+                nir_def *rad = scaled_pi_rad32(x);
+                nir_def *s32 = nir_fsin(&b_, rad);
+                nir_def *c32 = nir_fcos(&b_, rad);
+                sv = (x->bit_size == 16) ? nir_f2f16(&b_, s32) : s32;
+                cv = (x->bit_size == 16) ? nir_f2f16(&b_, c32) : c32;
+            } else {
+                sv = nir_fsin(&b_, x);
+                cv = nir_fcos(&b_, x);
+            }
+            if (args.size() >= 2 && args[1].is_ptr) {
+                AirVal cos_val;
+                cos_val.type_id = args[0].type_id;
+                cos_val.ssa = cv;
+                const uint32_t align = std::max(1u, (x->bit_size / 8u) * x->num_components);
+                if (!lower_store(args[1].ptr, cos_val, align)) return false;
+                out.ssa = sv;
+                return true;
+            }
+            if (inst.type_id < cur_mod_->types.size() &&
+                cur_mod_->types[inst.type_id].kind == TypeKind::Struct &&
+                cur_mod_->types[inst.type_id].fields.size() >= 2) {
+                out.is_agg = true;
+                AirVal f0, f1;
+                f0.type_id = cur_mod_->types[inst.type_id].fields[0]; f0.ssa = sv;
+                f1.type_id = cur_mod_->types[inst.type_id].fields[1]; f1.ssa = cv;
+                out.agg = {f0, f1};
+                return true;
+            }
+            out.ssa = sv;
+            return true;
+        }
+        if (starts_with(op, "air.modf.") && a0()) {
+            nir_def *x = a0();
+            const uint32_t bs = x->bit_size;
+            nir_def *intpart = nir_ftrunc(&b_, x);
+            nir_def *inf_bits = (bs == 16) ? nir_imm_intN_t(&b_, 0x7C00u, 16)
+                                           : nir_imm_int(&b_, 0x7F800000);
+            nir_def *sign_mask = (bs == 16) ? nir_imm_intN_t(&b_, 0x8000u, 16)
+                                            : nir_imm_int(&b_, static_cast<int>(0x80000000u));
+            nir_def *signed_zero = nir_iand(&b_, x, sign_mask);
+            nir_def *is_inf = nir_feq(&b_, nir_fabs(&b_, x), inf_bits);
+            nir_def *fracpart = nir_bcsel(&b_, is_inf, signed_zero, nir_fsub(&b_, x, intpart));
+            if (args.size() >= 2 && args[1].is_ptr) {
+                AirVal iv;
+                iv.type_id = args[0].type_id;
+                iv.ssa = intpart;
+                const uint32_t align = std::max(1u, (bs / 8u) * x->num_components);
+                if (!lower_store(args[1].ptr, iv, align)) return false;
+                out.ssa = fracpart;
+                return true;
+            }
+            if (inst.type_id < cur_mod_->types.size() &&
+                cur_mod_->types[inst.type_id].kind == TypeKind::Struct &&
+                cur_mod_->types[inst.type_id].fields.size() >= 2) {
+                out.is_agg = true;
+                AirVal f0, f1;
+                f0.type_id = cur_mod_->types[inst.type_id].fields[0]; f0.ssa = fracpart;
+                f1.type_id = cur_mod_->types[inst.type_id].fields[1]; f1.ssa = intpart;
+                out.agg = {f0, f1};
+                return true;
+            }
+            out.ssa = fracpart;
             return true;
         }
         if ((starts_with(op, "air.exp2.") || starts_with(op, "llvm.exp2.")) && a0()) {
@@ -8374,15 +8502,15 @@ private:
                             if (is_ptr_store) {
                                 PrePtrSummary vsum;
                                 if (!build_vid_summary(val_vid, vsum)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer store exceeds 32 distinct storage bases");
+                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer store exceeds 16 distinct storage bases");
                                 }
                                 bool m = false;
                                 if (!merge_pre_summary(alloca_state.all_summaries[akey], vsum, m)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 32 distinct storage bases");
+                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 16 distinct storage bases");
                                 }
                                 if (exact_off) {
                                     if (!merge_pre_summary(alloca_state.slot_summaries[akey][dst_bo], vsum, m)) {
-                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 32 distinct storage bases");
+                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 16 distinct storage bases");
                                     }
                                 } else {
                                     if (alloca_state.has_dyn_store.insert(akey).second) m = true;
@@ -8395,12 +8523,12 @@ private:
                                 for (const auto &[path, fsum] : ait->second) {
                                     bool m = false;
                                     if (!merge_pre_summary(alloca_state.all_summaries[akey], fsum, m)) {
-                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 32 distinct storage bases");
+                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 16 distinct storage bases");
                                     }
                                     uint64_t fbo = 0u;
                                     if (exact_off && compute_agg_path_byte_offset(vtid, path, fbo)) {
                                         if (!merge_pre_summary(alloca_state.slot_summaries[akey][dst_bo + fbo], fsum, m)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 32 distinct storage bases");
+                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 16 distinct storage bases");
                                         }
                                     } else {
                                         if (alloca_state.has_dyn_store.insert(akey).second) m = true;
@@ -8559,7 +8687,7 @@ private:
                             for (const auto &[path, sum] : src_map) {
                                 bool m = false;
                                 if (!merge_pre_summary(dst_map[path], sum, m, filter_synth)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate pointer field exceeds 32 distinct storage bases");
+                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate pointer field exceeds 16 distinct storage bases");
                                 }
                                 if (m) changed = true;
                             }
@@ -8580,7 +8708,7 @@ private:
                             if (itid < cur_mod_->types.size() && cur_mod_->types[itid].kind == TypeKind::Pointer) {
                                 PrePtrSummary isum;
                                 if (!build_vid_summary(ins_vid, isum)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertValue pointer exceeds 32 distinct storage bases");
+                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertValue pointer exceeds 16 distinct storage bases");
                                 }
                                 if (isum.has_tmpl || !isum.bases.empty() || isum.maybe_null) {
                                     next_map[inst.indices] = std::move(isum);
@@ -8601,7 +8729,7 @@ private:
                                         std::vector<uint32_t> suf(p.begin() + inst.indices.size(), p.end());
                                         bool m = false;
                                         if (!merge_pre_summary(dst_map[suf], s, m)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue aggregate exceeds 32 distinct storage bases");
+                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue aggregate exceeds 16 distinct storage bases");
                                         }
                                         if (m) changed = true;
                                     }
@@ -8656,7 +8784,7 @@ private:
                                         if (src_s) {
                                             bool m = false;
                                             if (!merge_pre_summary(dst_map[path], *src_s, m)) {
-                                                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate LocalAlloca load exceeds 32 distinct storage bases");
+                                                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate LocalAlloca load exceeds 16 distinct storage bases");
                                             }
                                             if (m) changed = true;
                                         }
@@ -8712,14 +8840,14 @@ private:
                     if (inst.kind == InstKind::Gep && !inst.operands.empty()) {
                         have_cand = lookup_ptr_tmpl(inst.operands[0], cand);
                         if (!lookup_ptr_bases(inst.operands[0], cand_bases)) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer GEP exceeds 32 distinct storage bases");
+                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer GEP exceeds 16 distinct storage bases");
                         }
                         if (is_vid_maybe_null(inst.operands[0])) maybe_null = true;
                     } else if (inst.kind == InstKind::Cast && !inst.operands.empty() &&
                                (inst.opcode == 11 || inst.opcode == 12 || inst.opcode == 0xFFFFu)) {
                         have_cand = lookup_ptr_tmpl(inst.operands[0], cand);
                         if (!lookup_ptr_bases(inst.operands[0], cand_bases)) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer cast exceeds 32 distinct storage bases");
+                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer cast exceeds 16 distinct storage bases");
                         }
                         if (is_vid_maybe_null(inst.operands[0])) maybe_null = true;
                     } else if (inst.kind == InstKind::Select && inst.operands.size() >= 3) {
@@ -8728,7 +8856,7 @@ private:
                         bool hf = lookup_ptr_tmpl(inst.operands[2], fp);
                         if (!lookup_ptr_bases(inst.operands[1], cand_bases) ||
                             !lookup_ptr_bases(inst.operands[2], cand_bases)) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer Select exceeds 32 distinct storage bases");
+                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer Select exceeds 16 distinct storage bases");
                         }
                         if (is_vid_maybe_null(inst.operands[1]) || is_vid_maybe_null(inst.operands[2])) maybe_null = true;
                         if (ht && hf && tp.kind != PtrKind::Invalid && fp.kind != PtrKind::Invalid &&
@@ -8754,7 +8882,7 @@ private:
                                 have_cand = true;
                             }
                             if (!lookup_ptr_bases(inc.val_id, cand_bases)) {
-                                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer PHI exceeds 32 distinct storage bases");
+                                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer PHI exceeds 16 distinct storage bases");
                             }
                             if (is_vid_maybe_null(inc.val_id)) maybe_null = true;
                         }
@@ -8762,7 +8890,7 @@ private:
                         if (auto sit = an.agg_ptr_fields.find(inst.operands[0]); sit != an.agg_ptr_fields.end()) {
                             if (auto fit = sit->second.find(inst.indices); fit != sit->second.end()) {
                                 if (!merge_summary_into_cand(fit->second)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue pointer exceeds 32 distinct storage bases");
+                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue pointer exceeds 16 distinct storage bases");
                                 }
                             }
                         }
@@ -8779,39 +8907,7 @@ private:
                         trace_const_ptr_chain(fn, inst.operands[0], 0u, load_bo, is_const_off, root_vid);
                         const bool exact_alloca_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
                         for (const auto &base_p : src_bases) {
-                            if (base_p.is_resource_array_ptr &&
-                                (base_p.kind == PtrKind::Texture || base_p.kind == PtrKind::Sampler ||
-                                 base_p.kind == PtrKind::DeviceBuffer || base_p.kind == PtrKind::ConstantBuffer)) {
-                                const uint32_t cnt = std::min<uint32_t>(std::max(1u, base_p.array_length), 64u);
-                                const bool exact_arr_off = is_const_off && (an.ptr_templates.count(root_vid) != 0u &&
-                                    an.ptr_templates[root_vid].is_resource_array_ptr);
-                                if (exact_arr_off) {
-                                    const uint32_t ei = static_cast<uint32_t>(load_bo / 8u);
-                                    if (ei < cnt) {
-                                        PointerRef ep = make_resource_array_elem(base_p, ei, cur_mod_->types[inst.type_id].elem_type, false);
-                                        if (is_better_ptr_tmpl(ep, have_cand ? &cand : nullptr)) {
-                                            cand = ep;
-                                            have_cand = true;
-                                        }
-                                        if (!collect_ptr_active_bases(ep, cand_bases)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                        "resource array pointer load exceeds max distinct storage bases");
-                                        }
-                                    }
-                                } else {
-                                    for (uint32_t ei = 0; ei < cnt; ++ei) {
-                                        PointerRef ep = make_resource_array_elem(base_p, ei, cur_mod_->types[inst.type_id].elem_type, false);
-                                        if (is_better_ptr_tmpl(ep, have_cand ? &cand : nullptr)) {
-                                            cand = ep;
-                                            have_cand = true;
-                                        }
-                                        if (!collect_ptr_active_bases(ep, cand_bases)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                        "resource array pointer load exceeds max distinct storage bases");
-                                        }
-                                    }
-                                }
-                            } else if (base_p.kind == PtrKind::BufferArray) {
+                            if (base_p.kind == PtrKind::BufferArray) {
                                 const uint32_t ptid = (inst.type_id < cur_mod_->types.size() &&
                                                        cur_mod_->types[inst.type_id].kind == TypeKind::Pointer)
                                                           ? cur_mod_->types[inst.type_id].elem_type
@@ -8848,7 +8944,43 @@ private:
                                         }
                                     }
                                 }
-                            } else if (!opts_.tier2_argbuf && base_p.kind == PtrKind::ArgumentBuffer) {
+                                continue;
+                            }
+                            if (base_p.is_resource_array_ptr &&
+                                (base_p.kind == PtrKind::Texture || base_p.kind == PtrKind::Sampler ||
+                                 base_p.kind == PtrKind::DeviceBuffer || base_p.kind == PtrKind::ConstantBuffer)) {
+                                const uint32_t cnt = std::min<uint32_t>(std::max(1u, base_p.array_length), 64u);
+                                const bool exact_arr_off = is_const_off && (an.ptr_templates.count(root_vid) != 0u &&
+                                    an.ptr_templates[root_vid].is_resource_array_ptr);
+                                if (exact_arr_off) {
+                                    const uint32_t ei = static_cast<uint32_t>(load_bo / 8u);
+                                    if (ei < cnt) {
+                                        PointerRef ep = make_resource_array_elem(base_p, ei, cur_mod_->types[inst.type_id].elem_type, false);
+                                        if (is_better_ptr_tmpl(ep, have_cand ? &cand : nullptr)) {
+                                            cand = ep;
+                                            have_cand = true;
+                                        }
+                                        if (!collect_ptr_active_bases(ep, cand_bases)) {
+                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                                        "resource array pointer load exceeds max distinct storage bases");
+                                        }
+                                    }
+                                } else {
+                                    for (uint32_t ei = 0; ei < cnt; ++ei) {
+                                        PointerRef ep = make_resource_array_elem(base_p, ei, cur_mod_->types[inst.type_id].elem_type, false);
+                                        if (is_better_ptr_tmpl(ep, have_cand ? &cand : nullptr)) {
+                                            cand = ep;
+                                            have_cand = true;
+                                        }
+                                        if (!collect_ptr_active_bases(ep, cand_bases)) {
+                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                                        "resource array pointer load exceeds max distinct storage bases");
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            if (!opts_.tier2_argbuf && base_p.kind == PtrKind::ArgumentBuffer) {
                                 uint64_t ab_bo = load_bo;
                                 bool ab_const = is_const_off;
                                 uint32_t ab_root = root_vid;
@@ -8856,15 +8988,17 @@ private:
                                     trace_const_ptr_chain(fn, inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
                                 }
                                 const bool ab_exact = ab_const && (known_argbuf_roots.count(ab_root) != 0u);
+                                bool matched_any_ab = false;
                                 auto accept_ab_resolved = [&](const PointerRef &resolved) -> bool {
                                     if (!ptr_base_matches_result_ptr_type(resolved, inst.type_id)) return true;
+                                    matched_any_ab = true;
                                     if (is_better_ptr_tmpl(resolved, have_cand ? &cand : nullptr)) {
                                         cand = resolved;
                                         have_cand = true;
                                     }
                                     if (!collect_ptr_active_bases(resolved, cand_bases)) {
                                         return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                    "argument buffer pointer load exceeds 32 distinct storage bases");
+                                                    "argument buffer pointer load exceeds max distinct storage bases");
                                     }
                                     return true;
                                 };
@@ -8875,8 +9009,6 @@ private:
                                         if (!accept_ab_resolved(resolved)) return false;
                                     }
                                 } else if (base_p.argbuf_fields) {
-                                    // Non-constant or Phi/Select ArgumentBuffer address: scan compatible resource fields
-                                    // instead of blindly resolving offset 0 (which could grab a Texture for a Buffer load!).
                                     for (const auto &f : *base_p.argbuf_fields) {
                                         if (f.kind == AirArgKind::Unknown) continue;
                                         const uint32_t span = std::max(std::max(1u, f.array_length) * 8u, f.byte_size);
@@ -8887,8 +9019,8 @@ private:
                                             }
                                         }
                                     }
-                                    continue;
                                 }
+                                if (matched_any_ab) continue;
                             } else if (base_p.kind == PtrKind::LocalAlloca) {
                                 const uint64_t akey = pre_alloca_key(base_p);
                                 const PrePtrSummary *src_s = nullptr;
@@ -8922,7 +9054,7 @@ private:
                                     const PrePtrSummary &use_s = (!filtered.bases.empty() || filtered.has_tmpl) ? filtered : *src_s;
                                     if (!merge_summary_into_cand(use_s)) {
                                         return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                    "LocalAlloca pointer load exceeds 32 distinct storage bases");
+                                                    "LocalAlloca pointer load exceeds max distinct storage bases");
                                     }
                                 }
                                 continue;
@@ -8976,13 +9108,13 @@ private:
                                         for (const auto &b : bit->second) {
                                             if (!is_synth_local_alloca(b) && !collect_ptr_active_bases(b, rsum.bases)) {
                                                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                            "internal call pointer return exceeds 32 distinct storage bases");
+                                                            "internal call pointer return exceeds 16 distinct storage bases");
                                             }
                                         }
                                     } else if (rsum.has_tmpl && !is_synth_local_alloca(rsum.tmpl)) {
                                         if (!collect_ptr_active_bases(rsum.tmpl, rsum.bases)) {
                                             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                        "internal call pointer return exceeds 32 distinct storage bases");
+                                                        "internal call pointer return exceeds 16 distinct storage bases");
                                         }
                                     }
                                     if (sub_an.ptr_maybe_null.count(rvid)) {
@@ -8998,7 +9130,7 @@ private:
                                     }
                                     if (!merge_summary_into_cand(rsum, true)) {
                                         return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                    "internal call pointer return exceeds 32 distinct storage bases");
+                                                    "internal call pointer return exceeds 16 distinct storage bases");
                                     }
                                 }
                             }
@@ -9394,7 +9526,7 @@ private:
                                 }
                                 if (!lookup_ptr_bases(rvid, ret_bases)) {
                                     return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                "helper pointer return exceeds 32 distinct storage bases");
+                                                "helper pointer return exceeds 16 distinct storage bases");
                                 }
                                 if (is_vid_maybe_null(rvid)) ret_slot.has_null_state = true;
                             }
@@ -9421,7 +9553,7 @@ private:
                                         bool dummy = false;
                                         if (!merge_pre_summary(merged_ret_fields[path], sum, dummy, true)) {
                                             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                        "helper aggregate pointer return exceeds 32 distinct storage bases");
+                                                        "helper aggregate pointer return exceeds 16 distinct storage bases");
                                         }
                                     }
                                 }

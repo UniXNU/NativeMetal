@@ -29,6 +29,8 @@ struct IbLimits {
     uint64_t lrz_scratch_va = 0ULL;
     uint32_t lrz_scratch_bytes = 0u;
     NmPm4LrzTracker *lrz_tracker = nullptr;
+    uint64_t vsc_bo_va = 0ULL;
+    uint32_t vsc_bo_bytes = 0u;
     uint64_t oq_scratch_va = 0ULL;
     uint32_t oq_scratch_bytes = 0u;
     NmResourceToken oq_scratch_token{};
@@ -253,8 +255,27 @@ public:
     NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
     NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count);
 
+    // Per-domain dirty cache tracking (Mesa Turnip tu_cache_state model) for fast-sync barrier slimming.
+    enum NmDirtyDomain : uint32_t {
+        NM_DIRTY_CCU_COLOR    = 1u << 0,
+        NM_DIRTY_CCU_DEPTH    = 1u << 1,
+        NM_DIRTY_BLIT_CACHE   = 1u << 2,
+        NM_DIRTY_UCHE_WRITE   = 1u << 3,
+        NM_DIRTY_IMAGE_WRITE  = 1u << 4,
+        NM_DIRTY_CP_MEM_WRITE = 1u << 5,
+        NM_DIRTY_ALL          = 0x3Fu,
+    };
+    void mark_dirty(uint32_t domains) { dirty_domains_ |= domains; }
+    [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
+    [[nodiscard]] bool is_pure_uche_dirty() const { return dirty_domains_ == NM_DIRTY_UCHE_WRITE; }
+
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
+    NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
+                                      uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints);
+    // Mesa Turnip UCHE-coherent compute->compute barrier: WFI + CP_CCHE_INVALIDATE only
+    // (preserves NM_DIRTY_UCHE_WRITE so any later CCU/indirect/blit/end-of-CB boundary flushes to DRAM).
+    NmEmitStatus emit_a740_uche_coherent_barrier();
 
     // Emit lightweight SYSMEM RB-color -> TPL1 framebuffer-fetch barrier:
     // CCU_CLEAN_COLOR + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE + CACHE_INVALIDATE7
@@ -285,11 +306,8 @@ public:
 
 private:
     static constexpr uint32_t kPostBarrierReserveDwords = 24;
-    [[nodiscard]] uint32_t post_barrier_reserve() const {
+    uint32_t post_barrier_reserve_dwords() const {
         return limits_.emit_ib1_preamble ? kPostBarrierReserveDwords : 0u;
-    }
-    [[nodiscard]] uint32_t post_barrier_reserve_dwords() const {
-        return post_barrier_reserve();
     }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
@@ -312,9 +330,6 @@ private:
 
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier);
-    // Account `count` IB1 words on the open segment with one capacity check for the whole packet;
-    // nothing is accounted when no segment is open or the words do not fit. The caller then
-    // appends exactly `count` words to batch_.words.
     NmEmitStatus claim_ib1_words(uint32_t count);
     void append_claimed_words(const uint32_t *words, uint32_t count);
     void reset_barrier_state() {
@@ -322,6 +337,7 @@ private:
         barrier_ccu_flushed_ = false;
         barrier_uche_invalidated_ = false;
         barrier_ccu_invalidated_ = false;
+        barrier_cche_invalidated_ = false;
         barrier_wfi_done_ = false;
     }
     uint32_t current_segment_dwords() const;
@@ -338,7 +354,9 @@ private:
     bool barrier_ccu_flushed_ = false;
     bool barrier_uche_invalidated_ = false;
     bool barrier_ccu_invalidated_ = false;
+    bool barrier_cche_invalidated_ = false;
     bool barrier_wfi_done_ = false;
+    uint32_t dirty_domains_ = NM_DIRTY_ALL;
     uint32_t current_segment_ib2_dwords_ = 0;
     uint32_t active_pass_id_ = 0;
     bool pass_unsplittable_ = false;
@@ -381,11 +399,7 @@ constexpr uint32_t NM_DYN_RESET_PRIM_RESTART  = 1u << 5; //  4 dwords
 constexpr uint32_t NM_DYN_RESET_ALL           = 0x3Fu;   // 63 dwords
 
 // Optional render-area clip for the per-tile GMEM load / store / clear rectangles of a pass,
-// [x0, x1) x [y0, y1) in render-target pixels. x0/x1 are multiples of NM_A740_GMEM_ALIGN_W (16),
-// y0/y1 multiples of NM_A740_GMEM_ALIGN_H (4) (coarser for UBWC blocks), x1 <= resolve_w_aligned
-// and y1 <= resolve_h_aligned. The emitter derives it from the union of the pass's scissors when
-// nothing outside that union can change (every stored attachment is Load+Store, no resolves),
-// the way freedreno's gallium driver limits restore/resolve to the batch's max_scissor.
+// [x0, x1) x [y0, y1) in render-target pixels.
 struct NmA740GmemClipRect {
     uint32_t x0 = 0u;
     uint32_t y0 = 0u;
@@ -400,6 +414,14 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      const NmA740GmemTilePlan &plan,
                                      bool raster_order_feedback = false,
                                      bool skip_ccu_setup = false);
+// Adreno 740/750 Hardware VSC Tile Visibility Binning (Mesa tu_cmd_buffer.cc + fd6_gmem.cc):
+bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan, NmA740VscPlan &out_vsc);
+NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+                                          const NmRenderPassBeginPayload &rp,
+                                          const NmA740GmemTilePlan &plan,
+                                          const NmA740VscPlan &vsc,
+                                          uint64_t vsc_bo_va);
+NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va);
 NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   const NmRenderPassBeginPayload &rp,
                                   const NmA740GmemTilePlan &plan,
@@ -410,20 +432,20 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   uint32_t fb_fetch_tex_count = 0u,
                                   bool emit_fb_fetch_load = true,
                                   const NmA740GmemClipRect *clip = nullptr,
+                                  const NmA740VscPlan *vsc = nullptr,
                                   bool disable_sample_counter = false);
 NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
                                 const NmRenderPassBeginPayload &rp,
                                 const NmA740GmemTilePlan &plan,
                                 const NmRenderPassAttachmentDesc *resolve_color0 = nullptr,
                                 const NmA740GmemClipRect *clip = nullptr);
-// `clip` must be the same rectangle passed to emit_gmem_tile_begin for this tile; it is rejected
-// (NM_EMIT_ERR_INVALID_ARGUMENT) together with MSAA resolves, which store the whole render area.
 NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     const NmRenderPassBeginPayload &rp,
                                     const NmA740GmemTilePlan &plan,
                                     const NmRenderPassAttachmentDesc *resolve_colors,
                                     uint32_t resolve_mask,
                                     const NmA740GmemClipRect *clip = nullptr,
+                                    bool hw_vsc_active = false,
                                     bool disable_sample_counter = false);
 NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer);
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
@@ -468,19 +490,26 @@ struct NmSysmemLrzState {
     bool active = false;                 // Pass has valid cleared LRZ buffer bound
     bool valid = false;                  // LRZ contents remain valid for remaining draws in pass
     bool dirty = false;                  // Re-evaluate & emit LRZ regs before next draw
+    bool zmode_dirty = false;            // Re-evaluate & emit DEPTH_PLANE_CNTL (EARLY_Z_LATE_Z) before next draw
     bool disable_write_for_rp = false;   // Permanently disable lrz_write for rest of pass
     bool color_written_with_z_test = false;
     uint8_t prev_dir = 0u;               // 0=UNKNOWN, 1=LESS(LE), 2=GREATER(GE)
     // Pipeline-derived LRZ inputs updated on NM_CMD_BIND_RENDER_PIPELINE:
-    bool pipe_force_late_z = false;      // discard/kill, writes_z, writes_smask, writes_sref, no_earlyz
+    bool pipe_force_late_z = false;      // writes_z, writes_sref, no_earlyz (disables LRZ)
+    bool pipe_fs_kill_fragments = false; // discard/kill or writes_smask (disables lrz_write only, allows EARLY_Z_LATE_Z)
+    bool pipe_sample_shading = false;    // per-sample FS (incompatible with EARLY_Z_LATE_Z)
     bool pipe_alpha_to_coverage = false;
     bool pipe_blend_reads_or_partial = false;
     bool pipe_all_color_writes_skipped = false;
-    // Dedup cache for emitted GRAS_LRZ_CNTL / GRAS_LRZ_CNTL2 / RB_LRZ_CNTL:
+    bool has_depth_plane = true;
+    bool ds_is_s8_only = false;
+    // Dedup cache for emitted GRAS_LRZ_CNTL / GRAS_LRZ_CNTL2 / RB_LRZ_CNTL / DEPTH_PLANE_CNTL:
     bool last_regs_valid = false;
     uint32_t last_gras_lrz_cntl = 0u;
     uint32_t last_gras_lrz_cntl2 = 0u;
     uint32_t last_rb_lrz_cntl = 0u;
+    bool last_z_mode_valid = false;
+    uint32_t last_z_mode = 0u;
     // Cross-pass persistence metadata (-1 when intra-pass-only):
     int32_t tracker_slot = -1;
     bool keep_for_next_pass = false;
@@ -514,6 +543,8 @@ NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t
                               bool vis_accumulate, const NmOqSlotDesc *slots, uint32_t slot_count);
 NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
                                      const uint8_t *data, uint32_t byte_len);
+NmEmitStatus emit_graphics_constants_indirect(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
+                                              uint64_t src_va, uint32_t num_vec4s);
 NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va,
                                     bool emit_update_cntl = true);
 NmEmitStatus emit_graphics_bindless_update(IbWriter &writer);

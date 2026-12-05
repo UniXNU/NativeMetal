@@ -56,6 +56,9 @@ typedef struct NmPm4EmitConfig {
     uint32_t lrz_scratch_bytes; /* byte capacity of lrz_scratch_va (0 disables HW LRZ) */
     uint32_t reserved_lrz;
     NmPm4LrzTracker *lrz_tracker; /* optional cross-pass persistent LRZ slot tracker (NULL = intra-pass only) */
+    uint64_t vsc_bo_va;         /* optional 4 KiB-aligned GPU VA for HW VSC binning streams (0 disables HW VSC) */
+    uint32_t vsc_bo_bytes;      /* byte capacity of vsc_bo_va (>= 4 MiB for 32-pipe A750 VSC) */
+    uint32_t reserved_vsc;
 } NmPm4EmitConfig;
 
 /* Optional occlusion query scratch configuration passed to `*_with_oq` emit entry points
@@ -133,12 +136,6 @@ void nm_pm4_a740_release_borrowed(void);
 
 /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
 void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
-
-/* Diagnostics: when the last emit on this thread failed at an instrumented check, write its
- * "file:line" into site_out and the index/opcode of the command being emitted, clear the record and
- * return 1; return 0 when nothing was recorded. */
-int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
-                                  uint32_t *opcode_out);
 
 /* Export a SegmentedResult to a Mesa .rd file on disk for offline cffdump verification. */
 NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,

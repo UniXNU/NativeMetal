@@ -4,7 +4,6 @@
 // (`tu_cmd_buffer.cc`, `tu_clear_blit.cc`, `tu_pass.cc`, `fd6_gmem_cache.h`, `freedreno_devices.py`)
 // and golden A740 captures (`05_ycbcr_video__pid661__sub1.txt:481`).
 
-#include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/gmem_a740.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/ubwc_a740.h"
@@ -142,7 +141,6 @@ enum a6xx_format map_gmem_color_format(uint16_t fmt, enum a3xx_color_swap &swap,
         case NM_FMT_RG8_SNORM:         return FMT6_8_8_SNORM;
         case NM_FMT_RG8_UINT:          return FMT6_8_8_UINT;
         case NM_FMT_RG8_SINT:          return FMT6_8_8_SINT;
-        // Mesa fd6_format_table.c render formats/swaps for the packed 16-bit Metal formats.
         case NM_FMT_B5G6R5_UNORM:      swap = WXYZ; return FMT6_5_6_5_UNORM;
         case NM_FMT_A1BGR5_UNORM:      swap = XYZW; return FMT6_5_5_5_1_UNORM;
         case NM_FMT_ABGR4_UNORM:       swap = XYZW; return FMT6_4_4_4_4_UNORM;
@@ -367,7 +365,7 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
         return static_cast<uint32_t>(static_cast<uint8_t>(s));
     };
     auto u16_unorm = [](float v) -> uint32_t {
-        if (v <= 0.0f) return 0u;
+        if (!(v > 0.0f)) return 0u;
         if (v >= 1.0f) return 65535u;
         return static_cast<uint32_t>(v * 65535.0f + 0.5f);
     };
@@ -378,11 +376,10 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
         return static_cast<uint32_t>(static_cast<uint16_t>(s));
     };
     auto u10_unorm = [](float v) -> uint32_t {
-        if (v <= 0.0f) return 0u;
+        if (!(v > 0.0f)) return 0u;
         if (v >= 1.0f) return 1023u;
         return static_cast<uint32_t>(v * 1023.0f + 0.5f);
     };
-    // 1..6-bit UNORM for the packed 16-bit formats (NaN -> 0).
     auto un_unorm = [](float v, uint32_t bits) -> uint32_t {
         const uint32_t max = (1u << bits) - 1u;
         if (!(v > 0.0f)) return 0u;
@@ -390,7 +387,7 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
         return static_cast<uint32_t>(v * static_cast<float>(max) + 0.5f);
     };
     auto u2_unorm = [](float v) -> uint32_t {
-        if (v <= 0.0f) return 0u;
+        if (!(v > 0.0f)) return 0u;
         if (v >= 1.0f) return 3u;
         return static_cast<uint32_t>(v * 3.0f + 0.5f);
     };
@@ -434,8 +431,6 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
         case NM_FMT_RG8_SINT:
             out_dw[0] = (clear_bits[0] & 0xFFu) | ((clear_bits[1] & 0xFFu) << 8u);
             break;
-        // Mesa pack_blit_event_clear_value packs every 5/6-bit format as r5g6b5 / r5g5b5a1 and
-        // every 4-bit format as r4g4b4a4 (R in the low bits); COLOR_SWAP orders them on store.
         case NM_FMT_B5G6R5_UNORM:
             out_dw[0] = un_unorm(c[0], 5u) | (un_unorm(c[1], 6u) << 5u) | (un_unorm(c[2], 5u) << 11u);
             break;
@@ -558,15 +553,6 @@ static bool resolve_needs_cp_blit(const NmRenderPassAttachmentDesc &dst, uint32_
              dst.size_bytes >= static_cast<uint64_t>(dst.stride_bytes) * aligned_h);
 }
 
-// The GMEM store of a 1x colour attachment uses the exact-rect store_cp_blit instead of
-// BLIT_EVENT_STORE when the 16x4-aligned store rect would write memory it must not
-// (Mesa tu_attachment_store_unaligned):
-// - a linear surface not padded to the 16x4 grid (e.g. an odd-height IOSurface render target):
-//   BLIT_EVENT_STORE would run past the allocation;
-// - a cleared / don't-care attachment whose aligned rect spills past renderArea into valid pixels:
-//   BLIT_EVENT_STORE would overwrite them. Instead of pre-loading the aligned rect into GMEM
-//   (BLIT_EVENT_LOAD), the exact-rect store leaves those pixels untouched.
-// MSAA attachments and depth/stencil keep BLIT_EVENT_STORE (and the pre-load).
 static bool color_store_uses_cp_blit(const NmRenderPassAttachmentDesc &att,
                                      uint32_t sample_count,
                                      uint32_t render_w,
@@ -749,8 +735,7 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
     }
 
     // 1x linear colour attachments that are not loaded are stored with the exact-rect
-    // store_cp_blit (color_store_uses_cp_blit), so they need room for the render rect only, not
-    // for the 16x4-aligned one. BLIT_EVENT_LOAD reads whole 16x4 blocks, so LOAD still needs it.
+    // store_cp_blit (color_store_uses_cp_blit), so they need room for the render rect only.
     if (!is_resolve_target && is_color && eff_samples == 1u && att.layout == NM_LAYOUT_LINEAR &&
         att.load_action != NM_LOAD_ACTION_LOAD && att.store_action == NM_STORE_ACTION_STORE) {
         const uint64_t row_bytes = static_cast<uint64_t>(render_w) * static_cast<uint64_t>(cpp);
@@ -813,11 +798,11 @@ NmEmitStatus emit_resolve_clear(nm::pm4::IbWriter &writer,
                    att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
             hw_fmt = FMT6_32_FLOAT;
         } else {
-            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
     } else {
         hw_fmt = map_gmem_color_format(att.pixel_format, sw, srgb);
-        if (hw_fmt == FMT6_NONE) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        if (hw_fmt == FMT6_NONE) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
 
     // 1. Exact render-area scissor (unaligned for GMEM clear), inclusive [x0, x2] x [y0, y2].
@@ -885,7 +870,7 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
 
     if (aspect == ResolveClearAspect::Stencil) {
         if (att.layout != NM_LAYOUT_TILED_6_3) {
-            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         hw_fmt = FMT6_8_UINT;
         sw = WZYX;
@@ -913,12 +898,12 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
             pixel_va = att.va + st_off;
             eff_pitch = st_layout.pixel_pitch;
         } else {
-            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
     } else if (aspect == ResolveClearAspect::Depth) {
         // Contract 7 (#228.2): Linear D/S is unsupported on Adreno 740 HW.
         if (att.layout == NM_LAYOUT_LINEAR) {
-            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         if (att.pixel_format == NM_FMT_DEPTH16_UNORM) {
             hw_fmt = FMT6_16_UNORM;
@@ -928,7 +913,7 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
             hw_fmt = FMT6_32_FLOAT;
             sw = WZYX;
         } else {
-            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         is_ubwc = (att.layout == NM_LAYOUT_UBWC_4);
         if (is_ubwc) {
@@ -948,7 +933,7 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
         }
     } else {
         hw_fmt = map_gmem_color_format(att.pixel_format, sw, srgb);
-        if (hw_fmt == FMT6_NONE) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        if (hw_fmt == FMT6_NONE) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         is_ubwc = (att.layout == NM_LAYOUT_UBWC_4);
         if (is_ubwc) {
             NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
@@ -1108,8 +1093,6 @@ enum a6xx_sp_a2d_output_ifmt_type map_gmem_a2d_output_ifmt_type(uint16_t fmt) {
 // (Linear, TILE6_3, or UBWC 4.0) via A2D CP_BLIT with SAMPLES_AVERAGE = true.
 // Used for formats that BLIT_EVENT_STORE cannot hardware-average (e.g. EDR RGBA16_FLOAT, RG8_UNORM),
 // keeping MSAA CLEAR in GMEM (BLIT_EVENT_CLEAR) so A2D never writes dst.samples > 1 (#228.1).
-// With gmem_sample_count == 1 it is the exact-rect store of a 1x colour attachment
-// (color_store_uses_cp_blit, Mesa tu_attachment_store_unaligned).
 // Note: GMEM usable window is already capped at 0x2F4000 (avoiding the top 48 KiB color CCU @ 0x2F4000).
 NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
                                              const NmRenderPassAttachmentDesc &dst_1x,
@@ -1127,7 +1110,7 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
     bool dst_srgb = false;
     const auto dst_hw_fmt = map_gmem_color_format(dst_1x.pixel_format, dst_sw, dst_srgb);
     if (dst_hw_fmt == FMT6_NONE) {
-        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
     const auto src_hw_fmt = (dst_hw_fmt == FMT6_10_10_10_2_UNORM_DEST)
         ? FMT6_10_10_10_2_UNORM
@@ -1351,7 +1334,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
     std::memset(out_plan, 0, sizeof(*out_plan));
 
     if (rp->color_count > 8u) {
-        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
     if (rp->color_count == 0 && rp->has_depth_stencil == 0) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -1362,7 +1345,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
     }
     const uint32_t samples = rp->sample_count ? rp->sample_count : 1u;
     if (samples != 1u && samples != 2u && samples != 4u) {
-        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
 
     uint32_t c_cpp[8]{};
@@ -1379,13 +1362,13 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
         enum a3xx_color_swap sw{};
         bool srgb = false;
         if (map_gmem_color_format(ci.pixel_format, sw, srgb) == FMT6_NONE) {
-            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         const uint32_t base_cpp = pixel_format_cpp(ci.pixel_format);
         c_cpp[i] = base_cpp * samples;
         if (!attachment_safe_for_fast_gmem_resolve(ci, rp->render_width, rp->render_height,
                                                    base_cpp, samples, true, false)) {
-            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         const bool wants_resolve =
             (ci.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
@@ -1393,7 +1376,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
         if (wants_resolve) {
             const bool has_res = (resolve_colors != nullptr) && ((resolve_mask & (1u << i)) != 0u);
             if (samples <= 1u || !has_res) {
-                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
             }
             const auto &res = resolve_colors[i];
             if ((res.sample_count != 0u && res.sample_count != 1u) ||
@@ -1428,7 +1411,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
                     }
                 }
                 if (!cp_blit_ok) {
-                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                 }
             }
         }
@@ -1440,11 +1423,11 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
         const auto &ds = rp->depth_stencil;
         const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
         if (!is_s8_only && map_gmem_depth_format(ds.pixel_format) == DEPTH6_NONE) {
-            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         if (!attachment_safe_for_fast_gmem_resolve(ds, rp->render_width, rp->render_height,
                                                    pixel_format_cpp(ds.pixel_format), samples, false, false)) {
-            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         if (!is_s8_only) {
             ds_cpp = pixel_format_cpp(ds.pixel_format) * samples;
@@ -1500,11 +1483,11 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
 
     for (uint32_t i = 0; i < rp->color_count; ++i) {
         if (!alloc_att(c_cpp[i], c_off[i])) {
-            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
     }
     if (!alloc_att(ds_cpp, ds_off) || !alloc_att(stencil_cpp, st_off) || max_pixels == UINT32_MAX) {
-        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
 
     // Choose largest square-ish (bin_w, bin_h) aligned to (tile_align_w, tile_align_h)
@@ -1541,7 +1524,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
     }
 
     if (best_w == 0u || best_h == 0u || best_tiles == 0u || best_tiles > NM_A740_GMEM_MAX_TILES) {
-        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
     // Verify A740 tile_align_w (96 -> multiple of 32) and tile_align_h (32) hardware constraints.
     if ((best_w % tile_align_w) != 0u || (best_h % tile_align_h) != 0u) {
@@ -1574,8 +1557,6 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
 namespace nm::pm4 {
 
 uint32_t pack_rgb9e5(float r, float g, float b) {
-    // Bit-exact port of Mesa util/format_rgb9e5.h float3_to_rgb9e5 (9-bit mantissas, 5-bit
-    // exponent, bias 15; negatives and NaN clear to 0, values clamp to MAX_RGB9E5).
     constexpr uint32_t kMantissaBits = 9u;
     constexpr int32_t kExpBias = 15;
     const uint32_t max_bits = std::bit_cast<uint32_t>(511.0f / 512.0f * static_cast<float>(1u << 16u));
@@ -2006,9 +1987,6 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     }
 }
 
-// Inclusive per-tile resolve rectangles: `mem` for BLIT_EVENT_LOAD / STORE (16x4-aligned grid) and
-// `clr` for BLIT_EVENT_CLEAR (exact render area). Without a clip they cover the whole pass; with one
-// (NmA740GmemClipRect, see ib_writer.hpp) they cover only the clipped part of the render area.
 struct GmemResolveRects {
     struct Rect {
         uint32_t x0, y0, x2, y2;
@@ -2044,6 +2022,205 @@ static bool gmem_resolve_rects(const NmRenderPassBeginPayload &rp,
     return true;
 }
 
+bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan, NmA740VscPlan &out_vsc) {
+    out_vsc = {};
+    if (plan.tile_count_x == 0u || plan.tile_count_y == 0u || plan.total_tiles < 2u) {
+        return false;
+    }
+    uint32_t pipe_w = 1u;
+    uint32_t pipe_h = 1u;
+    uint32_t pipe_cnt_x = plan.tile_count_x;
+    uint32_t pipe_cnt_y = plan.tile_count_y;
+    while (pipe_cnt_x * pipe_cnt_y > NM_A740_VSC_MAX_PIPES) {
+        if (pipe_w < pipe_h) {
+            pipe_w += 1u;
+            pipe_cnt_x = (plan.tile_count_x + pipe_w - 1u) / pipe_w;
+        } else {
+            pipe_h += 1u;
+            pipe_cnt_y = (plan.tile_count_y + pipe_h - 1u) / pipe_h;
+        }
+        if (pipe_w * pipe_h > 32u) {
+            return false;
+        }
+    }
+    const uint32_t used_pipes = pipe_cnt_x * pipe_cnt_y;
+    if (used_pipes == 0u || used_pipes > NM_A740_VSC_MAX_PIPES || (pipe_w * pipe_h) > 32u) {
+        return false;
+    }
+    const uint32_t last_w = ((plan.tile_count_x - 1u) % pipe_w) + 1u;
+    const uint32_t last_h = ((plan.tile_count_y - 1u) % pipe_h) + 1u;
+    for (uint32_t py = 0u; py < pipe_cnt_y; ++py) {
+        for (uint32_t px = 0u; px < pipe_cnt_x; ++px) {
+            const uint32_t n = py * pipe_cnt_x + px;
+            const uint32_t x0 = px * pipe_w;
+            const uint32_t y0 = py * pipe_h;
+            const uint32_t w = (px + 1u == pipe_cnt_x) ? last_w : pipe_w;
+            const uint32_t h = (py + 1u == pipe_cnt_y) ? last_h : pipe_h;
+            if (x0 >= 1024u || y0 >= 1024u || w >= 64u || h >= 64u) {
+                return false;
+            }
+            const auto pc = A6XX_VSC_PIPE_CONFIG_REG(n, .x = x0, .y = y0, .w = w, .h = h);
+            out_vsc.pipe_config[n] = static_cast<uint32_t>(pc.value);
+            out_vsc.pipe_sizes[n] = CP_SET_BIN_DATA5_0_VSC_SIZE(w * h);
+        }
+    }
+    out_vsc.pipe_w = pipe_w;
+    out_vsc.pipe_h = pipe_h;
+    out_vsc.pipe_count_x = pipe_cnt_x;
+    out_vsc.pipe_count_y = pipe_cnt_y;
+    out_vsc.used_pipes = used_pipes;
+    return true;
+}
+
+NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+                                          const NmRenderPassBeginPayload &rp,
+                                          const NmA740GmemTilePlan &plan,
+                                          const NmA740VscPlan &vsc,
+                                          uint64_t vsc_bo_va) {
+    if (vsc_bo_va == 0ULL || vsc.used_pipes == 0u || rp.render_width == 0u || rp.render_height == 0u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint64_t prim_base = vsc_bo_va + NM_A740_VSC_PRIM_OFFSET;
+    const uint64_t draw_base = vsc_bo_va + NM_A740_VSC_DRAW_OFFSET;
+    const uint64_t size_base = vsc_bo_va + NM_A740_VSC_SIZE_OFFSET;
+
+    // 1. Program A7XX VSC pseudo-registers (Mesa tu_cmd_buffer.cc:295-303).
+    const uint32_t pseudo_pkt[9] = {
+        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE),
+        static_cast<uint32_t>(draw_base & 0xFFFFFFFFu),
+        static_cast<uint32_t>((draw_base >> 32u) & 0xFFFFFFFFu),
+        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_SIZE_BASE),
+        static_cast<uint32_t>(size_base & 0xFFFFFFFFu),
+        static_cast<uint32_t>((size_base >> 32u) & 0xFFFFFFFFu),
+        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_PRIM_BASE),
+        static_cast<uint32_t>(prim_base & 0xFFFFFFFFu),
+        static_cast<uint32_t>((prim_base >> 32u) & 0xFFFFFFFFu),
+    };
+    NmEmitStatus st = writer.emit_pkt7(CP_SET_PSEUDO_REG, pseudo_pkt, 9);
+    if (st != NM_EMIT_OK) return st;
+
+    // 2. Configure BINNING_PASS bin size & full-framebuffer scissor (Mesa fd6_gmem.cc:1013-1035,1254-1261).
+    st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = false));
+    if (st != NM_EMIT_OK) return st;
+
+    const auto gras_bin = GRAS_SC_BIN_CNTL(
+        A7XX,
+        .binw = plan.bin_w,
+        .binh = plan.bin_h,
+        .render_mode = BINNING_PASS,
+        .buffers_location = BUFFERS_IN_GMEM,
+        .lrz_feedback_zmode_mask = LRZ_FEEDBACK_NONE,
+    );
+    const auto rb_cntl = RB_CNTL(
+        A7XX,
+        .binw = plan.bin_w,
+        .binh = plan.bin_h,
+        .render_mode = BINNING_PASS,
+        .buffers_location = BUFFERS_IN_GMEM,
+        .lrz_feedback_zmode_mask = LRZ_FEEDBACK_NONE,
+    );
+    const auto res_cntl3 = RB_RESOLVE_CNTL_3(A7XX, .binw = plan.bin_w, .binh = plan.bin_h);
+    st = writer.emit_reg32(gras_bin);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(rb_cntl);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(res_cntl3);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t wx2 = std::min<uint32_t>(rp.render_width, 16384u) - 1u;
+    const uint32_t wy2 = std::min<uint32_t>(rp.render_height, 16384u) - 1u;
+    const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+    const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(A7XX, .x = wx2, .y = wy2);
+    const auto a2d_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+    const auto a2d_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = wx2, .y = wy2);
+    const uint32_t win_sc[2] = {static_cast<uint32_t>(win_tl.value), static_cast<uint32_t>(win_br.value)};
+    const uint32_t a2d_sc[2] = {static_cast<uint32_t>(a2d_tl.value), static_cast<uint32_t>(a2d_br.value)};
+    st = writer.emit_pkt4(win_tl.reg, win_sc, 2);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt4(a2d_tl.reg, a2d_sc, 2);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t m_vis = pack_marker(RM6_BIN_VISIBILITY, false);
+    st = writer.emit_pkt7(CP_SET_MARKER, &m_vis, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t one = 1u;
+    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &one, 1);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_SET_MODE, &one, 1);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    st = writer.emit_reg32(A6XX_VFD_RENDER_MODE(.render_mode = BINNING_PASS));
+    if (st != NM_EMIT_OK) return st;
+
+    // 3. Emit VSC pipe table & stream strides/lengths (Mesa tu_cmd_buffer.cc:2621-2642).
+    st = writer.emit_reg32(VSC_BIN_SIZE(A7XX, .binw = plan.bin_w, .binh = plan.bin_h));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_VSC_EXPANDED_BIN_CNTL(.nx = plan.tile_count_x, .ny = plan.tile_count_y));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt4(REG_A6XX_VSC_PIPE_CONFIG_REG(0), vsc.pipe_config, NM_A740_VSC_MAX_PIPES);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_PRIM_STRIDE(.dword = NM_A740_VSC_PRIM_STRM_PITCH));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_PRIM_LENGTH(.dword = NM_A740_VSC_PRIM_STRM_PITCH - NM_A740_VSC_PAD_BYTES));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_STRIDE(.dword = NM_A740_VSC_DRAW_STRM_PITCH));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(.dword = NM_A740_VSC_DRAW_STRM_PITCH - NM_A740_VSC_PAD_BYTES));
+    if (st != NM_EMIT_OK) return st;
+    // REG_A7XX_VSC_UNKNOWN_0D08 (0x0d08): Mesa tu_cmd_buffer.cc:2835 clears to 0 on A7XX.
+    const uint32_t vsc_0d08_zero = 0u;
+    st = writer.emit_pkt4(0x0d08u, &vsc_0d08_zero, 1u);
+    if (st != NM_EMIT_OK) return st;
+
+    st = emit_event_write7(writer, VSC_BINNING_START);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto rb_wo = A6XX_RB_WINDOW_OFFSET(.x = 0, .y = 0);
+    const auto tpl_wo = A6XX_TPL1_WINDOW_OFFSET(.x = 0, .y = 0);
+    const std::pair<uint32_t, uint32_t> bin_wo[2] = {
+        {rb_wo.reg, static_cast<uint32_t>(rb_wo.value)},
+        {tpl_wo.reg, static_cast<uint32_t>(tpl_wo.value)},
+    };
+    return writer.emit_context_reg_bunch(bin_wo, 2);
+}
+
+NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va) {
+    if (vsc_bo_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
+
+    // 1. Disable draw-state groups so Tile #0 re-binds fresh full VS+FS state (Mesa fd6_gmem.cc:1044).
+    const uint32_t dis_ds[3] = {
+        static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
+        0u,
+        0u,
+    };
+    NmEmitStatus st = writer.emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3);
+    if (st != NM_EMIT_OK) return st;
+
+    // 2. Finish VSC stream generation and flush UCHE -> RAM so CP can read visibility stream
+    //    (Mesa fd6_gmem.cc:1048-1075, tu_cmd_buffer.cc:2798-2820).
+    st = emit_event_write7(writer, VSC_BINNING_END);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_event_write7(writer, CACHE_CLEAN);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t zero = 0u;
+    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &zero, 1);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_SET_MODE, &zero, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    // Non-concurrent BR binning (CONCURRENT_BIN_DISABLE): do NOT emit BV-only RM7_BIN_VISIBILITY_END
+    // or CP_MEM_TO_SCRATCH_MEM (Mesa tu_cmd_buffer.cc:3672 notes RM7_BIN_VISIBILITY_END is BV-only).
+    return writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = true));
+}
+
 NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   const NmRenderPassBeginPayload &rp,
                                   const NmA740GmemTilePlan &plan,
@@ -2054,6 +2231,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   uint32_t fb_fetch_tex_count,
                                   bool emit_fb_fetch_load,
                                   const NmA740GmemClipRect *clip,
+                                  const NmA740VscPlan *vsc,
                                   bool disable_sample_counter) {
     GmemResolveRects rects{};
     if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -2329,11 +2507,65 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     }
 
     // Reset mutated Metal default dynamic render-encoder state before replaying body_batch on
-    // GMEM tiles k >= 1 so late-pass stencil/depth/blend-color/depth-bias/cull/winding/viewport/
-    // scissor/prefetch state NEVER leaks into Draw #1 of subsequent tiles (fixes Bug 2 horizontal
-    // translucency split on multi-tile GMEM windows such as System Settings).
+    // GMEM tiles k >= 1 (or all tiles after HW VSC binning pass) so late-pass stencil/depth/
+    // blend-color/depth-bias/cull/winding/viewport/scissor/prefetch state NEVER leaks into Draw #1.
     if (dynamic_reset_mask != 0u) {
-        return emit_metal_default_dynamic_state(writer, rp.render_width, rp.render_height, dynamic_reset_mask);
+        st = emit_metal_default_dynamic_state(writer, rp.render_width, rp.render_height, dynamic_reset_mask);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // 4. Hardware VSC Tile Visibility select (Mesa tu_cmd_buffer.cc:1687-1717):
+    //    Point CP at this tile's (pipe, slot) draw & primitive visibility streams, disable
+    //    visibility override, and enable IB2 skipping for empty tiles!
+    if (vsc != nullptr && vsc->used_pipes > 0u) {
+        const uint32_t px = tx / vsc->pipe_w;
+        const uint32_t py = ty / vsc->pipe_h;
+        const uint32_t pipe = py * vsc->pipe_count_x + px;
+        const uint32_t local_x = tx % vsc->pipe_w;
+        const uint32_t local_y = ty % vsc->pipe_h;
+        const uint32_t last_w = ((plan.tile_count_x - 1u) % vsc->pipe_w) + 1u;
+        const uint32_t pw = (px + 1u == vsc->pipe_count_x) ? last_w : vsc->pipe_w;
+        const uint32_t slot = local_y * pw + local_x;
+        const uint32_t slot_mask = 1u << slot;
+
+        st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t mode0_vsc = 0u;
+        st = writer.emit_pkt7(CP_SET_MODE, &mode0_vsc, 1);
+        if (st != NM_EMIT_OK) return st;
+
+        // Adreno 750 (a7xx_gen3, has_abs_bin_mask=true) uses 5-dword CP_SET_BIN_DATA5_OFFSET with ABS_MASK.
+        if (writer.is_a750()) {
+            const uint32_t bin_pkt[5] = {
+                vsc->pipe_sizes[pipe] |
+                    CP_SET_BIN_DATA5_0_VSC_N(slot) |
+                    CP_SET_BIN_DATA5_0_VSC_MASK(1u) |
+                    CP_SET_BIN_DATA5_0_ABS_MASK(ABS_MASK),
+                slot_mask,
+                pipe * NM_A740_VSC_DRAW_STRM_PITCH,
+                pipe * 4u,
+                pipe * NM_A740_VSC_PRIM_STRM_PITCH,
+            };
+            st = writer.emit_pkt7(CP_SET_BIN_DATA5_OFFSET, bin_pkt, 5);
+        } else {
+            const uint32_t bin_pkt[4] = {
+                vsc->pipe_sizes[pipe] |
+                    CP_SET_BIN_DATA5_0_VSC_N(slot) |
+                    CP_SET_BIN_DATA5_0_VSC_MASK(1u),
+                pipe * NM_A740_VSC_DRAW_STRM_PITCH,
+                pipe * 4u,
+                pipe * NM_A740_VSC_PRIM_STRM_PITCH,
+            };
+            st = writer.emit_pkt7(CP_SET_BIN_DATA5_OFFSET, bin_pkt, 4);
+        }
+        if (st != NM_EMIT_OK) return st;
+
+        const uint32_t vis_off = 0u;
+        st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_off, 1);
+        if (st != NM_EMIT_OK) return st;
+        // Adreno 7XX hardware skips invisible draws directly via CP_SET_BIN_DATA5_OFFSET +
+        // CP_SET_VISIBILITY_OVERRIDE(0) + USE_VISIBILITY; do NOT enable CP_SKIP_IB2_ENABLE_*
+        // on A7XX (Mesa tu_cmd_buffer.cc:3316 notes A7XX blob does not use CP_SKIP_IB2_ENABLE_*).
     }
     return NM_EMIT_OK;
 }
@@ -2344,6 +2576,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     const NmRenderPassAttachmentDesc *resolve_colors,
                                     uint32_t resolve_mask,
                                     const NmA740GmemClipRect *clip,
+                                    bool hw_vsc_active,
                                     bool disable_sample_counter) {
     // MSAA resolves (BLIT_EVENT_STORE or store_cp_blit) write the whole render area of every tile;
     // a clipped pass loaded only the clip, so it cannot resolve.
@@ -2352,13 +2585,30 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
     if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
     const auto &mem = rects.mem;
 
+    NmEmitStatus st = NM_EMIT_OK;
+    if (hw_vsc_active) {
+        // Close HW VSC draw phase & disable IB2 skipping before unconditional tile store/resolve
+        // (Mesa tu6_render_tile:3746-3764).
+        const uint32_t m_eod = pack_marker(RM6_BIN_END_OF_DRAWS, true);
+        st = writer.emit_pkt7(CP_SET_MARKER, &m_eod, 1);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t skip_off = 0u;
+        st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_off, 1);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_off, 1);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t vis_on = 1u;
+        st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_on, 1);
+        if (st != NM_EMIT_OK) return st;
+    }
+
     // 1. Disable draw-state groups (fd6_gmem.cc:1964) + RM6_BIN_RESOLVE | USES_GMEM (tu6_emit_tile_store_cs:2136).
     const uint32_t dis_ds[3] = {
         static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
         0u,
         0u,
     };
-    NmEmitStatus st = writer.emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3);
+    st = writer.emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3);
     if (st != NM_EMIT_OK) return st;
 
     if (disable_sample_counter) {
@@ -2370,12 +2620,6 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
     st = writer.emit_pkt7(CP_SET_MARKER, &m_resolve, 1);
     if (st != NM_EMIT_OK) return st;
 
-    // 2. Store & hardware-resolve eligible MRTs (0..7) + Depth (0x8):
-    //    - DONT_CARE -> zero DDR write
-    //    - MULTISAMPLE_RESOLVE -> zero MSAA DDR write; hardware averages MSAA GMEM -> 1x resolve target:
-    //        * formats with nm_a740_gmem_blit_can_resolve -> fast BLIT_EVENT_STORE resolve
-    //        * formats without (e.g. EDR RGBA16_FLOAT, RG8_UNORM) -> Mesa store_cp_blit (TILE6_2 -> 1x)
-    //    - STORE_AND_MULTISAMPLE_RESOLVE -> stores MSAA + resolves 1x target (Group 2 if MRT > 1)
     bool emitted_group1 = false;
     bool need_group2_resolve = false;
     uint32_t cp_blit_store_mask = 0u;
@@ -2407,10 +2651,6 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                 return NM_EMIT_ERR_INVALID_ARGUMENT;
             }
             const uint32_t base_cpp = pixel_format_cpp(ci.pixel_format);
-            // #912 P0-3: Fast BLIT_EVENT_STORE resolve writes whole 16x4 aligned blocks and would
-            // overwrite valid edge pixels of `resolve_colors[i]` outside `(render_width, render_height)`.
-            // Force exact-rect `emit_gmem_store_cp_blit_resolve` whenever the aligned resolve rect
-            // spills past renderArea into valid pixels of `resolve_colors[i]` (both UBWC and linear).
             const bool resolve_unaligned_spill =
                 ((plan.resolve_w_aligned > rp.render_width) && (resolve_colors[i].width > rp.render_width)) ||
                 ((plan.resolve_h_aligned > rp.render_height) && (resolve_colors[i].height > rp.render_height));
@@ -2429,7 +2669,6 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                 if (st != NM_EMIT_OK) return st;
                 emitted_group1 = true;
             } else if (rp.color_count == 1u) {
-                // Single-MRT STORE_AND_MULTISAMPLE_RESOLVE fits in one resolve group using buffer_id 1.
                 st = emit_resolve_mem_blit(writer, resolve_colors[0], plan.color_gmem_offset[0],
                                            rp.sample_count, 1u /* resolve to MSAA_ONE */,
                                            1u, ResolveClearAspect::Color, BLIT_EVENT_STORE,
@@ -2526,32 +2765,13 @@ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
 }
 
 NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
-    // Phase A + nm04a (Mesa tu_cmd_buffer.cc:350-420, 717): Transition directly from GMEM pass #k
-    // to GMEM pass #(k+1) without bouncing RB_CCU_CACHE_CNTL back to SYSMEM and immediately back
-    // to GMEM. Clean CCU color/depth + A7XX resolve/blit cache (+ A750 CACHE_CLEAN) -> drain ->
-    // WFI -> invalidate CCU color/depth + UCHE -> WFI so chained GMEM passes on UBWC4 attachments
-    // never observe stale CCU color/depth or flag cache lines.
-    NmEmitStatus st = emit_event_write7(writer, CCU_CLEAN_COLOR);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
-    if (st != NM_EMIT_OK) return st;
-    if (writer.is_a750()) {
-        st = emit_event_write7(writer, CACHE_CLEAN);
-        if (st != NM_EMIT_OK) return st;
-    }
-    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_INVALIDATE_COLOR);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CACHE_INVALIDATE7);
-    if (st != NM_EMIT_OK) return st;
-    return writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    // Phase A + nm04a + FastSync (Mesa tu_cmd_buffer.cc:350-420, 717): Transition directly from
+    // GMEM pass #k to GMEM pass #(k+1) without bouncing RB_CCU_CACHE_CNTL back to SYSMEM and
+    // immediately back to GMEM. Delegates to IbWriter::emit_a740_barrier(true, true, true) so
+    // fast-sync coalesces cleans+invalidates into a single WFI (or double-WFI when disabled).
+    writer.mark_dirty(IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH |
+                      IbWriter::NM_DIRTY_BLIT_CACHE | IbWriter::NM_DIRTY_IMAGE_WRITE);
+    return writer.emit_a740_barrier(true, true, true);
 }
 
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
@@ -2561,9 +2781,15 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
     NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
     if (st != NM_EMIT_OK) return st;
 
-    // Reset software visibility override to 0 before leaving GMEM pass.
+    // Reset software visibility override, IB2 skip, and VPC_SO_OVERRIDE before leaving GMEM pass.
     const uint32_t vis_off = 0u;
     st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_off, 1);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &vis_off, 1);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &vis_off, 1);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = false));
     if (st != NM_EMIT_OK) return st;
 
     // 3. Restore canonical SYSMEM bin/window/CCU state so any subsequent Sysmem pass or A2D blit

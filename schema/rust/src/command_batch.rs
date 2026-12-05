@@ -282,6 +282,7 @@ pub mod linkage_flags {
     pub const DUAL_SRC_BLEND: u32 = 1 << 6;
     pub const FORCE_LATE_Z: u32 = 1 << 7;
     pub const PREFETCH_END_OF_QUAD: u32 = 1 << 8;
+    pub const FS_HAS_KILL: u32 = 1 << 9;
 }
 
 /// Flag bits for `NmRenderPipelineExt2Payload.ext2_flags` (PVT_MEM, clip/cull, VS driver params, MSAA alpha).

@@ -643,6 +643,26 @@ impl ResourceRegistry {
 
         let mut vis = heap.descriptor.visibility;
         vis.capability_flags |= visibility_flags::ALIASED_IN_HEAP;
+        if layout == ImageLayout::Ubwc4 {
+            if (vis.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0 {
+                return Err(ResourceError::RangeOutOfBounds);
+            }
+            let Some(ubwc) = crate::layout::compute_ubwc4_layout(
+                width,
+                height,
+                pixel_format,
+                1,
+                1,
+                1,
+            ) else {
+                return Err(ResourceError::RangeOutOfBounds);
+            };
+            if ubwc.pixel_pitch != stride_bytes || size_bytes < ubwc.total_bo_bytes {
+                return Err(ResourceError::RangeOutOfBounds);
+            }
+            vis.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+            vis.capability_flags &= !visibility_flags::SCANOUT_COMPATIBLE;
+        }
 
         let desc = NmResourceDescriptor {
             token: sub_token,

@@ -508,6 +508,7 @@ typedef struct NmRenderPipelineMrtState {
 #define NM_LINK_FLAG_DUAL_SRC_BLEND      (1u << 6)
 #define NM_LINK_FLAG_FORCE_LATE_Z        (1u << 7)
 #define NM_LINK_FLAG_PREFETCH_END_OF_QUAD (1u << 8)
+#define NM_LINK_FLAG_FS_HAS_KILL         (1u << 9)
 
 /* NmRenderPipelineExt2Payload.ext2_flags bits (VS/FS private scratch, clip/cull, VS driver params). */
 #define NM_EXT2_FLAG_VS_PVT_PER_WAVE     (1u << 0)
