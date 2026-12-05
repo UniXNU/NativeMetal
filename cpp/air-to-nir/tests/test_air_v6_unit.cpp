@@ -4785,6 +4785,89 @@ bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3) {
     return true;
 }
 
+static bool test_air_mad_intrinsics(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tf16 = mb.t_half();
+    const uint32_t tv4f32 = mb.t_vec(tf32, 4);
+    const uint32_t tv3f16 = mb.t_vec(tf16, 3);
+    const uint32_t tp_v4f32 = mb.t_ptr(tv4f32, 1);
+    const uint32_t tp_v3f16 = mb.t_ptr(tv3f16, 1);
+
+    const uint32_t mad_v4f32_t = mb.t_fn(tv4f32, {tv4f32, tv4f32, tv4f32});
+    const uint32_t mad_v3f16_t = mb.t_fn(tv3f16, {tv3f16, tv3f16, tv3f16});
+    const uint32_t fn_mad_v4f32 = mb.add_func("air.mad.v4f32", mad_v4f32_t, true);
+    const uint32_t fn_mad_v3f16 = mb.add_func("air.fast_mad.v3f16", mad_v3f16_t, true);
+
+    const uint32_t main_t = mb.t_fn(tv, {tp_v4f32, tp_v3f16, ti32});
+    const uint32_t fidx = mb.add_func("air_mad_cs", main_t, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+    const uint32_t c2 = mb.add_const_int(ti32, 2);
+    const uint32_t c3 = mb.add_const_int(ti32, 3);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    auto ld_elem = [&](uint32_t base, uint32_t ptr_t, uint32_t elem_t, uint32_t idx_v) -> uint32_t {
+        AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = ptr_t; gp.aux_type_id = elem_t;
+        gp.operands = {base, idx_v};
+        const uint32_t p = mb.emit(fidx, 0, gp);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = elem_t; ld.operands = {p};
+        return mb.emit(fidx, 0, ld);
+    };
+    auto st_elem = [&](uint32_t base, uint32_t ptr_t, uint32_t elem_t, uint32_t idx_v, uint32_t val_v) {
+        AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = ptr_t; gp.aux_type_id = elem_t;
+        gp.operands = {base, idx_v};
+        const uint32_t p = mb.emit(fidx, 0, gp);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {p, val_v};
+        mb.emit(fidx, 0, st, false);
+    };
+
+    const uint32_t fa = ld_elem(args[0], tp_v4f32, tv4f32, c0);
+    const uint32_t fb = ld_elem(args[0], tp_v4f32, tv4f32, c1);
+    const uint32_t fc = ld_elem(args[0], tp_v4f32, tv4f32, c2);
+    AirInst cf32{}; cf32.kind = InstKind::Call; cf32.type_id = tv4f32;
+    cf32.callee_val_id = mb.mod.functions[fn_mad_v4f32].value_id;
+    cf32.operands = {fa, fb, fc};
+    st_elem(args[0], tp_v4f32, tv4f32, c3, mb.emit(fidx, 0, cf32));
+
+    const uint32_t ha = ld_elem(args[1], tp_v3f16, tv3f16, c0);
+    const uint32_t hb = ld_elem(args[1], tp_v3f16, tv3f16, c1);
+    const uint32_t hc = ld_elem(args[1], tp_v3f16, tv3f16, c2);
+    AirInst cf16{}; cf16.kind = InstKind::Call; cf16.type_id = tv3f16;
+    cf16.callee_val_id = mb.mod.functions[fn_mad_v3f16].value_id;
+    cf16.operands = {ha, hb, hc};
+    st_elem(args[1], tp_v3f16, tv3f16, c3, mb.emit(fidx, 0, cf16));
+
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "air_mad_cs";
+    ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {
+        make_buf_arg(0, 0, 1, 0, 16),
+        make_buf_arg(1, 1, 1, 0, 8),
+        make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+    };
+    LoweringOptions opts;
+    opts.allow_fp16 = true;
+    opts.capture_nir = true;
+    opts.capture_disasm = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] test_air_mad_intrinsics failed st=%d err=%s\n",
+                     res.status, res.error_detail.c_str());
+        return false;
+    }
+    std::printf("[PASS] test_air_mad_intrinsics (%zu ir3 bytes)\n", res.ir3_bytes.size());
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -5109,6 +5192,7 @@ int main() {
 
     if (!test_v21_tier2_argbuf_global_addr_no_tier1_hijack(ir3)) ++failures;
     if (!test_v22_fp16_and_fast_derivatives(ir3)) ++failures;
+    if (!test_air_mad_intrinsics(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

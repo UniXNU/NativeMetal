@@ -5320,7 +5320,8 @@ private:
         auto a1 = [&]() -> nir_def * { return (args.size() >= 2 && args[1].ssa) ? args[1].ssa : nullptr; };
         auto a2 = [&]() -> nir_def * { return (args.size() >= 3 && args[2].ssa) ? args[2].ssa : nullptr; };
 
-        if ((starts_with(name, "air.fast_fma.") || starts_with(name, "llvm.fmuladd.")) && a0() && a1() && a2()) {
+        if ((starts_with(name, "air.fast_fma.") || starts_with(name, "llvm.fmuladd.") ||
+             starts_with(name, "air.mad.") || starts_with(name, "air.fast_mad.")) && a0() && a1() && a2()) {
             // Fast/contractable MAD -> native A740 hardware mad.f16 / mad.f32!
             out.ssa = nir_fmad(&b_, a0(), a1(), a2());
             return true;

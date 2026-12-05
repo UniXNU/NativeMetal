@@ -195,7 +195,7 @@ struct PlanArenas {
     spare_color_vecs: Vec<Vec<RenderPassAttachment>>,
     render_pipelines: Vec<PlannedRenderPipeline>,
     compute_pipelines: Vec<PlannedComputePipeline>,
-    viewports: Vec<(ViewportRect, ScissorRect, u32)>,
+    viewports: Vec<(ViewportRect, ScissorRect, u32, u32)>,
     vb_bindings: Vec<VertexBufferBindingSpec>,
     vb_sizes: Vec<u64>,
     vb_attrs: Vec<VertexAttributeSpec>,
@@ -309,6 +309,7 @@ enum PlannedOp {
         viewport: ViewportRect,
         scissor: ScissorRect,
         viewport_index: u32,
+        flags: u32,
     },
     SetViewportsScissors {
         entries: ArenaRange,
@@ -1092,6 +1093,16 @@ impl CommandPlan {
         scissor: ScissorRect,
         viewport_index: u32,
     ) -> Result<(), PlanError> {
+        self.set_viewport_and_scissor_with_flags(viewport, scissor, viewport_index, 0)
+    }
+
+    pub fn set_viewport_and_scissor_with_flags(
+        &mut self,
+        viewport: ViewportRect,
+        scissor: ScissorRect,
+        viewport_index: u32,
+        flags: u32,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
@@ -1099,6 +1110,7 @@ impl CommandPlan {
             viewport,
             scissor,
             viewport_index,
+            flags,
         });
         Ok(())
     }
@@ -1113,6 +1125,32 @@ impl CommandPlan {
     pub fn set_viewports_and_scissors_slice(
         &mut self,
         entries: &[(ViewportRect, ScissorRect, u32)],
+    ) -> Result<(), PlanError> {
+        if entries.is_empty() || entries.len() > 16 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        let mut with_flags = [(
+            ViewportRect { origin_x: 0.0, origin_y: 0.0, width: 0.0, height: 0.0, znear: 0.0, zfar: 0.0 },
+            ScissorRect { x: 0, y: 0, width: 0, height: 0 },
+            0u32,
+            0u32,
+        ); 16];
+        for (dst, &(vp, sc, idx)) in with_flags.iter_mut().zip(entries) {
+            *dst = (vp, sc, idx, 0);
+        }
+        self.set_viewports_and_scissors_with_flags_slice(&with_flags[..entries.len()])
+    }
+
+    pub fn set_viewports_and_scissors_with_flags(
+        &mut self,
+        entries: Vec<(ViewportRect, ScissorRect, u32, u32)>,
+    ) -> Result<(), PlanError> {
+        self.set_viewports_and_scissors_with_flags_slice(&entries)
+    }
+
+    pub fn set_viewports_and_scissors_with_flags_slice(
+        &mut self,
+        entries: &[(ViewportRect, ScissorRect, u32, u32)],
     ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
@@ -3754,8 +3792,9 @@ impl CommandPlan {
                     viewport,
                     scissor,
                     viewport_index,
+                    flags,
                 } => {
-                    let pl = viewport.to_payload(scissor, viewport_index);
+                    let pl = viewport.to_payload_with_flags(scissor, viewport_index, flags);
                     while payload.len() % 4 != 0 {
                         payload.push(0);
                     }
@@ -3788,8 +3827,8 @@ impl CommandPlan {
                     }
                     let pay_off = payload.len() as u32;
                     let count = entries.len() as u32;
-                    for &(vp, sc, idx) in entries {
-                        let mut pl = vp.to_payload(sc, idx);
+                    for &(vp, sc, idx, vp_flags) in entries {
+                        let mut pl = vp.to_payload_with_flags(sc, idx, vp_flags);
                         pl.viewport_count = count;
                         let raw = unsafe {
                             core::slice::from_raw_parts(
@@ -6587,7 +6626,7 @@ fn pass_uses_multi_viewport(ops: &[PlannedOp], arenas: &PlanArenas) -> bool {
                 || entries
                     .of(&arenas.viewports)
                     .iter()
-                    .any(|&(_, _, idx)| idx != 0)
+                    .any(|&(_, _, idx, _)| idx != 0)
         }
         _ => false,
     })
@@ -6757,7 +6796,7 @@ fn estimate_fused_gmem_ib_budget(
                 any_vp = true;
                 if in_first_span
                     && !seen_first_draw
-                    && entries.of(&arenas.viewports).iter().any(|&(_, _, idx)| idx == 0)
+                    && entries.of(&arenas.viewports).iter().any(|&(_, _, idx, _)| idx == 0)
                 {
                     vp0_before_first_draw = true;
                 }
@@ -7149,6 +7188,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                     height: h,
                 },
                 viewport_index: 0,
+                flags: 0,
             });
             out.push(PlannedOp::SetFsPrefetch {
                 payload: NmFsPrefetchPayload::default(),

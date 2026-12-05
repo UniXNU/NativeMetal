@@ -621,12 +621,14 @@ static inline BOOL nm_v2_map_store_action(MTLStoreAction action, uint32_t *out) 
 }
 
 static inline BOOL nm_v2_map_prim_type(MTLPrimitiveType pt, uint32_t *out) {
-    switch (pt) {
+    switch ((NSUInteger)pt) {
         case MTLPrimitiveTypePoint:         *out = NM_PRIM_POINT_LIST; return YES;
         case MTLPrimitiveTypeLine:          *out = NM_PRIM_LINE_LIST; return YES;
         case MTLPrimitiveTypeLineStrip:     *out = NM_PRIM_LINE_STRIP; return YES;
         case MTLPrimitiveTypeTriangle:      *out = NM_PRIM_TRIANGLE_LIST; return YES;
         case MTLPrimitiveTypeTriangleStrip: *out = NM_PRIM_TRIANGLE_STRIP; return YES;
+        case 5:                             *out = NM_PRIM_LINE_LOOP; return YES;    // GLES/OpenGL LineLoop
+        case 6:                             *out = NM_PRIM_TRIANGLE_FAN; return YES; // GLES/OpenGL TriangleFan
         default:                            return NO;
     }
 }
@@ -8791,6 +8793,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     NMV2ShaderBinarySlab *_vsShaderSlab; // nm03 P0-3: retains parent VS shader slab
     NMV2ShaderBinarySlab *_fsShaderSlab; // nm03 P0-3: retains parent FS shader slab
     NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+    BOOL _openGLModeEnabled;
     uint64_t _sdsVa;
     uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
     uint32_t _sdsDwords;
@@ -9467,6 +9470,8 @@ struct NMV2SingleSampleResolveCopy {
     float _depthBiasClamp;
     uint32_t _depthClipClamp;
     BOOL _depthBiasDirty;
+    BOOL _passOpenGLModeEnabled;
+    BOOL _viewportTransformEnabled;
     BOOL _pipelineStateDirty;
     BOOL _depthStencilDirty;
     BOOL _vertexBuffersDirty;
@@ -10288,6 +10293,10 @@ struct NMV2GlirCodegenAPI {
     void (*llvmDispMB)(void *mb);
     void (*llvmDispMod)(void *mod);
     void (*llvmDispCtx)(void *ctx);
+    void *(*llvmGetFirstFn)(void *mod);
+    void *(*llvmGetNextFn)(void *fn);
+    int (*llvmIsDecl)(void *fn);
+    const char *(*llvmGetName)(void *val);
     void *(*gldGenPR)(void *ctx, const void *glir, size_t glirLen,
                       const void *plugin, size_t pluginLen,
                       void **outRet, size_t *outRetLen);
@@ -10308,14 +10317,18 @@ static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
         for (const char *fb : {"32023", "32024", "32025"}) {
             if (std::find(vers.begin(), vers.end(), fb) == vers.end()) vers.emplace_back(fb);
         }
+        vers.emplace_back(""); // Unversioned GPUCompiler / OpenGLES.framework fallback (iPadOS)
 
-        // Pair libLLVM.dylib with libGLDPlugin<ver>.dylib (and libGLVMPlugin<ver>.dylib) from the
-        // exact same <ver>, using RTLD_NOW | RTLD_LOCAL so Apple's LLVM never pollutes the process namespace.
+        // Pair libLLVM.dylib with libGLDPlugin<ver>.dylib and/or libGLVMPlugin<ver>.dylib using
+        // RTLD_NOW | RTLD_LOCAL so Apple's LLVM never pollutes the process namespace.
         std::string matchedVer;
         void *hLlvm = nullptr;
         void *hGld = nullptr;
+        void *hGles = nullptr;
         for (const auto &v : vers) {
-            std::string llvmPath = "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/" + v + "/Libraries/libLLVM.dylib";
+            std::string llvmPath = v.empty()
+                ? "/System/Library/PrivateFrameworks/GPUCompiler.framework/Libraries/libLLVM.dylib"
+                : ("/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/" + v + "/Libraries/libLLVM.dylib");
             void *candLlvm = dlopen(llvmPath.c_str(), RTLD_NOW | RTLD_LOCAL);
             if (!candLlvm) continue;
             auto ctxC = (void *(*)(void))dlsym(candLlvm, "LLVMContextCreate");
@@ -10328,48 +10341,73 @@ static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
             if (!ctxC || !wBC || !bStart || !bSize || !dMB || !dMod || !dCtx) continue;
 
             // Load libGLDPlugin<ver>.dylib directly via dlopen (dyld shared cache; do NOT call access()).
-            std::string gldPath = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/libGLDPlugin" + v + ".dylib";
-            void *candGld = dlopen(gldPath.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (candGld) {
-                auto initFn = (void (*)(void))dlsym(candGld, "oglCodeGenServiceInitialize");
-                auto genPR = (void *(*)(void *, const void *, size_t, const void *, size_t, void **, size_t *))
-                    dlsym(candGld, "oglCodeGenServiceGenerateIRWithPluginDataAndPluginReturnData");
-                if (initFn && genPR) {
+            void *candGld = nullptr;
+            void *(*genPR)(void *, const void *, size_t, const void *, size_t, void **, size_t *) = nullptr;
+            if (!v.empty()) {
+                std::string gldPath = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/libGLDPlugin" + v + ".dylib";
+                candGld = dlopen(gldPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+                if (candGld) {
+                    auto initFn = (void (*)(void))dlsym(candGld, "oglCodeGenServiceInitialize");
+                    genPR = (void *(*)(void *, const void *, size_t, const void *, size_t, void **, size_t *))
+                        dlsym(candGld, "oglCodeGenServiceGenerateIRWithPluginDataAndPluginReturnData");
+                    if (initFn && genPR) {
+                        initFn();
+                    } else {
+                        candGld = nullptr;
+                        genPR = nullptr;
+                    }
+                }
+            }
+
+            // Pair libGLVMPlugin for bitcodeType == 3 (GLESIR), checking both iPadOS OpenGLES.framework
+            // and macOS OpenGL.framework paths.
+            void *candGles = nullptr;
+            void *(*genGles)(void *, const void *, size_t) = nullptr;
+            std::vector<std::string> glesCandidates;
+            if (!v.empty()) {
+                glesCandidates.push_back("/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin" + v + ".dylib");
+                glesCandidates.push_back("/System/Library/Frameworks/OpenGL.framework/Libraries/libGLVMPlugin" + v + ".dylib");
+            }
+            glesCandidates.push_back("/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin.dylib");
+            for (const auto &glesPath : glesCandidates) {
+                void *cand = dlopen(glesPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+                if (!cand) continue;
+                auto initFn = (void (*)(void))dlsym(cand, "oglCodeGenServiceInitialize");
+                auto gFn = (void *(*)(void *, const void *, size_t))dlsym(cand, "oglCodeGenServiceGenerateIR");
+                if (initFn && gFn) {
                     initFn();
-                    matchedVer = v;
-                    hLlvm = candLlvm;
-                    hGld = candGld;
-                    sApi.llvmCtxCreate = ctxC;
-                    sApi.llvmWriteBC = wBC;
-                    sApi.llvmBufStart = bStart;
-                    sApi.llvmBufSize = bSize;
-                    sApi.llvmDispMB = dMB;
-                    sApi.llvmDispMod = dMod;
-                    sApi.llvmDispCtx = dCtx;
-                    sApi.gldGenPR = genPR;
-                    sApi.llvmReady = YES;
+                    candGles = cand;
+                    genGles = gFn;
                     break;
                 }
             }
-        }
 
-        // Pair libGLVMPlugin<matchedVer>.dylib for bitcodeType == 3 (GLESIR) using the exact same <ver>.
-        if (sApi.llvmReady && !matchedVer.empty()) {
-            std::string glesPath = "/System/Library/Frameworks/OpenGL.framework/Libraries/libGLVMPlugin" + matchedVer + ".dylib";
-            void *hGles = dlopen(glesPath.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (hGles) {
-                auto initFn = (void (*)(void))dlsym(hGles, "oglCodeGenServiceInitialize");
-                auto genFn = (void *(*)(void *, const void *, size_t))dlsym(hGles, "oglCodeGenServiceGenerateIR");
-                if (initFn && genFn) {
-                    initFn();
-                    sApi.glesGen = genFn;
-                }
+            if (genPR || genGles) {
+                matchedVer = v;
+                hLlvm = candLlvm;
+                hGld = candGld;
+                hGles = candGles;
+                sApi.llvmCtxCreate = ctxC;
+                sApi.llvmWriteBC = wBC;
+                sApi.llvmBufStart = bStart;
+                sApi.llvmBufSize = bSize;
+                sApi.llvmDispMB = dMB;
+                sApi.llvmDispMod = dMod;
+                sApi.llvmDispCtx = dCtx;
+                sApi.llvmGetFirstFn = (void *(*)(void *))dlsym(candLlvm, "LLVMGetFirstFunction");
+                sApi.llvmGetNextFn = (void *(*)(void *))dlsym(candLlvm, "LLVMGetNextFunction");
+                sApi.llvmIsDecl = (int (*)(void *))dlsym(candLlvm, "LLVMIsDeclaration");
+                sApi.llvmGetName = (const char *(*)(void *))dlsym(candLlvm, "LLVMGetValueName");
+                sApi.gldGenPR = genPR;
+                sApi.glesGen = genGles;
+                sApi.llvmReady = YES;
+                break;
             }
         }
 
-        nm_v2_diag_logf("GLIR codegen init ready=%d ver=%s llvm=%p gld=%p gldPR=%p gles=%p",
-                        (int)sApi.llvmReady, matchedVer.c_str(), hLlvm, hGld,
-                        (void *)sApi.gldGenPR, (void *)sApi.glesGen);
+        nm_v2_diag_logf("GLIR codegen init ready=%d ver=%s llvm=%p gld=%p gldPR=%p glesLib=%p gles=%p",
+                        (int)sApi.llvmReady, matchedVer.empty() ? "unversioned" : matchedVer.c_str(),
+                        hLlvm, hGld, (void *)sApi.gldGenPR, hGles, (void *)sApi.glesGen);
     });
     return sApi;
 }
@@ -10379,8 +10417,10 @@ static NSData *nm_v2_compile_glir_to_air_mtlb(NSData *glirData,
                                               uint8_t bitcodeType,
                                               NSString *fnName,
                                               MTLFunctionType fnType,
+                                              NSString *__autoreleasing *outResolvedName,
                                               NSData *__autoreleasing *outPluginReturnData,
                                               NSString *__autoreleasing *outError) {
+    if (outResolvedName) *outResolvedName = nil;
     if (outPluginReturnData) *outPluginReturnData = nil;
     if (outError) *outError = nil;
     if (!glirData || glirData.length < 4u || glirData.length > kNMV2MaxAirBitcodeBytes) {
@@ -10467,6 +10507,7 @@ static NSData *nm_v2_compile_glir_to_air_mtlb(NSData *glirData,
 
     static std::mutex sGlirMutex;
     __block NSData *outMtlb = nil;
+    __block NSString *resolvedName = (fnName.length > 0) ? fnName : ((bitcodeType == 3u) ? @"#main" : @"__main");
     __block NSData *outRet = nil;
     __block NSString *errMsg = nil;
     {
@@ -10502,6 +10543,32 @@ static NSData *nm_v2_compile_glir_to_air_mtlb(NSData *glirData,
                 api.llvmDispCtx(ctx);
                 return;
             }
+            if (bitcodeType == 3u &&
+                api.llvmGetFirstFn && api.llvmGetNextFn && api.llvmIsDecl && api.llvmGetName) {
+                NSString *exactMatch = nil;
+                NSString *preferred = nil;
+                NSString *firstDefined = nil;
+                for (void *fn = api.llvmGetFirstFn(mod); fn != nullptr; fn = api.llvmGetNextFn(fn)) {
+                    if (api.llvmIsDecl(fn)) continue;
+                    const char *raw = api.llvmGetName(fn);
+                    if (!raw || raw[0] == '\0') continue;
+                    NSString *ns = [NSString stringWithUTF8String:raw];
+                    if (!ns) continue;
+                    if (!firstDefined) firstDefined = ns;
+                    if (fnName.length > 0 && [ns isEqualToString:fnName]) {
+                        exactMatch = ns;
+                        break;
+                    }
+                    if (!preferred &&
+                        ([ns isEqualToString:@"#main"] || [ns isEqualToString:@"__main"] ||
+                         [ns isEqualToString:@"main"])) {
+                        preferred = ns;
+                    }
+                }
+                if (exactMatch) resolvedName = exactMatch;
+                else if (preferred) resolvedName = preferred;
+                else if (firstDefined) resolvedName = firstDefined;
+            }
             void *mb = api.llvmWriteBC(mod);
             if (!mb) {
                 errMsg = @"LLVMWriteBitcodeToMemoryBuffer failed";
@@ -10511,7 +10578,7 @@ static NSData *nm_v2_compile_glir_to_air_mtlb(NSData *glirData,
             }
             const uint8_t *bcPtr = (const uint8_t *)api.llvmBufStart(mb);
             const size_t bcLen = api.llvmBufSize(mb);
-            outMtlb = nm_v2_wrap_air_bitcode_as_mtlb(bcPtr, bcLen, fnName, fnType);
+            outMtlb = nm_v2_wrap_air_bitcode_as_mtlb(bcPtr, bcLen, resolvedName, fnType);
             if (!outMtlb) {
                 errMsg = [NSString stringWithFormat:@"MTLB wrap failed for GLIR AIR bitcode (len=%zu)", bcLen];
             }
@@ -10520,6 +10587,7 @@ static NSData *nm_v2_compile_glir_to_air_mtlb(NSData *glirData,
             api.llvmDispCtx(ctx);
         });
     }
+    if (outResolvedName) *outResolvedName = resolvedName;
     if (outPluginReturnData) *outPluginReturnData = outRet;
     if (outError) *outError = errMsg;
     return outMtlb;
@@ -15787,9 +15855,10 @@ struct NMV2ReflectionObjectBuilder {
         fnType = _functionType;
         bcType = _glirBitcodeType ? _glirBitcodeType : 1u;
     }
+    NSString *resolvedName = nil;
     NSData *retData = nil;
     NSString *errMsg = nil;
-    NSData *mtlb = nm_v2_compile_glir_to_air_mtlb(glir, plug, bcType, fnName, fnType, &retData, &errMsg);
+    NSData *mtlb = nm_v2_compile_glir_to_air_mtlb(glir, plug, bcType, fnName, fnType, &resolvedName, &retData, &errMsg);
     if (!mtlb) {
         nm_v2_oslog_err("GLIR compile failed fn=%s type=%u: %s",
                         fnName.UTF8String ?: "?", (unsigned)bcType, errMsg.UTF8String ?: "unknown");
@@ -15804,6 +15873,9 @@ struct NMV2ReflectionObjectBuilder {
     }
     NMV2_LOCK(self) {
         if (!_glirCompiled) {
+            if (resolvedName.length > 0) {
+                _name = resolvedName;
+            }
             _metallibData = mtlb;
             _pluginReturnData = retData;
             memcpy(_bitCodeHash, digest, sizeof(_bitCodeHash));
@@ -21416,7 +21488,22 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     enc->_depthSlopeScale = 0.0f;
     enc->_depthBiasClamp = 0.0f;
     enc->_depthClipClamp = 0u;
-    enc->_depthBiasDirty = NO;
+    enc->_viewportTransformEnabled = YES;
+    {
+        SEL glModeSel = sel_registerName("openGLModeEnabled");
+        if (descriptor && [descriptor respondsToSelector:glModeSel]) {
+            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);
+        } else {
+            enc->_passOpenGLModeEnabled = NO;
+        }
+    }
+    // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
+    if (enc->_passOpenGLModeEnabled) {
+        enc->_viewportScissorDirty = YES;
+        enc->_depthBiasDirty = YES;
+    } else {
+        enc->_depthBiasDirty = NO;
+    }
     enc->_pipelineStateDirty = NO;
     enc->_depthStencilDirty = NO;
     enc->_vertexBuffersDirty = NO;
@@ -25474,7 +25561,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _primitiveRestartIndex = (uint32_t)index;
 }
 - (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
-- (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; }
+- (void)setViewportTransformEnabled:(BOOL)enabled {
+    if (_ended) return;
+    const BOOL val = enabled ? YES : NO;
+    if (_viewportTransformEnabled != val) {
+        _viewportTransformEnabled = val;
+        _depthBiasDirty = YES;
+    }
+}
+- (void)setAlphaTestReferenceValue:(float)value { (void)value; }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
     (void)count; (void)viewMappings;
 }
@@ -25509,9 +25604,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (_pipeline == pso) {
         return;
     }
+    const BOOL prevEffGl = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
+    const BOOL newEffGl = (_passOpenGLModeEnabled || pso->_openGLModeEnabled);
     _pipeline = pso;
     nm_v2_cb_retain_fast(_cmdBuf, pso);
     _pipelineStateDirty = YES;
+    if (prevEffGl != newEffGl) {
+        _viewportScissorDirty = YES;
+        _depthBiasDirty = YES;
+    }
     // Only dirty VS/FS bindless stages whose descriptor layout, UBO/RW reflection, inline samplers,
     // FB-fetch mask, or desc-set isolation actually differ from the last emitted stage PSO, or whose
     // shader reads a higher slot than the slice emitted for that PSO covers.
@@ -25561,6 +25662,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
     const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
     const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
+    const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
+    const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
     NmV2ViewportScissorEntry entries[kNMV2MaxViewports]{};
     for (uint32_t i = 0; i < count; ++i) {
         const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
@@ -25593,7 +25696,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         entries[i].scissor_w = (uint32_t)sw;
         entries[i].scissor_h = (uint32_t)sh;
         entries[i].viewport_index = i;
-        entries[i].reserved = 0u;
+        entries[i].flags = vpFlags;
     }
     if (![self _flushPendingIndexedDraws]) return;
     const int32_t rc = nm_v2_batch_set_viewports_scissors(_cmdBuf->_batch, entries, count);
@@ -26180,15 +26283,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bnd.flags |= NM_V2_DRAW_BUNDLE_FS_PREFETCH;
             bnd.fs_prefetch = &_pipeline->_fsPrefetch;
         }
-        if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u) {
+        if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
+            _passOpenGLModeEnabled || !_viewportTransformEnabled) {
             needDepthBias = YES;
         }
     }
 
+    const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
     if (_viewportScissorDirty) {
         const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
         const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
         const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
+        const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
         for (uint32_t i = 0; i < count; ++i) {
             const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
             const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
@@ -26217,7 +26323,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             vpEntries[i].scissor_w = (uint32_t)sw;
             vpEntries[i].scissor_h = (uint32_t)sh;
             vpEntries[i].viewport_index = i;
-            vpEntries[i].reserved = 0u;
+            vpEntries[i].flags = vpFlags;
         }
         bnd.flags |= NM_V2_DRAW_BUNDLE_VIEWPORTS;
         bnd.viewports = vpEntries;
@@ -26236,6 +26342,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         uint32_t dbFlags = NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE;
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
             dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
+        }
+        if (effectiveOpenGLMode) {
+            dbFlags |= NM_V2_DEPTH_BIAS_DEPTH_CLIP_NEG1_TO_1;
+        }
+        if (!_viewportTransformEnabled) {
+            dbFlags |= NM_V2_DEPTH_BIAS_VP_XFORM_DISABLE;
         }
         bnd.flags |= NM_V2_DRAW_BUNDLE_DEPTH_BIAS;
         bnd.depth_bias = _depthBias;
@@ -27605,7 +27717,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _depthSlopeScale = 0.0f;
     _depthBiasClamp = 0.0f;
     _depthClipClamp = 0u;
+    _viewportTransformEnabled = YES;
     _depthBiasDirty = YES;
+    if (_passOpenGLModeEnabled) {
+        _viewportScissorDirty = YES;
+    }
     _pipelineStateDirty = NO;
     _depthStencilDirty = YES;
     _vertexBuffersDirty = YES;
@@ -27794,7 +27910,10 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)setDepthCleared {}
 - (void)setStencilCleared {}
 - (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
-- (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; }
+- (void)setViewportTransformEnabled:(BOOL)enabled {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setViewportTransformEnabled:enabled]; }];
+}
+- (void)setAlphaTestReferenceValue:(float)value { (void)value; }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
     (void)count; (void)viewMappings;
 }
@@ -28485,6 +28604,7 @@ static inline Class nm_v2_device_superclass(void) {
 }
 // Explicit A740 hardware limits & honest capabilities (Contract 7).
 - (NSUInteger)maxColorAttachments { return 8; }
+- (NSUInteger)maxFramebufferStorageBits { return 512; }
 - (NSUInteger)maxVertexBuffers { return kNMV2MaxComputeBufferSlots; }
 - (NSUInteger)maxFragmentBuffers { return kNMV2MaxComputeBufferSlots; }
 - (NSUInteger)maxComputeBuffers { return kNMV2MaxComputeBufferSlots; }
@@ -31538,25 +31658,52 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
             &sup, sel, ir, fnType));
     return [self _nmV2WrapAppleFunction:appleFn functionType:fnType sourceName:"newFunctionWithGLIR:"];
 }
+- (id<MTLFunction>)_nmV2NewFunctionWithRawGLESIR:(const void *)ir
+                                    functionType:(MTLFunctionType)fnType {
+    if (!ir) return nil;
+    uint32_t payloadLen = 0u;
+    memcpy(&payloadLen, ir, sizeof(payloadLen));
+    if (payloadLen < 8u || payloadLen > kNMV2MaxAirBitcodeBytes) {
+        nm_v2_oslog_err("newFunctionWithGLESIR fallback: invalid raw GLIR length=%u", payloadLen);
+        return nil;
+    }
+    NMV2Function *fn = [[NMV2Function alloc] init];
+    fn->_device = (id<MTLDevice>)self;
+    fn->_name = @"#main";
+    fn->_functionType = fnType;
+    fn->_glirData = [NSData dataWithBytes:(const uint8_t *)ir + sizeof(payloadLen) length:payloadLen];
+    fn->_glirBitcodeType = 3u;
+    fn->_glirCompiled = NO;
+    if (![fn _ensureGlirCompiled:nil]) {
+        return nil;
+    }
+    return fn;
+}
 - (id<MTLFunction>)newFunctionWithGLESIR:(void *)ir inputsDescription:(id)inputsDesc functionType:(MTLFunctionType)fnType {
     Class superCls = nm_v2_device_superclass();
     SEL sel = @selector(newFunctionWithGLESIR:inputsDescription:functionType:);
-    if (!superCls || !class_respondsToSelector(superCls, sel)) return nil;
-    struct objc_super sup = { self, superCls };
-    id appleFn = CFBridgingRelease(
-        ((void *(*)(struct objc_super *, SEL, void *, id, MTLFunctionType))objc_msgSendSuper)(
-            &sup, sel, ir, inputsDesc, fnType));
-    return [self _nmV2WrapAppleFunction:appleFn functionType:fnType sourceName:"newFunctionWithGLESIR:inputsDescription:"];
+    if (superCls && class_respondsToSelector(superCls, sel)) {
+        struct objc_super sup = { self, superCls };
+        id appleFn = CFBridgingRelease(
+            ((void *(*)(struct objc_super *, SEL, void *, id, MTLFunctionType))objc_msgSendSuper)(
+                &sup, sel, ir, inputsDesc, fnType));
+        id<MTLFunction> wrapped = [self _nmV2WrapAppleFunction:appleFn functionType:fnType sourceName:"newFunctionWithGLESIR:inputsDescription:"];
+        if (wrapped) return wrapped;
+    }
+    return [self _nmV2NewFunctionWithRawGLESIR:ir functionType:fnType];
 }
 - (id<MTLFunction>)newFunctionWithGLESIR:(void *)ir functionType:(MTLFunctionType)fnType {
     Class superCls = nm_v2_device_superclass();
     SEL sel = @selector(newFunctionWithGLESIR:functionType:);
-    if (!superCls || !class_respondsToSelector(superCls, sel)) return nil;
-    struct objc_super sup = { self, superCls };
-    id appleFn = CFBridgingRelease(
-        ((void *(*)(struct objc_super *, SEL, void *, MTLFunctionType))objc_msgSendSuper)(
-            &sup, sel, ir, fnType));
-    return [self _nmV2WrapAppleFunction:appleFn functionType:fnType sourceName:"newFunctionWithGLESIR:"];
+    if (superCls && class_respondsToSelector(superCls, sel)) {
+        struct objc_super sup = { self, superCls };
+        id appleFn = CFBridgingRelease(
+            ((void *(*)(struct objc_super *, SEL, void *, MTLFunctionType))objc_msgSendSuper)(
+                &sup, sel, ir, fnType));
+        id<MTLFunction> wrapped = [self _nmV2WrapAppleFunction:appleFn functionType:fnType sourceName:"newFunctionWithGLESIR:"];
+        if (wrapped) return wrapped;
+    }
+    return [self _nmV2NewFunctionWithRawGLESIR:ir functionType:fnType];
 }
 
 - (void)newLibraryWithSource:(NSString *)source
@@ -33192,11 +33339,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             }
         }
     }
+    BOOL openGLModeEnabled = NO;
+    {
+        SEL glModeSel = sel_registerName("openGLModeEnabled");
+        if ([descriptor respondsToSelector:glModeSel]) {
+            openGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);
+        }
+    }
     uint8_t cacheDigest[16]{};
     const uint64_t featureBits =
         (uint64_t)(st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID) |
         (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL) |
-        (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL);
+        (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL) |
+        (openGLModeEnabled ? (1ULL << 39) : 0ULL);
     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
         nm_v2_compiler_rev_str(), 2u, combinedShaderHash, combinedFcHash,
@@ -33471,6 +33626,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         ext2.ext2_flags |= NM_V2_RP_EXT2_LOGIC_OP_ENABLE |
                            ((logicOpCode & 0xFu) << NM_V2_RP_EXT2_LOGIC_OP_SHIFT);
     }
+    if (openGLModeEnabled) {
+        ext2.ext2_flags |= NM_V2_RP_EXT2_DEPTH_CLIP_NEG1_TO_1;
+    }
+    pso->_openGLModeEnabled = openGLModeEnabled;
     pso->_ext2 = ext2;
     pso->_hasExt2 = YES;
     pso->_fsPrefetch = fsFn->_fsPrefetch;
