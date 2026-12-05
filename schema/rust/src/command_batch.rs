@@ -50,6 +50,22 @@ pub enum CommandOpcode {
     DrawPrimitivesIndirect = 52,
     DrawIndexedPrimitivesIndirect = 53,
     SetDepthBias = 54,
+    SetVisibilityResult = 55,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VisibilityResultMode {
+    Disabled = 0,
+    Boolean = 1,
+    Counting = 2,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VisibilityResultType {
+    Reset = 0,
+    Accumulate = 1,
 }
 
 #[repr(u16)]
@@ -247,6 +263,12 @@ pub mod depth_bias_flags {
 /// Flag bits for `NmViewportScissorPayload::flags`.
 pub mod viewport_flags {
     pub const DEPTH_CLIP_NEG1_TO_1: u32 = 1 << 0;
+}
+
+/// Inline flag bits for `CommandOpcode::BeginPass` (`inline_args[2]`).
+pub mod begin_pass_flags {
+    pub const RASTER_ORDER_FEEDBACK: u64 = 1 << 0;
+    pub const VISIBILITY_ACCUMULATE: u64 = 1 << 1;
 }
 
 /// Flag bits for `NmRenderPipelineLinkageExtPayload.flags` (P0-1 full 3D linkage & FS sysvals).

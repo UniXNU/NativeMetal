@@ -3939,4 +3939,172 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
     return writer.emit_pkt7(CP_DRAW_INDIRECT_MULTI, pkt, 9);
 }
 
+NmEmitStatus emit_oq_init(IbWriter &writer, uint64_t oq_scratch_va, uint32_t slot_count,
+                          bool wait_mem_writes) {
+    if (slot_count == 0u) return NM_EMIT_OK;
+    if (oq_scratch_va == 0ULL || (oq_scratch_va & 31ULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    for (uint32_t k = 0u; k < slot_count; ++k) {
+        const uint64_t accum_va = oq_scratch_va + static_cast<uint64_t>(k) * 32ULL + 8ULL;
+        const uint32_t mw_pkt[4] = {
+            static_cast<uint32_t>(accum_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((accum_va >> 32u) & 0xFFFFFFFFu),
+            0u,
+            0u,
+        };
+        const NmEmitStatus st = writer.emit_pkt7(CP_MEM_WRITE, mw_pkt, 4);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (wait_mem_writes) {
+        return writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus emit_oq_begin(IbWriter &writer, uint64_t slot_va, bool need_wfi) {
+    if (slot_va == 0ULL || (slot_va & 31ULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    if (need_wfi) {
+        const NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
+    NmEmitStatus st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
+    if (st != NM_EMIT_OK) return st;
+    const auto ev0 = CP_EVENT_WRITE7_0(
+        .event = ZPASS_DONE,
+        .write_sample_count = true,
+    );
+    const uint32_t pkt[3] = {
+        static_cast<uint32_t>(ev0.value),
+        static_cast<uint32_t>(slot_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((slot_va >> 32u) & 0xFFFFFFFFu),
+    };
+    return writer.emit_pkt7(CP_EVENT_WRITE7, pkt, 3);
+}
+
+NmEmitStatus emit_oq_end(IbWriter &writer, uint64_t slot_va) {
+    if (slot_va == 0ULL || (slot_va & 31ULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    const auto ev0 = CP_EVENT_WRITE7_0(
+        .event = ZPASS_DONE,
+        .write_sample_count = true,
+        .sample_count_end_offset = true,
+        .write_accum_sample_count_diff = true,
+    );
+    const uint32_t pkt[3] = {
+        static_cast<uint32_t>(ev0.value),
+        static_cast<uint32_t>(slot_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((slot_va >> 32u) & 0xFFFFFFFFu),
+    };
+    return writer.emit_pkt7(CP_EVENT_WRITE7, pkt, 3);
+}
+
+NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t vis_buf_va,
+                              bool vis_accumulate, const NmOqSlotDesc *slots, uint32_t slot_count) {
+    if (slot_count == 0u) return NM_EMIT_OK;
+    if (!slots || oq_scratch_va == 0ULL || (oq_scratch_va & 31ULL) != 0ULL ||
+        vis_buf_va == 0ULL || (vis_buf_va & 7ULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    // Pre-zero Reset Boolean slots together so a single CP_WAIT_MEM_WRITES covers all of them
+    // before CP_COND_WRITE5 conditionally writes 1u on nonzero 64-bit accum counts.
+    if (!vis_accumulate) {
+        bool zeroed_any = false;
+        for (uint32_t k = 0u; k < slot_count; ++k) {
+            if (slots[k].mode != NM_VISIBILITY_RESULT_BOOLEAN) continue;
+            const uint64_t dst_va = vis_buf_va + slots[k].offset;
+            const uint32_t mw_pkt[4] = {
+                static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                0u,
+                0u,
+            };
+            st = writer.emit_pkt7(CP_MEM_WRITE, mw_pkt, 4);
+            if (st != NM_EMIT_OK) return st;
+            zeroed_any = true;
+        }
+        if (zeroed_any) {
+            st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
+    }
+
+    for (uint32_t k = 0u; k < slot_count; ++k) {
+        const uint64_t accum_va = oq_scratch_va + static_cast<uint64_t>(k) * 32ULL + 8ULL;
+        const uint64_t dst_va = vis_buf_va + slots[k].offset;
+        if (slots[k].mode == NM_VISIBILITY_RESULT_COUNTING) {
+            if (!vis_accumulate) {
+                const auto m2m0 = CP_MEM_TO_MEM_0(._double = true, .wait_for_mem_writes = false);
+                const uint32_t pkt[5] = {
+                    static_cast<uint32_t>(m2m0.value),
+                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(accum_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((accum_va >> 32u) & 0xFFFFFFFFu),
+                };
+                st = writer.emit_pkt7(CP_MEM_TO_MEM, pkt, 5);
+                if (st != NM_EMIT_OK) return st;
+            } else {
+                const auto m2m0 = CP_MEM_TO_MEM_0(._double = true, .wait_for_mem_writes = false);
+                const uint32_t pkt[7] = {
+                    static_cast<uint32_t>(m2m0.value),
+                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(accum_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((accum_va >> 32u) & 0xFFFFFFFFu),
+                };
+                st = writer.emit_pkt7(CP_MEM_TO_MEM, pkt, 7);
+                if (st != NM_EMIT_OK) return st;
+            }
+        } else if (slots[k].mode == NM_VISIBILITY_RESULT_BOOLEAN) {
+            const auto cw0 = CP_COND_WRITE5_0(
+                .function = WRITE_NE,
+                .signed_compare = false,
+                .poll = POLL_MEMORY,
+                .write_memory = true,
+            );
+            for (uint64_t half = 0ULL; half <= 4ULL; half += 4ULL) {
+                const uint64_t poll_va = accum_va + half;
+                const uint32_t cw_pkt[8] = {
+                    static_cast<uint32_t>(cw0.value),
+                    static_cast<uint32_t>(poll_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((poll_va >> 32u) & 0xFFFFFFFFu),
+                    0u,
+                    0xFFFFFFFFu,
+                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                    1u,
+                };
+                st = writer.emit_pkt7(CP_COND_WRITE5, cw_pkt, 8);
+                if (st != NM_EMIT_OK) return st;
+            }
+        } else {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+    }
+
+    // Restore default sample counter state and drain writes + invalidate UCHE so subsequent
+    // compute/indirect/shader consumers never observe stale cached lines.
+    st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = false, .copy = false));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    const auto inv0 = CP_EVENT_WRITE7_0(
+        .event = CACHE_INVALIDATE7, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+    const uint32_t inv_w = static_cast<uint32_t>(inv0.value);
+    st = writer.emit_pkt7(CP_EVENT_WRITE7, &inv_w, 1);
+    if (st != NM_EMIT_OK) return st;
+    return writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+}
+
 } // namespace nm::pm4

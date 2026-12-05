@@ -4254,6 +4254,277 @@ static void test_r15_64b_bindless_local_arena_and_compute_bundle(id<MTLDevice> d
     }
 }
 
+static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<MTLDevice> dev) {
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        id<MTLTexture> rt = make_private_rgba8_64(dev);
+        id<MTLFunction> vs = make_reflected_function(dev, @"test_oq_vs", MTLFunctionTypeVertex, YES, 0u, NO);
+        id<MTLFunction> fs = make_reflected_function(dev, @"test_oq_fs", MTLFunctionTypeFragment, YES,
+                                                     NM_A740_SLOT_SAMPLER_BASE, YES);
+        id<MTLRenderPipelineState> p = make_reflected_pipeline(dev, vs, fs);
+        assert(rt && p);
+
+        void *ibPages = nullptr;
+        assert(posix_memalign(&ibPages, 16384, 4096) == 0 && ibPages != nullptr);
+        memset(ibPages, 0, 4096);
+        id<MTLBuffer> ib = [dev newBufferWithBytesNoCopy:ibPages
+                                                  length:4096
+                                                 options:MTLResourceStorageModeShared
+                                             deallocator:^(void *ptr, NSUInteger len) {
+                                                 (void)len;
+                                                 free(ptr);
+                                             }];
+        assert(ib != nil);
+
+        NmV2Device *rawDev = nullptr;
+        {
+            Ivar bbIvar = class_getInstanceVariable(object_getClass(ib), "_backendBox");
+            assert(bbIvar != nullptr);
+            id bbObj = object_getIvar(ib, bbIvar);
+            assert(bbObj != nil);
+            get_ivar_bytes(bbObj, "_dev", &rawDev, sizeof(rawDev));
+            assert(rawDev != nullptr);
+        }
+
+        auto checkBatchOq = [&](uint32_t expectedVisCmds,
+                                const uint64_t expectedModes[],
+                                const uint64_t expectedOffsets[],
+                                uint32_t expectedDraws,
+                                BOOL expectNonZeroVisVa,
+                                BOOL expectAccumFlag) {
+            std::vector<uint8_t> batchBuf(262144);
+            size_t batchLen = 0;
+            uint64_t batchGen = 0;
+            assert(nm_v2_host_test_copy_last_frozen_batch(
+                       rawDev, batchBuf.data(), batchBuf.size(), &batchLen, &batchGen) == NM_V2_OK);
+            assert(batchLen >= sizeof(NmCommandBatchHeader));
+            const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(batchBuf.data());
+            const auto *cmds = reinterpret_cast<const NmCommandRecord *>(batchBuf.data() + hdr->commands_offset);
+            uint32_t visCount = 0u;
+            uint32_t drawCount = 0u;
+            bool sawBeginPass = false;
+            for (uint32_t ci = 0; ci < hdr->command_count; ++ci) {
+                if (cmds[ci].opcode == NM_CMD_BEGIN_PASS) {
+                    sawBeginPass = true;
+                    if (expectNonZeroVisVa) {
+                        assert(cmds[ci].inline_args[3] != 0ULL);
+                        assert(cmds[ci].inline_args[4] >= 8ULL);
+                    } else {
+                        assert(cmds[ci].inline_args[3] == 0ULL);
+                        assert(cmds[ci].inline_args[4] == 0ULL);
+                    }
+                    const BOOL hasAccum = (cmds[ci].inline_args[2] & NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE) != 0ULL;
+                    assert(hasAccum == expectAccumFlag);
+                } else if (cmds[ci].opcode == NM_CMD_SET_VISIBILITY_RESULT) {
+                    assert(visCount < expectedVisCmds);
+                    assert(cmds[ci].inline_args[0] == expectedModes[visCount]);
+                    assert(cmds[ci].inline_args[1] == expectedOffsets[visCount]);
+                    ++visCount;
+                } else if (cmds[ci].opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
+                    ++drawCount;
+                }
+            }
+            assert(sawBeginPass);
+            assert(visCount == expectedVisCmds);
+            assert(drawCount == expectedDraws);
+        };
+
+        // 1. Zero-overhead baseline: pass without visibilityResultBuffer leaves _oqScratchBo nil and emits 0 OQ cmds.
+        {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = rt;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            assert(enc != nil);
+            [enc setRenderPipelineState:p];
+            [enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:123];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                           indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+            [enc endEncoding];
+
+            Ivar oqIvar = class_getInstanceVariable(object_getClass(cb), "_oqScratchBo");
+            assert(oqIvar != nullptr);
+            assert(object_getIvar(cb, oqIvar) == nil);
+
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            checkBatchOq(0u, nullptr, nullptr, 1u, NO, NO);
+        }
+
+        // 2. Reject invalid visibilityResultBuffer (< 8 bytes).
+        {
+            id<MTLBuffer> tinyBuf = [dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+            assert(tinyBuf != nil);
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = rt;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.visibilityResultBuffer = tinyBuf;
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            assert(enc == nil);
+            assert(cb.error != nil);
+        }
+
+        // 3. Reject invalid mode/offset calls (missing buffer, unaligned offset, OOB offset).
+        {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = rt;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLCommandBuffer> cbNoBuf = [q commandBuffer];
+            id<MTLRenderCommandEncoder> encNoBuf = [cbNoBuf renderCommandEncoderWithDescriptor:rp];
+            [encNoBuf setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
+            [encNoBuf endEncoding];
+            assert(cbNoBuf.error != nil);
+
+            id<MTLBuffer> visBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            rp.visibilityResultBuffer = visBuf;
+
+            id<MTLCommandBuffer> cbUnaligned = [q commandBuffer];
+            id<MTLRenderCommandEncoder> encUnaligned = [cbUnaligned renderCommandEncoderWithDescriptor:rp];
+            [encUnaligned setVisibilityResultMode:MTLVisibilityResultModeCounting offset:4];
+            [encUnaligned endEncoding];
+            assert(cbUnaligned.error != nil);
+
+            id<MTLCommandBuffer> cbOob = [q commandBuffer];
+            id<MTLRenderCommandEncoder> encOob = [cbOob renderCommandEncoderWithDescriptor:rp];
+            [encOob setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:64];
+            [encOob endEncoding];
+            assert(cbOob.error != nil);
+        }
+
+        // 4. Deduplication, _pendingIndexedDraws batching, lazy scratch reuse across passes, and endEncoding auto-close.
+        {
+            id<MTLBuffer> visBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            assert(visBuf != nil);
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = rt;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.visibilityResultBuffer = visBuf;
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> enc1 = [cb renderCommandEncoderWithDescriptor:rp];
+            assert(enc1 != nil);
+            Ivar oqIvar = class_getInstanceVariable(object_getClass(cb), "_oqScratchBo");
+            assert(oqIvar != nullptr);
+            id scratch1 = object_getIvar(cb, oqIvar);
+            assert(scratch1 != nil);
+
+            [enc1 setRenderPipelineState:p];
+            [enc1 setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+            [enc1 setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0]; // deduped!
+            for (NSUInteger i = 0; i < 3; ++i) {
+                [enc1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                                indexBuffer:ib indexBufferOffset:(i * 8) instanceCount:1 baseVertex:0 baseInstance:0];
+            }
+            [enc1 setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:8];
+            [enc1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                            indexBuffer:ib indexBufferOffset:24 instanceCount:1 baseVertex:0 baseInstance:0];
+            [enc1 endEncoding]; // auto-closes Boolean -> Disabled!
+
+            // Second pass on same CB reuses the same lazy _oqScratchBo.
+            id<MTLRenderCommandEncoder> enc2 = [cb renderCommandEncoderWithDescriptor:rp];
+            assert(enc2 != nil);
+            assert(object_getIvar(cb, oqIvar) == scratch1);
+            [enc2 setRenderPipelineState:p];
+            [enc2 setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0]; // deduped!
+            [enc2 endEncoding];
+
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+
+            // Note: checkBatchOq checks the last BEGIN_PASS in the frozen batch (pass 2) and total cmds;
+            // let's also verify pass 1's 3 OQ commands via a single-pass CB below.
+        }
+
+        {
+            id<MTLBuffer> visBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = rt;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.visibilityResultBuffer = visBuf;
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            [enc setRenderPipelineState:p];
+            [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+            [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+            for (NSUInteger i = 0; i < 3; ++i) {
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                               indexBuffer:ib indexBufferOffset:(i * 8) instanceCount:1 baseVertex:0 baseInstance:0];
+            }
+            [enc setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:8];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                           indexBuffer:ib indexBufferOffset:24 instanceCount:1 baseVertex:0 baseInstance:0];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+
+            const uint64_t modes[3] = {NM_VISIBILITY_RESULT_COUNTING, NM_VISIBILITY_RESULT_BOOLEAN, NM_VISIBILITY_RESULT_DISABLED};
+            const uint64_t offs[3] = {0ULL, 8ULL, 0ULL};
+            checkBatchOq(3u, modes, offs, 4u, YES, NO);
+        }
+
+        // 5. Parallel render encoder sub-encoder reset (_resetSubEncoderState) + Accumulate visibilityResultType.
+        {
+            id<MTLBuffer> visBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = rt;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.visibilityResultBuffer = visBuf;
+            BOOL expectedAccum = NO;
+            SEL setVisTypeSel = sel_registerName("setVisibilityResultType:");
+            if ([rp respondsToSelector:setVisTypeSel]) {
+                ((void (*)(id, SEL, NSUInteger))objc_msgSend)(rp, setVisTypeSel, 1u);
+                expectedAccum = YES;
+            }
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLParallelRenderCommandEncoder> penc = [cb parallelRenderCommandEncoderWithDescriptor:rp];
+            assert(penc != nil);
+            id<MTLRenderCommandEncoder> sub1 = [penc renderCommandEncoder];
+            [sub1 setRenderPipelineState:p];
+            [sub1 setVisibilityResultMode:MTLVisibilityResultModeCounting offset:16];
+            [sub1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                            indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+            [sub1 endEncoding];
+
+            id<MTLRenderCommandEncoder> sub2 = [penc renderCommandEncoder];
+            [sub2 setRenderPipelineState:p];
+            [sub2 setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:24];
+            [sub2 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                            indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+            [sub2 endEncoding];
+            [penc endEncoding];
+
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+
+            const uint64_t modes[4] = {
+                NM_VISIBILITY_RESULT_COUNTING, NM_VISIBILITY_RESULT_DISABLED,
+                NM_VISIBILITY_RESULT_BOOLEAN, NM_VISIBILITY_RESULT_DISABLED
+            };
+            const uint64_t offs[4] = {16ULL, 0ULL, 24ULL, 0ULL};
+            checkBatchOq(4u, modes, offs, 2u, YES, expectedAccum);
+        }
+
+        printf("PASS: test_occlusion_query_validation_dedup_batching_and_lazy_scratch\n");
+    }
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -4307,6 +4578,7 @@ int main() {
         NMV2_RUN_TEST(test_r13_compute_bindless_skip_and_async_gl_commit, dev);
         NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
+        NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
