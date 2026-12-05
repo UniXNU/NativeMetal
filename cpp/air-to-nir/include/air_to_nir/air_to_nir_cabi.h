@@ -14,7 +14,7 @@ extern "C" {
 
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
-#define NM_AIR_CABI_VERSION         UINT32_C(3) /* v3: per-linked-function FCs + NmAirStitchGraph */
+#define NM_AIR_CABI_VERSION         UINT32_C(5) /* v5: NmAirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
 
@@ -56,7 +56,8 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_FS_DESC_SET_1   = 1u << 5, /* Emit Fragment bindless resources in desc_set=1 (SP_BINDLESS_BASE[1]) for VS/FS isolation */
     NM_AIR_FLAG_RASTER_SAMPLES_2 = 1u << 6, /* Render pipeline rasterSampleCount == 2 (air.get_num_samples) */
     NM_AIR_FLAG_RASTER_SAMPLES_4 = 1u << 7, /* Render pipeline rasterSampleCount == 4 (air.get_num_samples) */
-    NM_AIR_FLAG_TIER2_ARGBUF    = 1u << 8, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+    NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
+    NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
 };
 
 enum NmAirReflectionFlags {

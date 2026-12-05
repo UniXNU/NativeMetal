@@ -230,6 +230,13 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
         case NM_FMT_RGBA32_FLOAT:
             hw_fmt = FMT6_32_32_32_32_FLOAT;
             return true;
+        case NM_FMT_GBGR422:
+            hw_fmt = FMT6_R8G8R8B8_422_UNORM;
+            return true;
+        case NM_FMT_BGRG422:
+            hw_fmt = FMT6_G8R8B8R8_422_UNORM;
+            return true;
+        // Desktop BC1-BC7 4x4 block-compressed formats (Mesa 85fda3b36405 fd6_format_table.c:308-329).
         case NM_FMT_BC1_RGBA:
             hw_fmt = FMT6_DXT1;
             return true;
@@ -275,12 +282,6 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
         case NM_FMT_BC7_RGBA_UNORM_SRGB:
             hw_fmt = FMT6_BPTC;
             srgb = true;
-            return true;
-        case NM_FMT_GBGR422:
-            hw_fmt = FMT6_R8G8R8B8_422_UNORM;
-            return true;
-        case NM_FMT_BGRG422:
-            hw_fmt = FMT6_G8R8B8R8_422_UNORM;
             return true;
         case NM_FMT_YCBCR_420V:
         case NM_FMT_YCBCR_420F:

@@ -424,6 +424,10 @@ enum pc_di_primtype map_prim_type(uint32_t pt, bool &valid) {
             return DI_PT_TRILIST;
         case NM_PRIM_TRIANGLE_STRIP:
             return DI_PT_TRISTRIP;
+        case NM_PRIM_LINE_LOOP:
+            return DI_PT_LINELOOP;
+        case NM_PRIM_TRIANGLE_FAN:
+            return DI_PT_TRIFAN;
         default:
             valid = false;
             return DI_PT_NONE;
@@ -1804,6 +1808,49 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     enum a6xx_format mrt_hw_fmt[8]{};
     bool mrt_srgb[8]{};
     bool mrt_active[8]{};
+    const bool logic_op_en = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_LOGIC_OP_ENABLE) != 0u);
+    // Apple Metal/OpenGL/Vulkan logic-op 0..15 -> Adreno a3xx_rop_code (4-bit reversed, Mesa tu_util.h:186).
+    static constexpr enum a3xx_rop_code kLogicOpToRop[16] = {
+        ROP_CLEAR,         // 0: Clear
+        ROP_AND,           // 1: And
+        ROP_AND_REVERSE,   // 2: AndReverse
+        ROP_COPY,          // 3: Copy
+        ROP_AND_INVERTED,  // 4: AndInverted
+        ROP_NOOP,          // 5: NoOp
+        ROP_XOR,           // 6: Xor
+        ROP_OR,            // 7: Or
+        ROP_NOR,           // 8: Nor
+        ROP_EQUIV,         // 9: Equiv
+        ROP_INVERT,        // 10: Invert
+        ROP_OR_REVERSE,    // 11: OrReverse
+        ROP_COPY_INVERTED, // 12: CopyInverted
+        ROP_OR_INVERTED,   // 13: OrInverted
+        ROP_NAND,          // 14: Nand
+        ROP_SET,           // 15: Set
+    };
+    const uint32_t logic_op_raw =
+        ext2 ? ((ext2->ext2_flags & NM_EXT2_FLAG_LOGIC_OP_MASK) >> NM_EXT2_FLAG_LOGIC_OP_SHIFT) : 3u;
+    const enum a3xx_rop_code logic_rop = logic_op_en ? kLogicOpToRop[logic_op_raw & 0xFu] : ROP_COPY;
+    const bool rop_reads_dst =
+        logic_op_en &&
+        (logic_rop != ROP_CLEAR && logic_rop != ROP_COPY &&
+         logic_rop != ROP_COPY_INVERTED && logic_rop != ROP_SET);
+    auto is_float_color_fmt = [](uint16_t pf) -> bool {
+        switch (pf) {
+            case NM_FMT_R16_FLOAT:
+            case NM_FMT_RG16_FLOAT:
+            case NM_FMT_RGBA16_FLOAT:
+            case NM_FMT_R32_FLOAT:
+            case NM_FMT_RG32_FLOAT:
+            case NM_FMT_RGBA32_FLOAT:
+            case NM_FMT_RG11B10_FLOAT:
+            case NM_FMT_RGB9E5_FLOAT:
+                return true;
+            default:
+                return false;
+        }
+    };
+    bool mrt_logic_ok[8]{};
     uint32_t blend_mask = 0u;
     for (uint32_t i = 0; i < 8u; ++i) {
         mrt_hw_fmt[i] = FMT6_NONE;
@@ -1818,7 +1865,10 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             mrt_hw_fmt[i] = fmt;
             mrt_srgb[i] = srgb;
             mrt_active[i] = true;
-            if (mrts[i].blend_enable != 0u) {
+            const bool is_float_or_srgb = srgb || is_float_color_fmt(mrts[i].pixel_format);
+            mrt_logic_ok[i] = logic_op_en && !is_float_or_srgb;
+            const bool eff_bl = (mrts[i].blend_enable != 0u) && !logic_op_en;
+            if (eff_bl || (rop_reads_dst && !is_float_or_srgb)) {
                 blend_mask |= (1u << i);
             }
         }
@@ -1855,7 +1905,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     bool need_pixlod = false;
     bool need_full_quad = false;
     const bool blend_uses_dual_src =
-        mrt_active[0] && mrts[0].blend_enable != 0u &&
+        mrt_active[0] && !logic_op_en && mrts[0].blend_enable != 0u &&
         (is_dual_src_blend_factor(mrts[0].src_rgb_factor) ||
          is_dual_src_blend_factor(mrts[0].dst_rgb_factor) ||
          is_dual_src_blend_factor(mrts[0].src_alpha_factor) ||
@@ -2163,6 +2213,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     );
     const auto pc_rast = PC_DGEN_RAST_CNTL(A7XX, .mode = poly_mode);
     const auto pc_stereo = PC_STEREO_RENDERING_CNTL(A7XX, .disablemultipos = true, .views = 1);
+    const auto pc_ps = PC_PS_CNTL(A7XX, .primitiveiden = (primid_loc != 255u));
 
     // ---- VFD system-value register IDs + reset VFD_CNTL_0 for bufferless draws (#199.1) ----
     const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = 0, .decode_cnt = 0);
@@ -2176,7 +2227,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     const auto vfd3 = A6XX_VFD_CNTL_3(.regid_dsprimid = 0xFC, .regid_dsrelpatchid = 0xFC, .regid_tessx = 0xFC, .regid_tessy = 0xFC);
     const auto vfd4 = A6XX_VFD_CNTL_4(.regid_dsviewid = 0xFC);
     const auto vfd5 = A6XX_VFD_CNTL_5(.regid_gsheader = 0xFC, .regid_gsviewid = 0xFC);
-    const auto vfd6 = A6XX_VFD_CNTL_6(.dword = 0);
+    const auto vfd6 = A6XX_VFD_CNTL_6(.primid4psen = (primid_loc != 255u));
     const auto vfd_stereo = A6XX_VFD_STEREO_RENDERING_CNTL(.disablemultipos = true, .views = 1);
 
     // ---- GRAS Raster + Interpolation + LRZ disable + Point Size + RB Blend ----
@@ -2190,10 +2241,11 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     );
     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(A7XX, .min = 0.0625f, .max = 4092.0f);
     const auto gras_pt_sz = GRAS_SU_POINT_SIZE(A7XX, .gras_su_point_size = 1.0f);
+    const bool neg1_to_1 = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
     const auto gras_cl = GRAS_CL_CNTL(
         A7XX,
         .z_clamp_enable = true,
-        .zero_gb_scale_z = true,
+        .zero_gb_scale_z = !neg1_to_1,
         .vp_clip_code_ignore = true,
     );
 
@@ -2396,6 +2448,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             vpc_stereo,
             vpc_so,
             pc_stereo,
+            pc_ps,
             vfd_stereo,
             gras_pt_mm,
             gras_pt_sz,
@@ -2488,12 +2541,14 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     if (st != NM_EMIT_OK) return st;
 
     for (uint32_t i = 0; i < 8u; ++i) {
-        const bool bl = mrt_active[i] && (mrts[i].blend_enable != 0u);
+        const bool bl = mrt_active[i] && !logic_op_en && (mrts[i].blend_enable != 0u);
+        const bool rop_en = mrt_active[i] && mrt_logic_ok[i];
         const auto rb_cntl = A6XX_RB_MRT_CONTROL(
             i,
             .color_blend_en = bl,
             .alpha_blend_en = bl,
-            .rop_code = ROP_COPY,
+            .rop_enable = rop_en,
+            .rop_code = rop_en ? logic_rop : ROP_COPY,
             .component_enable = mrt_active[i] ? (mrts[i].color_write_mask & 0xFu) : 0u,
         );
         if (bl) {
@@ -2598,7 +2653,13 @@ uint32_t calc_guardband_a740(float offset, float scale) {
     constexpr float kGbMin = -32768.0f;
     constexpr float kGbMax = 32767.0f;
 
+    if (!std::isfinite(offset) || !std::isfinite(scale)) {
+        return kMaxGb;
+    }
     const float abs_scale = std::fabs(scale);
+    if (!(abs_scale > 0.0f)) {
+        return kMaxGb;
+    }
     const float gb_min_ndc = (kGbMin - offset) / abs_scale;
     const float gb_max_ndc = (kGbMax - offset) / abs_scale;
     const float gb_adj = std::fmin(-gb_min_ndc, gb_max_ndc);
@@ -2640,45 +2701,57 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
 
     for (uint32_t i = 0; i < count; ++i) {
         const auto &pl = pls[i];
-        if (pl.viewport_index >= 16u || pl.width <= 0.0f || pl.height <= 0.0f ||
-            pl.scissor_w == 0u || pl.scissor_h == 0u) {
+        if (pl.viewport_index >= 16u ||
+            !std::isfinite(pl.origin_x) || !std::isfinite(pl.origin_y) ||
+            !std::isfinite(pl.width) || !std::isfinite(pl.height) ||
+            !std::isfinite(pl.znear) || !std::isfinite(pl.zfar)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
-        const uint64_t sx1_64 = static_cast<uint64_t>(pl.scissor_x) + pl.scissor_w - 1u;
-        const uint64_t sy1_64 = static_cast<uint64_t>(pl.scissor_y) + pl.scissor_h - 1u;
-        if (pl.scissor_x > 0x3FFFu || pl.scissor_y > 0x3FFFu || sx1_64 > 0x3FFFu || sy1_64 > 0x3FFFu) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
-        }
-        if (max_rt_w > 0u && max_rt_h > 0u) {
-            if (static_cast<uint64_t>(pl.scissor_x) + pl.scissor_w > max_rt_w ||
-                static_cast<uint64_t>(pl.scissor_y) + pl.scissor_h > max_rt_h) {
+        const bool empty_scissor = (pl.scissor_w == 0u || pl.scissor_h == 0u);
+        if (!empty_scissor) {
+            const uint64_t sx1_64 = static_cast<uint64_t>(pl.scissor_x) + pl.scissor_w - 1u;
+            const uint64_t sy1_64 = static_cast<uint64_t>(pl.scissor_y) + pl.scissor_h - 1u;
+            if (pl.scissor_x > 0x3FFFu || pl.scissor_y > 0x3FFFu || sx1_64 > 0x3FFFu || sy1_64 > 0x3FFFu) {
                 return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            if (max_rt_w > 0u && max_rt_h > 0u) {
+                if (static_cast<uint64_t>(pl.scissor_x) + pl.scissor_w > max_rt_w ||
+                    static_cast<uint64_t>(pl.scissor_y) + pl.scissor_h > max_rt_h) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
             }
         }
         if (pl.viewport_index != i) {
             contiguous_from_zero = false;
         }
-        const float xscale = pl.width * 0.5f;
-        const float xoffset = pl.origin_x + xscale;
-        const float yscale = -pl.height * 0.5f;
-        const float yoffset = pl.origin_y + pl.height * 0.5f;
-        const uint32_t safe_h = calc_guardband_a740(xoffset, xscale);
-        const uint32_t safe_v = calc_guardband_a740(yoffset, yscale);
-        const uint32_t cur_h =
-            (pl.guardband_horz && pl.guardband_horz <= 511u) ? std::min(pl.guardband_horz, safe_h) : safe_h;
-        const uint32_t cur_v =
-            (pl.guardband_vert && pl.guardband_vert <= 511u) ? std::min(pl.guardband_vert, safe_v) : safe_v;
-        gbh = std::min(gbh, cur_h);
-        gbv = std::min(gbv, cur_v);
-        const float zmin = std::min(pl.znear, pl.zfar);
-        const float zmax = std::max(pl.znear, pl.zfar);
-        if (!has_zclamp) {
-            rb_zmin = zmin;
-            rb_zmax = zmax;
-            has_zclamp = true;
-        } else {
-            rb_zmin = std::min(rb_zmin, zmin);
-            rb_zmax = std::max(rb_zmax, zmax);
+        const bool empty_vp = (pl.width == 0.0f || pl.height == 0.0f);
+        if (!empty_vp) {
+            const float xscale = pl.width * 0.5f;
+            const float xoffset = pl.origin_x + xscale;
+            const float yscale = -pl.height * 0.5f;
+            const float yoffset = pl.origin_y + pl.height * 0.5f;
+            if (!std::isfinite(xoffset) || !std::isfinite(yoffset) ||
+                !std::isfinite(xscale) || !std::isfinite(yscale)) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            const uint32_t safe_h = calc_guardband_a740(xoffset, xscale);
+            const uint32_t safe_v = calc_guardband_a740(yoffset, yscale);
+            const uint32_t cur_h =
+                (pl.guardband_horz && pl.guardband_horz <= 511u) ? std::min(pl.guardband_horz, safe_h) : safe_h;
+            const uint32_t cur_v =
+                (pl.guardband_vert && pl.guardband_vert <= 511u) ? std::min(pl.guardband_vert, safe_v) : safe_v;
+            gbh = std::min(gbh, cur_h);
+            gbv = std::min(gbv, cur_v);
+            const float zmin = std::min(pl.znear, pl.zfar);
+            const float zmax = std::max(pl.znear, pl.zfar);
+            if (!has_zclamp) {
+                rb_zmin = zmin;
+                rb_zmax = zmax;
+                has_zclamp = true;
+            } else {
+                rb_zmin = std::min(rb_zmin, zmin);
+                rb_zmax = std::max(rb_zmax, zmax);
+            }
         }
     }
 
@@ -2694,8 +2767,9 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         // Metal clip-space Y points up while screen Y points down -> negative YSCALE (golden sub1:2811).
         const float yscale = -pl.height * 0.5f;
         const float yoffset = pl.origin_y + pl.height * 0.5f;
-        const float zscale = pl.zfar - pl.znear;
-        const float zoffset = pl.znear;
+        const bool neg1_to_1 = ((pl.flags & NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
+        const float zscale = neg1_to_1 ? (0.5f * (pl.zfar - pl.znear)) : (pl.zfar - pl.znear);
+        const float zoffset = neg1_to_1 ? (0.5f * (pl.znear + pl.zfar)) : pl.znear;
 
         const auto vxoff = GRAS_CL_VIEWPORT_XOFFSET(A7XX, idx, .gras_cl_viewport_xoffset = xoffset);
         const auto vxsc = GRAS_CL_VIEWPORT_XSCALE(A7XX, idx, .gras_cl_viewport_xscale = xscale);
@@ -2717,33 +2791,37 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
     for (uint32_t i = 0; i < count; ++i) {
         const auto &pl = pls[i];
         const uint32_t idx = pl.viewport_index;
-        int32_t min_x = static_cast<int32_t>(pl.origin_x);
-        int32_t max_x = static_cast<int32_t>(std::ceil(pl.origin_x + pl.width));
-        int32_t min_y = 0;
-        int32_t max_y = 0;
-        if (pl.height >= 0.0f) {
-            min_y = static_cast<int32_t>(pl.origin_y);
-            max_y = static_cast<int32_t>(std::ceil(pl.origin_y + pl.height));
-        } else {
-            min_y = static_cast<int32_t>(pl.origin_y + pl.height);
-            max_y = static_cast<int32_t>(std::ceil(pl.origin_y));
+        uint32_t tl_x = 1u, tl_y = 1u, br_x = 0u, br_y = 0u;
+        if (pl.width != 0.0f && pl.height != 0.0f) {
+            const float vx0 = (pl.width >= 0.0f) ? pl.origin_x : (pl.origin_x + pl.width);
+            const float vx1 = (pl.width >= 0.0f) ? (pl.origin_x + pl.width) : pl.origin_x;
+            const float vy0 = (pl.height >= 0.0f) ? pl.origin_y : (pl.origin_y + pl.height);
+            const float vy1 = (pl.height >= 0.0f) ? (pl.origin_y + pl.height) : pl.origin_y;
+            if (vx1 > 0.0f && vx0 < 16384.0f && vy1 > 0.0f && vy0 < 16384.0f) {
+                int32_t min_x = static_cast<int32_t>(std::floor(std::clamp(vx0, 0.0f, 16383.0f)));
+                int32_t max_x = static_cast<int32_t>(std::ceil(std::clamp(vx1, 0.0f, 16384.0f)));
+                int32_t min_y = static_cast<int32_t>(std::floor(std::clamp(vy0, 0.0f, 16383.0f)));
+                int32_t max_y = static_cast<int32_t>(std::ceil(std::clamp(vy1, 0.0f, 16384.0f)));
+                if (min_x == max_x) max_x += 1;
+                if (min_y == max_y) max_y += 1;
+                if (min_x < 0) min_x = 0;
+                if (min_y < 0) min_y = 0;
+                if (max_x < 1) max_x = 1;
+                if (max_y < 1) max_y = 1;
+                if (min_x > 16383) min_x = 16383;
+                if (min_y > 16383) min_y = 16383;
+                if (max_x > 16384) max_x = 16384;
+                if (max_y > 16384) max_y = 16384;
+                if (min_x >= max_x) min_x = max_x - 1;
+                if (min_y >= max_y) min_y = max_y - 1;
+                tl_x = static_cast<uint32_t>(min_x);
+                tl_y = static_cast<uint32_t>(min_y);
+                br_x = static_cast<uint32_t>(max_x - 1);
+                br_y = static_cast<uint32_t>(max_y - 1);
+            }
         }
-        if (min_x == max_x) max_x += 1;
-        if (min_y == max_y) max_y += 1;
-        if (min_x < 0) min_x = 0;
-        if (min_y < 0) min_y = 0;
-        if (max_x < 1) max_x = 1;
-        if (max_y < 1) max_y = 1;
-        if (min_x > 16383) min_x = 16383;
-        if (min_y > 16383) min_y = 16383;
-        if (max_x > 16384) max_x = 16384;
-        if (max_y > 16384) max_y = 16384;
-        if (min_x >= max_x) min_x = max_x - 1;
-        if (min_y >= max_y) min_y = max_y - 1;
-        const auto vp_tl = GRAS_SC_VIEWPORT_SCISSOR_TL(
-            A7XX, idx, .x = static_cast<uint32_t>(min_x), .y = static_cast<uint32_t>(min_y));
-        const auto vp_br = GRAS_SC_VIEWPORT_SCISSOR_BR(
-            A7XX, idx, .x = static_cast<uint32_t>(max_x - 1), .y = static_cast<uint32_t>(max_y - 1));
+        const auto vp_tl = GRAS_SC_VIEWPORT_SCISSOR_TL(A7XX, idx, .x = tl_x, .y = tl_y);
+        const auto vp_br = GRAS_SC_VIEWPORT_SCISSOR_BR(A7XX, idx, .x = br_x, .y = br_y);
         bunch[bunch_n++] = {vp_tl.reg, static_cast<uint32_t>(vp_tl.value)};
         bunch[bunch_n++] = {vp_br.reg, static_cast<uint32_t>(vp_br.value)};
     }
@@ -2769,30 +2847,35 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
     NmEmitStatus st = writer.emit_context_reg_bunch(bunch, bunch_n);
     if (st != NM_EMIT_OK) return st;
 
-    // 4. GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR} via PKT4 (matching golden sub3.txt:3511).
+    // 4. GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR} via PKT4 (matching golden sub3.txt:3511 and
+    //    Mesa tu6_emit_scissor empty scissor encoding TL=(1,1), BR=(0,0)).
+    auto encode_screen_scissor = [](const NmViewportScissorPayload &pl, uint32_t idx,
+                                    uint32_t &out_reg, uint32_t &out_tl, uint32_t &out_br) {
+        const bool empty = (pl.scissor_w == 0u || pl.scissor_h == 0u);
+        const uint32_t sx0 = empty ? 1u : pl.scissor_x;
+        const uint32_t sy0 = empty ? 1u : pl.scissor_y;
+        const uint32_t sx1 = empty ? 0u : (pl.scissor_x + pl.scissor_w - 1u);
+        const uint32_t sy1 = empty ? 0u : (pl.scissor_y + pl.scissor_h - 1u);
+        const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, idx, .x = sx0, .y = sy0);
+        const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(A7XX, idx, .x = sx1, .y = sy1);
+        out_reg = sc_tl.reg;
+        out_tl = static_cast<uint32_t>(sc_tl.value);
+        out_br = static_cast<uint32_t>(sc_br.value);
+    };
     if (contiguous_from_zero) {
         uint32_t sc_words[32]{};
         for (uint32_t i = 0; i < count; ++i) {
-            const auto &pl = pls[i];
-            const uint32_t sx1 = pl.scissor_x + pl.scissor_w - 1u;
-            const uint32_t sy1 = pl.scissor_y + pl.scissor_h - 1u;
-            const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, i, .x = pl.scissor_x, .y = pl.scissor_y);
-            const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(A7XX, i, .x = sx1, .y = sy1);
-            sc_words[i * 2u] = static_cast<uint32_t>(sc_tl.value);
-            sc_words[i * 2u + 1u] = static_cast<uint32_t>(sc_br.value);
+            uint32_t reg = 0u;
+            encode_screen_scissor(pls[i], i, reg, sc_words[i * 2u], sc_words[i * 2u + 1u]);
         }
         const auto sc0 = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 0, .x = 0, .y = 0);
         return writer.emit_pkt4(sc0.reg, sc_words, count * 2u);
     }
     for (uint32_t i = 0; i < count; ++i) {
-        const auto &pl = pls[i];
-        const uint32_t idx = pl.viewport_index;
-        const uint32_t sx1 = pl.scissor_x + pl.scissor_w - 1u;
-        const uint32_t sy1 = pl.scissor_y + pl.scissor_h - 1u;
-        const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, idx, .x = pl.scissor_x, .y = pl.scissor_y);
-        const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(A7XX, idx, .x = sx1, .y = sy1);
-        const uint32_t pair[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
-        st = writer.emit_pkt4(sc_tl.reg, pair, 2u);
+        uint32_t reg = 0u;
+        uint32_t pair[2] = {};
+        encode_screen_scissor(pls[i], pls[i].viewport_index, reg, pair[0], pair[1]);
+        st = writer.emit_pkt4(reg, pair, 2u);
         if (st != NM_EMIT_OK) return st;
     }
     return NM_EMIT_OK;
@@ -3012,13 +3095,18 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
     }
     if ((flags & NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE) != 0u) {
         const bool clamp_mode = (depth_clip_clamp != 0u);
+        const bool neg1_to_1 = ((flags & NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
+        const bool vp_xform_dis = ((flags & NM_DEPTH_BIAS_FLAG_VP_XFORM_DISABLE) != 0u);
         const auto gras_cl = GRAS_CL_CNTL(
             A7XX,
-            .znear_clip_disable = clamp_mode,
-            .zfar_clip_disable = clamp_mode,
-            .z_clamp_enable = true,
-            .zero_gb_scale_z = true,
+            .clip_disable = vp_xform_dis,
+            .znear_clip_disable = clamp_mode || vp_xform_dis,
+            .zfar_clip_disable = clamp_mode || vp_xform_dis,
+            .z_clamp_enable = !vp_xform_dis,
+            .zero_gb_scale_z = !neg1_to_1,
             .vp_clip_code_ignore = true,
+            .vp_xform_disable = vp_xform_dis,
+            .persp_division_disable = vp_xform_dis,
         );
         return writer.emit_reg32(gras_cl);
     }
@@ -3469,7 +3557,7 @@ NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t 
 
 NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va,
                                     bool emit_update_cntl) {
-    if (slot >= 8 || bindless_va == 0 || (bindless_va & 0xFFFu) != 0) {
+    if (slot >= 8 || bindless_va == 0 || (bindless_va & 0x3Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     const auto bl = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A7XX>(
@@ -3485,7 +3573,7 @@ NmEmitStatus emit_graphics_bindless_update(IbWriter &writer) {
 }
 
 NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va) {
-    if (slot >= 8 || bindless_va == 0 || (bindless_va & 0xFFFu) != 0) {
+    if (slot >= 8 || bindless_va == 0 || (bindless_va & 0x3Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     const auto bl = __SP_CS_BINDLESS_BASE_DESCRIPTOR<A7XX>(
@@ -3849,6 +3937,174 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
         stride,
     };
     return writer.emit_pkt7(CP_DRAW_INDIRECT_MULTI, pkt, 9);
+}
+
+NmEmitStatus emit_oq_init(IbWriter &writer, uint64_t oq_scratch_va, uint32_t slot_count,
+                          bool wait_mem_writes) {
+    if (slot_count == 0u) return NM_EMIT_OK;
+    if (oq_scratch_va == 0ULL || (oq_scratch_va & 31ULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    for (uint32_t k = 0u; k < slot_count; ++k) {
+        const uint64_t accum_va = oq_scratch_va + static_cast<uint64_t>(k) * 32ULL + 8ULL;
+        const uint32_t mw_pkt[4] = {
+            static_cast<uint32_t>(accum_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((accum_va >> 32u) & 0xFFFFFFFFu),
+            0u,
+            0u,
+        };
+        const NmEmitStatus st = writer.emit_pkt7(CP_MEM_WRITE, mw_pkt, 4);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (wait_mem_writes) {
+        return writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus emit_oq_begin(IbWriter &writer, uint64_t slot_va, bool need_wfi) {
+    if (slot_va == 0ULL || (slot_va & 31ULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    if (need_wfi) {
+        const NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
+    NmEmitStatus st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
+    if (st != NM_EMIT_OK) return st;
+    const auto ev0 = CP_EVENT_WRITE7_0(
+        .event = ZPASS_DONE,
+        .write_sample_count = true,
+    );
+    const uint32_t pkt[3] = {
+        static_cast<uint32_t>(ev0.value),
+        static_cast<uint32_t>(slot_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((slot_va >> 32u) & 0xFFFFFFFFu),
+    };
+    return writer.emit_pkt7(CP_EVENT_WRITE7, pkt, 3);
+}
+
+NmEmitStatus emit_oq_end(IbWriter &writer, uint64_t slot_va) {
+    if (slot_va == 0ULL || (slot_va & 31ULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    const auto ev0 = CP_EVENT_WRITE7_0(
+        .event = ZPASS_DONE,
+        .write_sample_count = true,
+        .sample_count_end_offset = true,
+        .write_accum_sample_count_diff = true,
+    );
+    const uint32_t pkt[3] = {
+        static_cast<uint32_t>(ev0.value),
+        static_cast<uint32_t>(slot_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((slot_va >> 32u) & 0xFFFFFFFFu),
+    };
+    return writer.emit_pkt7(CP_EVENT_WRITE7, pkt, 3);
+}
+
+NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t vis_buf_va,
+                              bool vis_accumulate, const NmOqSlotDesc *slots, uint32_t slot_count) {
+    if (slot_count == 0u) return NM_EMIT_OK;
+    if (!slots || oq_scratch_va == 0ULL || (oq_scratch_va & 31ULL) != 0ULL ||
+        vis_buf_va == 0ULL || (vis_buf_va & 7ULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    // Pre-zero Reset Boolean slots together so a single CP_WAIT_MEM_WRITES covers all of them
+    // before CP_COND_WRITE5 conditionally writes 1u on nonzero 64-bit accum counts.
+    if (!vis_accumulate) {
+        bool zeroed_any = false;
+        for (uint32_t k = 0u; k < slot_count; ++k) {
+            if (slots[k].mode != NM_VISIBILITY_RESULT_BOOLEAN) continue;
+            const uint64_t dst_va = vis_buf_va + slots[k].offset;
+            const uint32_t mw_pkt[4] = {
+                static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                0u,
+                0u,
+            };
+            st = writer.emit_pkt7(CP_MEM_WRITE, mw_pkt, 4);
+            if (st != NM_EMIT_OK) return st;
+            zeroed_any = true;
+        }
+        if (zeroed_any) {
+            st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
+    }
+
+    for (uint32_t k = 0u; k < slot_count; ++k) {
+        const uint64_t accum_va = oq_scratch_va + static_cast<uint64_t>(k) * 32ULL + 8ULL;
+        const uint64_t dst_va = vis_buf_va + slots[k].offset;
+        if (slots[k].mode == NM_VISIBILITY_RESULT_COUNTING) {
+            if (!vis_accumulate) {
+                const auto m2m0 = CP_MEM_TO_MEM_0(._double = true, .wait_for_mem_writes = false);
+                const uint32_t pkt[5] = {
+                    static_cast<uint32_t>(m2m0.value),
+                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(accum_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((accum_va >> 32u) & 0xFFFFFFFFu),
+                };
+                st = writer.emit_pkt7(CP_MEM_TO_MEM, pkt, 5);
+                if (st != NM_EMIT_OK) return st;
+            } else {
+                const auto m2m0 = CP_MEM_TO_MEM_0(._double = true, .wait_for_mem_writes = false);
+                const uint32_t pkt[7] = {
+                    static_cast<uint32_t>(m2m0.value),
+                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(accum_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((accum_va >> 32u) & 0xFFFFFFFFu),
+                };
+                st = writer.emit_pkt7(CP_MEM_TO_MEM, pkt, 7);
+                if (st != NM_EMIT_OK) return st;
+            }
+        } else if (slots[k].mode == NM_VISIBILITY_RESULT_BOOLEAN) {
+            const auto cw0 = CP_COND_WRITE5_0(
+                .function = WRITE_NE,
+                .signed_compare = false,
+                .poll = POLL_MEMORY,
+                .write_memory = true,
+            );
+            for (uint64_t half = 0ULL; half <= 4ULL; half += 4ULL) {
+                const uint64_t poll_va = accum_va + half;
+                const uint32_t cw_pkt[8] = {
+                    static_cast<uint32_t>(cw0.value),
+                    static_cast<uint32_t>(poll_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((poll_va >> 32u) & 0xFFFFFFFFu),
+                    0u,
+                    0xFFFFFFFFu,
+                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                    1u,
+                };
+                st = writer.emit_pkt7(CP_COND_WRITE5, cw_pkt, 8);
+                if (st != NM_EMIT_OK) return st;
+            }
+        } else {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+    }
+
+    // Restore default sample counter state and drain writes + invalidate UCHE so subsequent
+    // compute/indirect/shader consumers never observe stale cached lines.
+    st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = false, .copy = false));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    const auto inv0 = CP_EVENT_WRITE7_0(
+        .event = CACHE_INVALIDATE7, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+    const uint32_t inv_w = static_cast<uint32_t>(inv0.value);
+    st = writer.emit_pkt7(CP_EVENT_WRITE7, &inv_w, 1);
+    if (st != NM_EMIT_OK) return st;
+    return writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
 }
 
 } // namespace nm::pm4

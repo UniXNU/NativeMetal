@@ -160,6 +160,10 @@ def main() -> int:
             with concurrent.futures.ThreadPoolExecutor() as pool:
                 objs += list(pool.map(compile_air, AIR_SOURCES))
             mesa_libs = [os.path.join(args.mesa_build, lib) for lib in MESA_LIBS] + ["-lz"]
+            for zdir in ("/opt/homebrew/lib", "/usr/local/lib"):
+                if os.path.isfile(os.path.join(zdir, "libzstd.dylib")) or os.path.isfile(os.path.join(zdir, "libzstd.a")):
+                    mesa_libs += [f"-L{zdir}", "-lzstd"]
+                    break
 
         bin_path = td_path / "nmv2_objc_runtime_test"
         run(

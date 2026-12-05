@@ -12,6 +12,7 @@ namespace nm::air {
 enum class TypeKind : uint8_t {
     Void,
     Half,
+    BFloat16,
     Float,
     Double,
     Label,
@@ -369,8 +370,13 @@ struct AirModule {
     // Inline constexpr sampler global val_ids from !air.sampler_states (e.g. @__air_sampler_state)
     std::unordered_map<uint32_t, uint32_t> inline_sampler_global_idx;
 
+    // Eagerly populated per-type-ID caches (immutable after parse_air_bitcode).
+    std::vector<uint32_t> type_size_cache_;
+    std::vector<uint32_t> type_align_cache_;
+
     // Helpers
     const AirType &type(uint32_t id) const { return types[id]; }
+    void precompute_type_layouts();
     uint32_t type_size_bytes(uint32_t id) const;
     uint32_t type_align_bytes(uint32_t id) const;
     uint32_t struct_field_offset(uint32_t struct_tid, uint32_t field_idx) const;

@@ -58,6 +58,15 @@ typedef struct NmPm4EmitConfig {
     NmPm4LrzTracker *lrz_tracker; /* optional cross-pass persistent LRZ slot tracker (NULL = intra-pass only) */
 } NmPm4EmitConfig;
 
+/* Optional occlusion query scratch configuration passed to `*_with_oq` emit entry points
+ * (preserves `sizeof(NmPm4EmitConfig) == 48` backwards compatibility). */
+typedef struct NmPm4OqConfig {
+    uint64_t scratch_va;          /* 32B-aligned GPU VA for 32B OQ scratch slots (0 disables OQ) */
+    uint32_t scratch_bytes;       /* byte capacity of scratch_va (multiple of 32) */
+    uint32_t reserved;
+    NmResourceToken scratch_token;/* optional BO token (id != 0 -> added to segment bo_refs iff OQ emitted) */
+} NmPm4OqConfig;
+
 /* Intra-BO IB2 relocation entry emitted when NM_PM4_EMIT_FLAG_GMEM_IB2 outlines a multi-tile
  * GMEM draw body. `ib1_word_offset` points to payload[0] (`IB_BASE_LO`) of a 4-dword
  * `CP_INDIRECT_BUFFER` (0x3f) packet inside `segments[segment_index]`. */
@@ -99,6 +108,29 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess(const uint8_t *batch_bytes, size_t
                                               const NmPm4EmitConfig *config,
                                               NmPm4SegmentedResult *out_result);
 
+/* Zero-copy borrowed-TLS variant for synchronous single-thread in-process commits:
+ * populates `out_result` with read-only pointers directly into the calling thread's
+ * `SegmentedBatch` scratch (zero malloc/memcpy/free). Caller MUST call
+ * `nm_pm4_a740_release_borrowed()` on the same thread before issuing another emit call. */
+NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed(const uint8_t *batch_bytes, size_t batch_len,
+                                                       uint64_t expected_as_generation,
+                                                       const NmPm4EmitConfig *config,
+                                                       NmPm4SegmentedResult *out_result);
+NmEmitStatus nm_pm4_a740_emit_batch_with_oq(const uint8_t *batch_bytes, size_t batch_len,
+                                            uint64_t expected_as_generation,
+                                            const NmPm4EmitConfig *config,
+                                            const NmPm4OqConfig *oq_config,
+                                            NmPm4SegmentedResult *out_result);
+NmEmitStatus nm_pm4_a740_emit_batch_inprocess_with_oq(
+    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
+    NmPm4SegmentedResult *out_result);
+NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
+    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
+    NmPm4SegmentedResult *out_result);
+void nm_pm4_a740_release_borrowed(void);
+
 /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
 void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
 
@@ -134,6 +166,17 @@ typedef struct NmPm4FbGuardStats {
 } NmPm4FbGuardStats;
 
 void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats);
+
+/* Post-emitter render-pass mode telemetry (counts actually emitted GMEM vs SYSMEM passes). */
+typedef struct NmPm4PassEmitStats {
+    uint64_t gmem_emitted;
+    uint64_t sysmem_emitted;
+    uint64_t a740_high_tile_demoted;
+} NmPm4PassEmitStats;
+
+void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
+uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
+void nm_pm4_a740_reset_pass_emit_stats(void);
 
 #ifdef __cplusplus
 }

@@ -111,7 +111,12 @@ struct NmPm4EmitConfig {
     max_segments: u32,
     chip_id: u32,
     flags: u32,
+    lrz_scratch_va: u64,
+    lrz_scratch_bytes: u32,
+    reserved_lrz: u32,
+    lrz_tracker: *mut std::ffi::c_void,
 }
+const _: [(); 48] = [(); std::mem::size_of::<NmPm4EmitConfig>()];
 
 #[repr(C)]
 struct NmPm4Ib2Patch {
@@ -180,6 +185,10 @@ pub fn emit_batch_to_ibs(
         max_segments: 16,
         chip_id: ADRENO740_CHIP_ID,
         flags: 0,
+        lrz_scratch_va: 0,
+        lrz_scratch_bytes: 0,
+        reserved_lrz: 0,
+        lrz_tracker: std::ptr::null_mut(),
     };
     let mut res = NmPm4SegmentedResult {
         words: std::ptr::null_mut(),

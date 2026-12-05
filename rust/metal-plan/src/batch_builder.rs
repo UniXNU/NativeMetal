@@ -18,14 +18,15 @@ pub fn take_last_reject_detail() -> Option<String> {
 }
 
 use native_metal_schema::{
-    batch_flags, command_flags, serialize_command_batch, serialize_command_batch_inprocess,
-    stage_mask, BackendKind, CommandOpcode,
-    EmitStatus, ImageLayout, IndexType, LoadAction, NmBufferTextureCopyPayload, NmCommandRecord,
+    batch_flags, begin_pass_flags, command_flags, serialize_command_batch,
+    serialize_command_batch_inprocess_into, stage_mask, BackendKind, CommandOpcode, EmitStatus,
+    ImageLayout, IndexType, LoadAction, NmBufferTextureCopyPayload, NmCommandRecord,
     NmFenceDependency, NmFenceToken, NmFsPrefetchPayload, NmMipmapGenPayload, NmRelocEntry,
     NmRenderPassAttachmentDesc, NmRenderPassBeginPayload, NmRenderPipelineExt2Payload,
     NmRenderPipelineLinkageExtPayload, NmRenderPipelineMrtExtPayload, NmResourceDescriptor,
     NmResourceToken, NmVertexAttributeDesc, NmVertexBufferBinding, NmVertexInputPayload,
-    PixelFormat, PrimitiveType, RenderMode, StoreAction,
+    PixelFormat, PrimitiveType, RenderMode, ResourceKind, StoreAction, VisibilityResultMode,
+    VisibilityResultType,
 };
 
 use crate::layout::{
@@ -143,14 +144,15 @@ fn push_range<T: Copy>(arena: &mut Vec<T>, items: &[T]) -> ArenaRange {
     ArenaRange { start, len: items.len() as u32 }
 }
 
-/// Validates an explicit bindless table slice: slot `0..8`, at least one 4 KiB page,
-/// 4 KiB-aligned offset and size (A740 minimal bindless table).
+/// Validates an explicit bindless table slice: slot `0..8`, at least one 64 B descriptor,
+/// 64 B-aligned offset and size (Adreno 740 `SP_*_BINDLESS_BASE` 64B descriptor alignment,
+/// matching Mesa Turnip `FDL6_TEX_CONST_DWORDS = 16 dwords`).
 fn check_bindless_slice(slot: u32, offset: u64, slice_bytes: u64) -> Result<(), PlanError> {
-    const MIN_BINDLESS_SLICE_BYTES: u64 = 4096;
+    const MIN_BINDLESS_SLICE_BYTES: u64 = 64;
     if slot >= 8 || slice_bytes < MIN_BINDLESS_SLICE_BYTES {
         return Err(EmitStatus::InvalidArgument.into());
     }
-    if ((offset | slice_bytes) & 0xFFFu64) != 0 {
+    if ((offset | slice_bytes) & 0x3Fu64) != 0 {
         return Err(EmitStatus::InvalidAlignment.into());
     }
     Ok(())
@@ -193,7 +195,7 @@ struct PlanArenas {
     spare_color_vecs: Vec<Vec<RenderPassAttachment>>,
     render_pipelines: Vec<PlannedRenderPipeline>,
     compute_pipelines: Vec<PlannedComputePipeline>,
-    viewports: Vec<(ViewportRect, ScissorRect, u32)>,
+    viewports: Vec<(ViewportRect, ScissorRect, u32, u32)>,
     vb_bindings: Vec<VertexBufferBindingSpec>,
     vb_sizes: Vec<u64>,
     vb_attrs: Vec<VertexAttributeSpec>,
@@ -307,6 +309,7 @@ enum PlannedOp {
         viewport: ViewportRect,
         scissor: ScissorRect,
         viewport_index: u32,
+        flags: u32,
     },
     SetViewportsScissors {
         entries: ArenaRange,
@@ -326,6 +329,10 @@ enum PlannedOp {
         clamp: f32,
         depth_clip_clamp: bool,
         flags: u32,
+    },
+    SetVisibilityResult {
+        mode: VisibilityResultMode,
+        offset: u64,
     },
     SetBlendColor {
         rgba: [f32; 4],
@@ -528,6 +535,11 @@ pub struct CommandPlan {
     /// Per-render-pass `useResource:` / `useHeap:` declarations (#250.2) for exact self-feedback,
     /// UAV-write, and resolve-WAR hazard tracking across GMEM pass fusion.
     pass_use_resources: BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
+    /// Pass-scoped hardware occlusion query targets (`(pass_id, buffer, result_type)`).
+    /// Empty on batches without `visibilityResultBuffer` (zero overhead on the fast path).
+    pass_visibility: Vec<(u32, NmResourceToken, VisibilityResultType)>,
+    /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
+    oq_scratch: Option<(NmResourceToken, u64, u32)>,
     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
     /// `pm4-a740` `IbLimits` (#250.1). Defaults match `IbLimits::default()` (`16384 / 256 / 1024`).
     max_ib_dwords: u32,
@@ -547,10 +559,12 @@ impl CommandPlan {
             active_pass_id: 0,
             next_pass_id: 1,
             active_pass_desc: None,
-            ops: Vec::new(),
+            ops: Vec::with_capacity(64),
             arenas: PlanArenas::default(),
             explicit_leases: ResourceLeaseSet::default(),
             pass_use_resources: BTreeMap::new(),
+            pass_visibility: Vec::new(),
+            oq_scratch: None,
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
@@ -580,6 +594,8 @@ impl CommandPlan {
         self.arenas.clear();
         self.explicit_leases.clear();
         self.pass_use_resources.clear();
+        self.pass_visibility.clear();
+        self.oq_scratch = None;
         self.committed = false;
     }
 
@@ -589,6 +605,17 @@ impl CommandPlan {
         if chip_id != 0 {
             self.chip_id = chip_id;
         }
+    }
+
+    #[inline]
+    pub fn reserve_explicit_leases(&mut self, lease_cap: usize, undo_cap: usize) {
+        self.explicit_leases.reserve(lease_cap, undo_cap);
+    }
+
+    #[inline]
+    pub fn set_explicit_leases(&mut self, mut leases: ResourceLeaseSet) {
+        leases.clear();
+        self.explicit_leases = leases;
     }
 
     /// Configure target emitter IB budget limits so planner-level GMEM pass fusion matches
@@ -736,6 +763,115 @@ impl CommandPlan {
             stencil_flags,
         };
         self.begin_render_pass_with_desc_array_len(desc, unsplittable, array_len)
+    }
+
+    /// Open a render pass from borrowed attachment parts with an optional hardware occlusion query
+    /// `visibilityResultBuffer` and `Reset`/`Accumulate` mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_render_pass_from_parts_with_visibility(
+        &mut self,
+        colors: &[RenderPassAttachment],
+        depth_stencil_attachment: Option<RenderPassAttachment>,
+        render_width: u32,
+        render_height: u32,
+        sample_count: u32,
+        render_mode: RenderMode,
+        stencil_clear_value: u32,
+        stencil_flags: u32,
+        unsplittable: bool,
+        array_len: u32,
+        visibility: Option<(NmResourceToken, VisibilityResultType)>,
+    ) -> Result<u32, PlanError> {
+        if let Some((vis_tok, _)) = visibility {
+            if vis_tok.id == 0 {
+                return Err(EmitStatus::InvalidArgument.into());
+            }
+        }
+        let pid = self.begin_render_pass_from_parts(
+            colors,
+            depth_stencil_attachment,
+            render_width,
+            render_height,
+            sample_count,
+            render_mode,
+            stencil_clear_value,
+            stencil_flags,
+            unsplittable,
+            array_len,
+        )?;
+        if let Some((vis_tok, vis_type)) = visibility {
+            let vis_acc = match vis_type {
+                VisibilityResultType::Reset => ACCESS_WRITE,
+                VisibilityResultType::Accumulate => ACCESS_READ | ACCESS_WRITE,
+            };
+            self.explicit_leases.add(vis_tok, vis_acc);
+            self.pass_visibility.push((pid, vis_tok, vis_type));
+        }
+        Ok(pid)
+    }
+
+    /// Attach a `visibilityResultBuffer` to the currently open render pass (only before draws).
+    pub fn set_active_pass_visibility_result(
+        &mut self,
+        buffer: NmResourceToken,
+        result_type: VisibilityResultType,
+    ) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if buffer.id == 0 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        let pid = self.active_pass_id;
+        if self.pass_visibility.iter().any(|&(p, _, _)| p == pid) {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        let vis_acc = match result_type {
+            VisibilityResultType::Reset => ACCESS_WRITE,
+            VisibilityResultType::Accumulate => ACCESS_READ | ACCESS_WRITE,
+        };
+        self.explicit_leases.add(buffer, vis_acc);
+        self.pass_visibility.push((pid, buffer, result_type));
+        Ok(())
+    }
+
+    /// Configure the batch-wide 32B-aligned hardware occlusion query scratch BO/VA.
+    pub fn set_oq_scratch(
+        &mut self,
+        scratch_token: NmResourceToken,
+        scratch_va: u64,
+        scratch_bytes: u32,
+    ) -> Result<(), PlanError> {
+        if scratch_va == 0
+            || (scratch_va & 31) != 0
+            || scratch_bytes < 32
+            || (scratch_bytes & 31) != 0
+        {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        if let Some((prev_tok, prev_va, prev_bytes)) = self.oq_scratch {
+            if prev_va != scratch_va || prev_bytes != scratch_bytes {
+                return Err(EmitStatus::InvalidArgument.into());
+            }
+            if prev_tok.id == 0 && scratch_token.id != 0 {
+                self.explicit_leases
+                    .add(scratch_token, ACCESS_READ | ACCESS_WRITE);
+                self.oq_scratch = Some((scratch_token, scratch_va, scratch_bytes));
+            }
+            return Ok(());
+        }
+        if scratch_token.id != 0 {
+            self.explicit_leases
+                .add(scratch_token, ACCESS_READ | ACCESS_WRITE);
+        }
+        self.oq_scratch = Some((scratch_token, scratch_va, scratch_bytes));
+        Ok(())
+    }
+
+    /// Returns the batch-wide OQ scratch tuple if any OQ pass registered one.
+    #[inline]
+    pub fn oq_scratch(&self) -> Option<(NmResourceToken, u64, u32)> {
+        self.oq_scratch
     }
 
     fn active_pass_desc_mut(&mut self) -> Result<&mut RenderPassDescriptor, PlanError> {
@@ -957,6 +1093,16 @@ impl CommandPlan {
         scissor: ScissorRect,
         viewport_index: u32,
     ) -> Result<(), PlanError> {
+        self.set_viewport_and_scissor_with_flags(viewport, scissor, viewport_index, 0)
+    }
+
+    pub fn set_viewport_and_scissor_with_flags(
+        &mut self,
+        viewport: ViewportRect,
+        scissor: ScissorRect,
+        viewport_index: u32,
+        flags: u32,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
@@ -964,6 +1110,7 @@ impl CommandPlan {
             viewport,
             scissor,
             viewport_index,
+            flags,
         });
         Ok(())
     }
@@ -978,6 +1125,32 @@ impl CommandPlan {
     pub fn set_viewports_and_scissors_slice(
         &mut self,
         entries: &[(ViewportRect, ScissorRect, u32)],
+    ) -> Result<(), PlanError> {
+        if entries.is_empty() || entries.len() > 16 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        let mut with_flags = [(
+            ViewportRect { origin_x: 0.0, origin_y: 0.0, width: 0.0, height: 0.0, znear: 0.0, zfar: 0.0 },
+            ScissorRect { x: 0, y: 0, width: 0, height: 0 },
+            0u32,
+            0u32,
+        ); 16];
+        for (dst, &(vp, sc, idx)) in with_flags.iter_mut().zip(entries) {
+            *dst = (vp, sc, idx, 0);
+        }
+        self.set_viewports_and_scissors_with_flags_slice(&with_flags[..entries.len()])
+    }
+
+    pub fn set_viewports_and_scissors_with_flags(
+        &mut self,
+        entries: Vec<(ViewportRect, ScissorRect, u32, u32)>,
+    ) -> Result<(), PlanError> {
+        self.set_viewports_and_scissors_with_flags_slice(&entries)
+    }
+
+    pub fn set_viewports_and_scissors_with_flags_slice(
+        &mut self,
+        entries: &[(ViewportRect, ScissorRect, u32, u32)],
     ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
@@ -1330,6 +1503,23 @@ impl CommandPlan {
         Ok(())
     }
 
+    /// Hardware occlusion query state update (`-[MTLRenderCommandEncoder setVisibilityResultMode:offset:]`).
+    pub fn set_visibility_result(
+        &mut self,
+        mode: VisibilityResultMode,
+        offset: u64,
+    ) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if mode != VisibilityResultMode::Disabled && (offset & 7) != 0 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        self.ops
+            .push(PlannedOp::SetVisibilityResult { mode, offset });
+        Ok(())
+    }
+
     pub fn draw_primitives(
         &mut self,
         prim_type: PrimitiveType,
@@ -1406,6 +1596,53 @@ impl CommandPlan {
             prim_restart_flags,
             prim_restart_index,
         });
+        Ok(())
+    }
+
+    /// R14-2 fast-path: record a contiguous batch of pure indexed draws in one lock acquisition
+    /// with deduplicated index-buffer lease insertion and zero transactional undo overhead.
+    pub fn draw_indexed_primitives_multi<I>(&mut self, count_hint: usize, items: I) -> Result<(), PlanError>
+    where
+        I: IntoIterator<Item = (PrimitiveType, NmResourceToken, u64, IndexType, u32, u32, i32, u32, u32, u32)>,
+    {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if count_hint > 0 {
+            self.ops.reserve(count_hint);
+        }
+        let mut last_ib: Option<(u64, u32)> = None;
+        for (
+            prim_type,
+            index_buffer,
+            index_offset,
+            index_type,
+            index_count,
+            instance_count,
+            vertex_offset,
+            base_instance,
+            prim_restart_flags,
+            prim_restart_index,
+        ) in items
+        {
+            let key = (index_buffer.id, index_buffer.generation);
+            if last_ib != Some(key) {
+                self.explicit_leases.insert_no_tx(index_buffer, ACCESS_READ);
+                last_ib = Some(key);
+            }
+            self.ops.push(PlannedOp::DrawIndexedPrimitives {
+                prim_type,
+                index_buffer,
+                index_offset,
+                index_type,
+                index_count,
+                instance_count,
+                vertex_offset,
+                base_instance,
+                prim_restart_flags,
+                prim_restart_index,
+            });
+        }
         Ok(())
     }
 
@@ -2011,7 +2248,26 @@ impl CommandPlan {
         cache_tracker: &mut CacheOwnershipTracker,
         min_fence_generation: u64,
     ) -> Result<PreparedInProcessBatch, PlanError> {
-        self.prepare_batch_impl(registry, cache_tracker, min_fence_generation, true)
+        let mut scratch = PrepareScratch::default();
+        self.prepare_batch_impl(
+            registry,
+            cache_tracker,
+            min_fence_generation,
+            true,
+            &mut scratch,
+            PreparedVecs::default(),
+        )
+    }
+
+    pub fn prepare_inprocess_in_place_with_scratch(
+        &mut self,
+        registry: &ResourceRegistry,
+        cache_tracker: &mut CacheOwnershipTracker,
+        min_fence_generation: u64,
+        scratch: &mut PrepareScratch,
+        vecs: PreparedVecs,
+    ) -> Result<PreparedInProcessBatch, PlanError> {
+        self.prepare_batch_impl(registry, cache_tracker, min_fence_generation, true, scratch, vecs)
     }
 
     fn freeze_to_batch_opts(
@@ -2025,7 +2281,15 @@ impl CommandPlan {
             self.prepare_inprocess_in_place(registry, cache_tracker, min_fence_generation)?
                 .serialize_inprocess()
         } else {
-            let mut prep = self.prepare_batch_impl(registry, cache_tracker, min_fence_generation, false)?;
+            let mut scratch = PrepareScratch::default();
+            let mut prep = self.prepare_batch_impl(
+                registry,
+                cache_tracker,
+                min_fence_generation,
+                false,
+                &mut scratch,
+                PreparedVecs::default(),
+            )?;
             let batch_bytes = serialize_command_batch(
                 prep.backend_kind,
                 prep.feature_bits,
@@ -2075,6 +2339,8 @@ impl CommandPlan {
         cache_tracker: &mut CacheOwnershipTracker,
         min_fence_generation: u64,
         commit_cache_now: bool,
+        scratch: &mut PrepareScratch,
+        mut vecs: PreparedVecs,
     ) -> Result<PreparedInProcessBatch, PlanError> {
         if self.committed {
             return Err(PlanError::BatchAlreadyCommitted);
@@ -2087,17 +2353,18 @@ impl CommandPlan {
         let as_gen = registry.address_space_generation();
         let est_res = self.explicit_leases.len().max(16);
         let est_ops = self.ops.len().max(16);
-        let mut resources: Vec<NmResourceDescriptor> = Vec::with_capacity(est_res);
+        scratch.reset(est_res, self.next_pass_id as usize);
+        vecs.prepare_for_batch(est_res, est_ops);
+        let mut resources = vecs.resources;
         // C1-P0.4: Key by (token.id, token.generation) so stale-generation tokens never alias live BOs.
-        let mut res_index_by_id: crate::FxHashMap<(u64, u32), u32> =
-            crate::FxHashMap::with_capacity_and_hasher(est_res, Default::default());
+        let res_index_by_id = &mut scratch.res_index_by_id;
         let mut cache_actions: Vec<CacheAction> = Vec::new();
-        let mut pending_cache_prep: Vec<(NmResourceDescriptor, u32)> = Vec::with_capacity(est_res);
-        let mut commands: Vec<NmCommandRecord> = Vec::with_capacity(est_ops);
-        let mut relocs: Vec<NmRelocEntry> = Vec::with_capacity(est_ops);
+        let mut pending_cache_prep = vecs.pending_cache_prep;
+        let mut commands = vecs.commands;
+        let mut relocs = vecs.relocs;
         let mut fences: Vec<NmFenceDependency> = Vec::new();
-        let mut payload: Vec<u8> = Vec::with_capacity(est_ops * 64);
-        let mut hazards = HazardTracker::default();
+        let mut payload = vecs.payload;
+        let hazards = &mut scratch.hazards;
         let mut telemetry = BatchTelemetryStats::default();
 
         // Register all explicitly leased resources first (Rule 3).
@@ -2123,17 +2390,34 @@ impl CommandPlan {
         let mut cur_pass_id = 0u32;
         let mut cur_pass_unsplittable = false;
 
-        let ensure_res = |tok: NmResourceToken,
-                          resources: &mut Vec<NmResourceDescriptor>,
-                          map: &mut crate::FxHashMap<(u64, u32), u32>|
+        // R16-2: 2-slot MRU cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens.
+        let mut last_res0: ((u64, u32), u32) = ((0, 0), 0);
+        let mut last_res1: ((u64, u32), u32) = ((0, 0), 0);
+        let mut ensure_res = |tok: NmResourceToken,
+                              resources: &mut Vec<NmResourceDescriptor>,
+                              map: &mut crate::FxHashMap<(u64, u32), u32>|
          -> Result<u32, PlanError> {
-            if let Some(&idx) = map.get(&(tok.id, tok.generation)) {
+            let key = (tok.id, tok.generation);
+            if key.0 != 0 {
+                if last_res0.0 == key {
+                    return Ok(last_res0.1);
+                }
+                if last_res1.0 == key {
+                    core::mem::swap(&mut last_res0, &mut last_res1);
+                    return Ok(last_res0.1);
+                }
+            }
+            if let Some(&idx) = map.get(&key) {
+                last_res1 = last_res0;
+                last_res0 = (key, idx);
                 return Ok(idx);
             }
             let managed = registry.get_live(tok)?;
             let idx = resources.len() as u32;
             resources.push(managed.descriptor);
-            map.insert((tok.id, tok.generation), idx);
+            map.insert(key, idx);
+            last_res1 = last_res0;
+            last_res0 = (key, idx);
             Ok(idx)
         };
 
@@ -2172,16 +2456,13 @@ impl CommandPlan {
         // Pre-scan passes for real self-feedback loops (same pass binds an active color/depth
         // attachment for shader/UBO/vertex read — matching both token ID AND backing GPU VA
         // range so aliased texture views/heaps are caught too, #214). Never blanket-force SYSMEM!
-        let mut pass_has_self_feedback: BTreeMap<u32, bool> = BTreeMap::new();
-        let mut pass_has_uav_writes: BTreeMap<u32, bool> = BTreeMap::new();
-        let mut pass_has_midpass_barrier: BTreeMap<u32, bool> = BTreeMap::new();
-        let mut pass_has_fb_fetch_barrier: BTreeMap<u32, bool> = BTreeMap::new();
+        let pass_flags = &mut scratch.pass_flags;
         {
             let mut scan_pid: u32 = 0;
             let mut scan_self_fb = false;
             let mut scan_uav_w = false;
             // Each entry: (token_id, backing_va_start, backing_va_end)
-            let mut scan_targets: Vec<(u64, u64, u64)> = Vec::new();
+            let scan_targets = &mut scratch.scan_targets;
             let token_va_range = |tok: NmResourceToken| -> (u64, u64) {
                 registry
                     .get_live(tok)
@@ -2239,14 +2520,14 @@ impl CommandPlan {
                                         && matches_target(tok, &scan_targets)
                                 }) {
                                     scan_self_fb = true;
-                                    pass_has_self_feedback.insert(*pass_id, true);
+                                    set_pass_flag(pass_flags, *pass_id, PASS_FLAG_SELF_FEEDBACK);
                                 }
                                 if used.iter().any(|&(tok, acc)| {
                                     tok.kind != native_metal_schema::ResourceKind::Heap as u16
                                         && (acc & ACCESS_WRITE) != 0
                                 }) {
                                     scan_uav_w = true;
-                                    pass_has_uav_writes.insert(*pass_id, true);
+                                    set_pass_flag(pass_flags, *pass_id, PASS_FLAG_UAV_WRITES);
                                 }
                             }
                         }
@@ -2269,7 +2550,7 @@ impl CommandPlan {
                                 .any(|&(tok, _)| matches_target(tok, &scan_targets))
                         {
                             scan_self_fb = true;
-                            pass_has_self_feedback.insert(scan_pid, true);
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
                         if !scan_uav_w
                             && referenced_resources
@@ -2277,13 +2558,13 @@ impl CommandPlan {
                                 .any(|&(_, acc)| (acc & ACCESS_WRITE) != 0)
                         {
                             scan_uav_w = true;
-                            pass_has_uav_writes.insert(scan_pid, true);
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_UAV_WRITES);
                         }
                     }
                     PlannedOp::SetShaderUbo { buffer, .. } if scan_pid != 0 && !scan_self_fb => {
                         if matches_target(*buffer, &scan_targets) {
                             scan_self_fb = true;
-                            pass_has_self_feedback.insert(scan_pid, true);
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
                     }
                     PlannedOp::SetVertexBuffers { bindings, .. } if scan_pid != 0 && !scan_self_fb => {
@@ -2293,13 +2574,13 @@ impl CommandPlan {
                             .any(|b| matches_target(b.buffer, &scan_targets))
                         {
                             scan_self_fb = true;
-                            pass_has_self_feedback.insert(scan_pid, true);
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
                     }
                     PlannedOp::DrawIndexedPrimitives { index_buffer, .. } if scan_pid != 0 && !scan_self_fb => {
                         if matches_target(*index_buffer, &scan_targets) {
                             scan_self_fb = true;
-                            pass_has_self_feedback.insert(scan_pid, true);
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
                     }
                     PlannedOp::DrawPrimitivesIndirect {
@@ -2307,7 +2588,7 @@ impl CommandPlan {
                     } if scan_pid != 0 && !scan_self_fb => {
                         if matches_target(*indirect_buffer, &scan_targets) {
                             scan_self_fb = true;
-                            pass_has_self_feedback.insert(scan_pid, true);
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
                     }
                     PlannedOp::DrawIndexedPrimitivesIndirect {
@@ -2319,13 +2600,13 @@ impl CommandPlan {
                             || matches_target(*indirect_buffer, &scan_targets)
                         {
                             scan_self_fb = true;
-                            pass_has_self_feedback.insert(scan_pid, true);
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
                     }
                     PlannedOp::BindRenderPipeline { pipeline } if scan_pid != 0 => {
                         let pso = &arenas.render_pipelines[*pipeline as usize].pso;
                         if ((pso.fs_flags >> 8) & 0xFF) != 0 {
-                            pass_has_fb_fetch_barrier.insert(scan_pid, true);
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_FB_FETCH_BARRIER);
                         }
                     }
                     PlannedOp::ExplicitBarrier { fb_fetch_only, .. } if scan_pid != 0 => {
@@ -2333,9 +2614,9 @@ impl CommandPlan {
                         // textureBarrier) require SYSMEM CCU flush; FB-fetch-only barriers
                         // ([[color(0..7)]]) can remain in GMEM + IB2 on 1x color passes!
                         if *fb_fetch_only {
-                            pass_has_fb_fetch_barrier.insert(scan_pid, true);
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_FB_FETCH_BARRIER);
                         } else {
-                            pass_has_midpass_barrier.insert(scan_pid, true);
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_MIDPASS_BARRIER);
                         }
                     }
                     _ => {}
@@ -2358,9 +2639,9 @@ impl CommandPlan {
                 self.chip_id,
                 allow_gmem_batch,
                 allow_ubwc_batch,
-                &pass_has_self_feedback,
-                &pass_has_fb_fetch_barrier,
+                pass_flags.as_slice(),
                 &self.pass_use_resources,
+                &self.pass_visibility,
                 self.max_ib_dwords,
                 self.max_ib_bo_refs,
                 self.max_ib_relocs,
@@ -2368,7 +2649,7 @@ impl CommandPlan {
         }
         // Draws per pass after fusion (an indirect draw counts its maximum draw count), for the
         // single-draw Load+Store SYSMEM routing below.
-        let mut pass_draw_count: BTreeMap<u32, u32> = BTreeMap::new();
+        let pass_draw_counts = &mut scratch.pass_draw_counts;
         {
             let mut scan_pid: u32 = 0;
             for op in &self.ops {
@@ -2387,8 +2668,11 @@ impl CommandPlan {
                     _ => continue,
                 };
                 if scan_pid != 0 {
-                    let n = pass_draw_count.entry(scan_pid).or_insert(0);
-                    *n = n.saturating_add(draws);
+                    let idx = scan_pid as usize;
+                    if idx >= pass_draw_counts.len() {
+                        pass_draw_counts.resize(idx + 1, 0);
+                    }
+                    pass_draw_counts[idx] = pass_draw_counts[idx].saturating_add(draws);
                 }
             }
         }
@@ -2404,12 +2688,18 @@ impl CommandPlan {
         };
 
         let arenas = &self.arenas;
+        let pass_visibility = &self.pass_visibility;
+        let mut cur_pass_vis_buf_size: u64 = 0;
         // Per-op relocation scratch, reused across ops instead of a new list per draw.
         let mut ext2_relocs: Vec<(u32, u64)> = Vec::new();
         let mut vb_relocs: Vec<(u32, u64, u64)> = Vec::new();
         let mut ref_indices: Vec<(u32, u32)> = Vec::new();
         let mut bound_indices: Vec<(u32, u32)> = Vec::new();
-        for &op in self.ops.iter() {
+        let mut last_ib_read: Option<(NmResourceToken, u32)> = None;
+        for (op_idx, &op) in self.ops.iter().enumerate() {
+            if !matches!(op, PlannedOp::DrawIndexedPrimitives { .. }) {
+                last_ib_read = None;
+            }
             let base_flags = if cur_pass_unsplittable {
                 command_flags::IN_UNSPLITTABLE_PASS
             } else {
@@ -2425,9 +2715,15 @@ impl CommandPlan {
                 } => {
                     cur_pass_id = pass_id;
                     cur_pass_unsplittable = unsplittable;
+                    cur_pass_vis_buf_size = 0;
+                    let vis_entry = pass_visibility_for(pass_visibility, pass_id);
                     let mut pay_off = 0u32;
                     let mut pay_len = 0u32;
                     let mut att_relocs: Vec<(u32, u64)> = Vec::new();
+                    let mut vis_buf_va = 0u64;
+                    let mut vis_buf_size = 0u64;
+                    let mut vis_flag_bit = 0u64;
+                    let mut vis_reloc: Option<(u32, u64, u32)> = None;
                     if let Some(rp) = desc.map(|i| &arenas.pass_descs[i as usize]) {
                         let mut pl = NmRenderPassBeginPayload {
                             color_count: rp.color_attachments.len() as u32,
@@ -2447,10 +2743,212 @@ impl CommandPlan {
                         if !matches!(samples, 1 | 2 | 4) {
                             return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                         }
+                        // Zero-allocation 2-pass pre-pass hazard hoisting:
+                        // Pass 1 (read-only `peek_prior_access`): scan `pass_use_resources` + this
+                        // pass's ops (`self.ops[op_idx + 1..]` until `EndPass`) against unmodified
+                        // pre-pass history so multiple stages/ops referencing the same resource or
+                        // overlapping heap sub-ranges ALL union into `coalesced_dst`. Tokens that
+                        // alias a current-pass render attachment are skipped so the attachment loop
+                        // below preserves its exact `COLOR_OUTPUT` / `DEPTH_STENCIL` pre-pass barrier
+                        // and self-feedback intra-pass barrier semantics.
+                        // Pass 2 (`sync_prior_access`, only if `coalesced_src != 0`): clear those
+                        // hoisted pre-pass hazards and emit ONE coalesced barrier before `BeginPass`.
+                        {
+                            let aliases_pass_attachment = |tok: NmResourceToken| -> bool {
+                                for att in &rp.color_attachments {
+                                    if att.texture.id != 0
+                                        && (att.texture == tok
+                                            || registry.resources_alias(att.texture, tok))
+                                    {
+                                        return true;
+                                    }
+                                    if let Some(res_tok) = att.resolve_texture {
+                                        if res_tok.id != 0
+                                            && (res_tok == tok
+                                                || registry.resources_alias(res_tok, tok))
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
+                                if let Some(ds) = &rp.depth_stencil_attachment {
+                                    if ds.texture.id != 0
+                                        && (ds.texture == tok
+                                            || registry.resources_alias(ds.texture, tok))
+                                    {
+                                        return true;
+                                    }
+                                    if let Some(res_tok) = ds.resolve_texture {
+                                        if res_tok.id != 0
+                                            && (res_tok == tok
+                                                || registry.resources_alias(res_tok, tok))
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
+                                if let Some((vis_tok, _)) = vis_entry {
+                                    if vis_tok.id != 0
+                                        && (vis_tok == tok || registry.resources_alias(vis_tok, tok))
+                                    {
+                                        return true;
+                                    }
+                                }
+                                false
+                            };
+                            let visit_hoist_targets =
+                                |f: &mut dyn FnMut(NmResourceToken, u32, u32)| {
+                                    if let Some(used) = self.pass_use_resources.get(&pass_id) {
+                                        for &(utok, uacc) in used {
+                                            if !aliases_pass_attachment(utok) {
+                                                f(
+                                                    utok,
+                                                    stage_mask::VERTEX | stage_mask::FRAGMENT,
+                                                    uacc,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    let mut last_hoist_ib: Option<NmResourceToken> = None;
+                                    for inner in &self.ops[op_idx + 1..] {
+                                        match inner {
+                                            PlannedOp::EndPass { .. }
+                                            | PlannedOp::BeginPass { .. } => {
+                                                break;
+                                            }
+                                            PlannedOp::SetVertexBuffers { bindings, .. } => {
+                                                for b in bindings.of(&arenas.vb_bindings) {
+                                                    if !aliases_pass_attachment(b.buffer) {
+                                                        f(b.buffer, stage_mask::VERTEX, ACCESS_READ);
+                                                    }
+                                                }
+                                            }
+                                            PlannedOp::SetGraphicsBindless {
+                                                pool,
+                                                referenced_resources,
+                                                ..
+                                            } => {
+                                                if !aliases_pass_attachment(*pool) {
+                                                    f(
+                                                        *pool,
+                                                        stage_mask::VERTEX | stage_mask::FRAGMENT,
+                                                        ACCESS_READ,
+                                                    );
+                                                }
+                                                for &(tok, acc) in
+                                                    referenced_resources.of(&arenas.resource_refs)
+                                                {
+                                                    if !aliases_pass_attachment(tok) {
+                                                        f(
+                                                            tok,
+                                                            stage_mask::VERTEX
+                                                                | stage_mask::FRAGMENT,
+                                                            acc,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            PlannedOp::SetShaderUbo { stage, buffer, .. } => {
+                                                if !aliases_pass_attachment(*buffer) {
+                                                    let ubo_stage = match *stage {
+                                                        0 => stage_mask::VERTEX,
+                                                        4 => stage_mask::FRAGMENT,
+                                                        5 => stage_mask::COMPUTE,
+                                                        _ => stage_mask::ALL_COMMANDS,
+                                                    };
+                                                    f(*buffer, ubo_stage, ACCESS_READ);
+                                                }
+                                            }
+                                            PlannedOp::DrawIndexedPrimitives {
+                                                index_buffer,
+                                                ..
+                                            } => {
+                                                if last_hoist_ib != Some(*index_buffer) {
+                                                    last_hoist_ib = Some(*index_buffer);
+                                                    if !aliases_pass_attachment(*index_buffer) {
+                                                        f(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+                                                    }
+                                                }
+                                            }
+                                            PlannedOp::DrawPrimitivesIndirect {
+                                                indirect_buffer,
+                                                ..
+                                            } => {
+                                                if !aliases_pass_attachment(*indirect_buffer) {
+                                                    f(
+                                                        *indirect_buffer,
+                                                        stage_mask::VERTEX,
+                                                        ACCESS_READ,
+                                                    );
+                                                }
+                                            }
+                                            PlannedOp::DrawIndexedPrimitivesIndirect {
+                                                index_buffer,
+                                                indirect_buffer,
+                                                ..
+                                            } => {
+                                                if !aliases_pass_attachment(*index_buffer) {
+                                                    f(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+                                                }
+                                                if !aliases_pass_attachment(*indirect_buffer) {
+                                                    f(
+                                                        *indirect_buffer,
+                                                        stage_mask::VERTEX,
+                                                        ACCESS_READ,
+                                                    );
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                };
+                            let mut coalesced_src = 0u32;
+                            let mut coalesced_dst = 0u32;
+                            let mut coalesced_flush = false;
+                            let mut coalesced_inv = false;
+                            visit_hoist_targets(&mut |tok, stg, acc| {
+                                if let Some(req) =
+                                    hazards.peek_prior_access(registry, tok, stg, acc)
+                                {
+                                    coalesced_src |= req.src_stages;
+                                    coalesced_dst |= req.dst_stages;
+                                    coalesced_flush |= req.flush_gpu_writes;
+                                    coalesced_inv |= req.invalidate_gpu_reads;
+                                }
+                            });
+                            if coalesced_src != 0 {
+                                visit_hoist_targets(&mut |tok, stg, acc| {
+                                    let _ = hazards.sync_prior_access(registry, tok, stg, acc);
+                                });
+                                let mut flg = command_flags::SAFE_SPLIT_POINT;
+                                if coalesced_flush {
+                                    flg |= command_flags::REQUIRES_CACHE_FLUSH;
+                                }
+                                if coalesced_inv {
+                                    flg |= command_flags::REQUIRES_CACHE_INVALIDATE;
+                                }
+                                commands.push(NmCommandRecord {
+                                    opcode: CommandOpcode::Barrier as u16,
+                                    flags: flg,
+                                    pass_id: 0,
+                                    resource_start: 0,
+                                    resource_count: 0,
+                                    payload_offset: 0,
+                                    payload_bytes: 0,
+                                    inline_args: [
+                                        u64::from(coalesced_src),
+                                        u64::from(coalesced_dst),
+                                        0,
+                                        0,
+                                        0,
+                                    ],
+                                });
+                            }
+                        }
                         if let Some(used) = self.pass_use_resources.get(&pass_id) {
                             for &(utok, uacc) in used {
                                 emit_barrier_if_needed(
-                                    &mut hazards,
+                                    hazards,
                                     &mut commands,
                                     0,
                                     false,
@@ -2466,11 +2964,11 @@ impl CommandPlan {
                                 pl.colors[i] = NmRenderPassAttachmentDesc::default();
                                 continue;
                             }
-                            let ridx = ensure_res(att.texture, &mut resources, &mut res_index_by_id)?;
+                            let ridx = ensure_res(att.texture, &mut resources, res_index_by_id)?;
                             let rdesc = resources[ridx as usize];
                             validate_ubwc_usage(&rdesc, samples)?;
                             emit_barrier_if_needed(
-                                &mut hazards,
+                                hazards,
                                 &mut commands,
                                 0,
                                 false,
@@ -2496,7 +2994,7 @@ impl CommandPlan {
                                     return Err(PlanError::Emit(EmitStatus::InvalidArgument));
                                 }
                                 let res_idx =
-                                    ensure_res(res_tok, &mut resources, &mut res_index_by_id)?;
+                                    ensure_res(res_tok, &mut resources, res_index_by_id)?;
                                 let res_desc = resources[res_idx as usize];
                                 // C1-P2: verify resolve target pixel format matches MSAA source.
                                 if res_desc.pixel_format != rdesc.pixel_format {
@@ -2504,7 +3002,7 @@ impl CommandPlan {
                                 }
                                 validate_ubwc_usage(&res_desc, 1)?;
                                 emit_barrier_if_needed(
-                                    &mut hazards,
+                                    hazards,
                                     &mut commands,
                                     0,
                                     false,
@@ -2591,11 +3089,11 @@ impl CommandPlan {
                             {
                                 return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                             }
-                            let ridx = ensure_res(ds.texture, &mut resources, &mut res_index_by_id)?;
+                            let ridx = ensure_res(ds.texture, &mut resources, res_index_by_id)?;
                             let rdesc = resources[ridx as usize];
                             validate_ubwc_usage(&rdesc, samples)?;
                             emit_barrier_if_needed(
-                                &mut hazards,
+                                hazards,
                                 &mut commands,
                                 0,
                                 false,
@@ -2677,8 +3175,39 @@ impl CommandPlan {
                             };
                             att_relocs.push((ridx, rdesc.gpu_addr.va));
                         }
+                        if let Some((vis_tok, vis_type)) = vis_entry {
+                            let vidx = ensure_res(vis_tok, &mut resources, res_index_by_id)?;
+                            let vdesc = resources[vidx as usize];
+                            if vdesc.token.kind != ResourceKind::Buffer as u16
+                                || vdesc.gpu_addr.va == 0
+                                || (vdesc.gpu_addr.va & 7) != 0
+                                || vdesc.gpu_addr.size_bytes < 8
+                            {
+                                return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                            }
+                            let vis_acc = match vis_type {
+                                VisibilityResultType::Reset => ACCESS_WRITE,
+                                VisibilityResultType::Accumulate => ACCESS_READ | ACCESS_WRITE,
+                            };
+                            emit_barrier_if_needed(
+                                hazards,
+                                &mut commands,
+                                0,
+                                false,
+                                vis_tok,
+                                stage_mask::COLOR_OUTPUT,
+                                vis_acc,
+                            );
+                            vis_buf_va = vdesc.gpu_addr.va;
+                            vis_buf_size = vdesc.gpu_addr.size_bytes;
+                            cur_pass_vis_buf_size = vis_buf_size;
+                            if vis_type == VisibilityResultType::Accumulate {
+                                vis_flag_bit = begin_pass_flags::VISIBILITY_ACCUMULATE;
+                            }
+                            vis_reloc = Some((vidx, vis_buf_va, vis_acc));
+                        }
                         let has_fb_fetch_barrier =
-                            pass_has_fb_fetch_barrier.get(&pass_id).copied().unwrap_or(false);
+                            has_pass_flag(pass_flags, pass_id, PASS_FLAG_FB_FETCH_BARRIER);
                         if has_fb_fetch_barrier && array_len > 1 {
                             note_reject_detail(format!(
                                 "pass {}: layered framebuffer fetch (array_len={}) is unsupported",
@@ -2694,7 +3223,7 @@ impl CommandPlan {
                         let mut sysmem_reason: &'static str = "sysmem requested by the encoder";
                         if rp.render_mode == RenderMode::Gmem {
                             let has_feedback =
-                                pass_has_self_feedback.get(&pass_id).copied().unwrap_or(false);
+                                has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK);
                             let check_refs: Vec<GmemAttachmentCheck<'_>> =
                                 gmem_checks.iter().map(PassGmemAttachment::check).collect();
                             let res_refs: Vec<&NmResourceDescriptor> =
@@ -2710,9 +3239,9 @@ impl CommandPlan {
                                 has_feedback,
                             );
                             let has_uav_write =
-                                pass_has_uav_writes.get(&pass_id).copied().unwrap_or(false);
+                                has_pass_flag(pass_flags, pass_id, PASS_FLAG_UAV_WRITES);
                             let has_midpass_barrier =
-                                pass_has_midpass_barrier.get(&pass_id).copied().unwrap_or(false);
+                                has_pass_flag(pass_flags, pass_id, PASS_FLAG_MIDPASS_BARRIER);
                             let fb_fetch_gmem_unsupported = has_fb_fetch_barrier
                                 && (samples > 1
                                     || !rp.color_attachments.iter().any(|a| a.texture.id != 0));
@@ -2753,7 +3282,7 @@ impl CommandPlan {
                                             &rp,
                                             &pl.depth_stencil,
                                             samples,
-                                            pass_draw_count.get(&pass_id).copied().unwrap_or(0),
+                                            pass_draw_counts.get(pass_id as usize).copied().unwrap_or(0),
                                         );
                                     if (tiles > 1 && has_uav_write)
                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
@@ -2998,6 +3527,11 @@ impl CommandPlan {
                         if pass_uses_ubwc {
                             telemetry.ubwc_pass_count += 1;
                         }
+                        if pl.has_depth_stencil != 0
+                            && pl.depth_stencil.pixel_format != PixelFormat::Stencil8 as u16
+                        {
+                            telemetry.depth_pass_count += 1;
+                        }
                         while payload.len() % 8 != 0 {
                             payload.push(0);
                         }
@@ -3022,6 +3556,11 @@ impl CommandPlan {
                         }
                     }
                     let cmd_idx = commands.len() as u32;
+                    let begin_pass_flag_bits = if has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK) {
+                        begin_pass_flags::RASTER_ORDER_FEEDBACK
+                    } else {
+                        0
+                    } | vis_flag_bit;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BeginPass as u16,
                         flags: if unsplittable {
@@ -3034,14 +3573,14 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: pay_off,
                         payload_bytes: pay_len,
-                        // inline_args[2] bit 0: the pass reads its own attachments (framebuffer fetch), so the
-                        // emitter serializes overlapping primitives (GRAS_SC_CNTL single_prim_mode).
+                        // inline_args[2]: bit 0 = raster-ordered feedback, bit 1 = visibility accumulate.
+                        // inline_args[3..4]: visibilityResultBuffer GPU VA and size (0 when unused).
                         inline_args: [
                             u64::from(pass_id),
                             u64::from(unsplittable),
-                            u64::from(pass_has_self_feedback.get(&pass_id).copied().unwrap_or(false)),
-                            0,
-                            0,
+                            begin_pass_flag_bits,
+                            vis_buf_va,
+                            vis_buf_size,
                         ],
                     });
                     for (ridx, va) in att_relocs {
@@ -3051,6 +3590,16 @@ impl CommandPlan {
                             offset_in_resource: 0,
                             expected_va: va,
                             access_flags: ACCESS_READ | ACCESS_WRITE,
+                            reserved: 0,
+                        });
+                    }
+                    if let Some((vidx, vis_va, vis_acc)) = vis_reloc {
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: vidx,
+                            offset_in_resource: 0,
+                            expected_va: vis_va,
+                            access_flags: vis_acc,
                             reserved: 0,
                         });
                     }
@@ -3068,6 +3617,7 @@ impl CommandPlan {
                     });
                     cur_pass_id = 0;
                     cur_pass_unsplittable = false;
+                    cur_pass_vis_buf_size = 0;
                 }
                 PlannedOp::BindRenderPipeline { pipeline } => {
                     let PlannedRenderPipeline {
@@ -3082,8 +3632,8 @@ impl CommandPlan {
                         sds_bo,
                     } = arenas.render_pipelines[pipeline as usize];
                     let ext2_bos = ext2_bos.of(&arenas.tokens);
-                    let vs_idx = ensure_res(pso.vs_shader, &mut resources, &mut res_index_by_id)?;
-                    let fs_idx = ensure_res(pso.fs_shader, &mut resources, &mut res_index_by_id)?;
+                    let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
+                    let fs_idx = ensure_res(pso.fs_shader, &mut resources, res_index_by_id)?;
                     let vs_desc = resources[vs_idx as usize];
                     let fs_desc = resources[fs_idx as usize];
                     let vs_va = vs_desc.gpu_addr.va.checked_add(pso.vs_offset).ok_or(EmitStatus::BoundsOverflow)?;
@@ -3097,7 +3647,7 @@ impl CommandPlan {
                         let Some(tok) = sds_bo.filter(|t| t.id != 0) else {
                             return Err(EmitStatus::InvalidArgument.into());
                         };
-                        let sidx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+                        let sidx = ensure_res(tok, &mut resources, res_index_by_id)?;
                         let sdesc = resources[sidx as usize];
                         let Some(off) = sds_va.checked_sub(sdesc.gpu_addr.va) else {
                             return Err(EmitStatus::BoundsOverflow.into());
@@ -3110,7 +3660,7 @@ impl CommandPlan {
                     ext2_relocs.clear();
                     for &tok in ext2_bos {
                         if tok.id != 0 {
-                            let ridx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+                            let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
                             let rva = resources[ridx as usize].gpu_addr.va;
                             ext2_relocs.push((ridx, rva));
                         }
@@ -3242,8 +3792,9 @@ impl CommandPlan {
                     viewport,
                     scissor,
                     viewport_index,
+                    flags,
                 } => {
-                    let pl = viewport.to_payload(scissor, viewport_index);
+                    let pl = viewport.to_payload_with_flags(scissor, viewport_index, flags);
                     while payload.len() % 4 != 0 {
                         payload.push(0);
                     }
@@ -3276,8 +3827,8 @@ impl CommandPlan {
                     }
                     let pay_off = payload.len() as u32;
                     let count = entries.len() as u32;
-                    for &(vp, sc, idx) in entries {
-                        let mut pl = vp.to_payload(sc, idx);
+                    for &(vp, sc, idx, vp_flags) in entries {
+                        let mut pl = vp.to_payload_with_flags(sc, idx, vp_flags);
                         pl.viewport_count = count;
                         let raw = unsafe {
                             core::slice::from_raw_parts(
@@ -3316,7 +3867,7 @@ impl CommandPlan {
                     };
                     vb_relocs.clear();
                     for (i, b) in bindings.iter().enumerate() {
-                        let ridx = ensure_res(b.buffer, &mut resources, &mut res_index_by_id)?;
+                        let ridx = ensure_res(b.buffer, &mut resources, res_index_by_id)?;
                         let rdesc = resources[ridx as usize];
                         // C1-P2: require non-zero remaining VBO size.
                         if b.offset >= rdesc.gpu_addr.size_bytes {
@@ -3324,7 +3875,7 @@ impl CommandPlan {
                         }
                         // C1-P1.1: register VBO read hazard so prior compute/blit writes emit barrier.
                         emit_barrier_if_needed(
-                            &mut hazards,
+                            hazards,
                             &mut commands,
                             cur_pass_id,
                             cur_pass_unsplittable,
@@ -3440,6 +3991,28 @@ impl CommandPlan {
                         ],
                     });
                 }
+                PlannedOp::SetVisibilityResult { mode, offset } => {
+                    if cur_pass_id == 0 {
+                        return Err(PlanError::PassNotOpen);
+                    }
+                    if mode != VisibilityResultMode::Disabled
+                        && (cur_pass_vis_buf_size < 8
+                            || (offset & 7) != 0
+                            || offset.checked_add(8).is_none_or(|end| end > cur_pass_vis_buf_size))
+                    {
+                        return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                    }
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::SetVisibilityResult as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: 0,
+                        resource_count: 0,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [u64::from(mode as u32), offset, 0, 0, 0],
+                    });
+                }
                 PlannedOp::SetBlendColor { rgba } => {
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::SetBlendColor as u16,
@@ -3492,10 +4065,10 @@ impl CommandPlan {
                     referenced_resources,
                 } => {
                     let referenced_resources = referenced_resources.of(&arenas.resource_refs);
-                    if (offset & 0xFFFu64) != 0 {
+                    if (offset & 0x3Fu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
-                    let ridx = ensure_res(pool, &mut resources, &mut res_index_by_id)?;
+                    let ridx = ensure_res(pool, &mut resources, res_index_by_id)?;
                     let rdesc = resources[ridx as usize];
                     let req_bytes = if slice_bytes > 0 { slice_bytes } else { 64 };
                     let slice_end = offset
@@ -3509,11 +4082,11 @@ impl CommandPlan {
                         .va
                         .checked_add(offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
-                    if (va & 0xFFFu64) != 0 {
+                    if (va & 0x3Fu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -3523,10 +4096,10 @@ impl CommandPlan {
                     );
                     ref_indices.clear();
                     for &(tok, access) in referenced_resources {
-                        let idx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+                        let idx = ensure_res(tok, &mut resources, res_index_by_id)?;
                         ref_indices.push((idx, access));
                         emit_barrier_if_needed(
-                            &mut hazards,
+                            hazards,
                             &mut commands,
                             cur_pass_id,
                             cur_pass_unsplittable,
@@ -3573,10 +4146,10 @@ impl CommandPlan {
                     referenced_resources,
                 } => {
                     let referenced_resources = referenced_resources.of(&arenas.resource_refs);
-                    if (offset & 0xFFFu64) != 0 {
+                    if (offset & 0x3Fu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
-                    let ridx = ensure_res(pool, &mut resources, &mut res_index_by_id)?;
+                    let ridx = ensure_res(pool, &mut resources, res_index_by_id)?;
                     let rdesc = resources[ridx as usize];
                     let req_bytes = if slice_bytes > 0 { slice_bytes } else { 64 };
                     let slice_end = offset
@@ -3590,11 +4163,11 @@ impl CommandPlan {
                         .va
                         .checked_add(offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
-                    if (va & 0xFFFu64) != 0 {
+                    if (va & 0x3Fu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -3604,10 +4177,10 @@ impl CommandPlan {
                     );
                     ref_indices.clear();
                     for &(tok, access) in referenced_resources {
-                        let idx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+                        let idx = ensure_res(tok, &mut resources, res_index_by_id)?;
                         ref_indices.push((idx, access));
                         emit_barrier_if_needed(
-                            &mut hazards,
+                            hazards,
                             &mut commands,
                             cur_pass_id,
                             cur_pass_unsplittable,
@@ -3653,7 +4226,7 @@ impl CommandPlan {
                     offset,
                     size_bytes,
                 } => {
-                    let ridx = ensure_res(buffer, &mut resources, &mut res_index_by_id)?;
+                    let ridx = ensure_res(buffer, &mut resources, res_index_by_id)?;
                     let rdesc = resources[ridx as usize];
                     let end = offset.checked_add(size_bytes).ok_or(EmitStatus::BoundsOverflow)?;
                     if end > rdesc.gpu_addr.size_bytes {
@@ -3667,7 +4240,7 @@ impl CommandPlan {
                         _ => stage_mask::ALL_COMMANDS,
                     };
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -3755,7 +4328,16 @@ impl CommandPlan {
                     prim_restart_flags,
                     prim_restart_index,
                 } => {
-                    let ridx = ensure_res(index_buffer, &mut resources, &mut res_index_by_id)?;
+                    let same_ib = matches!(last_ib_read, Some((tok, _)) if tok == index_buffer);
+                    let ridx = if let Some((tok, cached_ridx)) = last_ib_read {
+                        if tok == index_buffer {
+                            cached_ridx
+                        } else {
+                            ensure_res(index_buffer, &mut resources, res_index_by_id)?
+                        }
+                    } else {
+                        ensure_res(index_buffer, &mut resources, res_index_by_id)?
+                    };
                     let rdesc = resources[ridx as usize];
                     let elem_bytes = match index_type {
                         IndexType::UInt16 => 2u64,
@@ -3779,16 +4361,20 @@ impl CommandPlan {
                     if (idx_va % elem_bytes) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
-                    // C1-P1.1: register direct IBO read hazard for compute->draw visibility.
-                    emit_barrier_if_needed(
-                        &mut hazards,
-                        &mut commands,
-                        cur_pass_id,
-                        cur_pass_unsplittable,
-                        index_buffer,
-                        stage_mask::VERTEX,
-                        ACCESS_READ,
-                    );
+                    // C1-P1.1 / R15-3: consecutive DrawIndexedPrimitives reading the exact same
+                    // index buffer with zero intervening ops cannot introduce a new hazard.
+                    if !same_ib {
+                        emit_barrier_if_needed(
+                            hazards,
+                            &mut commands,
+                            cur_pass_id,
+                            cur_pass_unsplittable,
+                            index_buffer,
+                            stage_mask::VERTEX,
+                            ACCESS_READ,
+                        );
+                        last_ib_read = Some((index_buffer, ridx));
+                    }
                     let (pay_off, pay_len) = if prim_restart_flags != 0 {
                         while payload.len() % 4 != 0 {
                             payload.push(0);
@@ -3833,7 +4419,7 @@ impl CommandPlan {
                     draw_count,
                     stride,
                 } => {
-                    let ind_idx = ensure_res(indirect_buffer, &mut resources, &mut res_index_by_id)?;
+                    let ind_idx = ensure_res(indirect_buffer, &mut resources, res_index_by_id)?;
                     let ind_desc = resources[ind_idx as usize];
                     if draw_count == 0 {
                         return Err(EmitStatus::InvalidArgument.into());
@@ -3858,7 +4444,7 @@ impl CommandPlan {
                         .checked_add(indirect_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -3904,8 +4490,8 @@ impl CommandPlan {
                     prim_restart_flags,
                     prim_restart_index,
                 } => {
-                    let ib_idx = ensure_res(index_buffer, &mut resources, &mut res_index_by_id)?;
-                    let ind_idx = ensure_res(indirect_buffer, &mut resources, &mut res_index_by_id)?;
+                    let ib_idx = ensure_res(index_buffer, &mut resources, res_index_by_id)?;
+                    let ind_idx = ensure_res(indirect_buffer, &mut resources, res_index_by_id)?;
                     let ib_desc = resources[ib_idx as usize];
                     let ind_desc = resources[ind_idx as usize];
                     let elem_bytes = match index_type {
@@ -3948,7 +4534,7 @@ impl CommandPlan {
                     let max_indices = ((ib_desc.gpu_addr.size_bytes - index_offset) / elem_bytes)
                         .min(u64::from(u32::MAX)) as u32;
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -3957,7 +4543,7 @@ impl CommandPlan {
                         ACCESS_READ,
                     );
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4021,7 +4607,7 @@ impl CommandPlan {
                         reflection,
                         pvtmem_bo,
                     } = arenas.compute_pipelines[pipeline as usize];
-                    let r_idx = ensure_res(shader_token, &mut resources, &mut res_index_by_id)?;
+                    let r_idx = ensure_res(shader_token, &mut resources, res_index_by_id)?;
                     let desc = resources[r_idx as usize];
                     let va = desc
                         .gpu_addr
@@ -4035,7 +4621,7 @@ impl CommandPlan {
                     let mut refl_eff = reflection;
                     if let Some(pbo) = pvtmem_bo {
                         if pbo.id != 0 {
-                            let pidx = ensure_res(pbo, &mut resources, &mut res_index_by_id)?;
+                            let pidx = ensure_res(pbo, &mut resources, res_index_by_id)?;
                             let pva = resources[pidx as usize].gpu_addr.va;
                             if let Some(ref mut r) = refl_eff {
                                 if r.pvtmem_va == 0 {
@@ -4046,7 +4632,7 @@ impl CommandPlan {
                         }
                     }
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4119,11 +4705,11 @@ impl CommandPlan {
                     let mut bindless_va = 0u64;
                     let mut bindless_ridx = None;
                     if let Some(pool) = bindless_pool {
-                        let idx = ensure_res(pool, &mut resources, &mut res_index_by_id)?;
+                        let idx = ensure_res(pool, &mut resources, res_index_by_id)?;
                         bindless_va = resources[idx as usize].gpu_addr.va;
                         bindless_ridx = Some(idx);
                         emit_barrier_if_needed(
-                            &mut hazards,
+                            hazards,
                             &mut commands,
                             cur_pass_id,
                             cur_pass_unsplittable,
@@ -4134,10 +4720,10 @@ impl CommandPlan {
                     }
                     bound_indices.clear();
                     for &(tok, mask) in bound_resources {
-                        let ridx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+                        let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
                         bound_indices.push((ridx, mask));
                         emit_barrier_if_needed(
-                            &mut hazards,
+                            hazards,
                             &mut commands,
                             cur_pass_id,
                             cur_pass_unsplittable,
@@ -4208,7 +4794,7 @@ impl CommandPlan {
                 } => {
                     let bound_resources = bound_resources.of(&arenas.resource_refs);
                     let push_constants = push_constants.of(&arenas.bytes);
-                    let ind_idx = ensure_res(indirect_buffer, &mut resources, &mut res_index_by_id)?;
+                    let ind_idx = ensure_res(indirect_buffer, &mut resources, res_index_by_id)?;
                     let ind_desc = resources[ind_idx as usize];
                     if (indirect_offset & 3) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
@@ -4217,7 +4803,7 @@ impl CommandPlan {
                     let mut scratch_reloc: Option<(u32, u64, u64)> = None;
                     if let Some((sbo, soff)) = scratch_buffer {
                         if sbo.id != 0 {
-                            let sidx = ensure_res(sbo, &mut resources, &mut res_index_by_id)?;
+                            let sidx = ensure_res(sbo, &mut resources, res_index_by_id)?;
                             let sdesc = resources[sidx as usize];
                             let send = soff.checked_add(16).ok_or(EmitStatus::BoundsOverflow)?;
                             if send > sdesc.gpu_addr.size_bytes {
@@ -4253,7 +4839,7 @@ impl CommandPlan {
                         .checked_add(indirect_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4264,11 +4850,11 @@ impl CommandPlan {
                     let mut bindless_va = 0u64;
                     let mut bindless_ridx = None;
                     if let Some(pool) = bindless_pool {
-                        let idx = ensure_res(pool, &mut resources, &mut res_index_by_id)?;
+                        let idx = ensure_res(pool, &mut resources, res_index_by_id)?;
                         bindless_va = resources[idx as usize].gpu_addr.va;
                         bindless_ridx = Some(idx);
                         emit_barrier_if_needed(
-                            &mut hazards,
+                            hazards,
                             &mut commands,
                             cur_pass_id,
                             cur_pass_unsplittable,
@@ -4279,10 +4865,10 @@ impl CommandPlan {
                     }
                     bound_indices.clear();
                     for &(tok, mask) in bound_resources {
-                        let ridx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+                        let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
                         bound_indices.push((ridx, mask));
                         emit_barrier_if_needed(
-                            &mut hazards,
+                            hazards,
                             &mut commands,
                             cur_pass_id,
                             cur_pass_unsplittable,
@@ -4360,7 +4946,7 @@ impl CommandPlan {
                     size_bytes,
                     fill_dword,
                 } => {
-                    let dst_idx = ensure_res(dst, &mut resources, &mut res_index_by_id)?;
+                    let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
                     let desc = resources[dst_idx as usize];
                     let end = dst_offset
                         .checked_add(size_bytes)
@@ -4378,7 +4964,7 @@ impl CommandPlan {
                         .checked_add(dst_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4413,8 +4999,8 @@ impl CommandPlan {
                     dst_offset,
                     size_bytes,
                 } => {
-                    let src_idx = ensure_res(src, &mut resources, &mut res_index_by_id)?;
-                    let dst_idx = ensure_res(dst, &mut resources, &mut res_index_by_id)?;
+                    let src_idx = ensure_res(src, &mut resources, res_index_by_id)?;
+                    let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
                     let src_desc = resources[src_idx as usize];
                     let dst_desc = resources[dst_idx as usize];
                     let src_end = src_offset
@@ -4441,7 +5027,7 @@ impl CommandPlan {
                         .checked_add(dst_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4450,7 +5036,7 @@ impl CommandPlan {
                         ACCESS_READ,
                     );
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4490,11 +5076,11 @@ impl CommandPlan {
                     dst,
                     clear_rgba_u32,
                 } => {
-                    let dst_idx = ensure_res(dst, &mut resources, &mut res_index_by_id)?;
+                    let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
                     let desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&desc, 1)?;
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4536,8 +5122,8 @@ impl CommandPlan {
                     width,
                     height,
                 } => {
-                    let src_idx = ensure_res(src, &mut resources, &mut res_index_by_id)?;
-                    let dst_idx = ensure_res(dst, &mut resources, &mut res_index_by_id)?;
+                    let src_idx = ensure_res(src, &mut resources, res_index_by_id)?;
+                    let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
                     let src_desc = resources[src_idx as usize];
                     let dst_desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&src_desc, 1)?;
@@ -4552,7 +5138,7 @@ impl CommandPlan {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                     }
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4561,7 +5147,7 @@ impl CommandPlan {
                         ACCESS_READ,
                     );
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4621,17 +5207,14 @@ impl CommandPlan {
                     copy_width,
                     copy_height,
                 } => {
-                    let src_idx = ensure_res(src_buf, &mut resources, &mut res_index_by_id)?;
-                    let dst_idx = ensure_res(dst_tex, &mut resources, &mut res_index_by_id)?;
+                    let src_idx = ensure_res(src_buf, &mut resources, res_index_by_id)?;
+                    let dst_idx = ensure_res(dst_tex, &mut resources, res_index_by_id)?;
                     let src_desc = resources[src_idx as usize];
                     let dst_desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&dst_desc, 1)?;
                     let (bw, bh, bpb) = crate::layout::format_block_info(dst_desc.pixel_format);
                     if bpb == 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
-                    }
-                    if (bw > 1 && (origin_x % bw) != 0) || (bh > 1 && (origin_y % bh) != 0) {
-                        return Err(EmitStatus::InvalidArgument.into());
                     }
                     let eff_w = if dst_tex_width > 0 { dst_tex_width } else { dst_desc.width };
                     let eff_h = if dst_tex_height > 0 { dst_tex_height } else { dst_desc.height };
@@ -4720,7 +5303,7 @@ impl CommandPlan {
                         .checked_add(dst_tex_byte_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4729,7 +5312,7 @@ impl CommandPlan {
                         ACCESS_READ,
                     );
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4806,17 +5389,14 @@ impl CommandPlan {
                     dst_offset,
                     dst_bytes_per_row,
                 } => {
-                    let src_idx = ensure_res(src_tex, &mut resources, &mut res_index_by_id)?;
-                    let dst_idx = ensure_res(dst_buf, &mut resources, &mut res_index_by_id)?;
+                    let src_idx = ensure_res(src_tex, &mut resources, res_index_by_id)?;
+                    let dst_idx = ensure_res(dst_buf, &mut resources, res_index_by_id)?;
                     let src_desc = resources[src_idx as usize];
                     let dst_desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&src_desc, 1)?;
                     let (bw, bh, bpb) = crate::layout::format_block_info(src_desc.pixel_format);
                     if bpb == 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
-                    }
-                    if (bw > 1 && (origin_x % bw) != 0) || (bh > 1 && (origin_y % bh) != 0) {
-                        return Err(EmitStatus::InvalidArgument.into());
                     }
                     let eff_w = if src_tex_width > 0 { src_tex_width } else { src_desc.width };
                     let eff_h = if src_tex_height > 0 { src_tex_height } else { src_desc.height };
@@ -4901,7 +5481,7 @@ impl CommandPlan {
                         .checked_add(dst_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4910,7 +5490,7 @@ impl CommandPlan {
                         ACCESS_READ,
                     );
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -4978,7 +5558,7 @@ impl CommandPlan {
                     mip_levels,
                     array_layers,
                 } => {
-                    let tex_idx = ensure_res(texture, &mut resources, &mut res_index_by_id)?;
+                    let tex_idx = ensure_res(texture, &mut resources, res_index_by_id)?;
                     let desc = resources[tex_idx as usize];
                     // Contract 7: reject UBWC/tiled/depth/compressed mipmap generation honestly.
                     if desc.layout != ImageLayout::Linear as u16
@@ -5005,7 +5585,7 @@ impl CommandPlan {
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -5072,7 +5652,7 @@ impl CommandPlan {
                     let mut event_va = 0u64;
                     let mut ev_ridx = None;
                     if let Some(buf) = event_buffer {
-                        let ridx = ensure_res(buf, &mut resources, &mut res_index_by_id)?;
+                        let ridx = ensure_res(buf, &mut resources, res_index_by_id)?;
                         let desc = resources[ridx as usize];
                         if (event_offset & 7) != 0 {
                             return Err(EmitStatus::InvalidAlignment.into());
@@ -5124,7 +5704,7 @@ impl CommandPlan {
                         if gpu_poll && value > u64::from(u32::MAX) {
                             return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                         }
-                        let ridx = ensure_res(buf, &mut resources, &mut res_index_by_id)?;
+                        let ridx = ensure_res(buf, &mut resources, res_index_by_id)?;
                         let desc = resources[ridx as usize];
                         if (event_offset & 7) != 0 {
                             return Err(EmitStatus::InvalidAlignment.into());
@@ -5205,7 +5785,7 @@ impl CommandPlan {
                     });
                 }
                 PlannedOp::WriteTimestamp { dst, dst_offset } => {
-                    let dst_idx = ensure_res(dst, &mut resources, &mut res_index_by_id)?;
+                    let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
                     let desc = resources[dst_idx as usize];
                     let end = dst_offset
                         .checked_add(8)
@@ -5272,12 +5852,12 @@ impl CommandPlan {
                     });
                 }
                 PlannedOp::PresentScanout { target } => {
-                    let idx = ensure_res(target, &mut resources, &mut res_index_by_id)?;
+                    let idx = ensure_res(target, &mut resources, res_index_by_id)?;
                     let desc = resources[idx as usize];
                     crate::layout::validate_gop_scanout_target(&desc)
                         .map_err(PlanError::InvalidFence)?;
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -5312,12 +5892,12 @@ impl CommandPlan {
                     });
                 }
                 PlannedOp::PresentDrawable { target } => {
-                    let idx = ensure_res(target, &mut resources, &mut res_index_by_id)?;
+                    let idx = ensure_res(target, &mut resources, res_index_by_id)?;
                     let desc = resources[idx as usize];
                     crate::layout::validate_present_drawable_target(&desc)
                         .map_err(PlanError::InvalidFence)?;
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -5353,7 +5933,7 @@ impl CommandPlan {
                 }
                 PlannedOp::UseResource { token, access_mask } => {
                     emit_barrier_if_needed(
-                        &mut hazards,
+                        hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
@@ -5377,7 +5957,29 @@ impl CommandPlan {
                 return Err(PlanError::Emit(EmitStatus::OutOfCapacity));
             }
             for (desc, access) in pending_cache_prep.drain(..) {
-                let act = cache_tracker.prepare_for_gpu(&desc, access);
+                let is_managed_nocopy = if scratch.managed_root_ids.is_empty() {
+                    false
+                } else if scratch.managed_root_ids.contains(&desc.token.id) {
+                    true
+                } else {
+                    let mut cur = desc.token;
+                    let mut found = false;
+                    for _ in 0..8 {
+                        if let Ok(meta) = registry.get_live(cur) {
+                            if let Some(p) = meta.parent_token {
+                                if scratch.managed_root_ids.contains(&p.id) {
+                                    found = true;
+                                    break;
+                                }
+                                cur = p;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    found
+                };
+                let act = cache_tracker.prepare_for_gpu_with_managed(&desc, access, is_managed_nocopy);
                 match act {
                     CacheAction::MakeGpuVisible(_) => {
                         telemetry.cache_clean_calls += 1;
@@ -5434,10 +6036,121 @@ pub struct PreparedInProcessBatch {
     pub telemetry: BatchTelemetryStats,
 }
 
+const PASS_FLAG_SELF_FEEDBACK: u8 = 1 << 0;
+const PASS_FLAG_UAV_WRITES: u8 = 1 << 1;
+const PASS_FLAG_MIDPASS_BARRIER: u8 = 1 << 2;
+const PASS_FLAG_FB_FETCH_BARRIER: u8 = 1 << 3;
+
+#[inline]
+fn set_pass_flag(flags: &mut Vec<u8>, pass_id: u32, bit: u8) {
+    let idx = pass_id as usize;
+    if idx >= flags.len() {
+        flags.resize(idx + 1, 0);
+    }
+    flags[idx] |= bit;
+}
+
+#[inline]
+fn has_pass_flag(flags: &[u8], pass_id: u32, bit: u8) -> bool {
+    (flags.get(pass_id as usize).copied().unwrap_or(0) & bit) != 0
+}
+
+/// Reusable scratch storage for `CommandPlan::prepare_inprocess_in_place_with_scratch` (R14-1A).
+/// Eliminates per-commit HashMap/BTreeMap/HazardTracker allocations across all processes.
+#[derive(Debug, Default)]
+pub struct PrepareScratch {
+    res_index_by_id: crate::FxHashMap<(u64, u32), u32>,
+    hazards: HazardTracker,
+    pass_flags: Vec<u8>,
+    pass_draw_counts: Vec<u32>,
+    scan_targets: Vec<(u64, u64, u64)>,
+    /// R15-1: Verified `StorageModeManaged`-only NoCopy root BO token IDs for this commit.
+    /// Populated under device lock by the FFI caller right before `prepare_inprocess_in_place_with_scratch`.
+    pub managed_root_ids: crate::FxHashSet<u64>,
+}
+
+impl PrepareScratch {
+    pub fn reset(&mut self, est_res: usize, pass_cap: usize) {
+        self.res_index_by_id.clear();
+        if self.res_index_by_id.capacity() < est_res {
+            self.res_index_by_id.reserve(est_res);
+        }
+        self.hazards.clear();
+        self.pass_flags.clear();
+        let need_passes = pass_cap.max(8);
+        self.pass_flags.resize(need_passes, 0);
+        self.pass_draw_counts.clear();
+        self.pass_draw_counts.resize(need_passes, 0);
+        self.scan_targets.clear();
+    }
+}
+
+/// Pooled output `Vec`s carried from Phase 1 (`prepare_batch_impl`) through Phase 2
+/// (`serialize_inprocess_into_with_recycle`) and returned to `DeviceInner::prepared_vecs_pool`
+/// so steady-state commits perform zero per-batch `Vec` allocations.
+#[derive(Debug, Default)]
+pub struct PreparedVecs {
+    pub resources: Vec<NmResourceDescriptor>,
+    pub pending_cache_prep: Vec<(NmResourceDescriptor, u32)>,
+    pub commands: Vec<NmCommandRecord>,
+    pub relocs: Vec<NmRelocEntry>,
+    pub payload: Vec<u8>,
+}
+
+impl PreparedVecs {
+    pub fn prepare_for_batch(&mut self, est_res: usize, est_ops: usize) {
+        self.resources.clear();
+        if self.resources.capacity() < est_res {
+            self.resources.reserve(est_res);
+        }
+        self.pending_cache_prep.clear();
+        if self.pending_cache_prep.capacity() < est_res {
+            self.pending_cache_prep.reserve(est_res);
+        }
+        self.commands.clear();
+        if self.commands.capacity() < est_ops {
+            self.commands.reserve(est_ops);
+        }
+        self.relocs.clear();
+        if self.relocs.capacity() < est_ops {
+            self.relocs.reserve(est_ops);
+        }
+        self.payload.clear();
+        let est_payload = est_ops.saturating_mul(64);
+        if self.payload.capacity() < est_payload {
+            self.payload.reserve(est_payload);
+        }
+    }
+
+    pub fn clear_for_pool(&mut self) {
+        self.resources.clear();
+        self.pending_cache_prep.clear();
+        self.commands.clear();
+        self.relocs.clear();
+        self.payload.clear();
+    }
+
+    pub fn fits_pool_budget(&self) -> bool {
+        self.resources.capacity() <= 2048
+            && self.pending_cache_prep.capacity() <= 2048
+            && self.commands.capacity() <= 8192
+            && self.relocs.capacity() <= 8192
+            && self.payload.capacity() <= 2 * 1024 * 1024
+    }
+}
+
 impl PreparedInProcessBatch {
     pub fn serialize_inprocess(self) -> Result<FrozenBatch, PlanError> {
+        let (frozen, _) = self.serialize_inprocess_into(Vec::new())?;
+        Ok(frozen)
+    }
+
+    pub fn serialize_inprocess_into(
+        self,
+        mut batch_bytes: Vec<u8>,
+    ) -> Result<(FrozenBatch, PreparedVecs), PlanError> {
         let command_count = self.commands.len();
-        let batch_bytes = serialize_command_batch_inprocess(
+        serialize_command_batch_inprocess_into(
             self.backend_kind,
             self.feature_bits,
             self.batch_flags,
@@ -5448,16 +6161,27 @@ impl PreparedInProcessBatch {
             &self.relocs,
             &self.fences,
             &self.payload,
+            &mut batch_bytes,
         )?;
-        Ok(FrozenBatch {
-            batch_id: self.batch_id,
-            address_space_generation: self.address_space_generation,
-            batch_bytes,
-            leases: self.leases,
-            required_cache_actions: self.required_cache_actions,
-            command_count,
-            telemetry: self.telemetry,
-        })
+        let vecs = PreparedVecs {
+            resources: self.resources,
+            pending_cache_prep: self.pending_cache_prep,
+            commands: self.commands,
+            relocs: self.relocs,
+            payload: self.payload,
+        };
+        Ok((
+            FrozenBatch {
+                batch_id: self.batch_id,
+                address_space_generation: self.address_space_generation,
+                batch_bytes,
+                leases: self.leases,
+                required_cache_actions: self.required_cache_actions,
+                command_count,
+                telemetry: self.telemetry,
+            },
+            vecs,
+        ))
     }
 }
 
@@ -5468,6 +6192,7 @@ pub struct BatchTelemetryStats {
     pub gmem_fused_pass_count: u64,
     pub sysmem_pass_count: u64,
     pub ubwc_pass_count: u64,
+    pub depth_pass_count: u64,
     pub cache_clean_calls: u64,
     pub cache_clean_bytes: u64,
     pub cache_invalidate_calls: u64,
@@ -5901,7 +6626,7 @@ fn pass_uses_multi_viewport(ops: &[PlannedOp], arenas: &PlanArenas) -> bool {
                 || entries
                     .of(&arenas.viewports)
                     .iter()
-                    .any(|&(_, _, idx)| idx != 0)
+                    .any(|&(_, _, idx, _)| idx != 0)
         }
         _ => false,
     })
@@ -6071,7 +6796,7 @@ fn estimate_fused_gmem_ib_budget(
                 any_vp = true;
                 if in_first_span
                     && !seen_first_draw
-                    && entries.of(&arenas.viewports).iter().any(|&(_, _, idx)| idx == 0)
+                    && entries.of(&arenas.viewports).iter().any(|&(_, _, idx, _)| idx == 0)
                 {
                     vp0_before_first_draw = true;
                 }
@@ -6091,6 +6816,7 @@ fn estimate_fused_gmem_ib_budget(
                 body_words = body_words.saturating_add(16);
                 reset_bias = true;
             }
+            PlannedOp::SetVisibilityResult { .. } => {}
             PlannedOp::SetBlendColor { .. } => {
                 body_words = body_words.saturating_add(8);
                 reset_blend = true;
@@ -6188,6 +6914,20 @@ fn estimate_fused_gmem_ib_budget(
 
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn pass_visibility_for(
+    pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
+    pass_id: u32,
+) -> Option<(NmResourceToken, VisibilityResultType)> {
+    if pass_visibility.is_empty() {
+        return None;
+    }
+    pass_visibility
+        .iter()
+        .find(|&&(pid, _, _)| pid == pass_id)
+        .map(|&(_, tok, ty)| (tok, ty))
+}
+
 fn fuse_legal_intra_cb_gmem_passes(
     ops: &mut Vec<PlannedOp>,
     arenas: &mut PlanArenas,
@@ -6195,9 +6935,9 @@ fn fuse_legal_intra_cb_gmem_passes(
     chip_id: u32,
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
-    pass_has_self_feedback: &BTreeMap<u32, bool>,
-    pass_uses_fb_fetch: &BTreeMap<u32, bool>,
+    pass_flags: &[u8],
     pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
+    pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
     max_ib_dwords: u32,
     max_ib_bo_refs: u32,
     max_ib_relocs: u32,
@@ -6254,8 +6994,11 @@ fn fuse_legal_intra_cb_gmem_passes(
             break;
         }
 
-        let fb1 = pass_has_self_feedback.get(&pid1).copied().unwrap_or(false)
-            || pass_uses_fb_fetch.get(&pid1).copied().unwrap_or(false);
+        let fb1 = has_pass_flag(
+            pass_flags,
+            pid1,
+            PASS_FLAG_SELF_FEEDBACK | PASS_FLAG_FB_FETCH_BARRIER,
+        );
         let p1_body = &orig[(idx + 1)..end1];
         let p1_has_sync = pass_has_sync_or_non_render_op(p1_body);
         let p1_has_uav_write = pass_has_uav_write(
@@ -6268,6 +7011,7 @@ fn fuse_legal_intra_cb_gmem_passes(
         if p1_has_sync
             || p1_has_uav_write
             || p1_multi_vp
+            || pass_visibility_for(pass_visibility, pid1).is_some()
             || eval_gmem_eligible_for_fusion(d1, registry, chip_id, allow_gmem_batch, allow_ubwc_batch, fb1)
                 .is_none()
         {
@@ -6326,8 +7070,11 @@ fn fuse_legal_intra_cb_gmem_passes(
             );
             let p2_multi_vp = pass_uses_multi_viewport(p2_body, arenas);
             let p2_draws = p2_body.iter().filter(|o| is_draw_op(o)).count();
-            let fb2 = pass_has_self_feedback.get(&pid2).copied().unwrap_or(false)
-                || pass_uses_fb_fetch.get(&pid2).copied().unwrap_or(false);
+            let fb2 = has_pass_flag(
+                pass_flags,
+                pid2,
+                PASS_FLAG_SELF_FEEDBACK | PASS_FLAG_FB_FETCH_BARRIER,
+            );
             // P2 is not checked for GMEM on its own: its Load is replaced by P1's load action in
             // the merged descriptor, which try_merge_gmem_pass_descs checks (e.g. a Load+Store P2 on
             // an unpadded linear target fuses behind a Clear+Store P1).
@@ -6335,6 +7082,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             if p2_has_sync
                 || p2_has_uav_write
                 || fb2
+                || pass_visibility_for(pass_visibility, pid2).is_some()
                 || d2.render_mode != RenderMode::Gmem
                 || merged_body_len + 5 + p2_body.len() > MAX_FUSED_PASS_OPS
                 || merged_draws + p2_draws > MAX_FUSED_PASS_DRAWS
@@ -6440,6 +7188,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                     height: h,
                 },
                 viewport_index: 0,
+                flags: 0,
             });
             out.push(PlannedOp::SetFsPrefetch {
                 payload: NmFsPrefetchPayload::default(),
@@ -6513,6 +7262,12 @@ pub struct PreparedSubmit {
     leases: ResourceLeaseSet,
 }
 
+impl PreparedSubmit {
+    pub fn leases(&self) -> &ResourceLeaseSet {
+        &self.leases
+    }
+}
+
 impl BatchLifecycleManager {
     pub fn new(max_inflight: usize) -> Self {
         Self {
@@ -6537,6 +7292,32 @@ impl BatchLifecycleManager {
             batch_id: frozen.batch_id,
             leases: expanded,
         })
+    }
+
+    /// R15-3 zero-alloc variant: consumes `leases` in place (expanding any ancestors in place)
+    /// so `prepare_submit` allocates zero `FxHashMap`s in steady state.
+    pub fn prepare_submit_in_place(
+        &self,
+        registry: &ResourceRegistry,
+        batch_id: u64,
+        leases: ResourceLeaseSet,
+    ) -> Result<PreparedSubmit, PlanError> {
+        let mut ancestors = Vec::new();
+        self.prepare_submit_in_place_with_scratch(registry, batch_id, leases, &mut ancestors)
+    }
+
+    pub fn prepare_submit_in_place_with_scratch(
+        &self,
+        registry: &ResourceRegistry,
+        batch_id: u64,
+        mut leases: ResourceLeaseSet,
+        ancestors_scratch: &mut Vec<(NmResourceToken, u32)>,
+    ) -> Result<PreparedSubmit, PlanError> {
+        if self.inflight.len() >= self.max_inflight {
+            return Err(PlanError::InflightLimitExceeded(self.max_inflight));
+        }
+        registry.prepare_leases_in_place_with_scratch(&mut leases, ancestors_scratch)?;
+        Ok(PreparedSubmit { batch_id, leases })
     }
 
     /// Infallibly bind a pre-validated submission to its kernel fence token.
@@ -6571,17 +7352,36 @@ impl BatchLifecycleManager {
         registry: &mut ResourceRegistry,
         completed_fence: NmFenceToken,
     ) -> Vec<NmResourceToken> {
+        let mut unused_pool = Vec::new();
+        self.on_gpu_completion_recycling(registry, completed_fence, &mut unused_pool, 0)
+    }
+
+    /// R15-3 recycling variant: retires completed batches in-place (zero VecDeque alloc) and
+    /// returns released `ResourceLeaseSet`s to `lease_pool` for reuse in `checkout_plan`.
+    pub fn on_gpu_completion_recycling(
+        &mut self,
+        registry: &mut ResourceRegistry,
+        completed_fence: NmFenceToken,
+        lease_pool: &mut Vec<ResourceLeaseSet>,
+        max_pool: usize,
+    ) -> Vec<NmResourceToken> {
         let mut retired = Vec::new();
-        let mut remaining = VecDeque::with_capacity(self.inflight.len());
-        while let Some(batch) = self.inflight.pop_front() {
-            if batch.fence.is_reached_by(&completed_fence) {
-                let mut freed = registry.release_leases_on_completion(&batch.leases, completed_fence);
-                retired.append(&mut freed);
-            } else {
-                remaining.push_back(batch);
+        let count = self.inflight.len();
+        for _ in 0..count {
+            if let Some(mut batch) = self.inflight.pop_front() {
+                if batch.fence.is_reached_by(&completed_fence) {
+                    let mut freed =
+                        registry.release_leases_on_completion(&batch.leases, completed_fence);
+                    retired.append(&mut freed);
+                    if lease_pool.len() < max_pool && batch.leases.capacity() <= 1024 {
+                        batch.leases.clear();
+                        lease_pool.push(batch.leases);
+                    }
+                } else {
+                    self.inflight.push_back(batch);
+                }
             }
         }
-        self.inflight = remaining;
         retired
     }
 
@@ -7357,7 +8157,7 @@ mod plan_arena_tests {
             p.bind_render_pipeline_sds_slice(pso(&t), None, None, None, &[], 0, 0, 0, None)?;
             p.set_vertex_buffers_slice(&vb, &[], &[])?;
             p.set_graphics_constants_slice(0, 0, &[1u8; 16])?;
-            p.set_graphics_bindless_at_iter(0, t.pool, 64, 4096, [(t.tex, ACCESS_READ)])
+            p.set_graphics_bindless_at_iter(0, t.pool, 32, 4096, [(t.tex, ACCESS_READ)])
         });
         assert!(res.is_err(), "misaligned bindless slice must fail the bundle");
         assert_eq!(plan.ops.len(), ops_before);
@@ -7370,5 +8170,465 @@ mod plan_arena_tests {
         let mut cache = CacheOwnershipTracker::default();
         let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
         assert_eq!(frozen.leases.len(), 1, "only the render target stays leased");
+    }
+}
+
+#[cfg(test)]
+mod occlusion_query_tests {
+    use super::*;
+    use crate::MemoryLimits;
+    use native_metal_schema::{
+        visibility_flags, CoherencyMode, NmCommandBatchHeader, NmGpuAddress, ADRENO740_VA_START,
+    };
+
+    fn reg_buf(reg: &mut ResourceRegistry, id: u64, size: u64) -> NmResourceToken {
+        let mut vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        vis.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+        reg.register_resource(
+            NmResourceDescriptor {
+                token: NmResourceToken {
+                    id,
+                    generation: 1,
+                    kind: ResourceKind::Buffer as u16,
+                    flags: 0,
+                },
+                gpu_addr: NmGpuAddress {
+                    va: ADRENO740_VA_START + id * 0x10_0000,
+                    address_space_generation: 1,
+                    size_bytes: size,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: vis,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: 0,
+                width: size as u32,
+                height: 1,
+                stride_bytes: size as u32,
+            },
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn reg_rt(reg: &mut ResourceRegistry, id: u64) -> NmResourceToken {
+        let mut vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        vis.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+        reg.register_resource(
+            NmResourceDescriptor {
+                token: NmResourceToken {
+                    id,
+                    generation: 1,
+                    kind: ResourceKind::Texture2D as u16,
+                    flags: 0,
+                },
+                gpu_addr: NmGpuAddress {
+                    va: ADRENO740_VA_START + id * 0x10_0000,
+                    address_space_generation: 1,
+                    size_bytes: 256 * 256 * 4,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: vis,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: PixelFormat::Bgra8Unorm as u16,
+                width: 256,
+                height: 256,
+                stride_bytes: 256 * 4,
+            },
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn reg_shader(reg: &mut ResourceRegistry, id: u64) -> NmResourceToken {
+        let vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        reg.register_resource(
+            NmResourceDescriptor {
+                token: NmResourceToken {
+                    id,
+                    generation: 1,
+                    kind: ResourceKind::ShaderBinary as u16,
+                    flags: 0,
+                },
+                gpu_addr: NmGpuAddress {
+                    va: ADRENO740_VA_START + id * 0x10_0000,
+                    address_space_generation: 1,
+                    size_bytes: 4096,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: vis,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: 0,
+                width: 4096,
+                height: 1,
+                stride_bytes: 4096,
+            },
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn decode_batch(bytes: &[u8]) -> (&[NmCommandRecord], &[NmRelocEntry]) {
+        let hdr = unsafe { &*(bytes.as_ptr().cast::<NmCommandBatchHeader>()) };
+        let cmds = unsafe {
+            core::slice::from_raw_parts(
+                bytes
+                    .as_ptr()
+                    .add(hdr.commands_offset as usize)
+                    .cast::<NmCommandRecord>(),
+                hdr.command_count as usize,
+            )
+        };
+        let relocs = unsafe {
+            core::slice::from_raw_parts(
+                bytes
+                    .as_ptr()
+                    .add(hdr.relocs_offset as usize)
+                    .cast::<NmRelocEntry>(),
+                hdr.reloc_count as usize,
+            )
+        };
+        (cmds, relocs)
+    }
+
+    #[test]
+    fn oq_zero_overhead_when_visibility_buffer_absent() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let rt = reg_rt(&mut reg, 1);
+        let color = [RenderPassAttachment {
+            texture: rt,
+            resolve_texture: None,
+            load_action: LoadAction::Load,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+        let mut plan = CommandPlan::new(
+            10,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        for _ in 0..2 {
+            plan.begin_render_pass_from_parts_with_visibility(
+                &color,
+                None,
+                256,
+                256,
+                1,
+                RenderMode::Gmem,
+                0,
+                0,
+                false,
+                0,
+                None,
+            )
+            .unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+                .unwrap();
+            plan.end_render_pass().unwrap();
+        }
+        assert!(plan.pass_visibility.is_empty());
+        assert!(plan.oq_scratch().is_none());
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        assert_eq!(frozen.telemetry.gmem_fused_pass_count, 1);
+        assert_eq!(frozen.leases.len(), 1);
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        let begins: Vec<_> = cmds
+            .iter()
+            .filter(|c| c.opcode == CommandOpcode::BeginPass as u16)
+            .collect();
+        assert_eq!(begins.len(), 1);
+        assert_eq!(begins[0].inline_args[2..5], [0, 0, 0]);
+        assert!(
+            cmds.iter()
+                .all(|c| c.opcode != CommandOpcode::SetVisibilityResult as u16)
+        );
+    }
+
+    #[test]
+    fn oq_reset_vs_accumulate_hazards_relocs_and_gmem_fusion_skip() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let rt = reg_rt(&mut reg, 1);
+        let vis_buf = reg_buf(&mut reg, 2, 64);
+        let cs = reg_shader(&mut reg, 3);
+        let out_buf = reg_buf(&mut reg, 4, 64);
+        let vis_va = reg.get_live(vis_buf).unwrap().descriptor.gpu_addr.va;
+
+        let color = [RenderPassAttachment {
+            texture: rt,
+            resolve_texture: None,
+            load_action: LoadAction::Load,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+        let mut plan = CommandPlan::new(
+            11,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+        );
+
+        // Pass 1: OQ Reset -> Boolean at offset 8 -> Disabled -> Compute read -> Pass 2: OQ Accumulate.
+        plan.begin_render_pass_from_parts_with_visibility(
+            &color,
+            None,
+            256,
+            256,
+            1,
+            RenderMode::Gmem,
+            0,
+            0,
+            false,
+            0,
+            Some((vis_buf, VisibilityResultType::Reset)),
+        )
+        .unwrap();
+        plan.set_visibility_result(VisibilityResultMode::Boolean, 8)
+            .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+            .unwrap();
+        plan.set_visibility_result(VisibilityResultMode::Disabled, 0)
+            .unwrap();
+        plan.end_render_pass().unwrap();
+
+        plan.bind_compute_pipeline(cs, 0, 0, 4, 0, 0);
+        plan.dispatch_compute_slice(
+            [1, 1, 1],
+            [1, 1, 1],
+            None,
+            &[(vis_buf, ACCESS_READ), (out_buf, ACCESS_WRITE)],
+            &[],
+        );
+
+        plan.begin_render_pass_from_parts_with_visibility(
+            &color,
+            None,
+            256,
+            256,
+            1,
+            RenderMode::Gmem,
+            0,
+            0,
+            false,
+            0,
+            Some((vis_buf, VisibilityResultType::Accumulate)),
+        )
+        .unwrap();
+        plan.set_visibility_result(VisibilityResultMode::Counting, 16)
+            .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+            .unwrap();
+        plan.end_render_pass().unwrap();
+
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, relocs) = decode_batch(&frozen.batch_bytes);
+
+        let begin_indices: Vec<usize> = cmds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c.opcode == CommandOpcode::BeginPass as u16).then_some(i))
+            .collect();
+        assert_eq!(begin_indices.len(), 2);
+
+        let b0 = &cmds[begin_indices[0]];
+        assert_eq!(b0.inline_args[2] & begin_pass_flags::VISIBILITY_ACCUMULATE, 0);
+        assert_eq!(b0.inline_args[3], vis_va);
+        assert_eq!(b0.inline_args[4], 64);
+
+        let b1 = &cmds[begin_indices[1]];
+        assert_ne!(b1.inline_args[2] & begin_pass_flags::VISIBILITY_ACCUMULATE, 0);
+        assert_eq!(b1.inline_args[3], vis_va);
+        assert_eq!(b1.inline_args[4], 64);
+
+        // Reloc access_flags on BeginPass: Reset = ACCESS_WRITE only; Accumulate = ACCESS_READ | ACCESS_WRITE.
+        let vis_relocs: Vec<_> = relocs
+            .iter()
+            .filter(|r| {
+                r.expected_va == vis_va
+                    && (r.command_index == begin_indices[0] as u32
+                        || r.command_index == begin_indices[1] as u32)
+            })
+            .collect();
+        assert_eq!(vis_relocs.len(), 2);
+        assert_eq!(vis_relocs[0].command_index, begin_indices[0] as u32);
+        assert_eq!(vis_relocs[0].access_flags, ACCESS_WRITE);
+        assert_eq!(vis_relocs[1].command_index, begin_indices[1] as u32);
+        assert_eq!(vis_relocs[1].access_flags, ACCESS_READ | ACCESS_WRITE);
+
+        // Verify SetVisibilityResult inline_args.
+        let vis_cmds: Vec<_> = cmds
+            .iter()
+            .filter(|c| c.opcode == CommandOpcode::SetVisibilityResult as u16)
+            .collect();
+        assert_eq!(vis_cmds.len(), 3);
+        assert_eq!(vis_cmds[0].inline_args[..2], [VisibilityResultMode::Boolean as u64, 8]);
+        assert_eq!(vis_cmds[1].inline_args[..2], [VisibilityResultMode::Disabled as u64, 0]);
+        assert_eq!(vis_cmds[2].inline_args[..2], [VisibilityResultMode::Counting as u64, 16]);
+
+        // Compute read after Reset must emit COLOR_OUTPUT -> COMPUTE barrier with FLUSH + INVALIDATE.
+        let cs_idx = cmds
+            .iter()
+            .position(|c| c.opcode == CommandOpcode::DispatchCompute as u16)
+            .unwrap();
+        let cs_bar = cmds[begin_indices[0]..cs_idx]
+            .iter()
+            .find(|c| c.opcode == CommandOpcode::Barrier as u16)
+            .expect("expected COLOR_OUTPUT -> COMPUTE barrier before compute read of vis_buf");
+        assert_ne!(cs_bar.inline_args[0] as u32 & stage_mask::COLOR_OUTPUT, 0);
+        assert_ne!(cs_bar.inline_args[1] as u32 & stage_mask::COMPUTE, 0);
+        assert_ne!(cs_bar.flags & command_flags::REQUIRES_CACHE_FLUSH, 0);
+        assert_ne!(cs_bar.flags & command_flags::REQUIRES_CACHE_INVALIDATE, 0);
+
+        // Adjacent OQ passes (non-OQ + OQ, and OQ + OQ) must NEVER fuse!
+        for pair in [
+            (None, Some((vis_buf, VisibilityResultType::Reset))),
+            (
+                Some((vis_buf, VisibilityResultType::Reset)),
+                Some((vis_buf, VisibilityResultType::Accumulate)),
+            ),
+        ] {
+            let mut fplan = CommandPlan::new(
+                12,
+                BackendKind::XnuAdreno,
+                0,
+                batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+            );
+            for vis_opt in [pair.0, pair.1] {
+                fplan
+                    .begin_render_pass_from_parts_with_visibility(
+                        &color,
+                        None,
+                        256,
+                        256,
+                        1,
+                        RenderMode::Gmem,
+                        0,
+                        0,
+                        false,
+                        0,
+                        vis_opt,
+                    )
+                    .unwrap();
+                fplan
+                    .draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+                    .unwrap();
+                fplan.end_render_pass().unwrap();
+            }
+            let mut fcache = CacheOwnershipTracker::default();
+            let ffrozen = fplan.freeze_to_batch_inprocess(&reg, &mut fcache, 1).unwrap();
+            assert_eq!(ffrozen.telemetry.gmem_fused_pass_count, 0);
+        }
+    }
+
+    #[test]
+    fn oq_validation_bounds_and_aliases_pass_attachment() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let rt = reg_rt(&mut reg, 1);
+        let vis_buf = reg_buf(&mut reg, 2, 32);
+        let color = [RenderPassAttachment {
+            texture: rt,
+            resolve_texture: None,
+            load_action: LoadAction::Clear,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+
+        // Misaligned offset rejected at record time.
+        let mut bad_align = CommandPlan::new(20, BackendKind::XnuAdreno, 0, 0);
+        bad_align
+            .begin_render_pass_from_parts_with_visibility(
+                &color,
+                None,
+                256,
+                256,
+                1,
+                RenderMode::Sysmem,
+                0,
+                0,
+                false,
+                0,
+                Some((vis_buf, VisibilityResultType::Reset)),
+            )
+            .unwrap();
+        assert!(bad_align
+            .set_visibility_result(VisibilityResultMode::Boolean, 4)
+            .is_err());
+
+        // Out-of-bounds offset + 8 > 32 rejected at prepare time.
+        let mut bad_oob = CommandPlan::new(21, BackendKind::XnuAdreno, 0, 0);
+        bad_oob
+            .begin_render_pass_from_parts_with_visibility(
+                &color,
+                None,
+                256,
+                256,
+                1,
+                RenderMode::Sysmem,
+                0,
+                0,
+                false,
+                0,
+                Some((vis_buf, VisibilityResultType::Reset)),
+            )
+            .unwrap();
+        bad_oob
+            .set_visibility_result(VisibilityResultMode::Counting, 32)
+            .unwrap();
+        bad_oob.end_render_pass().unwrap();
+        let mut cache = CacheOwnershipTracker::default();
+        assert!(bad_oob.freeze_to_batch_inprocess(&reg, &mut cache, 1).is_err());
+
+        // In-pass reference (e.g. UBO/bindless) aliasing vis_buf must NOT hoist away
+        // BeginPass's BLIT -> COLOR_OUTPUT pre-pass barrier.
+        let mut alias_plan = CommandPlan::new(22, BackendKind::XnuAdreno, 0, 0);
+        alias_plan.blit_fill_buffer(vis_buf, 0, 32, 0);
+        alias_plan
+            .begin_render_pass_from_parts_with_visibility(
+                &color,
+                None,
+                256,
+                256,
+                1,
+                RenderMode::Sysmem,
+                0,
+                0,
+                false,
+                0,
+                Some((vis_buf, VisibilityResultType::Accumulate)),
+            )
+            .unwrap();
+        alias_plan.set_shader_ubo(0, 0, vis_buf, 0, 32).unwrap();
+        alias_plan
+            .set_visibility_result(VisibilityResultMode::Boolean, 0)
+            .unwrap();
+        alias_plan
+            .draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+            .unwrap();
+        alias_plan.end_render_pass().unwrap();
+        let frozen = alias_plan
+            .freeze_to_batch_inprocess(&reg, &mut cache, 1)
+            .unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        let b_idx = cmds
+            .iter()
+            .position(|c| c.opcode == CommandOpcode::BeginPass as u16)
+            .unwrap();
+        let has_pre_bar = cmds[..b_idx].iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && (c.inline_args[0] as u32 & stage_mask::BLIT) != 0
+                && (c.inline_args[1] as u32 & stage_mask::COLOR_OUTPUT) != 0
+                && (c.flags & command_flags::REQUIRES_CACHE_INVALIDATE) != 0
+        });
+        assert!(
+            has_pre_bar,
+            "BLIT -> COLOR_OUTPUT barrier with invalidate must fire for Accumulate"
+        );
     }
 }
