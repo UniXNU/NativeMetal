@@ -58,7 +58,23 @@ enum NmCommandOpcode {
     NM_CMD_DRAW_PRIMITIVES_INDIRECT   = 52,
     NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT = 53,
     NM_CMD_SET_DEPTH_BIAS             = 54,
+    NM_CMD_SET_VISIBILITY_RESULT      = 55,
 };
+
+enum NmVisibilityResultMode {
+    NM_VISIBILITY_RESULT_DISABLED = 0,
+    NM_VISIBILITY_RESULT_BOOLEAN  = 1,
+    NM_VISIBILITY_RESULT_COUNTING = 2,
+};
+
+enum NmVisibilityResultType {
+    NM_VISIBILITY_RESULT_TYPE_RESET      = 0,
+    NM_VISIBILITY_RESULT_TYPE_ACCUMULATE = 1,
+};
+
+/* Inline flag bits for NM_CMD_BEGIN_PASS (`inline_args[2]`). */
+#define NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK (UINT64_C(1) << 0)
+#define NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE (UINT64_C(1) << 1)
 
 /* Phase 3 3D Graphics enums (ABI v1.1) */
 enum NmLoadAction {
