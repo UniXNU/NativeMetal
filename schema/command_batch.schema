@@ -61,7 +61,23 @@
         "SET_FS_PREFETCH": 51,
         "DRAW_PRIMITIVES_INDIRECT": 52,
         "DRAW_INDEXED_PRIMITIVES_INDIRECT": 53,
-        "SET_DEPTH_BIAS": 54
+        "SET_DEPTH_BIAS": 54,
+        "SET_VISIBILITY_RESULT": 55
+      }
+    },
+    "NmVisibilityResultMode": {
+      "repr": "u32",
+      "values": {
+        "DISABLED": 0,
+        "BOOLEAN": 1,
+        "COUNTING": 2
+      }
+    },
+    "NmVisibilityResultType": {
+      "repr": "u32",
+      "values": {
+        "RESET": 0,
+        "ACCUMULATE": 1
       }
     },
     "NmCommandFlags": {

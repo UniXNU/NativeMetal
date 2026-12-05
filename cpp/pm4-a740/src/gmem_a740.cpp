@@ -2053,7 +2053,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   uint32_t fb_fetch_desc_off,
                                   uint32_t fb_fetch_tex_count,
                                   bool emit_fb_fetch_load,
-                                  const NmA740GmemClipRect *clip) {
+                                  const NmA740GmemClipRect *clip,
+                                  bool disable_sample_counter) {
     GmemResolveRects rects{};
     if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
     const auto &mem = rects.mem;
@@ -2146,6 +2147,11 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     const uint32_t mode0 = 0u;
     st = writer.emit_pkt7(CP_SET_MODE, &mode0, 1);
     if (st != NM_EMIT_OK) return st;
+
+    if (disable_sample_counter) {
+        st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = true));
+        if (st != NM_EMIT_OK) return st;
+    }
 
     // 4. Per-tile GMEM Load / Unaligned Pre-load / Clear via A7XX CCU_RESOLVE + CCU_END_RESOLVE_GROUP.
     //    Turnip force_load rule (tu_cmd_buffer.cc / tu_clear_blit.cc): BLIT_EVENT_STORE writes whole
@@ -2317,6 +2323,11 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         }
     }
 
+    if (disable_sample_counter) {
+        st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = false));
+        if (st != NM_EMIT_OK) return st;
+    }
+
     // Reset mutated Metal default dynamic render-encoder state before replaying body_batch on
     // GMEM tiles k >= 1 so late-pass stencil/depth/blend-color/depth-bias/cull/winding/viewport/
     // scissor/prefetch state NEVER leaks into Draw #1 of subsequent tiles (fixes Bug 2 horizontal
@@ -2332,7 +2343,8 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     const NmA740GmemTilePlan &plan,
                                     const NmRenderPassAttachmentDesc *resolve_colors,
                                     uint32_t resolve_mask,
-                                    const NmA740GmemClipRect *clip) {
+                                    const NmA740GmemClipRect *clip,
+                                    bool disable_sample_counter) {
     // MSAA resolves (BLIT_EVENT_STORE or store_cp_blit) write the whole render area of every tile;
     // a clipped pass loaded only the clip, so it cannot resolve.
     if (clip != nullptr && resolve_mask != 0u) return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -2348,6 +2360,11 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
     };
     NmEmitStatus st = writer.emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3);
     if (st != NM_EMIT_OK) return st;
+
+    if (disable_sample_counter) {
+        st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = true));
+        if (st != NM_EMIT_OK) return st;
+    }
 
     const uint32_t m_resolve = pack_marker(RM6_BIN_RESOLVE, true);
     st = writer.emit_pkt7(CP_SET_MARKER, &m_resolve, 1);
