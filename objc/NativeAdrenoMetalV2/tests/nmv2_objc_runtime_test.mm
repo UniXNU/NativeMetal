@@ -3431,6 +3431,10 @@ static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
         ((void (*)(id, SEL, NSUInteger))objc_msgSend)(rce, sel_registerName("setCommandDataCorruptModeSPI:"), 0);
         ((void (*)(id, SEL, float))objc_msgSend)(rce, sel_registerName("setSampleCoverage:"), 1.0f);
         ((void (*)(id, SEL, BOOL))objc_msgSend)(rce, sel_registerName("setDepthStencilWriteDisabled:"), NO);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(rce, sel_registerName("setViewportTransformEnabled:"), NO);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(rce, sel_registerName("setViewportTransformEnabled:"), YES);
+        ((void (*)(id, SEL, float))objc_msgSend)(rce, sel_registerName("setAlphaTestReferenceValue:"), 0.5f);
+        assert(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("maxFramebufferStorageBits")) == 512);
         [rce endEncoding];
 
         id<MTLBlitCommandEncoder> bce = [cb blitCommandEncoder];

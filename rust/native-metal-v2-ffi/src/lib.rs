@@ -3379,7 +3379,7 @@ pub struct NmV2ViewportScissorEntry {
     pub scissor_w: u32,
     pub scissor_h: u32,
     pub viewport_index: u32,
-    pub reserved: u32,
+    pub flags: u32,
 }
 
 fn map_cull_mode(v: u32) -> CullMode {
@@ -3445,6 +3445,8 @@ fn map_prim_type(v: u32) -> Option<PrimitiveType> {
         2 => Some(PrimitiveType::LineStrip),
         3 => Some(PrimitiveType::TriangleList),
         4 => Some(PrimitiveType::TriangleStrip),
+        5 => Some(PrimitiveType::LineLoop),
+        6 => Some(PrimitiveType::TriangleFan),
         _ => None,
     }
 }
@@ -3917,13 +3919,14 @@ pub extern "C" fn nm_v2_batch_set_viewports_scissors(
                     height: e.scissor_h,
                 },
                 e.viewport_index,
+                e.flags,
             ));
         }
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.set_viewports_and_scissors(mapped) {
+        match p.set_viewports_and_scissors_with_flags(mapped) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
@@ -6711,6 +6714,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 ViewportRect { origin_x: 0.0, origin_y: 0.0, width: 0.0, height: 0.0, znear: 0.0, zfar: 0.0 },
                 ScissorRect { x: 0, y: 0, width: 0, height: 0 },
                 0u32,
+                0u32,
             ); 16];
             for (dst, e) in mapped.iter_mut().zip(slice) {
                 if e.viewport_index >= 16 {
@@ -6732,6 +6736,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                         height: e.scissor_h,
                     },
                     e.viewport_index,
+                    e.flags,
                 );
             }
             Some((mapped, slice.len()))
@@ -6869,11 +6874,11 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
             if let Some((vps, n)) = vp_mapped {
                 let vps = &vps[..n];
                 if vps.len() == 1 {
-                    let (vp, sc, idx) = vps[0];
-                    if p.set_viewport_and_scissor(vp, sc, idx).is_err() {
+                    let (vp, sc, idx, vp_flags) = vps[0];
+                    if p.set_viewport_and_scissor_with_flags(vp, sc, idx, vp_flags).is_err() {
                         return Err(NM_V2_ERR_PLAN);
                     }
-                } else if p.set_viewports_and_scissors_slice(vps).is_err() {
+                } else if p.set_viewports_and_scissors_with_flags_slice(vps).is_err() {
                     return Err(NM_V2_ERR_PLAN);
                 }
             }
@@ -8536,6 +8541,19 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         252 => PixelFormat::Depth32Float as u16,        // MTLPixelFormatDepth32Float
         253 => PixelFormat::Stencil8 as u16,            // MTLPixelFormatStencil8
         260 => PixelFormat::Depth32FloatStencil8 as u16,// MTLPixelFormatDepth32Float_Stencil8
+        // Apple internal 4-channel padded GLES RGB formats (AppleMetalGLRenderer maps GL_RGB*
+        // to 300..304 / 313..315 / 323..325 with RGBA storage and {R,G,B,1} view swizzles).
+        300 => PixelFormat::Rgba8Unorm as u16,          // MTLPixelFormatRGB8Unorm
+        301 => PixelFormat::Rgba8UnormSrgb as u16,      // MTLPixelFormatRGB8Unorm_sRGB
+        302 => PixelFormat::Rgba8Snorm as u16,          // MTLPixelFormatRGB8Snorm
+        303 => PixelFormat::Rgba8Uint as u16,           // MTLPixelFormatRGB8Uint
+        304 => PixelFormat::Rgba8Sint as u16,           // MTLPixelFormatRGB8Sint
+        313 => PixelFormat::Rgba16Uint as u16,          // MTLPixelFormatRGB16Uint
+        314 => PixelFormat::Rgba16Sint as u16,          // MTLPixelFormatRGB16Sint
+        315 => PixelFormat::Rgba16Float as u16,         // MTLPixelFormatRGB16Float
+        323 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGB32Uint
+        324 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGB32Sint
+        325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float
         _ => PixelFormat::None as u16,
     }
 }
@@ -8663,6 +8681,28 @@ mod tests {
         assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(80), 64), 256);
         assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(115), 64), 512);
         assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(30), 128), 256);
+
+        // Apple internal 4-channel padded GLES RGB formats (300..304 / 313..315 / 323..325):
+        assert_eq!(nm_v2_map_mtl_pixel_format(300), PixelFormat::Rgba8Unorm as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(301), PixelFormat::Rgba8UnormSrgb as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(302), PixelFormat::Rgba8Snorm as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(303), PixelFormat::Rgba8Uint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(304), PixelFormat::Rgba8Sint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(313), PixelFormat::Rgba16Uint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(314), PixelFormat::Rgba16Sint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(315), PixelFormat::Rgba16Float as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(323), PixelFormat::Rgba32Uint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(324), PixelFormat::Rgba32Sint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(325), PixelFormat::Rgba32Float as u16);
+        for fmt in 300..=304 {
+            assert_eq!(nm_v2_bytes_per_pixel(nm_v2_map_mtl_pixel_format(fmt)), 4);
+        }
+        for fmt in 313..=315 {
+            assert_eq!(nm_v2_bytes_per_pixel(nm_v2_map_mtl_pixel_format(fmt)), 8);
+        }
+        for fmt in 323..=325 {
+            assert_eq!(nm_v2_bytes_per_pixel(nm_v2_map_mtl_pixel_format(fmt)), 16);
+        }
 
         // Aliased buffer-backed texture view (#179.4): exact VA + CPU ptr offset, zero extra BO!
         let mut parent_buf = NmV2ResourceInfo::default();
@@ -13213,7 +13253,7 @@ mod tests {
             scissor_w: 256,
             scissor_h: 256,
             viewport_index: 0,
-            reserved: 0,
+            flags: 0,
         };
         let vs_consts = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let fs_consts = [16u8, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
@@ -14865,6 +14905,267 @@ mod tests {
             assert!(!g.root_cleaned_cpu_gen.contains_key(&res_managed.token_id));
         }
 
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_opengl_mode_viewport_and_depth_bias_flags_serialize_into_batch() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        let mut rt = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                256 * 256 * 4,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                256,
+                256,
+                256 * 4,
+                0,
+                &mut rt,
+            ),
+            NM_V2_OK
+        );
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs), NM_V2_OK);
+
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.render_width = 256;
+        rp.render_height = 256;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Sysmem as u32;
+        rp.color_count = 1;
+        rp.colors[0] = NmV2RenderAttachmentDesc {
+            token_id: rt.token_id,
+            token_generation: rt.token_generation,
+            token_kind: rt.token_kind,
+            token_flags: rt.token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0, 0, 0, 0x3F80_0000],
+        };
+
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            vs_instrlen: 1,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            fs_instrlen: 1,
+            sample_count: 1,
+            color_write_mask: 0xF,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            ..NmV2RenderPipelineDesc::default()
+        };
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert!(!batch.is_null());
+        assert_eq!(nm_v2_batch_begin_render_pass(batch, &rp), NM_V2_OK);
+        let ext2 = NmV2RenderPipelineExt2 {
+            ext2_flags: native_metal_schema::ext2_flags::DEPTH_CLIP_NEG1_TO_1,
+            ..NmV2RenderPipelineExt2::default()
+        };
+        assert_eq!(
+            nm_v2_batch_bind_render_pipeline_full_ext2(
+                batch,
+                &pso,
+                core::ptr::null(),
+                core::ptr::null(),
+                &ext2,
+                0, 0, 0, 0, 0, 0, 0, 0,
+                0,
+            ),
+            NM_V2_OK
+        );
+
+        let vp = NmV2ViewportScissorEntry {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 256.0,
+            height: 256.0,
+            znear: 0.0,
+            zfar: 1.0,
+            scissor_x: 0,
+            scissor_y: 0,
+            scissor_w: 256,
+            scissor_h: 256,
+            viewport_index: 0,
+            flags: native_metal_schema::viewport_flags::DEPTH_CLIP_NEG1_TO_1,
+        };
+        assert_eq!(nm_v2_batch_set_viewports_scissors(batch, &vp, 1), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_set_depth_bias(
+                batch,
+                0.0,
+                0.0,
+                0.0,
+                0,
+                native_metal_schema::depth_bias_flags::APPLY_CLIP_MODE
+                    | native_metal_schema::depth_bias_flags::DEPTH_CLIP_NEG1_TO_1
+                    | native_metal_schema::depth_bias_flags::VP_XFORM_DISABLE,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        let frozen = {
+            let b = unsafe { &*batch };
+            let mut p = b.plan.lock().unwrap();
+            let d = unsafe { &*dev };
+            let mut inner = d.inner.lock().unwrap();
+            let generation = inner.backend.address_space_generation();
+            let taken = core::mem::replace(
+                &mut *p,
+                CommandPlan::new(0, BackendKind::XnuAdreno, 0, 0),
+            );
+            let DeviceInner { ref registry, ref mut cache, .. } = *inner;
+            let frozen = taken.freeze_to_batch_inprocess(registry, cache, generation).expect("freeze");
+            drop(inner);
+            drop(p);
+            frozen
+        };
+        let hdr = unsafe { &*(frozen.batch_bytes.as_ptr().cast::<native_metal_schema::NmCommandBatchHeader>()) };
+        let cmds = unsafe {
+            core::slice::from_raw_parts(
+                frozen.batch_bytes.as_ptr().add(hdr.commands_offset as usize).cast::<native_metal_schema::NmCommandRecord>(),
+                hdr.command_count as usize,
+            )
+        };
+        let mut saw_vp_gl_flag = false;
+        let mut saw_db_flags = false;
+        let mut saw_ext2_gl_flag = false;
+        for c in cmds {
+            if c.opcode == native_metal_schema::CommandOpcode::SetViewportScissor as u16 {
+                let off = hdr.payload_offset as usize + c.payload_offset as usize;
+                let pl = unsafe { &*(frozen.batch_bytes.as_ptr().add(off).cast::<native_metal_schema::NmViewportScissorPayload>()) };
+                assert_eq!(pl.flags, native_metal_schema::viewport_flags::DEPTH_CLIP_NEG1_TO_1);
+                saw_vp_gl_flag = true;
+            } else if c.opcode == native_metal_schema::CommandOpcode::SetDepthBias as u16 {
+                let f = (c.inline_args[2] & 0xFFFF_FFFF) as u32;
+                assert_ne!(f & native_metal_schema::depth_bias_flags::DEPTH_CLIP_NEG1_TO_1, 0);
+                assert_ne!(f & native_metal_schema::depth_bias_flags::VP_XFORM_DISABLE, 0);
+                saw_db_flags = true;
+            } else if c.opcode == native_metal_schema::CommandOpcode::BindRenderPipeline as u16 {
+                let ext2_off = hdr.payload_offset as usize
+                    + c.payload_offset as usize
+                    + core::mem::size_of::<native_metal_schema::NmRenderPipelinePayload>()
+                    + core::mem::size_of::<native_metal_schema::NmRenderPipelineMrtExtPayload>()
+                    + core::mem::size_of::<native_metal_schema::NmRenderPipelineLinkageExtPayload>();
+                if (c.payload_bytes as usize)
+                    >= core::mem::size_of::<native_metal_schema::NmRenderPipelinePayload>()
+                        + core::mem::size_of::<native_metal_schema::NmRenderPipelineMrtExtPayload>()
+                        + core::mem::size_of::<native_metal_schema::NmRenderPipelineLinkageExtPayload>()
+                        + core::mem::size_of::<native_metal_schema::NmRenderPipelineExt2Payload>()
+                {
+                    let ext2 = unsafe { &*(frozen.batch_bytes.as_ptr().add(ext2_off).cast::<native_metal_schema::NmRenderPipelineExt2Payload>()) };
+                    assert_ne!(ext2.ext2_flags & native_metal_schema::ext2_flags::DEPTH_CLIP_NEG1_TO_1, 0);
+                    saw_ext2_gl_flag = true;
+                }
+            }
+        }
+        assert!(saw_vp_gl_flag && saw_db_flags && saw_ext2_gl_flag);
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+        for r in [fs, vs, rt] {
+            assert_eq!(nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags), NM_V2_OK);
+        }
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn gles_line_loop_and_triangle_fan_emit() {
+        assert_eq!(map_prim_type(5), Some(PrimitiveType::LineLoop));
+        assert_eq!(map_prim_type(6), Some(PrimitiveType::TriangleFan));
+        assert_eq!(map_prim_type(7), None);
+
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+
+        let mut rt = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::Texture2D as u16, 1280 * 720 * 4, 4096,
+                PixelFormat::Bgra8Unorm as u16, 1280, 720, 1280 * 4, 0, &mut rt
+            ),
+            NM_V2_OK
+        );
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs), NM_V2_OK);
+
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.color_count = 1;
+        rp.render_width = 1280;
+        rp.render_height = 720;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Sysmem as u32;
+        rp.colors[0] = NmV2RenderAttachmentDesc {
+            token_id: rt.token_id,
+            token_generation: rt.token_generation,
+            token_kind: rt.token_kind,
+            token_flags: rt.token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0, 0, 0, 0x3F80_0000],
+        };
+
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            vs_instrlen: 8,
+            vs_constlen_vec4s: 2,
+            vs_full_regs: 4,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            fs_instrlen: 6,
+            fs_constlen_vec4s: 2,
+            fs_full_regs: 4,
+            vpc_stride: 8,
+            psize_loc: 255,
+            vs_out_count: 1,
+            vfd_instance_regid: 0xFC,
+            sample_count: 1,
+            color_write_mask: 0xF,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            ..NmV2RenderPipelineDesc::default()
+        };
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(nm_v2_batch_begin_render_pass(batch, &rp), NM_V2_OK);
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_viewport_scissor(batch, 0.0, 720.0, 1280.0, -720.0, 0.0, 1.0, 0, 0, 1280, 720, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleFan as u32, 0, 4, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::LineLoop as u32, 0, 4, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+
+        for r in [fs, vs, rt] {
+            assert_eq!(nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags), NM_V2_OK);
+        }
         nm_v2_device_destroy(dev);
     }
 }

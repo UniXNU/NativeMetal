@@ -424,6 +424,10 @@ enum pc_di_primtype map_prim_type(uint32_t pt, bool &valid) {
             return DI_PT_TRILIST;
         case NM_PRIM_TRIANGLE_STRIP:
             return DI_PT_TRISTRIP;
+        case NM_PRIM_LINE_LOOP:
+            return DI_PT_LINELOOP;
+        case NM_PRIM_TRIANGLE_FAN:
+            return DI_PT_TRIFAN;
         default:
             valid = false;
             return DI_PT_NONE;
@@ -2237,10 +2241,11 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     );
     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(A7XX, .min = 0.0625f, .max = 4092.0f);
     const auto gras_pt_sz = GRAS_SU_POINT_SIZE(A7XX, .gras_su_point_size = 1.0f);
+    const bool neg1_to_1 = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
     const auto gras_cl = GRAS_CL_CNTL(
         A7XX,
         .z_clamp_enable = true,
-        .zero_gb_scale_z = true,
+        .zero_gb_scale_z = !neg1_to_1,
         .vp_clip_code_ignore = true,
     );
 
@@ -2762,8 +2767,9 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         // Metal clip-space Y points up while screen Y points down -> negative YSCALE (golden sub1:2811).
         const float yscale = -pl.height * 0.5f;
         const float yoffset = pl.origin_y + pl.height * 0.5f;
-        const float zscale = pl.zfar - pl.znear;
-        const float zoffset = pl.znear;
+        const bool neg1_to_1 = ((pl.flags & NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
+        const float zscale = neg1_to_1 ? (0.5f * (pl.zfar - pl.znear)) : (pl.zfar - pl.znear);
+        const float zoffset = neg1_to_1 ? (0.5f * (pl.znear + pl.zfar)) : pl.znear;
 
         const auto vxoff = GRAS_CL_VIEWPORT_XOFFSET(A7XX, idx, .gras_cl_viewport_xoffset = xoffset);
         const auto vxsc = GRAS_CL_VIEWPORT_XSCALE(A7XX, idx, .gras_cl_viewport_xscale = xscale);
@@ -3089,13 +3095,18 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
     }
     if ((flags & NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE) != 0u) {
         const bool clamp_mode = (depth_clip_clamp != 0u);
+        const bool neg1_to_1 = ((flags & NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
+        const bool vp_xform_dis = ((flags & NM_DEPTH_BIAS_FLAG_VP_XFORM_DISABLE) != 0u);
         const auto gras_cl = GRAS_CL_CNTL(
             A7XX,
-            .znear_clip_disable = clamp_mode,
-            .zfar_clip_disable = clamp_mode,
-            .z_clamp_enable = true,
-            .zero_gb_scale_z = true,
+            .clip_disable = vp_xform_dis,
+            .znear_clip_disable = clamp_mode || vp_xform_dis,
+            .zfar_clip_disable = clamp_mode || vp_xform_dis,
+            .z_clamp_enable = !vp_xform_dis,
+            .zero_gb_scale_z = !neg1_to_1,
             .vp_clip_code_ignore = true,
+            .vp_xform_disable = vp_xform_dis,
+            .persp_division_disable = vp_xform_dis,
         );
         return writer.emit_reg32(gras_cl);
     }
