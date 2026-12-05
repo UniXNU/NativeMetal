@@ -27,10 +27,22 @@ bool alias_rt_disabled() {
     return sDisabled;
 }
 
-constexpr const char *kRevisionAliasRt =
-    "air-to-nir-v32-a750r3-up66-aliasrt+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-constexpr const char *kRevisionNoAliasRt =
-    "air-to-nir-v32-a750r3-up66-noaliasrt+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+bool preamble_consts_disabled() {
+    static const bool sDisabled = []() {
+        const char *e = std::getenv("NM_AIR_DISABLE_PREAMBLE_CONSTS");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDisabled;
+}
+
+constexpr const char *kRevisionAliasRtPre =
+    "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevisionNoAliasRtPre =
+    "air-to-nir-v33-a750r3-up66-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevisionAliasRtNoPre =
+    "air-to-nir-v33-a750r3-up66-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevisionNoAliasRtNoPre =
+    "air-to-nir-v33-a750r3-up66-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -196,8 +208,11 @@ struct NmAirCompiler {
 #ifdef NM_AIR_HAS_MESA
     struct fd_dev_id dev_id{};
     struct fd_dev_info dev_info{};
+    struct fd_dev_info dev_info_gfx{};
     struct ir3_compiler *ir3 = nullptr;
     struct ir3_compiler *ir3_safe = nullptr;
+    struct ir3_compiler *ir3_gfx = nullptr;
+    struct ir3_compiler *ir3_gfx_safe = nullptr;
 #endif
 };
 
@@ -222,18 +237,24 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
     ctx->dev_info = *info;
-    // NativeMetal PM4 uploads compute/VS driver params & immediates via ST6_CONSTANTS.
-    // Keep load_shader_consts_via_preamble disabled; enable A750 alias.rt (SP_PS_OUTPUT_CONST_CNTL/MASK
-    // wired in sysmem_3d.cpp) unless runtime kill-switch NM_AIR_DISABLE_ALIAS_RT=1 is set.
+    // Compute shaders still upload CS driver params via ST6_CONSTANTS (wgoffsetConstid),
+    // so keep load_shader_consts_via_preamble disabled on the compute ir3 compiler.
     ctx->dev_info.props.load_shader_consts_via_preamble = false;
     if (alias_rt_disabled()) {
         ctx->dev_info.props.has_alias_rt = false;
     }
     if (chip_id == NM_AIR_CHIP_ADRENO_750) {
-        // On Adreno 750 (a7xx_gen3), Mesa pairs early_preamble with load_shader_consts_via_preamble
-        // (zero ST6_CONSTANTS). Because NativeMetal uploads immediates/driver-params via ST6_CONSTANTS
-        // and updates SP_GFX_BINDLESS_BASE across draws of the same PSO, use standard wave-0 preambles.
+        // On Adreno 750 (a7xx_gen3), keep standard wave-0 preambles (`has_early_preamble = false`)
+        // because NativeMetal updates SP_GFX_BINDLESS_BASE across draws of the same PSO.
         ctx->dev_info.props.has_early_preamble = false;
+    }
+    ctx->dev_info_gfx = ctx->dev_info;
+    // Adreno 750 (a7xx_gen3, Mesa freedreno_devices.py:864) enables load_shader_consts_via_preamble=true:
+    // ir3_imm_const_to_preamble() lowers 100% of VS/FS shader immediates into the wave-0 shader preamble
+    // (mov + stsc), eliminating both CP_LOAD_STATE6(ST6_CONSTANTS, SS6_DIRECT) and SS6_INDIRECT for VS/FS
+    // immediates while leaving VS driver params unchanged (ir3_nir_lower_driver_params_to_ubo.c:88).
+    if (chip_id == NM_AIR_CHIP_ADRENO_750 && !preamble_consts_disabled()) {
+        ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
     }
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;
@@ -256,6 +277,18 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
+    if (ctx->dev_info_gfx.props.load_shader_consts_via_preamble) {
+        ctx->ir3_gfx = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
+        ctx->ir3_gfx_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
+        if (!ctx->ir3_gfx || !ctx->ir3_gfx_safe) {
+            if (ctx->ir3_gfx_safe) ir3_compiler_destroy(ctx->ir3_gfx_safe);
+            if (ctx->ir3_gfx) ir3_compiler_destroy(ctx->ir3_gfx);
+            ir3_compiler_destroy(ctx->ir3_safe);
+            ir3_compiler_destroy(ctx->ir3);
+            std::free(ctx);
+            return NM_AIR_ERR_IR3_COMPILE_FAILED;
+        }
+    }
     if (ctx->ir3->gen >= 7) {
         // Adreno 750 (0x43051401) selective hardware hazard workaround:
         // Mesa's native Gen7 delay_slots (non_alu=5, cat3_src2_read=1) only corrupts
@@ -265,10 +298,18 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // shaders with `ir3_safe` (non_alu=6, cat3_src2_read=0).
         ctx->ir3_safe->delay_slots.non_alu = 6;
         ctx->ir3_safe->delay_slots.cat3_src2_read = 0;
+        if (ctx->ir3_gfx_safe) {
+            ctx->ir3_gfx_safe->delay_slots.non_alu = 6;
+            ctx->ir3_gfx_safe->delay_slots.cat3_src2_read = 0;
+        }
         const char *force_safe = std::getenv("NM_AIR_FORCE_SAFE_DELAY");
         if (force_safe && force_safe[0] != '\0' && force_safe[0] != '0') {
             ctx->ir3->delay_slots.non_alu = 6;
             ctx->ir3->delay_slots.cat3_src2_read = 0;
+            if (ctx->ir3_gfx) {
+                ctx->ir3_gfx->delay_slots.non_alu = 6;
+                ctx->ir3_gfx->delay_slots.cat3_src2_read = 0;
+            }
         }
         // Mesa ir3 emit_predicated_branch() hardcodes REG_P0_X across predt/predf pairs, which
         // fails ir3_ra_validate ("more than one reaching definition" on loop-invariant predicates,
@@ -276,6 +317,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // standard ir3_BR avoids the RA crash cleanly and thread-safely at compiler init.
         ctx->ir3->has_predication = false;
         ctx->ir3_safe->has_predication = false;
+        if (ctx->ir3_gfx) ctx->ir3_gfx->has_predication = false;
+        if (ctx->ir3_gfx_safe) ctx->ir3_gfx_safe->has_predication = false;
     }
     glsl_type_singleton_init_or_ref();
 #endif
@@ -288,6 +331,8 @@ void nm_air_compiler_destroy(NmAirCompiler *compiler) {
     if (!compiler) return;
 #ifdef NM_AIR_HAS_MESA
     glsl_type_singleton_decref();
+    if (compiler->ir3_gfx_safe) ir3_compiler_destroy(compiler->ir3_gfx_safe);
+    if (compiler->ir3_gfx) ir3_compiler_destroy(compiler->ir3_gfx);
     if (compiler->ir3_safe) ir3_compiler_destroy(compiler->ir3_safe);
     if (compiler->ir3) ir3_compiler_destroy(compiler->ir3);
 #endif
@@ -304,7 +349,10 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
 }
 
 const char *nm_air_compiler_revision(void) {
-    return alias_rt_disabled() ? kRevisionNoAliasRt : kRevisionAliasRt;
+    const bool no_alias = alias_rt_disabled();
+    const bool no_pre = preamble_consts_disabled();
+    if (no_pre) return no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre;
+    return no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre;
 }
 
 uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler) {
@@ -2146,8 +2194,11 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     }
 
 #ifdef NM_AIR_HAS_MESA
-    void *ir3_handle = compiler->ir3;
-    void *ir3_safe_handle = compiler->ir3_safe;
+    const bool use_gfx_preamble =
+        compiler->ir3_gfx != nullptr &&
+        (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);
+    void *ir3_handle = use_gfx_preamble ? compiler->ir3_gfx : compiler->ir3;
+    void *ir3_safe_handle = use_gfx_preamble ? compiler->ir3_gfx_safe : compiler->ir3_safe;
 #else
     void *ir3_handle = nullptr;
     void *ir3_safe_handle = nullptr;
