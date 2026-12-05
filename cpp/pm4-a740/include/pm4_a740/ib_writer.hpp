@@ -29,6 +29,9 @@ struct IbLimits {
     uint64_t lrz_scratch_va = 0ULL;
     uint32_t lrz_scratch_bytes = 0u;
     NmPm4LrzTracker *lrz_tracker = nullptr;
+    uint64_t oq_scratch_va = 0ULL;
+    uint32_t oq_scratch_bytes = 0u;
+    NmResourceToken oq_scratch_token{};
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via
@@ -406,7 +409,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   uint32_t fb_fetch_desc_off = 0u,
                                   uint32_t fb_fetch_tex_count = 0u,
                                   bool emit_fb_fetch_load = true,
-                                  const NmA740GmemClipRect *clip = nullptr);
+                                  const NmA740GmemClipRect *clip = nullptr,
+                                  bool disable_sample_counter = false);
 NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
                                 const NmRenderPassBeginPayload &rp,
                                 const NmA740GmemTilePlan &plan,
@@ -419,7 +423,8 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     const NmA740GmemTilePlan &plan,
                                     const NmRenderPassAttachmentDesc *resolve_colors,
                                     uint32_t resolve_mask,
-                                    const NmA740GmemClipRect *clip = nullptr);
+                                    const NmA740GmemClipRect *clip = nullptr,
+                                    bool disable_sample_counter = false);
 NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer);
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
@@ -490,6 +495,23 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
 NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState &lrz,
                                              const NmDepthStencilPayload &ds, bool ds_valid);
 NmEmitStatus emit_sysmem_lrz_end(IbWriter &writer, NmSysmemLrzState &lrz);
+
+// Adreno 7xx (`a7xx_gen2` A732/A740/A750) hardware occlusion query scratch-slot helpers.
+// Each unique pass offset maps to a 32B scratch slot `[begin@+0, accum@+8, end@+16]` so
+// `CP_EVENT_WRITE7(ZPASS_DONE)` safely accumulates across both SYSMEM and GMEM multi-bin tiles
+// without overflowing adjacent 8B Metal slots in `visibilityResultBuffer`.
+struct NmOqSlotDesc {
+    uint64_t offset = 0ULL;
+    uint32_t mode = 0u;
+    bool closed_in_pass = false;
+};
+
+NmEmitStatus emit_oq_init(IbWriter &writer, uint64_t oq_scratch_va, uint32_t slot_count,
+                          bool wait_mem_writes = true);
+NmEmitStatus emit_oq_begin(IbWriter &writer, uint64_t slot_va, bool need_wfi);
+NmEmitStatus emit_oq_end(IbWriter &writer, uint64_t slot_va);
+NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t vis_buf_va,
+                              bool vis_accumulate, const NmOqSlotDesc *slots, uint32_t slot_count);
 NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
                                      const uint8_t *data, uint32_t byte_len);
 NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va,

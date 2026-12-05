@@ -18,14 +18,15 @@ pub fn take_last_reject_detail() -> Option<String> {
 }
 
 use native_metal_schema::{
-    batch_flags, command_flags, serialize_command_batch, serialize_command_batch_inprocess_into,
-    stage_mask, BackendKind, CommandOpcode,
-    EmitStatus, ImageLayout, IndexType, LoadAction, NmBufferTextureCopyPayload, NmCommandRecord,
+    batch_flags, begin_pass_flags, command_flags, serialize_command_batch,
+    serialize_command_batch_inprocess_into, stage_mask, BackendKind, CommandOpcode, EmitStatus,
+    ImageLayout, IndexType, LoadAction, NmBufferTextureCopyPayload, NmCommandRecord,
     NmFenceDependency, NmFenceToken, NmFsPrefetchPayload, NmMipmapGenPayload, NmRelocEntry,
     NmRenderPassAttachmentDesc, NmRenderPassBeginPayload, NmRenderPipelineExt2Payload,
     NmRenderPipelineLinkageExtPayload, NmRenderPipelineMrtExtPayload, NmResourceDescriptor,
     NmResourceToken, NmVertexAttributeDesc, NmVertexBufferBinding, NmVertexInputPayload,
-    PixelFormat, PrimitiveType, RenderMode, StoreAction,
+    PixelFormat, PrimitiveType, RenderMode, ResourceKind, StoreAction, VisibilityResultMode,
+    VisibilityResultType,
 };
 
 use crate::layout::{
@@ -328,6 +329,10 @@ enum PlannedOp {
         depth_clip_clamp: bool,
         flags: u32,
     },
+    SetVisibilityResult {
+        mode: VisibilityResultMode,
+        offset: u64,
+    },
     SetBlendColor {
         rgba: [f32; 4],
     },
@@ -529,6 +534,11 @@ pub struct CommandPlan {
     /// Per-render-pass `useResource:` / `useHeap:` declarations (#250.2) for exact self-feedback,
     /// UAV-write, and resolve-WAR hazard tracking across GMEM pass fusion.
     pass_use_resources: BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
+    /// Pass-scoped hardware occlusion query targets (`(pass_id, buffer, result_type)`).
+    /// Empty on batches without `visibilityResultBuffer` (zero overhead on the fast path).
+    pass_visibility: Vec<(u32, NmResourceToken, VisibilityResultType)>,
+    /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
+    oq_scratch: Option<(NmResourceToken, u64, u32)>,
     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
     /// `pm4-a740` `IbLimits` (#250.1). Defaults match `IbLimits::default()` (`16384 / 256 / 1024`).
     max_ib_dwords: u32,
@@ -552,6 +562,8 @@ impl CommandPlan {
             arenas: PlanArenas::default(),
             explicit_leases: ResourceLeaseSet::default(),
             pass_use_resources: BTreeMap::new(),
+            pass_visibility: Vec::new(),
+            oq_scratch: None,
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
@@ -581,6 +593,8 @@ impl CommandPlan {
         self.arenas.clear();
         self.explicit_leases.clear();
         self.pass_use_resources.clear();
+        self.pass_visibility.clear();
+        self.oq_scratch = None;
         self.committed = false;
     }
 
@@ -748,6 +762,115 @@ impl CommandPlan {
             stencil_flags,
         };
         self.begin_render_pass_with_desc_array_len(desc, unsplittable, array_len)
+    }
+
+    /// Open a render pass from borrowed attachment parts with an optional hardware occlusion query
+    /// `visibilityResultBuffer` and `Reset`/`Accumulate` mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_render_pass_from_parts_with_visibility(
+        &mut self,
+        colors: &[RenderPassAttachment],
+        depth_stencil_attachment: Option<RenderPassAttachment>,
+        render_width: u32,
+        render_height: u32,
+        sample_count: u32,
+        render_mode: RenderMode,
+        stencil_clear_value: u32,
+        stencil_flags: u32,
+        unsplittable: bool,
+        array_len: u32,
+        visibility: Option<(NmResourceToken, VisibilityResultType)>,
+    ) -> Result<u32, PlanError> {
+        if let Some((vis_tok, _)) = visibility {
+            if vis_tok.id == 0 {
+                return Err(EmitStatus::InvalidArgument.into());
+            }
+        }
+        let pid = self.begin_render_pass_from_parts(
+            colors,
+            depth_stencil_attachment,
+            render_width,
+            render_height,
+            sample_count,
+            render_mode,
+            stencil_clear_value,
+            stencil_flags,
+            unsplittable,
+            array_len,
+        )?;
+        if let Some((vis_tok, vis_type)) = visibility {
+            let vis_acc = match vis_type {
+                VisibilityResultType::Reset => ACCESS_WRITE,
+                VisibilityResultType::Accumulate => ACCESS_READ | ACCESS_WRITE,
+            };
+            self.explicit_leases.add(vis_tok, vis_acc);
+            self.pass_visibility.push((pid, vis_tok, vis_type));
+        }
+        Ok(pid)
+    }
+
+    /// Attach a `visibilityResultBuffer` to the currently open render pass (only before draws).
+    pub fn set_active_pass_visibility_result(
+        &mut self,
+        buffer: NmResourceToken,
+        result_type: VisibilityResultType,
+    ) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if buffer.id == 0 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        let pid = self.active_pass_id;
+        if self.pass_visibility.iter().any(|&(p, _, _)| p == pid) {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        let vis_acc = match result_type {
+            VisibilityResultType::Reset => ACCESS_WRITE,
+            VisibilityResultType::Accumulate => ACCESS_READ | ACCESS_WRITE,
+        };
+        self.explicit_leases.add(buffer, vis_acc);
+        self.pass_visibility.push((pid, buffer, result_type));
+        Ok(())
+    }
+
+    /// Configure the batch-wide 32B-aligned hardware occlusion query scratch BO/VA.
+    pub fn set_oq_scratch(
+        &mut self,
+        scratch_token: NmResourceToken,
+        scratch_va: u64,
+        scratch_bytes: u32,
+    ) -> Result<(), PlanError> {
+        if scratch_va == 0
+            || (scratch_va & 31) != 0
+            || scratch_bytes < 32
+            || (scratch_bytes & 31) != 0
+        {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        if let Some((prev_tok, prev_va, prev_bytes)) = self.oq_scratch {
+            if prev_va != scratch_va || prev_bytes != scratch_bytes {
+                return Err(EmitStatus::InvalidArgument.into());
+            }
+            if prev_tok.id == 0 && scratch_token.id != 0 {
+                self.explicit_leases
+                    .add(scratch_token, ACCESS_READ | ACCESS_WRITE);
+                self.oq_scratch = Some((scratch_token, scratch_va, scratch_bytes));
+            }
+            return Ok(());
+        }
+        if scratch_token.id != 0 {
+            self.explicit_leases
+                .add(scratch_token, ACCESS_READ | ACCESS_WRITE);
+        }
+        self.oq_scratch = Some((scratch_token, scratch_va, scratch_bytes));
+        Ok(())
+    }
+
+    /// Returns the batch-wide OQ scratch tuple if any OQ pass registered one.
+    #[inline]
+    pub fn oq_scratch(&self) -> Option<(NmResourceToken, u64, u32)> {
+        self.oq_scratch
     }
 
     fn active_pass_desc_mut(&mut self) -> Result<&mut RenderPassDescriptor, PlanError> {
@@ -1339,6 +1462,23 @@ impl CommandPlan {
             depth_clip_clamp,
             flags,
         });
+        Ok(())
+    }
+
+    /// Hardware occlusion query state update (`-[MTLRenderCommandEncoder setVisibilityResultMode:offset:]`).
+    pub fn set_visibility_result(
+        &mut self,
+        mode: VisibilityResultMode,
+        offset: u64,
+    ) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if mode != VisibilityResultMode::Disabled && (offset & 7) != 0 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        self.ops
+            .push(PlannedOp::SetVisibilityResult { mode, offset });
         Ok(())
     }
 
@@ -2463,6 +2603,7 @@ impl CommandPlan {
                 allow_ubwc_batch,
                 pass_flags.as_slice(),
                 &self.pass_use_resources,
+                &self.pass_visibility,
                 self.max_ib_dwords,
                 self.max_ib_bo_refs,
                 self.max_ib_relocs,
@@ -2509,6 +2650,8 @@ impl CommandPlan {
         };
 
         let arenas = &self.arenas;
+        let pass_visibility = &self.pass_visibility;
+        let mut cur_pass_vis_buf_size: u64 = 0;
         // Per-op relocation scratch, reused across ops instead of a new list per draw.
         let mut ext2_relocs: Vec<(u32, u64)> = Vec::new();
         let mut vb_relocs: Vec<(u32, u64, u64)> = Vec::new();
@@ -2534,9 +2677,15 @@ impl CommandPlan {
                 } => {
                     cur_pass_id = pass_id;
                     cur_pass_unsplittable = unsplittable;
+                    cur_pass_vis_buf_size = 0;
+                    let vis_entry = pass_visibility_for(pass_visibility, pass_id);
                     let mut pay_off = 0u32;
                     let mut pay_len = 0u32;
                     let mut att_relocs: Vec<(u32, u64)> = Vec::new();
+                    let mut vis_buf_va = 0u64;
+                    let mut vis_buf_size = 0u64;
+                    let mut vis_flag_bit = 0u64;
+                    let mut vis_reloc: Option<(u32, u64, u32)> = None;
                     if let Some(rp) = desc.map(|i| &arenas.pass_descs[i as usize]) {
                         let mut pl = NmRenderPassBeginPayload {
                             color_count: rp.color_attachments.len() as u32,
@@ -2598,6 +2747,13 @@ impl CommandPlan {
                                         {
                                             return true;
                                         }
+                                    }
+                                }
+                                if let Some((vis_tok, _)) = vis_entry {
+                                    if vis_tok.id != 0
+                                        && (vis_tok == tok || registry.resources_alias(vis_tok, tok))
+                                    {
+                                        return true;
                                     }
                                 }
                                 false
@@ -2981,6 +3137,37 @@ impl CommandPlan {
                             };
                             att_relocs.push((ridx, rdesc.gpu_addr.va));
                         }
+                        if let Some((vis_tok, vis_type)) = vis_entry {
+                            let vidx = ensure_res(vis_tok, &mut resources, res_index_by_id)?;
+                            let vdesc = resources[vidx as usize];
+                            if vdesc.token.kind != ResourceKind::Buffer as u16
+                                || vdesc.gpu_addr.va == 0
+                                || (vdesc.gpu_addr.va & 7) != 0
+                                || vdesc.gpu_addr.size_bytes < 8
+                            {
+                                return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                            }
+                            let vis_acc = match vis_type {
+                                VisibilityResultType::Reset => ACCESS_WRITE,
+                                VisibilityResultType::Accumulate => ACCESS_READ | ACCESS_WRITE,
+                            };
+                            emit_barrier_if_needed(
+                                hazards,
+                                &mut commands,
+                                0,
+                                false,
+                                vis_tok,
+                                stage_mask::COLOR_OUTPUT,
+                                vis_acc,
+                            );
+                            vis_buf_va = vdesc.gpu_addr.va;
+                            vis_buf_size = vdesc.gpu_addr.size_bytes;
+                            cur_pass_vis_buf_size = vis_buf_size;
+                            if vis_type == VisibilityResultType::Accumulate {
+                                vis_flag_bit = begin_pass_flags::VISIBILITY_ACCUMULATE;
+                            }
+                            vis_reloc = Some((vidx, vis_buf_va, vis_acc));
+                        }
                         let has_fb_fetch_barrier =
                             has_pass_flag(pass_flags, pass_id, PASS_FLAG_FB_FETCH_BARRIER);
                         if has_fb_fetch_barrier && array_len > 1 {
@@ -3331,6 +3518,11 @@ impl CommandPlan {
                         }
                     }
                     let cmd_idx = commands.len() as u32;
+                    let begin_pass_flag_bits = if has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK) {
+                        begin_pass_flags::RASTER_ORDER_FEEDBACK
+                    } else {
+                        0
+                    } | vis_flag_bit;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BeginPass as u16,
                         flags: if unsplittable {
@@ -3343,14 +3535,14 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: pay_off,
                         payload_bytes: pay_len,
-                        // inline_args[2] bit 0: the pass reads its own attachments (framebuffer fetch), so the
-                        // emitter serializes overlapping primitives (GRAS_SC_CNTL single_prim_mode).
+                        // inline_args[2]: bit 0 = raster-ordered feedback, bit 1 = visibility accumulate.
+                        // inline_args[3..4]: visibilityResultBuffer GPU VA and size (0 when unused).
                         inline_args: [
                             u64::from(pass_id),
                             u64::from(unsplittable),
-                            u64::from(has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK)),
-                            0,
-                            0,
+                            begin_pass_flag_bits,
+                            vis_buf_va,
+                            vis_buf_size,
                         ],
                     });
                     for (ridx, va) in att_relocs {
@@ -3360,6 +3552,16 @@ impl CommandPlan {
                             offset_in_resource: 0,
                             expected_va: va,
                             access_flags: ACCESS_READ | ACCESS_WRITE,
+                            reserved: 0,
+                        });
+                    }
+                    if let Some((vidx, vis_va, vis_acc)) = vis_reloc {
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: vidx,
+                            offset_in_resource: 0,
+                            expected_va: vis_va,
+                            access_flags: vis_acc,
                             reserved: 0,
                         });
                     }
@@ -3377,6 +3579,7 @@ impl CommandPlan {
                     });
                     cur_pass_id = 0;
                     cur_pass_unsplittable = false;
+                    cur_pass_vis_buf_size = 0;
                 }
                 PlannedOp::BindRenderPipeline { pipeline } => {
                     let PlannedRenderPipeline {
@@ -3747,6 +3950,28 @@ impl CommandPlan {
                             0,
                             0,
                         ],
+                    });
+                }
+                PlannedOp::SetVisibilityResult { mode, offset } => {
+                    if cur_pass_id == 0 {
+                        return Err(PlanError::PassNotOpen);
+                    }
+                    if mode != VisibilityResultMode::Disabled
+                        && (cur_pass_vis_buf_size < 8
+                            || (offset & 7) != 0
+                            || offset.checked_add(8).is_none_or(|end| end > cur_pass_vis_buf_size))
+                    {
+                        return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                    }
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::SetVisibilityResult as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: 0,
+                        resource_count: 0,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [u64::from(mode as u32), offset, 0, 0, 0],
                     });
                 }
                 PlannedOp::SetBlendColor { rgba } => {
@@ -6552,6 +6777,7 @@ fn estimate_fused_gmem_ib_budget(
                 body_words = body_words.saturating_add(16);
                 reset_bias = true;
             }
+            PlannedOp::SetVisibilityResult { .. } => {}
             PlannedOp::SetBlendColor { .. } => {
                 body_words = body_words.saturating_add(8);
                 reset_blend = true;
@@ -6649,6 +6875,20 @@ fn estimate_fused_gmem_ib_budget(
 
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn pass_visibility_for(
+    pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
+    pass_id: u32,
+) -> Option<(NmResourceToken, VisibilityResultType)> {
+    if pass_visibility.is_empty() {
+        return None;
+    }
+    pass_visibility
+        .iter()
+        .find(|&&(pid, _, _)| pid == pass_id)
+        .map(|&(_, tok, ty)| (tok, ty))
+}
+
 fn fuse_legal_intra_cb_gmem_passes(
     ops: &mut Vec<PlannedOp>,
     arenas: &mut PlanArenas,
@@ -6658,6 +6898,7 @@ fn fuse_legal_intra_cb_gmem_passes(
     allow_ubwc_batch: bool,
     pass_flags: &[u8],
     pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
+    pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
     max_ib_dwords: u32,
     max_ib_bo_refs: u32,
     max_ib_relocs: u32,
@@ -6731,6 +6972,7 @@ fn fuse_legal_intra_cb_gmem_passes(
         if p1_has_sync
             || p1_has_uav_write
             || p1_multi_vp
+            || pass_visibility_for(pass_visibility, pid1).is_some()
             || eval_gmem_eligible_for_fusion(d1, registry, chip_id, allow_gmem_batch, allow_ubwc_batch, fb1)
                 .is_none()
         {
@@ -6801,6 +7043,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             if p2_has_sync
                 || p2_has_uav_write
                 || fb2
+                || pass_visibility_for(pass_visibility, pid2).is_some()
                 || d2.render_mode != RenderMode::Gmem
                 || merged_body_len + 5 + p2_body.len() > MAX_FUSED_PASS_OPS
                 || merged_draws + p2_draws > MAX_FUSED_PASS_DRAWS
@@ -7887,5 +8130,465 @@ mod plan_arena_tests {
         let mut cache = CacheOwnershipTracker::default();
         let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
         assert_eq!(frozen.leases.len(), 1, "only the render target stays leased");
+    }
+}
+
+#[cfg(test)]
+mod occlusion_query_tests {
+    use super::*;
+    use crate::MemoryLimits;
+    use native_metal_schema::{
+        visibility_flags, CoherencyMode, NmCommandBatchHeader, NmGpuAddress, ADRENO740_VA_START,
+    };
+
+    fn reg_buf(reg: &mut ResourceRegistry, id: u64, size: u64) -> NmResourceToken {
+        let mut vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        vis.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+        reg.register_resource(
+            NmResourceDescriptor {
+                token: NmResourceToken {
+                    id,
+                    generation: 1,
+                    kind: ResourceKind::Buffer as u16,
+                    flags: 0,
+                },
+                gpu_addr: NmGpuAddress {
+                    va: ADRENO740_VA_START + id * 0x10_0000,
+                    address_space_generation: 1,
+                    size_bytes: size,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: vis,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: 0,
+                width: size as u32,
+                height: 1,
+                stride_bytes: size as u32,
+            },
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn reg_rt(reg: &mut ResourceRegistry, id: u64) -> NmResourceToken {
+        let mut vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        vis.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+        reg.register_resource(
+            NmResourceDescriptor {
+                token: NmResourceToken {
+                    id,
+                    generation: 1,
+                    kind: ResourceKind::Texture2D as u16,
+                    flags: 0,
+                },
+                gpu_addr: NmGpuAddress {
+                    va: ADRENO740_VA_START + id * 0x10_0000,
+                    address_space_generation: 1,
+                    size_bytes: 256 * 256 * 4,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: vis,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: PixelFormat::Bgra8Unorm as u16,
+                width: 256,
+                height: 256,
+                stride_bytes: 256 * 4,
+            },
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn reg_shader(reg: &mut ResourceRegistry, id: u64) -> NmResourceToken {
+        let vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        reg.register_resource(
+            NmResourceDescriptor {
+                token: NmResourceToken {
+                    id,
+                    generation: 1,
+                    kind: ResourceKind::ShaderBinary as u16,
+                    flags: 0,
+                },
+                gpu_addr: NmGpuAddress {
+                    va: ADRENO740_VA_START + id * 0x10_0000,
+                    address_space_generation: 1,
+                    size_bytes: 4096,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: vis,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: 0,
+                width: 4096,
+                height: 1,
+                stride_bytes: 4096,
+            },
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn decode_batch(bytes: &[u8]) -> (&[NmCommandRecord], &[NmRelocEntry]) {
+        let hdr = unsafe { &*(bytes.as_ptr().cast::<NmCommandBatchHeader>()) };
+        let cmds = unsafe {
+            core::slice::from_raw_parts(
+                bytes
+                    .as_ptr()
+                    .add(hdr.commands_offset as usize)
+                    .cast::<NmCommandRecord>(),
+                hdr.command_count as usize,
+            )
+        };
+        let relocs = unsafe {
+            core::slice::from_raw_parts(
+                bytes
+                    .as_ptr()
+                    .add(hdr.relocs_offset as usize)
+                    .cast::<NmRelocEntry>(),
+                hdr.reloc_count as usize,
+            )
+        };
+        (cmds, relocs)
+    }
+
+    #[test]
+    fn oq_zero_overhead_when_visibility_buffer_absent() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let rt = reg_rt(&mut reg, 1);
+        let color = [RenderPassAttachment {
+            texture: rt,
+            resolve_texture: None,
+            load_action: LoadAction::Load,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+        let mut plan = CommandPlan::new(
+            10,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        for _ in 0..2 {
+            plan.begin_render_pass_from_parts_with_visibility(
+                &color,
+                None,
+                256,
+                256,
+                1,
+                RenderMode::Gmem,
+                0,
+                0,
+                false,
+                0,
+                None,
+            )
+            .unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+                .unwrap();
+            plan.end_render_pass().unwrap();
+        }
+        assert!(plan.pass_visibility.is_empty());
+        assert!(plan.oq_scratch().is_none());
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        assert_eq!(frozen.telemetry.gmem_fused_pass_count, 1);
+        assert_eq!(frozen.leases.len(), 1);
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        let begins: Vec<_> = cmds
+            .iter()
+            .filter(|c| c.opcode == CommandOpcode::BeginPass as u16)
+            .collect();
+        assert_eq!(begins.len(), 1);
+        assert_eq!(begins[0].inline_args[2..5], [0, 0, 0]);
+        assert!(
+            cmds.iter()
+                .all(|c| c.opcode != CommandOpcode::SetVisibilityResult as u16)
+        );
+    }
+
+    #[test]
+    fn oq_reset_vs_accumulate_hazards_relocs_and_gmem_fusion_skip() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let rt = reg_rt(&mut reg, 1);
+        let vis_buf = reg_buf(&mut reg, 2, 64);
+        let cs = reg_shader(&mut reg, 3);
+        let out_buf = reg_buf(&mut reg, 4, 64);
+        let vis_va = reg.get_live(vis_buf).unwrap().descriptor.gpu_addr.va;
+
+        let color = [RenderPassAttachment {
+            texture: rt,
+            resolve_texture: None,
+            load_action: LoadAction::Load,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+        let mut plan = CommandPlan::new(
+            11,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+        );
+
+        // Pass 1: OQ Reset -> Boolean at offset 8 -> Disabled -> Compute read -> Pass 2: OQ Accumulate.
+        plan.begin_render_pass_from_parts_with_visibility(
+            &color,
+            None,
+            256,
+            256,
+            1,
+            RenderMode::Gmem,
+            0,
+            0,
+            false,
+            0,
+            Some((vis_buf, VisibilityResultType::Reset)),
+        )
+        .unwrap();
+        plan.set_visibility_result(VisibilityResultMode::Boolean, 8)
+            .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+            .unwrap();
+        plan.set_visibility_result(VisibilityResultMode::Disabled, 0)
+            .unwrap();
+        plan.end_render_pass().unwrap();
+
+        plan.bind_compute_pipeline(cs, 0, 0, 4, 0, 0);
+        plan.dispatch_compute_slice(
+            [1, 1, 1],
+            [1, 1, 1],
+            None,
+            &[(vis_buf, ACCESS_READ), (out_buf, ACCESS_WRITE)],
+            &[],
+        );
+
+        plan.begin_render_pass_from_parts_with_visibility(
+            &color,
+            None,
+            256,
+            256,
+            1,
+            RenderMode::Gmem,
+            0,
+            0,
+            false,
+            0,
+            Some((vis_buf, VisibilityResultType::Accumulate)),
+        )
+        .unwrap();
+        plan.set_visibility_result(VisibilityResultMode::Counting, 16)
+            .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+            .unwrap();
+        plan.end_render_pass().unwrap();
+
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, relocs) = decode_batch(&frozen.batch_bytes);
+
+        let begin_indices: Vec<usize> = cmds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c.opcode == CommandOpcode::BeginPass as u16).then_some(i))
+            .collect();
+        assert_eq!(begin_indices.len(), 2);
+
+        let b0 = &cmds[begin_indices[0]];
+        assert_eq!(b0.inline_args[2] & begin_pass_flags::VISIBILITY_ACCUMULATE, 0);
+        assert_eq!(b0.inline_args[3], vis_va);
+        assert_eq!(b0.inline_args[4], 64);
+
+        let b1 = &cmds[begin_indices[1]];
+        assert_ne!(b1.inline_args[2] & begin_pass_flags::VISIBILITY_ACCUMULATE, 0);
+        assert_eq!(b1.inline_args[3], vis_va);
+        assert_eq!(b1.inline_args[4], 64);
+
+        // Reloc access_flags on BeginPass: Reset = ACCESS_WRITE only; Accumulate = ACCESS_READ | ACCESS_WRITE.
+        let vis_relocs: Vec<_> = relocs
+            .iter()
+            .filter(|r| {
+                r.expected_va == vis_va
+                    && (r.command_index == begin_indices[0] as u32
+                        || r.command_index == begin_indices[1] as u32)
+            })
+            .collect();
+        assert_eq!(vis_relocs.len(), 2);
+        assert_eq!(vis_relocs[0].command_index, begin_indices[0] as u32);
+        assert_eq!(vis_relocs[0].access_flags, ACCESS_WRITE);
+        assert_eq!(vis_relocs[1].command_index, begin_indices[1] as u32);
+        assert_eq!(vis_relocs[1].access_flags, ACCESS_READ | ACCESS_WRITE);
+
+        // Verify SetVisibilityResult inline_args.
+        let vis_cmds: Vec<_> = cmds
+            .iter()
+            .filter(|c| c.opcode == CommandOpcode::SetVisibilityResult as u16)
+            .collect();
+        assert_eq!(vis_cmds.len(), 3);
+        assert_eq!(vis_cmds[0].inline_args[..2], [VisibilityResultMode::Boolean as u64, 8]);
+        assert_eq!(vis_cmds[1].inline_args[..2], [VisibilityResultMode::Disabled as u64, 0]);
+        assert_eq!(vis_cmds[2].inline_args[..2], [VisibilityResultMode::Counting as u64, 16]);
+
+        // Compute read after Reset must emit COLOR_OUTPUT -> COMPUTE barrier with FLUSH + INVALIDATE.
+        let cs_idx = cmds
+            .iter()
+            .position(|c| c.opcode == CommandOpcode::DispatchCompute as u16)
+            .unwrap();
+        let cs_bar = cmds[begin_indices[0]..cs_idx]
+            .iter()
+            .find(|c| c.opcode == CommandOpcode::Barrier as u16)
+            .expect("expected COLOR_OUTPUT -> COMPUTE barrier before compute read of vis_buf");
+        assert_ne!(cs_bar.inline_args[0] as u32 & stage_mask::COLOR_OUTPUT, 0);
+        assert_ne!(cs_bar.inline_args[1] as u32 & stage_mask::COMPUTE, 0);
+        assert_ne!(cs_bar.flags & command_flags::REQUIRES_CACHE_FLUSH, 0);
+        assert_ne!(cs_bar.flags & command_flags::REQUIRES_CACHE_INVALIDATE, 0);
+
+        // Adjacent OQ passes (non-OQ + OQ, and OQ + OQ) must NEVER fuse!
+        for pair in [
+            (None, Some((vis_buf, VisibilityResultType::Reset))),
+            (
+                Some((vis_buf, VisibilityResultType::Reset)),
+                Some((vis_buf, VisibilityResultType::Accumulate)),
+            ),
+        ] {
+            let mut fplan = CommandPlan::new(
+                12,
+                BackendKind::XnuAdreno,
+                0,
+                batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+            );
+            for vis_opt in [pair.0, pair.1] {
+                fplan
+                    .begin_render_pass_from_parts_with_visibility(
+                        &color,
+                        None,
+                        256,
+                        256,
+                        1,
+                        RenderMode::Gmem,
+                        0,
+                        0,
+                        false,
+                        0,
+                        vis_opt,
+                    )
+                    .unwrap();
+                fplan
+                    .draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+                    .unwrap();
+                fplan.end_render_pass().unwrap();
+            }
+            let mut fcache = CacheOwnershipTracker::default();
+            let ffrozen = fplan.freeze_to_batch_inprocess(&reg, &mut fcache, 1).unwrap();
+            assert_eq!(ffrozen.telemetry.gmem_fused_pass_count, 0);
+        }
+    }
+
+    #[test]
+    fn oq_validation_bounds_and_aliases_pass_attachment() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let rt = reg_rt(&mut reg, 1);
+        let vis_buf = reg_buf(&mut reg, 2, 32);
+        let color = [RenderPassAttachment {
+            texture: rt,
+            resolve_texture: None,
+            load_action: LoadAction::Clear,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+
+        // Misaligned offset rejected at record time.
+        let mut bad_align = CommandPlan::new(20, BackendKind::XnuAdreno, 0, 0);
+        bad_align
+            .begin_render_pass_from_parts_with_visibility(
+                &color,
+                None,
+                256,
+                256,
+                1,
+                RenderMode::Sysmem,
+                0,
+                0,
+                false,
+                0,
+                Some((vis_buf, VisibilityResultType::Reset)),
+            )
+            .unwrap();
+        assert!(bad_align
+            .set_visibility_result(VisibilityResultMode::Boolean, 4)
+            .is_err());
+
+        // Out-of-bounds offset + 8 > 32 rejected at prepare time.
+        let mut bad_oob = CommandPlan::new(21, BackendKind::XnuAdreno, 0, 0);
+        bad_oob
+            .begin_render_pass_from_parts_with_visibility(
+                &color,
+                None,
+                256,
+                256,
+                1,
+                RenderMode::Sysmem,
+                0,
+                0,
+                false,
+                0,
+                Some((vis_buf, VisibilityResultType::Reset)),
+            )
+            .unwrap();
+        bad_oob
+            .set_visibility_result(VisibilityResultMode::Counting, 32)
+            .unwrap();
+        bad_oob.end_render_pass().unwrap();
+        let mut cache = CacheOwnershipTracker::default();
+        assert!(bad_oob.freeze_to_batch_inprocess(&reg, &mut cache, 1).is_err());
+
+        // In-pass reference (e.g. UBO/bindless) aliasing vis_buf must NOT hoist away
+        // BeginPass's BLIT -> COLOR_OUTPUT pre-pass barrier.
+        let mut alias_plan = CommandPlan::new(22, BackendKind::XnuAdreno, 0, 0);
+        alias_plan.blit_fill_buffer(vis_buf, 0, 32, 0);
+        alias_plan
+            .begin_render_pass_from_parts_with_visibility(
+                &color,
+                None,
+                256,
+                256,
+                1,
+                RenderMode::Sysmem,
+                0,
+                0,
+                false,
+                0,
+                Some((vis_buf, VisibilityResultType::Accumulate)),
+            )
+            .unwrap();
+        alias_plan.set_shader_ubo(0, 0, vis_buf, 0, 32).unwrap();
+        alias_plan
+            .set_visibility_result(VisibilityResultMode::Boolean, 0)
+            .unwrap();
+        alias_plan
+            .draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+            .unwrap();
+        alias_plan.end_render_pass().unwrap();
+        let frozen = alias_plan
+            .freeze_to_batch_inprocess(&reg, &mut cache, 1)
+            .unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        let b_idx = cmds
+            .iter()
+            .position(|c| c.opcode == CommandOpcode::BeginPass as u16)
+            .unwrap();
+        let has_pre_bar = cmds[..b_idx].iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && (c.inline_args[0] as u32 & stage_mask::BLIT) != 0
+                && (c.inline_args[1] as u32 & stage_mask::COLOR_OUTPUT) != 0
+                && (c.flags & command_flags::REQUIRES_CACHE_INVALIDATE) != 0
+        });
+        assert!(
+            has_pre_bar,
+            "BLIT -> COLOR_OUTPUT barrier with invalidate must fire for Accumulate"
+        );
     }
 }

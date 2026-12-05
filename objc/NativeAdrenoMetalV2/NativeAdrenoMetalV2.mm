@@ -9207,6 +9207,7 @@ struct NMV2RenderSlotTable {
     NmV2CommandBatch *_batch;
     NMV2RenderSlotTable *_renderSlotTable; // Lazily allocated once per CB, reused across render passes
     BOOL _renderSlotTableInUse;
+    NMV2TransientBO *_oqScratchBo; // Lazily allocated 64 KiB scratch BO only when OQ is used in this CB
     uint64_t _fenceValue;
     MTLCommandBufferStatus _status;
     NSError *_error;
@@ -9512,6 +9513,9 @@ struct NMV2SingleSampleResolveCopy {
     __unsafe_unretained NMV2Buffer *_lastRecordedReadIb;
     uint64_t _lastRecordedReadIbOff;
     uint64_t _lastRecordedReadIbEnd;
+    __unsafe_unretained NMV2Buffer *_visibilityResultBuffer; // retained in _cmdBuf->_retainedObjects
+    MTLVisibilityResultMode _visibilityMode;
+    NSUInteger _visibilityOffset;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_flushPendingIndexedDraws;
@@ -18261,6 +18265,18 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     _hasGpuCommands = NO;
     return YES;
 }
+- (NMV2TransientBO *)_ensureOqScratchBo {
+    if (_oqScratchBo && _oqScratchBo->_res.token_id != 0 && _oqScratchBo->_res.gpu_va != 0ULL) {
+        return _oqScratchBo;
+    }
+    NMV2TransientBO *bo = nm_v2_alloc_pooled_staging_bo(_device, nullptr, 0, 64u * 1024u, NO);
+    if (!bo || bo->_res.token_id == 0 || bo->_res.gpu_va == 0ULL || (bo->_res.gpu_va & 31ULL) != 0ULL) {
+        return nil;
+    }
+    nm_v2_cb_retain_fast(self, bo);
+    _oqScratchBo = bo;
+    return bo;
+}
 // #510 P1 #2/#3/#4/#5/#12: Atomic 3-phase command access recorder.
 // Phase 0: Reject faulted shadow roots or quarantined physical ranges.
 // Phase 1: Reject intra-command overlapping (shadow, direct) conflicts when either side writes.
@@ -19289,6 +19305,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     __attribute__((objc_precise_lifetime)) NSArray *toQuarantine = nil;
     NMV2_LOCK(self) {
         _finished = YES;
+        _oqScratchBo = nil;
         _dataArenaChunk = nil;
         _dataArenaMarkedForBatch = NO;
         _descArenaChunk = nil;
@@ -19429,6 +19446,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
         // Seal per-CB arenas on commit; chunks remain retained in `_retainedObjects` until all
         // submitted segments finish (or are quarantined on timeout).
+        _oqScratchBo = nil;
         _dataArenaChunk = nil;
         _dataArenaMarkedForBatch = NO;
         _descArenaChunk = nil;
@@ -21226,6 +21244,63 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     rp.render_height = derivedHeight;
     rp.sample_count = passSampleCount ? passSampleCount : 1u;
 
+    NMV2Buffer *visBuf = nil;
+    NmV2VisibilityPassDesc visDesc{};
+    BOOL hasVisDesc = NO;
+    id<MTLBuffer> visBufObj = desc.visibilityResultBuffer;
+    if (visBufObj) {
+        if (![visBufObj isKindOfClass:[NMV2Buffer class]]) {
+            NMV2_LOCK(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"visibilityResultBuffer is not a NativeAdrenoMetalV2 buffer");
+            }
+            return nil;
+        }
+        NMV2Buffer *vb = (NMV2Buffer *)visBufObj;
+        BOOL vbPurged = NO;
+        NMV2_LOCK_RAW(vb->_purgeLock) {
+            vbPurged = vb->_backingPurged;
+        }
+        if (vbPurged || vb->_isGpuRo || vb->_res.token_id == 0 || vb->_length < 8u || (vb->_res.gpu_va & 7ULL) != 0ULL) {
+            NMV2_LOCK(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"visibilityResultBuffer must be a writable, non-purged, >=8B 8B-aligned buffer");
+            }
+            return nil;
+        }
+        uint32_t visType = NM_VISIBILITY_RESULT_TYPE_RESET;
+        SEL visTypeSel = sel_registerName("visibilityResultType");
+        if ([desc respondsToSelector:visTypeSel]) {
+            const NSUInteger rawType = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, visTypeSel);
+            if (rawType == 1u) {
+                visType = NM_VISIBILITY_RESULT_TYPE_ACCUMULATE;
+            } else if (rawType != 0u) {
+                NMV2_LOCK(self) {
+                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"unsupported visibilityResultType");
+                }
+                return nil;
+            }
+        }
+        NMV2TransientBO *oqBo = [self _ensureOqScratchBo];
+        if (!oqBo) {
+            NMV2_LOCK(self) {
+                _error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate occlusion query scratch BO");
+            }
+            return nil;
+        }
+        visBuf = vb;
+        visDesc.buffer_id = vb->_res.token_id;
+        visDesc.buffer_gen = vb->_res.token_generation;
+        visDesc.buffer_kind = vb->_res.token_kind;
+        visDesc.buffer_flags = vb->_res.token_flags;
+        visDesc.visibility_result_type = visType;
+        visDesc.scratch_id = oqBo->_res.token_id;
+        visDesc.scratch_gen = oqBo->_res.token_generation;
+        visDesc.scratch_kind = oqBo->_res.token_kind;
+        visDesc.scratch_flags = oqBo->_res.token_flags;
+        visDesc.scratch_va = oqBo->_res.gpu_va;
+        visDesc.scratch_bytes = (uint32_t)oqBo->_res.size_bytes;
+        hasVisDesc = YES;
+    }
+
     // #510 P1 #2/#4 + P5-8: Collect ALL render pass attachment accesses atomically and record via
     // `_recordCommandAccesses:allowSplit:YES` BEFORE beginning the render pass, sealing any
     // conflicting prior batch segment (including direct writes encoded before a shadow existed!).
@@ -21254,13 +21329,20 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             const BOOL writesStencil = (!stencil0Tex->_iosurfaceShadowRoot) || stencil0Stores;
             nm_v2_append_texture_accesses(passAccesses, stencil0Tex, writesStencil);
         }
+        if (visBuf) {
+            nm_v2_append_buffer_subrange_access(passAccesses, visBuf, 0ULL, (uint64_t)visBuf->_length, YES);
+        }
         if (![self _recordCommandAccesses:passAccesses allowSplit:YES outDidSplit:nullptr]) {
             return nil;
         }
     }
 
-    const int32_t rc = nm_v2_batch_begin_render_pass_mrt_ex(
-        _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
+    const int32_t rc = hasVisDesc
+        ? nm_v2_batch_begin_render_pass_mrt_with_visibility(
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen,
+              &visDesc)
+        : nm_v2_batch_begin_render_pass_mrt_ex(
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
     if (rc != NM_V2_OK) {
         nm_v2_oslog_err("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
                         rc, rp.render_width, rp.render_height, rp.color_count,
@@ -21277,11 +21359,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     for (NSUInteger pi = 0; pi < passTextureCount; ++pi) {
         nm_v2_cb_retain_fast(self, passTextures[pi]);
     }
+    if (visBuf) {
+        nm_v2_cb_retain_fast(self, visBuf);
+    }
     _hasGpuCommands = YES;
     _inRenderPass = YES;
 
     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
     enc->_cmdBuf = self;
+    enc->_visibilityResultBuffer = visBuf;
+    enc->_visibilityMode = MTLVisibilityResultModeDisabled;
+    enc->_visibilityOffset = 0u;
     if (!_renderSlotTableInUse) {
         if (!_renderSlotTable) {
             _renderSlotTable = new NMV2RenderSlotTable{};
@@ -25089,8 +25177,47 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)setLineWidth:(float)width { (void)width; }
 - (void)setPointSize:(float)size { (void)size; }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
-    (void)offset;
-    if (mode != MTLVisibilityResultModeDisabled) NM_V2_NOTE_UNSUPPORTED("occlusion queries are not implemented");
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (mode == _visibilityMode &&
+        (mode == MTLVisibilityResultModeDisabled || offset == _visibilityOffset)) {
+        return;
+    }
+    uint32_t mappedMode = NM_VISIBILITY_RESULT_DISABLED;
+    uint64_t mappedOffset = 0ULL;
+    if (mode == MTLVisibilityResultModeDisabled) {
+        mappedMode = NM_VISIBILITY_RESULT_DISABLED;
+        mappedOffset = 0ULL;
+    } else if (mode == MTLVisibilityResultModeBoolean || mode == MTLVisibilityResultModeCounting) {
+        if (!_visibilityResultBuffer || _visibilityResultBuffer->_res.token_id == 0) {
+            [self _recordError:NM_V2_ERR_INVALID_ARG
+                       message:@"setVisibilityResultMode: requires visibilityResultBuffer on render pass"];
+            return;
+        }
+        const uint64_t off64 = (uint64_t)offset;
+        const uint64_t bufLen = (uint64_t)_visibilityResultBuffer->_length;
+        if ((off64 & 7ULL) != 0ULL || off64 > bufLen || (bufLen - off64) < 8ULL ||
+            ((_visibilityResultBuffer->_res.gpu_va + off64) & 7ULL) != 0ULL) {
+            [self _recordError:NM_V2_ERR_INVALID_ARG
+                       message:@"setVisibilityResultMode: offset must be 8-byte aligned and within visibilityResultBuffer"];
+            return;
+        }
+        mappedMode = (mode == MTLVisibilityResultModeBoolean)
+            ? NM_VISIBILITY_RESULT_BOOLEAN
+            : NM_VISIBILITY_RESULT_COUNTING;
+        mappedOffset = off64;
+    } else {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setVisibilityResultMode: unsupported mode"];
+        return;
+    }
+    if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    const int32_t rc = nm_v2_batch_set_visibility_result(_cmdBuf->_batch, mappedMode, mappedOffset);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"nm_v2_batch_set_visibility_result failed"];
+        return;
+    }
+    _visibilityMode = mode;
+    _visibilityOffset = (mode == MTLVisibilityResultModeDisabled) ? 0u : offset;
+    _cmdBuf->_hasGpuCommands = YES;
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler
                   lodMinClamp:(float)lodMinClamp
@@ -27308,6 +27435,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (_pendingIndexedDrawCount > 0u) {
         (void)[self _flushPendingIndexedDraws];
     }
+    if (_visibilityMode != MTLVisibilityResultModeDisabled) {
+        if (_cmdBuf && _cmdBuf->_batch) {
+            const int32_t vrc = nm_v2_batch_set_visibility_result(
+                _cmdBuf->_batch, NM_VISIBILITY_RESULT_DISABLED, 0ULL);
+            if (vrc != NM_V2_OK) {
+                [self _recordError:vrc message:@"nm_v2_batch_set_visibility_result(Disabled) failed in endEncoding"];
+            }
+        }
+        _visibilityMode = MTLVisibilityResultModeDisabled;
+        _visibilityOffset = 0u;
+    }
     _lastRecordedReadIb = nil;
     _lastRecordedReadIbOff = 0ULL;
     _lastRecordedReadIbEnd = 0ULL;
@@ -27432,6 +27570,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (_ended) return;
     if (_pendingIndexedDrawCount > 0u) {
         (void)[self _flushPendingIndexedDraws];
+    }
+    if (_visibilityMode != MTLVisibilityResultModeDisabled) {
+        if (_cmdBuf && _cmdBuf->_batch) {
+            const int32_t vrc = nm_v2_batch_set_visibility_result(
+                _cmdBuf->_batch, NM_VISIBILITY_RESULT_DISABLED, 0ULL);
+            if (vrc != NM_V2_OK) {
+                [self _recordError:vrc message:@"nm_v2_batch_set_visibility_result(Disabled) failed in _resetSubEncoderState"];
+            }
+        }
+        _visibilityMode = MTLVisibilityResultModeDisabled;
+        _visibilityOffset = 0u;
     }
     _lastPendingDrawIb = nil;
     _lastRecordedReadIb = nil;
