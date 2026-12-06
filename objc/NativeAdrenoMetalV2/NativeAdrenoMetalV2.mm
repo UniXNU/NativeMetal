@@ -20971,7 +20971,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                             NSArray<NMV2PendingEventOp *> *asyncSigs = [seg->_signals copy];
                             const uint64_t waitSegFence = segFence;
                             NMV2BackendBox *sigBox = st->_backendBox;
-                            dispatch_async(st->_completionQueue, ^{
+                            [st _dispatchCompletion:^{
                                 NmV2Device *sigDev = sigBox ? sigBox->_dev : nullptr;
                                 if (sigDev && nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
                                     for (NMV2PendingEventOp *sig in asyncSigs) {
@@ -20980,7 +20980,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                         }
                                     }
                                 }
-                            });
+                            }];
                         } else {
                             for (NMV2PendingEventOp *sig in seg->_signals) {
                                 if (sig->_event) {

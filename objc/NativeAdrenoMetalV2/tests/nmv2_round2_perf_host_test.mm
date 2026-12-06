@@ -321,6 +321,40 @@ static void test_r4_completed_handlers_and_non_rt_executor(id<MTLDevice> dev) {
             }
         }
         assert(fifoNext == 64);
+
+        // 3. Cross the 1 MiB client data arena chunk boundary in a single CB (> 1.2 MiB) so
+        //    `nm_v2_resources_mark_cpu_written_batch` exercises multi-BO batching under ASan/UBSan.
+        {
+            id<MTLCommandBuffer> bigCb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [bigCb computeCommandEncoder];
+            [enc setBuffer:buf offset:0 atIndex:0];
+            for (int k = 0; k < 300; ++k) {
+                [enc setBytes:bigBytes.data() length:bigBytes.size() atIndex:1];
+            }
+            [enc endEncoding];
+            [bigCb commit];
+            [bigCb waitUntilCompleted];
+            assert(bigCb.status == MTLCommandBufferStatusCompleted);
+        }
+
+        // 4. Mid-CB split-segment `encodeSignalEvent:` MUST execute strictly FIFO on the same
+        //    completion executor before end-of-CB completion (`waitUntilCompleted`)!
+        id<MTLSharedEvent> ev = [dev newSharedEvent];
+        assert(ev != nil);
+        for (uint64_t iter = 1; iter <= 16; ++iter) {
+            id<MTLCommandBuffer> ecb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> b1 = [ecb blitCommandEncoder];
+            [b1 fillBuffer:buf range:NSMakeRange(0, 64) value:(uint8_t)iter];
+            [b1 endEncoding];
+            [ecb encodeSignalEvent:ev value:iter];
+            id<MTLBlitCommandEncoder> b2 = [ecb blitCommandEncoder];
+            [b2 fillBuffer:buf range:NSMakeRange(64, 64) value:(uint8_t)iter];
+            [b2 endEncoding];
+            [ecb commit];
+            [ecb waitUntilCompleted];
+            assert(ecb.status == MTLCommandBufferStatusCompleted);
+            assert(ev.signaledValue >= iter);
+        }
         printf("PASS: test_r4_completed_handlers_and_non_rt_executor\n");
     }
 }
