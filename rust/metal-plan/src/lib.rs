@@ -5764,5 +5764,78 @@ mod tests {
             .record_access(&reg, tok_a_moved, 0x2, ACCESS_READ)
             .expect("must detect heap RAW after same-registry token removal + re-registration");
         assert_eq!(raw2.src_stages, 0x8);
+
+        // 3) No `ht.clear()`: read standalone token (caches in ro_cache under whole_gen/dom=0),
+        // destroy & re-register same token as a heap sub-allocation, write overlapping heap slice
+        // (bumps heap_gen only), then read token again -> MUST NOT hit stale ro_cache!
+        ht.clear();
+        let tok_ro = reg
+            .register_resource(
+                make_buffer_desc(9100, ADRENO740_VA_START + 0x7000_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(ht.record_access(&reg, tok_ro, 0x2, ACCESS_READ).is_none());
+        assert!(reg.request_destroy(tok_ro).unwrap());
+        let tok_ro_rebound = reg
+            .register_resource(
+                make_buffer_desc(9100, ADRENO740_VA_START + 0x6000_2000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 8192, size: 4096 }),
+            )
+            .unwrap();
+        assert_eq!(tok_ro_rebound, tok_ro);
+        let heap_writer_3 = reg
+            .register_resource(
+                make_buffer_desc(9101, ADRENO740_VA_START + 0x6000_2000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 8192, size: 4096 }),
+            )
+            .unwrap();
+        // No ht.clear() here! Only heap_gen bumps on this write; ro_cache must still invalidate.
+        assert!(ht.record_access(&reg, heap_writer_3, 0x10, ACCESS_WRITE).is_none());
+        let raw3 = ht
+            .record_access(&reg, tok_ro_rebound, 0x2, ACCESS_READ)
+            .expect("must not hit stale ro_cache after destroy+reregister without ht.clear()");
+        assert_eq!(raw3.src_stages, 0x10);
+
+        // 4) Same-address ResourceRegistry replacement WITHOUT ht.clear() also invalidates ro_cache.
+        let tok_ro2 = reg
+            .register_resource(
+                make_buffer_desc(9200, ADRENO740_VA_START + 0x7100_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(ht.record_access(&reg, tok_ro2, 0x2, ACCESS_READ).is_none());
+        reg = ResourceRegistry::new(77, MemoryLimits::default());
+        assert_eq!(&reg as *const ResourceRegistry as usize, addr_before);
+        let heap2 = reg
+            .register_resource(
+                make_buffer_desc(9201, ADRENO740_VA_START + 0x6100_0000, 65536, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let tok_ro2_rebound = reg
+            .register_resource(
+                make_buffer_desc(9200, ADRENO740_VA_START + 0x6100_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap2),
+                Some(HeapSubRange { heap_token: heap2, offset: 0, size: 4096 }),
+            )
+            .unwrap();
+        let heap2_writer = reg
+            .register_resource(
+                make_buffer_desc(9202, ADRENO740_VA_START + 0x6100_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap2),
+                Some(HeapSubRange { heap_token: heap2, offset: 0, size: 4096 }),
+            )
+            .unwrap();
+        assert!(ht.record_access(&reg, heap2_writer, 0x20, ACCESS_WRITE).is_none());
+        let raw4 = ht
+            .record_access(&reg, tok_ro2_rebound, 0x2, ACCESS_READ)
+            .expect("must not hit stale ro_cache after same-address registry replacement without ht.clear()");
+        assert_eq!(raw4.src_stages, 0x20);
     }
 }

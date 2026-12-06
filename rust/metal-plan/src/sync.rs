@@ -556,6 +556,8 @@ pub struct HazardTracker {
     /// R5: 4-slot sound `(registry_id, domain_epoch, root_key -> AliasDomain)` MRU cache for registered tokens.
     domain_cache: [Option<(u64, u64, (u64, u32, u16, u16), AliasDomain)>; 4],
     domain_next: usize,
+    cached_reg_id: u64,
+    cached_domain_epoch: u64,
 }
 
 impl Default for HazardTracker {
@@ -569,6 +571,8 @@ impl Default for HazardTracker {
             ro_cache: [(0, 0, 0, 0, 0, 0, 0, 0); 32],
             domain_cache: [None; 4],
             domain_next: 0,
+            cached_reg_id: 0,
+            cached_domain_epoch: 0,
         }
     }
 }
@@ -660,6 +664,28 @@ impl HazardTracker {
         let mut src_stages = 0u32;
         let mut flush_gpu_writes = false;
         let mut invalidate_gpu_reads = false;
+
+        // R5: Invalidate both `ro_cache` (via whole_gen + heap_gen) and `domain_cache` BEFORE the
+        // `ro_cache` fast-path whenever the registry instance or its membership/epoch changed.
+        let reg_id = registry.registry_id();
+        let dom_epoch = registry.domain_epoch();
+        if self.cached_reg_id != reg_id || self.cached_domain_epoch != dom_epoch {
+            self.cached_reg_id = reg_id;
+            self.cached_domain_epoch = dom_epoch;
+            self.domain_cache = [None; 4];
+            self.domain_next = 0;
+            self.whole_gen = self.whole_gen.wrapping_add(1);
+            self.heap_gen = self.heap_gen.wrapping_add(1);
+            if self.whole_gen == 0 || self.heap_gen == 0 {
+                if self.whole_gen == 0 {
+                    self.whole_gen = 1;
+                }
+                if self.heap_gen == 0 {
+                    self.heap_gen = 1;
+                }
+                self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 32];
+            }
+        }
 
         let cur_writes = (access_mask & ACCESS_WRITE) != 0;
         let cur_reads = (access_mask & (ACCESS_READ | ACCESS_EXEC)) != 0;

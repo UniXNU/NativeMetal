@@ -630,6 +630,7 @@ impl ResourceRegistry {
         }
 
         let token = descriptor.token;
+        self.domain_epoch = self.domain_epoch.wrapping_add(1);
         self.resources.insert(
             token.id,
             ManagedResource {
