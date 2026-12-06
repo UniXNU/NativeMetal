@@ -31,7 +31,7 @@ use native_metal_schema::{
 
 use crate::layout::{
     bytes_per_pixel, compute_linear_mip_layout_with_pitch0,
-    decide_render_mode_for_pass_mrt_checked_for_chip, decide_render_mode_for_pass_mrt_for_chip,
+    decide_render_mode_for_pass_mrt_checked_for_chip,
     validate_tiled63_surface, GmemAttachmentCheck, RenderModeDecision,
 };
 use crate::render_pass::{
@@ -342,6 +342,13 @@ enum PlannedOp {
         dst_off_vec4s: u32,
         bytes: ArenaRange,
     },
+    SetGraphicsConstantsIndirect {
+        stage: u32,
+        dst_off_vec4s: u32,
+        buffer: NmResourceToken,
+        offset: u64,
+        num_vec4s: u32,
+    },
     SetGraphicsBindless {
         slot: u32,
         pool: NmResourceToken,
@@ -500,6 +507,7 @@ enum PlannedOp {
         flush_cache: bool,
         invalidate_cache: bool,
         fb_fetch_only: bool,
+        cs_buf_only: bool,
     },
     WriteTimestamp {
         dst: NmResourceToken,
@@ -538,6 +546,9 @@ pub struct CommandPlan {
     /// Pass-scoped hardware occlusion query targets (`(pass_id, buffer, result_type)`).
     /// Empty on batches without `visibilityResultBuffer` (zero overhead on the fast path).
     pass_visibility: Vec<(u32, NmResourceToken, VisibilityResultType)>,
+    /// Pass-scoped separate stencil attachments (`(pass_id, attachment)`) when a render pass
+    /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
+    pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
     oq_scratch: Option<(NmResourceToken, u64, u32)>,
     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
@@ -564,6 +575,7 @@ impl CommandPlan {
             explicit_leases: ResourceLeaseSet::default(),
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
+            pass_separate_stencil: Vec::new(),
             oq_scratch: None,
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
@@ -595,6 +607,7 @@ impl CommandPlan {
         self.explicit_leases.clear();
         self.pass_use_resources.clear();
         self.pass_visibility.clear();
+        self.pass_separate_stencil.clear();
         self.oq_scratch = None;
         self.committed = false;
     }
@@ -810,6 +823,60 @@ impl CommandPlan {
         Ok(pid)
     }
 
+    /// Open a render pass from borrowed attachment parts with optional separate stencil
+    /// attachment and optional hardware occlusion query `visibilityResultBuffer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_render_pass_from_parts_full(
+        &mut self,
+        colors: &[RenderPassAttachment],
+        depth_stencil_attachment: Option<RenderPassAttachment>,
+        separate_stencil_attachment: Option<RenderPassAttachment>,
+        render_width: u32,
+        render_height: u32,
+        sample_count: u32,
+        render_mode: RenderMode,
+        stencil_clear_value: u32,
+        stencil_flags: u32,
+        unsplittable: bool,
+        array_len: u32,
+        visibility: Option<(NmResourceToken, VisibilityResultType)>,
+    ) -> Result<u32, PlanError> {
+        if let Some(st) = separate_stencil_attachment {
+            if depth_stencil_attachment.is_none()
+                || st.texture.id == 0
+                || st.resolve_texture.is_some()
+                || matches!(
+                    st.store_action,
+                    StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+                )
+            {
+                return Err(EmitStatus::UnsupportedFeature.into());
+            }
+        }
+        let pid = self.begin_render_pass_from_parts_with_visibility(
+            colors,
+            depth_stencil_attachment,
+            render_width,
+            render_height,
+            sample_count,
+            render_mode,
+            stencil_clear_value,
+            if separate_stencil_attachment.is_some() {
+                stencil_flags | native_metal_schema::attachment_flags::HAS_SEPARATE_STENCIL
+            } else {
+                stencil_flags
+            },
+            unsplittable,
+            array_len,
+            visibility,
+        )?;
+        if let Some(st) = separate_stencil_attachment {
+            self.explicit_leases.add(st.texture, ACCESS_READ | ACCESS_WRITE);
+            self.pass_separate_stencil.push((pid, st));
+        }
+        Ok(pid)
+    }
+
     /// Attach a `visibilityResultBuffer` to the currently open render pass (only before draws).
     pub fn set_active_pass_visibility_result(
         &mut self,
@@ -961,6 +1028,8 @@ impl CommandPlan {
         ) {
             return Err(EmitStatus::UnsupportedFeature.into());
         }
+        let active_pid = self.active_pass_id;
+        let has_sep_stencil = pass_separate_stencil_for(&self.pass_separate_stencil, active_pid).is_some();
         let rp = self.active_pass_desc_mut()?;
         if let Some(ds) = rp.depth_stencil_attachment {
             let s_load = if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
@@ -973,7 +1042,20 @@ impl CommandPlan {
                 | ((s_load & attachment_flags::STENCIL_LOAD_MASK)
                     << attachment_flags::STENCIL_LOAD_SHIFT)
                 | (((store_action as u32) & attachment_flags::STENCIL_STORE_MASK)
-                    << attachment_flags::STENCIL_STORE_SHIFT);
+                    << attachment_flags::STENCIL_STORE_SHIFT)
+                | if has_sep_stencil {
+                    attachment_flags::HAS_SEPARATE_STENCIL
+                } else {
+                    0
+                };
+        }
+        if has_sep_stencil {
+            for &mut (pid, ref mut st) in &mut self.pass_separate_stencil {
+                if pid == active_pid {
+                    st.store_action = store_action;
+                    break;
+                }
+            }
         }
         Ok(())
     }
@@ -1252,6 +1334,41 @@ impl CommandPlan {
             stage,
             dst_off_vec4s,
             bytes,
+        });
+        Ok(())
+    }
+
+    /// `SS6_INDIRECT` `ST6_CONSTANTS` upload referencing a 16-byte-aligned persistent GPU BO
+    /// (typically the immutable `_immWords` tail of a shader binary BO).
+    pub fn set_graphics_constants_indirect(
+        &mut self,
+        stage: u32,
+        dst_off_vec4s: u32,
+        buffer: NmResourceToken,
+        offset: u64,
+        num_vec4s: u32,
+    ) -> Result<(), PlanError> {
+        if stage != 5 && self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if (stage != 0 && stage != 4 && stage != 5)
+            || num_vec4s == 0
+            || dst_off_vec4s >= 512
+            || num_vec4s > 512
+            || dst_off_vec4s.saturating_add(num_vec4s) > 512
+        {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        if (offset & 63) != 0 || (dst_off_vec4s & 3) != 0 || (num_vec4s & 3) != 0 {
+            return Err(EmitStatus::InvalidAlignment.into());
+        }
+        self.explicit_leases.add(buffer, ACCESS_READ);
+        self.ops.push(PlannedOp::SetGraphicsConstantsIndirect {
+            stage,
+            dst_off_vec4s,
+            buffer,
+            offset,
+            num_vec4s,
         });
         Ok(())
     }
@@ -1829,7 +1946,34 @@ impl CommandPlan {
         bound_resources: Vec<(NmResourceToken, u32)>,
         push_constants: Vec<u8>,
     ) {
-        self.dispatch_compute_slice(groups, local_size, bindless_pool, &bound_resources, &push_constants);
+        self.dispatch_compute_unaligned(
+            groups,
+            local_size,
+            [0, 0, 0],
+            bindless_pool,
+            bound_resources,
+            push_constants,
+        );
+    }
+
+    /// Non-uniform `dispatch_compute`. Zero entries in `last_local_size` select uniform `local_size` on that axis.
+    pub fn dispatch_compute_unaligned(
+        &mut self,
+        groups: [u32; 3],
+        local_size: [u32; 3],
+        last_local_size: [u32; 3],
+        bindless_pool: Option<NmResourceToken>,
+        bound_resources: Vec<(NmResourceToken, u32)>,
+        push_constants: Vec<u8>,
+    ) {
+        self.dispatch_compute_unaligned_slice(
+            groups,
+            local_size,
+            last_local_size,
+            bindless_pool,
+            &bound_resources,
+            &push_constants,
+        );
     }
 
     /// `dispatch_compute` taking slices (no allocation on a warm plan).
@@ -1852,7 +1996,6 @@ impl CommandPlan {
     }
 
     /// Non-uniform `dispatch_compute` taking slices (no allocation on a warm plan).
-    /// Zero entries in `last_local_size` select uniform `local_size` on that axis.
     pub fn dispatch_compute_unaligned_slice(
         &mut self,
         groups: [u32; 3],
@@ -1982,6 +2125,38 @@ impl CommandPlan {
             dst_offset,
             size_bytes,
         });
+    }
+
+    /// Insert a `BlitCopyBuffer` immediately before the currently open `BeginPass`
+    /// (or append at tail when no render pass is active). Used to stage unaligned
+    /// 4B/8B dynamic UBO slices from Private or same-batch GPU-written buffers without
+    /// disrupting active 3D/GMEM pass state or dependency ordering.
+    pub fn blit_copy_buffer_before_active_pass(
+        &mut self,
+        src: NmResourceToken,
+        src_offset: u64,
+        dst: NmResourceToken,
+        dst_offset: u64,
+        size_bytes: u64,
+    ) {
+        self.explicit_leases.add(src, ACCESS_READ);
+        self.explicit_leases.add(dst, ACCESS_WRITE);
+        let op = PlannedOp::BlitCopyBuffer {
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            size_bytes,
+        };
+        if self.active_pass_id != 0 {
+            if let Some(pos) = self.ops.iter().rposition(|o| {
+                matches!(o, PlannedOp::BeginPass { pass_id, .. } if *pass_id == self.active_pass_id)
+            }) {
+                self.ops.insert(pos, op);
+                return;
+            }
+        }
+        self.ops.push(op);
     }
 
     pub fn blit_clear_texture(&mut self, dst: NmResourceToken, clear_rgba_u32: [u32; 4]) {
@@ -2166,10 +2341,21 @@ impl CommandPlan {
         invalidate_cache: bool,
         fb_fetch_only: bool,
     ) {
+        self.explicit_barrier_scoped(flush_cache, invalidate_cache, fb_fetch_only, false);
+    }
+
+    pub fn explicit_barrier_scoped(
+        &mut self,
+        flush_cache: bool,
+        invalidate_cache: bool,
+        fb_fetch_only: bool,
+        cs_buf_only: bool,
+    ) {
         self.ops.push(PlannedOp::ExplicitBarrier {
             flush_cache,
             invalidate_cache,
             fb_fetch_only,
+            cs_buf_only,
         });
     }
 
@@ -2440,6 +2626,26 @@ impl CommandPlan {
                 if req.invalidate_gpu_reads {
                     flg |= command_flags::REQUIRES_CACHE_INVALIDATE;
                 }
+                // Tag resource domain hints for PM4 fast-sync barrier slimming:
+                // bit 0 = texture/image/heap (may use TPL1/CCU/UBWC), bit 1 = UBWC4 layout,
+                // bit 2 = standalone buffer-only (coherent inside Adreno 7xx L2 UCHE for CS->CS).
+                let res_hints: u64 = if let Ok(m) = registry.get_live(tok) {
+                    let is_buf = tok.kind == native_metal_schema::ResourceKind::Buffer as u16
+                        && m.root_token.kind == native_metal_schema::ResourceKind::Buffer as u16
+                        && !m.root_is_heap
+                        && !m.aliasable;
+                    if is_buf {
+                        4u64
+                    } else {
+                        let mut h = 1u64;
+                        if m.descriptor.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                            h |= 2u64;
+                        }
+                        h
+                    }
+                } else {
+                    1u64
+                };
                 commands.push(NmCommandRecord {
                     opcode: CommandOpcode::Barrier as u16,
                     flags: flg,
@@ -2448,10 +2654,124 @@ impl CommandPlan {
                     resource_count: 0,
                     payload_offset: 0,
                     payload_bytes: 0,
-                    inline_args: [u64::from(req.src_stages), u64::from(req.dst_stages), 0, 0, 0],
+                    inline_args: [u64::from(req.src_stages), u64::from(req.dst_stages), res_hints, 0, 0],
                 });
             }
         };
+
+        // Pre-scan passes for read-only depth-stencil attachments (never cleared, never depth-written,
+        // never stencil-written, and never shader-written). Sampling a read-only depth texture while
+        // depth-testing against it is read-after-read (NOT a self-feedback loop!) — excluding it from
+        // `pass_has_self_feedback` avoids Adreno 750 GRAS_SC_CNTL FLUSH_PER_OVERLAP_AND_OVERWRITE
+        // serialization stalls and restores Hardware LRZ reuse on decal / transparent passes!
+        let mut pass_ds_read_only: BTreeMap<u32, bool> = BTreeMap::new();
+        {
+            static DISABLE_RO_DS_NO_FB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let disable_ro_ds = *DISABLE_RO_DS_NO_FB.get_or_init(|| {
+                matches!(std::env::var("NATIVE_METAL_DISABLE_RO_DS_NO_FB").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+            });
+            if !disable_ro_ds {
+                let stencil_word_writes = |word: u32, wrmask: u8| -> bool {
+                    if wrmask == 0 || (word & (1u32 << 16)) == 0 {
+                        return false;
+                    }
+                    let fail = (word >> 4) & 0x7;
+                    let zpass = (word >> 8) & 0x7;
+                    let zfail = (word >> 12) & 0x7;
+                    fail != 0 || zpass != 0 || zfail != 0
+                };
+                let mut pid: u32 = 0;
+                let mut ds_target: Option<(u64, u64, u64)> = None;
+                let mut ro = false;
+                let tok_va = |tok: NmResourceToken| -> (u64, u64) {
+                    registry
+                        .get_live(tok)
+                        .map(|m| {
+                            let va = m.descriptor.gpu_addr.va;
+                            let sz = m.descriptor.gpu_addr.size_bytes;
+                            (va, va.saturating_add(sz))
+                        })
+                        .unwrap_or((0, 0))
+                };
+                let overlaps_ds = |tok: NmResourceToken, t: (u64, u64, u64)| -> bool {
+                    if tok.id == t.0 {
+                        return true;
+                    }
+                    let (va, end) = tok_va(tok);
+                    va != 0 && end > va && t.1 != 0 && t.2 > t.1 && va < t.2 && t.1 < end
+                };
+                for op in &self.ops {
+                    match op {
+                        PlannedOp::BeginPass { pass_id, desc, .. } => {
+                            pid = *pass_id;
+                            ds_target = None;
+                            ro = false;
+                            if let Some(rp) = desc.map(|i| &self.arenas.pass_descs[i as usize]) {
+                                if let Some(ds) = rp.depth_stencil_attachment {
+                                    use native_metal_schema::attachment_flags;
+                                    let stencil_clears = if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+                                        ((rp.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+                                            & attachment_flags::STENCIL_LOAD_MASK)
+                                            == LoadAction::Clear as u32
+                                    } else {
+                                        matches!(ds.load_action, LoadAction::Clear)
+                                    };
+                                    if !matches!(ds.load_action, LoadAction::Clear)
+                                        && !stencil_clears
+                                        && pass_separate_stencil_for(&self.pass_separate_stencil, *pass_id).is_none()
+                                    {
+                                        let (va, end) = tok_va(ds.texture);
+                                        let t = (ds.texture.id, va, end);
+                                        ds_target = Some(t);
+                                        ro = true;
+                                        if let Some(used) = self.pass_use_resources.get(pass_id) {
+                                            if used.iter().any(|&(utok, acc)| {
+                                                utok.kind != native_metal_schema::ResourceKind::Heap as u16
+                                                    && (acc & ACCESS_WRITE) != 0
+                                                    && overlaps_ds(utok, t)
+                                            }) {
+                                                ro = false;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        PlannedOp::EndPass { .. } => {
+                            if pid != 0 && ro {
+                                pass_ds_read_only.insert(pid, true);
+                            }
+                            pid = 0;
+                            ds_target = None;
+                            ro = false;
+                        }
+                        PlannedOp::SetDepthStencilState { ds } if pid != 0 && ro => {
+                            if ds.depth_write_enable {
+                                ro = false;
+                            } else if ds.stencil_enable
+                                && (stencil_word_writes(ds.stencil_front_word, ds.stencil_write_mask)
+                                    || stencil_word_writes(ds.stencil_back_word, ds.stencil_back_write_mask))
+                            {
+                                ro = false;
+                            }
+                        }
+                        PlannedOp::SetGraphicsBindless { referenced_resources, .. }
+                            if pid != 0 && ro =>
+                        {
+                            if let Some(t) = ds_target {
+                                let refs = referenced_resources.of(&self.arenas.resource_refs);
+                                if refs.iter().any(|&(rtok, acc)| {
+                                    (acc & ACCESS_WRITE) != 0 && overlaps_ds(rtok, t)
+                                }) {
+                                    ro = false;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         // Pre-scan passes for real self-feedback loops (same pass binds an active color/depth
         // attachment for shader/UBO/vertex read — matching both token ID AND backing GPU VA
@@ -2504,8 +2824,16 @@ impl CommandPlan {
                                 }
                             }
                             if let Some(ds) = rp.depth_stencil_attachment {
-                                let (va, end) = token_va_range(ds.texture);
-                                scan_targets.push((ds.texture.id, va, end));
+                                if !pass_ds_read_only.get(pass_id).copied().unwrap_or(false) {
+                                    let (va, end) = token_va_range(ds.texture);
+                                    scan_targets.push((ds.texture.id, va, end));
+                                }
+                            }
+                            if let Some(st) = pass_separate_stencil_for(&self.pass_separate_stencil, *pass_id) {
+                                if !pass_ds_read_only.get(pass_id).copied().unwrap_or(false) {
+                                    let (va, end) = token_va_range(st.texture);
+                                    scan_targets.push((st.texture.id, va, end));
+                                }
                             }
                             // #250.2: Also check per-pass useResource:/useHeap: declarations for
                             // argument-buffer / heap self-feedback and UAV writes!
@@ -2561,7 +2889,10 @@ impl CommandPlan {
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_UAV_WRITES);
                         }
                     }
-                    PlannedOp::SetShaderUbo { buffer, .. } if scan_pid != 0 && !scan_self_fb => {
+                    PlannedOp::SetShaderUbo { buffer, .. }
+                    | PlannedOp::SetGraphicsConstantsIndirect { buffer, .. }
+                        if scan_pid != 0 && !scan_self_fb =>
+                    {
                         if matches_target(*buffer, &scan_targets) {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
@@ -2640,8 +2971,10 @@ impl CommandPlan {
                 allow_gmem_batch,
                 allow_ubwc_batch,
                 pass_flags.as_slice(),
-                &self.pass_use_resources,
+                &pass_ds_read_only,
+                &mut self.pass_use_resources,
                 &self.pass_visibility,
+                &self.pass_separate_stencil,
                 self.max_ib_dwords,
                 self.max_ib_bo_refs,
                 self.max_ib_relocs,
@@ -2689,6 +3022,7 @@ impl CommandPlan {
 
         let arenas = &self.arenas;
         let pass_visibility = &self.pass_visibility;
+        let pass_separate_stencil = &self.pass_separate_stencil;
         let mut cur_pass_vis_buf_size: u64 = 0;
         // Per-op relocation scratch, reused across ops instead of a new list per draw.
         let mut ext2_relocs: Vec<(u32, u64)> = Vec::new();
@@ -2717,6 +3051,7 @@ impl CommandPlan {
                     cur_pass_unsplittable = unsplittable;
                     cur_pass_vis_buf_size = 0;
                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
+                    let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
                     let mut pay_off = 0u32;
                     let mut pay_len = 0u32;
                     let mut att_relocs: Vec<(u32, u64)> = Vec::new();
@@ -2785,6 +3120,14 @@ impl CommandPlan {
                                         {
                                             return true;
                                         }
+                                    }
+                                }
+                                if let Some(st) = sep_stencil_entry {
+                                    if st.texture.id != 0
+                                        && (st.texture == tok
+                                            || registry.resources_alias(st.texture, tok))
+                                    {
+                                        return true;
                                     }
                                 }
                                 if let Some((vis_tok, _)) = vis_entry {
@@ -2976,12 +3319,25 @@ impl CommandPlan {
                                 stage_mask::COLOR_OUTPUT,
                                 ACCESS_READ | ACCESS_WRITE,
                             );
+                            let mut att_eff = *att;
+                            if samples == 1
+                                && rdesc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+                                && (rdesc.visibility.capability_flags
+                                    & native_metal_schema::visibility_flags::ALIASED_IN_HEAP)
+                                    != 0
+                                && att_eff.load_action == LoadAction::DontCare
+                            {
+                                // v134: Promote DontCare -> fast-clear(0) on aliased MTLHeap UBWC_4 RTs
+                                // so GPU A2D/GMEM fast-clear resets every UBWC flag byte (~4 KiB) cleanly.
+                                att_eff.load_action = LoadAction::Clear;
+                                att_eff.clear_value = [0; 4];
+                            }
                             let wants_resolve = matches!(
-                                att.store_action,
+                                att_eff.store_action,
                                 StoreAction::MultisampleResolve
                                     | StoreAction::StoreAndMultisampleResolve
                             );
-                            gmem_checks.push(PassGmemAttachment::color(&rdesc, att));
+                            gmem_checks.push(PassGmemAttachment::color(&rdesc, &att_eff));
                             let mut att_flags = 0u32;
                             if wants_resolve {
                                 if samples <= 1 {
@@ -3071,14 +3427,17 @@ impl CommandPlan {
                                 array_pitch_bytes: color_array_pitch,
                                 pixel_format: rdesc.pixel_format,
                                 layout: rdesc.layout,
-                                load_action: att.load_action as u16,
-                                store_action: att.store_action as u16,
-                                clear_value: att.clear_value,
+                                load_action: att_eff.load_action as u16,
+                                store_action: att_eff.store_action as u16,
+                                clear_value: att_eff.clear_value,
                                 sample_count: samples,
                                 flags: att_flags,
                             };
                             att_relocs.push((ridx, rdesc.gpu_addr.va));
                         }
+                        let mut ds_rdesc_opt: Option<NmResourceDescriptor> = None;
+                        let mut sep_stencil_rdesc_opt: Option<NmResourceDescriptor> = None;
+                        let mut sep_stencil_att_pl: Option<NmRenderPassAttachmentDesc> = None;
                         if let Some(ds) = rp.depth_stencil_attachment {
                             if ds.resolve_texture.is_some()
                                 || matches!(
@@ -3091,6 +3450,7 @@ impl CommandPlan {
                             }
                             let ridx = ensure_res(ds.texture, &mut resources, res_index_by_id)?;
                             let rdesc = resources[ridx as usize];
+                            ds_rdesc_opt = Some(rdesc);
                             validate_ubwc_usage(&rdesc, samples)?;
                             emit_barrier_if_needed(
                                 hazards,
@@ -3103,13 +3463,19 @@ impl CommandPlan {
                             );
                             let is_s8_only = rdesc.pixel_format
                                 == native_metal_schema::PixelFormat::Stencil8 as u16;
-                            let has_stencil = is_s8_only
-                                || rdesc.pixel_format
-                                    == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16;
+                            let has_sep_stencil = sep_stencil_entry.is_some();
+                            if has_sep_stencil && is_s8_only {
+                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                            }
+                            let has_embedded_stencil = !has_sep_stencil
+                                && (is_s8_only
+                                    || rdesc.pixel_format
+                                        == native_metal_schema::PixelFormat::Depth32FloatStencil8
+                                            as u16);
                             let depth_needs_io = !is_s8_only
                                 && (matches!(ds.load_action, LoadAction::Load)
                                     || matches!(ds.store_action, StoreAction::Store));
-                            let (stencil_needs_io, stencil_clears) = if has_stencil {
+                            let (emb_stencil_needs_io, emb_stencil_clears) = if has_embedded_stencil {
                                 use native_metal_schema::attachment_flags;
                                 let (s_load, s_store) =
                                     if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
@@ -3130,11 +3496,15 @@ impl CommandPlan {
                             } else {
                                 (false, false)
                             };
-                            let needs_io = depth_needs_io || stencil_needs_io;
+                            let needs_io = depth_needs_io || emb_stencil_needs_io;
                             let ds_is_cleared = (!is_s8_only
                                 && matches!(ds.load_action, LoadAction::Clear))
-                                || stencil_clears;
-                            if has_stencil && needs_io {
+                                || emb_stencil_clears;
+                            if (has_embedded_stencil
+                                || rdesc.pixel_format
+                                    == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16)
+                                && needs_io
+                            {
                                 if rdesc.layout != native_metal_schema::ImageLayout::Tiled6_3 as u16
                                     || crate::layout::validate_tiled63_surface(&rdesc, samples)
                                         .is_none()
@@ -3157,7 +3527,14 @@ impl CommandPlan {
                                 needs_store: needs_io,
                                 is_cleared: ds_is_cleared,
                                 is_color: false,
+                                skip_stencil_plane: has_sep_stencil,
+                                stencil_plane_only: false,
                             });
+                            let ds_flags = if has_sep_stencil {
+                                rp.stencil_flags | native_metal_schema::attachment_flags::HAS_SEPARATE_STENCIL
+                            } else {
+                                rp.stencil_flags & !native_metal_schema::attachment_flags::HAS_SEPARATE_STENCIL
+                            };
                             pl.depth_stencil = NmRenderPassAttachmentDesc {
                                 va: rdesc.gpu_addr.va,
                                 size_bytes: rdesc.gpu_addr.size_bytes,
@@ -3171,9 +3548,83 @@ impl CommandPlan {
                                 store_action: ds.store_action as u16,
                                 clear_value: ds.clear_value,
                                 sample_count: samples,
-                                flags: rp.stencil_flags,
+                                flags: ds_flags,
                             };
                             att_relocs.push((ridx, rdesc.gpu_addr.va));
+
+                            if let Some(st) = sep_stencil_entry {
+                                let st_ridx = ensure_res(st.texture, &mut resources, res_index_by_id)?;
+                                let st_rdesc = resources[st_ridx as usize];
+                                if st_rdesc.pixel_format != PixelFormat::Stencil8 as u16
+                                    && st_rdesc.pixel_format != PixelFormat::Depth32FloatStencil8 as u16
+                                {
+                                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                }
+                                sep_stencil_rdesc_opt = Some(st_rdesc);
+                                emit_barrier_if_needed(
+                                    hazards,
+                                    &mut commands,
+                                    0,
+                                    false,
+                                    st.texture,
+                                    stage_mask::DEPTH_STENCIL,
+                                    ACCESS_READ | ACCESS_WRITE,
+                                );
+                                use native_metal_schema::attachment_flags;
+                                let (s_load, s_store) =
+                                    if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+                                        (
+                                            (rp.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+                                                & attachment_flags::STENCIL_LOAD_MASK,
+                                            (rp.stencil_flags >> attachment_flags::STENCIL_STORE_SHIFT)
+                                                & attachment_flags::STENCIL_STORE_MASK,
+                                        )
+                                    } else {
+                                        (st.load_action as u32, st.store_action as u32)
+                                    };
+                                let st_needs_io = s_load == LoadAction::Load as u32
+                                    || s_store == StoreAction::Store as u32;
+                                let st_is_cleared = s_load == LoadAction::Clear as u32;
+                                if st_needs_io
+                                    && (st_rdesc.layout != ImageLayout::Tiled6_3 as u16
+                                        || crate::layout::validate_tiled63_surface(&st_rdesc, samples)
+                                            .is_none())
+                                {
+                                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                }
+                                let st_array_pitch = if st_rdesc.layout == ImageLayout::Tiled6_3 as u16 {
+                                    crate::layout::validate_tiled63_surface(&st_rdesc, samples)
+                                        .map(|t| t.layer_size)
+                                        .unwrap_or_else(|| st_rdesc.stride_bytes.saturating_mul(st_rdesc.height))
+                                } else {
+                                    st_rdesc.stride_bytes.saturating_mul(st_rdesc.height)
+                                };
+                                gmem_checks.push(PassGmemAttachment {
+                                    desc: st_rdesc,
+                                    needs_load: st_needs_io,
+                                    needs_store: st_needs_io,
+                                    is_cleared: st_is_cleared,
+                                    is_color: false,
+                                    skip_stencil_plane: false,
+                                    stencil_plane_only: true,
+                                });
+                                sep_stencil_att_pl = Some(NmRenderPassAttachmentDesc {
+                                    va: st_rdesc.gpu_addr.va,
+                                    size_bytes: st_rdesc.gpu_addr.size_bytes,
+                                    width: st_rdesc.width,
+                                    height: st_rdesc.height,
+                                    stride_bytes: st_rdesc.stride_bytes,
+                                    array_pitch_bytes: st_array_pitch,
+                                    pixel_format: st_rdesc.pixel_format,
+                                    layout: st_rdesc.layout,
+                                    load_action: s_load as u16,
+                                    store_action: s_store as u16,
+                                    clear_value: [rp.stencil_clear_value & 0xFF, 0, 0, 0],
+                                    sample_count: samples,
+                                    flags: 0,
+                                });
+                                att_relocs.push((st_ridx, st_rdesc.gpu_addr.va));
+                            }
                         }
                         if let Some((vis_tok, vis_type)) = vis_entry {
                             let vidx = ensure_res(vis_tok, &mut resources, res_index_by_id)?;
@@ -3259,6 +3710,10 @@ impl CommandPlan {
                                         || d.layout == ImageLayout::Linear as u16
                                         || (has_st && d.layout == ImageLayout::Ubwc4 as u16)
                                 })
+                            }) || sep_stencil_rdesc_opt.is_some_and(|st_d| {
+                                st_d.gpu_addr.va == 0
+                                    || st_d.layout != ImageLayout::Tiled6_3 as u16
+                                    || crate::layout::validate_tiled63_surface(&st_d, samples).is_none()
                             });
                             if fb_fetch_gmem_unsupported && sysmem_illegal_ds {
                                 note_reject_detail(format!(
@@ -3278,6 +3733,7 @@ impl CommandPlan {
                                     let single_draw_load_store = !has_fb_fetch_barrier
                                         && array_len <= 1
                                         && !sysmem_illegal_ds
+                                        && sep_stencil_att_pl.is_none()
                                         && single_draw_load_store_prefers_sysmem(
                                             &rp,
                                             &pl.depth_stencil,
@@ -3308,22 +3764,26 @@ impl CommandPlan {
                                     RenderMode::Sysmem as u32
                                 }
                             };
-                        }
-                        // Block-compressed formats (BC1..BC7) are strictly read/blit-only: reject as
-                        // render-pass color, depth/stencil, or resolve attachments regardless of mode/layout.
-                        for i in 0..(pl.color_count as usize) {
-                            if crate::layout::is_compressed_format(pl.colors[i].pixel_format) {
-                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
-                            }
-                        }
-                        if pl.has_depth_stencil != 0
-                            && crate::layout::is_compressed_format(pl.depth_stencil.pixel_format)
-                        {
-                            return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
-                        }
-                        for ratt in &resolve_atts {
-                            if crate::layout::is_compressed_format(ratt.pixel_format) {
-                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                            if pl.render_mode == RenderMode::Sysmem as u32 {
+                                static LOG_VSC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                                static SYSMEM_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                let log_vsc = *LOG_VSC.get_or_init(|| {
+                                    matches!(std::env::var("NATIVE_METAL_LOG_VSC").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+                                });
+                                if log_vsc {
+                                    let n = SYSMEM_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                    if n <= 15 || (n % 500) == 0 {
+                                        eprintln!(
+                                            "[NM-V2-PLAN] sysmem #{} rp={}x{} mrt={} draws={} reason={}",
+                                            n,
+                                            rp.render_width,
+                                            rp.render_height,
+                                            pl.color_count,
+                                            pass_draw_counts.get(pass_id as usize).copied().unwrap_or(0),
+                                            sysmem_reason
+                                        );
+                                    }
+                                }
                             }
                         }
                         // Contract 7 (#228.1 & #228.2 & C1-P0.1) strict Adreno 740 HW guards:
@@ -3375,7 +3835,8 @@ impl CommandPlan {
                                     == native_metal_schema::PixelFormat::Stencil8 as u16
                                     || pl.depth_stencil.pixel_format
                                         == native_metal_schema::PixelFormat::Depth32FloatStencil8
-                                            as u16)
+                                            as u16
+                                    || sep_stencil_att_pl.is_some())
                             {
                                 use native_metal_schema::attachment_flags;
                                 let s_load = if (pl.depth_stencil.flags
@@ -3404,9 +3865,18 @@ impl CommandPlan {
                                 // A740/A750 A2D cannot clear MSAA directly, so pm4-a740 runs an
                                 // empty-body GMEM Clear+Store pre-pass before Sysmem draws whenever
                                 // the MSAA attachments satisfy GMEM tiling rules.
-                                let clear_checks: Vec<(&NmResourceDescriptor, bool)> =
-                                    gmem_checks.iter().map(|c| (&c.desc, c.is_cleared)).collect();
-                                let clear_dec = decide_render_mode_for_pass_mrt_for_chip(
+                                let clear_checks: Vec<GmemAttachmentCheck<'_>> = gmem_checks
+                                    .iter()
+                                    .map(|c| GmemAttachmentCheck {
+                                        desc: &c.desc,
+                                        needs_load: c.is_cleared,
+                                        needs_store: c.is_cleared,
+                                        is_color: false,
+                                        skip_stencil_plane: c.skip_stencil_plane,
+                                        stencil_plane_only: c.stencil_plane_only,
+                                    })
+                                    .collect();
+                                let clear_dec = decide_render_mode_for_pass_mrt_checked_for_chip(
                                     self.chip_id,
                                     &clear_checks,
                                     &[],
@@ -3460,7 +3930,7 @@ impl CommandPlan {
                                     return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                                 }
                                 if ds_has_s {
-                                    let Some(ds_desc) = gmem_checks.last().map(|c| &c.desc) else {
+                                    let Some(ds_desc) = ds_rdesc_opt.as_ref() else {
                                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                                     };
                                     if crate::layout::validate_tiled63_surface(ds_desc, samples)
@@ -3469,14 +3939,23 @@ impl CommandPlan {
                                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                                     }
                                 }
+                                if let Some(st_desc) = sep_stencil_rdesc_opt.as_ref() {
+                                    if st_desc.gpu_addr.va == 0
+                                        || st_desc.layout != native_metal_schema::ImageLayout::Tiled6_3 as u16
+                                        || crate::layout::validate_tiled63_surface(st_desc, samples).is_none()
+                                    {
+                                        return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                    }
+                                }
                             }
                         } else if pl.has_depth_stencil != 0 {
                             let is_s8_only = pl.depth_stencil.pixel_format
                                 == native_metal_schema::PixelFormat::Stencil8 as u16;
-                            let has_s = is_s8_only
-                                || pl.depth_stencil.pixel_format
-                                    == native_metal_schema::PixelFormat::Depth32FloatStencil8
-                                        as u16;
+                            let has_s = sep_stencil_att_pl.is_none()
+                                && (is_s8_only
+                                    || pl.depth_stencil.pixel_format
+                                        == native_metal_schema::PixelFormat::Depth32FloatStencil8
+                                            as u16);
                             let s_io = if has_s {
                                 use native_metal_schema::attachment_flags;
                                 let (s_load, s_store) = if (pl.depth_stencil.flags
@@ -3553,6 +4032,16 @@ impl CommandPlan {
                             };
                             payload.extend_from_slice(res_raw);
                             pay_len += res_raw.len() as u32;
+                        }
+                        if let Some(st_att) = sep_stencil_att_pl.as_ref() {
+                            let st_raw = unsafe {
+                                core::slice::from_raw_parts(
+                                    (st_att as *const NmRenderPassAttachmentDesc).cast::<u8>(),
+                                    core::mem::size_of::<NmRenderPassAttachmentDesc>(),
+                                )
+                            };
+                            payload.extend_from_slice(st_raw);
+                            pay_len += st_raw.len() as u32;
                         }
                     }
                     let cmd_idx = commands.len() as u32;
@@ -4055,6 +4544,71 @@ impl CommandPlan {
                         payload_offset: pay_off,
                         payload_bytes: pay_len,
                         inline_args: [u64::from(stage), u64::from(dst_off_vec4s), 0, 0, 0],
+                    });
+                }
+                PlannedOp::SetGraphicsConstantsIndirect {
+                    stage,
+                    dst_off_vec4s,
+                    buffer,
+                    offset,
+                    num_vec4s,
+                } => {
+                    let ridx = ensure_res(buffer, &mut resources, &mut *res_index_by_id)?;
+                    let rdesc = resources[ridx as usize];
+                    let byte_len = u64::from(num_vec4s) * 16;
+                    let end = offset
+                        .checked_add(byte_len)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    if end > rdesc.gpu_addr.size_bytes {
+                        return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    let va = rdesc
+                        .gpu_addr
+                        .va
+                        .checked_add(offset)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    if (va & 63) != 0 || (dst_off_vec4s & 3) != 0 || (num_vec4s & 3) != 0 {
+                        return Err(EmitStatus::InvalidAlignment.into());
+                    }
+                    let const_stage = match stage {
+                        0 => stage_mask::VERTEX,
+                        4 => stage_mask::FRAGMENT,
+                        5 => stage_mask::COMPUTE,
+                        _ => stage_mask::ALL_COMMANDS,
+                    };
+                    emit_barrier_if_needed(
+                        &mut *hazards,
+                        &mut commands,
+                        cur_pass_id,
+                        cur_pass_unsplittable,
+                        buffer,
+                        const_stage,
+                        ACCESS_READ,
+                    );
+                    let cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::SetGraphicsConstants as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: ridx,
+                        resource_count: 1,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [
+                            u64::from(stage),
+                            u64::from(dst_off_vec4s),
+                            va,
+                            u64::from(num_vec4s),
+                            0,
+                        ],
+                    });
+                    relocs.push(NmRelocEntry {
+                        command_index: cmd_idx,
+                        resource_index: ridx,
+                        offset_in_resource: offset,
+                        expected_va: va,
+                        access_flags: ACCESS_READ,
+                        reserved: 0,
                     });
                 }
                 PlannedOp::SetGraphicsBindless {
@@ -4838,13 +5392,16 @@ impl CommandPlan {
                         .va
                         .checked_add(indirect_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
+                    // CP_EXEC_CS_INDIRECT reads indirect_buffer via CP PFP/ME directly from DDR
+                    // (bypassing L2 UCHE), so require ALL_COMMANDS rather than COMPUTE to ensure
+                    // CACHE_CLEAN flushes any prior compute writes out of UCHE!
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
                         indirect_buffer,
-                        stage_mask::COMPUTE,
+                        stage_mask::ALL_COMMANDS,
                         ACCESS_READ,
                     );
                     let mut bindless_va = 0u64;
@@ -5212,8 +5769,10 @@ impl CommandPlan {
                     let src_desc = resources[src_idx as usize];
                     let dst_desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&dst_desc, 1)?;
-                    let (bw, bh, bpb) = crate::layout::format_block_info(dst_desc.pixel_format);
-                    if bpb == 0 {
+                    let bw = crate::layout::block_width(dst_desc.pixel_format);
+                    let bh = crate::layout::block_height(dst_desc.pixel_format);
+                    let bpp = crate::layout::block_size_bytes(dst_desc.pixel_format);
+                    if bpp == 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                     }
                     let eff_w = if dst_tex_width > 0 { dst_tex_width } else { dst_desc.width };
@@ -5228,30 +5787,10 @@ impl CommandPlan {
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
-                    let is_bc = bw > 1 || bh > 1;
-                    // Origin on a block edge; a size that is not whole blocks covers the blocks it
-                    // touches (Apple driver behaviour), which stay inside the texture's block grid.
-                    if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
-                        return Err(EmitStatus::InvalidArgument.into());
-                    }
-                    let blocks_x =
-                        (u64::from(copy_width) + u64::from(bw - 1)) / u64::from(bw);
-                    let blocks_y =
-                        (u64::from(copy_height) + u64::from(bh - 1)) / u64::from(bh);
-                    let row_bytes = blocks_x.saturating_mul(u64::from(bpb));
-                    let end_x_blocks = (u64::from(origin_x)
-                        + u64::from(copy_width)
-                        + u64::from(bw - 1))
-                        / u64::from(bw);
-                    let min_tex_row = end_x_blocks.saturating_mul(u64::from(bpb));
-                    if u64::from(src_bytes_per_row) < row_bytes
-                        || eff_stride == 0
-                        || u64::from(eff_stride) < min_tex_row
-                    {
-                        return Err(EmitStatus::InvalidArgument.into());
-                    }
-                    let buf_span = blocks_y
-                        .saturating_sub(1)
+                    let copy_bx = (copy_width + bw - 1) / bw;
+                    let copy_by = (copy_height + bh - 1) / bh;
+                    let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(src_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
                         .ok_or(EmitStatus::BoundsOverflow)?;
@@ -5261,7 +5800,7 @@ impl CommandPlan {
                     {
                         eprintln!(
                             "[NM-V2-BOUNDS] B2T src_buf off={} span={} bpr={} copy=({}x{}) bx={} by={} bpp={} bo_sz={} fmt={}",
-                            src_offset, buf_span, src_bytes_per_row, copy_width, copy_height, blocks_x, blocks_y, bpb, src_desc.gpu_addr.size_bytes, dst_desc.pixel_format
+                            src_offset, buf_span, src_bytes_per_row, copy_width, copy_height, copy_bx, copy_by, bpp, src_desc.gpu_addr.size_bytes, dst_desc.pixel_format
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
@@ -5271,23 +5810,6 @@ impl CommandPlan {
                             dst_tex_byte_offset, dst_desc.gpu_addr.size_bytes
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
-                    }
-                    if is_bc && dst_desc.layout == ImageLayout::Linear as u16 {
-                        let end_y_blocks = (u64::from(origin_y)
-                            + u64::from(copy_height)
-                            + u64::from(bh - 1))
-                            / u64::from(bh);
-                        let tex_span = end_y_blocks
-                            .saturating_sub(1)
-                            .checked_mul(u64::from(eff_stride))
-                            .and_then(|v| v.checked_add(min_tex_row))
-                            .ok_or(EmitStatus::BoundsOverflow)?;
-                        if dst_tex_byte_offset
-                            .checked_add(tex_span)
-                            .is_none_or(|e| e > dst_desc.gpu_addr.size_bytes)
-                        {
-                            return Err(EmitStatus::BoundsOverflow.into());
-                        }
                     }
                     if dst_desc.layout == ImageLayout::Ubwc4 as u16 && dst_tex_byte_offset != 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
@@ -5394,8 +5916,10 @@ impl CommandPlan {
                     let src_desc = resources[src_idx as usize];
                     let dst_desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&src_desc, 1)?;
-                    let (bw, bh, bpb) = crate::layout::format_block_info(src_desc.pixel_format);
-                    if bpb == 0 {
+                    let bw = crate::layout::block_width(src_desc.pixel_format);
+                    let bh = crate::layout::block_height(src_desc.pixel_format);
+                    let bpp = crate::layout::block_size_bytes(src_desc.pixel_format);
+                    if bpp == 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                     }
                     let eff_w = if src_tex_width > 0 { src_tex_width } else { src_desc.width };
@@ -5410,30 +5934,10 @@ impl CommandPlan {
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
-                    let is_bc = bw > 1 || bh > 1;
-                    // Origin on a block edge; a size that is not whole blocks covers the blocks it
-                    // touches (Apple driver behaviour), which stay inside the texture's block grid.
-                    if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
-                        return Err(EmitStatus::InvalidArgument.into());
-                    }
-                    let blocks_x =
-                        (u64::from(copy_width) + u64::from(bw - 1)) / u64::from(bw);
-                    let blocks_y =
-                        (u64::from(copy_height) + u64::from(bh - 1)) / u64::from(bh);
-                    let row_bytes = blocks_x.saturating_mul(u64::from(bpb));
-                    let end_x_blocks = (u64::from(origin_x)
-                        + u64::from(copy_width)
-                        + u64::from(bw - 1))
-                        / u64::from(bw);
-                    let min_tex_row = end_x_blocks.saturating_mul(u64::from(bpb));
-                    if u64::from(dst_bytes_per_row) < row_bytes
-                        || eff_stride == 0
-                        || u64::from(eff_stride) < min_tex_row
-                    {
-                        return Err(EmitStatus::InvalidArgument.into());
-                    }
-                    let buf_span = blocks_y
-                        .saturating_sub(1)
+                    let copy_bx = (copy_width + bw - 1) / bw;
+                    let copy_by = (copy_height + bh - 1) / bh;
+                    let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(dst_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
                         .ok_or(EmitStatus::BoundsOverflow)?;
@@ -5449,23 +5953,6 @@ impl CommandPlan {
                     }
                     if src_tex_byte_offset > src_desc.gpu_addr.size_bytes {
                         return Err(EmitStatus::BoundsOverflow.into());
-                    }
-                    if is_bc && src_desc.layout == ImageLayout::Linear as u16 {
-                        let end_y_blocks = (u64::from(origin_y)
-                            + u64::from(copy_height)
-                            + u64::from(bh - 1))
-                            / u64::from(bh);
-                        let tex_span = end_y_blocks
-                            .saturating_sub(1)
-                            .checked_mul(u64::from(eff_stride))
-                            .and_then(|v| v.checked_add(min_tex_row))
-                            .ok_or(EmitStatus::BoundsOverflow)?;
-                        if src_tex_byte_offset
-                            .checked_add(tex_span)
-                            .is_none_or(|e| e > src_desc.gpu_addr.size_bytes)
-                        {
-                            return Err(EmitStatus::BoundsOverflow.into());
-                        }
                     }
                     if src_desc.layout == ImageLayout::Ubwc4 as u16 && src_tex_byte_offset != 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
@@ -5560,9 +6047,8 @@ impl CommandPlan {
                 } => {
                     let tex_idx = ensure_res(texture, &mut resources, res_index_by_id)?;
                     let desc = resources[tex_idx as usize];
-                    // Contract 7: reject UBWC/tiled/depth/compressed mipmap generation honestly.
+                    // Contract 7: reject UBWC/tiled/depth mipmap generation honestly.
                     if desc.layout != ImageLayout::Linear as u16
-                        || crate::layout::is_compressed_format(desc.pixel_format)
                         || desc.pixel_format == PixelFormat::Depth16Unorm as u16
                         || desc.pixel_format == PixelFormat::Depth32Float as u16
                         || desc.pixel_format == PixelFormat::Stencil8 as u16
@@ -5765,6 +6251,7 @@ impl CommandPlan {
                     flush_cache,
                     invalidate_cache,
                     fb_fetch_only,
+                    cs_buf_only,
                 } => {
                     let mut bflags = base_flags;
                     if flush_cache {
@@ -5773,6 +6260,17 @@ impl CommandPlan {
                     if invalidate_cache {
                         bflags |= command_flags::REQUIRES_CACHE_INVALIDATE;
                     }
+                    let inline_args = if cs_buf_only && cur_pass_id == 0 {
+                        [
+                            u64::from(stage_mask::COMPUTE),
+                            u64::from(stage_mask::COMPUTE),
+                            4u64,
+                            0,
+                            0,
+                        ]
+                    } else {
+                        [u64::from(fb_fetch_only), 0, 0, 0, 0]
+                    };
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::Barrier as u16,
                         flags: bflags,
@@ -5781,7 +6279,7 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: 0,
                         payload_bytes: 0,
-                        inline_args: [u64::from(fb_fetch_only), 0, 0, 0, 0],
+                        inline_args,
                     });
                 }
                 PlannedOp::WriteTimestamp { dst, dst_offset } => {
@@ -6199,18 +6697,6 @@ pub struct BatchTelemetryStats {
     pub cache_invalidate_bytes: u64,
 }
 
-/// Whether a GMEM-eligible pass is cheaper in SYSMEM because it is a single 1x draw into one
-/// colour attachment that is loaded and stored (Turnip's autotune fallback likewise renders
-/// low-draw-count 1x passes in sysmem, `tu_autotune.cc` `fallback_use_bypass`).
-///
-/// In GMEM such a pass copies the whole render area from memory into GMEM and back on every
-/// tile (`BLIT_EVENT_LOAD` + `BLIT_EVENT_STORE`), whatever the draw covers; in SYSMEM only the
-/// pixels the draw touches are read and written. Passes that do not load the attachment
-/// (`DontCare`/`Clear` + `Store`) stay in GMEM: there is no load to save, and the GMEM store
-/// writes UBWC attachments in one resolve per tile.
-///
-/// A depth/stencil attachment is allowed only when it is neither loaded nor stored (depth and
-/// stencil) and has 64-byte aligned backing memory SYSMEM can render into.
 fn single_draw_load_store_prefers_sysmem(
     rp: &RenderPassDescriptor,
     ds_desc: &NmRenderPassAttachmentDesc,
@@ -6272,6 +6758,8 @@ struct PassGmemAttachment {
     needs_store: bool,
     is_cleared: bool,
     is_color: bool,
+    skip_stencil_plane: bool,
+    stencil_plane_only: bool,
 }
 
 impl PassGmemAttachment {
@@ -6285,6 +6773,8 @@ impl PassGmemAttachment {
             ),
             is_cleared: matches!(att.load_action, LoadAction::Clear),
             is_color: true,
+            skip_stencil_plane: false,
+            stencil_plane_only: false,
         }
     }
 
@@ -6294,6 +6784,8 @@ impl PassGmemAttachment {
             needs_load: self.needs_load,
             needs_store: self.needs_store,
             is_color: self.is_color,
+            skip_stencil_plane: self.skip_stencil_plane,
+            stencil_plane_only: self.stencil_plane_only,
         }
     }
 }
@@ -6413,6 +6905,8 @@ fn eval_gmem_eligible_for_fusion(
             needs_store: needs_io,
             is_cleared: false,
             is_color: false,
+            skip_stencil_plane: false,
+            stencil_plane_only: false,
         });
     }
     let check_refs: Vec<GmemAttachmentCheck<'_>> =
@@ -6437,48 +6931,143 @@ fn eval_gmem_eligible_for_fusion(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn try_merge_gmem_pass_descs(
     d1: &RenderPassDescriptor,
     d2: &RenderPassDescriptor,
+    cur_ds_read_only: bool,
+    allow_subset_mrt: bool,
     registry: &ResourceRegistry,
     chip_id: u32,
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
-) -> Option<(RenderPassDescriptor, u32, u32)> {
+) -> Option<(
+    RenderPassDescriptor,
+    u32,
+    u32,
+    bool,
+    Vec<(u64, u64, u64)>,
+    Vec<(u64, u64, u64)>,
+)> {
     if d1.render_width != d2.render_width
         || d1.render_height != d2.render_height
         || d1.sample_count.max(1) != d2.sample_count.max(1)
-        || d1.color_attachments.len() != d2.color_attachments.len()
     {
         return None;
     }
+    if !allow_subset_mrt && d1.color_attachments.len() != d2.color_attachments.len() {
+        return None;
+    }
+    let max_colors = d1.color_attachments.len().max(d2.color_attachments.len());
+    if max_colors > 8 {
+        return None;
+    }
+
+    let empty_att = RenderPassAttachment {
+        texture: NmResourceToken {
+            id: 0,
+            generation: 0,
+            kind: 0,
+            flags: 0,
+        },
+        resolve_texture: None,
+        load_action: LoadAction::DontCare,
+        store_action: StoreAction::DontCare,
+        clear_value: [0; 4],
+    };
+    let tok_range = |tok: NmResourceToken| -> (u64, u64, u64) {
+        let (va, end) = registry
+            .get_live(tok)
+            .map(|m| {
+                let v = m.descriptor.gpu_addr.va;
+                (v, v.saturating_add(m.descriptor.gpu_addr.size_bytes))
+            })
+            .unwrap_or((0, 0));
+        (tok.id, va, end)
+    };
 
     let mut saw_store_to_load = false;
-    let mut merged_colors = Vec::with_capacity(d1.color_attachments.len());
-    for (a1, a2) in d1.color_attachments.iter().zip(d2.color_attachments.iter()) {
-        if a1.texture != a2.texture {
-            return None;
-        }
-        if a1.texture.id == 0 {
-            merged_colors.push(*a1);
+    let mut used_subset_mrt = false;
+    let mut d1_only_targets: Vec<(u64, u64, u64)> = Vec::new();
+    let mut d2_only_targets: Vec<(u64, u64, u64)> = Vec::new();
+    let mut merged_colors = Vec::with_capacity(max_colors);
+    for i in 0..max_colors {
+        let a1 = d1.color_attachments.get(i).copied().unwrap_or(empty_att);
+        let a2 = d2.color_attachments.get(i).copied().unwrap_or(empty_att);
+        if a1.texture.id == 0 && a2.texture.id == 0 {
+            merged_colors.push(empty_att);
             continue;
         }
-        // P1 must store (without an intermediate MSAA resolve that might be read externally)
-        // and P2 must load the same attachment cleanly (never drop a P2 Clear!).
-        if a1.resolve_texture.is_some()
-            || a1.store_action != StoreAction::Store
-            || a2.load_action != LoadAction::Load
-        {
+        if a1.texture.id != 0 && a2.texture.id != 0 {
+            if a1.texture != a2.texture {
+                return None;
+            }
+            // P1 must store (without an intermediate MSAA resolve that might be read externally)
+            // and P2 must load the same attachment cleanly (never drop a P2 Clear!).
+            if a1.resolve_texture.is_some()
+                || a1.store_action != StoreAction::Store
+                || a2.load_action != LoadAction::Load
+            {
+                return None;
+            }
+            saw_store_to_load = true;
+            merged_colors.push(RenderPassAttachment {
+                texture: a1.texture,
+                resolve_texture: a2.resolve_texture,
+                load_action: a1.load_action,
+                store_action: a2.store_action,
+                clear_value: a1.clear_value,
+            });
+            continue;
+        }
+        // v132b: Subset-MRT union fusion.
+        // Every PSO bind in pm4-a740 explicitly programs all 8 SP_PS_OUTPUT_REG / RB_MRT_CONTROL
+        // slots (with component_enable=0 for inactive slots), so keeping an extra non-aliased
+        // color attachment bound across a pass that omits it (and never samples it) is hardware-exact.
+        if !allow_subset_mrt {
             return None;
         }
-        saw_store_to_load = true;
-        merged_colors.push(RenderPassAttachment {
-            texture: a1.texture,
-            resolve_texture: a2.resolve_texture,
-            load_action: a1.load_action,
-            store_action: a2.store_action,
-            clear_value: a1.clear_value,
-        });
+        if a1.texture.id != 0 {
+            if a1.resolve_texture.is_some() {
+                return None;
+            }
+            used_subset_mrt = true;
+            d1_only_targets.push(tok_range(a1.texture));
+            merged_colors.push(a1);
+        } else {
+            if a2.resolve_texture.is_some() || a2.load_action == LoadAction::Clear {
+                return None;
+            }
+            used_subset_mrt = true;
+            d2_only_targets.push(tok_range(a2.texture));
+            merged_colors.push(a2);
+        }
+    }
+
+    // Ensure no two active merged color attachments share a token or overlapping VA range.
+    if used_subset_mrt {
+        let mut active_ranges: Vec<(u64, u64, u64)> = Vec::with_capacity(merged_colors.len() + 1);
+        for a in &merged_colors {
+            if a.texture.id != 0 {
+                let r = tok_range(a.texture);
+                if active_ranges.iter().any(|&(tid, tva, tend)| {
+                    r.0 == tid
+                        || (r.1 != 0 && r.2 > r.1 && tva != 0 && tend > tva && r.1 < tend && tva < r.2)
+                }) {
+                    return None;
+                }
+                active_ranges.push(r);
+            }
+        }
+        if let Some(ds1) = d1.depth_stencil_attachment {
+            let r = tok_range(ds1.texture);
+            if active_ranges.iter().any(|&(tid, tva, tend)| {
+                r.0 == tid
+                    || (r.1 != 0 && r.2 > r.1 && tva != 0 && tend > tva && r.1 < tend && tva < r.2)
+            }) {
+                return None;
+            }
+        }
     }
 
     let mut merged_stencil_flags = 0u32;
@@ -6497,6 +7086,14 @@ fn try_merge_gmem_pass_descs(
             }
             if ds1.store_action == StoreAction::Store && ds2.load_action == LoadAction::Load {
                 saw_store_to_load = true;
+            } else if allow_subset_mrt
+                && cur_ds_read_only
+                && ds1.store_action == StoreAction::DontCare
+                && ds2.load_action == LoadAction::Load
+            {
+                if ds1.load_action == LoadAction::Load {
+                    saw_store_to_load = true;
+                }
             } else if !(ds1.store_action == StoreAction::DontCare
                 && ds2.load_action == LoadAction::DontCare)
             {
@@ -6533,6 +7130,14 @@ fn try_merge_gmem_pass_descs(
                     };
                 if s_store1 == StoreAction::Store as u32 && s_load2 == LoadAction::Load as u32 {
                     saw_store_to_load = true;
+                } else if allow_subset_mrt
+                    && cur_ds_read_only
+                    && s_store1 == StoreAction::DontCare as u32
+                    && s_load2 == LoadAction::Load as u32
+                {
+                    if s_load1 == LoadAction::Load as u32 {
+                        saw_store_to_load = true;
+                    }
                 } else if !(s_store1 == StoreAction::DontCare as u32
                     && s_load2 == LoadAction::DontCare as u32)
                 {
@@ -6577,7 +7182,14 @@ fn try_merge_gmem_pass_descs(
         allow_ubwc_batch,
         false,
     )?;
-    Some((merged, bin_w, bin_h))
+    Some((
+        merged,
+        bin_w,
+        bin_h,
+        used_subset_mrt,
+        d1_only_targets,
+        d2_only_targets,
+    ))
 }
 
 fn pass_has_uav_write(
@@ -6586,7 +7198,9 @@ fn pass_has_uav_write(
     use_resources: Option<&[(NmResourceToken, u32)]>,
 ) -> bool {
     if let Some(used) = use_resources {
-        if used.iter().any(|&(_, acc)| (acc & ACCESS_WRITE) != 0) {
+        if used.iter().any(|&(tok, acc)| {
+            tok.kind != native_metal_schema::ResourceKind::Heap as u16 && (acc & ACCESS_WRITE) != 0
+        }) {
             return true;
         }
     }
@@ -6671,7 +7285,8 @@ fn pass_body_references_any_target(
             .of(&arenas.resource_refs)
             .iter()
             .any(|&(tok, _)| matches_target(tok)),
-        PlannedOp::SetShaderUbo { buffer, .. } => matches_target(*buffer),
+        PlannedOp::SetShaderUbo { buffer, .. }
+        | PlannedOp::SetGraphicsConstantsIndirect { buffer, .. } => matches_target(*buffer),
         PlannedOp::SetVertexBuffers { bindings, .. } => bindings
             .of(&arenas.vb_bindings)
             .iter()
@@ -6825,6 +7440,11 @@ fn estimate_fused_gmem_ib_budget(
                 let vec4s = (bytes.len() as u64 + 15) / 16;
                 body_words = body_words.saturating_add(8 + vec4s * 4);
             }
+            PlannedOp::SetGraphicsConstantsIndirect { buffer, .. } => {
+                body_words = body_words.saturating_add(8);
+                bos.insert(buffer.id);
+                relocs = relocs.saturating_add(1);
+            }
             PlannedOp::SetGraphicsBindless {
                 pool,
                 referenced_resources,
@@ -6913,7 +7533,6 @@ fn estimate_fused_gmem_ib_budget(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn pass_visibility_for(
     pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
@@ -6928,6 +7547,21 @@ fn pass_visibility_for(
         .map(|&(_, tok, ty)| (tok, ty))
 }
 
+#[inline]
+fn pass_separate_stencil_for(
+    pass_separate_stencil: &[(u32, RenderPassAttachment)],
+    pass_id: u32,
+) -> Option<RenderPassAttachment> {
+    if pass_separate_stencil.is_empty() {
+        return None;
+    }
+    pass_separate_stencil
+        .iter()
+        .find(|&&(pid, _)| pid == pass_id)
+        .map(|&(_, att)| att)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fuse_legal_intra_cb_gmem_passes(
     ops: &mut Vec<PlannedOp>,
     arenas: &mut PlanArenas,
@@ -6936,15 +7570,33 @@ fn fuse_legal_intra_cb_gmem_passes(
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
     pass_flags: &[u8],
-    pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
+    pass_ds_read_only: &BTreeMap<u32, bool>,
+    pass_use_resources: &mut BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
     pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
+    pass_separate_stencil: &[(u32, RenderPassAttachment)],
     max_ib_dwords: u32,
     max_ib_bo_refs: u32,
     max_ib_relocs: u32,
 ) -> u64 {
+    static ALLOW_SUBSET_MRT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow_subset_mrt = *ALLOW_SUBSET_MRT.get_or_init(|| {
+        !matches!(
+            std::env::var("NATIVE_METAL_DISABLE_SUBSET_MRT_FUSION").as_deref(),
+            Ok(v) if !v.is_empty() && v != "0"
+        )
+    });
+    static LOG_FAST_SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let log_fast_sync = *LOG_FAST_SYNC.get_or_init(|| {
+        matches!(
+            std::env::var("NATIVE_METAL_LOG_FAST_SYNC").as_deref(),
+            Ok(v) if !v.is_empty() && v != "0"
+        )
+    });
     // Keep fused GMEM tile-replay bodies strictly within safe op/draw AND tile-multiplied IB budgets.
-    const MAX_FUSED_PASS_OPS: usize = 192;
-    const MAX_FUSED_PASS_DRAWS: usize = 48;
+    // v132b: With subset-MRT fusion enabled, raise soft caps to 1024 ops / 128 draws while
+    // `estimate_fused_gmem_ib_budget` enforces exact IB dword/BO/reloc capacity.
+    let max_fused_pass_ops: usize = if allow_subset_mrt { 1024 } else { 192 };
+    let max_fused_pass_draws: usize = if allow_subset_mrt { 128 } else { 48 };
 
     // Fusion needs an EndPass immediately followed by a described BeginPass. Without one the
     // rewrite below reproduces `ops` unchanged, so skip it (the common single-pass case).
@@ -6965,6 +7617,7 @@ fn fuse_legal_intra_cb_gmem_passes(
     let orig: &[PlannedOp] = ops;
     let mut fused_pass_ids = core::mem::take(&mut arenas.spare_pass_ids);
     let mut fused_count = 0u64;
+    let mut subset_mrt_fused_count = 0u64;
     let mut idx = 0usize;
 
     while idx < orig.len() {
@@ -7012,6 +7665,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             || p1_has_uav_write
             || p1_multi_vp
             || pass_visibility_for(pass_visibility, pid1).is_some()
+            || pass_separate_stencil_for(pass_separate_stencil, pid1).is_some()
             || eval_gmem_eligible_for_fusion(d1, registry, chip_id, allow_gmem_batch, allow_ubwc_batch, fb1)
                 .is_none()
         {
@@ -7029,6 +7683,7 @@ fn fuse_legal_intra_cb_gmem_passes(
         let mut merged_desc: Option<RenderPassDescriptor> = None;
         let mut merged_unspl = unspl1;
         let mut merged_draws = p1_body.iter().filter(|o| is_draw_op(o)).count();
+        let mut cur_ds_read_only = pass_ds_read_only.get(&pid1).copied().unwrap_or(false);
         fused_pass_ids.clear();
         fused_pass_ids.push(pid1);
         let mut cur_end = end1;
@@ -7083,9 +7738,10 @@ fn fuse_legal_intra_cb_gmem_passes(
                 || p2_has_uav_write
                 || fb2
                 || pass_visibility_for(pass_visibility, pid2).is_some()
+                || pass_separate_stencil_for(pass_separate_stencil, pid2).is_some()
                 || d2.render_mode != RenderMode::Gmem
-                || merged_body_len + 5 + p2_body.len() > MAX_FUSED_PASS_OPS
-                || merged_draws + p2_draws > MAX_FUSED_PASS_DRAWS
+                || merged_body_len + 5 + p2_body.len() > max_fused_pass_ops
+                || merged_draws + p2_draws > max_fused_pass_draws
             {
                 break;
             }
@@ -7117,16 +7773,53 @@ fn fuse_legal_intra_cb_gmem_passes(
                 break;
             }
             let cur_desc = merged_desc.as_ref().unwrap_or(d1);
-            let Some((next_merged, bin_w, bin_h)) = try_merge_gmem_pass_descs(
+            let Some((
+                next_merged,
+                bin_w,
+                bin_h,
+                used_subset_mrt,
+                d1_only_targets,
+                d2_only_targets,
+            )) = try_merge_gmem_pass_descs(
                 cur_desc,
                 d2,
+                cur_ds_read_only,
+                allow_subset_mrt,
                 registry,
                 chip_id,
                 allow_gmem_batch,
                 allow_ubwc_batch,
-            ) else {
+            )
+            else {
                 break;
             };
+            // v132b hazard guards for subset-MRT union fusion:
+            // - Attachments kept active from P1 (omitted in P2) must NOT be referenced by P2.
+            // - Attachments newly introduced in P2 (omitted in P1) must NOT be referenced by P1..Pk.
+            if !d1_only_targets.is_empty()
+                && pass_body_references_any_target(
+                    p2_body,
+                    arenas,
+                    &[pid2],
+                    pass_use_resources,
+                    &d1_only_targets,
+                    registry,
+                )
+            {
+                break;
+            }
+            if !d2_only_targets.is_empty()
+                && pass_body_references_any_target(
+                    &out[body_start..],
+                    arenas,
+                    &fused_pass_ids,
+                    pass_use_resources,
+                    &d2_only_targets,
+                    registry,
+                )
+            {
+                break;
+            }
 
             // #250.1: Enforce conservative tile-multiplied IB dword + BO + reloc upper-bound
             // guard BEFORE accepting fusion so planner fusion NEVER overflows emitter IB limits!
@@ -7194,11 +7887,27 @@ fn fuse_legal_intra_cb_gmem_passes(
                 payload: NmFsPrefetchPayload::default(),
             });
             out.extend_from_slice(p2_body);
+            // Preserve P2's useResource:/useHeap: declarations on the fused pass (pid1).
+            if let Some(p2_used) = pass_use_resources.remove(&pid2) {
+                let dst = pass_use_resources.entry(pid1).or_default();
+                for (tok, acc) in p2_used {
+                    if let Some(existing) = dst.iter_mut().find(|(t, _)| *t == tok) {
+                        existing.1 |= acc;
+                    } else {
+                        dst.push((tok, acc));
+                    }
+                }
+            }
             merged_desc = Some(next_merged);
             merged_unspl = merged_unspl || unspl2;
             merged_draws += p2_draws;
+            cur_ds_read_only =
+                cur_ds_read_only && pass_ds_read_only.get(&pid2).copied().unwrap_or(false);
             cur_end = end2;
             fused_count += 1;
+            if used_subset_mrt {
+                subset_mrt_fused_count += 1;
+            }
             // #250.3A: If P2 used multi-viewport, stop chaining further passes after P2 so P3
             // cannot inherit dirty viewports 1..15!
             if p2_multi_vp {
@@ -7222,6 +7931,22 @@ fn fuse_legal_intra_cb_gmem_passes(
         };
         out.push(PlannedOp::EndPass { pass_id: pid1 });
         idx = cur_end + 1;
+    }
+
+    if log_fast_sync && fused_count > 0 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static G_TOTAL_FUSED: AtomicU64 = AtomicU64::new(0);
+        static G_SUBSET_FUSED: AtomicU64 = AtomicU64::new(0);
+        let prev = G_TOTAL_FUSED.fetch_add(fused_count, Ordering::Relaxed);
+        let tot = prev + fused_count;
+        let sub = G_SUBSET_FUSED.fetch_add(subset_mrt_fused_count, Ordering::Relaxed)
+            + subset_mrt_fused_count;
+        if prev == 0 || (prev / 200) != (tot / 200) {
+            eprintln!(
+                "[NM-V2] PassFusion: total_fused={} subset_mrt_fused={} batch_fused={}",
+                tot, sub, fused_count
+            );
+        }
     }
 
     arenas.spare_pass_ids = fused_pass_ids;

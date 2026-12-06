@@ -797,6 +797,8 @@ pub struct GmemAttachmentCheck<'a> {
     pub needs_load: bool,
     pub needs_store: bool,
     pub is_color: bool,
+    pub skip_stencil_plane: bool,
+    pub stencil_plane_only: bool,
 }
 
 /// A 1x linear colour attachment that is not loaded is stored from GMEM with an exact-rect
@@ -866,6 +868,8 @@ pub fn decide_render_mode_for_pass_mrt_for_chip(
             needs_load: needs_mem_io,
             needs_store: needs_mem_io,
             is_color: false,
+            skip_stencil_plane: false,
+            stencil_plane_only: false,
         })
         .collect();
     decide_render_mode_for_pass_mrt_checked_for_chip(
@@ -997,7 +1001,11 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
                 },
             };
         }
-        let cpp = bytes_per_pixel_gmem(att.pixel_format).saturating_mul(samples);
+        let cpp = if check.stencil_plane_only {
+            samples
+        } else {
+            bytes_per_pixel_gmem(att.pixel_format).saturating_mul(samples)
+        };
         if cpp == 0 {
             return RenderModeDecision::Sysmem {
                 reason: "zero_bpp_attachment",
@@ -1006,7 +1014,10 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         min_cpp = min_cpp.min(cpp);
         cpp_total = cpp_total.saturating_add(cpp);
         cpps.push(cpp);
-        if att.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+        if !check.skip_stencil_plane
+            && !check.stencil_plane_only
+            && att.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+        {
             // Allocate separate 1B/px * samples stencil plane in GMEM (#214.3, Mesa tu_pass.cc).
             let stencil_cpp = samples;
             min_cpp = min_cpp.min(stencil_cpp);
