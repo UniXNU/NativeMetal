@@ -2,6 +2,7 @@
 //! `useResource`/`useHeap` residency leases, completion-gated retirement, and bounded memory pools.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::FxHashMap;
 
@@ -431,8 +432,12 @@ impl ResourceLeaseSet {
 }
 
 /// Central resource lifecycle registry enforcing Rules 1, 2, 3, 4, 7, 8.
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 pub struct ResourceRegistry {
+    registry_id: u64,
+    domain_epoch: u64,
     address_space_generation: u64,
     limits: MemoryLimits,
     resources: FxHashMap<u64, ManagedResource>,
@@ -445,7 +450,10 @@ pub struct ResourceRegistry {
 impl ResourceRegistry {
     pub fn new(address_space_generation: u64, limits: MemoryLimits) -> Self {
         let desc_cap = limits.max_bindless_descriptors;
+        let registry_id = NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
         Self {
+            registry_id,
+            domain_epoch: 0,
             address_space_generation,
             limits,
             resources: FxHashMap::default(),
@@ -454,6 +462,16 @@ impl ResourceRegistry {
             retired_total: 0,
             owned_resident_bytes: 0,
         }
+    }
+
+    #[inline]
+    pub const fn registry_id(&self) -> u64 {
+        self.registry_id
+    }
+
+    #[inline]
+    pub const fn domain_epoch(&self) -> u64 {
+        self.domain_epoch
     }
 
     pub const fn address_space_generation(&self) -> u64 {
@@ -967,6 +985,7 @@ impl ResourceRegistry {
         if entry.active_leases == 0 {
             entry.state = ResourceLifecycleState::Destroyed;
             if let Some(removed) = self.resources.remove(&token.id) {
+                self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                     self.owned_resident_bytes = self
                         .owned_resident_bytes
@@ -1013,6 +1032,7 @@ impl ResourceRegistry {
             }
             if should_remove {
                 if let Some(removed) = self.resources.remove(&token.id) {
+                self.domain_epoch = self.domain_epoch.wrapping_add(1);
                     if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                         self.owned_resident_bytes = self
                             .owned_resident_bytes
@@ -1043,6 +1063,7 @@ impl ResourceRegistry {
     pub fn on_device_reset(&mut self, new_as_generation: u64) -> Vec<NmResourceToken> {
         debug_assert!(new_as_generation > self.address_space_generation);
         self.address_space_generation = new_as_generation;
+        self.domain_epoch = self.domain_epoch.wrapping_add(1);
         self.pending_retire_records.clear();
         self.descriptors.reset_on_device_lost();
 
@@ -1059,6 +1080,7 @@ impl ResourceRegistry {
         }
         for id in to_remove {
             if let Some(removed) = self.resources.remove(&id) {
+                self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                     self.owned_resident_bytes = self
                         .owned_resident_bytes

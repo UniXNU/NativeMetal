@@ -5685,4 +5685,84 @@ mod tests {
         assert!(ht.record_access(&reg, slices[50], 0x2, ACCESS_READ).is_some());
         assert_eq!(ht.debug_total_written_ranges(), 0);
     }
+
+    #[test]
+    fn r5_domain_cache_rejects_same_address_registry_replacement_and_reregistration() {
+        let mut ht = HazardTracker::default();
+
+        // 1) In-place replacement of ResourceRegistry at the exact same stack address
+        // with the exact same address_space_generation and token ID/generation.
+        let mut reg = ResourceRegistry::new(77, MemoryLimits::default());
+        let addr_before = &reg as *const ResourceRegistry as usize;
+        let tok_a = reg
+            .register_resource(
+                make_buffer_desc(9001, ADRENO740_VA_START + 0x5000_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        // Prime domain_cache with WholeRoot(tok_a).
+        assert!(ht.record_access(&reg, tok_a, 0x4, ACCESS_WRITE).is_none());
+
+        // Replace `reg` in place at the exact same memory address with the same as_gen=77,
+        // where token 9001 is now a heap sub-allocation aliasing a heap written via another slice.
+        reg = ResourceRegistry::new(77, MemoryLimits::default());
+        assert_eq!(&reg as *const ResourceRegistry as usize, addr_before);
+        let heap = reg
+            .register_resource(
+                make_buffer_desc(9000, ADRENO740_VA_START + 0x6000_0000, 65536, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let alias_writer = reg
+            .register_resource(
+                make_buffer_desc(9002, ADRENO740_VA_START + 0x6000_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 0, size: 4096 }),
+            )
+            .unwrap();
+        let tok_a_rebound = reg
+            .register_resource(
+                make_buffer_desc(9001, ADRENO740_VA_START + 0x6000_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 0, size: 4096 }),
+            )
+            .unwrap();
+        assert_eq!(tok_a_rebound, tok_a);
+
+        ht.clear();
+        assert!(ht.record_access(&reg, alias_writer, 0x4, ACCESS_WRITE).is_none());
+        // If domain_cache wrongly returned stale WholeRoot(9001) from the old registry at the same
+        // pointer, this read would miss the heap RAW hazard against alias_writer!
+        let raw = ht
+            .record_access(&reg, tok_a_rebound, 0x2, ACCESS_READ)
+            .expect("must detect heap RAW after same-address registry replacement");
+        assert_eq!(raw.src_stages, 0x4);
+
+        // 2) Same-registry destroy + same-token re-registration with a different heap offset
+        // must also invalidate domain_cache via domain_epoch.
+        assert!(reg.request_destroy(tok_a_rebound).unwrap());
+        let tok_a_moved = reg
+            .register_resource(
+                make_buffer_desc(9001, ADRENO740_VA_START + 0x6000_1000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 4096, size: 4096 }),
+            )
+            .unwrap();
+        assert_eq!(tok_a_moved, tok_a);
+        let alias_writer_2 = reg
+            .register_resource(
+                make_buffer_desc(9003, ADRENO740_VA_START + 0x6000_1000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 4096, size: 4096 }),
+            )
+            .unwrap();
+        ht.clear();
+        assert!(ht.record_access(&reg, alias_writer_2, 0x8, ACCESS_WRITE).is_none());
+        let raw2 = ht
+            .record_access(&reg, tok_a_moved, 0x2, ACCESS_READ)
+            .expect("must detect heap RAW after same-registry token removal + re-registration");
+        assert_eq!(raw2.src_stages, 0x8);
+    }
 }

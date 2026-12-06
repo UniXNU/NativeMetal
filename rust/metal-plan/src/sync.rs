@@ -553,8 +553,8 @@ pub struct HazardTracker {
     whole_gen: u64,
     heap_gen: u64,
     ro_cache: [(u64, u32, u16, u16, u32, u32, u64, u8); 32],
-    /// R5: 4-slot sound `(registry_ptr, as_gen, root_key -> AliasDomain)` MRU cache for registered tokens.
-    domain_cache: [Option<(usize, u64, (u64, u32, u16, u16), AliasDomain)>; 4],
+    /// R5: 4-slot sound `(registry_id, domain_epoch, root_key -> AliasDomain)` MRU cache for registered tokens.
+    domain_cache: [Option<(u64, u64, (u64, u32, u16, u16), AliasDomain)>; 4],
     domain_next: usize,
 }
 
@@ -591,19 +591,19 @@ impl HazardTracker {
 
     #[inline]
     fn lookup_alias_domain(&mut self, registry: &ResourceRegistry, token: NmResourceToken) -> AliasDomain {
-        let reg_ptr = registry as *const ResourceRegistry as usize;
-        let as_gen = registry.address_space_generation();
+        let reg_id = registry.registry_id();
+        let epoch = registry.domain_epoch();
         let rkey = Self::root_key(token);
         for slot in &self.domain_cache {
-            if let Some((p, g, k, dom)) = *slot {
-                if p == reg_ptr && g == as_gen && k == rkey {
+            if let Some((rid, ep, k, dom)) = *slot {
+                if rid == reg_id && ep == epoch && k == rkey {
                     return dom;
                 }
             }
         }
         if let Some(dom) = registry.alias_domain_if_registered(token) {
             let idx = self.domain_next;
-            self.domain_cache[idx] = Some((reg_ptr, as_gen, rkey, dom));
+            self.domain_cache[idx] = Some((reg_id, epoch, rkey, dom));
             self.domain_next = (idx + 1) & 3;
             dom
         } else {
