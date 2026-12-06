@@ -6044,4 +6044,61 @@ mod tests {
             "reused PrepareScratch/PreparedVecs must serialize identically to fresh scratch/vecs"
         );
     }
+
+    #[test]
+    fn r7_ro_cache_stage_mask_and_16_slot_domain_cache_soundness() {
+        use native_metal_schema::stage_mask;
+        let mut reg = ResourceRegistry::new(88, MemoryLimits::default());
+        let mut heap_desc = make_buffer_desc(
+            9600,
+            ADRENO740_VA_START + 0x7400_0000,
+            256 * 1024,
+            88,
+            CoherencyMode::OwnedCoherent,
+        );
+        heap_desc.token.kind = ResourceKind::Heap as u16;
+        let heap = reg.register_resource(heap_desc, None, None).unwrap();
+
+        let mut subs = Vec::new();
+        for i in 0..16u64 {
+            let tok = reg
+                .register_resource(
+                    make_buffer_desc(
+                        9601 + i,
+                        ADRENO740_VA_START + 0x7400_0000 + i * 4096,
+                        4096,
+                        88,
+                        CoherencyMode::OwnedCoherent,
+                    ),
+                    Some(heap),
+                    Some(HeapSubRange { heap_token: heap, offset: i * 4096, size: 4096 }),
+                )
+                .unwrap();
+            subs.push(tok);
+        }
+
+        let mut ht = HazardTracker::default();
+        // Alternating VERTEX + FRAGMENT reads across all 16 sub-resources -> zero hazards,
+        // populating both 64-slot (id, stage_mask) ro_cache and 16-slot domain_cache.
+        for &tok in &subs {
+            assert!(ht.record_access(&reg, tok, stage_mask::VERTEX, ACCESS_READ).is_none());
+            assert!(ht.record_access(&reg, tok, stage_mask::FRAGMENT, ACCESS_READ).is_none());
+            assert!(ht.record_access(&reg, tok, stage_mask::VERTEX, ACCESS_READ).is_none());
+            assert!(ht.record_access(&reg, tok, stage_mask::FRAGMENT, ACCESS_READ).is_none());
+        }
+        // Single written range fast-path (len == 1): write sub[7], verify WAR fires, then RAW fires on BOTH stages,
+        // while non-overlapping sub[8] has NO hazard!
+        let war = ht
+            .record_access(&reg, subs[7], stage_mask::COMPUTE, ACCESS_WRITE)
+            .expect("WAR must fire after VS+FS reads");
+        assert_ne!(war.src_stages & stage_mask::VERTEX, 0);
+        assert_ne!(war.src_stages & stage_mask::FRAGMENT, 0);
+        assert!(ht.record_access(&reg, subs[8], stage_mask::FRAGMENT, ACCESS_READ).is_none());
+        let raw_vs = ht
+            .record_access(&reg, subs[7], stage_mask::VERTEX, ACCESS_READ)
+            .expect("RAW must fire on VERTEX read after COMPUTE write (ro_cache invalidated)");
+        assert_eq!(raw_vs.src_stages, stage_mask::COMPUTE);
+        // After VERTEX synced sub[7], subsequent FRAGMENT read has no remaining RAW.
+        assert!(ht.record_access(&reg, subs[7], stage_mask::FRAGMENT, ACCESS_READ).is_none());
+    }
 }

@@ -12,6 +12,16 @@
 
 extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(void *, uint8_t *, size_t, size_t *, uint64_t *) { return -1; }
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device,
+                                                             const char *name,
+                                                             NSUInteger fnType,
+                                                             const uint64_t slotMask[4],
+                                                             uint32_t maxSlot,
+                                                             BOOL fsUsesDescSet1);
+extern "C" void nm_v2_host_test_desc_arena_poison_and_read(id<MTLCommandBuffer> cbObj,
+                                                           uint8_t **outBase,
+                                                           uint64_t *outOffset);
+extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> device, uint8_t fillByte, uint64_t *outCurOffset);
 extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
                                                  uint64_t *outHits,
                                                  uint64_t *outMisses,
@@ -359,6 +369,155 @@ static void test_r4_completed_handlers_and_non_rt_executor(id<MTLDevice> dev) {
     }
 }
 
+static void test_r7_lazy_cb_collections_and_selective_desc_zeroing(id<MTLDevice> dev) {
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+
+        // 1. Lazy per-CB collections: bare unretained CB (0 handlers/events/presents/segments) AND
+        //    CB exercising userDictionary + addScheduledHandler: + encodeWaitForEvent: + encodeSignalEvent:.
+        {
+            id<MTLCommandBuffer> bare = [q commandBufferWithUnretainedReferences];
+            assert(bare != nil);
+            [bare commit];
+            [bare waitUntilCompleted];
+            assert(bare.status == MTLCommandBufferStatusCompleted);
+
+            id<MTLSharedEvent> ev = [dev newSharedEvent];
+            assert(ev != nil);
+            ev.signaledValue = 1;
+            id<MTLCommandBuffer> full = [q commandBuffer];
+            assert(full != nil);
+            NSMutableDictionary *ud = ((id (*)(id, SEL))objc_msgSend)(full, sel_registerName("userDictionary"));
+            assert(ud != nil);
+            ud[@"r7_key"] = @"r7_val";
+            assert([ud[@"r7_key"] isEqualToString:@"r7_val"]);
+            auto schedRan = std::make_shared<std::atomic<int>>(0);
+            [full addScheduledHandler:^(id<MTLCommandBuffer> cb) {
+                (void)cb;
+                schedRan->fetch_add(1, std::memory_order_release);
+            }];
+            [full encodeWaitForEvent:ev value:1];
+            [full encodeSignalEvent:ev value:2];
+            [full commit];
+            [full waitUntilCompleted];
+            assert(full.status == MTLCommandBufferStatusCompleted);
+            assert(ev.signaledValue >= 2);
+            // Drain scheduled handler briefly if queued async.
+            for (int w = 0; w < 200 && schedRan->load(std::memory_order_acquire) == 0; ++w) {
+                usleep(1000);
+            }
+            assert(schedRan->load(std::memory_order_acquire) == 1);
+        }
+
+        // 2. Selective reflected-slot zeroing: pre-poison shared desc arena with 0xA5, then draw with
+        //    FS reflecting {slot 0, slot 32 (tex0), slot 160 (samp0)} while leaving tex0 & samp0 unbound.
+        //    Slots 32 and 160 MUST be zeroed to 0x00, slot 100 (unreflected) MUST stay 0xA5 (proving
+        //    the 10.3 KiB full memset was skipped!), switching to PSO2 adding slot 50 MUST re-emit and
+        //    zero slot 50, and switching back to PSO1 (subset of PSO2) MUST reuse without a new slice!
+        {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:64
+                                                                                         height:64
+                                                                                      mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget;
+            td.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> rt = [dev newTextureWithDescriptor:td];
+            id<MTLBuffer> vb = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            assert(rt != nil && vb != nil);
+
+            uint64_t vsMask[4] = {1ULL << 0u, 0ULL, 0ULL, 0ULL};
+            uint64_t fsMask1[4] = {(1ULL << 0u) | (1ULL << 32u), 0ULL, 1ULL << (160u - 128u), 0ULL};
+            uint64_t fsMask2[4] = {(1ULL << 0u) | (1ULL << 32u) | (1ULL << 50u), 0ULL, 1ULL << (160u - 128u), 0ULL};
+            id<MTLFunction> vs = nm_v2_host_test_make_reflected_fn(dev, "r7_vs", MTLFunctionTypeVertex, vsMask, 0u, NO);
+            id<MTLFunction> fs1 = nm_v2_host_test_make_reflected_fn(dev, "r7_fs1", MTLFunctionTypeFragment, fsMask1, 160u, YES);
+            id<MTLFunction> fs2 = nm_v2_host_test_make_reflected_fn(dev, "r7_fs2", MTLFunctionTypeFragment, fsMask2, 160u, YES);
+
+            MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+            rpd.vertexFunction = vs;
+            rpd.fragmentFunction = fs1;
+            rpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            NSError *err = nil;
+            id<MTLRenderPipelineState> pso1 = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+            assert(pso1 != nil && err == nil);
+            // Second lookup hits stack-formatted `gr:` cache key path!
+            id<MTLRenderPipelineState> pso1Cached = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+            assert(pso1Cached == pso1 && err == nil);
+
+            rpd.fragmentFunction = fs2;
+            id<MTLRenderPipelineState> pso2 = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+            assert(pso2 != nil && err == nil && pso2 != pso1);
+
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = rt;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+            // Warm shared desc arena with 1 dummy draw so _sharedDescArenaChunk exists, then poison tail.
+            id<MTLCommandBuffer> warmCb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> warmEnc = [warmCb renderCommandEncoderWithDescriptor:rp];
+            [warmEnc setRenderPipelineState:pso1];
+            [warmEnc setVertexBuffer:vb offset:0 atIndex:0];
+            [warmEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [warmEnc endEncoding];
+            [warmCb commit];
+            [warmCb waitUntilCompleted];
+
+            uint64_t sharedOffBefore = 0ULL;
+            uint8_t *sharedBase = nm_v2_host_test_poison_shared_desc_arena(dev, 0xA5u, &sharedOffBefore);
+            assert(sharedBase != nullptr);
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            [enc setRenderPipelineState:pso1];
+            [enc setVertexBuffer:vb offset:0 atIndex:0];
+            [enc setFragmentBuffer:vb offset:0 atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+            uint8_t *base1 = nullptr;
+            uint64_t offAfter1 = 0ULL;
+            nm_v2_host_test_desc_arena_poison_and_read(cb, &base1, &offAfter1);
+            assert(base1 == sharedBase && offAfter1 >= 10304ULL);
+            // VS took a 4096 B CB-local refill at sharedOffBefore, then FS took 10,304 B at sharedOffBefore + 4096!
+            const uint8_t *fsSlice1 = sharedBase + sharedOffBefore + 4096ULL;
+            auto slotAllByte = [](const uint8_t *slice, uint32_t slot, uint8_t expect) -> bool {
+                const uint8_t *p = slice + (size_t)slot * 64u;
+                for (size_t i = 0; i < 64u; ++i) {
+                    if (p[i] != expect) return false;
+                }
+                return true;
+            };
+            assert(!slotAllByte(fsSlice1, 0u, 0xA5u));    // bound buf 0 written
+            assert(slotAllByte(fsSlice1, 32u, 0x00u));    // reflected unbound tex 0 MUST be zeroed!
+            assert(slotAllByte(fsSlice1, 160u, 0x00u));   // reflected unbound samp 0 MUST be zeroed!
+            assert(slotAllByte(fsSlice1, 100u, 0xA5u));   // unreflected slot 100 untouched -> 10.3 KiB memset skipped!
+
+            [enc setRenderPipelineState:pso2];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            uint64_t offAfter2 = 0ULL;
+            nm_v2_host_test_desc_arena_poison_and_read(cb, nullptr, &offAfter2);
+            assert(offAfter2 >= offAfter1 + 10304ULL); // PSO2 added slot 50 -> MUST emit fresh FS slice!
+            const uint8_t *fsSlice2 = fsSlice1 + 10304ULL;
+            assert(slotAllByte(fsSlice2, 32u, 0x00u));
+            assert(slotAllByte(fsSlice2, 50u, 0x00u));    // newly reflected unbound slot 50 MUST be zeroed!
+            assert(slotAllByte(fsSlice2, 160u, 0x00u));
+            assert(slotAllByte(fsSlice2, 100u, 0xA5u));
+
+            [enc setRenderPipelineState:pso1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            uint64_t offAfter3 = 0ULL;
+            nm_v2_host_test_desc_arena_poison_and_read(cb, nullptr, &offAfter3);
+            assert(offAfter3 == offAfter2); // PSO1 mask is strict subset of PSO2 -> MUST reuse slice!
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        }
+        printf("PASS: test_r7_lazy_cb_collections_and_selective_desc_zeroing\n");
+    }
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     @autoreleasepool {
@@ -369,7 +528,8 @@ int main() {
         test_queue_oq_scratch_reuse_and_detach(dev);
         test_compute_encoder_buffer_and_bytes_fastpath(dev);
         test_r4_completed_handlers_and_non_rt_executor(dev);
+        test_r7_lazy_cb_collections_and_selective_desc_zeroing(dev);
     }
-    printf("ALL ROUND-4 NATIVEMETAL ASAN/UBSAN HOST TESTS PASSED\n");
+    printf("ALL ROUND-7 NATIVEMETAL ASAN/UBSAN HOST TESTS PASSED\n");
     return 0;
 }

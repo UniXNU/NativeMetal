@@ -363,6 +363,19 @@ impl SortedRangeVec {
         if range_disjoint_from_bounds(self.min_off, self.max_end, hr_offset, hr_size) {
             return;
         }
+        if self.entries.len() == 1 && hr_size > 0 {
+            let (off, sz, ref summary) = self.entries[0];
+            if heap_ranges_overlap(off, sz, hr_offset, hr_size) {
+                summary.check_hazard(
+                    cur_reads,
+                    cur_writes,
+                    src_stages,
+                    flush_gpu_writes,
+                    invalidate_gpu_reads,
+                );
+            }
+            return;
+        }
         if hr_size > 0 && self.max_len < u64::MAX {
             if let Some(hr_end) = hr_offset.checked_add(hr_size) {
                 let lo = hr_offset.saturating_sub(self.max_len);
@@ -548,14 +561,15 @@ pub struct HazardTracker {
     root_states: FxHashMap<(u64, u32, u16, u16), AccessSummary>,
     heap_states: FxHashMap<(u64, u32), HeapHazardState>,
     heap_state_pool: Vec<HeapHazardState>,
-    /// R5: Split domain generation counters (`whole_gen` for standalone roots, `heap_gen` for heaps)
-    /// guarding a 32-slot direct-mapped exact RO dedup cache (1 slot check instead of linear scan).
+    /// R7: Split domain generation counters (`whole_gen` for standalone roots, `heap_gen` for heaps)
+    /// guarding a 64-slot direct-mapped exact RO dedup cache hashed by `(token.id, stage_mask)` so
+    /// Vertex and Fragment reads of the same UBO/texture never self-evict each other.
     whole_gen: u64,
     heap_gen: u64,
-    ro_cache: [(u64, u32, u16, u16, u32, u32, u64, u8); 32],
-    /// R5: 4-slot sound `(registry_id, domain_epoch, root_key -> AliasDomain)` MRU cache for registered tokens.
-    domain_cache: [Option<(u64, u64, (u64, u32, u16, u16), AliasDomain)>; 4],
-    domain_next: usize,
+    ro_cache: [(u64, u32, u16, u16, u32, u32, u64, u8); 64],
+    /// R7: 16-slot direct-mapped `(registry_id, domain_epoch, root_key -> AliasDomain)` cache
+    /// (O(1) single-slot probe, avoids thrashing on 7+ resource draws).
+    domain_cache: [Option<(u64, u64, (u64, u32, u16, u16), AliasDomain)>; 16],
     cached_reg_id: u64,
     cached_domain_epoch: u64,
 }
@@ -568,9 +582,8 @@ impl Default for HazardTracker {
             heap_state_pool: Vec::new(),
             whole_gen: 1,
             heap_gen: 1,
-            ro_cache: [(0, 0, 0, 0, 0, 0, 0, 0); 32],
-            domain_cache: [None; 4],
-            domain_next: 0,
+            ro_cache: [(0, 0, 0, 0, 0, 0, 0, 0); 64],
+            domain_cache: [None; 16],
             cached_reg_id: 0,
             cached_domain_epoch: 0,
         }
@@ -589,8 +602,16 @@ impl HazardTracker {
     }
 
     #[inline]
-    fn ro_slot(token_id: u64) -> usize {
-        (token_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize
+    fn ro_slot(token_id: u64, stage_mask: u32) -> usize {
+        let h = token_id
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (stage_mask as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        (h >> 58) as usize
+    }
+
+    #[inline]
+    fn domain_slot(token_id: u64) -> usize {
+        (token_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize
     }
 
     #[inline]
@@ -598,17 +619,14 @@ impl HazardTracker {
         let reg_id = registry.registry_id();
         let epoch = registry.domain_epoch();
         let rkey = Self::root_key(token);
-        for slot in &self.domain_cache {
-            if let Some((rid, ep, k, dom)) = *slot {
-                if rid == reg_id && ep == epoch && k == rkey {
-                    return dom;
-                }
+        let idx = Self::domain_slot(token.id);
+        if let Some((rid, ep, k, dom)) = self.domain_cache[idx] {
+            if rid == reg_id && ep == epoch && k == rkey {
+                return dom;
             }
         }
         if let Some(dom) = registry.alias_domain_if_registered(token) {
-            let idx = self.domain_next;
             self.domain_cache[idx] = Some((reg_id, epoch, rkey, dom));
-            self.domain_next = (idx + 1) & 3;
             dom
         } else {
             AliasDomain::WholeRoot(token)
@@ -672,8 +690,7 @@ impl HazardTracker {
         if self.cached_reg_id != reg_id || self.cached_domain_epoch != dom_epoch {
             self.cached_reg_id = reg_id;
             self.cached_domain_epoch = dom_epoch;
-            self.domain_cache = [None; 4];
-            self.domain_next = 0;
+            self.domain_cache = [None; 16];
             self.whole_gen = self.whole_gen.wrapping_add(1);
             self.heap_gen = self.heap_gen.wrapping_add(1);
             if self.whole_gen == 0 || self.heap_gen == 0 {
@@ -683,7 +700,7 @@ impl HazardTracker {
                 if self.heap_gen == 0 {
                     self.heap_gen = 1;
                 }
-                self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 32];
+                self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 64];
             }
         }
 
@@ -693,7 +710,7 @@ impl HazardTracker {
         // R5 direct-mapped 32-slot RO dedup fast-path (split whole_gen vs heap_gen): O(1) single-slot
         // check instead of linear scan.
         if !cur_writes && (push_access || !clear_history) {
-            let (id, g, k, fl, sm, am, cg, dom) = self.ro_cache[Self::ro_slot(token.id)];
+            let (id, g, k, fl, sm, am, cg, dom) = self.ro_cache[Self::ro_slot(token.id, stage_mask)];
             let expected_gen = if dom == 0 { self.whole_gen } else { self.heap_gen };
             if id == token.id
                 && g == token.generation
@@ -1218,7 +1235,7 @@ impl HazardTracker {
         } else if push_access && src_stages == 0 {
             let dom: u8 = if domain_is_heap || touches_cross_domain { 1 } else { 0 };
             let mgen = if dom == 0 { self.whole_gen } else { self.heap_gen };
-            let idx = Self::ro_slot(token.id);
+            let idx = Self::ro_slot(token.id, stage_mask);
             self.ro_cache[idx] = (
                 token.id,
                 token.generation,
@@ -1245,8 +1262,7 @@ impl HazardTracker {
 
     pub fn clear(&mut self) {
         self.root_states.clear();
-        self.domain_cache = [None; 4];
-        self.domain_next = 0;
+        self.domain_cache = [None; 16];
         self.whole_gen = self.whole_gen.wrapping_add(1);
         self.heap_gen = self.heap_gen.wrapping_add(1);
         if self.whole_gen == 0 || self.heap_gen == 0 {
@@ -1256,7 +1272,7 @@ impl HazardTracker {
             if self.heap_gen == 0 {
                 self.heap_gen = 1;
             }
-            self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 32];
+            self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 64];
         }
         for (_, mut st) in self.heap_states.drain() {
             if self.heap_state_pool.len() < 16
