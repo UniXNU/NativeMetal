@@ -9671,10 +9671,11 @@ struct NMV2ThreadPtrScope {
     NSUInteger _numRequestedCounters;
     id _counterInfo;
     NSMutableArray<NMV2ResidencySet *> *_residencySets;
-    NMV2TransientBO *_queueOqScratchBo;
+    NSMutableArray<NMV2TransientBO *> *_queueOqScratchIdle;
 }
-- (NMV2TransientBO *)_ensureQueueOqScratchBo;
-- (void)_detachQueueOqScratchBoIfMatching:(NMV2TransientBO *)bo;
+- (NMV2TransientBO *)_takeQueueOqScratchBo;
+- (void)_returnQueueOqScratchBo:(NMV2TransientBO *)bo;
+- (void)_purgeQueueOqScratchIdle;
 @property(copy, nullable) NSString *label;
 - (BOOL)setGPUPriority:(NSUInteger)priority;
 - (BOOL)setGPUPriority:(NSUInteger)priority offset:(unsigned short)offset;
@@ -18492,37 +18493,54 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     if (_rtSubmitExecutor) _rtSubmitExecutor->stop();
     if (_rtCallbackExecutor) _rtCallbackExecutor->stop();
 }
-- (NMV2TransientBO *)_ensureQueueOqScratchBo {
+static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+- (NMV2TransientBO *)_takeQueueOqScratchBo {
     NMV2TransientBO *bo = nil;
     NMV2_LOCK(self) {
-        bo = _queueOqScratchBo;
+        while (_queueOqScratchIdle.count > 0) {
+            NMV2TransientBO *cand = _queueOqScratchIdle.lastObject;
+            [_queueOqScratchIdle removeLastObject];
+            if (cand && cand->_res.token_id != 0 && cand->_res.gpu_va != 0ULL &&
+                (cand->_res.gpu_va & 31ULL) == 0ULL) {
+                bo = cand;
+                break;
+            }
+        }
     }
-    if (bo && bo->_res.token_id != 0 && bo->_res.gpu_va != 0ULL) {
+    if (bo) {
         return bo;
     }
-    // Allocate outside queue lock; non-poolable so CB retirement never recycles into device pools
-    // while this FIFO queue retains it across subsequent command buffers.
+    // Allocate outside queue lock; non-poolable so CB retirement returns it exclusively via
+    // `_returnQueueOqScratchBo:` only after its GPU fence retires cleanly (never shared between
+    // concurrently in-flight CBs, so a timed-out/quarantined CB can never poison a sibling CB).
     NMV2TransientBO *fresh = nm_v2_alloc_transient_bo_ex(_device, NM_RES_BUFFER, nullptr, 0, 64u * 1024u, NO);
     if (!fresh || fresh->_res.token_id == 0 || fresh->_res.gpu_va == 0ULL || (fresh->_res.gpu_va & 31ULL) != 0ULL) {
         return nil;
     }
-    NMV2_LOCK(self) {
-        if (_queueOqScratchBo && _queueOqScratchBo->_res.token_id != 0 && _queueOqScratchBo->_res.gpu_va != 0ULL) {
-            bo = _queueOqScratchBo;
-        } else {
-            _queueOqScratchBo = fresh;
-            bo = fresh;
-        }
-    }
-    return bo;
+    return fresh;
 }
-- (void)_detachQueueOqScratchBoIfMatching:(NMV2TransientBO *)bo {
-    if (!bo) return;
+- (void)_returnQueueOqScratchBo:(NMV2TransientBO *)bo {
+    if (!bo || bo->_res.token_id == 0 || bo->_res.gpu_va == 0ULL || (bo->_res.gpu_va & 31ULL) != 0ULL) {
+        return;
+    }
     NMV2_LOCK(self) {
-        if (_queueOqScratchBo == bo) {
-            _queueOqScratchBo = nil;
+        if (!_queueOqScratchIdle) {
+            _queueOqScratchIdle = [[NSMutableArray alloc] initWithCapacity:kNMV2QueueOqScratchMaxIdle];
+        }
+        if (_queueOqScratchIdle.count < kNMV2QueueOqScratchMaxIdle) {
+            [_queueOqScratchIdle addObject:bo];
         }
     }
+}
+- (void)_purgeQueueOqScratchIdle {
+    __attribute__((objc_precise_lifetime)) NSArray<NMV2TransientBO *> *dropped = nil;
+    NMV2_LOCK(self) {
+        if (_queueOqScratchIdle.count > 0) {
+            dropped = [_queueOqScratchIdle copy];
+            [_queueOqScratchIdle removeAllObjects];
+        }
+    }
+    dropped = nil;
 }
 // YES on `_submitQueue` and on the real-time submit executor's thread.
 - (BOOL)_isOnSubmitQueue {
@@ -19530,7 +19548,7 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
         return _oqScratchBo;
     }
     NMV2TransientBO *bo = _queue
-        ? [_queue _ensureQueueOqScratchBo]
+        ? [_queue _takeQueueOqScratchBo]
         : nm_v2_alloc_pooled_staging_bo(_device, nullptr, 0, 64u * 1024u, NO);
     if (!bo || bo->_res.token_id == 0 || bo->_res.gpu_va == 0ULL || (bo->_res.gpu_va & 31ULL) != 0ULL) {
         return nil;
@@ -20555,7 +20573,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     __attribute__((objc_precise_lifetime)) NSArray *retiredToRecycle = nil;
     __attribute__((objc_precise_lifetime)) NSArray *droppedRetained = nil;
     __attribute__((objc_precise_lifetime)) NSArray *toQuarantine = nil;
-    NMV2TransientBO *oqToDetach = nil;
+    NMV2TransientBO *oqToReturn = nil;
+    BOOL shouldPurgeQueueOqIdle = NO;
     NMV2_LOCK(self) {
         _finished = YES;
         const BOOL shouldDetachOq = !fenceRetired ||
@@ -20563,8 +20582,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             wrc == NM_V2_ERR_TIMEOUT ||
             wrc == NM_V2_ERR_BACKEND ||
             wrc == NM_V2_ERR_PANIC;
-        if (shouldDetachOq && _oqScratchBo) {
-            oqToDetach = _oqScratchBo;
+        if (shouldDetachOq) {
+            shouldPurgeQueueOqIdle = YES;
+        } else if (wrc == NM_V2_OK && _oqScratchBo && !_oqScratchBo->_poolEligible) {
+            oqToReturn = _oqScratchBo;
         }
         _oqScratchBo = nil;
         _dataArenaChunk = nil;
@@ -20601,10 +20622,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         [_retainedObjects removeAllObjects];
         memset(_retainedRecent, 0, sizeof(_retainedRecent));
     }
-    if (oqToDetach && _queue) {
-        [_queue _detachQueueOqScratchBoIfMatching:oqToDetach];
+    if (shouldPurgeQueueOqIdle && _queue) {
+        [_queue _purgeQueueOqScratchIdle];
+    } else if (oqToReturn && _queue) {
+        [_queue _returnQueueOqScratchBo:oqToReturn];
     }
-    oqToDetach = nil;
+    oqToReturn = nil;
     if (toQuarantine.count > 0 && recycleSt) {
         NMV2_LOCK(recycleSt) {
             [recycleSt->_timedOutRetained addObjectsFromArray:toQuarantine];
@@ -20711,7 +20734,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
         // Seal per-CB arenas on commit; chunks remain retained in `_retainedObjects` until all
         // submitted segments finish (or are quarantined on timeout). Keep `_oqScratchBo` attached
-        // until `_deliverPresentsAndFinishCompletion:` so fault/timeout completion detaches it from `_queue`.
+        // until `_deliverPresentsAndFinishCompletion:` so clean retirement returns it to `_queue`.
         _dataArenaChunk = nil;
         _dataArenaMarkedForBatch = NO;
         _descArenaChunk = nil;

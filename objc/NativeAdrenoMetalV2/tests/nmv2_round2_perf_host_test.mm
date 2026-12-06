@@ -129,29 +129,43 @@ static void test_queue_oq_scratch_reuse_and_detach(id<MTLDevice> dev) {
         [cbQ2 commit];
         [cbQ2 waitUntilCompleted];
 
-        // Fault completion on a CB that holds `_oqScratchBo` must automatically detach `_queueOqScratchBo`
-        // so the quarantined BO is never reused, while leaving unrelated queues (q2) intact.
-        id<MTLCommandBuffer> cbFault = [q1 commandBuffer];
-        id<MTLRenderCommandEncoder> encFault = [cbFault renderCommandEncoderWithDescriptor:rp];
-        assert(encFault != nil);
-        assert(object_getIvar(cbFault, oqIvar) == oqBo0);
-        [encFault endEncoding];
-        // Verify commit path does not clear `_oqScratchBo` before completion runs (checked by firing
-        // `_deliverPresentsAndFinishCompletion:` with NM_V2_ERR_FAULT / fenceRetired=NO).
-        SEL finishSel = sel_registerName("_deliverPresentsAndFinishCompletion:shouldPresent:waitCode:fenceRetired:deviceState:");
-        assert([cbFault respondsToSelector:finishSel]);
-        ((void (*)(id, SEL, id, BOOL, int32_t, BOOL, id))objc_msgSend)(
-            cbFault, finishSel, nil, NO, (int32_t)NM_V2_ERR_FAULT, NO, nil);
-        assert(object_getIvar(cbFault, oqIvar) == nil);
+        // Concurrent CBs A and B encoded on q1 before A retires MUST own distinct OQ scratch BOs
+        // so a timeout/quarantine on A can never alias or poison B.
+        id<MTLCommandBuffer> cbA = [q1 commandBuffer];
+        id<MTLRenderCommandEncoder> encA = [cbA renderCommandEncoderWithDescriptor:rp];
+        assert(encA != nil);
+        id oqBoA = object_getIvar(cbA, oqIvar);
+        assert(oqBoA == oqBo0); // popped idle BO from previous retired CBs
+        [encA endEncoding];
 
-        id<MTLCommandBuffer> cbAfterDetach = [q1 commandBuffer];
-        id<MTLRenderCommandEncoder> encAfter = [cbAfterDetach renderCommandEncoderWithDescriptor:rp];
-        assert(encAfter != nil);
-        id oqBoFresh = object_getIvar(cbAfterDetach, oqIvar);
-        assert(oqBoFresh != nil && oqBoFresh != oqBo0);
-        [encAfter endEncoding];
-        [cbAfterDetach commit];
-        [cbAfterDetach waitUntilCompleted];
+        id<MTLCommandBuffer> cbB = [q1 commandBuffer];
+        id<MTLRenderCommandEncoder> encB = [cbB renderCommandEncoderWithDescriptor:rp];
+        assert(encB != nil);
+        id oqBoB = object_getIvar(cbB, oqIvar);
+        assert(oqBoB != nil && oqBoB != oqBoA); // distinct exclusive BO while A is unretired!
+        [encB endEncoding];
+
+        // Inject unretired timeout/fault on A: A quarantines oqBoA and does NOT return it to q1.
+        SEL finishSel = sel_registerName("_deliverPresentsAndFinishCompletion:shouldPresent:waitCode:fenceRetired:deviceState:");
+        assert([cbA respondsToSelector:finishSel]);
+        ((void (*)(id, SEL, id, BOOL, int32_t, BOOL, id))objc_msgSend)(
+            cbA, finishSel, nil, NO, (int32_t)NM_V2_ERR_FAULT, NO, nil);
+        assert(object_getIvar(cbA, oqIvar) == nil);
+
+        // Submit and cleanly retire B: B uses its own distinct oqBoB and returns oqBoB to q1 idle list.
+        [cbB commit];
+        [cbB waitUntilCompleted];
+        assert(cbB.status == MTLCommandBufferStatusCompleted);
+
+        // Next CB C reuses cleanly retired oqBoB and NEVER receives quarantined oqBoA.
+        id<MTLCommandBuffer> cbC = [q1 commandBuffer];
+        id<MTLRenderCommandEncoder> encC = [cbC renderCommandEncoderWithDescriptor:rp];
+        assert(encC != nil);
+        id oqBoC = object_getIvar(cbC, oqIvar);
+        assert(oqBoC == oqBoB && oqBoC != oqBoA);
+        [encC endEncoding];
+        [cbC commit];
+        [cbC waitUntilCompleted];
 
         // Unrelated queue q2 still holds its own BO untouched.
         id<MTLCommandBuffer> cbQ2Again = [q2 commandBuffer];
