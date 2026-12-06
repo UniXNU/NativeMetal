@@ -60,6 +60,10 @@ pub mod params_flags {
     /// Non-compositor client `VM_WIMG_DEFAULT` RW host imports (including `ExternalIoSurface`) may
     /// request hardware-coherent WB inner-shareable SMMU mappings (`writeback=1, shareability=3`).
     pub const IMPORT_RW_COHERENT: u32 = 128;
+    /// `BO_MAP` accepts `reserved = map_flag::REQUIRE_UNCACHED` (`writeback=0, shareability=2`, RW import)
+    /// and returns `Ok` iff kernel pmap verified every page is `owner_uncached` (WC/non-cacheable), else
+    /// `kIOReturnUnsupported` (`0xe00002c7`) without mapping.
+    pub const IMPORT_UNCACHED_PROBE: u32 = 256;
 }
 
 pub mod manifest_flags {
@@ -98,6 +102,11 @@ pub mod map_perm {
     pub const WRITE: u32 = 1 << 1;
     pub const SHARE_OUTER: u32 = 2;
     pub const SHARE_INNER: u32 = 3;
+}
+
+pub mod map_flag {
+    /// `NativeAdrenoAbiBoMap::reserved` flag requiring kernel-verified `ownerUncached` (WC/NC) RW import.
+    pub const REQUIRE_UNCACHED: u32 = 1;
 }
 
 #[repr(C)]

@@ -755,6 +755,7 @@ impl ResourceRegistry {
         self.register_resource(desc, Some(heap_token), Some(range))
     }
 
+    #[inline]
     pub fn get_live(&self, token: NmResourceToken) -> Result<&ManagedResource, ResourceError> {
         let res = self
             .resources
@@ -772,6 +773,7 @@ impl ResourceRegistry {
         Ok(res)
     }
 
+    #[inline]
     pub fn get_any(&self, token: NmResourceToken) -> Option<&ManagedResource> {
         self.resources
             .get(&token.id)
@@ -788,6 +790,7 @@ impl ResourceRegistry {
         self.get_any(token).map(|res| res.alias_domain)
     }
 
+    #[inline]
     pub fn alias_domain(&self, token: NmResourceToken) -> AliasDomain {
         self.alias_domain_if_registered(token)
             .unwrap_or(AliasDomain::WholeRoot(token))
@@ -1098,11 +1101,28 @@ impl ResourceRegistry {
     /// - Ancestor/descendant relationship (`View -> Texture -> Heap`)
     /// - Views sharing the same non-heap backing resource
     /// - Overlapping `HeapSubRange` anywhere along their ancestor chains
+    #[inline]
     pub fn resources_alias(&self, a: NmResourceToken, b: NmResourceToken) -> bool {
         if a == b {
             return true;
         }
-        match (self.alias_domain(a), self.alias_domain(b)) {
+        self.domains_alias(a, self.alias_domain(a), b, self.alias_domain(b))
+    }
+
+    /// Compare two already-resolved `AliasDomain`s (eliminates redundant registry lookups when checking
+    /// many draw resources against a fixed set of pass attachments).
+    #[inline]
+    pub fn domains_alias(
+        &self,
+        a: NmResourceToken,
+        da: AliasDomain,
+        b: NmResourceToken,
+        db: AliasDomain,
+    ) -> bool {
+        if a == b {
+            return true;
+        }
+        match (da, db) {
             (AliasDomain::WholeRoot(ra), AliasDomain::WholeRoot(rb)) => ra == rb,
             (AliasDomain::WholeHeap(ha), AliasDomain::WholeHeap(hb)) => ha == hb,
             (AliasDomain::WholeHeap(h), AliasDomain::HeapRange(r))

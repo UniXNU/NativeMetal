@@ -5838,4 +5838,210 @@ mod tests {
             .expect("must not hit stale ro_cache after same-address registry replacement without ht.clear()");
         assert_eq!(raw4.src_stages, 0x20);
     }
+
+    #[test]
+    fn r6_prepare_scratch_reuse_and_heap_alias_domain_equivalence() {
+        use crate::batch_builder::{PrepareScratch, PreparedVecs};
+        use crate::render_pass::{RenderPassAttachment, RenderPassDescriptor};
+        use native_metal_schema::{LoadAction, NmFenceDependency, PrimitiveType, StoreAction};
+
+        let mut reg = ResourceRegistry::new(77, MemoryLimits::default());
+        let mk_tex = |id: u64, va: u64| NmResourceDescriptor {
+            token: NmResourceToken {
+                id,
+                generation: 77,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va,
+                size_bytes: 65536,
+                align_bytes: 4096,
+                address_space_generation: 77,
+                flags: 0,
+            },
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            layout: ImageLayout::Linear as u16,
+            width: 64,
+            height: 64,
+            stride_bytes: 256,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 0,
+                gpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+            },
+        };
+        let mut heap_desc = make_buffer_desc(
+            9500,
+            ADRENO740_VA_START + 0x7200_0000,
+            262144,
+            77,
+            CoherencyMode::OwnedCoherent,
+        );
+        heap_desc.token.kind = ResourceKind::Heap as u16;
+        let heap = reg.register_resource(heap_desc, None, None).unwrap();
+        let rt_a = reg
+            .register_resource(
+                mk_tex(9501, ADRENO740_VA_START + 0x7200_0000),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 0, size: 65536 }),
+            )
+            .unwrap();
+        let rt_a_alias = reg
+            .register_resource(
+                mk_tex(9502, ADRENO740_VA_START + 0x7200_0000),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 0, size: 65536 }),
+            )
+            .unwrap();
+        let rt_b = reg
+            .register_resource(
+                mk_tex(9503, ADRENO740_VA_START + 0x7201_0000),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 65536, size: 65536 }),
+            )
+            .unwrap();
+        let vbo = reg
+            .register_resource(
+                make_buffer_desc(9504, ADRENO740_VA_START + 0x7300_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let ubo = reg
+            .register_resource(
+                make_buffer_desc(9505, ADRENO740_VA_START + 0x7301_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // 1) domains_alias agrees with resources_alias on every pair (same, heap-alias, disjoint heap, unrelated).
+        let toks = [heap, rt_a, rt_a_alias, rt_b, vbo, ubo];
+        for &a in &toks {
+            let da = reg.alias_domain(a);
+            for &b in &toks {
+                let db = reg.alias_domain(b);
+                assert_eq!(
+                    reg.domains_alias(a, da, b, db),
+                    reg.resources_alias(a, b),
+                    "domains_alias mismatch for {:?} vs {:?}",
+                    a,
+                    b
+                );
+            }
+        }
+        assert!(reg.domains_alias(rt_a, reg.alias_domain(rt_a), rt_a_alias, reg.alias_domain(rt_a_alias)));
+        assert!(!reg.domains_alias(rt_a, reg.alias_domain(rt_a), rt_b, reg.alias_domain(rt_b)));
+
+        // 2) Reusing PrepareScratch + PreparedVecs across two distinct batches (with fences + passes + draws)
+        //    must produce bit-for-bit identical serialized bytes to a fresh scratch/vecs with zero stale leaks.
+        let build_plan = |batch_id: u64, target: NmResourceToken, sampled: NmResourceToken, with_fence: bool| {
+            let mut plan = CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_GMEM_BINNING);
+            if with_fence {
+                plan.add_fence_dependency(NmFenceDependency {
+                    token: native_metal_schema::NmFenceToken {
+                        backend_kind: BackendKind::XnuAdreno as u32,
+                        ctx_id: 2,
+                        generation: 77,
+                        value: 42,
+                    },
+                    op_kind: native_metal_schema::FenceOpKind::Wait as u32,
+                    stage_mask: native_metal_schema::stage_mask::FRAGMENT,
+                });
+            }
+            plan.blit_copy_buffer(ubo, 0, vbo, 0, 256);
+            let rp = RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: target,
+                    resolve_texture: None,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0, 0, 0, 0x3F80_0000],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 64,
+                render_height: 64,
+                sample_count: 1,
+                render_mode: native_metal_schema::RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            };
+            plan.begin_render_pass_with_desc(rp, true).unwrap();
+            plan.set_vertex_buffers(
+                vec![VertexBufferBindingSpec {
+                    buffer: vbo,
+                    offset: 0,
+                    stride: 16,
+                    per_instance: false,
+                }],
+                vec![VertexAttributeSpec {
+                    buffer_index: 0,
+                    offset: 0,
+                    format: native_metal_schema::VertexFormat::Float4,
+                    dst_regid: 0,
+                }],
+            )
+            .unwrap();
+            plan.set_shader_ubo(0, 0, ubo, 0, 256).unwrap();
+            plan.set_graphics_bindless_with_refs(0, ubo, vec![(sampled, ACCESS_READ)]).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            plan
+        };
+
+        let mut scratch = PrepareScratch::default();
+        let mut vecs = PreparedVecs::default();
+        let mut cache_reuse = CacheOwnershipTracker::default();
+
+        // Batch 1: with wait fence + rt_a
+        let mut p1 = build_plan(100, rt_a, rt_b, true);
+        let prep1 = p1
+            .prepare_inprocess_in_place_with_scratch(&reg, &mut cache_reuse, 77, &mut scratch, vecs)
+            .unwrap();
+        let (frozen1, vecs_back) = prep1.serialize_inprocess_into(Vec::new()).unwrap();
+        assert_eq!(frozen1.batch_id, 100);
+        vecs = vecs_back;
+
+        // Batch 2 (reusing scratch + vecs): NO wait fence, rt_b target + rt_a_alias sampled
+        let mut p2_reuse = build_plan(101, rt_b, rt_a_alias, false);
+        let prep2_reuse = p2_reuse
+            .prepare_inprocess_in_place_with_scratch(&reg, &mut cache_reuse, 77, &mut scratch, vecs)
+            .unwrap();
+        let (frozen2_reuse, vecs_back2) = prep2_reuse.serialize_inprocess_into(Vec::new()).unwrap();
+        assert!(vecs_back2.fits_pool_budget());
+
+        // Reference Batch 2 with completely fresh scratch + vecs
+        let mut cache_fresh = CacheOwnershipTracker::default();
+        let mut p1_ref = build_plan(100, rt_a, rt_b, true);
+        let _ = p1_ref
+            .prepare_inprocess_in_place_with_scratch(
+                &reg,
+                &mut cache_fresh,
+                77,
+                &mut PrepareScratch::default(),
+                PreparedVecs::default(),
+            )
+            .unwrap()
+            .serialize_inprocess_into(Vec::new())
+            .unwrap();
+        let mut p2_fresh = build_plan(101, rt_b, rt_a_alias, false);
+        let (frozen2_fresh, _) = p2_fresh
+            .prepare_inprocess_in_place_with_scratch(
+                &reg,
+                &mut cache_fresh,
+                77,
+                &mut PrepareScratch::default(),
+                PreparedVecs::default(),
+            )
+            .unwrap()
+            .serialize_inprocess_into(Vec::new())
+            .unwrap();
+
+        assert_eq!(
+            frozen2_reuse.batch_bytes, frozen2_fresh.batch_bytes,
+            "reused PrepareScratch/PreparedVecs must serialize identically to fresh scratch/vecs"
+        );
+    }
 }
