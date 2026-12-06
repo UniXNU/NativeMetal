@@ -21722,6 +21722,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     NMV2Texture *stencil0Tex = nil;
     NMV2Texture *stencilResolveTex = nil;
     BOOL stencil0Stores = NO;
+    NmV2RenderAttachmentDesc sepStencilAtt{};
+    BOOL hasSepStencil = NO;
     id<MTLTexture> depthRawTex = nil;
     NSUInteger depthRawLevel = 0;
     NSUInteger depthRawSlice = 0;
@@ -22414,36 +22416,100 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         const uint32_t sLoad = nm_v2_map_load_action(stencilAtt.loadAction);
         if (depth0Tex != nil) {
             // Pass D1/D2 P1: Compare raw texture/level/slice identity so non-zero mip/slice subviews match!
+            // Also collapse an X32_Stencil8 plane view of the same Depth32Float_Stencil8 parent texture.
             const BOOL sameCombinedDS =
-                (stencilAtt.texture == depthRawTex) &&
-                (stencilAtt.level == depthRawLevel) &&
-                (stencilAtt.slice == depthRawSlice) &&
-                (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8);
-            if (!sameCombinedDS) {
-                NMV2_LOCK(self) {
-                    _error = nm_make_error(
-                        NM_V2_ERR_UNSUPPORTED,
-                        @"separate distinct depth and stencil attachment textures are unsupported (requires combined Depth32Float_Stencil8)");
+                (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) &&
+                (((stencilAtt.texture == depthRawTex) &&
+                  (stencilAtt.level == depthRawLevel) &&
+                  (stencilAtt.slice == depthRawSlice)) ||
+                 (stex->_parentTexture == depthRawTex &&
+                  stex->_nmPixelFormat == NM_FMT_STENCIL8 &&
+                  (stex->_parentRelativeLevel + stencilAtt.level) == depthRawLevel &&
+                  (stex->_parentRelativeSlice + stencilAtt.slice) == depthRawSlice &&
+                  stex->_desc.width == depth0Tex->_desc.width &&
+                  stex->_desc.height == depth0Tex->_desc.height));
+            if (sameCombinedDS) {
+                const BOOL dsNeedsIo =
+                    (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+                     sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE ||
+                     rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
+                     rp.depth_stencil.store_action == NM_STORE_ACTION_STORE);
+                if (dsNeedsIo && depth0Tex->_layout != NM_LAYOUT_TILED_6_3) {
+                    nm_v2_diag_logf("renderCommandEncoder -> nil (non-TILE6_3 D32S8 layout=%u mode=%u dLoad=%u dStore=%u sLoad=%u sStore=%u)",
+                                    (unsigned)depth0Tex->_layout, rp.render_mode, rp.depth_stencil.load_action,
+                                    rp.depth_stencil.store_action, sLoad, sStore);
+                    NMV2_LOCK(self) {
+                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                               @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
+                    }
+                    return nil;
                 }
-                return nil;
-            }
-            const BOOL dsNeedsIo =
-                (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
-                 sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE ||
-                 rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
-                 rp.depth_stencil.store_action == NM_STORE_ACTION_STORE);
-            if (dsNeedsIo && depth0Tex->_layout != NM_LAYOUT_TILED_6_3) {
-                nm_v2_diag_logf("renderCommandEncoder -> nil (non-TILE6_3 D32S8 layout=%u mode=%u dLoad=%u dStore=%u sLoad=%u sStore=%u)",
-                                (unsigned)depth0Tex->_layout, rp.render_mode, rp.depth_stencil.load_action,
-                                rp.depth_stencil.store_action, sLoad, sStore);
-                NMV2_LOCK(self) {
-                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                           @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
+                stencil0Tex = depth0Tex;
+                stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
+            } else {
+                // Separate distinct depth + stencil attachment textures (Adreno 740/750 programs
+                // RB_DEPTH_BUFFER_* and RB_STENCIL_BUFFER_* independently in both GMEM & SYSMEM).
+                if (stex->_nmPixelFormat != NM_FMT_STENCIL8 &&
+                    stex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                    nm_v2_oslog_err("renderCommandEncoder -> nil (sep-DS bad stencil fmt=%u dFmt=%u)",
+                                    (unsigned)stex->_nmPixelFormat, (unsigned)depth0Tex->_nmPixelFormat);
+                    NMV2_LOCK(self) {
+                        _error = nm_make_error(
+                            NM_V2_ERR_UNSUPPORTED,
+                            @"separate stencil attachment requires MTLPixelFormatStencil8 or MTLPixelFormatDepth32Float_Stencil8");
+                    }
+                    return nil;
                 }
-                return nil;
+                const BOOL dNeedsIo =
+                    (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+                     rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
+                     rp.depth_stencil.store_action == NM_STORE_ACTION_STORE);
+                if (dNeedsIo &&
+                    (depth0Tex->_layout == NM_LAYOUT_LINEAR ||
+                     (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                      depth0Tex->_layout != NM_LAYOUT_TILED_6_3))) {
+                    nm_v2_diag_logf("renderCommandEncoder -> nil (sep-DS bad depth layout=%u fmt=%u mode=%u dLoad=%u dStore=%u)",
+                                    (unsigned)depth0Tex->_layout, (unsigned)depth0Tex->_nmPixelFormat,
+                                    rp.render_mode, rp.depth_stencil.load_action, rp.depth_stencil.store_action);
+                    NMV2_LOCK(self) {
+                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                               @"separate depth attachment DDR LOAD/STORE or SYSMEM requires tiled/UBWC layout");
+                    }
+                    return nil;
+                }
+                const BOOL sNeedsIo =
+                    (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+                     sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE);
+                if (sNeedsIo && stex->_layout != NM_LAYOUT_TILED_6_3) {
+                    nm_v2_diag_logf("renderCommandEncoder -> nil (sep-DS non-TILE6_3 stencil fmt=%u layout=%u mode=%u sLoad=%u sStore=%u)",
+                                    (unsigned)stex->_nmPixelFormat, (unsigned)stex->_layout,
+                                    rp.render_mode, sLoad, sStore);
+                    NMV2_LOCK(self) {
+                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                               @"separate stencil attachment DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
+                    }
+                    return nil;
+                }
+                if (!explicitWidth) {
+                    const uint32_t w = (uint32_t)stex->_desc.width;
+                    derivedWidth = (derivedWidth == 0u || w < derivedWidth) ? w : derivedWidth;
+                }
+                if (!explicitHeight) {
+                    const uint32_t h = (uint32_t)stex->_desc.height;
+                    derivedHeight = (derivedHeight == 0u || h < derivedHeight) ? h : derivedHeight;
+                }
+                hasSepStencil = YES;
+                sepStencilAtt.token_id = stex->_res.token_id;
+                sepStencilAtt.token_generation = stex->_res.token_generation;
+                sepStencilAtt.token_kind = stex->_res.token_kind;
+                sepStencilAtt.token_flags = stex->_res.token_flags;
+                sepStencilAtt.load_action = sLoad;
+                sepStencilAtt.store_action = sStore;
+                sepStencilAtt.clear_value[0] = (uint32_t)(stencilAtt.clearStencil & 0xFFu);
+                stencil0Tex = stex;
+                stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
+                if (passTextureCount < 20u) passTextures[passTextureCount++] = stex;
             }
-            stencil0Tex = depth0Tex;
-            stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
         } else {
             // Stencil-only pass (depthAttachment == nil): accepts STENCIL8 (253) or DEPTH32_FLOAT_STENCIL8 (260).
             if (stex->_nmPixelFormat != NM_FMT_STENCIL8 &&
@@ -22491,7 +22557,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         rp.stencil_clear_value = (uint32_t)(stencilAtt.clearStencil & 0xFFu);
         rp.stencil_flags = NM_V2_STENCIL_FLAG_HAS_ACTIONS |
                            ((sLoad & NM_V2_STENCIL_LOAD_MASK) << NM_V2_STENCIL_LOAD_SHIFT) |
-                           ((sStore & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
+                           ((sStore & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT) |
+                           (hasSepStencil ? NM_V2_STENCIL_FLAG_SEPARATE_STENCIL : 0u);
     } else if (depth0Tex && depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
         const BOOL dNeedsIo =
             (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
@@ -22613,10 +22680,11 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         }
     }
 
-    const int32_t rc = hasVisDesc
-        ? nm_v2_batch_begin_render_pass_mrt_with_visibility(
-              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen,
-              &visDesc)
+    const int32_t rc = (hasVisDesc || hasSepStencil)
+        ? nm_v2_batch_begin_render_pass_mrt_full(
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask,
+              hasSepStencil ? &sepStencilAtt : nullptr, renderArrayLen,
+              hasVisDesc ? &visDesc : nullptr)
         : nm_v2_batch_begin_render_pass_mrt_ex(
               _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
     if (rc != NM_V2_OK) {

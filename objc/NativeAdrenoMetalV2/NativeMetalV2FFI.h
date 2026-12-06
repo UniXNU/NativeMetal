@@ -283,7 +283,8 @@ typedef struct NmV2RenderAttachmentDesc {
 #define NM_V2_STENCIL_LOAD_MASK        0x3u
 #define NM_V2_STENCIL_STORE_SHIFT      2u
 #define NM_V2_STENCIL_STORE_MASK       0x3u
-#define NM_V2_STENCIL_FLAG_HAS_ACTIONS (1u << 4)
+#define NM_V2_STENCIL_FLAG_HAS_ACTIONS      (1u << 4)
+#define NM_V2_STENCIL_FLAG_SEPARATE_STENCIL (1u << 6)
 
 typedef struct NmV2RenderPassDesc {
     NmV2RenderAttachmentDesc colors[8];
@@ -702,6 +703,11 @@ int32_t nm_v2_batch_begin_render_pass_mrt_ex(NmV2CommandBatch *batch, const NmV2
 int32_t nm_v2_batch_begin_render_pass_mrt_with_visibility(
     NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
     const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
+    uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
+int32_t nm_v2_batch_begin_render_pass_mrt_full(
+    NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+    const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
+    const NmV2RenderAttachmentDesc *separate_stencil,
     uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
 int32_t nm_v2_batch_set_visibility_result(NmV2CommandBatch *batch, uint32_t mode, uint64_t offset);
 int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch,

@@ -3637,6 +3637,27 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_with_visibility(
     render_array_length: u32,
     visibility: *const NmV2VisibilityPassDesc,
 ) -> i32 {
+    nm_v2_batch_begin_render_pass_mrt_full(
+        batch,
+        desc,
+        resolves_8,
+        resolve_mask,
+        core::ptr::null(),
+        render_array_length,
+        visibility,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
+    batch: *mut NmV2CommandBatch,
+    desc: *const NmV2RenderPassDesc,
+    resolves_8: *const NmV2RenderAttachmentDesc,
+    resolve_mask: u32,
+    separate_stencil: *const NmV2RenderAttachmentDesc,
+    render_array_length: u32,
+    visibility: *const NmV2VisibilityPassDesc,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || desc.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -3759,6 +3780,33 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_with_visibility(
         } else {
             None
         };
+        let separate_stencil_attachment = if !separate_stencil.is_null() {
+            if depth_stencil_attachment.is_none() {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let st = unsafe { *separate_stencil };
+            if st.token_id == 0 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let Some(store_action) = map_store_action_strict(st.store_action) else {
+                return NM_V2_ERR_UNSUPPORTED;
+            };
+            if matches!(
+                store_action,
+                StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+            ) {
+                return NM_V2_ERR_UNSUPPORTED;
+            }
+            Some(RenderPassAttachment {
+                texture: token_from_raw(st.token_id, st.token_generation, st.token_kind, st.token_flags),
+                resolve_texture: None,
+                load_action: map_load_action(st.load_action),
+                store_action,
+                clear_value: st.clear_value,
+            })
+        } else {
+            None
+        };
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
@@ -3769,9 +3817,10 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_with_visibility(
                     return NM_V2_ERR_INVALID_ARG;
                 }
             }
-            match p.begin_render_pass_from_parts_with_visibility(
+            match p.begin_render_pass_from_parts_full(
                 &colors[..d.color_count as usize],
                 depth_stencil_attachment,
+                separate_stencil_attachment,
                 d.render_width,
                 d.render_height,
                 samples,
@@ -3795,9 +3844,10 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_with_visibility(
                 Err(_) => NM_V2_ERR_PLAN,
             }
         } else {
-            match p.begin_render_pass_from_parts(
+            match p.begin_render_pass_from_parts_full(
                 &colors[..d.color_count as usize],
                 depth_stencil_attachment,
+                separate_stencil_attachment,
                 d.render_width,
                 d.render_height,
                 samples,
@@ -3806,8 +3856,15 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_with_visibility(
                 d.stencil_flags,
                 true,
                 render_array_length,
+                None,
             ) {
                 Ok(_) => NM_V2_OK,
+                Err(metal_plan::PlanError::Emit(
+                    native_metal_schema::EmitStatus::UnsupportedFeature,
+                )) => NM_V2_ERR_UNSUPPORTED,
+                Err(metal_plan::PlanError::Emit(
+                    native_metal_schema::EmitStatus::InvalidArgument,
+                )) => NM_V2_ERR_INVALID_ARG,
                 Err(_) => NM_V2_ERR_PLAN,
             }
         }
