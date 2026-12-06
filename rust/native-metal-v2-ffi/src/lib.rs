@@ -2799,6 +2799,46 @@ pub extern "C" fn nm_v2_resource_mark_cpu_written(
 }
 
 /// # Safety
+/// `dev` must be a valid live `NmV2Device` pointer and `infos` must be valid for `count` reads
+/// when `count > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_resources_mark_cpu_written_batch(
+    dev: *mut NmV2Device,
+    infos: *const NmV2ResourceInfo,
+    count: usize,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if count == 0 {
+            return NM_V2_OK;
+        }
+        if infos.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut pw) = d.pending_cpu_writes.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let slice = unsafe { std::slice::from_raw_parts(infos, count) };
+        pw.reserve(count);
+        for info in slice {
+            if info.token_id != 0 {
+                let tok = token_from_raw(
+                    info.token_id,
+                    info.token_generation,
+                    info.token_kind,
+                    info.token_flags,
+                );
+                pw.push((tok, None));
+            }
+        }
+        NM_V2_OK
+    })
+}
+
+/// # Safety
 /// `dev` must be a valid live `NmV2Device` pointer created by `nm_v2_device_create` (or null,
 /// in which case `NM_V2_ERR_INVALID_ARG` is returned).
 #[unsafe(no_mangle)]

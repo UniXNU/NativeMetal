@@ -205,8 +205,11 @@ static bool applyToCurrentThread(const ThreadRtPolicy &p) noexcept {
 // compositor's priority. Idle, the thread sleeps on a ChangeWord.
 class RealtimeExecutor : public std::enable_shared_from_this<RealtimeExecutor> {
 public:
-    static std::shared_ptr<RealtimeExecutor> create(const char *name) {
-        std::shared_ptr<RealtimeExecutor> e(new RealtimeExecutor(name));
+    static std::shared_ptr<RealtimeExecutor> create(
+        const char *name,
+        bool adoptRtPolicy = true,
+        qos_class_t qos = QOS_CLASS_USER_INTERACTIVE) {
+        std::shared_ptr<RealtimeExecutor> e(new RealtimeExecutor(name, adoptRtPolicy, qos));
         if (!e->start()) return nullptr;
         return e;
     }
@@ -214,14 +217,15 @@ public:
     void enqueue(dispatch_block_t block) {
         if (!block) return;
         dispatch_block_t copied = [block copy];
-        // Sample the caller's policy until the executor has been offered a time-constraint one.
+        // Sample the caller's policy only for RT executors until offered a time-constraint one.
         ThreadRtPolicy callerPolicy{};
-        if (offeredKind_.load(std::memory_order_acquire) < ThreadRtPolicy::kTimeConstraint) {
+        if (adoptRtPolicy_ &&
+            offeredKind_.load(std::memory_order_acquire) < ThreadRtPolicy::kTimeConstraint) {
             callerPolicy = currentThreadRtPolicy();
         }
         NMV2_LOCK_RAW(lock_) {
             if (stopping_) return;
-            if (callerPolicy.kind > offered_.kind) {
+            if (adoptRtPolicy_ && callerPolicy.kind > offered_.kind) {
                 offered_ = callerPolicy;
                 offeredKind_.store(callerPolicy.kind, std::memory_order_release);
             }
@@ -249,12 +253,15 @@ public:
     }
 
 private:
-    explicit RealtimeExecutor(const char *name) : name_(name ? name : "nmv2-realtime-executor") {}
+    explicit RealtimeExecutor(const char *name, bool adoptRtPolicy, qos_class_t qos)
+        : name_(name ? name : "nmv2-realtime-executor"),
+          adoptRtPolicy_(adoptRtPolicy),
+          qos_(qos) {}
 
     bool start() {
         pthread_attr_t attr;
         if (pthread_attr_init(&attr) != 0) return false;
-        (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+        (void)pthread_attr_set_qos_class_np(&attr, qos_, 0);
         (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         // The thread keeps the executor alive until it exits.
         auto *self = new std::shared_ptr<RealtimeExecutor>(shared_from_this());
@@ -297,7 +304,7 @@ private:
             }
             if (done) break;
             if (!task) continue;
-            if (toApply.kind > attemptedKind) {
+            if (adoptRtPolicy_ && toApply.kind > attemptedKind) {
                 attemptedKind = toApply.kind;
                 if (applyToCurrentThread(toApply)) adoptedKind_.store(toApply.kind, std::memory_order_release);
             }
@@ -309,6 +316,8 @@ private:
     }
 
     std::string name_;
+    bool adoptRtPolicy_{true};
+    qos_class_t qos_{QOS_CLASS_USER_INTERACTIVE};
     pthread_t thread_{};
     NMV2Lock lock_{};
     std::deque<dispatch_block_t> tasks_;
@@ -2509,7 +2518,7 @@ static constexpr uint64_t kNMV2TransientPoolMaxTotalBytesWs = 16ULL * 1024ULL * 
 static constexpr uint64_t kNMV2TransientPoolMaxTotalBytesClient = 32ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kNMV2TransientPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
 static constexpr uint64_t kNMV2DataArenaChunkBytesWs = 512ULL * 1024ULL;
-static constexpr uint64_t kNMV2DataArenaChunkBytesClient = 512ULL * 1024ULL;
+static constexpr uint64_t kNMV2DataArenaChunkBytesClient = 1024ULL * 1024ULL;
 // MTLBufferLayoutStrideDynamic / MTLAttributeStrideStatic (NSUIntegerMax); spelled out so older SDKs build.
 static constexpr NSUInteger kNMV2BufferLayoutStrideDynamic = ~(NSUInteger)0;
 // A6XX/A7XX VFD_VERTEX_BUFFER[i].STRIDE is 12 bits.
@@ -2576,7 +2585,14 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     _presentQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.present", compAttr);
     _useRealtimeExecutors = nm_v2_use_realtime_executors();
     if (_useRealtimeExecutors) {
-        _rtCompletionExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-completion");
+        _rtCompletionExecutor = nm_v2_rt_sync::RealtimeExecutor::create(
+            "org.blu-sharky.NativeAdrenoMetalV2.rt-completion", true, QOS_CLASS_USER_INTERACTIVE);
+    } else {
+        const char *gcdComp = getenv("NM_V2_GCD_COMPLETION");
+        if (!(gcdComp && gcdComp[0] == '1')) {
+            _rtCompletionExecutor = nm_v2_rt_sync::RealtimeExecutor::create(
+                "org.blu-sharky.NativeAdrenoMetalV2.completion", false, QOS_CLASS_USER_INITIATED);
+        }
     }
     _pendingDeferredPresents.store(0u, std::memory_order_relaxed);
     if (_presentQueue) {
@@ -9814,15 +9830,14 @@ struct NMV2RenderSlotTable {
     NSError *_error;
     NSMutableDictionary *_userDictionary;
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
-    NSMutableArray<MTLCommandBufferHandler> *_completedHandlers;
+    std::vector<MTLCommandBufferHandler> _completedHandlers;
     NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
     NSMutableArray<NMV2CmdSegment *> *_segments;
     NSMutableArray<NMV2ShadowSyncEntry *> *_curBatchShadowSyncs; // #510: explicit shadow entries for unsealed batch
     std::vector<NMV2DirectAccessRecord> _curBatchDirectAccesses; // #510 P1 #4/#5: direct accesses for unsealed batch
-    size_t _lastDirectAccIdx0;
-    size_t _lastDirectAccIdx1;
+    size_t _lastDirectAccIdx[4];
     NSMutableArray<NMV2DeferredUboCopy *> *_curBatchDeferredUboCopies; // #510 P1 #4/#5: submit-time UBO copies
     NSMutableArray<NMV2DeferredUboCopy *> *_commitTimeUboCopies; // unaligned UBO slices filled at -commit
     NSArray<NMV2IoSurfaceShadowRoot *> *_committedShadowWriteRoots; // #510 P1 #6: commit-time pending write roots
@@ -19034,13 +19049,16 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     cb->_retainedReferences = YES;
     cb->_userDictionary = [[NSMutableDictionary alloc] init];
     cb->_scheduledHandlers = [[NSMutableArray alloc] init];
-    cb->_completedHandlers = [[NSMutableArray alloc] init];
     cb->_presentedDrawables = [[NSMutableArray alloc] init];
     cb->_pendingEventWaits = [[NSMutableArray alloc] init];
     cb->_pendingEventSignals = [[NSMutableArray alloc] init];
     cb->_segments = [[NSMutableArray alloc] init];
     cb->_curBatchShadowSyncs = [[NSMutableArray alloc] init];
-    cb->_retainedObjects = [[NSMutableArray alloc] init];
+    cb->_retainedObjects = [[NSMutableArray alloc] initWithCapacity:32];
+    cb->_lastDirectAccIdx[0] = SIZE_MAX;
+    cb->_lastDirectAccIdx[1] = SIZE_MAX;
+    cb->_lastDirectAccIdx[2] = SIZE_MAX;
+    cb->_lastDirectAccIdx[3] = SIZE_MAX;
     cb->_waitCond = [[NSCondition alloc] init];
     cb->_submitDoneAtomic.store(false, std::memory_order_relaxed);
     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
@@ -19262,18 +19280,17 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
         NMV2ThreadPtrScope qScope(&tNMV2ActiveCallbackQueue, cbQ ? (__bridge const void *)cbQ : tNMV2ActiveCallbackQueue);
         NMV2ThreadPtrScope cbScope(&tNMV2ActiveCompletedCB, (__bridge const void *)self);
         for (;;) {
-            NSArray<MTLCommandBufferHandler> *batch = nil;
+            std::vector<MTLCommandBufferHandler> batch;
             NMV2_LOCK(self) {
-                if (_completedHandlers.count > 0) {
-                    batch = [_completedHandlers copy];
-                    [_completedHandlers removeAllObjects];
+                if (!_completedHandlers.empty()) {
+                    batch.swap(_completedHandlers);
                 } else {
                     _compHandlersSealed = YES;
                     _compDrainerActive = NO;
                     break;
                 }
             }
-            for (MTLCommandBufferHandler h in batch) {
+            for (const auto &h : batch) {
                 h(self);
             }
         }
@@ -19289,7 +19306,7 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
     BOOL emptyFastPath = NO;
     BOOL shouldLaunch = NO;
     NMV2_LOCK(self) {
-        if (_completedHandlers.count == 0) {
+        if (_completedHandlers.empty()) {
             _compHandlersSealed = YES;
             emptyFastPath = YES;
         } else if (!_compDrainerActive) {
@@ -19367,7 +19384,10 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
     BOOL launchDrainer = NO;
     dispatch_queue_t cbQ = nil;
     NMV2_LOCK(self) {
-        [_completedHandlers addObject:copied];
+        if (_completedHandlers.capacity() == 0) {
+            _completedHandlers.reserve(16);
+        }
+        _completedHandlers.push_back(std::move(copied));
         if (_compHandlersSealed && !_compDrainerActive) {
             _compDrainerActive = YES;
             launchDrainer = YES;
@@ -19526,8 +19546,10 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
         if (!_curBatchDirectAccesses.empty()) {
             seg->_directAccesses.swap(_curBatchDirectAccesses);
             _curBatchDirectAccesses.clear();
-            _lastDirectAccIdx0 = SIZE_MAX;
-            _lastDirectAccIdx1 = SIZE_MAX;
+            _lastDirectAccIdx[0] = SIZE_MAX;
+            _lastDirectAccIdx[1] = SIZE_MAX;
+            _lastDirectAccIdx[2] = SIZE_MAX;
+            _lastDirectAccIdx[3] = SIZE_MAX;
         }
         if (_curBatchDeferredUboCopies.count > 0) {
             seg->_deferredUboCopies = _curBatchDeferredUboCopies;
@@ -19586,8 +19608,10 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
             if (_curBatchShadowSyncs.count == 0) {
                 if (_curBatchDirectAccesses.empty()) {
                     _curBatchDirectAccesses.reserve(64);
-                    _lastDirectAccIdx0 = SIZE_MAX;
-                    _lastDirectAccIdx1 = SIZE_MAX;
+                    _lastDirectAccIdx[0] = SIZE_MAX;
+                    _lastDirectAccIdx[1] = SIZE_MAX;
+                    _lastDirectAccIdx[2] = SIZE_MAX;
+                    _lastDirectAccIdx[3] = SIZE_MAX;
                 }
                 auto tryMergeAt = [&](size_t idx, const NMV2CmdPhysAccess &a) -> BOOL {
                     if (idx >= _curBatchDirectAccesses.size()) return NO;
@@ -19641,14 +19665,19 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
                 for (const NMV2CmdPhysAccess &a : accesses) {
                     if (a.range.byteExtent == 0ULL) continue;
                     size_t hitIdx = SIZE_MAX;
-                    if (tryMergeAt(_lastDirectAccIdx0, a)) {
-                        hitIdx = _lastDirectAccIdx0;
-                    } else if (tryMergeAt(_lastDirectAccIdx1, a)) {
-                        hitIdx = _lastDirectAccIdx1;
-                    } else {
+                    size_t hitSlot = 4;
+                    for (size_t s = 0; s < 4; ++s) {
+                        if (tryMergeAt(_lastDirectAccIdx[s], a)) {
+                            hitIdx = _lastDirectAccIdx[s];
+                            hitSlot = s;
+                            break;
+                        }
+                    }
+                    if (hitIdx == SIZE_MAX) {
                         const size_t n = _curBatchDirectAccesses.size();
                         for (size_t i = 0; i < n; ++i) {
-                            if (i == _lastDirectAccIdx0 || i == _lastDirectAccIdx1) continue;
+                            if (i == _lastDirectAccIdx[0] || i == _lastDirectAccIdx[1] ||
+                                i == _lastDirectAccIdx[2] || i == _lastDirectAccIdx[3]) continue;
                             if (tryMergeAt(i, a)) {
                                 hitIdx = i;
                                 break;
@@ -19659,9 +19688,12 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
                         hitIdx = _curBatchDirectAccesses.size();
                         _curBatchDirectAccesses.push_back(NMV2DirectAccessRecord{a.range, a.directToken, a.isWrite});
                     }
-                    if (hitIdx != _lastDirectAccIdx0) {
-                        _lastDirectAccIdx1 = _lastDirectAccIdx0;
-                        _lastDirectAccIdx0 = hitIdx;
+                    if (hitSlot != 0) {
+                        const size_t shiftEnd = (hitSlot < 4) ? hitSlot : 3;
+                        for (size_t s = shiftEnd; s > 0; --s) {
+                            _lastDirectAccIdx[s] = _lastDirectAccIdx[s - 1];
+                        }
+                        _lastDirectAccIdx[0] = hitIdx;
                     }
                 }
                 fastDone = YES;
@@ -20755,12 +20787,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // so non-coherent ARM64 DDR cache cleaning always observes slices written after an earlier
     // sibling CB committed on the same shared chunk.
     if (st && st->_dev && !sharedArenaDirtyBos.empty()) {
-        for (const NmV2ResourceInfo &sr : sharedArenaDirtyBos) {
-            if (sr.token_id != 0) {
-                nm_v2_resource_mark_cpu_written(st->_dev, sr.token_id, sr.token_generation,
-                                                sr.token_kind, sr.token_flags);
-            }
-        }
+        nm_v2_resources_mark_cpu_written_batch(st->_dev, sharedArenaDirtyBos.data(),
+                                               sharedArenaDirtyBos.size());
     }
 
     // Phase 3 Layer 7: Wait on leading cross-queue / CPU-signaled MTLEvent / MTLSharedEvent conditions
@@ -25825,7 +25853,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (indirectBuf && indirectBuf->_physRange.byteExtent != 0ULL) {
             nm_v2_append_buffer_subrange_access(_scratchPhysAcc, indirectBuf, (uint64_t)indirectOffset, 12ULL, NO);
         }
-        if (_declaredResources.count > 0) {
+        if (_declaredResources && _declaredResources.count > 0) {
             for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
                 if (!entry || !entry->_resource) continue;
                 const BOOL dw = (entry->_usage & MTLResourceUsageWrite) != 0;

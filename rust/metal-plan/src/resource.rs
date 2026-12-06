@@ -328,14 +328,24 @@ impl ResourceLeaseSet {
 
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
         let key = (token.id, token.generation);
-        if self.tx_active {
-            let prev = self.leases.get(&key).copied();
-            self.tx_undo.push((key, prev));
+        match self.leases.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                let prev = *occ.get();
+                if (prev.1 & access_mask) == access_mask {
+                    return;
+                }
+                if self.tx_active {
+                    self.tx_undo.push((key, Some(prev)));
+                }
+                occ.get_mut().1 |= access_mask;
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if self.tx_active {
+                    self.tx_undo.push((key, None));
+                }
+                vac.insert((token, access_mask));
+            }
         }
-        self.leases
-            .entry(key)
-            .and_modify(|(_, mask)| *mask |= access_mask)
-            .or_insert((token, access_mask));
     }
 
     /// Drops every lease and any open transaction, keeping the undo log's capacity.

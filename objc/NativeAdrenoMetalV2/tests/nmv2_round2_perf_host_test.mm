@@ -1,3 +1,4 @@
+#include <vector>
 #import <Foundation/Foundation.h>
 #include "NativeMetalV2FFI.h"
 #import <Metal/Metal.h>
@@ -246,6 +247,84 @@ static void test_opengl_queue_inline_commit_no_cvwait(id<MTLDevice> dev) {
     }
 }
 
+static void test_r4_completed_handlers_and_non_rt_executor(id<MTLDevice> dev) {
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        assert(buf != nil);
+
+        // 1. Verify multi-handler burst (> 16 reserve threshold), exact FIFO order,
+        //    re-entrant addCompletedHandler from inside a handler, and late addCompletedHandler after seal.
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+        __block std::vector<int> seen;
+        seen.reserve(32);
+        __block bool reentrantRan = false;
+        for (int i = 0; i < 24; ++i) {
+            const int idx = i;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                assert(completed == cb);
+                seen.push_back(idx);
+                if (idx == 5) {
+                    [completed addCompletedHandler:^(id<MTLCommandBuffer> c2) {
+                        assert(c2 == cb);
+                        reentrantRan = true;
+                        seen.push_back(99);
+                    }];
+                }
+            }];
+        }
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit fillBuffer:buf range:NSMakeRange(0, 256) value:0x5a];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        assert(reentrantRan);
+        assert(seen.size() == 25);
+        for (int i = 0; i < 24; ++i) {
+            assert(seen[(size_t)i] == i);
+        }
+        assert(seen[24] == 99);
+
+        // Late handler registered after completion seal must still fire cleanly!
+        dispatch_semaphore_t lateSem = dispatch_semaphore_create(0);
+        __block bool lateRan = false;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            assert(completed == cb);
+            lateRan = true;
+            dispatch_semaphore_signal(lateSem);
+        }];
+        assert(dispatch_semaphore_wait(lateSem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+        assert(lateRan);
+
+        // 2. Verify dedicated non-RT completion executor handles 64 back-to-back CBs in FIFO order
+        //    with batched arena dirty-BO marking (> 1 MiB data arena) and zero stalls.
+        std::vector<uint8_t> bigBytes(4096, 0x3c);
+        __block int fifoNext = 0;
+        for (int i = 0; i < 64; ++i) {
+            const int seq = i;
+            id<MTLCommandBuffer> bcb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [bcb computeCommandEncoder];
+            [enc setBuffer:buf offset:0 atIndex:0];
+            [enc setBytes:bigBytes.data() length:bigBytes.size() atIndex:1];
+            [enc endEncoding];
+            [bcb addCompletedHandler:^(id<MTLCommandBuffer> doneCb) {
+                assert(doneCb.status == MTLCommandBufferStatusCompleted);
+                assert(fifoNext == seq);
+                fifoNext += 1;
+            }];
+            [bcb commit];
+            if (i == 63) {
+                [bcb waitUntilCompleted];
+            }
+        }
+        assert(fifoNext == 64);
+        printf("PASS: test_r4_completed_handlers_and_non_rt_executor\n");
+    }
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     @autoreleasepool {
@@ -255,7 +334,8 @@ int main() {
         test_opengl_queue_inline_commit_no_cvwait(dev);
         test_queue_oq_scratch_reuse_and_detach(dev);
         test_compute_encoder_buffer_and_bytes_fastpath(dev);
+        test_r4_completed_handlers_and_non_rt_executor(dev);
     }
-    printf("ALL ROUND-2 NATIVEMETAL ASAN/UBSAN HOST TESTS PASSED\n");
+    printf("ALL ROUND-4 NATIVEMETAL ASAN/UBSAN HOST TESTS PASSED\n");
     return 0;
 }

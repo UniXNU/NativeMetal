@@ -5580,4 +5580,94 @@ mod tests {
         ht.clear();
         assert_eq!(ht.debug_heap_pool_len(), 1);
     }
+
+    #[test]
+    fn r4_heap_bbox_btree_split_ro_cache_and_lease_set_fastpath() {
+        let mut reg = ResourceRegistry::new(92, MemoryLimits::default());
+        let mut heap_desc = make_buffer_desc(
+            6000,
+            ADRENO740_VA_START + 0x4000_0000,
+            4 * 1024 * 1024,
+            92,
+            CoherencyMode::OwnedCoherent,
+        );
+        heap_desc.token.kind = ResourceKind::Heap as u16;
+        let heap = reg.register_resource(heap_desc, None, None).unwrap();
+        let standalone = reg
+            .register_resource(
+                make_buffer_desc(6999, ADRENO740_VA_START + 0x5000_0000, 4096, 92, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut slices = Vec::new();
+        for i in 0u64..128 {
+            let tok = reg
+                .register_resource(
+                    make_buffer_desc(
+                        6001 + i,
+                        ADRENO740_VA_START + 0x4000_0000 + i * 4096,
+                        4096,
+                        92,
+                        CoherencyMode::OwnedCoherent,
+                    ),
+                    Some(heap),
+                    Some(HeapSubRange { heap_token: heap, offset: i * 4096, size: 4096 }),
+                )
+                .unwrap();
+            slices.push(tok);
+        }
+        // Large spanning slice covering slices[10..14] to verify max_len range narrowing never misses wide ranges.
+        let wide = reg
+            .register_resource(
+                make_buffer_desc(
+                    6500,
+                    ADRENO740_VA_START + 0x4000_0000 + 10 * 4096,
+                    16384,
+                    92,
+                    CoherencyMode::OwnedCoherent,
+                ),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 10 * 4096, size: 16384 }),
+            )
+            .unwrap();
+
+        let mut ht = HazardTracker::default();
+        // Record standalone RO texture/UBO read first.
+        assert!(ht.record_access(&reg, standalone, 0x2, ACCESS_READ).is_none());
+
+        // 128 monotonic disjoint writes hit O(1) bbox fast-path -> zero spurious hazards.
+        for &tok in &slices {
+            assert!(ht.record_access(&reg, tok, 0x4, ACCESS_WRITE).is_none());
+        }
+        assert_eq!(ht.debug_total_written_ranges(), 128);
+
+        // Standalone RO cache survives all 128 heap writes, and subsequent standalone write still triggers WAR!
+        assert!(ht.record_access(&reg, standalone, 0x2, ACCESS_READ).is_none());
+        let swar = ht.record_access(&reg, standalone, 0x8, ACCESS_WRITE).expect("standalone WAR expected");
+        assert_eq!(swar.src_stages, 0x2);
+
+        // Read middle slice -> detects RAW on only that slice, leaves remaining 127 written slices intact.
+        let mid_raw = ht.record_access(&reg, slices[64], 0x2, ACCESS_READ).expect("slice 64 RAW expected");
+        assert_eq!(mid_raw.src_stages, 0x4);
+        assert_eq!(ht.debug_total_written_ranges(), 127);
+
+        // Wide write overlaps slices[10..14] (WAW), clears them, then reading slice 13 MUST hit RAW from wide!
+        let wide_waw = ht.record_access(&reg, wide, 0x10, ACCESS_WRITE).expect("wide WAW expected");
+        assert_eq!(wide_waw.src_stages, 0x4);
+        let wide_raw = ht.record_access(&reg, slices[13], 0x2, ACCESS_READ).expect("slice 13 RAW from wide expected");
+        assert_eq!(wide_raw.src_stages, 0x10);
+
+        // ResourceLeaseSet::add single-lookup idempotent fast-path preserves exact rollback semantics.
+        let mut ls = ResourceLeaseSet::default();
+        ls.add(standalone, ACCESS_READ);
+        ls.begin_tx();
+        ls.add(standalone, ACCESS_READ); // idempotent no-op
+        ls.add(standalone, ACCESS_WRITE); // upgrades READ -> READ|WRITE
+        ls.add(slices[0], ACCESS_READ);
+        ls.rollback_tx();
+        let after: Vec<_> = ls.iter().collect();
+        assert_eq!(after, vec![(standalone, ACCESS_READ)]);
+    }
 }
