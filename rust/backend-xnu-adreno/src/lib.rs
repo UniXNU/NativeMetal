@@ -832,6 +832,38 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         (self.params.flags & params_flags::OWNED_COHERENT) != 0
     }
 
+    fn is_compositor_exe_name(name: &str) -> bool {
+        matches!(name, "WindowServer" | "backboardd")
+    }
+
+    fn parse_coherent_iosurface_env(val: Option<&str>) -> bool {
+        match val {
+            Some(v) => !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"),
+            None => true,
+        }
+    }
+
+    fn coherent_client_iosurface_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
+                    if Self::is_compositor_exe_name(name) {
+                        return false;
+                    }
+                }
+            }
+            let env_val = std::env::var("NM_V2_COHERENT_CLIENT_IOSURFACE").ok();
+            Self::parse_coherent_iosurface_env(env_val.as_deref())
+        })
+    }
+
+    pub fn import_rw_coherent_supported(&self) -> bool {
+        self.owned_is_coherent()
+            && (self.params.flags & params_flags::IMPORT_RW_COHERENT) != 0
+            && Self::coherent_client_iosurface_enabled()
+    }
+
     pub fn has_memory_pressure(&mut self) -> Result<bool, XnuAdrenoError> {
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
@@ -2872,13 +2904,19 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         let want_gpu_ro =
             is_imported && (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
         // Opt-in WB inner-shareable IO coherence for non-IOSurface RW host imports
-        // (`newBufferWithBytesNoCopy:` on ordinary VM_WIMG_DEFAULT user RAM, e.g. llama.cpp /
-        // Geekbench compute buffers). External IOSurfaces keep writeback=0,shareability=2 so
-        // WindowServer and DPU scanout maintenance remain completely unchanged.
+        // (`newBufferWithBytesNoCopy:` on ordinary VM_WIMG_DEFAULT user RAM) AND for
+        // non-compositor client `ExternalIoSurface` RW imports when kernel advertises
+        // `IMPORT_RW_COHERENT` (eliminating per-frame 6-20 MiB kernel `dc civac` on client
+        // drawables while keeping WindowServer / DPU scanout and WC surfaces non-coherent
+        // with automatic `K_IORETURN_BAD_ARGUMENT` fallback to `writeback=0, shareability=2`).
+        let allow_coherent_iosurface = req.kind
+            == native_metal_schema::ResourceKind::ExternalIoSurface as u16
+            && self.import_rw_coherent_supported();
         let want_rw_coherent_import = is_imported
-            && req.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16
             && !want_gpu_ro
-            && self.owned_is_coherent();
+            && self.owned_is_coherent()
+            && (req.kind == native_metal_schema::ResourceKind::Buffer as u16
+                || allow_coherent_iosurface);
         let writeback = u32::from((!is_imported && self.owned_is_coherent()) || want_rw_coherent_import);
         let shareability = if writeback != 0 {
             map_perm::SHARE_INNER
@@ -4468,6 +4506,82 @@ mod tests {
         let f3 = backend.submit_ibs(&[&small_ib], None, 1_000_000).unwrap();
         assert_eq!(backend.pm4_ring_size_bytes(), PM4_RING_INITIAL_BYTES_CLIENT);
         let _ = f3;
+    }
+    #[test]
+    fn r5_client_iosurface_rw_coherent_and_uncached_fallback() {
+        assert!(XnuAdrenoBackend::<MockXnuTransport>::is_compositor_exe_name("WindowServer"));
+        assert!(XnuAdrenoBackend::<MockXnuTransport>::is_compositor_exe_name("backboardd"));
+        assert!(!XnuAdrenoBackend::<MockXnuTransport>::is_compositor_exe_name("java"));
+        assert!(XnuAdrenoBackend::<MockXnuTransport>::parse_coherent_iosurface_env(None));
+        assert!(XnuAdrenoBackend::<MockXnuTransport>::parse_coherent_iosurface_env(Some("1")));
+        assert!(!XnuAdrenoBackend::<MockXnuTransport>::parse_coherent_iosurface_env(Some("0")));
+        assert!(!XnuAdrenoBackend::<MockXnuTransport>::parse_coherent_iosurface_env(Some("false")));
+
+        #[repr(align(4096))]
+        struct AlignedSurf([u8; 8192]);
+        let mut surf = Box::new(AlignedSurf([0u8; 8192]));
+        let mk_req = |ptr: *mut u8| ResourceAllocRequest {
+            kind: ResourceKind::ExternalIoSurface as u16,
+            size_bytes: 8192,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: 32,
+            height: 32,
+            stride_bytes: 256,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: map_perm::READ | map_perm::WRITE,
+                capability_flags: 0,
+            },
+            external_handle: Some(ptr as u64),
+        };
+
+        // 1. With IMPORT_RW_COHERENT advertised, client ExternalIoSurface RW upgrades to WB-IS OwnedCoherent.
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::IMPORT_RW_COHERENT | params_flags::SUBMIT_MANIFEST;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        assert!(backend.import_rw_coherent_supported());
+        let desc = backend.allocate_or_import(&mk_req(surf.0.as_mut_ptr())).unwrap();
+        assert_eq!(desc.visibility.coherency_mode, CoherencyMode::OwnedCoherent as u32);
+        assert_eq!(
+            desc.visibility.capability_flags
+                & (visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU),
+            0
+        );
+        assert_ne!(desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED, 0);
+        assert_ne!(desc.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND, 0);
+        assert_eq!(backend.transport().last_mapped_writeback, Some(1));
+        assert_eq!(backend.transport().last_mapped_shareability, Some(map_perm::SHARE_INNER));
+        backend.make_gpu_visible(desc.token).unwrap();
+        backend.make_cpu_visible(desc.token).unwrap();
+        assert_eq!(backend.cpu_clean_count, 0);
+        assert_eq!(backend.cpu_invalidate_count, 0);
+
+        // 2. If kernel rejects WB-IS (e.g. owner_uncached_ WC surface / render_server / boot-arg=0),
+        //    cleanly falls back to non-coherent writeback=0, shareability=SHARE_OUTER + HostImportExplicitMaint.
+        let mut tr2 = MockXnuTransport::default();
+        tr2.params_flags |= params_flags::IMPORT_RW_COHERENT;
+        tr2.reject_rw_coherent_map = true;
+        let mut backend2 = XnuAdrenoBackend::new(tr2, 1).unwrap();
+        let desc2 = backend2.allocate_or_import(&mk_req(surf.0.as_mut_ptr())).unwrap();
+        assert_eq!(desc2.visibility.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
+        assert_ne!(desc2.visibility.capability_flags & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU, 0);
+        assert_ne!(desc2.visibility.capability_flags & visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU, 0);
+        assert_eq!(backend2.transport().last_mapped_writeback, Some(0));
+        assert_eq!(backend2.transport().last_mapped_shareability, Some(map_perm::SHARE_OUTER));
+
+        // 3. Without IMPORT_RW_COHERENT (WindowServer or older kernel), stays non-coherent without retry.
+        let tr3 = MockXnuTransport::default();
+        assert_eq!(tr3.params_flags & params_flags::IMPORT_RW_COHERENT, 0);
+        let mut backend3 = XnuAdrenoBackend::new(tr3, 1).unwrap();
+        assert!(!backend3.import_rw_coherent_supported());
+        let desc3 = backend3.allocate_or_import(&mk_req(surf.0.as_mut_ptr())).unwrap();
+        assert_eq!(desc3.visibility.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
+        assert_eq!(backend3.transport().last_mapped_writeback, Some(0));
+        assert_eq!(backend3.transport().last_mapped_shareability, Some(map_perm::SHARE_OUTER));
     }
 }
 

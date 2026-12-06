@@ -57,6 +57,9 @@ pub mod params_flags {
     pub const STATUS_PAGE: u32 = 32;
     /// Method 21 (`NativeAdrenoAbiSubmitManifestFlexHdr` + packed IBs and accesses) accepted.
     pub const SUBMIT_MANIFEST_FLEX: u32 = 64;
+    /// Non-compositor client `VM_WIMG_DEFAULT` RW host imports (including `ExternalIoSurface`) may
+    /// request hardware-coherent WB inner-shareable SMMU mappings (`writeback=1, shareability=3`).
+    pub const IMPORT_RW_COHERENT: u32 = 128;
 }
 
 pub mod manifest_flags {
