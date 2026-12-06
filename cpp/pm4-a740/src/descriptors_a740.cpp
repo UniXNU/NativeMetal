@@ -1037,6 +1037,43 @@ static NmEmitStatus pack_texture_descriptor_impl(const NmA740TextureDescParams *
          params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
     const float clamped_lod = std::clamp(min_lod_clamp, 0.0f, 15.996f);
 
+    auto compute_min_3d_layer_size = [&]() -> uint64_t {
+        const uint32_t bw = is_bc ? 4u : 1u;
+        const uint32_t bh = is_bc ? 4u : 1u;
+        const uint32_t cpp = tex_format_block_bytes(params->pixel_format);
+        uint64_t slice0 = array_pitch;
+        uint64_t min_3d_layer_size = 0;
+        uint64_t last_slice_size = slice0;
+        uint32_t prev_pitch = params->stride_bytes;
+        for (uint32_t lvl = 1u; lvl < mips; ++lvl) {
+            const uint32_t lw = (params->width >> lvl) ? (params->width >> lvl) : 1u;
+            const uint32_t lh = (params->height >> lvl) ? (params->height >> lvl) : 1u;
+            const uint32_t bx = (lw + bw - 1u) / bw;
+            uint32_t by = (lh + bh - 1u) / bh;
+            if (lvl == mips - 1u) {
+                by = (by + 3u) & ~3u;
+            }
+            const uint32_t pitch_l = ((bx * cpp) + 63u) & ~63u;
+            uint64_t s = 0;
+            if (min_3d_layer_size != 0) {
+                s = min_3d_layer_size;
+            } else {
+                s = slice0 >> (2u * lvl);
+                if (s == 0) s = 1;
+                const uint64_t min_plane = static_cast<uint64_t>(by) * static_cast<uint64_t>(pitch_l);
+                if (pitch_l != prev_pitch / 2u || s < min_plane) {
+                    min_3d_layer_size = s = min_plane;
+                }
+                if ((s & 4095ULL) != 0ULL) {
+                    min_3d_layer_size = s = (s + 4095ULL) & ~4095ULL;
+                }
+            }
+            last_slice_size = s;
+            prev_pitch = pitch_l;
+        }
+        return last_slice_size;
+    };
+
     if (is_a840) {
         // Match Mesa 85fda3b36405 `fdl/fd6_view.cc:349-431` & `a8xx_descriptors.xml` bit-for-bit.
         out_dwords[0] = static_cast<uint32_t>(pixel_va & 0xFFFFFFC0ULL);
@@ -1076,6 +1113,12 @@ static NmEmitStatus pack_texture_descriptor_impl(const NmA740TextureDescParams *
             out_dwords[9] = (((params->plane1_stride_bytes >> 6u) & 0x3FFu) << 17u);
         } else {
             out_dwords[7] = ((array_pitch >> 12u) & 0x7FFFFFu);
+            if (params->tex_type == NM_A740_TEX_3D) {
+                // Mesa fd6_view.cc:415-417 & a8xx_descriptors.xml: MIN_ARRAY_SLIZE_OFFSET (bits 27:24, shr 12).
+                const uint64_t last_slice_size = compute_min_3d_layer_size();
+                out_dwords[7] |=
+                    ((static_cast<uint32_t>(std::min<uint64_t>(last_slice_size, 15ULL * 4096ULL) >> 12u) & 0xFu) << 24u);
+            }
             out_dwords[9] = (pack_ufixed_12_8(clamped_lod) << 19u);
             if (is_ubwc) {
                 const uint64_t flag_va = params->gpu_va;
@@ -1123,40 +1166,7 @@ static NmEmitStatus pack_texture_descriptor_impl(const NmA740TextureDescParams *
     if (params->tex_type == NM_A740_TEX_3D) {
         // Mesa fd6_view.cc:341-344 + fd6_layout.c:291-324: Adreno A6xx/A7xx TPL1 requires
         // TEX_MEMOBJ_3_MIN_LAYERSZ to match the last mip level's 4 KiB-aligned 3D slice stride.
-        const bool is_bc = is_bc_tex_format(params->pixel_format);
-        const uint32_t bw = is_bc ? 4u : 1u;
-        const uint32_t bh = is_bc ? 4u : 1u;
-        const uint32_t cpp = tex_format_block_bytes(params->pixel_format);
-        uint64_t slice0 = array_pitch;
-        uint64_t min_3d_layer_size = 0;
-        uint64_t last_slice_size = slice0;
-        uint32_t prev_pitch = params->stride_bytes;
-        for (uint32_t lvl = 1u; lvl < mips; ++lvl) {
-            const uint32_t lw = (params->width >> lvl) ? (params->width >> lvl) : 1u;
-            const uint32_t lh = (params->height >> lvl) ? (params->height >> lvl) : 1u;
-            const uint32_t bx = (lw + bw - 1u) / bw;
-            uint32_t by = (lh + bh - 1u) / bh;
-            if (lvl == mips - 1u) {
-                by = (by + 3u) & ~3u;
-            }
-            const uint32_t pitch_l = ((bx * cpp) + 63u) & ~63u;
-            uint64_t s = 0;
-            if (min_3d_layer_size != 0) {
-                s = min_3d_layer_size;
-            } else {
-                s = slice0 >> (2u * lvl);
-                if (s == 0) s = 1;
-                const uint64_t min_plane = static_cast<uint64_t>(by) * static_cast<uint64_t>(pitch_l);
-                if (pitch_l != prev_pitch / 2u || s < min_plane) {
-                    min_3d_layer_size = s = min_plane;
-                }
-                if ((s & 4095ULL) != 0ULL) {
-                    min_3d_layer_size = s = (s + 4095ULL) & ~4095ULL;
-                }
-            }
-            last_slice_size = s;
-            prev_pitch = pitch_l;
-        }
+        const uint64_t last_slice_size = compute_min_3d_layer_size();
         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_MIN_LAYERSZ(
             static_cast<uint32_t>(std::min<uint64_t>(last_slice_size, 15ULL * 4096ULL)));
     }

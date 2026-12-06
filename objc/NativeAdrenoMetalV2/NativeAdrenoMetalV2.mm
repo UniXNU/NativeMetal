@@ -17578,6 +17578,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
 }
 - (pid_t)responsibleProcess { return _responsiblePid; }
 - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
+static void nm_v2_note_ws_commit_cb(id cb);
 - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
     if (!cb) return;
     [cb _runCommitTimeUboCopies];
@@ -17633,6 +17634,10 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         }
         cb->_committedFlag = YES;
         [_inFlightCommitted addObject:cb];
+        // Track every committed non-scanout CB BEFORE releasing `_queueCond` or dispatching
+        // async `_submitQueue` work so the GPU scanout thread (`gpres`) cannot race ahead of
+        // an in-flight WindowServer compositing or shadow-sync commit.
+        nm_v2_note_ws_commit_cb((id)cb);
     }
 
     // Move continuous committed prefix from `_enqueuedOrder` into `_readyToSubmit`
@@ -20227,22 +20232,60 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 }
 static thread_local bool gNmV2InScanoutThread = false;
 static NMV2Lock gNmV2LastWsCbLock{};
-static __weak id gNmV2LastWsCommitCb = nil;
+static constexpr size_t kNMV2PendingWsCbCap = 32u;
+static __weak id gNmV2PendingWsCbs[kNMV2PendingWsCbCap] = {};
+static size_t gNmV2PendingWsCbHead = 0u;
 
-static inline void nm_v2_note_ws_commit_cb(id cb) {
+static void nm_v2_note_ws_commit_cb(id cb) {
     if (!cb || gNmV2InScanoutThread || !nm_v2_use_realtime_executors()) return;
+    // Keep any loaded weak refs alive until after gNmV2LastWsCbLock unlocks so dealloc
+    // can never run while holding the leaf lock.
+    id retainScratch[kNMV2PendingWsCbCap] = {};
+    size_t retainCount = 0u;
     NMV2_LOCK_RAW(gNmV2LastWsCbLock) {
-        gNmV2LastWsCommitCb = cb;
+        size_t emptySlot = kNMV2PendingWsCbCap;
+        bool alreadyTracked = false;
+        for (size_t i = 0; i < kNMV2PendingWsCbCap; ++i) {
+            id cur = gNmV2PendingWsCbs[i];
+            if (cur) {
+                retainScratch[retainCount++] = cur;
+                if (cur == cb) {
+                    alreadyTracked = true;
+                    break;
+                }
+            } else if (emptySlot == kNMV2PendingWsCbCap) {
+                emptySlot = i;
+            }
+        }
+        if (!alreadyTracked) {
+            if (emptySlot < kNMV2PendingWsCbCap) {
+                gNmV2PendingWsCbs[emptySlot] = cb;
+            } else {
+                gNmV2PendingWsCbs[gNmV2PendingWsCbHead] = cb;
+                gNmV2PendingWsCbHead = (gNmV2PendingWsCbHead + 1u) % kNMV2PendingWsCbCap;
+            }
+        }
     }
+    (void)retainScratch;
 }
 
 static inline void nm_v2_wait_ws_commit_cb(void) {
-    id<MTLCommandBuffer> cb = nil;
+    id<MTLCommandBuffer> pending[kNMV2PendingWsCbCap] = {};
+    size_t count = 0u;
     NMV2_LOCK_RAW(gNmV2LastWsCbLock) {
-        cb = (id<MTLCommandBuffer>)gNmV2LastWsCommitCb;
+        for (size_t i = 0; i < kNMV2PendingWsCbCap; ++i) {
+            id cur = gNmV2PendingWsCbs[i];
+            gNmV2PendingWsCbs[i] = nil;
+            if (cur) {
+                pending[count++] = (id<MTLCommandBuffer>)cur;
+            }
+        }
+        gNmV2PendingWsCbHead = 0u;
     }
-    if (cb) {
-        [cb waitUntilScheduled];
+    for (size_t i = 0; i < count; ++i) {
+        if ([pending[i] status] < MTLCommandBufferStatusScheduled) {
+            [pending[i] waitUntilScheduled];
+        }
     }
 }
 
@@ -20272,7 +20315,6 @@ static inline void nm_v2_wait_ws_commit_cb(void) {
             inlineCommitEnabled &&
             !(_hasGpuCommands && !nm_v2_is_window_server_proc() && isHeavyOrGl);
         [_queue _commitBuffer:self preferInline:preferInline];
-        nm_v2_note_ws_commit_cb((id)self);
         return;
     }
     [self _runCommitTimeUboCopies];
@@ -20286,6 +20328,7 @@ static inline void nm_v2_wait_ws_commit_cb(void) {
         }
     }
     if (shouldRun) {
+        nm_v2_note_ws_commit_cb((id)self);
         [self _executeCommitOnSubmitQueue];
     }
 }

@@ -1005,6 +1005,7 @@ NmEmitStatus IbWriter::emit_raw_words(const uint32_t *words, uint32_t count) {
 NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
     // Coalesce redundant back-to-back barriers when no GPU memory/draw/dispatch/blit work
     // has been emitted since the previous barrier satisfied the requested clean/invalidate phases.
+    const bool use_cache_clean = is_a750() || is_a840();
     const bool want_ccu_clean = clean_ccu && !barrier_ccu_flushed_;
     const bool want_uche_clean = flush_writes && !barrier_uche_flushed_;
     const bool did_clean = want_ccu_clean || want_uche_clean;
@@ -1012,7 +1013,7 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
     const bool want_ccu_inv =
         (clean_ccu && invalidate_reads) && (did_clean || !barrier_ccu_invalidated_);
     const bool want_uche_inv =
-        (invalidate_reads || (is_a750() && want_uche_clean)) &&
+        (invalidate_reads || (use_cache_clean && want_uche_clean)) &&
         (did_clean || !barrier_uche_invalidated_);
     if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
         return NM_EMIT_OK;
@@ -1042,7 +1043,7 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
         // Also flush depth CCU so UBWC/Sysmem Depth32F writes land before TPL1/A2D reads (#225).
         st = emit_ev(CCU_CLEAN_DEPTH);
         if (st != NM_EMIT_OK) return st;
-        // On A7XX, clean blit/resolve cache (FD_CCU_CLEAN_BLIT_CACHE) so A2D clear/copy/resolve
+        // On A7XX/A8XX, clean blit/resolve cache (FD_CCU_CLEAN_BLIT_CACHE) so A2D clear/copy/resolve
         // writes are visible via UCHE/TPL1.
         st = emit_ev(CCU_RESOLVE_CLEAN);
         if (st != NM_EMIT_OK) return st;
@@ -1052,9 +1053,10 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
             NmEmitStatus st = emit_ev(CCU_RESOLVE_CLEAN);
             if (st != NM_EMIT_OK) return st;
         }
-        if (is_a750()) {
-            // Adreno 750 ubwc_coherency_quirk (Mesa tu_cmd_buffer.cc:10298):
-            // emit CACHE_CLEAN before WFI + CACHE_INVALIDATE7.
+        if (use_cache_clean) {
+            // Adreno 750 / 840 (a7xx_gen3 ubwc_coherency_quirk, Mesa tu_cmd_buffer.cc:10298 &
+            // real A840 golden log): CACHE_FLUSH7 is unreliable; emit CACHE_CLEAN before WFI +
+            // CACHE_INVALIDATE7.
             NmEmitStatus st = emit_ev(CACHE_CLEAN);
             if (st != NM_EMIT_OK) return st;
         } else {
@@ -1096,6 +1098,12 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
         }
         NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
+        if (is_a840()) {
+            // Mesa tu_cmd_buffer.cc:6408-6413 & A840 golden log: A8XX removed implicit WFM
+            // before CP indirect reads; follow final WFI with explicit CP_WAIT_FOR_ME.
+            st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
         if (want_ccu_inv) barrier_ccu_invalidated_ = true;
         if (want_uche_inv) barrier_uche_invalidated_ = true;
         barrier_wfi_done_ = true;
@@ -1107,17 +1115,25 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
         if (st != NM_EMIT_OK) return st;
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
+        if (is_a840()) {
+            st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
         barrier_wfi_done_ = true;
         return NM_EMIT_OK;
+    }
+    if (is_a840()) {
+        NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
     }
     return NM_EMIT_OK;
 }
 
 NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
     // SYSMEM RB-color -> TPL1 framebuffer-fetch barrier (Mesa tu_cmd_buffer.cc:374-398, 10283-10310):
-    // 1. Clean color CCU + A7XX blit/resolve cache (+ A750 CACHE_CLEAN for ubwc_coherency_quirk).
+    // 1. Clean color CCU + A7XX/A8XX blit/resolve cache (+ A750/A840 CACHE_CLEAN for ubwc_coherency_quirk).
     // 2. Drain via CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE before any invalidation.
-    // 3. Invalidate color CCU + CACHE_INVALIDATE7 + CP_WAIT_FOR_IDLE.
+    // 3. Invalidate color CCU + CACHE_INVALIDATE7 + CP_WAIT_FOR_IDLE (+ A840 CP_WAIT_FOR_ME).
     const auto emit_ev = [&](enum vgt_event_type ev) -> NmEmitStatus {
         const auto ev0 = CP_EVENT_WRITE7_0(
             .event = ev,
@@ -1132,7 +1148,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
     if (st != NM_EMIT_OK) return st;
     st = emit_ev(CCU_RESOLVE_CLEAN);
     if (st != NM_EMIT_OK) return st;
-    if (is_a750()) {
+    if (is_a750() || is_a840()) {
         st = emit_ev(CACHE_CLEAN);
         if (st != NM_EMIT_OK) return st;
     }
@@ -1147,7 +1163,13 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
     st = emit_ev(CACHE_INVALIDATE7);
     if (st != NM_EMIT_OK) return st;
 
-    return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    if (is_a840()) {
+        st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
 }
 
 NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
@@ -1307,6 +1329,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
             PC_UNKNOWN_980B(A8XX, .dword = 0x00800280u),
             RB_RESOLVE_CNTL_5(A8XX, .dword = 0x00000001u),
             SP_UNKNOWN_AB23(A8XX, .dword = 0u),
+            GRAS_LRZ_BUFFER_SLICE_PITCH(A8XX, .dword = 0u),
             A6XX_RB_UNKNOWN_8819(.dword = 0u),
             A6XX_RB_UNKNOWN_881A(.dword = 0u),
             A6XX_RB_UNKNOWN_881B(.dword = 0u),
@@ -1348,6 +1371,9 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         };
         st = emit_pkt4(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0u).reg, bicubic_weights, 5);
         if (st != NM_EMIT_OK) return st;
+        // SP_UNKNOWN_AB22 (0xab22) is A7XX-only; A8XX uses SP_UNKNOWN_AB23 (0xab23) above.
+        st = emit_reg32(SP_UNKNOWN_AB22(A7XX, .dword = 0u));
+        if (st != NM_EMIT_OK) return st;
     }
 
     // 4. Adreno 740 static registers via PKT4 (matching Mesa tu6_init_static_regs & golden
@@ -1355,7 +1381,6 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     const struct fd_reg_pair static_ctx[] = {
         SP_HLSQ_MODE_CNTL(A7XX, .dword = 0u),
         SP_UNKNOWN_AB01(A7XX, .dword = 0u),
-        SP_UNKNOWN_AB22(A7XX, .dword = 0u),
         SP_UNKNOWN_B310(A7XX, .dword = 0u),
         SP_GFX_USIZE(A7XX, .dword = 0u),
         A6XX_SP_UNKNOWN_A9A8(.dword = 0u),

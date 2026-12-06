@@ -1164,7 +1164,11 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
 
     bool dummy_dis = false;
     const auto gmem_hw_samples = map_gmem_samples(gmem_sample_count, dummy_dis);
-    const uint64_t gmem_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_offset);
+    // Mesa tu_clear_blit.cc:1766,6029: on A8XX, TILE6_2 GMEM addresses are raw gmem_offset
+    // without adding gmem_base (0x100000).
+    const uint64_t gmem_va = writer.is_a840()
+        ? static_cast<uint64_t>(gmem_offset)
+        : (NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_offset));
 
     // 1. r2d_coords (full render area; clipped per-tile by GRAS_A2D_SCISSOR + TPL1_A2D_WINDOW_OFFSET).
     const auto d_tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
@@ -2494,7 +2498,7 @@ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
     if (st != NM_EMIT_OK) return st;
     st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
     if (st != NM_EMIT_OK) return st;
-    if (writer.is_a750()) {
+    if (writer.is_a750() || writer.is_a840()) {
         st = emit_event_write7(writer, CACHE_CLEAN);
         if (st != NM_EMIT_OK) return st;
     }
@@ -2508,7 +2512,13 @@ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
     if (st != NM_EMIT_OK) return st;
     st = emit_event_write7(writer, CACHE_INVALIDATE7);
     if (st != NM_EMIT_OK) return st;
-    return writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    if (writer.is_a840()) {
+        st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
 }
 
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {

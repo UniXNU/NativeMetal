@@ -310,7 +310,7 @@ private:
     static constexpr uint32_t kIb1PreambleDwordsA840 = 468;
     static constexpr uint32_t kStateRestoreReserveDwordsA740 = 434;
     static constexpr uint32_t kStateRestoreReserveDwordsA750 = 482;
-    static constexpr uint32_t kStateRestoreReserveDwordsA840 = 564;
+    static constexpr uint32_t kStateRestoreReserveDwordsA840 = 568;
     [[nodiscard]] static uint64_t ib2_padded_dwords(uint64_t count) {
         return count == 0ULL ? 0ULL : ((count + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL));
     }

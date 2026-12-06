@@ -3265,6 +3265,11 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    bool is_reuse,
                                    uint32_t saved_clear_depth_bits) {
     lrz_out = NmSysmemLrzState{};
+    if (writer.is_a840()) {
+        // Adreno 840 (gen8_2_1, num_slices=3) uses a distinct 3-slice LRZ layout (192x128 blocks,
+        // per-slice pitch via GRAS_LRZ_BUFFER_SLICE_PITCH @ 0x8110); skip A7XX 1-slice HW LRZ.
+        return NM_EMIT_OK;
+    }
     if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
         return NM_EMIT_OK;
     }

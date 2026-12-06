@@ -2259,7 +2259,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // exact Metal default state resets at every seam, and strict IB budget guard
                         // so fusion NEVER forces a GMEM -> Sysmem downgrade!
                         const uint32_t preamble_guard_dw =
-                            (limits.chip_id == NM_ADRENO750_CHIP_ID || NM_IS_ADRENO840_CHIP_ID(limits.chip_id)) ? 392u : 344u;
+                            NM_IS_ADRENO840_CHIP_ID(limits.chip_id)
+                                ? 472u
+                                : ((limits.chip_id == NM_ADRENO750_CHIP_ID) ? 392u : 344u);
                         const uint32_t eff_dw_limit =
                             (limits.max_dwords_per_ib > preamble_guard_dw)
                                 ? (limits.max_dwords_per_ib - preamble_guard_dw)
