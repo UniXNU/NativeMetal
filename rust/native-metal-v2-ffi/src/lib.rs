@@ -7787,7 +7787,10 @@ fn batch_commit_impl(
         let mut extra_clean_bytes = 0u64;
         for (tok, access) in frozen.leases.iter() {
             let root_tok = g.root_bo_token(tok);
-            let is_managed_nocopy = !g.managed_roots_phase3.is_empty()
+            // Disable R15-1 Managed NoCopy dcache-clean skip on Adreno 840 to prevent stale
+            // CPU-written glyph/texture uploads (black blocks / missing text).
+            let is_managed_nocopy = false
+                && !g.managed_roots_phase3.is_empty()
                 && g.managed_roots_phase3.contains(&root_tok.id);
             if is_managed_nocopy {
                 let root_desc = g.registry.get_live(root_tok).ok().map(|m| m.descriptor);

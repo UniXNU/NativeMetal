@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <map>
 #include <string>
@@ -288,9 +289,24 @@ bool fsync_fd(int fd) {
     return ::fsync(fd) == 0;
 }
 
+bool is_metal_sandbox_cache_dir(const char *cache_dir) {
+    return cache_dir && std::strstr(cache_dir, "/com.apple.metal/") != nullptr;
+}
+
+uint64_t key_prefix_u64(const NmAirCacheKey &key) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= static_cast<uint64_t>(key.bytes[i]) << (i * 8);
+    }
+    return v;
+}
+
 std::string cache_subdir_path(const char *cache_dir, const NmAirCacheKey &key) {
     std::string dir(cache_dir);
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    if (is_metal_sandbox_cache_dir(cache_dir)) {
+        return dir;
+    }
     dir.push_back('/');
     dir.append(key.hex, 2);
     dir.push_back('/');
@@ -300,6 +316,13 @@ std::string cache_subdir_path(const char *cache_dir, const NmAirCacheKey &key) {
 
 std::string cache_entry_path(const char *cache_dir, const NmAirCacheKey &key) {
     std::string p = cache_subdir_path(cache_dir, key);
+    if (is_metal_sandbox_cache_dir(cache_dir)) {
+        char fname[64];
+        std::snprintf(fname, sizeof(fname), "/functions%llu.data",
+                      static_cast<unsigned long long>(key_prefix_u64(key)));
+        p.append(fname);
+        return p;
+    }
     p.push_back('/');
     p.append(key.hex, 64);
     p.append(".nmir3");
@@ -866,22 +889,41 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
     put_bytes(file_buf, payload.data(), payload.size());
 
+    const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);
     const std::string sub = cache_subdir_path(cache_dir, *key);
-    if (!mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
+    if (!metal_sandbox && !mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
 
     const std::string final_path = cache_entry_path(cache_dir, *key);
-    char suffix[64];
-    std::snprintf(suffix, sizeof(suffix), ".%ld.%llu.tmp",
-                  static_cast<long>(::getpid()),
-                  static_cast<unsigned long long>(g_tmp_seq.fetch_add(1, std::memory_order_relaxed)));
-    const std::string tmp_path = sub + "/." + std::string(key->hex, 16) + suffix;
+    std::string tmp_path;
+    if (metal_sandbox) {
+        // Must match Chromium / macOS Seatbelt allow-metal-shader-cache regex:
+        //   ^<dir>/com\.apple\.metal/[^/]+/functions[0-9]*\.data(\.tmp)?$
+        tmp_path = final_path + ".tmp";
+    } else {
+        char suffix[64];
+        std::snprintf(suffix, sizeof(suffix), ".%ld.%llu.tmp",
+                      static_cast<long>(::getpid()),
+                      static_cast<unsigned long long>(g_tmp_seq.fetch_add(1, std::memory_order_relaxed)));
+        tmp_path = sub + "/." + std::string(key->hex, 16) + suffix;
+    }
 
-    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0 && metal_sandbox && errno == EEXIST) {
+        struct stat st_tmp{};
+        if (::stat(tmp_path.c_str(), &st_tmp) == 0 && (::time(nullptr) - st_tmp.st_mtime) > 30) {
+            (void)::unlink(tmp_path.c_str());
+            fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+        } else {
+            return NM_AIR_CACHE_HIT;
+        }
+    }
     if (fd < 0) return NM_AIR_CACHE_ERR_IO;
     // Ensure shared system cache entries written by _windowserver remain world-readable even under umask 0077.
-    struct stat fstb{};
-    if (::fstat(fd, &fstb) == 0 && (fstb.st_mode & 0444) != 0444) {
-        (void)::fchmod(fd, 0644);
+    if (!metal_sandbox) {
+        struct stat fstb{};
+        if (::fstat(fd, &fstb) == 0 && (fstb.st_mode & 0444) != 0444) {
+            (void)::fchmod(fd, 0644);
+        }
     }
 
     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
