@@ -371,8 +371,12 @@ typedef struct NmV2ViewportScissorEntry {
     uint32_t scissor_w;
     uint32_t scissor_h;
     uint32_t viewport_index;
-    uint32_t reserved;
+    uint32_t flags;
 } NmV2ViewportScissorEntry;
+
+#define NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1    (1u << 0)
+#define NM_V2_DEPTH_BIAS_DEPTH_CLIP_NEG1_TO_1  (1u << 6)
+#define NM_V2_DEPTH_BIAS_VP_XFORM_DISABLE      (1u << 7)
 
 int32_t nm_v2_batch_begin_render_pass(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc);
 int32_t nm_v2_batch_begin_render_pass_ex(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
@@ -644,6 +648,7 @@ int32_t nm_v2_batch_bind_render_pipeline_full(NmV2CommandBatch *batch,
 #define NM_V2_RP_EXT2_ALPHA_TO_ONE       (1u << 4)
 #define NM_V2_RP_EXT2_RASTER_DISCARD     (1u << 5)
 #define NM_V2_RP_EXT2_LOGIC_OP_ENABLE    (1u << 6)
+#define NM_V2_RP_EXT2_DEPTH_CLIP_NEG1_TO_1 (1u << 7)
 #define NM_V2_RP_EXT2_LOGIC_OP_SHIFT     8u
 #define NM_V2_RP_EXT2_LOGIC_OP_MASK      (0xFu << NM_V2_RP_EXT2_LOGIC_OP_SHIFT)
 
@@ -664,10 +669,31 @@ typedef struct NmV2RenderPipelineExt2 {
     uint32_t reserved1;
 } NmV2RenderPipelineExt2;
 
+typedef struct NmV2VisibilityPassDesc {
+    uint64_t buffer_id;
+    uint32_t buffer_gen;
+    uint16_t buffer_kind;
+    uint16_t buffer_flags;
+    uint32_t visibility_result_type; /* NmVisibilityResultType: 0=Reset, 1=Accumulate */
+    uint32_t reserved;
+    uint64_t scratch_id;
+    uint32_t scratch_gen;
+    uint16_t scratch_kind;
+    uint16_t scratch_flags;
+    uint64_t scratch_va;
+    uint32_t scratch_bytes;
+    uint32_t scratch_reserved;
+} NmV2VisibilityPassDesc;
+
 int32_t nm_v2_batch_begin_render_pass_mrt_ex(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
                                              const NmV2RenderAttachmentDesc *resolves_8,
                                              uint32_t resolve_mask,
                                              uint32_t render_array_length);
+int32_t nm_v2_batch_begin_render_pass_mrt_with_visibility(
+    NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+    const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
+    uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
+int32_t nm_v2_batch_set_visibility_result(NmV2CommandBatch *batch, uint32_t mode, uint64_t offset);
 int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch,
                                                    const NmV2RenderPipelineDesc *desc,
                                                    const NmV2RenderPipelineMrtExt *mrt_ext,

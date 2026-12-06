@@ -4785,6 +4785,197 @@ bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3) {
     return true;
 }
 
+static bool test_v23_argbuf_layout_nested_and_imageio() {
+    using namespace nm_refl_fixture;
+    // 1. Plain buffer at index 0 must be refused cleanly by nm_air_metallib_inspect_argument_buffer.
+    {
+        const std::vector<uint8_t> mtlb = build_synthetic_mtlb({
+            {"cikl_gainmap_fs", 1, kBcCiklReflection, sizeof(kBcCiklReflection), true},
+        });
+        NmAirInspectedArgBuf ab{};
+        const NmAirStatus st = nm_air_metallib_inspect_argument_buffer(
+            mtlb.data(), mtlb.size(), "cikl_gainmap_fs", 0u, nullptr, 0u, &ab);
+        if (st == NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] v23 plain buffer unexpectedly accepted as argument buffer\n");
+            nm_air_free_inspected_argument_buffer(&ab);
+            return false;
+        }
+        nm_air_free_inspected_argument_buffer(&ab);
+    }
+
+    // 2. Optional real ImageIO HDR converter metallib (set NM_TEST_IMAGEIO_METALLIB to verify the
+    //    4 xdr::convert_image_to_image_* kernels using buffers 1, 3, 6, 8 with nested prefix
+    //    air.struct_type_info, indirect_constant [[id(3)]], and up to id(37)).
+    const char *imageio_path = std::getenv("NM_TEST_IMAGEIO_METALLIB");
+    std::ifstream ifs;
+    if (imageio_path && imageio_path[0]) {
+        ifs.open(imageio_path, std::ios::binary);
+    }
+    if (ifs.is_open() && ifs.good()) {
+        const std::vector<uint8_t> ml((std::istreambuf_iterator<char>(ifs)),
+                                      std::istreambuf_iterator<char>());
+        struct ExpectedBuf {
+            uint32_t buf_idx;
+            uint32_t encoded_len;
+            uint32_t alignment;
+            bool has_slot3_const;
+            uint32_t slot3_off;
+            uint32_t slot3_sz;
+            uint32_t min_max_id;
+        };
+        const ExpectedBuf expected[] = {
+            {1u, 144u, 16u, true,  16u, 4u,  3u},
+            {3u, 128u, 16u, false,  0u, 0u,  0u},
+            {6u, 384u, 16u, true,  20u, 4u, 37u},
+            {8u, 384u, 16u, true,  64u, 4u,  3u},
+        };
+        const char *kernels[] = {
+            "xdr::convert_image_to_image_reduce",
+            "xdr::convert_image_to_image_block",
+            "xdr::convert_image_to_image_quad_loop",
+            "xdr::convert_image_to_image_loop",
+        };
+        for (const char *kname : kernels) {
+            for (const ExpectedBuf &exp : expected) {
+                NmAirInspectedArgBuf ab{};
+                const NmAirStatus st = nm_air_metallib_inspect_argument_buffer(
+                    ml.data(), ml.size(), kname, exp.buf_idx, nullptr, 0u, &ab);
+                if (st != NM_AIR_OK || ab.layout_count == 0u || !ab.layouts) {
+                    std::fprintf(stderr, "[FAIL] v23 %s buf=%u inspect failed st=%d\n",
+                                 kname, exp.buf_idx, st);
+                    nm_air_free_inspected_argument_buffer(&ab);
+                    return false;
+                }
+                const NmAirArgBufLayout &root = ab.layouts[0];
+                if (root.encoded_length != exp.encoded_len || root.alignment != exp.alignment) {
+                    std::fprintf(stderr, "[FAIL] v23 %s buf=%u got %u/%u expected %u/%u\n",
+                                 kname, exp.buf_idx, root.encoded_length, root.alignment,
+                                 exp.encoded_len, exp.alignment);
+                    nm_air_free_inspected_argument_buffer(&ab);
+                    return false;
+                }
+                bool found3 = false;
+                uint32_t s3_off = 0u, s3_sz = 0u, s3_kind = 999u, max_id = 0u;
+                for (uint32_t i = 0u; i < root.slot_count; ++i) {
+                    const NmAirArgBufSlot &s = ab.slots[root.slot_start + i];
+                    max_id = std::max(max_id, s.argument_index);
+                    if (s.argument_index == 3u) {
+                        found3 = true;
+                        s3_kind = s.kind;
+                        s3_off = s.byte_offset;
+                        s3_sz = s.byte_size;
+                    }
+                }
+                if (found3 != exp.has_slot3_const ||
+                    (found3 && (s3_kind != NM_AIR_ARGBUF_CONSTANT ||
+                                s3_off != exp.slot3_off || s3_sz < exp.slot3_sz)) ||
+                    max_id < exp.min_max_id) {
+                    std::fprintf(stderr,
+                                 "[FAIL] v23 %s buf=%u slot3 found=%d kind=%u off=%u sz=%u max_id=%u (exp found=%d off=%u sz>=%u max>=%u)\n",
+                                 kname, exp.buf_idx, found3 ? 1 : 0, s3_kind, s3_off, s3_sz, max_id,
+                                 exp.has_slot3_const ? 1 : 0, exp.slot3_off, exp.slot3_sz, exp.min_max_id);
+                    nm_air_free_inspected_argument_buffer(&ab);
+                    return false;
+                }
+                nm_air_free_inspected_argument_buffer(&ab);
+            }
+            NmAirInspectedArgBuf bad{};
+            if (nm_air_metallib_inspect_argument_buffer(ml.data(), ml.size(), kname, 99u, nullptr, 0u, &bad) == NM_AIR_OK) {
+                std::fprintf(stderr, "[FAIL] v23 %s buf=99 unexpectedly succeeded\n", kname);
+                nm_air_free_inspected_argument_buffer(&bad);
+                return false;
+            }
+            nm_air_free_inspected_argument_buffer(&bad);
+        }
+        std::printf("[PASS] v23 ImageIO.metallib xdr::convert_image_to_image_{reduce,block,quad_loop,loop} argbuf layouts match (144/128/384/384, slot3 @16/@20/@64, id<=37+)\n");
+    } else {
+        std::printf("[PASS] v23 synthetic plain-buffer argbuf rejection verified (NM_TEST_IMAGEIO_METALLIB not set)\n");
+    }
+    return true;
+}
+static bool test_air_mad_intrinsics(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tf16 = mb.t_half();
+    const uint32_t tv4f32 = mb.t_vec(tf32, 4);
+    const uint32_t tv3f16 = mb.t_vec(tf16, 3);
+    const uint32_t tp_v4f32 = mb.t_ptr(tv4f32, 1);
+    const uint32_t tp_v3f16 = mb.t_ptr(tv3f16, 1);
+
+    const uint32_t mad_v4f32_t = mb.t_fn(tv4f32, {tv4f32, tv4f32, tv4f32});
+    const uint32_t mad_v3f16_t = mb.t_fn(tv3f16, {tv3f16, tv3f16, tv3f16});
+    const uint32_t fn_mad_v4f32 = mb.add_func("air.mad.v4f32", mad_v4f32_t, true);
+    const uint32_t fn_mad_v3f16 = mb.add_func("air.fast_mad.v3f16", mad_v3f16_t, true);
+
+    const uint32_t main_t = mb.t_fn(tv, {tp_v4f32, tp_v3f16, ti32});
+    const uint32_t fidx = mb.add_func("air_mad_cs", main_t, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+    const uint32_t c2 = mb.add_const_int(ti32, 2);
+    const uint32_t c3 = mb.add_const_int(ti32, 3);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    auto ld_elem = [&](uint32_t base, uint32_t ptr_t, uint32_t elem_t, uint32_t idx_v) -> uint32_t {
+        AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = ptr_t; gp.aux_type_id = elem_t;
+        gp.operands = {base, idx_v};
+        const uint32_t p = mb.emit(fidx, 0, gp);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = elem_t; ld.operands = {p};
+        return mb.emit(fidx, 0, ld);
+    };
+    auto st_elem = [&](uint32_t base, uint32_t ptr_t, uint32_t elem_t, uint32_t idx_v, uint32_t val_v) {
+        AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = ptr_t; gp.aux_type_id = elem_t;
+        gp.operands = {base, idx_v};
+        const uint32_t p = mb.emit(fidx, 0, gp);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {p, val_v};
+        mb.emit(fidx, 0, st, false);
+    };
+
+    const uint32_t fa = ld_elem(args[0], tp_v4f32, tv4f32, c0);
+    const uint32_t fb = ld_elem(args[0], tp_v4f32, tv4f32, c1);
+    const uint32_t fc = ld_elem(args[0], tp_v4f32, tv4f32, c2);
+    AirInst cf32{}; cf32.kind = InstKind::Call; cf32.type_id = tv4f32;
+    cf32.callee_val_id = mb.mod.functions[fn_mad_v4f32].value_id;
+    cf32.operands = {fa, fb, fc};
+    st_elem(args[0], tp_v4f32, tv4f32, c3, mb.emit(fidx, 0, cf32));
+
+    const uint32_t ha = ld_elem(args[1], tp_v3f16, tv3f16, c0);
+    const uint32_t hb = ld_elem(args[1], tp_v3f16, tv3f16, c1);
+    const uint32_t hc = ld_elem(args[1], tp_v3f16, tv3f16, c2);
+    AirInst cf16{}; cf16.kind = InstKind::Call; cf16.type_id = tv3f16;
+    cf16.callee_val_id = mb.mod.functions[fn_mad_v3f16].value_id;
+    cf16.operands = {ha, hb, hc};
+    st_elem(args[1], tp_v3f16, tv3f16, c3, mb.emit(fidx, 0, cf16));
+
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "air_mad_cs";
+    ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {
+        make_buf_arg(0, 0, 1, 0, 16),
+        make_buf_arg(1, 1, 1, 0, 8),
+        make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+    };
+    LoweringOptions opts;
+    opts.allow_fp16 = true;
+    opts.capture_nir = true;
+    opts.capture_disasm = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] test_air_mad_intrinsics failed st=%d err=%s\n",
+                     res.status, res.error_detail.c_str());
+        return false;
+    }
+    std::printf("[PASS] test_air_mad_intrinsics (%zu ir3 bytes)\n", res.ir3_bytes.size());
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -5109,6 +5300,8 @@ int main() {
 
     if (!test_v21_tier2_argbuf_global_addr_no_tier1_hijack(ir3)) ++failures;
     if (!test_v22_fp16_and_fast_derivatives(ir3)) ++failures;
+    if (!test_v23_argbuf_layout_nested_and_imageio()) ++failures;
+    if (!test_air_mad_intrinsics(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

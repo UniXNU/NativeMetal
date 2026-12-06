@@ -424,6 +424,10 @@ enum pc_di_primtype map_prim_type(uint32_t pt, bool &valid) {
             return DI_PT_TRILIST;
         case NM_PRIM_TRIANGLE_STRIP:
             return DI_PT_TRISTRIP;
+        case NM_PRIM_LINE_LOOP:
+            return DI_PT_LINELOOP;
+        case NM_PRIM_TRIANGLE_FAN:
+            return DI_PT_TRIFAN;
         default:
             valid = false;
             return DI_PT_NONE;
@@ -2242,10 +2246,11 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     );
     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(A7XX, .min = 0.0625f, .max = 4092.0f);
     const auto gras_pt_sz = GRAS_SU_POINT_SIZE(A7XX, .gras_su_point_size = 1.0f);
+    const bool neg1_to_1 = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
     const auto gras_cl = GRAS_CL_CNTL(
         A7XX,
         .z_clamp_enable = true,
-        .zero_gb_scale_z = true,
+        .zero_gb_scale_z = !neg1_to_1,
         .vp_clip_code_ignore = true,
     );
 
@@ -2829,8 +2834,9 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         // Metal clip-space Y points up while screen Y points down -> negative YSCALE (golden sub1:2811).
         const float yscale = -pl.height * 0.5f;
         const float yoffset = pl.origin_y + pl.height * 0.5f;
-        const float zscale = pl.zfar - pl.znear;
-        const float zoffset = pl.znear;
+        const bool neg1_to_1 = ((pl.flags & NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
+        const float zscale = neg1_to_1 ? (0.5f * (pl.zfar - pl.znear)) : (pl.zfar - pl.znear);
+        const float zoffset = neg1_to_1 ? (0.5f * (pl.znear + pl.zfar)) : pl.znear;
 
         const auto vxoff = GRAS_CL_VIEWPORT_XOFFSET(A7XX, idx, .gras_cl_viewport_xoffset = xoffset);
         const auto vxsc = GRAS_CL_VIEWPORT_XSCALE(A7XX, idx, .gras_cl_viewport_xscale = xscale);
@@ -3173,13 +3179,18 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
     }
     if ((flags & NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE) != 0u) {
         const bool clamp_mode = (depth_clip_clamp != 0u);
+        const bool neg1_to_1 = ((flags & NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
+        const bool vp_xform_dis = ((flags & NM_DEPTH_BIAS_FLAG_VP_XFORM_DISABLE) != 0u);
         const auto gras_cl = GRAS_CL_CNTL(
             A7XX,
-            .znear_clip_disable = clamp_mode,
-            .zfar_clip_disable = clamp_mode,
-            .z_clamp_enable = true,
-            .zero_gb_scale_z = true,
+            .clip_disable = vp_xform_dis,
+            .znear_clip_disable = clamp_mode || vp_xform_dis,
+            .zfar_clip_disable = clamp_mode || vp_xform_dis,
+            .z_clamp_enable = !vp_xform_dis,
+            .zero_gb_scale_z = !neg1_to_1,
             .vp_clip_code_ignore = true,
+            .vp_xform_disable = vp_xform_dis,
+            .persp_division_disable = vp_xform_dis,
         );
         return writer.emit_reg32(gras_cl);
     }
@@ -4024,6 +4035,174 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
         stride,
     };
     return writer.emit_pkt7(CP_DRAW_INDIRECT_MULTI, pkt, 9);
+}
+
+NmEmitStatus emit_oq_init(IbWriter &writer, uint64_t oq_scratch_va, uint32_t slot_count,
+                          bool wait_mem_writes) {
+    if (slot_count == 0u) return NM_EMIT_OK;
+    if (oq_scratch_va == 0ULL || (oq_scratch_va & 31ULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    for (uint32_t k = 0u; k < slot_count; ++k) {
+        const uint64_t accum_va = oq_scratch_va + static_cast<uint64_t>(k) * 32ULL + 8ULL;
+        const uint32_t mw_pkt[4] = {
+            static_cast<uint32_t>(accum_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((accum_va >> 32u) & 0xFFFFFFFFu),
+            0u,
+            0u,
+        };
+        const NmEmitStatus st = writer.emit_pkt7(CP_MEM_WRITE, mw_pkt, 4);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (wait_mem_writes) {
+        return writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus emit_oq_begin(IbWriter &writer, uint64_t slot_va, bool need_wfi) {
+    if (slot_va == 0ULL || (slot_va & 31ULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    if (need_wfi) {
+        const NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
+    NmEmitStatus st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
+    if (st != NM_EMIT_OK) return st;
+    const auto ev0 = CP_EVENT_WRITE7_0(
+        .event = ZPASS_DONE,
+        .write_sample_count = true,
+    );
+    const uint32_t pkt[3] = {
+        static_cast<uint32_t>(ev0.value),
+        static_cast<uint32_t>(slot_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((slot_va >> 32u) & 0xFFFFFFFFu),
+    };
+    return writer.emit_pkt7(CP_EVENT_WRITE7, pkt, 3);
+}
+
+NmEmitStatus emit_oq_end(IbWriter &writer, uint64_t slot_va) {
+    if (slot_va == 0ULL || (slot_va & 31ULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    const auto ev0 = CP_EVENT_WRITE7_0(
+        .event = ZPASS_DONE,
+        .write_sample_count = true,
+        .sample_count_end_offset = true,
+        .write_accum_sample_count_diff = true,
+    );
+    const uint32_t pkt[3] = {
+        static_cast<uint32_t>(ev0.value),
+        static_cast<uint32_t>(slot_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((slot_va >> 32u) & 0xFFFFFFFFu),
+    };
+    return writer.emit_pkt7(CP_EVENT_WRITE7, pkt, 3);
+}
+
+NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t vis_buf_va,
+                              bool vis_accumulate, const NmOqSlotDesc *slots, uint32_t slot_count) {
+    if (slot_count == 0u) return NM_EMIT_OK;
+    if (!slots || oq_scratch_va == 0ULL || (oq_scratch_va & 31ULL) != 0ULL ||
+        vis_buf_va == 0ULL || (vis_buf_va & 7ULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    // Pre-zero Reset Boolean slots together so a single CP_WAIT_MEM_WRITES covers all of them
+    // before CP_COND_WRITE5 conditionally writes 1u on nonzero 64-bit accum counts.
+    if (!vis_accumulate) {
+        bool zeroed_any = false;
+        for (uint32_t k = 0u; k < slot_count; ++k) {
+            if (slots[k].mode != NM_VISIBILITY_RESULT_BOOLEAN) continue;
+            const uint64_t dst_va = vis_buf_va + slots[k].offset;
+            const uint32_t mw_pkt[4] = {
+                static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                0u,
+                0u,
+            };
+            st = writer.emit_pkt7(CP_MEM_WRITE, mw_pkt, 4);
+            if (st != NM_EMIT_OK) return st;
+            zeroed_any = true;
+        }
+        if (zeroed_any) {
+            st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
+    }
+
+    for (uint32_t k = 0u; k < slot_count; ++k) {
+        const uint64_t accum_va = oq_scratch_va + static_cast<uint64_t>(k) * 32ULL + 8ULL;
+        const uint64_t dst_va = vis_buf_va + slots[k].offset;
+        if (slots[k].mode == NM_VISIBILITY_RESULT_COUNTING) {
+            if (!vis_accumulate) {
+                const auto m2m0 = CP_MEM_TO_MEM_0(._double = true, .wait_for_mem_writes = false);
+                const uint32_t pkt[5] = {
+                    static_cast<uint32_t>(m2m0.value),
+                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(accum_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((accum_va >> 32u) & 0xFFFFFFFFu),
+                };
+                st = writer.emit_pkt7(CP_MEM_TO_MEM, pkt, 5);
+                if (st != NM_EMIT_OK) return st;
+            } else {
+                const auto m2m0 = CP_MEM_TO_MEM_0(._double = true, .wait_for_mem_writes = false);
+                const uint32_t pkt[7] = {
+                    static_cast<uint32_t>(m2m0.value),
+                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(accum_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((accum_va >> 32u) & 0xFFFFFFFFu),
+                };
+                st = writer.emit_pkt7(CP_MEM_TO_MEM, pkt, 7);
+                if (st != NM_EMIT_OK) return st;
+            }
+        } else if (slots[k].mode == NM_VISIBILITY_RESULT_BOOLEAN) {
+            const auto cw0 = CP_COND_WRITE5_0(
+                .function = WRITE_NE,
+                .signed_compare = false,
+                .poll = POLL_MEMORY,
+                .write_memory = true,
+            );
+            for (uint64_t half = 0ULL; half <= 4ULL; half += 4ULL) {
+                const uint64_t poll_va = accum_va + half;
+                const uint32_t cw_pkt[8] = {
+                    static_cast<uint32_t>(cw0.value),
+                    static_cast<uint32_t>(poll_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((poll_va >> 32u) & 0xFFFFFFFFu),
+                    0u,
+                    0xFFFFFFFFu,
+                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu),
+                    1u,
+                };
+                st = writer.emit_pkt7(CP_COND_WRITE5, cw_pkt, 8);
+                if (st != NM_EMIT_OK) return st;
+            }
+        } else {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+    }
+
+    // Restore default sample counter state and drain writes + invalidate UCHE so subsequent
+    // compute/indirect/shader consumers never observe stale cached lines.
+    st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = false, .copy = false));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    const auto inv0 = CP_EVENT_WRITE7_0(
+        .event = CACHE_INVALIDATE7, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+    const uint32_t inv_w = static_cast<uint32_t>(inv0.value);
+    st = writer.emit_pkt7(CP_EVENT_WRITE7, &inv_w, 1);
+    if (st != NM_EMIT_OK) return st;
+    return writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
 }
 
 } // namespace nm::pm4

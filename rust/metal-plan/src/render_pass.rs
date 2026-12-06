@@ -293,6 +293,15 @@ pub fn calc_guardband_a740(offset: f32, scale: f32) -> u32 {
 
 impl ViewportRect {
     pub fn to_payload(self, scissor: ScissorRect, viewport_index: u32) -> NmViewportScissorPayload {
+        self.to_payload_with_flags(scissor, viewport_index, 0)
+    }
+
+    pub fn to_payload_with_flags(
+        self,
+        scissor: ScissorRect,
+        viewport_index: u32,
+        flags: u32,
+    ) -> NmViewportScissorPayload {
         let xscale = self.width * 0.5;
         let xoffset = self.origin_x + xscale;
         let yscale = -self.height * 0.5;
@@ -312,7 +321,7 @@ impl ViewportRect {
             viewport_count: 1,
             guardband_horz: calc_guardband_a740(xoffset, xscale),
             guardband_vert: calc_guardband_a740(yoffset, yscale),
-            flags: 0,
+            flags,
             reserved: 0,
         }
     }

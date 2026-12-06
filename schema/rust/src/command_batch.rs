@@ -50,6 +50,22 @@ pub enum CommandOpcode {
     DrawPrimitivesIndirect = 52,
     DrawIndexedPrimitivesIndirect = 53,
     SetDepthBias = 54,
+    SetVisibilityResult = 55,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VisibilityResultMode {
+    Disabled = 0,
+    Boolean = 1,
+    Counting = 2,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VisibilityResultType {
+    Reset = 0,
+    Accumulate = 1,
 }
 
 #[repr(u16)]
@@ -84,6 +100,8 @@ pub enum PrimitiveType {
     LineStrip = 2,
     TriangleList = 3,
     TriangleStrip = 4,
+    LineLoop = 5,
+    TriangleFan = 6,
 }
 
 #[repr(u32)]
@@ -238,6 +256,19 @@ pub mod depth_bias_flags {
     pub const CULL_SHIFT: u32 = 3;
     pub const CULL_MASK: u32 = 0x3;
     pub const FRONT_CW: u32 = 1 << 5;
+    pub const DEPTH_CLIP_NEG1_TO_1: u32 = 1 << 6;
+    pub const VP_XFORM_DISABLE: u32 = 1 << 7;
+}
+
+/// Flag bits for `NmViewportScissorPayload::flags`.
+pub mod viewport_flags {
+    pub const DEPTH_CLIP_NEG1_TO_1: u32 = 1 << 0;
+}
+
+/// Inline flag bits for `CommandOpcode::BeginPass` (`inline_args[2]`).
+pub mod begin_pass_flags {
+    pub const RASTER_ORDER_FEEDBACK: u64 = 1 << 0;
+    pub const VISIBILITY_ACCUMULATE: u64 = 1 << 1;
 }
 
 /// Flag bits for `NmRenderPipelineLinkageExtPayload.flags` (P0-1 full 3D linkage & FS sysvals).
@@ -261,6 +292,10 @@ pub mod ext2_flags {
     pub const ALPHA_TO_COVERAGE: u32 = 1 << 3;
     pub const ALPHA_TO_ONE: u32 = 1 << 4;
     pub const RASTER_DISCARD: u32 = 1 << 5;
+    pub const LOGIC_OP_ENABLE: u32 = 1 << 6;
+    pub const DEPTH_CLIP_NEG1_TO_1: u32 = 1 << 7;
+    pub const LOGIC_OP_SHIFT: u32 = 8;
+    pub const LOGIC_OP_MASK: u32 = 0xFu32 << LOGIC_OP_SHIFT;
 }
 
 pub mod ib_segment_flags {
