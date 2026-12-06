@@ -10001,12 +10001,11 @@ static BOOL nm_v2_cb_data_arena_slice_fast(
     __unsafe_unretained NMV2TransientBO **outChunk,
     uint64_t *outOffset);
 static inline BOOL nm_v2_zero_full_desc_slice(void) {
-    static int sFlag = -1;
-    if (sFlag < 0) {
+    static const bool sFlag = []() {
         const char *e = getenv("NM_V2_ZERO_FULL_DESC_SLICE");
-        sFlag = (e && e[0] != '\0' && e[0] != '0') ? 1 : 0;
-    }
-    return sFlag != 0;
+        return (e && e[0] != '\0' && e[0] != '0');
+    }();
+    return sFlag ? YES : NO;
 }
 static inline BOOL nm_v2_slot_mask_covers(const uint64_t have[4], const uint64_t need[4]) {
     return ((need[0] & ~have[0]) | (need[1] & ~have[1]) |
@@ -19547,7 +19546,6 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
         op->_event = ev;
         op->_value = value;
         NMV2_LOCK(self) {
-            if (!_pendingEventSignals) _pendingEventSignals = [[NSMutableArray alloc] init];
             if (!_pendingEventSignals) _pendingEventSignals = [[NSMutableArray alloc] init];
         [_pendingEventSignals addObject:op];
             [_retainedObjects addObject:ev];
