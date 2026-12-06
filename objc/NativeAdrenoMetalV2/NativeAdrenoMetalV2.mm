@@ -2295,6 +2295,7 @@ struct NMV2CmdPhysAccess {
     uint64_t _nextCommittedDirectWriteId;
     uint64_t _nextCpuPrepHoldId;
     std::vector<NMV2InFlightDirectLease> _inFlightDirectLeases;   // #510 P1 #4/#12: protected by _shadowCond
+    std::vector<NMV2InFlightDirectLease> _directLeasePool;        // R5: reusable lease buffers (cap 16, protected by _shadowCond)
     std::vector<NMV2CommittedDirectWrite> _committedDirectWrites; // #510 P1 #6: late shadow root visibility
     std::vector<NMV2CpuPrepHold> _activeCpuPrepHolds;             // #510 P1 #8: serializes whole-root prepare_cpu_read vs direct writes
     std::vector<NMV2PhysRange> _faultedDirectRanges;              // #510 P1 #12: quarantined until device teardown
@@ -2322,6 +2323,7 @@ struct NMV2CmdPhysAccess {
     //   SP_BINDLESS_BASE[2] = 65,536 x 64B texture descriptors (4 MiB)
     //   SP_BINDLESS_BASE[3] =  4,096 x 64B sampler descriptors (256 KiB)
     NMV2Lock _tier2HeapLock;
+    std::atomic<bool> _tier2HeapsReady;
     NmV2ResourceInfo _tier2TexHeap;
     NmV2ResourceInfo _tier2SmpHeap;
     uint32_t _tier2TexNextSlot;
@@ -2677,6 +2679,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     _diagInlineSubmitCount.store(0ULL, std::memory_order_relaxed);
     _diagQueuedSubmitCount.store(0ULL, std::memory_order_relaxed);
     _baseLimitsFilled.store(false, std::memory_order_relaxed);
+    _tier2HeapsReady.store(false, std::memory_order_relaxed);
     if (_ioSurfaceMaintQueue) {
         _ioSurfaceSweepTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _ioSurfaceMaintQueue);
         if (_ioSurfaceSweepTimer) {
@@ -6742,6 +6745,13 @@ nmv2_ios_root_unlocked:
         uint64_t leaseId = 0ULL;
         if (!directAccesses.empty()) {
             NMV2InFlightDirectLease lease{};
+            if (!_directLeasePool.empty()) {
+                lease = std::move(_directLeasePool.back());
+                _directLeasePool.pop_back();
+                lease.readRanges.clear();
+                lease.writeRanges.clear();
+            }
+            lease.leaseId = 0ULL;
             lease.gpuSubmitted = NO;
             for (const NMV2DirectAccessRecord &d : directAccesses) {
                 if (d.range.byteExtent == 0ULL) continue;
@@ -6752,6 +6762,10 @@ nmv2_ios_root_unlocked:
                 leaseId = ++_nextDirectLeaseId;
                 lease.leaseId = leaseId;
                 _inFlightDirectLeases.push_back(std::move(lease));
+            } else if (_directLeasePool.size() < 16u &&
+                       lease.readRanges.capacity() <= 256u &&
+                       lease.writeRanges.capacity() <= 256u) {
+                _directLeasePool.push_back(std::move(lease));
             }
         }
         [_shadowCond unlock];
@@ -7070,6 +7084,16 @@ nmv2_ios_root_unlocked:
                     _backendBox->_hasFaultedDirectRanges.store(true, std::memory_order_release);
                     os_unfair_lock_unlock(&_backendBox->_didModifyFastLock);
                 }
+            }
+            if (fenceRetired && _directLeasePool.size() < 16u &&
+                _inFlightDirectLeases[i].readRanges.capacity() <= 256u &&
+                _inFlightDirectLeases[i].writeRanges.capacity() <= 256u) {
+                NMV2InFlightDirectLease recycled = std::move(_inFlightDirectLeases[i]);
+                recycled.leaseId = 0ULL;
+                recycled.gpuSubmitted = NO;
+                recycled.readRanges.clear();
+                recycled.writeRanges.clear();
+                _directLeasePool.push_back(std::move(recycled));
             }
             _inFlightDirectLeases.erase(_inFlightDirectLeases.begin() + (ptrdiff_t)i);
             break;
@@ -7454,6 +7478,7 @@ nmv2_ios_root_unlocked:
         nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
                                         _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
     }
+    _tier2HeapsReady.store(true, std::memory_order_release);
     return YES;
 }
 - (void)_drainRetiredTier2SlotsLocked {
@@ -7555,15 +7580,12 @@ nmv2_ios_root_unlocked:
     }
 }
 - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp {
-    BOOL ready = NO;
-    NMV2_LOCK_RAW(_tier2HeapLock) {
-        if (_tier2TexHeap.token_id != 0 && _tier2SmpHeap.token_id != 0) {
-            if (outTex) *outTex = _tier2TexHeap;
-            if (outSmp) *outSmp = _tier2SmpHeap;
-            ready = YES;
-        }
+    if (!_tier2HeapsReady.load(std::memory_order_acquire)) {
+        return NO;
     }
-    return ready;
+    if (outTex) *outTex = _tier2TexHeap;
+    if (outSmp) *outSmp = _tier2SmpHeap;
+    return YES;
 }
 
 - (void)dealloc {
@@ -7709,6 +7731,7 @@ nmv2_ios_root_unlocked:
         remainingShadow = [_liveShadowRoots copy];
         [_liveShadowRoots removeAllObjects];
         _inFlightDirectLeases.clear();
+        _directLeasePool.clear();
         _committedDirectWrites.clear();
         _activeCpuPrepHolds.clear();
         _faultedDirectRanges.clear();

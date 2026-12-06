@@ -224,7 +224,7 @@ struct ArenaMark {
 
 /// A pooled plan keeps at most this many bytes per arena across `reset_for_reuse`; a larger one
 /// (left by an unusually big command buffer) is shrunk so one spike does not pin memory forever.
-const MAX_RETAINED_ARENA_BYTES: usize = 256 * 1024;
+const MAX_RETAINED_ARENA_BYTES: usize = 1024 * 1024;
 const MAX_SPARE_COLOR_VECS: usize = 8;
 
 #[inline]
@@ -232,7 +232,7 @@ fn clear_and_cap<T>(v: &mut Vec<T>) {
     v.clear();
     let elem = core::mem::size_of::<T>().max(1);
     if v.capacity().saturating_mul(elem) > MAX_RETAINED_ARENA_BYTES {
-        v.shrink_to(MAX_RETAINED_ARENA_BYTES / elem / 4);
+        v.shrink_to(MAX_RETAINED_ARENA_BYTES / elem / 2);
     }
 }
 

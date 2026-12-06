@@ -290,6 +290,10 @@ pub struct ResourceLeaseSet {
     leases: FxHashMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
     tx_active: bool,
     tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
+    /// R5: 4-slot MRU `(key, mask)` skip avoiding redundant FxHashMap lookups on repeated compute/draw buffers.
+    /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
+    recent: [((u64, u32), u32); 4],
+    recent_next: usize,
 }
 
 impl ResourceLeaseSet {
@@ -298,7 +302,25 @@ impl ResourceLeaseSet {
             leases: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
             tx_active: false,
             tx_undo: Vec::with_capacity(undo_cap),
+            recent: [((0, 0), 0); 4],
+            recent_next: 0,
         }
+    }
+
+    #[inline]
+    fn record_recent(&mut self, key: (u64, u32), mask: u32) {
+        if key.0 == 0 {
+            return;
+        }
+        for slot in &mut self.recent {
+            if slot.0 == key {
+                slot.1 |= mask;
+                return;
+            }
+        }
+        let idx = self.recent_next;
+        self.recent[idx] = (key, mask);
+        self.recent_next = (idx + 1) & 3;
     }
 
     #[inline]
@@ -328,24 +350,36 @@ impl ResourceLeaseSet {
 
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
         let key = (token.id, token.generation);
-        match self.leases.entry(key) {
+        if key.0 != 0 {
+            for &(rk, rmask) in &self.recent {
+                if rk == key && (rmask & access_mask) == access_mask {
+                    return;
+                }
+            }
+        }
+        let final_mask = match self.leases.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut occ) => {
                 let prev = *occ.get();
                 if (prev.1 & access_mask) == access_mask {
-                    return;
+                    prev.1
+                } else {
+                    if self.tx_active {
+                        self.tx_undo.push((key, Some(prev)));
+                    }
+                    let next_mask = prev.1 | access_mask;
+                    occ.get_mut().1 = next_mask;
+                    next_mask
                 }
-                if self.tx_active {
-                    self.tx_undo.push((key, Some(prev)));
-                }
-                occ.get_mut().1 |= access_mask;
             }
             std::collections::hash_map::Entry::Vacant(vac) => {
                 if self.tx_active {
                     self.tx_undo.push((key, None));
                 }
                 vac.insert((token, access_mask));
+                access_mask
             }
-        }
+        };
+        self.record_recent(key, final_mask);
     }
 
     /// Drops every lease and any open transaction, keeping the undo log's capacity.
@@ -353,6 +387,8 @@ impl ResourceLeaseSet {
         self.leases.clear();
         self.tx_active = false;
         self.tx_undo.clear();
+        self.recent = [((0, 0), 0); 4];
+        self.recent_next = 0;
     }
 
     pub fn begin_tx(&mut self) {
@@ -367,6 +403,8 @@ impl ResourceLeaseSet {
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
+        self.recent = [((0, 0), 0); 4];
+        self.recent_next = 0;
         for (key, prev) in self.tx_undo.drain(..).rev() {
             match prev {
                 Some(v) => {
@@ -727,9 +765,12 @@ impl ResourceRegistry {
 
     /// Return the precomputed physical aliasing domain for `token` in O(1) with zero heap allocation.
     #[inline]
+    pub fn alias_domain_if_registered(&self, token: NmResourceToken) -> Option<AliasDomain> {
+        self.get_any(token).map(|res| res.alias_domain)
+    }
+
     pub fn alias_domain(&self, token: NmResourceToken) -> AliasDomain {
-        self.get_any(token)
-            .map(|res| res.alias_domain)
+        self.alias_domain_if_registered(token)
             .unwrap_or(AliasDomain::WholeRoot(token))
     }
 
@@ -799,11 +840,7 @@ impl ResourceRegistry {
         &self,
         requested: &ResourceLeaseSet,
     ) -> Result<ResourceLeaseSet, ResourceError> {
-        let mut expanded = ResourceLeaseSet {
-            leases: FxHashMap::with_capacity_and_hasher(requested.len(), Default::default()),
-            tx_active: false,
-            tx_undo: Vec::new(),
-        };
+        let mut expanded = ResourceLeaseSet::with_capacity(requested.len(), 0);
         for (token, access) in requested.iter() {
             let first = self.get_live(token)?;
             first

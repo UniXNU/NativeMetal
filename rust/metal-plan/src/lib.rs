@@ -5669,5 +5669,20 @@ mod tests {
         ls.rollback_tx();
         let after: Vec<_> = ls.iter().collect();
         assert_eq!(after, vec![(standalone, ACCESS_READ)]);
+        // Verify MRU was invalidated by rollback_tx: re-adding slices[0] must re-insert it!
+        ls.add(slices[0], ACCESS_READ);
+        assert_eq!(ls.iter().count(), 2);
+        // Verify out-of-order insert + partial RAW clear + pool reuse across clear()
+        ht.clear();
+        assert_eq!(ht.debug_heap_pool_len(), 1);
+        assert!(ht.record_access(&reg, slices[50], 0x4, ACCESS_WRITE).is_none());
+        assert!(ht.record_access(&reg, slices[10], 0x4, ACCESS_WRITE).is_none());
+        assert!(ht.record_access(&reg, slices[30], 0x4, ACCESS_WRITE).is_none());
+        let r30 = ht.record_access(&reg, slices[30], 0x2, ACCESS_READ).expect("slice 30 RAW");
+        assert_eq!(r30.src_stages, 0x4);
+        assert_eq!(ht.debug_total_written_ranges(), 2);
+        assert!(ht.record_access(&reg, slices[10], 0x2, ACCESS_READ).is_some());
+        assert!(ht.record_access(&reg, slices[50], 0x2, ACCESS_READ).is_some());
+        assert_eq!(ht.debug_total_written_ranges(), 0);
     }
 }
