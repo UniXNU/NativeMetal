@@ -476,7 +476,7 @@ impl DeviceInner {
         if let Some(leases) = self.lease_set_pool.pop() {
             plan.set_explicit_leases(leases);
         } else {
-            plan.reserve_explicit_leases(256, 32);
+            plan.reserve_explicit_leases(512, 64);
         }
         plan.set_chip_id(self.backend.device_info().chip_id);
         plan

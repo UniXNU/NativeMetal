@@ -21451,20 +21451,26 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 inlineCommitEnabled = NO;
             }
         });
-        // R13 P0-4: Offload OpenGL client GPU CBs and heavy non-WindowServer CBs asynchronously
-        // to the USER_INTERACTIVE serial _submitQueue so Core #2 runs prepare_batch + PM4 emit +
-        // Method 21 in strict FIFO order in parallel with Core #1 encoding. WindowServer, small
-        // Chrome/Safari Metal CBs (<16 ops), empty CBs, and explicit waits stay inline.
+        // R13 P0-4 + R3: Keep OpenGL client CBs inline by default (`flushPreprocessingCommandEncoders`
+        // calls `[preCB commit]` microseconds before `flushContext` calls `[mainCB commitAndWaitUntilSubmitted]`;
+        // offloading `preCB` to `_submitQueue` races `_submitExecuting`, blocking `Render thread` in
+        // `__psynch_cvwait` and letting GCD workers steal Prime X3 GPU-client tracking). Any CB with waits,
+        // segments, or shadow work still safely falls back to `_submitQueue` inside `_commitBuffer:preferInline:`.
+        // Rollback: `NM_V2_GL_ASYNC_COMMIT=1` restores async offload for OpenGL queues.
+        static const BOOL sGlAsyncCommit = []() -> BOOL {
+            const char *e = getenv("NM_V2_GL_ASYNC_COMMIT");
+            return (e && e[0] == '1') ? YES : NO;
+        }();
         static const uint32_t sInlineMaxOps = []() -> uint32_t {
             const char *e = getenv("NM_V2_INLINE_COMMIT_MAX_OPS");
             return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 16u;
         }();
-        const BOOL isHeavyOrGl =
-            (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled) ||
-            ((_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps);
-        const BOOL preferInline =
-            inlineCommitEnabled &&
-            !(_hasGpuCommands && !nm_v2_is_window_server_proc() && isHeavyOrGl);
+        const BOOL isGlQueue = (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled);
+        const BOOL shouldOffloadAsync =
+            _hasGpuCommands && !nm_v2_is_window_server_proc() &&
+            ((isGlQueue && sGlAsyncCommit) ||
+             (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
+        const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
         [_queue _commitBuffer:self preferInline:preferInline];
         return;
     }

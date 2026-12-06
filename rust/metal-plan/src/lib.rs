@@ -5526,4 +5526,58 @@ mod tests {
         assert!(ht.record_access(&hreg, sub_a, stage_mask::VERTEX, ACCESS_READ).is_none());
         assert!(ht.record_access(&hreg, sub_b, stage_mask::VERTEX, ACCESS_READ).is_none());
     }
+
+    #[test]
+    fn r3_written_ranges_and_ro_cache_preserve_raw_war_waw() {
+        let mut reg = ResourceRegistry::new(91, MemoryLimits::default());
+        let mut heap_desc = make_buffer_desc(
+            5000,
+            ADRENO740_VA_START + 0x3000_0000,
+            256 * 1024,
+            91,
+            CoherencyMode::OwnedCoherent,
+        );
+        heap_desc.token.kind = ResourceKind::Heap as u16;
+        let heap = reg.register_resource(heap_desc, None, None).unwrap();
+        let s0 = reg
+            .register_resource(
+                make_buffer_desc(5001, ADRENO740_VA_START + 0x3000_0000, 4096, 91, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 0, size: 4096 }),
+            )
+            .unwrap();
+        let s1 = reg
+            .register_resource(
+                make_buffer_desc(5002, ADRENO740_VA_START + 0x3000_1000, 4096, 91, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 4096, size: 4096 }),
+            )
+            .unwrap();
+
+        let mut ht = HazardTracker::default();
+        // 1. sync_prior_access on empty tracker must not allocate HeapHazardState
+        assert!(ht.sync_prior_access(&reg, s0, 0x1, ACCESS_READ).is_none());
+        assert_eq!(ht.debug_heap_state_count(), 0);
+
+        // 2. Repeated identical RO accesses hit ro_cache and stay hazard-free
+        assert!(ht.record_access(&reg, s0, 0x2, ACCESS_READ).is_none());
+        assert!(ht.record_access(&reg, s0, 0x2, ACCESS_READ).is_none());
+        assert!(ht.peek_prior_access(&reg, s0, 0x2, ACCESS_READ).is_none());
+
+        // 3. Write to s0 must still detect WAR (first read was recorded before caching!)
+        let war = ht.record_access(&reg, s0, 0x4, ACCESS_WRITE).expect("WAR expected");
+        assert_eq!(war.src_stages, 0x2);
+        assert_eq!(ht.debug_total_written_ranges(), 1);
+
+        // 4. Disjoint read s1 has no hazard; overlapping read s0 detects RAW and clears written_ranges
+        assert!(ht.record_access(&reg, s1, 0x2, ACCESS_READ).is_none());
+        let raw = ht.record_access(&reg, s0, 0x8, ACCESS_READ).expect("RAW expected");
+        assert_eq!(raw.src_stages, 0x4);
+        assert!(raw.flush_gpu_writes);
+        assert_eq!(ht.debug_total_written_ranges(), 0);
+
+        // 5. clear() recycles HeapHazardState cleanly
+        ht.clear();
+        assert_eq!(ht.debug_heap_pool_len(), 1);
+    }
 }

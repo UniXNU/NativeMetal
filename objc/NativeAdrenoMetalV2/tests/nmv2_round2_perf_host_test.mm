@@ -208,12 +208,51 @@ static void test_compute_encoder_buffer_and_bytes_fastpath(id<MTLDevice> dev) {
     }
 }
 
+static void test_opengl_queue_inline_commit_no_cvwait(id<MTLDevice> dev) {
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        SEL setGlSel = sel_registerName("setIsOpenGLQueue:");
+        assert([q respondsToSelector:setGlSel]);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(q, setGlSel, YES);
+
+        id<MTLBuffer> buf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        assert(buf != nil);
+
+        // Emulate AppleMetalOpenGLRenderer::flushContext(): [preCB commit] followed immediately
+        // by [mainCB commitAndWaitUntilSubmitted]. Both must run inline on caller thread so
+        // `_submitDoneAtomic` is already true when commit returns and mainCB never stalls on `_submitQueue`.
+        SEL commitWaitSel = sel_registerName("commitAndWaitUntilSubmitted");
+        for (int i = 0; i < 32; ++i) {
+            id<MTLCommandBuffer> preCb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [preCb blitCommandEncoder];
+            [blit fillBuffer:buf range:NSMakeRange(0, 64) value:(uint8_t)(i & 0xff)];
+            [blit endEncoding];
+            [preCb commit];
+            assert(preCb.status >= MTLCommandBufferStatusScheduled);
+
+            id<MTLCommandBuffer> mainCb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> blit2 = [mainCb blitCommandEncoder];
+            [blit2 fillBuffer:buf range:NSMakeRange(64, 64) value:(uint8_t)((i + 1) & 0xff)];
+            [blit2 endEncoding];
+            assert(((BOOL (*)(id, SEL))objc_msgSend)(mainCb, commitWaitSel) == YES);
+            assert(mainCb.status >= MTLCommandBufferStatusScheduled);
+            if (i == 31) {
+                [mainCb waitUntilCompleted];
+                assert(mainCb.status == MTLCommandBufferStatusCompleted);
+            }
+        }
+        printf("PASS: test_opengl_queue_inline_commit_no_cvwait\n");
+    }
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
         test_commit_wait_submitted_fastpath(dev);
+        test_opengl_queue_inline_commit_no_cvwait(dev);
         test_queue_oq_scratch_reuse_and_detach(dev);
         test_compute_encoder_buffer_and_bytes_fastpath(dev);
     }

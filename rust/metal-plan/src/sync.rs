@@ -206,6 +206,9 @@ struct HeapHazardState {
     whole: AccessSummary,
     /// Deduplicated per-`(offset, size)` summaries for non-zero sub-ranges (`size > 0`) within a single `MTLHeap`.
     ranges: FxHashMap<(u64, u64), AccessSummary>,
+    /// R3: Subset of `ranges` that currently hold an unsynced write (`has_write == true`), so
+    /// read-only sub-range checks (`!cur_writes`) scan O(written) instead of all read slices.
+    written_ranges: FxHashMap<(u64, u64), AccessSummary>,
     /// Rare zero-size sub-ranges keyed by `(token, offset)` so distinct siblings at the same offset never collide.
     zero_ranges: FxHashMap<((u64, u32, u16, u16), u64), (NmResourceToken, AccessSummary)>,
     /// Rare unranged children/views of a heap keyed by token so sibling unranged views never alias sub-ranges.
@@ -223,11 +226,28 @@ struct HeapHazardState {
 /// Uses O(1) root-token hash maps for standalone resources and views (eliminating O(N^2) linear
 /// history scans and heap allocations on high-draw WindowServer/desktop frames) and per-heap
 /// deduplicated sub-range maps for `MTLHeap`-aliased sub-resources.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HazardTracker {
     root_states: FxHashMap<(u64, u32, u16, u16), AccessSummary>,
     heap_states: FxHashMap<(u64, u32), HeapHazardState>,
     heap_state_pool: Vec<HeapHazardState>,
+    /// R3: Bumped on every write, barrier clear, or reset; guards the 8-slot exact RO dedup cache.
+    mutation_gen: u64,
+    ro_cache: [(u64, u32, u16, u16, u32, u32, u64); 8],
+    ro_next: usize,
+}
+
+impl Default for HazardTracker {
+    fn default() -> Self {
+        Self {
+            root_states: FxHashMap::default(),
+            heap_states: FxHashMap::default(),
+            heap_state_pool: Vec::new(),
+            mutation_gen: 1,
+            ro_cache: [(0, 0, 0, 0, 0, 0, 0); 8],
+            ro_next: 0,
+        }
+    }
 }
 
 impl HazardTracker {
@@ -294,6 +314,27 @@ impl HazardTracker {
         let cur_writes = (access_mask & ACCESS_WRITE) != 0;
         let cur_reads = (access_mask & (ACCESS_READ | ACCESS_EXEC)) != 0;
 
+        // R3 exact RO dedup fast-path: if an identical read-only `(token, stage_mask, access_mask)`
+        // was already recorded cleanly (`src_stages == 0`) since the last write/clear, re-checking or
+        // re-recording is guaranteed to produce `None` and leave all summaries bitwise identical.
+        if !cur_writes && (push_access || !clear_history) {
+            let mgen = self.mutation_gen;
+            let key = (
+                token.id,
+                token.generation,
+                token.kind,
+                token.flags,
+                stage_mask,
+                access_mask,
+                mgen,
+            );
+            for slot in &self.ro_cache {
+                if *slot == key {
+                    return None;
+                }
+            }
+        }
+
         match registry.alias_domain(token) {
             AliasDomain::WholeRoot(root) => {
                 let rkey = Self::root_key(root);
@@ -316,8 +357,18 @@ impl HazardTracker {
                                 &mut flush_gpu_writes,
                                 &mut invalidate_gpu_reads,
                             );
-                            if cur_writes || state.any_range_write {
+                            if cur_writes {
                                 for summary in state.ranges.values() {
+                                    summary.check_hazard(
+                                        cur_reads,
+                                        cur_writes,
+                                        &mut src_stages,
+                                        &mut flush_gpu_writes,
+                                        &mut invalidate_gpu_reads,
+                                    );
+                                }
+                            } else if state.any_range_write {
+                                for summary in state.written_ranges.values() {
                                     summary.check_hazard(
                                         cur_reads,
                                         cur_writes,
@@ -427,8 +478,18 @@ impl HazardTracker {
                     &mut flush_gpu_writes,
                     &mut invalidate_gpu_reads,
                 );
-                if cur_writes || state.any_range_write {
+                if cur_writes {
                     for summary in state.ranges.values() {
+                        summary.check_hazard(
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
+                    }
+                } else if state.any_range_write {
+                    for summary in state.written_ranges.values() {
                         summary.check_hazard(
                             cur_reads,
                             cur_writes,
@@ -463,6 +524,7 @@ impl HazardTracker {
                 if clear_history && src_stages != 0 {
                     state.whole.clear_synced(cur_writes);
                     state.ranges.retain(|_, s| s.clear_synced(cur_writes));
+                    state.written_ranges.clear();
                     state.zero_ranges.retain(|_, (_, s)| s.clear_synced(cur_writes));
                     state
                         .unranged_children
@@ -543,7 +605,12 @@ impl HazardTracker {
                             &mut invalidate_gpu_reads,
                         );
                         if cur_writes || state.any_range_write {
-                            for (&(off, sz), summary) in &state.ranges {
+                            let iter_map = if cur_writes {
+                                &state.ranges
+                            } else {
+                                &state.written_ranges
+                            };
+                            for (&(off, sz), summary) in iter_map {
                                 let overlaps = if hr.size > 0 {
                                     heap_ranges_overlap(off, sz, hr.offset, hr.size)
                                 } else {
@@ -605,11 +672,17 @@ impl HazardTracker {
                         None
                     };
                 }
-                let pool = &mut self.heap_state_pool;
-                let state = self
-                    .heap_states
-                    .entry(hkey)
-                    .or_insert_with(|| pool.pop().unwrap_or_default());
+                let state_opt = if push_access {
+                    let pool = &mut self.heap_state_pool;
+                    Some(
+                        self.heap_states
+                            .entry(hkey)
+                            .or_insert_with(|| pool.pop().unwrap_or_default()),
+                    )
+                } else {
+                    self.heap_states.get_mut(&hkey)
+                };
+                if let Some(state) = state_opt {
                 state.whole.check_hazard(
                     cur_reads,
                     cur_writes,
@@ -618,7 +691,12 @@ impl HazardTracker {
                     &mut invalidate_gpu_reads,
                 );
                 if cur_writes || state.any_range_write {
-                    for (&(off, sz), summary) in &state.ranges {
+                    let iter_map = if cur_writes {
+                        &state.ranges
+                    } else {
+                        &state.written_ranges
+                    };
+                    for (&(off, sz), summary) in iter_map {
                         let overlaps = if hr.size > 0 {
                             heap_ranges_overlap(off, sz, hr.offset, hr.size)
                         } else {
@@ -702,6 +780,23 @@ impl HazardTracker {
                             true
                         }
                     });
+                    if !state.written_ranges.is_empty() {
+                        state.written_ranges.retain(|&(off, sz), _| {
+                            let overlaps = if hr.size > 0 {
+                                heap_ranges_overlap(off, sz, hr.offset, hr.size)
+                            } else {
+                                heap_ranges_overlap(off, sz, hr.offset, 0)
+                                    || registry.has_ancestor_with_heap_range(
+                                        token,
+                                        hr.heap_token,
+                                        off,
+                                        sz,
+                                    )
+                            };
+                            !overlaps
+                        });
+                        state.any_range_write = !state.written_ranges.is_empty();
+                    }
                     if !state.zero_ranges.is_empty() {
                         state.zero_ranges.retain(|&(_, z_off), &mut (prev_tok, ref mut s)| {
                             let aliases = if hr.size > 0 {
@@ -726,6 +821,11 @@ impl HazardTracker {
                             .or_default()
                             .record(stage_mask, cur_reads, cur_writes);
                         if cur_writes {
+                            state
+                                .written_ranges
+                                .entry((hr.offset, hr.size))
+                                .or_default()
+                                .record(stage_mask, cur_reads, cur_writes);
                             state.any_range_write = true;
                         }
                     } else {
@@ -740,7 +840,35 @@ impl HazardTracker {
                         }
                     }
                 }
+                } else if clear_history && src_stages != 0 {
+                    // `whole_root_entry` hit even when no subrange state existed yet: clear synced root history.
+                    if let Some(whole_root_entry) =
+                        self.root_states.get_mut(&Self::root_key(hr.heap_token))
+                    {
+                        whole_root_entry.clear_synced(cur_writes);
+                    }
+                }
             }
+        }
+
+        if cur_writes || (clear_history && src_stages != 0) {
+            self.mutation_gen = self.mutation_gen.wrapping_add(1);
+            if self.mutation_gen == 0 {
+                self.mutation_gen = 1;
+                self.ro_cache = [(0, 0, 0, 0, 0, 0, 0); 8];
+            }
+        } else if push_access && src_stages == 0 {
+            let idx = self.ro_next;
+            self.ro_cache[idx] = (
+                token.id,
+                token.generation,
+                token.kind,
+                token.flags,
+                stage_mask,
+                access_mask,
+                self.mutation_gen,
+            );
+            self.ro_next = (idx + 1) & 7;
         }
 
         if src_stages != 0 {
@@ -757,14 +885,21 @@ impl HazardTracker {
 
     pub fn clear(&mut self) {
         self.root_states.clear();
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
+        if self.mutation_gen == 0 {
+            self.mutation_gen = 1;
+            self.ro_cache = [(0, 0, 0, 0, 0, 0, 0); 8];
+        }
         for (_, mut st) in self.heap_states.drain() {
             if self.heap_state_pool.len() < 16
-                && st.ranges.capacity() <= 1024
+                && st.ranges.capacity() <= 8192
+                && st.written_ranges.capacity() <= 1024
                 && st.zero_ranges.capacity() <= 256
                 && st.unranged_children.capacity() <= 256
             {
                 st.whole = AccessSummary::default();
                 st.ranges.clear();
+                st.written_ranges.clear();
                 st.zero_ranges.clear();
                 st.unranged_children.clear();
                 st.any_range_write = false;
@@ -792,4 +927,17 @@ pub fn validate_fence_dependency(
         return Err("invalid fence op_kind");
     }
     Ok(())
+}
+
+#[cfg(test)]
+impl HazardTracker {
+    pub(crate) fn debug_heap_state_count(&self) -> usize {
+        self.heap_states.len()
+    }
+    pub(crate) fn debug_heap_pool_len(&self) -> usize {
+        self.heap_state_pool.len()
+    }
+    pub(crate) fn debug_total_written_ranges(&self) -> usize {
+        self.heap_states.values().map(|s| s.written_ranges.len()).sum()
+    }
 }

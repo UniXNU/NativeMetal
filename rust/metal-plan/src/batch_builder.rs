@@ -8098,7 +8098,7 @@ impl BatchLifecycleManager {
                     let mut freed =
                         registry.release_leases_on_completion(&batch.leases, completed_fence);
                     retired.append(&mut freed);
-                    if lease_pool.len() < max_pool && batch.leases.capacity() <= 1024 {
+                    if lease_pool.len() < max_pool && batch.leases.capacity() <= 2048 {
                         batch.leases.clear();
                         lease_pool.push(batch.leases);
                     }
