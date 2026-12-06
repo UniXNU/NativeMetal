@@ -897,13 +897,12 @@ static inline uint32_t nm_v2_map_tex_type(MTLTextureType tt) {
     }
 }
 
-// R7 Fix 1 (m2v NativeBridgeMetalFrontend.mm:1594 parity): Default NATIVE_METAL_SINGLE_SAMPLE=1
-// lowers 2x/4x MSAA backing/PSOs/passes to 1x (enabling UBWC 4.0 + a740_high_tile_color_demote +
-// direct-render into resolveTexture) while preserving honest API metadata (supportsTextureSampleCount:4
-// -> YES, NMV2Texture.sampleCount/textureType -> requested). Set NATIVE_METAL_SINGLE_SAMPLE=0 for true MSAA.
+// R7 Fix 1: Opt-in NATIVE_METAL_SINGLE_SAMPLE=1 lowers 2x/4x MSAA backing/PSOs/passes to 1x.
+// Default NO on Adreno 840 / OPD2513 (matching PR #69 and Dec 2 baseline) so native 2x/4x MSAA,
+// heap MSAA layouts, and MSAA texture copies preserve exact sample counts without corruption.
 static inline BOOL nm_v2_single_sample_enabled(void) {
     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
-    return (env != nullptr && strcmp(env, "0") == 0) ? NO : YES;
+    return (env != nullptr && env[0] != '\0' && strcmp(env, "0") != 0) ? YES : NO;
 }
 static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested) {
     const NSUInteger s = requested ? requested : 1;
@@ -13413,12 +13412,13 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
                                                         NSUInteger sampleCount,
                                                         NSUInteger mips,
                                                         BOOL is3D,
-                                                        NSUInteger slices) {
+                                                        NSUInteger slices,
+                                                        BOOL isA840 = NO) {
     static const BOOL sDisableHeapTiled = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
-    if (sDisableHeapTiled || is3D || mips != 1 || slices != 1 || sampleCount != 1) {
+    if (isA840 || sDisableHeapTiled || is3D || mips != 1 || slices != 1 || sampleCount != 1) {
         return NM_LAYOUT_LINEAR;
     }
     if ((desc.textureType != MTLTextureType2D &&
@@ -13467,9 +13467,10 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     NmV2LinearMipLayout mipLayout{};
     BOOL hasMip = NO;
 
+    const BOOL isA840 = NM_IS_ADRENO840_CHIP_ID(nm_v2_chip_id(_device));
     const uint16_t heapColorLayout = isDepthStencil
         ? NM_LAYOUT_LINEAR
-        : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices);
+        : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, isA840);
 
     if (is3D && mips > 1) {
         if (isDepthStencil || sampleCount > 1 ||
@@ -31384,7 +31385,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         }
         return MTLSizeAndAlign{ 0, 4096u };
     }
-    const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices);
+    const BOOL isA840 = NM_IS_ADRENO840_CHIP_ID(nm_v2_chip_id(self));
+    const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, isA840);
     if (heapColorLayout == NM_LAYOUT_UBWC_4) {
         NmA740Ubwc4Layout ubwc{};
         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,

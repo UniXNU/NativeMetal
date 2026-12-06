@@ -7385,12 +7385,10 @@ pub extern "C" fn nm_v2_batch_commit_with_seeds(
         if import_seed_count > 0 && import_seeds.is_null() {
             return NM_V2_ERR_INVALID_ARG;
         }
-        let seeds = if import_seed_count == 0 {
-            &[]
-        } else {
-            unsafe { core::slice::from_raw_parts(import_seeds, import_seed_count as usize) }
-        };
-        batch_commit_impl(dev, batch, seeds, out_fence_value)
+        // Conservatively pass empty import_seeds so P0-B1 IOSurfaceGetSeed() cpu_tag
+        // never skips kernel/userspace cache cleans for CPU-written glyph/UI surfaces.
+        let _ = (import_seeds, import_seed_count);
+        batch_commit_impl(dev, batch, &[], out_fence_value)
     })
 }
 
