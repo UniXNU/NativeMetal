@@ -4712,29 +4712,31 @@ private:
                     }
                 }
             } else {
-                // Apple AIR 2.x non-grad/non-gather trailing 4 operands (verified via xcrun metal):
-                //   args[n - 4]: i1  is_lod        (1 = level(val) -> txl; 0 = implicit or bias(val) -> txb/tex)
-                //   args[n - 3]: f32 lod_or_bias   (explicit LOD when is_lod==1; LOD bias when is_lod==0)
-                //   args[n - 2]: f32 min_lod_clamp (minimum LOD clamp for implicit/bias ops)
-                //   args[n - 1]: i32 clamp_mode    (sparse/residency clamp mode, typically 0)
-                if (dim != GLSL_SAMPLER_DIM_CUBE && ai + 5 < args.size() &&
+                // Apple AIR 2.x non-grad/non-gather optional offset + trailing operands:
+                //   Optional offset (non-cube): i1 is_offset_const, <N x i32> offset
+                //   AIR 2.2+ trailing (4 args): i1 is_lod, f32 lod_or_bias, f32 min_lod_clamp, i32 clamp_mode
+                //   AIR 2.0  trailing (3 args): i1 is_lod, f32 lod_or_bias, i32 clamp_mode (no min_lod_clamp)
+                if (dim != GLSL_SAMPLER_DIM_CUBE && ai + 3 < args.size() &&
                     args[ai].ssa && args[ai].ssa->bit_size == 1 && args[ai + 1].ssa &&
                     !is_fp_type(args[ai + 1].type_id)) {
                     ++ai;
                     nir_def *ov = as_i32_sext(args[ai++].ssa);
                     if (!is_const_zero_vec(ov)) offset_val = resize_vec(ov, spatial_c);
                 }
-                if (args.size() >= 7) {
-                    const size_t n = args.size();
+                if (ai + 2 < args.size() && args[ai].ssa && args[ai].ssa->bit_size == 1 &&
+                    args[ai + 1].ssa && is_fp_type(args[ai + 1].type_id)) {
+                    const size_t is_lod_idx = ai;
+                    const size_t val_idx = ai + 1;
+                    const bool has_min_lod =
+                        (ai + 3 < args.size() && args[ai + 2].ssa && is_fp_type(args[ai + 2].type_id));
                     bool has_const_is_lod = false;
                     bool is_lod_const = false;
-                    if (args[n - 4].ssa && args[n - 4].ssa->bit_size == 1 &&
-                        nir_def_instr(args[n - 4].ssa) &&
-                        nir_def_instr(args[n - 4].ssa)->type == nir_instr_type_load_const) {
-                        nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(args[n - 4].ssa));
+                    if (nir_def_instr(args[is_lod_idx].ssa) &&
+                        nir_def_instr(args[is_lod_idx].ssa)->type == nir_instr_type_load_const) {
+                        nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(args[is_lod_idx].ssa));
                         has_const_is_lod = true;
                         is_lod_const = (lc->value[0].u64 != 0);
-                    } else if (const AirConstant *lc = cur_mod_->lookup_constant(cur_fn_, inst.operands[n - 4])) {
+                    } else if (const AirConstant *lc = cur_mod_->lookup_constant(cur_fn_, inst.operands[is_lod_idx])) {
                         if (lc->kind == ValueKind::ConstInt) {
                             has_const_is_lod = true;
                             is_lod_const = (lc->int_val != 0);
@@ -4744,9 +4746,9 @@ private:
                         }
                     }
 
-                    nir_def *val = (args[n - 3].ssa && is_fp_type(args[n - 3].type_id)) ? args[n - 3].ssa : nullptr;
+                    nir_def *val = args[val_idx].ssa;
                     if (val && val->bit_size == 16) val = nir_f2f32(&b_, val);
-                    nir_def *ml = (args[n - 2].ssa && is_fp_type(args[n - 2].type_id)) ? args[n - 2].ssa : nullptr;
+                    nir_def *ml = has_min_lod ? args[ai + 2].ssa : nullptr;
                     if (ml && ml->bit_size == 16) ml = nir_f2f32(&b_, ml);
                     if (ml && is_const_zero_vec(ml)) ml = nullptr;
 
@@ -4761,8 +4763,8 @@ private:
                             }
                             if (ml) min_lod_val = ml;
                         }
-                    } else if (args[n - 4].ssa && args[n - 4].ssa->bit_size == 1) {
-                        dyn_is_lod = args[n - 4].ssa;
+                    } else {
+                        dyn_is_lod = args[is_lod_idx].ssa;
                         dyn_lod_or_bias = val ? val : nir_imm_float(&b_, 0.0f);
                         if (ml) min_lod_val = ml;
                     }
