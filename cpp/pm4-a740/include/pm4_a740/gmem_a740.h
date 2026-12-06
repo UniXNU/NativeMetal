@@ -40,6 +40,25 @@ extern "C" {
 #define NM_A740_GMEM_ALIGN_W            UINT32_C(16)
 #define NM_A740_GMEM_ALIGN_H            UINT32_C(4)
 #define NM_A740_GMEM_MAX_TILES          UINT32_C(256)
+#define NM_A740_VSC_MAX_PIPES           UINT32_C(32)
+#define NM_A740_VSC_PRIM_STRM_PITCH     UINT32_C(131072) /* 128 KiB/pipe * 32 = 4 MiB */
+#define NM_A740_VSC_DRAW_STRM_PITCH     UINT32_C(65536)  /* 64 KiB/pipe * 32 = 2 MiB */
+#define NM_A740_VSC_PAD_BYTES           UINT32_C(0x100)
+#define NM_A740_VSC_PRIM_OFFSET         UINT32_C(0x000000)
+#define NM_A740_VSC_DRAW_OFFSET         UINT32_C(0x400000)
+#define NM_A740_VSC_SIZE_OFFSET         UINT32_C(0x600000)
+#define NM_A740_VSC_STATE_OFFSET        UINT32_C(0x601000)
+#define NM_A740_VSC_MIN_BO_BYTES        UINT32_C(0x602000)
+
+typedef struct NmA740VscPlan {
+    uint32_t pipe_w;
+    uint32_t pipe_h;
+    uint32_t pipe_count_x;
+    uint32_t pipe_count_y;
+    uint32_t used_pipes;
+    uint32_t pipe_config[NM_A740_VSC_MAX_PIPES];
+    uint32_t pipe_sizes[NM_A740_VSC_MAX_PIPES];
+} NmA740VscPlan;
 
 typedef struct NmA740GmemTilePlan {
     uint32_t bin_w;
@@ -91,6 +110,15 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
                                                   const NmRenderPassAttachmentDesc *resolve_colors,
                                                   uint32_t resolve_mask,
                                                   NmA740GmemTilePlan *out_plan);
+
+/* Extended chip-aware variant supporting an optional separate stencil attachment when
+ * (rp->depth_stencil.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0. */
+NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+                                                     const NmRenderPassBeginPayload *rp,
+                                                     const NmRenderPassAttachmentDesc *resolve_colors,
+                                                     uint32_t resolve_mask,
+                                                     const NmRenderPassAttachmentDesc *sep_stencil,
+                                                     NmA740GmemTilePlan *out_plan);
 
 /* Returns 1 if the GMEM store of a 1x colour attachment uses an exact-rect A2D CP_BLIT
  * (Mesa tu_attachment_store_unaligned + store_cp_blit) instead of BLIT_EVENT_STORE, whose

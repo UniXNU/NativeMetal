@@ -98,6 +98,7 @@ int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
 int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
 int32_t nm_v2_device_purge_pools(NmV2Device *dev);
 int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
+int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint64_t *out_completed);
 int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
@@ -181,6 +182,10 @@ int32_t nm_v2_batch_blit_copy_buffer(NmV2CommandBatch *batch, uint64_t src_id, u
                                      uint16_t src_kind, uint16_t src_flags, uint64_t src_offset,
                                      uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind,
                                      uint16_t dst_flags, uint64_t dst_offset, uint64_t size_bytes);
+int32_t nm_v2_batch_blit_copy_buffer_before_active_pass(
+    NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind,
+    uint16_t src_flags, uint64_t src_offset, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind,
+    uint16_t dst_flags, uint64_t dst_offset, uint64_t size_bytes);
 int32_t nm_v2_batch_blit_copy_texture(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen,
                                       uint16_t src_kind, uint16_t src_flags, uint64_t dst_id,
                                       uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags,
@@ -278,7 +283,8 @@ typedef struct NmV2RenderAttachmentDesc {
 #define NM_V2_STENCIL_LOAD_MASK        0x3u
 #define NM_V2_STENCIL_STORE_SHIFT      2u
 #define NM_V2_STENCIL_STORE_MASK       0x3u
-#define NM_V2_STENCIL_FLAG_HAS_ACTIONS (1u << 4)
+#define NM_V2_STENCIL_FLAG_HAS_ACTIONS      (1u << 4)
+#define NM_V2_STENCIL_FLAG_SEPARATE_STENCIL (1u << 6)
 
 typedef struct NmV2RenderPassDesc {
     NmV2RenderAttachmentDesc colors[8];
@@ -421,6 +427,11 @@ int32_t nm_v2_batch_set_blend_color(NmV2CommandBatch *batch, float r, float g, f
 int32_t nm_v2_batch_set_graphics_constants(NmV2CommandBatch *batch, uint32_t stage,
                                            uint32_t dst_off_vec4s, const uint8_t *data,
                                            uint32_t byte_len);
+int32_t nm_v2_batch_set_graphics_constants_indirect(NmV2CommandBatch *batch, uint32_t stage,
+                                                    uint32_t dst_off_vec4s,
+                                                    uint64_t buf_id, uint32_t buf_gen,
+                                                    uint16_t buf_kind, uint16_t buf_flags,
+                                                    uint64_t offset, uint32_t num_vec4s);
 int32_t nm_v2_batch_set_graphics_bindless(NmV2CommandBatch *batch, uint32_t slot,
                                           uint64_t pool_id, uint32_t pool_gen,
                                           uint16_t pool_kind, uint16_t pool_flags);
@@ -693,6 +704,11 @@ int32_t nm_v2_batch_begin_render_pass_mrt_with_visibility(
     NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
     const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
     uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
+int32_t nm_v2_batch_begin_render_pass_mrt_full(
+    NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+    const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
+    const NmV2RenderAttachmentDesc *separate_stencil,
+    uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
 int32_t nm_v2_batch_set_visibility_result(NmV2CommandBatch *batch, uint32_t mode, uint64_t offset);
 int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch,
                                                    const NmV2RenderPipelineDesc *desc,
@@ -741,8 +757,10 @@ int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
 #define NM_V2_DRAW_BUNDLE_FS_CONSTS        (1u << 11)
 #define NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS   (1u << 12)
 #define NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER (1u << 13)
-#define NM_V2_DRAW_BUNDLE_DRAW_DIRECT      (1u << 14)
-#define NM_V2_DRAW_BUNDLE_DRAW_INDEXED     (1u << 15)
+#define NM_V2_DRAW_BUNDLE_DRAW_DIRECT         (1u << 14)
+#define NM_V2_DRAW_BUNDLE_DRAW_INDEXED        (1u << 15)
+#define NM_V2_DRAW_BUNDLE_VS_CONSTS_INDIRECT  (1u << 16)
+#define NM_V2_DRAW_BUNDLE_FS_CONSTS_INDIRECT  (1u << 17)
 
 typedef struct NmV2BindlessBundleSlot {
     uint32_t slot;
@@ -844,6 +862,20 @@ typedef struct NmV2DrawBundle {
     uint64_t draw_idx_offset;
     uint32_t draw_prim_restart_flags;
     uint32_t draw_prim_restart_index;
+    uint64_t vs_consts_bo_id;
+    uint32_t vs_consts_bo_gen;
+    uint16_t vs_consts_bo_kind;
+    uint16_t vs_consts_bo_flags;
+    uint64_t vs_consts_bo_offset;
+    uint32_t vs_consts_num_vec4s;
+    uint32_t _pad_vs_consts_ind;
+    uint64_t fs_consts_bo_id;
+    uint32_t fs_consts_bo_gen;
+    uint16_t fs_consts_bo_kind;
+    uint16_t fs_consts_bo_flags;
+    uint64_t fs_consts_bo_offset;
+    uint32_t fs_consts_num_vec4s;
+    uint32_t _pad_fs_consts_ind;
 } NmV2DrawBundle;
 
 int32_t nm_v2_resource_try_retire_for_reuse(NmV2Device *dev,
