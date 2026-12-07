@@ -25,6 +25,7 @@ typedef enum NmAirShaderStage {
     NM_AIR_STAGE_FRAGMENT = 1,
     NM_AIR_STAGE_COMPUTE  = 2,
     NM_AIR_STAGE_VISIBLE  = 4,
+    NM_AIR_STAGE_EXTERN   = 5,
     NM_AIR_STAGE_UNKNOWN  = 255,
 } NmAirShaderStage;
 
@@ -490,7 +491,7 @@ typedef struct NmAirReflStructMember {
     char     name[128];
     uint32_t offset;             /* Byte offset within enclosing struct */
     uint32_t data_type;          /* MTLDataType */
-    uint32_t type_idx;           /* Node index in types[] for Struct/Array/Pointer/Texture (UINT32_MAX if scalar/vec/mat) */
+    uint32_t type_idx;           /* Node index in types[] for Struct/Array/Pointer/Texture (UINT32_MAX if none) */
     uint32_t argument_index;     /* [[id(N)]] index (UINT32_MAX if none) */
 } NmAirReflStructMember;
 
