@@ -1498,6 +1498,8 @@ mod tests {
                     needs_load,
                     needs_store: true,
                     is_color,
+                    skip_stencil_plane: false,
+                    stencil_plane_only: false,
                 }],
                 &[],
                 desc.width,
@@ -5523,5 +5525,580 @@ mod tests {
         ht.clear();
         assert!(ht.record_access(&hreg, sub_a, stage_mask::VERTEX, ACCESS_READ).is_none());
         assert!(ht.record_access(&hreg, sub_b, stage_mask::VERTEX, ACCESS_READ).is_none());
+    }
+
+    #[test]
+    fn r3_written_ranges_and_ro_cache_preserve_raw_war_waw() {
+        let mut reg = ResourceRegistry::new(91, MemoryLimits::default());
+        let mut heap_desc = make_buffer_desc(
+            5000,
+            ADRENO740_VA_START + 0x3000_0000,
+            256 * 1024,
+            91,
+            CoherencyMode::OwnedCoherent,
+        );
+        heap_desc.token.kind = ResourceKind::Heap as u16;
+        let heap = reg.register_resource(heap_desc, None, None).unwrap();
+        let s0 = reg
+            .register_resource(
+                make_buffer_desc(5001, ADRENO740_VA_START + 0x3000_0000, 4096, 91, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 0, size: 4096 }),
+            )
+            .unwrap();
+        let s1 = reg
+            .register_resource(
+                make_buffer_desc(5002, ADRENO740_VA_START + 0x3000_1000, 4096, 91, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 4096, size: 4096 }),
+            )
+            .unwrap();
+
+        let mut ht = HazardTracker::default();
+        // 1. sync_prior_access on empty tracker must not allocate HeapHazardState
+        assert!(ht.sync_prior_access(&reg, s0, 0x1, ACCESS_READ).is_none());
+        assert_eq!(ht.debug_heap_state_count(), 0);
+
+        // 2. Repeated identical RO accesses hit ro_cache and stay hazard-free
+        assert!(ht.record_access(&reg, s0, 0x2, ACCESS_READ).is_none());
+        assert!(ht.record_access(&reg, s0, 0x2, ACCESS_READ).is_none());
+        assert!(ht.peek_prior_access(&reg, s0, 0x2, ACCESS_READ).is_none());
+
+        // 3. Write to s0 must still detect WAR (first read was recorded before caching!)
+        let war = ht.record_access(&reg, s0, 0x4, ACCESS_WRITE).expect("WAR expected");
+        assert_eq!(war.src_stages, 0x2);
+        assert_eq!(ht.debug_total_written_ranges(), 1);
+
+        // 4. Disjoint read s1 has no hazard; overlapping read s0 detects RAW and clears written_ranges
+        assert!(ht.record_access(&reg, s1, 0x2, ACCESS_READ).is_none());
+        let raw = ht.record_access(&reg, s0, 0x8, ACCESS_READ).expect("RAW expected");
+        assert_eq!(raw.src_stages, 0x4);
+        assert!(raw.flush_gpu_writes);
+        assert_eq!(ht.debug_total_written_ranges(), 0);
+
+        // 5. clear() recycles HeapHazardState cleanly
+        ht.clear();
+        assert_eq!(ht.debug_heap_pool_len(), 1);
+    }
+
+    #[test]
+    fn r4_heap_bbox_btree_split_ro_cache_and_lease_set_fastpath() {
+        let mut reg = ResourceRegistry::new(92, MemoryLimits::default());
+        let mut heap_desc = make_buffer_desc(
+            6000,
+            ADRENO740_VA_START + 0x4000_0000,
+            4 * 1024 * 1024,
+            92,
+            CoherencyMode::OwnedCoherent,
+        );
+        heap_desc.token.kind = ResourceKind::Heap as u16;
+        let heap = reg.register_resource(heap_desc, None, None).unwrap();
+        let standalone = reg
+            .register_resource(
+                make_buffer_desc(6999, ADRENO740_VA_START + 0x5000_0000, 4096, 92, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut slices = Vec::new();
+        for i in 0u64..128 {
+            let tok = reg
+                .register_resource(
+                    make_buffer_desc(
+                        6001 + i,
+                        ADRENO740_VA_START + 0x4000_0000 + i * 4096,
+                        4096,
+                        92,
+                        CoherencyMode::OwnedCoherent,
+                    ),
+                    Some(heap),
+                    Some(HeapSubRange { heap_token: heap, offset: i * 4096, size: 4096 }),
+                )
+                .unwrap();
+            slices.push(tok);
+        }
+        // Large spanning slice covering slices[10..14] to verify max_len range narrowing never misses wide ranges.
+        let wide = reg
+            .register_resource(
+                make_buffer_desc(
+                    6500,
+                    ADRENO740_VA_START + 0x4000_0000 + 10 * 4096,
+                    16384,
+                    92,
+                    CoherencyMode::OwnedCoherent,
+                ),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 10 * 4096, size: 16384 }),
+            )
+            .unwrap();
+
+        let mut ht = HazardTracker::default();
+        // Record standalone RO texture/UBO read first.
+        assert!(ht.record_access(&reg, standalone, 0x2, ACCESS_READ).is_none());
+
+        // 128 monotonic disjoint writes hit O(1) bbox fast-path -> zero spurious hazards.
+        for &tok in &slices {
+            assert!(ht.record_access(&reg, tok, 0x4, ACCESS_WRITE).is_none());
+        }
+        assert_eq!(ht.debug_total_written_ranges(), 128);
+
+        // Standalone RO cache survives all 128 heap writes, and subsequent standalone write still triggers WAR!
+        assert!(ht.record_access(&reg, standalone, 0x2, ACCESS_READ).is_none());
+        let swar = ht.record_access(&reg, standalone, 0x8, ACCESS_WRITE).expect("standalone WAR expected");
+        assert_eq!(swar.src_stages, 0x2);
+
+        // Read middle slice -> detects RAW on only that slice, leaves remaining 127 written slices intact.
+        let mid_raw = ht.record_access(&reg, slices[64], 0x2, ACCESS_READ).expect("slice 64 RAW expected");
+        assert_eq!(mid_raw.src_stages, 0x4);
+        assert_eq!(ht.debug_total_written_ranges(), 127);
+
+        // Wide write overlaps slices[10..14] (WAW), clears them, then reading slice 13 MUST hit RAW from wide!
+        let wide_waw = ht.record_access(&reg, wide, 0x10, ACCESS_WRITE).expect("wide WAW expected");
+        assert_eq!(wide_waw.src_stages, 0x4);
+        let wide_raw = ht.record_access(&reg, slices[13], 0x2, ACCESS_READ).expect("slice 13 RAW from wide expected");
+        assert_eq!(wide_raw.src_stages, 0x10);
+
+        // ResourceLeaseSet::add single-lookup idempotent fast-path preserves exact rollback semantics.
+        let mut ls = ResourceLeaseSet::default();
+        ls.add(standalone, ACCESS_READ);
+        ls.begin_tx();
+        ls.add(standalone, ACCESS_READ); // idempotent no-op
+        ls.add(standalone, ACCESS_WRITE); // upgrades READ -> READ|WRITE
+        ls.add(slices[0], ACCESS_READ);
+        ls.rollback_tx();
+        let after: Vec<_> = ls.iter().collect();
+        assert_eq!(after, vec![(standalone, ACCESS_READ)]);
+        // Verify MRU was invalidated by rollback_tx: re-adding slices[0] must re-insert it!
+        ls.add(slices[0], ACCESS_READ);
+        assert_eq!(ls.iter().count(), 2);
+        // Verify out-of-order insert + partial RAW clear + pool reuse across clear()
+        ht.clear();
+        assert_eq!(ht.debug_heap_pool_len(), 1);
+        assert!(ht.record_access(&reg, slices[50], 0x4, ACCESS_WRITE).is_none());
+        assert!(ht.record_access(&reg, slices[10], 0x4, ACCESS_WRITE).is_none());
+        assert!(ht.record_access(&reg, slices[30], 0x4, ACCESS_WRITE).is_none());
+        let r30 = ht.record_access(&reg, slices[30], 0x2, ACCESS_READ).expect("slice 30 RAW");
+        assert_eq!(r30.src_stages, 0x4);
+        assert_eq!(ht.debug_total_written_ranges(), 2);
+        assert!(ht.record_access(&reg, slices[10], 0x2, ACCESS_READ).is_some());
+        assert!(ht.record_access(&reg, slices[50], 0x2, ACCESS_READ).is_some());
+        assert_eq!(ht.debug_total_written_ranges(), 0);
+    }
+
+    #[test]
+    fn r5_domain_cache_rejects_same_address_registry_replacement_and_reregistration() {
+        let mut ht = HazardTracker::default();
+
+        // 1) In-place replacement of ResourceRegistry at the exact same stack address
+        // with the exact same address_space_generation and token ID/generation.
+        let mut reg = ResourceRegistry::new(77, MemoryLimits::default());
+        let addr_before = &reg as *const ResourceRegistry as usize;
+        let tok_a = reg
+            .register_resource(
+                make_buffer_desc(9001, ADRENO740_VA_START + 0x5000_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        // Prime domain_cache with WholeRoot(tok_a).
+        assert!(ht.record_access(&reg, tok_a, 0x4, ACCESS_WRITE).is_none());
+
+        // Replace `reg` in place at the exact same memory address with the same as_gen=77,
+        // where token 9001 is now a heap sub-allocation aliasing a heap written via another slice.
+        reg = ResourceRegistry::new(77, MemoryLimits::default());
+        assert_eq!(&reg as *const ResourceRegistry as usize, addr_before);
+        let heap = reg
+            .register_resource(
+                make_buffer_desc(9000, ADRENO740_VA_START + 0x6000_0000, 65536, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let alias_writer = reg
+            .register_resource(
+                make_buffer_desc(9002, ADRENO740_VA_START + 0x6000_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 0, size: 4096 }),
+            )
+            .unwrap();
+        let tok_a_rebound = reg
+            .register_resource(
+                make_buffer_desc(9001, ADRENO740_VA_START + 0x6000_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 0, size: 4096 }),
+            )
+            .unwrap();
+        assert_eq!(tok_a_rebound, tok_a);
+
+        ht.clear();
+        assert!(ht.record_access(&reg, alias_writer, 0x4, ACCESS_WRITE).is_none());
+        // If domain_cache wrongly returned stale WholeRoot(9001) from the old registry at the same
+        // pointer, this read would miss the heap RAW hazard against alias_writer!
+        let raw = ht
+            .record_access(&reg, tok_a_rebound, 0x2, ACCESS_READ)
+            .expect("must detect heap RAW after same-address registry replacement");
+        assert_eq!(raw.src_stages, 0x4);
+
+        // 2) Same-registry destroy + same-token re-registration with a different heap offset
+        // must also invalidate domain_cache via domain_epoch.
+        assert!(reg.request_destroy(tok_a_rebound).unwrap());
+        let tok_a_moved = reg
+            .register_resource(
+                make_buffer_desc(9001, ADRENO740_VA_START + 0x6000_1000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 4096, size: 4096 }),
+            )
+            .unwrap();
+        assert_eq!(tok_a_moved, tok_a);
+        let alias_writer_2 = reg
+            .register_resource(
+                make_buffer_desc(9003, ADRENO740_VA_START + 0x6000_1000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 4096, size: 4096 }),
+            )
+            .unwrap();
+        ht.clear();
+        assert!(ht.record_access(&reg, alias_writer_2, 0x8, ACCESS_WRITE).is_none());
+        let raw2 = ht
+            .record_access(&reg, tok_a_moved, 0x2, ACCESS_READ)
+            .expect("must detect heap RAW after same-registry token removal + re-registration");
+        assert_eq!(raw2.src_stages, 0x8);
+
+        // 3) No `ht.clear()`: read standalone token (caches in ro_cache under whole_gen/dom=0),
+        // destroy & re-register same token as a heap sub-allocation, write overlapping heap slice
+        // (bumps heap_gen only), then read token again -> MUST NOT hit stale ro_cache!
+        ht.clear();
+        let tok_ro = reg
+            .register_resource(
+                make_buffer_desc(9100, ADRENO740_VA_START + 0x7000_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(ht.record_access(&reg, tok_ro, 0x2, ACCESS_READ).is_none());
+        assert!(reg.request_destroy(tok_ro).unwrap());
+        let tok_ro_rebound = reg
+            .register_resource(
+                make_buffer_desc(9100, ADRENO740_VA_START + 0x6000_2000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 8192, size: 4096 }),
+            )
+            .unwrap();
+        assert_eq!(tok_ro_rebound, tok_ro);
+        let heap_writer_3 = reg
+            .register_resource(
+                make_buffer_desc(9101, ADRENO740_VA_START + 0x6000_2000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 8192, size: 4096 }),
+            )
+            .unwrap();
+        // No ht.clear() here! Only heap_gen bumps on this write; ro_cache must still invalidate.
+        assert!(ht.record_access(&reg, heap_writer_3, 0x10, ACCESS_WRITE).is_none());
+        let raw3 = ht
+            .record_access(&reg, tok_ro_rebound, 0x2, ACCESS_READ)
+            .expect("must not hit stale ro_cache after destroy+reregister without ht.clear()");
+        assert_eq!(raw3.src_stages, 0x10);
+
+        // 4) Same-address ResourceRegistry replacement WITHOUT ht.clear() also invalidates ro_cache.
+        let tok_ro2 = reg
+            .register_resource(
+                make_buffer_desc(9200, ADRENO740_VA_START + 0x7100_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(ht.record_access(&reg, tok_ro2, 0x2, ACCESS_READ).is_none());
+        reg = ResourceRegistry::new(77, MemoryLimits::default());
+        assert_eq!(&reg as *const ResourceRegistry as usize, addr_before);
+        let heap2 = reg
+            .register_resource(
+                make_buffer_desc(9201, ADRENO740_VA_START + 0x6100_0000, 65536, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let tok_ro2_rebound = reg
+            .register_resource(
+                make_buffer_desc(9200, ADRENO740_VA_START + 0x6100_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap2),
+                Some(HeapSubRange { heap_token: heap2, offset: 0, size: 4096 }),
+            )
+            .unwrap();
+        let heap2_writer = reg
+            .register_resource(
+                make_buffer_desc(9202, ADRENO740_VA_START + 0x6100_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                Some(heap2),
+                Some(HeapSubRange { heap_token: heap2, offset: 0, size: 4096 }),
+            )
+            .unwrap();
+        assert!(ht.record_access(&reg, heap2_writer, 0x20, ACCESS_WRITE).is_none());
+        let raw4 = ht
+            .record_access(&reg, tok_ro2_rebound, 0x2, ACCESS_READ)
+            .expect("must not hit stale ro_cache after same-address registry replacement without ht.clear()");
+        assert_eq!(raw4.src_stages, 0x20);
+    }
+
+    #[test]
+    fn r6_prepare_scratch_reuse_and_heap_alias_domain_equivalence() {
+        use crate::batch_builder::{PrepareScratch, PreparedVecs};
+        use crate::render_pass::{RenderPassAttachment, RenderPassDescriptor};
+        use native_metal_schema::{LoadAction, NmFenceDependency, PrimitiveType, StoreAction};
+
+        let mut reg = ResourceRegistry::new(77, MemoryLimits::default());
+        let mk_tex = |id: u64, va: u64| NmResourceDescriptor {
+            token: NmResourceToken {
+                id,
+                generation: 77,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va,
+                size_bytes: 65536,
+                align_bytes: 4096,
+                address_space_generation: 77,
+                flags: 0,
+            },
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            layout: ImageLayout::Linear as u16,
+            width: 64,
+            height: 64,
+            stride_bytes: 256,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 0,
+                gpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+            },
+        };
+        let mut heap_desc = make_buffer_desc(
+            9500,
+            ADRENO740_VA_START + 0x7200_0000,
+            262144,
+            77,
+            CoherencyMode::OwnedCoherent,
+        );
+        heap_desc.token.kind = ResourceKind::Heap as u16;
+        let heap = reg.register_resource(heap_desc, None, None).unwrap();
+        let rt_a = reg
+            .register_resource(
+                mk_tex(9501, ADRENO740_VA_START + 0x7200_0000),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 0, size: 65536 }),
+            )
+            .unwrap();
+        let rt_a_alias = reg
+            .register_resource(
+                mk_tex(9502, ADRENO740_VA_START + 0x7200_0000),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 0, size: 65536 }),
+            )
+            .unwrap();
+        let rt_b = reg
+            .register_resource(
+                mk_tex(9503, ADRENO740_VA_START + 0x7201_0000),
+                Some(heap),
+                Some(HeapSubRange { heap_token: heap, offset: 65536, size: 65536 }),
+            )
+            .unwrap();
+        let vbo = reg
+            .register_resource(
+                make_buffer_desc(9504, ADRENO740_VA_START + 0x7300_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let ubo = reg
+            .register_resource(
+                make_buffer_desc(9505, ADRENO740_VA_START + 0x7301_0000, 4096, 77, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // 1) domains_alias agrees with resources_alias on every pair (same, heap-alias, disjoint heap, unrelated).
+        let toks = [heap, rt_a, rt_a_alias, rt_b, vbo, ubo];
+        for &a in &toks {
+            let da = reg.alias_domain(a);
+            for &b in &toks {
+                let db = reg.alias_domain(b);
+                assert_eq!(
+                    reg.domains_alias(a, da, b, db),
+                    reg.resources_alias(a, b),
+                    "domains_alias mismatch for {:?} vs {:?}",
+                    a,
+                    b
+                );
+            }
+        }
+        assert!(reg.domains_alias(rt_a, reg.alias_domain(rt_a), rt_a_alias, reg.alias_domain(rt_a_alias)));
+        assert!(!reg.domains_alias(rt_a, reg.alias_domain(rt_a), rt_b, reg.alias_domain(rt_b)));
+
+        // 2) Reusing PrepareScratch + PreparedVecs across two distinct batches (with fences + passes + draws)
+        //    must produce bit-for-bit identical serialized bytes to a fresh scratch/vecs with zero stale leaks.
+        let build_plan = |batch_id: u64, target: NmResourceToken, sampled: NmResourceToken, with_fence: bool| {
+            let mut plan = CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_GMEM_BINNING);
+            if with_fence {
+                plan.add_fence_dependency(NmFenceDependency {
+                    token: native_metal_schema::NmFenceToken {
+                        backend_kind: BackendKind::XnuAdreno as u32,
+                        ctx_id: 2,
+                        generation: 77,
+                        value: 42,
+                    },
+                    op_kind: native_metal_schema::FenceOpKind::Wait as u32,
+                    stage_mask: native_metal_schema::stage_mask::FRAGMENT,
+                });
+            }
+            plan.blit_copy_buffer(ubo, 0, vbo, 0, 256);
+            let rp = RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: target,
+                    resolve_texture: None,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0, 0, 0, 0x3F80_0000],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 64,
+                render_height: 64,
+                sample_count: 1,
+                render_mode: native_metal_schema::RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            };
+            plan.begin_render_pass_with_desc(rp, true).unwrap();
+            plan.set_vertex_buffers(
+                vec![VertexBufferBindingSpec {
+                    buffer: vbo,
+                    offset: 0,
+                    stride: 16,
+                    per_instance: false,
+                }],
+                vec![VertexAttributeSpec {
+                    buffer_index: 0,
+                    offset: 0,
+                    format: native_metal_schema::VertexFormat::Float4,
+                    dst_regid: 0,
+                }],
+            )
+            .unwrap();
+            plan.set_shader_ubo(0, 0, ubo, 0, 256).unwrap();
+            plan.set_graphics_bindless_with_refs(0, ubo, vec![(sampled, ACCESS_READ)]).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            plan
+        };
+
+        let mut scratch = PrepareScratch::default();
+        let mut vecs = PreparedVecs::default();
+        let mut cache_reuse = CacheOwnershipTracker::default();
+
+        // Batch 1: with wait fence + rt_a
+        let mut p1 = build_plan(100, rt_a, rt_b, true);
+        let prep1 = p1
+            .prepare_inprocess_in_place_with_scratch(&reg, &mut cache_reuse, 77, &mut scratch, vecs)
+            .unwrap();
+        let (frozen1, vecs_back) = prep1.serialize_inprocess_into(Vec::new()).unwrap();
+        assert_eq!(frozen1.batch_id, 100);
+        vecs = vecs_back;
+
+        // Batch 2 (reusing scratch + vecs): NO wait fence, rt_b target + rt_a_alias sampled
+        let mut p2_reuse = build_plan(101, rt_b, rt_a_alias, false);
+        let prep2_reuse = p2_reuse
+            .prepare_inprocess_in_place_with_scratch(&reg, &mut cache_reuse, 77, &mut scratch, vecs)
+            .unwrap();
+        let (frozen2_reuse, vecs_back2) = prep2_reuse.serialize_inprocess_into(Vec::new()).unwrap();
+        assert!(vecs_back2.fits_pool_budget());
+
+        // Reference Batch 2 with completely fresh scratch + vecs
+        let mut cache_fresh = CacheOwnershipTracker::default();
+        let mut p1_ref = build_plan(100, rt_a, rt_b, true);
+        let _ = p1_ref
+            .prepare_inprocess_in_place_with_scratch(
+                &reg,
+                &mut cache_fresh,
+                77,
+                &mut PrepareScratch::default(),
+                PreparedVecs::default(),
+            )
+            .unwrap()
+            .serialize_inprocess_into(Vec::new())
+            .unwrap();
+        let mut p2_fresh = build_plan(101, rt_b, rt_a_alias, false);
+        let (frozen2_fresh, _) = p2_fresh
+            .prepare_inprocess_in_place_with_scratch(
+                &reg,
+                &mut cache_fresh,
+                77,
+                &mut PrepareScratch::default(),
+                PreparedVecs::default(),
+            )
+            .unwrap()
+            .serialize_inprocess_into(Vec::new())
+            .unwrap();
+
+        assert_eq!(
+            frozen2_reuse.batch_bytes, frozen2_fresh.batch_bytes,
+            "reused PrepareScratch/PreparedVecs must serialize identically to fresh scratch/vecs"
+        );
+    }
+
+    #[test]
+    fn r7_ro_cache_stage_mask_and_16_slot_domain_cache_soundness() {
+        use native_metal_schema::stage_mask;
+        let mut reg = ResourceRegistry::new(88, MemoryLimits::default());
+        let mut heap_desc = make_buffer_desc(
+            9600,
+            ADRENO740_VA_START + 0x7400_0000,
+            256 * 1024,
+            88,
+            CoherencyMode::OwnedCoherent,
+        );
+        heap_desc.token.kind = ResourceKind::Heap as u16;
+        let heap = reg.register_resource(heap_desc, None, None).unwrap();
+
+        let mut subs = Vec::new();
+        for i in 0..16u64 {
+            let tok = reg
+                .register_resource(
+                    make_buffer_desc(
+                        9601 + i,
+                        ADRENO740_VA_START + 0x7400_0000 + i * 4096,
+                        4096,
+                        88,
+                        CoherencyMode::OwnedCoherent,
+                    ),
+                    Some(heap),
+                    Some(HeapSubRange { heap_token: heap, offset: i * 4096, size: 4096 }),
+                )
+                .unwrap();
+            subs.push(tok);
+        }
+
+        let mut ht = HazardTracker::default();
+        // Alternating VERTEX + FRAGMENT reads across all 16 sub-resources -> zero hazards,
+        // populating both 64-slot (id, stage_mask) ro_cache and 16-slot domain_cache.
+        for &tok in &subs {
+            assert!(ht.record_access(&reg, tok, stage_mask::VERTEX, ACCESS_READ).is_none());
+            assert!(ht.record_access(&reg, tok, stage_mask::FRAGMENT, ACCESS_READ).is_none());
+            assert!(ht.record_access(&reg, tok, stage_mask::VERTEX, ACCESS_READ).is_none());
+            assert!(ht.record_access(&reg, tok, stage_mask::FRAGMENT, ACCESS_READ).is_none());
+        }
+        // Single written range fast-path (len == 1): write sub[7], verify WAR fires, then RAW fires on BOTH stages,
+        // while non-overlapping sub[8] has NO hazard!
+        let war = ht
+            .record_access(&reg, subs[7], stage_mask::COMPUTE, ACCESS_WRITE)
+            .expect("WAR must fire after VS+FS reads");
+        assert_ne!(war.src_stages & stage_mask::VERTEX, 0);
+        assert_ne!(war.src_stages & stage_mask::FRAGMENT, 0);
+        assert!(ht.record_access(&reg, subs[8], stage_mask::FRAGMENT, ACCESS_READ).is_none());
+        let raw_vs = ht
+            .record_access(&reg, subs[7], stage_mask::VERTEX, ACCESS_READ)
+            .expect("RAW must fire on VERTEX read after COMPUTE write (ro_cache invalidated)");
+        assert_eq!(raw_vs.src_stages, stage_mask::COMPUTE);
+        // After VERTEX synced sub[7], subsequent FRAGMENT read has no remaining RAW.
+        assert!(ht.record_access(&reg, subs[7], stage_mask::FRAGMENT, ACCESS_READ).is_none());
     }
 }

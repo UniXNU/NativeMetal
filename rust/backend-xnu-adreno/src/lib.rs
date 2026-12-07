@@ -22,7 +22,7 @@ use native_metal_schema::{
 };
 
 use crate::abi::{
-    access_flags, as_bytes, as_bytes_mut, manifest_flags, map_perm, method, params_flags,
+    access_flags, as_bytes, as_bytes_mut, manifest_flags, map_flag, map_perm, method, params_flags,
     status_page, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
     NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
@@ -830,6 +830,51 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn owned_is_coherent(&self) -> bool {
         (self.params.flags & params_flags::OWNED_COHERENT) != 0
+    }
+
+    fn is_compositor_exe_name(name: &str) -> bool {
+        matches!(name, "WindowServer" | "backboardd")
+    }
+
+    fn parse_coherent_iosurface_env(val: Option<&str>) -> bool {
+        match val {
+            Some(v) => !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"),
+            None => true,
+        }
+    }
+
+    fn coherent_client_iosurface_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
+                    if Self::is_compositor_exe_name(name) {
+                        return false;
+                    }
+                }
+            }
+            let env_val = std::env::var("NM_V2_COHERENT_CLIENT_IOSURFACE").ok();
+            Self::parse_coherent_iosurface_env(env_val.as_deref())
+        })
+    }
+
+    pub fn import_rw_coherent_supported(&self) -> bool {
+        self.owned_is_coherent()
+            && (self.params.flags & params_flags::IMPORT_RW_COHERENT) != 0
+            && Self::coherent_client_iosurface_enabled()
+    }
+
+    fn skip_wc_import_maint_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            let env_val = std::env::var("NM_V2_SKIP_WC_IMPORT_MAINT").ok();
+            Self::parse_coherent_iosurface_env(env_val.as_deref())
+        })
+    }
+
+    pub fn import_uncached_probe_supported(&self) -> bool {
+        (self.params.flags & params_flags::IMPORT_UNCACHED_PROBE) != 0
+            && Self::skip_wc_import_maint_enabled()
     }
 
     pub fn has_memory_pressure(&mut self) -> Result<bool, XnuAdrenoError> {
@@ -2872,13 +2917,19 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         let want_gpu_ro =
             is_imported && (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
         // Opt-in WB inner-shareable IO coherence for non-IOSurface RW host imports
-        // (`newBufferWithBytesNoCopy:` on ordinary VM_WIMG_DEFAULT user RAM, e.g. llama.cpp /
-        // Geekbench compute buffers). External IOSurfaces keep writeback=0,shareability=2 so
-        // WindowServer and DPU scanout maintenance remain completely unchanged.
+        // (`newBufferWithBytesNoCopy:` on ordinary VM_WIMG_DEFAULT user RAM) AND for
+        // non-compositor client `ExternalIoSurface` RW imports when kernel advertises
+        // `IMPORT_RW_COHERENT` (eliminating per-frame 6-20 MiB kernel `dc civac` on client
+        // drawables while keeping WindowServer / DPU scanout and WC surfaces non-coherent
+        // with automatic `K_IORETURN_BAD_ARGUMENT` fallback to `writeback=0, shareability=2`).
+        let allow_coherent_iosurface = req.kind
+            == native_metal_schema::ResourceKind::ExternalIoSurface as u16
+            && self.import_rw_coherent_supported();
         let want_rw_coherent_import = is_imported
-            && req.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16
             && !want_gpu_ro
-            && self.owned_is_coherent();
+            && self.owned_is_coherent()
+            && (req.kind == native_metal_schema::ResourceKind::Buffer as u16
+                || allow_coherent_iosurface);
         let writeback = u32::from((!is_imported && self.owned_is_coherent()) || want_rw_coherent_import);
         let shareability = if writeback != 0 {
             map_perm::SHARE_INNER
@@ -2890,32 +2941,39 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         } else {
             map_perm::READ | map_perm::WRITE
         };
+        let probe_uncached_first =
+            is_imported && !want_gpu_ro && !want_rw_coherent_import && self.import_uncached_probe_supported();
         let mut map_req = NativeAdrenoAbiBoMap {
             handle,
             iova,
             permissions: mapped_permissions,
             writeback,
             shareability,
-            reserved: 0,
+            reserved: if probe_uncached_first {
+                map_flag::REQUIRE_UNCACHED
+            } else {
+                0
+            },
         };
         let mut map_rep = NativeAdrenoAbiBoMapReply::default();
         const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+        const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
         let mut map_res = self
             .transport
             .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
         let mut effective_rw_coherent_import = want_rw_coherent_import && map_res.is_ok();
+        let mut effective_uncached_import = probe_uncached_first && map_res.is_ok();
         if matches!(
             map_res,
             Err(XnuAdrenoError::IoKitError {
                 method: method::BO_MAP,
-                status: K_IORETURN_BAD_ARGUMENT,
+                status: K_IORETURN_UNSUPPORTED | K_IORETURN_BAD_ARGUMENT,
             })
-        ) && want_rw_coherent_import
+        ) && probe_uncached_first
         {
-            // Fallback to explicit non-coherent maintenance if pages are uncached/pool/aliased.
-            effective_rw_coherent_import = false;
-            map_req.writeback = 0;
-            map_req.shareability = map_perm::SHARE_OUTER;
+            // Backing pages are cached (not WC/uncached): fall back to standard non-coherent explicit maint.
+            effective_uncached_import = false;
+            map_req.reserved = 0;
             map_res = self
                 .transport
                 .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
@@ -2925,15 +2983,83 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 method: method::BO_MAP,
                 status: K_IORETURN_BAD_ARGUMENT,
             })
+        ) && want_rw_coherent_import
+        {
+            // WB-IS coherent map refused: check if pages are kernel-verified WC/non-cacheable
+            // (`ownerUncached`) so userspace skips redundant `dc cvac` over write-combined IOSurfaces;
+            // otherwise fall back to explicit non-coherent maintenance.
+            effective_rw_coherent_import = false;
+            map_req.writeback = 0;
+            map_req.shareability = map_perm::SHARE_OUTER;
+            if self.import_uncached_probe_supported() {
+                map_req.reserved = map_flag::REQUIRE_UNCACHED;
+                map_res = self
+                    .transport
+                    .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+                if map_res.is_ok() {
+                    effective_uncached_import = true;
+                } else if matches!(
+                    map_res,
+                    Err(XnuAdrenoError::IoKitError {
+                        method: method::BO_MAP,
+                        status: K_IORETURN_UNSUPPORTED | K_IORETURN_BAD_ARGUMENT,
+                    })
+                ) {
+                    map_req.reserved = 0;
+                    map_res = self.transport.call_tunnel(
+                        method::BO_MAP,
+                        as_bytes(&map_req),
+                        as_bytes_mut(&mut map_rep),
+                    );
+                }
+            } else {
+                map_req.reserved = 0;
+                map_res = self
+                    .transport
+                    .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+            }
+        } else if matches!(
+            map_res,
+            Err(XnuAdrenoError::IoKitError {
+                method: method::BO_MAP,
+                status: K_IORETURN_BAD_ARGUMENT,
+            })
         ) && want_gpu_ro
         {
             // Same-process `NativeAdrenoVm::preflight` aliasClass conflict (overlapping pages
-            // already mapped RW non-coherent in this process's VM): automatically fall back to RW!
+            // already mapped RW non-coherent in this process's VM): automatically fall back to RW,
+            // probing `REQUIRE_UNCACHED` so WC surfaces still skip redundant userspace `dc cvac`.
             mapped_permissions = map_perm::READ | map_perm::WRITE;
             map_req.permissions = mapped_permissions;
-            map_res = self
-                .transport
-                .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+            map_req.writeback = 0;
+            map_req.shareability = map_perm::SHARE_OUTER;
+            if self.import_uncached_probe_supported() {
+                map_req.reserved = map_flag::REQUIRE_UNCACHED;
+                map_res = self
+                    .transport
+                    .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+                if map_res.is_ok() {
+                    effective_uncached_import = true;
+                } else if matches!(
+                    map_res,
+                    Err(XnuAdrenoError::IoKitError {
+                        method: method::BO_MAP,
+                        status: K_IORETURN_UNSUPPORTED | K_IORETURN_BAD_ARGUMENT,
+                    })
+                ) {
+                    map_req.reserved = 0;
+                    map_res = self.transport.call_tunnel(
+                        method::BO_MAP,
+                        as_bytes(&map_req),
+                        as_bytes_mut(&mut map_rep),
+                    );
+                }
+            } else {
+                map_req.reserved = 0;
+                map_res = self
+                    .transport
+                    .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+            }
         }
         if let Err(e) = map_res {
             self.cleanup_or_quarantine_alloc_bo(
@@ -2971,7 +3097,10 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     map_perm::READ,
                 )
             }
-        } else if effective_rw_coherent_import {
+        } else if effective_rw_coherent_import || effective_uncached_import {
+            // Either hardware WB-IS coherent import OR kernel-verified WC/non-cacheable (`ownerUncached`)
+            // import: CPU data cache holds no dirty/stale lines for these pages (kernel `submit()` already
+            // executes `dsb sy` before ring doorbell), so skip redundant userspace `dc cvac` / `dc civac`.
             (
                 CoherencyMode::OwnedCoherent,
                 (vis_flags
@@ -3007,7 +3136,13 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 coherency_mode: eff_coherency as u32,
                 cpu_access_mask: req.visibility.cpu_access_mask,
                 gpu_access_mask: eff_gpu_access_mask,
-                capability_flags: req.visibility.capability_flags | eff_vis_flags,
+                capability_flags: if eff_coherency == CoherencyMode::OwnedCoherent {
+                    (req.visibility.capability_flags | eff_vis_flags)
+                        & !(visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                            | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU)
+                } else {
+                    req.visibility.capability_flags | eff_vis_flags
+                },
             },
             layout: req.layout,
             pixel_format: req.pixel_format,
@@ -4468,6 +4603,156 @@ mod tests {
         let f3 = backend.submit_ibs(&[&small_ib], None, 1_000_000).unwrap();
         assert_eq!(backend.pm4_ring_size_bytes(), PM4_RING_INITIAL_BYTES_CLIENT);
         let _ = f3;
+    }
+    #[test]
+    fn r5_client_iosurface_rw_coherent_and_uncached_fallback() {
+        assert!(XnuAdrenoBackend::<MockXnuTransport>::is_compositor_exe_name("WindowServer"));
+        assert!(XnuAdrenoBackend::<MockXnuTransport>::is_compositor_exe_name("backboardd"));
+        assert!(!XnuAdrenoBackend::<MockXnuTransport>::is_compositor_exe_name("java"));
+        assert!(XnuAdrenoBackend::<MockXnuTransport>::parse_coherent_iosurface_env(None));
+        assert!(XnuAdrenoBackend::<MockXnuTransport>::parse_coherent_iosurface_env(Some("1")));
+        assert!(!XnuAdrenoBackend::<MockXnuTransport>::parse_coherent_iosurface_env(Some("0")));
+        assert!(!XnuAdrenoBackend::<MockXnuTransport>::parse_coherent_iosurface_env(Some("false")));
+
+        #[repr(align(4096))]
+        struct AlignedSurf([u8; 8192]);
+        let mut surf = Box::new(AlignedSurf([0u8; 8192]));
+        let mk_req = |ptr: *mut u8| ResourceAllocRequest {
+            kind: ResourceKind::ExternalIoSurface as u16,
+            size_bytes: 8192,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: 32,
+            height: 32,
+            stride_bytes: 256,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: map_perm::READ | map_perm::WRITE,
+                capability_flags: 0,
+            },
+            external_handle: Some(ptr as u64),
+        };
+
+        // 1. With IMPORT_RW_COHERENT advertised, client ExternalIoSurface RW upgrades to WB-IS OwnedCoherent.
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::IMPORT_RW_COHERENT | params_flags::SUBMIT_MANIFEST;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        assert!(backend.import_rw_coherent_supported());
+        let desc = backend.allocate_or_import(&mk_req(surf.0.as_mut_ptr())).unwrap();
+        assert_eq!(desc.visibility.coherency_mode, CoherencyMode::OwnedCoherent as u32);
+        assert_eq!(
+            desc.visibility.capability_flags
+                & (visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU),
+            0
+        );
+        assert_ne!(desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED, 0);
+        assert_ne!(desc.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND, 0);
+        assert_eq!(backend.transport().last_mapped_writeback, Some(1));
+        assert_eq!(backend.transport().last_mapped_shareability, Some(map_perm::SHARE_INNER));
+        backend.make_gpu_visible(desc.token).unwrap();
+        backend.make_cpu_visible(desc.token).unwrap();
+        assert_eq!(backend.cpu_clean_count, 0);
+        assert_eq!(backend.cpu_invalidate_count, 0);
+
+        // 2. If kernel rejects WB-IS (e.g. owner_uncached_ WC surface / render_server / boot-arg=0),
+        //    cleanly falls back to non-coherent writeback=0, shareability=SHARE_OUTER + HostImportExplicitMaint.
+        let mut tr2 = MockXnuTransport::default();
+        tr2.params_flags |= params_flags::IMPORT_RW_COHERENT;
+        tr2.reject_rw_coherent_map = true;
+        let mut backend2 = XnuAdrenoBackend::new(tr2, 1).unwrap();
+        let desc2 = backend2.allocate_or_import(&mk_req(surf.0.as_mut_ptr())).unwrap();
+        assert_eq!(desc2.visibility.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
+        assert_ne!(desc2.visibility.capability_flags & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU, 0);
+        assert_ne!(desc2.visibility.capability_flags & visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU, 0);
+        assert_eq!(backend2.transport().last_mapped_writeback, Some(0));
+        assert_eq!(backend2.transport().last_mapped_shareability, Some(map_perm::SHARE_OUTER));
+
+        // 3. Without IMPORT_RW_COHERENT (WindowServer or older kernel), stays non-coherent without retry.
+        let tr3 = MockXnuTransport::default();
+        assert_eq!(tr3.params_flags & params_flags::IMPORT_RW_COHERENT, 0);
+        let mut backend3 = XnuAdrenoBackend::new(tr3, 1).unwrap();
+        assert!(!backend3.import_rw_coherent_supported());
+        let desc3 = backend3.allocate_or_import(&mk_req(surf.0.as_mut_ptr())).unwrap();
+        assert_eq!(desc3.visibility.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
+        assert_eq!(backend3.transport().last_mapped_writeback, Some(0));
+        assert_eq!(backend3.transport().last_mapped_shareability, Some(map_perm::SHARE_OUTER));
+    }
+
+    #[test]
+    fn r6_wc_uncached_import_probe_skips_maint_and_cached_fallback_preserves_maint() {
+        #[repr(align(4096))]
+        struct PageAligned([u8; 8192]);
+        let mut surf = PageAligned([0u8; 8192]);
+        let mk_req = |ptr: *mut u8| ResourceAllocRequest {
+            kind: ResourceKind::ExternalIoSurface as u16,
+            size_bytes: 8192,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: 32,
+            height: 64,
+            stride_bytes: 128,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: map_perm::READ | map_perm::WRITE,
+                capability_flags: 0,
+            },
+            external_handle: Some(ptr as u64),
+        };
+
+        let mut tr_wc = MockXnuTransport::default();
+        tr_wc.params_flags |= params_flags::IMPORT_RW_COHERENT | params_flags::IMPORT_UNCACHED_PROBE;
+        tr_wc.mock_import_is_uncached = true;
+        let mut bk_wc = XnuAdrenoBackend::new(tr_wc, 1).unwrap();
+        assert!(bk_wc.import_uncached_probe_supported());
+        let d_wc = bk_wc.allocate_or_import(&mk_req(surf.0.as_mut_ptr())).unwrap();
+        assert_eq!(d_wc.visibility.coherency_mode, CoherencyMode::OwnedCoherent as u32);
+        assert_eq!(
+            d_wc.visibility.capability_flags
+                & (visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU),
+            0
+        );
+        assert_ne!(d_wc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED, 0);
+        assert_eq!(bk_wc.transport().last_mapped_writeback, Some(0));
+        assert_eq!(bk_wc.transport().last_mapped_shareability, Some(map_perm::SHARE_OUTER));
+        assert_eq!(bk_wc.transport().last_mapped_reserved, Some(map_flag::REQUIRE_UNCACHED));
+        bk_wc.make_gpu_visible_range(d_wc.token, 0, 8192).unwrap();
+        assert_eq!(bk_wc.cpu_clean_count, 0);
+
+        let mut tr_cached = MockXnuTransport::default();
+        tr_cached.params_flags |= params_flags::IMPORT_RW_COHERENT | params_flags::IMPORT_UNCACHED_PROBE;
+        tr_cached.reject_rw_coherent_map = true;
+        tr_cached.mock_import_is_uncached = false;
+        let mut bk_cached = XnuAdrenoBackend::new(tr_cached, 1).unwrap();
+        let d_cached = bk_cached.allocate_or_import(&mk_req(surf.0.as_mut_ptr())).unwrap();
+        assert_eq!(d_cached.visibility.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
+        assert_ne!(d_cached.visibility.capability_flags & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU, 0);
+        assert_ne!(d_cached.visibility.capability_flags & visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU, 0);
+        assert_eq!(bk_cached.transport().last_mapped_reserved, Some(0));
+        bk_cached.make_gpu_visible_range(d_cached.token, 0, 8192).unwrap();
+        assert_eq!(bk_cached.cpu_clean_count, 1);
+
+        let mut tr_ws = MockXnuTransport::default();
+        tr_ws.params_flags |= params_flags::IMPORT_UNCACHED_PROBE;
+        tr_ws.mock_import_is_uncached = true;
+        let mut bk_ws = XnuAdrenoBackend::new(tr_ws, 1).unwrap();
+        assert!(!bk_ws.import_rw_coherent_supported());
+        let d_ws = bk_ws.allocate_or_import(&mk_req(surf.0.as_mut_ptr())).unwrap();
+        assert_eq!(d_ws.visibility.coherency_mode, CoherencyMode::OwnedCoherent as u32);
+        assert_eq!(
+            d_ws.visibility.capability_flags
+                & (visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU),
+            0
+        );
+        assert_eq!(bk_ws.transport().last_mapped_writeback, Some(0));
+        assert_eq!(bk_ws.transport().last_mapped_shareability, Some(map_perm::SHARE_OUTER));
+        assert_eq!(bk_ws.transport().last_mapped_reserved, Some(map_flag::REQUIRE_UNCACHED));
     }
 }
 

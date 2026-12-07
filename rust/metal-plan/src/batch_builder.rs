@@ -38,7 +38,7 @@ use crate::render_pass::{
     DepthStencilState, RenderPassAttachment, RenderPassDescriptor, RenderPipelineMrtExt,
     RenderPipelineState, ScissorRect, VertexAttributeSpec, VertexBufferBindingSpec, ViewportRect,
 };
-use crate::resource::{ResourceError, ResourceLeaseSet, ResourceRegistry};
+use crate::resource::{AliasDomain, ResourceError, ResourceLeaseSet, ResourceRegistry};
 use crate::sync::{
     validate_fence_dependency, CacheAction, CacheOwnershipTracker, HazardTracker, ACCESS_EXEC,
     ACCESS_READ, ACCESS_WRITE,
@@ -224,7 +224,7 @@ struct ArenaMark {
 
 /// A pooled plan keeps at most this many bytes per arena across `reset_for_reuse`; a larger one
 /// (left by an unusually big command buffer) is shrunk so one spike does not pin memory forever.
-const MAX_RETAINED_ARENA_BYTES: usize = 256 * 1024;
+const MAX_RETAINED_ARENA_BYTES: usize = 1024 * 1024;
 const MAX_SPARE_COLOR_VECS: usize = 8;
 
 #[inline]
@@ -232,7 +232,7 @@ fn clear_and_cap<T>(v: &mut Vec<T>) {
     v.clear();
     let elem = core::mem::size_of::<T>().max(1);
     if v.capacity().saturating_mul(elem) > MAX_RETAINED_ARENA_BYTES {
-        v.shrink_to(MAX_RETAINED_ARENA_BYTES / elem / 4);
+        v.shrink_to(MAX_RETAINED_ARENA_BYTES / elem / 2);
     }
 }
 
@@ -2548,7 +2548,7 @@ impl CommandPlan {
         let mut pending_cache_prep = vecs.pending_cache_prep;
         let mut commands = vecs.commands;
         let mut relocs = vecs.relocs;
-        let mut fences: Vec<NmFenceDependency> = Vec::new();
+        let mut fences = vecs.fences;
         let mut payload = vecs.payload;
         let hazards = &mut scratch.hazards;
         let mut telemetry = BatchTelemetryStats::default();
@@ -3024,11 +3024,16 @@ impl CommandPlan {
         let pass_visibility = &self.pass_visibility;
         let pass_separate_stencil = &self.pass_separate_stencil;
         let mut cur_pass_vis_buf_size: u64 = 0;
-        // Per-op relocation scratch, reused across ops instead of a new list per draw.
-        let mut ext2_relocs: Vec<(u32, u64)> = Vec::new();
-        let mut vb_relocs: Vec<(u32, u64, u64)> = Vec::new();
-        let mut ref_indices: Vec<(u32, u32)> = Vec::new();
-        let mut bound_indices: Vec<(u32, u32)> = Vec::new();
+        // Per-op & per-pass scratch borrowed from `PrepareScratch` (zero per-batch Vec allocs).
+        let ext2_relocs = &mut scratch.ext2_relocs;
+        let vb_relocs = &mut scratch.vb_relocs;
+        let ref_indices = &mut scratch.ref_indices;
+        let bound_indices = &mut scratch.bound_indices;
+        let att_relocs = &mut scratch.att_relocs;
+        let gmem_checks = &mut scratch.gmem_checks;
+        let resolve_descs = &mut scratch.resolve_descs;
+        let resolve_atts = &mut scratch.resolve_atts;
+        let pass_att_domains = &mut scratch.pass_att_domains;
         let mut last_ib_read: Option<(NmResourceToken, u32)> = None;
         for (op_idx, &op) in self.ops.iter().enumerate() {
             if !matches!(op, PlannedOp::DrawIndexedPrimitives { .. }) {
@@ -3054,7 +3059,7 @@ impl CommandPlan {
                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
                     let mut pay_off = 0u32;
                     let mut pay_len = 0u32;
-                    let mut att_relocs: Vec<(u32, u64)> = Vec::new();
+                    att_relocs.clear();
                     let mut vis_buf_va = 0u64;
                     let mut vis_buf_size = 0u64;
                     let mut vis_flag_bit = 0u64;
@@ -3071,9 +3076,9 @@ impl CommandPlan {
                             reserved: array_len,
                             ..NmRenderPassBeginPayload::default()
                         };
-                        let mut gmem_checks: Vec<PassGmemAttachment> = Vec::new();
-                        let mut resolve_descs: Vec<NmResourceDescriptor> = Vec::new();
-                        let mut resolve_atts: Vec<NmRenderPassAttachmentDesc> = Vec::new();
+                        gmem_checks.clear();
+                        resolve_descs.clear();
+                        resolve_atts.clear();
                         let samples = rp.sample_count.max(1);
                         if !matches!(samples, 1 | 2 | 4) {
                             return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
@@ -3089,51 +3094,52 @@ impl CommandPlan {
                         // Pass 2 (`sync_prior_access`, only if `coalesced_src != 0`): clear those
                         // hoisted pre-pass hazards and emit ONE coalesced barrier before `BeginPass`.
                         {
+                            // R6: Precompute pass attachment AliasDomains ONCE per pass instead of
+                            // 2 * N_attachments FxHashMap lookups on every draw resource in both passes.
+                            pass_att_domains.clear();
+                            for att in &rp.color_attachments {
+                                if att.texture.id != 0 {
+                                    pass_att_domains.push((att.texture, registry.alias_domain(att.texture)));
+                                }
+                                if let Some(res_tok) = att.resolve_texture {
+                                    if res_tok.id != 0 {
+                                        pass_att_domains.push((res_tok, registry.alias_domain(res_tok)));
+                                    }
+                                }
+                            }
+                            if let Some(ds) = &rp.depth_stencil_attachment {
+                                if ds.texture.id != 0 {
+                                    pass_att_domains.push((ds.texture, registry.alias_domain(ds.texture)));
+                                }
+                                if let Some(res_tok) = ds.resolve_texture {
+                                    if res_tok.id != 0 {
+                                        pass_att_domains.push((res_tok, registry.alias_domain(res_tok)));
+                                    }
+                                }
+                            }
+                            if let Some(st) = sep_stencil_entry {
+                                if st.texture.id != 0 {
+                                    pass_att_domains.push((st.texture, registry.alias_domain(st.texture)));
+                                }
+                            }
+                            if let Some((vis_tok, _)) = vis_entry {
+                                if vis_tok.id != 0 {
+                                    pass_att_domains.push((vis_tok, registry.alias_domain(vis_tok)));
+                                }
+                            }
+                            let att_doms: &[(NmResourceToken, AliasDomain)] = pass_att_domains.as_slice();
                             let aliases_pass_attachment = |tok: NmResourceToken| -> bool {
-                                for att in &rp.color_attachments {
-                                    if att.texture.id != 0
-                                        && (att.texture == tok
-                                            || registry.resources_alias(att.texture, tok))
-                                    {
-                                        return true;
-                                    }
-                                    if let Some(res_tok) = att.resolve_texture {
-                                        if res_tok.id != 0
-                                            && (res_tok == tok
-                                                || registry.resources_alias(res_tok, tok))
-                                        {
-                                            return true;
-                                        }
-                                    }
+                                if att_doms.is_empty() {
+                                    return false;
                                 }
-                                if let Some(ds) = &rp.depth_stencil_attachment {
-                                    if ds.texture.id != 0
-                                        && (ds.texture == tok
-                                            || registry.resources_alias(ds.texture, tok))
-                                    {
-                                        return true;
-                                    }
-                                    if let Some(res_tok) = ds.resolve_texture {
-                                        if res_tok.id != 0
-                                            && (res_tok == tok
-                                                || registry.resources_alias(res_tok, tok))
-                                        {
-                                            return true;
-                                        }
-                                    }
-                                }
-                                if let Some(st) = sep_stencil_entry {
-                                    if st.texture.id != 0
-                                        && (st.texture == tok
-                                            || registry.resources_alias(st.texture, tok))
-                                    {
+                                for &(att_tok, _) in att_doms {
+                                    if att_tok == tok {
                                         return true;
                                     }
                                 }
-                                if let Some((vis_tok, _)) = vis_entry {
-                                    if vis_tok.id != 0
-                                        && (vis_tok == tok || registry.resources_alias(vis_tok, tok))
-                                    {
+                                let tok_dom = registry.alias_domain(tok);
+                                for &(att_tok, att_dom) in att_doms {
+                                    if registry.domains_alias(att_tok, att_dom, tok, tok_dom) {
                                         return true;
                                     }
                                 }
@@ -3827,7 +3833,7 @@ impl CommandPlan {
                             for i in 0..(pl.color_count as usize) {
                                 validate_linear_att(&pl.colors[i], samples)?;
                             }
-                            for ratt in &resolve_atts {
+                            for ratt in resolve_atts.iter() {
                                 validate_linear_att(ratt, 1)?;
                             }
                             let ds_stencil_clears = if pl.has_depth_stencil != 0
@@ -4023,7 +4029,7 @@ impl CommandPlan {
                         };
                         payload.extend_from_slice(raw);
                         pay_len = raw.len() as u32;
-                        for res_att in &resolve_atts {
+                        for res_att in resolve_atts.iter() {
                             let res_raw = unsafe {
                                 core::slice::from_raw_parts(
                                     (res_att as *const NmRenderPassAttachmentDesc).cast::<u8>(),
@@ -4072,7 +4078,7 @@ impl CommandPlan {
                             vis_buf_size,
                         ],
                     });
-                    for (ridx, va) in att_relocs {
+                    for &(ridx, va) in att_relocs.iter() {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
                             resource_index: ridx,
@@ -4266,7 +4272,7 @@ impl CommandPlan {
                             reserved: 0,
                         });
                     }
-                    for &(ridx, rva) in &ext2_relocs {
+                    for &(ridx, rva) in ext2_relocs.iter() {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
                             resource_index: ridx,
@@ -4421,7 +4427,7 @@ impl CommandPlan {
                         payload_bytes: raw.len() as u32,
                         inline_args: [bindings.len() as u64, attrs.len() as u64, 0, 0, 0],
                     });
-                    for &(ridx, off, va) in &vb_relocs {
+                    for &(ridx, off, va) in vb_relocs.iter() {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
                             resource_index: ridx,
@@ -4681,7 +4687,7 @@ impl CommandPlan {
                         access_flags: ACCESS_READ,
                         reserved: 0,
                     });
-                    for &(idx, access) in &ref_indices {
+                    for &(idx, access) in ref_indices.iter() {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
                             resource_index: idx,
@@ -4762,7 +4768,7 @@ impl CommandPlan {
                         access_flags: ACCESS_READ,
                         reserved: 0,
                     });
-                    for &(idx, access) in &ref_indices {
+                    for &(idx, access) in ref_indices.iter() {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
                             resource_index: idx,
@@ -5324,7 +5330,7 @@ impl CommandPlan {
                             reserved: 0,
                         });
                     }
-                    for &(ridx, mask) in &bound_indices {
+                    for &(ridx, mask) in bound_indices.iter() {
                         let va = resources[ridx as usize].gpu_addr.va;
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
@@ -5485,7 +5491,7 @@ impl CommandPlan {
                             reserved: 0,
                         });
                     }
-                    for &(ridx, mask) in &bound_indices {
+                    for &(ridx, mask) in bound_indices.iter() {
                         let va = resources[ridx as usize].gpu_addr.va;
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
@@ -6562,6 +6568,15 @@ pub struct PrepareScratch {
     pass_flags: Vec<u8>,
     pass_draw_counts: Vec<u32>,
     scan_targets: Vec<(u64, u64, u64)>,
+    ext2_relocs: Vec<(u32, u64)>,
+    vb_relocs: Vec<(u32, u64, u64)>,
+    ref_indices: Vec<(u32, u32)>,
+    bound_indices: Vec<(u32, u32)>,
+    att_relocs: Vec<(u32, u64)>,
+    gmem_checks: Vec<PassGmemAttachment>,
+    resolve_descs: Vec<NmResourceDescriptor>,
+    resolve_atts: Vec<NmRenderPassAttachmentDesc>,
+    pass_att_domains: Vec<(NmResourceToken, AliasDomain)>,
     /// R15-1: Verified `StorageModeManaged`-only NoCopy root BO token IDs for this commit.
     /// Populated under device lock by the FFI caller right before `prepare_inprocess_in_place_with_scratch`.
     pub managed_root_ids: crate::FxHashSet<u64>,
@@ -6579,7 +6594,16 @@ impl PrepareScratch {
         self.pass_flags.resize(need_passes, 0);
         self.pass_draw_counts.clear();
         self.pass_draw_counts.resize(need_passes, 0);
-        self.scan_targets.clear();
+        clear_and_cap(&mut self.scan_targets);
+        clear_and_cap(&mut self.ext2_relocs);
+        clear_and_cap(&mut self.vb_relocs);
+        clear_and_cap(&mut self.ref_indices);
+        clear_and_cap(&mut self.bound_indices);
+        clear_and_cap(&mut self.att_relocs);
+        clear_and_cap(&mut self.gmem_checks);
+        clear_and_cap(&mut self.resolve_descs);
+        clear_and_cap(&mut self.resolve_atts);
+        clear_and_cap(&mut self.pass_att_domains);
     }
 }
 
@@ -6592,6 +6616,7 @@ pub struct PreparedVecs {
     pub pending_cache_prep: Vec<(NmResourceDescriptor, u32)>,
     pub commands: Vec<NmCommandRecord>,
     pub relocs: Vec<NmRelocEntry>,
+    pub fences: Vec<NmFenceDependency>,
     pub payload: Vec<u8>,
 }
 
@@ -6610,9 +6635,11 @@ impl PreparedVecs {
             self.commands.reserve(est_ops);
         }
         self.relocs.clear();
-        if self.relocs.capacity() < est_ops {
-            self.relocs.reserve(est_ops);
+        let est_relocs = est_ops.saturating_mul(2);
+        if self.relocs.capacity() < est_relocs {
+            self.relocs.reserve(est_relocs);
         }
+        self.fences.clear();
         self.payload.clear();
         let est_payload = est_ops.saturating_mul(64);
         if self.payload.capacity() < est_payload {
@@ -6625,6 +6652,7 @@ impl PreparedVecs {
         self.pending_cache_prep.clear();
         self.commands.clear();
         self.relocs.clear();
+        self.fences.clear();
         self.payload.clear();
     }
 
@@ -6632,7 +6660,8 @@ impl PreparedVecs {
         self.resources.capacity() <= 2048
             && self.pending_cache_prep.capacity() <= 2048
             && self.commands.capacity() <= 8192
-            && self.relocs.capacity() <= 8192
+            && self.relocs.capacity() <= 16384
+            && self.fences.capacity() <= 256
             && self.payload.capacity() <= 2 * 1024 * 1024
     }
 }
@@ -6666,6 +6695,7 @@ impl PreparedInProcessBatch {
             pending_cache_prep: self.pending_cache_prep,
             commands: self.commands,
             relocs: self.relocs,
+            fences: self.fences,
             payload: self.payload,
         };
         Ok((
@@ -6752,6 +6782,7 @@ fn is_draw_op(op: &PlannedOp) -> bool {
 }
 
 /// A render-pass attachment as seen by the GMEM decision.
+#[derive(Debug)]
 struct PassGmemAttachment {
     desc: NmResourceDescriptor,
     needs_load: bool,
@@ -8098,7 +8129,7 @@ impl BatchLifecycleManager {
                     let mut freed =
                         registry.release_leases_on_completion(&batch.leases, completed_fence);
                     retired.append(&mut freed);
-                    if lease_pool.len() < max_pool && batch.leases.capacity() <= 1024 {
+                    if lease_pool.len() < max_pool && batch.leases.capacity() <= 2048 {
                         batch.leases.clear();
                         lease_pool.push(batch.leases);
                     }

@@ -160,6 +160,8 @@ int32_t nm_v2_resource_destroy_ex(NmV2Device *dev, uint64_t token_id, uint32_t t
 int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
                                         uint32_t token_generation, uint16_t token_kind,
                                         uint16_t token_flags);
+int32_t nm_v2_resources_mark_cpu_written_batch(NmV2Device *dev, const NmV2ResourceInfo *infos,
+                                               size_t count);
 int32_t nm_v2_resource_mark_cpu_written_range(NmV2Device *dev, uint64_t token_id,
                                               uint32_t token_generation, uint16_t token_kind,
                                               uint16_t token_flags,

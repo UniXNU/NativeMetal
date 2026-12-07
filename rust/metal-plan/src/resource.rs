@@ -2,6 +2,7 @@
 //! `useResource`/`useHeap` residency leases, completion-gated retirement, and bounded memory pools.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::FxHashMap;
 
@@ -290,6 +291,10 @@ pub struct ResourceLeaseSet {
     leases: FxHashMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
     tx_active: bool,
     tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
+    /// R5: 4-slot MRU `(key, mask)` skip avoiding redundant FxHashMap lookups on repeated compute/draw buffers.
+    /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
+    recent: [((u64, u32), u32); 4],
+    recent_next: usize,
 }
 
 impl ResourceLeaseSet {
@@ -298,7 +303,25 @@ impl ResourceLeaseSet {
             leases: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
             tx_active: false,
             tx_undo: Vec::with_capacity(undo_cap),
+            recent: [((0, 0), 0); 4],
+            recent_next: 0,
         }
+    }
+
+    #[inline]
+    fn record_recent(&mut self, key: (u64, u32), mask: u32) {
+        if key.0 == 0 {
+            return;
+        }
+        for slot in &mut self.recent {
+            if slot.0 == key {
+                slot.1 |= mask;
+                return;
+            }
+        }
+        let idx = self.recent_next;
+        self.recent[idx] = (key, mask);
+        self.recent_next = (idx + 1) & 3;
     }
 
     #[inline]
@@ -328,14 +351,36 @@ impl ResourceLeaseSet {
 
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
         let key = (token.id, token.generation);
-        if self.tx_active {
-            let prev = self.leases.get(&key).copied();
-            self.tx_undo.push((key, prev));
+        if key.0 != 0 {
+            for &(rk, rmask) in &self.recent {
+                if rk == key && (rmask & access_mask) == access_mask {
+                    return;
+                }
+            }
         }
-        self.leases
-            .entry(key)
-            .and_modify(|(_, mask)| *mask |= access_mask)
-            .or_insert((token, access_mask));
+        let final_mask = match self.leases.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                let prev = *occ.get();
+                if (prev.1 & access_mask) == access_mask {
+                    prev.1
+                } else {
+                    if self.tx_active {
+                        self.tx_undo.push((key, Some(prev)));
+                    }
+                    let next_mask = prev.1 | access_mask;
+                    occ.get_mut().1 = next_mask;
+                    next_mask
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if self.tx_active {
+                    self.tx_undo.push((key, None));
+                }
+                vac.insert((token, access_mask));
+                access_mask
+            }
+        };
+        self.record_recent(key, final_mask);
     }
 
     /// Drops every lease and any open transaction, keeping the undo log's capacity.
@@ -343,6 +388,8 @@ impl ResourceLeaseSet {
         self.leases.clear();
         self.tx_active = false;
         self.tx_undo.clear();
+        self.recent = [((0, 0), 0); 4];
+        self.recent_next = 0;
     }
 
     pub fn begin_tx(&mut self) {
@@ -357,6 +404,8 @@ impl ResourceLeaseSet {
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
+        self.recent = [((0, 0), 0); 4];
+        self.recent_next = 0;
         for (key, prev) in self.tx_undo.drain(..).rev() {
             match prev {
                 Some(v) => {
@@ -383,8 +432,12 @@ impl ResourceLeaseSet {
 }
 
 /// Central resource lifecycle registry enforcing Rules 1, 2, 3, 4, 7, 8.
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 pub struct ResourceRegistry {
+    registry_id: u64,
+    domain_epoch: u64,
     address_space_generation: u64,
     limits: MemoryLimits,
     resources: FxHashMap<u64, ManagedResource>,
@@ -397,7 +450,10 @@ pub struct ResourceRegistry {
 impl ResourceRegistry {
     pub fn new(address_space_generation: u64, limits: MemoryLimits) -> Self {
         let desc_cap = limits.max_bindless_descriptors;
+        let registry_id = NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
         Self {
+            registry_id,
+            domain_epoch: 0,
             address_space_generation,
             limits,
             resources: FxHashMap::default(),
@@ -406,6 +462,16 @@ impl ResourceRegistry {
             retired_total: 0,
             owned_resident_bytes: 0,
         }
+    }
+
+    #[inline]
+    pub const fn registry_id(&self) -> u64 {
+        self.registry_id
+    }
+
+    #[inline]
+    pub const fn domain_epoch(&self) -> u64 {
+        self.domain_epoch
     }
 
     pub const fn address_space_generation(&self) -> u64 {
@@ -564,6 +630,7 @@ impl ResourceRegistry {
         }
 
         let token = descriptor.token;
+        self.domain_epoch = self.domain_epoch.wrapping_add(1);
         self.resources.insert(
             token.id,
             ManagedResource {
@@ -688,6 +755,7 @@ impl ResourceRegistry {
         self.register_resource(desc, Some(heap_token), Some(range))
     }
 
+    #[inline]
     pub fn get_live(&self, token: NmResourceToken) -> Result<&ManagedResource, ResourceError> {
         let res = self
             .resources
@@ -705,6 +773,7 @@ impl ResourceRegistry {
         Ok(res)
     }
 
+    #[inline]
     pub fn get_any(&self, token: NmResourceToken) -> Option<&ManagedResource> {
         self.resources
             .get(&token.id)
@@ -717,9 +786,13 @@ impl ResourceRegistry {
 
     /// Return the precomputed physical aliasing domain for `token` in O(1) with zero heap allocation.
     #[inline]
+    pub fn alias_domain_if_registered(&self, token: NmResourceToken) -> Option<AliasDomain> {
+        self.get_any(token).map(|res| res.alias_domain)
+    }
+
+    #[inline]
     pub fn alias_domain(&self, token: NmResourceToken) -> AliasDomain {
-        self.get_any(token)
-            .map(|res| res.alias_domain)
+        self.alias_domain_if_registered(token)
             .unwrap_or(AliasDomain::WholeRoot(token))
     }
 
@@ -789,11 +862,7 @@ impl ResourceRegistry {
         &self,
         requested: &ResourceLeaseSet,
     ) -> Result<ResourceLeaseSet, ResourceError> {
-        let mut expanded = ResourceLeaseSet {
-            leases: FxHashMap::with_capacity_and_hasher(requested.len(), Default::default()),
-            tx_active: false,
-            tx_undo: Vec::new(),
-        };
+        let mut expanded = ResourceLeaseSet::with_capacity(requested.len(), 0);
         for (token, access) in requested.iter() {
             let first = self.get_live(token)?;
             first
@@ -920,6 +989,7 @@ impl ResourceRegistry {
         if entry.active_leases == 0 {
             entry.state = ResourceLifecycleState::Destroyed;
             if let Some(removed) = self.resources.remove(&token.id) {
+                self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                     self.owned_resident_bytes = self
                         .owned_resident_bytes
@@ -966,6 +1036,7 @@ impl ResourceRegistry {
             }
             if should_remove {
                 if let Some(removed) = self.resources.remove(&token.id) {
+                self.domain_epoch = self.domain_epoch.wrapping_add(1);
                     if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                         self.owned_resident_bytes = self
                             .owned_resident_bytes
@@ -996,6 +1067,7 @@ impl ResourceRegistry {
     pub fn on_device_reset(&mut self, new_as_generation: u64) -> Vec<NmResourceToken> {
         debug_assert!(new_as_generation > self.address_space_generation);
         self.address_space_generation = new_as_generation;
+        self.domain_epoch = self.domain_epoch.wrapping_add(1);
         self.pending_retire_records.clear();
         self.descriptors.reset_on_device_lost();
 
@@ -1012,6 +1084,7 @@ impl ResourceRegistry {
         }
         for id in to_remove {
             if let Some(removed) = self.resources.remove(&id) {
+                self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                     self.owned_resident_bytes = self
                         .owned_resident_bytes
@@ -1028,11 +1101,28 @@ impl ResourceRegistry {
     /// - Ancestor/descendant relationship (`View -> Texture -> Heap`)
     /// - Views sharing the same non-heap backing resource
     /// - Overlapping `HeapSubRange` anywhere along their ancestor chains
+    #[inline]
     pub fn resources_alias(&self, a: NmResourceToken, b: NmResourceToken) -> bool {
         if a == b {
             return true;
         }
-        match (self.alias_domain(a), self.alias_domain(b)) {
+        self.domains_alias(a, self.alias_domain(a), b, self.alias_domain(b))
+    }
+
+    /// Compare two already-resolved `AliasDomain`s (eliminates redundant registry lookups when checking
+    /// many draw resources against a fixed set of pass attachments).
+    #[inline]
+    pub fn domains_alias(
+        &self,
+        a: NmResourceToken,
+        da: AliasDomain,
+        b: NmResourceToken,
+        db: AliasDomain,
+    ) -> bool {
+        if a == b {
+            return true;
+        }
+        match (da, db) {
             (AliasDomain::WholeRoot(ra), AliasDomain::WholeRoot(rb)) => ra == rb,
             (AliasDomain::WholeHeap(ha), AliasDomain::WholeHeap(hb)) => ha == hb,
             (AliasDomain::WholeHeap(h), AliasDomain::HeapRange(r))

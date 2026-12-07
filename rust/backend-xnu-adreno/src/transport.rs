@@ -578,6 +578,13 @@ pub struct MockXnuTransport {
     /// overlapping host addresses with different `permissions & WRITE` (RO coherent vs RW non-coherent).
     pub enforce_import_alias_class: bool,
     pub last_mapped_permissions: Option<u32>,
+    pub last_mapped_writeback: Option<u32>,
+    pub last_mapped_shareability: Option<u32>,
+    pub last_mapped_reserved: Option<u32>,
+    /// Simulate kernel rejecting WB-IS coherent RW import (e.g. owner_uncached_ WC surface / boot-arg off).
+    pub reject_rw_coherent_map: bool,
+    /// Simulate kernel `entry->memory.ownerUncached()` (all pages verified VM_MEM_NOT_CACHEABLE / WC).
+    pub mock_import_is_uncached: bool,
     pub faults: u64,
     pub suspends: u64,
     next_handle: u64,
@@ -629,6 +636,11 @@ impl Default for MockXnuTransport {
             fail_map_cpu_view: false,
             enforce_import_alias_class: false,
             last_mapped_permissions: None,
+            last_mapped_writeback: None,
+            last_mapped_shareability: None,
+            last_mapped_reserved: None,
+            reject_rw_coherent_map: false,
+            mock_import_is_uncached: false,
             faults: 0,
             suspends: 0,
             next_handle: 1,
@@ -822,10 +834,49 @@ impl XnuAdrenoTransport for MockXnuTransport {
                         }
                     }
                 }
+                let require_uncached = req.reserved == crate::abi::map_flag::REQUIRE_UNCACHED;
+                if req.reserved != 0 && !require_uncached {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: method::BO_MAP,
+                        status: 0xe000_02c2u32 as i32, // kIOReturnBadArgument
+                    });
+                }
+                if require_uncached {
+                    if (self.params_flags & params_flags::IMPORT_UNCACHED_PROBE) == 0
+                        || imp_ptr.is_none()
+                        || (req.permissions & crate::abi::map_perm::WRITE) == 0
+                        || req.writeback != 0
+                        || req.shareability != crate::abi::map_perm::SHARE_OUTER
+                    {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: method::BO_MAP,
+                            status: 0xe000_02c2u32 as i32, // kIOReturnBadArgument
+                        });
+                    }
+                    if !self.mock_import_is_uncached {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: method::BO_MAP,
+                            status: 0xe000_02c7u32 as i32, // kIOReturnUnsupported
+                        });
+                    }
+                }
+                if (self.reject_rw_coherent_map || self.mock_import_is_uncached)
+                    && imp_ptr.is_some()
+                    && (req.permissions & crate::abi::map_perm::WRITE) != 0
+                    && req.writeback != 0
+                {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: method::BO_MAP,
+                        status: 0xe000_02c2u32 as i32, // kIOReturnBadArgument
+                    });
+                }
                 let bo = self.bos.get_mut(&req.handle).ok_or(XnuAdrenoError::InvalidBoHandle)?;
                 bo.iova = Some(req.iova);
                 bo.mapped_permissions = req.permissions;
                 self.last_mapped_permissions = Some(req.permissions);
+                self.last_mapped_writeback = Some(req.writeback);
+                self.last_mapped_shareability = Some(req.shareability);
+                self.last_mapped_reserved = Some(req.reserved);
                 let rep = NativeAdrenoAbiBoMapReply { iova: req.iova };
                 let b = as_bytes(&rep);
                 output[..b.len()].copy_from_slice(b);
