@@ -246,6 +246,32 @@ unsafe extern "C" {
         out_capacity_words: u32,
         out_word_count: *mut u32,
     ) -> i32;
+    fn nm_pm4_a740_profile_arm(ts_bo_va: u64, max_slots: u32);
+    fn nm_pm4_a740_profile_take(
+        out_entries: *mut NmPm4PassProfileEntry,
+        max_entries: u32,
+        out_total_slots: *mut u32,
+        out_batch_start_slot: *mut u32,
+        out_batch_end_slot: *mut u32,
+    ) -> u32;
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct NmPm4PassProfileEntry {
+    kind: u32,
+    width: u32,
+    height: u32,
+    draws: u16,
+    mrt: u16,
+    tiles: u16,
+    flags: u16,
+    c0_fmt: u16,
+    ds_fmt: u16,
+    ts_start_slot: u32,
+    ts_end_slot: u32,
+    barriers_before: u32,
+    fs_stats: u32,
 }
 
 pub const NM_V2_OK: i32 = 0;
@@ -421,6 +447,9 @@ struct DeviceInner {
     /// Lazily allocated persistent 8 MiB zeroed BO for Adreno 740/750 Hardware VSC Binning:
     /// `(as_generation, token, gpu_va, size_bytes)`.
     vsc_bo: Option<(u64, NmResourceToken, u64, u32)>,
+    /// Lazily allocated 16 KiB BO for NATIVE_METAL_PROFILE_PASSES=1 hardware CP timestamps:
+    /// `(as_generation, token, gpu_va, cpu_ptr_usize)`.
+    profile_ts_bo: Option<(u64, NmResourceToken, u64, usize)>,
     /// Freed BO `(va, size_bytes)` ranges pending cross-pass LRZ slot invalidation in Phase 2.
     pending_lrz_invalidations: Vec<(u64, u64)>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
@@ -535,6 +564,9 @@ impl Drop for DeviceInner {
             let _ = self.backend.free_bo(tok);
         }
         if let Some((_, tok, _, _)) = self.vsc_bo.take() {
+            let _ = self.backend.free_bo(tok);
+        }
+        if let Some((_, tok, _, _)) = self.profile_ts_bo.take() {
             let _ = self.backend.free_bo(tok);
         }
     }
@@ -926,6 +958,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             lrz_commit_pins: 0,
             pending_lrz_bo_frees: Vec::new(),
             vsc_bo: None,
+            profile_ts_bo: None,
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
             plan_pool: Vec::new(),
@@ -5628,10 +5661,16 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_indirect_ex2(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let mut ordered: Vec<(u32, NmResourceToken, u64, u32)> = Vec::new();
+        let mut ordered: Vec<(u32, NmResourceToken, u64, u32)> =
+            Vec::with_capacity(bound_count as usize);
+        let mut sorted = true;
+        let mut prev_slot = 0u32;
         if bound_count > 0 {
             for i in 0..bound_count as usize {
                 let id = unsafe { *bound_token_ids.add(i) };
+                if id == 0 {
+                    continue;
+                }
                 let generation = unsafe { *bound_token_gens.add(i) };
                 let kind = unsafe { *bound_token_kinds.add(i) };
                 let offset = if !bound_offsets.is_null() {
@@ -5649,12 +5688,16 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_indirect_ex2(
                 } else {
                     ACCESS_READ
                 };
-                if id != 0 {
-                    ordered.push((slot, token_from_raw(id, generation, kind, 0), offset, access));
+                if !ordered.is_empty() && slot < prev_slot {
+                    sorted = false;
                 }
+                prev_slot = slot;
+                ordered.push((slot, token_from_raw(id, generation, kind, 0), offset, access));
             }
         }
-        ordered.sort_by_key(|&(slot, _, _, _)| slot);
+        if !sorted {
+            ordered.sort_by_key(|&(slot, _, _, _)| slot);
+        }
         let bound: Vec<(NmResourceToken, u32)> = ordered
             .iter()
             .map(|&(_, tok, _, access)| (tok, access))
@@ -7620,7 +7663,7 @@ fn batch_commit_impl(
         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
         let oq_scratch = taken_plan.oq_scratch();
-        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes) = {
+        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_trigger_path) = {
             let Ok(mut g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
             };
@@ -7808,11 +7851,92 @@ fn batch_commit_impl(
                     }
                 }
             }
+            let mut prof_va = 0u64;
+            let mut prof_cpu = 0usize;
+            let mut prof_tok: Option<NmResourceToken> = None;
+            let mut prof_from_trigger = false;
+            let mut prof_trigger_path: Option<String> = None;
+            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+            {
+                static PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let prof_on = *PROF_ENABLED.get_or_init(|| {
+                    matches!(std::env::var("NATIVE_METAL_PROFILE_PASSES").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+                });
+                static PID_TRIGGER_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                let pid_trig = PID_TRIGGER_PATH
+                    .get_or_init(|| format!("/tmp/nm_prof_trigger_{}", std::process::id()));
+                let sub_idx = g.telemetry.submit_count;
+                let has_work = (prepared.telemetry.gmem_pass_count
+                    + prepared.telemetry.sysmem_pass_count)
+                    >= 2;
+                let pid_trig_hit = !prof_on
+                    && has_work
+                    && (sub_idx % 10) == 0
+                    && std::path::Path::new(pid_trig).exists();
+                let global_trig_hit = !prof_on
+                    && !pid_trig_hit
+                    && has_work
+                    && (sub_idx % 60) == 0
+                    && std::path::Path::new("/tmp/nm_prof_trigger").exists();
+                let trigger_hit = pid_trig_hit || global_trig_hit;
+                if pid_trig_hit {
+                    prof_trigger_path = Some(pid_trig.clone());
+                } else if global_trig_hit {
+                    prof_trigger_path = Some("/tmp/nm_prof_trigger".to_string());
+                }
+                if (prof_on && has_work && sub_idx >= 30 && (sub_idx % 40) == 0) || trigger_hit {
+                    prof_from_trigger = trigger_hit;
+                    let need_prof_alloc = match g.profile_ts_bo {
+                        Some((saved_gen, tok, va, ptr)) if saved_gen == as_gen && va != 0 && ptr != 0 => {
+                            prof_va = va;
+                            prof_cpu = ptr;
+                            prof_tok = Some(tok);
+                            false
+                        }
+                        _ => true,
+                    };
+                    if need_prof_alloc {
+                        if let Some((_, old_tok, _, _)) = g.profile_ts_bo.take() {
+                            let _ = g.backend.free_bo(old_tok);
+                        }
+                        const PROF_BO_BYTES: u64 = 16 * 1024;
+                        let req = ResourceAllocRequest {
+                            kind: ResourceKind::Buffer as u16,
+                            size_bytes: PROF_BO_BYTES,
+                            align_bytes: 4096,
+                            layout: ImageLayout::Linear as u16,
+                            pixel_format: 0,
+                            width: PROF_BO_BYTES as u32,
+                            height: 1,
+                            stride_bytes: PROF_BO_BYTES as u32,
+                            visibility: NmVisibilityContract {
+                                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                                cpu_access_mask: 3,
+                                gpu_access_mask: 3,
+                                capability_flags: 0,
+                            },
+                            external_handle: None,
+                        };
+                        if let Ok(desc) = g.backend.allocate_or_import(&req) {
+                            if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
+                                if !ptr.is_null() && len >= PROF_BO_BYTES as usize {
+                                    unsafe { core::ptr::write_bytes(ptr, 0, PROF_BO_BYTES as usize); }
+                                    let _ = g.backend.make_gpu_visible(desc.token);
+                                    prof_va = desc.gpu_addr.va;
+                                    prof_cpu = ptr as usize;
+                                    prof_tok = Some(desc.token);
+                                    g.profile_ts_bo = Some((as_gen, desc.token, prof_va, prof_cpu));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if lrz_va != 0 {
                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
             }
             let wire_buf = g.checkout_wire_buf();
-            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes)
+            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_trigger_path)
         };
         struct LrzCommitPin<'a> {
             inner: &'a std::sync::Mutex<DeviceInner>,
@@ -7943,6 +8067,9 @@ fn batch_commit_impl(
                 _pad6: 0,
             };
             let oq_cfg = build_nm_pm4_oq_config(oq_scratch);
+            if prof_ts_va != 0 {
+                unsafe { nm_pm4_a740_profile_arm(prof_ts_va, 2048); }
+            }
             let rc = unsafe {
                 if let Some(ref oq) = oq_cfg {
                     nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
@@ -7987,6 +8114,26 @@ fn batch_commit_impl(
                 return NM_V2_ERR_EMIT;
             }
             BorrowedPm4Guard(seg_res)
+        };
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        let prof_captured = if prof_ts_va != 0 {
+            let mut entries = vec![NmPm4PassProfileEntry::default(); 256];
+            let mut total_slots = 0u32;
+            let mut b_start = u32::MAX;
+            let mut b_end = u32::MAX;
+            let n = unsafe {
+                nm_pm4_a740_profile_take(
+                    entries.as_mut_ptr(),
+                    entries.len() as u32,
+                    &mut total_slots,
+                    &mut b_start,
+                    &mut b_end,
+                )
+            } as usize;
+            entries.truncate(n);
+            Some((entries, total_slots, b_start, b_end))
+        } else {
+            None
         };
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         let seg_res = &borrowed_pm4.0;
@@ -8549,6 +8696,126 @@ fn batch_commit_impl(
         g.checkin_prepared_vecs(recycled_vecs);
         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
+        let prof_submit_id = g.telemetry.submit_count;
+        let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path);
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
+            if let Some(ptok) = prof_ts_tok {
+                drop(g);
+                let _ = nm_v2_wait_fence(dev, fence.value, 5_000_000_000);
+                if let Ok(mut g2) = d.inner.lock() {
+                    let _ = g2.backend.make_cpu_visible(ptok);
+                    let ts = unsafe { core::slice::from_raw_parts(prof_ts_cpu as *const u64, 2048) };
+                    let to_us = |s: u32, e: u32| -> f64 {
+                        if (s as usize) < 2048 && (e as usize) < 2048 && ts[e as usize] >= ts[s as usize] {
+                            (ts[e as usize] - ts[s as usize]) as f64 / 19.2
+                        } else {
+                            0.0
+                        }
+                    };
+                    let total_us = to_us(b_start, b_end);
+                    let mut sum_rp_gmem = 0.0f64;
+                    let mut sum_rp_sys = 0.0f64;
+                    let mut sum_cs = 0.0f64;
+                    let mut total_draws = 0u32;
+                    let mut total_bar = 0u32;
+                    for e in &entries {
+                        let us = to_us(e.ts_start_slot, e.ts_end_slot);
+                        total_bar += e.barriers_before;
+                        match e.kind {
+                            1 => { sum_rp_gmem += us; total_draws += e.draws as u32; }
+                            2 => { sum_rp_sys += us; total_draws += e.draws as u32; }
+                            3 => { sum_cs += us; }
+                            _ => {}
+                        }
+                    }
+                    let sum_passes = sum_rp_gmem + sum_rp_sys + sum_cs;
+                    let mut report = String::with_capacity(4096);
+                    use std::fmt::Write as _;
+                    let _ = writeln!(
+                        report,
+                        "[NM-PROF pid={} sub=#{} fence={}] total={:.2}ms (gmem={:.2}ms sys={:.2}ms cs={:.2}ms other={:.2}ms) entries={} slots={} draws={} bar={}",
+                        std::process::id(),
+                        prof_submit_id,
+                        fence.value,
+                        total_us / 1000.0,
+                        sum_rp_gmem / 1000.0,
+                        sum_rp_sys / 1000.0,
+                        sum_cs / 1000.0,
+                        (total_us - sum_passes) / 1000.0,
+                        entries.len(),
+                        total_slots,
+                        total_draws,
+                        total_bar
+                    );
+                    for (idx, e) in entries.iter().enumerate() {
+                        let us = to_us(e.ts_start_slot, e.ts_end_slot);
+                        if us >= 100.0 || entries.len() <= 30 || prof_from_trigger {
+                            let kind_s = match e.kind {
+                                1 => match e.flags & 3 {
+                                    3 => "GMEM+VSC+LRZ",
+                                    1 => "GMEM+VSC",
+                                    2 => "GMEM+LRZ",
+                                    _ => "GMEM",
+                                },
+                                2 => if (e.flags & 2) != 0 { "SYS+LRZ" } else { "SYSMEM" },
+                                3 => "COMPUTE",
+                                _ => "OTHER",
+                            };
+                            let c0_lay = if (e.flags & 8) != 0 { "UBWC" } else if (e.flags & 16) != 0 { "T63" } else { "LIN" };
+                            let ds_s = if (e.flags & 4) != 0 {
+                                format!("ds=f{}/{}{}{}", e.ds_fmt, if (e.flags & 32) != 0 { "U" } else { "T" }, if (e.flags & 64) != 0 { "L" } else { "" }, if (e.flags & 128) != 0 { "S" } else { "" })
+                            } else {
+                                "ds=none".to_string()
+                            };
+                            let fs_s = if e.kind == 1 || e.kind == 2 {
+                                let fr = e.fs_stats & 0x3F;
+                                let hr = (e.fs_stats >> 6) & 0x3F;
+                                let il = (e.fs_stats >> 17) & 0xFF;
+                                format!(
+                                    " fs={}/{}i{}{}{}{}{}{}",
+                                    fr,
+                                    hr,
+                                    il,
+                                    if (e.fs_stats & (1 << 13)) != 0 { " W64" } else { " W128" },
+                                    if (e.fs_stats & (1 << 12)) != 0 { " SP" } else { "" },
+                                    if (e.fs_stats & (1 << 14)) != 0 { " LZ" } else { "" },
+                                    if (e.fs_stats & (1 << 15)) != 0 { " KL" } else { "" },
+                                    if (e.fs_stats & (1 << 16)) != 0 { " PF" } else { "" },
+                                )
+                            } else {
+                                String::new()
+                            };
+                            let _ = writeln!(
+                                report,
+                                "  #{:02} {:8} {:4}x{:<4} mrt={} tiles={:<2} draws={:<4} c0=f{}/{}{}{} {} bar={} fl={}{}{}{} -> {:7.1} us",
+                                idx, kind_s, e.width, e.height, e.mrt, e.tiles, e.draws,
+                                e.c0_fmt, c0_lay, if (e.flags & 256) != 0 { "L" } else { "" }, if (e.flags & 512) != 0 { "S" } else { "" },
+                                ds_s, e.barriers_before,
+                                if (e.flags & 1024) != 0 { "F" } else { "." },
+                                if (e.flags & 2048) != 0 { "B" } else { "." },
+                                if (e.flags & 4096) != 0 { "R" } else { "." },
+                                fs_s,
+                                us
+                            );
+                        }
+                    }
+                    if prof_from_trigger {
+                        let tmp_dir = std::env::temp_dir();
+                        let _ = std::fs::write(tmp_dir.join(format!("nm_prof_dump_{}.txt", std::process::id())), &report);
+                        let _ = std::fs::write(tmp_dir.join("nm_prof_dump.txt"), &report);
+                        let dump_path = format!("/tmp/nm_prof_dump_{}.txt", std::process::id());
+                        let _ = std::fs::write(&dump_path, &report);
+                        let _ = std::fs::write("/tmp/nm_prof_dump.txt", &report);
+                        if let Some(ref tp) = prof_trigger_path {
+                            let _ = std::fs::remove_file(tp);
+                        }
+                    } else {
+                        eprint!("{}", report);
+                    }
+                }
+            }
+        }
         NM_V2_OK
     })
 }
@@ -8908,6 +9175,58 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         151 => PixelFormat::Bc6hRgbUfloat as u16,       // MTLPixelFormatBC6H_RGBUfloat
         152 => PixelFormat::Bc7RgbaUnorm as u16,        // MTLPixelFormatBC7_RGBAUnorm
         153 => PixelFormat::Bc7RgbaUnormSrgb as u16,    // MTLPixelFormatBC7_RGBAUnorm_sRGB
+        170 => PixelFormat::EacR11Unorm as u16,         // MTLPixelFormatEAC_R11Unorm
+        172 => PixelFormat::EacR11Snorm as u16,         // MTLPixelFormatEAC_R11Snorm
+        174 => PixelFormat::EacRg11Unorm as u16,        // MTLPixelFormatEAC_RG11Unorm
+        176 => PixelFormat::EacRg11Snorm as u16,        // MTLPixelFormatEAC_RG11Snorm
+        178 => PixelFormat::EacRgba8 as u16,            // MTLPixelFormatEAC_RGBA8
+        179 => PixelFormat::EacRgba8Srgb as u16,        // MTLPixelFormatEAC_RGBA8_sRGB
+        180 => PixelFormat::Etc2Rgb8 as u16,            // MTLPixelFormatETC2_RGB8
+        181 => PixelFormat::Etc2Rgb8Srgb as u16,        // MTLPixelFormatETC2_RGB8_sRGB
+        182 => PixelFormat::Etc2Rgb8A1 as u16,          // MTLPixelFormatETC2_RGB8A1
+        183 => PixelFormat::Etc2Rgb8A1Srgb as u16,      // MTLPixelFormatETC2_RGB8A1_sRGB
+        186 => PixelFormat::Astc4x4Srgb as u16,         // MTLPixelFormatASTC_4x4_sRGB
+        187 => PixelFormat::Astc5x4Srgb as u16,         // MTLPixelFormatASTC_5x4_sRGB
+        188 => PixelFormat::Astc5x5Srgb as u16,         // MTLPixelFormatASTC_5x5_sRGB
+        189 => PixelFormat::Astc6x5Srgb as u16,         // MTLPixelFormatASTC_6x5_sRGB
+        190 => PixelFormat::Astc6x6Srgb as u16,         // MTLPixelFormatASTC_6x6_sRGB
+        192 => PixelFormat::Astc8x5Srgb as u16,         // MTLPixelFormatASTC_8x5_sRGB
+        193 => PixelFormat::Astc8x6Srgb as u16,         // MTLPixelFormatASTC_8x6_sRGB
+        194 => PixelFormat::Astc8x8Srgb as u16,         // MTLPixelFormatASTC_8x8_sRGB
+        195 => PixelFormat::Astc10x5Srgb as u16,        // MTLPixelFormatASTC_10x5_sRGB
+        196 => PixelFormat::Astc10x6Srgb as u16,        // MTLPixelFormatASTC_10x6_sRGB
+        197 => PixelFormat::Astc10x8Srgb as u16,        // MTLPixelFormatASTC_10x8_sRGB
+        198 => PixelFormat::Astc10x10Srgb as u16,       // MTLPixelFormatASTC_10x10_sRGB
+        199 => PixelFormat::Astc12x10Srgb as u16,       // MTLPixelFormatASTC_12x10_sRGB
+        200 => PixelFormat::Astc12x12Srgb as u16,       // MTLPixelFormatASTC_12x12_sRGB
+        204 => PixelFormat::Astc4x4Ldr as u16,          // MTLPixelFormatASTC_4x4_LDR
+        205 => PixelFormat::Astc5x4Ldr as u16,          // MTLPixelFormatASTC_5x4_LDR
+        206 => PixelFormat::Astc5x5Ldr as u16,          // MTLPixelFormatASTC_5x5_LDR
+        207 => PixelFormat::Astc6x5Ldr as u16,          // MTLPixelFormatASTC_6x5_LDR
+        208 => PixelFormat::Astc6x6Ldr as u16,          // MTLPixelFormatASTC_6x6_LDR
+        210 => PixelFormat::Astc8x5Ldr as u16,          // MTLPixelFormatASTC_8x5_LDR
+        211 => PixelFormat::Astc8x6Ldr as u16,          // MTLPixelFormatASTC_8x6_LDR
+        212 => PixelFormat::Astc8x8Ldr as u16,          // MTLPixelFormatASTC_8x8_LDR
+        213 => PixelFormat::Astc10x5Ldr as u16,         // MTLPixelFormatASTC_10x5_LDR
+        214 => PixelFormat::Astc10x6Ldr as u16,         // MTLPixelFormatASTC_10x6_LDR
+        215 => PixelFormat::Astc10x8Ldr as u16,         // MTLPixelFormatASTC_10x8_LDR
+        216 => PixelFormat::Astc10x10Ldr as u16,        // MTLPixelFormatASTC_10x10_LDR
+        217 => PixelFormat::Astc12x10Ldr as u16,        // MTLPixelFormatASTC_12x10_LDR
+        218 => PixelFormat::Astc12x12Ldr as u16,        // MTLPixelFormatASTC_12x12_LDR
+        222 => PixelFormat::Astc4x4Hdr as u16,          // MTLPixelFormatASTC_4x4_HDR
+        223 => PixelFormat::Astc5x4Hdr as u16,          // MTLPixelFormatASTC_5x4_HDR
+        224 => PixelFormat::Astc5x5Hdr as u16,          // MTLPixelFormatASTC_5x5_HDR
+        225 => PixelFormat::Astc6x5Hdr as u16,          // MTLPixelFormatASTC_6x5_HDR
+        226 => PixelFormat::Astc6x6Hdr as u16,          // MTLPixelFormatASTC_6x6_HDR
+        228 => PixelFormat::Astc8x5Hdr as u16,          // MTLPixelFormatASTC_8x5_HDR
+        229 => PixelFormat::Astc8x6Hdr as u16,          // MTLPixelFormatASTC_8x6_HDR
+        230 => PixelFormat::Astc8x8Hdr as u16,          // MTLPixelFormatASTC_8x8_HDR
+        231 => PixelFormat::Astc10x5Hdr as u16,         // MTLPixelFormatASTC_10x5_HDR
+        232 => PixelFormat::Astc10x6Hdr as u16,         // MTLPixelFormatASTC_10x6_HDR
+        233 => PixelFormat::Astc10x8Hdr as u16,         // MTLPixelFormatASTC_10x8_HDR
+        234 => PixelFormat::Astc10x10Hdr as u16,        // MTLPixelFormatASTC_10x10_HDR
+        235 => PixelFormat::Astc12x10Hdr as u16,        // MTLPixelFormatASTC_12x10_HDR
+        236 => PixelFormat::Astc12x12Hdr as u16,        // MTLPixelFormatASTC_12x12_HDR
         240 => PixelFormat::Gbgr422 as u16,             // MTLPixelFormatGBGR422 ('yuvs' / YUYV)
         241 => PixelFormat::Bgrg422 as u16,             // MTLPixelFormatBGRG422 ('2vuy' / UYVY)
         250 => PixelFormat::Depth16Unorm as u16,        // MTLPixelFormatDepth16Unorm
@@ -13793,6 +14112,10 @@ mod tests {
             draw_idx_offset: 0,
             draw_prim_restart_flags: 0,
             draw_prim_restart_index: 0,
+            vs_consts_bo_id: 0, vs_consts_bo_gen: 0, vs_consts_bo_kind: 0, vs_consts_bo_flags: 0,
+            vs_consts_bo_offset: 0, vs_consts_num_vec4s: 0, _pad_vs_consts_ind: 0,
+            fs_consts_bo_id: 0, fs_consts_bo_gen: 0, fs_consts_bo_kind: 0, fs_consts_bo_flags: 0,
+            fs_consts_bo_offset: 0, fs_consts_num_vec4s: 0, _pad_fs_consts_ind: 0,
         };
         assert_eq!(nm_v2_batch_commit_draw_bundle(b_bundled, &bundle), NM_V2_OK);
         assert_eq!(nm_v2_batch_end_render_pass(b_bundled), NM_V2_OK);

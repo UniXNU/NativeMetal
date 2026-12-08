@@ -343,10 +343,25 @@ impl ResourceLeaseSet {
     pub fn insert_no_tx(&mut self, token: NmResourceToken, access_mask: u32) {
         debug_assert!(!self.tx_active);
         let key = (token.id, token.generation);
-        self.leases
-            .entry(key)
-            .and_modify(|(_, mask)| *mask |= access_mask)
-            .or_insert((token, access_mask));
+        if key.0 != 0 {
+            for &(rk, rmask) in &self.recent {
+                if rk == key && (rmask & access_mask) == access_mask {
+                    return;
+                }
+            }
+        }
+        let final_mask = match self.leases.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                let entry = occ.get_mut();
+                entry.1 |= access_mask;
+                entry.1
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                vac.insert((token, access_mask));
+                access_mask
+            }
+        };
+        self.record_recent(key, final_mask);
     }
 
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
@@ -358,21 +373,20 @@ impl ResourceLeaseSet {
                 }
             }
         }
+        use std::collections::hash_map::Entry;
         let final_mask = match self.leases.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut occ) => {
-                let prev = *occ.get();
-                if (prev.1 & access_mask) == access_mask {
-                    prev.1
-                } else {
+            Entry::Occupied(mut occ) => {
+                let entry = occ.get_mut();
+                let next = entry.1 | access_mask;
+                if next != entry.1 {
                     if self.tx_active {
-                        self.tx_undo.push((key, Some(prev)));
+                        self.tx_undo.push((key, Some(*entry)));
                     }
-                    let next_mask = prev.1 | access_mask;
-                    occ.get_mut().1 = next_mask;
-                    next_mask
+                    entry.1 = next;
                 }
+                next
             }
-            std::collections::hash_map::Entry::Vacant(vac) => {
+            Entry::Vacant(vac) => {
                 if self.tx_active {
                     self.tx_undo.push((key, None));
                 }
@@ -1036,7 +1050,7 @@ impl ResourceRegistry {
             }
             if should_remove {
                 if let Some(removed) = self.resources.remove(&token.id) {
-                self.domain_epoch = self.domain_epoch.wrapping_add(1);
+                    self.domain_epoch = self.domain_epoch.wrapping_add(1);
                     if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                         self.owned_resident_bytes = self
                             .owned_resident_bytes
@@ -1106,13 +1120,25 @@ impl ResourceRegistry {
         if a == b {
             return true;
         }
-        self.domains_alias(a, self.alias_domain(a), b, self.alias_domain(b))
+        self.alias_domains_overlap(a, self.alias_domain(a), b, self.alias_domain(b))
     }
 
-    /// Compare two already-resolved `AliasDomain`s (eliminates redundant registry lookups when checking
-    /// many draw resources against a fixed set of pass attachments).
+    /// Upstream PR #70 alias for `alias_domains_overlap`.
     #[inline]
     pub fn domains_alias(
+        &self,
+        a: NmResourceToken,
+        da: AliasDomain,
+        b: NmResourceToken,
+        db: AliasDomain,
+    ) -> bool {
+        self.alias_domains_overlap(a, da, b, db)
+    }
+
+    /// Compare two precomputed `AliasDomain`s for physical aliasing (same semantics as
+    /// `resources_alias`, avoiding redundant `alias_domain` map lookups in hot loops).
+    #[inline]
+    pub fn alias_domains_overlap(
         &self,
         a: NmResourceToken,
         da: AliasDomain,
