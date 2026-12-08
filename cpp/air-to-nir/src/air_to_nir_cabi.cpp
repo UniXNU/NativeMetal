@@ -36,13 +36,13 @@ bool preamble_consts_disabled() {
 }
 
 constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v33-a750r3-up66-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v34-a750r3-up67-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v33-a750r3-up66-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v34-a750r3-up67-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v33-a750r3-up66-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
