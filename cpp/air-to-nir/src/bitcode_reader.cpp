@@ -131,10 +131,20 @@ enum MetadataCode : uint32_t {
     MD_NODE = 3,
     MD_NAME = 4,
     MD_DISTINCT_NODE = 5,
+    MD_KIND = 6,
     MD_NAMED_NODE = 10,
+    MD_ATTACHMENT = 11,
     MD_STRINGS = 35,
+    MD_GLOBAL_DECL_ATTACHMENT = 36,
     MD_INDEX_OFFSET = 38,
     MD_INDEX = 39,
+};
+
+enum ValueSymtabCode : uint32_t {
+    VST_ENTRY = 1,
+    VST_BBENTRY = 2,
+    VST_FNENTRY = 3,
+    VST_COMBINED_ENTRY = 5,
 };
 
 int64_t decode_svbr(uint64_t v) {
@@ -900,6 +910,9 @@ private:
                         pending_md_name.clear();
                         return true;
                     }
+                    case MD_KIND:
+                    case MD_ATTACHMENT:
+                    case MD_GLOBAL_DECL_ATTACHMENT:
                     case MD_INDEX_OFFSET:
                     case MD_INDEX:
                         return true;
@@ -1575,6 +1588,46 @@ private:
             err);
     }
 
+    bool parse_value_symtab_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
+        return walk_block(
+            BLK_VALUE_SYMTAB, abbrev_w, end_pos,
+            [&](uint32_t, unsigned, size_t, std::string &) { return true; },
+            [&](const Record &rec, std::string &) {
+                uint32_t vid = 0;
+                size_t name_start = 0;
+                if (rec.code == VST_ENTRY) {
+                    if (rec.vals.size() < 2) return true;
+                    vid = static_cast<uint32_t>(rec.vals[0]);
+                    name_start = 1;
+                } else if (rec.code == VST_FNENTRY) {
+                    // LLVM bitcode v1 FNENTRY: [valueid, func_bitcode_offset, namechar x N]
+                    if (rec.vals.size() < 3) return true;
+                    vid = static_cast<uint32_t>(rec.vals[0]);
+                    name_start = 2;
+                } else {
+                    return true;
+                }
+                if (vid >= mod_.values.size()) return true;
+                std::string name;
+                name.reserve(rec.vals.size() - name_start);
+                for (size_t i = name_start; i < rec.vals.size(); ++i) {
+                    name.push_back(static_cast<char>(rec.vals[i] & 0xFFu));
+                }
+                const AirValueRef &ref = mod_.values[vid];
+                if (ref.kind == ValueKind::Function && ref.index < mod_.functions.size()) {
+                    if (mod_.functions[ref.index].name.empty()) {
+                        mod_.functions[ref.index].name = std::move(name);
+                    }
+                } else if (ref.kind == ValueKind::GlobalVar && ref.index < mod_.globals.size()) {
+                    if (mod_.globals[ref.index].name.empty()) {
+                        mod_.globals[ref.index].name = std::move(name);
+                    }
+                }
+                return true;
+            },
+            err);
+    }
+
     bool parse_module_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
         return walk_block(
             BLK_MODULE, abbrev_w, end_pos,
@@ -1586,12 +1639,14 @@ private:
                         return parse_type_block(saw, sub_end, e);
                     case BLK_CONSTANTS:
                         return parse_constants_block(saw, sub_end, nullptr, e);
+                    case BLK_VALUE_SYMTAB:
+                        return parse_value_symtab_block(saw, sub_end, e);
                     case BLK_METADATA:
                         return parse_metadata_block(saw, sub_end, e);
                     case BLK_FUNCTION:
                         return parse_function_block(saw, sub_end, e);
                     default:
-                        // PARAMATTR, PARAMATTR_GROUP, VALUE_SYMTAB, METADATA_ATTACHMENT, USELIST
+                        // PARAMATTR, PARAMATTR_GROUP, METADATA_ATTACHMENT, USELIST
                         return true;
                 }
             },

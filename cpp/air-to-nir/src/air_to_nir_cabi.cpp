@@ -19,6 +19,14 @@
 
 namespace {
 
+bool alias_rt_disabled() {
+    static const bool sDisabled = []() {
+        const char *e = std::getenv("NM_AIR_DISABLE_ALIAS_RT");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDisabled;
+}
+
 bool preamble_consts_disabled() {
     static const bool sDisabled = []() {
         const char *e = std::getenv("NM_AIR_DISABLE_PREAMBLE_CONSTS");
@@ -27,10 +35,14 @@ bool preamble_consts_disabled() {
     return sDisabled;
 }
 
-constexpr const char *kRevisionPre =
-    "air-to-nir-v33-a840-preimm+vs192fs320+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-constexpr const char *kRevisionNoPre =
-    "air-to-nir-v33-a840-nopreimm+vs192fs320+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevisionAliasRtPre =
+    "air-to-nir-v34-a840-up70-aliasrt-preimm+vs192fs320+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevisionNoAliasRtPre =
+    "air-to-nir-v34-a840-up70-noaliasrt-preimm+vs192fs320+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevisionAliasRtNoPre =
+    "air-to-nir-v34-a840-up70-aliasrt-nopreimm+vs192fs320+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevisionNoAliasRtNoPre =
+    "air-to-nir-v34-a840-up70-noaliasrt-nopreimm+vs192fs320+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -101,7 +113,7 @@ std::string json_escape_ident(const std::string &s) {
 // reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
 // other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
 // reproduce them).
-void maybe_log_fc_harvest(const NmAirCompileRequest *req,
+[[maybe_unused]] void maybe_log_fc_harvest(const NmAirCompileRequest *req,
                           const nm::air::MtlbArchive &arc,
                           const std::string &fn_name) {
     const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
@@ -189,7 +201,6 @@ void maybe_log_fc_harvest(const NmAirCompileRequest *req,
     }
     ::close(fd);
 }
-
 } // namespace
 
 struct NmAirCompiler {
@@ -199,7 +210,9 @@ struct NmAirCompiler {
     struct fd_dev_info dev_info{};
     struct fd_dev_info dev_info_gfx{};
     struct ir3_compiler *ir3 = nullptr;
+    struct ir3_compiler *ir3_safe = nullptr;
     struct ir3_compiler *ir3_gfx = nullptr;
+    struct ir3_compiler *ir3_gfx_safe = nullptr;
 #endif
 };
 
@@ -242,23 +255,21 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
     ctx->dev_info = *info;
-    // NativeMetal PM4 uploads compute/VS driver params & immediates via ST6_CONSTANTS and
-    // keeps SP_PS_OUTPUT_CONST_CNTL/MASK = 0. Disable the two A750-only compiler lowerings
-    // (driver_params_ubo & alias.rt) so emitted IR3 matches NativeMetal's PM4 state contract
-    // while keeping all other FD750/FD840 ISA/hardware properties intact.
+    // Compute shaders still upload CS driver params via ST6_CONSTANTS (wgoffsetConstid),
+    // so keep load_shader_consts_via_preamble disabled on the compute ir3 compiler.
     ctx->dev_info.props.load_shader_consts_via_preamble = false;
-    ctx->dev_info.props.has_alias_rt = false;
+    if (alias_rt_disabled() || is_a840) {
+        ctx->dev_info.props.has_alias_rt = false;
+    }
     if (chip_id == NM_AIR_CHIP_ADRENO_750 || is_a840) {
         // On Adreno 750/840 (a7xx_gen3 / gen8), keep standard wave-0 preambles (`has_early_preamble = false`)
         // because NativeMetal updates SP_GFX_BINDLESS_BASE across draws of the same PSO.
         ctx->dev_info.props.has_early_preamble = false;
     }
     ctx->dev_info_gfx = ctx->dev_info;
-    // PR #69 (b9c9743): On Adreno 750/840 (a7xx_gen3 / gen8), Mesa Turnip sets
-    // load_shader_consts_via_preamble=true so ir3_imm_const_to_preamble() lowers 100% of VS/FS
-    // shader immediates into the wave-0 shader preamble (mov + stsc), eliminating
-    // CP_LOAD_STATE6(ST6_CONSTANTS, SS6_DIRECT) corruption on CoreAnimation/WindowServer UI & text
-    // while leaving compute shaders unchanged.
+    // Adreno 750/840 (a7xx_gen3 / gen8): enable load_shader_consts_via_preamble=true so
+    // ir3_imm_const_to_preamble() lowers 100% of VS/FS shader immediates into the wave-0 shader
+    // preamble (mov + stsc), eliminating CP_LOAD_STATE6(ST6_CONSTANTS, SS6_DIRECT) corruption.
     if ((chip_id == NM_AIR_CHIP_ADRENO_750 || is_a840) && !preamble_consts_disabled()) {
         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
     }
@@ -277,45 +288,64 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
+    ctx->ir3_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
+    if (!ctx->ir3_safe) {
+        ir3_compiler_destroy(ctx->ir3);
+        std::free(ctx);
+        return NM_AIR_ERR_IR3_COMPILE_FAILED;
+    }
     if (ctx->dev_info_gfx.props.load_shader_consts_via_preamble) {
         ctx->ir3_gfx = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
-        if (!ctx->ir3_gfx) {
+        ctx->ir3_gfx_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
+        if (!ctx->ir3_gfx || !ctx->ir3_gfx_safe) {
+            if (ctx->ir3_gfx_safe) ir3_compiler_destroy(ctx->ir3_gfx_safe);
+            if (ctx->ir3_gfx) ir3_compiler_destroy(ctx->ir3_gfx);
+            ir3_compiler_destroy(ctx->ir3_safe);
             ir3_compiler_destroy(ctx->ir3);
             std::free(ctx);
             return NM_AIR_ERR_IR3_COMPILE_FAILED;
         }
     }
     if (ctx->ir3->gen >= 7) {
-        // Adreno 750 (0x43051401) hardware hazard: Mesa's gen7 delay_slots (non_alu=5,
-        // cat3_src2_read=1) schedules mismatched-size full->half forwarding into mad.f16 src2
-        // at 4 cycles after mov.u32u32 rX, r<a0.x+k>, corrupting the read (observed as green-only
-        // horizontal stripes in VideoToolbox VTMTSComputeFunction; fixed bit-for-bit by extra nops).
-        ctx->ir3->delay_slots.non_alu = 6;
-        ctx->ir3->delay_slots.cat3_src2_read = 0;
+        // Adreno 750 (0x43051401) selective hardware hazard workaround:
+        // Mesa's native Gen7 delay_slots (non_alu=5, cat3_src2_read=1) only corrupts
+        // mismatched-size full->half forwarding into mad.f16 src2 after relative GPR loads
+        // (`mov.u32u32 rX, r<a0.x+k>`, e.g. VideoToolbox VTMTSComputeFunction). Keep native
+        // Gen7 delay_slots in `ir3` for 99%+ of shaders and selectively recompile FP16+relgpr
+        // shaders with `ir3_safe` (non_alu=6, cat3_src2_read=0).
+        ctx->ir3_safe->delay_slots.non_alu = 6;
+        ctx->ir3_safe->delay_slots.cat3_src2_read = 0;
+        if (ctx->ir3_gfx_safe) {
+            ctx->ir3_gfx_safe->delay_slots.non_alu = 6;
+            ctx->ir3_gfx_safe->delay_slots.cat3_src2_read = 0;
+        }
+        const char *force_safe = std::getenv("NM_AIR_FORCE_SAFE_DELAY");
+        if (force_safe && force_safe[0] != '\0' && force_safe[0] != '0') {
+            ctx->ir3->delay_slots.non_alu = 6;
+            ctx->ir3->delay_slots.cat3_src2_read = 0;
+            if (ctx->ir3_gfx) {
+                ctx->ir3_gfx->delay_slots.non_alu = 6;
+                ctx->ir3_gfx->delay_slots.cat3_src2_read = 0;
+            }
+        }
         // Mesa ir3 emit_predicated_branch() hardcodes REG_P0_X across predt/predf pairs, which
         // fails ir3_ra_validate ("more than one reaching definition" on loop-invariant predicates,
         // e.g. MPSMatrix::f16f32f32MatrixMultiplyNN_NonApple) and calls abort(). Falling back to
         // standard ir3_BR avoids the RA crash cleanly and thread-safely at compiler init.
         ctx->ir3->has_predication = false;
-        if (ctx->ir3_gfx) {
-            ctx->ir3_gfx->delay_slots.non_alu = 6;
-            ctx->ir3_gfx->delay_slots.cat3_src2_read = 0;
-            ctx->ir3_gfx->has_predication = false;
-        }
+        ctx->ir3_safe->has_predication = false;
+        if (ctx->ir3_gfx) ctx->ir3_gfx->has_predication = false;
+        if (ctx->ir3_gfx_safe) ctx->ir3_gfx_safe->has_predication = false;
     }
     // NativeMetal graphics pipelines have 2 stages (VS + FS) sharing the 512-vec4 constant file.
     // Partition max_const_geom (192) + max_const_frag (320) == 512 so ir3_nir_opt_preamble
-    // (PR #44 ACCESS_CAN_REORDER) can never fill all 512 vec4s in FS and break VS+FS linkage.
-    // Compute pipelines keep the full max_const_compute (512 vec4s).
-    if (ctx->ir3->max_const_pipeline >= 512u) {
-        ctx->ir3->max_const_geom = 192u;
-        ctx->ir3->max_const_frag = 320u;
-        ctx->ir3->max_const_safe = 192u;
-    }
-    if (ctx->ir3_gfx && ctx->ir3_gfx->max_const_pipeline >= 512u) {
-        ctx->ir3_gfx->max_const_geom = 192u;
-        ctx->ir3_gfx->max_const_frag = 320u;
-        ctx->ir3_gfx->max_const_safe = 192u;
+    // can never fill all 512 vec4s in FS and break VS+FS linkage.
+    for (struct ir3_compiler *c : {ctx->ir3, ctx->ir3_safe, ctx->ir3_gfx, ctx->ir3_gfx_safe}) {
+        if (c && c->max_const_pipeline >= 512u) {
+            c->max_const_geom = 192u;
+            c->max_const_frag = 320u;
+            c->max_const_safe = 192u;
+        }
     }
     glsl_type_singleton_init_or_ref();
 #endif
@@ -328,7 +358,9 @@ void nm_air_compiler_destroy(NmAirCompiler *compiler) {
     if (!compiler) return;
 #ifdef NM_AIR_HAS_MESA
     glsl_type_singleton_decref();
+    if (compiler->ir3_gfx_safe) ir3_compiler_destroy(compiler->ir3_gfx_safe);
     if (compiler->ir3_gfx) ir3_compiler_destroy(compiler->ir3_gfx);
+    if (compiler->ir3_safe) ir3_compiler_destroy(compiler->ir3_safe);
     if (compiler->ir3) ir3_compiler_destroy(compiler->ir3);
 #endif
     std::free(compiler);
@@ -344,7 +376,10 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
 }
 
 const char *nm_air_compiler_revision(void) {
-    return preamble_consts_disabled() ? kRevisionNoPre : kRevisionPre;
+    const bool no_alias = alias_rt_disabled();
+    const bool no_pre = preamble_consts_disabled();
+    if (no_pre) return no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre;
+    return no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre;
 }
 
 uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler) {
@@ -736,11 +771,11 @@ struct ReflArenaBuilder {
             return push_node(an);
         }
         if (t.kind == nm::air::TypeKind::Pointer) {
-            const uint32_t elem_idx = build_from_air_type(t.elem_type, depth + 1);
+            const uint32_t elem_idx = t.is_opaque_ptr ? kReflNoneIdx : build_from_air_type(t.elem_type, depth + 1);
             NmAirReflTypeNode pn = make_empty_node(kMtlDataPointer);
             pn.element_type_idx = elem_idx;
-            pn.alignment = std::max<uint32_t>(1u, mod.type_align_bytes(t.elem_type));
-            pn.data_size = mod.type_size_bytes(t.elem_type);
+            pn.alignment = t.is_opaque_ptr ? 1u : std::max<uint32_t>(1u, mod.type_align_bytes(t.elem_type));
+            pn.data_size = t.is_opaque_ptr ? 0u : mod.type_size_bytes(t.elem_type);
             pn.access = (t.addr_space == 2u) ? kMtlAccessReadOnly : kMtlAccessReadWrite;
             return push_node(pn);
         }
@@ -1400,7 +1435,8 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
         uint32_t pointee_tid = UINT32_MAX;
         if (afn && raw_a.arg_index < afn->arg_type_ids.size()) {
             const uint32_t atid = afn->arg_type_ids[raw_a.arg_index];
-            if (atid < mod.types.size() && mod.types[atid].kind == nm::air::TypeKind::Pointer) {
+            if (atid < mod.types.size() && mod.types[atid].kind == nm::air::TypeKind::Pointer &&
+                !mod.types[atid].is_opaque_ptr) {
                 pointee_tid = mod.types[atid].elem_type;
             }
         }
@@ -2189,11 +2225,13 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         compiler->ir3_gfx != nullptr &&
         (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);
     void *ir3_handle = use_gfx_preamble ? compiler->ir3_gfx : compiler->ir3;
+    void *ir3_safe_handle = use_gfx_preamble ? compiler->ir3_gfx_safe : compiler->ir3_safe;
 #else
     void *ir3_handle = nullptr;
+    void *ir3_safe_handle = nullptr;
 #endif
     nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
-        ir3_handle, compiler->chip_id, mod, *entry, lopts);
+        ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
 
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);
@@ -2225,10 +2263,6 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         nm_air_shader_free(out_shader);
         out_shader->error_detail_utf8 = dup_string("out of memory duplicating shader reflection tables");
         return NM_AIR_ERR_OUT_OF_MEMORY;
-    }
-
-    if (entry) {
-        maybe_log_fc_harvest(req, arc, entry->func_name);
     }
 
     return NM_AIR_OK;

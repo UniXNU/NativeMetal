@@ -2,6 +2,7 @@
 #include "air_to_nir_internal.hpp"
 #include "air_to_nir/mtlb_parser.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,50 +49,6 @@ void format_io_tag(const std::string &tag, char dst[64]) {
         dst[46u + i * 2u + 1u] = kHex[digest[i] & 0xFu];
     }
     dst[62] = '\0';
-}
-
-// A read-only buffer load may be reordered when nothing in the shader writes buffer or image memory
-// (a write through another binding could alias it). ACCESS_CAN_REORDER lets ir3 hoist uniform loads
-// into the preamble and use isam.v for the rest.
-void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
-    nir_foreach_function_impl(impl, nir) {
-        nir_foreach_block(block, impl) {
-            nir_foreach_instr(instr, block) {
-                if (instr->type != nir_instr_type_intrinsic) continue;
-                switch (nir_instr_as_intrinsic(instr)->intrinsic) {
-                    case nir_intrinsic_store_ssbo:
-                    case nir_intrinsic_ssbo_atomic:
-                    case nir_intrinsic_ssbo_atomic_swap:
-                    case nir_intrinsic_store_global:
-                    case nir_intrinsic_store_global_ir3:
-                    case nir_intrinsic_global_atomic:
-                    case nir_intrinsic_global_atomic_swap:
-                    case nir_intrinsic_image_store:
-                    case nir_intrinsic_image_atomic:
-                    case nir_intrinsic_image_atomic_swap:
-                    case nir_intrinsic_bindless_image_store:
-                    case nir_intrinsic_bindless_image_atomic:
-                    case nir_intrinsic_bindless_image_atomic_swap:
-                        return;
-                    default:
-                        break;
-                }
-            }
-        }
-    }
-    nir_foreach_function_impl(impl, nir) {
-        nir_foreach_block(block, impl) {
-            nir_foreach_instr(instr, block) {
-                if (instr->type != nir_instr_type_intrinsic) continue;
-                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-                if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
-                const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
-                if ((acc & ACCESS_NON_WRITEABLE) && !(acc & ACCESS_CAN_REORDER)) {
-                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
-                }
-            }
-        }
-    }
 }
 
 void mark_readonly_global_loads(nir_shader *nir) {
@@ -273,6 +230,50 @@ void peel_global_const_offset(nir_shader *nir) {
     }
 }
 
+// A read-only buffer load may be reordered when nothing in the shader writes buffer or image memory
+// (a write through another binding could alias it). ACCESS_CAN_REORDER lets ir3 hoist uniform loads
+// into the preamble and use isam.v for the rest.
+void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+                    case nir_intrinsic_store_ssbo:
+                    case nir_intrinsic_ssbo_atomic:
+                    case nir_intrinsic_ssbo_atomic_swap:
+                    case nir_intrinsic_store_global:
+                    case nir_intrinsic_store_global_ir3:
+                    case nir_intrinsic_global_atomic:
+                    case nir_intrinsic_global_atomic_swap:
+                    case nir_intrinsic_image_store:
+                    case nir_intrinsic_image_atomic:
+                    case nir_intrinsic_image_atomic_swap:
+                    case nir_intrinsic_bindless_image_store:
+                    case nir_intrinsic_bindless_image_atomic:
+                    case nir_intrinsic_bindless_image_atomic_swap:
+                        return;
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
+                const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+                if ((acc & ACCESS_NON_WRITEABLE) && !(acc & ACCESS_CAN_REORDER)) {
+                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
+                }
+            }
+        }
+    }
+}
+
 bool count_ssa_def_cb(nir_def *def, void *state) {
     (void)def;
     (*static_cast<uint64_t *>(state))++;
@@ -335,7 +336,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
 
     // Force unrolling of loops with indirect accesses to function-local arrays so nested tile
     // loops promote to SSA rather than lowering to relative GPR loads (`mov r_full, r<a0.x + K>`),
-    // which suffer a +4-cycle MERGEDREGS half-register read-after-write hazard on Adreno 740.
+    // which suffer a +4-cycle MERGEDREGS half-register read-after-write hazard on Adreno 740/750.
     if (nir->options && (nir->options->force_indirect_unrolling & nir_var_function_temp) == 0) {
         nir_shader_compiler_options *custom_opts = ralloc(nir, nir_shader_compiler_options);
         if (custom_opts) {
@@ -526,6 +527,103 @@ bool has_illegal_8bit_or_unaligned_ssbo(const nir_shader *nir, std::string &deta
     return false;
 }
 
+// Metal (MSL / AIR) allows divergent indexing into bindless texture/sampler/image/buffer arrays
+// without an explicit NonUniform annotation (unlike SPIR-V). Mesa ir3 only emits the hardware
+// `.nonuniform` flag (IR3_INSTR_NONUNIF) when `tex->texture_non_uniform`, `tex->sampler_non_uniform`,
+// or `ACCESS_NON_UNIFORM` is set in NIR. Without it, Adreno A7xx executes `.uniform.base2`
+// fetches using a single lane's descriptor index (including stale GPR contents from inactive lanes
+// inside divergent control flow), causing out-of-bounds descriptor table reads / SMMU faults.
+void mark_nonuniform_bindless_accesses(nir_shader *nir) {
+    for (int iter = 0; iter < 4; ++iter) {
+        nir_divergence_analysis(nir);
+        bool changed = false;
+
+        nir_foreach_function_impl (impl, nir) {
+            nir_foreach_block (block, impl) {
+                nir_foreach_instr (instr, block) {
+                    if (instr->type == nir_instr_type_tex) {
+                        nir_tex_instr *tex = nir_instr_as_tex(instr);
+                        for (unsigned i = 0; i < tex->num_srcs; ++i) {
+                            const nir_tex_src &s = tex->src[i];
+                            if (!s.src.ssa || !s.src.ssa->divergent) continue;
+                            if ((s.src_type == nir_tex_src_texture_handle ||
+                                 s.src_type == nir_tex_src_texture_2_handle ||
+                                 s.src_type == nir_tex_src_texture_offset) &&
+                                !tex->texture_non_uniform) {
+                                tex->texture_non_uniform = true;
+                                changed = true;
+                            } else if ((s.src_type == nir_tex_src_sampler_handle ||
+                                        s.src_type == nir_tex_src_sampler_2_handle ||
+                                        s.src_type == nir_tex_src_sampler_offset) &&
+                                       !tex->sampler_non_uniform) {
+                                tex->sampler_non_uniform = true;
+                                changed = true;
+                            }
+                        }
+                    } else if (instr->type == nir_instr_type_intrinsic) {
+                        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                        if (!nir_intrinsic_has_access(intr)) continue;
+                        const unsigned acc = static_cast<unsigned>(nir_intrinsic_access(intr));
+                        if (acc & ACCESS_NON_UNIFORM) continue;
+
+                        int rsrc_src = -1;
+                        switch (intr->intrinsic) {
+                            case nir_intrinsic_store_ssbo:
+                                rsrc_src = 1;
+                                break;
+                            case nir_intrinsic_load_ubo:
+                            case nir_intrinsic_load_ubo_vec4:
+                            case nir_intrinsic_load_ssbo:
+                            case nir_intrinsic_load_ssbo_ir3:
+                            case nir_intrinsic_ssbo_atomic:
+                            case nir_intrinsic_ssbo_atomic_swap:
+                            case nir_intrinsic_get_ssbo_size:
+                            case nir_intrinsic_bindless_image_load:
+                            case nir_intrinsic_bindless_image_store:
+                            case nir_intrinsic_bindless_image_atomic:
+                            case nir_intrinsic_bindless_image_atomic_swap:
+                            case nir_intrinsic_bindless_image_size:
+                            case nir_intrinsic_bindless_image_samples:
+                            case nir_intrinsic_bindless_image_samples_identical:
+                            case nir_intrinsic_bindless_image_texel_address:
+                                rsrc_src = 0;
+                                break;
+                            default:
+                                break;
+                        }
+                        if (rsrc_src >= 0 && intr->src[rsrc_src].ssa &&
+                            intr->src[rsrc_src].ssa->divergent) {
+                            nir_intrinsic_set_access(
+                                intr,
+                                static_cast<enum gl_access_qualifier>(acc | ACCESS_NON_UNIFORM));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+}
+
+// Detect Adreno cat1 relative GPR mov (`mov-relgpr`: `r<a0.x+k>` src or DST_REL dst) in
+// encoded 64-bit IR3 machine code (exact bit layout from Mesa ir3-cat1.xml:125-400).
+bool ir3_bin_uses_relgpr_a0(const uint32_t *bin, uint32_t sizedwords) {
+    if (!bin || sizedwords < 2u) return false;
+    const uint32_t n_insns = sizedwords / 2u;
+    for (uint32_t i = 0u; i < n_insns; ++i) {
+        const uint64_t w = static_cast<uint64_t>(bin[i * 2u]) |
+                           (static_cast<uint64_t>(bin[i * 2u + 1u]) << 32u);
+        if (((w >> 61u) & 7u) != 1u) continue; // cat1 only
+        if (((w >> 57u) & 3u) != 0u) continue; // mov/cov/mova only
+        // mov-relgpr: bits[54:53]==00, bit 11==1, bit 10==0, bits[31:12]==0
+        if (((w >> 53u) & 3u) == 0u && ((w >> 10u) & 0x3FFFFFu) == 2u) return true;
+        // DST_REL (bit 49): relative dest r<a0.x+k>
+        if (((w >> 49u) & 1u) != 0u) return true;
+    }
+    return false;
+}
+
 } // namespace
 #endif
 
@@ -533,10 +631,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         uint32_t chip_id,
                                         const AirModule &mod,
                                         const AirEntryPointMeta &entry,
-                                        const LoweringOptions &opts) {
+                                        const LoweringOptions &opts,
+                                        void *mesa_ir3_safe_compiler) {
     LoweringResult res;
 #ifndef NM_AIR_HAS_MESA
     (void)mesa_ir3_compiler;
+    (void)mesa_ir3_safe_compiler;
     (void)chip_id;
     (void)mod;
     (void)entry;
@@ -546,6 +646,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     return res;
 #else
     auto *compiler = static_cast<struct ir3_compiler *>(mesa_ir3_compiler);
+    auto *safe_compiler = static_cast<struct ir3_compiler *>(mesa_ir3_safe_compiler);
     if (!compiler) {
         res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
         res.error_detail = "null Mesa ir3_compiler handle";
@@ -574,12 +675,14 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return res;
     }
     lower_ssbo_sub16_and_unaligned(nir);
+    mark_nonuniform_bindless_accesses(nir);
 #ifndef NDEBUG
     nir_validate_shader(nir, "air-to-nir post-frontend");
 #endif
 
     struct ir3_shader_nir_options ir3_nir_opts{};
     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
+    mark_nonuniform_bindless_accesses(nir);
 
     // Hard compile-time safety invariant (v9): ensure no 8-bit or align-1 SSBO intrinsic reaches
     // ir3_shader_from_nir / ir3_mem_access_size_align (which would emit ldib/stib.b.typed.1d.u16
@@ -695,12 +798,17 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE;
     nir_shader *spill_retry_nir =
         eligible_single_on_spill ? nir_shader_clone(nullptr, nir) : nullptr;
+    nir_shader *safe_delay_nir =
+        (safe_compiler && safe_compiler != compiler && nir_uses_fp16)
+            ? nir_shader_clone(nullptr, nir)
+            : nullptr;
 
     // ir3_shader_from_nir takes ownership of `nir`!
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
     if (!shader) {
         ralloc_free(nir);
         if (spill_retry_nir) ralloc_free(spill_retry_nir);
+        if (safe_delay_nir) ralloc_free(safe_delay_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_from_nir returned null";
         return res;
@@ -712,11 +820,13 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
         ir3_shader_destroy(shader);
         if (spill_retry_nir) ralloc_free(spill_retry_nir);
+        if (safe_delay_nir) ralloc_free(safe_delay_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
         return res;
     }
 
+    struct ir3_shader_options final_sh_opts = sh_opts;
     if (spill_retry_nir) {
         if (v->info.double_threadsize && v->pvtmem_size > 0u) {
             struct ir3_shader_options single_opts = sh_opts;
@@ -739,6 +849,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     ir3_shader_destroy(shader);
                     shader = s2;
                     v = v2;
+                    final_sh_opts = single_opts;
                 } else {
                     ir3_shader_destroy(s2);
                 }
@@ -746,6 +857,28 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         } else {
             ralloc_free(spill_retry_nir);
             spill_retry_nir = nullptr;
+        }
+    }
+
+    if (safe_delay_nir) {
+        if ((v->info.max_half_reg >= 0 || nir_uses_fp16) &&
+            ir3_bin_uses_relgpr_a0(v->bin, v->info.sizedwords)) {
+            struct ir3_shader *s_safe = ir3_shader_from_nir(safe_compiler, safe_delay_nir, &final_sh_opts);
+            safe_delay_nir = nullptr;
+            if (s_safe) {
+                struct ir3_shader_variant *v_safe =
+                    ir3_shader_get_variant(s_safe, &key, false, opts.capture_disasm, nullptr, nullptr);
+                if (v_safe && v_safe->bin && v_safe->info.size > 0 && v_safe->info.sizedwords > 0) {
+                    ir3_shader_destroy(shader);
+                    shader = s_safe;
+                    v = v_safe;
+                } else {
+                    ir3_shader_destroy(s_safe);
+                }
+            }
+        } else {
+            ralloc_free(safe_delay_nir);
+            safe_delay_nir = nullptr;
         }
     }
 
@@ -940,6 +1073,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         refl.fs_stencilref_regid = ir3_find_output_regid(v, FRAG_RESULT_STENCIL);
         if (VALIDREG(refl.fs_depth_regid)) refl.flags |= NM_AIR_REFL_WRITES_DEPTH;
 
+        uint32_t fs_alias_comps = 0u;
         for (unsigned i = 0; i < 8u; ++i) {
             int oidx = ir3_find_output(v, static_cast<gl_varying_slot>(FRAG_RESULT_DATA0 + i));
             if (oidx >= 0) {
@@ -948,6 +1082,30 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 if (VALIDREG(fo.regid) || fo.aliased_components) {
                     refl.fs_mrt_written_mask |= (1u << i);
                     if (fo.half) refl.fs_mrt_half_mask |= (1u << i);
+                    fs_alias_comps += static_cast<uint32_t>(__builtin_popcount(fo.aliased_components & 0xFu));
+                }
+            }
+        }
+        {
+            static const bool sLogAlias = []() {
+                const char *e = std::getenv("NM_AIR_LOG_ALIAS_RT");
+                return e && e[0] != '\0' && e[0] != '0';
+            }();
+            if (sLogAlias) {
+                static std::atomic<uint64_t> g_fs_tot{0};
+                static std::atomic<uint64_t> g_fs_hit{0};
+                static std::atomic<uint64_t> g_fs_comps{0};
+                const uint64_t t = g_fs_tot.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (fs_alias_comps > 0u) {
+                    g_fs_hit.fetch_add(1u, std::memory_order_relaxed);
+                    g_fs_comps.fetch_add(fs_alias_comps, std::memory_order_relaxed);
+                }
+                if (t == 1u || t == 25u || (t % 100u) == 0u) {
+                    std::fprintf(stderr,
+                                 "[NM-AIR] AliasRT: fs_aliased=%llu/%llu total_comps=%llu\n",
+                                 static_cast<unsigned long long>(g_fs_hit.load(std::memory_order_relaxed)),
+                                 static_cast<unsigned long long>(t),
+                                 static_cast<unsigned long long>(g_fs_comps.load(std::memory_order_relaxed)));
                 }
             }
         }

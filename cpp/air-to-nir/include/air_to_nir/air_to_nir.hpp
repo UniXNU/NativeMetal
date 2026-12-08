@@ -163,7 +163,7 @@ inline uint32_t encode_air_fc_type_str(const std::string &raw) {
 // Compute kernels (e.g. MXI astc_enc_4x4/8x8) heavily spill under ir3_ra and spike multi-GiB
 // spill matrices when blocks * defs exceeds these tight limits.
 inline constexpr uint64_t kIr3PreFinalizeBlockDefLimit = 128000000ull;
-inline constexpr uint64_t kIr3PostFinalizeBlockDefLimit = 16777216ull;
+inline constexpr uint64_t kIr3PostFinalizeBlockDefLimit = 67108864ull;
 // Graphics uber-shaders (e.g. QuartzCore WindowServer fixed_frag_lph_cph with fc_generic=1:
 // pre-finalize 4699*31625 = 148.6M, post-finalize 3085*25976 = 80.1M, peak RSS 462 MiB) have
 // mutually exclusive branches with low register pressure and compile cleanly without spill OOM.
@@ -191,6 +191,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         uint32_t chip_id,
                                         const AirModule &mod,
                                         const AirEntryPointMeta &entry,
-                                        const LoweringOptions &opts);
+                                        const LoweringOptions &opts,
+                                        void *mesa_ir3_safe_compiler = nullptr);
 
 } // namespace nm::air

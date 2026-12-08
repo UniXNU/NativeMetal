@@ -246,6 +246,7 @@ pub mod attachment_flags {
     pub const STENCIL_STORE_MASK: u32 = 0x3;
     pub const HAS_STENCIL_ACTIONS: u32 = 1 << 4;
     pub const HAS_RESOLVE_TARGET: u32 = 1 << 5;
+    pub const HAS_SEPARATE_STENCIL: u32 = 1 << 6;
 }
 
 /// Inline flag bits for `CommandOpcode::SetDepthBias` (`inline_args[2]`).
@@ -282,6 +283,7 @@ pub mod linkage_flags {
     pub const DUAL_SRC_BLEND: u32 = 1 << 6;
     pub const FORCE_LATE_Z: u32 = 1 << 7;
     pub const PREFETCH_END_OF_QUAD: u32 = 1 << 8;
+    pub const FS_HAS_KILL: u32 = 1 << 9;
 }
 
 /// Flag bits for `NmRenderPipelineExt2Payload.ext2_flags` (PVT_MEM, clip/cull, VS driver params, MSAA alpha).

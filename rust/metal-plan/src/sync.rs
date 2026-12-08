@@ -201,33 +201,393 @@ fn heap_ranges_overlap(a_off: u64, a_sz: u64, b_off: u64, b_sz: u64) -> bool {
     a_off < b_end && b_off < a_end
 }
 
+#[inline]
+fn extend_range_bounds(min_off: &mut u64, max_end: &mut u64, max_len: &mut u64, off: u64, sz: u64) {
+    if let Some(end) = off.checked_add(sz) {
+        if off < *min_off {
+            *min_off = off;
+        }
+        if end > *max_end {
+            *max_end = end;
+        }
+        if sz > *max_len {
+            *max_len = sz;
+        }
+    } else {
+        // Under `heap_ranges_overlap`, an overflowing range overlaps every query:
+        // disable both bbox skips and BTree range narrowing conservatively.
+        *min_off = 0;
+        *max_end = u64::MAX;
+        *max_len = u64::MAX;
+    }
+}
+
+#[inline]
+fn range_disjoint_from_bounds(min_off: u64, max_end: u64, off: u64, sz: u64) -> bool {
+    if max_end == 0 {
+        return true;
+    }
+    if sz == 0 {
+        return false;
+    }
+    let Some(end) = off.checked_add(sz) else {
+        return false;
+    };
+    end <= min_off || (max_end < u64::MAX && off >= max_end)
+}
+
+#[derive(Debug)]
+struct SortedRangeVec {
+    entries: Vec<(u64, u64, AccessSummary)>,
+    min_off: u64,
+    max_end: u64,
+    max_len: u64,
+}
+
+impl Default for SortedRangeVec {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            min_off: u64::MAX,
+            max_end: 0,
+            max_len: 0,
+        }
+    }
+}
+
+impl SortedRangeVec {
+    #[inline]
+    fn reset_bounds(&mut self) {
+        self.min_off = u64::MAX;
+        self.max_end = 0;
+        self.max_len = 0;
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.reset_bounds();
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    #[inline]
+    fn record(&mut self, off: u64, sz: u64, stage_mask: u32, cur_reads: bool, cur_writes: bool) {
+        if let Some(last) = self.entries.last_mut() {
+            if (off, sz) > (last.0, last.1) {
+                let mut s = AccessSummary::default();
+                s.record(stage_mask, cur_reads, cur_writes);
+                self.entries.push((off, sz, s));
+            } else if (off, sz) == (last.0, last.1) {
+                last.2.record(stage_mask, cur_reads, cur_writes);
+            } else {
+                match self.entries.binary_search_by_key(&(off, sz), |&(o, s, _)| (o, s)) {
+                    Ok(idx) => {
+                        self.entries[idx].2.record(stage_mask, cur_reads, cur_writes);
+                    }
+                    Err(idx) => {
+                        let mut s = AccessSummary::default();
+                        s.record(stage_mask, cur_reads, cur_writes);
+                        self.entries.insert(idx, (off, sz, s));
+                    }
+                }
+            }
+        } else {
+            let mut s = AccessSummary::default();
+            s.record(stage_mask, cur_reads, cur_writes);
+            self.entries.push((off, sz, s));
+        }
+        extend_range_bounds(&mut self.min_off, &mut self.max_end, &mut self.max_len, off, sz);
+    }
+
+    #[inline]
+    fn check_all(
+        &self,
+        cur_reads: bool,
+        cur_writes: bool,
+        src_stages: &mut u32,
+        flush_gpu_writes: &mut bool,
+        invalidate_gpu_reads: &mut bool,
+    ) {
+        for &(_, _, ref summary) in &self.entries {
+            summary.check_hazard(
+                cur_reads,
+                cur_writes,
+                src_stages,
+                flush_gpu_writes,
+                invalidate_gpu_reads,
+            );
+        }
+    }
+
+    #[inline]
+    fn clear_all_synced(&mut self, cur_writes: bool) {
+        if cur_writes {
+            self.clear();
+        } else {
+            self.entries.retain_mut(|(_, _, s)| s.clear_synced(false));
+            if self.entries.is_empty() {
+                self.reset_bounds();
+            }
+        }
+    }
+
+    #[inline]
+    fn check_overlapping(
+        &self,
+        registry: &ResourceRegistry,
+        token: NmResourceToken,
+        heap_token: NmResourceToken,
+        hr_offset: u64,
+        hr_size: u64,
+        cur_reads: bool,
+        cur_writes: bool,
+        src_stages: &mut u32,
+        flush_gpu_writes: &mut bool,
+        invalidate_gpu_reads: &mut bool,
+    ) {
+        if range_disjoint_from_bounds(self.min_off, self.max_end, hr_offset, hr_size) {
+            return;
+        }
+        if self.entries.len() == 1 && hr_size > 0 {
+            let (off, sz, ref summary) = self.entries[0];
+            if heap_ranges_overlap(off, sz, hr_offset, hr_size) {
+                summary.check_hazard(
+                    cur_reads,
+                    cur_writes,
+                    src_stages,
+                    flush_gpu_writes,
+                    invalidate_gpu_reads,
+                );
+            }
+            return;
+        }
+        if hr_size > 0 && self.max_len < u64::MAX {
+            if let Some(hr_end) = hr_offset.checked_add(hr_size) {
+                let lo = hr_offset.saturating_sub(self.max_len);
+                let start = self.entries.partition_point(|&(o, _, _)| o < lo);
+                for &(off, sz, ref summary) in &self.entries[start..] {
+                    if off >= hr_end {
+                        break;
+                    }
+                    if heap_ranges_overlap(off, sz, hr_offset, hr_size) {
+                        summary.check_hazard(
+                            cur_reads,
+                            cur_writes,
+                            src_stages,
+                            flush_gpu_writes,
+                            invalidate_gpu_reads,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        for &(off, sz, ref summary) in &self.entries {
+            let overlaps = if hr_size > 0 {
+                heap_ranges_overlap(off, sz, hr_offset, hr_size)
+            } else {
+                heap_ranges_overlap(off, sz, hr_offset, 0)
+                    || registry.has_ancestor_with_heap_range(token, heap_token, off, sz)
+            };
+            if overlaps {
+                summary.check_hazard(
+                    cur_reads,
+                    cur_writes,
+                    src_stages,
+                    flush_gpu_writes,
+                    invalidate_gpu_reads,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    fn clear_overlapping(
+        &mut self,
+        registry: &ResourceRegistry,
+        token: NmResourceToken,
+        heap_token: NmResourceToken,
+        hr_offset: u64,
+        hr_size: u64,
+        cur_writes: bool,
+        drop_overlapping: bool,
+    ) {
+        if range_disjoint_from_bounds(self.min_off, self.max_end, hr_offset, hr_size) {
+            return;
+        }
+        if hr_size > 0 && self.max_len < u64::MAX {
+            if let Some(hr_end) = hr_offset.checked_add(hr_size) {
+                let lo = hr_offset.saturating_sub(self.max_len);
+                let start = self.entries.partition_point(|&(o, _, _)| o < lo);
+                let len = self.entries.len();
+                let mut write_idx = start;
+                let mut i = start;
+                while i < len {
+                    let (off, sz, _) = self.entries[i];
+                    if off >= hr_end {
+                        break;
+                    }
+                    let keep = if heap_ranges_overlap(off, sz, hr_offset, hr_size) {
+                        if drop_overlapping {
+                            false
+                        } else {
+                            self.entries[i].2.clear_synced(cur_writes)
+                        }
+                    } else {
+                        true
+                    };
+                    if keep {
+                        if write_idx != i {
+                            self.entries[write_idx] = self.entries[i];
+                        }
+                        write_idx += 1;
+                    }
+                    i += 1;
+                }
+                if write_idx != i {
+                    let tail = len - i;
+                    self.entries.copy_within(i..len, write_idx);
+                    self.entries.truncate(write_idx + tail);
+                }
+                if self.entries.is_empty() {
+                    self.reset_bounds();
+                }
+                return;
+            }
+        }
+        self.entries.retain_mut(|&mut (off, sz, ref mut s)| {
+            let overlaps = if hr_size > 0 {
+                heap_ranges_overlap(off, sz, hr_offset, hr_size)
+            } else {
+                heap_ranges_overlap(off, sz, hr_offset, 0)
+                    || registry.has_ancestor_with_heap_range(token, heap_token, off, sz)
+            };
+            if overlaps {
+                if drop_overlapping {
+                    false
+                } else {
+                    s.clear_synced(cur_writes)
+                }
+            } else {
+                true
+            }
+        });
+        if self.entries.is_empty() {
+            self.reset_bounds();
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct HeapHazardState {
     whole: AccessSummary,
-    /// Deduplicated per-`(offset, size)` summaries for non-zero sub-ranges (`size > 0`) within a single `MTLHeap`.
-    ranges: FxHashMap<(u64, u64), AccessSummary>,
+    /// R5: Pooled sorted Vec per-`(offset, size)` summaries for non-zero sub-ranges (`size > 0`) within a single `MTLHeap`,
+    /// keeping backing memory across `clear()` -> zero per-CB alloc/free, O(1) monotonic push & disjoint bbox skips.
+    ranges: SortedRangeVec,
+    /// R5: Pooled sorted Vec subset of `ranges` holding unsynced writes (`has_write == true`).
+    written_ranges: SortedRangeVec,
     /// Rare zero-size sub-ranges keyed by `(token, offset)` so distinct siblings at the same offset never collide.
     zero_ranges: FxHashMap<((u64, u32, u16, u16), u64), (NmResourceToken, AccessSummary)>,
     /// Rare unranged children/views of a heap keyed by token so sibling unranged views never alias sub-ranges.
     unranged_children: FxHashMap<(u64, u32, u16, u16), (NmResourceToken, AccessSummary)>,
     /// R16-2: Conservative flags tracking whether any entry in `ranges`/`zero_ranges`/`unranged_children`
     /// has an unsynced write. When `false` and the current access is read-only (`!cur_writes`),
-    /// read-after-read can never trigger a hazard -> skips O(K) hash-map scan completely!
+    /// read-after-read can never trigger a hazard -> skips sub-range scans completely!
     any_range_write: bool,
     any_zero_write: bool,
     any_unranged_write: bool,
+}
+
+impl HeapHazardState {
+    #[inline]
+    fn check_subrange_hazards(
+        &self,
+        registry: &ResourceRegistry,
+        token: NmResourceToken,
+        heap_token: NmResourceToken,
+        hr_offset: u64,
+        hr_size: u64,
+        cur_reads: bool,
+        cur_writes: bool,
+        src_stages: &mut u32,
+        flush_gpu_writes: &mut bool,
+        invalidate_gpu_reads: &mut bool,
+    ) {
+        if !(cur_writes || self.any_range_write) {
+            return;
+        }
+        let target = if cur_writes {
+            &self.ranges
+        } else {
+            &self.written_ranges
+        };
+        target.check_overlapping(
+            registry,
+            token,
+            heap_token,
+            hr_offset,
+            hr_size,
+            cur_reads,
+            cur_writes,
+            src_stages,
+            flush_gpu_writes,
+            invalidate_gpu_reads,
+        );
+    }
 }
 
 /// Tracks RAW, WAR, WAW, and aliased-heap hazards inside a command buffer and emits minimal barriers.
 ///
 /// Uses O(1) root-token hash maps for standalone resources and views (eliminating O(N^2) linear
 /// history scans and heap allocations on high-draw WindowServer/desktop frames) and per-heap
-/// deduplicated sub-range maps for `MTLHeap`-aliased sub-resources.
-#[derive(Debug, Default)]
+/// pooled sorted sub-range vectors with O(1) disjoint bounding boxes for `MTLHeap`-aliased sub-resources.
+#[derive(Debug)]
 pub struct HazardTracker {
     root_states: FxHashMap<(u64, u32, u16, u16), AccessSummary>,
     heap_states: FxHashMap<(u64, u32), HeapHazardState>,
     heap_state_pool: Vec<HeapHazardState>,
+    /// R7: Split domain generation counters (`whole_gen` for standalone roots, `heap_gen` for heaps)
+    /// guarding a 64-slot direct-mapped exact RO dedup cache hashed by `(token.id, stage_mask)` so
+    /// Vertex and Fragment reads of the same UBO/texture never self-evict each other.
+    whole_gen: u64,
+    heap_gen: u64,
+    ro_cache: [(u64, u32, u16, u16, u32, u32, u64, u8); 64],
+    /// R7: 16-slot direct-mapped `(registry_id, domain_epoch, root_key -> AliasDomain)` cache
+    /// (O(1) single-slot probe, avoids thrashing on 7+ resource draws).
+    domain_cache: [Option<(u64, u64, (u64, u32, u16, u16), AliasDomain)>; 16],
+    cached_reg_id: u64,
+    cached_domain_epoch: u64,
+}
+
+impl Default for HazardTracker {
+    fn default() -> Self {
+        Self {
+            root_states: FxHashMap::default(),
+            heap_states: FxHashMap::default(),
+            heap_state_pool: Vec::new(),
+            whole_gen: 1,
+            heap_gen: 1,
+            ro_cache: [(0, 0, 0, 0, 0, 0, 0, 0); 64],
+            domain_cache: [None; 16],
+            cached_reg_id: 0,
+            cached_domain_epoch: 0,
+        }
+    }
 }
 
 impl HazardTracker {
@@ -239,6 +599,38 @@ impl HazardTracker {
     #[inline]
     fn heap_key(tok: NmResourceToken) -> (u64, u32) {
         (tok.id, tok.generation)
+    }
+
+    #[inline]
+    fn ro_slot(token_id: u64, stage_mask: u32) -> usize {
+        let h = token_id
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (stage_mask as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        (h >> 58) as usize
+    }
+
+    #[inline]
+    fn domain_slot(token_id: u64) -> usize {
+        (token_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize
+    }
+
+    #[inline]
+    fn lookup_alias_domain(&mut self, registry: &ResourceRegistry, token: NmResourceToken) -> AliasDomain {
+        let reg_id = registry.registry_id();
+        let epoch = registry.domain_epoch();
+        let rkey = Self::root_key(token);
+        let idx = Self::domain_slot(token.id);
+        if let Some((rid, ep, k, dom)) = self.domain_cache[idx] {
+            if rid == reg_id && ep == epoch && k == rkey {
+                return dom;
+            }
+        }
+        if let Some(dom) = registry.alias_domain_if_registered(token) {
+            self.domain_cache[idx] = Some((reg_id, epoch, rkey, dom));
+            dom
+        } else {
+            AliasDomain::WholeRoot(token)
+        }
     }
 
     pub fn record_access(
@@ -291,10 +683,51 @@ impl HazardTracker {
         let mut flush_gpu_writes = false;
         let mut invalidate_gpu_reads = false;
 
+        // R5: Invalidate both `ro_cache` (via whole_gen + heap_gen) and `domain_cache` BEFORE the
+        // `ro_cache` fast-path whenever the registry instance or its membership/epoch changed.
+        let reg_id = registry.registry_id();
+        let dom_epoch = registry.domain_epoch();
+        if self.cached_reg_id != reg_id || self.cached_domain_epoch != dom_epoch {
+            self.cached_reg_id = reg_id;
+            self.cached_domain_epoch = dom_epoch;
+            self.domain_cache = [None; 16];
+            self.whole_gen = self.whole_gen.wrapping_add(1);
+            self.heap_gen = self.heap_gen.wrapping_add(1);
+            if self.whole_gen == 0 || self.heap_gen == 0 {
+                if self.whole_gen == 0 {
+                    self.whole_gen = 1;
+                }
+                if self.heap_gen == 0 {
+                    self.heap_gen = 1;
+                }
+                self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 64];
+            }
+        }
+
         let cur_writes = (access_mask & ACCESS_WRITE) != 0;
         let cur_reads = (access_mask & (ACCESS_READ | ACCESS_EXEC)) != 0;
 
-        match registry.alias_domain(token) {
+        // R5 direct-mapped 32-slot RO dedup fast-path (split whole_gen vs heap_gen): O(1) single-slot
+        // check instead of linear scan.
+        if !cur_writes && (push_access || !clear_history) {
+            let (id, g, k, fl, sm, am, cg, dom) = self.ro_cache[Self::ro_slot(token.id, stage_mask)];
+            let expected_gen = if dom == 0 { self.whole_gen } else { self.heap_gen };
+            if id == token.id
+                && g == token.generation
+                && k == token.kind
+                && fl == token.flags
+                && sm == stage_mask
+                && am == access_mask
+                && cg == expected_gen
+            {
+                return None;
+            }
+        }
+
+        let mut domain_is_heap = false;
+        let mut touches_cross_domain = false;
+
+        match self.lookup_alias_domain(registry, token) {
             AliasDomain::WholeRoot(root) => {
                 let rkey = Self::root_key(root);
                 if !push_access && !clear_history {
@@ -316,16 +749,22 @@ impl HazardTracker {
                                 &mut flush_gpu_writes,
                                 &mut invalidate_gpu_reads,
                             );
-                            if cur_writes || state.any_range_write {
-                                for summary in state.ranges.values() {
-                                    summary.check_hazard(
-                                        cur_reads,
-                                        cur_writes,
-                                        &mut src_stages,
-                                        &mut flush_gpu_writes,
-                                        &mut invalidate_gpu_reads,
-                                    );
-                                }
+                            if cur_writes {
+                                state.ranges.check_all(
+                                    cur_reads,
+                                    cur_writes,
+                                    &mut src_stages,
+                                    &mut flush_gpu_writes,
+                                    &mut invalidate_gpu_reads,
+                                );
+                            } else if state.any_range_write {
+                                state.written_ranges.check_all(
+                                    cur_reads,
+                                    cur_writes,
+                                    &mut src_stages,
+                                    &mut flush_gpu_writes,
+                                    &mut invalidate_gpu_reads,
+                                );
                             }
                             if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
                                 for (_, summary) in state.zero_ranges.values() {
@@ -368,16 +807,22 @@ impl HazardTracker {
                         &mut flush_gpu_writes,
                         &mut invalidate_gpu_reads,
                     );
-                    if cur_writes || state.any_range_write {
-                        for summary in state.ranges.values() {
-                            summary.check_hazard(
-                                cur_reads,
-                                cur_writes,
-                                &mut src_stages,
-                                &mut flush_gpu_writes,
-                                &mut invalidate_gpu_reads,
-                            );
-                        }
+                    if cur_writes {
+                        state.ranges.check_all(
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
+                    } else if state.any_range_write {
+                        state.written_ranges.check_all(
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
                     }
                     if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
                         for (_, summary) in state.zero_ranges.values() {
@@ -397,12 +842,14 @@ impl HazardTracker {
                 } else {
                     false
                 };
+                touches_cross_domain = has_subranges;
                 if clear_history && src_stages != 0 {
                     entry.clear_synced(cur_writes);
                     if has_subranges {
                         if let Some(state) = self.heap_states.get_mut(&Self::heap_key(root)) {
                             state.whole.clear_synced(cur_writes);
-                            state.ranges.retain(|_, s| s.clear_synced(cur_writes));
+                            state.ranges.clear_all_synced(cur_writes);
+                            state.written_ranges.clear();
                             state.zero_ranges.retain(|_, (_, s)| s.clear_synced(cur_writes));
                             state.any_range_write = false;
                             state.any_zero_write = false;
@@ -414,6 +861,8 @@ impl HazardTracker {
                 }
             }
             AliasDomain::WholeHeap(heap_tok) => {
+                domain_is_heap = true;
+                touches_cross_domain = self.root_states.contains_key(&Self::root_key(heap_tok));
                 let hkey = Self::heap_key(heap_tok);
                 let pool = &mut self.heap_state_pool;
                 let state = self
@@ -427,16 +876,22 @@ impl HazardTracker {
                     &mut flush_gpu_writes,
                     &mut invalidate_gpu_reads,
                 );
-                if cur_writes || state.any_range_write {
-                    for summary in state.ranges.values() {
-                        summary.check_hazard(
-                            cur_reads,
-                            cur_writes,
-                            &mut src_stages,
-                            &mut flush_gpu_writes,
-                            &mut invalidate_gpu_reads,
-                        );
-                    }
+                if cur_writes {
+                    state.ranges.check_all(
+                        cur_reads,
+                        cur_writes,
+                        &mut src_stages,
+                        &mut flush_gpu_writes,
+                        &mut invalidate_gpu_reads,
+                    );
+                } else if state.any_range_write {
+                    state.written_ranges.check_all(
+                        cur_reads,
+                        cur_writes,
+                        &mut src_stages,
+                        &mut flush_gpu_writes,
+                        &mut invalidate_gpu_reads,
+                    );
                 }
                 if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
                     for (_, summary) in state.zero_ranges.values() {
@@ -462,7 +917,8 @@ impl HazardTracker {
                 }
                 if clear_history && src_stages != 0 {
                     state.whole.clear_synced(cur_writes);
-                    state.ranges.retain(|_, s| s.clear_synced(cur_writes));
+                    state.ranges.clear_all_synced(cur_writes);
+                    state.written_ranges.clear();
                     state.zero_ranges.retain(|_, (_, s)| s.clear_synced(cur_writes));
                     state
                         .unranged_children
@@ -476,6 +932,8 @@ impl HazardTracker {
                 }
             }
             AliasDomain::HeapUnrangedChild { heap_token, .. } => {
+                domain_is_heap = true;
+                touches_cross_domain = self.root_states.contains_key(&Self::root_key(heap_token));
                 let hkey = Self::heap_key(heap_token);
                 let pool = &mut self.heap_state_pool;
                 let state = self
@@ -523,7 +981,9 @@ impl HazardTracker {
                 }
             }
             AliasDomain::HeapRange(hr) => {
+                domain_is_heap = true;
                 if let Some(whole_root_entry) = self.root_states.get(&Self::root_key(hr.heap_token)) {
+                    touches_cross_domain = true;
                     whole_root_entry.check_hazard(
                         cur_reads,
                         cur_writes,
@@ -542,25 +1002,18 @@ impl HazardTracker {
                             &mut flush_gpu_writes,
                             &mut invalidate_gpu_reads,
                         );
-                        if cur_writes || state.any_range_write {
-                            for (&(off, sz), summary) in &state.ranges {
-                                let overlaps = if hr.size > 0 {
-                                    heap_ranges_overlap(off, sz, hr.offset, hr.size)
-                                } else {
-                                    heap_ranges_overlap(off, sz, hr.offset, 0)
-                                        || registry.has_ancestor_with_heap_range(token, hr.heap_token, off, sz)
-                                };
-                                if overlaps {
-                                    summary.check_hazard(
-                                        cur_reads,
-                                        cur_writes,
-                                        &mut src_stages,
-                                        &mut flush_gpu_writes,
-                                        &mut invalidate_gpu_reads,
-                                    );
-                                }
-                            }
-                        }
+                        state.check_subrange_hazards(
+                            registry,
+                            token,
+                            hr.heap_token,
+                            hr.offset,
+                            hr.size,
+                            cur_reads,
+                            cur_writes,
+                            &mut src_stages,
+                            &mut flush_gpu_writes,
+                            &mut invalidate_gpu_reads,
+                        );
                         if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
                             for (&(_, z_off), &(prev_tok, summary)) in &state.zero_ranges {
                                 let aliases = if hr.size > 0 {
@@ -605,11 +1058,17 @@ impl HazardTracker {
                         None
                     };
                 }
-                let pool = &mut self.heap_state_pool;
-                let state = self
-                    .heap_states
-                    .entry(hkey)
-                    .or_insert_with(|| pool.pop().unwrap_or_default());
+                let state_opt = if push_access {
+                    let pool = &mut self.heap_state_pool;
+                    Some(
+                        self.heap_states
+                            .entry(hkey)
+                            .or_insert_with(|| pool.pop().unwrap_or_default()),
+                    )
+                } else {
+                    self.heap_states.get_mut(&hkey)
+                };
+                if let Some(state) = state_opt {
                 state.whole.check_hazard(
                     cur_reads,
                     cur_writes,
@@ -617,25 +1076,18 @@ impl HazardTracker {
                     &mut flush_gpu_writes,
                     &mut invalidate_gpu_reads,
                 );
-                if cur_writes || state.any_range_write {
-                    for (&(off, sz), summary) in &state.ranges {
-                        let overlaps = if hr.size > 0 {
-                            heap_ranges_overlap(off, sz, hr.offset, hr.size)
-                        } else {
-                            heap_ranges_overlap(off, sz, hr.offset, 0)
-                                || registry.has_ancestor_with_heap_range(token, hr.heap_token, off, sz)
-                        };
-                        if overlaps {
-                            summary.check_hazard(
-                                cur_reads,
-                                cur_writes,
-                                &mut src_stages,
-                                &mut flush_gpu_writes,
-                                &mut invalidate_gpu_reads,
-                            );
-                        }
-                    }
-                }
+                state.check_subrange_hazards(
+                    registry,
+                    token,
+                    hr.heap_token,
+                    hr.offset,
+                    hr.size,
+                    cur_reads,
+                    cur_writes,
+                    &mut src_stages,
+                    &mut flush_gpu_writes,
+                    &mut invalidate_gpu_reads,
+                );
                 if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
                     for (&(_, z_off), &(prev_tok, summary)) in &state.zero_ranges {
                         let aliases = if hr.size > 0 {
@@ -684,24 +1136,27 @@ impl HazardTracker {
                             }
                         });
                     }
-                    state.ranges.retain(|&(off, sz), s| {
-                        let overlaps = if hr.size > 0 {
-                            heap_ranges_overlap(off, sz, hr.offset, hr.size)
-                        } else {
-                            heap_ranges_overlap(off, sz, hr.offset, 0)
-                                || registry.has_ancestor_with_heap_range(
-                                    token,
-                                    hr.heap_token,
-                                    off,
-                                    sz,
-                                )
-                        };
-                        if overlaps {
-                            s.clear_synced(cur_writes)
-                        } else {
-                            true
-                        }
-                    });
+                    state.ranges.clear_overlapping(
+                        registry,
+                        token,
+                        hr.heap_token,
+                        hr.offset,
+                        hr.size,
+                        cur_writes,
+                        false,
+                    );
+                    if !state.written_ranges.is_empty() {
+                        state.written_ranges.clear_overlapping(
+                            registry,
+                            token,
+                            hr.heap_token,
+                            hr.offset,
+                            hr.size,
+                            cur_writes,
+                            true,
+                        );
+                        state.any_range_write = !state.written_ranges.is_empty();
+                    }
                     if !state.zero_ranges.is_empty() {
                         state.zero_ranges.retain(|&(_, z_off), &mut (prev_tok, ref mut s)| {
                             let aliases = if hr.size > 0 {
@@ -722,10 +1177,11 @@ impl HazardTracker {
                     if hr.size > 0 {
                         state
                             .ranges
-                            .entry((hr.offset, hr.size))
-                            .or_default()
-                            .record(stage_mask, cur_reads, cur_writes);
+                            .record(hr.offset, hr.size, stage_mask, cur_reads, cur_writes);
                         if cur_writes {
+                            state
+                                .written_ranges
+                                .record(hr.offset, hr.size, stage_mask, cur_reads, cur_writes);
                             state.any_range_write = true;
                         }
                     } else {
@@ -740,7 +1196,56 @@ impl HazardTracker {
                         }
                     }
                 }
+                } else if clear_history && src_stages != 0 {
+                    // `whole_root_entry` hit even when no subrange state existed yet: clear synced root history.
+                    if let Some(whole_root_entry) =
+                        self.root_states.get_mut(&Self::root_key(hr.heap_token))
+                    {
+                        whole_root_entry.clear_synced(cur_writes);
+                    }
+                }
             }
+        }
+
+        if cur_writes || (clear_history && src_stages != 0) {
+            let bump_whole = !domain_is_heap || touches_cross_domain;
+            let bump_heap = domain_is_heap || touches_cross_domain;
+            if bump_whole {
+                self.whole_gen = self.whole_gen.wrapping_add(1);
+                if self.whole_gen == 0 {
+                    self.whole_gen = 1;
+                    for slot in &mut self.ro_cache {
+                        if slot.7 == 0 {
+                            *slot = (0, 0, 0, 0, 0, 0, 0, 0);
+                        }
+                    }
+                }
+            }
+            if bump_heap {
+                self.heap_gen = self.heap_gen.wrapping_add(1);
+                if self.heap_gen == 0 {
+                    self.heap_gen = 1;
+                    for slot in &mut self.ro_cache {
+                        if slot.7 != 0 {
+                            *slot = (0, 0, 0, 0, 0, 0, 0, 0);
+                        }
+                    }
+                }
+            }
+        } else if push_access && src_stages == 0 {
+            let dom: u8 = if domain_is_heap || touches_cross_domain { 1 } else { 0 };
+            let mgen = if dom == 0 { self.whole_gen } else { self.heap_gen };
+            let idx = Self::ro_slot(token.id, stage_mask);
+            self.ro_cache[idx] = (
+                token.id,
+                token.generation,
+                token.kind,
+                token.flags,
+                stage_mask,
+                access_mask,
+                mgen,
+                dom,
+            );
         }
 
         if src_stages != 0 {
@@ -757,14 +1262,28 @@ impl HazardTracker {
 
     pub fn clear(&mut self) {
         self.root_states.clear();
+        self.domain_cache = [None; 16];
+        self.whole_gen = self.whole_gen.wrapping_add(1);
+        self.heap_gen = self.heap_gen.wrapping_add(1);
+        if self.whole_gen == 0 || self.heap_gen == 0 {
+            if self.whole_gen == 0 {
+                self.whole_gen = 1;
+            }
+            if self.heap_gen == 0 {
+                self.heap_gen = 1;
+            }
+            self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 64];
+        }
         for (_, mut st) in self.heap_states.drain() {
             if self.heap_state_pool.len() < 16
-                && st.ranges.capacity() <= 1024
+                && st.ranges.capacity() <= 8192
+                && st.written_ranges.capacity() <= 1024
                 && st.zero_ranges.capacity() <= 256
                 && st.unranged_children.capacity() <= 256
             {
                 st.whole = AccessSummary::default();
                 st.ranges.clear();
+                st.written_ranges.clear();
                 st.zero_ranges.clear();
                 st.unranged_children.clear();
                 st.any_range_write = false;
@@ -792,4 +1311,17 @@ pub fn validate_fence_dependency(
         return Err("invalid fence op_kind");
     }
     Ok(())
+}
+
+#[cfg(test)]
+impl HazardTracker {
+    pub(crate) fn debug_heap_state_count(&self) -> usize {
+        self.heap_states.len()
+    }
+    pub(crate) fn debug_heap_pool_len(&self) -> usize {
+        self.heap_state_pool.len()
+    }
+    pub(crate) fn debug_total_written_ranges(&self) -> usize {
+        self.heap_states.values().map(|s| s.written_ranges.len()).sum()
+    }
 }
