@@ -268,11 +268,17 @@ public:
     void mark_dirty(uint32_t domains) { dirty_domains_ |= domains; }
     [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
     [[nodiscard]] bool is_pure_uche_dirty() const { return dirty_domains_ == NM_DIRTY_UCHE_WRITE; }
+    [[nodiscard]] bool barrier_wfi_done() const { return barrier_wfi_done_; }
 
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
     NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
                                       uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints);
+    // Mesa Turnip tu_clear_blit.cc:5401-5411 exact SYSMEM A2D clear sync:
+    // flushes CCU color (+ CCU depth if ds_cleared) and invalidates only the cleared CCU domain(s)
+    // with a single WFI — ZERO CACHE_CLEAN and ZERO CACHE_INVALIDATE7 (keeps L2 UCHE hot).
+    NmEmitStatus emit_a740_sysmem_pre_ds_clear_sync();
+    NmEmitStatus emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_cleared);
     // Mesa Turnip UCHE-coherent compute->compute barrier: WFI + CP_CCHE_INVALIDATE only
     // (preserves NM_DIRTY_UCHE_WRITE so any later CCU/indirect/blit/end-of-CB boundary flushes to DRAM).
     NmEmitStatus emit_a740_uche_coherent_barrier();
@@ -423,7 +429,7 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
                                           const NmA740GmemTilePlan &plan,
                                           const NmA740VscPlan &vsc,
                                           uint64_t vsc_bo_va);
-NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va);
+NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bool flush_lrz = false);
 NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   const NmRenderPassBeginPayload &rp,
                                   const NmA740GmemTilePlan &plan,
@@ -496,6 +502,7 @@ struct NmSysmemLrzState {
     bool dirty = false;                  // Re-evaluate & emit LRZ regs before next draw
     bool zmode_dirty = false;            // Re-evaluate & emit DEPTH_PLANE_CNTL (EARLY_Z_LATE_Z) before next draw
     bool disable_write_for_rp = false;   // Permanently disable lrz_write for rest of pass
+    bool is_gmem_binning = false;        // VSC BINNING_PASS mode: enforce strict Mesa tu_lrz binning write guards
     bool color_written_with_z_test = false;
     uint8_t prev_dir = 0u;               // 0=UNKNOWN, 1=LESS(LE), 2=GREATER(GE)
     // Pipeline-derived LRZ inputs updated on NM_CMD_BIND_RENDER_PIPELINE:

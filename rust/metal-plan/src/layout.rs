@@ -355,6 +355,12 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Bc1RgbaSrgb as u16
         || pixel_format == PixelFormat::Bc4RUnorm as u16
         || pixel_format == PixelFormat::Bc4RSnorm as u16
+        || pixel_format == PixelFormat::EacR11Unorm as u16
+        || pixel_format == PixelFormat::EacR11Snorm as u16
+        || pixel_format == PixelFormat::Etc2Rgb8 as u16
+        || pixel_format == PixelFormat::Etc2Rgb8Srgb as u16
+        || pixel_format == PixelFormat::Etc2Rgb8A1 as u16
+        || pixel_format == PixelFormat::Etc2Rgb8A1Srgb as u16
     {
         8
     } else if pixel_format == PixelFormat::Rgba32Uint as u16
@@ -370,6 +376,13 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Bc6hRgbUfloat as u16
         || pixel_format == PixelFormat::Bc7RgbaUnorm as u16
         || pixel_format == PixelFormat::Bc7RgbaUnormSrgb as u16
+        || pixel_format == PixelFormat::EacRg11Unorm as u16
+        || pixel_format == PixelFormat::EacRg11Snorm as u16
+        || pixel_format == PixelFormat::EacRgba8 as u16
+        || pixel_format == PixelFormat::EacRgba8Srgb as u16
+        || (pixel_format >= PixelFormat::Astc4x4Srgb as u16
+            && pixel_format <= PixelFormat::Astc12x12Hdr as u16
+            && format_block_info(pixel_format).2 == 16)
     {
         16
     } else {
@@ -1258,34 +1271,38 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
 
 /// Returns `(block_width, block_height, bytes_per_block)` for any known single-plane `PixelFormat`.
 /// - Uncompressed formats: `(1, 1, bytes_per_pixel(fmt))`
-/// - `BC1` / `BC4`: `(4, 4, 8)`
-/// - `BC2` / `BC3` / `BC5` / `BC6H` / `BC7`: `(4, 4, 16)`
+/// - `BC1` / `BC4` / `EAC_R11` / `ETC2_RGB8` / `ETC2_RGB8A1`: `(4, 4, 8)`
+/// - `BC2` / `BC3` / `BC5` / `BC6H` / `BC7` / `EAC_RG11` / `EAC_RGBA8`: `(4, 4, 16)`
+/// - `ASTC_WxH` (all 14 footprints, sRGB/LDR/HDR): `(W, H, 16)`
 /// - `None`, multi-plane YCbCr, or unknown formats: `(0, 0, 0)`.
 pub const fn format_block_info(pixel_format: u16) -> (u32, u32, u32) {
-    if pixel_format == PixelFormat::Bc1Rgba as u16
-        || pixel_format == PixelFormat::Bc1RgbaSrgb as u16
-        || pixel_format == PixelFormat::Bc4RUnorm as u16
-        || pixel_format == PixelFormat::Bc4RSnorm as u16
-    {
-        (4, 4, 8)
-    } else if pixel_format == PixelFormat::Bc2Rgba as u16
-        || pixel_format == PixelFormat::Bc2RgbaSrgb as u16
-        || pixel_format == PixelFormat::Bc3Rgba as u16
-        || pixel_format == PixelFormat::Bc3RgbaSrgb as u16
-        || pixel_format == PixelFormat::Bc5RgUnorm as u16
-        || pixel_format == PixelFormat::Bc5RgSnorm as u16
-        || pixel_format == PixelFormat::Bc6hRgbFloat as u16
-        || pixel_format == PixelFormat::Bc6hRgbUfloat as u16
-        || pixel_format == PixelFormat::Bc7RgbaUnorm as u16
-        || pixel_format == PixelFormat::Bc7RgbaUnormSrgb as u16
-    {
-        (4, 4, 16)
-    } else {
-        let bpp = bytes_per_pixel(pixel_format);
-        if bpp > 0 {
-            (1, 1, bpp)
-        } else {
-            (0, 0, 0)
+    match pixel_format {
+        // 4x4 8-byte blocks (BC1, BC4, EAC_R11, ETC2_RGB8, ETC2_RGB8A1)
+        130 | 131 | 140 | 141 | 170 | 172 | 180 | 181 | 182 | 183 => (4, 4, 8),
+        // 4x4 16-byte blocks (BC2, BC3, BC5, BC6H, BC7, EAC_RG11, EAC_RGBA8, ASTC 4x4)
+        132 | 133 | 134 | 135 | 142 | 143 | 150 | 151 | 152 | 153 | 174 | 176 | 178 | 179
+        | 186 | 204 | 222 => (4, 4, 16),
+        // ASTC non-4x4 footprints (16 bytes/block, sRGB / LDR / HDR)
+        187 | 205 | 223 => (5, 4, 16),
+        188 | 206 | 224 => (5, 5, 16),
+        189 | 207 | 225 => (6, 5, 16),
+        190 | 208 | 226 => (6, 6, 16),
+        192 | 210 | 228 => (8, 5, 16),
+        193 | 211 | 229 => (8, 6, 16),
+        194 | 212 | 230 => (8, 8, 16),
+        195 | 213 | 231 => (10, 5, 16),
+        196 | 214 | 232 => (10, 6, 16),
+        197 | 215 | 233 => (10, 8, 16),
+        198 | 216 | 234 => (10, 10, 16),
+        199 | 217 | 235 => (12, 10, 16),
+        200 | 218 | 236 => (12, 12, 16),
+        _ => {
+            let bpp = bytes_per_pixel(pixel_format);
+            if bpp > 0 {
+                (1, 1, bpp)
+            } else {
+                (0, 0, 0)
+            }
         }
     }
 }

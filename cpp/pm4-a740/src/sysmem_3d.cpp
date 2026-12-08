@@ -907,12 +907,18 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     // 1. Emit A2D clear for any color attachment with NM_LOAD_ACTION_CLEAR before RM6_DIRECT_RENDER
     //    (exact pattern from golden 07_api_boundary__pid2909__sub1.txt:775-890 & 07_api_boundary__pid2909__sub9.txt:1958-2026).
     bool emitted_clear = false;
+    bool emitted_color_clear = false;
     for (uint32_t i = 0; i < pl.color_count; ++i) {
         const auto &att = pl.colors[i];
         if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR) {
             continue;
         }
+        if (!emitted_clear && !writer.barrier_wfi_done()) {
+            NmEmitStatus wst = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (wst != NM_EMIT_OK) return wst;
+        }
         emitted_clear = true;
+        emitted_color_clear = true;
         enum a3xx_color_swap sw{};
         enum a6xx_2d_ifmt ifmt{};
         bool srgb = false;
@@ -1011,7 +1017,15 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
     }
     bool emitted_ds_clear = false;
-    if (pl.has_depth_stencil && !ds_is_s8_only && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) {
+    const bool will_z_clear =
+        pl.has_depth_stencil && !ds_is_s8_only && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR;
+    const bool will_s_clear =
+        pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR;
+    if (will_z_clear || will_s_clear) {
+        NmEmitStatus pre_st = writer.emit_a740_sysmem_pre_ds_clear_sync();
+        if (pre_st != NM_EMIT_OK) return pre_st;
+    }
+    if (will_z_clear) {
         const auto &ds = pl.depth_stencil;
         const bool ubwc = ds_is_ubwc;
         // A740 HW depth is always TILE6_3 (TILE6_LINEAR rejected above, #228.2).
@@ -1165,14 +1179,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
     }
     if (emitted_clear) {
-        if (emitted_ds_clear) {
-            const auto ev_z = CP_EVENT_WRITE7_0(
-                .event = CCU_CLEAN_DEPTH, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
-            const uint32_t wz = static_cast<uint32_t>(ev_z.value);
-            NmEmitStatus st = writer.emit_pkt7(CP_EVENT_WRITE7, &wz, 1);
-            if (st != NM_EMIT_OK) return st;
-        }
-        NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
+        NmEmitStatus st = writer.emit_a740_sysmem_clear_sync(emitted_color_clear, emitted_ds_clear);
         if (st != NM_EMIT_OK) return st;
     }
 
@@ -1186,8 +1193,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     );
     // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
     // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
-    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
+    NmEmitStatus st = NM_EMIT_OK;
+    if (!writer.barrier_wfi_done()) {
+        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
     st = writer.emit_reg32(ccu_cntl);
     if (st != NM_EMIT_OK) return st;
 
@@ -1441,21 +1451,22 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
     }
 
-    // Emit strictly CRB-proven renderpass MSAA/dither/MRT-buffer regs via CP_CONTEXT_REG_BUNCH.
-    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
-        {gras_ras_msaa.reg, static_cast<uint32_t>(gras_ras_msaa.value)},
-        {gras_dst_msaa.reg, static_cast<uint32_t>(gras_dst_msaa.value)},
-        {rb_ras_msaa.reg, static_cast<uint32_t>(rb_ras_msaa.value)},
-        {rb_dst_msaa.reg, static_cast<uint32_t>(rb_dst_msaa.value)},
-        {tpl_ras_msaa.reg, static_cast<uint32_t>(tpl_ras_msaa.value)},
-        {tpl_dst_msaa.reg, static_cast<uint32_t>(tpl_dst_msaa.value)},
-        {gras_spos.reg, static_cast<uint32_t>(gras_spos.value)},
-        {rb_spos.reg, static_cast<uint32_t>(rb_spos.value)},
-        {tpl_spos.reg, static_cast<uint32_t>(tpl_spos.value)},
-        {rb_dither_sys.reg, static_cast<uint32_t>(rb_dither_sys.value)},
-        {sp_dither_sys.reg, static_cast<uint32_t>(sp_dither_sys.value)},
-        {cl_arr_sys.reg, static_cast<uint32_t>(cl_arr_sys.value)},
-    };
+    // Emit strictly CRB-proven renderpass MSAA/dither/MRT-buffer regs via CP_CONTEXT_REG_BUNCH (stack buffer, zero heap alloc).
+    std::pair<uint32_t, uint32_t> bunch[100];
+    size_t bunch_n = 0;
+    auto push_bunch = [&](uint32_t reg, uint32_t val) { bunch[bunch_n++] = {reg, val}; };
+    push_bunch(gras_ras_msaa.reg, static_cast<uint32_t>(gras_ras_msaa.value));
+    push_bunch(gras_dst_msaa.reg, static_cast<uint32_t>(gras_dst_msaa.value));
+    push_bunch(rb_ras_msaa.reg, static_cast<uint32_t>(rb_ras_msaa.value));
+    push_bunch(rb_dst_msaa.reg, static_cast<uint32_t>(rb_dst_msaa.value));
+    push_bunch(tpl_ras_msaa.reg, static_cast<uint32_t>(tpl_ras_msaa.value));
+    push_bunch(tpl_dst_msaa.reg, static_cast<uint32_t>(tpl_dst_msaa.value));
+    push_bunch(gras_spos.reg, static_cast<uint32_t>(gras_spos.value));
+    push_bunch(rb_spos.reg, static_cast<uint32_t>(rb_spos.value));
+    push_bunch(tpl_spos.reg, static_cast<uint32_t>(tpl_spos.value));
+    push_bunch(rb_dither_sys.reg, static_cast<uint32_t>(rb_dither_sys.value));
+    push_bunch(sp_dither_sys.reg, static_cast<uint32_t>(sp_dither_sys.value));
+    push_bunch(cl_arr_sys.reg, static_cast<uint32_t>(cl_arr_sys.value));
 
     // Program active RB_MRT[0..7] Sysmem buffers and explicitly zero inactive/sparse MRTs (#225.2).
     enum a6xx_format mrt0_hw_fmt = FMT6_NONE;
@@ -1489,15 +1500,15 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(
                 i, .dword = ubwc ? color_ubwc[i].flag_pitch_reg_val : 0u);
 
-            bunch.push_back({info.reg, static_cast<uint32_t>(info.value)});
-            bunch.push_back({pitch.reg, static_cast<uint32_t>(pitch.value)});
-            bunch.push_back({apitch.reg, static_cast<uint32_t>(apitch.value)});
-            bunch.push_back({base.reg, static_cast<uint32_t>(base.value & 0xFFFFFFFFu)});
-            bunch.push_back({base.reg + 1, static_cast<uint32_t>((base.value >> 32) & 0xFFFFFFFFu)});
-            bunch.push_back({gmem.reg, static_cast<uint32_t>(gmem.value)});
-            bunch.push_back({cflag_addr.reg, static_cast<uint32_t>(cflag_addr.value & 0xFFFFFFFFu)});
-            bunch.push_back({cflag_addr.reg + 1, static_cast<uint32_t>((cflag_addr.value >> 32) & 0xFFFFFFFFu)});
-            bunch.push_back({cflag_pitch.reg, static_cast<uint32_t>(cflag_pitch.value)});
+            push_bunch(info.reg, static_cast<uint32_t>(info.value));
+            push_bunch(pitch.reg, static_cast<uint32_t>(pitch.value));
+            push_bunch(apitch.reg, static_cast<uint32_t>(apitch.value));
+            push_bunch(base.reg, static_cast<uint32_t>(base.value & 0xFFFFFFFFu));
+            push_bunch(base.reg + 1, static_cast<uint32_t>((base.value >> 32) & 0xFFFFFFFFu));
+            push_bunch(gmem.reg, static_cast<uint32_t>(gmem.value));
+            push_bunch(cflag_addr.reg, static_cast<uint32_t>(cflag_addr.value & 0xFFFFFFFFu));
+            push_bunch(cflag_addr.reg + 1, static_cast<uint32_t>((cflag_addr.value >> 32) & 0xFFFFFFFFu));
+            push_bunch(cflag_pitch.reg, static_cast<uint32_t>(cflag_pitch.value));
         } else {
             const auto info = RB_MRT_BUF_INFO(A7XX, i, .dword = 0u);
             const auto pitch = A6XX_RB_MRT_PITCH(i, .dword = 0u);
@@ -1506,21 +1517,21 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             const auto gmem = A6XX_RB_MRT_BASE_GMEM(i, .dword = 0u);
             const auto cflag_addr = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, {.qword = 0u});
             const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(i, .dword = 0u);
-            bunch.push_back({info.reg, static_cast<uint32_t>(info.value)});
-            bunch.push_back({pitch.reg, 0u});
-            bunch.push_back({apitch.reg, 0u});
-            bunch.push_back({base.reg, 0u});
-            bunch.push_back({base.reg + 1, 0u});
-            bunch.push_back({gmem.reg, static_cast<uint32_t>(gmem.value)});
-            bunch.push_back({cflag_addr.reg, 0u});
-            bunch.push_back({cflag_addr.reg + 1, 0u});
-            bunch.push_back({cflag_pitch.reg, 0u});
+            push_bunch(info.reg, static_cast<uint32_t>(info.value));
+            push_bunch(pitch.reg, 0u);
+            push_bunch(apitch.reg, 0u);
+            push_bunch(base.reg, 0u);
+            push_bunch(base.reg + 1, 0u);
+            push_bunch(gmem.reg, static_cast<uint32_t>(gmem.value));
+            push_bunch(cflag_addr.reg, 0u);
+            push_bunch(cflag_addr.reg + 1, 0u);
+            push_bunch(cflag_pitch.reg, 0u);
         }
     }
     const auto lrz_mrt0 = GRAS_LRZ_MRT_BUFFER_INFO_0(A7XX, .color_format = mrt0_hw_fmt);
-    bunch.push_back({lrz_mrt0.reg, static_cast<uint32_t>(lrz_mrt0.value)});
+    push_bunch(lrz_mrt0.reg, static_cast<uint32_t>(lrz_mrt0.value));
 
-    st = writer.emit_context_reg_bunch(bunch);
+    st = writer.emit_context_reg_bunch(bunch, bunch_n);
     if (st != NM_EMIT_OK) return st;
 
     // Reset full Metal default dynamic render-encoder state at every Sysmem pass begin
@@ -1530,11 +1541,20 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
 }
 
 NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {
-    // Full CCU color/depth + A7XX blit cache clean + A750 CACHE_CLEAN + WFI + UCHE/CCU invalidate
-    // so Sysmem RT writes are 100% visible to subsequent TPL1/compute/A2D/CPU reads.
+    // Mesa Turnip tu6_sysmem_render_end (tu_cmd_buffer.cc:3341-3385):
+    // Do NOT unconditionally flush/wipe CCU + L2 UCHE at the end of every SYSMEM render pass!
+    // Inter-pass hazard barriers (NM_CMD_BARRIER), MSAA resolve, GMEM preamble, OQ epilogue,
+    // and close_current_segment() already emit the exact minimal cache sync required.
     // NEVER emit RM6_BIN_END_OF_DRAWS on Sysmem (HW-binning GMEM only)!
-    NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
-    if (st != NM_EMIT_OK) return st;
+    static const bool sDisableFastSysmemEnd = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_FAST_SYSMEM_END");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    NmEmitStatus st = NM_EMIT_OK;
+    if (sDisableFastSysmemEnd) {
+        st = writer.emit_a740_barrier(true, true, true);
+        if (st != NM_EMIT_OK) return st;
+    }
 
     const uint32_t skip_ib2_off = 0u;
     st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
@@ -3510,14 +3530,18 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState 
             // In SYSMEM direct rendering (RM6_DIRECT_RENDER, no binning pass), draws execute strictly
             // in-order, so stencil tagging (FUNC_ALWAYS, ZFAIL=KEEP, ZPASS=REPLACE) never retroactively
             // alters earlier draws' depth (cf. Mesa tu_lrz.cc:1111 & tu_lrz_track_stencil_tag_state).
-            if (sDisableLrzV126 && sten_dep_depth) {
+            if ((sDisableLrzV126 || lrz.is_gmem_binning) && sten_dep_depth) {
                 lrz.disable_write_for_rp = true;
             }
         }
 
-        if (sDisableLrzV126) {
+        if (sDisableLrzV126 || lrz.is_gmem_binning) {
             if (lrz.pipe_blend_reads_or_partial && z_write) {
-                lrz.disable_write_for_rp = true;
+                if (lrz.is_gmem_binning) {
+                    draw_disable_lrz_write = true;
+                } else {
+                    lrz.disable_write_for_rp = true;
+                }
             }
             if (lrz.pipe_all_color_writes_skipped && z_write) {
                 if (lrz.color_written_with_z_test) {
