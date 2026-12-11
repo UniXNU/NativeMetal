@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Pure-static aarch64-unknown-linux-musl binary for /bin/pm4-runner.
 // Zero external crates, zero dynamic library dependencies (0 INTERP, 0 NEEDED).
 //

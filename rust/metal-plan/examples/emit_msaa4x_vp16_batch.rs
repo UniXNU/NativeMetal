@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Phase 3 Layer 4 + Layer 5 E2E generator:
 //! Emits a CommandBatch combining:
 //!   1. GMEM 4x MSAA BGRA8 + 4x Depth32F + 16 Viewports/16 Scissors -> 1x UBWC 4.0 hardware resolve

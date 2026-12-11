@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Coarse-grained C FFI header shared between objc/NativeAdrenoMetalV2 and rust/native-metal-v2-ffi. */
 #ifndef NATIVE_METAL_V2_FFI_H
 #define NATIVE_METAL_V2_FFI_H

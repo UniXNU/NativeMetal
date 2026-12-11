@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Thin C ABI shim wrapping Mesa AIR -> SPIR-V -> NIR -> IR3 for Adreno 740 (0x43050a01).
  * Zero Turnip / Vulkan runtime linkage. Cache keys, concurrency, and timeouts live in Rust. */
 #ifndef NATIVE_METAL_COMPILER_SHIM_CABI_H

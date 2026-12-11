@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Rule 5: Queue ordering, Event/Fence dependencies, RAW/WAR/WAW + Heap-Aliasing hazard tracking,
 //! and backend-contract-driven CPU/GPU cache ownership (planner NEVER guesses cache flush rules).
 

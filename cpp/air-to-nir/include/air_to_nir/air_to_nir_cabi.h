@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Zero-m2v Apple AIR -> Mesa NIR -> Adreno 740 IR3 Compiler C ABI.
  * Zero libLLVM, zero metal2vulkan, zero Vulkan/Turnip runtime linkage.
  * Safe for inclusion from C11, C++20, ObjC++, and Rust bindgen/FFI. */

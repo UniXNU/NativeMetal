@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Tablet-side nm-gpubench runner, started detached (nohup) so a dropped SSH session cannot kill it.
 # Expects the signed nm-gpubench binary next to it in <workdir>. Runs <rounds> rounds of
 # `nm-gpubench --iters <iters>` with a process snapshot before each round (to spot background CPU

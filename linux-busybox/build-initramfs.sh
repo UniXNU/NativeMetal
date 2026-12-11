@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Reproducible builder for sheng (Xiaomi Pad 6S Pro / SM8550 / Adreno 740)
 # BusyBox initramfs + mainline Linux 7.3.4 boot image (Contract 5 & Contract 6).
 #

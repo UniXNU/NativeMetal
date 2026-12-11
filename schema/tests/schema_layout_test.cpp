@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Cross-language layout, bounds, integer-overflow, generation, and CRC32 tests
 // for Contracts 1-5 (compiled with -Wall -Wextra -Werror -fsanitize=address,undefined).
 

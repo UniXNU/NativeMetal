@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Tier 1 (7 golden `.raw` SHA-256), Tier 2 (170-`.rd` 4-flag manifest),
 //! and Tier 3 (`metal_trace.jsonl` streaming normalizer) runners enforcing Contract 7.
 

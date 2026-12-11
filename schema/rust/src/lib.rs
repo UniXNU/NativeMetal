@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Authoritative Rust `#[repr(C)]` bindings for the 4 frozen NativeMetal schemas:
 //! - `resource_contract.schema`
 //! - `fence_contract.schema`

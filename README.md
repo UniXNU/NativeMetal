@@ -57,3 +57,7 @@ python3 tools/run_objc_tests.py   # macOS only: ObjC++ runtime against the host-
 1. **Zero translation runtime**: No `metal2vulkan`, Vulkan ICD/Turnip runtime, or `libLLVM` in any runtime crate, library, or macOS bundle.
 2. **Checked cross-language boundaries**: No raw pointers across Rust ↔ C++ or Host ↔ Tablet boundaries; all batch/resource/fence tables use checked relative offsets and generation-tagged GPU addresses.
 3. **Hardware-first verification**: Register layouts are pinned directly to upstream Mesa Adreno XML and validated via Mesa `cffdump`, live Linux `drm/msm` silicon regressions, and macOS desktop runs on `sheng`.
+
+## License
+
+BSD-2-Clause-Patent. See [LICENSE](LICENSE). Third-party files under `cpp/pm4-a740/third_party/mesa-registers/` remain under their upstream MIT license.

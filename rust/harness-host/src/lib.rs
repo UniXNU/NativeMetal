@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Host automated regression harness for NativeMetal Tier 1 / Tier 2 / Tier 3
 //! and live BusyBox `pm4-runner` NMRP v1.0 execution.
 //!

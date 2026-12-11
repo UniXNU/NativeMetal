@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Generated/frozen from schema/rpc_protocol.schema (ABI v1.0). */
 #ifndef NATIVE_METAL_RPC_PROTOCOL_H
 #define NATIVE_METAL_RPC_PROTOCOL_H

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # One-shot host orchestrator for live sheng Linux BusyBox boot & Milestone 0A/0B.
 #
 # Flow:

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Adreno 740 (0x43050a01) 64-byte Bindless Descriptor Packer (C11/C++20/ObjC++ ABI).
  * Uses Mesa 85fda3b36405 generated a6xx_descriptors.xml.h builders exclusively — zero hand-rolled bitfields.
  * Matches @air-compiler deterministic desc_set=0 slot map (#192):

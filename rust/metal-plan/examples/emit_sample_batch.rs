@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Generates a real binary `CommandBatch` using `metal-plan` for end-to-end
 //! Rust -> C++ (`pm4-a740`) -> `cffdump` cross-language verification.
 

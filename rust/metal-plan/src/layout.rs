@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Rules 6 & 9: Image layout (Linear / UBWC / GMEM), backend-approved GMEM/UBWC eligibility,
 //! GOP 3048x2032@120Hz scanout contract, and complete 10-dimension PipelineCacheKey (Phase 4 ready).
 

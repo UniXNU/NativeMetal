@@ -2,7 +2,7 @@
 name = "native-metal-schema"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "BSD-2-Clause-Patent"
 description = "Authoritative cross-language ABI contracts (Contracts 1-5) for NativeMetal Adreno 740"
 
 [dependencies]

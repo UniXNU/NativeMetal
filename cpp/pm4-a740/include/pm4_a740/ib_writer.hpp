@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Contract 3: Bounds-checked, auto-segmenting Adreno 740 IB writer.
 // Zero raw pointer writes; splits only at legal pass boundaries and explicitly
 // restores cross-IB hardware state + barrier.

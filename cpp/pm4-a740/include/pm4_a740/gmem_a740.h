@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Adreno 740 (0x43050a01) GMEM Binning & Resolve Tile Planner (C11/C++20/ObjC++ ABI).
  * Hardware parameters locked to Mesa 85fda3b36405 freedreno_devices.py (FD740):
  *   - GMEM total = 3 MiB (0x300000), usable = 0x2F4000 (48 KiB color CCU carveout @ 0x2F4000)

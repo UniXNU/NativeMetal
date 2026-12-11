@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Reads a Rust-serialized CommandBatch binary file, emits A740 PM4 via C++ pm4-a740,
 // and writes a Mesa .rd file for live cffdump verification.
 

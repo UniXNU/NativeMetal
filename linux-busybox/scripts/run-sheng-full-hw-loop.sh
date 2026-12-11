@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # End-to-end host hardware orchestrator for Xiaomi Pad 6S Pro (sheng / SM8550 / Adreno 740).
 #
 # Automates the complete two-stage RAM-only live verification loop once `sheng`

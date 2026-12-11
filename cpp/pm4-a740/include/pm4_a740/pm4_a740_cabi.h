@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Coarse-grained C ABI boundary between Rust metal-plan and C++ A740 PM4 emitter. */
 #ifndef NATIVE_METAL_PM4_A740_CABI_H
 #define NATIVE_METAL_PM4_A740_CABI_H

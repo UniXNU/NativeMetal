@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Unit tests for cpp/pm4-a740:
 //   1. Compute pipeline bind + dispatch + inline constants + bindless + barrier + timestamp
 //   2. Blit buffer fill + buffer copy + A2D texture clear + A2D texture copy + scanout barrier

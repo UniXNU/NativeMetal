@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Zero-Vulkan arm64e PAC boundary between NativeMetal Rust core and macOS 27.3 ObjC++ / system libs.
 // Matches PATCH/gpu-debug/NATIVE_METAL_V2_LINK_CONTRACT.md Section 4.
 #include <ptrauth.h>

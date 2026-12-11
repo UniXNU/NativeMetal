@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //
 // Replay a failed in-process emit dumped by the driver (native-metal-v2-ffi emit_failure_detail) on
 // the host, to see which pm4-a740 check rejected it.

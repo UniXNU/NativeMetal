@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Comprehensive offline Contract 5 & Contract 6 verification suite under qemu-aarch64.
 # Tests:
 #   1. Contract 6 firmware self-test error separation: ok / missing / version_mismatch / permission_denied

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Unpack ianchb/sm8550-mainline boot_sheng_singleboot.img, patch the appended
 sm8550-xiaomi-sheng.dtb for reliable headless USB Gadget bringup, and pack an
 ABL-compatible Android bootimg v0 with a BusyBox initramfs.

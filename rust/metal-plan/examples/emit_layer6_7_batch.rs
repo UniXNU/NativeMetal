@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Phase 3 Layer 6 + Layer 7 E2E generator:
 //! Emits a CommandBatch combining:
 //!   1. Indirect Compute (`CP_EXEC_CS_INDIRECT` + `SS6_INDIRECT` num_workgroups)

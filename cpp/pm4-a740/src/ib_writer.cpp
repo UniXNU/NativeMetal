@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "pm4_a740/ib_writer.hpp"
 #include "native_metal/fence_contract.h"
 

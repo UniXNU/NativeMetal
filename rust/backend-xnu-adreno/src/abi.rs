@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Exact `#[repr(C)]` Rust bindings for UniXNU `NativeAdrenoABI.h` v2 and `NativeGOPWire.h` v1.
 //! Every struct size is checked at compile time against the kernel headers' `static_assert`s.
 

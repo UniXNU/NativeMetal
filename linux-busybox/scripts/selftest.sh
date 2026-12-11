@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Contract 6 boot self-check:
 #   - Verify DRM driver == msm and /dev/dri/renderD128 exists
 #   - Verify A740 firmware files (/lib/firmware/qcom/*) with distinct errors for

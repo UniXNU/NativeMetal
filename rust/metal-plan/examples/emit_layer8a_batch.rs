@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Phase 3 Layer 8A E2E example:
 //   - Real Desktop formats (RG16Uint, RG16Float UBWC4, R16Float, A8Unorm, Depth16Unorm)
 //   - VS/FS isolated bindless sets (SP_GFX_BINDLESS_BASE[0] & [1])

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Phase 3 Layer 1: Platform-agnostic Metal 3D RenderPass, RenderPipelineState,
 //! DepthStencilState, Viewport/Scissor, and VertexInput descriptors.
 

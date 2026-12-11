@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Clean-room hand-authored LLVM IR bitcode blobs & minimal MTLB container builder for
 // sibling *.MTL_VISIBLE_FN_REF resolution and cache-key determinism unit tests.
 #pragma once

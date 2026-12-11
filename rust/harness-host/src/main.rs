@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! CLI entry point (`nm-harness`) for NativeMetal host regression & tablet NMRP runner.
 
 use std::env;

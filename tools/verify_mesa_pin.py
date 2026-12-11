@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Verify pinned upstream Mesa XML sources and bit-for-bit reproducibility of generated headers."""
 from __future__ import annotations
 

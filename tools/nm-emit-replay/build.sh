@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Build the host replay tool for driver emit-failure dumps against this checkout's pm4-a740.
 # Output: tools/nm-emit-replay/out/replay_emit_dump (git-ignored build product).
 set -eu

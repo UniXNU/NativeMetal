@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compare nm-gpubench runs from two (or more) GPU stacks.
 
 Each argument is LABEL=DIR, where DIR holds round_<k>.json files from remote_gpubench_runner.sh.

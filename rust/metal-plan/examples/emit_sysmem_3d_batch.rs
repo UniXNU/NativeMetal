@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Emits a complete ABI v1.1 Phase 3 Layer 1 Sysmem 3D `CommandBatch` binary
 //! for Rust (`metal-plan`) -> C++ (`pm4-a740` ASan/UBSan) -> Mesa `cffdump` E2E verification.
 

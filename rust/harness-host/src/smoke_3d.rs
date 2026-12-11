@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Live Adreno 740 (`0x43050a01`) 3D Sysmem + GMEM + Multi-Draw silicon smoke suite
 //! (`nm-harness --rpc-smoke-3d <host:port>`).
 //!

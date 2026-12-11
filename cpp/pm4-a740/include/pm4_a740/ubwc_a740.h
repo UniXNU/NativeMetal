@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Adreno 740 (0x43050a01) UBWC 4.0 Macrotile & Flag-Buffer Layout Calculator (C11/C++20/ObjC++ ABI).
  * Exact byte-for-byte match to pinned Mesa 85fda3b36405 (`fd6_layout.c`, `fd6_view.cc`) and
  * real-silicon A740 golden captures (`01_desktop_idle__pid169__sub1.txt:804,995`).

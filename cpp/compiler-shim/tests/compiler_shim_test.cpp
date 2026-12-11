@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // ASan/UBSan unit tests for cpp/compiler-shim (Contract 7 strict honesty + real golden .ir3.bin SHA-256 verification).
 
 #include <cassert>

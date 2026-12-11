@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Offline single-metallib worker for Phase 4 corpus precompilation into the atomic binary cache.
 // Never emits fake/stub binaries for Contract 7 rejections; outputs machine-readable JSON accounting.
 #include "air_to_nir/air_cache_cabi.h"

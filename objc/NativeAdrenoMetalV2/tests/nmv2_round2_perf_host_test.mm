@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <vector>
 #import <Foundation/Foundation.h>
 #include "NativeMetalV2FFI.h"

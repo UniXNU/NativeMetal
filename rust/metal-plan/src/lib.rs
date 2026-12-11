@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Pure platform-agnostic Metal execution planner for Adreno 740 (`chip_id = 0x43050a01`).
 //!
 //! Enforces Contract 1: depends ONLY on `native-metal-schema` — zero Linux, XNU, Mesa,

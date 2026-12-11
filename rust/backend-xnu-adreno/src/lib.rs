@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! macOS / XNU `NativeAdrenoABI` v2 backend implementing Contract 1 (`GpuBackendPrimitives`).
 //!
 //! Coherency Contract (explicit, zero guessing):
