@@ -11207,7 +11207,7 @@ mod tests {
         );
         assert_eq!(hbuf_b.gpu_va, heap.gpu_va + 4096);
 
-        // Contract 7 negative: UBWC4 inside MTLHeap rejected!
+        // Contract 7 negative: under-sized UBWC4 inside MTLHeap rejected with NM_V2_ERR_PLAN!
         let mut bad_heap_ubwc = NmV2ResourceInfo::default();
         assert_eq!(
             nm_v2_resource_alloc_in_heap(
@@ -11216,7 +11216,7 @@ mod tests {
                 PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
                 128, 128, 512, &mut bad_heap_ubwc
             ),
-            NM_V2_ERR_UNSUPPORTED
+            NM_V2_ERR_PLAN
         );
 
         // 3. Allocate mipmap texture, UBWC4 texture (+ valid same-layout sRGB view!), indirect/index/event buffers,
@@ -12399,8 +12399,10 @@ mod tests {
 
     #[test]
     fn stage_b_run9_followup_regressions() {
-        let mut dev: *mut NmV2Device = core::ptr::null_mut();
-        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.params_flags &= !backend_xnu_adreno::abi::params_flags::OWNED_COHERENT;
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect non-coherent mock backend");
+        let dev = device_create_with_backend(backend);
 
         // 1) Exact parent sample_count validation for TILE6_3 slice views:
         //    (a) A 64x1 1x Stencil8 surface with padded stride=256 (size=8192) MUST reject
@@ -16146,8 +16148,10 @@ mod tests {
 
     #[test]
     fn test_r15_managed_nocopy_dcache_skip_compute_bundle_and_lease_pool() {
-        let mut dev: *mut NmV2Device = core::ptr::null_mut();
-        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.reject_rw_coherent_map = true;
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        let dev = device_create_with_backend(backend);
         assert!(!dev.is_null());
 
         // Allocate two host-imported buffers (one Managed NoCopy, one Shared NoCopy), plus a

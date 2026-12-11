@@ -2426,9 +2426,9 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
     assert(buf.gpuAddress != 0ULL);
 
-    // 5. Real setPurgeableState: on standalone owned Texture + child-view protection.
+    // 5. Real setPurgeableState: on standalone owned Texture (>64 KiB so not slab-allocated) + child-view protection.
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                  width:64 height:64 mipmapped:NO];
+                                                                                  width:256 height:256 mipmapped:NO];
     td.storageMode = MTLStorageModeShared;
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
@@ -2544,10 +2544,10 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     [dShared replaceRegion:MTLRegionMake2D(20, 0, 16, 16) mipmapLevel:0 withBytes:depthPixels.data() bytesPerRow:16 * 4];
     [dShared replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:depthPixels.data() bytesPerRow:4];
 
-    // 8. r4-fix1 MUST-FIX #5: UBWC 4.0 Private texture purge/restore preserves NM_LAYOUT_UBWC_4 (2) & 0xFF flags.
+    // 8. r4-fix1 MUST-FIX #5: UBWC 4.0 Private texture (>64 KiB so standalone UBWC4) purge/restore preserves NM_LAYOUT_UBWC_4 (2) & 0xFF flags.
     {
         MTLTextureDescriptor *uDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                         width:64 height:64 mipmapped:NO];
+                                                                                         width:256 height:256 mipmapped:NO];
         uDesc.storageMode = MTLStorageModePrivate;
         uDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> uTex = [dev newTextureWithDescriptor:uDesc];
@@ -5330,6 +5330,8 @@ static void test_a740_scheduled_present_and_ios_feature_sets(id<MTLDevice> dev) 
 }
 
 int main() {
+    // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
+    setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
     @autoreleasepool {
