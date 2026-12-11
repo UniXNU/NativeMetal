@@ -20,7 +20,7 @@ extern "C" {
  * while preserving all internal emitter validation, BO tracking, and hazard/fusion checks. */
 #define NM_PM4_EMIT_FLAG_NO_RELOC_TABLES (1u << 1)
 
-#define NM_PM4_LRZ_MAX_SLOTS 4u
+#define NM_PM4_LRZ_MAX_SLOTS 12u
 #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
 
 typedef struct NmPm4LrzSlot {
@@ -157,6 +157,17 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     uint32_t out_capacity_words,
     uint32_t *out_word_count);
 
+/* Pre-compile the immutable VS-only subset of a render pipeline for HW-VSC BINNING_PASS
+ * (`CP_SET_DRAW_STATE` group_id=0, paired inline with `emit_render_pipeline_state_binning_dynamic`). */
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
+
 /* Diagnostic counters for pre-VSC GMEM framebuffer-fetch guard telemetry (`nm04a` -> `nm04b`). */
 typedef struct NmPm4FbGuardStats {
     uint64_t gmem_kept;
@@ -178,10 +189,16 @@ typedef struct NmPm4PassEmitStats {
 void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
 uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
 void nm_pm4_a740_reset_pass_emit_stats(void);
+/* Host-test override for opt-in NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC (-1=env, 0=off, 1=on). */
+void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);
+/* Host-test override for A740 3D/HDR/MRT/0-draw <=4-tile SYSMEM routing (-1=env, 0=off, 1=on). */
+void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state);
+/* Host-test override for A740 1x SYSMEM default (NATIVE_METAL_PREFER_SYSMEM_1X, -1=env, 0=off, 1=on). */
+void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
 
 /* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
 typedef struct NmPm4PassProfileEntry {
-    uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE, 4=BLIT */
+    uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE, 4=BLIT, 5=COMPUTE_INDIRECT */
     uint32_t width;
     uint32_t height;
     uint16_t draws;

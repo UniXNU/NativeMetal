@@ -54,18 +54,21 @@ enum class ValueKind : uint8_t {
     ConstExprCast,
     ConstExprBinOp,
     ConstExprGep,
+    ConstInlineAsm,
     Instruction,
 };
 
 struct AirConstant {
     ValueKind kind = ValueKind::Invalid;
     uint32_t type_id = 0;
-    uint64_t int_val = 0;          // Also raw IEEE bits for half (16b) / float (32b) / double (64b)
+    uint64_t int_val = 0;          // Also raw IEEE bits for half (16b) / float (32b) / double (64b) or inline-asm flags
     std::vector<uint32_t> elems;   // Aggregate member value IDs, or ConstExpr operands
     std::vector<uint64_t> data;    // ConstDataSeq raw elements
-    uint32_t opcode = 0;           // ConstExpr cast/binop opcode
+    uint32_t opcode = 0;           // ConstExpr cast/binop opcode, or explicit CST_INLINEASM fn type ID
     uint32_t gep_src_type = 0;     // ConstExpr GEP source element type
     bool gep_inbounds = false;
+    std::string inline_asm;        // ConstInlineAsm assembly template string
+    std::string inline_asm_constraints; // ConstInlineAsm constraint string
 };
 
 struct AirGlobalVar {
@@ -223,6 +226,10 @@ enum class AirArgKind : uint8_t {
     SimdgroupIndexInThreadgroup,
     ThreadsPerSimdgroup,
     SimdgroupsPerThreadgroup,
+    ThreadIndexInQuadgroup,
+    QuadgroupIndexInThreadgroup,
+    ThreadsPerQuadgroup,
+    QuadgroupsPerThreadgroup,
     GridSize,
     LayerId,
     ViewportIndex,

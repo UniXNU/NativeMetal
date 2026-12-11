@@ -56,6 +56,11 @@ typedef struct NmA740VscPlan {
     uint32_t pipe_count_x;
     uint32_t pipe_count_y;
     uint32_t used_pipes;
+    uint32_t prim_strm_pitch;
+    uint32_t draw_strm_pitch;
+    uint32_t prim_offset;
+    uint32_t draw_offset;
+    uint32_t size_offset;
     uint32_t pipe_config[NM_A740_VSC_MAX_PIPES];
     uint32_t pipe_sizes[NM_A740_VSC_MAX_PIPES];
 } NmA740VscPlan;

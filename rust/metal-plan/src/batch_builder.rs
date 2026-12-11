@@ -2,6 +2,37 @@
 //! frozen `CommandBatch` serialization, and completion-driven `BatchLifecycleManager`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::OnceLock;
+
+#[inline]
+fn disable_indirect_clean_only() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("NATIVE_METAL_DISABLE_INDIRECT_CLEAN_ONLY")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
+
+#[inline]
+fn disable_cs_tex_membarrier() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
+
+#[inline]
+fn disable_useresource_sp_stages() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
 
 std::thread_local! {
     static LAST_REJECT_DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -169,6 +200,7 @@ struct PlannedRenderPipeline {
     fill_mode: u32,
     sds_va: u64,
     sds_dwords: u32,
+    bin_sds_dwords: u32,
     sds_bo: Option<NmResourceToken>,
 }
 
@@ -502,12 +534,19 @@ enum PlannedOp {
     },
     FenceSync {
         is_signal: bool,
+        src_stages: u32,
+        dst_stages: u32,
+        res_hints: u32,
     },
     ExplicitBarrier {
         flush_cache: bool,
         invalidate_cache: bool,
         fb_fetch_only: bool,
         cs_buf_only: bool,
+        cs_tex_scope: bool,
+        src_stages: u32,
+        dst_stages: u32,
+        res_hints: u32,
     },
     WriteTimestamp {
         dst: NmResourceToken,
@@ -583,6 +622,42 @@ impl CommandPlan {
             chip_id: native_metal_schema::ADRENO740_CHIP_ID,
             committed: false,
         }
+    }
+
+    /// Zero-allocation empty placeholder plan left inside `NmV2CommandBatch` after commit takes
+    /// ownership of the recorded plan, eliminating a throwaway `Vec::with_capacity(64)` alloc+free
+    /// on every command-buffer commit/destroy cycle.
+    pub fn new_empty_shell(
+        batch_id: u64,
+        backend_kind: BackendKind,
+        feature_bits: u64,
+        batch_flags: u32,
+    ) -> Self {
+        Self {
+            batch_id,
+            backend_kind,
+            feature_bits,
+            batch_flags,
+            active_pass_id: 0,
+            next_pass_id: 1,
+            active_pass_desc: None,
+            ops: Vec::new(),
+            arenas: PlanArenas::default(),
+            explicit_leases: ResourceLeaseSet::default(),
+            pass_use_resources: BTreeMap::new(),
+            pass_visibility: Vec::new(),
+            pass_separate_stencil: Vec::new(),
+            oq_scratch: None,
+            max_ib_dwords: 16384,
+            max_ib_bo_refs: 256,
+            max_ib_relocs: 1024,
+            chip_id: native_metal_schema::ADRENO740_CHIP_ID,
+            committed: false,
+        }
+    }
+
+    pub fn ops_capacity(&self) -> usize {
+        self.ops.capacity()
     }
 
     /// Readies a used (frozen or abandoned) plan for the next command buffer, keeping the
@@ -663,6 +738,14 @@ impl CommandPlan {
     }
 
     /// Rule 3: Explicit `useResource` / `useHeap` residency declaration.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+            && self.explicit_leases.is_empty()
+            && self.active_pass_id == 0
+            && self.active_pass_desc.is_none()
+    }
+
     pub fn use_resource(&mut self, token: NmResourceToken, access_mask: u32) {
         self.explicit_leases.add(token, access_mask);
         if self.active_pass_id != 0 {
@@ -1132,12 +1215,34 @@ impl CommandPlan {
         sds_dwords: u32,
         sds_bo: Option<NmResourceToken>,
     ) -> Result<(), PlanError> {
+        self.bind_render_pipeline_sds_slice_with_bin(
+            pso, mrt_ext, linkage_ext, ext2, ext2_bos, fill_mode, sds_va, sds_dwords, 0, sds_bo,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_render_pipeline_sds_slice_with_bin(
+        &mut self,
+        pso: RenderPipelineState,
+        mrt_ext: Option<RenderPipelineMrtExt>,
+        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+        ext2: Option<NmRenderPipelineExt2Payload>,
+        ext2_bos: &[NmResourceToken],
+        fill_mode: u32,
+        sds_va: u64,
+        sds_dwords: u32,
+        bin_sds_dwords: u32,
+        sds_bo: Option<NmResourceToken>,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
         if (sds_va != 0 || sds_dwords != 0)
             && (sds_va == 0 || (sds_va & 0xF) != 0 || sds_dwords == 0 || sds_dwords > 0xFFFF)
         {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        if bin_sds_dwords > 0xFFFF || (bin_sds_dwords != 0 && sds_va == 0) {
             return Err(EmitStatus::InvalidArgument.into());
         }
         self.explicit_leases.add(pso.vs_shader, ACCESS_EXEC);
@@ -1163,6 +1268,7 @@ impl CommandPlan {
             fill_mode,
             sds_va,
             sds_dwords,
+            bin_sds_dwords,
             sds_bo,
         });
         self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
@@ -2328,7 +2434,22 @@ impl CommandPlan {
     /// Phase 3 Layer 7: Encode `MTLFence` `updateFence:` (`is_signal=true`) or `waitForFence:` (`is_signal=false`),
     /// legal both inside and outside a render pass.
     pub fn fence_sync(&mut self, is_signal: bool) {
-        self.ops.push(PlannedOp::FenceSync { is_signal });
+        self.fence_sync_scoped(is_signal, 0, 0, 0);
+    }
+
+    pub fn fence_sync_scoped(
+        &mut self,
+        is_signal: bool,
+        src_stages: u32,
+        dst_stages: u32,
+        res_hints: u32,
+    ) {
+        self.ops.push(PlannedOp::FenceSync {
+            is_signal,
+            src_stages,
+            dst_stages,
+            res_hints,
+        });
     }
 
     pub fn explicit_barrier(&mut self, flush_cache: bool, invalidate_cache: bool) {
@@ -2351,11 +2472,52 @@ impl CommandPlan {
         fb_fetch_only: bool,
         cs_buf_only: bool,
     ) {
+        self.explicit_barrier_scoped_ex(
+            flush_cache,
+            invalidate_cache,
+            fb_fetch_only,
+            cs_buf_only,
+            false,
+        );
+    }
+
+    pub fn explicit_barrier_scoped_ex(
+        &mut self,
+        flush_cache: bool,
+        invalidate_cache: bool,
+        fb_fetch_only: bool,
+        cs_buf_only: bool,
+        cs_tex_scope: bool,
+    ) {
         self.ops.push(PlannedOp::ExplicitBarrier {
             flush_cache,
             invalidate_cache,
             fb_fetch_only,
             cs_buf_only,
+            cs_tex_scope,
+            src_stages: 0,
+            dst_stages: 0,
+            res_hints: 0,
+        });
+    }
+
+    pub fn explicit_barrier_stages(
+        &mut self,
+        flush_cache: bool,
+        invalidate_cache: bool,
+        src_stages: u32,
+        dst_stages: u32,
+        res_hints: u32,
+    ) {
+        self.ops.push(PlannedOp::ExplicitBarrier {
+            flush_cache,
+            invalidate_cache,
+            fb_fetch_only: false,
+            cs_buf_only: false,
+            cs_tex_scope: false,
+            src_stages,
+            dst_stages,
+            res_hints,
         });
     }
 
@@ -4391,6 +4553,7 @@ impl CommandPlan {
                         fill_mode,
                         sds_va,
                         sds_dwords,
+                        bin_sds_dwords,
                         sds_bo,
                     } = arenas.render_pipelines[pipeline as usize];
                     let ext2_bos = ext2_bos.of(&arenas.tokens);
@@ -4405,7 +4568,11 @@ impl CommandPlan {
                     }
                     let mut sds_reloc: Option<(u32, u64, u64)> = None;
                     if sds_va != 0 {
-                        let sds_bytes = u64::from(sds_dwords) * 4;
+                        let sds_bytes = if bin_sds_dwords > 0 {
+                            u64::from((sds_dwords + 3) & !3) * 4 + u64::from(bin_sds_dwords) * 4
+                        } else {
+                            u64::from(sds_dwords) * 4
+                        };
                         let Some(tok) = sds_bo.filter(|t| t.id != 0) else {
                             return Err(EmitStatus::InvalidArgument.into());
                         };
@@ -4511,7 +4678,7 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: pay_off,
                         payload_bytes: pay_len,
-                        inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), 0],
+                        inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), u64::from(bin_sds_dwords)],
                     });
                     relocs.push(NmRelocEntry {
                         command_index: cmd_idx,
@@ -5681,17 +5848,27 @@ impl CommandPlan {
                         .checked_add(indirect_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     // CP_EXEC_CS_INDIRECT reads indirect_buffer via CP PFP/ME directly from DDR
-                    // (bypassing L2 UCHE), so require ALL_COMMANDS rather than COMPUTE to ensure
-                    // CACHE_CLEAN flushes any prior compute writes out of UCHE!
+                    // (Mesa TU_ACCESS_SYSMEM_READ: tu_cmd_buffer.cc:6097,6225). Tag TOP_OF_PIPE +
+                    // res_hints bit 4 (16u = INDIRECT_READ) so pm4-a740 emits CACHE_CLEAN (0x31)
+                    // + WFI without CACHE_INVALIDATE7 (keeping 2 MiB L2 UCHE hot across CS_IND).
+                    let disable_ind_clean = disable_indirect_clean_only();
+                    let before_ind_bar = commands.len();
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
                         indirect_buffer,
-                        stage_mask::ALL_COMMANDS,
+                        if disable_ind_clean {
+                            stage_mask::ALL_COMMANDS
+                        } else {
+                            stage_mask::TOP_OF_PIPE
+                        },
                         ACCESS_READ,
                     );
+                    if !disable_ind_clean && commands.len() > before_ind_bar {
+                        commands[before_ind_bar].inline_args[2] |= 16u64;
+                    }
                     let mut bindless_va = 0u64;
                     let mut bindless_ridx = None;
                     if let Some(pool) = bindless_pool {
@@ -6075,9 +6252,26 @@ impl CommandPlan {
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
+                    let is_bc = bw > 1 || bh > 1;
+                    // Origin on a block edge; a size that is not whole blocks covers the blocks it
+                    // touches (Apple driver behaviour), which stay inside the texture's block grid.
+                    if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
                     let copy_bx = (copy_width + bw - 1) / bw;
                     let copy_by = (copy_height + bh - 1) / bh;
                     let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let end_x_blocks = (u64::from(origin_x)
+                        + u64::from(copy_width)
+                        + u64::from(bw - 1))
+                        / u64::from(bw);
+                    let min_tex_row = end_x_blocks.saturating_mul(u64::from(bpp));
+                    if u64::from(src_bytes_per_row) < row_bytes
+                        || eff_stride == 0
+                        || u64::from(eff_stride) < min_tex_row
+                    {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
                     let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(src_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
@@ -6098,6 +6292,23 @@ impl CommandPlan {
                             dst_tex_byte_offset, dst_desc.gpu_addr.size_bytes
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    if is_bc && dst_desc.layout == ImageLayout::Linear as u16 {
+                        let end_y_blocks = (u64::from(origin_y)
+                            + u64::from(copy_height)
+                            + u64::from(bh - 1))
+                            / u64::from(bh);
+                        let tex_span = end_y_blocks
+                            .saturating_sub(1)
+                            .checked_mul(u64::from(eff_stride))
+                            .and_then(|v| v.checked_add(min_tex_row))
+                            .ok_or(EmitStatus::BoundsOverflow)?;
+                        if dst_tex_byte_offset
+                            .checked_add(tex_span)
+                            .is_none_or(|e| e > dst_desc.gpu_addr.size_bytes)
+                        {
+                            return Err(EmitStatus::BoundsOverflow.into());
+                        }
                     }
                     if dst_desc.layout == ImageLayout::Ubwc4 as u16 && dst_tex_byte_offset != 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
@@ -6222,9 +6433,26 @@ impl CommandPlan {
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
+                    let is_bc = bw > 1 || bh > 1;
+                    // Origin on a block edge; a size that is not whole blocks covers the blocks it
+                    // touches (Apple driver behaviour), which stay inside the texture's block grid.
+                    if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
                     let copy_bx = (copy_width + bw - 1) / bw;
                     let copy_by = (copy_height + bh - 1) / bh;
                     let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let end_x_blocks = (u64::from(origin_x)
+                        + u64::from(copy_width)
+                        + u64::from(bw - 1))
+                        / u64::from(bw);
+                    let min_tex_row = end_x_blocks.saturating_mul(u64::from(bpp));
+                    if u64::from(dst_bytes_per_row) < row_bytes
+                        || eff_stride == 0
+                        || u64::from(eff_stride) < min_tex_row
+                    {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
                     let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(dst_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
@@ -6241,6 +6469,23 @@ impl CommandPlan {
                     }
                     if src_tex_byte_offset > src_desc.gpu_addr.size_bytes {
                         return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    if is_bc && src_desc.layout == ImageLayout::Linear as u16 {
+                        let end_y_blocks = (u64::from(origin_y)
+                            + u64::from(copy_height)
+                            + u64::from(bh - 1))
+                            / u64::from(bh);
+                        let tex_span = end_y_blocks
+                            .saturating_sub(1)
+                            .checked_mul(u64::from(eff_stride))
+                            .and_then(|v| v.checked_add(min_tex_row))
+                            .ok_or(EmitStatus::BoundsOverflow)?;
+                        if src_tex_byte_offset
+                            .checked_add(tex_span)
+                            .is_none_or(|e| e > src_desc.gpu_addr.size_bytes)
+                        {
+                            return Err(EmitStatus::BoundsOverflow.into());
+                        }
                     }
                     if src_desc.layout == ImageLayout::Ubwc4 as u16 && src_tex_byte_offset != 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
@@ -6335,8 +6580,9 @@ impl CommandPlan {
                 } => {
                     let tex_idx = ensure_res(texture, &mut resources, res_index_by_id)?;
                     let desc = resources[tex_idx as usize];
-                    // Contract 7: reject UBWC/tiled/depth mipmap generation honestly.
+                    // Contract 7: reject UBWC/tiled/depth/compressed mipmap generation honestly.
                     if desc.layout != ImageLayout::Linear as u16
+                        || crate::layout::is_compressed_format(desc.pixel_format)
                         || desc.pixel_format == PixelFormat::Depth16Unorm as u16
                         || desc.pixel_format == PixelFormat::Depth32Float as u16
                         || desc.pixel_format == PixelFormat::Stencil8 as u16
@@ -6518,12 +6764,18 @@ impl CommandPlan {
                         });
                     }
                 }
-                PlannedOp::FenceSync { is_signal } => {
+                PlannedOp::FenceSync {
+                    is_signal,
+                    src_stages,
+                    dst_stages,
+                    res_hints,
+                } => {
                     let opcode = if is_signal {
                         CommandOpcode::SignalFence
                     } else {
                         CommandOpcode::WaitFence
                     };
+                    let packed_stages = u64::from(src_stages) | (u64::from(dst_stages) << 32);
                     commands.push(NmCommandRecord {
                         opcode: opcode as u16,
                         flags: base_flags,
@@ -6532,7 +6784,7 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: 0,
                         payload_bytes: 0,
-                        inline_args: [0, 0, 0, 0, 0],
+                        inline_args: [0, packed_stages, u64::from(res_hints), 0, 0],
                     });
                 }
                 PlannedOp::ExplicitBarrier {
@@ -6540,6 +6792,10 @@ impl CommandPlan {
                     invalidate_cache,
                     fb_fetch_only,
                     cs_buf_only,
+                    cs_tex_scope,
+                    src_stages,
+                    dst_stages,
+                    res_hints,
                 } => {
                     pass_read_synced.clear();
                     let mut bflags = base_flags;
@@ -6549,11 +6805,31 @@ impl CommandPlan {
                     if invalidate_cache {
                         bflags |= command_flags::REQUIRES_CACHE_INVALIDATE;
                     }
+                    let disable_cs_tex_mb = disable_cs_tex_membarrier();
                     let inline_args = if cs_buf_only && cur_pass_id == 0 {
                         [
                             u64::from(stage_mask::COMPUTE),
                             u64::from(stage_mask::COMPUTE),
                             4u64,
+                            0,
+                            0,
+                        ]
+                    } else if cs_tex_scope && cur_pass_id == 0 && !disable_cs_tex_mb {
+                        // Compute encoder memoryBarrierWithScope/Resources including textures/heaps:
+                        // tag [COMPUTE, COMPUTE, 1|2|32] (bit 5 = untracked explicit scope so dirty
+                        // CCU still flushes conservatively, while clean-CCU A740 takes Fast Path A).
+                        [
+                            u64::from(stage_mask::COMPUTE),
+                            u64::from(stage_mask::COMPUTE),
+                            1u64 | 2u64 | 32u64,
+                            0,
+                            0,
+                        ]
+                    } else if !fb_fetch_only && src_stages != 0 && dst_stages != 0 {
+                        [
+                            u64::from(src_stages),
+                            u64::from(dst_stages),
+                            u64::from(res_hints),
                             0,
                             0,
                         ]
@@ -6719,13 +6995,23 @@ impl CommandPlan {
                     });
                 }
                 PlannedOp::UseResource { token, access_mask } => {
+                    // Bindless/heap residency declarations outside render passes represent shader
+                    // accesses (COMPUTE|VERTEX|FRAGMENT); CCU/Blit/Indirect/Present ops emit their
+                    // own non-shader stage barriers explicitly. Avoid poisoning hazards with
+                    // ALL_COMMANDS (0xFF) which breaks L2 UCHE FastSync on shader-to-shader work.
+                    let disable_sp_stages = disable_useresource_sp_stages();
+                    let use_stg = if disable_sp_stages {
+                        stage_mask::COMPUTE | stage_mask::ALL_COMMANDS
+                    } else {
+                        stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT
+                    };
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
                         token,
-                        stage_mask::COMPUTE | stage_mask::ALL_COMMANDS,
+                        use_stg,
                         access_mask,
                     );
                 }
@@ -8333,6 +8619,10 @@ impl PreparedSubmit {
     pub fn leases(&self) -> &ResourceLeaseSet {
         &self.leases
     }
+
+    pub fn into_leases(self) -> ResourceLeaseSet {
+        self.leases
+    }
 }
 
 impl BatchLifecycleManager {
@@ -9697,5 +9987,89 @@ mod occlusion_query_tests {
             has_pre_bar,
             "BLIT -> COLOR_OUTPUT barrier with invalidate must fire for Accumulate"
         );
+    }
+
+    #[test]
+    fn cd88bs_use_resource_sp_stages_cs_tex_barrier_and_indirect_clean_only() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let buf = reg_buf(&mut reg, 10, 4096);
+        let ind = reg_buf(&mut reg, 11, 4096);
+        let cs_pso = reg_buf(&mut reg, 12, 4096);
+
+        let mut plan = CommandPlan::new(77, BackendKind::XnuAdreno, 0, 0);
+        // 1. Write buf via UseResource, then read buf via UseResource -> SP stages (NOT ALL_COMMANDS).
+        plan.use_resource(buf, ACCESS_READ | ACCESS_WRITE);
+        plan.use_resource(buf, ACCESS_READ);
+        // 2. Explicit compute texture-scope memory barrier -> [COMPUTE, COMPUTE, 1|2].
+        plan.explicit_barrier_scoped_ex(true, true, false, false, true);
+        // 3. Write ind via UseResource, then DispatchComputeIndirect -> TOP_OF_PIPE + bit 4 (16u).
+        plan.use_resource(ind, ACCESS_WRITE);
+        plan.bind_compute_pipeline(cs_pso, 0, 8, 8, 1, 1);
+        plan.dispatch_compute_indirect(ind, 0, [8, 8, 1], 0, None, Vec::new(), Vec::new())
+            .unwrap();
+
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+
+        let sp_stages = stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT;
+        let has_use_sp_bar = cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[0] as u32 == sp_stages
+                && c.inline_args[1] as u32 == sp_stages
+                && c.inline_args[2] == 4
+        });
+        assert!(has_use_sp_bar, "UseResource RAW must use SP stages without ALL_COMMANDS");
+
+        let has_cs_tex_mb = cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[0] as u32 == stage_mask::COMPUTE
+                && c.inline_args[1] as u32 == stage_mask::COMPUTE
+                && c.inline_args[2] == (1 | 2 | 32)
+        });
+        assert!(has_cs_tex_mb, "cs_tex_scope ExplicitBarrier must emit [COMPUTE, COMPUTE, 1|2|32]");
+
+        let has_ind_clean = cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[1] as u32 == stage_mask::TOP_OF_PIPE
+                && (c.inline_args[2] & 16) != 0
+        });
+        assert!(has_ind_clean, "DispatchComputeIndirect must tag TOP_OF_PIPE + INDIRECT_READ (16u)");
+    }
+
+    #[test]
+    fn cd88bu_empty_plan_scoped_fence_and_render_barrier() {
+        let reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut empty = CommandPlan::new(88, BackendKind::XnuAdreno, 0, 0);
+        assert!(empty.is_empty());
+
+        empty.fence_sync_scoped(true, stage_mask::COMPUTE, stage_mask::COMPUTE, 1 | 2 | 32);
+        assert!(!empty.is_empty());
+        empty.fence_sync_scoped(false, stage_mask::COMPUTE, stage_mask::COMPUTE, 1 | 2 | 32);
+        empty.explicit_barrier_stages(true, true, stage_mask::VERTEX, stage_mask::FRAGMENT, 4);
+
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = empty.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+
+        let packed_cs = u64::from(stage_mask::COMPUTE) | (u64::from(stage_mask::COMPUTE) << 32);
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::SignalFence as u16
+                && c.inline_args[0] == 0
+                && c.inline_args[1] == packed_cs
+                && c.inline_args[2] == (1 | 2 | 32)
+        }));
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::WaitFence as u16
+                && c.inline_args[0] == 0
+                && c.inline_args[1] == packed_cs
+                && c.inline_args[2] == (1 | 2 | 32)
+        }));
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[0] as u32 == stage_mask::VERTEX
+                && c.inline_args[1] as u32 == stage_mask::FRAGMENT
+                && c.inline_args[2] == 4
+        }));
     }
 }

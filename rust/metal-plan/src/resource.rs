@@ -769,6 +769,26 @@ impl ResourceRegistry {
         self.register_resource(desc, Some(heap_token), Some(range))
     }
 
+    /// Returns true if any live or pending-destroy subresource on `heap_token` overlaps
+    /// `[offset, offset + size)`. Used before CPU-initializing a newly sub-allocated UBWC 4.0
+    /// heap range's flag plane so aliased/in-flight heap ranges are never clobbered.
+    pub fn heap_range_has_overlap(
+        &self,
+        heap_token: NmResourceToken,
+        offset: u64,
+        size: u64,
+    ) -> bool {
+        let query = HeapSubRange {
+            heap_token,
+            offset,
+            size,
+        };
+        self.resources.values().any(|r| {
+            r.effective_heap_range
+                .is_some_and(|hr| hr.heap_token == heap_token && hr.overlaps(&query))
+        })
+    }
+
     #[inline]
     pub fn get_live(&self, token: NmResourceToken) -> Result<&ManagedResource, ResourceError> {
         let res = self
