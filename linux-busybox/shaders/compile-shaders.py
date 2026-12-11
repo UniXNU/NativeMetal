@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compile Milestone 0A & 0B GLSL shaders with glslc, verify SPIR-V invariants
 (including native v4f16 FMA with 0 OpFConvert), and emit a C header."""
 

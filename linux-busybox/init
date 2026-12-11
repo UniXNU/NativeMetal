@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Minimal 4-step PID 1 init for Xiaomi Pad 6S Pro (sheng / SM8550 / Adreno 740).
 # Implements Blueprint Contract 5 & Contract 6 and schema/rpc_protocol.schema defaults.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //
 // Emit failure diagnostics: where (source file:line) an emit first failed and which command was
 // being emitted. Read back through nm_pm4_a740_take_last_failure() so a hardware log line names the

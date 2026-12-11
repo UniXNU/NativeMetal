@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Step 3 of Contract 6: Record (and optionally pin) Adreno devfreq OPP & thermal baseline.
 # Optional arg $1: target frequency in Hz (e.g. 680000000) to pin via userspace governor.
 

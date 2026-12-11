@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Phase 3 Layer 1: Adreno 740 (0x43050a01) Sysmem 3D Graphics PM4 Emitter.
 // Cross-checked register-for-register against golden silicon capture
 // `sheng-gpu-golden-capture/04_turnip_pm4_ir3/cffdump_decoded/07_api_boundary__pid2909__sub1.txt`.

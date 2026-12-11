@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Contracts 2 & 4: Arena-buffered `CommandPlan` encoding (zero per-draw FFI),
 //! frozen `CommandBatch` serialization, and completion-driven `BatchLifecycleManager`.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // nm-gpubench: native Metal GPU benchmark with Obs5Bench-style scenarios.
 //
 // Reimplemented from a written description of the scenarios only; numbers are

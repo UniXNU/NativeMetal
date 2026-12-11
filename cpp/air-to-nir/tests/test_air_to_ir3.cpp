@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/air_to_nir_cabi.h"
 #ifdef NM_AIR_HAS_MESA
 #include "compiler/shader_enums.h"

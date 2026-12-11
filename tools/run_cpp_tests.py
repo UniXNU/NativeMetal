@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compile and run NativeMetal C++ unit tests under ASan/UBSan and verify emitted PM4 with cffdump."""
 from __future__ import annotations
 

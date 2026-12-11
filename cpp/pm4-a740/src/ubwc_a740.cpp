@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Phase 3 Layer 3: Adreno 740 (0x43050a01) UBWC 4.0 Macrotile & Flag-Buffer Layout Calculator.
 // Cross-checked bit-for-bit against pinned Mesa 85fda3b36405 (`fd6_layout.c`, `fd6_view.cc`)
 // and golden A740 captures (`01_desktop_idle__pid169__sub1.txt:804,995`).

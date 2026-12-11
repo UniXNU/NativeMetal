@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Self-contained FIPS 180-4 SHA-256 (zero external crate dependencies).
 
 use std::fs::File;

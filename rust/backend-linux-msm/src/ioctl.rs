@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Exact Linux `uapi/drm/drm.h` & `uapi/drm/msm_drm.h` ioctl ABI definitions.
 //! Verified against `/usr/include/drm/msm_drm.h` (identical layout on x86_64 and aarch64).
 

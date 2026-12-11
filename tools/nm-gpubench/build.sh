@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Build nm-gpubench and ad-hoc sign it with 4 KiB code pages (needed on the tablet).
 #   ARCH=arm64e (default; for the tablet)  ARCH=arm64 (for running on an ordinary Mac)
 #   MACOSX_MIN=15.0 (default deployment target)

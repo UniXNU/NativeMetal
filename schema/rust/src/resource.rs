@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 use core::mem::{align_of, offset_of, size_of};
 
 pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;

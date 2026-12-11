@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Contract 7 strict 8-class (+ not_tested) acceptance reporter (`06_FINAL_ACCEPTANCE_MATRIX.md`).
 //! Non-`Pass` states (`pixel_mismatch`, `sync_mismatch`, `missing`, `unsupported`,
 //! `fault`, `hang`, `requires_fixture`, `not_tested`) are NEVER counted as pass.

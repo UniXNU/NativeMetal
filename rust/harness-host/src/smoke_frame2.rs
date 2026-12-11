@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Live Adreno 740 (`0x43050a01`) Frame #2 WindowServer / QuartzCore + Audit v6 feature stress suite
 //! (`nm-harness --rpc-smoke-frame2 <host:port>`).
 //!

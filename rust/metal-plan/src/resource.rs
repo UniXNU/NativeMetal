@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Rules 1, 2, 3, 4, 7, 8: Resource lifecycle, Heap aliasing, Bindless descriptor pool,
 //! `useResource`/`useHeap` residency leases, completion-gated retirement, and bounded memory pools.
 

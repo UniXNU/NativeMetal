@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host ObjC++ runtime tests for NativeAdrenoMetalV2.
 //
 // Built and run by `tools/run_objc_tests.py`: NativeAdrenoMetalV2.mm is compiled with

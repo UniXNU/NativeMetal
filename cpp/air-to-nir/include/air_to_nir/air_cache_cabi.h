@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Atomic on-disk binary pipeline cache for Zero-m2v Apple AIR -> A740 IR3 compiler.
  * Safe for C11, C++20, ObjC++, and Rust FFI. POSIX atomic write-temp + fsync + rename. */
 #ifndef NATIVE_METAL_AIR_CACHE_CABI_H

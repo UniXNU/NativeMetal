@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build & verify NativeMetal/cpp/air-to-nir with ASan/UBSan + live ir3-disasm (-c 43050a01)."""
 import argparse
 import json

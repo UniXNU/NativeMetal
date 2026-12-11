@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Emits a complete Phase 3 Layer 2 GMEM Binning & Resolve `CommandBatch` binary
 //! (`1024x768` multi-tile BGRA8 + transient Depth32F + second LOAD->STORE pass)
 //! for Rust (`metal-plan`) -> C++ (`pm4-a740` ASan/UBSan) -> Mesa `cffdump` E2E verification.

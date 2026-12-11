@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Phase 3 Layer 2: Adreno 740 (0x43050a01) GMEM Binning & Resolve PM4 Emitter.
 // Hardware sequences cross-checked word-for-word against pinned Mesa 85fda3b36405
 // (`tu_cmd_buffer.cc`, `tu_clear_blit.cc`, `tu_pass.cc`, `fd6_gmem_cache.h`, `freedreno_devices.py`)

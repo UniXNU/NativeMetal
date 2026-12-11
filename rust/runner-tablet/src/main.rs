@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Static `pm4-runner` binary for BusyBox initramfs (Contracts 5, 6, 7).
 //!
 //! Speaks NMRP v1.0 (`schema/rpc_protocol.schema`) over TCP (default `0.0.0.0:7400`).

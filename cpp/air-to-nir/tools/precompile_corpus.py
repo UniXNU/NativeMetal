@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Phase 4 Offline Corpus Precompiler & Atomic Pipeline Cache Builder for NativeMetal (A740).
 
 Sweeps all unique macOS 27.3 26C5035r .metallib blobs in a golden-capture manifest.json,

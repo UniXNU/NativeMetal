@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Generated/frozen from schema/command_batch.schema (ABI v1.0). */
 #ifndef NATIVE_METAL_COMMAND_BATCH_H
 #define NATIVE_METAL_COMMAND_BATCH_H

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Clean-room hand-authored AIR bitcode and a minimal MTLB container builder for the metadata-only
 // reflection inspection tests (nm_air_metallib_inspect_reflection).
 //

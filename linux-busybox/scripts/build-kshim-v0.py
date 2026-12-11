@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Wrap mainline Linux Image + DP-disabled/USB-peripheral sheng.dtb + BusyBox
 initramfs.cpio.gz in kShimC4sheng (hardware-verified on sheng) + stock KalamaP
 DTBs from boot-abl-compat.img into an ABL-v0 fastboot-bootable image that leaves

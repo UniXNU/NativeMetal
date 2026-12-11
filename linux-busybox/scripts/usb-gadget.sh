@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Configure USB Gadget via configfs (Contract 5 + schema/rpc_protocol.schema):
 #   Primary: CDC-ECM / CDC-NCM, fallback: RNDIS
 #   Rescue:  CDC-ACM serial (/dev/ttyGS0) in same composite configuration

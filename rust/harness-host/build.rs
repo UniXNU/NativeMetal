@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Compile `cpp/pm4-a740` into a static archive so `nm-harness` can emit live Adreno 740
 //! Sysmem / GMEM / Multi-Draw PM4 IBs directly against real `sheng` silicon over NMRP.
 

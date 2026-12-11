@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Emits a complete Phase 3 Layer 3 UBWC 4.0 `CommandBatch` binary exercising:
 //!   1. A2D `LINEAR -> UBWC_4` hardware compress transition
 //!   2. Combined **GMEM + UBWC 4.0** multi-tile render pass (`1024x768` BGRA8 + Depth32F UBWC)

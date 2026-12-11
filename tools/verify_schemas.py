@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Validate the 4 frozen JSON schemas, verify zero-padding math, and run C++ (ASan/UBSan) + Rust layout tests."""
 from __future__ import annotations
 

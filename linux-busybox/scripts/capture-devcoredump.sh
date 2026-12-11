@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Contract 6 CAPTURE_DEV_COREDUMP helper:
 # Collects /sys/class/devcoredump, /sys/kernel/debug/dri/*, dmesg, devfreq,
 # thermal, and boot selftest into a checksummed directory + tar.gz archive.

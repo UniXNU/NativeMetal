@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """End-to-end cross-language integration check:
 Rust (metal-plan) -> binary CommandBatch -> C++ (pm4-a740 under ASan/UBSan) -> Mesa cffdump."""
 from __future__ import annotations

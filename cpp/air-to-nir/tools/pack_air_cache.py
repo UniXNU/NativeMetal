@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Pack a directory tree of .nmir3 shader cache blobs into a single sorted NMAIRPK1 file."""
 from __future__ import annotations
 

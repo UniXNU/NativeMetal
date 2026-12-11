@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build and run the NativeAdrenoMetalV2 ObjC++ host runtime tests on macOS.
 
 The test binary links:

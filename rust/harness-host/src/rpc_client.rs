@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! NMRP v1.0 TCP client (`schema/rpc_protocol.schema`, Contract 5).
 //!
 //! Features:

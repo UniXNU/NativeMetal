@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Generate the authoritative 4-boolean Tier-2 .rd manifest for all 170 golden capture .rd dumps.
 
 Enforces Contract 7 (strict honesty):

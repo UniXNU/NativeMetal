@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
  * Isolated upstream Vulkan/Turnip comparison & Milestone 0A/0B runner
  * (/opt/turnip/bin/turnip-runner).

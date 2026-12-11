@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Real Linux `drm/msm` backend (`/dev/dri/renderD128`) + `devfreq`/OPP/thermal reader.
 //!
 //! Strictly isolated from `backend-xnu-adreno` per Contract 1; zero Turnip/Vulkan linkage.

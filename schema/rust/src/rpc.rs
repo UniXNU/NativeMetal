@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 use core::mem::{align_of, offset_of, size_of};
 
 use crate::crc32_update;

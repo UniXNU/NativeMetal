@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Isolated process launcher for upstream clean Turnip comparison tools.
 # Enforces Blueprint Contract 6 / Doc 05: Turnip & Vulkan libraries reside ONLY
 # under /opt/turnip/lib and are NEVER linked into /bin/pm4-runner or /lib.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Linux sysfs readers for Adreno 740 `devfreq` OPP, frequency, thermal zones, and devcoredump.
 
 use std::fs;
