@@ -1870,6 +1870,34 @@ private:
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(nir_load_num_subgroups(&b_), tid);
                 break;
+            case AirArgKind::ThreadIndexInQuadgroup:
+                meta_.uses_subgroups = true;
+                av.ssa = cast_sysval_to_type(nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 3), tid);
+                break;
+            case AirArgKind::QuadgroupIndexInThreadgroup:
+                if (entry_.stage != AirStage::Compute) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
+                                "air.quadgroup_index_in_threadgroup is only valid in compute shaders");
+                }
+                meta_.uses_subgroups = true;
+                av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 2), tid);
+                break;
+            case AirArgKind::ThreadsPerQuadgroup:
+                meta_.uses_subgroups = true;
+                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 4), tid);
+                break;
+            case AirArgKind::QuadgroupsPerThreadgroup: {
+                if (entry_.stage != AirStage::Compute) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
+                                "air.quadgroups_per_threadgroup is only valid in compute shaders");
+                }
+                meta_.uses_subgroups = true;
+                nir_def *wgs = nir_load_workgroup_size(&b_);
+                nir_def *n = nir_imul(&b_, nir_imul(&b_, nir_channel(&b_, wgs, 0), nir_channel(&b_, wgs, 1)),
+                                      nir_channel(&b_, wgs, 2));
+                av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, n, 3), 2), tid);
+                break;
+            }
             case AirArgKind::GridSize: {
                 nir_def *bg = nir_load_base_workgroup_id(&b_, 32);
                 nir_def *nwg = nir_load_num_workgroups(&b_);
@@ -5702,6 +5730,15 @@ private:
         if (starts_with(op, "air.abs.u.") && a0()) {
             out.ssa = a0(); return true;
         }
+        if (starts_with(op, "air.abs_diff.s.") && a0() && a1()) {
+            // Two's-complement modulo-2^N (imax(a,b) - imin(a,b)) yields exact unsigned |a - b| in [0, 2^N - 1].
+            out.ssa = nir_isub(&b_, nir_imax(&b_, a0(), a1()), nir_imin(&b_, a0(), a1()));
+            return true;
+        }
+        if (starts_with(op, "air.abs_diff.u.") && a0() && a1()) {
+            out.ssa = nir_isub(&b_, nir_umax(&b_, a0(), a1()), nir_umin(&b_, a0(), a1()));
+            return true;
+        }
         if ((starts_with(op, "air.clz.") || starts_with(op, "llvm.ctlz.")) && a0()) {
             nir_def *v = a0();
             const uint32_t bs = v->bit_size;
@@ -7017,6 +7054,28 @@ private:
                 return true;
             }
             case InstKind::Call: {
+                if (const AirConstant *callee_c = cur_mod_->lookup_constant(&fn, inst.callee_val_id);
+                    callee_c && callee_c->kind == ValueKind::ConstInlineAsm) {
+                    // Chromium / ANGLE Metal injects empty side-effect inline asm (`__asm__("")`)
+                    // inside GLSL->MSL loops to preserve forward progress. Lower an exact empty
+                    // void/0-arg inline asm barrier as a no-op; reject any non-empty template,
+                    // constraints, arguments, or return value honestly under Contract 7.
+                    bool fn_ret_is_void = true;
+                    if (inst.aux_type_id < cur_mod_->types.size() &&
+                        cur_mod_->types[inst.aux_type_id].kind == TypeKind::Function) {
+                        const uint32_t rtid = cur_mod_->types[inst.aux_type_id].elem_type;
+                        fn_ret_is_void = (rtid < cur_mod_->types.size() &&
+                                          cur_mod_->types[rtid].kind == TypeKind::Void);
+                    }
+                    if (callee_c->inline_asm.empty() && callee_c->inline_asm_constraints.empty() &&
+                        inst.value_id == 0 && inst.operands.empty() && fn_ret_is_void) {
+                        return true;
+                    }
+                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                "unsupported inline assembly call (asm=\"" + callee_c->inline_asm +
+                                    "\", constraints=\"" + callee_c->inline_asm_constraints + "\")");
+                }
+
                 std::vector<AirVal> cargs;
                 cargs.reserve(inst.operands.size());
                 for (uint32_t op_id : inst.operands) cargs.push_back(get_val(fn, vals, op_id));

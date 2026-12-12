@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/mtlb_parser.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <tuple>
 
@@ -254,10 +255,16 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
     }
     const size_t list_end = cur + fn_sec_len;
 
-    out.functions.reserve(fn_count);
-    const uint8_t *last_verified_ptr = nullptr;
-    size_t last_verified_len = 0;
-    uint8_t last_verified_sha[32] = {};
+    struct PendingFn {
+        MtlbFunctionEntry fn;
+        bool has_hash = false;
+        bool has_offt = false;
+        bool has_mdsz = false;
+        uint64_t mod_rel_off = 0;
+        uint64_t mod_size = 0;
+    };
+    std::vector<PendingFn> pending;
+    pending.reserve(fn_count);
 
     for (uint32_t i = 0; i < fn_count; ++i) {
         if (!inside(cur, 4, list_end)) {
@@ -272,9 +279,9 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
         const size_t rec_end = cur + rec_size;
         size_t p = cur + 4;
 
-        MtlbFunctionEntry fn;
-        bool has_name = false, has_type = false, has_hash = false, has_offt = false, has_mdsz = false;
-        uint64_t mod_rel_off = 0, mod_size = 0;
+        PendingFn entry;
+        MtlbFunctionEntry &fn = entry.fn;
+        bool has_name = false, has_type = false;
         bool terminated = false;
 
         while (p < rec_end) {
@@ -313,15 +320,15 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
             } else if (tag == tag4('H', 'A', 'S', 'H')) {
                 if (tlen != 32) { err = "invalid HASH tag length"; return false; }
                 std::memcpy(fn.sha256, val, 32);
-                has_hash = true;
+                entry.has_hash = true;
             } else if (tag == tag4('O', 'F', 'F', 'T')) {
                 if (tlen != 24) { err = "invalid OFFT tag length"; return false; }
-                mod_rel_off = le64(val + 16);
-                has_offt = true;
+                entry.mod_rel_off = le64(val + 16);
+                entry.has_offt = true;
             } else if (tag == tag4('M', 'D', 'S', 'Z')) {
                 if (tlen != 8) { err = "invalid MDSZ tag length"; return false; }
-                mod_size = le64(val);
-                has_mdsz = true;
+                entry.mod_size = le64(val);
+                entry.has_mdsz = true;
             } else if (tag == tag4('V', 'E', 'R', 'S')) {
                 if (tlen == 8) {
                     fn.air_major = le16(val + 0);
@@ -337,15 +344,69 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
             return false;
         }
 
-        if (has_offt && has_mdsz && mod_size > 0) {
-            if (mod_rel_off > bc_sec_len || mod_size > bc_sec_len - mod_rel_off) {
+        pending.push_back(std::move(entry));
+        cur = rec_end;
+    }
+
+    // Legacy MTLB archives (<= v2.2, e.g. SDL3 embedded Metal shaders) omit the MDSZ tag;
+    // each module spans from its OFFT bitcode offset up to the next distinct module offset
+    // (or the end of the bitcode section), including 16-byte inter-module alignment padding
+    // covered by the function's HASH digest.
+    std::vector<uint64_t> unique_bc_offs;
+    bool any_missing_mdsz = false;
+    for (const auto &entry : pending) {
+        if (entry.has_offt && !entry.has_mdsz) {
+            any_missing_mdsz = true;
+            break;
+        }
+    }
+    if (any_missing_mdsz) {
+        unique_bc_offs.reserve(pending.size());
+        for (const auto &entry : pending) {
+            if (entry.has_offt && entry.mod_rel_off < bc_sec_len) {
+                unique_bc_offs.push_back(entry.mod_rel_off);
+            }
+        }
+        std::sort(unique_bc_offs.begin(), unique_bc_offs.end());
+        unique_bc_offs.erase(std::unique(unique_bc_offs.begin(), unique_bc_offs.end()), unique_bc_offs.end());
+    }
+
+    out.functions.reserve(fn_count);
+    const uint8_t *last_verified_ptr = nullptr;
+    size_t last_verified_len = 0;
+    uint8_t last_verified_sha[32] = {};
+
+    for (auto &entry : pending) {
+        MtlbFunctionEntry &fn = entry.fn;
+        uint64_t mod_size = entry.mod_size;
+        bool has_module = false;
+
+        if (entry.has_offt && entry.has_mdsz) {
+            has_module = (mod_size > 0);
+        } else if (entry.has_offt && !entry.has_mdsz && bc_sec_len > 0) {
+            if (entry.mod_rel_off > bc_sec_len) {
                 err = "MTLB function bitcode offset/size out of bounds";
                 return false;
             }
-            const uint8_t *wrapper = s + bc_sec_off + static_cast<size_t>(mod_rel_off);
+            if (entry.mod_rel_off < bc_sec_len) {
+                auto next_it = std::upper_bound(unique_bc_offs.begin(), unique_bc_offs.end(), entry.mod_rel_off);
+                const uint64_t next_off = (next_it != unique_bc_offs.end())
+                                              ? *next_it
+                                              : static_cast<uint64_t>(bc_sec_len);
+                mod_size = next_off - entry.mod_rel_off;
+                has_module = (mod_size > 0);
+            }
+        }
+
+        if (has_module) {
+            if (entry.mod_rel_off > bc_sec_len || mod_size > bc_sec_len - entry.mod_rel_off) {
+                err = "MTLB function bitcode offset/size out of bounds";
+                return false;
+            }
+            const uint8_t *wrapper = s + bc_sec_off + static_cast<size_t>(entry.mod_rel_off);
             const size_t wlen = static_cast<size_t>(mod_size);
 
-            if (verify_sha256 && has_hash) {
+            if (verify_sha256 && entry.has_hash) {
                 if (wrapper == last_verified_ptr && wlen == last_verified_len) {
                     if (std::memcmp(last_verified_sha, fn.sha256, 32) != 0) {
                         err = "MTLB module SHA-256 mismatch on shared wrapper";
@@ -377,7 +438,6 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
         }
 
         out.functions.push_back(std::move(fn));
-        cur = rec_end;
     }
 
     return true;

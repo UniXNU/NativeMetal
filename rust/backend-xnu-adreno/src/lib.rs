@@ -1463,6 +1463,78 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(())
     }
 
+    /// Initialize the UBWC 4.0 flag plane of a sub-allocated owned heap BO slice at
+    /// `byte_offset` to `0xFF` (uncompressed), cleaning CPU dcache when owned BOs are not
+    /// hardware I/O coherent. Writes strictly the flag plane inside
+    /// `[byte_offset, byte_offset + size_bytes)` and leaves adjacent/pixel bytes intact.
+    pub fn init_ubwc_flag_plane_at_offset(
+        &mut self,
+        token: NmResourceToken,
+        byte_offset: u64,
+        size_bytes: u64,
+        width: u32,
+        height: u32,
+        pixel_format: u16,
+        sample_count: u32,
+        stride_bytes: u32,
+    ) -> Result<(), XnuAdrenoError> {
+        let bo = self
+            .bos
+            .get(&token.id)
+            .filter(|b| b.token == token)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        if bo.as_generation != self.address_space_generation || bo.is_imported {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "init_ubwc_flag_plane_at_offset requires live owned BO",
+            ));
+        }
+        let eff_samples = if sample_count == 0 { 1 } else { sample_count };
+        let Some(u) = metal_plan::compute_ubwc4_layout(
+            width,
+            height,
+            pixel_format,
+            eff_samples,
+            1,
+            1,
+        )
+        .filter(|u| u.pixel_pitch == stride_bytes && size_bytes >= u.total_bo_bytes) else {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "init_ubwc_flag_plane_at_offset layout mismatch",
+            ));
+        };
+        let Some(end) = byte_offset.checked_add(size_bytes) else {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "init_ubwc_flag_plane_at_offset range overflow",
+            ));
+        };
+        if end > bo.size_bytes {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "init_ubwc_flag_plane_at_offset range out of bounds",
+            ));
+        }
+        let Some(ptr) = bo.cpu_ptr else {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "init_ubwc_flag_plane_at_offset BO has no CPU mapping",
+            ));
+        };
+        let flag_len = (u.flag_total_bytes as usize).min(size_bytes as usize);
+        if !ptr.is_null() && flag_len > 0 {
+            let sub_ptr = unsafe { ptr.add(byte_offset as usize) };
+            unsafe {
+                core::ptr::write_bytes(
+                    sub_ptr,
+                    metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                    flag_len,
+                );
+            }
+            if !self.owned_is_coherent() {
+                arm64_clean_dcache_range(sub_ptr, flag_len);
+                self.cpu_clean_count += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// G4-1: 0-trap proactive retirement of GPU-completed `pending_ibs` via the RO shared status
     /// page (`global_retired` is the cross-ring minimum retired fence across ring 0 & ring 1).
     fn retire_completed_ibs_from_status_page(&mut self) {
@@ -4467,7 +4539,62 @@ mod tests {
         backend.free_bo(bo.token).unwrap();
     }
 
-    /// Imports `n` written (non-coherent) host surfaces and returns their manifest accesses.
+    #[test]
+    fn init_ubwc_flag_plane_at_offset_sets_only_subrange_flags() {
+        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let u = metal_plan::compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 1, 1)
+            .unwrap();
+        let offset = 64 * 1024u64;
+        let heap_size = offset + u.total_bo_bytes + 4096;
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Heap as u16,
+            size_bytes: heap_size,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: 0,
+            width: 0,
+            height: 0,
+            stride_bytes: 0,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let bo = backend.allocate_or_import(&req).unwrap();
+        let (ptr, len) = backend.bo_cpu_ptr(bo.token).unwrap();
+        assert!(len >= heap_size as usize);
+        unsafe {
+            core::ptr::write_bytes(ptr, 0x3C, heap_size as usize);
+        }
+        backend
+            .init_ubwc_flag_plane_at_offset(
+                bo.token,
+                offset,
+                u.total_bo_bytes,
+                256,
+                256,
+                PixelFormat::Bgra8Unorm as u16,
+                1,
+                u.pixel_pitch,
+            )
+            .unwrap();
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, heap_size as usize) };
+        let off = offset as usize;
+        let flag_len = u.flag_total_bytes as usize;
+        assert!(bytes[..off].iter().all(|&b| b == 0x3C), "bytes before slice untouched");
+        assert!(
+            bytes[off..off + flag_len].iter().all(|&b| b == 0xFF),
+            "subrange UBWC flag plane must be 0xFF"
+        );
+        assert!(
+            bytes[off + flag_len..].iter().all(|&b| b == 0x3C),
+            "pixel payload and bytes after slice untouched"
+        );
+        backend.free_bo(bo.token).unwrap();
+    }
     fn import_written_surfaces(
         backend: &mut XnuAdrenoBackend<MockXnuTransport>,
         pages: &mut [Box<[u8; 8192]>],

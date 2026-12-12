@@ -234,6 +234,14 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ThreadsPerSimdgroup;
         } else if (key == "air.simdgroups_per_threadgroup") {
             arg.kind = AirArgKind::SimdgroupsPerThreadgroup;
+        } else if (key == "air.thread_index_in_quadgroup") {
+            arg.kind = AirArgKind::ThreadIndexInQuadgroup;
+        } else if (key == "air.quadgroup_index_in_threadgroup") {
+            arg.kind = AirArgKind::QuadgroupIndexInThreadgroup;
+        } else if (key == "air.threads_per_quadgroup") {
+            arg.kind = AirArgKind::ThreadsPerQuadgroup;
+        } else if (key == "air.quadgroups_per_threadgroup") {
+            arg.kind = AirArgKind::QuadgroupsPerThreadgroup;
         } else if (key == "air.threads_per_grid") {
             arg.kind = AirArgKind::GridSize;
         } else if (key == "air.render_target_array_index") {

@@ -35,14 +35,24 @@ bool preamble_consts_disabled() {
     return sDisabled;
 }
 
-constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v33-a750r3-up66-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v33-a750r3-up66-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v33-a750r3-up66-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+bool a740_early_preamble_enabled() {
+    static const bool sEnabled = []() {
+        const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sEnabled;
+}
+
+bool a740_preamble_consts_enabled() {
+    static const bool sEnabled = []() {
+        const char *e = std::getenv("NM_AIR_ENABLE_A740_PREAMBLE_CONSTS");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sEnabled;
+}
+
+constexpr const char *kRevisionPrefix = "air-to-nir-v35-a740noep-a750r3-up67";
+constexpr const char *kRevisionMesaSuffix = "+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -243,17 +253,19 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     if (alias_rt_disabled()) {
         ctx->dev_info.props.has_alias_rt = false;
     }
-    if (chip_id == NM_AIR_CHIP_ADRENO_750) {
-        // On Adreno 750 (a7xx_gen3), keep standard wave-0 preambles (`has_early_preamble = false`)
-        // because NativeMetal updates SP_GFX_BINDLESS_BASE across draws of the same PSO.
+    if (chip_id == NM_AIR_CHIP_ADRENO_750 ||
+        (chip_id == NM_AIR_CHIP_ADRENO_740 && !a740_early_preamble_enabled())) {
+        // On Adreno 740 (a7xx_gen2) and 750 (a7xx_gen3), keep standard wave-0 preambles
+        // (`has_early_preamble = false`) because NativeMetal updates SP_GFX_BINDLESS_BASE across
+        // draws of the same PSO and HW-VSC culled draws trigger the A7xx early-preamble HW erratum.
         ctx->dev_info.props.has_early_preamble = false;
     }
     ctx->dev_info_gfx = ctx->dev_info;
-    // Adreno 750 (a7xx_gen3, Mesa freedreno_devices.py:864) enables load_shader_consts_via_preamble=true:
-    // ir3_imm_const_to_preamble() lowers 100% of VS/FS shader immediates into the wave-0 shader preamble
-    // (mov + stsc), eliminating both CP_LOAD_STATE6(ST6_CONSTANTS, SS6_DIRECT) and SS6_INDIRECT for VS/FS
-    // immediates while leaving VS driver params unchanged (ir3_nir_lower_driver_params_to_ubo.c:88).
-    if (chip_id == NM_AIR_CHIP_ADRENO_750 && !preamble_consts_disabled()) {
+    // Adreno 750 (a7xx_gen3, Mesa freedreno_devices.py:864) enables load_shader_consts_via_preamble=true
+    // by default; Adreno 740 supports opt-in A/B via NM_AIR_ENABLE_A740_PREAMBLE_CONSTS=1 (P2-2).
+    if (!preamble_consts_disabled() &&
+        (chip_id == NM_AIR_CHIP_ADRENO_750 ||
+         (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {
         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
     }
     struct ir3_compiler_options opts{};
@@ -349,10 +361,16 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
 }
 
 const char *nm_air_compiler_revision(void) {
-    const bool no_alias = alias_rt_disabled();
-    const bool no_pre = preamble_consts_disabled();
-    if (no_pre) return no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre;
-    return no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre;
+    static const std::string sRev = []() {
+        std::string r = kRevisionPrefix;
+        r += alias_rt_disabled() ? "-noaliasrt" : "-aliasrt";
+        r += preamble_consts_disabled() ? "-nopreimm" : "-preimm";
+        if (a740_early_preamble_enabled()) r += "-a740ep";
+        if (a740_preamble_consts_enabled() && !preamble_consts_disabled()) r += "-a740pre";
+        r += kRevisionMesaSuffix;
+        return r;
+    }();
+    return sRev.c_str();
 }
 
 uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler) {

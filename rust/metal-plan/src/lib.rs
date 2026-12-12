@@ -1824,6 +1824,98 @@ mod tests {
     }
 
     #[test]
+    fn pr71_multitile_linear_ui_sysmem_and_etc2_astc_layouts() {
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+
+        // 1. Multi-tile Linear Load+Store 1..16-draw UI passes (e.g. WindowServer 2048x1024 composite)
+        //    route directly to SYSMEM on A740, while 17 draws or UBWC 2 draws keep GMEM.
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let flags_gmem = batch_flags::RELEASE_NO_SAMPLING
+            | batch_flags::ALLOW_GMEM_BINNING
+            | batch_flags::ALLOW_UBWC;
+        let lin_w = 2048u32;
+        let lin_h = 1024u32;
+        let lin_stride = lin_w * 4;
+        let lin_rt = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 760,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x4B00_0000,
+                        address_space_generation: 1,
+                        size_bytes: u64::from(lin_stride) * u64::from(lin_h),
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                    },
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    width: lin_w,
+                    height: lin_h,
+                    stride_bytes: lin_stride,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        let run_lin = |id: u64, draws: u32, cache: &mut CacheOwnershipTracker| {
+            let mut p = CommandPlan::new(id, BackendKind::XnuAdreno, 0, flags_gmem);
+            p.begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: lin_rt,
+                        resolve_texture: None,
+                        load_action: LoadAction::Load,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: lin_w,
+                    render_height: lin_h,
+                    sample_count: 1,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            )
+            .unwrap();
+            for _ in 0..draws {
+                p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            }
+            p.end_render_pass().unwrap();
+            let t = p.freeze_to_batch(&reg, cache, 1).unwrap().telemetry;
+            (t.gmem_pass_count, t.sysmem_pass_count)
+        };
+        assert_eq!(run_lin(761, 1, &mut cache), (0, 1));
+        assert_eq!(run_lin(762, 8, &mut cache), (0, 1));
+        assert_eq!(run_lin(763, 16, &mut cache), (0, 1));
+        assert_eq!(run_lin(764, 17, &mut cache), (1, 0));
+
+        // 2. ETC2/EAC & ASTC block dimensions and TILED_6_3 layout calculations.
+        assert_eq!(format_block_info(PixelFormat::Etc2Rgb8 as u16), (4, 4, 8));
+        assert_eq!(format_block_info(PixelFormat::EacRgba8Srgb as u16), (4, 4, 16));
+        assert_eq!(format_block_info(PixelFormat::Astc5x4Ldr as u16), (5, 4, 16));
+        assert_eq!(format_block_info(PixelFormat::Astc8x6Srgb as u16), (8, 6, 16));
+        assert_eq!(format_block_info(PixelFormat::Astc12x12Hdr as u16), (12, 12, 16));
+        assert!(compute_tiled63_layout(64, 64, PixelFormat::Etc2Rgb8 as u16, 1, 1).is_some());
+        assert!(compute_tiled63_layout(64, 64, PixelFormat::Astc6x5Ldr as u16, 1, 1).is_some());
+        assert!(compute_tiled63_layout(64, 64, PixelFormat::Astc12x12Hdr as u16, 1, 1).is_some());
+    }
+
+    #[test]
     fn phase3_layer4_and_layer5_msaa4x_resolve_vp16_present_edr() {
         use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
 

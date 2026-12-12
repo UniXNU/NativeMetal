@@ -20,7 +20,7 @@ extern "C" {
  * while preserving all internal emitter validation, BO tracking, and hazard/fusion checks. */
 #define NM_PM4_EMIT_FLAG_NO_RELOC_TABLES (1u << 1)
 
-#define NM_PM4_LRZ_MAX_SLOTS 4u
+#define NM_PM4_LRZ_MAX_SLOTS 12u
 #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
 
 typedef struct NmPm4LrzSlot {
@@ -137,11 +137,9 @@ void nm_pm4_a740_release_borrowed(void);
 /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
 void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
 
-/* Diagnostics: when the last emit on this thread failed at an instrumented check, write its
- * "file:line" into site_out and the index/opcode of the command being emitted, clear the record and
- * return 1; return 0 when nothing was recorded. */
-int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
-                                  uint32_t *opcode_out);
+/* Read and clear the thread-local last failure site recorded during PM4 emit/pack. */
+int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap,
+                                  uint32_t *cmd_index_out, uint32_t *opcode_out);
 
 /* Export a SegmentedResult to a Mesa .rd file on disk for offline cffdump verification. */
 NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
@@ -151,6 +149,17 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
  * dwords for upload into a persistent state segment bound via `CP_SET_DRAW_STATE` (group_id=0).
  * Returns NM_EMIT_ERR_OUT_OF_CAPACITY if out_capacity_words is smaller than required. */
 NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
+
+/* Pre-compile the immutable VS-only subset of a render pipeline for HW-VSC BINNING_PASS
+ * (`CP_SET_DRAW_STATE` group_id=0, paired inline with `emit_render_pipeline_state_binning_dynamic`). */
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
     const NmRenderPipelinePayload *pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext,
     const NmRenderPipelineLinkageExtPayload *link_ext,
@@ -180,6 +189,34 @@ typedef struct NmPm4PassEmitStats {
 void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
 uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
 void nm_pm4_a740_reset_pass_emit_stats(void);
+/* Host-test override for opt-in NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC (-1=env, 0=off, 1=on). */
+void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);
+/* Host-test override for A740 3D/HDR/MRT/0-draw <=4-tile SYSMEM routing (-1=env, 0=off, 1=on). */
+void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state);
+/* Host-test override for A740 1x SYSMEM default (NATIVE_METAL_PREFER_SYSMEM_1X, -1=env, 0=off, 1=on). */
+void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
+
+/* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
+typedef struct NmPm4PassProfileEntry {
+    uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE, 4=BLIT, 5=COMPUTE_INDIRECT */
+    uint32_t width;
+    uint32_t height;
+    uint16_t draws;
+    uint16_t mrt;
+    uint16_t tiles;
+    uint16_t flags;       /* bit0=vsc, bit1=lrz, bit2=has_ds, bit3=c0_ubwc, bit4=c0_tiled, bit5=ds_ubwc, bit6=ds_load, bit7=ds_store, bit8=c0_load, bit9=c0_store */
+    uint16_t c0_fmt;
+    uint16_t ds_fmt;
+    uint32_t ts_start_slot;
+    uint32_t ts_end_slot;
+    uint32_t barriers_before;
+    uint32_t fs_stats;    /* bits0..5=max_full_regs, 6..11=max_half_regs, 12=spill, 13=w64, 14=late_z, 15=kill, 16=prefetch, 17..24=max_instrlen, 25=fb_fetch */
+} NmPm4PassProfileEntry;
+
+void nm_pm4_a740_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);
+uint32_t nm_pm4_a740_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
+                                  uint32_t *out_total_slots, uint32_t *out_batch_start_slot,
+                                  uint32_t *out_batch_end_slot);
 
 #ifdef __cplusplus
 }

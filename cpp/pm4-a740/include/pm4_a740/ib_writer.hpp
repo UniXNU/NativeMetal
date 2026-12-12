@@ -17,6 +17,13 @@
 
 namespace nm::pm4 {
 
+// Diagnostic attribution of zero-stage barriers / L2 UCHE invalidates to their emit site
+// (counted only when NATIVE_METAL_LOG_FAST_SYNC=1).
+enum class NmBarrierOrigin : uint8_t {
+    Other, Planner, SegSplit, SegCont, SegInit, GmemPass, SysmemPass, A2dBlit,
+    FbFetch, MipGen, EventSignal, EventWait, Fence, Count
+};
+
 struct IbLimits {
     uint32_t max_dwords_per_ib = 16384;
     uint32_t max_bo_refs_per_ib = 256;
@@ -266,16 +273,41 @@ public:
         NM_DIRTY_ALL          = 0x3Fu,
     };
     void mark_dirty(uint32_t domains) { dirty_domains_ |= domains; }
+    void mark_ccu_color_multi_mrt_or_layered() { ccu_color_multi_mrt_or_layered_ = true; }
+    [[nodiscard]] bool ccu_color_multi_mrt_or_layered() const { return ccu_color_multi_mrt_or_layered_; }
     [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
     [[nodiscard]] bool is_pure_uche_dirty() const { return dirty_domains_ == NM_DIRTY_UCHE_WRITE; }
+    [[nodiscard]] bool is_pure_uche_or_image_dirty() const {
+        return dirty_domains_ != 0u &&
+               (dirty_domains_ & ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) == 0u;
+    }
+    [[nodiscard]] bool barrier_wfi_done() const { return barrier_wfi_done_; }
+    [[nodiscard]] bool last_pkt_was_wfi() const { return last_pkt_was_wfi_; }
 
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
+    // True unless NATIVE_METAL_DISABLE_FAST_SYNC is set (legacy full-barrier fallback).
+    static bool fast_sync_enabled();
+    void set_barrier_origin(NmBarrierOrigin o) { barrier_origin_ = o; }
+    [[nodiscard]] NmBarrierOrigin barrier_origin() const { return barrier_origin_; }
     NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
                                       uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints);
+    // Mesa Turnip tu_clear_blit.cc:5401-5411 exact SYSMEM A2D clear sync:
+    // flushes CCU color (+ CCU depth if ds_cleared) and invalidates only the cleared CCU domain(s)
+    // with a single WFI — ZERO CACHE_CLEAN and ZERO CACHE_INVALIDATE7 (keeps L2 UCHE hot).
+    NmEmitStatus emit_a740_sysmem_pre_color_clear_sync();
+    NmEmitStatus emit_a740_sysmem_pre_ds_clear_sync();
+    NmEmitStatus emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_cleared);
     // Mesa Turnip UCHE-coherent compute->compute barrier: WFI + CP_CCHE_INVALIDATE only
     // (preserves NM_DIRTY_UCHE_WRITE so any later CCU/indirect/blit/end-of-CB boundary flushes to DRAM).
     NmEmitStatus emit_a740_uche_coherent_barrier();
+
+    // State-aware CP_MEMCPY pre/post sync:
+    // - pre_sync drains prior GPU/CP writes only when not already idle/clean (0 dwords right after a barrier).
+    // - post_sync emits CP_WAIT_MEM_WRITES + CACHE_INVALIDATE7 + WFI and marks UCHE invalidated / GPU idle
+    //   so a trailing NM_CMD_BARRIER(src=BLIT, inv=true) coalesces to 0 dwords instead of double-wiping L2.
+    NmEmitStatus emit_a740_cp_blit_pre_sync();
+    NmEmitStatus emit_a740_cp_blit_post_sync();
 
     // Emit lightweight SYSMEM RB-color -> TPL1 framebuffer-fetch barrier:
     // CCU_CLEAN_COLOR + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE + CACHE_INVALIDATE7
@@ -286,6 +318,12 @@ public:
     // (Mesa tu_cmd_buffer.cc:5908-5960, 6182-6215): WFI + CACHE_INVALIDATE7 + WFI
     // (zero CCU_CLEAN_COLOR, zero DDR flush).
     NmEmitStatus emit_a740_gmem_fb_fetch_barrier();
+
+    // A740 final-segment end-of-submit sync (pairs with NativeAdrenoRing::emitFramedFence which
+    // already executes CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR + BV/BR CACHE_CLEAN + IRQ):
+    // cleans ONLY dirty CCU/Blit lines (+ WMW + WFI before kernel CCU_INVALIDATE_*), drains any
+    // pending CP_MEM_WRITE/CP_REG_TO_MEM/LRZ_FLUSH, and emits 0 packets for pure-UCHE compute!
+    NmEmitStatus emit_a740_submit_end_sync();
 
     // Emit mandatory Adreno 740/750 static non-context + context init
     // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
@@ -329,7 +367,7 @@ private:
     }
 
     NmEmitStatus open_segment(bool is_continuation);
-    NmEmitStatus close_current_segment(bool emit_post_barrier);
+    NmEmitStatus close_current_segment(bool emit_post_barrier, bool is_final_segment = false);
     NmEmitStatus claim_ib1_words(uint32_t count);
     void append_claimed_words(const uint32_t *words, uint32_t count);
     void reset_barrier_state() {
@@ -339,6 +377,7 @@ private:
         barrier_ccu_invalidated_ = false;
         barrier_cche_invalidated_ = false;
         barrier_wfi_done_ = false;
+        last_pkt_was_wfi_ = false;
     }
     uint32_t current_segment_dwords() const;
     uint32_t current_segment_ib2_dwords() const;
@@ -350,12 +389,17 @@ private:
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
     bool in_barrier_emit_ = false;
+    NmBarrierOrigin barrier_origin_ = NmBarrierOrigin::Other;
     bool barrier_uche_flushed_ = false;
     bool barrier_ccu_flushed_ = false;
     bool barrier_uche_invalidated_ = false;
     bool barrier_ccu_invalidated_ = false;
     bool barrier_cche_invalidated_ = false;
     bool barrier_wfi_done_ = false;
+    bool last_pkt_was_wfi_ = false;
+    bool ccu_color_multi_mrt_or_layered_ = false;
+    bool seg_had_cp_reg_to_mem_ = false;
+    bool seg_had_lrz_flush_ = false;
     uint32_t dirty_domains_ = NM_DIRTY_ALL;
     uint32_t current_segment_ib2_dwords_ = 0;
     uint32_t active_pass_id_ = 0;
@@ -363,6 +407,26 @@ private:
     PersistentComputeState compute_state_{};
     TokenIndex seg_bo_index_{}; // over batch_.bo_refs of the open segment
 };
+
+// RAII: sets the barrier origin for its lifetime and restores the previous value.
+class BarrierOriginScope {
+public:
+    BarrierOriginScope(IbWriter &w, NmBarrierOrigin o) : w_(w), prev_(w.barrier_origin()) {
+        w_.set_barrier_origin(o);
+    }
+    ~BarrierOriginScope() { w_.set_barrier_origin(prev_); }
+    BarrierOriginScope(const BarrierOriginScope &) = delete;
+    BarrierOriginScope &operator=(const BarrierOriginScope &) = delete;
+
+private:
+    IbWriter &w_;
+    NmBarrierOrigin prev_;
+};
+
+// Process-wide snapshot of per-origin counters (all zero unless NATIVE_METAL_LOG_FAST_SYNC=1).
+// zero: barriers with src_stages==0 || dst_stages==0; inv7: CACHE_INVALIDATE7/CACHE_FLUSH7 events.
+void fast_sync_origin_counts(uint64_t zero_out[static_cast<size_t>(NmBarrierOrigin::Count)],
+                             uint64_t inv7_out[static_cast<size_t>(NmBarrierOrigin::Count)]);
 
 // Top-level batch emitter (Contract 2 -> Contract 3).
 NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
@@ -417,13 +481,16 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      bool skip_ccu_setup = false,
                                      const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
 // Adreno 740/750 Hardware VSC Tile Visibility Binning (Mesa tu_cmd_buffer.cc + fd6_gmem.cc):
-bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan, NmA740VscPlan &out_vsc);
+bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
+                         NmA740VscPlan &out_vsc,
+                         uint32_t vsc_bo_bytes = NM_A740_VSC_MIN_BO_BYTES);
 NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
                                           const NmRenderPassBeginPayload &rp,
                                           const NmA740GmemTilePlan &plan,
                                           const NmA740VscPlan &vsc,
                                           uint64_t vsc_bo_va);
-NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va);
+NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bool flush_lrz = false,
+                                        const NmA740VscPlan *vsc = nullptr);
 NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   const NmRenderPassBeginPayload &rp,
                                   const NmA740GmemTilePlan &plan,
@@ -474,6 +541,25 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
     const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
     const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
     const NmRenderPipelineExt2Payload *ext2 = nullptr);
+// VS-only pipeline emission for Adreno 7XX HW VSC BINNING_PASS (CP_SET_MODE=1):
+// emits ONLY VS/VPC/PC/VFD/primitive/LRZ-depth-plane state with FS explicitly disabled
+// (SP_PS_CONFIG.enabled=0, SP_PS_CONST_CONFIG.enabled=0, SP_UPDATE_CNTL.fs_state=0) and
+// NEVER emits SP_PS_CNTL_0 or binds combined VS+FS SDS (Mesa tu_cmd_buffer.cc:1180-1195).
+NmEmitStatus emit_render_pipeline_state_binning_vs_only(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+    const NmRenderPipelineExt2Payload *ext2 = nullptr);
+NmEmitStatus emit_render_pipeline_state_binning_immutable(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+    const NmRenderPipelineExt2Payload *ext2 = nullptr);
+NmEmitStatus emit_render_pipeline_state_binning_dynamic(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+    const NmRenderPipelineExt2Payload *ext2 = nullptr);
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                            uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
@@ -496,6 +582,7 @@ struct NmSysmemLrzState {
     bool dirty = false;                  // Re-evaluate & emit LRZ regs before next draw
     bool zmode_dirty = false;            // Re-evaluate & emit DEPTH_PLANE_CNTL (EARLY_Z_LATE_Z) before next draw
     bool disable_write_for_rp = false;   // Permanently disable lrz_write for rest of pass
+    bool is_gmem_binning = false;        // VSC BINNING_PASS mode: enforce strict Mesa tu_lrz binning write guards
     bool color_written_with_z_test = false;
     uint8_t prev_dir = 0u;               // 0=UNKNOWN, 1=LESS(LE), 2=GREATER(GE)
     // Pipeline-derived LRZ inputs updated on NM_CMD_BIND_RENDER_PIPELINE:
@@ -517,6 +604,10 @@ struct NmSysmemLrzState {
     // Cross-pass persistence metadata (-1 when intra-pass-only):
     int32_t tracker_slot = -1;
     bool keep_for_next_pass = false;
+    // LOAD+DONT_CARE read-only depth passes leave the depth & LRZ buffers unmodified in DDR
+    // whenever zero draws enable depth writes; keep the slot valid across those passes too.
+    bool read_only_keep_eligible = false;
+    bool depth_written_in_pass = false;
 };
 
 NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
