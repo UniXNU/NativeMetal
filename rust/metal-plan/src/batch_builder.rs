@@ -5793,9 +5793,15 @@ impl CommandPlan {
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
-                    let copy_bx = (copy_width + bw - 1) / bw;
-                    let copy_by = (copy_height + bh - 1) / bh;
-                    let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let copy_bx = copy_width.div_ceil(bw);
+                    let copy_by = copy_height.div_ceil(bh);
+                    let row_bytes = u64::from(copy_bx) * u64::from(bpp);
+                    if (bw > 1 || bh > 1)
+                        && (origin_x % bw != 0 || origin_y % bh != 0
+                            || u64::from(src_bytes_per_row) < row_bytes)
+                    {
+                        return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                    }
                     let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(src_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
@@ -5940,9 +5946,15 @@ impl CommandPlan {
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
-                    let copy_bx = (copy_width + bw - 1) / bw;
-                    let copy_by = (copy_height + bh - 1) / bh;
-                    let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let copy_bx = copy_width.div_ceil(bw);
+                    let copy_by = copy_height.div_ceil(bh);
+                    let row_bytes = u64::from(copy_bx) * u64::from(bpp);
+                    if (bw > 1 || bh > 1)
+                        && (origin_x % bw != 0 || origin_y % bh != 0
+                            || u64::from(dst_bytes_per_row) < row_bytes)
+                    {
+                        return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                    }
                     let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(dst_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
@@ -6053,8 +6065,9 @@ impl CommandPlan {
                 } => {
                     let tex_idx = ensure_res(texture, &mut resources, res_index_by_id)?;
                     let desc = resources[tex_idx as usize];
-                    // Contract 7: reject UBWC/tiled/depth mipmap generation honestly.
+                    // The bilinear mip generator only handles uncompressed linear color.
                     if desc.layout != ImageLayout::Linear as u16
+                        || crate::layout::is_compressed_format(desc.pixel_format)
                         || desc.pixel_format == PixelFormat::Depth16Unorm as u16
                         || desc.pixel_format == PixelFormat::Depth32Float as u16
                         || desc.pixel_format == PixelFormat::Stencil8 as u16

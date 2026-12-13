@@ -58,6 +58,11 @@ pub trait XnuAdrenoTransport: Send {
         output: &mut [u8],
     ) -> Result<usize, XnuAdrenoError>;
 
+    /// PianoA830 accepts fixed-size selector records, including legacy method 5.
+    fn a830_direct(&self) -> bool {
+        false
+    }
+
     /// Maps a BO's CPU view (`IOConnectMapMemory64` using token returned by `BoCpuMap`).
     fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError>;
 
@@ -83,7 +88,7 @@ pub trait XnuAdrenoTransport: Send {
 // ============================================================================
 // Real macOS / XNU IOKit Transport (`AGXAccelerator` open type 0x4147)
 // ============================================================================
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, feature = "a830-direct")))]
 pub mod iokit {
     use core::ptr::{read_volatile, write_volatile};
     use core::sync::atomic::{fence, Ordering};
@@ -106,9 +111,15 @@ pub mod iokit {
     const KERN_SUCCESS: KernReturn = 0;
     const K_IO_MAP_ANYWHERE: u32 = 1;
 
+    #[cfg(not(target_os = "macos"))]
+    mod simulated;
+    #[cfg(not(target_os = "macos"))]
+    use simulated::*;
+
+    #[cfg(target_os = "macos")]
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
-        fn mach_task_self() -> MachPort;
+        static mach_task_self_: MachPort;
         fn IOServiceOpen(
             service: IoService,
             owning_task: MachPort,
@@ -140,7 +151,40 @@ pub mod iokit {
         ) -> KernReturn;
     }
 
+    fn direct_call(connect: IoConnect, selector: u32, input: &[u8], output: &mut [u8])
+        -> Result<usize, XnuAdrenoError>
+    {
+        if !(method::QUERY..=method::GET_SURFACE_GEN).contains(&selector) {
+            return Err(XnuAdrenoError::UnsupportedMethod(selector));
+        }
+        let mut len = output.len();
+        let (out, count) = if output.is_empty() {
+            (core::ptr::null_mut(), core::ptr::null_mut())
+        } else {
+            (output.as_mut_ptr(), &mut len as *mut usize)
+        };
+        let data = if input.is_empty() { core::ptr::null() } else { input.as_ptr() };
+        // SAFETY: IOKit borrows the slices for this synchronous call only.
+        let status = unsafe {
+            IOConnectCallStructMethod(connect, selector, data, input.len(), out, count)
+        };
+        if status != KERN_SUCCESS {
+            return Err(XnuAdrenoError::IoKitError { method: selector, status });
+        }
+        if len != output.len() {
+            return Err(XnuAdrenoError::AbiMismatch("unexpected A830 reply length"));
+        }
+        Ok(len)
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn mach_task_self() -> MachPort {
+        // Darwin's mach_task_self() macro reads the task port exported by libSystem.
+        unsafe { mach_task_self_ }
+    }
+
     enum TransportChannel {
+        Direct,
         Tunnel { selector: u32 },
         Mailbox { base: *mut u32, seq: u32, poisoned: bool },
     }
@@ -166,6 +210,9 @@ pub mod iokit {
             fence: fence_value,
             timeout_ns,
         };
+        if cfg!(feature = "a830-direct") {
+            return direct_call(connect, method::WAIT_FENCE, as_bytes(&req), &mut []).map(|_| ());
+        }
         let req_bytes = as_bytes(&req);
         let mut buf = [0u8; 8 + core::mem::size_of::<NativeAdrenoAbiWaitFence>()];
         buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
@@ -192,7 +239,7 @@ pub mod iokit {
 
     impl IoKitAdrenoTransport {
         /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`),
-        /// probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,
+        /// uses direct selectors for PianoA830, otherwise probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,
         /// and falls back to the `0xC0DE` shared mailbox page if no selector is admitted (#179.3).
         pub fn open(accelerator_service: IoService) -> Result<Self, XnuAdrenoError> {
             if accelerator_service == 0 {
@@ -211,6 +258,10 @@ pub mod iokit {
                 return Err(XnuAdrenoError::IoKitError { method: 0, status: kr });
             }
 
+            // The A830 dispatch table contains real methods, never send NTNL probes to it.
+            if cfg!(feature = "a830-direct") {
+                return Ok(Self { connect, channel: TransportChannel::Direct });
+            }
             let mut probe_hdr = [0u8; 8];
             probe_hdr[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
             probe_hdr[4..8].copy_from_slice(&NATIVE_ADRENO_PROBE_METHOD.to_le_bytes());
@@ -286,10 +337,11 @@ pub mod iokit {
             self.connect
         }
 
-        /// Returns `(connect, selector)` if running over direct sandbox-admitted tunnel
+        /// Returns `(connect, selector)` for direct or tunneled calls
         /// (allowing lock-free `WAIT_FENCE`), or `None` if using the single-page `0xC0DE` mailbox.
         pub const fn wait_fence_handle(&self) -> Option<(IoConnect, u32)> {
             match self.channel {
+                TransportChannel::Direct => Some((self.connect, method::WAIT_FENCE)),
                 TransportChannel::Tunnel { selector } => Some((self.connect, selector)),
                 TransportChannel::Mailbox { .. } => None,
             }
@@ -394,6 +446,10 @@ pub mod iokit {
     }
 
     impl XnuAdrenoTransport for IoKitAdrenoTransport {
+        fn a830_direct(&self) -> bool {
+            matches!(self.channel, TransportChannel::Direct)
+        }
+
         fn supports_submit(&self) -> bool {
             !self.is_mailbox()
         }
@@ -405,6 +461,7 @@ pub mod iokit {
             output: &mut [u8],
         ) -> Result<usize, XnuAdrenoError> {
             match &mut self.channel {
+                TransportChannel::Direct => direct_call(self.connect, abi_method, input, output),
                 TransportChannel::Mailbox { base, seq, poisoned } => {
                     Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
                 }

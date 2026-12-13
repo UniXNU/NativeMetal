@@ -480,23 +480,47 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 "mailbox transport cannot carry 3104-byte NativeAdrenoAbiSubmit; IOKit tunnel required",
             ));
         }
+        let direct = transport.a830_direct();
         let mut params = NativeAdrenoAbiParams::default();
         transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut params))?;
         if params.abi_version != NATIVE_ADRENO_ABI_VERSION {
             return Err(XnuAdrenoError::AbiMismatch("expected NativeAdrenoAbiVersion == 2"));
         }
 
+        if direct {
+            let allowed = params_flags::HOST_IMPORT | params_flags::SUBMIT_MANIFEST | params_flags::STATUS_PAGE;
+            if params.flags & !allowed != 0 || params.flags & params_flags::SUBMIT_MANIFEST == 0 {
+                return Err(XnuAdrenoError::AbiMismatch("expected PianoA830 native query flags"));
+            }
+        }
         let mut dev_info = NativeAdrenoAbiDeviceInfo::default();
         transport.call_tunnel(method::GET_DEVICE_INFO, &[], as_bytes_mut(&mut dev_info))?;
-        if !is_supported_adreno_chip(dev_info.chip_id) {
+        if !is_supported_adreno_chip(dev_info.chip_id)
+            || (direct && !chip::is_adreno830_chip_id(dev_info.chip_id))
+        {
             return Err(XnuAdrenoError::UnsupportedChip(dev_info.chip_id));
         }
 
+        if direct && (!(31..=48).contains(&params.input_bits)
+            || !(32..=48).contains(&params.output_bits)
+            || params.max_bo_bytes < 4096
+            || dev_info.flags & crate::abi::device_flags::CLIENT_IOVA == 0
+            || dev_info.reserved != 0
+            || (dev_info.va_start | dev_info.va_size) & 4095 != 0
+            || dev_info.va_start.checked_add(dev_info.va_size)
+                .is_none_or(|end| end > (1u64 << params.input_bits)))
+        {
+            return Err(XnuAdrenoError::AbiMismatch("invalid A830 client address window"));
+        }
         let iova_alloc = IovaAllocator::new(dev_info.va_start, dev_info.va_size)?;
 
         let q_req = NativeAdrenoAbiQueue { queue: 0 };
         let mut q_rep = NativeAdrenoAbiQueueReply::default();
         transport.call_tunnel(method::CREATE_QUEUE, as_bytes(&q_req), as_bytes_mut(&mut q_rep))?;
+
+        if direct && !(1..crate::abi::A830_MAX_QUEUES).contains(&q_rep.queue) {
+            return Err(XnuAdrenoError::AbiMismatch("invalid A830 queue id"));
+        }
 
         // M4.9 R2-1: Map RO shared status page and read initial snapshot strictly BEFORE initial
         // GET_STATUS so `cached_fault_epoch <= observed kernel epoch` (never misses a fault!).
@@ -576,7 +600,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             manifest_flex_submit_count: 0,
             manifest_flex_supported: true,
             manifest_seq: 0,
-            scoped_submit_supported: true,
+            scoped_submit_supported: !direct,
             status_page,
             cached_fault_epoch,
             cached_suspends,
@@ -1525,6 +1549,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     fn alloc_iova(&mut self, size: u64, align: u64) -> Result<u64, XnuAdrenoError> {
+        if self.transport.a830_direct() && size > self.params.max_bo_bytes {
+            return Err(XnuAdrenoError::InvalidArgument("A830 BO exceeds connection limit"));
+        }
         match self.iova_alloc.alloc(size, align) {
             Ok(va) => Ok(va),
             Err(XnuAdrenoError::VaSpaceExhausted)
@@ -2506,7 +2533,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 as_bytes(&mreq),
                 as_bytes_mut(&mut rep),
             );
-            if matches!(
+            // PianoA830 negotiated method 19. Never resubmit a rejected manifest
+            // without its access list, including after a validation error.
+            if !self.transport.a830_direct() && matches!(
                 res,
                 Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST))
                     | Err(XnuAdrenoError::IoKitError {

@@ -5009,6 +5009,18 @@ mod tests {
             PlanError::Emit(EmitStatus::InvalidArgument)
         );
 
+        // The reverse copy has the same alignment and row-size requirements.
+        for (y, pitch) in [(2, 64), (0, 16)] {
+            let mut bad_readback = CommandPlan::new(9206, BackendKind::XnuAdreno, 0, 0);
+            bad_readback
+                .blit_copy_texture_to_buffer(bc7_tok, 0, 4080, 240, 16320, 0, y, 8, 4, staging_tok, 0, pitch)
+                .unwrap();
+            assert_eq!(
+                bad_readback.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
+                PlanError::Emit(EmitStatus::InvalidArgument)
+            );
+        }
+
         // A size that is not whole blocks covers the blocks it touches, as Apple's driver does: Photos'
         // aspect-fit sprite 240x150 at (480, 0) is 60x38 blocks (960 B rows), 121x61 at (960, 0) is 31x16.
         let mut sprite = CommandPlan::new(9204, BackendKind::XnuAdreno, 0, 0);

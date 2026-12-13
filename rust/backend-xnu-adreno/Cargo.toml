@@ -8,3 +8,6 @@ description = "macOS/XNU NativeAdrenoABI v2 (AGXAccelerator 0x4147 tunnel) backe
 [dependencies]
 native-metal-schema = { path = "../../schema/rust" }
 metal-plan = { path = "../metal-plan" }
+
+[features]
+a830-direct = ["native-metal-schema/a830"]

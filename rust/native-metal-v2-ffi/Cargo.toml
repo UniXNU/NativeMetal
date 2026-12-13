@@ -10,6 +10,7 @@ crate-type = ["staticlib", "rlib"]
 
 [features]
 default = []
+a830-direct = ["backend-xnu-adreno/a830-direct"]
 # Build the macOS staticlib against `MockXnuTransport` and the NOP-IB submit path instead of
 # IOKit + in-process PM4 emission, so `tools/run_objc_tests.py` can drive the ObjC++ runtime
 # on a host Mac without the Adreno kernel extension.

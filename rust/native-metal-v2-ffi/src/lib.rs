@@ -1728,6 +1728,51 @@ pub extern "C" fn nm_v2_device_trim_on_pressure(
     })
 }
 
+fn validate_compressed_storage(
+    pixel_format: u16, layout: u16, width: u32, height: u32, stride_bytes: u32, size_bytes: u64,
+) -> Result<(), i32> {
+    if layout == ImageLayout::Ubwc4 as u16 && metal_plan::is_compressed_format(pixel_format) {
+        return Err(NM_V2_ERR_UNSUPPORTED);
+    }
+    if metal_plan::is_compressed_format(pixel_format) && width > 0 && height > 0 {
+        let min_row = metal_plan::format_tight_row_bytes(pixel_format, width);
+        let block_rows = u64::from(metal_plan::format_block_rows(pixel_format, height));
+        if stride_bytes == 0 || (stride_bytes & 63) != 0 || u64::from(stride_bytes) < min_row {
+            return Err(NM_V2_ERR_INVALID_ARG);
+        }
+        let Some(min_tight) = block_rows
+            .saturating_sub(1)
+            .checked_mul(u64::from(stride_bytes))
+            .and_then(|v| v.checked_add(min_row))
+        else {
+            return Err(NM_V2_ERR_INVALID_ARG);
+        };
+        if size_bytes < min_tight {
+            return Err(NM_V2_ERR_INVALID_ARG);
+        }
+        if layout == ImageLayout::Tiled6_3 as u16 {
+            let Some(t) = metal_plan::compute_tiled63_layout(width, height, pixel_format, 1, 1)
+            else {
+                return Err(NM_V2_ERR_UNSUPPORTED);
+            };
+            let Some(req_tiled_bytes) = u64::from(stride_bytes)
+                .checked_mul(u64::from(t.pixel_height_aligned))
+                .and_then(|v| v.checked_add(4095))
+                .map(|v| v & !4095u64)
+            else {
+                return Err(NM_V2_ERR_INVALID_ARG);
+            };
+            if stride_bytes < t.pixel_pitch
+                || (stride_bytes % t.pitch_align_bytes) != 0
+                || size_bytes < t.total_bo_bytes.max(req_tiled_bytes)
+            {
+                return Err(NM_V2_ERR_INVALID_ARG);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resource_alloc_impl(
     dev: *mut NmV2Device,
     kind: u16,
@@ -1757,6 +1802,9 @@ fn resource_alloc_impl(
     }
     if layout == ImageLayout::Ubwc4 as u16 && host_import_addr != 0 {
         return NM_V2_ERR_UNSUPPORTED;
+    }
+    if let Err(status) = validate_compressed_storage(pixel_format, layout, width, height, stride_bytes, size_bytes) {
+        return status;
     }
     let req_gpu_access = if gpu_access_mask == 0 {
         3
@@ -2168,8 +2216,8 @@ fn resource_create_view_impl(
     if parent_desc.layout == ImageLayout::Ubwc4 as u16
         || parent_desc.layout == ImageLayout::Tiled6_3 as u16
     {
-        let parent_bpp = metal_plan::bytes_per_pixel(parent_desc.pixel_format);
-        let view_bpp = metal_plan::bytes_per_pixel(pixel_format);
+        let parent_block = metal_plan::format_block_info(parent_desc.pixel_format);
+        let view_block = metal_plan::format_block_info(pixel_format);
         let parent_samples = g
             .tiled_sample_counts
             .get(&parent_desc.token.id)
@@ -2216,20 +2264,23 @@ fn resource_create_view_impl(
                     || width != parent_desc.width
                     || height != parent_desc.height
                     || stride_bytes != parent_desc.stride_bytes
-                    || parent_bpp == 0
-                    || view_bpp != parent_bpp))
+                    || parent_block.2 == 0
+                    || view_block != parent_block))
         {
             g.last_error = format!(
-                "tiled/ubwc view mismatch parent_layout={} view_layout={} off={} sz={}/{} {}x{} vs {}x{} stride={}/{} bpp={}/{}",
+                "tiled/ubwc view mismatch parent_layout={} view_layout={} off={} sz={}/{} {}x{} vs {}x{} stride={}/{} block={:?}/{:?}",
                 parent_desc.layout, view_layout, byte_offset, view_size_bytes, parent_desc.gpu_addr.size_bytes,
                 width, height, parent_desc.width, parent_desc.height, stride_bytes, parent_desc.stride_bytes,
-                view_bpp, parent_bpp
+                view_block, parent_block
             );
             return NM_V2_ERR_UNSUPPORTED;
         }
     } else if view_layout != ImageLayout::Linear as u16 {
         g.last_error = format!("linear parent cannot create non-linear view layout={}", view_layout);
         return NM_V2_ERR_UNSUPPORTED;
+    }
+    if let Err(status) = validate_compressed_storage(pixel_format, view_layout, width, height, stride_bytes, view_size_bytes) {
+        return status;
     }
     let Some(end_off) = byte_offset.checked_add(view_size_bytes) else {
         g.last_error = format!("view offset overflow off={} sz={}", byte_offset, view_size_bytes);
@@ -2462,41 +2513,8 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
         if !eff_align.is_power_of_two() || (byte_offset % u64::from(eff_align)) != 0 {
             return NM_V2_ERR_INVALID_ARG;
         }
-        if metal_plan::is_compressed_format(pixel_format) && width > 0 && height > 0 {
-            let min_row = metal_plan::format_tight_row_bytes(pixel_format, width);
-            let block_rows = u64::from(metal_plan::format_block_rows(pixel_format, height));
-            if stride_bytes == 0 || (stride_bytes & 63) != 0 || u64::from(stride_bytes) < min_row {
-                return NM_V2_ERR_INVALID_ARG;
-            }
-            let Some(min_tight) = block_rows
-                .saturating_sub(1)
-                .checked_mul(u64::from(stride_bytes))
-                .and_then(|v| v.checked_add(min_row))
-            else {
-                return NM_V2_ERR_INVALID_ARG;
-            };
-            if size_bytes < min_tight {
-                return NM_V2_ERR_INVALID_ARG;
-            }
-            if img_layout == ImageLayout::Tiled6_3 {
-                let Some(t) = metal_plan::compute_tiled63_layout(width, height, pixel_format, 1, 1)
-                else {
-                    return NM_V2_ERR_UNSUPPORTED;
-                };
-                let Some(req_tiled_bytes) = u64::from(stride_bytes)
-                    .checked_mul(u64::from(t.pixel_height_aligned))
-                    .and_then(|v| v.checked_add(4095))
-                    .map(|v| v & !4095u64)
-                else {
-                    return NM_V2_ERR_INVALID_ARG;
-                };
-                if stride_bytes < t.pixel_pitch
-                    || (stride_bytes % t.pitch_align_bytes) != 0
-                    || size_bytes < t.total_bo_bytes.max(req_tiled_bytes)
-                {
-                    return NM_V2_ERR_INVALID_ARG;
-                }
-            }
+        if let Err(status) = validate_compressed_storage(pixel_format, layout, width, height, stride_bytes, size_bytes) {
+            return status;
         }
 
         let d = unsafe { &*dev };
@@ -10826,7 +10844,7 @@ mod tests {
         );
         assert_eq!(hbuf_b.gpu_va, heap.gpu_va + 4096);
 
-        // Contract 7 negative: UBWC4 inside MTLHeap rejected!
+        // UBWC4 requires space for the flag plane in addition to the pixel data.
         let mut bad_heap_ubwc = NmV2ResourceInfo::default();
         assert_eq!(
             nm_v2_resource_alloc_in_heap(
@@ -10835,8 +10853,22 @@ mod tests {
                 PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
                 128, 128, 512, &mut bad_heap_ubwc
             ),
-            NM_V2_ERR_UNSUPPORTED
+            NM_V2_ERR_PLAN
         );
+
+        let ubwc_128 = metal_plan::compute_ubwc4_layout(128, 128, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        assert!(ubwc_128.total_bo_bytes > 65536);
+        let mut heap_ubwc = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_in_heap(
+                dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
+                ResourceKind::Texture2D as u16, 16384, ubwc_128.total_bo_bytes, 4096,
+                PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
+                128, 128, ubwc_128.pixel_pitch, &mut heap_ubwc
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(heap_ubwc.gpu_va, heap.gpu_va + 16384);
 
         // 3. Allocate mipmap texture, UBWC4 texture (+ valid same-layout sRGB view!), indirect/index/event buffers,
         //    shaders, and 4 MRT render targets + TILE6_3 depth.
@@ -10848,7 +10880,6 @@ mod tests {
             ),
             NM_V2_OK
         );
-        let ubwc_128 = metal_plan::compute_ubwc4_layout(128, 128, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
         let mut ubwc_tex = NmV2ResourceInfo::default();
         assert_eq!(
             nm_v2_resource_alloc_with_layout(
@@ -12165,6 +12196,8 @@ mod tests {
             NM_V2_OK
         );
 
+        // A refused coherent RW map must fall back to explicit maintenance.
+        unsafe { &*dev }.inner.lock().unwrap().backend.transport_mut().reject_rw_coherent_map = true;
         // 2) Aliased HostImport view cache maintenance in BOTH directions:
         //    - GPU write to view `v1` -> CPU read of parent `parent` invalidates `parent`
         //    - GPU write to view `v1` -> CPU read of sibling view `v2` invalidates `parent`
@@ -12187,6 +12220,7 @@ mod tests {
             ),
             NM_V2_OK
         );
+        assert_eq!(parent.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
         let mut v1 = NmV2ResourceInfo::default();
         let mut v2 = NmV2ResourceInfo::default();
         assert_eq!(
@@ -15741,6 +15775,8 @@ mod tests {
         struct AlignedPage([u8; 4096]);
         let mut backing_m = Box::new(AlignedPage([0xA5u8; 4096]));
         let mut backing_s = Box::new(AlignedPage([0x5Au8; 4096]));
+        // A refused coherent RW map must fall back to explicit maintenance.
+        unsafe { &*dev }.inner.lock().unwrap().backend.transport_mut().reject_rw_coherent_map = true;
         let mut res_managed = NmV2ResourceInfo::default();
         let mut res_shared = NmV2ResourceInfo::default();
         let mut res_view = NmV2ResourceInfo::default();
@@ -15762,6 +15798,7 @@ mod tests {
             ),
             NM_V2_OK
         );
+        assert_eq!(res_managed.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
         assert_eq!(
             nm_v2_resource_create_view(
                 dev,
@@ -15795,6 +15832,7 @@ mod tests {
             ),
             NM_V2_OK
         );
+        assert_eq!(res_shared.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
         assert_eq!(
             nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut res_cs),
             NM_V2_OK

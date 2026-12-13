@@ -6,3 +6,6 @@ license = "MIT"
 description = "Authoritative cross-language ABI contracts (Contracts 1-5) for NativeMetal Adreno 740"
 
 [dependencies]
+
+[features]
+a830 = []

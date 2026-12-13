@@ -4,6 +4,7 @@
 use core::mem::size_of;
 
 pub const NATIVE_ADRENO_ABI_VERSION: u32 = 2;
+pub const A830_MAX_QUEUES: u64 = 8;
 pub const NATIVE_ADRENO_ABI_MAX_BUFFERS: usize = 128;
 pub const NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS: usize = 160;
 pub const NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES: usize = 40;

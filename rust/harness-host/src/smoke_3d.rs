@@ -122,7 +122,7 @@ struct NmPm4EmitConfig {
     border_table_bytes: u32,
     reserved_border: u32,
 }
-const _: [(); 64] = [(); std::mem::size_of::<NmPm4EmitConfig>()];
+const _: [(); 80] = [(); std::mem::size_of::<NmPm4EmitConfig>()];
 
 #[repr(C)]
 struct NmPm4Ib2Patch {

@@ -25,6 +25,7 @@ UNIXNU_REPO=https://github.com/UniXNU/UniXNU
 UNIXNU_COMMIT=d8210e089792946841ca23a8ff39f3b3641b002f
 SDK=${SDK_PATH:-$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)}
 TARGET=arm64e-apple-macos27.0
+RUST_TARGET=arm64e-apple-darwin
 
 echo "Building $NATIVEMETAL_HEAD"
 echo "ROOT=$ROOT"
@@ -77,9 +78,8 @@ done
 # ---- 4. Rust FFI staticlib for arm64e. ----
 echo "--- Rust FFI staticlib ---"
 (cd "$VENDOR" && \
-    rustup target add "$TARGET" --toolchain nightly 2>/dev/null || true; \
-    cargo +nightly build --locked --release --target "$TARGET" -p native-metal-v2-ffi -Z build-std)
-RUST_LIB="$VENDOR/target/$TARGET/release/libnative_metal_v2_ffi.a"
+    MACOSX_DEPLOYMENT_TARGET=27.0 cargo +nightly build --locked --release --target "$RUST_TARGET" -p native-metal-v2-ffi --features a830-direct -Z build-std)
+RUST_LIB="$VENDOR/target/$RUST_TARGET/release/libnative_metal_v2_ffi.a"
 [ -s "$RUST_LIB" ] || { echo "FAIL missing $RUST_LIB"; exit 1; }
 
 # ---- 5. C++ objects: pm4 A7XX + A830, compiler shim, air-to-nir. ----

@@ -11,6 +11,7 @@ pub const ADRENO840_CHIP_ID: u32 = 0x4405_0A31;
 #[inline]
 pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
     chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || chip_id == ADRENO840_CHIP_ID
+        || (cfg!(feature = "a830") && matches!(chip_id, ADRENO830_CHIP_ID | ADRENO830_CHIP_ID_KGSL))
 }
 
 /// Gen8 (A8XX) chips: A830 (Elden's delta) and A840 (ours). Selects the A8XX PM4 emitter.
