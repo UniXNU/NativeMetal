@@ -1,3 +1,7 @@
+# NativeMetal-A830
+
+See [A830 setup, tests and provenance](A830.md) for this experimental fork. The original A740 documentation follows.
+
 # NativeMetal
 
 Standalone native **Metal → Adreno 740** GPU driver for Xiaomi Pad 6S Pro (`sheng`, Qualcomm SM8550, Adreno 740 `chip_id = 0x43050a01`, `3048×2032 @ 120 Hz`) running macOS on UniXNU — with **zero** `metal2vulkan`, Vulkan/Turnip runtime, or `libLLVM` dependency.
