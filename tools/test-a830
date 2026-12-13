@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dir=$(mktemp -d)
+"${CXX:-c++}" -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Icpp/pm4-a830/include -Icpp/pm4-a740/include -Ischema/include \
+    -Icpp/pm4-a740/third_party/mesa-registers/generated \
+    cpp/pm4-a830/src/*.cpp cpp/pm4-a830/tests/pm4_a830_test.cpp -o "$dir/test"
+cd "$dir"
+./test

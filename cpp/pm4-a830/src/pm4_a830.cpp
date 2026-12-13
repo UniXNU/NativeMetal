@@ -256,7 +256,7 @@ NmEmitStatus A830IbBuilder::emit_timestamp_write(uint64_t dst_va) {
     // A8XX CP_ALWAYS_ON_COUNTER moved from 0x0980 -> 0x08e7.
     const auto aon = __CP_ALWAYS_ON_COUNTER<A8XX>({});
     const uint32_t payload[3] = {
-        CP_REG_TO_MEM_0_REG(aon.reg) | CP_REG_TO_MEM_0_CNT(2u) | CP_REG_TO_MEM_0_64B,
+        CP_REG_TO_MEM_0_REG(aon.reg) | CP_REG_TO_MEM_0_CNT(2u) | CP_REG_TO_MEM_0_IS_64B,
         static_cast<uint32_t>(dst_va & 0xFFFFFFFFULL),
         static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFULL),
     };
