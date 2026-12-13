@@ -130,6 +130,12 @@ fn main() {
 
     let flags_all = batch_flags::ALLOW_GMEM_BINNING | batch_flags::ALLOW_UBWC;
     let mut plan = CommandPlan::new(8801, BackendKind::XnuAdreno, 0, flags_all);
+    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
+    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
+        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+    {
+        plan.set_chip_id(c);
+    }
 
     // 1. Upload buffer -> UBWC4 RG16Float texture
     plan.blit_copy_buffer_to_texture(staging, 0, 256, rt_rg16f, 0, 128, 128, ubwc_rg16f.pixel_pitch, 16, 16, 64, 32).unwrap();

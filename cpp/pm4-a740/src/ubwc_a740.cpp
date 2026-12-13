@@ -113,10 +113,14 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
         case NM_FMT_RGB10A2_UNORM:
         case NM_FMT_RGB10A2_UINT:
         case NM_FMT_BGR10A2_UNORM:
+        case NM_FMT_BGR10_XR_UNORM:
+        case NM_FMT_BGR10_XR_SRGB:
         case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_RGB9E5_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:
-        case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u;
+        case NM_FMT_DEPTH32_FLOAT_STENCIL8:
+        case NM_FMT_DEPTH24_STENCIL8:
+        case NM_FMT_X24S8_UINT:             return 4u;
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
@@ -176,6 +180,8 @@ uint32_t base_cpp_ubwc(uint16_t fmt) {
         case NM_FMT_RGB10A2_UNORM:
         case NM_FMT_RGB10A2_UINT:
         case NM_FMT_BGR10A2_UNORM:
+        case NM_FMT_BGR10_XR_UNORM:
+        case NM_FMT_BGR10_XR_SRGB:
         case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:     return 4u;
         case NM_FMT_RG32_UINT:
@@ -206,6 +212,10 @@ bool get_ubwc_blocksize(uint16_t fmt, uint32_t base_cpp, uint32_t samples,
         }
         if (samples == 4u) {
             bw_out = 4u; bh_out = 4u; return true;
+        }
+        if (samples == 8u) {
+            // Mesa fd6_layout.c fdl6_get_ubwc_blockwidth (pinned tree): <=2cpp @8x is {4,2}.
+            bw_out = 4u; bh_out = 2u; return true;
         }
         return false;
     }
@@ -253,7 +263,11 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t samples = sample_count ? sample_count : 1u;
-    if (samples != 1u && samples != 2u && samples != 4u) {
+    // 8x MSAA (iceland NMF2, NM_A840_MSAA8): Mesa fd6_layout.c fdl6_get_ubwc_blockwidth has the
+    // cpp<=32 blocksize table for nr_samples==8 (and the <=2cpp@8 special case above); the A840
+    // chain advertises 8x for <=64bpp formats (tu_formats.cc:654-657). Creation gates in the
+    // ObjC layer keep A7XX at 1/2/4 exactly as before.
+    if (samples != 1u && samples != 2u && samples != 4u && samples != 8u) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t mips = mip_levels ? mip_levels : 1u;
@@ -414,7 +428,9 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     const uint32_t samples = sample_count ? sample_count : 1u;
-    if (samples != 1u && samples != 2u && samples != 4u) {
+    // 8x accepted (iceland NMF2, NM_A840_MSAA8; Mesa tu_formats.cc:654-657 <=64bpp gate is
+    // enforced by the ObjC creation paths, A7XX stays at 1/2/4 there).
+    if (samples != 1u && samples != 2u && samples != 4u && samples != 8u) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t nlayers = layers ? layers : 1u;

@@ -4,6 +4,7 @@
 // restores cross-IB hardware state + barrier.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -23,7 +24,7 @@ struct IbLimits {
     uint32_t max_relocs_per_ib = 1024;
     uint32_t max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
     bool emit_ib1_preamble = true;
-    uint32_t chip_id = NM_ADRENO740_CHIP_ID;
+    uint32_t chip_id = nm::kPm4DefaultChipId;
     bool enable_gmem_ib2 = false;
     bool skip_reloc_tables = false;
     uint64_t lrz_scratch_va = 0ULL;
@@ -34,6 +35,9 @@ struct IbLimits {
     uint64_t oq_scratch_va = 0ULL;
     uint32_t oq_scratch_bytes = 0u;
     NmResourceToken oq_scratch_token{};
+    /* iceland NMF3 (NM_A840_BORDER): gen8 TPL1 border-colour table (0 = no BASE registers). */
+    uint64_t border_table_va = 0ULL;
+    uint32_t border_table_bytes = 0u;
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via
@@ -68,6 +72,12 @@ constexpr uint32_t NM_CS_REFLECT_WG_Z_FIRST     = 1u << 5;
 constexpr uint32_t NM_CS_REFLECT_WI_TILED       = 1u << 6;
 constexpr uint32_t NM_CS_REFLECT_PVT_PER_WAVE   = 1u << 7;
 constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
+
+// Largest SP_xS_CNTL_0.BRANCHSTACK a shader can carry. The field is 7 bits (a6xx.xml bits 13..19), and ir3
+// programs align(MIN2(branchstack, max_branchstack), 2) with max_branchstack = 64 on every gen >= 5 (Mesa
+// ir3_shader_branchstack_hw(), ir3_compiler.c; Turnip writes it unchanged). 64 is therefore a normal value for
+// a shader with deep flow control, not a corrupt one.
+constexpr uint32_t kIr3MaxBranchstack = 64u;
 
 struct PersistentComputeState {
     bool valid = false;
@@ -265,9 +275,21 @@ public:
         NM_DIRTY_CP_MEM_WRITE = 1u << 5,
         NM_DIRTY_ALL          = 0x3Fu,
     };
-    void mark_dirty(uint32_t domains) { dirty_domains_ |= domains; }
+    // Gen8 (patch 0025): the A840 FastSync barrier keeps its own domain model (a840_pkt7_dirty_domains in
+    // ib_writer.cpp); the A7XX callers' hints add nothing there, and the A7XX compute-to-compute shortcut
+    // (emit_a740_uche_coherent_barrier, chosen when only UCHE is dirty) is never taken on gen8.
+    void mark_dirty(uint32_t domains) {
+        if constexpr (!nm::kPm4Gen8) dirty_domains_ |= domains;
+        else (void)domains;
+    }
     [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
-    [[nodiscard]] bool is_pure_uche_dirty() const { return dirty_domains_ == NM_DIRTY_UCHE_WRITE; }
+    [[nodiscard]] bool is_pure_uche_dirty() const {
+        return !nm::kPm4Gen8 && dirty_domains_ == NM_DIRTY_UCHE_WRITE;
+    }
+    // FastSync on the Adreno 840: the caches that packets emitted since their last clean may have written
+    // (the per-domain model of UniXNU/NativeMetal pull request 69, after Turnip's tu_cache_state). A barrier
+    // cleans only the domains set here; see emit_a840_fast_sync_barrier. Gen8 uses the CCU colour, CCU depth,
+    // blit cache and UCHE bits of NmDirtyDomain only.
 
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
@@ -287,16 +309,37 @@ public:
     // (zero CCU_CLEAN_COLOR, zero DDR flush).
     NmEmitStatus emit_a740_gmem_fb_fetch_barrier();
 
+    // iceland FBF (0038), Adreno 840 sysmem passes: the drain before a draw that reads the attachments it renders to
+    // (Metal framebuffer fetch), in the order of lenzhang/UniXNU-xiaomipad8pro's Turnip patch 0007 (MIT; Turnip's
+    // tu6_emit_flushes order): CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CACHE_INVALIDATE7 (UCHE), CCU_RESOLVE_CLEAN (blit
+    // cache), CP_WAIT_MEM_WRITES, CP_WAIT_FOR_IDLE, CP_WAIT_FOR_ME: kA840FbFeedbackDrainDwords dwords, never coalesced.
+    static constexpr uint32_t kA840FbFeedbackDrainDwords = 11u;
+    NmEmitStatus emit_a840_sysmem_fb_feedback_drain();
+
     // Emit mandatory Adreno 740/750 static non-context + context init
     // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
     NmEmitStatus ensure_a740_3d_static_init();
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+    // a7xx_gen3 properties that A8XX inherits (a8xx devices list a7xx_gen3: ubwc_coherency_quirk,
+    // has_gmem_vpc_attr_buf): the A750 paths that key on them apply on gen8 too.
+    [[nodiscard]] bool is_a7xx_gen3_or_gen8() const { return nm::kPm4Gen8 || is_a750(); }
+    [[nodiscard]] bool is_a840() const { return limits_.chip_id == NM_ADRENO840_CHIP_ID; }
 
     // Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true) VPC/PC attr-buf GMEM configuration
     // (Mesa 85fda3b36405 tu_cmd_buffer.cc:598-621, fd6_gmem_cache.h:97-105). No-op on A740.
     NmEmitStatus emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads = false);
+
+    // NM0 Gen8 (A830 / A840): RB_CCU_CACHE_CNTL + VPC/PC attr / pos / bv_pos GMEM buffers for one mode
+    // (Mesa 85fda3b tu_cmd_buffer.cc emit_rb_ccu_cntl<A8XX> + emit_vpc_attr_buf<A8XX>). No-op on A7XX.
+    NmEmitStatus emit_a8xx_ccu_vpc(bool gmem, bool already_both_threads = false);
+    // NM0 Gen8 static registers (Mesa 85fda3b tu6_init_static_regs<A8XX>: a8xx_base_raw_magic_regs, no
+    // KMD-owned non-context regs). Called from ensure_a740_3d_static_init on the A8XX instance only.
+    NmEmitStatus emit_a8xx_static_regs();
+    // NM0 Gen8 per-bin size registers (Mesa 85fda3b tu6_emit_bin_size, CHIP >= A8XX block): TPL1 / A2D /
+    // SP bin size and the RB MRT / depth / stencil GMEM dimensions (0 x 0 in sysmem). No-op on A7XX.
+    NmEmitStatus emit_a8xx_bin_size(uint32_t bin_w, uint32_t bin_h);
 
     // Emit compute pipeline state registers using A740 CP_CONTEXT_REG_BUNCH.
     NmEmitStatus emit_compute_pipeline_state(const PersistentComputeState &state);
@@ -321,10 +364,15 @@ private:
         if (ib2_padded_dw == 0ULL) return ib1_dw;
         return ((ib1_dw + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL)) + ib2_padded_dw;
     }
+    // A8XX: upper bounds (checked by the host test against the emitted preamble).
+    static constexpr uint32_t kIb1PreambleDwordsA8xx = 448;
+    static constexpr uint32_t kStateRestoreReserveDwordsA8xx = 544;
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
+        if constexpr (nm::kPm4Gen8) return kIb1PreambleDwordsA8xx;
         return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
     }
     [[nodiscard]] uint32_t state_restore_reserve_dwords() const {
+        if constexpr (nm::kPm4Gen8) return kStateRestoreReserveDwordsA8xx;
         return is_a750() ? kStateRestoreReserveDwordsA750 : kStateRestoreReserveDwordsA740;
     }
 
@@ -332,6 +380,11 @@ private:
     NmEmitStatus close_current_segment(bool emit_post_barrier);
     NmEmitStatus claim_ib1_words(uint32_t count);
     void append_claimed_words(const uint32_t *words, uint32_t count);
+#if NM_PM4_GEN8
+    // emit_a740_barrier on the Adreno 840 with FastSync (built in since iceland 0046): same decisions, the cleans
+    // limited to dirty domains, cleans and invalidates behind one CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE.
+    NmEmitStatus emit_a840_fast_sync_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
+#endif
     void reset_barrier_state() {
         barrier_uche_flushed_ = false;
         barrier_ccu_flushed_ = false;
@@ -377,11 +430,15 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
 // raster_order_feedback: fragment shaders of this pass read the pass's own attachments (Metal framebuffer fetch /
 // programmable blending). GRAS_SC_CNTL then serializes overlapping primitives so each fragment sees the previous
 // primitive's write (FLUSH_PER_OVERLAP_AND_OVERWRITE, Mesa turnip's sysmem feedback-loop setting).
+// clear_render_area: the A2D clears of the load action Clear cover the render area (render_width x render_height,
+// from the origin) instead of the whole attachment, as Mesa turnip's clear_sysmem_attachment does (its coords are
+// the render area). The emitter sets it on the Adreno 840 only (iceland 0030).
 NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderPassBeginPayload &pl,
                                                const NmRenderPassAttachmentDesc *resolve_colors,
                                                uint32_t resolve_mask,
                                                bool raster_order_feedback = false,
-                                               const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
+                                               const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
+                                               bool clear_render_area = false);
 NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer);
 NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
                                       const NmRenderPassAttachmentDesc &src_msaa,
@@ -477,7 +534,15 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                            uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
-NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
+// `vs_sideband_cnt` (gen8 PC_VS_INPUT_CNTL only; see gen8_vs_sideband_cnt) is ignored on A7XX.
+NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl,
+                                     uint32_t vs_sideband_cnt = 0u);
+// Gen8 PC_VS_INPUT_CNTL.SIDEBAND_CNT of a pipeline: the VS system values VFD delivers besides the
+// attributes (vertex id, instance id, view id; Turnip tu6_emit_vfd_dest CHIP >= A8XX). NativeMetal
+// programs VFD_CNTL_1 REGID4VIEWID = invalid, so only vertex / instance id can count.
+inline uint32_t gen8_vs_sideband_cnt(const NmRenderPipelinePayload &pl) {
+    return (pl.vfd_vertex_regid < 0xFCu ? 1u : 0u) + (pl.vfd_instance_regid < 0xFCu ? 1u : 0u);
+}
 NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
 NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
@@ -596,6 +661,16 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
 
 // Serialize a SegmentedBatch to a standard Mesa .rd file (chip_id = 0x43050a01)
 // so every unit test can cross-check emitted PM4 with cffdump.
+#if NM_PM4_GEN8
+extern std::atomic<uint64_t> g_pm4_a840_fast_sync_barriers;
+// iceland I76S (0046): FastSync on the Adreno 840, built in; off with NATIVE_METAL_DISABLE_FAST_SYNC=1 or the boot
+// word nm-fast-sync=0 (ib_writer.cpp). Read once per process.
+bool a840_fast_sync_enabled();
+#endif
+// iceland FBF (0038): the single-prim mode of a sysmem pass whose draws read its attachments (sysmem_3d.cpp;
+// NATIVE_METAL_FB_FETCH_SPM=1 on the Adreno 840 picks FLUSH_PER_OVERLAP).
+enum a6xx_single_prim_mode sysmem_feedback_single_prim_mode(bool a840);
+
 NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
                                              uint64_t base_ib_va,
                                              std::vector<uint8_t> &rd_out);

@@ -59,6 +59,12 @@ typedef struct NmPm4EmitConfig {
     uint64_t vsc_bo_va;         /* optional 4 KiB-aligned GPU VA for HW VSC binning streams (0 disables HW VSC) */
     uint32_t vsc_bo_bytes;      /* byte capacity of vsc_bo_va (>= 4 MiB for 32-pipe A750 VSC) */
     uint32_t reserved_vsc;
+    /* iceland NMF3 (NM_A840_BORDER): optional 128-byte-aligned GPU VA of the TPL1 border-colour
+     * table (gen8 only; 0 disables: no BASE registers are emitted and samplers keep the fast
+     * border colours). Appended after reserved_vsc so existing initialisers are unaffected. */
+    uint64_t border_table_va;
+    uint32_t border_table_bytes;
+    uint32_t reserved_border;
 } NmPm4EmitConfig;
 
 /* Optional occlusion query scratch configuration passed to `*_with_oq` emit entry points

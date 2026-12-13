@@ -1,4 +1,6 @@
-//! Pure platform-agnostic Metal execution planner for Adreno 740 (`chip_id = 0x43050a01`).
+//! Pure platform-agnostic Metal execution planner for Adreno 740 (`chip_id = 0x43050a01`, the
+//! default), Adreno 750 and Adreno 840 (`0x44050a31`); per-chip GMEM / tile limits come from
+//! `CommandPlan::set_chip_id` (`layout::*_for_chip`).
 //!
 //! Enforces Contract 1: depends ONLY on `native-metal-schema` — zero Linux, XNU, Mesa,
 //! Vulkan, `m2v`, ObjC, or C++ dependencies.
@@ -1305,6 +1307,15 @@ mod tests {
         assert!(compute_ubwc4_layout(15, 64, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).is_none());
         assert!(compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).is_none());
         assert!(compute_ubwc4_layout(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 1, 1, 1).is_none());
+
+        // iceland NMF2 (NM_A840_MSAA8): Mesa fd6_layout.c blocksize table at cpp 32 / <=2cpp@8.
+        let x8 = compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 8, 1, 1).unwrap();
+        assert_eq!(x8.cpp, 32);
+        assert_eq!((x8.block_width, x8.block_height), (4, 2));
+        assert_eq!(x8.pixel_pitch, 8192);
+        let x8r = compute_ubwc4_layout(256, 256, PixelFormat::Rg8Unorm as u16, 8, 1, 1).unwrap();
+        assert_eq!((x8r.block_width, x8r.block_height), (4, 2));
+        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Rgba16Float as u16, 8, 1, 1).is_none());
 
         // 2. GMEM + UBWC 4.0 combined pass + LINEAR <-> UBWC_4 transitions + strict Contract-7 negatives
         let mut reg = ResourceRegistry::new(1, MemoryLimits::default());

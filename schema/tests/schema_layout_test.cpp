@@ -262,6 +262,15 @@ static void test_abi_v1_1_3d_layouts() {
     static_assert(NM_FMT_BC6H_RGB_UFLOAT == 151, "NM_FMT_BC6H_RGB_UFLOAT == 151");
     static_assert(NM_FMT_BC7_RGBA_UNORM == 152, "NM_FMT_BC7_RGBA_UNORM == 152");
     static_assert(NM_FMT_BC7_RGBA_UNORM_SRGB == 153, "NM_FMT_BC7_RGBA_UNORM_SRGB == 153");
+    static_assert(NM_FMT_EAC_R11_UNORM == 170, "NM_FMT_EAC_R11_UNORM == 170");
+    static_assert(NM_FMT_ETC2_RGB8_SRGB == 181, "NM_FMT_ETC2_RGB8_SRGB == 181");
+    static_assert(NM_FMT_ASTC_4x4_SRGB == 186, "NM_FMT_ASTC_4x4_SRGB == 186");
+    static_assert(NM_FMT_ASTC_12x12_LDR == 218, "NM_FMT_ASTC_12x12_LDR == 218");
+    static_assert(NM_FMT_ASTC_12x12_HDR == 236, "NM_FMT_ASTC_12x12_HDR == 236");
+    static_assert(NM_FMT_DEPTH24_STENCIL8 == 255, "NM_FMT_DEPTH24_STENCIL8 == 255");
+    static_assert(NM_FMT_X24S8_UINT == 262, "NM_FMT_X24S8_UINT == 262");
+    static_assert(NM_FMT_BGR10_XR_UNORM == 554, "NM_FMT_BGR10_XR_UNORM == 554");
+    static_assert(NM_FMT_BGR10_XR_SRGB == 555, "NM_FMT_BGR10_XR_SRGB == 555");
 
     // Verify backward compatibility with ABI v1.0 batches (abi_minor = 0 <= 1)
     auto v10 = build_valid_batch(7);

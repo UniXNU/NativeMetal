@@ -243,7 +243,7 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
                     case nir_intrinsic_ssbo_atomic:
                     case nir_intrinsic_ssbo_atomic_swap:
                     case nir_intrinsic_store_global:
-                    case nir_intrinsic_store_global_ir3:
+                    case nir_intrinsic_store_global_offset:  // was store_global_ir3 before the 26.3 pin
                     case nir_intrinsic_global_atomic:
                     case nir_intrinsic_global_atomic_swap:
                     case nir_intrinsic_image_store:
@@ -774,9 +774,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }
 
     struct ir3_shader_options sh_opts{};
-    if (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) {
-        // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size folds to
-        // immediate 64 instead of reading unpopulated IR3_DP_FS(subgroup_size) driver params.
+    if (!compiler->info->props.supports_double_threadsize ||
+        (entry.stage == AirStage::Fragment && res.meta.uses_subgroups)) {
+        // Adreno 830 (a8xx_base: supports_double_threadsize=false, has_dual_wave_dispatch=true)
+        // never uses THREAD128 (DOUBLE_THREADSIZE). On A740, also force single wavesize (64) for
+        // FS subgroup shaders so nir_load_subgroup_size folds to immediate 64 instead of reading
+        // unpopulated IR3_DP_FS(subgroup_size) driver params.
         sh_opts.api_wavesize = IR3_SINGLE_ONLY;
         sh_opts.real_wavesize = IR3_SINGLE_ONLY;
     } else {
@@ -815,6 +818,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }
 
     struct ir3_shader_key key{};
+    // Turnip tu_shader.cc: a stage that ir3_trim_constlen() trims is rebuilt with key.safe_constlen, which caps
+    // UBO push and preamble const space at max_const_safe (ir3_max_const / ir3_const_state_get_free_space).
+    key.safe_constlen = opts.safe_constlen ? 1u : 0u;
     struct ir3_shader_variant *v =
         ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
@@ -822,7 +828,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         if (spill_retry_nir) ralloc_free(spill_retry_nir);
         if (safe_delay_nir) ralloc_free(safe_delay_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
-        res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
+        res.error_detail = "ir3_shader_get_variant failed to emit Adreno IR3 binary";
         return res;
     }
 
@@ -940,6 +946,13 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (entry.stage == AirStage::Compute && v->cs.force_linear_dispatch) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
     if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
+    if (compiler->info->props.load_shader_consts_via_preamble)           refl.flags |= NM_AIR_REFL_PREAMBLE_CONSTS;
+    // QCTDD10982019 (double per-wave pvtmem) is an a8xx_gen1 (A830) erratum only; Mesa 85fda3b
+    // has no fd_dev_info flag for it (Elden's patch 0001 adds one; we do not apply it), so key it
+    // on the chip id: never on A740/A750 (gen7) or A840 (a8xx_gen2).
+    const bool double_pvtmem_erratum =
+        (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL);
+    if (double_pvtmem_erratum) refl.flags |= NM_AIR_REFL_QCTDD10982019_PVTMEM2X;
 
     sha256_bytes(res.ir3_bytes.data(), res.ir3_bytes.size(), refl.binary_sha256);
 
@@ -1256,8 +1269,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     // Exact Turnip tu_xs_get_immediates_packet_size_dwords() formula (tu_shader.cc:1836-1850):
     // On A740 (a7xx_gen2, load_shader_consts_via_preamble=false), immediates are uploaded via CP_LOAD_STATE6_*.
+    // iceland RENDER (0044): with imm_consts_via_preamble (Adreno 840, built in) the preamble stores them: no upload.
     if (cs && v->imm_state.values && v->imm_state.count > 0 &&
-        !compiler->info->props.load_shader_consts_via_preamble) {
+        !compiler->info->props.load_shader_consts_via_preamble &&
+        !compiler->options.imm_consts_via_preamble) {
         const uint32_t base = cs->allocs.max_const_offset_vec4;
         const int32_t raw_vec4s = static_cast<int32_t>((v->imm_state.count + 3u) / 4u);
         const int32_t clamped_vec4s = std::max<int32_t>(

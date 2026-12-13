@@ -4,6 +4,7 @@
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "air_to_nir/bitcode_reader.hpp"
+#include "air_to_nir/compiler_revision.h"
 #include "air_to_nir/mtlb_parser.hpp"
 #include "cleanroom_sibling_mtlb_fixture.hpp"
 
@@ -1638,9 +1639,11 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
         }
     }
 
-    if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v25-a740a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v25-a740a750r3 compiler revision for cache invalidation, got '%s'\n",
+    // iceland CACHEKEY: the revision now ends "+iceland-<build tag>" (air_to_nir/compiler_revision.h)
+    if (std::strcmp(nm_air_compiler_revision(), NM_AIR_COMPILER_REVISION) != 0 ||
+        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d+iceland-",
+                     sizeof("air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d+iceland-") - 1) != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v33-a750r3-up66 compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
     }

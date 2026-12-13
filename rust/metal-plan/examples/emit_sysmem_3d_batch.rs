@@ -95,6 +95,12 @@ fn main() {
         .unwrap();
 
     let mut plan = CommandPlan::new(301, BackendKind::XnuAdreno, 0, 1);
+    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
+    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
+        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+    {
+        plan.set_chip_id(c);
+    }
     let _pid = plan.begin_render_pass_with_desc(RenderPassDescriptor {
         color_attachments: vec![RenderPassAttachment {
             texture: color,

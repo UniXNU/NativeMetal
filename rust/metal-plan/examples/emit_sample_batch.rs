@@ -135,6 +135,12 @@ fn main() {
         .unwrap();
 
     let mut plan = CommandPlan::new(42, BackendKind::LinuxMsm, 0x1, batch_flags::RELEASE_NO_SAMPLING);
+    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
+    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
+        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+    {
+        plan.set_chip_id(c);
+    }
     plan.bind_compute_pipeline(shader, 0x80, 4, 8, 2, 1);
     plan.dispatch_compute(
         [8, 8, 1],

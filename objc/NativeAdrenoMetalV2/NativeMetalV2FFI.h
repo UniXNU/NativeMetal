@@ -91,15 +91,38 @@ int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
 void nm_v2_device_destroy(NmV2Device *dev);
 uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
 int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
+/* iceland NMF3 (NM_A840_BORDER): the gen8 TPL1 border-colour table (NM_V2_ERR_UNSUPPORTED when
+ * there is none: not gen8 or NM_A840_BORDER=0). Entries are 128 bytes: slots 0..5 builtin. */
+int32_t nm_v2_device_border_table(NmV2Device *dev, NmV2ResourceInfo *out_res);
 int32_t nm_v2_device_memory_stats(NmV2Device *dev, NmV2MemoryStats *out_stats);
 int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_snap);
 int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
 int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
 int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
 int32_t nm_v2_device_purge_pools(NmV2Device *dev);
+/* iceland GBO: bytes of the idle IB BOs the back end holds for reuse (what nm_v2_device_purge_pools gives back). */
+int32_t nm_v2_device_pooled_ib_bytes(NmV2Device *dev, uint64_t *out_bytes);
 int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
 int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint64_t *out_completed);
 int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
+
+/* iceland NMNEXT 0017: the kernel's GPU status, asked outside a fence wait. A failed restart is reported once
+ * (NM_V2_ERR_FAULT, NM_V2_DEVICE_STATE_LOST) after the reset the fence wait runs; a restart that worked only moves
+ * `suspends`. nm_v2_host_mock_set_status exists in host-mock builds of the FFI only. */
+enum {
+    NM_V2_DEVICE_STATE_OK        = 0,
+    NM_V2_DEVICE_STATE_LOST      = 1,
+    NM_V2_DEVICE_STATE_NO_ANSWER = 2,
+};
+typedef struct NmV2DeviceStatus {
+    uint64_t faults;
+    uint64_t suspends;
+    uint64_t address_space_generation;
+    uint32_t inflight_batches;
+    uint32_t state;
+} NmV2DeviceStatus;
+int32_t nm_v2_device_poll_status(NmV2Device *dev, NmV2DeviceStatus *out_status);
+int32_t nm_v2_host_mock_set_status(NmV2Device *dev, uint64_t faults, uint64_t suspends);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,

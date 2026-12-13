@@ -178,6 +178,12 @@ fn main() {
             | batch_flags::ALLOW_GMEM_BINNING
             | batch_flags::ALLOW_UBWC,
     );
+    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
+    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
+        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+    {
+        plan.set_chip_id(c);
+    }
 
     // 1. Indirect Compute (writes indirect args first -> auto barrier!)
     plan.blit_fill_buffer(ind_buf, 0, 256, 1);

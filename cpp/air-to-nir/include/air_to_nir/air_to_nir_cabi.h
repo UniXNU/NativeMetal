@@ -14,6 +14,9 @@ extern "C" {
 
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
+#define NM_AIR_CHIP_ADRENO_830      UINT32_C(0x44050000)
+#define NM_AIR_CHIP_ADRENO_830_KGSL UINT32_C(0x44050001)
+#define NM_AIR_CHIP_ADRENO_840      UINT32_C(0x44050a31) /* a8xx_gen2, Mesa 0xffff44050A31 */
 #define NM_AIR_CABI_VERSION         UINT32_C(5) /* v5: NmAirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
@@ -59,6 +62,13 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_RASTER_SAMPLES_4 = 1u << 7, /* Render pipeline rasterSampleCount == 4 (air.get_num_samples) */
     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+    NM_AIR_FLAG_SAFE_CONSTLEN    = 1u << 10, /* ir3 key.safe_constlen: cap the stage's const file at max_const_safe (Mesa ir3_trim_constlen) */
+};
+
+/* nm_air_link_trim_constlen() result bits: stages to recompile with NM_AIR_FLAG_SAFE_CONSTLEN. */
+enum NmAirTrimStages {
+    NM_AIR_TRIM_VS = 1u << 0,
+    NM_AIR_TRIM_FS = 1u << 1,
 };
 
 enum NmAirReflectionFlags {
@@ -82,9 +92,11 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_WRITES_PSIZE      = 1u << 17, /* Writes VARYING_SLOT_PSIZ */
     NM_AIR_REFL_PVTMEM_PER_WAVE   = 1u << 18, /* SP_*_PVT_MEM_SIZE.PERWAVEMEMLAYOUT */
     NM_AIR_REFL_FRAG_FACE         = 1u << 19, /* GRAS_CL_INTERP_CNTL / RB_PS_INPUT_CNTL.FACENESS */
-    NM_AIR_REFL_CS_FORCE_LINEAR   = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
-    NM_AIR_REFL_CS_ROUND_ROBIN    = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
-    NM_AIR_REFL_CS_HAS_BARRIER    = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
+    NM_AIR_REFL_CS_FORCE_LINEAR        = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
+    NM_AIR_REFL_CS_ROUND_ROBIN         = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
+    NM_AIR_REFL_CS_HAS_BARRIER         = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
+    NM_AIR_REFL_PREAMBLE_CONSTS        = 1u << 23, /* load_shader_consts_via_preamble (immediates embedded in IR3 bin) */
+    NM_AIR_REFL_QCTDD10982019_PVTMEM2X = 1u << 24, /* A830 erratum: double per-SP pvtmem size in per-wave layout */
 };
 
 typedef enum NmAirBindingKind {
@@ -441,7 +453,11 @@ typedef struct NmAirFunctionDesc {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);
 void        nm_air_compiler_destroy(NmAirCompiler *compiler);
 int         nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler);
+uint32_t    nm_air_compiler_chip_id(const NmAirCompiler *compiler);
 const char *nm_air_compiler_revision(void);
+/* iceland RENDER (0044): 1 while Adreno 840 shaders store their immediates from the preamble (built in; the boot
+ * word nm-imm-preamble=0 or NATIVE_METAL_DISABLE_IMM_PREAMBLE=1 turns it off: CP_LOAD_STATE6 immediates as before). */
+int         nm_air_a840_imm_preamble_enabled(void);
 
 NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
                                            size_t metallib_size,
@@ -585,6 +601,14 @@ void        nm_air_shader_free(NmAirCompiledShader *shader);
 NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                               const NmAirReflection *fs,
                               NmAirVsFsLinkage *out_link);
+
+/* VS + FS share one const file of max_const_pipeline (512) vec4s, but each stage is compiled alone and may fill
+ * up to 512 by itself, so nm_air_link_vs_fs() returns NM_AIR_ERR_IR3_COMPILE_FAILED when the sum is too big.
+ * Returns the NmAirTrimStages to recompile with NM_AIR_FLAG_SAFE_CONSTLEN, chosen the way Mesa ir3_trim_constlen()
+ * / trim_constlens() does (largest stage first, a tie trims the FS), or 0 if the pair already fits.
+ * fs may be NULL (no fragment stage). */
+uint32_t    nm_air_link_trim_constlen(const NmAirReflection *vs,
+                                      const NmAirReflection *fs);
 
 #ifdef __cplusplus
 }

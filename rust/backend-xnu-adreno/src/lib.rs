@@ -8,6 +8,7 @@
 //!   before GPU use and `dc civac` (clean+invalidate) after GPU writes.
 
 pub mod abi;
+pub mod chip;
 pub mod transport;
 
 use core::sync::atomic::{fence, AtomicU32, Ordering};
@@ -2772,6 +2773,18 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             } else {
                 // Phase 3 Layer 3/5: Strictly validate owned UBWC 4.0 (1x/2x/4x MSAA) and TILE6_3 surfaces
                 // BEFORE allocating kernel BO (#228.2).
+                // The A840 takes owned UBWC surfaces with the same layout math: Mesa's fdl6 UBWC layout is
+                // one for a6xx..a8xx (flag plane first, 4 KiB planes); the flag plane is filled with 0xFF
+                // below as on A7XX. Its UBWC 6.0 mode is set in the kernel's mode registers. The A830 stays
+                // without UBWC (linear + TILED_6_3).
+                if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+                    && native_metal_schema::is_gen8_adreno_chip(self.device_info().chip_id)
+                    && self.device_info().chip_id != native_metal_schema::ADRENO840_CHIP_ID
+                {
+                    return Err(XnuAdrenoError::InvalidArgument(
+                        "UBWC is off on the A830 (linear and TILED_6_3 only)",
+                    ));
+                }
                 let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                     let Some(u) = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
                         metal_plan::compute_ubwc4_layout(
@@ -4382,6 +4395,61 @@ mod tests {
         assert_eq!(backend.pooled_ib_count(), 0);
         assert_eq!(backend.transport().live_bo_count(), 0);
         assert_eq!(backend.free_iova_bytes(), iova_start);
+    }
+
+    #[test]
+    fn nm0b_iceland_a840_mock_opens_without_optional_abi_and_takes_owned_ubwc() {
+        // Our A840 kernel: chip 0x44050a31, 18 MiB GMEM, UBWC 6; Query flags HostImport | OwnedCoherent only.
+        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::iceland_a840(), 1).unwrap();
+        let di = backend.device_info();
+        assert_eq!(di.chip_id, 0x4405_0A31);
+        assert_eq!(di.gmem_bytes, 18 << 20);
+        assert_eq!(di.gmem_base, 0x0400_0000);
+        assert_eq!(di.ubwc_version, 6);
+        assert!(backend.owned_is_coherent());
+        assert!(!backend.status_page_active(), "no STATUS_PAGE flag: no status page");
+        assert!(!backend.manifest_submit_active(), "no SUBMIT_MANIFEST flag: Method 5 only");
+        assert!(!backend.manifest_flex_active(), "no FLEX flag: no Method 21");
+        let mut req = ResourceAllocRequest {
+            kind: ResourceKind::Texture2D as u16,
+            size_bytes: 256 * 256 * 4 + 16384,
+            align_bytes: 4096,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            layout: ImageLayout::Ubwc4 as u16,
+            width: 256,
+            height: 256,
+            stride_bytes: 256 * 4,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        // An owned UBWC surface: approved, flag plane first and filled with 0xFF.
+        let u = metal_plan::compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        req.size_bytes = u.total_bo_bytes;
+        req.stride_bytes = u.pixel_pitch;
+        let ubwc = backend.allocate_or_import(&req).expect("A840 owned UBWC surface");
+        assert_ne!(ubwc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND, 0);
+        assert_eq!(ubwc.visibility.capability_flags & visibility_flags::SCANOUT_COMPATIBLE, 0);
+        req.layout = ImageLayout::Linear as u16;
+        req.size_bytes = 256 * 256 * 4 + 16384;
+        req.stride_bytes = 256 * 4;
+        let lin = backend.allocate_or_import(&req).unwrap();
+        assert_eq!(lin.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND, 0);
+        // The 2-slice A840 and the Linux-reported id stay refused at open.
+        for bad in [0x4405_0A21u32, 0x4405_0A01] {
+            let mut t = MockXnuTransport::iceland_a840();
+            if let Some(ref mut o) = t.device_info_override {
+                o.chip_id = bad;
+            }
+            assert!(matches!(
+                XnuAdrenoBackend::new(t, 1),
+                Err(XnuAdrenoError::UnsupportedChip(c)) if c == bad
+            ));
+        }
     }
 
     #[test]

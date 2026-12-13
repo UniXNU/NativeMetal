@@ -780,6 +780,10 @@ impl ResourceRegistry {
             .filter(|r| r.descriptor.token == token)
     }
 
+    pub fn get_any_by_id(&self, token_id: u64) -> Option<&ManagedResource> {
+        self.resources.get(&token_id)
+    }
+
     fn fence_domain_key(f: &NmFenceToken) -> u64 {
         (u64::from(f.backend_kind) << 32) | u64::from(f.ctx_id)
     }

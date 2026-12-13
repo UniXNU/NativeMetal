@@ -312,7 +312,25 @@ struct A8XX_CP_SCRATCH_PIPE_REG {
 
 #define A8XX_CP_SCRATCH_PIPE_REG(__i, ...) pack_A8XX_CP_SCRATCH_PIPE_REG(__i, __struct_cast(A8XX_CP_SCRATCH_PIPE_REG) { __VA_ARGS__ })
 
+struct A7XX_CP_RL_ERROR_DETAILS_0 {
+    uint32_t							addr;
+    bool							write;
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+#define A7XX_CP_RL_ERROR_DETAILS_0(...) pack_A7XX_CP_RL_ERROR_DETAILS_0(__struct_cast(A7XX_CP_RL_ERROR_DETAILS_0) { __VA_ARGS__ })
+
+struct A7XX_CP_RL_ERROR_DETAILS_1 {
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+#define A7XX_CP_RL_ERROR_DETAILS_1(...) pack_A7XX_CP_RL_ERROR_DETAILS_1(__struct_cast(A7XX_CP_RL_ERROR_DETAILS_1) { __VA_ARGS__ })
+
 struct A8XX_CP_RL_ERROR_DETAILS_0 {
+    uint32_t							addr;
+    bool							write;
     uint32_t							dword;
     uint32_t							unknown;
 };
@@ -500,6 +518,13 @@ struct A6XX_CP_DBG_ECO_CNTL {
 };
 
 #define A6XX_CP_DBG_ECO_CNTL(...) pack_A6XX_CP_DBG_ECO_CNTL(__struct_cast(A6XX_CP_DBG_ECO_CNTL) { __VA_ARGS__ })
+
+struct A8XX_CP_MULTIDRAW_CNTL {
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+#define A8XX_CP_MULTIDRAW_CNTL(...) pack_A8XX_CP_MULTIDRAW_CNTL(__struct_cast(A8XX_CP_MULTIDRAW_CNTL) { __VA_ARGS__ })
 
 struct A8XX_CP_DBG_ECO_CNTL {
     uint32_t							dword;
@@ -4307,6 +4332,15 @@ struct A7XX_DBGC_CFG_DBGBUS_SEL_D {
 
 #define A7XX_DBGC_CFG_DBGBUS_SEL_D(...) pack_A7XX_DBGC_CFG_DBGBUS_SEL_D(__struct_cast(A7XX_DBGC_CFG_DBGBUS_SEL_D) { __VA_ARGS__ })
 
+struct A8XX_DBGC_CFG_DBGBUS_SEL_D {
+    uint32_t							ping_index;
+    uint32_t							ping_blk_sel;
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+#define A8XX_DBGC_CFG_DBGBUS_SEL_D(...) pack_A8XX_DBGC_CFG_DBGBUS_SEL_D(__struct_cast(A8XX_DBGC_CFG_DBGBUS_SEL_D) { __VA_ARGS__ })
+
 struct A6XX_DBGC_CFG_DBGBUS_CNTLT {
     uint32_t							traceen;
     uint32_t							granu;
@@ -7598,12 +7632,12 @@ struct A6XX_VBIF_PERF_PWR_CNT_HIGH2 {
 
 #define A6XX_VBIF_PERF_PWR_CNT_HIGH2(...) pack_A6XX_VBIF_PERF_PWR_CNT_HIGH2(__struct_cast(A6XX_VBIF_PERF_PWR_CNT_HIGH2) { __VA_ARGS__ })
 
-struct A8XX_GBIF_CX_CONFIG {
+struct A6XX_GBIF_CX_CONFIG {
     uint32_t							dword;
     uint32_t							unknown;
 };
 
-#define A8XX_GBIF_CX_CONFIG(...) pack_A8XX_GBIF_CX_CONFIG(__struct_cast(A8XX_GBIF_CX_CONFIG) { __VA_ARGS__ })
+#define A6XX_GBIF_CX_CONFIG(...) pack_A6XX_GBIF_CX_CONFIG(__struct_cast(A6XX_GBIF_CX_CONFIG) { __VA_ARGS__ })
 
 struct A6XX_GBIF_SCACHE_CNTL0 {
     uint32_t							dword;
@@ -8163,6 +8197,13 @@ struct A8XX_VSC_KMD_DBG_ECO_CNTL {
 
 #define A8XX_VSC_KMD_DBG_ECO_CNTL(...) pack_A8XX_VSC_KMD_DBG_ECO_CNTL(__struct_cast(A8XX_VSC_KMD_DBG_ECO_CNTL) { __VA_ARGS__ })
 
+struct A8XX_VSC_VISIBILITY_FLUSH_CNTL {
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+#define A8XX_VSC_VISIBILITY_FLUSH_CNTL(...) pack_A8XX_VSC_VISIBILITY_FLUSH_CNTL(__struct_cast(A8XX_VSC_VISIBILITY_FLUSH_CNTL) { __VA_ARGS__ })
+
 struct A6XX_VSC_BIN_SIZE {
     uint32_t							binw;
     uint32_t							binh;
@@ -8466,12 +8507,42 @@ struct A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG {
     uint32_t							unknown;
 };
 
+static CONSTEXPR inline struct fd_reg_pair
+pack_A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG(uint32_t __i, struct A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG fields)
+{
+#ifndef NDEBUG
+    assert((fields.unknown                           & 0x00000000) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)(0x00000c58 + 0x1*__i),
+        .value =
+            fields.unknown | fields.dword,
+    };
+
+}
+
 #define A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG(__i, ...) pack_A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG(__i, __struct_cast(A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG) { __VA_ARGS__ })
 
 struct A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG {
     uint32_t							dword;
     uint32_t							unknown;
 };
+
+static CONSTEXPR inline struct fd_reg_pair
+pack_A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG(uint32_t __i, struct A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG fields)
+{
+#ifndef NDEBUG
+    assert((fields.unknown                           & 0x00000000) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)(0x00000c78 + 0x1*__i),
+        .value =
+            fields.unknown | fields.dword,
+    };
+
+}
 
 #define A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG(__i, ...) pack_A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG(__i, __struct_cast(A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG) { __VA_ARGS__ })
 
@@ -14060,15 +14131,6 @@ struct A6XX_VPC_RAST_STREAM_CNTL {
 
 #define A6XX_VPC_RAST_STREAM_CNTL(...) pack_A6XX_VPC_RAST_STREAM_CNTL(__struct_cast(A6XX_VPC_RAST_STREAM_CNTL) { __VA_ARGS__ })
 
-struct A7XX_VPC_RAST_STREAM_CNTL {
-    uint32_t							stream;
-    bool							discard;
-    uint32_t							dword;
-    uint32_t							unknown;
-};
-
-#define A7XX_VPC_RAST_STREAM_CNTL(...) pack_A7XX_VPC_RAST_STREAM_CNTL(__struct_cast(A7XX_VPC_RAST_STREAM_CNTL) { __VA_ARGS__ })
-
 struct A8XX_VPC_RAST_STREAM_CNTL {
     uint32_t							stream;
     bool							discard;
@@ -14086,15 +14148,6 @@ struct A7XX_VPC_RAST_STREAM_CNTL_V2 {
 };
 
 #define A7XX_VPC_RAST_STREAM_CNTL_V2(...) pack_A7XX_VPC_RAST_STREAM_CNTL_V2(__struct_cast(A7XX_VPC_RAST_STREAM_CNTL_V2) { __VA_ARGS__ })
-
-struct A6XX_VPC_UNKNOWN_9107 {
-    bool							raster_discard;
-    bool							unk2;
-    uint32_t							dword;
-    uint32_t							unknown;
-};
-
-#define A6XX_VPC_UNKNOWN_9107(...) pack_A6XX_VPC_UNKNOWN_9107(__struct_cast(A6XX_VPC_UNKNOWN_9107) { __VA_ARGS__ })
 
 struct A6XX_VPC_RAST_CNTL {
     enum a6xx_polygon_mode					mode;
@@ -15155,6 +15208,15 @@ struct A8XX_PC_TF_BUFFER_SIZE {
 
 #define A8XX_PC_TF_BUFFER_SIZE(...) pack_A8XX_PC_TF_BUFFER_SIZE(__struct_cast(A8XX_PC_TF_BUFFER_SIZE) { __VA_ARGS__ })
 
+struct A6XX_PC_RAST_STREAM_CNTL {
+    uint32_t							stream;
+    bool							discard;
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+#define A6XX_PC_RAST_STREAM_CNTL(...) pack_A6XX_PC_RAST_STREAM_CNTL(__struct_cast(A6XX_PC_RAST_STREAM_CNTL) { __VA_ARGS__ })
+
 struct A6XX_PC_CNTL {
     bool							primitive_restart;
     bool							provoking_vtx_last;
@@ -15629,6 +15691,7 @@ struct A6XX_PC_DVIS_STREAM_BIN_BASE {
 #define A6XX_PC_DVIS_STREAM_BIN_BASE(...) pack_A6XX_PC_DVIS_STREAM_BIN_BASE(__struct_cast(A6XX_PC_DVIS_STREAM_BIN_BASE) { __VA_ARGS__ }), { .reg = 0 }
 
 struct A6XX_PC_AUTO_VERTEX_STRIDE {
+    uint32_t							pc_auto_vertex_stride;
     uint32_t							dword;
     uint32_t							unknown;
 };
@@ -15637,12 +15700,14 @@ static CONSTEXPR inline struct fd_reg_pair
 pack_A6XX_PC_AUTO_VERTEX_STRIDE(struct A6XX_PC_AUTO_VERTEX_STRIDE fields)
 {
 #ifndef NDEBUG
-    assert((fields.unknown                           & 0x00000000) == 0);
+    assert((fields.pc_auto_vertex_stride             & 0xfffffc00) == 0);
+    assert((fields.unknown                           & 0x000003ff) == 0);
 #endif
 
     return (struct fd_reg_pair) {
         .reg = (uint32_t)0x00009e0a,
         .value =
+            (fields.pc_auto_vertex_stride             <<  0) |
             fields.unknown | fields.dword,
     };
 
@@ -20141,6 +20206,7 @@ struct A7XX_SP_CHICKEN_BITS_1 {
 #define A7XX_SP_CHICKEN_BITS_1(...) pack_A7XX_SP_CHICKEN_BITS_1(__struct_cast(A7XX_SP_CHICKEN_BITS_1) { __VA_ARGS__ })
 
 struct A7XX_SP_CHICKEN_BITS_2 {
+    bool							independent_icache_miss;
     uint32_t							dword;
     uint32_t							unknown;
 };
@@ -20182,6 +20248,13 @@ pack_A6XX_SP_STATUS(struct A6XX_SP_STATUS fields)
 }
 
 #define A6XX_SP_STATUS(...) pack_A6XX_SP_STATUS(__struct_cast(A6XX_SP_STATUS) { __VA_ARGS__ })
+
+struct A8XX_SP_L0_PERF_TUNE {
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+#define A8XX_SP_L0_PERF_TUNE(...) pack_A8XX_SP_L0_PERF_TUNE(__struct_cast(A8XX_SP_L0_PERF_TUNE) { __VA_ARGS__ })
 
 struct A6XX_SP_PERFCTR_SHADER_MASK {
     bool							vs;
@@ -20336,6 +20409,13 @@ struct A8XX_SP_HLSQ_LPAC_GMEM_RANGE_MIN {
 };
 
 #define A8XX_SP_HLSQ_LPAC_GMEM_RANGE_MIN(...) pack_A8XX_SP_HLSQ_LPAC_GMEM_RANGE_MIN(__struct_cast(A8XX_SP_HLSQ_LPAC_GMEM_RANGE_MIN) { __VA_ARGS__ })
+
+struct A8XX_SP_CHICKEN_BITS_5 {
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+#define A8XX_SP_CHICKEN_BITS_5(...) pack_A8XX_SP_CHICKEN_BITS_5(__struct_cast(A8XX_SP_CHICKEN_BITS_5) { __VA_ARGS__ })
 
 struct A8XX_SP_LPAC_CPI_STATUS {
     uint32_t							dword;
@@ -23077,6 +23157,28 @@ pack_A6XX_CX_DBGC_CFG_DBGBUS_CNTLM(struct A6XX_CX_DBGC_CFG_DBGBUS_CNTLM fields)
 
 #define A6XX_CX_DBGC_CFG_DBGBUS_CNTLM(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_CNTLM(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_CNTLM) { __VA_ARGS__ })
 
+struct A6XX_CX_DBGC_CFG_DBGBUS_OPL {
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+static CONSTEXPR inline struct fd_reg_pair
+pack_A6XX_CX_DBGC_CFG_DBGBUS_OPL(struct A6XX_CX_DBGC_CFG_DBGBUS_OPL fields)
+{
+#ifndef NDEBUG
+    assert((fields.unknown                           & 0x00000000) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x00000006,
+        .value =
+            fields.unknown | fields.dword,
+    };
+
+}
+
+#define A6XX_CX_DBGC_CFG_DBGBUS_OPL(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_OPL(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_OPL) { __VA_ARGS__ })
+
 struct A6XX_CX_DBGC_CFG_DBGBUS_IVTL_0 {
     uint32_t							dword;
     uint32_t							unknown;
@@ -23345,6 +23447,50 @@ pack_A6XX_CX_DBGC_CFG_DBGBUS_BYTEL_1(struct A6XX_CX_DBGC_CFG_DBGBUS_BYTEL_1 fiel
 
 #define A6XX_CX_DBGC_CFG_DBGBUS_BYTEL_1(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_BYTEL_1(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_BYTEL_1) { __VA_ARGS__ })
 
+struct A6XX_CX_DBGC_CFG_DBGBUS_IDX {
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+static CONSTEXPR inline struct fd_reg_pair
+pack_A6XX_CX_DBGC_CFG_DBGBUS_IDX(struct A6XX_CX_DBGC_CFG_DBGBUS_IDX fields)
+{
+#ifndef NDEBUG
+    assert((fields.unknown                           & 0x00000000) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x0000001e,
+        .value =
+            fields.unknown | fields.dword,
+    };
+
+}
+
+#define A6XX_CX_DBGC_CFG_DBGBUS_IDX(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_IDX(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_IDX) { __VA_ARGS__ })
+
+struct A6XX_CX_DBGC_CFG_DBGBUS_OVER {
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+static CONSTEXPR inline struct fd_reg_pair
+pack_A6XX_CX_DBGC_CFG_DBGBUS_OVER(struct A6XX_CX_DBGC_CFG_DBGBUS_OVER fields)
+{
+#ifndef NDEBUG
+    assert((fields.unknown                           & 0x00000000) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x00000026,
+        .value =
+            fields.unknown | fields.dword,
+    };
+
+}
+
+#define A6XX_CX_DBGC_CFG_DBGBUS_OVER(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_OVER(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_OVER) { __VA_ARGS__ })
+
 struct A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF1 {
     uint32_t							dword;
     uint32_t							unknown;
@@ -23389,6 +23535,28 @@ pack_A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF2(struct A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF
 
 #define A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF2(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF2(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF2) { __VA_ARGS__ })
 
+struct A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3 {
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+static CONSTEXPR inline struct fd_reg_pair
+pack_A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3(struct A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3 fields)
+{
+#ifndef NDEBUG
+    assert((fields.unknown                           & 0x00000000) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x00000031,
+        .value =
+            fields.unknown | fields.dword,
+    };
+
+}
+
+#define A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3) { __VA_ARGS__ })
+
 struct A7XX_CX_DBGC_CFG_DBGBUS_SEL_A {
     uint32_t							ping_index;
     uint32_t							ping_blk_sel;
@@ -23397,6 +23565,15 @@ struct A7XX_CX_DBGC_CFG_DBGBUS_SEL_A {
 };
 
 #define A7XX_CX_DBGC_CFG_DBGBUS_SEL_A(...) pack_A7XX_CX_DBGC_CFG_DBGBUS_SEL_A(__struct_cast(A7XX_CX_DBGC_CFG_DBGBUS_SEL_A) { __VA_ARGS__ })
+
+struct A8XX_CX_DBGC_CFG_DBGBUS_SEL_A {
+    uint32_t							ping_index;
+    uint32_t							ping_blk_sel;
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+#define A8XX_CX_DBGC_CFG_DBGBUS_SEL_A(...) pack_A8XX_CX_DBGC_CFG_DBGBUS_SEL_A(__struct_cast(A8XX_CX_DBGC_CFG_DBGBUS_SEL_A) { __VA_ARGS__ })
 
 struct A6XX_CX_MISC_SYSTEM_CACHE_CNTL_0 {
     uint32_t							dword;
@@ -23448,6 +23625,15 @@ struct A7XX_CX_MISC_TCM_RET_CNTL {
 };
 
 #define A7XX_CX_MISC_TCM_RET_CNTL(...) pack_A7XX_CX_MISC_TCM_RET_CNTL(__struct_cast(A7XX_CX_MISC_TCM_RET_CNTL) { __VA_ARGS__ })
+
+struct A8XX_CX_MISC_GFX_PWR_CLK_STATUS {
+    bool							gx_gdsc_power_off;
+    bool							gx_clk_off;
+    uint32_t							dword;
+    uint32_t							unknown;
+};
+
+#define A8XX_CX_MISC_GFX_PWR_CLK_STATUS(...) pack_A8XX_CX_MISC_GFX_PWR_CLK_STATUS(__struct_cast(A8XX_CX_MISC_GFX_PWR_CLK_STATUS) { __VA_ARGS__ })
 
 struct A8XX_CX_MISC_SLICE_ENABLE_FINAL {
     uint32_t							dword;
@@ -24190,6 +24376,9 @@ __CP_SCRATCH_PIPE_REG(int __i, struct __CP_SCRATCH_PIPE_REG fields) {
 #endif /* __cplusplus */
 #ifdef __cplusplus
 struct __CP_RL_ERROR_DETAILS_0 {
+    /* A7XX fields: */
+    uint32_t							addr;
+    bool							write;
     /* A8XX- fields: */
     /* fallback fields: */
     uint32_t							unknown;
@@ -24198,14 +24387,31 @@ struct __CP_RL_ERROR_DETAILS_0 {
 template <chip CHIP>
 static CONSTEXPR inline struct fd_reg_pair
 __CP_RL_ERROR_DETAILS_0(struct __CP_RL_ERROR_DETAILS_0 fields) {
+  if (CHIP == A7XX) {
+#ifndef NDEBUG
+    assert((fields.addr                              & 0xfff00000) == 0);
+    assert((fields.unknown                           & 0x100fffff) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x000009b4,
+        .value =
+            (fields.addr                              <<  0) |
+            (fields.write                             << 28) |
+            fields.unknown | fields.dword,
+    };
+  } else
   if (CHIP >= A8XX) {
 #ifndef NDEBUG
-    assert((fields.unknown                           & 0x00000000) == 0);
+    assert((fields.addr                              & 0xfff00000) == 0);
+    assert((fields.unknown                           & 0x100fffff) == 0);
 #endif
 
     return (struct fd_reg_pair) {
         .reg = (uint32_t)0x00000840,
         .value =
+            (fields.addr                              <<  0) |
+            (fields.write                             << 28) |
             fields.unknown | fields.dword,
     };
   } else
@@ -24216,6 +24422,7 @@ __CP_RL_ERROR_DETAILS_0(struct __CP_RL_ERROR_DETAILS_0 fields) {
 #endif /* __cplusplus */
 #ifdef __cplusplus
 struct __CP_RL_ERROR_DETAILS_1 {
+    /* A7XX fields: */
     /* A8XX- fields: */
     /* fallback fields: */
     uint32_t							unknown;
@@ -24224,6 +24431,17 @@ struct __CP_RL_ERROR_DETAILS_1 {
 template <chip CHIP>
 static CONSTEXPR inline struct fd_reg_pair
 __CP_RL_ERROR_DETAILS_1(struct __CP_RL_ERROR_DETAILS_1 fields) {
+  if (CHIP == A7XX) {
+#ifndef NDEBUG
+    assert((fields.unknown                           & 0x00000000) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x000009cf,
+        .value =
+            fields.unknown | fields.dword,
+    };
+  } else
   if (CHIP >= A8XX) {
 #ifndef NDEBUG
     assert((fields.unknown                           & 0x00000000) == 0);
@@ -24992,6 +25210,32 @@ __CP_DBG_ECO_CNTL(struct __CP_DBG_ECO_CNTL fields) {
   return (struct fd_reg_pair){};
 }
 #define CP_DBG_ECO_CNTL(VARIANT, ...) __CP_DBG_ECO_CNTL<VARIANT>({__VA_ARGS__})
+#endif /* __cplusplus */
+#ifdef __cplusplus
+struct __CP_MULTIDRAW_CNTL {
+    /* A8XX- fields: */
+    /* fallback fields: */
+    uint32_t							unknown;
+    uint32_t							dword;
+};
+template <chip CHIP>
+static CONSTEXPR inline struct fd_reg_pair
+__CP_MULTIDRAW_CNTL(struct __CP_MULTIDRAW_CNTL fields) {
+  if (CHIP >= A8XX) {
+#ifndef NDEBUG
+    assert((fields.unknown                           & 0x00000000) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x0000084a,
+        .value =
+            fields.unknown | fields.dword,
+    };
+  } else
+    assert(!"invalid variant");
+  return (struct fd_reg_pair){};
+}
+#define CP_MULTIDRAW_CNTL(VARIANT, ...) __CP_MULTIDRAW_CNTL<VARIANT>({__VA_ARGS__})
 #endif /* __cplusplus */
 #ifdef __cplusplus
 struct __CP_PROTECT_CNTL {
@@ -36821,7 +37065,8 @@ struct __DBGC_CFG_DBGBUS_SEL_D {
     /* A6XX fields: */
     uint32_t							ping_index;
     uint32_t							ping_blk_sel;
-    /* A7XX- fields: */
+    /* A7XX fields: */
+    /* A8XX fields: */
     /* fallback fields: */
     uint32_t							unknown;
     uint32_t							dword;
@@ -36844,11 +37089,26 @@ __DBGC_CFG_DBGBUS_SEL_D(struct __DBGC_CFG_DBGBUS_SEL_D fields) {
             fields.unknown | fields.dword,
     };
   } else
-  if (CHIP >= A7XX) {
+  if (CHIP == A7XX) {
 #ifndef NDEBUG
     assert((fields.ping_index                        & 0xffffff00) == 0);
     assert((fields.ping_blk_sel                      & 0xfffffe00) == 0);
     assert((fields.unknown                           & 0x01ff00ff) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x00000603,
+        .value =
+            (fields.ping_index                        <<  0) |
+            (fields.ping_blk_sel                      << 16) |
+            fields.unknown | fields.dword,
+    };
+  } else
+  if (CHIP == A8XX) {
+#ifndef NDEBUG
+    assert((fields.ping_index                        & 0xffffff00) == 0);
+    assert((fields.ping_blk_sel                      & 0xfffff000) == 0);
+    assert((fields.unknown                           & 0x0fff00ff) == 0);
 #endif
 
     return (struct fd_reg_pair) {
@@ -41450,7 +41710,7 @@ __VBIF_PERF_PWR_CNT_HIGH2(struct __VBIF_PERF_PWR_CNT_HIGH2 fields) {
 #endif /* __cplusplus */
 #ifdef __cplusplus
 struct __GBIF_CX_CONFIG {
-    /* A8XX- fields: */
+    /* A6XX- fields: */
     /* fallback fields: */
     uint32_t							unknown;
     uint32_t							dword;
@@ -41458,7 +41718,7 @@ struct __GBIF_CX_CONFIG {
 template <chip CHIP>
 static CONSTEXPR inline struct fd_reg_pair
 __GBIF_CX_CONFIG(struct __GBIF_CX_CONFIG fields) {
-  if (CHIP >= A8XX) {
+  if (CHIP >= A6XX) {
 #ifndef NDEBUG
     assert((fields.unknown                           & 0x00000000) == 0);
 #endif
@@ -42567,6 +42827,32 @@ __VSC_KMD_DBG_ECO_CNTL(struct __VSC_KMD_DBG_ECO_CNTL fields) {
 #define VSC_KMD_DBG_ECO_CNTL(VARIANT, ...) __VSC_KMD_DBG_ECO_CNTL<VARIANT>({__VA_ARGS__})
 #endif /* __cplusplus */
 #ifdef __cplusplus
+struct __VSC_VISIBILITY_FLUSH_CNTL {
+    /* A8XX- fields: */
+    /* fallback fields: */
+    uint32_t							unknown;
+    uint32_t							dword;
+};
+template <chip CHIP>
+static CONSTEXPR inline struct fd_reg_pair
+__VSC_VISIBILITY_FLUSH_CNTL(struct __VSC_VISIBILITY_FLUSH_CNTL fields) {
+  if (CHIP >= A8XX) {
+#ifndef NDEBUG
+    assert((fields.unknown                           & 0x00000000) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x00000df8,
+        .value =
+            fields.unknown | fields.dword,
+    };
+  } else
+    assert(!"invalid variant");
+  return (struct fd_reg_pair){};
+}
+#define VSC_VISIBILITY_FLUSH_CNTL(VARIANT, ...) __VSC_VISIBILITY_FLUSH_CNTL<VARIANT>({__VA_ARGS__})
+#endif /* __cplusplus */
+#ifdef __cplusplus
 struct __VSC_BIN_SIZE {
     /* A6XX-A7XX fields: */
     uint32_t							binw;
@@ -42613,58 +42899,6 @@ __VSC_BIN_SIZE(struct __VSC_BIN_SIZE fields) {
   return (struct fd_reg_pair){};
 }
 #define VSC_BIN_SIZE(VARIANT, ...) __VSC_BIN_SIZE<VARIANT>({__VA_ARGS__})
-#endif /* __cplusplus */
-#ifdef __cplusplus
-struct __VSC_PIPE_DATA_PRIM_SIZE_REG {
-    /* A6XX fields: */
-    /* fallback fields: */
-    uint32_t							unknown;
-    uint32_t							dword;
-};
-template <chip CHIP>
-static CONSTEXPR inline struct fd_reg_pair
-__VSC_PIPE_DATA_PRIM_SIZE_REG(int __i, struct __VSC_PIPE_DATA_PRIM_SIZE_REG fields) {
-  if (CHIP == A6XX) {
-#ifndef NDEBUG
-    assert((fields.unknown                           & 0x00000000) == 0);
-#endif
-
-    return (struct fd_reg_pair) {
-        .reg = (uint32_t)(0x00000c58 + 0x1*__i),
-        .value =
-            fields.unknown | fields.dword,
-    };
-  } else
-    assert(!"invalid variant");
-  return (struct fd_reg_pair){};
-}
-#define VSC_PIPE_DATA_PRIM_SIZE_REG(VARIANT, __i, ...) __VSC_PIPE_DATA_PRIM_SIZE_REG<VARIANT>(__i, {__VA_ARGS__})
-#endif /* __cplusplus */
-#ifdef __cplusplus
-struct __VSC_PIPE_DATA_DRAW_SIZE_REG {
-    /* A6XX fields: */
-    /* fallback fields: */
-    uint32_t							unknown;
-    uint32_t							dword;
-};
-template <chip CHIP>
-static CONSTEXPR inline struct fd_reg_pair
-__VSC_PIPE_DATA_DRAW_SIZE_REG(int __i, struct __VSC_PIPE_DATA_DRAW_SIZE_REG fields) {
-  if (CHIP == A6XX) {
-#ifndef NDEBUG
-    assert((fields.unknown                           & 0x00000000) == 0);
-#endif
-
-    return (struct fd_reg_pair) {
-        .reg = (uint32_t)(0x00000c78 + 0x1*__i),
-        .value =
-            fields.unknown | fields.dword,
-    };
-  } else
-    assert(!"invalid variant");
-  return (struct fd_reg_pair){};
-}
-#define VSC_PIPE_DATA_DRAW_SIZE_REG(VARIANT, __i, ...) __VSC_PIPE_DATA_DRAW_SIZE_REG<VARIANT>(__i, {__VA_ARGS__})
 #endif /* __cplusplus */
 #ifdef __cplusplus
 struct __VSC_UNKNOWN_0D08 {
@@ -49955,10 +50189,9 @@ __VPC_DS_SIV_CNTL_V2(struct __VPC_DS_SIV_CNTL_V2 fields) {
 #endif /* __cplusplus */
 #ifdef __cplusplus
 struct __VPC_RAST_STREAM_CNTL {
-    /* A6XX fields: */
+    /* A6XX-A7XX fields: */
     uint32_t							stream;
     bool							discard;
-    /* A7XX fields: */
     /* A8XX- fields: */
     /* fallback fields: */
     uint32_t							unknown;
@@ -49967,21 +50200,7 @@ struct __VPC_RAST_STREAM_CNTL {
 template <chip CHIP>
 static CONSTEXPR inline struct fd_reg_pair
 __VPC_RAST_STREAM_CNTL(struct __VPC_RAST_STREAM_CNTL fields) {
-  if (CHIP == A6XX) {
-#ifndef NDEBUG
-    assert((fields.stream                            & 0xfffffffc) == 0);
-    assert((fields.unknown                           & 0x00000007) == 0);
-#endif
-
-    return (struct fd_reg_pair) {
-        .reg = (uint32_t)0x00009980,
-        .value =
-            (fields.stream                            <<  0) |
-            (fields.discard                           <<  2) |
-            fields.unknown | fields.dword,
-    };
-  } else
-  if (CHIP == A7XX) {
+  if ((CHIP >= A6XX) && (CHIP <= A7XX)) {
 #ifndef NDEBUG
     assert((fields.stream                            & 0xfffffffc) == 0);
     assert((fields.unknown                           & 0x00000007) == 0);
@@ -50044,36 +50263,6 @@ __VPC_RAST_STREAM_CNTL_V2(struct __VPC_RAST_STREAM_CNTL_V2 fields) {
   return (struct fd_reg_pair){};
 }
 #define VPC_RAST_STREAM_CNTL_V2(VARIANT, ...) __VPC_RAST_STREAM_CNTL_V2<VARIANT>({__VA_ARGS__})
-#endif /* __cplusplus */
-#ifdef __cplusplus
-struct __VPC_UNKNOWN_9107 {
-    /* A6XX fields: */
-    bool							raster_discard;
-    bool							unk2;
-    /* fallback fields: */
-    uint32_t							unknown;
-    uint32_t							dword;
-};
-template <chip CHIP>
-static CONSTEXPR inline struct fd_reg_pair
-__VPC_UNKNOWN_9107(struct __VPC_UNKNOWN_9107 fields) {
-  if (CHIP == A6XX) {
-#ifndef NDEBUG
-    assert((fields.unknown                           & 0x00000005) == 0);
-#endif
-
-    return (struct fd_reg_pair) {
-        .reg = (uint32_t)0x00009107,
-        .value =
-            (fields.raster_discard                    <<  0) |
-            (fields.unk2                              <<  2) |
-            fields.unknown | fields.dword,
-    };
-  } else
-    assert(!"invalid variant");
-  return (struct fd_reg_pair){};
-}
-#define VPC_UNKNOWN_9107(VARIANT, ...) __VPC_UNKNOWN_9107<VARIANT>({__VA_ARGS__})
 #endif /* __cplusplus */
 #ifdef __cplusplus
 struct __VPC_RAST_CNTL {
@@ -52921,6 +53110,37 @@ __PC_TF_BUFFER_SIZE(struct __PC_TF_BUFFER_SIZE fields) {
   return (struct fd_reg_pair){};
 }
 #define PC_TF_BUFFER_SIZE(VARIANT, ...) __PC_TF_BUFFER_SIZE<VARIANT>({__VA_ARGS__})
+#endif /* __cplusplus */
+#ifdef __cplusplus
+struct __PC_RAST_STREAM_CNTL {
+    /* A6XX fields: */
+    uint32_t							stream;
+    bool							discard;
+    /* fallback fields: */
+    uint32_t							unknown;
+    uint32_t							dword;
+};
+template <chip CHIP>
+static CONSTEXPR inline struct fd_reg_pair
+__PC_RAST_STREAM_CNTL(struct __PC_RAST_STREAM_CNTL fields) {
+  if (CHIP == A6XX) {
+#ifndef NDEBUG
+    assert((fields.stream                            & 0xfffffffc) == 0);
+    assert((fields.unknown                           & 0x00000007) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x00009980,
+        .value =
+            (fields.stream                            <<  0) |
+            (fields.discard                           <<  2) |
+            fields.unknown | fields.dword,
+    };
+  } else
+    assert(!"invalid variant");
+  return (struct fd_reg_pair){};
+}
+#define PC_RAST_STREAM_CNTL(VARIANT, ...) __PC_RAST_STREAM_CNTL<VARIANT>({__VA_ARGS__})
 #endif /* __cplusplus */
 #ifdef __cplusplus
 struct __PC_CNTL {
@@ -55866,6 +56086,7 @@ __SP_CHICKEN_BITS_1(struct __SP_CHICKEN_BITS_1 fields) {
 #ifdef __cplusplus
 struct __SP_CHICKEN_BITS_2 {
     /* A7XX- fields: */
+    bool							independent_icache_miss;
     /* fallback fields: */
     uint32_t							unknown;
     uint32_t							dword;
@@ -55875,12 +56096,13 @@ static CONSTEXPR inline struct fd_reg_pair
 __SP_CHICKEN_BITS_2(struct __SP_CHICKEN_BITS_2 fields) {
   if (CHIP >= A7XX) {
 #ifndef NDEBUG
-    assert((fields.unknown                           & 0x00000000) == 0);
+    assert((fields.unknown                           & 0x40000000) == 0);
 #endif
 
     return (struct fd_reg_pair) {
         .reg = (uint32_t)0x0000ae09,
         .value =
+            (fields.independent_icache_miss           << 30) |
             fields.unknown | fields.dword,
     };
   } else
@@ -55940,6 +56162,32 @@ __SP_CHICKEN_BITS_4(struct __SP_CHICKEN_BITS_4 fields) {
   return (struct fd_reg_pair){};
 }
 #define SP_CHICKEN_BITS_4(VARIANT, ...) __SP_CHICKEN_BITS_4<VARIANT>({__VA_ARGS__})
+#endif /* __cplusplus */
+#ifdef __cplusplus
+struct __SP_L0_PERF_TUNE {
+    /* A8XX- fields: */
+    /* fallback fields: */
+    uint32_t							unknown;
+    uint32_t							dword;
+};
+template <chip CHIP>
+static CONSTEXPR inline struct fd_reg_pair
+__SP_L0_PERF_TUNE(struct __SP_L0_PERF_TUNE fields) {
+  if (CHIP >= A8XX) {
+#ifndef NDEBUG
+    assert((fields.unknown                           & 0x00000000) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x0000ae0e,
+        .value =
+            fields.unknown | fields.dword,
+    };
+  } else
+    assert(!"invalid variant");
+  return (struct fd_reg_pair){};
+}
+#define SP_L0_PERF_TUNE(VARIANT, ...) __SP_L0_PERF_TUNE<VARIANT>({__VA_ARGS__})
 #endif /* __cplusplus */
 #ifdef __cplusplus
 struct __SP_PERFCTR_SP_SEL_REG {
@@ -56285,6 +56533,32 @@ __SP_HLSQ_LPAC_GMEM_RANGE_MIN(struct __SP_HLSQ_LPAC_GMEM_RANGE_MIN fields) {
   return (struct fd_reg_pair){};
 }
 #define SP_HLSQ_LPAC_GMEM_RANGE_MIN(VARIANT, ...) __SP_HLSQ_LPAC_GMEM_RANGE_MIN<VARIANT>({__VA_ARGS__}), { .reg = 0 }
+#endif /* __cplusplus */
+#ifdef __cplusplus
+struct __SP_CHICKEN_BITS_5 {
+    /* A8XX- fields: */
+    /* fallback fields: */
+    uint32_t							unknown;
+    uint32_t							dword;
+};
+template <chip CHIP>
+static CONSTEXPR inline struct fd_reg_pair
+__SP_CHICKEN_BITS_5(struct __SP_CHICKEN_BITS_5 fields) {
+  if (CHIP >= A8XX) {
+#ifndef NDEBUG
+    assert((fields.unknown                           & 0x00000000) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x0000ae14,
+        .value =
+            fields.unknown | fields.dword,
+    };
+  } else
+    assert(!"invalid variant");
+  return (struct fd_reg_pair){};
+}
+#define SP_CHICKEN_BITS_5(VARIANT, ...) __SP_CHICKEN_BITS_5<VARIANT>({__VA_ARGS__})
 #endif /* __cplusplus */
 #ifdef __cplusplus
 struct __SP_LPAC_CPI_STATUS {
@@ -59971,9 +60245,10 @@ __SP_UNKNOWN_0CE6(struct __SP_UNKNOWN_0CE6 fields) {
 #endif /* __cplusplus */
 #ifdef __cplusplus
 struct __CFG_DBGBUS_SEL_A {
-    /* A7XX- fields: */
+    /* A7XX fields: */
     uint32_t							ping_index;
     uint32_t							ping_blk_sel;
+    /* A8XX- fields: */
     /* fallback fields: */
     uint32_t							unknown;
     uint32_t							dword;
@@ -59981,11 +60256,26 @@ struct __CFG_DBGBUS_SEL_A {
 template <chip CHIP>
 static CONSTEXPR inline struct fd_reg_pair
 __CFG_DBGBUS_SEL_A(struct __CFG_DBGBUS_SEL_A fields) {
-  if (CHIP >= A7XX) {
+  if (CHIP == A7XX) {
 #ifndef NDEBUG
     assert((fields.ping_index                        & 0xffffff00) == 0);
     assert((fields.ping_blk_sel                      & 0xfffffe00) == 0);
     assert((fields.unknown                           & 0x01ff00ff) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x00000000,
+        .value =
+            (fields.ping_index                        <<  0) |
+            (fields.ping_blk_sel                      << 16) |
+            fields.unknown | fields.dword,
+    };
+  } else
+  if (CHIP >= A8XX) {
+#ifndef NDEBUG
+    assert((fields.ping_index                        & 0xffffff00) == 0);
+    assert((fields.ping_blk_sel                      & 0xfffff000) == 0);
+    assert((fields.unknown                           & 0x0fff00ff) == 0);
 #endif
 
     return (struct fd_reg_pair) {
@@ -60026,6 +60316,36 @@ __CX_MISC_TCM_RET_CNTL(struct __CX_MISC_TCM_RET_CNTL fields) {
   return (struct fd_reg_pair){};
 }
 #define CX_MISC_TCM_RET_CNTL(VARIANT, ...) __CX_MISC_TCM_RET_CNTL<VARIANT>({__VA_ARGS__})
+#endif /* __cplusplus */
+#ifdef __cplusplus
+struct __CX_MISC_GFX_PWR_CLK_STATUS {
+    /* A8XX- fields: */
+    bool							gx_gdsc_power_off;
+    bool							gx_clk_off;
+    /* fallback fields: */
+    uint32_t							unknown;
+    uint32_t							dword;
+};
+template <chip CHIP>
+static CONSTEXPR inline struct fd_reg_pair
+__CX_MISC_GFX_PWR_CLK_STATUS(struct __CX_MISC_GFX_PWR_CLK_STATUS fields) {
+  if (CHIP >= A8XX) {
+#ifndef NDEBUG
+    assert((fields.unknown                           & 0x00000018) == 0);
+#endif
+
+    return (struct fd_reg_pair) {
+        .reg = (uint32_t)0x00000083,
+        .value =
+            (fields.gx_gdsc_power_off                 <<  3) |
+            (fields.gx_clk_off                        <<  4) |
+            fields.unknown | fields.dword,
+    };
+  } else
+    assert(!"invalid variant");
+  return (struct fd_reg_pair){};
+}
+#define CX_MISC_GFX_PWR_CLK_STATUS(VARIANT, ...) __CX_MISC_GFX_PWR_CLK_STATUS<VARIANT>({__VA_ARGS__})
 #endif /* __cplusplus */
 #ifdef __cplusplus
 struct __CX_MISC_SLICE_ENABLE_FINAL {

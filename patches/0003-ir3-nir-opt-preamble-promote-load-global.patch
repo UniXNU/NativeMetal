@@ -1,0 +1,25 @@
+From: Elden NativeMetal Port <elden@local>
+Subject: [PATCH 3/4] ir3/opt_preamble: hoist uniform load_global into preamble
+
+Promote uniform global buffer loads into the shader preamble alongside
+SSBO/image loads for Adreno 830 codegen efficiency.
+
+Refreshed for the mesa-iceland-nm pin: nir_intrinsic_load_global_ir3 no longer exists.
+
+Refreshed for the mesa-iceland-nm pin: nir_intrinsic_load_global_ir3 no longer exists.
+
+Reference: Elden Turnip r32k (turnip-r32k-a830-ir3-and-fp16.patch)
+Pinned Mesa commit: 8f28923772f1f1909f2c84eb42feb0889d95392d (mesa-iceland-nm)
+---
+
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -192,6 +192,7 @@ instr_cost(nir_instr *instr, const void
+ 
+       case nir_intrinsic_load_ssbo:
+       case nir_intrinsic_load_ssbo_ir3:
++      case nir_intrinsic_load_global:
+       case nir_intrinsic_get_ssbo_size:
+       case nir_intrinsic_image_load:
+       case nir_intrinsic_bindless_image_load:

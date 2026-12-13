@@ -70,7 +70,7 @@ static_assert(sizeof(nir_instr_type) == 1,
 
 namespace {
 
-constexpr const char *kCompilerRev = "mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kCompilerRev = "mesa-8f28923772f1f1909f2c84eb42feb0889d95392d";
 
 // Self-contained FIPS 180-4 SHA-256 (zero external dependencies).
 void sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {

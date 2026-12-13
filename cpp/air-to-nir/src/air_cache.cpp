@@ -33,7 +33,7 @@ constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
 constexpr uint32_t kSemanticCompileFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN;
 
 std::atomic<uint64_t> g_tmp_seq{1};
 
@@ -561,6 +561,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_lstr(buf, nm_air_compiler_revision());
     const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
+    // iceland RENDER (0044): A840 shaders compiled with preamble immediates never share an entry with the CP_LOAD_STATE6
+    // kind; with the switch off nothing is added, so the keys are those of the build before 0044.
+    if (chip_id == NM_AIR_CHIP_ADRENO_840 && nm_air_a840_imm_preamble_enabled()) {
+        put_lstr(buf, "iceland-imm-preamble");
+    }
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
     put_u8(buf, is_standalone_stitch ? 1u : 0u);

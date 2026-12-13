@@ -1,0 +1,49 @@
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Subject: [PATCH 5/5] ir3: option to store the immediates from the preamble
+
+ir3_compiler_options.imm_consts_via_preamble runs ir3_imm_const_to_preamble
+(the load_shader_consts_via_preamble path for immediates only) for a driver
+that keeps uploading its other consts itself. NativeMetal sets it on the
+Adreno 840 (iceland RENDER, nativemetal-nm 0044): Turnip never uploads shader
+consts with CP_LOAD_STATE6 ST6_CONSTANTS on gen8, where Mesa's a7xx_gen3 /
+a8xx props load them from the preamble.
+
+Same direction as filipnavara/UniXNU asteroids-resync 4b41aac01a (gen >= 8
+runs ir3_imm_const_to_preamble; Mesa ir3_preamble.c, MIT), written here as an
+opt-in compiler option so other drivers and chips are unchanged.
+
+Pinned Mesa commit: 8f28923772f1f1909f2c84eb42feb0889d95392d (mesa-iceland-nm)
+---
+
+diff --git a/src/freedreno/ir3/ir3_compiler.h b/src/freedreno/ir3/ir3_compiler.h
+index 5bc4302b62b..745adc68b5f 100644
+--- a/src/freedreno/ir3/ir3_compiler.h
++++ b/src/freedreno/ir3/ir3_compiler.h
+@@ -59,6 +59,13 @@ struct ir3_compiler_options {
+ 
+    /* If draw_id should be lowered in nir */
+    bool lower_draw_id;
++
++   /* Store the shader's immediates to their const registers from the
++    * preamble (as load_shader_consts_via_preamble does), while the driver
++    * keeps uploading its other consts itself. For a driver that cannot take
++    * the whole load_shader_consts_via_preamble contract.
++    */
++   bool imm_consts_via_preamble;
+ };
+ 
+ struct ir3_compiler {
+diff --git a/src/freedreno/ir3/ir3_preamble.c b/src/freedreno/ir3/ir3_preamble.c
+index 475d77c792d..8b77ebe8801 100644
+--- a/src/freedreno/ir3/ir3_preamble.c
++++ b/src/freedreno/ir3/ir3_preamble.c
+@@ -11,7 +11,8 @@
+ bool
+ ir3_imm_const_to_preamble(struct ir3 *ir, struct ir3_shader_variant *so)
+ {
+-   if (!ir->compiler->info->props.load_shader_consts_via_preamble) {
++   if (!ir->compiler->info->props.load_shader_consts_via_preamble &&
++       !ir->compiler->options.imm_consts_via_preamble) {
+       return false;
+    }
+ 

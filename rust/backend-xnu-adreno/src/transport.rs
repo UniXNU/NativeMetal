@@ -612,6 +612,8 @@ pub struct MockXnuTransport {
     pub last_submitted_buffers: Vec<crate::abi::NativeAdrenoAbiSubmitBuffer>,
     pub status_page_box: Box<NativeAdrenoSharedStatus>,
     pub auto_retire_status_page: bool,
+    /// GetDeviceInfo answer; None = the A740 reference answer.
+    pub device_info_override: Option<NativeAdrenoAbiDeviceInfo>,
 }
 
 impl Default for MockXnuTransport {
@@ -665,11 +667,33 @@ impl Default for MockXnuTransport {
             last_submitted_buffers: Vec::new(),
             status_page_box: sp,
             auto_retire_status_page: true,
+            device_info_override: None,
         }
     }
 }
 
 impl MockXnuTransport {
+    /// The answers of our A840 kernel (iceland AGXAccelerator): GetDeviceInfo = chip 0x44050a31,
+    /// GMEM 18 MiB, UBWC 6, ClientIova; Query flags HostImport | OwnedCoherent only (no status page,
+    /// no manifest submit, no Method 21).
+    #[must_use]
+    pub fn iceland_a840() -> Self {
+        Self {
+            params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
+            device_info_override: Some(crate::chip::a840_device_info_stub()),
+            ..Self::default()
+        }
+    }
+
+    /// Host-mock device selection by name (`a840` = [`Self::iceland_a840`]); anything else = default.
+    #[must_use]
+    pub fn for_mock_device(name: Option<&str>) -> Self {
+        match name {
+            Some("a840") | Some("0x44050a31") => Self::iceland_a840(),
+            _ => Self::default(),
+        }
+    }
+
     pub fn live_bo_count(&self) -> usize {
         self.bos.len()
     }
@@ -730,7 +754,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 Ok(b.len())
             }
             method::GET_DEVICE_INFO => {
-                let info = NativeAdrenoAbiDeviceInfo {
+                let mut info = NativeAdrenoAbiDeviceInfo {
                     chip_id: ADRENO740_CHIP_ID,
                     gmem_bytes: ADRENO740_GMEM_BYTES,
                     gmem_base: ADRENO740_GMEM_BASE,
@@ -744,6 +768,12 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     flags: device_flags::CLIENT_IOVA | device_flags::CACHED_COHERENT,
                     reserved: 0,
                 };
+                if let Some(mut o) = self.device_info_override {
+                    if let Some(v) = self.va_size_override {
+                        o.va_size = v;
+                    }
+                    info = o;
+                }
                 let b = as_bytes(&info);
                 output[..b.len()].copy_from_slice(b);
                 Ok(b.len())

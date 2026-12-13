@@ -16,8 +16,33 @@ pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VP
 pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
     if chip_id == ADRENO750_CHIP_ID {
         ADRENO750_GMEM_USABLE_BYTES
+    } else if chip_id == native_metal_schema::ADRENO840_CHIP_ID {
+        // NM0: A840 GMEM below the gen8 GMEM-mode carve-out (Mesa fd6_gmem_cache.h, chip 8),
+        // the value the A8XX pm4 instantiation plans tiles with (pm4_chip.hpp a8xx_ccu_config).
+        native_metal_schema::ADRENO840_GMEM_USABLE_BYTES
     } else {
         ADRENO740_GMEM_USABLE_BYTES
+    }
+}
+
+/// NM0: GMEM tile maximum per chip (A740 2016 x 2032; gen8 A830 / A840 16416 x 16384, Mesa
+/// freedreno_devices.py), mirroring the C++ planner's chip-instantiated limits.
+#[inline]
+pub const fn tile_max_for_chip(chip_id: u32) -> (u32, u32) {
+    if native_metal_schema::is_gen8_adreno_chip(chip_id) {
+        (native_metal_schema::ADRENO840_TILE_MAX_W, native_metal_schema::ADRENO840_TILE_MAX_H)
+    } else {
+        (ADRENO740_TILE_MAX_W, ADRENO740_TILE_MAX_H)
+    }
+}
+/// GMEM tile alignment per chip (Mesa freedreno_devices.py tile_align_w / tile_align_h: A740 and
+/// the 3-slice A840 are both 96 x 32; the 2-slice A840 0x...a21, 64 x 32, is not a supported chip).
+#[inline]
+pub const fn tile_align_for_chip(chip_id: u32) -> (u32, u32) {
+    if chip_id == native_metal_schema::ADRENO840_CHIP_ID {
+        (native_metal_schema::ADRENO840_TILE_ALIGN_W, native_metal_schema::ADRENO840_TILE_ALIGN_H)
+    } else {
+        (ADRENO740_TILE_ALIGN_W, ADRENO740_TILE_ALIGN_H)
     }
 }
 pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
@@ -116,6 +141,8 @@ const fn base_cpp_ubwc(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
         || pixel_format == PixelFormat::Rgb10A2Uint as u16
         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
+        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
+        || pixel_format == PixelFormat::Bgr10XrSrgb as u16
         || pixel_format == PixelFormat::Rg11B10Float as u16
         || pixel_format == PixelFormat::Depth32Float as u16
     {
@@ -147,6 +174,8 @@ const fn ubwc_blocksize(pixel_format: u16, base_cpp: u32, samples: u32) -> Optio
         return match samples {
             2 => Some((8, 4)),
             4 => Some((4, 4)),
+            // iceland NMF2 (NM_A840_MSAA8): Mesa fd6_layout.c <=2cpp@8x special case {4,2}.
+            8 => Some((4, 2)),
             _ => None,
         };
     }
@@ -176,7 +205,9 @@ pub fn compute_ubwc4_layout(
         return None;
     }
     let samples = if sample_count == 0 { 1 } else { sample_count };
-    if !matches!(samples, 1 | 2 | 4) {
+    // iceland NMF2 (NM_A840_MSAA8): 8 accepted here (Mesa fd6_layout.c cpp table covers it);
+    // the ObjC creation layer keeps A7XX at 1/2/4 and gen8 <=64bpp-only.
+    if !matches!(samples, 1 | 2 | 4 | 8) {
         return None;
     }
     let mips = if mip_levels == 0 { 1 } else { mip_levels };
@@ -337,9 +368,13 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
         || pixel_format == PixelFormat::Rgb10A2Uint as u16
         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
+        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
+        || pixel_format == PixelFormat::Bgr10XrSrgb as u16
         || pixel_format == PixelFormat::Rg11B10Float as u16
         || pixel_format == PixelFormat::Rgb9E5Float as u16
         || pixel_format == PixelFormat::Depth32Float as u16
+        || pixel_format == PixelFormat::Depth24Stencil8 as u16
+        || pixel_format == PixelFormat::X24S8Uint as u16
         || pixel_format == PixelFormat::Depth32FloatStencil8 as u16
     {
         4
@@ -392,7 +427,8 @@ pub fn compute_tiled63_layout(
         return None;
     }
     let samples = if sample_count == 0 { 1 } else { sample_count };
-    if !matches!(samples, 1 | 2 | 4) {
+    // iceland NMF2 (NM_A840_MSAA8): 8 accepted (creation gates keep A7XX at 1/2/4).
+    if !matches!(samples, 1 | 2 | 4 | 8) {
         return None;
     }
     let (bw, bh, bpb) = format_block_info(pixel_format);
@@ -652,6 +688,8 @@ pub const fn blit_can_resolve(pixel_format: u16) -> bool {
         || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
+        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
+        || pixel_format == PixelFormat::Bgr10XrSrgb as u16
 }
 
 /// Exact mirror of `cpp/pm4-a740/src/gmem_a740.cpp::attachment_safe_for_fast_gmem_resolve`
@@ -934,7 +972,8 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         };
     }
     let samples = sample_count.max(1);
-    if !matches!(samples, 1 | 2 | 4) {
+    // iceland NMF2 (NM_A840_MSAA8): 8 is a supported sample count on this path.
+    if !matches!(samples, 1 | 2 | 4 | 8) {
         return RenderModeDecision::Sysmem {
             reason: "unsupported_sample_count",
         };
@@ -1027,13 +1066,12 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
     }
 
     // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM block layout math.
-    let mut tile_align_w = ADRENO740_TILE_ALIGN_W;
+    let (mut tile_align_w, tile_align_h) = tile_align_for_chip(chip_id);
     let mut block_align_shift = 3u32;
     if min_cpp == 1 && (tile_align_w % 64) != 0 {
         tile_align_w *= 2;
         block_align_shift -= 1;
     }
-    let tile_align_h = ADRENO740_TILE_ALIGN_H;
     let gmem_align = (1u32 << block_align_shift) * tile_align_w * tile_align_h;
     let mut gmem_blocks = gmem_usable_bytes_for_chip(chip_id) / gmem_align;
     let mut rem_cpp = cpp_total;
@@ -1053,10 +1091,9 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
     }
 
-    let max_w = (ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
-        * tile_align_w;
-    let max_h = (ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
-        * tile_align_h;
+    let (tile_max_w, tile_max_h) = tile_max_for_chip(chip_id);
+    let max_w = (tile_max_w.min(align_up_u32(render_w, tile_align_w)) / tile_align_w) * tile_align_w;
+    let max_h = (tile_max_h.min(align_up_u32(render_h, tile_align_h)) / tile_align_h) * tile_align_h;
     let mut best_w = 0u32;
     let mut best_h = 0u32;
     let mut best_tiles = u32::MAX;
@@ -1246,7 +1283,11 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rg11B10Float as u16
         || pixel_format == PixelFormat::Rgb9E5Float as u16
         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
+        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
+        || pixel_format == PixelFormat::Bgr10XrSrgb as u16
         || pixel_format == PixelFormat::Depth32Float as u16
+        || pixel_format == PixelFormat::Depth24Stencil8 as u16
+        || pixel_format == PixelFormat::X24S8Uint as u16
     {
         4
     } else {
@@ -1256,13 +1297,111 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
     }
 }
 
+/// ASTC block dims by block size (all 14 sizes x LDR/sRGB/HDR share dims; Mesa
+/// fd6_format_table.c ASTC_4x4..ASTC_12x12 rows). Returns (0, 0) for non-ASTC formats.
+const fn astc_block_dims(pixel_format: u16) -> (u32, u32) {
+    if pixel_format == PixelFormat::Astc4x4Srgb as u16
+        || pixel_format == PixelFormat::Astc4x4Ldr as u16
+        || pixel_format == PixelFormat::Astc4x4Hdr as u16
+    {
+        (4, 4)
+    } else if pixel_format == PixelFormat::Astc5x4Srgb as u16
+        || pixel_format == PixelFormat::Astc5x4Ldr as u16
+        || pixel_format == PixelFormat::Astc5x4Hdr as u16
+    {
+        (5, 4)
+    } else if pixel_format == PixelFormat::Astc5x5Srgb as u16
+        || pixel_format == PixelFormat::Astc5x5Ldr as u16
+        || pixel_format == PixelFormat::Astc5x5Hdr as u16
+    {
+        (5, 5)
+    } else if pixel_format == PixelFormat::Astc6x5Srgb as u16
+        || pixel_format == PixelFormat::Astc6x5Ldr as u16
+        || pixel_format == PixelFormat::Astc6x5Hdr as u16
+    {
+        (6, 5)
+    } else if pixel_format == PixelFormat::Astc6x6Srgb as u16
+        || pixel_format == PixelFormat::Astc6x6Ldr as u16
+        || pixel_format == PixelFormat::Astc6x6Hdr as u16
+    {
+        (6, 6)
+    } else if pixel_format == PixelFormat::Astc8x5Srgb as u16
+        || pixel_format == PixelFormat::Astc8x5Ldr as u16
+        || pixel_format == PixelFormat::Astc8x5Hdr as u16
+    {
+        (8, 5)
+    } else if pixel_format == PixelFormat::Astc8x6Srgb as u16
+        || pixel_format == PixelFormat::Astc8x6Ldr as u16
+        || pixel_format == PixelFormat::Astc8x6Hdr as u16
+    {
+        (8, 6)
+    } else if pixel_format == PixelFormat::Astc8x8Srgb as u16
+        || pixel_format == PixelFormat::Astc8x8Ldr as u16
+        || pixel_format == PixelFormat::Astc8x8Hdr as u16
+    {
+        (8, 8)
+    } else if pixel_format == PixelFormat::Astc10x5Srgb as u16
+        || pixel_format == PixelFormat::Astc10x5Ldr as u16
+        || pixel_format == PixelFormat::Astc10x5Hdr as u16
+    {
+        (10, 5)
+    } else if pixel_format == PixelFormat::Astc10x6Srgb as u16
+        || pixel_format == PixelFormat::Astc10x6Ldr as u16
+        || pixel_format == PixelFormat::Astc10x6Hdr as u16
+    {
+        (10, 6)
+    } else if pixel_format == PixelFormat::Astc10x8Srgb as u16
+        || pixel_format == PixelFormat::Astc10x8Ldr as u16
+        || pixel_format == PixelFormat::Astc10x8Hdr as u16
+    {
+        (10, 8)
+    } else if pixel_format == PixelFormat::Astc10x10Srgb as u16
+        || pixel_format == PixelFormat::Astc10x10Ldr as u16
+        || pixel_format == PixelFormat::Astc10x10Hdr as u16
+    {
+        (10, 10)
+    } else if pixel_format == PixelFormat::Astc12x10Srgb as u16
+        || pixel_format == PixelFormat::Astc12x10Ldr as u16
+        || pixel_format == PixelFormat::Astc12x10Hdr as u16
+    {
+        (12, 10)
+    } else if pixel_format == PixelFormat::Astc12x12Srgb as u16
+        || pixel_format == PixelFormat::Astc12x12Ldr as u16
+        || pixel_format == PixelFormat::Astc12x12Hdr as u16
+    {
+        (12, 12)
+    } else {
+        (0, 0)
+    }
+}
+
 /// Returns `(block_width, block_height, bytes_per_block)` for any known single-plane `PixelFormat`.
 /// - Uncompressed formats: `(1, 1, bytes_per_pixel(fmt))`
 /// - `BC1` / `BC4`: `(4, 4, 8)`
 /// - `BC2` / `BC3` / `BC5` / `BC6H` / `BC7`: `(4, 4, 16)`
 /// - `None`, multi-plane YCbCr, or unknown formats: `(0, 0, 0)`.
 pub const fn format_block_info(pixel_format: u16) -> (u32, u32, u32) {
-    if pixel_format == PixelFormat::Bc1Rgba as u16
+    // ETC2 / EAC (4x4 blocks; Mesa fd6_format_table.c ETC2 rows): 8 B for ETC2_RGB8(RGB8A1)/EAC_R11,
+    // 16 B for EAC_RG11/EAC_RGBA8.
+    if pixel_format == PixelFormat::EacR11Unorm as u16
+        || pixel_format == PixelFormat::EacR11Snorm as u16
+        || pixel_format == PixelFormat::Etc2Rgb8 as u16
+        || pixel_format == PixelFormat::Etc2Rgb8Srgb as u16
+        || pixel_format == PixelFormat::Etc2Rgb8a1 as u16
+        || pixel_format == PixelFormat::Etc2Rgb8a1Srgb as u16
+    {
+        (4, 4, 8)
+    } else if pixel_format == PixelFormat::EacRg11Unorm as u16
+        || pixel_format == PixelFormat::EacRg11Snorm as u16
+        || pixel_format == PixelFormat::EacRgba8 as u16
+        || pixel_format == PixelFormat::EacRgba8Srgb as u16
+    {
+        (4, 4, 16)
+    } else if astc_block_dims(pixel_format).0 > 0 {
+        // ASTC: every block size is one 16-byte block (Mesa fd6_format_table.c ASTC rows).
+        let (bw, bh) = astc_block_dims(pixel_format);
+        (bw, bh, 16)
+    } else if pixel_format == PixelFormat::Bc1Rgba as u16
         || pixel_format == PixelFormat::Bc1RgbaSrgb as u16
         || pixel_format == PixelFormat::Bc4RUnorm as u16
         || pixel_format == PixelFormat::Bc4RSnorm as u16
@@ -1408,6 +1547,8 @@ pub fn validate_present_drawable_target(desc: &NmResourceDescriptor) -> Result<(
         || desc.pixel_format == PixelFormat::Rgba8UnormSrgb as u16
         || desc.pixel_format == PixelFormat::Rgb10A2Unorm as u16
         || desc.pixel_format == PixelFormat::Bgr10A2Unorm as u16
+        || desc.pixel_format == PixelFormat::Bgr10XrUnorm as u16
+        || desc.pixel_format == PixelFormat::Bgr10XrSrgb as u16
         || desc.pixel_format == PixelFormat::Rgba16Float as u16;
     if !valid_fmt {
         return Err("unsupported present drawable pixel format");

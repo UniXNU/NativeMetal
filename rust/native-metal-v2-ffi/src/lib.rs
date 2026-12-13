@@ -99,7 +99,7 @@ type ActiveTransport = backend_xnu_adreno::transport::iokit::IoKitAdrenoTranspor
 type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
 
 // Direct C ABI symbols provided by `libpm4_a740.a` and `libcompiler_shim.a` when linked into
-// `NativeAdrenoMetal.bundle` on macOS (`bl _nm_pm4_a740_emit_batch` — zero indirect PAC hazards).
+// `NMAdrenoMetal.bundle` on macOS (`bl _nm_pm4_a740_emit_batch` — zero indirect PAC hazards).
 #[allow(dead_code)]
 const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
 #[allow(dead_code)]
@@ -152,6 +152,10 @@ struct NmPm4EmitConfig {
     vsc_bo_va: u64,
     vsc_bo_bytes: u32,
     reserved_vsc: u32,
+    // iceland NMF3 (NM_A840_BORDER): gen8 TPL1 border-colour table (0 = no BASE registers).
+    border_table_va: u64,
+    border_table_bytes: u32,
+    reserved_border: u32,
 }
 
 #[repr(C)]
@@ -246,6 +250,210 @@ unsafe extern "C" {
         out_capacity_words: u32,
         out_word_count: *mut u32,
     ) -> i32;
+    // NM0: the A8XX instantiation of the same emitter (cpp/pm4-a8xx, linked into libpm4_a740.a).
+    fn nm_pm4_a8xx_emit_batch_inprocess_borrowed(
+        batch_bytes: *const u8,
+        batch_len: usize,
+        expected_as_generation: u64,
+        config: *const NmPm4EmitConfig,
+        out_result: *mut NmPm4SegmentedResult,
+    ) -> i32;
+    fn nm_pm4_a8xx_emit_batch_inprocess_borrowed_with_oq(
+        batch_bytes: *const u8,
+        batch_len: usize,
+        expected_as_generation: u64,
+        config: *const NmPm4EmitConfig,
+        oq_config: *const NmPm4OqConfig,
+        out_result: *mut NmPm4SegmentedResult,
+    ) -> i32;
+    fn nm_pm4_a8xx_release_borrowed();
+    fn nm_pm4_a8xx_take_last_failure(
+        site_out: *mut core::ffi::c_char,
+        site_cap: usize,
+        cmd_index_out: *mut u32,
+        opcode_out: *mut u32,
+    ) -> i32;
+    fn nm_pm4_a8xx_last_error_detail() -> *const core::ffi::c_char;
+    fn nm_pm4_a8xx_compile_pso_draw_state(
+        pl: *const native_metal_schema::NmRenderPipelinePayload,
+        mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
+        link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
+        ext2: *const native_metal_schema::NmRenderPipelineExt2Payload,
+        out_words: *mut u32,
+        out_capacity_words: u32,
+        out_word_count: *mut u32,
+    ) -> i32;
+}
+
+/// NM0: which PM4 emitter instantiation serves a chip, decided by the backend's chip profile
+/// (`backend_xnu_adreno::chip`). Gen8 chips get the A8XX instantiation only when their profile says
+/// `pm4_backend_ready` (A840 after M4-lite, A830 after the Route 3 device smoke); a gen8 profile
+/// with the bit cleared is still refused, so the gate is a single reversible switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pm4Route {
+    A7xx,
+    A8xx,
+    Refuse,
+}
+
+/// Chips whose live emit config carries the LRZ scratch and tracker: the A7XX route and, of the gen8 chips, the
+/// Adreno 840 (the A8XX emitter has that chip's LRZ layout).
+#[must_use]
+pub fn pm4_lrz_for_chip(chip_id: u32) -> bool {
+    pm4_route_for_chip(chip_id) == Pm4Route::A7xx || chip_id == native_metal_schema::ADRENO840_CHIP_ID
+}
+
+/// Size of the LRZ scratch BO; a quarter of it is one tracker slot (the two LRZ images of one depth target and
+/// their fast-clear block). 2 MiB upstream. The Adreno 840 gets 4 MiB: a depth target of 3392 x 2400 (the
+/// OnePlus Pad 4 panel) needs 616 256 bytes in that chip's layout, more than a 512 KiB slot.
+#[must_use]
+#[cfg_attr(any(not(target_os = "macos"), feature = "host-mock"), allow(dead_code))]
+fn lrz_scratch_bytes_for_chip(chip_id: u32) -> u64 {
+    if chip_id == native_metal_schema::ADRENO840_CHIP_ID {
+        4 * 1024 * 1024
+    } else {
+        2 * 1024 * 1024
+    }
+}
+
+/// iceland NMF3 (NM_A840_BORDER): TPL1 border-colour table size: 6 builtin 128-byte entries
+/// (Turnip TU_BORDER_COLOR_BUILTIN) plus 256 custom slots, 128 bytes each.
+pub const NM_BORDER_TABLE_BYTES: u64 = (6 + 256) * 128;
+
+/// iceland NMF3: the border table exists only on gen8 with NM_A840_BORDER unset or non-"0"
+/// (read once, like the LRZ/VSC disables in batch_commit).
+fn border_table_enabled(chip_id: u32) -> bool {
+    if !native_metal_schema::is_gen8_adreno_chip(chip_id) {
+        return false;
+    }
+    static BORDER_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*BORDER_DISABLED.get_or_init(|| {
+        matches!(std::env::var("NM_A840_BORDER").as_deref(), Ok(v) if v == "0")
+    })
+}
+
+/// iceland NMF3: lazily allocate (or reuse) the device-lifetime border-colour table BO.
+/// Returns `(gpu_va, size_bytes)`. Caller holds the DeviceInner lock.
+fn ensure_border_table(
+    g: &mut DeviceInner,
+    chip_id: u32,
+    as_gen: u64,
+) -> Option<(u64, u32)> {
+    if !border_table_enabled(chip_id) {
+        return None;
+    }
+    if let Some((saved_gen, _, va, sz)) = g.border_table_bo {
+        if saved_gen == as_gen && va != 0 && sz > 0 {
+            return Some((va, sz));
+        }
+    }
+    if let Some((_, old_tok, _, _)) = g.border_table_bo.take() {
+        if g.backend.free_bo(old_tok).is_err() {
+            g.queue_failed_bo_free(old_tok);
+        }
+    }
+    let req = ResourceAllocRequest {
+        kind: ResourceKind::Buffer as u16,
+        size_bytes: NM_BORDER_TABLE_BYTES,
+        align_bytes: 4096,
+        layout: ImageLayout::Linear as u16,
+        pixel_format: 0,
+        width: NM_BORDER_TABLE_BYTES as u32,
+        height: 1,
+        stride_bytes: NM_BORDER_TABLE_BYTES as u32,
+        visibility: NmVisibilityContract {
+            coherency_mode: CoherencyMode::OwnedCoherent as u32,
+            cpu_access_mask: 3,
+            gpu_access_mask: 3,
+            capability_flags: 0,
+        },
+        external_handle: None,
+    };
+    let desc = g.backend.allocate_or_import(&req).ok()?;
+    if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
+        let zero_n = len.min(NM_BORDER_TABLE_BYTES as usize);
+        if !ptr.is_null() && zero_n > 0 {
+            unsafe {
+                core::ptr::write_bytes(ptr, 0, zero_n);
+            }
+        }
+    }
+    let _ = g.backend.make_gpu_visible(desc.token);
+    let va = desc.gpu_addr.va;
+    let sz = NM_BORDER_TABLE_BYTES as u32;
+    g.border_table_bo = Some((as_gen, desc.token, va, sz));
+    Some((va, sz))
+}
+
+/// iceland NMF3: the device border-colour table resource for the front end (slot 0..5 builtin,
+/// then custom slots the front end fills through `cpu_ptr` and publishes with
+/// `nm_v2_resource_mark_cpu_written`). `NM_V2_ERR_UNSUPPORTED` when there is no table (not gen8,
+/// NM_A840_BORDER=0, or no live allocation).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_border_table(
+    dev: *mut NmV2Device,
+    out_res: *mut NmV2ResourceInfo,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_res.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let as_gen = g.backend.address_space_generation();
+        let Some((va, sz)) = ensure_border_table(&mut g, d.chip_id, as_gen) else {
+            unsafe {
+                *out_res = NmV2ResourceInfo::default();
+            }
+            return NM_V2_ERR_UNSUPPORTED;
+        };
+        let Some((_, tok, _, _)) = g.border_table_bo else {
+            return NM_V2_ERR_UNSUPPORTED;
+        };
+        let cpu_ptr = g
+            .backend
+            .bo_cpu_ptr(tok)
+            .map(|(p, _)| p.cast::<c_void>())
+            .unwrap_or(core::ptr::null_mut());
+        unsafe {
+            *out_res = NmV2ResourceInfo {
+                token_id: tok.id,
+                token_generation: tok.generation,
+                token_kind: tok.kind,
+                token_flags: tok.flags,
+                gpu_va: va,
+                size_bytes: u64::from(sz),
+                cpu_ptr,
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                stride_bytes: sz,
+            };
+        }
+        NM_V2_OK
+    })
+}
+
+#[must_use]
+pub fn pm4_route_for_chip(chip_id: u32) -> Pm4Route {
+    use backend_xnu_adreno::chip::{lookup_chip_profile, AdrenoGeneration};
+    match lookup_chip_profile(chip_id) {
+        Some(p) if p.generation == AdrenoGeneration::Gen8 => {
+            if p.pm4_backend_ready {
+                Pm4Route::A8xx
+            } else {
+                Pm4Route::Refuse
+            }
+        }
+        Some(_) => Pm4Route::A7xx,
+        // A750 has no chip.rs profile; it is an A7XX chip the planner already supports.
+        None if native_metal_schema::is_supported_adreno_chip(chip_id)
+            && !native_metal_schema::is_gen8_adreno_chip(chip_id) =>
+        {
+            Pm4Route::A7xx
+        }
+        None => Pm4Route::Refuse,
+    }
 }
 
 pub const NM_V2_OK: i32 = 0;
@@ -411,7 +619,7 @@ struct DeviceInner {
     root_dirty_byte_range: metal_plan::FxHashMap<u64, Option<(u64, u64)>>,
     /// R15-1: Reusable Phase 3 set of verified Managed NoCopy root IDs for O(1) lookup.
     managed_roots_phase3: metal_plan::FxHashSet<u64>,
-    /// Lazily allocated persistent 2 MiB zeroed scratch BO for Sysmem Hardware LRZ:
+    /// Lazily allocated persistent zeroed scratch BO (`lrz_scratch_bytes_for_chip`) for Sysmem Hardware LRZ:
     /// `(as_generation, token, gpu_va, size_bytes)`.
     lrz_scratch_bo: Option<(u64, NmResourceToken, u64, u32)>,
     lrz_last_used: Option<std::time::Instant>,
@@ -421,6 +629,10 @@ struct DeviceInner {
     /// Lazily allocated persistent 8 MiB zeroed BO for Adreno 740/750 Hardware VSC Binning:
     /// `(as_generation, token, gpu_va, size_bytes)`.
     vsc_bo: Option<(u64, NmResourceToken, u64, u32)>,
+    /// iceland NMF3: lazily allocated persistent TPL1 border-colour table BO (gen8 only):
+    /// `(as_generation, token, gpu_va, size_bytes)`. 6 builtin 128-byte entries followed by
+    /// custom slots; device-lifetime, never freed while the device lives.
+    border_table_bo: Option<(u64, NmResourceToken, u64, u32)>,
     /// Freed BO `(va, size_bytes)` ranges pending cross-pass LRZ slot invalidation in Phase 2.
     pending_lrz_invalidations: Vec<(u64, u64)>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
@@ -456,15 +668,28 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
     | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
     | native_metal_schema::batch_flags::ALLOW_UBWC;
 
+/// Batch flags for a chip. A7XX keeps the upstream flags unchanged, and so does the A840: its owned
+/// render targets may be UBWC (the fdl6 UBWC layout is the same for a6xx..a8xx; UBWC 6.0, highest bank
+/// bit 16 are mode-register values our kernel programs). The A830 plans without UBWC as before.
+#[must_use]
+pub const fn xnu_batch_flags_for_chip(chip_id: u32) -> u32 {
+    if native_metal_schema::is_gen8_adreno_chip(chip_id) && chip_id != native_metal_schema::ADRENO840_CHIP_ID {
+        XNU_BATCH_FLAGS & !native_metal_schema::batch_flags::ALLOW_UBWC
+    } else {
+        XNU_BATCH_FLAGS
+    }
+}
+
 impl DeviceInner {
     /// A plan for a new command buffer: a pooled one when available, else a fresh one.
     fn checkout_plan(&mut self, batch_id: u64) -> CommandPlan {
+        let flags = xnu_batch_flags_for_chip(self.backend.device_info().chip_id);
         let mut plan = match self.plan_pool.pop() {
             Some(mut p) => {
-                p.reset_for_reuse(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
+                p.reset_for_reuse(batch_id, BackendKind::XnuAdreno, 0, flags);
                 p
             }
-            None => CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS),
+            None => CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, flags),
         };
         // #250.1 + Stage B Run #7: Match exact downstream NmPm4EmitConfig IB limits so planner
         // GMEM fusion and high-draw WindowServer passes (41+ draws) never hit 256-BO / 1024-reloc caps.
@@ -485,7 +710,8 @@ impl DeviceInner {
     /// Returns a frozen (or abandoned) plan to the pool.
     fn checkin_plan(&mut self, mut plan: CommandPlan) {
         if self.plan_pool.len() < MAX_POOLED_PLANS {
-            plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
+            let flags = xnu_batch_flags_for_chip(self.backend.device_info().chip_id);
+            plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, flags);
             self.plan_pool.push(plan);
         }
     }
@@ -535,6 +761,9 @@ impl Drop for DeviceInner {
             let _ = self.backend.free_bo(tok);
         }
         if let Some((_, tok, _, _)) = self.vsc_bo.take() {
+            let _ = self.backend.free_bo(tok);
+        }
+        if let Some((_, tok, _, _)) = self.border_table_bo.take() {
             let _ = self.backend.free_bo(tok);
         }
     }
@@ -926,6 +1155,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             lrz_commit_pins: 0,
             pending_lrz_bo_frees: Vec::new(),
             vsc_bo: None,
+            border_table_bo: None,
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
             plan_pool: Vec::new(),
@@ -969,7 +1199,9 @@ pub extern "C" fn nm_v2_device_create(
         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
         let transport = {
             let _ = accelerator_port;
-            backend_xnu_adreno::transport::MockXnuTransport::default()
+            // NM_V2_MOCK_DEVICE=a840: the host mock answers our A840 kernel's DeviceInfo / Query flags.
+            let mock = std::env::var("NM_V2_MOCK_DEVICE").ok();
+            backend_xnu_adreno::transport::MockXnuTransport::for_mock_device(mock.as_deref())
         };
 
         let backend = match XnuAdrenoBackend::new(transport, 1) {
@@ -1045,10 +1277,14 @@ pub extern "C" fn nm_v2_device_get_info(
         };
         let di = g.backend.device_info();
         let params = g.backend.params();
+        let chip_id = if di.chip_id != 0 { di.chip_id } else { ADRENO740_CHIP_ID };
+        // A kernel that leaves GMEM size 0 gets the chip profile's (A750 has no profile: A740 value).
+        let profile_gmem = backend_xnu_adreno::chip::lookup_chip_profile(chip_id)
+            .map_or(ADRENO740_GMEM_BYTES, |p| p.gmem_bytes);
         unsafe {
             *out_info = NmV2DeviceInfo {
-                chip_id: if di.chip_id != 0 { di.chip_id } else { ADRENO740_CHIP_ID },
-                gmem_bytes: if di.gmem_bytes != 0 { di.gmem_bytes } else { ADRENO740_GMEM_BYTES },
+                chip_id,
+                gmem_bytes: if di.gmem_bytes != 0 { di.gmem_bytes } else { profile_gmem },
                 gpu_core_count: 8,
                 owned_coherent: u32::from(g.backend.owned_is_coherent()),
                 va_start: di.va_start,
@@ -1148,6 +1384,84 @@ pub extern "C" fn nm_v2_device_reset_telemetry(dev: *mut NmV2Device) -> i32 {
     })
 }
 
+/// What the kernel says about the GPU, asked outside a fence wait (iceland NMNEXT 0017).
+pub const NM_V2_DEVICE_STATE_OK: u32 = 0;
+/// A GPU restart failed since the last poll: the address-space generation moved and in-flight batches were abandoned.
+pub const NM_V2_DEVICE_STATE_LOST: u32 = 1;
+/// The kernel did not answer the status call (the accelerator is gone or the call failed).
+pub const NM_V2_DEVICE_STATE_NO_ANSWER: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NmV2DeviceStatus {
+    /// GPU restarts that failed (the kernel's `faults`).
+    pub faults: u64,
+    /// GPU restarts that worked (the kernel's `suspends`): every client goes on, nothing is reset here.
+    pub suspends: u64,
+    pub address_space_generation: u64,
+    pub inflight_batches: u32,
+    pub state: u32,
+}
+
+/// Polls the kernel's GPU status (`XnuAdrenoBackend::poll_status`: no trap while the shared status page is
+/// unchanged) for a caller that is not inside `nm_v2_wait_fence`, e.g. after a wait that timed out.
+/// A failed restart is reported once as `NM_V2_ERR_FAULT` / `NM_V2_DEVICE_STATE_LOST`, after the same reset the
+/// fence wait runs: the registry follows the backend's new generation and in-flight batches are abandoned
+/// (`sync_registry_generation` -> `on_device_reset`). A restart that worked returns `NM_V2_OK` with `suspends` moved.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_poll_status(
+    dev: *mut NmV2Device,
+    out_status: *mut NmV2DeviceStatus,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_status.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let (rc, state, faults, suspends) = match g.backend.poll_status() {
+            Ok(st) => (NM_V2_OK, NM_V2_DEVICE_STATE_OK, st.faults, st.suspends),
+            Err(backend_xnu_adreno::XnuAdrenoError::GpuFault { faults_after, .. }) => {
+                g.sync_registry_generation();
+                d.retired_fence.store(0, Ordering::Release);
+                let suspends = g.backend.poll_status().map(|s| s.suspends).unwrap_or(0);
+                (NM_V2_ERR_FAULT, NM_V2_DEVICE_STATE_LOST, faults_after, suspends)
+            }
+            Err(_) => (NM_V2_ERR_BACKEND, NM_V2_DEVICE_STATE_NO_ANSWER, 0, 0),
+        };
+        let status = NmV2DeviceStatus {
+            faults,
+            suspends,
+            address_space_generation: g.backend.address_space_generation(),
+            inflight_batches: g.lifecycle.inflight_count() as u32,
+            state,
+        };
+        unsafe { *out_status = status };
+        rc
+    })
+}
+
+/// Host mock only: sets the status the mock kernel answers (iceland NMNEXT 0017; the ObjC host test's way in).
+#[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_mock_set_status(dev: *mut NmV2Device, faults: u64, suspends: u64) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let t = g.backend.transport_mut();
+        t.faults = faults;
+        t.suspends = suspends;
+        NM_V2_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64) -> i32 {
     guard_ffi(|| {
@@ -1228,6 +1542,23 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
             }
         }
         g.plan_pool = Vec::new();
+        NM_V2_OK
+    })
+}
+
+/// iceland GBO: bytes of the idle IB BOs the backend holds for reuse, i.e. what
+/// `nm_v2_device_purge_pools` gives back; the front end counts them in its memory-pressure trim.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_pooled_ib_bytes(dev: *mut NmV2Device, out_bytes: *mut u64) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_bytes.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        unsafe { *out_bytes = g.backend.pooled_ib_bytes() };
         NM_V2_OK
     })
 }
@@ -2693,20 +3024,26 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         let fs_va = fs_desc.gpu_addr.va;
         let pso_pl = pso.to_payload(vs_va, fs_va);
         let mrt_pl = ext.map(|e| e.to_payload());
+        let route = pm4_route_for_chip(g.backend.device_info().chip_id);
         drop(g);
 
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         {
-            let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state(
-                    &pso_pl,
-                    mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
-                    link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
-                    ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
-                    out_dwords,
-                    max_dwords,
-                    out_written_dwords,
-                )
+            let mrt_p = mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _);
+            let link_p = link.as_ref().map_or(core::ptr::null(), |l| l as *const _);
+            let ext2_p = ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _);
+            let st = match route {
+                Pm4Route::A7xx => unsafe {
+                    nm_pm4_a740_compile_pso_draw_state(
+                        &pso_pl, mrt_p, link_p, ext2_p, out_dwords, max_dwords, out_written_dwords,
+                    )
+                },
+                Pm4Route::A8xx => unsafe {
+                    nm_pm4_a8xx_compile_pso_draw_state(
+                        &pso_pl, mrt_p, link_p, ext2_p, out_dwords, max_dwords, out_written_dwords,
+                    )
+                },
+                Pm4Route::Refuse => return NM_V2_ERR_UNSUPPORTED,
             };
             if st == 0 {
                 NM_V2_OK
@@ -2716,7 +3053,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         }
         #[cfg(not(all(target_os = "macos", not(test), not(feature = "host-mock"))))]
         {
-            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
+            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt, route);
             // Non-macOS / `cargo test` deterministic mock (real C++ compiler is verified by
             // `pm4_a740_test` + macOS ObjC++ host test linking `libpm4_a740.a`).
             if max_dwords < 4 {
@@ -4864,6 +5201,7 @@ pub extern "C" fn nm_v2_batch_has_write_to(
         let Ok(g) = d.inner.lock() else {
             return 0;
         };
+        let target_tok = g.registry.get_any_by_id(token_id).map(|r| r.descriptor.token);
         let target_root_id = g
             .view_to_root
             .get(&token_id)
@@ -4874,8 +5212,16 @@ pub extern "C" fn nm_v2_batch_has_write_to(
             return 0;
         };
         if p.has_write_matching(|tok| {
+            if tok.id == token_id {
+                return true;
+            }
+            if let Some(t) = target_tok {
+                if g.registry.get_any(tok).is_some() {
+                    return g.registry.resources_alias(t, tok);
+                }
+            }
             let root_id = g.view_to_root.get(&tok.id).map(|r| r.id).unwrap_or(tok.id);
-            tok.id == token_id || root_id == target_root_id
+            root_id == target_root_id
         }) {
             1
         } else {
@@ -5094,8 +5440,18 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
         } else {
             Vec::new()
         };
+        // The front end passes the device chip in driver_feature_bits[31:0]. Gen8 chips key their
+        // own pipelines; A7XX keeps the upstream key (A740 id; the chip still differs in the bits).
+        let feature_chip = (driver_feature_bits & 0xFFFF_FFFF) as u32;
+        let key_chip = if native_metal_schema::is_gen8_adreno_chip(feature_chip)
+            && native_metal_schema::is_supported_adreno_chip(feature_chip)
+        {
+            feature_chip
+        } else {
+            ADRENO740_CHIP_ID
+        };
         let key = PipelineCacheKeyInput {
-            chip_id: ADRENO740_CHIP_ID,
+            chip_id: key_chip,
             compiler_rev: rev_str.to_string(),
             shader_abi,
             shader_content_hash: sh,
@@ -5876,6 +6232,32 @@ pub extern "C" fn nm_v2_batch_signal_event(
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
+    })
+}
+
+// iceland NMUP7 (0048): restored from upstream f884d7e (huanmeng, MIT); upstream bd92010 dropped this export
+// while NativeMetalV2FFI.h, the .mm and the tests still use it.
+/// Record a 64-bit GPU `CP_ALWAYS_ON_COUNTER` (19.2 MHz) sample into `dst` at `dst_offset`
+/// (8-byte aligned) at this point of the batch. Used for opt-in real GPU command-buffer times.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_write_timestamp(
+    batch: *mut NmV2CommandBatch,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    dst_offset: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || dst_id == 0 || (dst_offset & 7) != 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.write_timestamp(token_from_raw(dst_id, dst_gen, dst_kind, dst_flags), dst_offset);
+        NM_V2_OK
     })
 }
 
@@ -7599,9 +7981,7 @@ fn batch_commit_impl(
             next_id,
             BackendKind::XnuAdreno,
             0,
-            native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
-                | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
-                | native_metal_schema::batch_flags::ALLOW_UBWC,
+            xnu_batch_flags_for_chip(d.chip_id),
         );
         replacement.set_ib_limits(
             DESKTOP_MAX_DWORDS_PER_IB,
@@ -7620,7 +8000,7 @@ fn batch_commit_impl(
         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
         let oq_scratch = taken_plan.oq_scratch();
-        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes) = {
+        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, border_table_va, border_table_bytes) = {
             let Ok(mut g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
             };
@@ -7670,6 +8050,8 @@ fn batch_commit_impl(
             let mut lrz_reset = false;
             let mut vsc_va = 0u64;
             let mut vsc_bytes = 0u32;
+            let mut border_va = 0u64;
+            let mut border_bytes = 0u32;
             let lrz_invals = if g.pending_lrz_invalidations.is_empty() {
                 Vec::new()
             } else {
@@ -7682,8 +8064,8 @@ fn batch_commit_impl(
                     matches!(std::env::var("NATIVE_METAL_DISABLE_LRZ").as_deref(), Ok(v) if !v.is_empty() && v != "0")
                 });
                 if !lrz_disabled {
-                    // Only allocate the 2 MiB wired LRZ scratch BO when a batch actually contains
-                    // a depth pass (2D desktop/UI clients with color-only passes pay 0 bytes!).
+                    // Only allocate the wired LRZ scratch BO (2 MiB; 4 MiB on the A840) when a batch actually
+                    // contains a depth pass (2D desktop/UI clients with color-only passes pay 0 bytes!).
                     let has_depth_rp = prepared.telemetry.depth_pass_count > 0;
                     let need_alloc = match g.lrz_scratch_bo {
                         Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
@@ -7706,16 +8088,16 @@ fn batch_commit_impl(
                             }
                             g.lrz_last_used = None;
                         }
-                        const LRZ_SCRATCH_BYTES: u64 = 2 * 1024 * 1024;
+                        let scratch_bytes = lrz_scratch_bytes_for_chip(d.chip_id);
                         let req = ResourceAllocRequest {
                             kind: ResourceKind::Buffer as u16,
-                            size_bytes: LRZ_SCRATCH_BYTES,
+                            size_bytes: scratch_bytes,
                             align_bytes: 4096,
                             layout: ImageLayout::Linear as u16,
                             pixel_format: 0,
-                            width: LRZ_SCRATCH_BYTES as u32,
+                            width: scratch_bytes as u32,
                             height: 1,
-                            stride_bytes: LRZ_SCRATCH_BYTES as u32,
+                            stride_bytes: scratch_bytes as u32,
                             visibility: NmVisibilityContract {
                                 coherency_mode: CoherencyMode::OwnedCoherent as u32,
                                 cpu_access_mask: 3,
@@ -7726,7 +8108,7 @@ fn batch_commit_impl(
                         };
                         if let Ok(desc) = g.backend.allocate_or_import(&req) {
                             if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
-                                let zero_n = len.min(LRZ_SCRATCH_BYTES as usize);
+                                let zero_n = len.min(scratch_bytes as usize);
                                 if !ptr.is_null() && zero_n > 0 {
                                     unsafe {
                                         core::ptr::write_bytes(ptr, 0, zero_n);
@@ -7735,7 +8117,7 @@ fn batch_commit_impl(
                             }
                             let _ = g.backend.make_gpu_visible(desc.token);
                             lrz_va = desc.gpu_addr.va;
-                            lrz_bytes = LRZ_SCRATCH_BYTES as u32;
+                            lrz_bytes = scratch_bytes as u32;
                             lrz_reset = true;
                             g.lrz_scratch_bo = Some((as_gen, desc.token, lrz_va, lrz_bytes));
                             g.lrz_last_used = Some(std::time::Instant::now());
@@ -7807,12 +8189,18 @@ fn batch_commit_impl(
                         }
                     }
                 }
+                // iceland NMF3: the gen8 border-colour table (33 KiB, device-lifetime). The
+                // emitter points TPL1_GFX/CS_BORDER_COLOR_BASE at it when present.
+                if let Some((va, sz)) = ensure_border_table(&mut g, d.chip_id, as_gen) {
+                    border_va = va;
+                    border_bytes = sz;
+                }
             }
             if lrz_va != 0 {
                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
             }
             let wire_buf = g.checkout_wire_buf();
-            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes)
+            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, border_va, border_bytes)
         };
         struct LrzCommitPin<'a> {
             inner: &'a std::sync::Mutex<DeviceInner>,
@@ -7842,6 +8230,8 @@ fn batch_commit_impl(
             lrz_invals,
             vsc_bo_va,
             vsc_bo_bytes,
+            border_table_va,
+            border_table_bytes,
             build_nm_pm4_oq_config(oq_scratch),
         );
 
@@ -7859,22 +8249,42 @@ fn batch_commit_impl(
         };
 
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-        struct BorrowedPm4Guard(NmPm4SegmentedResult);
+        struct BorrowedPm4Guard(NmPm4SegmentedResult, Pm4Route);
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         impl Drop for BorrowedPm4Guard {
             fn drop(&mut self) {
+                // Direct calls (no function pointers: keeps the PAC-free `bl` boundary of the bundle).
                 unsafe {
-                    nm_pm4_a740_release_borrowed();
+                    if self.1 == Pm4Route::A8xx {
+                        nm_pm4_a8xx_release_borrowed();
+                    } else {
+                        nm_pm4_a740_release_borrowed();
+                    }
                 }
             }
         }
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         let borrowed_pm4 = {
+            // NM0: emitter instantiation per chip profile (A840 -> A8XX; gen8 chips not pm4_backend_ready refused).
+            let route = pm4_route_for_chip(d.chip_id);
+            if route == Pm4Route::Refuse {
+                if let Ok(mut g) = d.inner.lock() {
+                    g.last_error = format!(
+                        "pm4: no live emitter for chip 0x{:08x} (gen8 profile not pm4_backend_ready)",
+                        d.chip_id
+                    );
+                }
+                return NM_V2_ERR_UNSUPPORTED;
+            }
+            // Of the gen8 chips only the A840 carries LRZ (the A8XX instance drops it for the others).
+            let lrz_on = pm4_lrz_for_chip(d.chip_id);
+            let (lrz_scratch_va, lrz_scratch_bytes) =
+                if lrz_on { (lrz_scratch_va, lrz_scratch_bytes) } else { (0, 0) };
             static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
                 std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
             });
-            let mut lrz_guard = d.lrz_tracker.lock().ok();
+            let mut lrz_guard = if lrz_on { d.lrz_tracker.lock().ok() } else { None };
             let lrz_tracker_ptr: *mut NmPm4LrzTracker = if let Some(ref mut tr) = lrz_guard {
                 if lrz_reset_tracker {
                     **tr = NmPm4LrzTracker::default();
@@ -7918,6 +8328,9 @@ fn batch_commit_impl(
                 vsc_bo_va,
                 vsc_bo_bytes,
                 reserved_vsc: 0,
+                border_table_va,
+                border_table_bytes,
+                reserved_border: 0,
             };
             let mut seg_res = NmPm4SegmentedResult {
                 words: core::ptr::null_mut(),
@@ -7944,7 +8357,29 @@ fn batch_commit_impl(
             };
             let oq_cfg = build_nm_pm4_oq_config(oq_scratch);
             let rc = unsafe {
-                if let Some(ref oq) = oq_cfg {
+                if route == Pm4Route::A8xx {
+                    // Gen8 occlusion queries: same scratch-slot contract, A8XX instance (ZPASS_DONE
+                    // sample counts; WFI + CP_BARRIER after each end and an RB_DONE_TS wait before
+                    // the results are read, see sysmem_3d.cpp emit_oq_end / emit_oq_epilogue).
+                    if let Some(ref oq) = oq_cfg {
+                        nm_pm4_a8xx_emit_batch_inprocess_borrowed_with_oq(
+                            frozen.batch_bytes.as_ptr(),
+                            frozen.batch_bytes.len(),
+                            as_gen,
+                            &cfg,
+                            oq,
+                            &mut seg_res,
+                        )
+                    } else {
+                        nm_pm4_a8xx_emit_batch_inprocess_borrowed(
+                            frozen.batch_bytes.as_ptr(),
+                            frozen.batch_bytes.len(),
+                            as_gen,
+                            &cfg,
+                            &mut seg_res,
+                        )
+                    }
+                } else if let Some(ref oq) = oq_cfg {
                     nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
                         frozen.batch_bytes.as_ptr(),
                         frozen.batch_bytes.len(),
@@ -7965,7 +8400,11 @@ fn batch_commit_impl(
             };
             if rc != 0 {
                 let pm4_detail = unsafe {
-                    let p = nm_pm4_a740_last_error_detail();
+                    let p = if route == Pm4Route::A8xx {
+                        nm_pm4_a8xx_last_error_detail()
+                    } else {
+                        nm_pm4_a740_last_error_detail()
+                    };
                     if p.is_null() {
                         ""
                     } else {
@@ -7974,7 +8413,8 @@ fn batch_commit_impl(
                 };
                 if let Ok(mut g) = d.inner.lock() {
                     g.last_error = format!(
-                        "nm_pm4_a740_emit_batch_inprocess status={} [{}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
+                        "nm_pm4_{}_emit_batch_inprocess status={} [{}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
+                        if route == Pm4Route::A8xx { "a8xx" } else { "a740" },
                         rc,
                         pm4_detail,
                         frozen.batch_bytes.len(),
@@ -7986,7 +8426,7 @@ fn batch_commit_impl(
                 }
                 return NM_V2_ERR_EMIT;
             }
-            BorrowedPm4Guard(seg_res)
+            BorrowedPm4Guard(seg_res, route)
         };
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         let seg_res = &borrowed_pm4.0;
@@ -8474,6 +8914,15 @@ fn batch_commit_impl(
 
         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
         let fence = {
+            // iceland NMUP7: the capture nm_v2_host_test_copy_last_frozen_batch reads (upstream 11518e0,
+            // huanmeng), dropped by bd92010 together with the export; verbatim from f884d7e.
+            #[cfg(any(test, feature = "host-mock"))]
+            {
+                g.last_frozen_batch_bytes.clear();
+                g.last_frozen_batch_bytes
+                    .extend_from_slice(&frozen.batch_bytes);
+                g.last_frozen_as_gen = as_gen;
+            }
             let nop = [0x7010_0001u32, 0u32];
             match g
                 .backend
@@ -8549,6 +8998,43 @@ fn batch_commit_impl(
         g.checkin_prepared_vecs(recycled_vecs);
         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
+        NM_V2_OK
+    })
+}
+
+// iceland NMUP7 (0048): restored from upstream f884d7e (huanmeng, MIT); upstream bd92010 dropped this export
+// while NativeMetalV2FFI.h, the .mm and the tests still use it.
+#[cfg(any(test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
+    dev: *mut NmV2Device,
+    out_buf: *mut u8,
+    buf_cap: usize,
+    out_len: *mut usize,
+    out_as_gen: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_len.is_null() || out_as_gen.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let n = g.last_frozen_batch_bytes.len();
+        unsafe {
+            *out_len = n;
+            *out_as_gen = g.last_frozen_as_gen;
+        }
+        if n == 0 {
+            return NM_V2_OK;
+        }
+        if out_buf.is_null() || buf_cap < n {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(g.last_frozen_batch_bytes.as_ptr(), out_buf, n);
+        }
         NM_V2_OK
     })
 }
@@ -8908,11 +9394,64 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         151 => PixelFormat::Bc6hRgbUfloat as u16,       // MTLPixelFormatBC6H_RGBUfloat
         152 => PixelFormat::Bc7RgbaUnorm as u16,        // MTLPixelFormatBC7_RGBAUnorm
         153 => PixelFormat::Bc7RgbaUnormSrgb as u16,    // MTLPixelFormatBC7_RGBAUnorm_sRGB
+        170 => PixelFormat::EacR11Unorm as u16, // MTLPixelFormatEAC_R11Unorm
+        172 => PixelFormat::EacR11Snorm as u16, // MTLPixelFormatEAC_R11Snorm
+        174 => PixelFormat::EacRg11Unorm as u16, // MTLPixelFormatEAC_RG11Unorm
+        176 => PixelFormat::EacRg11Snorm as u16, // MTLPixelFormatEAC_RG11Snorm
+        178 => PixelFormat::EacRgba8 as u16, // MTLPixelFormatEAC_RGBA8
+        179 => PixelFormat::EacRgba8Srgb as u16, // MTLPixelFormatEAC_RGBA8_sRGB
+        180 => PixelFormat::Etc2Rgb8 as u16, // MTLPixelFormatETC2_RGB8
+        181 => PixelFormat::Etc2Rgb8Srgb as u16, // MTLPixelFormatETC2_RGB8_sRGB
+        182 => PixelFormat::Etc2Rgb8a1 as u16, // MTLPixelFormatETC2_RGB8A1
+        183 => PixelFormat::Etc2Rgb8a1Srgb as u16, // MTLPixelFormatETC2_RGB8A1_sRGB
+        186 => PixelFormat::Astc4x4Srgb as u16, // MTLPixelFormatASTC_4x4_sRGB
+        187 => PixelFormat::Astc5x4Srgb as u16, // MTLPixelFormatASTC_5x4_sRGB
+        188 => PixelFormat::Astc5x5Srgb as u16, // MTLPixelFormatASTC_5x5_sRGB
+        189 => PixelFormat::Astc6x5Srgb as u16, // MTLPixelFormatASTC_6x5_sRGB
+        190 => PixelFormat::Astc6x6Srgb as u16, // MTLPixelFormatASTC_6x6_sRGB
+        192 => PixelFormat::Astc8x5Srgb as u16, // MTLPixelFormatASTC_8x5_sRGB
+        193 => PixelFormat::Astc8x6Srgb as u16, // MTLPixelFormatASTC_8x6_sRGB
+        194 => PixelFormat::Astc8x8Srgb as u16, // MTLPixelFormatASTC_8x8_sRGB
+        195 => PixelFormat::Astc10x5Srgb as u16, // MTLPixelFormatASTC_10x5_sRGB
+        196 => PixelFormat::Astc10x6Srgb as u16, // MTLPixelFormatASTC_10x6_sRGB
+        197 => PixelFormat::Astc10x8Srgb as u16, // MTLPixelFormatASTC_10x8_sRGB
+        198 => PixelFormat::Astc10x10Srgb as u16, // MTLPixelFormatASTC_10x10_sRGB
+        199 => PixelFormat::Astc12x10Srgb as u16, // MTLPixelFormatASTC_12x10_sRGB
+        200 => PixelFormat::Astc12x12Srgb as u16, // MTLPixelFormatASTC_12x12_sRGB
+        204 => PixelFormat::Astc4x4Ldr as u16, // MTLPixelFormatASTC_4x4_LDR
+        205 => PixelFormat::Astc5x4Ldr as u16, // MTLPixelFormatASTC_5x4_LDR
+        206 => PixelFormat::Astc5x5Ldr as u16, // MTLPixelFormatASTC_5x5_LDR
+        207 => PixelFormat::Astc6x5Ldr as u16, // MTLPixelFormatASTC_6x5_LDR
+        208 => PixelFormat::Astc6x6Ldr as u16, // MTLPixelFormatASTC_6x6_LDR
+        210 => PixelFormat::Astc8x5Ldr as u16, // MTLPixelFormatASTC_8x5_LDR
+        211 => PixelFormat::Astc8x6Ldr as u16, // MTLPixelFormatASTC_8x6_LDR
+        212 => PixelFormat::Astc8x8Ldr as u16, // MTLPixelFormatASTC_8x8_LDR
+        213 => PixelFormat::Astc10x5Ldr as u16, // MTLPixelFormatASTC_10x5_LDR
+        214 => PixelFormat::Astc10x6Ldr as u16, // MTLPixelFormatASTC_10x6_LDR
+        215 => PixelFormat::Astc10x8Ldr as u16, // MTLPixelFormatASTC_10x8_LDR
+        216 => PixelFormat::Astc10x10Ldr as u16, // MTLPixelFormatASTC_10x10_LDR
+        217 => PixelFormat::Astc12x10Ldr as u16, // MTLPixelFormatASTC_12x10_LDR
+        218 => PixelFormat::Astc12x12Ldr as u16, // MTLPixelFormatASTC_12x12_LDR
+        222 => PixelFormat::Astc4x4Hdr as u16, // MTLPixelFormatASTC_4x4_HDR
+        223 => PixelFormat::Astc5x4Hdr as u16, // MTLPixelFormatASTC_5x4_HDR
+        224 => PixelFormat::Astc5x5Hdr as u16, // MTLPixelFormatASTC_5x5_HDR
+        225 => PixelFormat::Astc6x5Hdr as u16, // MTLPixelFormatASTC_6x5_HDR
+        226 => PixelFormat::Astc6x6Hdr as u16, // MTLPixelFormatASTC_6x6_HDR
+        228 => PixelFormat::Astc8x5Hdr as u16, // MTLPixelFormatASTC_8x5_HDR
+        229 => PixelFormat::Astc8x6Hdr as u16, // MTLPixelFormatASTC_8x6_HDR
+        230 => PixelFormat::Astc8x8Hdr as u16, // MTLPixelFormatASTC_8x8_HDR
+        231 => PixelFormat::Astc10x5Hdr as u16, // MTLPixelFormatASTC_10x5_HDR
+        232 => PixelFormat::Astc10x6Hdr as u16, // MTLPixelFormatASTC_10x6_HDR
+        233 => PixelFormat::Astc10x8Hdr as u16, // MTLPixelFormatASTC_10x8_HDR
+        234 => PixelFormat::Astc10x10Hdr as u16, // MTLPixelFormatASTC_10x10_HDR
+        235 => PixelFormat::Astc12x10Hdr as u16, // MTLPixelFormatASTC_12x10_HDR
+        236 => PixelFormat::Astc12x12Hdr as u16, // MTLPixelFormatASTC_12x12_HDR
         240 => PixelFormat::Gbgr422 as u16,             // MTLPixelFormatGBGR422 ('yuvs' / YUYV)
         241 => PixelFormat::Bgrg422 as u16,             // MTLPixelFormatBGRG422 ('2vuy' / UYVY)
         250 => PixelFormat::Depth16Unorm as u16,        // MTLPixelFormatDepth16Unorm
         252 => PixelFormat::Depth32Float as u16,        // MTLPixelFormatDepth32Float
         253 => PixelFormat::Stencil8 as u16,            // MTLPixelFormatStencil8
+        255 => PixelFormat::Depth24Stencil8 as u16,     // MTLPixelFormatDepth24Unorm_Stencil8
         260 => PixelFormat::Depth32FloatStencil8 as u16,// MTLPixelFormatDepth32Float_Stencil8
         // Apple internal 4-channel padded GLES RGB formats (AppleMetalGLRenderer maps GL_RGB*
         // to 300..304 / 313..315 / 323..325 with RGBA storage and {R,G,B,1} view swizzles).
@@ -8927,6 +9466,9 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         323 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGB32Uint
         324 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGB32Sint
         325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float
+        554 => PixelFormat::Bgr10XrUnorm as u16,       // MTLPixelFormatBGR10_XR
+        555 => PixelFormat::Bgr10XrSrgb as u16,        // MTLPixelFormatBGR10_XR_sRGB
+        // 552/553 (BGRA10_XR{,_sRGB}): no Turnip fd6 format (64-bit 10-bit), intentionally unmapped.
         _ => PixelFormat::None as u16,
     }
 }
@@ -8971,6 +9513,277 @@ mod tests {
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
         nm_v2_batch_destroy(batch);
         assert_eq!(nm_v2_resource_destroy(dev, id, g, k, f), NM_V2_OK);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn nm0b_iceland_a840_mock_device_info_flags_and_cache_key() {
+        let backend = XnuAdrenoBackend::new(backend_xnu_adreno::transport::MockXnuTransport::iceland_a840(), 1)
+            .expect("A840 mock opens");
+        let dev = device_create_with_backend(backend);
+        let mut info = NmV2DeviceInfo::default();
+        assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
+        assert_eq!(info.chip_id, 0x4405_0A31);
+        assert_eq!(info.gmem_bytes, 18 << 20);
+        assert_eq!(info.owned_coherent, 1);
+        assert_eq!((info.va_start, info.va_size), (0x1_0000_0000, 0x1_0000_0000));
+        // The A840 plans with UBWC like A7XX (upstream flags); the A830 plans without.
+        assert_eq!(xnu_batch_flags_for_chip(0x4405_0A31), XNU_BATCH_FLAGS);
+        assert_eq!(
+            xnu_batch_flags_for_chip(native_metal_schema::ADRENO830_CHIP_ID) & native_metal_schema::batch_flags::ALLOW_UBWC,
+            0
+        );
+        assert_eq!(xnu_batch_flags_for_chip(ADRENO740_CHIP_ID), XNU_BATCH_FLAGS);
+        assert_eq!(xnu_batch_flags_for_chip(0x4305_1401), XNU_BATCH_FLAGS);
+
+        // A buffer fill commits and retires on the host mock (Method 5 path: no manifest flags offered).
+        let mut buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, PixelFormat::None as u16, 4096, 1, 4096, 0, &mut buf),
+            NM_V2_OK
+        );
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        let (id, g, k, f) = (buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags);
+        assert_eq!(nm_v2_batch_blit_fill_buffer(batch, id, g, k, f, 0, 256, 0x1234_5678), NM_V2_OK);
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+        assert_eq!(nm_v2_resource_destroy(dev, id, g, k, f), NM_V2_OK);
+        nm_v2_device_destroy(dev);
+
+        // Pipeline cache keys: A840 pipelines key on their own chip; A740 / A750 keys are unchanged.
+        let rev = std::ffi::CString::new("rev").unwrap();
+        let h = [7u8; 32];
+        let digest = |bits: u64| {
+            let mut d = [0u8; 16];
+            let rc = nm_v2_pipeline_cache_key_digest(
+                rev.as_ptr(), 2, h.as_ptr(), h.as_ptr(), core::ptr::null(), 0, 1, h.as_ptr(), h.as_ptr(), bits, 0,
+                d.as_mut_ptr(),
+            );
+            assert_eq!(rc, NM_V2_OK);
+            d
+        };
+        let a740 = digest(u64::from(ADRENO740_CHIP_ID) | (1 << 32));
+        let a840 = digest(0x4405_0A31u64 | (1 << 32));
+        assert_ne!(a740, a840);
+        assert_ne!(digest(0x4405_0A21u64 | (1 << 32)), a840, "the 2-slice A840 never shares A840 keys");
+    }
+
+    #[test]
+    fn nm0_pm4_route_follows_chip_profile() {
+        // A7XX chips keep the upstream emitter; A750 has no chip.rs profile but is A7XX.
+        assert_eq!(pm4_route_for_chip(0x4305_0A01), Pm4Route::A7xx);
+        assert_eq!(pm4_route_for_chip(0x4305_1401), Pm4Route::A7xx);
+        // Gen8: A840 and A830 both get the A8XX instance now that their profiles are ready. The
+        // 0x4405_0001 (KGSL) spelling is what this device's GetDeviceInfo reports; both ids route.
+        assert_eq!(pm4_route_for_chip(0x4405_0A31), Pm4Route::A8xx);
+        assert_eq!(pm4_route_for_chip(0x4405_0000), Pm4Route::A8xx);
+        assert_eq!(pm4_route_for_chip(0x4405_0001), Pm4Route::A8xx);
+        assert!(backend_xnu_adreno::chip::ADRENO840_PROFILE.pm4_backend_ready);
+        assert!(backend_xnu_adreno::chip::ADRENO830_PROFILE.pm4_backend_ready);
+        // Never the 2-slice A840 (0x...a21) or the Linux-reported id (0x44050a01).
+        assert_eq!(pm4_route_for_chip(0x4405_0A21), Pm4Route::Refuse);
+        assert_eq!(pm4_route_for_chip(0x4405_0A01), Pm4Route::Refuse);
+        assert_eq!(pm4_route_for_chip(0xDEAD_BEEF), Pm4Route::Refuse);
+    }
+
+    #[test]
+    fn nm0c_live_route_follows_the_device_chip() {
+        // batch_commit_impl / compile_pso_draw_state pick the emitter from the chip the device was opened
+        // with (GetDeviceInfo): the A840 kernel answer -> A8XX instance, the default (A740) -> A7XX.
+        use backend_xnu_adreno::transport::MockXnuTransport;
+        for (mock, chip, route) in [
+            (Some("a840"), 0x4405_0A31u32, Pm4Route::A8xx),
+            (Some("0x44050a31"), 0x4405_0A31u32, Pm4Route::A8xx),
+            (None, ADRENO740_CHIP_ID, Pm4Route::A7xx),
+            (Some("a740"), ADRENO740_CHIP_ID, Pm4Route::A7xx),
+        ] {
+            let backend = XnuAdrenoBackend::new(MockXnuTransport::for_mock_device(mock), 1).expect("mock opens");
+            let dev = device_create_with_backend(backend);
+            let d = unsafe { &*dev };
+            assert_eq!(d.chip_id, chip, "{mock:?}");
+            let mut info = NmV2DeviceInfo::default();
+            assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
+            assert_eq!(info.chip_id, chip, "{mock:?}");
+            assert_eq!(pm4_route_for_chip(d.chip_id), route, "{mock:?}");
+            // Of the gen8 chips only the A840 plans with UBWC and carries LRZ in its live config, in a
+            // scratch whose slots hold a depth target the size of its panel.
+            assert_eq!(
+                pm4_lrz_for_chip(chip),
+                route == Pm4Route::A7xx || chip == native_metal_schema::ADRENO840_CHIP_ID,
+                "{mock:?}"
+            );
+            let slot_bytes = lrz_scratch_bytes_for_chip(chip) / 4; // four tracker slots
+            assert_eq!(
+                slot_bytes,
+                if chip == native_metal_schema::ADRENO840_CHIP_ID { 1024 * 1024 } else { 512 * 1024 },
+                "{mock:?}"
+            );
+            let ubwc = xnu_batch_flags_for_chip(chip) & native_metal_schema::batch_flags::ALLOW_UBWC;
+            assert_eq!(
+                ubwc == 0,
+                route == Pm4Route::A8xx && chip != native_metal_schema::ADRENO840_CHIP_ID,
+                "{mock:?}"
+            );
+            nm_v2_device_destroy(dev);
+        }
+    }
+
+    #[test]
+    fn ffi_batch_has_write_to_respects_disjoint_slab_subranges() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut slab = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                256 * 1024,
+                4096,
+                PixelFormat::None as u16,
+                256 * 1024,
+                1,
+                256 * 1024,
+                0,
+                &mut slab,
+            ),
+            NM_V2_OK
+        );
+        let mut slice_a = NmV2ResourceInfo::default();
+        let mut slice_b = NmV2ResourceInfo::default();
+        let mut slice_overlap = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                slab.token_id,
+                slab.token_generation,
+                slab.token_kind,
+                slab.token_flags,
+                ResourceKind::Buffer as u16,
+                0,
+                256,
+                PixelFormat::None as u16,
+                256,
+                1,
+                256,
+                &mut slice_a,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                slab.token_id,
+                slab.token_generation,
+                slab.token_kind,
+                slab.token_flags,
+                ResourceKind::Buffer as u16,
+                512,
+                65536,
+                PixelFormat::None as u16,
+                65536,
+                1,
+                65536,
+                &mut slice_b,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                slab.token_id,
+                slab.token_generation,
+                slab.token_kind,
+                slab.token_flags,
+                ResourceKind::Buffer as u16,
+                128,
+                256,
+                PixelFormat::None as u16,
+                256,
+                1,
+                256,
+                &mut slice_overlap,
+            ),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_write_timestamp(
+                batch,
+                slice_a.token_id,
+                slice_a.token_generation,
+                slice_a.token_kind,
+                slice_a.token_flags,
+                0,
+            ),
+            NM_V2_OK
+        );
+        assert_ne!(
+            nm_v2_batch_has_write_to(dev, batch, slice_a.token_id),
+            0,
+            "direct write to slice_a must be reported"
+        );
+        assert_ne!(
+            nm_v2_batch_has_write_to(dev, batch, slice_overlap.token_id),
+            0,
+            "overlapping slice must be reported as written"
+        );
+        assert_ne!(
+            nm_v2_batch_has_write_to(dev, batch, slab.token_id),
+            0,
+            "parent slab must be reported as written"
+        );
+        assert_eq!(
+            nm_v2_batch_has_write_to(dev, batch, slice_b.token_id),
+            0,
+            "disjoint sibling slice in the same small-buffer slab must NOT be flagged as written"
+        );
+
+        nm_v2_batch_destroy(batch);
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                slice_overlap.token_id,
+                slice_overlap.token_generation,
+                slice_overlap.token_kind,
+                slice_overlap.token_flags
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                slice_b.token_id,
+                slice_b.token_generation,
+                slice_b.token_kind,
+                slice_b.token_flags
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                slice_a.token_id,
+                slice_a.token_generation,
+                slice_a.token_kind,
+                slice_a.token_flags
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                slab.token_id,
+                slab.token_generation,
+                slab.token_kind,
+                slab.token_flags
+            ),
+            NM_V2_OK
+        );
         nm_v2_device_destroy(dev);
     }
 
@@ -12016,6 +12829,65 @@ mod tests {
         nm_v2_device_destroy(dev);
     }
 
+    /// iceland NMNEXT 0017: the status poll outside a fence wait.
+    #[test]
+    fn device_poll_status_reports_restart_and_fault_once() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(1, &mut dev), NM_V2_OK);
+        let mut st = NmV2DeviceStatus::default();
+        assert_eq!(nm_v2_device_poll_status(core::ptr::null_mut(), &mut st), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_device_poll_status(dev, core::ptr::null_mut()), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_device_poll_status(dev, &mut st), NM_V2_OK);
+        assert_eq!((st.state, st.faults, st.suspends, st.inflight_batches), (NM_V2_DEVICE_STATE_OK, 0, 0, 0));
+        let gen0 = st.address_space_generation;
+
+        // A batch in flight, so the reset has something to abandon.
+        let mut src = NmV2ResourceInfo::default();
+        let mut dst = NmV2ResourceInfo::default();
+        for r in [&mut src, &mut dst] {
+            assert_eq!(
+                nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, PixelFormat::None as u16, 4096, 1, 4096, 0, r),
+                NM_V2_OK
+            );
+        }
+        let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                b, src.token_id, src.token_generation, src.token_kind, src.token_flags, 0,
+                dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags, 0, 128,
+            ),
+            NM_V2_OK
+        );
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b, &mut fence), NM_V2_OK);
+        nm_v2_batch_destroy(b);
+
+        // A restart that worked: suspends moves, nothing is reset, the batch stays in flight.
+        assert_eq!(nm_v2_host_mock_set_status(dev, 0, 1), NM_V2_OK);
+        assert_eq!(nm_v2_device_poll_status(dev, &mut st), NM_V2_OK);
+        assert_eq!((st.state, st.faults, st.suspends), (NM_V2_DEVICE_STATE_OK, 0, 1));
+        assert_eq!(st.address_space_generation, gen0);
+        let inflight = st.inflight_batches;
+        assert!(inflight >= 1, "the committed batch is in flight");
+
+        // A restart that failed: reported once, the generation moves, the registry follows, in-flight batches are abandoned.
+        assert_eq!(nm_v2_host_mock_set_status(dev, 1, 1), NM_V2_OK);
+        assert_eq!(nm_v2_device_poll_status(dev, &mut st), NM_V2_ERR_FAULT);
+        assert_eq!((st.state, st.faults, st.suspends), (NM_V2_DEVICE_STATE_LOST, 1, 1));
+        assert_eq!(st.address_space_generation, gen0 + 1);
+        assert_eq!(st.inflight_batches, 0);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.registry.address_space_generation(), g.backend.address_space_generation());
+            assert_eq!(g.lifecycle.discarded_on_reset_count(), inflight as u64);
+        }
+        assert_eq!(nm_v2_device_poll_status(dev, &mut st), NM_V2_OK);
+        assert_eq!((st.state, st.faults, st.address_space_generation), (NM_V2_DEVICE_STATE_OK, 1, gen0 + 1));
+        nm_v2_device_destroy(dev);
+    }
+
     #[test]
     fn phase5_resource_destroy_ex_tracks_freed_pending_and_retry() {
         let mut dev: *mut NmV2Device = core::ptr::null_mut();
@@ -13177,6 +14049,18 @@ mod tests {
             assert!(!g.backend.pm4_ring_active());
             assert_eq!(g.backend.pooled_ib_count(), 0);
         }
+        // iceland GBO: the pooled-IB byte count follows the pool, and is 0 once it was given back.
+        let mut pooled = 99u64;
+        assert_eq!(nm_v2_device_pooled_ib_bytes(dev, &mut pooled), NM_V2_OK);
+        assert_eq!(pooled, 0);
+        assert_eq!(
+            nm_v2_device_pooled_ib_bytes(dev, core::ptr::null_mut()),
+            NM_V2_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            nm_v2_device_pooled_ib_bytes(core::ptr::null_mut(), &mut pooled),
+            NM_V2_ERR_INVALID_ARG
+        );
         assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
 
         nm_v2_batch_destroy(batch);
@@ -13793,6 +14677,8 @@ mod tests {
             draw_idx_offset: 0,
             draw_prim_restart_flags: 0,
             draw_prim_restart_index: 0,
+            // iceland NMUP7 (0048): the fields upstream added since (bd92010, b9c9743) are zero here.
+            ..unsafe { core::mem::zeroed() }
         };
         assert_eq!(nm_v2_batch_commit_draw_bundle(b_bundled, &bundle), NM_V2_OK);
         assert_eq!(nm_v2_batch_end_render_pass(b_bundled), NM_V2_OK);
@@ -15747,5 +16633,34 @@ mod tests {
             );
         }
         nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn nmf3_border_table_accessor_gen8_only() {
+        // iceland NMF3: the border table accessor allocates on the A840 mock and refuses on A740.
+        use backend_xnu_adreno::transport::MockXnuTransport;
+        for (mock, expect_ok) in [(Some("a840"), true), (None, false)] {
+            let backend =
+                XnuAdrenoBackend::new(MockXnuTransport::for_mock_device(mock), 1).expect("mock opens");
+            let dev = device_create_with_backend(backend);
+            let mut info = NmV2ResourceInfo::default();
+            let rc = nm_v2_device_border_table(dev, &mut info);
+            if expect_ok {
+                assert_eq!(rc, NM_V2_OK, "A840 border table");
+                assert_ne!(info.gpu_va, 0);
+                assert_eq!(info.size_bytes, NM_BORDER_TABLE_BYTES);
+                assert!(!info.cpu_ptr.is_null());
+                // Second call reuses the same BO.
+                let mut info2 = NmV2ResourceInfo::default();
+                assert_eq!(nm_v2_device_border_table(dev, &mut info2), NM_V2_OK);
+                assert_eq!(info2.gpu_va, info.gpu_va);
+                assert_eq!(info2.token_id, info.token_id);
+            } else {
+                assert_eq!(rc, NM_V2_ERR_UNSUPPORTED, "A740 has no border table");
+                assert_eq!(info.gpu_va, 0);
+            }
+            nm_v2_device_destroy(dev);
+        }
+        assert_eq!(nm_v2_device_border_table(core::ptr::null_mut(), &mut NmV2ResourceInfo::default()), NM_V2_ERR_INVALID_ARG);
     }
 }

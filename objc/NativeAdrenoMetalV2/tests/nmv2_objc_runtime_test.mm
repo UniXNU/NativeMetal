@@ -48,9 +48,61 @@
 #error "nmv2_objc_runtime_test relies on assert(); build without -DNDEBUG"
 #endif
 
+// M3b: the host mock answers the A840 kernel's DeviceInfo when NM_V2_MOCK_DEVICE=a840 (ffi host-mock);
+// identity checks expect that chip's names, every other run the upstream A740 ones.
+static bool nmv2_mock_is_a840(void) {
+    const char *m = getenv("NM_V2_MOCK_DEVICE");
+    return m != nullptr && strcmp(m, "a840") == 0;
+}
+// iceland NMUP7 (0052): upstream bd92010 made the Volatile / Empty backing purge opt-in
+// (NATIVE_METAL_ENABLE_VOLATILE_PURGE=1); gen8 (the A840 mock) keeps f884d7e's built-in purge, =0 turns it off.
+static bool nmv2_backing_purge_on(void) {
+    const char *e = getenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE");
+    if (e != nullptr && e[0] != '\0') return e[0] != '0';
+    return nmv2_mock_is_a840();
+}
+// iceland NMF1 (0054): gen8 answers Depth24Stencil8 (NM_A840_D24S8, built in; =0 turns it off); A7XX has none.
+static bool nmv2_d24s8_expected(void) {
+    const char *e = getenv("NM_A840_D24S8");
+    if (e != nullptr && e[0] == '0') return false;
+    return nmv2_mock_is_a840();
+}
+// iceland NMF2: gen8 answers 8x MSAA (NM_A840_MSAA8, built in; =0 turns it off); A7XX has none.
+static bool nmv2_msaa8_expected(void) {
+    const char *e = getenv("NM_A840_MSAA8");
+    if (e != nullptr && e[0] == '0') return false;
+    return nmv2_mock_is_a840();
+}
+// iceland NMF3: gen8 answers YCbCr / extended YUV (NM_A840_YUV, built in; =0 off); A7XX keeps
+// the 24f03b2 answers (YCBCR NO, extended YES from upstream bd92010).
+static bool nmv2_yuv_expected(void) {
+    const char *e = getenv("NM_A840_YUV");
+    if (e != nullptr && e[0] == '0') return false;
+    return nmv2_mock_is_a840();
+}
+// iceland NMF3: gen8 answers custom border colour (NM_A840_BORDER, built in; =0 off); A7XX NO.
+static bool nmv2_border_expected(void) {
+    const char *e = getenv("NM_A840_BORDER");
+    if (e != nullptr && e[0] == '0') return false;
+    return nmv2_mock_is_a840();
+}
+// iceland NMF3: the raised gen8 working-set cap (NM_A840_WORKINGSET, built in; =0 keeps 2 GiB).
+static bool nmv2_workingset_raised(void) {
+    const char *e = getenv("NM_A840_WORKINGSET");
+    if (e != nullptr && e[0] == '0') return false;
+    return nmv2_mock_is_a840();
+}
+static const char *nmv2_expected_product_name(void) {
+    return nmv2_mock_is_a840() ? "Qualcomm Adreno 840" : "Qualcomm Adreno 740";
+}
+static const char *nmv2_expected_family_name(void) {
+    return nmv2_mock_is_a840() ? "Adreno840" : "Adreno740";
+}
+
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
 extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *__autoreleasing *outCacheKeyArgs);
 extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device);
+extern "C" void nm_v2_host_test_memory_pressure(id<MTLDevice> device, BOOL fire, uint64_t *outEvents, uint64_t *outBytes);
 extern "C" BOOL nm_v2_host_test_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len);
 extern "C" uint16_t nm_v2_host_test_texture_layout(id<MTLTexture> tex);
 extern "C" BOOL nm_v2_host_test_msl_options_supported_inprocess(MTLCompileOptions *options);
@@ -82,6 +134,13 @@ extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
                                                  uint64_t *outMisses,
                                                  uint64_t *outStageAllocs,
                                                  uint64_t *outIdleBufCount);
+extern "C" void nm_v2_host_test_pool_reinit_stats(id<MTLDevice> device, uint64_t *outN, uint64_t *outUbwc,
+                                                  uint64_t *outBytes, uint64_t *outStale);
+extern "C" void *nm_v2_host_test_texture_bo_bytes(id<MTLTexture> tex, uint64_t *outLen);
+extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *outRt, BOOL *outOn);
+extern "C" void nm_v2_host_test_seal_writes_stats(uint64_t *outSeals, uint64_t *outUboWaits, uint64_t *outRsCommit,
+                                                  BOOL *outOn);
+extern "C" void nm_v2_host_test_signal_fifo_stats(uint64_t *outRouted, uint64_t *outDirect, BOOL *outOn);
 extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
                                                                              uint32_t *outMissing,
                                                                              uint64_t *outHashXor);
@@ -102,6 +161,8 @@ extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn,
 extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs, void (^acquired)(void));
 extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf);
 extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> device);
+extern "C" int32_t nm_v2_host_test_poll_device_status(id<MTLDevice> device, NmV2DeviceStatus *outStatus);
+extern "C" int32_t nm_v2_host_test_set_kernel_status(id<MTLDevice> device, uint64_t faults, uint64_t suspends);
 extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
                                                     uint32_t *outWords,
                                                     uint32_t maxWords,
@@ -285,12 +346,14 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
         return ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel);
     };
 
-    // Adreno 740 has no packed D24S8; Metal clients must fall back to Depth32Float_Stencil8.
+    // Adreno 740 has no packed D24S8 (clients fall back to Depth32Float_Stencil8); the A840 answers it
+    // (iceland NMF1, NM_A840_D24S8 built in, =0 off).
+    const BOOL d24s8 = nmv2_d24s8_expected() ? YES : NO;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    NMV2_CAP_CHECK(![dev isDepth24Stencil8PixelFormatSupported]);
+    NMV2_CAP_CHECK([dev isDepth24Stencil8PixelFormatSupported] == d24s8);
 #pragma clang diagnostic pop
-    NMV2_CAP_CHECK(!getBool("depth24Stencil8PixelFormatSupported"));
+    NMV2_CAP_CHECK(getBool("depth24Stencil8PixelFormatSupported") == d24s8);
     // QuartzCore takes the bufferless client-storage path when this says YES; it is not implemented.
     NMV2_CAP_CHECK(!getBool("supportsBufferlessClientStorageTexture"));
     const char *const unsupported[] = {
@@ -298,9 +361,6 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
         "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
         "supportsSparseHeaps", "supportsPlacementSparse", "supportsRasterOrderGroups",
         "areProgrammableSamplePositionsSupported",
-        "supportsArgumentBuffers",
-        "areBarycentricCoordsSupported",
-        "supportsShaderBarycentricCoordinates",
     };
     for (const char *name : unsupported) {
         if (getBool(name)) {
@@ -308,23 +368,57 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
             ++failures;
         }
     }
+    // iceland NMUP7 (0051): upstream bd92010 (NativeMetal pull request 69) answers argument buffers Tier 2 and
+    // shader barycentric coordinates YES; gen8 (the A840 mock) keeps the f884d7e answers checked here before.
+    const bool gen8 = nmv2_mock_is_a840();
+    const char *const chipAnswered[] = {
+        "supportsArgumentBuffers", "areBarycentricCoordsSupported", "supportsShaderBarycentricCoordinates",
+    };
+    for (const char *name : chipAnswered) {
+        if (getBool(name) != (gen8 ? NO : YES)) {
+            fprintf(stderr, "FAIL: -%s reports %s\n", name, gen8 ? "YES" : "NO");
+            ++failures;
+        }
+    }
+
+    // iceland NMF3: YUV answers. Gen8 (A840 mock) with NM_A840_YUV built in answers YES to both
+    // (biplanar 420F/420V/P010 live); =0 keeps the gen8 superclass answer (NO in this mock).
+    // A7XX keeps 24f03b2 exactly: YCBCR NO, extended YES (upstream bd92010).
+    NMV2_CAP_CHECK(getBool("supportsYCBCRFormats") == (gen8 ? (nmv2_yuv_expected() ? YES : NO) : NO));
+    NMV2_CAP_CHECK(getBool("supportsExtendedYUVFormats") == (gen8 ? (nmv2_yuv_expected() ? YES : NO) : YES));
+    NMV2_CAP_CHECK(getBool("supportsCustomBorderColor") == (nmv2_border_expected() ? YES : NO));
+    NMV2_CAP_CHECK(!getBool("supportsSamplerAddressModeClampToHalfBorder"));
 
     NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
-    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 0);
+    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == (gen8 ? 0u : 2048u));
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
-    NMV2_CAP_CHECK([dev argumentBuffersSupport] == MTLArgumentBuffersTier1);
-    NMV2_CAP_CHECK(!getBool("supportsArgumentBuffersTier2"));
+    NMV2_CAP_CHECK([dev argumentBuffersSupport] == (gen8 ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2));
+    NMV2_CAP_CHECK(getBool("supportsArgumentBuffersTier2") == (gen8 ? NO : YES));
     const MTLSize sparseSz = [dev sparseTileSizeWithTextureType:MTLTextureType2D
                                                     pixelFormat:MTLPixelFormatBGRA8Unorm
                                                     sampleCount:1];
     NMV2_CAP_CHECK(sparseSz.width == 0 && sparseSz.height == 0 && sparseSz.depth == 0);
+    // Identity getters name the chip the (mock) kernel reports.
+    NSString *expProduct = [NSString stringWithUTF8String:nmv2_expected_product_name()];
+    NMV2_CAP_CHECK([dev.name rangeOfString:expProduct].location != NSNotFound);
+    auto getString = [&](const char *name) -> NSString * {
+        SEL sel = sel_registerName(name);
+        if (![dev respondsToSelector:sel]) {
+            fprintf(stderr, "FAIL: device does not answer -%s\n", name);
+            ++failures;
+            return nil;
+        }
+        return ((NSString *(*)(id, SEL))objc_msgSend)(dev, sel);
+    };
+    NMV2_CAP_CHECK([getString("productName") isEqualToString:expProduct]);
+    NMV2_CAP_CHECK([getString("familyName") isEqualToString:[NSString stringWithUTF8String:nmv2_expected_family_name()]]);
 #undef NMV2_CAP_CHECK
     if (failures != 0) {
         fprintf(stderr, "FAIL: %u device capability answers wrong\n", failures);
         std::abort();
     }
-    printf("PASS: device capability getters report Adreno 740 behaviour\n");
+    printf("PASS: device capability getters report %s behaviour\n", nmv2_expected_product_name());
 }
 
 static void test_residency_set_roundtrip(id<MTLDevice> dev) {
@@ -2363,7 +2457,8 @@ static void test_cpu_error_preserves_shared_desc_arena(id<MTLDevice> dev) {
 
 static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     // 1. Chrome 158: Metal3 defaults to NO, shared texture handles + GL caps advertised honestly.
-    assert(![dev supportsFamily:MTLGPUFamilyMetal3]);
+    // iceland NMUP7 (0051): upstream bd92010 answers Metal3 YES by default; gen8 (the A840 mock) keeps NO.
+    assert([dev supportsFamily:MTLGPUFamilyMetal3] == (nmv2_mock_is_a840() ? NO : YES));
     assert([dev supportsFamily:MTLGPUFamilyMac2]);
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsSharedTextureHandles")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsPrimitiveRestartOverride")));
@@ -2371,11 +2466,15 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supports32bpcMSAATextures")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsUnalignedVertexFetch")));
     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTexture2DMultisampleArray")));
-    assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
+    // iceland NMF3 (NM_A840_BORDER): gen8 answers custom border colour; A7XX and =0 still NO.
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")) ==
+           (nmv2_border_expected() ? YES : NO));
+    assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsSamplerAddressModeClampToHalfBorder")));
 
-    // 2. Working set cap is bounded <= 2 GiB (<= phys/4).
+    // 2. Working set cap. iceland NMUP7 (0051): gen8 kept 2 GiB. iceland NMF3
+    // (NM_A840_WORKINGSET): gen8 raises toward phys/2 capped at the 4 GiB VA window; =0 keeps 2 GiB.
     const uint64_t ws = [dev recommendedMaxWorkingSetSize];
-    assert(ws > 0ULL && ws <= 2048ULL * 1024ULL * 1024ULL);
+    assert(ws > 0ULL && ws <= (nmv2_mock_is_a840() ? (nmv2_workingset_raised() ? 4096ULL : 2048ULL) : 5632ULL) * 1024ULL * 1024ULL);
 
     // 3. In-process MSL compiler argument formatting (macOS Metal 2.4 + Metal 3.1 + sorted macros).
     MTLCompileOptions *opt24 = [[MTLCompileOptions alloc] init];
@@ -2398,34 +2497,60 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert([args31 containsString:@"-std=metal3.1"]);
 
     // 4. Real setPurgeableState: on standalone owned Buffer (> 64 KiB so not slab-allocated).
+    // iceland NMUP7 (0052): sections 4, 5, 6, 8, 9 and 10 expect the purge where it is on (gen8 by default, or
+    // NATIVE_METAL_ENABLE_VOLATILE_PURGE=1); with upstream bd92010's default (off) the backing stays and the
+    // state is only recorded.
+    const bool purgeOn = nmv2_backing_purge_on();
     id<MTLBuffer> buf = [dev newBufferWithLength:256 * 1024 options:MTLResourceStorageModeShared];
     assert(buf != nil && buf.gpuAddress != 0ULL);
     assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
-    assert([buf setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
-    assert(buf.gpuAddress == 0ULL && buf.allocatedSize == 0);
-    assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
-    assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
-    // Volatile -> forced memory pressure purge -> NonVolatile returns Empty and recreates BO.
-    assert([buf setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
-    nm_v2_host_test_force_purge_volatile(dev);
-    assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
-    assert(buf.gpuAddress == 0ULL);
-    assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
-    assert(buf.gpuAddress != 0ULL);
+    if (purgeOn) {
+        assert([buf setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+        assert(buf.gpuAddress == 0ULL && buf.allocatedSize == 0);
+        assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+        assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
+        // Volatile -> forced memory pressure purge -> NonVolatile returns Empty and recreates BO.
+        assert([buf setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+        nm_v2_host_test_force_purge_volatile(dev);
+        assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+        assert(buf.gpuAddress == 0ULL);
+        assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+        assert(buf.gpuAddress != 0ULL);
+    } else {
+        // Upstream bd92010 default: Empty keeps the backing, a forced purge leaves a Volatile buffer alone.
+        assert([buf setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+        assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
+        assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateNonVolatile);
+        assert([buf setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+        nm_v2_host_test_force_purge_volatile(dev);
+        assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile);
+        assert(buf.gpuAddress != 0ULL);
+        assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateVolatile);
+        assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
+    }
 
     // 5. Real setPurgeableState: on standalone owned Texture + child-view protection.
+    // iceland NMUP7 (0053): 256x256 (256 KiB) so it stays a standalone BO; since bd92010 a linear texture up to
+    // 64 KiB (the 64x64 this used) is a view into a small slab, which is not purged (like slab buffers).
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                  width:64 height:64 mipmapped:NO];
+                                                                                  width:256 height:256 mipmapped:NO];
     td.storageMode = MTLStorageModeShared;
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
     assert(tex != nil && tex.allocatedSize > 0);
     assert([tex setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
     nm_v2_host_test_force_purge_volatile(dev);
-    assert([tex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
-    assert(tex.allocatedSize == 0);
-    assert([tex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
-    assert(tex.allocatedSize > 0);
+    if (purgeOn) {
+        assert([tex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+        assert(tex.allocatedSize == 0);
+        assert([tex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+        assert(tex.allocatedSize > 0);
+    } else {
+        assert([tex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile);
+        assert(tex.allocatedSize > 0);
+        assert([tex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateVolatile);
+        assert(tex.allocatedSize > 0);
+    }
     id<MTLTexture> childView = [tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
     assert(childView != nil);
     assert([tex setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
@@ -2438,9 +2563,15 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
     assert(heap != nil);
     assert([heap setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
-    assert([heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
-    assert([heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate] == nil); // Empty heap refuses alloc
-    assert([heap setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+    if (purgeOn) {
+        assert([heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+        assert([heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate] == nil); // Empty heap refuses alloc
+        assert([heap setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+    } else {
+        // Upstream bd92010 default: an empty heap keeps its backing on Empty.
+        assert([heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+        assert([heap setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateNonVolatile);
+    }
     id<MTLBuffer> hbuf = [heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
     assert(hbuf != nil);
     assert([heap setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
@@ -2539,15 +2670,23 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
         uDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> uTex = [dev newTextureWithDescriptor:uDesc];
         assert(uTex != nil && uTex.allocatedSize > 0);
-        assert(nm_v2_host_test_texture_layout(uTex) == NM_LAYOUT_UBWC_4);
+        // The A840 mock takes an owned colour render target as UBWC like the A740 one.
+        const uint16_t uLayout = nm_v2_host_test_texture_layout(uTex);
+        assert(uLayout == NM_LAYOUT_UBWC_4);
         assert([uTex setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
-        assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
         SEL gaSel = sel_registerName("gpuAddress");
-        assert(uTex.allocatedSize == 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) == 0ULL);
-        assert([uTex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+        if (purgeOn) {
+            assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+            assert(uTex.allocatedSize == 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) == 0ULL);
+            assert([uTex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+        } else {
+            assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+            assert(uTex.allocatedSize > 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) != 0ULL);
+            assert([uTex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateNonVolatile);
+        }
         assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
         assert(uTex.allocatedSize > 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) != 0ULL);
-        assert(nm_v2_host_test_texture_layout(uTex) == NM_LAYOUT_UBWC_4);
+        assert(nm_v2_host_test_texture_layout(uTex) == uLayout);
     }
 
     // 9. r4-fix1 MUST-FIX #6: Buffer child-texture pin blocks purge until child texture deallocates, then re-tracks Volatile.
@@ -2567,8 +2706,13 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
         }
         // After child texture deallocates, Volatile parent buffer re-tracked and is now purgeable.
         nm_v2_host_test_force_purge_volatile(dev);
-        assert([pBuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
-        assert(pBuf.allocatedSize == 0 && pBuf.contents == nullptr);
+        if (purgeOn) {
+            assert([pBuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+            assert(pBuf.allocatedSize == 0 && pBuf.contents == nullptr);
+        } else {
+            assert([pBuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile);
+            assert(pBuf.allocatedSize > 0 && pBuf.contents != nullptr);
+        }
     }
 
     // 10. r4-fix1 SHOULD-FIX: Heap marked Volatile while non-empty re-tracks and purges once last suballoc frees.
@@ -2587,7 +2731,8 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
             hb = nil;
         }
         nm_v2_host_test_force_purge_volatile(dev);
-        assert([heap2 setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+        assert([heap2 setPurgeableState:MTLPurgeableStateKeepCurrent] ==
+               (purgeOn ? MTLPurgeableStateEmpty : MTLPurgeableStateVolatile));
     }
 
     // 11. r4-fix1 MUST-FIX #7: FAT32 (0xCAFEBABE) and MTLB stay on metallib_bytes; only LLVM bitcode goes to bitcode_bytes.
@@ -2906,11 +3051,15 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     assert(q != nil);
 
     // --- Part A: NATIVE_METAL_SINGLE_SAMPLE=1 (default) ---
-    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    // iceland NMUP7 (0053): the default since bd92010 is off; gen8 (the A840 mock) keeps f884d7e's built-in
+    // lowering, so the A840 run checks the default and other chips check the switch set to 1.
+    if (nmv2_mock_is_a840()) unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    else setenv("NATIVE_METAL_SINGLE_SAMPLE", "1", 1);
     assert([dev supportsTextureSampleCount:1]);
     assert([dev supportsTextureSampleCount:2]);
     assert([dev supportsTextureSampleCount:4]);
-    assert(![dev supportsTextureSampleCount:8]);
+    // iceland NMF2: 8x on gen8 with NM_A840_MSAA8 (built in); A7XX (and gen8 with =0) says no.
+    assert([dev supportsTextureSampleCount:8] == nmv2_msaa8_expected());
 
     MTLTextureDescriptor *msDesc = [[MTLTextureDescriptor alloc] init];
     msDesc.textureType = MTLTextureType2DMultisample;
@@ -2936,12 +3085,23 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     assert(msTex.textureType == MTLTextureType2DMultisample);
     assert(nm_v2_host_test_texture_hw_sample_count(msTex) == 1u);
     assert(nm_v2_host_test_texture_layout(msTex) == NM_LAYOUT_UBWC_4);
+    assert(nm_v2_host_test_texture_layout(msTex) == nm_v2_host_test_texture_layout(resTex));
     assert(msTex.allocatedSize == resTex.allocatedSize);
     // Guardrail 3: Packed A740 descriptor encodes MSAA_ONE & A6XX_TEX_2D identically to resTex (aside from VA).
     uint32_t msDw[16]{}, resDw[16]{};
     assert(nm_v2_host_test_texture_pack_a740_desc(msTex, msDw));
     assert(nm_v2_host_test_texture_pack_a740_desc(resTex, resDw));
-    assert(msDw[0] == resDw[0] && msDw[1] == resDw[1] && msDw[2] == resDw[2]);
+    if (nmv2_mock_is_a840()) {
+        // gen8 (A8XX_TEX_MEMOBJ, Mesa a8xx_descriptors.xml): the VA is in words 0 / 1 (BASE_LO, then BASE_HI in
+        // bits 0..16 of word 1), where the A6XX layout has format / size / type; two textures never share those.
+        // Compare what the A6XX check compares, at its gen8 place: TYPE + DEPTH (word 1 without BASE_HI),
+        // WIDTH / HEIGHT / SAMPLES (word 2, SAMPLES in bits 30..31 = MSAA_ONE), FMT / SWAP / swizzle (word 3).
+        assert((msDw[1] & ~0x0001ffffu) == (resDw[1] & ~0x0001ffffu));
+        assert(msDw[2] == resDw[2] && msDw[3] == resDw[3]);
+        assert((msDw[2] >> 30) == 0u);
+    } else {
+        assert(msDw[0] == resDw[0] && msDw[1] == resDw[1] && msDw[2] == resDw[2]);
+    }
 
     // Guardrail 2a: Direct-render Clear + MultisampleResolve (no deferred blit needed, 0 msaa_gmem).
     {
@@ -3111,6 +3271,9 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     restoreEnv();
 
     // --- Part C: Fix 2 pooled staging BO reuse + Shared vs Private RT zeroing ---
+    // The staging BOs belong to tiled / UBWC textures: an unaligned upload is packed into a 64B-pitch staging
+    // BO and A2D-blitted in, a sub-rect copy goes detile -> staging BO -> tile. This Private 1x single-level colour
+    // render target is UBWC on the A740 and the A840 mock.
     MTLTextureDescriptor *ubwcTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                       width:256
                                                                                      height:256
@@ -3123,6 +3286,10 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     const NSUInteger unalignedBpr = 256 * 4 + 4; // non-64B pitch forces staged buffer->UBWC pack (site 20609)
     id<MTLBuffer> uploadBuf = [dev newBufferWithLength:(unalignedBpr * 256) options:MTLResourceStorageModeShared];
     assert(uploadBuf != nil);
+
+    const uint16_t srcLayout = nm_v2_host_test_texture_layout(srcUbwc);
+    assert(srcLayout == nm_v2_host_test_texture_layout(dstUbwc));
+    assert(srcLayout == NM_LAYOUT_UBWC_4);
 
     // Warm-up CB allocates staging BOs (unaligned buffer->UBWC + UBWC sub-rect) and recycles them on drain.
     @autoreleasepool {
@@ -3188,6 +3355,324 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     }
 
     printf("PASS: test_r7_single_sample_and_staging_pool\n");
+}
+
+// iceland GBO: on a memory-pressure event the idle BO pools are given back and counted (bo_trim_n= / bo_trim_b= of
+// the nmv2-pass-emit line); NATIVE_METAL_DISABLE_BO_TRIM=1 leaves the pools alone. The pressure event is the
+// front end's own answer, called through nm_v2_host_test_memory_pressure (the host has no real pressure to wait for).
+// The idle pool is filled the way test_r7 does it: an unaligned upload into a tiled / UBWC texture and a sub-rect
+// copy each take a staging BO, which goes to the owned-BO pool when the command buffer has drained.
+static void test_gbo_memory_pressure_trims_idle_bo_pools(id<MTLDevice> dev) {
+    const char *offEnv = getenv("NATIVE_METAL_DISABLE_BO_TRIM");
+    const bool trimOff = (offEnv != nullptr && offEnv[0] == '1');
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    MTLTextureDescriptor *ubwcTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:256
+                                                                                     height:256
+                                                                                  mipmapped:NO];
+    ubwcTd.storageMode = MTLStorageModePrivate;
+    ubwcTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> srcTex = [dev newTextureWithDescriptor:ubwcTd];
+    id<MTLTexture> dstTex = [dev newTextureWithDescriptor:ubwcTd];
+    assert(srcTex != nil && dstTex != nil);
+    const NSUInteger unalignedBpr = 256 * 4 + 4;
+    id<MTLBuffer> uploadBuf = [dev newBufferWithLength:(unalignedBpr * 256) options:MTLResourceStorageModeShared];
+    assert(uploadBuf != nil);
+    auto stagedCopies = [&]() {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:uploadBuf sourceOffset:0 sourceBytesPerRow:unalignedBpr sourceBytesPerImage:0
+                      sourceSize:MTLSizeMake(256, 256, 1) toTexture:srcTex destinationSlice:0 destinationLevel:0
+               destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(16, 16, 0)
+                       sourceSize:MTLSizeMake(128, 128, 1) toTexture:dstTex destinationSlice:0 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.error == nil);
+        }
+    };
+    auto idleOwnedBufs = [&]() -> uint64_t {
+        uint64_t hits = 0, misses = 0, stage = 0, idle = 0;
+        nm_v2_host_test_owned_pool_stats(dev, &hits, &misses, &stage, &idle);
+        return idle;
+    };
+
+    stagedCopies();
+    const uint64_t idle0 = idleOwnedBufs();
+    assert(idle0 >= 2);
+    uint64_t ev0 = 0, by0 = 0;
+    nm_v2_host_test_memory_pressure(dev, NO, &ev0, &by0);
+
+    // The pressure event.
+    uint64_t ev1 = 0, by1 = 0;
+    nm_v2_host_test_memory_pressure(dev, YES, &ev1, &by1);
+    const uint64_t idle1 = idleOwnedBufs();
+    if (trimOff) {
+        // Switched off: nothing counted, the pool keeps its BOs.
+        assert(ev1 == ev0 && by1 == by0);
+        assert(idle1 >= 2);
+    } else {
+        // One event; the two staging BOs (pool entries are at least 16 KiB each) left the pool and were counted.
+        assert(ev1 == ev0 + 1);
+        assert(by1 >= by0 + 2ULL * 16ULL * 1024ULL);
+        assert(idle1 == 0);
+        // A second event right after it finds the owned-BO pool empty: counted as an event, never as fewer bytes.
+        uint64_t ev2 = 0, by2 = 0;
+        nm_v2_host_test_memory_pressure(dev, YES, &ev2, &by2);
+        assert(ev2 == ev1 + 1);
+        assert(by2 >= by1);
+    }
+
+    // The device still works after the trim, and the pool fills again.
+    stagedCopies();
+    assert(idleOwnedBufs() >= 2);
+    uint64_t ev3 = 0, by3 = 0;
+    nm_v2_host_test_memory_pressure(dev, NO, &ev3, &by3);
+    printf("PASS: test_gbo_memory_pressure_trims_idle_bo_pools (%s: events %llu, bytes %llu)\n",
+           trimOff ? "NATIVE_METAL_DISABLE_BO_TRIM=1" : "built-in", (unsigned long long)(ev3 - ev0),
+           (unsigned long long)(by3 - by0));
+}
+
+// iceland PRST (patch 0037): a texture BO recycled through the owned pool is handed out like a fresh BO, Private
+// render targets included (port of zus12873/NativeMetal ddfac71's method). Three owned layouts, each with sizes no
+// other test uses: linear (an 8-pixel-wide colour target is below the UBWC minimum width), TILE6_3 (an 8-pixel-wide
+// depth target) and UBWC 4.0 (320x192 BGRA8, UBWC on the A740 and the A840 mock). The first texture's BO is filled
+// with 0xA5 through the CPU and released into the pool; the second texture of the same descriptor must be a pool hit
+// on that BO and hold no 0xA5 byte. With NATIVE_METAL_DISABLE_POOL_REINIT=1 (upstream's "R7 Fix 2"): the linear and
+// TILE6_3 targets keep the 0xA5 bytes and are counted as stale; UBWC is still reset by the back end (upstream), and
+// nothing is counted as re-initialised.
+static void test_prst_pool_reinit_zeroes_recycled_textures(id<MTLDevice> dev) {
+    const char *offEnv = getenv("NATIVE_METAL_DISABLE_POOL_REINIT");
+    const bool reinitOff = (offEnv != nullptr && offEnv[0] == '1');
+    uint64_t n0 = 0, u0 = 0, b0 = 0, s0 = 0;
+    nm_v2_host_test_pool_reinit_stats(dev, &n0, &u0, &b0, &s0);
+    uint64_t expectBytes = 0;
+    // Returns how many bytes of the second texture's BO still hold the first texture's 0xA5 fill.
+    auto recycle = [&](MTLTextureDescriptor *td, uint16_t wantLayout, const char *what) -> uint64_t {
+        void *firstBo = nullptr;
+        uint64_t firstLen = 0;
+        @autoreleasepool {
+            id<MTLTexture> a = [dev newTextureWithDescriptor:td];
+            assert(a != nil);
+            assert(nm_v2_host_test_texture_layout(a) == wantLayout);
+            firstBo = nm_v2_host_test_texture_bo_bytes(a, &firstLen);
+            assert(firstBo != nullptr && firstLen >= 16ULL * 1024ULL);
+            memset(firstBo, 0xA5, (size_t)firstLen);
+            a = nil;
+        }
+        uint64_t h0 = 0, m0 = 0, sa = 0, ib = 0;
+        nm_v2_host_test_owned_pool_stats(dev, &h0, &m0, &sa, &ib);
+        uint64_t stale = 0;
+        @autoreleasepool {
+            id<MTLTexture> b = [dev newTextureWithDescriptor:td];
+            assert(b != nil);
+            assert(nm_v2_host_test_texture_layout(b) == wantLayout);
+            uint64_t h1 = 0, m1 = 0;
+            nm_v2_host_test_owned_pool_stats(dev, &h1, &m1, &sa, &ib);
+            uint64_t len = 0;
+            const uint8_t *p = (const uint8_t *)nm_v2_host_test_texture_bo_bytes(b, &len);
+            if (h1 != h0 + 1 || p != firstBo || len != firstLen) {
+                printf("FAIL: test_prst_pool_reinit %s: not a pool hit on the released BO (hits %llu -> %llu)\n", what,
+                       (unsigned long long)h0, (unsigned long long)h1);
+                assert(false);
+            }
+            for (uint64_t i = 0; i < len; ++i) stale += (p[i] == 0xA5) ? 1u : 0u;
+            expectBytes += len;
+            b = nil;
+        }
+        printf("  %s: %llu of %llu bytes still 0xA5\n", what, (unsigned long long)stale, (unsigned long long)firstLen);
+        return stale;
+    };
+
+    MTLTextureDescriptor *linTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:8
+                                                                                    height:1028
+                                                                                 mipmapped:NO];
+    linTd.storageMode = MTLStorageModePrivate;
+    linTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    MTLTextureDescriptor *depthTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                       width:8
+                                                                                      height:1540
+                                                                                   mipmapped:NO];
+    depthTd.storageMode = MTLStorageModePrivate;
+    depthTd.usage = MTLTextureUsageRenderTarget;
+    MTLTextureDescriptor *ubwcTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:320
+                                                                                     height:192
+                                                                                  mipmapped:NO];
+    ubwcTd.storageMode = MTLStorageModePrivate;
+    ubwcTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+
+    const uint64_t linStale = recycle(linTd, NM_LAYOUT_LINEAR, "linear Private RT");
+    const uint64_t depthStale = recycle(depthTd, NM_LAYOUT_TILED_6_3, "TILE6_3 Private depth RT");
+    const uint64_t ubwcStale = recycle(ubwcTd, NM_LAYOUT_UBWC_4, "UBWC Private RT");
+    uint64_t n1 = 0, u1 = 0, b1 = 0, s1 = 0;
+    nm_v2_host_test_pool_reinit_stats(dev, &n1, &u1, &b1, &s1);
+    assert(ubwcStale == 0);
+    if (reinitOff) {
+        assert(linStale > 0 && depthStale > 0);
+        assert(n1 == n0 && u1 == u0 && b1 == b0);
+        assert(s1 == s0 + 2);
+    } else {
+        assert(linStale == 0 && depthStale == 0);
+        assert(n1 == n0 + 3 && u1 == u0 + 1 && b1 == b0 + expectBytes);
+        assert(s1 == s0);
+    }
+    printf("PASS: test_prst_pool_reinit_zeroes_recycled_textures (%s: reinit %llu, ubwc %llu, bytes %llu, stale %llu)\n",
+           reinitOff ? "NATIVE_METAL_DISABLE_POOL_REINIT=1" : "built-in", (unsigned long long)(n1 - n0),
+           (unsigned long long)(u1 - u0), (unsigned long long)(b1 - b0), (unsigned long long)(s1 - s0));
+}
+
+// iceland NMX (0039): on the A840 (NM_V2_MOCK_DEVICE=a840) every render-encoder memory barrier is counted, and the
+// fragment -> fragment render-target ones (-textureBarrier, RenderBox's read-back barrier) are counted as RT barriers;
+// built in they are sent as full drains, with NATIVE_METAL_DISABLE_RB_DRAIN=1 as upstream's framebuffer-fetch-only
+// barrier. The command buffer completes either way. Other chips: nothing counted.
+static void test_nmx_rb_drain_counts_render_barriers(id<MTLDevice> dev) {
+    const char *offEnv = getenv("NATIVE_METAL_DISABLE_RB_DRAIN");
+    const bool off = (offEnv != nullptr && offEnv[0] == '1');
+    uint64_t b0 = 0, r0 = 0;
+    BOOL on = NO;
+    nm_v2_host_test_rb_drain_stats(&b0, &r0, &on);
+    assert((on == YES) == !off);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    id<MTLTexture> rt = make_private_rgba8_64(dev);
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = rt;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    assert(enc != nil);
+    [enc textureBarrier];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers
+                    afterStages:MTLRenderStageVertex
+                   beforeStages:MTLRenderStageFragment];
+    [enc memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+                    afterStages:MTLRenderStageFragment
+                   beforeStages:MTLRenderStageFragment];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    uint64_t b1 = 0, r1 = 0;
+    nm_v2_host_test_rb_drain_stats(&b1, &r1, nullptr);
+    if (nmv2_mock_is_a840()) {
+        assert(b1 == b0 + 3 && r1 == r0 + 2);
+    } else {
+        assert(b1 == b0 && r1 == r0);
+    }
+    printf("PASS: test_nmx_rb_drain_counts_render_barriers (%s, %s: barriers %llu, rt %llu)\n",
+           nmv2_mock_is_a840() ? "a840" : "a740", off ? "NATIVE_METAL_DISABLE_RB_DRAIN=1" : "built-in",
+           (unsigned long long)(b1 - b0), (unsigned long long)(r1 - r0));
+}
+
+// iceland NMX (0040): a GPU buffer fill before a render pass in the same command buffer is sealed into an earlier
+// segment when the pass begins, and a residency set declared on the command buffer is applied at commit (once). With
+// NATIVE_METAL_DISABLE_SEAL_WRITES=1 neither happens (upstream). The command buffer completes either way and the
+// buffer holds the fill.
+static void test_nmx_seal_writes_before_render_pass(id<MTLDevice> dev) {
+    const char *offEnv = getenv("NATIVE_METAL_DISABLE_SEAL_WRITES");
+    const bool off = (offEnv != nullptr && offEnv[0] == '1');
+    uint64_t s0 = 0, w0 = 0, r0 = 0;
+    BOOL on = NO;
+    nm_v2_host_test_seal_writes_stats(&s0, &w0, &r0, &on);
+    assert((on == YES) == !off);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    assert(buf != nil);
+    MTLResidencySetDescriptor *rsDesc = [[MTLResidencySetDescriptor alloc] init];
+    NSError *rsErr = nil;
+    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsDesc error:&rsErr];
+    assert(rs != nil && rsErr == nil);
+    [rs addAllocation:buf];
+    [rs commit];
+    id<MTLTexture> rt = make_private_rgba8_64(dev);
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = rt;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    [cb useResidencySet:rs];
+    [cb useResidencySet:rs];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit fillBuffer:buf range:NSMakeRange(0, 4096) value:0x5A];
+    [blit endEncoding];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    assert(enc != nil);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    uint64_t s1 = 0, w1 = 0, r1 = 0;
+    nm_v2_host_test_seal_writes_stats(&s1, &w1, &r1, nullptr);
+    if (off) {
+        assert(s1 == s0 && w1 == w0 && r1 == r0);
+    } else {
+        assert(s1 == s0 + 1 && r1 == r0 + 1);
+    }
+    printf("PASS: test_nmx_seal_writes_before_render_pass (%s: seals %llu, ubo waits %llu, sets at commit %llu)\n",
+           off ? "NATIVE_METAL_DISABLE_SEAL_WRITES=1" : "built-in", (unsigned long long)(s1 - s0),
+           (unsigned long long)(w1 - w0), (unsigned long long)(r1 - r0));
+}
+
+// iceland A740ALIGN (0043, after upstream NativeMetal 6a24ac4's FIFO case, MIT): on a real-time-executor device (as
+// WindowServer) a command buffer with -encodeSignalEvent: between two blit encoders signals in the middle. Every
+// asynchronous mid-CB signal is counted as routed through -_dispatchCompletion: (built in) or sent to the completion
+// queue directly (NATIVE_METAL_DISABLE_SIGNAL_FIFO=1, upstream f884d7e). Built in, the command buffer's completed
+// handler runs on the same executor after the signal, so it sees the event at its value. Each command buffer completes
+// and the event reaches every value either way.
+static void test_a7w_mid_cb_signal_fifo(id<MTLDevice>) {
+    const char *offEnv = getenv("NATIVE_METAL_DISABLE_SIGNAL_FIFO");
+    const bool off = (offEnv != nullptr && offEnv[0] == '1');
+    id<MTLDevice> dev = realtime_executor_device();
+    uint64_t routed0 = 0, direct0 = 0;
+    BOOL on = NO;
+    nm_v2_host_test_signal_fifo_stats(&routed0, &direct0, &on);
+    assert((on == YES) == !off);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    assert(q != nil && buf != nil && ev != nil);
+    __block uint32_t handlerSawSignal = 0;
+    for (uint64_t iter = 1; iter <= 16; ++iter) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> b1 = [cb blitCommandEncoder];
+        [b1 fillBuffer:buf range:NSMakeRange(0, 64) value:(uint8_t)iter];
+        [b1 endEncoding];
+        [cb encodeSignalEvent:ev value:iter];
+        id<MTLBlitCommandEncoder> b2 = [cb blitCommandEncoder];
+        [b2 fillBuffer:buf range:NSMakeRange(64, 64) value:(uint8_t)iter];
+        [b2 endEncoding];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+            if (ev.signaledValue >= iter) __atomic_fetch_add(&handlerSawSignal, 1u, __ATOMIC_RELAXED);
+        }];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+    }
+    // waitUntilCompleted may return before the completed handler: drain the executor with one more command buffer.
+    [commit_one_fill(q, buf) waitUntilCompleted];
+    for (int spin = 0; spin < 200 && ev.signaledValue < 16; ++spin) usleep(1000);
+    assert(ev.signaledValue >= 16);
+    uint64_t routed1 = 0, direct1 = 0;
+    nm_v2_host_test_signal_fifo_stats(&routed1, &direct1, nullptr);
+    const uint64_t dr = routed1 - routed0, dd = direct1 - direct0;
+    if (off) {
+        assert(dr == 0);
+    } else {
+        assert(dd == 0);
+        // Every signal that took the asynchronous path was on the handlers' executor, ahead of its handler.
+        if (dr == 16) assert(__atomic_load_n(&handlerSawSignal, __ATOMIC_RELAXED) == 16u);
+    }
+    printf("PASS: test_a7w_mid_cb_signal_fifo (%s: routed %llu, direct %llu, handlers after signal %u/16)\n",
+           off ? "NATIVE_METAL_DISABLE_SIGNAL_FIFO=1" : "built-in", (unsigned long long)dr, (unsigned long long)dd,
+           __atomic_load_n(&handlerSawSignal, __ATOMIC_RELAXED));
 }
 
 #if !defined(NM_V2_NO_AIR_COMPILER)
@@ -3427,7 +3912,7 @@ static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
         NSString *vendor = ((NSString *(*)(id, SEL))objc_msgSend)(dev, sel_registerName("vendorName"));
         assert(vendor != nil && [vendor rangeOfString:@"Qualcomm"].location != NSNotFound);
         assert([vendor rangeOfString:@"NVIDIA"].location != NSNotFound);
-        assert([dev.name rangeOfString:@"Qualcomm Adreno 740"].location != NSNotFound);
+        assert([dev.name rangeOfString:[NSString stringWithUTF8String:nmv2_expected_product_name()]].location != NSNotFound);
         assert(![dev supportsFamily:MTLGPUFamilyApple5]);
         assert(![dev supportsFamily:MTLGPUFamilyApple7]);
 
@@ -4581,6 +5066,38 @@ static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<M
     }
 }
 
+// iceland NMNEXT 0017: the kernel's GPU status polled outside a fence wait. A restart that worked moves `suspends`
+// only and command buffers go on; a restart that failed is reported once, with the address-space generation moved.
+// Runs last: it moves the device's generation.
+static void test_r16_device_status_poll_restart_and_fault(id<MTLDevice> dev) {
+    NmV2DeviceStatus s0 = {}, s1 = {}, s2 = {}, s3 = {};
+    assert(nm_v2_host_test_poll_device_status(dev, &s0) == NM_V2_OK);
+    assert(s0.state == NM_V2_DEVICE_STATE_OK);
+
+    assert(nm_v2_host_test_set_kernel_status(dev, s0.faults, s0.suspends + 1u) == NM_V2_OK);
+    assert(nm_v2_host_test_poll_device_status(dev, &s1) == NM_V2_OK);
+    assert(s1.state == NM_V2_DEVICE_STATE_OK && s1.faults == s0.faults && s1.suspends == s0.suspends + 1u);
+    assert(s1.address_space_generation == s0.address_space_generation);
+    {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+    }
+
+    assert(nm_v2_host_test_set_kernel_status(dev, s0.faults + 1u, s1.suspends) == NM_V2_OK);
+    assert(nm_v2_host_test_poll_device_status(dev, &s2) == NM_V2_ERR_FAULT);
+    assert(s2.state == NM_V2_DEVICE_STATE_LOST && s2.faults == s0.faults + 1u);
+    assert(s2.address_space_generation == s1.address_space_generation + 1u);
+    assert(s2.inflight_batches == 0u);
+
+    assert(nm_v2_host_test_poll_device_status(dev, &s3) == NM_V2_OK);
+    assert(s3.state == NM_V2_DEVICE_STATE_OK && s3.faults == s2.faults);
+    assert(s3.address_space_generation == s2.address_space_generation);
+    printf("PASS: r16 device status poll: restart keeps the generation, a failed restart is reported once\n");
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -4623,6 +5140,11 @@ int main() {
         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+        NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
+        NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
+        NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);
+        NMV2_RUN_TEST(test_nmx_seal_writes_before_render_pass, dev);
+        NMV2_RUN_TEST(test_a7w_mid_cb_signal_fifo, dev);
 #if !defined(NM_V2_NO_AIR_COMPILER)
         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
 #endif
@@ -4637,6 +5159,7 @@ int main() {
         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
+        NMV2_RUN_TEST(test_r16_device_status_poll_restart_and_fault, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;

@@ -1904,8 +1904,8 @@ static CONSTEXPR inline struct fd_reg_pair
 pack_CP_DRAW_AUTO_5(struct CP_DRAW_AUTO_5 fields)
 {
 #ifndef NDEBUG
-    assert((fields.stride                            & 0x00000000) == 0);
-    assert((fields.unknown                           & 0xffffffff) == 0);
+    assert((fields.stride                            & 0xfffff800) == 0);
+    assert((fields.unknown                           & 0x000007ff) == 0);
 #endif
 
     return (struct fd_reg_pair) {
@@ -2944,7 +2944,7 @@ pack_CP_REG_RMW_2(struct CP_REG_RMW_2 fields)
 struct CP_REG_TO_MEM_0 {
     uint32_t							reg;
     uint32_t							cnt;
-    bool							_64b;
+    bool							is_64b;
     bool							accumulate;
     uint32_t							dword;
     uint32_t							unknown;
@@ -2964,7 +2964,7 @@ pack_CP_REG_TO_MEM_0(struct CP_REG_TO_MEM_0 fields)
         .value =
             (fields.reg                               <<  0) |
             (fields.cnt                               << 18) |
-            (fields._64b                              << 30) |
+            (fields.is_64b                            << 30) |
             (fields.accumulate                        << 31) |
             fields.unknown | fields.dword,
     };
@@ -3048,7 +3048,7 @@ pack_A5XX_CP_REG_TO_MEM_DEST(struct A5XX_CP_REG_TO_MEM_DEST fields)
 struct CP_REG_TO_MEM_OFFSET_REG_0 {
     uint32_t							reg;
     uint32_t							cnt;
-    bool							_64b;
+    bool							is_64b;
     bool							accumulate;
     uint32_t							dword;
     uint32_t							unknown;
@@ -3068,7 +3068,7 @@ pack_CP_REG_TO_MEM_OFFSET_REG_0(struct CP_REG_TO_MEM_OFFSET_REG_0 fields)
         .value =
             (fields.reg                               <<  0) |
             (fields.cnt                               << 18) |
-            (fields._64b                              << 30) |
+            (fields.is_64b                            << 30) |
             (fields.accumulate                        << 31) |
             fields.unknown | fields.dword,
     };
@@ -3143,7 +3143,7 @@ pack_CP_REG_TO_MEM_OFFSET_REG_3(struct CP_REG_TO_MEM_OFFSET_REG_3 fields)
 struct CP_REG_TO_MEM_OFFSET_MEM_0 {
     uint32_t							reg;
     uint32_t							cnt;
-    bool							_64b;
+    bool							is_64b;
     bool							accumulate;
     uint32_t							dword;
     uint32_t							unknown;
@@ -3163,7 +3163,7 @@ pack_CP_REG_TO_MEM_OFFSET_MEM_0(struct CP_REG_TO_MEM_OFFSET_MEM_0 fields)
         .value =
             (fields.reg                               <<  0) |
             (fields.cnt                               << 18) |
-            (fields._64b                              << 30) |
+            (fields.is_64b                            << 30) |
             (fields.accumulate                        << 31) |
             fields.unknown | fields.dword,
     };
@@ -3246,9 +3246,10 @@ pack_CP_REG_TO_MEM_OFFSET_MEM_OFFSET(struct CP_REG_TO_MEM_OFFSET_MEM_OFFSET fiel
 
 struct CP_MEM_TO_REG_0 {
     uint32_t							reg;
+    bool							one_reg_wr;
     uint32_t							cnt;
     bool							shift_by_2;
-    bool							unk31;
+    bool							wait_cache_flush;
     uint32_t							dword;
     uint32_t							unknown;
 };
@@ -3259,16 +3260,17 @@ pack_CP_MEM_TO_REG_0(struct CP_MEM_TO_REG_0 fields)
 #ifndef NDEBUG
     assert((fields.reg                               & 0xfffc0000) == 0);
     assert((fields.cnt                               & 0xfffff800) == 0);
-    assert((fields.unknown                           & 0xfffbffff) == 0);
+    assert((fields.unknown                           & 0xffffffff) == 0);
 #endif
 
     return (struct fd_reg_pair) {
         .reg = (uint32_t)0x00000000,
         .value =
             (fields.reg                               <<  0) |
+            (fields.one_reg_wr                        << 18) |
             (fields.cnt                               << 19) |
             (fields.shift_by_2                        << 30) |
-            (fields.unk31                             << 31) |
+            (fields.wait_cache_flush                  << 31) |
             fields.unknown | fields.dword,
     };
 
@@ -3354,7 +3356,7 @@ struct CP_MEM_TO_MEM_0 {
     bool							neg_c;
     bool							_double;
     bool							wait_for_mem_writes;
-    bool							unk31;
+    bool							wait_cache_flush;
     uint32_t							dword;
     uint32_t							unknown;
 };
@@ -3374,7 +3376,7 @@ pack_CP_MEM_TO_MEM_0(struct CP_MEM_TO_MEM_0 fields)
             (fields.neg_c                             <<  2) |
             (fields._double                           << 29) |
             (fields.wait_for_mem_writes               << 30) |
-            (fields.unk31                             << 31) |
+            (fields.wait_cache_flush                  << 31) |
             fields.unknown | fields.dword,
     };
 
@@ -5845,7 +5847,7 @@ pack_A6XX_CP_SET_PSEUDO_REG__2(uint32_t __i, struct A6XX_CP_SET_PSEUDO_REG__2 fi
 
 struct A6XX_CP_REG_TEST_0 {
     uint32_t							reg;
-    uint32_t							scratch_mem_offset;
+    uint32_t							oc_mem_offset;
     enum source_type						source;
     uint32_t							bit;
     bool							skip_wait_for_me;
@@ -5860,7 +5862,7 @@ pack_A6XX_CP_REG_TEST_0(struct A6XX_CP_REG_TEST_0 fields)
 {
 #ifndef NDEBUG
     assert((fields.reg                               & 0xfffc0000) == 0);
-    assert((fields.scratch_mem_offset                & 0xfffc0000) == 0);
+    assert((fields.oc_mem_offset                     & 0xfffc0000) == 0);
     assert((fields.source                            & 0xfffffffe) == 0);
     assert((fields.bit                               & 0xffffffe0) == 0);
     assert((fields.pred_bit                          & 0xffffffe0) == 0);
@@ -5871,7 +5873,7 @@ pack_A6XX_CP_REG_TEST_0(struct A6XX_CP_REG_TEST_0 fields)
         .reg = (uint32_t)0x00000000,
         .value =
             (fields.reg                               <<  0) |
-            (fields.scratch_mem_offset                <<  0) |
+            (fields.oc_mem_offset                     <<  0) |
             (fields.source                            << 18) |
             (fields.bit                               << 20) |
             (fields.skip_wait_for_me                  << 25) |
@@ -6798,14 +6800,14 @@ pack_CP_MODIFY_TIMESTAMP_0(struct CP_MODIFY_TIMESTAMP_0 fields)
 
 #define CP_MODIFY_TIMESTAMP_0(...) pack_CP_MODIFY_TIMESTAMP_0(__struct_cast(CP_MODIFY_TIMESTAMP_0) { __VA_ARGS__ })
 
-struct CP_MEM_TO_SCRATCH_MEM_0 {
+struct CP_MEM_TO_OC_MEM_0 {
     uint32_t							cnt;
     uint32_t							dword;
     uint32_t							unknown;
 };
 
 static CONSTEXPR inline struct fd_reg_pair
-pack_CP_MEM_TO_SCRATCH_MEM_0(struct CP_MEM_TO_SCRATCH_MEM_0 fields)
+pack_CP_MEM_TO_OC_MEM_0(struct CP_MEM_TO_OC_MEM_0 fields)
 {
 #ifndef NDEBUG
     assert((fields.cnt                               & 0xffffffc0) == 0);
@@ -6821,16 +6823,16 @@ pack_CP_MEM_TO_SCRATCH_MEM_0(struct CP_MEM_TO_SCRATCH_MEM_0 fields)
 
 }
 
-#define CP_MEM_TO_SCRATCH_MEM_0(...) pack_CP_MEM_TO_SCRATCH_MEM_0(__struct_cast(CP_MEM_TO_SCRATCH_MEM_0) { __VA_ARGS__ })
+#define CP_MEM_TO_OC_MEM_0(...) pack_CP_MEM_TO_OC_MEM_0(__struct_cast(CP_MEM_TO_OC_MEM_0) { __VA_ARGS__ })
 
-struct CP_MEM_TO_SCRATCH_MEM_1 {
+struct CP_MEM_TO_OC_MEM_1 {
     uint32_t							offset;
     uint32_t							dword;
     uint32_t							unknown;
 };
 
 static CONSTEXPR inline struct fd_reg_pair
-pack_CP_MEM_TO_SCRATCH_MEM_1(struct CP_MEM_TO_SCRATCH_MEM_1 fields)
+pack_CP_MEM_TO_OC_MEM_1(struct CP_MEM_TO_OC_MEM_1 fields)
 {
 #ifndef NDEBUG
     assert((fields.offset                            & 0xffffffc0) == 0);
@@ -6846,16 +6848,16 @@ pack_CP_MEM_TO_SCRATCH_MEM_1(struct CP_MEM_TO_SCRATCH_MEM_1 fields)
 
 }
 
-#define CP_MEM_TO_SCRATCH_MEM_1(...) pack_CP_MEM_TO_SCRATCH_MEM_1(__struct_cast(CP_MEM_TO_SCRATCH_MEM_1) { __VA_ARGS__ })
+#define CP_MEM_TO_OC_MEM_1(...) pack_CP_MEM_TO_OC_MEM_1(__struct_cast(CP_MEM_TO_OC_MEM_1) { __VA_ARGS__ })
 
-struct CP_MEM_TO_SCRATCH_MEM_2 {
+struct CP_MEM_TO_OC_MEM_2 {
     uint32_t							src;
     uint32_t							dword;
     uint32_t							unknown;
 };
 
 static CONSTEXPR inline struct fd_reg_pair
-pack_CP_MEM_TO_SCRATCH_MEM_2(struct CP_MEM_TO_SCRATCH_MEM_2 fields)
+pack_CP_MEM_TO_OC_MEM_2(struct CP_MEM_TO_OC_MEM_2 fields)
 {
 #ifndef NDEBUG
     assert((fields.src                               & 0x00000000) == 0);
@@ -6871,16 +6873,16 @@ pack_CP_MEM_TO_SCRATCH_MEM_2(struct CP_MEM_TO_SCRATCH_MEM_2 fields)
 
 }
 
-#define CP_MEM_TO_SCRATCH_MEM_2(...) pack_CP_MEM_TO_SCRATCH_MEM_2(__struct_cast(CP_MEM_TO_SCRATCH_MEM_2) { __VA_ARGS__ })
+#define CP_MEM_TO_OC_MEM_2(...) pack_CP_MEM_TO_OC_MEM_2(__struct_cast(CP_MEM_TO_OC_MEM_2) { __VA_ARGS__ })
 
-struct CP_MEM_TO_SCRATCH_MEM_3 {
+struct CP_MEM_TO_OC_MEM_3 {
     uint32_t							src_hi;
     uint32_t							dword;
     uint32_t							unknown;
 };
 
 static CONSTEXPR inline struct fd_reg_pair
-pack_CP_MEM_TO_SCRATCH_MEM_3(struct CP_MEM_TO_SCRATCH_MEM_3 fields)
+pack_CP_MEM_TO_OC_MEM_3(struct CP_MEM_TO_OC_MEM_3 fields)
 {
 #ifndef NDEBUG
     assert((fields.src_hi                            & 0x00000000) == 0);
@@ -6896,7 +6898,7 @@ pack_CP_MEM_TO_SCRATCH_MEM_3(struct CP_MEM_TO_SCRATCH_MEM_3 fields)
 
 }
 
-#define CP_MEM_TO_SCRATCH_MEM_3(...) pack_CP_MEM_TO_SCRATCH_MEM_3(__struct_cast(CP_MEM_TO_SCRATCH_MEM_3) { __VA_ARGS__ })
+#define CP_MEM_TO_OC_MEM_3(...) pack_CP_MEM_TO_OC_MEM_3(__struct_cast(CP_MEM_TO_OC_MEM_3) { __VA_ARGS__ })
 
 struct CP_THREAD_CONTROL_0 {
     enum cp_thread						thread;

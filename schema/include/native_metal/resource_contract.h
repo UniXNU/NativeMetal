@@ -34,6 +34,48 @@ extern "C" {
 #define NM_GOP_SCANOUT_STRIDE_BYTES       UINT32_C(12192)
 #define NM_GOP_SCANOUT_TOTAL_BYTES        UINT32_C(24774144)
 
+/* SM8750 / Adreno 830 (Gen8 a8xx_gen1) hardware constants (Elden A830 delta 79eaf1d, MIT) */
+#define NM_ADRENO830_CHIP_ID              UINT32_C(0x44050000)
+#define NM_ADRENO830_CHIP_ID_KGSL         UINT32_C(0x44050001)
+#define NM_ADRENO830_GMEM_BASE            UINT64_C(0x0000000004000000)
+#define NM_ADRENO830_GMEM_BYTES           UINT32_C(12582912)
+#define NM_ADRENO830_UCHE_TRAP_BASE       UINT64_C(0x0001fffffffff000)
+#define NM_ADRENO830_VA_START_DEFAULT     UINT64_C(0x0000000020000000)
+#define NM_ADRENO830_VA_SIZE_DEFAULT      UINT64_C(0x00000003e0000000)
+#define NM_ADRENO830_NUM_CCU              UINT32_C(6)
+#define NM_ADRENO830_NUM_SLICES           UINT32_C(3)
+#define NM_ADRENO830_TILE_ALIGN_W         UINT32_C(96)
+#define NM_ADRENO830_TILE_ALIGN_H         UINT32_C(32)
+#define NM_ADRENO830_TILE_MAX_W           UINT32_C(16416)
+#define NM_ADRENO830_TILE_MAX_H           UINT32_C(16384)
+#define NM_ADRENO830_UBWC_VERSION         UINT32_C(5)
+#define NM_ADRENO830_HIGHEST_BANK_BIT     UINT32_C(16)
+#define NM_ADRENO830_UBWC_SWIZZLE         UINT32_C(6)
+#define NM_ADRENO830_MACROTILE_MODE       UINT32_C(1)
+#define NM_ADRENO830_PAGE_BYTES           UINT32_C(4096)
+
+/* SM8850 / Adreno 840 (Gen8 a8xx_gen2): Mesa 85fda3b freedreno_devices.py:1306-1325, :1396-1415 and
+ * our kernel's GetDeviceInfo answer (mirrors schema/rust/src/resource.rs ADRENO840_*) */
+#define NM_ADRENO840_CHIP_ID              UINT32_C(0x44050a31)
+#define NM_ADRENO840_GMEM_BASE            UINT64_C(0x0000000004000000)
+#define NM_ADRENO840_GMEM_BYTES           UINT32_C(18874368)
+#define NM_ADRENO840_GMEM_USABLE_BYTES    UINT32_C(0x00fcc000)
+#define NM_ADRENO840_UCHE_TRAP_BASE       UINT64_C(0x0001fffffffff000)
+#define NM_ADRENO840_VA_START_DEFAULT     UINT64_C(0x0000000100000000)
+#define NM_ADRENO840_VA_SIZE_DEFAULT      UINT64_C(0x0000000100000000)
+#define NM_ADRENO840_NUM_CCU              UINT32_C(6)
+#define NM_ADRENO840_NUM_SLICES           UINT32_C(3)
+#define NM_ADRENO840_TILE_ALIGN_W         UINT32_C(96)
+#define NM_ADRENO840_TILE_ALIGN_H         UINT32_C(32)
+#define NM_ADRENO840_TILE_MAX_W           UINT32_C(16416)
+#define NM_ADRENO840_TILE_MAX_H           UINT32_C(16384)
+#define NM_ADRENO840_UBWC_VERSION         UINT32_C(6)
+#define NM_ADRENO840_HIGHEST_BANK_BIT     UINT32_C(16)
+#define NM_ADRENO840_UBWC_SWIZZLE         UINT32_C(6)
+#define NM_ADRENO840_MACROTILE_MODE       UINT32_C(1)
+#define NM_ADRENO840_REG_SIZE_VEC4        UINT32_C(128)
+#define NM_ADRENO840_PAGE_BYTES           UINT32_C(4096)
+
 enum NmBackendKind {
     NM_BACKEND_INVALID    = 0,
     NM_BACKEND_LINUX_MSM  = 1,
@@ -145,15 +187,71 @@ enum NmPixelFormat {
     NM_FMT_BC6H_RGB_UFLOAT        = 151,
     NM_FMT_BC7_RGBA_UNORM         = 152,
     NM_FMT_BC7_RGBA_UNORM_SRGB    = 153,
+    NM_FMT_EAC_R11_UNORM          = 170,
+    NM_FMT_EAC_R11_SNORM          = 172,
+    NM_FMT_EAC_RG11_UNORM         = 174,
+    NM_FMT_EAC_RG11_SNORM         = 176,
+    NM_FMT_EAC_RGBA8              = 178,
+    NM_FMT_EAC_RGBA8_SRGB         = 179,
+    NM_FMT_ETC2_RGB8              = 180,
+    NM_FMT_ETC2_RGB8_SRGB         = 181,
+    NM_FMT_ETC2_RGB8A1            = 182,
+    NM_FMT_ETC2_RGB8A1_SRGB       = 183,
+    NM_FMT_ASTC_4x4_SRGB          = 186,
+    NM_FMT_ASTC_5x4_SRGB          = 187,
+    NM_FMT_ASTC_5x5_SRGB          = 188,
+    NM_FMT_ASTC_6x5_SRGB          = 189,
+    NM_FMT_ASTC_6x6_SRGB          = 190,
+    NM_FMT_ASTC_8x5_SRGB          = 192,
+    NM_FMT_ASTC_8x6_SRGB          = 193,
+    NM_FMT_ASTC_8x8_SRGB          = 194,
+    NM_FMT_ASTC_10x5_SRGB         = 195,
+    NM_FMT_ASTC_10x6_SRGB         = 196,
+    NM_FMT_ASTC_10x8_SRGB         = 197,
+    NM_FMT_ASTC_10x10_SRGB        = 198,
+    NM_FMT_ASTC_12x10_SRGB        = 199,
+    NM_FMT_ASTC_12x12_SRGB        = 200,
+    NM_FMT_ASTC_4x4_LDR           = 204,
+    NM_FMT_ASTC_5x4_LDR           = 205,
+    NM_FMT_ASTC_5x5_LDR           = 206,
+    NM_FMT_ASTC_6x5_LDR           = 207,
+    NM_FMT_ASTC_6x6_LDR           = 208,
+    NM_FMT_ASTC_8x5_LDR           = 210,
+    NM_FMT_ASTC_8x6_LDR           = 211,
+    NM_FMT_ASTC_8x8_LDR           = 212,
+    NM_FMT_ASTC_10x5_LDR          = 213,
+    NM_FMT_ASTC_10x6_LDR          = 214,
+    NM_FMT_ASTC_10x8_LDR          = 215,
+    NM_FMT_ASTC_10x10_LDR         = 216,
+    NM_FMT_ASTC_12x10_LDR         = 217,
+    NM_FMT_ASTC_12x12_LDR         = 218,
+    NM_FMT_ASTC_4x4_HDR           = 222,
+    NM_FMT_ASTC_5x4_HDR           = 223,
+    NM_FMT_ASTC_5x5_HDR           = 224,
+    NM_FMT_ASTC_6x5_HDR           = 225,
+    NM_FMT_ASTC_6x6_HDR           = 226,
+    NM_FMT_ASTC_8x5_HDR           = 228,
+    NM_FMT_ASTC_8x6_HDR           = 229,
+    NM_FMT_ASTC_8x8_HDR           = 230,
+    NM_FMT_ASTC_10x5_HDR          = 231,
+    NM_FMT_ASTC_10x6_HDR          = 232,
+    NM_FMT_ASTC_10x8_HDR          = 233,
+    NM_FMT_ASTC_10x10_HDR         = 234,
+    NM_FMT_ASTC_12x10_HDR         = 235,
+    NM_FMT_ASTC_12x12_HDR         = 236,
     NM_FMT_GBGR422                = 240,
     NM_FMT_BGRG422                = 241,
     NM_FMT_DEPTH16_UNORM          = 250,
     NM_FMT_DEPTH32_FLOAT          = 252,
     NM_FMT_STENCIL8               = 253,
+    NM_FMT_DEPTH24_STENCIL8       = 255,
     NM_FMT_DEPTH32_FLOAT_STENCIL8 = 260,
+    NM_FMT_X24S8_UINT             = 262,
     NM_FMT_YCBCR_420V             = 500,
     NM_FMT_YCBCR_420F             = 501,
     NM_FMT_YCBCR_P010             = 502,
+    NM_FMT_BGR10_XR_UNORM         = 554,
+    NM_FMT_BGR10_XR_SRGB          = 555,
 };
 
 typedef struct NmResourceToken {

@@ -139,6 +139,14 @@ typedef struct NmA740SamplerDescParams {
     float    lod_min_clamp;
     float    lod_max_clamp;
     float    lod_bias;
+    /* iceland NMF3 (NM_A840_BORDER): custom border colour, gen8 packer only. The A740 packer
+     * ignores these fields (every A7XX descriptor is unchanged); the A830 packer writes
+     * A8XX_TEX_SAMP_2_BCOLOR(border_index + 6) with the fast path off when border_custom is set.
+     * 6 is Turnip's TU_BORDER_COLOR_BUILTIN (tu_device.h:40): slots 0..5 are the builtin table
+     * entries, custom slots follow. border_rgba carries the colour the slot was filled with. */
+    uint32_t border_custom;        /* 0 or 1 */
+    uint32_t border_index;         /* TPL1 table slot */
+    float    border_rgba[4];
 } NmA740SamplerDescParams;
 
 /* Pack a 64B A740 SSBO buffer descriptor (FMT6_16_UINT + A7XX SSBO emulation words 7/8/11/12

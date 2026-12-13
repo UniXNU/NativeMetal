@@ -2,6 +2,7 @@
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/bitcode_reader.hpp"
+#include "air_to_nir/compiler_revision.h"
 #include "air_to_nir/mtlb_parser.hpp"
 #include "air_to_nir_internal.hpp"
 
@@ -16,6 +17,9 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>  // kern.bootargs (iceland RENDER 0044: the boot word nm-imm-preamble=0)
+#endif
 
 namespace {
 
@@ -35,14 +39,14 @@ bool preamble_consts_disabled() {
     return sDisabled;
 }
 
-constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+// iceland CACHEKEY (patch 0032): each revision ends "+iceland-<build tag>", see air_to_nir/compiler_revision.h
+constexpr const char *kRevisionAliasRtPre = NM_AIR_COMPILER_REVISION;
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v33-a750r3-up66-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v33-a750r3-up66-noaliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d" NM_AIR_ICELAND_REVISION_SUFFIX;
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v33-a750r3-up66-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v33-a750r3-up66-aliasrt-nopreimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d" NM_AIR_ICELAND_REVISION_SUFFIX;
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v33-a750r3-up66-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v33-a750r3-up66-noaliasrt-nopreimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d" NM_AIR_ICELAND_REVISION_SUFFIX;
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -86,7 +90,7 @@ uint32_t last_bit_u32(uint32_t mask) {
 constexpr uint32_t kHarvestSemanticFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN;
 
 std::mutex g_fc_harvest_mu;
 std::unordered_set<std::string> g_fc_harvest_seen;
@@ -221,9 +225,11 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
-        return NM_AIR_ERR_UNSUPPORTED_CHIP;
-    }
+    const bool is_a7xx = (chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_750);
+    const bool is_a830 = (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL);
+    const bool is_a840 = (chip_id == NM_AIR_CHIP_ADRENO_840);
+    const bool is_a8xx = is_a830 || is_a840;
+    if (!is_a7xx && !is_a8xx) return NM_AIR_ERR_UNSUPPORTED_CHIP;
 
     auto *ctx = static_cast<NmAirCompiler *>(std::calloc(1, sizeof(NmAirCompiler)));
     if (!ctx) return NM_AIR_ERR_OUT_OF_MEMORY;
@@ -232,7 +238,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 #ifdef NM_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    const unsigned gen = fd_dev_gen(&ctx->dev_id);
+    const unsigned expected_gen = is_a8xx ? 8u : 7u;
+    if (!info || gen != expected_gen) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
@@ -240,12 +248,15 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // Compute shaders still upload CS driver params via ST6_CONSTANTS (wgoffsetConstid),
     // so keep load_shader_consts_via_preamble disabled on the compute ir3 compiler.
     ctx->dev_info.props.load_shader_consts_via_preamble = false;
-    if (alias_rt_disabled()) {
+    // M3b: the A830 / A840 keep alias.rt off (NativeMetal leaves SP_PS_OUTPUT_CONST_CNTL/MASK at 0 there);
+    // on the A7XX it is upstream's choice (on; off with NM_AIR_DISABLE_ALIAS_RT=1).
+    if (is_a8xx || alias_rt_disabled()) {
         ctx->dev_info.props.has_alias_rt = false;
     }
-    if (chip_id == NM_AIR_CHIP_ADRENO_750) {
+    if (chip_id == NM_AIR_CHIP_ADRENO_750 || is_a8xx) {
         // On Adreno 750 (a7xx_gen3), keep standard wave-0 preambles (`has_early_preamble = false`)
         // because NativeMetal updates SP_GFX_BINDLESS_BASE across draws of the same PSO.
+        // M3b: A830 / A840 inherit a7xx_gen3 (freedreno_devices.py: [a7xx_base, a7xx_gen3, a8xx_base, ...]).
         ctx->dev_info.props.has_early_preamble = false;
     }
     ctx->dev_info_gfx = ctx->dev_info;
@@ -266,6 +277,14 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
     opts.storage_8bit = false;
     opts.uche_trap_base = 0x0001fffffffff000ull;
+    // iceland RENDER (0044): on the Adreno 840 the shader's immediates are stored to their const registers by the
+    // preamble (Mesa ir3_imm_const_to_preamble, through nm/patches/0005's imm_consts_via_preamble) instead of a
+    // CP_LOAD_STATE6 ST6_CONSTANTS upload. Turnip never uploads shader consts with ST6_CONSTANTS on gen8 (a7xx_gen3
+    // props, inherited by a8xx: load_shader_consts_via_preamble), so the packet path above is one no reference
+    // driver exercises on this GPU. Driver params and the other consts keep NativeMetal's own upload.
+    if (is_a840 && nm_air_a840_imm_preamble_enabled()) {
+        opts.imm_consts_via_preamble = true;
+    }
     ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
     if (!ctx->ir3) {
         std::free(ctx);
@@ -353,6 +372,31 @@ const char *nm_air_compiler_revision(void) {
     const bool no_pre = preamble_consts_disabled();
     if (no_pre) return no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre;
     return no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre;
+}
+
+// iceland RENDER (0044). Built in (1). Off: the boot-line word nm-imm-preamble=0 (every process; read once from
+// kern.bootargs, whole word, as nm-sysmem-first=0; it wins) or NATIVE_METAL_DISABLE_IMM_PREAMBLE=1 (one process).
+// Off gives the compiler output and cache keys of the build before 0044, exactly.
+int nm_air_a840_imm_preamble_enabled(void) {
+    static const int on = []() -> int {
+#if defined(__APPLE__)
+        char args[2048];
+        size_t len = sizeof(args) - 1;
+        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0) {
+            args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
+            static const char kOffWord[] = "nm-imm-preamble=0";
+            const size_t wordLen = sizeof(kOffWord) - 1;
+            for (const char *w = std::strstr(args, kOffWord); w; w = std::strstr(w + 1, kOffWord)) {
+                const bool startsWord = (w == args) || (w[-1] == ' ');
+                const char after = w[wordLen];
+                if (startsWord && (after == '\0' || after == ' ')) return 0;
+            }
+        }
+#endif
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_IMM_PREAMBLE");
+        return (e && e[0] == '1') ? 0 : 1;
+    }();
+    return on;
 }
 
 uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler) {
@@ -1655,6 +1699,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
+    lopts.safe_constlen = (req->flags & NM_AIR_FLAG_SAFE_CONSTLEN) != 0;
     lopts.raster_sample_count = lopts.single_sample
         ? 1u
         : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
@@ -2257,6 +2302,34 @@ void nm_air_shader_free(NmAirCompiledShader *shader) {
     std::memset(shader, 0, sizeof(*shader));
 }
 
+// Mesa ir3_compiler.c (gen >= 6, every A7XX / A8XX incl. A840): VS and FS share max_const_pipeline vec4s,
+// and a stage compiled with key.safe_constlen stays within max_const_safe.
+static constexpr uint32_t kNmAirMaxConstPipeline = 512u;
+static constexpr uint32_t kNmAirMaxConstSafe = 100u;
+
+// Effective per-stage CONSTLEN as programmed (4-vec4 aligned; VS >= 8, FS >= 4 vec4s).
+static uint32_t nm_air_eff_constlen(const NmAirReflection *r, bool is_vs) {
+    if (!r) return 0u;
+    return std::max<uint32_t>(is_vs ? 8u : 4u, (r->constlen_vec4s + 3u) & ~3u);
+}
+
+uint32_t nm_air_link_trim_constlen(const NmAirReflection *vs, const NmAirReflection *fs) {
+    if (!vs) return 0u;
+    // Mesa ir3_shader.c trim_constlens(VERTEX..FRAGMENT, max_const_pipeline, max_const_safe), as Turnip
+    // tu_pipeline.cc runs it through ir3_trim_constlen() before choosing key.safe_constlen per stage.
+    uint32_t cl[2] = {nm_air_eff_constlen(vs, true), nm_air_eff_constlen(fs, false)};
+    uint32_t total = cl[0] + cl[1];
+    uint32_t trimmed = 0u;
+    while (total > kNmAirMaxConstPipeline) {
+        const uint32_t s = (cl[1] >= cl[0]) ? 1u : 0u; // ">=" over VS then FS: a tie trims the FS
+        if (cl[s] <= kNmAirMaxConstSafe) break;         // nothing left to trim (Mesa asserts here)
+        trimmed |= (s == 0u) ? NM_AIR_TRIM_VS : NM_AIR_TRIM_FS;
+        total = total - cl[s] + kNmAirMaxConstSafe;
+        cl[s] = kNmAirMaxConstSafe;
+    }
+    return trimmed;
+}
+
 NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                               const NmAirReflection *fs,
                               NmAirVsFsLinkage *out_link) {
@@ -2277,10 +2350,11 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
     out_link->num_nonpos_var = fs ? fs->total_in : 0u;
 
     // A740 combined VS+FS constant file budget check (max_const_pipeline = 512 vec4s, 4-vec4 aligned).
+    // Callers recompile the stages nm_air_link_trim_constlen() names with NM_AIR_FLAG_SAFE_CONSTLEN first.
     {
-        const uint32_t eff_vs_cl = std::max<uint32_t>(8u, (vs->constlen_vec4s + 3u) & ~3u);
-        const uint32_t eff_fs_cl = fs ? std::max<uint32_t>(4u, (fs->constlen_vec4s + 3u) & ~3u) : 0u;
-        if (eff_vs_cl + eff_fs_cl > 512u) {
+        const uint32_t eff_vs_cl = nm_air_eff_constlen(vs, true);
+        const uint32_t eff_fs_cl = nm_air_eff_constlen(fs, false);
+        if (eff_vs_cl + eff_fs_cl > kNmAirMaxConstPipeline) {
             return NM_AIR_ERR_IR3_COMPILE_FAILED;
         }
     }
