@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: MIT
+# Sourced by build-bundle and test-a830-compiler. All paths relative to the checkout.
+MESA_BASE=1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49
+MESA_TREE=b7eb8787f9d499670539a56cf22f57748a579eae
+MESA_OPTIONS=(--wrap-mode=nodownload -Dbuildtype=release -Db_ndebug=true
+    -Dgallium-drivers= -Dvulkan-drivers= -Dtools=freedreno -Dllvm=disabled
+    -Dplatforms= -Dglx=disabled -Degl=disabled -Dopengl=false
+    -Dgles1=disabled -Dgles2=disabled -Dzstd=disabled)
+MESA_TARGETS=(
+    src/freedreno/ir3/libfreedreno_ir3.a
+    src/freedreno/isa/libir3encode.a
+    src/freedreno/isa/libir3decode.a
+    src/freedreno/common/libfreedreno_common.a
+    src/compiler/nir/libnir.a
+    src/compiler/spirv/libvtn.a
+    src/compiler/isaspec/libisaspec.a
+    src/compiler/libcompiler.a
+    src/util/libmesa_util.a
+    src/c11/impl/libmesa_util_c11.a
+    src/util/libmesa_util_simd.a
+    src/util/blake3/libblake3.a
+)
+PM4_SOURCES=(cpp/pm4-a{740,830,8xx}/src/*.cpp)
+PM4_FLAGS=(-Ischema/include -Icpp/pm4-a740/include -Icpp/pm4-a830/include
+    -Icpp/pm4-a8xx/include -Icpp/pm4-a740/third_party/mesa-registers/generated)
+AIR_SOURCES=(cpp/air-to-nir/src/*.cpp cpp/compiler-shim/src/compiler_shim.cpp)
+
+prepare_mesa() {
+    local src=$1 build=$2 patch target
+    shift 2
+    for patch in patches/000{3,4,5}-*.patch; do
+        git -C "$src" apply "$PWD/$patch" || return 1
+    done
+    meson setup "$build" "$src" "${MESA_OPTIONS[@]}" "$@"
+    ninja -C "$build" "${MESA_TARGETS[@]}"
+    MESA_LIBS=()
+    for target in "${MESA_TARGETS[@]}"; do
+        test -s "$build/$target" || return 1
+        MESA_LIBS+=("$build/$target")
+    done
+}
+
+compiler_flags() {
+    local src=$1 build=$2 tag=$3 path
+    AIR_FLAGS=(-DNM_MESA_UNIFIED_VAR_COPIES=1 -DNM_AIR_HAS_MESA=1 -DNM_COMPILER_HAS_MESA=1 -DNDEBUG
+        "-DNM_ICELAND_BUILD_TAG=\"$tag\"" -DUTIL_ARCH_LITTLE_ENDIAN=1
+        -DUTIL_ARCH_BIG_ENDIAN=0 -DHAVE_PTHREAD=1 -DHAVE_TIMESPEC_GET=1
+        -DHAVE_STRUCT_TIMESPEC=1 -DHAVE_FUNC_ATTRIBUTE_PACKED=1
+        -Ischema/include -Icpp/air-to-nir/include -Icpp/compiler-shim/include)
+    for path in "$src"/{include,src,src/compiler,src/compiler/nir,src/compiler/spirv,src/freedreno,src/freedreno/common,src/freedreno/ir3} \
+                "$build"/src{,/compiler,/compiler/nir,/compiler/spirv,/freedreno/ir3,/freedreno/isa}; do
+        AIR_FLAGS+=(-isystem "$path")
+    done
+}

@@ -19,8 +19,8 @@ mkdir -p "$ROOT/build"
 OUT=$(mktemp -d "$ROOT/build/bundle.XXXXXXXX")
 echo "Output: $OUT"
 MESA_MIRROR=https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa
-MESA_BASE=1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49
-MESA_TREE=b7eb8787f9d499670539a56cf22f57748a579eae
+source tools/a830-build-config
+source tools/a830-pac
 UNIXNU_REPO=https://github.com/UniXNU/UniXNU
 UNIXNU_COMMIT=d8210e089792946841ca23a8ff39f3b3641b002f
 SDK=${SDK_PATH:-$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)}
@@ -43,37 +43,31 @@ fi
 shasum -a 256 "$OUT/rust-pac-rewrite.py" | tee "$OUT/pac-rewriter.sha256"
 
 # ---- 3. Mesa static compiler libraries for arm64e. ----
-# Cache by tree id + options + Xcode version, as iceland's nm.yml does.
-MESA_CACHE="$OUT/mesa-$MESA_TREE"
-if [ ! -f "$MESA_CACHE/libnir.a" ]; then
-    echo "--- fetch Mesa $MESA_BASE ---"
-    git init -q "$OUT/mesa"
-    git -C "$OUT/mesa" fetch -q --depth 1 "$MESA_MIRROR" "$MESA_BASE"
-    git -C "$OUT/mesa" checkout -q FETCH_HEAD
-    got=$(git -C "$OUT/mesa" rev-parse 'HEAD^{tree}')
-    [ "$got" = "$MESA_TREE" ] || { echo "FAIL Mesa tree $got != pinned $MESA_TREE"; exit 1; }
-    echo "Mesa tree OK: $got"
-
-    mkdir -p "$MESA_CACHE"
-    # NativeMetal's own patches for this Mesa base (from the snapshot).
-    for p in "$VENDOR"/patches/000*.patch; do
-        [ -e "$p" ] || continue
-        patch -s -d "$OUT/mesa" -p1 < "$p"
-    done
-    # NativeMetal's own build script carries the arm64e cross options. If a
-    # cross-file is present in a future snapshot, prefer it; today the explicit
-    # options below are what iceland's nm.yml uses.
-    meson setup "$OUT/mesa-build" "$OUT/mesa" \
-        -Dtarget=$TARGET -Dfreedreno=enabled -Dvulkan-drivers=freedreno \
-        -Dgallium-drivers= -Dtools=freedreno -Dbuild-tests=false -Dvideo-codecs=
-    ninja -C "$OUT/mesa-build" \
-        src/compiler/nir/libnir.a src/freedreno/ir3/libfreedreno_ir3.a \
-        src/compiler/isaspec/libisaspec.a src/util/libmesa_util.a
-    find "$OUT/mesa-build/src" -name '*.a' -exec cp {} "$MESA_CACHE/" \;
-fi
-for lib in libnir.a libfreedreno_ir3.a libisaspec.a libmesa_util.a; do
-    [ -s "$MESA_CACHE/$lib" ] || { echo "FAIL missing Mesa library $lib"; exit 1; }
-done
+git init -q "$OUT/mesa"
+git -C "$OUT/mesa" fetch -q --depth 1 "$MESA_MIRROR" "$MESA_BASE"
+git -C "$OUT/mesa" checkout -q FETCH_HEAD
+got=$(git -C "$OUT/mesa" rev-parse 'HEAD^{tree}')
+[[ "$got" == "$MESA_TREE" ]] || { echo "FAIL Mesa tree $got != $MESA_TREE"; exit 1; }
+cat > "$OUT/arm64e.ini" <<EOF
+[binaries]
+c = ['xcrun', 'clang', '-target', '$TARGET', '-isysroot', '$SDK']
+cpp = ['xcrun', 'clang++', '-target', '$TARGET', '-isysroot', '$SDK']
+objc = ['xcrun', 'clang', '-target', '$TARGET', '-isysroot', '$SDK']
+objcpp = ['xcrun', 'clang++', '-target', '$TARGET', '-isysroot', '$SDK']
+ar = ['xcrun', 'ar']
+strip = ['xcrun', 'strip']
+[host_machine]
+system = 'darwin'
+cpu_family = 'aarch64'
+cpu = 'arm64e'
+endian = 'little'
+[properties]
+needs_exe_wrapper = true
+EOF
+prepare_mesa "$OUT/mesa" "$OUT/mesa-build" -Dlibunwind=disabled --cross-file "$OUT/arm64e.ini"
+# The source tree includes the patch series and all AIR lowering code.
+TAG=$(printf '%s %s\n' "$NATIVEMETAL_TREE" "$MESA_TREE" | shasum -a 256 | cut -c1-12)
+compiler_flags "$OUT/mesa" "$OUT/mesa-build" "$TAG"
 
 # ---- 4. Rust FFI staticlib for arm64e. ----
 echo "--- Rust FFI staticlib ---"
@@ -82,36 +76,38 @@ echo "--- Rust FFI staticlib ---"
 RUST_LIB="$VENDOR/target/$RUST_TARGET/release/libnative_metal_v2_ffi.a"
 [ -s "$RUST_LIB" ] || { echo "FAIL missing $RUST_LIB"; exit 1; }
 
-# ---- 5. C++ objects: pm4 A7XX + A830, compiler shim, air-to-nir. ----
-echo "--- C++ objects ---"
-CXX=${CXX:-xcrun clang++}
-CF="-target $TARGET -isysroot $SDK -arch arm64e -std=c++20 -O2 -Wall -Wextra -Wno-deprecated-declarations \
-    -I$VENDOR/schema/include -I$VENDOR/cpp/pm4-a740/include -I$VENDOR/cpp/pm4-a830/include \
-    -I$VENDOR/cpp/air-to-nir/include -I$VENDOR/cpp/compiler-shim/include \
-    -I$VENDOR/cpp/pm4-a740/third_party/mesa-registers/generated \
-    -I$MESA_CACHE"
+prepare_rust_pac "$RUST_LIB" "$OUT/librust_pac.a"
+RUST_LIB="$OUT/librust_pac.a"
+
+# ---- 5. Use the same emitter instances and compiler flags as the host test.
+read -r -a CXX_CMD <<< "${CXX:-xcrun clang++}"
+CF=(-target "$TARGET" -isysroot "$SDK" -arch arm64e -std=c++20 -O2 -Wall -Wextra -Wno-deprecated-declarations)
 mkdir -p "$OUT/objs"
-for src in cpp/pm4-a{740,830}/src/*.cpp cpp/air-to-nir/src/*.cpp cpp/compiler-shim/src/compiler_shim.cpp; do
-    $CXX $CF -c "$src" -o "$OUT/objs/$(basename "$src" .cpp).o"
+xcrun clang -target "$TARGET" -isysroot "$SDK" -std=c11 -O2 -c objc/NativeAdrenoMetalV2/RustPacBoundary.c -o "$OUT/objs/pac.o"
+for src in "${PM4_SOURCES[@]}"; do
+    "${CXX_CMD[@]}" "${CF[@]}" "${PM4_FLAGS[@]}" -c "$src" -o "$OUT/objs/${src##*/}.o"
 done
-$CXX $CF -c "$VENDOR/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" \
-    -fobjc-arc -o "$OUT/objs/nmv2.o"
+for src in "${AIR_SOURCES[@]}"; do
+    "${CXX_CMD[@]}" "${CF[@]}" "${AIR_FLAGS[@]}" -c "$src" -o "$OUT/objs/${src##*/}.o"
+done
+"${CXX_CMD[@]}" "${CF[@]}" "${PM4_FLAGS[@]}" "${AIR_FLAGS[@]}" -fobjc-arc -c \
+    objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o "$OUT/objs/nmv2.o"
 
 # ---- 6. Link the bundle. ----
 BIN="$OUT/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal"
 mkdir -p "$(dirname "$BIN")"
-$CXX -target "$TARGET" -isysroot "$SDK" -arch arm64e -bundle \
+"${CXX_CMD[@]}" -target "$TARGET" -isysroot "$SDK" -arch arm64e -bundle \
     -Wl,-undefined,error -Wl,-dead_strip -Wl,-map,"$OUT/link.map" \
     -F"$SDK/System/Library/PrivateFrameworks" \
     -framework IOGPU -framework Metal -framework IOSurface \
-    -framework IOKit -framework Foundation -lz \
+    -framework IOKit -framework Foundation -framework CoreFoundation -lz \
     "$OUT/objs/"*.o \
-    "$MESA_CACHE"/*.a "$RUST_LIB" \
+    "$RUST_LIB" "${MESA_LIBS[@]}" \
     -o "$BIN"
 
 # ---- 7. PAC rewrite + hygiene gates. ----
 echo "--- PAC rewrite ---"
-python3 "$OUT/rust-pac-rewrite.py" "$BIN" "$OUT/link.map" "$RUST_LIB" | tee "$OUT/pac-rewrite.txt"
+python3 "$OUT/rust-pac-rewrite.py" "$BIN" "$OUT/link.map" "${RUST_LIB##*/}" | tee "$OUT/pac-rewrite.txt"
 grep -q ', 0 x30 left' "$OUT/pac-rewrite.txt" || { echo "FAIL PAC rewrite left indirect branches"; exit 1; }
 
 xcrun lipo -archs "$BIN" | tee "$OUT/archs.txt"
@@ -155,6 +151,7 @@ codesign --verify --strict "$OUT/NMAdrenoMetal.bundle"
   echo "nativemetal_tree=$NATIVEMETAL_TREE"
   echo "mesa=$MESA_BASE"
   echo "mesa_tree=$MESA_TREE"
+  echo "air_tag=$TAG"
   echo "unixnu=$UNIXNU_COMMIT"
   echo "script=$(shasum -a 256 "$0" | cut -c1-16)"
 } > "$OUT/build-tag.txt"

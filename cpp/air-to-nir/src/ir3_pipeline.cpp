@@ -312,7 +312,9 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
     nir_opt_find_array_copies(nir);
     nir_opt_copy_prop_vars(nir);
     nir_opt_dead_write_vars(nir);
+#ifndef NM_MESA_UNIFIED_VAR_COPIES
     nir_split_var_copies(nir);
+#endif
     nir_lower_var_copies(nir);
     nir_opt_copy_prop_vars(nir);
     nir_opt_combine_stores(nir, nir_var_all);
@@ -370,7 +372,9 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
             nir_opt_deref(nir);
             nir_opt_copy_prop_vars(nir);
             nir_opt_dead_write_vars(nir);
+#ifndef NM_MESA_UNIFIED_VAR_COPIES
             nir_split_var_copies(nir);
+#endif
             nir_lower_var_copies(nir);
             nir_opt_combine_stores(nir, nir_var_function_temp);
             nir_lower_vars_to_ssa(nir);
@@ -393,7 +397,9 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
             nir_opt_deref(nir);
             nir_opt_copy_prop_vars(nir);
             nir_opt_dead_write_vars(nir);
+#ifndef NM_MESA_UNIFIED_VAR_COPIES
             nir_split_var_copies(nir);
+#endif
             nir_lower_var_copies(nir);
             nir_opt_combine_stores(nir, nir_var_function_temp);
             nir_lower_vars_to_ssa(nir);

@@ -70,7 +70,7 @@ static_assert(sizeof(nir_instr_type) == 1,
 
 namespace {
 
-constexpr const char *kCompilerRev = "mesa-8f28923772f1f1909f2c84eb42feb0889d95392d";
+constexpr const char *kCompilerRev = "mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49";
 
 // Self-contained FIPS 180-4 SHA-256 (zero external dependencies).
 void sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
@@ -202,7 +202,9 @@ void run_mesa_nir_lowering_for_ir3(struct ir3_compiler *compiler, nir_shader *ni
     NIR_PASS(_, nir, nir_opt_find_array_copies);
     NIR_PASS(_, nir, nir_opt_copy_prop_vars);
     NIR_PASS(_, nir, nir_opt_dce);
+#ifndef NM_MESA_UNIFIED_VAR_COPIES
     NIR_PASS(_, nir, nir_split_var_copies);
+#endif
     NIR_PASS(_, nir, nir_lower_var_copies);
     NIR_PASS(_, nir, nir_lower_mediump_vars,
              static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp | nir_var_mem_shared));

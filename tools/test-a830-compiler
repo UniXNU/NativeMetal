@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Linux host verification. The input repository only supplies the locked Git tree.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source tools/a830-build-config
+repo=${1:?usage: tools/test-a830-compiler /absolute/path/to/mesa}
+out=$(mktemp -d)
+echo "Output: $out"
+mkdir "$out/mesa" "$out/cache"
+git -C "$repo" archive "$MESA_TREE" | tar -x -C "$out/mesa"
+prepare_mesa "$out/mesa" "$out/build"
+tag=$(cat tools/a830-build-config patches/000{3,4,5}-*.patch "${AIR_SOURCES[@]}" cpp/air-to-nir/include/air_to_nir/* | sha256sum | cut -c1-12)
+compiler_flags "$out/mesa" "$out/build" "$tag"
+cxx=("${CXX:-c++}" -std=c++20 -O1)
+objects=()
+for src in "${AIR_SOURCES[@]}"; do
+    obj="$out/${src##*/}.o"
+    "${cxx[@]}" "${AIR_FLAGS[@]}" -c "$src" -o "$obj"
+    objects+=("$obj")
+done
+link=(-Wl,--start-group "${MESA_LIBS[@]}" -Wl,--end-group -pthread -ldl -lz)
+"${cxx[@]}" "${AIR_FLAGS[@]}" cpp/air-to-nir/tests/test_a830_backend.cpp \
+    "${objects[@]}" "${link[@]}" -o "$out/backend"
+"$out/backend" "$out/cache"
+"${cxx[@]}" "${AIR_FLAGS[@]}" cpp/air-to-nir/tests/test_air_a830.cpp \
+    "${objects[@]}" "${link[@]}" -o "$out/suite"
+if [[ -n "${2:-}" ]]; then
+    for chip in 44050000 44050001; do
+        mkdir "$out/ir3-$chip" "$out/cache-$chip"
+        "$out/suite" "$2" "$out/ir3-$chip" "$out/cache-$chip" "$chip"
+    done
+    diff -qr "$out/ir3-44050000" "$out/ir3-44050001"
+    echo "PASS identical IR3 for both A830 chip IDs"
+else
+    echo "SKIP real AIR suite: no a830_suite.metallib supplied"
+fi
+# Exercise the optional collector in the unit binary only.
+"${cxx[@]}" "${AIR_FLAGS[@]}" -DNM_AIR_ENABLE_FC_HARVEST=1 \
+    -c cpp/air-to-nir/src/air_to_nir_cabi.cpp -o "$out/air_to_nir_cabi.cpp.o"
+"${cxx[@]}" "${AIR_FLAGS[@]}" -Icpp/air-to-nir/src cpp/air-to-nir/tests/test_air_v6_unit.cpp \
+    "${objects[@]}" "${link[@]}" -o "$out/unit"
+"$out/unit"
+objects=()
+for src in "${PM4_SOURCES[@]}"; do
+    obj="$out/${src##*/}.o"
+    "${cxx[@]}" "${PM4_FLAGS[@]}" -c "$src" -o "$obj"
+    objects+=("$obj")
+done
+nm -g --defined-only "${objects[@]}" > "$out/symbols"
+for symbol in compile_pso_draw_state emit_batch_inprocess_borrowed emit_batch_inprocess_borrowed_with_oq; do
+    grep -E " T nm_pm4_a8xx_${symbol}$" "$out/symbols"
+done
+for test in desc_rd desc_route pipe_limits; do
+    "${cxx[@]}" "${PM4_FLAGS[@]}" "cpp/pm4-a8xx/tests/a8xx_${test}_test.cpp" \
+        "${objects[@]}" -o "$out/$test"
+    "$out/$test" "$out/$test.rd"
+done

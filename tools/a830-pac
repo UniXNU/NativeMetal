@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+# Shared by native and cross builds. Only the Rust archive needs callback adapters.
+prepare_rust_pac() {
+    "${LLVM_OBJCOPY:-llvm-objcopy}" \
+        --redefine-sym=_pthread_create=_nmb_pac_pthread_create \
+        --redefine-sym=__tlv_atexit=_nmb_pac_tlv_atexit \
+        --redefine-sym=_atexit=_nmb_pac_atexit \
+        --redefine-sym=___cxa_atexit=_nmb_pac_cxa_atexit \
+        --redefine-sym=__dyld_register_func_for_add_image=_nmb_pac_dyld_register_func_for_add_image \
+        --redefine-sym=__Unwind_Backtrace=_nmb_pac_Unwind_Backtrace \
+        --redefine-sym=_dlsym=_nmb_pac_dlsym "$1" "$2"
+}

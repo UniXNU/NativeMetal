@@ -1,24 +1,17 @@
 From: Elden NativeMetal Port <elden@local>
 Subject: [PATCH 4/4] darwin: enable standalone freedreno compiler & decode tools host build
 
-Allows building libfreedreno_ir3.a, libnir.a, ir3-disasm, and cffdump on
-macOS/Darwin with -Dgallium-drivers= -Dvulkan-drivers= -Dtools=freedreno
-(zero Vulkan/OpenGL/Turnip runtime built) and fixes Darwin-specific
-Mach-O LC_UUID, CTR_EL0, and open_memstream roundtrip portability.
-
-Refreshed for the mesa-iceland-nm pin (ir3_disk_cache.c is now ir3_disk_cache.cpp);
-the refreshed Darwin hunks are not compiled on Linux hosts.
-
-Refreshed for the mesa-iceland-nm pin (ir3_disk_cache.c is now ir3_disk_cache.cpp);
-the refreshed Darwin hunks are not compiled on Linux hosts.
-
-Pinned Mesa commit: 8f28923772f1f1909f2c84eb42feb0889d95392d (mesa-iceland-nm)
+Rebased for Mesa 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49.
+Enable standalone freedreno, read disassembly from a separate stream and
+avoid CTR_EL0 on Darwin. ir3_disk_cache.cpp now uses the Mesa function
+identifier helper instead of checking the build ID length itself.
 ---
 
 diff --git a/meson.build b/meson.build
+index c8aa6f0..176de20 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -1060,6 +1060,7 @@ if with_gallium_rusticl or with_microsof
+@@ -1085,6 +1085,7 @@ if with_gallium_rusticl or with_microsoft_clc
  endif
  
  with_gfx_compute = [
@@ -26,34 +19,16 @@ diff --git a/meson.build b/meson.build
    with_any_opengl,
    with_any_vk,
    with_clc,
-diff --git a/src/freedreno/ir3/ir3_disk_cache.cpp b/src/freedreno/ir3/ir3_disk_cache.cpp
---- a/src/freedreno/ir3/ir3_disk_cache.cpp
-+++ b/src/freedreno/ir3/ir3_disk_cache.cpp
-@@ -38,7 +38,8 @@ ir3_disk_cache_init(struct ir3_compiler
-    const struct build_id_note *note =
-       build_id_find_nhdr_for_addr((const void *)ir3_disk_cache_init);
-    unsigned build_id_len = build_id_length(note);
--   assert(note && build_id_len == BUILD_ID_EXPECTED_HASH_LENGTH); /* sha1 */
-+   /* Mach-O identifies a build with its 16-byte LC_UUID; ELF uses SHA-1. */
-+   assert(note && build_id_len == (DETECT_OS_APPLE ? 16 : BUILD_ID_EXPECTED_HASH_LENGTH));
- 
-    const uint8_t *id_sha1 = build_id_data(note);
-    assert(id_sha1);
 diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+index c0f2d4c..90d815e 100644
 --- a/src/freedreno/ir3/ir3_shader.c
 +++ b/src/freedreno/ir3/ir3_shader.c
-@@ -414,17 +414,27 @@ create_roundtrip_variant(struct ir3_shad
-    char *disasm_data = NULL;
-    size_t disasm_size = 0;
-    FILE *disasm_stream = open_memstream(&disasm_data, &disasm_size);
-+   if (!disasm_stream)
-+      goto fail;
+@@ -422,16 +422,20 @@ create_roundtrip_variant(struct ir3_shader *shader, struct ir3_shader_variant *v
+       goto fail;
+    FILE *disasm_stream = u_memstream_get(&mem);
     ir3_shader_disasm(v, v->bin, disasm_stream);
 -   fflush(disasm_stream);
-+   if (fclose(disasm_stream)) {
-+      free(disasm_data);
-+      goto fail;
-+   }
++   u_memstream_close(&mem);
  
     struct ir3_kernel_info info;
     memset(&info, 0, sizeof(info));
@@ -61,20 +36,21 @@ diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
  
 -   fseek(disasm_stream, 0, SEEK_SET);
 -   rt_v->ir = ir3_parse(rt_v, &info, disasm_stream);
-+   /* open_memstream is a write stream; read the completed bytes separately. */
+-
+-   u_memstream_close(&mem);
++   /* Darwin memory streams opened for writing cannot be read back. */
 +   FILE *input = fmemopen(disasm_data, disasm_size, "r");
 +   if (!input) {
 +      free(disasm_data);
 +      goto fail;
 +   }
 +   rt_v->ir = ir3_parse(rt_v, &info, input);
- 
--   fclose(disasm_stream);
 +   fclose(input);
     free(disasm_data);
  
     if (!rt_v->ir) {
 diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+index d56ab8a..cec225d 100644
 --- a/src/util/cache_ops_aarch64.c
 +++ b/src/util/cache_ops_aarch64.c
 @@ -29,9 +29,15 @@

@@ -42,11 +42,11 @@ bool preamble_consts_disabled() {
 // iceland CACHEKEY (patch 0032): each revision ends "+iceland-<build tag>", see air_to_nir/compiler_revision.h
 constexpr const char *kRevisionAliasRtPre = NM_AIR_COMPILER_REVISION;
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v33-a750r3-up66-noaliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d" NM_AIR_ICELAND_REVISION_SUFFIX;
+    "air-to-nir-v33-a750r3-up66-noaliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49" NM_AIR_ICELAND_REVISION_SUFFIX;
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v33-a750r3-up66-aliasrt-nopreimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d" NM_AIR_ICELAND_REVISION_SUFFIX;
+    "air-to-nir-v33-a750r3-up66-aliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49" NM_AIR_ICELAND_REVISION_SUFFIX;
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v33-a750r3-up66-noaliasrt-nopreimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d" NM_AIR_ICELAND_REVISION_SUFFIX;
+    "air-to-nir-v33-a750r3-up66-noaliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49" NM_AIR_ICELAND_REVISION_SUFFIX;
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -2283,6 +2283,9 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
 
+#ifdef NM_AIR_ENABLE_FC_HARVEST
+    maybe_log_fc_harvest(req, arc, target_fn);
+#endif
     return NM_AIR_OK;
 }
 

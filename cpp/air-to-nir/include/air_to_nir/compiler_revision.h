@@ -17,7 +17,7 @@
 // NM_AIR_DISABLE_PREAMBLE_CONSTS; each ends with the suffix below. NM_AIR_COMPILER_REVISION is the default one (both
 // switches unset).
 #define NM_AIR_ICELAND_REVISION_SUFFIX "+iceland-" NM_ICELAND_BUILD_TAG
-#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d"
+#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49"
 #define NM_AIR_COMPILER_REVISION NM_AIR_COMPILER_REVISION_BASE NM_AIR_ICELAND_REVISION_SUFFIX
 
 #ifdef __cplusplus

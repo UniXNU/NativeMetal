@@ -1641,8 +1641,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
 
     // iceland CACHEKEY: the revision now ends "+iceland-<build tag>" (air_to_nir/compiler_revision.h)
     if (std::strcmp(nm_air_compiler_revision(), NM_AIR_COMPILER_REVISION) != 0 ||
-        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d+iceland-",
-                     sizeof("air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d+iceland-") - 1) != 0) {
+        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+iceland-",
+                     sizeof("air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+iceland-") - 1) != 0) {
         std::fprintf(stderr, "[FAIL] v10 const-buf expected v33-a750r3-up66 compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
@@ -5271,8 +5271,8 @@ int main() {
         if (ir3_spill_matrix_exceeds_budget(1000000u, 0u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;
         if (ir3_spill_matrix_exceeds_budget(185u, 47944u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // MPSMatrix max (~8.87M)
         if (ir3_spill_matrix_exceeds_budget(481u, 18190u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // RenderBox max (~8.75M)
-        if (ir3_spill_matrix_exceeds_budget(4096u, 4096u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // Exact 16M boundary
-        if (!ir3_spill_matrix_exceeds_budget(4096u, 4097u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // Just over 16M
+        if (ir3_spill_matrix_exceeds_budget(8192u, 8192u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // Exact 64 Mi boundary
+        if (!ir3_spill_matrix_exceeds_budget(8192u, 8193u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // Just over 64 Mi
         if (!ir3_spill_matrix_exceeds_budget(3014u, 104095u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // MXI 4x4 (~313M)
         if (!ir3_spill_matrix_exceeds_budget(9029u, 387006u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;  // MXI 8x8 (~3.49B)
         if (ir3_spill_matrix_exceeds_budget(1510u, 35469u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;    // MPSMatrix pre-fin (~53.6M)
