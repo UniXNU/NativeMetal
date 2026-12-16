@@ -84,6 +84,98 @@ pub type FxBuildHasher = core::hash::BuildHasherDefault<FxHasher>;
 pub type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
 pub type FxHashSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 
+/// Monotonic, never-cleared 128 Ki-bit (16 KiB) 2-hash atomic Bloom filter for lock-free
+/// negative-membership fast paths (zero false negatives; false positives fall through to the exact
+/// mutex-protected check). Guards `fetch_or` with a relaxed load so repeated inserts of the same
+/// token never execute atomic RMWs or dirty the shared cache line.
+pub struct AtomicBloom128K {
+    words: Box<[core::sync::atomic::AtomicU64; 2048]>,
+}
+
+impl Default for AtomicBloom128K {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for AtomicBloom128K {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("AtomicBloom128K(131072 bits)")
+    }
+}
+
+impl AtomicBloom128K {
+    pub fn new() -> Self {
+        let mut v = Vec::with_capacity(2048);
+        for _ in 0..2048 {
+            v.push(core::sync::atomic::AtomicU64::new(0));
+        }
+        let words: Box<[core::sync::atomic::AtomicU64; 2048]> = v
+            .into_boxed_slice()
+            .try_into()
+            .expect("AtomicBloom128K fixed 2048 words");
+        Self { words }
+    }
+
+    #[inline(always)]
+    fn bit_indices(key: u64) -> (usize, usize) {
+        let h1 = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let h2 = (key ^ (h1 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let b1 = ((h1 ^ (h1 >> 33)) >> 47) as usize;
+        let b2 = ((h2 ^ (h2 >> 31)) >> 47) as usize;
+        (b1, b2)
+    }
+
+    #[inline(always)]
+    pub fn insert(&self, key: u64) {
+        use core::sync::atomic::Ordering;
+        let (b1, b2) = Self::bit_indices(key);
+        let w1 = &self.words[b1 >> 6];
+        let m1 = 1u64 << (b1 & 63);
+        if (w1.load(Ordering::Relaxed) & m1) == 0 {
+            w1.fetch_or(m1, Ordering::Release);
+        }
+        let w2 = &self.words[b2 >> 6];
+        let m2 = 1u64 << (b2 & 63);
+        if (w2.load(Ordering::Relaxed) & m2) == 0 {
+            w2.fetch_or(m2, Ordering::Release);
+        }
+    }
+
+    #[inline(always)]
+    pub fn may_contain(&self, key: u64) -> bool {
+        use core::sync::atomic::Ordering;
+        let (b1, b2) = Self::bit_indices(key);
+        let m1 = 1u64 << (b1 & 63);
+        if (self.words[b1 >> 6].load(Ordering::Acquire) & m1) == 0 {
+            return false;
+        }
+        let m2 = 1u64 << (b2 & 63);
+        (self.words[b2 >> 6].load(Ordering::Acquire) & m2) != 0
+    }
+}
+
+/// 512-bit (1 cache line) 2-hash Bloom helpers. Hash constants/shifts MUST stay in sync with
+/// `nm_v2_bloom512_may_contain` in `NativeAdrenoMetalV2.mm`.
+#[inline(always)]
+pub fn bloom512_insert(bloom: &mut [u64; 8], key: u64) {
+    let h1 = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let h2 = (key ^ (h1 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let b1 = ((h1 ^ (h1 >> 33)) >> 55) as usize;
+    let b2 = ((h2 ^ (h2 >> 31)) >> 55) as usize;
+    bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+    bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+}
+
+#[inline(always)]
+pub fn bloom512_may_contain(bloom: &[u64; 8], key: u64) -> bool {
+    let h1 = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let h2 = (key ^ (h1 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let b1 = ((h1 ^ (h1 >> 33)) >> 55) as usize;
+    let b2 = ((h2 ^ (h2 >> 31)) >> 55) as usize;
+    (bloom[b1 >> 6] & (1u64 << (b1 & 63))) != 0 && (bloom[b2 >> 6] & (1u64 << (b2 & 63))) != 0
+}
+
 use native_metal_schema::{
     BackendKind, EmitStatus, NmFenceToken, NmGpuAddress, NmResourceDescriptor, NmResourceToken,
     NmVisibilityContract,
@@ -1302,10 +1394,14 @@ mod tests {
         assert_eq!(gm.pixel_pitch, 65536);
         assert_eq!(gm.pixel_offset, 49152);
 
-        // Ineligible widths/formats/mips return None
+        // Ineligible widths/MSAA+mips/D32S8+mips return None; 1x multi-mip BGRA8 and single-mip D32S8 are supported.
         assert!(compute_ubwc4_layout(15, 64, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).is_none());
-        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).is_none());
-        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 1, 1, 1).is_none());
+        let u256_m1 = compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        let u256_m4 = compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).unwrap();
+        assert!(u256_m4.total_bo_bytes > u256_m1.total_bo_bytes);
+        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 2, 4, 1).is_none());
+        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 1, 1, 1).is_some());
+        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 1, 2, 1).is_none());
 
         // 2. GMEM + UBWC 4.0 combined pass + LINEAR <-> UBWC_4 transitions + strict Contract-7 negatives
         let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
@@ -1501,6 +1597,7 @@ mod tests {
                     is_color,
                     skip_stencil_plane: false,
                     stencil_plane_only: false,
+                    explicit_ubwc: None,
                 }],
                 &[],
                 desc.width,
@@ -2586,11 +2683,30 @@ mod tests {
         assert!(frozen.leases.iter().any(|(t, _)| t == ev_buf));
         assert!(frozen.leases.iter().any(|(t, _)| t == mrt3));
 
-        // Negative 1: UBWC mipmap generation rejected honestly under Contract 7!
-        let mut p_ubwc_mip = CommandPlan::new(902, BackendKind::XnuAdreno, 0, flags_all);
-        p_ubwc_mip.blit_generate_mipmaps(ubwc_tex, 4, 1).unwrap();
+        // Negative 1: Block-compressed mipmap generation is rejected honestly under Contract 7
+        // (1x UBWC4 mipmap generation is supported via hardware A2D; keep `ubwc_tex` referenced above).
+        let _ = ubwc_tex;
+        let bc7_tex = reg
+            .register_resource(
+                mk_tex(
+                    998,
+                    ADRENO740_VA_START + 0x5040_0000,
+                    512 * 32,
+                    128,
+                    128,
+                    512,
+                    PixelFormat::Bc7RgbaUnorm,
+                    ImageLayout::Linear,
+                    0,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let mut p_bc7_mip = CommandPlan::new(902, BackendKind::XnuAdreno, 0, flags_all);
+        p_bc7_mip.blit_generate_mipmaps(bc7_tex, 4, 1).unwrap();
         assert!(matches!(
-            p_ubwc_mip.freeze_to_batch(&reg, &mut cache, 1),
+            p_bc7_mip.freeze_to_batch(&reg, &mut cache, 1),
             Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
         ));
 
