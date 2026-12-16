@@ -384,6 +384,9 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     params: NativeAdrenoAbiParams,
     dev_info: NativeAdrenoAbiDeviceInfo,
     queue_id: u64,
+    // Non-server ranges have one job slot, shared by all Metal queues on this backend.
+    single_slot: bool,
+    slot_fence: Option<NmFenceToken>,
     address_space_generation: u64,
     next_token_id: u64,
     iova_alloc: IovaAllocator,
@@ -568,6 +571,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             params,
             dev_info,
             queue_id: q_rep.queue,
+            single_slot: direct,
+            slot_fence: None,
             address_space_generation,
             next_token_id: 1,
             iova_alloc,
@@ -1725,6 +1730,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.last_faults = st.faults;
             self.last_suspends = st.suspends;
             self.address_space_generation += 1;
+            self.slot_fence = None;
             self.purge_pm4_ring(true);
             self.purge_ib_pool();
             return Err(XnuAdrenoError::GpuFault {
@@ -1995,6 +2001,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         if let Some(wf) = wait_fence {
             self.validate_wait_fence(wf)?;
+        }
+
+        // NativeAdrenoSubmit::slotLocked reserves only one job per ordinary client.
+        // Wait before taking any upload leases. Never replay an ambiguous method 19.
+        // wait() checks the shared retirement page before falling back to selector 6.
+        if let Some(previous) = self.slot_fence {
+            if !self.wait(previous, wait_timeout_ns)? {
+                return Err(XnuAdrenoError::IoKitError {
+                    method: method::WAIT_FENCE,
+                    status: 0xe000_02d5u32 as i32, // kIOReturnBusy on a nonblocking poll
+                });
+            }
+            self.slot_fence = None;
         }
 
         // G4-1: Proactively recycle GPU-completed IB BOs via the 0-trap shared status page
@@ -2606,6 +2625,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.address_space_generation,
             rep.fence,
         );
+        if self.single_slot {
+            self.slot_fence = Some(fence);
+        }
         if let Some((slice_start, len, new_tail)) = ring_commit {
             self.pm4_ring_hits += 1;
             if let Some(ref mut ring) = self.pm4_ring {
@@ -3273,6 +3295,9 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
     }
 
     fn retire(&mut self, completed_fence: NmFenceToken) -> Result<Vec<NmResourceToken>, Self::Error> {
+        if self.slot_fence.is_some_and(|f| f.is_reached_by(&completed_fence)) {
+            self.slot_fence = None;
+        }
         self.retry_quarantined_ibs();
         let mut free_ring_now = false;
         if let Some(ref mut ring) = self.pm4_ring {
@@ -3326,6 +3351,34 @@ mod tests {
     use super::*;
     use crate::transport::MockXnuTransport;
     use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind, ADRENO740_CHIP_ID};
+
+    #[test]
+    fn single_slot_wait_failure_keeps_owner_and_does_not_submit() {
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::SUBMIT_MANIFEST;
+        let mut b = XnuAdrenoBackend::new(tr, 1).unwrap();
+        b.single_slot = true;
+        let ib = [0x7010_0001, 0];
+        let submit = |b: &mut XnuAdrenoBackend<MockXnuTransport>| {
+            b.submit_ibs_with_manifest(&[&ib], &[], None, 1_000_000)
+        };
+        let first = submit(&mut b).unwrap();
+        assert_eq!(b.transport().wait_fence_calls, 0);
+        b.transport_mut().fail_method = Some(method::WAIT_FENCE);
+        assert!(submit(&mut b).is_err());
+        assert_eq!(b.slot_fence, Some(first));
+        assert_eq!(b.transport().manifest_submit_calls, 1);
+        b.transport_mut().fail_method = None;
+        let second = submit(&mut b).unwrap();
+        assert_eq!(b.transport().wait_fence_calls, 1);
+        assert_eq!(b.transport().manifest_submit_calls, 2);
+        b.retire(first).unwrap();
+        assert_eq!(b.slot_fence, Some(second));
+        b.retire(second).unwrap();
+        assert!(b.slot_fence.is_none());
+        submit(&mut b).unwrap();
+        assert_eq!(b.transport().wait_fence_calls, 1);
+    }
 
     #[test]
     fn xnu_backend_owned_coherent_vs_iosurface_host_import_cache_contract() {

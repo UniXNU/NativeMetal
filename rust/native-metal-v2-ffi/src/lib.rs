@@ -15849,7 +15849,7 @@ mod tests {
         }];
         let dp_bytes = [1u8; 64];
 
-        let run_cs = |buf_res: NmV2ResourceInfo, seeds: &[NmV2ImportSeed]| -> u64 {
+        let run_cs = |buf_res: NmV2ResourceInfo, seeds: &[NmV2ImportSeed], c1: bool| -> u64 {
             let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
             assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
             assert_eq!(
@@ -15888,7 +15888,16 @@ mod tests {
             bundle.dp_dst_off_vec4s = 0;
             bundle.dp_byte_len = 64;
             bundle.dp_data = dp_bytes.as_ptr();
-            bundle.gx = 1;
+            // C1 uses bindless + immediate constants + dispatch parameters (flags 0x1d).
+            if c1 {
+                bundle.flags |= NM_V2_COMPUTE_BUNDLE_IMM_CONSTS;
+                bundle.imm_dst_off_vec4s = 4;
+                bundle.imm_byte_len = 16;
+                bundle.imm_data = dp_bytes.as_ptr();
+                bundle.gx = 1024;
+            } else {
+                bundle.gx = 1;
+            }
             bundle.gy = 1;
             bundle.gz = 1;
             bundle.lx = 64;
@@ -15910,15 +15919,28 @@ mod tests {
             nm_v2_batch_destroy(b);
             let d = unsafe { &*dev };
             let g = d.inner.lock().unwrap();
+            let bytes = &g.last_frozen_batch_bytes;
+            use native_metal_schema::{NmCommandBatchHeader, NmCommandRecord, CommandOpcode};
+            assert!(bytes.len() >= size_of::<NmCommandBatchHeader>());
+            let header = unsafe { bytes.as_ptr().cast::<NmCommandBatchHeader>().read_unaligned() };
+            let records = bytes[header.commands_offset as usize..]
+                .chunks_exact(size_of::<NmCommandRecord>())
+                .take(header.command_count as usize)
+                .map(|chunk| unsafe { chunk.as_ptr().cast::<NmCommandRecord>().read_unaligned() })
+                .filter(|r| r.opcode == CommandOpcode::DispatchCompute as u16)
+                .collect::<Vec<_>>();
+            assert_eq!(records.len(), 1);
+            let xy = if c1 { 0x100000400 } else { 0x100000001 };
+            assert_eq!(records[0].inline_args, [xy, 1, 0x100000040, 1, 0]);
             g.telemetry.cache_clean_calls
         };
 
         // 1st Managed NoCopy submit (via view) MUST clean initial host import once!
-        let c1 = run_cs(res_view, &managed_seed);
+        let c1 = run_cs(res_view, &managed_seed, false);
         assert_eq!(c1, 1, "initial Managed NoCopy host import must clean once on first submit");
 
         // 2nd unmodified Managed NoCopy submit MUST skip redundant userspace dcache clean!
-        let c2 = run_cs(res_view, &managed_seed);
+        let c2 = run_cs(res_view, &managed_seed, true);
         assert_eq!(c2, 1, "unmodified Managed NoCopy root/view must skip redundant make_gpu_visible");
 
         // After `didModifyRange:` -> `nm_v2_resource_mark_cpu_written`, next submit MUST clean once!
@@ -15932,13 +15954,13 @@ mod tests {
             ),
             NM_V2_OK
         );
-        let c3 = run_cs(res_view, &managed_seed);
+        let c3 = run_cs(res_view, &managed_seed, false);
         assert_eq!(c3, 2, "didModifyRange: must re-trigger make_gpu_visible on next submit");
 
         // Unflagged Shared NoCopy MUST continue cleaning on EVERY submit!
-        let c4 = run_cs(res_shared, &managed_seed);
+        let c4 = run_cs(res_shared, &managed_seed, false);
         assert_eq!(c4, 3, "Shared NoCopy 1st submit must clean");
-        let c5 = run_cs(res_shared, &managed_seed);
+        let c5 = run_cs(res_shared, &managed_seed, false);
         assert_eq!(c5, 4, "Shared NoCopy 2nd submit must still clean unconditionally");
 
         // Verify lease_set_pool recycled at least one ResourceLeaseSet across retirements.
@@ -15997,7 +16019,7 @@ mod tests {
             );
         }
         // Next read-only submit MUST still clean!
-        let c6 = run_cs(res_view, &managed_seed);
+        let c6 = run_cs(res_view, &managed_seed, false);
         assert_eq!(c6, c5 + 1, "aborted Phase 2 commit must NOT suppress clean on next read-only submit");
 
         // MUST-FIX #2b: Two interleaved commits (CB1 runs Phase 1 & pauses; CB2 runs full commit
@@ -16037,10 +16059,10 @@ mod tests {
             prepare_scratch.managed_root_ids.clear();
         }
         // CB2 overtakes CB1 and commits first -> MUST clean before GPU submit!
-        let c7 = run_cs(res_view, &managed_seed);
+        let c7 = run_cs(res_view, &managed_seed, false);
         assert_eq!(c7, c6 + 1, "interleaved CB2 overtaking CB1 must clean before GPU submit");
         // CB1 finishes commit -> clean already completed for this gen, so no redundant clean!
-        let c8 = run_cs(res_view, &managed_seed);
+        let c8 = run_cs(res_view, &managed_seed, false);
         assert_eq!(c8, c7, "CB1 after CB2 already cleaned this gen must not double-clean");
 
         // R16-1: Range-scoped `didModifyRange:` clean ONLY cleans the modified subrange union
@@ -16078,7 +16100,7 @@ mod tests {
             },
             NM_V2_OK
         );
-        let c9 = run_cs(res_view, &managed_seed);
+        let c9 = run_cs(res_view, &managed_seed, false);
         assert_eq!(c9, c8 + 1);
         {
             let d = unsafe { &*dev };
@@ -16131,7 +16153,7 @@ mod tests {
             },
             NM_V2_OK
         );
-        let c10 = run_cs(res_sub, &managed_seed);
+        let c10 = run_cs(res_sub, &managed_seed, false);
         assert_eq!(c10, c9 + 1);
         {
             let d = unsafe { &*dev };
@@ -16157,7 +16179,7 @@ mod tests {
             },
             NM_V2_OK
         );
-        let c11 = run_cs(res_sub, &managed_seed);
+        let c11 = run_cs(res_sub, &managed_seed, false);
         assert_eq!(c11, c10 + 1);
         {
             let d = unsafe { &*dev };

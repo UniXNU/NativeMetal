@@ -393,6 +393,9 @@ mod tests {
         // Sysmem mode: the three-quarter depth CCU sits lowest.
         let (s, _) = g.sysmem.offsets(p.gmem_bytes, p.num_ccu);
         assert_eq!(s.color_ccu_offset - s.depth_ccu_offset, 6 * 192 * 1024);
+        for id in [ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL] {
+            assert_eq!(metal_plan::layout::gmem_usable_bytes_for_chip(id), ADRENO830_PROFILE.gmem_usable_bytes);
+        }
         // A830's derived usable GMEM (12 MiB) for comparison.
         assert_eq!(ADRENO830_PROFILE.gmem_usable_bytes, 0x00C0_0000 - 6 * 385_024);
 

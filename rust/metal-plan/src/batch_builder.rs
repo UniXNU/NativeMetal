@@ -131,6 +131,20 @@ impl ArenaRange {
     }
 
     #[inline]
+    fn checked<'a, T>(self, arena: &'a [T], op: usize, field: &str) -> Result<&'a [T], PlanError> {
+        let start = self.start as usize;
+        start.checked_add(self.len as usize)
+            .and_then(|end| arena.get(start..end))
+            .ok_or_else(|| {
+                note_reject_detail(format!(
+                    "op={op} field={field} start={start} len={} available={}",
+                    self.len, arena.len()
+                ));
+                PlanError::Emit(EmitStatus::InvalidArgument)
+            })
+    }
+
+    #[inline]
     fn len(self) -> usize {
         self.len as usize
     }
@@ -185,6 +199,16 @@ struct PlannedComputePipeline {
     pvtmem_bo: Option<NmResourceToken>,
 }
 
+// Keep direct dispatch data in stable plan-owned storage, like compute pipelines.
+// The operation stream and pass fusion need only copy its index.
+#[derive(Debug, Clone, Copy)]
+struct DirectDispatch {
+    grid: [u64; 4],
+    bindless_pool: Option<NmResourceToken>,
+    bound_resources: ArenaRange,
+    push_constants: ArenaRange,
+}
+
 /// Variable-length and large op payloads of one `CommandPlan`. `PlannedOp`s refer to them by
 /// index or `ArenaRange`, so recording an op never allocates once a pooled plan is warm, and
 /// `reset_for_reuse` keeps every capacity for the next command buffer.
@@ -195,6 +219,7 @@ struct PlanArenas {
     spare_color_vecs: Vec<Vec<RenderPassAttachment>>,
     render_pipelines: Vec<PlannedRenderPipeline>,
     compute_pipelines: Vec<PlannedComputePipeline>,
+    dispatches: Vec<DirectDispatch>,
     viewports: Vec<(ViewportRect, ScissorRect, u32, u32)>,
     vb_bindings: Vec<VertexBufferBindingSpec>,
     vb_sizes: Vec<u64>,
@@ -213,6 +238,7 @@ struct ArenaMark {
     pass_descs: usize,
     render_pipelines: usize,
     compute_pipelines: usize,
+    dispatches: usize,
     viewports: usize,
     vb_bindings: usize,
     vb_sizes: usize,
@@ -242,6 +268,7 @@ impl PlanArenas {
             pass_descs: self.pass_descs.len(),
             render_pipelines: self.render_pipelines.len(),
             compute_pipelines: self.compute_pipelines.len(),
+            dispatches: self.dispatches.len(),
             viewports: self.viewports.len(),
             vb_bindings: self.vb_bindings.len(),
             vb_sizes: self.vb_sizes.len(),
@@ -256,6 +283,7 @@ impl PlanArenas {
         self.pass_descs.truncate(m.pass_descs);
         self.render_pipelines.truncate(m.render_pipelines);
         self.compute_pipelines.truncate(m.compute_pipelines);
+        self.dispatches.truncate(m.dispatches);
         self.viewports.truncate(m.viewports);
         self.vb_bindings.truncate(m.vb_bindings);
         self.vb_sizes.truncate(m.vb_sizes);
@@ -275,6 +303,7 @@ impl PlanArenas {
         clear_and_cap(&mut self.pass_descs);
         clear_and_cap(&mut self.render_pipelines);
         clear_and_cap(&mut self.compute_pipelines);
+        clear_and_cap(&mut self.dispatches);
         clear_and_cap(&mut self.viewports);
         clear_and_cap(&mut self.vb_bindings);
         clear_and_cap(&mut self.vb_sizes);
@@ -415,14 +444,7 @@ enum PlannedOp {
         /// Index into `PlanArenas::compute_pipelines`.
         pipeline: u32,
     },
-    DispatchCompute {
-        groups: [u32; 3],
-        local_size: [u32; 3],
-        last_local_size: [u32; 3],
-        bindless_pool: Option<NmResourceToken>,
-        bound_resources: ArenaRange,
-        push_constants: ArenaRange,
-    },
+    DispatchCompute { dispatch: usize },
     DispatchComputeIndirect {
         indirect_buffer: NmResourceToken,
         indirect_offset: u64,
@@ -2005,6 +2027,8 @@ impl CommandPlan {
         bound_resources: &[(NmResourceToken, u32)],
         push_constants: &[u8],
     ) {
+        // Snapshot the wire fields before arena growth. Only the pool VA is late-bound.
+        let grid = pack_dispatch_grid(groups, local_size, last_local_size);
         if let Some(pool) = bindless_pool {
             self.explicit_leases.add(pool, ACCESS_READ);
         }
@@ -2013,14 +2037,14 @@ impl CommandPlan {
         }
         let bound_resources = push_range(&mut self.arenas.resource_refs, bound_resources);
         let push_constants = push_range(&mut self.arenas.bytes, push_constants);
-        self.ops.push(PlannedOp::DispatchCompute {
-            groups,
-            local_size,
-            last_local_size,
+        let dispatch = self.arenas.dispatches.len();
+        self.arenas.dispatches.push(DirectDispatch {
+            grid,
             bindless_pool,
             bound_resources,
             push_constants,
         });
+        self.ops.push(PlannedOp::DispatchCompute { dispatch });
     }
 
     /// Phase 3 Layer 6: Indirect compute dispatch (`CP_EXEC_CS_INDIRECT` + optional `SS6_INDIRECT` num_workgroups).
@@ -3736,11 +3760,18 @@ impl CommandPlan {
                                 } => {
                                     let tiles = rp.render_width.div_ceil(bin_width.max(1))
                                         * rp.render_height.div_ceil(bin_height.max(1));
-                                    let single_draw_load_store = !has_fb_fetch_barrier
+                                    // Avoid replaying a single draw in every GMEM tile for a
+                                    // disposable input. Keep load/store and synchronization intact.
+                                    let stream_color = tiles > 1
+                                        && !has_feedback && !has_uav_write && !has_midpass_barrier
+                                        && rp.depth_stencil_attachment.is_none()
+                                        && a830_stream_color_enabled(self.chip_id);
+                                    let single_draw_sysmem = !has_fb_fetch_barrier
                                         && array_len <= 1
                                         && !sysmem_illegal_ds
                                         && sep_stencil_att_pl.is_none()
-                                        && single_draw_load_store_prefers_sysmem(
+                                        && single_draw_prefers_sysmem(
+                                            stream_color,
                                             &rp,
                                             &pl.depth_stencil,
                                             samples,
@@ -3749,7 +3780,7 @@ impl CommandPlan {
                                     if (tiles > 1 && has_uav_write)
                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
                                             && !sysmem_illegal_ds)
-                                        || single_draw_load_store
+                                        || single_draw_sysmem
                                     {
                                         sysmem_reason = if tiles > 1 && has_uav_write {
                                             "gmem downgraded: several bins with storage writes"
@@ -3758,7 +3789,7 @@ impl CommandPlan {
                                         } else if has_midpass_barrier && !sysmem_illegal_ds {
                                             "gmem downgraded: mid-pass barrier"
                                         } else {
-                                            "gmem downgraded: single-draw load+store pass"
+                                            "gmem downgraded: single-draw color store"
                                         };
                                         RenderMode::Sysmem as u32
                                     } else {
@@ -4531,7 +4562,7 @@ impl CommandPlan {
                     dst_off_vec4s,
                     bytes,
                 } => {
-                    let bytes = bytes.of(&arenas.bytes);
+                    let bytes = bytes.checked(&arenas.bytes, op_idx, "constants")?;
                     while payload.len() % 4 != 0 {
                         payload.push(0);
                     }
@@ -5252,16 +5283,17 @@ impl CommandPlan {
                         });
                     }
                 }
-                PlannedOp::DispatchCompute {
-                    groups,
-                    local_size,
-                    last_local_size,
-                    bindless_pool,
-                    bound_resources,
-                    push_constants,
-                } => {
-                    let bound_resources = bound_resources.of(&arenas.resource_refs);
-                    let push_constants = push_constants.of(&arenas.bytes);
+                PlannedOp::DispatchCompute { dispatch } => {
+                    let DirectDispatch { grid, bindless_pool, bound_resources, push_constants } =
+                        *arenas.dispatches.get(dispatch).ok_or_else(|| {
+                            note_reject_detail(format!(
+                                "op={op_idx} field=dispatch index={dispatch} available={}",
+                                arenas.dispatches.len()
+                            ));
+                            PlanError::Emit(EmitStatus::InvalidArgument)
+                        })?;
+                    let bound_resources = bound_resources.checked(&arenas.resource_refs, op_idx, "bound_resources")?;
+                    let push_constants = push_constants.checked(&arenas.bytes, op_idx, "push_constants")?;
                     let mut bindless_va = 0u64;
                     let mut bindless_ridx = None;
                     if let Some(pool) = bindless_pool {
@@ -5309,16 +5341,7 @@ impl CommandPlan {
                         resource_count: u32::from(bindless_ridx.is_some()),
                         payload_offset: pay_off,
                         payload_bytes: pay_len,
-                        inline_args: [
-                            u64::from(groups[0]) | (u64::from(groups[1]) << 32),
-                            u64::from(groups[2])
-                                | (u64::from(last_local_size[0] & 0xFFFF) << 32)
-                                | (u64::from(last_local_size[1] & 0xFFFF) << 48),
-                            u64::from(local_size[0]) | (u64::from(local_size[1]) << 32),
-                            u64::from(local_size[2])
-                                | (u64::from(last_local_size[2] & 0xFFFF) << 32),
-                            bindless_va,
-                        ],
+                        inline_args: [grid[0], grid[1], grid[2], grid[3], bindless_va],
                     });
                     if let Some(idx) = bindless_ridx {
                         relocs.push(NmRelocEntry {
@@ -5352,8 +5375,8 @@ impl CommandPlan {
                     push_constants,
                     scratch_buffer,
                 } => {
-                    let bound_resources = bound_resources.of(&arenas.resource_refs);
-                    let push_constants = push_constants.of(&arenas.bytes);
+                    let bound_resources = bound_resources.checked(&arenas.resource_refs, op_idx, "bound_resources")?;
+                    let push_constants = push_constants.checked(&arenas.bytes, op_idx, "push_constants")?;
                     let ind_idx = ensure_res(indirect_buffer, &mut resources, res_index_by_id)?;
                     let ind_desc = resources[ind_idx as usize];
                     if (indirect_offset & 3) != 0 {
@@ -6740,7 +6763,94 @@ pub struct BatchTelemetryStats {
     pub cache_invalidate_bytes: u64,
 }
 
-fn single_draw_load_store_prefers_sysmem(
+#[test]
+fn c1_reject_bad_arena_without_panicking() {
+    let bytes = [0u8; 80];
+    for (start, len) in [(133982408, 0), (79, 2), (u32::MAX, u32::MAX)] {
+        let bad = ArenaRange { start, len };
+        assert_eq!(bad.checked(&bytes, 4, "push_constants"),
+                   Err(PlanError::Emit(EmitStatus::InvalidArgument)));
+        assert!(take_last_reject_detail().unwrap().contains("op=4 field=push_constants"));
+    }
+    assert!(ArenaRange { start: 80, len: 0 }.checked(&bytes, 4, "push_constants").unwrap().is_empty());
+}
+
+#[test]
+fn c1_freeze_reports_corrupt_range_or_dispatch_index() {
+    let reg = ResourceRegistry::new(1, crate::resource::MemoryLimits::default());
+    for field in ["constants", "push_constants", "bound_resources", "dispatch"] {
+        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+        let bad = ArenaRange { start: 133982408, len: 0 };
+        plan.arenas.bytes.resize(80, 0);
+        if field == "constants" {
+            plan.ops.push(PlannedOp::SetGraphicsConstants {
+                stage: 5, dst_off_vec4s: 0, bytes: bad,
+            });
+        } else if field == "dispatch" {
+            plan.ops.push(PlannedOp::DispatchCompute { dispatch: 99 });
+        } else {
+            plan.dispatch_compute_unaligned_slice([1024, 1, 1], [64, 1, 1], [0; 3], None, &[], &[]);
+            let data = &mut plan.arenas.dispatches[0];
+            if field == "push_constants" { data.push_constants = bad; }
+            else { data.bound_resources = bad; }
+        }
+        let mut cache = CacheOwnershipTracker::default();
+        let result = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1);
+        assert!(matches!(result, Err(PlanError::Emit(EmitStatus::InvalidArgument))));
+        assert!(take_last_reject_detail().unwrap().contains(&format!("op=0 field={field} ")));
+    }
+}
+
+#[test]
+fn c1_dispatch_growth_rollback_and_reuse() {
+    let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+    let record = |plan: &mut CommandPlan, x| {
+        plan.dispatch_compute_unaligned_slice([1024, 1, 1], [x, 1, 1], [0; 3], None, &[], &[x as u8; 4]);
+    };
+    record(&mut plan, 64);
+    let result = plan.run_transactional(|p| {
+        for x in 1..256 { record(p, x); }
+        Err::<(), _>(())
+    });
+    assert!(result.is_err());
+    assert_eq!(plan.arenas.dispatches.len(), 1);
+    assert_eq!(plan.arenas.dispatches[0].grid[2], 0x100000040);
+    assert_eq!(plan.arenas.bytes.len(), 4);
+    plan.reset_for_reuse(2, BackendKind::XnuAdreno, 0, 0);
+    assert!(plan.arenas.dispatches.is_empty());
+    record(&mut plan, 32);
+    assert_eq!(plan.arenas.dispatches[0].grid[2], 0x100000020);
+}
+
+fn pack_dispatch_grid(groups: [u32; 3], local_size: [u32; 3], last_local_size: [u32; 3]) -> [u64; 4] {
+    [
+        u64::from(groups[0]) | (u64::from(groups[1]) << 32),
+        u64::from(groups[2])
+            | (u64::from(last_local_size[0] & 0xFFFF) << 32)
+            | (u64::from(last_local_size[1] & 0xFFFF) << 48),
+        u64::from(local_size[0]) | (u64::from(local_size[1]) << 32),
+        u64::from(local_size[2])
+            | (u64::from(last_local_size[2] & 0xFFFF) << 32),
+    ]
+}
+
+#[test]
+fn dispatch_grid_preserves_xyz_and_partial_groups() {
+    assert_eq!(pack_dispatch_grid([1024, 1, 1], [64, 1, 1], [0; 3]),
+               [0x100000400, 1, 0x100000040, 1]);
+    assert_eq!(pack_dispatch_grid([11, 12, 13], [8, 4, 2], [7, 3, 1]),
+               [0xc0000000b, 0x300070000000d, 0x400000008, 0x100000002]);
+}
+
+fn a830_stream_color_enabled(chip_id: u32) -> bool {
+    use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL};
+    static STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    matches!(chip_id, ADRENO830_CHIP_ID | ADRENO830_CHIP_ID_KGSL)
+        && *STREAM.get_or_init(|| std::env::var("NM_A830_STREAM_COLOR").as_deref() == Ok("1"))
+}
+
+fn single_draw_prefers_sysmem(
+    stream_color: bool,
     rp: &RenderPassDescriptor,
     ds_desc: &NmRenderPassAttachmentDesc,
     samples: u32,
@@ -6755,7 +6865,8 @@ fn single_draw_load_store_prefers_sysmem(
         return false;
     };
     if c0.resolve_texture.is_some()
-        || c0.load_action != LoadAction::Load
+        || !(c0.load_action == LoadAction::Load
+            || (stream_color && c0.load_action == LoadAction::DontCare))
         || c0.store_action != StoreAction::Store
     {
         return false;
@@ -6782,6 +6893,24 @@ fn single_draw_load_store_prefers_sysmem(
         }
     }
     true
+}
+
+#[test]
+fn stream_color_preserves_load_store_guards() {
+    let token = native_metal_schema::NmResourceToken { id: 1, generation: 1, kind: 0, flags: 0 };
+    let mut rp = RenderPassDescriptor::sysmem_single_color(token, 3048, 2032, LoadAction::DontCare, [0; 4]);
+    let ds = NmRenderPassAttachmentDesc::default();
+    assert!(!single_draw_prefers_sysmem(false, &rp, &ds, 1, 1));
+    assert!(single_draw_prefers_sysmem(true, &rp, &ds, 1, 1));
+    assert!(!single_draw_prefers_sysmem(true, &rp, &ds, 4, 1));
+    assert!(!single_draw_prefers_sysmem(true, &rp, &ds, 1, 2));
+    rp.color_attachments[0].load_action = LoadAction::Clear;
+    assert!(!single_draw_prefers_sysmem(true, &rp, &ds, 1, 1));
+    rp.color_attachments[0].load_action = LoadAction::Load;
+    assert!(single_draw_prefers_sysmem(false, &rp, &ds, 1, 1));
+    rp.color_attachments[0].store_action = StoreAction::DontCare;
+    assert!(!single_draw_prefers_sysmem(true, &rp, &ds, 1, 1));
+    assert!(!a830_stream_color_enabled(native_metal_schema::ADRENO840_CHIP_ID));
 }
 
 fn is_draw_op(op: &PlannedOp) -> bool {

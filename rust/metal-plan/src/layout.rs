@@ -16,6 +16,10 @@ pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VP
 pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
     if chip_id == ADRENO750_CHIP_ID {
         ADRENO750_GMEM_USABLE_BYTES
+    } else if matches!(chip_id, native_metal_schema::ADRENO830_CHIP_ID | native_metal_schema::ADRENO830_CHIP_ID_KGSL) {
+        // Match pm4_chip.hpp a8xx_ccu_config(true): VPC + color and depth per CCU.
+        native_metal_schema::ADRENO830_GMEM_BYTES
+            - native_metal_schema::ADRENO830_NUM_CCU * (49152 + 24576 + 32768 + 16384 + 262144)
     } else if chip_id == native_metal_schema::ADRENO840_CHIP_ID {
         // NM0: A840 GMEM below the gen8 GMEM-mode carve-out (Mesa fd6_gmem_cache.h, chip 8),
         // the value the A8XX pm4 instantiation plans tiles with (pm4_chip.hpp a8xx_ccu_config).
