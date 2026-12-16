@@ -33,7 +33,8 @@ constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
 constexpr uint32_t kSemanticCompileFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF |
+    NM_AIR_FLAG_BINNING_PASS;
 
 std::atomic<uint64_t> g_tmp_seq{1};
 
@@ -975,7 +976,7 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
     }
     if (std::memcmp(file_key, key->bytes, 32) != 0) return NM_AIR_CACHE_ERR_MISMATCH;
     if (rsv0 != 0u || rsv1 != 0u) return NM_AIR_CACHE_ERR_CORRUPT;
-    if (payload_bytes != raw_size - 128u || ir3_len == 0 || ir3_len > payload_bytes || rev_len > 256u) {
+    if (payload_bytes != raw_size - 128u || ir3_len == 0 || ir3_len > payload_bytes || rev_len > 1024u) {
         return NM_AIR_CACHE_ERR_CORRUPT;
     }
 

@@ -75,6 +75,7 @@ enum NmVisibilityResultType {
 /* Inline flag bits for NM_CMD_BEGIN_PASS (`inline_args[2]`). */
 #define NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK (UINT64_C(1) << 0)
 #define NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE (UINT64_C(1) << 1)
+#define NM_BEGIN_PASS_FLAG_HAS_UAV_WRITES        (UINT64_C(1) << 2)
 
 /* Phase 3 3D Graphics enums (ABI v1.1) */
 enum NmLoadAction {
@@ -244,6 +245,18 @@ enum NmIbSegmentFlags {
 #define NM_ATT_FLAG_HAS_STENCIL_ACTIONS  (1u << 4)
 #define NM_ATT_FLAG_HAS_RESOLVE_TARGET   (1u << 5)
 #define NM_ATT_FLAG_HAS_SEPARATE_STENCIL (1u << 6)
+#define NM_ATT_FLAG_HAS_UBWC_SLICE       (1u << 7)
+#define NM_ATT_FLAG_UBWC_SLICE_SHIFT     8u
+#define NM_ATT_FLAG_UBWC_SLICE_MASK      0xFFFu
+#define NM_ATT_FLAG_UBWC_LAYERS_SHIFT    20u
+#define NM_ATT_FLAG_UBWC_LAYERS_MASK     0xFFFu
+/* When NM_ATT_FLAG_HAS_UBWC_SLICE == 0, bits 8..31 carry explicit per-mip/per-slice UBWC 4.0
+ * metadata (`att.va` = 4 KiB-aligned pixel plane VA, `att.array_pitch_bytes` = pixel_va - flag_va). */
+#define NM_ATT_FLAG_HAS_EXPLICIT_UBWC         (1u << 8)
+#define NM_ATT_FLAG_EXPLICIT_UBWC_PITCH_SHIFT 9u
+#define NM_ATT_FLAG_EXPLICIT_UBWC_PITCH_MASK  0x7Fu
+#define NM_ATT_FLAG_EXPLICIT_UBWC_LAYSZ_SHIFT 16u
+#define NM_ATT_FLAG_EXPLICIT_UBWC_LAYSZ_MASK  0xFFFFu
 
 /* Inline flag bits for NM_CMD_SET_DEPTH_BIAS (inline_args[2]). */
 #define NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN  (1u << 0)
@@ -510,6 +523,8 @@ typedef struct NmRenderPipelineMrtState {
 #define NM_LINK_FLAG_FORCE_LATE_Z        (1u << 7)
 #define NM_LINK_FLAG_PREFETCH_END_OF_QUAD (1u << 8)
 #define NM_LINK_FLAG_FS_HAS_KILL         (1u << 9)
+#define NM_LINK_FLAG_FS_NO_SIDE_EFFECTS  (1u << 10)
+#define NM_LINK_FLAG_FS_EMPTY            (1u << 11)
 
 /* NmRenderPipelineExt2Payload.ext2_flags bits (VS/FS private scratch, clip/cull, VS driver params). */
 #define NM_EXT2_FLAG_VS_PVT_PER_WAVE     (1u << 0)
@@ -580,6 +595,16 @@ typedef struct NmRenderPipelineExt2Payload {
     uint32_t reserved1;
 } NmRenderPipelineExt2Payload;
 
+/* Optional position-only VSC binning VS override appended after NmRenderPipelineExt2Payload. */
+typedef struct NmRenderPipelineBinningExtPayload {
+    uint64_t binning_sds_va;
+    uint32_t binning_sds_dwords;
+    uint32_t binning_vs_dp_offset;
+    uint32_t binning_vs_dp_dwords;
+    uint32_t binning_vfd_attr_count;
+    uint16_t binning_vfd_dst_regid[16];
+} NmRenderPipelineBinningExtPayload;
+
 /* Phase 3 Layer 6: Hardware A2D linear mipmap generation payload for NM_CMD_BLIT_GENERATE_MIPMAPS. */
 typedef struct NmMipmapGenPayload {
     uint64_t base_va;
@@ -639,6 +664,13 @@ NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, vs_pvtmem_size_per_item) 
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, vs_driver_param_offset_vec4) == 32, "ext2.vs_driver_param_offset_vec4");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, clip_mask) == 40, "ext2.clip_mask");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, ext2_flags) == 52, "ext2.ext2_flags");
+NM_STATIC_ASSERT(sizeof(NmRenderPipelineBinningExtPayload) == 56, "NmRenderPipelineBinningExtPayload must be 56 bytes");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_va) == 0, "binning.binning_sds_va");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_dwords) == 8, "binning.binning_sds_dwords");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_offset) == 12, "binning.binning_vs_dp_offset");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_dwords) == 16, "binning.binning_vs_dp_dwords");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_attr_count) == 20, "binning.binning_vfd_attr_count");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_dst_regid) == 24, "binning.binning_vfd_dst_regid");
 NM_STATIC_ASSERT(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload must be 48 bytes");
 NM_STATIC_ASSERT(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload must be 64 bytes");
 

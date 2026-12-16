@@ -119,6 +119,7 @@ const fn base_cpp_ubwc(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
         || pixel_format == PixelFormat::Rg11B10Float as u16
         || pixel_format == PixelFormat::Depth32Float as u16
+        || pixel_format == PixelFormat::Depth32FloatStencil8 as u16
     {
         4
     } else if pixel_format == PixelFormat::Rg32Uint as u16
@@ -182,7 +183,11 @@ pub fn compute_ubwc4_layout(
     }
     let mips = if mip_levels == 0 { 1 } else { mip_levels };
     let nlayers = if layers == 0 { 1 } else { layers };
-    if mips > 1 || nlayers > 2048 {
+    if mips > 15
+        || nlayers > 2048
+        || (mips > 1 && samples > 1)
+        || (pixel_format == PixelFormat::Depth32FloatStencil8 as u16 && (mips > 1 || nlayers > 1))
+    {
         return None;
     }
     let base_cpp = base_cpp_ubwc(pixel_format);
@@ -208,18 +213,39 @@ pub fn compute_ubwc4_layout(
         return None;
     }
     let pitch0 = pitch0_64 as u32;
-    let h0_aligned = align_up_u32(align_up_u32(height, height_align), 4);
-    let pixel_layer_size = align_up_u64(
-        u64::from(h0_aligned) * u64::from(pitch0),
-        ADRENO740_UBWC_BASE_ALIGN,
-    );
+    let ubwc_w0_tex = if mips > 1 { width.next_power_of_two() } else { width };
+    let ubwc_h0_tex = if mips > 1 { height.next_power_of_two() } else { height };
+    let ubwc_h_align = if mips > 1 { 64u32 } else { ADRENO740_UBWC_FLAG_HEIGHT_ALIGN };
+    let flag_pitch = align_up_u32(ceil_div_u32(ubwc_w0_tex, bw), ADRENO740_UBWC_FLAG_PITCH_ALIGN);
+    let flag_height_aligned = align_up_u32(ceil_div_u32(ubwc_h0_tex, bh), ubwc_h_align);
+    let mut pixel_layer_size = 0u64;
+    let mut flag_layer_size = 0u64;
+    let mut h0_aligned = 0u32;
+    for lvl in 0..mips {
+        let lh = (height >> lvl).max(1);
+        let l_pitch = align_up_u32((pitch0 >> lvl).max(1), pitch_align_bytes as u32);
+        let mut l_h = align_up_u32(lh, height_align);
+        if lvl + 1 == mips {
+            l_h = align_up_u32(l_h, 4);
+        }
+        if lvl == 0 {
+            h0_aligned = l_h;
+        }
+        let l_sz = align_up_u64(
+            u64::from(l_h).checked_mul(u64::from(l_pitch))?,
+            ADRENO740_UBWC_BASE_ALIGN,
+        );
+        pixel_layer_size = pixel_layer_size.checked_add(l_sz)?;
 
-    let flag_pitch = align_up_u32(ceil_div_u32(width, bw), ADRENO740_UBWC_FLAG_PITCH_ALIGN);
-    let flag_height_aligned = align_up_u32(ceil_div_u32(height, bh), ADRENO740_UBWC_FLAG_HEIGHT_ALIGN);
-    let flag_layer_size = align_up_u64(
-        u64::from(flag_pitch) * u64::from(flag_height_aligned),
-        ADRENO740_UBWC_FLAG_PLANE_ALIGN,
-    );
+        let mp = align_up_u32((flag_pitch >> lvl).max(1), ADRENO740_UBWC_FLAG_PITCH_ALIGN);
+        let mh = align_up_u32((flag_height_aligned >> lvl).max(1), ubwc_h_align);
+        let m_sz = align_up_u64(
+            u64::from(mp).checked_mul(u64::from(mh))?,
+            ADRENO740_UBWC_FLAG_PLANE_ALIGN,
+        );
+        flag_layer_size = flag_layer_size.checked_add(m_sz)?;
+    }
+    pixel_layer_size = align_up_u64(pixel_layer_size, ADRENO740_UBWC_BASE_ALIGN);
 
     if pixel_layer_size > u64::from(u32::MAX)
         || flag_layer_size > u64::from(u32::MAX)
@@ -231,7 +257,17 @@ pub fn compute_ubwc4_layout(
 
     let flag_total_bytes = flag_layer_size.checked_mul(u64::from(nlayers))?;
     let pixel_total_bytes = pixel_layer_size.checked_mul(u64::from(nlayers))?;
-    let total_bo_bytes = flag_total_bytes.checked_add(pixel_total_bytes)?;
+    let mut total_bo_bytes = flag_total_bytes.checked_add(pixel_total_bytes)?;
+    if pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+        let st_tiled = compute_tiled63_layout(
+            width,
+            height,
+            PixelFormat::Stencil8 as u16,
+            samples,
+            1,
+        )?;
+        total_bo_bytes = total_bo_bytes.checked_add(u64::from(st_tiled.layer_size))?;
+    }
 
     // Exact A6XX_RB_*_FLAG_BUFFER_PITCH encoding: (pitch >> 6) | (((flag_layer_size >> 2) >> 7) << 11)
     let flag_pitch_reg_val = (flag_pitch >> 6) | ((((flag_layer_size as u32) >> 2) >> 7) << 11);
@@ -628,6 +664,105 @@ pub fn compute_linear_mip_layout(
     compute_linear_mip_layout_with_pitch0(width0, height0, pixel_format, mip_levels, array_layers, 0)
 }
 
+/// Exact Adreno 740/750 TILE6_3 (TILE_ALL) mipmap + array-layer layout matching
+/// `nm_a740_compute_tiled63_mip_layout_ex` and Mesa `fd6_layout.c` / `fdl_pitch`.
+pub fn compute_tiled63_mip_layout_with_pitch0(
+    width0: u32,
+    height0: u32,
+    pixel_format: u16,
+    mip_levels: u32,
+    array_layers: u32,
+    pitch0_override: u32,
+) -> Option<LinearMipLayout> {
+    if width0 == 0 || height0 == 0 || width0 > 16384 || height0 > 16384 {
+        return None;
+    }
+    let mips = mip_levels.max(1);
+    let layers = array_layers.max(1);
+    if mips as usize > ADRENO740_MAX_MIP_LEVELS || layers > 2048 {
+        return None;
+    }
+    if pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+        || pixel_format == PixelFormat::YCbCr420v as u16
+        || pixel_format == PixelFormat::YCbCr420f as u16
+        || pixel_format == PixelFormat::YCbCrP010 as u16
+    {
+        return None;
+    }
+    let base_t = compute_tiled63_layout(width0, height0, pixel_format, 1, 1)?;
+    let (_bw, bh, _cpp) = format_block_info(pixel_format);
+    let pitch_align = base_t.pitch_align_bytes;
+    let height_align = base_t.height_align;
+    let pitch0 = if pitch0_override != 0 {
+        if (pitch0_override % pitch_align) != 0
+            || pitch0_override < base_t.pixel_pitch
+            || pitch0_override > 0x3F_FFC0
+        {
+            return None;
+        }
+        pitch0_override
+    } else {
+        base_t.pixel_pitch
+    };
+    let mut level_offset = [0u32; ADRENO740_MAX_MIP_LEVELS];
+    let mut level_pitch = [0u32; ADRENO740_MAX_MIP_LEVELS];
+    let mut level_size = [0u32; ADRENO740_MAX_MIP_LEVELS];
+    let mut off = 0u64;
+
+    for lvl in 0..mips {
+        let li = lvl as usize;
+        let lh_raw = (height0 >> lvl).max(1);
+        let rows_raw = ceil_div_u32(lh_raw, bh);
+        let lh = align_up_u32(rows_raw, height_align);
+        let lp = align_up_u32((pitch0 >> lvl).max(1), pitch_align);
+        let lsz = u64::from(lp).checked_mul(u64::from(lh))?;
+        if off > u64::from(u32::MAX) || lsz > u64::from(u32::MAX) {
+            return None;
+        }
+        level_offset[li] = off as u32;
+        level_pitch[li] = lp;
+        level_size[li] = lsz as u32;
+        off = off.checked_add(lsz)?;
+    }
+
+    let layer_size_64 = align_up_u64(off.max(4096), 4096);
+    if layer_size_64 > u64::from(u32::MAX) {
+        return None;
+    }
+    let layer_size_bytes = layer_size_64 as u32;
+    let total_bo_bytes = layer_size_64.checked_mul(u64::from(layers))?;
+    Some(LinearMipLayout {
+        width0,
+        height0,
+        mip_levels: mips,
+        array_layers: layers,
+        cpp: base_t.cpp,
+        pitchalign_shift: base_t.pitchalign_rel + 6,
+        level_offset,
+        level_pitch,
+        level_size,
+        layer_size_bytes,
+        total_bo_bytes,
+    })
+}
+
+pub fn compute_tiled63_mip_layout(
+    width0: u32,
+    height0: u32,
+    pixel_format: u16,
+    mip_levels: u32,
+    array_layers: u32,
+) -> Option<LinearMipLayout> {
+    compute_tiled63_mip_layout_with_pitch0(
+        width0,
+        height0,
+        pixel_format,
+        mip_levels,
+        array_layers,
+        0,
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderModeDecision {
     Gmem {
@@ -687,16 +822,47 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         return false;
     }
     let eff_samples = samples.max(1);
-    // Stage B Run #8: Support standalone Stencil8 (253) and combined Depth32FloatStencil8 (260)
-    // in GMEM, including transient AND persistent TILE6_3 DDR LOAD/STORE via RB_STENCIL_BUFFER_*.
+    // Stage B Run #8 + Item 4: Support standalone Stencil8 (253, TILE6_3) and combined
+    // Depth32FloatStencil8 (260, TILE6_3 or dual-plane UBWC4 D32F + TILE6_3 S8) in GMEM.
     if desc.pixel_format == PixelFormat::Stencil8 as u16
         || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
     {
-        if desc.layout == ImageLayout::Ubwc4 as u16 {
+        let is_s8_only = desc.pixel_format == PixelFormat::Stencil8 as u16;
+        if is_s8_only && desc.layout == ImageLayout::Ubwc4 as u16 {
             return false;
         }
         if !needs_mem_io {
             return (desc.gpu_addr.va & 63) == 0 && (desc.stride_bytes & 63) == 0;
+        }
+        let aligned_w = align_up_u32(render_w, ADRENO740_GMEM_ALIGN_W);
+        let aligned_h = align_up_u32(render_h, ADRENO740_GMEM_ALIGN_H);
+        if !is_s8_only && desc.layout == ImageLayout::Ubwc4 as u16 {
+            if (desc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) == 0
+                || (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0
+            {
+                return false;
+            }
+            let Some(ubwc) = validate_ubwc4_surface(desc, eff_samples) else {
+                return false;
+            };
+            if u64::from(ubwc.pixel_pitch)
+                < u64::from(aligned_w).saturating_mul(u64::from(ubwc.cpp))
+                || ubwc.pixel_height_aligned < aligned_h
+            {
+                return false;
+            }
+            let Some(st_tiled) = compute_tiled63_layout(
+                desc.width,
+                desc.height,
+                PixelFormat::Stencil8 as u16,
+                eff_samples,
+                1,
+            ) else {
+                return false;
+            };
+            return u64::from(st_tiled.pixel_pitch)
+                >= u64::from(aligned_w).saturating_mul(u64::from(st_tiled.cpp))
+                && st_tiled.pixel_height_aligned >= aligned_h;
         }
         if desc.layout != ImageLayout::Tiled6_3 as u16 {
             return false;
@@ -704,14 +870,12 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         let Some(tiled) = validate_tiled63_surface(desc, eff_samples) else {
             return false;
         };
-        let aligned_w = align_up_u32(render_w, ADRENO740_GMEM_ALIGN_W);
-        let aligned_h = align_up_u32(render_h, ADRENO740_GMEM_ALIGN_H);
         if u64::from(tiled.pixel_pitch) < u64::from(aligned_w).saturating_mul(u64::from(tiled.cpp))
             || tiled.pixel_height_aligned < aligned_h
         {
             return false;
         }
-        if desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+        if !is_s8_only {
             let Some(st_tiled) = compute_tiled63_layout(
                 desc.width,
                 desc.height,
@@ -739,11 +903,11 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         return false;
     }
     // Phase 3 Layer 3: GMEM + UBWC 4.0 combined!
-    // Require explicit backend approval, non-external ownership, 4 KiB VA, exact macrotile pitch,
+    // Require explicit backend approval, 4 KiB VA, exact macrotile pitch,
     // and backing size >= flag_plane + macrotile_pixels.
     if desc.layout == ImageLayout::Ubwc4 as u16 {
         if (desc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) == 0
-            || (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0
+            || !ubwc_external_scanout_ok(desc)
         {
             return false;
         }
@@ -805,6 +969,72 @@ pub fn attachment_safe_for_fast_gmem_resolve(
 }
 
 /// One attachment of a pass for the GMEM decision, with its load/store and colour/depth role.
+/// Validates an explicit per-mip / per-slice UBWC 4.0 surface attachment (works for any mip width,
+/// including `< 16` under `TILE_ALL`). Returns `(pixel_pitch, pixel_height_aligned, cpp, slice_bytes)`.
+pub fn validate_explicit_ubwc4_surface(
+    desc: &NmResourceDescriptor,
+    sample_count: u32,
+    meta: crate::resource::ExplicitUbwcMeta,
+) -> Option<(u32, u32, u32, u32)> {
+    let samples = if sample_count == 0 { 1 } else { sample_count };
+    if !matches!(samples, 1 | 2 | 4)
+        || desc.width == 0
+        || desc.height == 0
+        || desc.width > 16384
+        || desc.height > 16384
+    {
+        return None;
+    }
+    if meta.pixel_va == 0
+        || (meta.pixel_va & (ADRENO740_UBWC_BASE_ALIGN - 1)) != 0
+        || meta.flag_va == 0
+        || (meta.flag_va & (ADRENO740_UBWC_BASE_ALIGN - 1)) != 0
+        || meta.pixel_va <= meta.flag_va
+        || meta.pixel_va - meta.flag_va > u64::from(u32::MAX)
+        || meta.flag_pitch == 0
+        || (meta.flag_pitch & (ADRENO740_UBWC_FLAG_PITCH_ALIGN - 1)) != 0
+        || ((meta.flag_pitch >> 6) & 0xFFFF_FF80) != 0
+        || meta.flag_layer_size == 0
+        || (meta.flag_layer_size & 4095) != 0
+        || ((meta.flag_layer_size >> 12) & 0xFFFF_0000) != 0
+    {
+        return None;
+    }
+    let base_cpp = base_cpp_ubwc(desc.pixel_format);
+    if base_cpp == 0 {
+        return None;
+    }
+    let _ = ubwc_blocksize(desc.pixel_format, base_cpp, samples)?;
+    let cpp = base_cpp * samples;
+    let cpp_shift = cpp.trailing_zeros();
+    let (pitchalign_rel, height_align) = if (is_r8g8_2comp_format(desc.pixel_format) && samples == 1)
+        || cpp == 1
+    {
+        (1u32, 32u32)
+    } else if cpp == 2 {
+        (2u32, 16u32)
+    } else {
+        (cpp_shift, 16u32)
+    };
+    let pitch_align_bytes = 1u64 << (pitchalign_rel + 6);
+    let min_pitch = align_up_u64(u64::from(desc.width) * u64::from(cpp), pitch_align_bytes);
+    if u64::from(desc.stride_bytes) < min_pitch
+        || (u64::from(desc.stride_bytes) % pitch_align_bytes) != 0
+        || desc.stride_bytes > 0x3F_FFC0
+    {
+        return None;
+    }
+    let h_aligned = align_up_u32(desc.height, height_align);
+    let slice_bytes = align_up_u64(
+        u64::from(h_aligned).checked_mul(u64::from(desc.stride_bytes))?,
+        ADRENO740_UBWC_BASE_ALIGN,
+    );
+    if slice_bytes > u64::from(u32::MAX) || desc.gpu_addr.size_bytes < slice_bytes {
+        return None;
+    }
+    Some((desc.stride_bytes, h_aligned, cpp, slice_bytes as u32))
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct GmemAttachmentCheck<'a> {
     pub desc: &'a NmResourceDescriptor,
@@ -813,6 +1043,7 @@ pub struct GmemAttachmentCheck<'a> {
     pub is_color: bool,
     pub skip_stencil_plane: bool,
     pub stencil_plane_only: bool,
+    pub explicit_ubwc: Option<crate::resource::ExplicitUbwcMeta>,
 }
 
 /// A 1x linear colour attachment that is not loaded is stored from GMEM with an exact-rect
@@ -884,6 +1115,7 @@ pub fn decide_render_mode_for_pass_mrt_for_chip(
             is_color: false,
             skip_stencil_plane: false,
             stencil_plane_only: false,
+            explicit_ubwc: None,
         })
         .collect();
     decide_render_mode_for_pass_mrt_checked_for_chip(
@@ -1004,7 +1236,23 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         let att = check.desc;
         let needs_mem_io = check.needs_load || check.needs_store;
         let approved = (att.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND) != 0;
-        if !(approved && attachment_safe_for_fast_gmem_resolve_msaa(att, render_w, render_h, samples, needs_mem_io))
+        let fast_gmem_ok = if let Some(meta) = check.explicit_ubwc {
+            approved
+                && att.layout == ImageLayout::Ubwc4 as u16
+                && (att.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) != 0
+                && ubwc_external_scanout_ok(att)
+                && validate_explicit_ubwc4_surface(att, samples, meta).is_some_and(
+                    |(pitch, h_al, cpp, _)| {
+                        let aligned_w = align_up_u32(render_w, ADRENO740_GMEM_ALIGN_W);
+                        let aligned_h = align_up_u32(render_h, ADRENO740_GMEM_ALIGN_H);
+                        u64::from(pitch) >= u64::from(aligned_w).saturating_mul(u64::from(cpp))
+                            && h_al >= aligned_h
+                    },
+                )
+        } else {
+            approved && attachment_safe_for_fast_gmem_resolve_msaa(att, render_w, render_h, samples, needs_mem_io)
+        };
+        if !fast_gmem_ok
             && !exact_rect_color_store_ok(check, samples, render_w, render_h)
         {
             return RenderModeDecision::Sysmem {
@@ -1176,6 +1424,16 @@ pub fn decide_render_mode(
     decide_render_mode_for_pass(&pairs, render_w, render_h, sample_count, allow_gmem_flag, false)
 }
 
+/// External UBWC 4.0 surfaces are allowed ONLY when backend explicitly marks a BGRA8 surface
+/// as both `UBWC_APPROVED_BY_BACKEND` and `SCANOUT_COMPATIBLE` (SM8650 DPU 10.0 UBWC4 direct scanout).
+#[inline]
+pub fn ubwc_external_scanout_ok(desc: &NmResourceDescriptor) -> bool {
+    (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) == 0
+        || ((desc.visibility.capability_flags & visibility_flags::SCANOUT_COMPATIBLE) != 0
+            && (desc.pixel_format == PixelFormat::Bgra8Unorm as u16
+                || desc.pixel_format == PixelFormat::Bgra8UnormSrgb as u16))
+}
+
 /// Checks whether UBWC 4.0 layout is valid AND approved by the platform backend.
 pub fn ubwc_eligible(desc: &NmResourceDescriptor, allow_ubwc_flag: bool) -> bool {
     if !allow_ubwc_flag {
@@ -1184,7 +1442,7 @@ pub fn ubwc_eligible(desc: &NmResourceDescriptor, allow_ubwc_flag: bool) -> bool
     if (desc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) == 0 {
         return false;
     }
-    if (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0 {
+    if !ubwc_external_scanout_ok(desc) {
         return false;
     }
     if desc.width < ADRENO740_UBWC_MIN_WIDTH {
@@ -1417,7 +1675,16 @@ pub fn validate_present_drawable_target(desc: &NmResourceDescriptor) -> Result<(
     if desc.gpu_addr.va == 0 || desc.width == 0 || desc.height == 0 || desc.stride_bytes == 0 {
         return Err("present drawable lacks valid linear backing");
     }
-    if desc.layout != ImageLayout::Linear as u16 && desc.layout != ImageLayout::ScanoutLinear as u16 {
+    let ubwc4_scanout_ok = desc.layout == ImageLayout::Ubwc4 as u16
+        && (desc.visibility.capability_flags
+            & (visibility_flags::UBWC_APPROVED_BY_BACKEND | visibility_flags::SCANOUT_COMPATIBLE))
+            == (visibility_flags::UBWC_APPROVED_BY_BACKEND | visibility_flags::SCANOUT_COMPATIBLE)
+        && (desc.pixel_format == PixelFormat::Bgra8Unorm as u16
+            || desc.pixel_format == PixelFormat::Bgra8UnormSrgb as u16);
+    if desc.layout != ImageLayout::Linear as u16
+        && desc.layout != ImageLayout::ScanoutLinear as u16
+        && !ubwc4_scanout_ok
+    {
         return Err("present drawable requires linear layout (UBWC must decompress via A2D first)");
     }
     let valid_fmt = desc.pixel_format == PixelFormat::Bgra8Unorm as u16
@@ -1444,7 +1711,15 @@ pub fn validate_gop_scanout_target(desc: &NmResourceDescriptor) -> Result<(), &'
     if !is_sheng && !is_caihong {
         return Err("scanout dimensions must match 3048x2032 or 3000x2120");
     }
-    if desc.layout != ImageLayout::Linear as u16 && desc.layout != ImageLayout::ScanoutLinear as u16 {
+    let ubwc4_scanout_ok = is_caihong
+        && desc.layout == ImageLayout::Ubwc4 as u16
+        && (desc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) != 0
+        && (desc.pixel_format == PixelFormat::Bgra8Unorm as u16
+            || desc.pixel_format == PixelFormat::Bgra8UnormSrgb as u16);
+    if desc.layout != ImageLayout::Linear as u16
+        && desc.layout != ImageLayout::ScanoutLinear as u16
+        && !ubwc4_scanout_ok
+    {
         return Err("GopFramebuffer scanout requires linear layout");
     }
     let valid_fmt = desc.pixel_format == PixelFormat::Bgra8Unorm as u16

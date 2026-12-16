@@ -22,8 +22,8 @@ extern "C" {
 
 #define NM_A740_BINDLESS_DESC_DWORDS         UINT32_C(16)
 #define NM_A740_BINDLESS_DESC_BYTES          UINT32_C(64)
-#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(200)
-#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages >= 200 * 64B (12,800B) */
+#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(232)
+#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages >= 232 * 64B (14,848B) */
 /* Stage 2 Wave B (#204/#206): Argument buffer fields map to desc_slot = 256 + B*32 + field_id. */
 #define NM_A740_SLOT_ARGBUF_BASE             UINT32_C(256)
 #define NM_A740_SLOT_ARGBUF_STRIDE           UINT32_C(32)
@@ -41,6 +41,8 @@ extern "C" {
 #define NM_A740_SLOT_INLINE_SAMP_MAX     UINT32_C(16)
 #define NM_A740_SLOT_FB_FETCH_BASE       UINT32_C(192)
 #define NM_A740_SLOT_FB_FETCH_MAX        UINT32_C(8)
+#define NM_A740_SLOT_ARGBUF_TP_BASE      UINT32_C(200)
+#define NM_A740_SLOT_ARGBUF_TP_MAX       UINT32_C(32)
 
 enum NmA740TexType {
     NM_A740_TEX_1D       = 0,
@@ -121,6 +123,9 @@ typedef struct NmA740TextureDescParams {
     uint32_t tex_type;           /* NmA740TexType */
     uint32_t chroma_midpoint_x;  /* 1 for YCbCr midpoint X */
     uint32_t chroma_midpoint_y;  /* 1 for YCbCr midpoint Y */
+    uint64_t ubwc_flag_va;       /* Explicit UBWC flag plane VA for multi-mip / sub-mip / sub-slice UBWC views (0 => legacy bo_va=gpu_va) */
+    uint32_t ubwc_flag_pitch;    /* Explicit UBWC flag row pitch in bytes (64B aligned when ubwc_flag_va != 0) */
+    uint32_t ubwc_flag_array_pitch; /* Explicit UBWC flag layer stride in bytes (4 KiB aligned when ubwc_flag_va != 0) */
 } NmA740TextureDescParams;
 
 typedef struct NmA740SamplerDescParams {
@@ -146,6 +151,12 @@ typedef struct NmA740SamplerDescParams {
 NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
                                             uint32_t out_dwords[16]);
 
+/* Pack a 64B A740 1D R8_UINT buffer texture descriptor (FMT6_8_UINT + A6XX_TEX_BUFFER,
+ * elem_size=1, STARTOFFSETTEXELS = gpu_va & 0x3F) for single-instruction isam.1d (u32)(x)
+ * byte-table reads through TPL1 (Mesa fd6_view.cc:601-618). */
+NmEmitStatus nm_a740_pack_buffer_u8_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                               uint32_t out_dwords[16]);
+
 /* Pack a 64B A740 UBO descriptor (2-dword A6XX_UBO_0/1 for constant buffers / ldc.u / ldc.k
  * per Mesa tu_descriptor_set.cc:1170-1186, words 2..15 zeroed). */
 NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
@@ -163,6 +174,16 @@ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
                                                   uint16_t pixel_format, uint32_t mip_levels,
                                                   uint32_t array_layers, uint32_t pitch0_override,
                                                   NmA740LinearMipLayout *out_layout);
+
+/* Exact A740 TILE6_3 (TILE_ALL) mipmap + array-layer layout (Mesa fd6_layout.c / fdl_pitch). */
+NmEmitStatus nm_a740_compute_tiled63_mip_layout(uint32_t width0, uint32_t height0,
+                                                uint16_t pixel_format, uint32_t mip_levels,
+                                                uint32_t array_layers,
+                                                NmA740LinearMipLayout *out_layout);
+NmEmitStatus nm_a740_compute_tiled63_mip_layout_ex(uint32_t width0, uint32_t height0,
+                                                   uint16_t pixel_format, uint32_t mip_levels,
+                                                   uint32_t array_layers, uint32_t pitch0_override,
+                                                   NmA740LinearMipLayout *out_layout);
 
 /* Pack a 64B A740 texture/image/YCbCr descriptor (identity swizzle, min_lod=0). */
 NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *params,

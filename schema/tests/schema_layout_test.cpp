@@ -244,6 +244,14 @@ static void test_abi_v1_1_3d_layouts() {
     static_assert(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload == 80B");
     static_assert(sizeof(NmRenderPipelineMrtState) == 16, "NmRenderPipelineMrtState == 16B");
     static_assert(sizeof(NmRenderPipelineMrtExtPayload) == 144, "NmRenderPipelineMrtExtPayload == 144B");
+    static_assert(sizeof(NmRenderPipelineBinningExtPayload) == 56, "NmRenderPipelineBinningExtPayload == 56B");
+    static_assert(alignof(NmRenderPipelineBinningExtPayload) == 8, "NmRenderPipelineBinningExtPayload align == 8");
+    static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_va) == 0, "binning.binning_sds_va == 0");
+    static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_dwords) == 8, "binning.binning_sds_dwords == 8");
+    static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_offset) == 12, "binning.binning_vs_dp_offset == 12");
+    static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_dwords) == 16, "binning.binning_vs_dp_dwords == 16");
+    static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_attr_count) == 20, "binning.binning_vfd_attr_count == 20");
+    static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_dst_regid) == 24, "binning.binning_vfd_dst_regid == 24");
     static_assert(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload == 48B");
     static_assert(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload == 64B");
     static_assert(NM_FMT_R8_UNORM_SRGB == 11, "NM_FMT_R8_UNORM_SRGB == 11");

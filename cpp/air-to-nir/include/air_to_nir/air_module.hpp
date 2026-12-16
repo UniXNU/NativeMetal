@@ -67,7 +67,8 @@ struct AirConstant {
     uint32_t opcode = 0;           // ConstExpr cast/binop opcode, or explicit CST_INLINEASM fn type ID
     uint32_t gep_src_type = 0;     // ConstExpr GEP source element type
     bool gep_inbounds = false;
-    std::string inline_asm;        // ConstInlineAsm assembly template string
+    bool has_explicit_fnty = false;   // ConstInlineAsm (30): opcode holds explicit fn type ID
+    std::string inline_asm;           // ConstInlineAsm assembly template string
     std::string inline_asm_constraints; // ConstInlineAsm constraint string
 };
 
@@ -237,6 +238,7 @@ enum class AirArgKind : uint8_t {
     RenderTargetInput,
     ArgumentBuffer,
     VisibleFunctionTable,
+    Imageblock,
 };
 
 enum class AirInterpMode : uint8_t {

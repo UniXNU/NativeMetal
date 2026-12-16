@@ -1638,10 +1638,14 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
         }
     }
 
-    if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v25-a740a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v25-a740a750r3 compiler revision for cache invalidation, got '%s'\n",
-                     nm_air_compiler_revision());
+    const char *comp_rev = nm_air_compiler_revision();
+    char *rev_end = nullptr;
+    const unsigned long rev_num = (comp_rev && std::strncmp(comp_rev, "air-to-nir-v", 12) == 0)
+                                      ? std::strtoul(comp_rev + 12, &rev_end, 10)
+                                      : 0ul;
+    if (!comp_rev || rev_num < 25ul || !rev_end || *rev_end != '-') {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected air-to-nir-v25+ compiler revision for cache invalidation, got '%s'\n",
+                     comp_rev ? comp_rev : "<null>");
         return false;
     }
 
@@ -5733,10 +5737,10 @@ bool test_v24_mtlb_v22_without_mdsz() {
 }
 
 static bool test_pr71_v34_undef_phi_cycles(ir3_compiler *ir3) {
-    // 1. Verify v34 AIR cache revision string bump.
+    // 1. Verify current v115 AIR cache revision string prefix (A740 & A750).
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strncmp(rev, "air-to-nir-v34-", 15) != 0) {
-        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v34-* revision, got '%s'\n", rev ? rev : "<null>");
+    if (!rev || std::strncmp(rev, "air-to-nir-v115-", 16) != 0) {
+        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v115-* revision, got '%s'\n", rev ? rev : "<null>");
         return false;
     }
 

@@ -454,6 +454,18 @@
         {"name": "reserved1", "type": "u32", "offset": 60}
       ]
     },
+    "NmRenderPipelineBinningExtPayload": {
+      "size": 56,
+      "align": 8,
+      "fields": [
+        {"name": "binning_sds_va", "type": "u64", "offset": 0},
+        {"name": "binning_sds_dwords", "type": "u32", "offset": 8},
+        {"name": "binning_vs_dp_offset", "type": "u32", "offset": 12},
+        {"name": "binning_vs_dp_dwords", "type": "u32", "offset": 16},
+        {"name": "binning_vfd_attr_count", "type": "u32", "offset": 20},
+        {"name": "binning_vfd_dst_regid", "type": "[u16; 16]", "offset": 24}
+      ]
+    },
     "NmMipmapGenPayload": {
       "size": 48,
       "align": 8,

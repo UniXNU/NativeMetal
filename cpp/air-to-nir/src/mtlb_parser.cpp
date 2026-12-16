@@ -363,7 +363,7 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
     if (any_missing_mdsz) {
         unique_bc_offs.reserve(pending.size());
         for (const auto &entry : pending) {
-            if (entry.has_offt && entry.mod_rel_off < bc_sec_len) {
+            if (entry.has_offt && (!entry.has_mdsz || entry.mod_size > 0) && entry.mod_rel_off < bc_sec_len) {
                 unique_bc_offs.push_back(entry.mod_rel_off);
             }
         }
@@ -383,7 +383,7 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
 
         if (entry.has_offt && entry.has_mdsz) {
             has_module = (mod_size > 0);
-        } else if (entry.has_offt && !entry.has_mdsz && bc_sec_len > 0) {
+        } else if (entry.has_offt && !entry.has_mdsz) {
             if (entry.mod_rel_off > bc_sec_len) {
                 err = "MTLB function bitcode offset/size out of bounds";
                 return false;

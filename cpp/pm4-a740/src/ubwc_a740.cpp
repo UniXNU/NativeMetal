@@ -294,7 +294,8 @@ uint32_t base_cpp_ubwc(uint16_t fmt) {
         case NM_FMT_RGB10A2_UINT:
         case NM_FMT_BGR10A2_UNORM:
         case NM_FMT_RG11B10_FLOAT:
-        case NM_FMT_DEPTH32_FLOAT:     return 4u;
+        case NM_FMT_DEPTH32_FLOAT:
+        case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u;
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
@@ -351,17 +352,54 @@ uint32_t ctz_u32(uint32_t v) {
 
 extern "C" {
 
-NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
-                                          uint32_t height,
-                                          uint16_t pixel_format,
-                                          uint32_t sample_count,
-                                          uint32_t mip_levels,
-                                          uint32_t layers,
-                                          NmA740Ubwc4Layout *out_layout) {
-    if (!out_layout) {
+NmEmitStatus nm_a740_ubwc4_format_info(uint16_t pixel_format,
+                                       uint32_t sample_count,
+                                       uint32_t *out_bw,
+                                       uint32_t *out_bh,
+                                       uint32_t *out_cpp,
+                                       uint32_t *out_pitchalign_rel,
+                                       uint32_t *out_height_align) {
+    const uint32_t samples = sample_count ? sample_count : 1u;
+    if (samples != 1u && samples != 2u && samples != 4u) {
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    const uint32_t base_cpp = base_cpp_ubwc(pixel_format);
+    if (base_cpp == 0u) {
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    uint32_t bw = 0u, bh = 0u;
+    if (!get_ubwc_blocksize(pixel_format, base_cpp, samples, bw, bh)) {
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    const uint32_t cpp = base_cpp * samples;
+    const uint32_t cpp_shift = ctz_u32(cpp);
+    uint32_t pitchalign_rel = cpp_shift;
+    uint32_t height_align = 16u;
+    if ((is_r8g8_2comp_format(pixel_format) && samples == 1u) || cpp == 1u) {
+        pitchalign_rel = 1u;
+        height_align = 32u;
+    } else if (cpp == 2u) {
+        pitchalign_rel = 2u;
+    }
+    if (out_bw) *out_bw = bw;
+    if (out_bh) *out_bh = bh;
+    if (out_cpp) *out_cpp = cpp;
+    if (out_pitchalign_rel) *out_pitchalign_rel = pitchalign_rel;
+    if (out_height_align) *out_height_align = height_align;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_compute_ubwc4_mip_layout(uint32_t width,
+                                              uint32_t height,
+                                              uint16_t pixel_format,
+                                              uint32_t sample_count,
+                                              uint32_t mip_levels,
+                                              uint32_t layers,
+                                              NmA740Ubwc4MipLayout *out_mip_layout) {
+    if (!out_mip_layout) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    std::memset(out_layout, 0, sizeof(*out_layout));
+    std::memset(out_mip_layout, 0, sizeof(*out_mip_layout));
 
     if (width == 0 || height == 0 || width > 16384u || height > 16384u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -375,34 +413,22 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
     }
     const uint32_t mips = mip_levels ? mip_levels : 1u;
     const uint32_t nlayers = layers ? layers : 1u;
-    if (nlayers > 2048u) {
+    if (mips > NM_A740_UBWC_MAX_MIP_LEVELS || nlayers > 2048u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    // Contract 7 strict honesty: Phase 3 Layer 3 UBWC 4.0 supports single-mip (mips == 1)
-    // surfaces; multi-mip UBWC requires per-mip linear fallback tables when mip width < 16.
-    if (mips > 1u) {
+    // Dual-plane D32F_S8 UBWC (D32F UBWC4 + trailing TILE6_3 S8 plane) is restricted to single-mip/single-layer.
+    if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 && (mips > 1u || nlayers > 1u)) {
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    if (mips > 1u && samples > 1u) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
 
-    const uint32_t base_cpp = base_cpp_ubwc(pixel_format);
-    if (base_cpp == 0u) {
-        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-    }
-    uint32_t bw = 0u, bh = 0u;
-    if (!get_ubwc_blocksize(pixel_format, base_cpp, samples, bw, bh)) {
-        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-    }
-    const uint32_t cpp = base_cpp * samples;
-    const uint32_t cpp_shift = ctz_u32(cpp);
-
-    // Match Mesa fd6_layout.c:78-92 fdl6_tile_alignment + fdl_set_pitchalign(pitchalign + 6).
-    uint32_t pitchalign_rel = cpp_shift;
-    uint32_t height_align = 16u;
-    if ((is_r8g8_2comp_format(pixel_format) && samples == 1u) || cpp == 1u) {
-        pitchalign_rel = 1u;
-        height_align = 32u;
-    } else if (cpp == 2u) {
-        pitchalign_rel = 2u;
+    uint32_t bw = 0u, bh = 0u, cpp = 0u, pitchalign_rel = 0u, height_align = 0u;
+    NmEmitStatus fst = nm_a740_ubwc4_format_info(
+        pixel_format, samples, &bw, &bh, &cpp, &pitchalign_rel, &height_align);
+    if (fst != NM_EMIT_OK) {
+        return fst;
     }
     const uint32_t pitch_align_bytes = 1u << (pitchalign_rel + 6u);
     const uint64_t raw_row0 = static_cast<uint64_t>(width) * static_cast<uint64_t>(cpp);
@@ -412,7 +438,7 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
     }
     const uint32_t pitch0 = static_cast<uint32_t>(pitch0_64);
 
-    // Match Mesa fd6_layout.c:236-248 UBWC metadata dimensions.
+    // Match Mesa fd6_layout.c:232-248 UBWC metadata dimensions (TILE_ALL for all mip levels).
     const uint32_t ubwc_w0_tex = (mips > 1u) ? next_pow2_u32(width) : width;
     const uint32_t ubwc_h0_tex = (mips > 1u) ? next_pow2_u32(height) : height;
     const uint32_t ubwc_h_align =
@@ -425,9 +451,7 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
     uint64_t flag_layer_size = 0u;
     uint32_t h0_aligned = 0u;
     for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
-        const uint32_t lw = std::max(1u, width >> lvl);
         const uint32_t lh = std::max(1u, height >> lvl);
-        (void)lw;
         const uint32_t l_pitch = align_up_u32(std::max(1u, pitch0 >> lvl), pitch_align_bytes);
         uint32_t l_h = align_up_u32(lh, height_align);
         if (lvl == mips - 1u) {
@@ -436,13 +460,28 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
         if (lvl == 0u) {
             h0_aligned = l_h;
         }
-        pixel_layer_size += static_cast<uint64_t>(l_h) * static_cast<uint64_t>(l_pitch);
-        pixel_layer_size = align_up_u64(pixel_layer_size, NM_A740_UBWC_BASE_ALIGN);
+        const uint64_t l_sz = align_up_u64(
+            static_cast<uint64_t>(l_h) * static_cast<uint64_t>(l_pitch),
+            NM_A740_UBWC_BASE_ALIGN);
+        if (pixel_layer_size > UINT32_MAX || l_sz > UINT32_MAX) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        out_mip_layout->pixel_level_offset[lvl] = static_cast<uint32_t>(pixel_layer_size);
+        out_mip_layout->pixel_level_pitch[lvl] = l_pitch;
+        out_mip_layout->pixel_level_size[lvl] = static_cast<uint32_t>(l_sz);
+        out_mip_layout->pixel_level_height_aligned[lvl] = l_h;
+        pixel_layer_size += l_sz;
 
         const uint32_t mp = align_up_u32(std::max(1u, ubwc_width0 >> lvl), NM_A740_UBWC_FLAG_PITCH_ALIGN);
         const uint32_t mh = align_up_u32(std::max(1u, ubwc_height0 >> lvl), ubwc_h_align);
         const uint64_t m_sz = align_up_u64(static_cast<uint64_t>(mp) * static_cast<uint64_t>(mh),
                                            NM_A740_UBWC_FLAG_PLANE_ALIGN);
+        if (flag_layer_size > UINT32_MAX || m_sz > UINT32_MAX) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        out_mip_layout->flag_level_offset[lvl] = static_cast<uint32_t>(flag_layer_size);
+        out_mip_layout->flag_level_pitch[lvl] = mp;
+        out_mip_layout->flag_level_size[lvl] = static_cast<uint32_t>(m_sz);
         flag_layer_size += m_sz;
     }
     pixel_layer_size = align_up_u64(pixel_layer_size, NM_A740_UBWC_BASE_ALIGN);
@@ -463,27 +502,163 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
     }
 
+    uint64_t total_bo_bytes = flag_total + pixel_total;
+    if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        NmA740Tiled63Layout st_layout{};
+        NmEmitStatus sst = nm_a740_compute_tiled63_layout(
+            width, height, NM_FMT_STENCIL8, samples, 1u, &st_layout);
+        if (sst != NM_EMIT_OK) {
+            return sst;
+        }
+        if (total_bo_bytes > UINT64_MAX - static_cast<uint64_t>(st_layout.layer_size)) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        total_bo_bytes += static_cast<uint64_t>(st_layout.layer_size);
+    }
+
     const auto pitch_reg = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
         .pitch = ubwc_width0,
         .array_pitch = static_cast<uint32_t>(flag_layer_size >> 2u),
     );
 
-    out_layout->block_width = bw;
-    out_layout->block_height = bh;
-    out_layout->cpp = cpp;
-    out_layout->pitchalign_rel = pitchalign_rel;
-    out_layout->pixel_pitch = pitch0;
-    out_layout->pixel_height_aligned = h0_aligned;
-    out_layout->pixel_layer_size = static_cast<uint32_t>(pixel_layer_size);
-    out_layout->pixel_offset = flag_total;
-    out_layout->flag_pitch = ubwc_width0;
-    out_layout->flag_height_aligned = ubwc_height0;
-    out_layout->flag_layer_size = static_cast<uint32_t>(flag_layer_size);
-    out_layout->flag_total_bytes = flag_total;
-    out_layout->flag_logw = ceil_log2_u32(ceil_div_u32(width, bw));
-    out_layout->flag_logh = ceil_log2_u32(ceil_div_u32(height, bh));
-    out_layout->flag_pitch_reg_val = static_cast<uint32_t>(pitch_reg.value);
-    out_layout->total_bo_bytes = flag_total + pixel_total;
+    out_mip_layout->width0 = width;
+    out_mip_layout->height0 = height;
+    out_mip_layout->mip_levels = mips;
+    out_mip_layout->layers = nlayers;
+    out_mip_layout->base.block_width = bw;
+    out_mip_layout->base.block_height = bh;
+    out_mip_layout->base.cpp = cpp;
+    out_mip_layout->base.pitchalign_rel = pitchalign_rel;
+    out_mip_layout->base.pixel_pitch = pitch0;
+    out_mip_layout->base.pixel_height_aligned = h0_aligned;
+    out_mip_layout->base.pixel_layer_size = static_cast<uint32_t>(pixel_layer_size);
+    out_mip_layout->base.pixel_offset = flag_total;
+    out_mip_layout->base.flag_pitch = ubwc_width0;
+    out_mip_layout->base.flag_height_aligned = ubwc_height0;
+    out_mip_layout->base.flag_layer_size = static_cast<uint32_t>(flag_layer_size);
+    out_mip_layout->base.flag_total_bytes = flag_total;
+    out_mip_layout->base.flag_logw = ceil_log2_u32(ceil_div_u32(width, bw));
+    out_mip_layout->base.flag_logh = ceil_log2_u32(ceil_div_u32(height, bh));
+    out_mip_layout->base.flag_pitch_reg_val = static_cast<uint32_t>(pitch_reg.value);
+    out_mip_layout->base.total_bo_bytes = total_bo_bytes;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
+                                          uint32_t height,
+                                          uint16_t pixel_format,
+                                          uint32_t sample_count,
+                                          uint32_t mip_levels,
+                                          uint32_t layers,
+                                          NmA740Ubwc4Layout *out_layout) {
+    if (!out_layout) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    NmA740Ubwc4MipLayout mip{};
+    NmEmitStatus st = nm_a740_compute_ubwc4_mip_layout(
+        width, height, pixel_format, sample_count, mip_levels, layers, &mip);
+    if (st != NM_EMIT_OK) {
+        std::memset(out_layout, 0, sizeof(*out_layout));
+        return st;
+    }
+    *out_layout = mip.base;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_resolve_att_ubwc4(const NmRenderPassAttachmentDesc *att,
+                                       uint32_t sample_count,
+                                       uint64_t *out_pixel_va,
+                                       uint64_t *out_flag_va,
+                                       NmA740Ubwc4Layout *out_layout) {
+    if (!att || !out_pixel_va || !out_flag_va || !out_layout) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t samples = sample_count ? sample_count : (att->sample_count ? att->sample_count : 1u);
+    if ((att->flags & NM_ATT_FLAG_HAS_UBWC_SLICE) == 0u &&
+        (att->flags & NM_ATT_FLAG_HAS_EXPLICIT_UBWC) != 0u) {
+        if (att->width == 0u || att->height == 0u || att->width > 16384u || att->height > 16384u) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        if (att->va == 0ULL || (att->va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0ULL) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        const uint32_t flag_delta = att->array_pitch_bytes;
+        if (flag_delta == 0u || (flag_delta & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0u ||
+            att->va <= static_cast<uint64_t>(flag_delta)) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        uint32_t bw = 0u, bh = 0u, cpp = 0u, pitchalign_rel = 0u, height_align = 0u;
+        NmEmitStatus fst = nm_a740_ubwc4_format_info(
+            att->pixel_format, samples, &bw, &bh, &cpp, &pitchalign_rel, &height_align);
+        if (fst != NM_EMIT_OK) {
+            return fst;
+        }
+        const uint32_t pitch_align_bytes = 1u << (pitchalign_rel + 6u);
+        const uint64_t min_pitch = align_up_u64(
+            static_cast<uint64_t>(att->width) * static_cast<uint64_t>(cpp), pitch_align_bytes);
+        if (att->stride_bytes < min_pitch || (att->stride_bytes % pitch_align_bytes) != 0u ||
+            att->stride_bytes > 0x3FFFC0u) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        const uint32_t h_aligned = align_up_u32(att->height, height_align);
+        const uint64_t slice_bytes = align_up_u64(
+            static_cast<uint64_t>(h_aligned) * static_cast<uint64_t>(att->stride_bytes),
+            NM_A740_UBWC_BASE_ALIGN);
+        if (slice_bytes > UINT32_MAX || att->size_bytes < slice_bytes) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        const uint32_t flag_pitch =
+            ((att->flags >> NM_ATT_FLAG_EXPLICIT_UBWC_PITCH_SHIFT) & NM_ATT_FLAG_EXPLICIT_UBWC_PITCH_MASK) << 6u;
+        const uint32_t flag_layer_size =
+            ((att->flags >> NM_ATT_FLAG_EXPLICIT_UBWC_LAYSZ_SHIFT) & NM_ATT_FLAG_EXPLICIT_UBWC_LAYSZ_MASK) << 12u;
+        if (flag_pitch == 0u || flag_layer_size == 0u ||
+            (((static_cast<uint64_t>(flag_layer_size) >> 2u) >> 4u) & 0xFFFE0000ULL) != 0ULL) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        const auto pitch_reg = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
+            .pitch = flag_pitch,
+            .array_pitch = flag_layer_size >> 2u,
+        );
+        std::memset(out_layout, 0, sizeof(*out_layout));
+        out_layout->block_width = bw;
+        out_layout->block_height = bh;
+        out_layout->cpp = cpp;
+        out_layout->pitchalign_rel = pitchalign_rel;
+        out_layout->pixel_pitch = att->stride_bytes;
+        out_layout->pixel_height_aligned = h_aligned;
+        out_layout->pixel_layer_size = static_cast<uint32_t>(slice_bytes);
+        out_layout->pixel_offset = flag_delta;
+        out_layout->flag_pitch = flag_pitch;
+        out_layout->flag_layer_size = flag_layer_size;
+        out_layout->flag_total_bytes = flag_layer_size;
+        out_layout->flag_logw = ceil_log2_u32(ceil_div_u32(att->width, bw));
+        out_layout->flag_logh = ceil_log2_u32(ceil_div_u32(att->height, bh));
+        out_layout->flag_pitch_reg_val = static_cast<uint32_t>(pitch_reg.value);
+        out_layout->total_bo_bytes = static_cast<uint64_t>(flag_delta) + slice_bytes;
+        *out_pixel_va = att->va;
+        *out_flag_va = att->va - static_cast<uint64_t>(flag_delta);
+        return NM_EMIT_OK;
+    }
+
+    uint32_t ubwc_slice = 0u;
+    uint32_t ubwc_layers = 1u;
+    if ((att->flags & NM_ATT_FLAG_HAS_UBWC_SLICE) != 0u) {
+        ubwc_slice = (att->flags >> NM_ATT_FLAG_UBWC_SLICE_SHIFT) & NM_ATT_FLAG_UBWC_SLICE_MASK;
+        ubwc_layers = (att->flags >> NM_ATT_FLAG_UBWC_LAYERS_SHIFT) & NM_ATT_FLAG_UBWC_LAYERS_MASK;
+        if (ubwc_layers == 0u || ubwc_slice >= ubwc_layers) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+    }
+    NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
+        att->va, att->size_bytes, 1u /* check_size */,
+        att->width, att->height, att->stride_bytes,
+        att->pixel_format, samples, 1u, ubwc_layers, out_layout);
+    if (ust != NM_EMIT_OK) {
+        return ust;
+    }
+    *out_flag_va = att->va + static_cast<uint64_t>(ubwc_slice) * out_layout->flag_layer_size;
+    *out_pixel_va = att->va + out_layout->pixel_offset +
+                    static_cast<uint64_t>(ubwc_slice) * out_layout->pixel_layer_size;
     return NM_EMIT_OK;
 }
 
@@ -697,6 +872,29 @@ NmEmitStatus nm_a740_compute_d32s8_stencil_plane(uint32_t width,
         return sst;
     }
     *out_stencil_offset = depth_layer;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_compute_d32s8_stencil_plane_ubwc(uint32_t width,
+                                                      uint32_t height,
+                                                      uint32_t sample_count,
+                                                      uint64_t *out_stencil_offset,
+                                                      NmA740Tiled63Layout *out_stencil_layout) {
+    if (!out_stencil_offset || !out_stencil_layout) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    NmA740Ubwc4Layout d_ubwc{};
+    NmEmitStatus dst = nm_a740_compute_ubwc4_layout(
+        width, height, NM_FMT_DEPTH32_FLOAT, sample_count, 1u, 1u, &d_ubwc);
+    if (dst != NM_EMIT_OK) {
+        return dst;
+    }
+    NmEmitStatus sst = nm_a740_compute_tiled63_layout(
+        width, height, NM_FMT_STENCIL8, sample_count, 1u, out_stencil_layout);
+    if (sst != NM_EMIT_OK) {
+        return sst;
+    }
+    *out_stencil_offset = d_ubwc.pixel_offset + static_cast<uint64_t>(d_ubwc.pixel_layer_size);
     return NM_EMIT_OK;
 }
 
