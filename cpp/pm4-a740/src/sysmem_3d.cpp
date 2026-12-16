@@ -607,9 +607,38 @@ bool is_sysmem_pure_int_format(uint16_t fmt) {
 // A750 hardware generic clear (Mesa freedreno_devices.py:849 has_generic_clear = True,
 // tu_clear_blit.cc:4423 use_generic_clear_for_image_clear):
 // Uses BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM (hardware UBWC fast-clear + concurrent MRT/DS
-// resolve group with zero post-clear WFI). Excludes RG8_* (r8g8_faulty_fast_clear_quirk)
-// and RGB9E5 (which uses A2D R2D_INT32).
-bool can_use_a750_generic_clear_color(const NmRenderPassAttachmentDesc &att) {
+// resolve group with zero post-clear WFI). Excludes RG8_* (r8g8_faulty_fast_clear_quirk),
+// RGB9E5 (which uses A2D R2D_INT32), and partial sub-rect clears whose extents are not
+// aligned to UBWC/tile block boundaries (which must use pixel-exact A2D scissor clear).
+bool generic_clear_rect_aligned(const NmRenderPassAttachmentDesc &att,
+                                uint32_t render_w, uint32_t render_h,
+                                uint32_t samples) {
+    const uint32_t clear_w =
+        (render_w != 0u && render_w < att.width) ? render_w : att.width;
+    const uint32_t clear_h =
+        (render_h != 0u && render_h < att.height) ? render_h : att.height;
+    if (clear_w == att.width && clear_h == att.height) {
+        return true;
+    }
+    if (att.layout == NM_LAYOUT_UBWC_4) {
+        NmA740Ubwc4Layout u{};
+        const uint32_t eff_samples = samples > 0u ? samples : 1u;
+        if (nm_a740_compute_ubwc4_layout(att.width, att.height, att.pixel_format,
+                                         eff_samples, 1u, 1u, &u) != NM_EMIT_OK ||
+            u.block_width == 0u || u.block_height == 0u) {
+            return false;
+        }
+        return (clear_w % u.block_width) == 0u && (clear_h % u.block_height) == 0u;
+    }
+    if (att.layout == NM_LAYOUT_TILED_6_3) {
+        return (clear_w % 16u) == 0u && (clear_h % 4u) == 0u;
+    }
+    return true;
+}
+
+bool can_use_a750_generic_clear_color(const NmRenderPassAttachmentDesc &att,
+                                      uint32_t render_w, uint32_t render_h,
+                                      uint32_t samples) {
     if (att.pixel_format == NM_FMT_NONE || att.pixel_format == NM_FMT_RGB9E5_FLOAT) {
         return false;
     }
@@ -617,6 +646,9 @@ bool can_use_a750_generic_clear_color(const NmRenderPassAttachmentDesc &att) {
         return false;
     }
     if (att.layout == NM_LAYOUT_LINEAR && (att.stride_bytes & 63u) != 0u) {
+        return false;
+    }
+    if (!generic_clear_rect_aligned(att, render_w, render_h, samples)) {
         return false;
     }
     return true;
@@ -1016,10 +1048,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     const bool use_a750_generic_clear = writer.is_a750() && !sDisableA750GenericClear;
     bool color_uses_generic_clear[8] = {};
     bool gen_color_clear = false;
+    const uint32_t eff_samples = pl.sample_count > 0u ? pl.sample_count : 1u;
     for (uint32_t i = 0; i < pl.color_count; ++i) {
         const auto &att = pl.colors[i];
         if (att.pixel_format != NM_FMT_NONE && att.load_action == NM_LOAD_ACTION_CLEAR &&
-            use_a750_generic_clear && can_use_a750_generic_clear_color(att)) {
+            use_a750_generic_clear &&
+            can_use_a750_generic_clear_color(att, pl.render_width, pl.render_height, eff_samples)) {
             color_uses_generic_clear[i] = true;
             gen_color_clear = true;
         }
@@ -1028,12 +1062,15 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         pl.has_depth_stencil && !ds_is_s8_only && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR;
     const bool will_s_clear =
         pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR;
+    const bool ds_clear_rect_ok =
+        !pl.has_depth_stencil ||
+        generic_clear_rect_aligned(pl.depth_stencil, pl.render_width, pl.render_height, eff_samples);
     const bool z_uses_generic_clear =
-        will_z_clear && use_a750_generic_clear &&
+        will_z_clear && use_a750_generic_clear && ds_clear_rect_ok &&
         (pl.depth_stencil.pixel_format == NM_FMT_DEPTH16_UNORM ||
          pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT ||
          pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
-    const bool s_uses_generic_clear = will_s_clear && use_a750_generic_clear;
+    const bool s_uses_generic_clear = will_s_clear && use_a750_generic_clear && ds_clear_rect_ok;
     const bool gen_ds_clear = z_uses_generic_clear || s_uses_generic_clear;
 
     static const bool sDisableSysmemClearClip = []() {

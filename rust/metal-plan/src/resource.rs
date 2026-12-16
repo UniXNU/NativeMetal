@@ -178,6 +178,15 @@ pub struct ExplicitUbwcMeta {
     pub flag_layer_size: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UbwcFlagInitTarget {
+    pub owner_token: NmResourceToken,
+    pub flag_va: u64,
+    pub flag_bytes: u64,
+    /// True for single-mip, single-slice non-depth color UBWC_4 surfaces eligible for A2D clear(0).
+    pub can_clear_color: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagedResource {
     pub descriptor: NmResourceDescriptor,
@@ -199,6 +208,9 @@ pub struct ManagedResource {
     pub aliasable: bool,
     /// Explicit per-mip / per-slice UBWC 4.0 addresses for multi-mip (`TILE_ALL`) textures & views.
     pub explicit_ubwc: Option<ExplicitUbwcMeta>,
+    /// True for newly sub-allocated `MTLHeap` UBWC_4 textures whose flag plane has not yet been
+    /// initialized on the GPU (or safely on an idle CPU heap).
+    pub needs_ubwc_flag_init: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -685,6 +697,7 @@ pub struct ResourceRegistry {
     descriptors: BindlessDescriptorPool,
     retired_total: u64,
     owned_resident_bytes: u64,
+    pending_ubwc_flag_inits: crate::FxHashSet<u64>,
 }
 
 impl ResourceRegistry {
@@ -701,6 +714,7 @@ impl ResourceRegistry {
             descriptors: BindlessDescriptorPool::new(desc_cap),
             retired_total: 0,
             owned_resident_bytes: 0,
+            pending_ubwc_flag_inits: crate::FxHashSet::default(),
         }
     }
 
@@ -886,9 +900,119 @@ impl ResourceRegistry {
                 alias_domain,
                 aliasable: false,
                 explicit_ubwc: None,
+                needs_ubwc_flag_init: false,
             },
         );
         Ok(token)
+    }
+
+    pub fn set_needs_ubwc_flag_init(&mut self, token_id: u64, needed: bool) {
+        if let Some(r) = self.resources.get_mut(&token_id) {
+            r.needs_ubwc_flag_init = needed;
+            if needed {
+                self.pending_ubwc_flag_inits.insert(token_id);
+            } else {
+                self.pending_ubwc_flag_inits.remove(&token_id);
+            }
+        } else if !needed {
+            self.pending_ubwc_flag_inits.remove(&token_id);
+        }
+    }
+
+    pub fn clear_needs_ubwc_flag_init(&mut self, token_id: u64) {
+        self.set_needs_ubwc_flag_init(token_id, false);
+    }
+
+    #[inline]
+    pub fn has_pending_ubwc_flag_inits(&self) -> bool {
+        !self.pending_ubwc_flag_inits.is_empty()
+    }
+
+    pub fn ubwc_flag_init_target(&self, token_id: u64) -> Option<UbwcFlagInitTarget> {
+        if self.pending_ubwc_flag_inits.is_empty() {
+            return None;
+        }
+        let mut cur_id = token_id;
+        let mut owner: Option<&ManagedResource> = None;
+        for _ in 0..8 {
+            let res = self.resources.get(&cur_id)?;
+            if res.needs_ubwc_flag_init {
+                owner = Some(res);
+                break;
+            }
+            match res.parent_token {
+                Some(p) if p.id != cur_id => cur_id = p.id,
+                _ => break,
+            }
+        }
+        let res = owner?;
+        let desc = res.descriptor;
+        if desc.layout != ImageLayout::Ubwc4 as u16 {
+            return None;
+        }
+        let (flag_va, flag_bytes, can_clear_color) = if let Some(meta) = res.explicit_ubwc {
+            let fb = meta.pixel_va.saturating_sub(meta.flag_va);
+            if meta.flag_va == 0 || fb == 0 || fb > desc.gpu_addr.size_bytes {
+                return None;
+            }
+            (meta.flag_va, fb, false)
+        } else {
+            let mut matched: Option<(u32, crate::layout::Ubwc4Layout)> = None;
+            for s in [1u32, 2u32, 4u32] {
+                if let Some(u) = crate::layout::compute_ubwc4_layout(
+                    desc.width,
+                    desc.height,
+                    desc.pixel_format,
+                    s,
+                    1,
+                    1,
+                ) {
+                    if desc.stride_bytes == u.pixel_pitch {
+                        matched = Some((s, u));
+                        break;
+                    }
+                    if s == 1 && matched.is_none() {
+                        matched = Some((1, u));
+                    }
+                }
+            }
+            let (samples, u) = matched?;
+            let nlayers = if samples == 1
+                && u.total_bo_bytes > 0
+                && desc.gpu_addr.size_bytes > u.total_bo_bytes
+                && desc.gpu_addr.size_bytes % u.total_bo_bytes == 0
+            {
+                (desc.gpu_addr.size_bytes / u.total_bo_bytes).min(2048)
+            } else {
+                1u64
+            };
+            let flag_bytes = u64::from(u.flag_layer_size).saturating_mul(nlayers);
+            if desc.gpu_addr.va == 0
+                || flag_bytes == 0
+                || flag_bytes > desc.gpu_addr.size_bytes
+            {
+                return None;
+            }
+            let is_depth = matches!(
+                desc.pixel_format,
+                x if x == native_metal_schema::PixelFormat::Depth16Unorm as u16
+                    || x == native_metal_schema::PixelFormat::Depth32Float as u16
+                    || x == native_metal_schema::PixelFormat::Stencil8 as u16
+                    || x == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16
+            );
+            let is_single_slice = samples == 1 && desc.gpu_addr.size_bytes == u.total_bo_bytes;
+            let can_clear = is_single_slice
+                && !is_depth
+                && desc.pixel_format != native_metal_schema::PixelFormat::Rgb9E5Float as u16
+                && crate::layout::validate_ubwc4_surface(&desc, 1).is_some();
+            (desc.gpu_addr.va, flag_bytes, can_clear)
+        };
+        Some(UbwcFlagInitTarget {
+            owner_token: desc.token,
+            flag_va,
+            flag_bytes,
+            can_clear_color,
+        })
     }
 
     pub fn set_explicit_ubwc(
@@ -1062,7 +1186,11 @@ impl ResourceRegistry {
             offset,
             size: size_bytes,
         };
-        self.register_resource(desc, Some(heap_token), Some(range))
+        let tok = self.register_resource(desc, Some(heap_token), Some(range))?;
+        if layout == ImageLayout::Ubwc4 {
+            self.set_needs_ubwc_flag_init(tok.id, true);
+        }
+        Ok(tok)
     }
 
     /// Returns true if any live or pending-destroy subresource on `heap_token` overlaps
@@ -1428,6 +1556,34 @@ impl ResourceRegistry {
             pinned_new_end = leases.entries.len();
         }
         ancestors.clear();
+        if !self.pending_ubwc_flag_inits.is_empty() {
+            if let Some(m) = meta.as_deref_mut() {
+                for &(tok, _) in &leases.entries[..orig_len] {
+                    if let Some(tgt) = self.ubwc_flag_init_target(tok.id) {
+                        m.ubwc_flag_init.insert(tok.id, tgt);
+                        if m.lookup_idx(tgt.owner_token).is_none() {
+                            if let Some(owner_res) = self.resources.get(&tgt.owner_token.id) {
+                                let odesc = owner_res.descriptor;
+                                let odom = owner_res.alias_domain;
+                                let ofh = owner_res.barrier_hints()
+                                    | if owner_res.can_alias_buf() { 0x80u8 } else { 0u8 };
+                                let oidx = resources.len() as u32;
+                                resources.push(odesc);
+                                hazards.seed_alias_domain(reg_id, epoch, tgt.owner_token, odom);
+                                m.alias_domains.push(odom);
+                                m.flags_hints.push(ofh);
+                                m.descriptors.push(odesc);
+                                m.index_by_tok
+                                    .insert((tgt.owner_token.id, tgt.owner_token.generation), oidx);
+                                if let Some(ubwc) = owner_res.explicit_ubwc {
+                                    m.explicit_ubwc.insert(tgt.owner_token.id, ubwc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(true)
     }
 
@@ -1589,6 +1745,7 @@ impl ResourceRegistry {
                 }
             }
             if should_remove {
+                self.pending_ubwc_flag_inits.remove(&token.id);
                 if let Some(removed) = self.resources.remove(&token.id) {
                     self.domain_epoch = self.domain_epoch.wrapping_add(1);
                     if Self::charges_owned_quota(
@@ -1636,6 +1793,7 @@ impl ResourceRegistry {
 
         if entry.active_leases == 0 {
             entry.state = ResourceLifecycleState::Destroyed;
+            self.pending_ubwc_flag_inits.remove(&token.id);
             if let Some(removed) = self.resources.remove(&token.id) {
                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
@@ -1684,6 +1842,7 @@ impl ResourceRegistry {
                 }
             }
             if should_remove {
+                self.pending_ubwc_flag_inits.remove(&token.id);
                 if let Some(removed) = self.resources.remove(&token.id) {
                     self.domain_epoch = self.domain_epoch.wrapping_add(1);
                     if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
@@ -1730,6 +1889,7 @@ impl ResourceRegistry {
             }
         }
         for id in to_remove {
+            self.pending_ubwc_flag_inits.remove(&id);
             if let Some(removed) = self.resources.remove(&id) {
                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
@@ -1939,6 +2099,7 @@ pub struct ResolvedBatchMeta {
     pub descriptors: Vec<NmResourceDescriptor>,
     pub index_by_tok: FxHashMap<(u64, u32), u32>,
     pub explicit_ubwc: FxHashMap<u64, ExplicitUbwcMeta>,
+    pub ubwc_flag_init: FxHashMap<u64, UbwcFlagInitTarget>,
     pub written_view_roots: Vec<(u64, NmResourceToken)>,
 }
 
@@ -1954,6 +2115,9 @@ impl ResolvedBatchMeta {
         }
         if !self.explicit_ubwc.is_empty() {
             self.explicit_ubwc.clear();
+        }
+        if !self.ubwc_flag_init.is_empty() {
+            self.ubwc_flag_init.clear();
         }
         self.written_view_roots.clear();
         if self.alias_domains.capacity() > 8192 {
@@ -1988,6 +2152,9 @@ impl ResolvedBatchMeta {
         }
         if !self.explicit_ubwc.is_empty() {
             self.explicit_ubwc.clear();
+        }
+        if !self.ubwc_flag_init.is_empty() {
+            self.ubwc_flag_init.clear();
         }
         self.written_view_roots.clear();
     }
@@ -2052,6 +2219,28 @@ impl<'a> RegistryView<'a> {
                     None
                 } else {
                     m.explicit_ubwc.get(&token_id).copied()
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn has_pending_ubwc_flag_inits(self) -> bool {
+        match self {
+            Self::Live(r) => r.has_pending_ubwc_flag_inits(),
+            Self::Snap(m) => !m.ubwc_flag_init.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub fn ubwc_flag_init_target(self, token_id: u64) -> Option<UbwcFlagInitTarget> {
+        match self {
+            Self::Live(r) => r.ubwc_flag_init_target(token_id),
+            Self::Snap(m) => {
+                if m.ubwc_flag_init.is_empty() {
+                    None
+                } else {
+                    m.ubwc_flag_init.get(&token_id).copied()
                 }
             }
         }

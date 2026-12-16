@@ -3609,6 +3609,7 @@ impl CommandPlan {
                 required_cache_actions: prep.required_cache_actions,
                 command_count: prep.commands.len(),
                 telemetry: prep.telemetry,
+                ubwc_flags_initialized: prep.ubwc_flags_initialized,
             })
         }
     }
@@ -4487,6 +4488,123 @@ impl CommandPlan {
                 pending.push((tok, acc));
             }
         };
+        let mut ubwc_flags_initialized: Vec<u64> = Vec::new();
+        let ensure_ubwc_flag_init =
+            |tok: NmResourceToken,
+             full_surface_clear_covers: bool,
+             full_surface_write_covers: bool,
+             hazards: &mut HazardTracker,
+             commands: &mut Vec<NmCommandRecord>,
+             resources: &mut Vec<NmResourceDescriptor>,
+             res_index_by_id: &mut crate::FxHashMap<(u64, u32), u32>,
+             relocs: &mut Vec<NmRelocEntry>,
+             ubwc_inited: &mut Vec<u64>|
+             -> Result<bool, PlanError> {
+                if tok.id == 0 || !registry.has_pending_ubwc_flag_inits() {
+                    return Ok(false);
+                }
+                let Some(tgt) = registry.ubwc_flag_init_target(tok.id) else {
+                    return Ok(false);
+                };
+                if ubwc_inited.contains(&tgt.owner_token.id) {
+                    return Ok(false);
+                }
+                ubwc_inited.push(tgt.owner_token.id);
+                // Fast path (0 extra GPU commands): a full-surface, UBWC-block-aligned RenderPass
+                // LoadAction::Clear on the owner itself overwrites every UBWC flag byte & pixel.
+                if full_surface_clear_covers && tgt.owner_token == tok {
+                    return Ok(false);
+                }
+                let owner_key = (tgt.owner_token.id, tgt.owner_token.generation);
+                let owner_idx = if let Some(&i) =
+                    snap_index_opt.unwrap_or(res_index_by_id).get(&owner_key)
+                {
+                    i
+                } else {
+                    ensure_res_miss(
+                        registry_opt,
+                        tgt.owner_token,
+                        owner_key,
+                        resources,
+                        res_index_by_id,
+                    )?
+                };
+                let owner_desc = resources[owner_idx as usize];
+                let flag_off = tgt.flag_va.saturating_sub(owner_desc.gpu_addr.va);
+                if flag_off
+                    .checked_add(tgt.flag_bytes)
+                    .is_none_or(|end| end > owner_desc.gpu_addr.size_bytes)
+                {
+                    return Ok(false);
+                }
+                emit_barrier_if_needed(
+                    hazards,
+                    commands,
+                    0,
+                    false,
+                    tgt.owner_token,
+                    stage_mask::BLIT,
+                    ACCESS_WRITE,
+                );
+                let fill_cmd_idx = commands.len() as u32;
+                commands.push(NmCommandRecord {
+                    opcode: CommandOpcode::BlitFillBuffer as u16,
+                    flags: command_flags::SAFE_SPLIT_POINT,
+                    pass_id: 0,
+                    resource_start: owner_idx,
+                    resource_count: 1,
+                    payload_offset: 0,
+                    payload_bytes: 0,
+                    inline_args: [tgt.flag_va, tgt.flag_bytes, 0xFFFF_FFFFu64, 0, 0],
+                });
+                relocs.push(NmRelocEntry {
+                    command_index: fill_cmd_idx,
+                    resource_index: owner_idx,
+                    offset_in_resource: flag_off,
+                    expected_va: tgt.flag_va,
+                    access_flags: ACCESS_WRITE,
+                    reserved: 0,
+                });
+                if tgt.can_clear_color && !full_surface_write_covers {
+                    emit_barrier_if_needed(
+                        hazards,
+                        commands,
+                        0,
+                        false,
+                        tgt.owner_token,
+                        stage_mask::BLIT,
+                        ACCESS_READ | ACCESS_WRITE,
+                    );
+                    let clr_cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::BlitClearTexture as u16,
+                        flags: command_flags::SAFE_SPLIT_POINT,
+                        pass_id: 0,
+                        resource_start: owner_idx,
+                        resource_count: 1,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [
+                            owner_desc.gpu_addr.va,
+                            u64::from(owner_desc.width) | (u64::from(owner_desc.height) << 32),
+                            u64::from(owner_desc.stride_bytes)
+                                | (u64::from(owner_desc.pixel_format) << 32)
+                                | (u64::from(owner_desc.layout) << 48),
+                            0,
+                            0,
+                        ],
+                    });
+                    relocs.push(NmRelocEntry {
+                        command_index: clr_cmd_idx,
+                        resource_index: owner_idx,
+                        offset_in_resource: 0,
+                        expected_va: owner_desc.gpu_addr.va,
+                        access_flags: ACCESS_WRITE,
+                        reserved: 0,
+                    });
+                }
+                Ok(true)
+            };
 
         for (op_idx, &op) in self.ops.iter().enumerate() {
             if in_concurrent_compute
@@ -4604,6 +4722,216 @@ impl CommandPlan {
                             };
                             s_store != StoreAction::Store as u32
                         });
+                        // v417: Lazy GPU-timeline UBWC flag-plane (+ optional color) initialization
+                        // for newly allocated aliased MTLHeap UBWC_4 textures before BeginRenderPass.
+                        // Runs before `if !hazards.is_empty()` so any emitted pre-pass blit seeds
+                        // `hazards` and automatically triggers the pre-pass hoist barrier below.
+                        if registry.has_pending_ubwc_flag_inits() {
+                            for att in &rp.color_attachments {
+                                if att.texture.id != 0 {
+                                    let (full_clear_fast, full_write_covers) =
+                                        if let Ok(rdesc) = registry.get_descriptor(att.texture) {
+                                            let rw = if rp.render_width != 0 {
+                                                rp.render_width
+                                            } else {
+                                                rdesc.width
+                                            };
+                                            let rh = if rp.render_height != 0 {
+                                                rp.render_height
+                                            } else {
+                                                rdesc.height
+                                            };
+                                            let is_aliased_ubwc = rdesc.layout
+                                                == native_metal_schema::ImageLayout::Ubwc4 as u16
+                                                && (rdesc.visibility.capability_flags
+                                                    & native_metal_schema::visibility_flags::ALIASED_IN_HEAP)
+                                                    != 0;
+                                            let will_clear = att.load_action == LoadAction::Clear
+                                                || (samples == 1
+                                                    && is_aliased_ubwc
+                                                    && att.load_action == LoadAction::DontCare);
+                                            let full_rect = rw == rdesc.width && rh == rdesc.height;
+                                            let block_aligned = full_rect
+                                                && crate::layout::compute_ubwc4_layout(
+                                                    rdesc.width,
+                                                    rdesc.height,
+                                                    rdesc.pixel_format,
+                                                    samples,
+                                                    1,
+                                                    1,
+                                                )
+                                                .is_some_and(|u| {
+                                                    u.block_width > 0
+                                                        && u.block_height > 0
+                                                        && (rdesc.width % u.block_width) == 0
+                                                        && (rdesc.height % u.block_height) == 0
+                                                });
+                                            (
+                                                samples == 1
+                                                    && will_clear
+                                                    && block_aligned
+                                                    && registry.explicit_ubwc(rdesc.token.id).is_none(),
+                                                samples == 1 && will_clear && full_rect,
+                                            )
+                                        } else {
+                                            (false, false)
+                                        };
+                                    ensure_ubwc_flag_init(
+                                        att.texture,
+                                        full_clear_fast,
+                                        full_write_covers,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                                if let Some(res_tok) = att.resolve_texture {
+                                    if res_tok.id != 0 {
+                                        ensure_ubwc_flag_init(
+                                            res_tok,
+                                            false,
+                                            false,
+                                            hazards,
+                                            &mut commands,
+                                            &mut resources,
+                                            res_index_by_id,
+                                            &mut relocs,
+                                            &mut ubwc_flags_initialized,
+                                        )?;
+                                    }
+                                }
+                            }
+                            if let Some(ds) = rp.depth_stencil_attachment {
+                                if ds.texture.id != 0 {
+                                    let (full_clear_fast, full_write_covers) =
+                                        if let Ok(rdesc) = registry.get_descriptor(ds.texture) {
+                                            let is_s8_only = rdesc.pixel_format
+                                                == native_metal_schema::PixelFormat::Stencil8 as u16;
+                                            let rw = if rp.render_width != 0 {
+                                                rp.render_width
+                                            } else {
+                                                rdesc.width
+                                            };
+                                            let rh = if rp.render_height != 0 {
+                                                rp.render_height
+                                            } else {
+                                                rdesc.height
+                                            };
+                                            let is_aliased_ubwc = rdesc.layout
+                                                == native_metal_schema::ImageLayout::Ubwc4 as u16
+                                                && (rdesc.visibility.capability_flags
+                                                    & native_metal_schema::visibility_flags::ALIASED_IN_HEAP)
+                                                    != 0;
+                                            let will_clear = !is_s8_only
+                                                && (ds.load_action == LoadAction::Clear
+                                                    || (samples == 1
+                                                        && is_aliased_ubwc
+                                                        && ds.load_action == LoadAction::DontCare));
+                                            let full_rect = rw == rdesc.width && rh == rdesc.height;
+                                            let block_aligned = full_rect
+                                                && crate::layout::compute_ubwc4_layout(
+                                                    rdesc.width,
+                                                    rdesc.height,
+                                                    rdesc.pixel_format,
+                                                    samples,
+                                                    1,
+                                                    1,
+                                                )
+                                                .is_some_and(|u| {
+                                                    u.block_width > 0
+                                                        && u.block_height > 0
+                                                        && (rdesc.width % u.block_width) == 0
+                                                        && (rdesc.height % u.block_height) == 0
+                                                });
+                                            let ds_has_ubwc_slice = (rp.stencil_flags
+                                                & native_metal_schema::attachment_flags::HAS_UBWC_SLICE)
+                                                != 0;
+                                            (
+                                                samples == 1
+                                                    && will_clear
+                                                    && block_aligned
+                                                    && !ds_has_ubwc_slice
+                                                    && registry.explicit_ubwc(rdesc.token.id).is_none(),
+                                                samples == 1 && will_clear && full_rect,
+                                            )
+                                        } else {
+                                            (false, false)
+                                        };
+                                    ensure_ubwc_flag_init(
+                                        ds.texture,
+                                        full_clear_fast,
+                                        full_write_covers,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                            }
+                            if let Some(st) = sep_stencil_entry {
+                                if st.texture.id != 0 {
+                                    ensure_ubwc_flag_init(
+                                        st.texture,
+                                        false,
+                                        false,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                            }
+                            if let Some(used) = self.pass_use_resources.get(&pass_id) {
+                                for &(utok, _) in used {
+                                    ensure_ubwc_flag_init(
+                                        utok,
+                                        false,
+                                        false,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                            }
+                            for inner in &self.ops[op_idx + 1..] {
+                                match inner {
+                                    PlannedOp::EndPass { .. } | PlannedOp::BeginPass { .. } => {
+                                        break;
+                                    }
+                                    PlannedOp::SetGraphicsBindless {
+                                        referenced_resources,
+                                        ..
+                                    } => {
+                                        for &(tok, _) in
+                                            referenced_resources.of(&arenas.resource_refs)
+                                        {
+                                            ensure_ubwc_flag_init(
+                                                tok,
+                                                false,
+                                                false,
+                                                hazards,
+                                                &mut commands,
+                                                &mut resources,
+                                                res_index_by_id,
+                                                &mut relocs,
+                                                &mut ubwc_flags_initialized,
+                                            )?;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         // Deduplicated 2-pass pre-pass hazard hoisting:
                         // Scan `pass_use_resources` + this pass's ops ONCE, deduplicating by
                         // token (accumulating read_stages and write_stages separately so
@@ -7161,6 +7489,31 @@ impl CommandPlan {
                 } => {
                     let bound_resources = bound_resources.of(&arenas.resource_refs);
                     let push_constants = push_constants.of(&arenas.bytes);
+                    if registry.has_pending_ubwc_flag_inits() {
+                        for &(tok, _) in bound_resources {
+                            if let Some(tgt) = registry.ubwc_flag_init_target(tok.id) {
+                                if !ubwc_flags_initialized.contains(&tgt.owner_token.id) {
+                                    if in_concurrent_compute {
+                                        flush_concurrent_compute(
+                                            hazards,
+                                            pending_concurrent_compute,
+                                        );
+                                    }
+                                    ensure_ubwc_flag_init(
+                                        tok,
+                                        false,
+                                        false,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
                     let mut bindless_va = 0u64;
                     let mut bindless_ridx = None;
                     if let Some(pool) = bindless_pool {
@@ -7257,6 +7610,31 @@ impl CommandPlan {
                 } => {
                     let bound_resources = bound_resources.of(&arenas.resource_refs);
                     let push_constants = push_constants.of(&arenas.bytes);
+                    if registry.has_pending_ubwc_flag_inits() {
+                        for &(tok, _) in bound_resources {
+                            if let Some(tgt) = registry.ubwc_flag_init_target(tok.id) {
+                                if !ubwc_flags_initialized.contains(&tgt.owner_token.id) {
+                                    if in_concurrent_compute {
+                                        flush_concurrent_compute(
+                                            hazards,
+                                            pending_concurrent_compute,
+                                        );
+                                    }
+                                    ensure_ubwc_flag_init(
+                                        tok,
+                                        false,
+                                        false,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
                     let ind_idx = ensure_res(indirect_buffer, &mut resources, res_index_by_id)?;
                     let ind_desc = resources[ind_idx as usize];
                     if (indirect_offset & 3) != 0 {
@@ -7564,6 +7942,19 @@ impl CommandPlan {
                     let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
                     let desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&desc, 1)?;
+                    if registry.has_pending_ubwc_flag_inits() {
+                        ensure_ubwc_flag_init(
+                            dst,
+                            false,
+                            true,
+                            hazards,
+                            &mut commands,
+                            &mut resources,
+                            res_index_by_id,
+                            &mut relocs,
+                            &mut ubwc_flags_initialized,
+                        )?;
+                    }
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
@@ -7626,6 +8017,30 @@ impl CommandPlan {
                             dst_desc.layout, dst_desc.width, dst_desc.height, dst_desc.pixel_format
                         ));
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                    }
+                    if registry.has_pending_ubwc_flag_inits() {
+                        ensure_ubwc_flag_init(
+                            src,
+                            false,
+                            false,
+                            hazards,
+                            &mut commands,
+                            &mut resources,
+                            res_index_by_id,
+                            &mut relocs,
+                            &mut ubwc_flags_initialized,
+                        )?;
+                        ensure_ubwc_flag_init(
+                            dst,
+                            false,
+                            width == dst_desc.width && height == dst_desc.height,
+                            hazards,
+                            &mut commands,
+                            &mut resources,
+                            res_index_by_id,
+                            &mut relocs,
+                            &mut ubwc_flags_initialized,
+                        )?;
                     }
                     emit_barrier_if_needed(
                         hazards,
@@ -7835,6 +8250,24 @@ impl CommandPlan {
                         .va
                         .checked_add(dst_tex_byte_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
+                    if registry.has_pending_ubwc_flag_inits() {
+                        let full_b2t = dst_tex_byte_offset == 0
+                            && origin_x == 0
+                            && origin_y == 0
+                            && copy_width == eff_w
+                            && copy_height == eff_h;
+                        ensure_ubwc_flag_init(
+                            dst_tex,
+                            false,
+                            full_b2t,
+                            hazards,
+                            &mut commands,
+                            &mut resources,
+                            res_index_by_id,
+                            &mut relocs,
+                            &mut ubwc_flags_initialized,
+                        )?;
+                    }
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
@@ -8037,6 +8470,19 @@ impl CommandPlan {
                         .va
                         .checked_add(dst_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
+                    if registry.has_pending_ubwc_flag_inits() {
+                        ensure_ubwc_flag_init(
+                            src_tex,
+                            false,
+                            false,
+                            hazards,
+                            &mut commands,
+                            &mut resources,
+                            res_index_by_id,
+                            &mut relocs,
+                            &mut ubwc_flags_initialized,
+                        )?;
+                    }
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
@@ -8221,6 +8667,19 @@ impl CommandPlan {
                         };
                     if desc.gpu_addr.size_bytes < req_total_bo_bytes {
                         return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    if registry.has_pending_ubwc_flag_inits() {
+                        ensure_ubwc_flag_init(
+                            texture,
+                            false,
+                            false,
+                            hazards,
+                            &mut commands,
+                            &mut resources,
+                            res_index_by_id,
+                            &mut relocs,
+                            &mut ubwc_flags_initialized,
+                        )?;
                     }
                     emit_barrier_if_needed(
                         hazards,
@@ -8624,6 +9083,26 @@ impl CommandPlan {
                     });
                 }
                 PlannedOp::UseResource { token, access_mask } => {
+                    if cur_pass_id == 0 && registry.has_pending_ubwc_flag_inits() {
+                        if let Some(tgt) = registry.ubwc_flag_init_target(token.id) {
+                            if !ubwc_flags_initialized.contains(&tgt.owner_token.id) {
+                                if in_concurrent_compute {
+                                    flush_concurrent_compute(hazards, pending_concurrent_compute);
+                                }
+                                ensure_ubwc_flag_init(
+                                    token,
+                                    false,
+                                    false,
+                                    hazards,
+                                    &mut commands,
+                                    &mut resources,
+                                    res_index_by_id,
+                                    &mut relocs,
+                                    &mut ubwc_flags_initialized,
+                                )?;
+                            }
+                        }
+                    }
                     // Bindless/heap residency declarations outside render passes represent shader
                     // accesses (COMPUTE|VERTEX|FRAGMENT); CCU/Blit/Indirect/Present ops emit their
                     // own non-shader stage barriers explicitly. Avoid poisoning hazards with
@@ -8737,6 +9216,7 @@ impl CommandPlan {
             required_cache_actions: cache_actions,
             pending_cache_prep,
             telemetry,
+            ubwc_flags_initialized,
         })
     }
 }
@@ -8758,6 +9238,7 @@ pub struct PreparedInProcessBatch {
     pub required_cache_actions: Vec<CacheAction>,
     pub pending_cache_prep: Vec<(NmResourceDescriptor, u32)>,
     pub telemetry: BatchTelemetryStats,
+    pub ubwc_flags_initialized: Vec<u64>,
 }
 
 const PASS_FLAG_SELF_FEEDBACK: u8 = 1 << 0;
@@ -9107,6 +9588,7 @@ impl PreparedInProcessBatch {
                 required_cache_actions: self.required_cache_actions,
                 command_count,
                 telemetry: self.telemetry,
+                ubwc_flags_initialized: self.ubwc_flags_initialized,
             },
             vecs,
         ))
@@ -10680,6 +11162,7 @@ pub struct FrozenBatch {
     pub required_cache_actions: Vec<CacheAction>,
     pub command_count: usize,
     pub telemetry: BatchTelemetryStats,
+    pub ubwc_flags_initialized: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -12244,5 +12727,197 @@ mod occlusion_query_tests {
                 && c.inline_args[1] as u32 == stage_mask::FRAGMENT
                 && c.inline_args[2] == 4
         }));
+    }
+
+    #[test]
+    fn v417_lazy_gpu_ubwc_flag_init_for_aliased_heap_textures() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let u128 = crate::layout::compute_ubwc4_layout(
+            128,
+            128,
+            PixelFormat::Bgra8Unorm as u16,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        let u_odd = crate::layout::compute_ubwc4_layout(
+            130,
+            103,
+            PixelFormat::Bgra8Unorm as u16,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        let heap_tok = NmResourceToken {
+            id: 500,
+            generation: 1,
+            kind: ResourceKind::Heap as u16,
+            flags: 0,
+        };
+        let mut vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        vis.capability_flags |=
+            visibility_flags::UBWC_APPROVED_BY_BACKEND | visibility_flags::GMEM_APPROVED_BY_BACKEND;
+        let heap_desc = NmResourceDescriptor {
+            token: heap_tok,
+            gpu_addr: NmGpuAddress {
+                va: ADRENO740_VA_START + 0x200_0000,
+                address_space_generation: 1,
+                size_bytes: 1024 * 1024,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: vis,
+            pixel_format: 0,
+            layout: ImageLayout::Linear as u16,
+            width: 0,
+            height: 0,
+            stride_bytes: 0,
+        };
+        reg.register_resource(heap_desc, None, None).unwrap();
+
+        let mk_sub = |reg: &mut ResourceRegistry, id: u64, w: u32, h: u32, u: crate::layout::Ubwc4Layout| {
+            let tok = NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            };
+            reg.create_heap_subresource(
+                heap_tok,
+                tok,
+                0,
+                u.total_bo_bytes,
+                4096,
+                ImageLayout::Ubwc4,
+                PixelFormat::Bgra8Unorm as u16,
+                w,
+                h,
+                u.pixel_pitch,
+            )
+            .unwrap();
+            tok
+        };
+
+        // Case 1: Partial-rect render pass (96x103 inside 128x128) on uninitialized aliased UBWC_4
+        // must emit BOTH BlitFillBuffer(0xFFFFFFFF) AND BlitClearTexture(0) before BeginPass.
+        let t_partial = mk_sub(&mut reg, 501, 128, 128, u128);
+        let mut p1 = CommandPlan::new(
+            901,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::ALLOW_UBWC | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        let rp1 = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: t_partial,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::Store,
+                clear_value: [0; 4],
+                resolve_texture: None,
+            }],
+            depth_stencil_attachment: None,
+            render_width: 96,
+            render_height: 103,
+            sample_count: 1,
+            render_mode: RenderMode::Sysmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        p1.begin_render_pass_with_desc(rp1, true).unwrap();
+        p1.end_render_pass().unwrap();
+        let mut cache = CacheOwnershipTracker::default();
+        let f1 = p1.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds1, _) = decode_batch(&f1.batch_bytes);
+        let fill_pos = cmds1.iter().position(|c| {
+            c.opcode == CommandOpcode::BlitFillBuffer as u16
+                && c.inline_args[1] == u128.flag_total_bytes
+                && c.inline_args[2] == 0xFFFF_FFFF
+        });
+        let clr_pos = cmds1
+            .iter()
+            .position(|c| c.opcode == CommandOpcode::BlitClearTexture as u16);
+        let rp_pos = cmds1
+            .iter()
+            .position(|c| c.opcode == CommandOpcode::BeginPass as u16);
+        assert!(fill_pos.is_some() && clr_pos.is_some() && rp_pos.is_some());
+        assert!(fill_pos.unwrap() < clr_pos.unwrap() && clr_pos.unwrap() < rp_pos.unwrap());
+        assert_eq!(f1.ubwc_flags_initialized, vec![t_partial.id]);
+        reg.clear_needs_ubwc_flag_init(t_partial.id);
+
+        // Case 2: Full-surface block-aligned Clear (128x128) takes the 0-extra-command fast path.
+        let t_full = mk_sub(&mut reg, 502, 128, 128, u128);
+        let mut p2 = CommandPlan::new(
+            902,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::ALLOW_UBWC | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        let rp2 = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: t_full,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::Store,
+                clear_value: [0; 4],
+                resolve_texture: None,
+            }],
+            depth_stencil_attachment: None,
+            render_width: 128,
+            render_height: 128,
+            sample_count: 1,
+            render_mode: RenderMode::Sysmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        p2.begin_render_pass_with_desc(rp2, true).unwrap();
+        p2.end_render_pass().unwrap();
+        let f2 = p2.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds2, _) = decode_batch(&f2.batch_bytes);
+        assert!(!cmds2.iter().any(|c| {
+            c.opcode == CommandOpcode::BlitFillBuffer as u16
+                || c.opcode == CommandOpcode::BlitClearTexture as u16
+        }));
+        assert_eq!(f2.ubwc_flags_initialized, vec![t_full.id]);
+        reg.clear_needs_ubwc_flag_init(t_full.id);
+
+        // Case 3: Odd-sized (130x103, non-16x4-aligned) full-surface Clear emits BlitFillBuffer(0xFF)
+        // for edge UBWC blocks without redundant BlitClearTexture.
+        let t_odd = mk_sub(&mut reg, 503, 130, 103, u_odd);
+        let mut p3 = CommandPlan::new(
+            903,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::ALLOW_UBWC | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        let rp3 = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: t_odd,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::Store,
+                clear_value: [0; 4],
+                resolve_texture: None,
+            }],
+            depth_stencil_attachment: None,
+            render_width: 130,
+            render_height: 103,
+            sample_count: 1,
+            render_mode: RenderMode::Sysmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        p3.begin_render_pass_with_desc(rp3, true).unwrap();
+        p3.end_render_pass().unwrap();
+        let f3 = p3.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds3, _) = decode_batch(&f3.batch_bytes);
+        assert!(cmds3.iter().any(|c| {
+            c.opcode == CommandOpcode::BlitFillBuffer as u16
+                && c.inline_args[1] == u_odd.flag_total_bytes
+                && c.inline_args[2] == 0xFFFF_FFFF
+        }));
+        assert!(!cmds3
+            .iter()
+            .any(|c| c.opcode == CommandOpcode::BlitClearTexture as u16));
+        assert_eq!(f3.ubwc_flags_initialized, vec![t_odd.id]);
     }
 }

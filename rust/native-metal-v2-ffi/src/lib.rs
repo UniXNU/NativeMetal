@@ -3374,9 +3374,16 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
         }
 
         let root_tok = g.root_bo_token(heap_tok);
-        if img_layout == ImageLayout::Ubwc4 && !has_heap_overlap {
-            // Skip multi-mip / multi-slice allocations (size_bytes > u.total_bo_bytes), which
-            // NativeAdrenoMetalV2.mm initializes directly with the full mip/slice flag layout.
+        let heap_root_idle = g
+            .registry
+            .get_any(root_tok)
+            .is_some_and(|r| r.active_leases == 0)
+            && g.cache.owner(root_tok) != metal_plan::CacheOwner::GpuDirty;
+        if img_layout == ImageLayout::Ubwc4 && !has_heap_overlap && heap_root_idle {
+            // Only initialize the UBWC flag plane from CPU when the backing heap has no
+            // overlapping live alias AND is strictly GPU-idle (zero active leases & not GpuDirty).
+            // Otherwise leave `needs_ubwc_flag_init = true` so `metal-plan` initializes it on
+            // the GPU timeline strictly after any prior aliased heap user completes.
             let is_single_ubwc_slice = metal_plan::compute_ubwc4_layout(
                 width,
                 height,
@@ -3406,6 +3413,7 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
                     )
                     .is_ok()
                 {
+                    g.registry.clear_needs_ubwc_flag_init(sub_tok.id);
                     let needs_clean = !g.backend.owned_is_coherent()
                         || (heap_desc.visibility.capability_flags
                             & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
@@ -11883,6 +11891,11 @@ fn batch_commit_impl(
                 ref mut lifecycle,
                 ..
             } = *g;
+            if !frozen.ubwc_flags_initialized.is_empty() {
+                for &tok_id in &frozen.ubwc_flags_initialized {
+                    registry.clear_needs_ubwc_flag_init(tok_id);
+                }
+            }
             if leases_already_pinned {
                 #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
                 lifecycle.commit_pinned_fast(prepared_submit, fence);

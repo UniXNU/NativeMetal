@@ -16291,16 +16291,9 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     if (isDepthStencil && sampleCount > 1) {
         nm_v2_resource_set_sample_count(dev, info.token_id, (uint32_t)sampleCount);
     }
-    if (isDepthStencil && layout == NM_LAYOUT_UBWC_4 && slices > 1 && !hasUbwcMip && info.cpu_ptr) {
-        NmA740Ubwc4Layout ubwcInit{};
-        if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                         1u, 1u, (uint32_t)slices, &ubwcInit) == NM_EMIT_OK &&
-            ubwcInit.flag_total_bytes <= info.size_bytes) {
-            memset(info.cpu_ptr, 0xFF, (size_t)ubwcInit.flag_total_bytes);
-            nm_v2_resource_mark_cpu_written(dev, info.token_id, info.token_generation,
-                                            info.token_kind, info.token_flags);
-        }
-    }
+    // v417: Multi-slice and multi-mip UBWC_4 heap sub-allocations leave
+    // `needs_ubwc_flag_init = true` in metal-plan so their UBWC flag planes are
+    // initialized strictly on the GPU timeline (never racing in-flight heap aliases via CPU memset).
     if (hasUbwcMip && layout == NM_LAYOUT_UBWC_4) {
         const uint64_t pxVa = info.gpu_va + ubwcMipLayout.base.pixel_offset;
         if (nm_v2_resource_set_ubwc_explicit(dev, info.token_id, pxVa, info.gpu_va,
@@ -16310,14 +16303,6 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                                    info.token_kind, info.token_flags);
             [self _reclaimAliasableRangeOffset:off size:totalBytes];
             return nil;
-        }
-        if (info.cpu_ptr && ubwcMipLayout.base.flag_total_bytes <= info.size_bytes &&
-            (!hasExplicit ||
-             nm_v2_resource_is_self_gpu_dirty(dev, _res.token_id, _res.token_generation,
-                                              _res.token_kind, _res.token_flags) == 0)) {
-            memset(info.cpu_ptr, 0xFF, (size_t)ubwcMipLayout.base.flag_total_bytes);
-            nm_v2_resource_mark_cpu_written(dev, info.token_id, info.token_generation,
-                                            info.token_kind, info.token_flags);
         }
     }
 
