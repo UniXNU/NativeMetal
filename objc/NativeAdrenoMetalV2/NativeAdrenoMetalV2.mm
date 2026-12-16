@@ -2149,6 +2149,9 @@ enum NMV2CpuProfBucket : uint32_t {
     kNmProfSetPSO,
     kNmProfSetBytes,
     kNmProfSetTex,
+    kNmProfSetBuf,
+    kNmProfSetState,
+    kNmProfHeapTex,
     kNmProfDraw,
     kNmProfEndEnc,
     kNmProfCommit,
@@ -2160,7 +2163,8 @@ enum NMV2CpuProfBucket : uint32_t {
 static const char *const kNmProfBucketNames[kNmProfBucketCount] = {
     "newTex", "newTexIOS", "newTexView", "newBuf", "newPSO",
     "renderEnc", "blitEnc", "compEnc", "setPSO", "setBytes",
-    "setTex", "draw", "endEnc", "commit", "waitSched", "waitComp"
+    "setTex", "setBuf", "setState", "heapTex",
+    "draw", "endEnc", "commit", "waitSched", "waitComp"
 };
 
 struct NMV2CpuProfState {
@@ -2179,6 +2183,11 @@ struct NMV2CpuProfState {
     std::atomic<uint64_t> commitSeedsNs{0};
     std::atomic<uint64_t> commitSeedsTotal{0};
     std::atomic<uint64_t> commitFfiNs{0};
+    std::atomic<uint64_t> wsCommitAsync{0};
+    std::atomic<uint64_t> wsCommitInline{0};
+    std::atomic<uint64_t> wsCommitAndWait{0};
+    std::atomic<uint64_t> wsFinishDrainNs{0};
+    std::atomic<uint64_t> wsFinishCalls{0};
     // Last wait caller backtrace (up to 6 frames above waitUntil*)
     std::atomic<uintptr_t> lastWaitBt[6];
     std::atomic<uint32_t> lastWaitBtLen{0};
@@ -2245,6 +2254,11 @@ static void nm_v2_cpuprof_on_commit(void) {
             gNmCpuProf.commitSeedsNs.store(0, std::memory_order_relaxed);
             gNmCpuProf.commitSeedsTotal.store(0, std::memory_order_relaxed);
             gNmCpuProf.commitFfiNs.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsCommitAsync.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsCommitInline.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsCommitAndWait.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsFinishDrainNs.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsFinishCalls.store(0, std::memory_order_relaxed);
             for (uint32_t k = 0; k < 6; ++k) gNmCpuProf.lastWaitBt[k].store(0, std::memory_order_relaxed);
             gNmCpuProf.lastWaitBtLen.store(0, std::memory_order_relaxed);
             gNmCpuProf.lastWaitKind.store(0, std::memory_order_relaxed);
@@ -2300,6 +2314,12 @@ static void nm_v2_cpuprof_on_commit(void) {
         const uint64_t ffiNs = gNmCpuProf.commitFfiNs.load(std::memory_order_relaxed);
         fprintf(fp, "  COMMIT_SUB: seeds_us/f=%.1f (avg_seeds/cb=%.1f) ffi_us/f=%.1f\n",
                 (seedsNs / 1e3) / denom, c > 0 ? (double)seedsTot / (double)c : 0.0, (ffiNs / 1e3) / denom);
+        fprintf(fp, "  WS_SUBMIT: async=%llu inline=%llu commitAndWait=%llu finishCalls=%llu finishDrain_us/f=%.1f\n",
+                (unsigned long long)gNmCpuProf.wsCommitAsync.load(std::memory_order_relaxed),
+                (unsigned long long)gNmCpuProf.wsCommitInline.load(std::memory_order_relaxed),
+                (unsigned long long)gNmCpuProf.wsCommitAndWait.load(std::memory_order_relaxed),
+                (unsigned long long)gNmCpuProf.wsFinishCalls.load(std::memory_order_relaxed),
+                (gNmCpuProf.wsFinishDrainNs.load(std::memory_order_relaxed) / 1e3) / denom);
         const uint32_t btLen = gNmCpuProf.lastWaitBtLen.load(std::memory_order_relaxed);
         if (btLen > 0) {
             fprintf(fp, "  WAIT_INFO: kind=%u(1=sched,2=comp) draws=%u flags=0x%x\n",
@@ -2388,6 +2408,12 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
     gNmCaFreeWakeupDisabled.store(disableFree, std::memory_order_relaxed);
 }
 
+static std::atomic<bool> gNmWsFinishHooked{false};
+static std::atomic<bool> gNmWsInExternalUpdate{false};
+static std::atomic<uint64_t> gNmWsExternalUpdateStartNs{0};
+static void nm_v2_ws_register_queue(id queue);
+static void nm_v2_ws_drain_pending_submits(void);
+
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
     const char *prog = getprogname();
     if (!prog || strcmp(prog, "WindowServer") != 0) return;
@@ -2447,11 +2473,32 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
             gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
                                      std::memory_order_relaxed);
+            gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
+            gNmWsInExternalUpdate.store(true, std::memory_order_release);
             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                 gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
             }
             return beginOriginal(selfObj, beginSel, update, software);
         }));
+        static SEL finishSel = sel_registerName("finishExternalUpdate:withFlags:debugInfo:");
+        Method finishM = display ? class_getInstanceMethod(display, finishSel) : nullptr;
+        if (finishM && method_getNumberOfArguments(finishM) == 5) {
+            static auto finishOriginal = reinterpret_cast<BOOL (*)(id, SEL, void *, uint32_t, uint64_t)>(
+                method_getImplementation(finishM));
+            method_setImplementation(finishM, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint32_t flags, uint64_t debugInfo) {
+                const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
+                const uint64_t t0 = prof ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+                nm_v2_ws_drain_pending_submits();
+                gNmWsInExternalUpdate.store(false, std::memory_order_release);
+                if (prof) {
+                    gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
+                    gNmCpuProf.wsFinishDrainNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
+                }
+                return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
+            }));
+            gNmWsFinishHooked.store(true, std::memory_order_release);
+            os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: hooked CAWindowServerDisplay finishExternalUpdate:withFlags:debugInfo:");
+        }
         method_setImplementation(wake, imp_implementationWithBlock(^double(id selfObj) {
             const double grid = wakeGrid(selfObj, wakeSel);
             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -10943,6 +10990,7 @@ struct NMV2ThreadPtrScope {
 - (BOOL)_isOnSubmitQueue;
 - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
 - (void)_drainSubmitWorker;
+- (void)_waitForPendingSubmissions;
 @end
 
 @interface NMV2PendingEventOp : NSObject {
@@ -11030,6 +11078,30 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 // Reusable CB-owned render-encoder binding table (~5.2 KiB), shrinking per-pass
 // `NMV2RenderCommandEncoder` allocations to ~256 bytes and avoiding per-pass full-table bzero
 // (O(popcount) dirty-slot reset on endEncoding, inspired by ios-on-switch-lmao RenderEncoder slimming).
+struct NMV2BindlessRefStorage {
+    uint64_t stackIds[64];
+    uint32_t stackGens[64];
+    uint16_t stackKinds[64];
+    uint16_t stackFlags[64];
+    uint8_t stackWrites[64];
+    uint32_t stackCount = 0u;
+    std::vector<uint64_t> heapIds;
+    std::vector<uint32_t> heapGens;
+    std::vector<uint16_t> heapKinds;
+    std::vector<uint16_t> heapFlags;
+    std::vector<uint8_t> heapWrites;
+    inline void reset() noexcept {
+        stackCount = 0u;
+        if (__builtin_expect(!heapIds.empty(), 0)) {
+            heapIds.clear();
+            heapGens.clear();
+            heapKinds.clear();
+            heapFlags.clear();
+            heapWrites.clear();
+        }
+    }
+};
+
 struct NMV2RenderSlotTable {
     MTLViewport viewports[kNMV2MaxViewports];
     MTLScissorRect scissors[kNMV2MaxViewports];
@@ -11103,6 +11175,8 @@ struct NMV2RenderSlotTable {
     uint64_t _cbDescLocalEnd;
     uint32_t _cbDescLocalRefills;
     std::vector<NmV2ResourceInfo> _sharedArenaDirtyBos;
+    std::vector<NMV2CmdPhysAccess> _scratchPassAccesses;
+    NMV2BindlessRefStorage _cbBlRefs[2];
     NSCondition *_waitCond;
     dispatch_queue_t _resolvedCallbackQueue;
     const void *_resolvedCallbackQueuePtr;
@@ -11152,6 +11226,7 @@ struct NMV2RenderSlotTable {
     std::vector<uint32_t> _scheduledPresentTokens;
     BOOL _hasGpuCommands;
     BOOL _hasDirectCaptureWrite;
+    BOOL _hasExternalIosurfaceWrite;
     BOOL _hasEventWaits;
     BOOL _retainedReferences;
     uint32_t _diagDrawCount;
@@ -11375,6 +11450,7 @@ struct NMV2SingleSampleResolveCopy {
     __unsafe_unretained NMV2RenderPipelineState *_lastVsBindlessPso;
     __unsafe_unretained NMV2RenderPipelineState *_lastFsBindlessPso;
     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
+    std::unique_ptr<NMV2BindlessRefStorage[]> _parallelBlRefs;
     uint32_t _vsBufMask;
     uint32_t _vsDirtyBufMask;
     uint32_t _vsDirectUboDirtyBufMask;
@@ -15942,8 +16018,15 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const BOOL isSmallCsOnly =
             !isRt && isStorage && nm_v2_small_cs_tile63_enabled(chipId) &&
             desc.width <= 512 && desc.height <= 512;
+        // v421: Small (< 32K px, e.g. 40x44..170x54 UI glyph/icon/effect surfaces) MTLHeap RTs
+        // gain zero bandwidth savings from UBWC 4.0 while paying a 4 KiB flag plane, a GPU-timeline
+        // BLIT_FILL 4096B zero-clear pass + WFI barrier, and A750 UBWC coherency flushes per pass
+        // (34+ BLIT_FILLs and 110 barriers in a single WindowServer Zoom CB). Route < 32K px heap
+        // color targets directly to TILE6_3 (zero flag init, zero UBWC barriers).
+        const BOOL isSmallHeapRt =
+            ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
         const BOOL wantUbwc =
-            !sDisableHeapUbwc &&
+            !sDisableHeapUbwc && !isSmallHeapRt &&
             ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
              (!isRt && isStorage && !sDisableHeapCsOnlyUbwc && !isSmallCsOnly));
         if (wantUbwc) {
@@ -15964,7 +16047,9 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const BOOL isSmallCsOnlyMip =
         !isRt && isStorage && nm_v2_small_cs_tile63_enabled(chipId) &&
         desc.width <= 512 && desc.height <= 512;
-    if (nm_v2_multimip_ubwc_enabled() && !sDisableHeapUbwc &&
+    const BOOL isSmallHeapMipRt =
+        ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
+    if (nm_v2_multimip_ubwc_enabled() && !sDisableHeapUbwc && !isSmallHeapMipRt &&
         (mips > 1 || slices > 1) &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless || sharedRtAllowed) &&
@@ -16070,6 +16155,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
 - (id<MTLTexture>)_newHeapTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                  explicitOffset:(NSUInteger)explicitOff
                               hasExplicitOffset:(BOOL)hasExplicit {
+    NM_CPUPROF_SCOPE(kNmProfHeapTex);
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
@@ -21920,9 +22006,44 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     }
     return cb;
 }
+- (void)_waitForPendingSubmissions {
+    if ([self _isOnSubmitQueue]) return;
+    [_queueCond lock];
+    while (_submitExecuting || _readyToSubmit.count > 0) {
+        _queueCondWaiters += 1u;
+        [_queueCond wait];
+        _queueCondWaiters -= 1u;
+    }
+    [_queueCond unlock];
+}
 - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
 - (void)setQosLevel:(NSUInteger)level { (void)level; }
 @end
+
+static os_unfair_lock gNmWsQueuesLock = OS_UNFAIR_LOCK_INIT;
+static NSHashTable<NMV2CommandQueue *> *gNmWsQueues = nil;
+
+static void nm_v2_ws_register_queue(id queue) {
+    if (!queue || !nm_v2_is_window_server_proc()) return;
+    os_unfair_lock_lock(&gNmWsQueuesLock);
+    if (!gNmWsQueues) {
+        gNmWsQueues = [NSHashTable weakObjectsHashTable];
+    }
+    [gNmWsQueues addObject:(NMV2CommandQueue *)queue];
+    os_unfair_lock_unlock(&gNmWsQueuesLock);
+}
+
+static void nm_v2_ws_drain_pending_submits(void) {
+    NSArray<NMV2CommandQueue *> *queues = nil;
+    os_unfair_lock_lock(&gNmWsQueuesLock);
+    if (gNmWsQueues && gNmWsQueues.count > 0) {
+        queues = [gNmWsQueues allObjects];
+    }
+    os_unfair_lock_unlock(&gNmWsQueuesLock);
+    for (NMV2CommandQueue *q in queues) {
+        [q _waitForPendingSubmissions];
+    }
+}
 
 static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
                                                   NSArray<id<MTLAllocation>> *allocs) {
@@ -22481,13 +22602,18 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *, uint64_t, const cha
     NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
     BOOL anyShadow = NO;
     BOOL anySyncDirect = NO;
+    BOOL anyExtIosWrite = NO;
     for (const NMV2CmdPhysAccess &a : accesses) {
         if (a.shadowRoot != nil) anyShadow = YES;
         if (a.syncDirectWrite) anySyncDirect = YES;
+        if (a.isWrite && (a.range.iosurfaceId != 0u || a.range.fallbackSurfPtr != 0ULL)) {
+            anyExtIosWrite = YES;
+        }
     }
-    if (__builtin_expect(anySyncDirect, 0)) {
+    if (__builtin_expect(anySyncDirect || anyExtIosWrite, 0)) {
         NMV2_LOCK(self) {
-            _hasDirectCaptureWrite = YES;
+            if (anySyncDirect) _hasDirectCaptureWrite = YES;
+            if (anyExtIosWrite) _hasExternalIosurfaceWrite = YES;
         }
     }
     // R13/R14-2 fast-path: when no access is a shadow root and the active batch has no shadow syncs,
@@ -25117,20 +25243,50 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
         }
         BOOL hasCapWrite = NO;
+        BOOL hasExtIosWrite = NO;
         BOOL hasPresentAtCommit = NO;
-        if (__builtin_expect(_hasDirectCaptureWrite, 0)) {
+        if (__builtin_expect(_hasDirectCaptureWrite || _hasExternalIosurfaceWrite, 0)) {
             NMV2_LOCK(self) {
                 hasCapWrite = _hasDirectCaptureWrite;
+                hasExtIosWrite = _hasExternalIosurfaceWrite;
                 hasPresentAtCommit = (_presentedDrawables.count > 0);
             }
         }
+        // v418/v419: Offload WindowServer CBs to its PRI 79R `_rtSubmitExecutor` on a second P-core
+        // so Rust `prepare_batch_impl` + PM4 emit + kernel submit (~2.0 ms/frame) execute in true
+        // parallel while WindowServer's main thread encodes subsequent passes. Inside
+        // `CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate`, `finishExternalUpdate`
+        // synchronously drains `_rtSubmitExecutor` before returning to SkyLight / DPU scanout, so
+        // IOSurface-writing mid-frame CBs can also offload safely with zero DPU manifest race.
+        static const BOOL sWsInlineCommit = []() -> BOOL {
+            const char *e = getenv("NM_V2_WS_INLINE_COMMIT");
+            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+        }();
+        const BOOL isWs = nm_v2_is_window_server_proc();
+        BOOL wsInExtUpdate = NO;
+        if (isWs && pthread_main_np() != 0 &&
+            gNmWsFinishHooked.load(std::memory_order_acquire) &&
+            gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
+            wsInExtUpdate = (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
+        }
+        const BOOL wsAsyncOk = isWs && !sWsInlineCommit && _queue->_rtSubmitExecutor != nullptr &&
+                               !hasPresentAtCommit && !hasCapWrite &&
+                               (!hasExtIosWrite || wsInExtUpdate);
         const BOOL shouldOffloadAsync =
-            _hasGpuCommands && !nm_v2_is_window_server_proc() && !hasCapWrite &&
-            ((isGlQueue && sGlAsyncCommit) ||
-             (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
+            _hasGpuCommands && !hasCapWrite &&
+            (wsAsyncOk ||
+             (!isWs && ((isGlQueue && sGlAsyncCommit) ||
+                        (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps))));
         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
+        if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+            if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
+            else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
+        }
         [_queue _commitBuffer:self preferInline:preferInline];
-        if (__builtin_expect(hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit, 0)) {
+        if (__builtin_expect((hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit) ||
+                             (isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk && !_hasShadowAtCommit), 0)) {
             [self waitUntilScheduled];
         }
         nm_v2_cpuprof_on_commit();
@@ -25163,7 +25319,52 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [self commit];
 }
 - (BOOL)commitAndWaitUntilSubmitted {
+    static const BOOL sWsSyncCaw = []() -> BOOL {
+        const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
+        const char *e2 = getenv("NM_V2_WS_INLINE_COMMIT");
+        return ((e1 && e1[0] != '\0' && e1[0] != '0') ||
+                (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
+    }();
+    const BOOL isWs = nm_v2_is_window_server_proc();
+    if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+        gNmCpuProf.wsCommitAndWait.fetch_add(1u, std::memory_order_relaxed);
+    }
+    // v420: QuartzCore calls `commitAndWaitUntilSubmitted` on every mid-frame CB flush (3x/frame)
+    // inside `CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate`. Offloading those
+    // mid-frame CBs to WindowServer's PRI 79R `_rtSubmitExecutor` on a second P-core overlaps
+    // Rust plan + PM4 emit + kernel SubmitManifestFlex with main-thread encoding of the next CB
+    // (saving ~1.5-2.0 ms/frame on Thread 0), while `finishExternalUpdate` drains all pending
+    // submissions strictly before handing the frame to DPU scanout (zero race).
+    if (_queue && isWs && !sWsSyncCaw && pthread_main_np() != 0 &&
+        _queue->_rtSubmitExecutor != nullptr && _hasGpuCommands &&
+        gNmWsFinishHooked.load(std::memory_order_acquire) &&
+        gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
+        if (nowNs >= startNs && (nowNs - startNs) < 150000000ULL) {
+            BOOL canAsync = NO;
+            NMV2_LOCK(self) {
+                canAsync = (!_hasDirectCaptureWrite &&
+                            _presentedDrawables.count == 0 &&
+                            !_hasEventWaits &&
+                            _curBatchShadowSyncs.count == 0 &&
+                            _committedShadowWriteRoots.count == 0 &&
+                            _error == nil);
+            }
+            if (canAsync) {
+                if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+                    gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
+                }
+                [_queue _commitBuffer:self preferInline:NO];
+                nm_v2_cpuprof_on_commit();
+                return ([self status] != MTLCommandBufferStatusError);
+            }
+        }
+    }
     if (_queue) {
+        if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+            gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
+        }
         [_queue _commitBuffer:self preferInline:YES];
         nm_v2_cpuprof_on_commit();
     } else {
@@ -26774,7 +26975,8 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
             }
         }
         if (anyPhysTrack) {
-            std::vector<NMV2CmdPhysAccess> passAccesses;
+            auto &passAccesses = _scratchPassAccesses;
+            passAccesses.clear();
             for (int i = 0; i < 8; ++i) {
                 if (colorTextures[i]) {
                     const BOOL writesColor = (!colorTextures[i]->_iosurfaceShadowRoot) ||
@@ -26854,6 +27056,14 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
     for (int i = 0; i < 8; ++i) {
         enc->_colorAttachments[i] = colorTextures[i];
         enc->_resolveAttachments[i] = candidateResolveTextures[i];
+        if ((colorTextures[i] && (colorTextures[i]->_iosurface != nullptr || colorTextures[i]->_iosurfaceRoot != nil || colorTextures[i]->_iosurfaceShadowRoot != nil)) ||
+            (candidateResolveTextures[i] && (candidateResolveTextures[i]->_iosurface != nullptr || candidateResolveTextures[i]->_iosurfaceRoot != nil || candidateResolveTextures[i]->_iosurfaceShadowRoot != nil))) {
+            _hasExternalIosurfaceWrite = YES;
+        }
+    }
+    if ((depth0Tex && (depth0Tex->_iosurface != nullptr || depth0Tex->_iosurfaceRoot != nil || depth0Tex->_iosurfaceShadowRoot != nil)) ||
+        (stencil0Tex && (stencil0Tex->_iosurface != nullptr || stencil0Tex->_iosurfaceRoot != nil || stencil0Tex->_iosurfaceShadowRoot != nil))) {
+        _hasExternalIosurfaceWrite = YES;
     }
     enc->_depthAttachment = depth0Tex;
     enc->_stencilAttachment = stencil0Tex;
@@ -32195,6 +32405,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)setViewport:(MTLViewport)viewport {
+    NM_CPUPROF_SCOPE(kNmProfSetState);
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
     if (_viewportCount == 1u &&
         memcmp(&_slots->viewports[0], &viewport, sizeof(MTLViewport)) == 0) {
@@ -32221,6 +32432,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)setScissorRect:(MTLScissorRect)rect {
+    NM_CPUPROF_SCOPE(kNmProfSetState);
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
     if (_scissorCount == 1u &&
         memcmp(&_slots->scissors[0], &rect, sizeof(MTLScissorRect)) == 0) {
@@ -32340,6 +32552,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    NM_CPUPROF_SCOPE(kNmProfSetBuf);
     if (_ended || !_slots || index >= kNMV2MaxComputeBufferSlots) return;
     const uint32_t bit = 1u << (uint32_t)index;
     if (!buffer) {
@@ -32527,6 +32740,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    NM_CPUPROF_SCOPE(kNmProfSetBuf);
     if (_ended || !_slots || index >= kNMV2MaxComputeBufferSlots) return;
     const uint32_t bit = 1u << (uint32_t)index;
     if (!buffer) {
@@ -32662,6 +32876,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    NM_CPUPROF_SCOPE(kNmProfSetState);
     if (_ended || !_slots || index >= kNMV2MaxSamplerSlots) return;
     const uint16_t bit = (uint16_t)(1u << (uint32_t)index);
     if (!sampler) {
@@ -32743,20 +32958,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports];
     NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings];
     uint64_t vbSizes[kNMV2MaxVertexBindings];
-    struct NMV2BindlessRefStorage {
-        uint64_t stackIds[64];
-        uint32_t stackGens[64];
-        uint16_t stackKinds[64];
-        uint16_t stackFlags[64];
-        uint8_t stackWrites[64];
-        uint32_t stackCount = 0u;
-        std::vector<uint64_t> heapIds;
-        std::vector<uint32_t> heapGens;
-        std::vector<uint16_t> heapKinds;
-        std::vector<uint16_t> heapFlags;
-        std::vector<uint8_t> heapWrites;
-    };
-    NMV2BindlessRefStorage blRefs[2];
+    NMV2BindlessRefStorage *blRefs = nullptr;
+    if (__builtin_expect(!_ownsSlots, 1)) {
+        blRefs = _cmdBuf->_cbBlRefs;
+    } else {
+        if (!_parallelBlRefs) {
+            _parallelBlRefs = std::make_unique<NMV2BindlessRefStorage[]>(2);
+        }
+        blRefs = _parallelBlRefs.get();
+    }
     uint32_t blCount = 0u;
 
     const BOOL pipelineJustChanged = _pipelineStateDirty;
@@ -32996,6 +33206,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                         uint32_t fbFetchMask) -> BOOL {
             if (blCount >= 2u) return NO;
             NMV2BindlessRefStorage &rs = blRefs[blCount];
+            rs.reset();
             // SP_*_BINDLESS_BASE has no bounds register: a shader read of a slot past the slice lands in
             // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
             // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
@@ -38769,6 +38980,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                           nm_v2_state_chip_id(st), &fgPrio, &bgPrio);
     q->_gpuPriority = fgPrio;
     q->_bgPriority = bgPrio;
+    if (nm_v2_is_window_server_proc()) {
+        nm_v2_ws_register_queue(q);
+    }
     return q;
 }
 
