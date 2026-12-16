@@ -28,6 +28,7 @@ extern "C" {
 #define NM_A740_UBWC_FLAG_MIP_H_ALIGN    UINT32_C(64)
 #define NM_A740_UBWC_FLAG_PLANE_ALIGN    UINT32_C(4096)
 #define NM_A740_UBWC_UNCOMPRESSED_BYTE   UINT8_C(0xFF)
+#define NM_A740_UBWC_MAX_MIP_LEVELS      UINT32_C(15)
 
 typedef struct NmA740Ubwc4Layout {
     uint32_t block_width;
@@ -47,6 +48,48 @@ typedef struct NmA740Ubwc4Layout {
     uint32_t flag_pitch_reg_val;
     uint64_t total_bo_bytes;
 } NmA740Ubwc4Layout;
+
+typedef struct NmA740Ubwc4MipLayout {
+    NmA740Ubwc4Layout base;
+    uint32_t width0;
+    uint32_t height0;
+    uint32_t mip_levels;
+    uint32_t layers;
+    uint32_t pixel_level_offset[NM_A740_UBWC_MAX_MIP_LEVELS];
+    uint32_t pixel_level_pitch[NM_A740_UBWC_MAX_MIP_LEVELS];
+    uint32_t pixel_level_size[NM_A740_UBWC_MAX_MIP_LEVELS];
+    uint32_t pixel_level_height_aligned[NM_A740_UBWC_MAX_MIP_LEVELS];
+    uint32_t flag_level_offset[NM_A740_UBWC_MAX_MIP_LEVELS];
+    uint32_t flag_level_pitch[NM_A740_UBWC_MAX_MIP_LEVELS];
+    uint32_t flag_level_size[NM_A740_UBWC_MAX_MIP_LEVELS];
+} NmA740Ubwc4MipLayout;
+
+/* Query A740 UBWC 4.0 format geometry (block size, cpp, pitch/height alignments) for any mip width. */
+NmEmitStatus nm_a740_ubwc4_format_info(uint16_t pixel_format,
+                                       uint32_t sample_count,
+                                       uint32_t *out_bw,
+                                       uint32_t *out_bh,
+                                       uint32_t *out_cpp,
+                                       uint32_t *out_pitchalign_rel,
+                                       uint32_t *out_height_align);
+
+/* Compute exact Adreno 740/750 UBWC 4.0 multi-mip (TILE_ALL) macrotile + flag layout matching
+ * pinned Mesa 85fda3b36405 (`fd6_layout.c:167-396`, `fd6_view.cc:198-339`). */
+NmEmitStatus nm_a740_compute_ubwc4_mip_layout(uint32_t width,
+                                              uint32_t height,
+                                              uint16_t pixel_format,
+                                              uint32_t sample_count,
+                                              uint32_t mip_levels,
+                                              uint32_t layers,
+                                              NmA740Ubwc4MipLayout *out_mip_layout);
+
+/* Resolve and validate a UBWC 4.0 render-pass attachment (either explicit per-mip/per-slice
+ * `NM_ATT_FLAG_HAS_EXPLICIT_UBWC`, legacy depth-array `NM_ATT_FLAG_HAS_UBWC_SLICE`, or single-mip). */
+NmEmitStatus nm_a740_resolve_att_ubwc4(const NmRenderPassAttachmentDesc *att,
+                                       uint32_t sample_count,
+                                       uint64_t *out_pixel_va,
+                                       uint64_t *out_flag_va,
+                                       NmA740Ubwc4Layout *out_layout);
 
 /* Compute exact Adreno 740 UBWC 4.0 macrotile + flag metadata layout.
  * Returns NM_EMIT_ERR_UNSUPPORTED_FEATURE for ineligible formats/widths/samples. */
@@ -115,6 +158,14 @@ NmEmitStatus nm_a740_compute_d32s8_stencil_plane(uint32_t width,
                                                  uint32_t sample_count,
                                                  uint64_t *out_stencil_offset,
                                                  NmA740Tiled63Layout *out_stencil_layout);
+
+/* Compute the separate TILE6_3 1B/px*samples stencil plane offset (4 KiB-aligned after the
+ * UBWC 4.0 flag + D32F pixel planes) inside a combined NM_FMT_DEPTH32_FLOAT_STENCIL8 UBWC_4 BO. */
+NmEmitStatus nm_a740_compute_d32s8_stencil_plane_ubwc(uint32_t width,
+                                                      uint32_t height,
+                                                      uint32_t sample_count,
+                                                      uint64_t *out_stencil_offset,
+                                                      NmA740Tiled63Layout *out_stencil_layout);
 
 #ifdef __cplusplus
 }

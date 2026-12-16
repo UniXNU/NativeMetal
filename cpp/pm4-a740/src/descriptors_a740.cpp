@@ -769,6 +769,80 @@ NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0
         width0, height0, pixel_format, mip_levels, array_layers, 0u, out_layout);
 }
 
+NmEmitStatus nm_a740_compute_tiled63_mip_layout_ex(uint32_t width0, uint32_t height0,
+                                                   uint16_t pixel_format, uint32_t mip_levels,
+                                                   uint32_t array_layers, uint32_t pitch0_override,
+                                                   NmA740LinearMipLayout *out_layout) {
+    if (!out_layout || width0 == 0 || height0 == 0 || width0 > 16384u || height0 > 16384u ||
+        mip_levels == 0 || mip_levels > NM_A740_MAX_MIP_LEVELS ||
+        array_layers == 0 || array_layers > 2048u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+        pixel_format == NM_FMT_YCBCR_420V || pixel_format == NM_FMT_YCBCR_420F ||
+        pixel_format == NM_FMT_YCBCR_P010) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    NmA740Tiled63Layout base_t{};
+    NmEmitStatus tst = nm_a740_compute_tiled63_layout(width0, height0, pixel_format, 1u, 1u, &base_t);
+    if (tst != NM_EMIT_OK) {
+        return tst;
+    }
+    uint32_t bw = 1u, bh = 1u;
+    tex_format_block_dims(pixel_format, bw, bh);
+    const uint32_t pitch_align = base_t.pitch_align_bytes;
+    const uint32_t height_align = base_t.height_align;
+    uint32_t pitch0 = base_t.pixel_pitch;
+    if (pitch0_override != 0u) {
+        if ((pitch0_override % pitch_align) != 0u || pitch0_override < pitch0) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        if (pitch0_override > 0x3FFFC0u) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        pitch0 = pitch0_override;
+    }
+
+    std::memset(out_layout, 0, sizeof(*out_layout));
+    uint64_t offset = 0u;
+    for (uint32_t lvl = 0; lvl < mip_levels; ++lvl) {
+        const uint32_t h_raw = std::max<uint32_t>(1u, height0 >> lvl);
+        const uint32_t nblocksy = (h_raw + bh - 1u) / bh;
+        const uint32_t h_eff = ((nblocksy + height_align - 1u) / height_align) * height_align;
+        const uint32_t min_p = std::max<uint32_t>(1u, pitch0 >> lvl);
+        const uint32_t pitch_l = ((min_p + pitch_align - 1u) / pitch_align) * pitch_align;
+        const uint64_t size_l = static_cast<uint64_t>(pitch_l) * static_cast<uint64_t>(h_eff);
+        if (offset > UINT32_MAX - size_l) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        out_layout->level_offset[lvl] = static_cast<uint32_t>(offset);
+        out_layout->level_pitch[lvl] = pitch_l;
+        out_layout->level_size[lvl] = static_cast<uint32_t>(size_l);
+        offset += size_l;
+    }
+    const uint64_t layer_sz = (offset + 4095ULL) & ~4095ULL;
+    if (layer_sz == 0 || layer_sz > 0xFFFFF000ULL) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+    out_layout->width0 = width0;
+    out_layout->height0 = height0;
+    out_layout->mip_levels = mip_levels;
+    out_layout->array_layers = array_layers;
+    out_layout->cpp = base_t.cpp;
+    out_layout->pitchalign_shift = base_t.pitchalign_rel + 6u;
+    out_layout->layer_size_bytes = static_cast<uint32_t>(layer_sz);
+    out_layout->total_bo_bytes = layer_sz * static_cast<uint64_t>(array_layers);
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_compute_tiled63_mip_layout(uint32_t width0, uint32_t height0,
+                                                uint16_t pixel_format, uint32_t mip_levels,
+                                                uint32_t array_layers,
+                                                NmA740LinearMipLayout *out_layout) {
+    return nm_a740_compute_tiled63_mip_layout_ex(
+        width0, height0, pixel_format, mip_levels, array_layers, 0u, out_layout);
+}
+
 NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
                                             uint32_t out_dwords[16]) {
     if (!out_dwords || gpu_va == 0 || size_bytes == 0 || size_bytes > UINT32_MAX) {
@@ -791,11 +865,16 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
     // up to an even count (4B granularity) so 8-bit/align-1 SSBO stores lowered by air-to-nir-v9 to
     // 32-bit ssbo_atomic RMW on 1..3B / non-4B-multiple tail buffers never fail TPL1 bounds checks.
     // Because gpu_va % 4 == 0 and GPU BOs are 4 KiB page-aligned, rounding up to 4B never crosses a page.
+    // A6xx/A7xx TPL1 buffer descriptors encode total elements in the 27-bit WIDTH+HEIGHT field
+    // (Mesa freedreno_devices.py: max_texel_buffer_range_elements = 1 << 27). Values >= (1 << 27)
+    // overflow the hardware counter (e.g. 0x20000000 wraps the low 27 bits to 0, failing every
+    // bounds check!). Clamp to (1 << 27) - 1 (256 MiB - 2B for FMT6_16_UINT).
+    constexpr uint64_t kA7xxMaxBufferElems = (1ULL << 27u) - 1ULL;
     const uint64_t raw_elems = ((gpu_va & 3ULL) == 0ULL)
         ? (((size_bytes + 3ULL) / 4ULL) * 2ULL)
         : ((size_bytes + 1ULL) / kElemSize);
     const uint32_t elements = std::max<uint32_t>(
-        1u, static_cast<uint32_t>(std::min<uint64_t>(raw_elems, UINT32_MAX)));
+        1u, static_cast<uint32_t>(std::min<uint64_t>(raw_elems, kA7xxMaxBufferElems)));
 
     out_dwords[0] =
         A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
@@ -825,6 +904,45 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
     out_dwords[8] = static_cast<uint32_t>((encoded_size >> 26u) & 0xFFFFFFFFULL);
     out_dwords[11] = static_cast<uint32_t>(gpu_va & 0xFFFFFFFFULL);
     out_dwords[12] = static_cast<uint32_t>((gpu_va >> 32u) & 0xFFFFFFFFULL);
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_pack_buffer_u8_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                               uint32_t out_dwords[16]) {
+    if (!out_dwords || gpu_va == 0 || size_bytes == 0 || size_bytes > UINT32_MAX) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+    // Match Mesa fd6_view.cc:601-618 for PIPE_FORMAT_R8_UINT buffer views (A6XX_TEX_BUFFER):
+    // elem_size = 1 byte, STARTOFFSETTEXELS = (gpu_va & 0x3F) (6 bits, supports any 1B alignment),
+    // 27-bit WIDTH+HEIGHT element count (up to 128 MiB - 1B).
+    constexpr uint64_t kA7xxMaxBufferElems = (1ULL << 27u) - 1ULL;
+    const uint64_t base_iova = gpu_va & ~0x3FULL;
+    const uint32_t texel_offset = static_cast<uint32_t>(gpu_va & 0x3FULL);
+    const uint32_t elements = std::max<uint32_t>(
+        1u, static_cast<uint32_t>(std::min<uint64_t>(size_bytes, kA7xxMaxBufferElems)));
+
+    out_dwords[0] =
+        A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
+        A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
+        A6XX_TEX_MEMOBJ_0_FMT(FMT6_8_UINT) |
+        A6XX_TEX_MEMOBJ_0_MIPLVLS(0) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_X) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_Y) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_Z) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_W);
+    out_dwords[1] =
+        A6XX_TEX_MEMOBJ_1_WIDTH(elements & 0x7FFFu) |
+        A6XX_TEX_MEMOBJ_1_HEIGHT(elements >> 15u);
+    if (out_dwords[1] == 0) {
+        out_dwords[1] = A6XX_TEX_MEMOBJ_1_WIDTH(1);
+    }
+    out_dwords[2] =
+        A6XX_TEX_MEMOBJ_2_STRUCTSIZETEXELS(1) |
+        A6XX_TEX_MEMOBJ_2_STARTOFFSETTEXELS(texel_offset) |
+        A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
+    out_dwords[4] = static_cast<uint32_t>(base_iova & 0xFFFFFFFFULL);
+    out_dwords[5] = static_cast<uint32_t>((base_iova >> 32u) & 0x1FFFFULL);
     return NM_EMIT_OK;
 }
 
@@ -1012,41 +1130,98 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     NmA740Ubwc4Layout ubwc{};
     NmA740Tiled63Layout tiled{};
     const bool is_tiled63 = (params->layout == NM_LAYOUT_TILED_6_3);
+    const bool explicit_ubwc = (is_ubwc && params->ubwc_flag_va != 0ULL);
     uint32_t pitchalign_rel = 0u;
     uint64_t pixel_va = params->gpu_va;
+    uint64_t ubwc_flag_va = params->gpu_va;
     if (is_ubwc) {
+        // Mesa fd6_layout.c:140-144: Adreno A6xx/A7xx supports UBWC 4.0 on single-mip 3D textures
+        // (`depth` slices with 4 KiB-aligned pixel_layer_size & flag_layer_size), but rejects 3D+mips.
         if (params->tex_type == NM_A740_TEX_1D ||
-            params->tex_type == NM_A740_TEX_3D ||
+            (params->tex_type == NM_A740_TEX_3D && mips > 1u) ||
             params->tex_type == NM_A740_TEX_BUFFER) {
             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
-        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
-            params->gpu_va, 0u, 0u /* check_size=0 */,
-            params->width, params->height, params->stride_bytes,
-            params->pixel_format, samples, mips, total_layers, &ubwc);
-        if (ust != NM_EMIT_OK) {
-            return ust;
+        if (explicit_ubwc) {
+            if ((params->gpu_va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0ULL ||
+                (params->ubwc_flag_va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0ULL ||
+                params->ubwc_flag_pitch == 0u ||
+                (params->ubwc_flag_pitch & (NM_A740_UBWC_FLAG_PITCH_ALIGN - 1u)) != 0u ||
+                ((params->ubwc_flag_pitch >> 6u) & 0xFFFFFF80u) != 0u ||
+                params->ubwc_flag_array_pitch == 0u ||
+                (params->ubwc_flag_array_pitch & (NM_A740_UBWC_FLAG_PLANE_ALIGN - 1u)) != 0u ||
+                (((static_cast<uint64_t>(params->ubwc_flag_array_pitch) >> 2u) >> 4u) & 0xFFFE0000ULL) != 0ULL) {
+                return NM_EMIT_ERR_INVALID_ALIGNMENT;
+            }
+            uint32_t bw = 0u, bh = 0u, cpp = 0u, pa_rel = 0u, h_align = 0u;
+            NmEmitStatus fst = nm_a740_ubwc4_format_info(
+                params->pixel_format, samples, &bw, &bh, &cpp, &pa_rel, &h_align);
+            if (fst != NM_EMIT_OK) {
+                return fst;
+            }
+            const uint32_t pa_bytes = 1u << (pa_rel + 6u);
+            const uint64_t min_pitch =
+                ((static_cast<uint64_t>(params->width) * cpp) + pa_bytes - 1ULL) / pa_bytes * pa_bytes;
+            if (params->stride_bytes < min_pitch || (params->stride_bytes % pa_bytes) != 0u) {
+                return NM_EMIT_ERR_INVALID_ALIGNMENT;
+            }
+            auto ceil_log2 = [](uint32_t v) -> uint32_t {
+                if (v <= 1u) return 0u;
+                uint32_t bits = 0u, x = v - 1u;
+                while (x > 0u) { x >>= 1u; ++bits; }
+                return bits;
+            };
+            const uint32_t h_al = ((params->height + h_align - 1u) / h_align) * h_align;
+            const uint64_t def_lay =
+                ((static_cast<uint64_t>(h_al) * params->stride_bytes) + 4095ULL) & ~4095ULL;
+            const uint32_t eff_px_lay =
+                (params->array_pitch_bytes != 0u && (params->array_pitch_bytes & 0xFFFu) == 0u)
+                    ? params->array_pitch_bytes
+                    : static_cast<uint32_t>(std::min<uint64_t>(def_lay, 0xFFFFF000ULL));
+            ubwc.block_width = bw;
+            ubwc.block_height = bh;
+            ubwc.cpp = cpp;
+            ubwc.pitchalign_rel = pa_rel;
+            ubwc.pixel_pitch = params->stride_bytes;
+            ubwc.pixel_height_aligned = h_al;
+            ubwc.pixel_layer_size = eff_px_lay;
+            ubwc.flag_pitch = params->ubwc_flag_pitch;
+            ubwc.flag_layer_size = params->ubwc_flag_array_pitch;
+            ubwc.flag_logw = ceil_log2((params->width + bw - 1u) / bw);
+            ubwc.flag_logh = ceil_log2((params->height + bh - 1u) / bh);
+            pitchalign_rel = pa_rel;
+            pixel_va = params->gpu_va;
+            ubwc_flag_va = params->ubwc_flag_va;
+        } else {
+            NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
+                params->gpu_va, 0u, 0u /* check_size=0 */,
+                params->width, params->height, params->stride_bytes,
+                params->pixel_format, samples, mips, total_layers, &ubwc);
+            if (ust != NM_EMIT_OK) {
+                return ust;
+            }
+            // The descriptor always uses ubwc.pixel_layer_size. A caller's array pitch only has to agree
+            // when there is a second layer to address: render-pass attachments carry stride * height,
+            // and rejecting that for a single-layer framebuffer-fetch view (the SYSMEM fb-fetch path in
+            // emitter.cpp) dropped whole WindowServer command buffers.
+            if (params->array_pitch_bytes != 0 && total_layers > 1u &&
+                params->array_pitch_bytes != ubwc.pixel_layer_size) {
+                return NM_EMIT_ERR_INVALID_ALIGNMENT;
+            }
+            pitchalign_rel = ubwc.pitchalign_rel;
+            pixel_va = params->gpu_va + ubwc.pixel_offset;
+            ubwc_flag_va = params->gpu_va;
         }
-        // The descriptor always uses ubwc.pixel_layer_size. A caller's array pitch only has to agree
-        // when there is a second layer to address: render-pass attachments carry stride * height,
-        // and rejecting that for a single-layer framebuffer-fetch view (the SYSMEM fb-fetch path in
-        // emitter.cpp) dropped whole WindowServer command buffers.
-        if (params->array_pitch_bytes != 0 && total_layers > 1u &&
-            params->array_pitch_bytes != ubwc.pixel_layer_size) {
-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
-        }
-        pitchalign_rel = ubwc.pitchalign_rel;
-        pixel_va = params->gpu_va + ubwc.pixel_offset;
     } else if (is_tiled63) {
         if (params->tex_type == NM_A740_TEX_1D ||
-            params->tex_type == NM_A740_TEX_3D ||
-            params->tex_type == NM_A740_TEX_BUFFER || mips > 1u) {
+            params->tex_type == NM_A740_TEX_BUFFER) {
             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
+        const uint32_t t_layers = (params->tex_type == NM_A740_TEX_3D) ? depth : total_layers;
         NmEmitStatus tst = nm_a740_validate_tiled63_surface(
             params->gpu_va, 0u, 0u /* check_size=0 */,
             params->width, params->height, params->stride_bytes,
-            params->pixel_format, samples, total_layers, &tiled);
+            params->pixel_format, samples, t_layers, &tiled);
         if (tst != NM_EMIT_OK) {
             return tst;
         }
@@ -1092,10 +1267,20 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
             default_array_pitch = mip_l.layer_size_bytes;
         }
     }
+    uint32_t tiled_array_pitch = tiled.layer_size;
+    if (is_tiled63 && eff_array_pitch_param == 0u && mips > 1u &&
+        params->tex_type != NM_A740_TEX_3D) {
+        NmA740LinearMipLayout tm_l{};
+        if (nm_a740_compute_tiled63_mip_layout_ex(
+                params->width, params->height, params->pixel_format,
+                mips, total_layers, params->stride_bytes, &tm_l) == NM_EMIT_OK) {
+            tiled_array_pitch = tm_l.layer_size_bytes;
+        }
+    }
     const uint32_t array_pitch = is_ubwc
         ? ubwc.pixel_layer_size
         : (is_tiled63
-            ? (eff_array_pitch_param ? eff_array_pitch_param : tiled.layer_size)
+            ? (eff_array_pitch_param ? eff_array_pitch_param : tiled_array_pitch)
             : (eff_array_pitch_param
                 ? eff_array_pitch_param
                 : static_cast<uint32_t>(std::min<uint64_t>(default_array_pitch, 0xFFFFF000ULL))));
@@ -1132,10 +1317,13 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     out_dwords[3] = A6XX_TEX_MEMOBJ_3_ARRAY_PITCH(array_pitch);
     if (params->tex_type == NM_A740_TEX_3D) {
         // Mesa fd6_view.cc:341-344 + fd6_layout.c:291-324: Adreno A6xx/A7xx TPL1 requires
-        // TEX_MEMOBJ_3_MIN_LAYERSZ to match the last mip level's 4 KiB-aligned 3D slice stride.
+        // TEX_MEMOBJ_3_MIN_LAYERSZ to match the last mip level's 4 KiB-aligned 3D slice stride
+        // (using tiled pitch/height alignment when TILE6_3 + TILE_ALL).
         uint32_t bw = 1u, bh = 1u;
         tex_format_block_dims(params->pixel_format, bw, bh);
         const uint32_t cpp = tex_format_block_bytes(params->pixel_format);
+        const uint32_t pitch_align = is_tiled63 ? tiled.pitch_align_bytes : 64u;
+        const uint32_t height_align = is_tiled63 ? tiled.height_align : 1u;
         uint64_t slice0 = array_pitch;
         uint64_t min_3d_layer_size = 0;
         uint64_t last_slice_size = slice0;
@@ -1145,10 +1333,14 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
             const uint32_t lh = (params->height >> lvl) ? (params->height >> lvl) : 1u;
             const uint32_t bx = (lw + bw - 1u) / bw;
             uint32_t by = (lh + bh - 1u) / bh;
-            if (lvl == mips - 1u) {
+            if (is_tiled63) {
+                by = ((by + height_align - 1u) / height_align) * height_align;
+            } else if (lvl == mips - 1u) {
                 by = (by + 3u) & ~3u;
             }
-            const uint32_t pitch_l = ((bx * cpp) + 63u) & ~63u;
+            const uint32_t pitch_l = is_tiled63
+                ? (((std::max<uint32_t>(1u, params->stride_bytes >> lvl) + pitch_align - 1u) / pitch_align) * pitch_align)
+                : (((bx * cpp) + 63u) & ~63u);
             uint64_t s = 0;
             if (min_3d_layer_size != 0) {
                 s = min_3d_layer_size;
@@ -1172,15 +1364,17 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     if (is_ubwc) {
         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_FLAG;
     }
-    // Mesa fd6_layout.c:163-165 & fd6_view.cc:278-279 (#240.5):
-    // Set TILE_ALL on all tiled/UBWC depth/stencil surfaces (D16, D32F, S8, D32FS8).
+    // Mesa fd6_layout.c:163-173 & fd6_view.cc:278-279:
+    // Set TILE_ALL on all TILE6_3 surfaces (so all mip levels and narrow surfaces stay TILE6_3
+    // matching nm_a740_compute_tiled63_mip_layout) and on all depth/stencil UBWC surfaces.
     const bool is_depth_stencil_fmt =
         (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
          params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
          params->pixel_format == NM_FMT_STENCIL8 ||
          params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
-    if ((is_depth_stencil_fmt && (is_ubwc || is_tiled63)) ||
-        (is_compressed && is_tiled63 && params->width < 16u)) {
+    if (is_tiled63 ||
+        (is_ubwc && (is_depth_stencil_fmt || mips > 1u || explicit_ubwc ||
+                     params->tex_type == NM_A740_TEX_3D))) {
         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
     }
     out_dwords[4] = static_cast<uint32_t>(pixel_va & 0xFFFFFFFFULL);
@@ -1196,7 +1390,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         const float clamped_lod = std::clamp(min_lod_clamp, 0.0f, 15.996f);
         out_dwords[6] = A6XX_TEX_MEMOBJ_6_MIN_LOD_CLAMP(clamped_lod);
         if (is_ubwc) {
-            const uint64_t flag_va = params->gpu_va;
+            const uint64_t flag_va = ubwc_flag_va;
             out_dwords[7] = static_cast<uint32_t>(flag_va & 0xFFFFFFFFULL);
             out_dwords[8] = static_cast<uint32_t>((flag_va >> 32u) & 0x1FFFFULL);
             out_dwords[9] = A6XX_TEX_MEMOBJ_9_FLAG_BUFFER_ARRAY_PITCH(ubwc.flag_layer_size >> 2u);
