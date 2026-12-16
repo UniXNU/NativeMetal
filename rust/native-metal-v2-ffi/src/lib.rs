@@ -1336,6 +1336,7 @@ impl NmV2Device {
             }
             core::mem::take(&mut *pd)
         };
+        let mut removed_mirror_views: Vec<u64> = Vec::new();
         for tok in toks {
             let token_id = tok.id;
             let key = ex_root_key(tok);
@@ -1349,9 +1350,7 @@ impl NmV2Device {
                         g.retired_freed_ex_roots.insert(key);
                     }
                     if g.view_to_root.remove(&token_id).is_some() {
-                        if let Ok(mut m) = g.view_root_mirror.write() {
-                            m.remove(&token_id);
-                        }
+                        removed_mirror_views.push(token_id);
                     }
                     g.imported_view_ids.remove(&token_id);
                     g.tiled_sample_counts.remove(&token_id);
@@ -1390,6 +1389,13 @@ impl NmV2Device {
                             g.queue_failed_bo_free(tok);
                         }
                     }
+                }
+            }
+        }
+        if !removed_mirror_views.is_empty() {
+            if let Ok(mut m) = g.view_root_mirror.write() {
+                for id in removed_mirror_views {
+                    m.remove(&id);
                 }
             }
         }
@@ -3352,7 +3358,13 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
             },
             flags: 0,
         };
-        let has_heap_overlap = img_layout == ImageLayout::Ubwc4
+        let root_tok = g.root_bo_token(heap_tok);
+        let heap_root_idle = img_layout == ImageLayout::Ubwc4
+            && g.registry
+                .get_any(root_tok)
+                .is_some_and(|r| r.active_leases == 0)
+            && g.cache.owner(root_tok) != metal_plan::CacheOwner::GpuDirty;
+        let has_heap_overlap = heap_root_idle
             && g.registry
                 .heap_range_has_overlap(heap_tok, byte_offset, size_bytes);
         if g.registry
@@ -3373,12 +3385,6 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
             return NM_V2_ERR_PLAN;
         }
 
-        let root_tok = g.root_bo_token(heap_tok);
-        let heap_root_idle = g
-            .registry
-            .get_any(root_tok)
-            .is_some_and(|r| r.active_leases == 0)
-            && g.cache.owner(root_tok) != metal_plan::CacheOwner::GpuDirty;
         if img_layout == ImageLayout::Ubwc4 && !has_heap_overlap && heap_root_idle {
             // Only initialize the UBWC flag plane from CPU when the backing heap has no
             // overlapping live alias AND is strictly GPU-idle (zero active leases & not GpuDirty).
