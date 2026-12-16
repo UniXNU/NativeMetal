@@ -188,6 +188,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::BaseVertex;
         } else if (key == "air.base_instance") {
             arg.kind = AirArgKind::BaseInstance;
+        } else if (key == "air.amplification_id") {
+            arg.kind = AirArgKind::AmplificationId;
+        } else if (key == "air.amplification_count") {
+            arg.kind = AirArgKind::AmplificationCount;
         } else if (key == "air.position") {
             arg.kind = AirArgKind::Position;
         } else if (key == "air.vertex_input") {

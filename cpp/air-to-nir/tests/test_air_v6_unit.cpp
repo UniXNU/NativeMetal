@@ -6861,6 +6861,506 @@ static bool test_v26_multi_exit_phi_unroll4_and_scalar_sink_sfu(struct ir3_compi
     return true;
 }
 
+
+static bool test_v35_amplification_and_vfx_weather_fixes(ir3_compiler *ir3) {
+    // Part A: parse_air_metadata + Vertex lowering for air.amplification_id (ushort) and
+    // air.amplification_count (uint), verifying single-view constants 0 and 1.
+    {
+        ModBuilder mb;
+        const uint32_t ti16 = mb.t_int(16);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv4f32 = mb.t_vec(tf32, 4);
+        const uint32_t fn_t = mb.t_fn(tv4f32, {ti32, ti16, ti32});
+        const uint32_t fidx = mb.add_func("v35_amp_meta_vs", fn_t, false);
+
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+        const uint32_t c3 = mb.add_const_int(ti32, 3);
+        const uint32_t cf0 = mb.add_const_float(tf32, 0.0);
+        const uint32_t cf1 = mb.add_const_float(tf32, 1.0);
+        const uint32_t uvec = mb.add_const_undef(tv4f32);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        // x = float(vid) + float(uint(amp_id)), y = float(amp_count), z = 0.0, w = 1.0
+        AirInst zext{}; zext.kind = InstKind::Cast; zext.opcode = 1; zext.type_id = ti32; zext.operands = {args[1]};
+        const uint32_t amp_u32 = mb.emit(fidx, 0, zext);
+        AirInst add{}; add.kind = InstKind::BinOp; add.opcode = 0; add.type_id = ti32; add.operands = {args[0], amp_u32};
+        const uint32_t sum = mb.emit(fidx, 0, add);
+        AirInst fx{}; fx.kind = InstKind::Cast; fx.opcode = 6; fx.type_id = tf32; fx.operands = {sum};
+        const uint32_t vx = mb.emit(fidx, 0, fx);
+        AirInst fy{}; fy.kind = InstKind::Cast; fy.opcode = 6; fy.type_id = tf32; fy.operands = {args[2]};
+        const uint32_t vy = mb.emit(fidx, 0, fy);
+        auto ins = [&](uint32_t vec, uint32_t val, uint32_t idx_v) {
+            AirInst ie{}; ie.kind = InstKind::InsertElement; ie.type_id = tv4f32; ie.operands = {vec, val, idx_v};
+            return mb.emit(fidx, 0, ie);
+        };
+        uint32_t pos = ins(uvec, vx, c0);
+        pos = ins(pos, vy, c1);
+        pos = ins(pos, cf0, c2);
+        pos = ins(pos, cf1, c3);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f32; ret.operands = {pos};
+        mb.emit(fidx, 0, ret, false);
+
+        auto add_md_str = [&](const std::string &s) -> uint32_t {
+            if (mb.mod.metadata.empty()) mb.mod.metadata.push_back(AirMetadata{});
+            AirMetadata m{}; m.kind = MdKind::String; m.str = s;
+            mb.mod.metadata.push_back(std::move(m));
+            return static_cast<uint32_t>(mb.mod.metadata.size() - 1);
+        };
+        auto add_md_val = [&](uint32_t vid) -> uint32_t {
+            if (mb.mod.metadata.empty()) mb.mod.metadata.push_back(AirMetadata{});
+            AirMetadata m{}; m.kind = MdKind::Value; m.val_id = vid;
+            mb.mod.metadata.push_back(std::move(m));
+            return static_cast<uint32_t>(mb.mod.metadata.size() - 1);
+        };
+        auto add_md_node = [&](std::initializer_list<uint32_t> ops) -> uint32_t {
+            if (mb.mod.metadata.empty()) mb.mod.metadata.push_back(AirMetadata{});
+            AirMetadata m{}; m.kind = MdKind::Node; m.operands.assign(ops.begin(), ops.end());
+            mb.mod.metadata.push_back(std::move(m));
+            return static_cast<uint32_t>(mb.mod.metadata.size() - 1);
+        };
+
+        const uint32_t fn_vid = mb.mod.functions[fidx].value_id;
+        const uint32_t md_pos = add_md_node({
+            add_md_str("air.position"),
+            add_md_str("air.arg_type_name"), add_md_str("float4"),
+            add_md_str("air.arg_name"), add_md_str("position"),
+        });
+        const uint32_t md_vid = add_md_node({
+            add_md_val(c0), add_md_str("air.vertex_id"),
+            add_md_str("air.arg_type_name"), add_md_str("uint"),
+            add_md_str("air.arg_name"), add_md_str("vid"),
+        });
+        const uint32_t md_aid = add_md_node({
+            add_md_val(c1), add_md_str("air.amplification_id"),
+            add_md_str("air.arg_type_name"), add_md_str("ushort"),
+            add_md_str("air.arg_name"), add_md_str("amp_id"),
+        });
+        const uint32_t md_acnt = add_md_node({
+            add_md_val(c2), add_md_str("air.amplification_count"),
+            add_md_str("air.arg_type_name"), add_md_str("uint"),
+            add_md_str("air.arg_name"), add_md_str("amp_count"),
+        });
+        const uint32_t md_outs = add_md_node({md_pos});
+        const uint32_t md_ins = add_md_node({md_vid, md_aid, md_acnt});
+        const uint32_t md_entry = add_md_node({add_md_val(fn_vid), md_outs, md_ins});
+        mb.mod.named_metadata["air.vertex"] = {md_entry};
+
+        std::string merr;
+        if (!parse_air_metadata(mb.mod, merr) || mb.mod.entries.size() != 1u ||
+            mb.mod.entries[0].inputs.size() != 3u ||
+            mb.mod.entries[0].inputs[0].kind != AirArgKind::VertexId ||
+            mb.mod.entries[0].inputs[1].kind != AirArgKind::AmplificationId ||
+            mb.mod.entries[0].inputs[2].kind != AirArgKind::AmplificationCount) {
+            std::fprintf(stderr, "[FAIL] v35 amplification parse_air_metadata mismatch: err=%s\n", merr.c_str());
+            return false;
+        }
+
+        LoweringOptions opts{};
+        opts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, mb.mod.entries[0], opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] v35 amplification VS compile failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        // Verify constant folding: amp_count (1) -> 1.0f (0x3f800000) and no iadd remains after amp_id=0 fold.
+        if (res.nir_text.find("0x3f800000") == std::string::npos ||
+            res.nir_text.find("iadd") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v35 expected amp_id=0 and amp_count=1 to fold cleanly in NIR:\n%s\n",
+                         res.nir_text.c_str());
+            return false;
+        }
+    }
+
+    // Part B: uint AmplificationId + ushort AmplificationCount in VS & FS, plus Compute stage rejection.
+    {
+        auto build_amp_shader = [&](AirStage stage, const char *name, AirArgKind k0, AirArgKind k1,
+                                    uint32_t bw0, uint32_t bw1) -> LoweringResult {
+            ModBuilder mb;
+            const uint32_t t0 = mb.t_int(bw0);
+            const uint32_t t1 = mb.t_int(bw1);
+            const uint32_t ti32 = mb.t_int(32);
+            const uint32_t tf32 = mb.t_float();
+            const uint32_t tv4f32 = mb.t_vec(tf32, 4);
+            const uint32_t tv = mb.t_void();
+            const uint32_t tp_i32 = mb.t_ptr(ti32, 1);
+
+            const bool is_cs = (stage == AirStage::Compute);
+            const uint32_t fn_t = is_cs ? mb.t_fn(tv, {tp_i32, t0, t1}) : mb.t_fn(tv4f32, {t0, t1});
+            const uint32_t fidx = mb.add_func(name, fn_t, false);
+            const uint32_t c0 = mb.add_const_int(ti32, 0);
+            const uint32_t c1 = mb.add_const_int(ti32, 1);
+            const uint32_t c2 = mb.add_const_int(ti32, 2);
+            const uint32_t c3 = mb.add_const_int(ti32, 3);
+            const uint32_t cf1 = mb.add_const_float(tf32, 1.0);
+            const uint32_t uvec = mb.add_const_undef(tv4f32);
+
+            mb.begin_func_body(fidx, 1);
+            const auto &args = mb.mod.functions[fidx].arg_value_ids;
+            const uint32_t a0 = is_cs ? args[1] : args[0];
+            const uint32_t a1 = is_cs ? args[2] : args[1];
+            uint32_t v0 = a0;
+            if (bw0 < 32u) {
+                AirInst z{}; z.kind = InstKind::Cast; z.opcode = 1; z.type_id = ti32; z.operands = {a0};
+                v0 = mb.emit(fidx, 0, z);
+            }
+            uint32_t v1 = a1;
+            if (bw1 < 32u) {
+                AirInst z{}; z.kind = InstKind::Cast; z.opcode = 1; z.type_id = ti32; z.operands = {a1};
+                v1 = mb.emit(fidx, 0, z);
+            }
+            if (is_cs) {
+                AirInst add{}; add.kind = InstKind::BinOp; add.opcode = 0; add.type_id = ti32; add.operands = {v0, v1};
+                const uint32_t sv = mb.emit(fidx, 0, add);
+                AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[0], sv};
+                mb.emit(fidx, 0, st, false);
+                AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+                mb.emit(fidx, 0, ret, false);
+            } else {
+                AirInst f0{}; f0.kind = InstKind::Cast; f0.opcode = 6; f0.type_id = tf32; f0.operands = {v0};
+                const uint32_t fv0 = mb.emit(fidx, 0, f0);
+                AirInst f1{}; f1.kind = InstKind::Cast; f1.opcode = 6; f1.type_id = tf32; f1.operands = {v1};
+                const uint32_t fv1 = mb.emit(fidx, 0, f1);
+                auto ins = [&](uint32_t vec, uint32_t val, uint32_t idx_v) {
+                    AirInst ie{}; ie.kind = InstKind::InsertElement; ie.type_id = tv4f32; ie.operands = {vec, val, idx_v};
+                    return mb.emit(fidx, 0, ie);
+                };
+                uint32_t outv = ins(uvec, fv0, c0);
+                outv = ins(outv, fv1, c1);
+                outv = ins(outv, fv0, c2);
+                outv = ins(outv, cf1, c3);
+                AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f32; ret.operands = {outv};
+                mb.emit(fidx, 0, ret, false);
+            }
+
+            AirEntryPointMeta ep{};
+            ep.stage = stage;
+            ep.func_val_id = mb.mod.functions[fidx].value_id;
+            ep.func_name = name;
+            if (is_cs) {
+                ep.inputs = {make_buf_arg(0, 0, 1, 0, 4), make_sys_arg(1, k0), make_sys_arg(2, k1)};
+            } else {
+                ep.inputs = {make_sys_arg(0, k0), make_sys_arg(1, k1)};
+                AirOutputMeta om{};
+                om.struct_elem_index = 0;
+                om.kind = (stage == AirStage::Vertex) ? AirOutputKind::Position : AirOutputKind::RenderTarget;
+                om.rt_index = 0;
+                om.type_name = "float4";
+                ep.outputs = {om};
+            }
+            LoweringOptions opts{};
+            return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        };
+
+        auto vs_res = build_amp_shader(AirStage::Vertex, "v35_amp_u32_u16_vs",
+                                       AirArgKind::AmplificationId, AirArgKind::AmplificationCount, 32, 16);
+        if (vs_res.status != NM_AIR_OK || vs_res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] v35 VS uint amp_id + ushort amp_count failed: st=%d err=%s\n",
+                         vs_res.status, vs_res.error_detail.c_str());
+            return false;
+        }
+        auto fs_res = build_amp_shader(AirStage::Fragment, "v35_amp_u16_u32_fs",
+                                       AirArgKind::AmplificationId, AirArgKind::AmplificationCount, 16, 32);
+        if (fs_res.status != NM_AIR_OK || fs_res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] v35 FS ushort amp_id + uint amp_count failed: st=%d err=%s\n",
+                         fs_res.status, fs_res.error_detail.c_str());
+            return false;
+        }
+        auto cs_aid = build_amp_shader(AirStage::Compute, "v35_amp_id_cs",
+                                       AirArgKind::AmplificationId, AirArgKind::ThreadIndexInThreadgroup, 32, 32);
+        if (cs_aid.status != NM_AIR_ERR_UNSUPPORTED_STAGE) {
+            std::fprintf(stderr, "[FAIL] v35 expected NM_AIR_ERR_UNSUPPORTED_STAGE for CS AmplificationId, got %d\n",
+                         cs_aid.status);
+            return false;
+        }
+        auto cs_acnt = build_amp_shader(AirStage::Compute, "v35_amp_cnt_cs",
+                                        AirArgKind::AmplificationCount, AirArgKind::ThreadIndexInThreadgroup, 32, 32);
+        if (cs_acnt.status != NM_AIR_ERR_UNSUPPORTED_STAGE) {
+            std::fprintf(stderr, "[FAIL] v35 expected NM_AIR_ERR_UNSUPPORTED_STAGE for CS AmplificationCount, got %d\n",
+                         cs_acnt.status);
+            return false;
+        }
+    }
+
+    // Part C: VS & FS optional DeviceBuffer == nullptr check via get_ssbo_size / resinfo.b
+    // (VFX custom_mesh_vert arg 23 `colors` & quad_texture2d_depth_to_grey `zMinMax`), plus
+    // Contract-7 guard rejecting VS ConstantBuffer (UBO) null comparison.
+    {
+        auto run_null_buf_cmp = [&](AirStage stage, uint32_t addr_space, uint32_t buf_sz,
+                                    uint32_t loc, bool fs_set1, uint32_t cmp_op) -> LoweringResult {
+            ModBuilder mb;
+            const uint32_t ti1 = mb.t_int(1);
+            const uint32_t ti32 = mb.t_int(32);
+            const uint32_t tf32 = mb.t_float();
+            const uint32_t tv4f32 = mb.t_vec(tf32, 4);
+            const uint32_t tp_v4 = mb.t_ptr(tv4f32, addr_space);
+            const uint32_t fn_t = mb.t_fn(tv4f32, {tp_v4});
+            const uint32_t fidx = mb.add_func(stage == AirStage::Vertex ? "v35_null_buf_vs" : "v35_null_buf_fs", fn_t, false);
+
+            const uint32_t cnull = mb.add_const_null(tp_v4);
+            const uint32_t c_def = mb.add_const_null(tv4f32);
+            const uint32_t c0 = mb.add_const_int(ti32, 0);
+
+            mb.begin_func_body(fidx, 4);
+            const uint32_t pbuf = mb.mod.functions[fidx].arg_value_ids[0];
+            // BB0: cmp = icmp eq/ne pbuf, null; br cmp, BB1, BB2
+            AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.opcode = cmp_op; cmp.type_id = ti1; cmp.operands = {pbuf, cnull};
+            const uint32_t is_null = mb.emit(fidx, 0, cmp);
+            AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true; br0.br_cond_val = is_null;
+            br0.br_true_bb = (cmp_op == 32u) ? 1u : 2u;
+            br0.br_false_bb = (cmp_op == 32u) ? 2u : 1u;
+            mb.emit(fidx, 0, br0, false);
+
+            // BB1 (null): br BB3
+            AirInst br1{}; br1.kind = InstKind::Br; br1.br_is_cond = false; br1.br_true_bb = 3u;
+            mb.emit(fidx, 1, br1, false);
+
+            // BB2 (non-null): load *pbuf; br BB3
+            AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = tp_v4; gp.aux_type_id = tv4f32; gp.operands = {pbuf, c0};
+            const uint32_t ep_v = mb.emit(fidx, 2, gp);
+            AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tv4f32; ld.operands = {ep_v}; ld.alignment = 16;
+            const uint32_t lv = mb.emit(fidx, 2, ld);
+            AirInst br2{}; br2.kind = InstKind::Br; br2.br_is_cond = false; br2.br_true_bb = 3u;
+            mb.emit(fidx, 2, br2, false);
+
+            // BB3 (merge): phi [c_def, BB1], [lv, BB2]; ret
+            AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = tv4f32; phi.phi = {{c_def, 1u}, {lv, 2u}};
+            const uint32_t outv = mb.emit(fidx, 3, phi);
+            AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f32; ret.operands = {outv};
+            mb.emit(fidx, 3, ret, false);
+
+            AirEntryPointMeta ep{};
+            ep.stage = stage;
+            ep.func_val_id = mb.mod.functions[fidx].value_id;
+            ep.func_name = mb.mod.functions[fidx].name;
+            AirArgMeta b0 = make_buf_arg(0, loc, addr_space, buf_sz, 16);
+            b0.access = NM_AIR_ACCESS_READ;
+            ep.inputs = {b0};
+            AirOutputMeta om{};
+            om.struct_elem_index = 0;
+            om.kind = (stage == AirStage::Vertex) ? AirOutputKind::Position : AirOutputKind::RenderTarget;
+            om.rt_index = 0;
+            om.type_name = "float4";
+            ep.outputs = {om};
+
+            LoweringOptions opts{};
+            opts.fs_desc_set_1 = fs_set1;
+            opts.capture_nir = true;
+            opts.capture_disasm = true;
+            return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        };
+
+        auto vs_dev = run_null_buf_cmp(AirStage::Vertex, 1u, 0u, 5u, false, 32u);
+        if (vs_dev.status != NM_AIR_OK || vs_dev.ir3_bytes.empty() ||
+            vs_dev.disasm_text.find("resinfo.b") == std::string::npos ||
+            vs_dev.disasm_text.find("base0") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v35 VS DeviceBuffer null check failed: st=%d err=%s\n%s\n",
+                         vs_dev.status, vs_dev.error_detail.c_str(), vs_dev.disasm_text.c_str());
+            return false;
+        }
+        auto fs_dev = run_null_buf_cmp(AirStage::Fragment, 1u, 0u, 0u, true, 33u);
+        if (fs_dev.status != NM_AIR_OK || fs_dev.ir3_bytes.empty() ||
+            fs_dev.disasm_text.find("resinfo.b") == std::string::npos ||
+            fs_dev.disasm_text.find("base1") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v35 FS DeviceBuffer null check failed: st=%d err=%s\n%s\n",
+                         fs_dev.status, fs_dev.error_detail.c_str(), fs_dev.disasm_text.c_str());
+            return false;
+        }
+        // ConstantBuffer (UBO, as=2, size=64) must NOT misuse resinfo.b on UBO descriptor!
+        auto vs_ubo = run_null_buf_cmp(AirStage::Vertex, 2u, 64u, 1u, false, 32u);
+        if (vs_ubo.status == NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] v35 expected VS ConstantBuffer null check to fail closed\n");
+            return false;
+        }
+    }
+
+    // Part D: air.atomic.{global,local}.cmpxchg.weak.i32 with pointer expected_ptr
+    // (VFX particle_compute_bounding_box_simd): loads *expected, runs CAS, stores old back to
+    // *expected, returns old (i32) or ok (i1), and marks DeviceBuffer binding writable!
+    {
+        auto run_cas_test = [&](bool is_local, bool ret_i1) -> bool {
+            ModBuilder mb;
+            const uint32_t tv = mb.t_void();
+            const uint32_t ti1 = mb.t_int(1);
+            const uint32_t ti32 = mb.t_int(32);
+            const uint32_t tp_atomic = mb.t_ptr(ti32, is_local ? 3u : 1u);
+            const uint32_t tp_local = mb.t_ptr(ti32, 0u);
+            const uint32_t tp_out = mb.t_ptr(ti32, 1u);
+            const uint32_t cas_ret_t = ret_i1 ? ti1 : ti32;
+            const uint32_t cas_fn_t = mb.t_fn(cas_ret_t, {tp_atomic, tp_local, ti32, ti32, ti32, ti32, ti32, ti1});
+            const uint32_t fn_cas = mb.add_func(
+                is_local ? "air.atomic.local.cmpxchg.weak.i32" : "air.atomic.global.cmpxchg.weak.i32",
+                cas_fn_t, true);
+            const uint32_t main_t = mb.t_fn(tv, {tp_atomic, tp_out});
+            const uint32_t fidx = mb.add_func(is_local ? "v35_cas_local_cs" : "v35_cas_global_cs", main_t, false);
+
+            const uint32_t c0 = mb.add_const_int(ti32, 0);
+            const uint32_t c2 = mb.add_const_int(ti32, 2);
+            const uint32_t c7 = mb.add_const_int(ti32, 7);
+            const uint32_t c9 = mb.add_const_int(ti32, 9);
+            const uint32_t cfalse = mb.add_const_int(ti1, 0);
+
+            mb.begin_func_body(fidx, 1);
+            const auto &args = mb.mod.functions[fidx].arg_value_ids;
+            AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_local; al.aux_type_id = ti32; al.alignment = 4;
+            const uint32_t exp_slot = mb.emit(fidx, 0, al);
+            AirInst st_exp{}; st_exp.kind = InstKind::Store; st_exp.type_id = tv; st_exp.operands = {exp_slot, c7}; st_exp.alignment = 4;
+            mb.emit(fidx, 0, st_exp, false);
+            AirInst call{}; call.kind = InstKind::Call; call.type_id = cas_ret_t;
+            call.callee_val_id = mb.mod.functions[fn_cas].value_id;
+            call.operands = {args[0], exp_slot, c9, c0, c0, c2, c0, cfalse};
+            const uint32_t rv = mb.emit(fidx, 0, call);
+            uint32_t rv32 = rv;
+            if (ret_i1) {
+                AirInst z{}; z.kind = InstKind::Cast; z.opcode = 1; z.type_id = ti32; z.operands = {rv};
+                rv32 = mb.emit(fidx, 0, z);
+            }
+            AirInst ld_exp{}; ld_exp.kind = InstKind::Load; ld_exp.type_id = ti32; ld_exp.operands = {exp_slot}; ld_exp.alignment = 4;
+            const uint32_t updated_exp = mb.emit(fidx, 0, ld_exp);
+            AirInst sum{}; sum.kind = InstKind::BinOp; sum.opcode = 0; sum.type_id = ti32; sum.operands = {rv32, updated_exp};
+            const uint32_t outv = mb.emit(fidx, 0, sum);
+            AirInst st_out{}; st_out.kind = InstKind::Store; st_out.type_id = tv; st_out.operands = {args[1], outv}; st_out.alignment = 4;
+            mb.emit(fidx, 0, st_out, false);
+            AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+            mb.emit(fidx, 0, ret, false);
+
+            AirEntryPointMeta ep{};
+            ep.stage = AirStage::Compute;
+            ep.func_val_id = mb.mod.functions[fidx].value_id;
+            ep.func_name = mb.mod.functions[fidx].name;
+            AirArgMeta b0 = make_buf_arg(0, 0, is_local ? 3u : 1u, is_local ? 64u : 0u, 4);
+            if (!is_local) b0.access = NM_AIR_ACCESS_READ; // Verify atomic promotes binding to WRITE!
+            ep.inputs = {b0, make_buf_arg(1, 1, 1, 0, 4)};
+
+            LoweringOptions opts{};
+            opts.capture_disasm = true;
+            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+                res.disasm_text.find("cmpxchg") == std::string::npos) {
+                std::fprintf(stderr, "[FAIL] v35 cmpxchg(local=%d,i1=%d) failed: st=%d err=%s\n%s\n",
+                             (int)is_local, (int)ret_i1, res.status, res.error_detail.c_str(),
+                             res.disasm_text.c_str());
+                return false;
+            }
+            if (!is_local) {
+                bool slot0_writable = false;
+                for (const auto &b : res.meta.bindings) {
+                    if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index == 0u &&
+                        (b.access & NM_AIR_ACCESS_WRITE) != 0u) {
+                        slot0_writable = true;
+                    }
+                }
+                if (!slot0_writable) {
+                    std::fprintf(stderr, "[FAIL] v35 global cmpxchg did not promote slot 0 binding to WRITE\n");
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!run_cas_test(false, false) || !run_cas_test(true, true)) return false;
+    }
+
+    // Part E: Real VFX.framework default.metallib verification when present (NM_TEST_VFX_METALLIB
+    // or host /System/Library/PrivateFrameworks/VFX.framework/Versions/A/Resources/default.metallib).
+    const char *vfx_env = std::getenv("NM_TEST_VFX_METALLIB");
+    std::string vfx_path = (vfx_env && vfx_env[0])
+                               ? std::string(vfx_env)
+                               : std::string("/System/Library/PrivateFrameworks/VFX.framework/Versions/A/Resources/default.metallib");
+    std::ifstream ifs(vfx_path, std::ios::binary | std::ios::ate);
+    if (ifs.is_open() && ifs.good()) {
+        const auto sz = ifs.tellg();
+        if (sz > 0) {
+            std::vector<uint8_t> blob(static_cast<size_t>(sz));
+            ifs.seekg(0);
+            if (ifs.read(reinterpret_cast<char *>(blob.data()), sz)) {
+                MtlbArchive arc;
+                std::string perr;
+                if (!parse_mtlb(blob.data(), blob.size(), false, arc, perr)) {
+                    std::fprintf(stderr, "[FAIL] v35 VFX parse_mtlb failed: %s\n", perr.c_str());
+                    return false;
+                }
+                NmAirCompiler *comp = nullptr;
+                if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
+                    std::fprintf(stderr, "[FAIL] v35 nm_air_compiler_create(A740) failed\n");
+                    return false;
+                }
+                auto compile_real = [&](const char *fn_name, bool enable_amp, bool required) -> bool {
+                    const MtlbFunctionEntry *fent = nullptr;
+                    for (const auto &fe : arc.functions) {
+                        if (fe.name == fn_name && fe.has_bitcode) { fent = &fe; break; }
+                    }
+                    if (!fent) {
+                        if (!required) return true;
+                        std::fprintf(stderr, "[FAIL] v35 VFX missing expected shader %s\n", fn_name);
+                        return false;
+                    }
+                    AirModule mod;
+                    std::string err;
+                    if (!parse_air_bitcode(fent->bitcode_ptr, fent->bitcode_size, mod, err) ||
+                        !parse_air_metadata(mod, err) || mod.entries.empty()) {
+                        std::fprintf(stderr, "[FAIL] v35 VFX bitcode/meta parse failed for %s: %s\n",
+                                     fn_name, err.c_str());
+                        return false;
+                    }
+                    std::vector<NmAirFuncConstValue> fcs;
+                    std::unordered_map<uint32_t, bool> seen;
+                    for (const auto &fc : mod.func_constants) {
+                        if (!seen.emplace(fc.index, true).second) continue;
+                        NmAirFuncConstValue v{};
+                        v.index = fc.index;
+                        v.type = encode_air_fc_type_str(fc.type_name);
+                        v.size = 16u;
+                        if (enable_amp && (fc.user_name.find("enable_vertex_amplification") != std::string::npos ||
+                                           fc.user_name == "has_vertex_position")) {
+                            v.data[0] = 1u;
+                        }
+                        fcs.push_back(v);
+                    }
+                    NmAirCompileRequest req{};
+                    req.metallib_bytes = blob.data();
+                    req.metallib_size = blob.size();
+                    req.function_name = fn_name;
+                    req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_SINGLE_SAMPLE |
+                                NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_CAPTURE_DISASM;
+                    if (mod.entries[0].stage == AirStage::Fragment) req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
+                    req.func_constants = fcs.empty() ? nullptr : fcs.data();
+                    req.func_constant_count = static_cast<uint32_t>(fcs.size());
+                    NmAirCompiledShader sh{};
+                    const NmAirStatus st = nm_air_compile(comp, &req, &sh);
+                    const bool ok = (st == NM_AIR_OK && sh.ir3_byte_count > 0u &&
+                                     sh.disasm_utf8 && std::strstr(sh.disasm_utf8, "end") != nullptr);
+                    if (!ok) {
+                        std::fprintf(stderr, "[FAIL] v35 real VFX %s (amp=%d) failed: st=%d ir3=%zu err=%s\n",
+                                     fn_name, (int)enable_amp, (int)st, sh.ir3_byte_count,
+                                     sh.error_detail_utf8 ? sh.error_detail_utf8 : "<none>");
+                    }
+                    nm_air_shader_free(&sh);
+                    return ok;
+                };
+                // macOS 27.x VFX ships custom_mesh_vert (ushort amp_id + colors==null),
+                // background_cube_layered_vertid (uint amp_id), quad_texture2d_depth_to_grey
+                // (FS zMinMax==null), particle_compute_bounding_box_simd (global cmpxchg.weak.i32).
+                const bool explicit_vfx = (vfx_env && vfx_env[0] != '\0');
+                bool real_ok = compile_real("custom_mesh_vert", false, explicit_vfx) &&
+                               compile_real("custom_mesh_vert", true, explicit_vfx) &&
+                               compile_real("background_cube_layered_vertid", false, explicit_vfx) &&
+                               compile_real("quad_texture2d_depth_to_grey", false, explicit_vfx) &&
+                               compile_real("particle_compute_bounding_box_simd", false, explicit_vfx);
+                nm_air_compiler_destroy(comp);
+                if (!real_ok) return false;
+                std::printf("[PASS] v35 amplification_id/count + VS/FS DeviceBuffer null check + ptr-expected cmpxchg + real VFX shaders green (A740 0x43050a01)\n");
+                return true;
+            }
+        }
+    }
+    std::printf("[PASS] v35 amplification_id/count + VS/FS DeviceBuffer null check + ptr-expected cmpxchg synthetic tests green (VFX metallib not present)\n");
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
@@ -7207,6 +7707,7 @@ int main() {
     if (!test_v26_ubo_div_spec_and_wgs_div_spec(ir3)) ++failures;
     if (!test_v26_strict_24bit_imul_guard(ir3)) ++failures;
     if (!test_v26_multi_exit_phi_unroll4_and_scalar_sink_sfu(ir3)) ++failures;
+    if (!test_v35_amplification_and_vfx_weather_fixes(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
