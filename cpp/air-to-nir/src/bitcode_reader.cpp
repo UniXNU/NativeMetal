@@ -137,6 +137,7 @@ enum MetadataCode : uint32_t {
     MD_DISTINCT_NODE = 5,
     MD_KIND = 6,
     MD_OLD_NODE = 8,
+    MD_OLD_FN_NODE = 9,
     MD_NAMED_NODE = 10,
     MD_ATTACHMENT = 11,
     MD_STRINGS = 35,
@@ -324,33 +325,36 @@ public:
             }
         }
 
-        // Materialize value operands referenced by legacy LLVM 3.x / AIR 1.x METADATA_OLD_NODE
-        // records after all METADATA_BLOCKs finish so 1-based metadata IDs are never shifted.
-        for (const auto &dv : deferred_old_md_values_) {
-            const uint32_t new_md_id = static_cast<uint32_t>(mod_.metadata.size());
-            AirMetadata vmd;
-            vmd.kind = MdKind::Value;
-            vmd.val_type_id = dv.val_type_id;
-            vmd.val_id = dv.val_id;
-            mod_.metadata.push_back(std::move(vmd));
-            mod_.metadata[dv.node_md_id].operands[dv.op_idx] = new_md_id;
+        // Materialize deferred ValueAsMetadata operands from LLVM 3.x MD_OLD_NODE records
+        // after all metadata blocks have finished so 0-based MD indices stay exact.
+        for (const auto &pv : pending_old_md_values_) {
+            if (pv.node_md_idx < mod_.metadata.size() &&
+                pv.op_slot < mod_.metadata[pv.node_md_idx].operands.size()) {
+                AirMetadata val_md;
+                val_md.kind = MdKind::Value;
+                val_md.val_type_id = pv.val_type_id;
+                val_md.val_id = pv.val_id;
+                const uint32_t synthetic_id = static_cast<uint32_t>(mod_.metadata.size());
+                mod_.metadata.push_back(std::move(val_md));
+                mod_.metadata[pv.node_md_idx].operands[pv.op_slot] = synthetic_id;
+            }
         }
+        pending_old_md_values_.clear();
 
         return true;
     }
 
 private:
-    struct DeferredOldMdVal {
-        uint32_t node_md_id = 0;
-        uint32_t op_idx = 0;
-        uint32_t val_type_id = 0;
-        uint32_t val_id = 0;
+    struct PendingOldMdValue {
+        uint32_t node_md_idx;
+        uint32_t op_slot;
+        uint32_t val_type_id;
+        uint32_t val_id;
     };
-
     BitReader br_;
     AirModule &mod_;
     std::unordered_map<uint32_t, std::vector<AbbrevDef>> blockinfo_abbrevs_;
-    std::vector<DeferredOldMdVal> deferred_old_md_values_;
+    std::vector<PendingOldMdValue> pending_old_md_values_;
     uint32_t mod_version_ = 0;
     size_t next_fn_body_idx_ = 0;
 
@@ -877,6 +881,7 @@ private:
                         c.kind = ValueKind::ConstInlineAsm;
                         c.int_val = flags;
                         c.opcode = explicit_fnty;
+                        c.has_explicit_fnty = has_fnty;
                         c.inline_asm.reserve(static_cast<size_t>(asm_len));
                         for (uint64_t i = 0; i < asm_len; ++i) {
                             c.inline_asm.push_back(static_cast<char>(rec.vals[idx++] & 0xFFu));
@@ -974,33 +979,37 @@ private:
                         mod_.metadata.push_back(std::move(md));
                         return true;
                     }
-                    case MD_OLD_NODE: {
+                    case MD_OLD_NODE:
+                    case MD_OLD_FN_NODE: {
+                        // LLVM 3.x (Metal 1.x/2.0 e.g. libSDL3.dylib) metadata nodes store
+                        // pairs of (type_id, value_id): Metadata type -> 0-based MD slot (+1),
+                        // Void type -> null (0), other IR types -> inline ValueAsMetadata.
                         if ((rec.vals.size() & 1u) != 0u) {
                             e = "MD_OLD_NODE odd operand count";
                             return false;
                         }
                         AirMetadata md;
                         md.kind = MdKind::Node;
-                        const uint32_t node_md_id = static_cast<uint32_t>(mod_.metadata.size());
+                        const uint32_t node_idx = static_cast<uint32_t>(mod_.metadata.size());
                         md.operands.reserve(rec.vals.size() / 2u);
                         for (size_t i = 0; i + 1 < rec.vals.size(); i += 2) {
-                            const uint64_t tid = rec.vals[i];
-                            const uint64_t vid = rec.vals[i + 1];
-                            if (tid >= mod_.types.size()) {
+                            const uint64_t raw_tid = rec.vals[i];
+                            const uint64_t raw_vid = rec.vals[i + 1];
+                            if (raw_tid >= mod_.types.size()) {
                                 e = "MD_OLD_NODE invalid type ID";
                                 return false;
                             }
-                            const TypeKind tk = mod_.types[static_cast<size_t>(tid)].kind;
-                            if (tk == TypeKind::Metadata) {
-                                md.operands.push_back(static_cast<uint32_t>(vid) + 1u);
-                            } else if (tk == TypeKind::Void) {
+                            const uint32_t tid = static_cast<uint32_t>(raw_tid);
+                            const uint32_t vid = static_cast<uint32_t>(raw_vid);
+                            const TypeKind tk = mod_.types[tid].kind;
+                            if (tk == TypeKind::Void) {
                                 md.operands.push_back(0u);
+                            } else if (tk == TypeKind::Metadata) {
+                                md.operands.push_back(vid + 1u);
                             } else {
-                                const uint32_t op_idx = static_cast<uint32_t>(md.operands.size());
+                                const uint32_t slot = static_cast<uint32_t>(md.operands.size());
                                 md.operands.push_back(0u);
-                                deferred_old_md_values_.push_back(
-                                    DeferredOldMdVal{node_md_id, op_idx, static_cast<uint32_t>(tid),
-                                                     static_cast<uint32_t>(vid)});
+                                pending_old_md_values_.push_back({node_idx, slot, tid, vid});
                             }
                         }
                         mod_.metadata.push_back(std::move(md));
@@ -1514,7 +1523,7 @@ private:
                         }
                         if (ftid == 0) {
                             if (const AirConstant *cc = mod_.lookup_constant(fn, callee);
-                                cc && cc->kind == ValueKind::ConstInlineAsm &&
+                                cc && cc->kind == ValueKind::ConstInlineAsm && cc->has_explicit_fnty &&
                                 cc->opcode < mod_.types.size() &&
                                 mod_.types[cc->opcode].kind == TypeKind::Function) {
                                 ftid = cc->opcode;
@@ -1638,6 +1647,12 @@ private:
                     case FN_INST_FENCE: {
                         AirInst inst;
                         inst.kind = InstKind::Fence;
+                        // LLVM bitcode FUNC_CODE_INST_FENCE: [ordering, synchscope]
+                        // ordering: 0=NotAtomic, 1=Unordered, 2=Monotonic(Relaxed), 3=Acquire,
+                        //           4=Release, 5=AcqRel, 6=SeqCst
+                        // synchscope: 0=singlethread, 1=cross-thread (system/device)
+                        inst.opcode = rec.vals.size() > 0 ? static_cast<uint32_t>(rec.vals[0]) : 6u;
+                        inst.flags  = rec.vals.size() > 1 ? static_cast<uint32_t>(rec.vals[1]) : 1u;
                         return emit_inst(std::move(inst), false, false);
                     }
                     case FN_INST_ATOMICRMW_OLD:

@@ -59,6 +59,7 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_RASTER_SAMPLES_4 = 1u << 7, /* Render pipeline rasterSampleCount == 4 (air.get_num_samples) */
     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+    NM_AIR_FLAG_BINNING_PASS     = 1u << 10, /* Compile position-only VSC binning VS variant (ir3 v->binning) */
 };
 
 enum NmAirReflectionFlags {
@@ -82,9 +83,12 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_WRITES_PSIZE      = 1u << 17, /* Writes VARYING_SLOT_PSIZ */
     NM_AIR_REFL_PVTMEM_PER_WAVE   = 1u << 18, /* SP_*_PVT_MEM_SIZE.PERWAVEMEMLAYOUT */
     NM_AIR_REFL_FRAG_FACE         = 1u << 19, /* GRAS_CL_INTERP_CNTL / RB_PS_INPUT_CNTL.FACENESS */
-    NM_AIR_REFL_CS_FORCE_LINEAR   = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
-    NM_AIR_REFL_CS_ROUND_ROBIN    = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
-    NM_AIR_REFL_CS_HAS_BARRIER    = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
+    NM_AIR_REFL_CS_FORCE_LINEAR    = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
+    NM_AIR_REFL_CS_ROUND_ROBIN     = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
+    NM_AIR_REFL_CS_HAS_BARRIER     = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
+    NM_AIR_REFL_FS_NO_SIDE_EFFECTS = 1u << 23, /* FS has no memory/UAV writes (!writes_memory) */
+    NM_AIR_REFL_FS_EMPTY           = 1u << 24, /* FS is empty (no outputs/prefetch/side/DS effects) */
+    NM_AIR_REFL_CS_WRITES_3D_IMAGE = 1u << 25, /* CS writes 3D/array image (Mesa 38c71656 Z-first opt) */
 };
 
 typedef enum NmAirBindingKind {
@@ -97,6 +101,7 @@ typedef enum NmAirBindingKind {
     NM_AIR_BIND_FRAMEBUFFER_FETCH  = 7,
     NM_AIR_BIND_ARGUMENT_BUFFER    = 8, /* Metal [[buffer(B)]] argument buffer (POD UBO at slot B; resource fields at 256+B*32+id) */
     NM_AIR_BIND_VISIBLE_FN_TABLE   = 9, /* Metal visible_function_table at [[buffer(N)]] */
+    NM_AIR_BIND_ARGBUF_TP_PTR      = 10, /* Promoted read-only Tier-2 argbuf 64-bit buffer ptr -> TP L1 descriptor (slots 200..231); metal_index=B, type_size=field_off */
 } NmAirBindingKind;
 
 typedef enum NmAirAccessFlags {
@@ -209,13 +214,19 @@ typedef struct NmAirCompileRequest {
     uint32_t                         stitched_function_count;
 } NmAirCompileRequest;
 
-/* Deterministic A740 bindless descriptor slot map (desc_set = 0):
+/* Deterministic A740 bindless descriptor slot map (desc_set = 0 / 1):
  *   0..31         : direct [[buffer(0..31)]] (device / constant / argument-buffer POD UBO)
  *   32..159       : direct [[texture(0..127)]]
  *   160..175      : direct [[sampler(0..15)]]
  *   176..191      : inline constexpr samplers (!air.sampler_states)
  *   192..199      : framebuffer fetch [[color(0..7)]]
- *   256 + B*32+F  : argument buffer [[buffer(B)]] resource field [[id(F)]] */
+ *   256 + B*32+F  : argument buffer [[buffer(B)]] resource field [[id(F)]]
+ *
+ * Non-bindless direct hardware ST6_UBO slot map (desc_set = NM_AIR_DIRECT_UBO_DESC_SET):
+ *   0..13         : hardware CP_LOAD_STATE6_*(ST6_UBO) dst_off (leaves 14..15 for ir3 consts_ubo) */
+#define NM_AIR_DIRECT_UBO_DESC_SET 0xFFu
+#define NM_AIR_MAX_DIRECT_UBOS     14u
+
 typedef struct NmAirBinding {
     uint32_t kind;          /* NmAirBindingKind */
     uint32_t metal_index;   /* Metal [[buffer(N)]] / [[texture(N)]] / [[sampler(N)]] */

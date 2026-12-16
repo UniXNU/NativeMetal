@@ -101,6 +101,12 @@ struct PointerRef {
     nir_def *byte_offset = nullptr; // 32-bit byte offset from base
     nir_def *global_va = nullptr;   // 64-bit GPU VA / gpuResourceID for PtrKind::GlobalAddr
     bool is_constant_space = false; // Metal addrspace(2) immutable constant buffer pointer
+    bool byte_offset_unsigned = true; // true iff byte_offset is strictly non-negative (safe for u2u64 / ldg.a)
+    bool is_promoted_tp_argbuf = false; // Read-only Tier-2 argbuf 64-bit constant ptr promoted to bindless UBO/SSBO slot
+    bool is_promoted_tp_u8_buf = false; // True iff packed as 1D FMT6_8_UINT A6XX_TEX_BUFFER (single-insn isam.1d)
+    bool is_promoted_lsu_ssbo = false;  // True iff promoted as hardware-bounds-checked LSU SSBO (ldib, bypasses saturated TP)
+    bool has_folded_dyn_off = false;    // True iff spvDynamicOffsets byte GEP on this promoted ptr is baked into the UBO VA
+    bool is_direct_st6_ubo = false;     // True iff lowered to non-bindless hardware ST6_UBO[desc_slot] (0..13)
 };
 
 static uint64_t mask_for_bits(unsigned bs) {
@@ -445,6 +451,7 @@ static bool ptr_same_storage_base(const PointerRef &a, const PointerRef &b) {
             return a.metal_index == b.metal_index && a.array_length == b.array_length;
         default:
             return a.metal_index == b.metal_index && a.desc_slot == b.desc_slot &&
+                   a.is_direct_st6_ubo == b.is_direct_st6_ubo &&
                    a.is_null_tex == b.is_null_tex &&
                    a.is_resource_array_ptr == b.is_resource_array_ptr &&
                    a.array_length == b.array_length;
@@ -557,6 +564,72 @@ public:
 
         meta_.uses_bindless = opts_.bindless;
 
+        // Check across the callgraph reachable from entry_fn whether any reachable function
+        // writes/atomics to device memory (addrspace(1)), so read-only buffer loads in pure-read
+        // shaders can safely set ACCESS_CAN_REORDER and use Adreno 750's 32 KiB TP L1 cache (isam.v).
+        module_has_device_writes_ = false;
+        {
+            std::vector<const AirFunction *> cg_worklist;
+            std::unordered_set<const AirFunction *> cg_seen;
+            cg_worklist.push_back(entry_fn);
+            cg_seen.insert(entry_fn);
+            for (size_t fi = 0; fi < cg_worklist.size() && !module_has_device_writes_; ++fi) {
+                const AirFunction *mfn = cg_worklist[fi];
+                if (!mfn || mfn->is_declaration) continue;
+                for (const auto &mbb : mfn->blocks) {
+                    for (const auto &mi : mbb.insts) {
+                        if (mi.kind == InstKind::AtomicRmw || mi.kind == InstKind::CmpXchg) {
+                            module_has_device_writes_ = true;
+                            break;
+                        }
+                        if (mi.kind == InstKind::Store && !mi.operands.empty()) {
+                            uint32_t ptid = 0u;
+                            if (const AirValueRef *vr = cur_mod_->lookup_value(mfn, mi.operands[0])) {
+                                ptid = vr->type_id;
+                            }
+                            if (ptid < cur_mod_->types.size() && cur_mod_->types[ptid].kind == TypeKind::Pointer) {
+                                const uint32_t as = cur_mod_->types[ptid].addr_space;
+                                if (as == 1u) {
+                                    module_has_device_writes_ = true;
+                                    break;
+                                }
+                            } else {
+                                module_has_device_writes_ = true;
+                                break;
+                            }
+                        } else if (mi.kind == InstKind::Call) {
+                            const AirFunction *cf = cur_mod_->lookup_function(mi.callee_val_id);
+                            if (cf) {
+                                if (!cf->is_declaration) {
+                                    if (cg_seen.insert(cf).second) cg_worklist.push_back(cf);
+                                } else if (cf->name.find("atomic") != std::string::npos ||
+                                           starts_with(cf->name, "llvm.memcpy") ||
+                                           starts_with(cf->name, "llvm.memmove") ||
+                                           starts_with(cf->name, "llvm.memset")) {
+                                    // Only count memcpy/memset if dst pointer is addrspace(1) (not local alloca!).
+                                    bool is_dev_intrinsic = (cf->name.find("atomic") != std::string::npos);
+                                    if (!is_dev_intrinsic && !mi.operands.empty()) {
+                                        if (const AirValueRef *vr = cur_mod_->lookup_value(mfn, mi.operands[0])) {
+                                            if (vr->type_id < cur_mod_->types.size() &&
+                                                cur_mod_->types[vr->type_id].kind == TypeKind::Pointer &&
+                                                cur_mod_->types[vr->type_id].addr_space == 1u) {
+                                                is_dev_intrinsic = true;
+                                            }
+                                        }
+                                    }
+                                    if (is_dev_intrinsic) {
+                                        module_has_device_writes_ = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (module_has_device_writes_) break;
+                }
+            }
+        }
+
         // Execute module air.static_init constructors BEFORE bind_entry_args() so FC-derived
         // attribute indices (_ZL32__metal_implicit_attr_int_expr_*) and predicates
         // (__metal_implicit_fc_pred_*) are populated in const_global_shadow_!
@@ -596,6 +669,8 @@ public:
             return out;
         }
 
+        eliminate_redundant_u8_txf_casts();
+
         if (!finalize_dynamic_threadgroup_layout()) {
             ralloc_free(b_.shader);
             out.status = (status_ != NM_AIR_OK) ? status_ : NM_AIR_ERR_NIR_LOWERING_FAILED;
@@ -611,7 +686,11 @@ public:
             vb.desc_set = stage_desc_set();
             vb.desc_slot = 31u;
             vb.address_space = 2u;
-            vb.buffer_size = 384u;
+            // The imageblock dispatch metadata follows the buffer addresses
+            // and dynamic threadgroup offsets. Non-imageblock kernels keep
+            // the original 384-byte constant layout.
+            vb.buffer_size = imageblock_stride_ ? 400u : 384u;
+            vb.type_size = imageblock_stride_;
             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
             meta_.bindings.push_back(vb);
         }
@@ -629,6 +708,7 @@ private:
     const LoweringOptions &opts_;
     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
+    uint32_t imageblock_stride_ = 0;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
     LoweredReflectionMeta meta_;
@@ -653,6 +733,1484 @@ private:
     std::unordered_map<const nir_variable *, std::vector<uint64_t>> local_alloca_ptr_offsets_;
     std::unordered_set<const AirModule *> initialized_mods_;
     std::unordered_set<uint64_t> recorded_bindings_;
+    bool module_has_device_writes_ = true;
+    uint32_t cfg_ro_direct_dev_mask_ = 0u; // Direct Metal [[buffer(k)]] as=1 params proven CFG-unreachable from any device write
+    bool has_pre_an_ = false;
+    struct PromotedArgbufDynInfo {
+        uint8_t dyn_buf_idx = 0xFFu;
+        uint16_t dyn_byte_off = 0u;
+        uint32_t max_bytes = 0u;
+        uint8_t ssbo_mode = 0u; // 0 = UBO (ldc), 1 = FMT6_16_UINT SSBO (TP isam.v), 2 = FMT6_8_UINT 1D texbuf (TP isam.1d), 3 = FMT6_16_UINT SSBO (LSU ldib)
+    };
+    uint32_t argbuf_ubo_slot_base_ = 200u;
+    uint32_t next_direct_ubo_idx_ = 0u;
+    uint32_t promoted_argbuf_bindless_count_ = 0u;
+    uint64_t compact_slot_used_[4] = {};
+    bool compact_slots_enabled_ = false;
+    uint32_t compact_sampler_reserve_mask_lo16_ = 0u;
+    uint32_t compact_tex_reserve_mask_lo16_ = 0u;
+    uint32_t compact_direct_samp_slot_[16] = {
+        160u, 161u, 162u, 163u, 164u, 165u, 166u, 167u,
+        168u, 169u, 170u, 171u, 172u, 173u, 174u, 175u
+    };
+    std::unordered_map<uint32_t, PromotedArgbufDynInfo> promotable_argbuf_tp_loads_;
+    std::unordered_map<uint32_t, uint32_t> promoted_load_slot_;
+    std::unordered_map<uint32_t, bool> promoted_load_has_dyn_;
+    std::unordered_map<uint32_t, uint8_t> promoted_load_ssbo_mode_;
+    std::unordered_map<uint32_t, uint32_t> folded_argbuf_dyn_geps_; // gep_vid -> rem_idx_vid (0 = pure dyn offset -> +0)
+    std::unordered_map<uint64_t, uint32_t> promoted_argbuf_tp_slots_;
+    std::unordered_map<uint32_t, size_t> promoted_argbuf_tp_binding_idx_;
+    std::unordered_map<nir_def *, nir_def *> promoted_u8_txf_u32_;
+
+    void eliminate_redundant_u8_txf_casts() {
+        if (promoted_u8_txf_u32_.empty() || !b_.shader) return;
+        nir_foreach_function_impl (impl, b_.shader) {
+            bool progress = false;
+            nir_builder ub = nir_builder_create(impl);
+            auto find_promoted = [&](const nir_alu_src &asrc) -> nir_def * {
+                if (asrc.swizzle[0] != 0u) return nullptr;
+                auto it = promoted_u8_txf_u32_.find(asrc.src.ssa);
+                return (it != promoted_u8_txf_u32_.end()) ? it->second : nullptr;
+            };
+            auto can_lift_u8 = [&](const nir_alu_src &asrc, nir_def *prom) -> bool {
+                if (prom != nullptr) return true;
+                return asrc.swizzle[0] == 0u && asrc.src.ssa->bit_size == 8u && nir_src_is_const(asrc.src);
+            };
+            auto lift_u8 = [&](nir_instr *before, const nir_alu_src &asrc, nir_def *prom) -> nir_def * {
+                if (prom != nullptr) return prom;
+                ub.cursor = nir_before_instr(before);
+                return nir_imm_int(&ub, static_cast<uint32_t>(nir_src_as_uint(asrc.src) & 0xFFu));
+            };
+            nir_foreach_block (block, impl) {
+                nir_foreach_instr_safe (instr, block) {
+                    if (instr->type != nir_instr_type_alu) continue;
+                    nir_alu_instr *alu = nir_instr_as_alu(instr);
+                    if (alu->def.num_components != 1u) continue;
+                    // Propagate known 0..255 u32 representation across 8-bit bitwise ops & bcsel
+                    // (e.g. blue-noise `u8_txf ^ u8_txf` in SNL DeferredIlluminationPS), avoiding
+                    // cov.u32u8 + 8-bit xor.b + and.b h(255) chains completely.
+                    if (alu->def.bit_size == 8u &&
+                        (alu->op == nir_op_ixor || alu->op == nir_op_iand || alu->op == nir_op_ior)) {
+                        nir_def *p0 = find_promoted(alu->src[0]);
+                        nir_def *p1 = find_promoted(alu->src[1]);
+                        if ((p0 || p1) && can_lift_u8(alu->src[0], p0) && can_lift_u8(alu->src[1], p1)) {
+                            nir_def *v0 = lift_u8(instr, alu->src[0], p0);
+                            nir_def *v1 = lift_u8(instr, alu->src[1], p1);
+                            ub.cursor = nir_before_instr(instr);
+                            nir_def *r32 = (alu->op == nir_op_ixor)
+                                               ? nir_ixor(&ub, v0, v1)
+                                               : ((alu->op == nir_op_iand) ? nir_iand(&ub, v0, v1)
+                                                                           : nir_ior(&ub, v0, v1));
+                            promoted_u8_txf_u32_[&alu->def] = r32;
+                            progress = true;
+                        }
+                        continue;
+                    }
+                    if (alu->def.bit_size == 8u && alu->op == nir_op_bcsel &&
+                        alu->src[0].swizzle[0] == 0u) {
+                        nir_def *p1 = find_promoted(alu->src[1]);
+                        nir_def *p2 = find_promoted(alu->src[2]);
+                        if ((p1 || p2) && can_lift_u8(alu->src[1], p1) && can_lift_u8(alu->src[2], p2)) {
+                            nir_def *v1 = lift_u8(instr, alu->src[1], p1);
+                            nir_def *v2 = lift_u8(instr, alu->src[2], p2);
+                            ub.cursor = nir_before_instr(instr);
+                            nir_def *r32 = nir_bcsel(&ub, alu->src[0].src.ssa, v1, v2);
+                            promoted_u8_txf_u32_[&alu->def] = r32;
+                            progress = true;
+                        }
+                        continue;
+                    }
+                    if (alu->op == nir_op_ieq || alu->op == nir_op_ine ||
+                        alu->op == nir_op_ult || alu->op == nir_op_uge) {
+                        if (alu->src[0].src.ssa->bit_size == 8u && alu->src[1].src.ssa->bit_size == 8u) {
+                            nir_def *p0 = find_promoted(alu->src[0]);
+                            nir_def *p1 = find_promoted(alu->src[1]);
+                            if ((p0 || p1) && can_lift_u8(alu->src[0], p0) && can_lift_u8(alu->src[1], p1)) {
+                                nir_def *v0 = lift_u8(instr, alu->src[0], p0);
+                                nir_def *v1 = lift_u8(instr, alu->src[1], p1);
+                                nir_src_rewrite(&alu->src[0].src, v0);
+                                nir_src_rewrite(&alu->src[1].src, v1);
+                                progress = true;
+                            }
+                        }
+                        continue;
+                    }
+                    nir_def *u32_v = find_promoted(alu->src[0]);
+                    if (!u32_v) continue;
+                    if (alu->op == nir_op_u2u32) {
+                        nir_def_rewrite_uses(&alu->def, u32_v);
+                        nir_instr_remove(instr);
+                        progress = true;
+                    } else if (alu->op == nir_op_u2u16 || alu->op == nir_op_u2u64 ||
+                               alu->op == nir_op_u2f32 || alu->op == nir_op_u2f16) {
+                        nir_src_rewrite(&alu->src[0].src, u32_v);
+                        progress = true;
+                    }
+                }
+            }
+            if (progress) {
+                nir_progress(true, impl, nir_metadata_control_flow);
+            }
+        }
+    }
+
+    static bool disable_argbuf_tp_promote() {
+        static const bool sOff = []() {
+            const char *e1 = std::getenv("NM_AIR_DISABLE_ARGBUF_TP_PROMOTE");
+            const char *e2 = std::getenv("NM_AIR_DISABLE_ARGBUF_UBO_PROMOTE");
+            return (e1 && e1[0] != '\0' && e1[0] != '0') ||
+                   (e2 && e2[0] != '\0' && e2[0] != '0');
+        }();
+        return sOff;
+    }
+
+    static bool disable_argbuf_tex_promote() {
+        static const bool sOff = []() {
+            const char *e = std::getenv("NM_AIR_DISABLE_ARGBUF_TEX_PROMOTE");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return sOff;
+    }
+
+    static bool disable_as1_ubo_promote() {
+        static const bool sOff = []() {
+            const char *e = std::getenv("NM_AIR_DISABLE_AS1_UBO_PROMOTE");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return sOff;
+    }
+
+    static bool disable_fs_dyn_as1_ubo() {
+        static const bool sOff = []() {
+            const char *e = std::getenv("NM_AIR_DISABLE_FS_DYN_AS1_UBO");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return sOff;
+    }
+
+    static bool allow_ssbo_dyn_fold() {
+        static const bool sOn = []() {
+            const char *e = std::getenv("NM_AIR_ALLOW_SSBO_DYN_FOLD");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return sOn;
+    }
+
+    static bool disable_as1_ssbo_promote() {
+        static const bool sOff = []() {
+            const char *e = std::getenv("NM_AIR_DISABLE_AS1_SSBO_PROMOTE");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return sOff;
+    }
+
+    static bool disable_as1_u8_texbuf() {
+        static const bool sOff = []() {
+            const char *en = std::getenv("NM_AIR_ENABLE_AS1_U8_TEXBUF");
+            if (en && en[0] != '\0' && en[0] != '0') return false;
+            const char *e = std::getenv("NM_AIR_DISABLE_AS1_U8_TEXBUF");
+            if (e && e[0] == '0' && e[1] == '\0') return false;
+            // v338 default: route read-only u8 as=1 tables (e.g. SNL blue-noise/Sobol LUTs)
+            // through FMT6_16_UINT SSBO (`isam.v`) instead of FMT6_8_UINT texbuf (`isam.1d`),
+            // eliminating 72 `alias.tex` ops and enabling known-bits + CSE 2x fetch merging.
+            return true;
+        }();
+        return sOff;
+    }
+
+    static bool disable_devwr_ro_ssbo() {
+        static const bool sOff = []() {
+            const char *e = std::getenv("NM_AIR_DISABLE_DEVWR_RO_SSBO");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return sOff;
+    }
+
+    static uint32_t fs_as1_max_tex_ops() {
+        static const uint32_t sLim = []() -> uint32_t {
+            const char *e = std::getenv("NM_AIR_AS1_FS_MAX_TEX_OPS");
+            if (!e || !e[0]) return 0u;
+            const long v = std::strtol(e, nullptr, 10);
+            return (v < 0) ? 0u : static_cast<uint32_t>(v);
+        }();
+        return sLim;
+    }
+
+    static bool argbuf_ubo_no_sub32() {
+        static const bool sNoSub32 = []() {
+            const char *e = std::getenv("NM_AIR_UBO_PROMOTE_NO_SUB32");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return sNoSub32;
+    }
+
+    static bool log_argbuf_ubo() {
+        static const bool sLog = []() {
+            const char *e = std::getenv("NM_LOG_ARGBUF_UBO");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return sLog;
+    }
+
+    static bool log_argbuf_ubo_verbose() {
+        static const bool sVerbose = []() {
+            const char *e = std::getenv("NM_LOG_ARGBUF_UBO");
+            return e && e[0] >= '2';
+        }();
+        return sVerbose;
+    }
+
+    static bool disable_direct_st6_ubo() {
+        static const bool sOff = []() {
+            const char *e = std::getenv("NM_AIR_DISABLE_DIRECT_UBO");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return sOff;
+    }
+
+    bool can_use_direct_st6_ubo() const {
+        if (in_static_init_ || !opts_.bindless || disable_direct_st6_ubo()) {
+            return false;
+        }
+        if (entry_.stage == AirStage::Vertex) {
+            return true;
+        }
+        if (entry_.stage == AirStage::Fragment) {
+            return opts_.fs_desc_set_1;
+        }
+        return false;
+    }
+
+    uint32_t alloc_direct_st6_ubo_idx() {
+        if (!can_use_direct_st6_ubo() || next_direct_ubo_idx_ >= NM_AIR_MAX_DIRECT_UBOS) {
+            return UINT32_MAX;
+        }
+        const uint32_t idx = next_direct_ubo_idx_++;
+        b_.shader->info.num_ubos = std::max(b_.shader->info.num_ubos, static_cast<uint8_t>(idx + 1u));
+        return idx;
+    }
+
+    static bool disable_compact_slots() {
+        static const bool sOff = []() {
+            const char *e = std::getenv("NM_AIR_DISABLE_COMPACT_SLOTS");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return sOff;
+    }
+
+    bool can_compact_bindless_slots() const {
+        if (in_static_init_ || !opts_.bindless || disable_compact_slots()) {
+            return false;
+        }
+        if (!opts_.tier2_argbuf) {
+            for (const auto &a : entry_.inputs) {
+                if (a.kind == AirArgKind::ArgumentBuffer) return false;
+            }
+        }
+        return (entry_.stage == AirStage::Compute) || opts_.fs_desc_set_1;
+    }
+
+    void reset_compact_slot_allocator(bool enable) {
+        compact_slots_enabled_ = enable;
+        std::memset(compact_slot_used_, 0, sizeof(compact_slot_used_));
+        compact_sampler_reserve_mask_lo16_ = 0u;
+        compact_tex_reserve_mask_lo16_ = 0u;
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            compact_direct_samp_slot_[s] = 160u + s;
+        }
+        // Always reserve slot 31 (internal buffer VA table) and 192..199 (FB_FETCH range).
+        mark_compact_slot_used(31u);
+        for (uint32_t s = 192u; s < 200u; ++s) {
+            mark_compact_slot_used(s);
+        }
+    }
+
+    void mark_compact_slot_used(uint32_t slot) {
+        if (slot < 256u) {
+            compact_slot_used_[slot >> 6u] |= (1ULL << (slot & 63u));
+        }
+    }
+
+    bool is_compact_slot_used(uint32_t slot) const {
+        return (slot < 256u) && ((compact_slot_used_[slot >> 6u] & (1ULL << (slot & 63u))) != 0ULL);
+    }
+
+    uint32_t alloc_compact_slot_range(uint32_t lo, uint32_t hi, uint32_t skip_lo16_mask = 0u) {
+        for (uint32_t s = lo; s <= hi; ++s) {
+            if (s < 16u && (((skip_lo16_mask >> s) & 1u) != 0u)) continue;
+            if (!is_compact_slot_used(s)) {
+                mark_compact_slot_used(s);
+                return s;
+            }
+        }
+        return UINT32_MAX;
+    }
+
+    // Priority allocator for Adreno 7xx CAT5_BINDLESS_IMM (tex_idx < 16 && samp_idx < 16 -> zero mova1!).
+    // priority: 2 = sampler (highest: shared across many sam ops), 1 = texture, 0 = isam buffer (u8/ssbo).
+    uint32_t alloc_compact_cat5_slot(int priority) {
+        if (priority >= 2 && compact_sampler_reserve_mask_lo16_ != 0u) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(compact_sampler_reserve_mask_lo16_));
+            compact_sampler_reserve_mask_lo16_ &= ~(1u << bit);
+            if (!is_compact_slot_used(bit)) {
+                mark_compact_slot_used(bit);
+                return bit;
+            }
+        }
+        if (priority == 1 && compact_tex_reserve_mask_lo16_ != 0u) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(compact_tex_reserve_mask_lo16_));
+            compact_tex_reserve_mask_lo16_ &= ~(1u << bit);
+            if (!is_compact_slot_used(bit)) {
+                mark_compact_slot_used(bit);
+                return bit;
+            }
+        }
+        const uint32_t skip = (priority >= 2)
+            ? 0u
+            : ((priority == 1)
+                   ? compact_sampler_reserve_mask_lo16_
+                   : (compact_sampler_reserve_mask_lo16_ | compact_tex_reserve_mask_lo16_));
+        uint32_t s = alloc_compact_slot_range(0u, 15u, skip);
+        if (s != UINT32_MAX) return s;
+        s = alloc_compact_slot_range(16u, 30u);
+        if (s != UINT32_MAX) return s;
+        s = alloc_compact_slot_range(32u, 159u);
+        if (s != UINT32_MAX) return s;
+        s = alloc_compact_slot_range(160u, 191u);
+        if (s != UINT32_MAX) return s;
+        return alloc_compact_slot_range(200u, 231u);
+    }
+
+    // Non-Cat5 descriptors (UBOs via ldc.imm and LSU ldib support 8-bit imm 0..255 with zero mova1):
+    // allocate from 16..30 first so 0..15 stays available for Cat5 samplers/textures/isam!
+    uint32_t alloc_compact_non_cat5_slot() {
+        uint32_t s = alloc_compact_slot_range(16u, 30u);
+        if (s != UINT32_MAX) return s;
+        s = alloc_compact_slot_range(32u, 159u);
+        if (s != UINT32_MAX) return s;
+        s = alloc_compact_slot_range(200u, 231u);
+        if (s != UINT32_MAX) return s;
+        return alloc_compact_slot_range(0u, 15u,
+                                        compact_sampler_reserve_mask_lo16_ | compact_tex_reserve_mask_lo16_);
+    }
+
+    bool can_promote_argbuf_tp_in_stage() const {
+        // Enable across all stages (VS, Binning VS, FS, CS). Normal VS and Binning VS run the exact
+        // same lower_air_to_nir pass over identical AIR, so they assign identical descriptor slots 200..231!
+        if (in_static_init_ || !opts_.bindless || !opts_.tier2_argbuf ||
+            disable_argbuf_tp_promote()) {
+            return false;
+        }
+        if (entry_.stage == AirStage::Fragment && !opts_.fs_desc_set_1) {
+            return false;
+        }
+        return true;
+    }
+
+    uint32_t get_or_alloc_argbuf_tp_slot(uint32_t argbuf_metal_index,
+                                         uint32_t field_byte_off,
+                                         uint32_t ptr_addr_space,
+                                         uint8_t dyn_buf_idx = 0xFFu,
+                                         uint16_t dyn_byte_off = 0u,
+                                         uint32_t max_bytes = 0u,
+                                         uint8_t ssbo_mode = 0u) {
+        const bool is_tex_or_smp = (ssbo_mode == 4u || ssbo_mode == 5u);
+        if (argbuf_metal_index >= 31u || field_byte_off > 0xFFFFu ||
+            (!is_tex_or_smp && ptr_addr_space != 1u && ptr_addr_space != 2u)) return UINT32_MAX;
+        const bool has_dyn = (!is_tex_or_smp && dyn_buf_idx < 31u);
+        const uint64_t key =
+            (static_cast<uint64_t>(argbuf_metal_index) << 48) |
+            (static_cast<uint64_t>(field_byte_off & 0xFFFFu) << 32) |
+            (static_cast<uint64_t>(ssbo_mode & 7u) << 25) |
+            (has_dyn ? ((1ULL << 24) | (static_cast<uint64_t>(dyn_buf_idx) << 16) | dyn_byte_off) : 0ULL);
+        if (auto it = promoted_argbuf_tp_slots_.find(key); it != promoted_argbuf_tp_slots_.end()) {
+            if (ssbo_mode == 0u) {
+                if (auto bi = promoted_argbuf_tp_binding_idx_.find(it->second);
+                    bi != promoted_argbuf_tp_binding_idx_.end() && bi->second < meta_.bindings.size()) {
+                    uint32_t &cur_max = meta_.bindings[bi->second].tex_dim;
+                    if (cur_max == 0u || max_bytes == 0u) cur_max = 0u;
+                    else if (max_bytes > cur_max) cur_max = max_bytes;
+                }
+            }
+            return it->second;
+        }
+        if (ssbo_mode == 0u && can_use_direct_st6_ubo()) {
+            const uint32_t ubo_idx = alloc_direct_st6_ubo_idx();
+            if (ubo_idx < NM_AIR_MAX_DIRECT_UBOS) {
+                const uint32_t encoded_slot = 0x80000000u | ubo_idx;
+                promoted_argbuf_tp_slots_[key] = encoded_slot;
+                const uint64_t bkey =
+                    (static_cast<uint64_t>(NM_AIR_BIND_ARGBUF_TP_PTR) << 32) |
+                    (static_cast<uint64_t>(NM_AIR_DIRECT_UBO_DESC_SET) << 24) | ubo_idx;
+                if (recorded_bindings_.insert(bkey).second) {
+                    NmAirBinding b{};
+                    b.kind = NM_AIR_BIND_ARGBUF_TP_PTR;
+                    b.metal_index = argbuf_metal_index;
+                    b.desc_set = NM_AIR_DIRECT_UBO_DESC_SET;
+                    b.desc_slot = ubo_idx;
+                    b.access = NM_AIR_ACCESS_READ;
+                    b.address_space = 2u;
+                    b.tex_dim = max_bytes;
+                    b.type_size = field_byte_off;
+                    b.buffer_size = has_dyn
+                        ? ((1u << 24u) | (static_cast<uint32_t>(dyn_buf_idx) << 16u) | static_cast<uint32_t>(dyn_byte_off))
+                        : 0u;
+                    if (has_dyn) {
+                        std::snprintf(b.name, sizeof(b.name), "__nm_st6_ab_%u_%u_d%u_%u",
+                                      argbuf_metal_index, field_byte_off, static_cast<unsigned>(dyn_buf_idx),
+                                      static_cast<unsigned>(dyn_byte_off));
+                    } else {
+                        std::snprintf(b.name, sizeof(b.name), "__nm_st6_ab_%u_%u", argbuf_metal_index, field_byte_off);
+                    }
+                    promoted_argbuf_tp_binding_idx_[encoded_slot] = meta_.bindings.size();
+                    meta_.bindings.push_back(b);
+                    if (log_argbuf_ubo()) {
+                        std::fprintf(stderr, "[NM-AIR-ST6UBO] fn=%s stg=%u ubo=%u ab=%u+%u dyn=%d(%u+%u) maxB=%u\n",
+                                     entry_.func_name.c_str(), static_cast<unsigned>(entry_.stage), ubo_idx,
+                                     argbuf_metal_index, field_byte_off, has_dyn ? 1 : 0,
+                                     static_cast<unsigned>(dyn_buf_idx), static_cast<unsigned>(dyn_byte_off),
+                                     max_bytes);
+                    }
+                }
+                return encoded_slot;
+            }
+        }
+        if (promoted_argbuf_bindless_count_ >= 96u) return UINT32_MAX;
+        uint32_t desc_slot = UINT32_MAX;
+        if (compact_slots_enabled_) {
+            if (ssbo_mode == 5u) {
+                desc_slot = alloc_compact_cat5_slot(2);
+            } else if (ssbo_mode == 4u) {
+                desc_slot = alloc_compact_cat5_slot(1);
+            } else if (ssbo_mode == 2u || ssbo_mode == 1u) {
+                desc_slot = alloc_compact_cat5_slot(0);
+            } else {
+                desc_slot = alloc_compact_non_cat5_slot();
+            }
+            if (desc_slot == UINT32_MAX || desc_slot >= 232u) return UINT32_MAX;
+        } else {
+            const uint32_t idx = promoted_argbuf_bindless_count_;
+            desc_slot = argbuf_ubo_slot_base_ + idx;
+            if (argbuf_ubo_slot_base_ < 160u && desc_slot >= 160u) {
+                desc_slot = 200u + (desc_slot - 160u);
+            }
+            if (desc_slot < 32u || (desc_slot >= 160u && desc_slot < 200u) || desc_slot >= 232u) return UINT32_MAX;
+        }
+        ++promoted_argbuf_bindless_count_;
+        promoted_argbuf_tp_slots_[key] = desc_slot;
+        const uint64_t bkey =
+            (static_cast<uint64_t>(NM_AIR_BIND_ARGBUF_TP_PTR) << 32) |
+            (static_cast<uint64_t>(stage_desc_set() & 0xFFu) << 24) | desc_slot;
+        if (recorded_bindings_.insert(bkey).second) {
+            NmAirBinding b{};
+            b.kind = NM_AIR_BIND_ARGBUF_TP_PTR;
+            b.metal_index = argbuf_metal_index;
+            b.desc_set = stage_desc_set();
+            b.desc_slot = desc_slot;
+            b.access = NM_AIR_ACCESS_READ;
+            b.address_space = (ssbo_mode == 4u) ? 20u
+                            : ((ssbo_mode == 5u) ? 21u
+                            : ((ssbo_mode == 2u) ? 11u
+                            : ((ssbo_mode == 1u || ssbo_mode == 3u) ? 1u : 2u)));
+            b.tex_dim = (ssbo_mode != 0u) ? 0u : max_bytes;
+            b.type_size = field_byte_off;
+            b.buffer_size = has_dyn
+                ? ((1u << 24u) | (static_cast<uint32_t>(dyn_buf_idx) << 16u) | static_cast<uint32_t>(dyn_byte_off))
+                : 0u;
+            const char *pfx = (ssbo_mode == 4u) ? "__nm_ab_tex_"
+                            : ((ssbo_mode == 5u) ? "__nm_ab_smp_"
+                            : ((ssbo_mode == 2u) ? "__nm_ab_u8_"
+                            : ((ssbo_mode == 3u) ? "__nm_ab_lsu_"
+                            : ((ssbo_mode == 1u) ? "__nm_ab_ssbo_" : "__nm_ab_ubo_"))));
+            if (has_dyn) {
+                std::snprintf(b.name, sizeof(b.name), "%s%u_%u_d%u_%u",
+                              pfx, argbuf_metal_index, field_byte_off, static_cast<unsigned>(dyn_buf_idx),
+                              static_cast<unsigned>(dyn_byte_off));
+            } else {
+                std::snprintf(b.name, sizeof(b.name), "%s%u_%u", pfx, argbuf_metal_index, field_byte_off);
+            }
+            promoted_argbuf_tp_binding_idx_[desc_slot] = meta_.bindings.size();
+            meta_.bindings.push_back(b);
+            if (log_argbuf_ubo()) {
+                std::fprintf(stderr, "[NM-AIR-UBO] fn=%s stg=%u slot=%u ab=%u+%u dyn=%d(%u+%u) ssbo=%u maxB=%u\n",
+                             entry_.func_name.c_str(), static_cast<unsigned>(entry_.stage), desc_slot,
+                             argbuf_metal_index, field_byte_off, has_dyn ? 1 : 0,
+                             static_cast<unsigned>(dyn_buf_idx), static_cast<unsigned>(dyn_byte_off),
+                             static_cast<unsigned>(ssbo_mode), (ssbo_mode != 0u) ? 0u : max_bytes);
+            }
+        }
+        return desc_slot;
+    }
+
+    void analyze_promotable_argbuf_tp_loads(const AirFunction &fn,
+                                            const std::unordered_map<uint32_t, AirVal> &vals,
+                                            bool is_entry) {
+        promotable_argbuf_tp_loads_.clear();
+        cfg_ro_direct_dev_mask_ = 0u;
+        promoted_load_slot_.clear();
+        promoted_load_has_dyn_.clear();
+        promoted_load_ssbo_mode_.clear();
+        folded_argbuf_dyn_geps_.clear();
+        if (is_entry) {
+            // Place promoted ArgBuf UBO descriptors in the lowest unused texture slots (32..63 when
+            // no direct textures are bound, as in Tier-2 shaders!) so descriptor slices stay <= 2.5 KiB
+            // (<= 4 KiB lock-free arena fast path) instead of 12.86 KiB at slots 200..231!
+            bool has_direct_tex = false;
+            uint32_t max_direct_tex_slot = 31u;
+            for (const auto &[vid, av] : vals) {
+                (void)vid;
+                if (!av.is_ptr || av.ptr.kind != PtrKind::Texture) continue;
+                has_direct_tex = true;
+                if (av.ptr.is_resource_array_ptr) {
+                    max_direct_tex_slot = 159u;
+                    break;
+                }
+                if (av.ptr.desc_slot >= 32u && av.ptr.desc_slot < 160u &&
+                    av.ptr.desc_slot > max_direct_tex_slot) {
+                    max_direct_tex_slot = av.ptr.desc_slot;
+                }
+            }
+            if (!has_direct_tex) {
+                argbuf_ubo_slot_base_ = 32u;
+            } else if (max_direct_tex_slot + 1u < 160u) {
+                argbuf_ubo_slot_base_ = max_direct_tex_slot + 1u;
+            } else {
+                argbuf_ubo_slot_base_ = 200u;
+            }
+        }
+        if (!can_promote_argbuf_tp_in_stage() || fn.blocks.empty()) return;
+
+        // Collect read-only stage buffer parameters (constant as=2 AND read-only device as=1,
+        // e.g. MoltenVK `device const uint* spvDynamicOffsets [[buffer(19)]]`) so dynamic UBO offsets
+        // `gep i8, %ab_ptr, (zext/sext)? (load i32, dyn_buf[k])` can be folded into the commit-time
+        // A6XX_UBO_0/1 descriptor base VA (`base_va + dyn_off`)!
+        std::unordered_map<uint32_t, uint8_t> ro_const_buf_params;
+        for (const auto &[vid, av] : vals) {
+            if (!av.is_ptr || av.ptr.metal_index >= 31u) continue;
+            if (av.ptr.kind != PtrKind::ConstantBuffer && av.ptr.kind != PtrKind::DeviceBuffer) continue;
+            const bool is_as2_buf = (av.ptr.address_space == 2u);
+            const bool is_ro_as1_buf =
+                (av.ptr.address_space == 1u && !(av.ptr.access & NM_AIR_ACCESS_WRITE) &&
+                 (!module_has_device_writes_ || av.ptr.argbuf_name == "spvDynamicOffsets"));
+            if (is_as2_buf || is_ro_as1_buf) {
+                ro_const_buf_params[vid] = static_cast<uint8_t>(av.ptr.metal_index);
+            }
+        }
+
+        auto match_pure_dyn_load = [&](uint32_t vid, uint8_t &out_buf, uint16_t &out_off) -> bool {
+            uint32_t cur = vid;
+            uint64_t extra_lane_off = 0ULL;
+            bool have_lane = false;
+            for (int depth = 0; depth < 6; ++depth) {
+                const AirInst *ci = fn.get_inst(cur);
+                if (!ci) return false;
+                if (ci->kind == InstKind::Cast && !ci->operands.empty() &&
+                    (ci->opcode == 1u || ci->opcode == 2u || ci->opcode == 11u || ci->opcode == 0xFFFFu)) {
+                    cur = ci->operands[0];
+                    continue;
+                }
+                if (!have_lane && ci->kind == InstKind::ExtractElement && ci->operands.size() >= 2u) {
+                    const AirConstant *lc = cur_mod_->lookup_constant(&fn, ci->operands[1]);
+                    uint64_t lane = 0ULL;
+                    if (lc && lc->kind == ValueKind::ConstNull) {
+                        lane = 0ULL;
+                    } else if (lc && lc->kind == ValueKind::ConstInt && lc->int_val >= 0 && lc->int_val < 16) {
+                        lane = static_cast<uint64_t>(lc->int_val);
+                    } else {
+                        return false;
+                    }
+                    extra_lane_off = lane * 4ULL;
+                    have_lane = true;
+                    cur = ci->operands[0];
+                    continue;
+                }
+                if (ci->kind == InstKind::Load && !ci->operands.empty() && ci->type_id < cur_mod_->types.size()) {
+                    const AirType &t = cur_mod_->types[ci->type_id];
+                    if (have_lane) {
+                        if (t.kind != TypeKind::Vector || t.elem_type >= cur_mod_->types.size()) return false;
+                        const AirType &et = cur_mod_->types[t.elem_type];
+                        if (et.kind != TypeKind::Integer || et.bit_width != 32u) return false;
+                    } else {
+                        if (t.kind != TypeKind::Integer || t.bit_width != 32u) return false;
+                    }
+                    uint64_t bo = 0;
+                    bool is_const = false;
+                    uint32_t root = 0;
+                    trace_const_ptr_chain(fn, ci->operands[0], 0u, bo, is_const, root);
+                    const uint64_t total_bo = bo + extra_lane_off;
+                    if (!is_const || total_bo > 0xFFFFu || (total_bo & 3u) != 0u) return false;
+                    auto pit = ro_const_buf_params.find(root);
+                    if (pit == ro_const_buf_params.end()) return false;
+                    out_buf = pit->second;
+                    out_off = static_cast<uint16_t>(total_bo);
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        };
+
+        // Match either pure `%dyn` (rem=0) or `add/or(%dyn, %rem)` (including inside zext/sext) on a byte GEP.
+        auto match_dyn_gep_index = [&](uint32_t idx_vid, uint8_t &out_buf, uint16_t &out_off,
+                                       uint32_t &out_rem_vid) -> bool {
+            out_rem_vid = 0u;
+            if (match_pure_dyn_load(idx_vid, out_buf, out_off)) {
+                return true;
+            }
+            uint32_t cur = idx_vid;
+            const AirInst *ci = fn.get_inst(cur);
+            if (ci && ci->kind == InstKind::Cast && !ci->operands.empty() &&
+                (ci->opcode == 1u || ci->opcode == 2u || ci->opcode == 0xFFFFu)) {
+                cur = ci->operands[0];
+                ci = fn.get_inst(cur);
+            }
+            if (!ci || ci->kind != InstKind::BinOp || ci->operands.size() < 2u || is_fp_type(ci->type_id)) {
+                return false;
+            }
+            if (ci->opcode != 0u && ci->opcode != 11u) return false; // iadd (0) or ior (11)
+            for (int side = 0; side < 2; ++side) {
+                const uint32_t a = ci->operands[side];
+                const uint32_t b = ci->operands[1 - side];
+                if (match_pure_dyn_load(a, out_buf, out_off)) {
+                    if (ci->opcode == 11u) {
+                        // Only fold `ior %dyn, small_const` (Vulkan 256B-aligned dynamic offset + small field offset).
+                        const AirConstant *bc = cur_mod_->lookup_constant(&fn, b);
+                        if (!bc || bc->kind != ValueKind::ConstInt || bc->int_val < 0 || bc->int_val >= 256) {
+                            continue;
+                        }
+                    }
+                    out_rem_vid = b;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        std::unordered_map<uint32_t, std::vector<const AirInst *>> uses;
+        for (const auto &bb : fn.blocks) {
+            for (const auto &inst : bb.insts) {
+                for (uint32_t op : inst.operands) {
+                    if (op != 0u) uses[op].push_back(&inst);
+                }
+                for (const auto &inc : inst.phi) {
+                    if (inc.val_id != 0u) uses[inc.val_id].push_back(&inst);
+                }
+            }
+        }
+
+        const bool no_sub32 = argbuf_ubo_no_sub32();
+        const bool vlog = log_argbuf_ubo_verbose();
+        if (vlog && is_entry) {
+            std::fprintf(stderr, "[NM-AIR-UBO-FN] fn=%s stg=%u bbs=%zu mod_dev_wr=%d ro_bufs=%zu:",
+                         entry_.func_name.c_str(), static_cast<unsigned>(entry_.stage),
+                         fn.blocks.size(), module_has_device_writes_ ? 1 : 0,
+                         ro_const_buf_params.size());
+            for (const auto &[pvid, pmi] : ro_const_buf_params) {
+                std::fprintf(stderr, " %u(b%u)", pvid, static_cast<unsigned>(pmi));
+            }
+            std::fprintf(stderr, "\n");
+        }
+        // Count static texture ops in Fragment shaders: on Adreno 750, TP-saturated deferred
+        // fragment shaders (e.g. DeferredIlluminationPS with 30+ texture ops -> 90M dynamic
+        // tex/frame) suffer TP port contention and L1 eviction when dynamic-index as=1 lookup
+        // tables (blue-noise/light-lists) are moved off LSU (ldg) onto TP (isam). Keep those
+        // on LSU so LSU executes in parallel with TP, while promoting Compute/VS and low-TP FS!
+        uint32_t fn_tex_ops = 0u;
+        const uint32_t fs_tp_cap = fs_as1_max_tex_ops();
+        if (entry_.stage == AirStage::Fragment && fs_tp_cap > 0u) {
+            for (const auto &bb : fn.blocks) {
+                for (const auto &mi : bb.insts) {
+                    if (mi.kind != InstKind::Call) continue;
+                    const AirFunction *cf = cur_mod_->lookup_function(mi.callee_val_id);
+                    if (!cf || !cf->is_declaration) continue;
+                    const std::string &cn = cf->name;
+                    if (starts_with(cn, "air.sample_texture_") ||
+                        starts_with(cn, "air.sample_depth_") ||
+                        starts_with(cn, "air.sample_compare_") ||
+                        starts_with(cn, "air.read_texture_") ||
+                        starts_with(cn, "air.read_depth_") ||
+                        starts_with(cn, "air.gather_")) {
+                        ++fn_tex_ops;
+                    }
+                }
+            }
+        }
+        const bool fs_tp_saturated =
+            (entry_.stage == AirStage::Fragment && fs_tp_cap > 0u && fn_tex_ops >= fs_tp_cap);
+
+        // Per-pointer CFG write-reachability analysis for shaders with device writes (e.g. Skin /
+        // ComputeTriangleNormals): allows promoting strictly read-only input `as=1` argbuf pointers
+        // to bindless TPL1 SSBO (`isam.v`) when NO device write in `fn` can reach ANY load through
+        // that pointer (neither earlier in the same block nor via any CFG/loop path) and no write
+        // targets the same argbuf field slot.
+        struct DevWriteSite {
+            uint32_t bb = 0u;
+            uint32_t idx = 0u;
+            bool has_ab_src = false;
+            uint32_t ab_root = 0u;
+            uint64_t ab_bo = 0ULL;
+        };
+        const bool can_check_devwr_ro =
+            module_has_device_writes_ && !disable_as1_ssbo_promote() && !disable_devwr_ro_ssbo() &&
+            fn.blocks.size() > 0u && fn.blocks.size() <= 64u;
+        std::unordered_map<const AirInst *, std::pair<uint32_t, uint32_t>> inst_pos;
+        uint64_t cfg_reach_mask[64]{};
+        std::vector<DevWriteSite> dev_writes;
+        if (can_check_devwr_ro) {
+            const uint32_t nbb = static_cast<uint32_t>(fn.blocks.size());
+            for (uint32_t bi = 0u; bi < nbb; ++bi) {
+                const auto &bb = fn.blocks[bi];
+                for (uint32_t ii = 0u; ii < bb.insts.size(); ++ii) {
+                    const AirInst &mi = bb.insts[ii];
+                    inst_pos[&mi] = {bi, ii};
+                    bool is_dw = false;
+                    uint32_t ptr_op = 0u;
+                    if (mi.kind == InstKind::AtomicRmw || mi.kind == InstKind::CmpXchg) {
+                        is_dw = true;
+                        if (!mi.operands.empty()) ptr_op = mi.operands[0];
+                    } else if (mi.kind == InstKind::Store && !mi.operands.empty()) {
+                        ptr_op = mi.operands[0];
+                        uint32_t ptid = 0u;
+                        if (const AirValueRef *vr = cur_mod_->lookup_value(&fn, ptr_op)) ptid = vr->type_id;
+                        if (ptid < cur_mod_->types.size() && cur_mod_->types[ptid].kind == TypeKind::Pointer) {
+                            if (cur_mod_->types[ptid].addr_space == 1u) is_dw = true;
+                        } else {
+                            is_dw = true;
+                        }
+                    } else if (mi.kind == InstKind::Call) {
+                        const AirFunction *cf = cur_mod_->lookup_function(mi.callee_val_id);
+                        if (cf) {
+                            if (!cf->is_declaration) {
+                                is_dw = true;
+                            } else if (cf->name.find("atomic") != std::string::npos ||
+                                       starts_with(cf->name, "llvm.memcpy") ||
+                                       starts_with(cf->name, "llvm.memmove") ||
+                                       starts_with(cf->name, "llvm.memset")) {
+                                bool is_dev_intr = (cf->name.find("atomic") != std::string::npos);
+                                if (!is_dev_intr && !mi.operands.empty()) {
+                                    if (const AirValueRef *vr = cur_mod_->lookup_value(&fn, mi.operands[0])) {
+                                        if (vr->type_id < cur_mod_->types.size() &&
+                                            cur_mod_->types[vr->type_id].kind == TypeKind::Pointer &&
+                                            cur_mod_->types[vr->type_id].addr_space == 1u) {
+                                            is_dev_intr = true;
+                                        }
+                                    }
+                                }
+                                if (is_dev_intr) is_dw = true;
+                            }
+                        }
+                    }
+                    if (is_dw) {
+                        DevWriteSite ws{};
+                        ws.bb = bi;
+                        ws.idx = ii;
+                        // Trace written pointer back through Gep/Cast to see if it originated from an argbuf slot.
+                        uint32_t cur_p = ptr_op;
+                        for (int d = 0; d < 16 && cur_p != 0u; ++d) {
+                            const AirInst *pi = fn.get_inst(cur_p);
+                            if (!pi || pi->operands.empty()) break;
+                            if (pi->kind == InstKind::Gep || pi->kind == InstKind::Cast) {
+                                cur_p = pi->operands[0];
+                                continue;
+                            }
+                            if (pi->kind == InstKind::Load) {
+                                uint64_t wbo = 0ULL;
+                                bool wconst = false;
+                                uint32_t wroot = 0u;
+                                trace_const_ptr_chain(fn, pi->operands[0], 0u, wbo, wconst, wroot);
+                                if (wconst) {
+                                    ws.has_ab_src = true;
+                                    ws.ab_root = wroot;
+                                    ws.ab_bo = wbo;
+                                }
+                            }
+                            break;
+                        }
+                        dev_writes.push_back(ws);
+                    }
+                }
+                if (!bb.insts.empty()) {
+                    const auto &term = bb.insts.back();
+                    if (term.kind == InstKind::Br) {
+                        if (term.br_true_bb < nbb) cfg_reach_mask[bi] |= (1ULL << term.br_true_bb);
+                        if (term.br_is_cond && term.br_false_bb < nbb) cfg_reach_mask[bi] |= (1ULL << term.br_false_bb);
+                    } else if (term.kind == InstKind::Switch) {
+                        if (term.br_false_bb < nbb) cfg_reach_mask[bi] |= (1ULL << term.br_false_bb);
+                        for (const auto &sc : term.sw_cases) {
+                            if (sc.bb_idx < nbb) cfg_reach_mask[bi] |= (1ULL << sc.bb_idx);
+                        }
+                    }
+                }
+            }
+            // Floyd-Warshall transitive closure over non-empty CFG paths (bit j set iff bi ->+ j).
+            for (uint32_t k = 0u; k < nbb; ++k) {
+                const uint64_t kbit = (1ULL << k);
+                const uint64_t kmask = cfg_reach_mask[k];
+                for (uint32_t bi = 0u; bi < nbb; ++bi) {
+                    if (cfg_reach_mask[bi] & kbit) cfg_reach_mask[bi] |= kmask;
+                }
+            }
+            // CFG-safe read-only direct `device` (as=1) Metal [[buffer(k)]] parameters:
+            // When a shader has device writes (e.g. SNL culling/skinning compute shaders), any
+            // direct `device` buffer parameter whose loads are NEVER reachable from ANY device
+            // write/atomic (neither earlier in the same block nor via any CFG/loop path) cannot
+            // observe any in-shader write even under aliasing, so its loads can safely set
+            // ACCESS_CAN_REORDER and use Adreno 750's 32 KiB/SP TP L1 cache (`isam.v`) instead of
+            // uncached LSU `ldib`.
+            static const bool s_no_dir_ro = []() {
+                const char *e = std::getenv("NM_AIR_NO_DIR_RO");
+                return e && e[0] != '\0' && e[0] != '0';
+            }();
+            if (!s_no_dir_ro)
+            for (const auto &[pvid, av] : vals) {
+                if (!av.is_ptr || av.ptr.kind != PtrKind::DeviceBuffer ||
+                    av.ptr.address_space != 1u || av.ptr.metal_index >= 31u ||
+                    av.ptr.is_promoted_tp_argbuf) {
+                    continue;
+                }
+                bool ok_direct_ro = true;
+                bool has_direct_load = false;
+                std::vector<const AirInst *> direct_loads;
+                std::unordered_set<uint32_t> dseen;
+                std::vector<uint32_t> dwl;
+                dseen.insert(pvid);
+                dwl.push_back(pvid);
+                for (size_t wi = 0u; wi < dwl.size() && ok_direct_ro; ++wi) {
+                    const uint32_t cur_v = dwl[wi];
+                    auto uit = uses.find(cur_v);
+                    if (uit == uses.end()) continue;
+                    for (const AirInst *ui : uit->second) {
+                        if (!ui) continue;
+                        if (ui->kind == InstKind::Gep || ui->kind == InstKind::Cast) {
+                            if (ui->value_id != 0u && dseen.insert(ui->value_id).second) {
+                                dwl.push_back(ui->value_id);
+                            }
+                        } else if (ui->kind == InstKind::Select) {
+                            if (ui->operands.size() >= 3u &&
+                                (ui->operands[1] == cur_v || ui->operands[2] == cur_v)) {
+                                if (ui->value_id != 0u && dseen.insert(ui->value_id).second) {
+                                    dwl.push_back(ui->value_id);
+                                }
+                            } else {
+                                ok_direct_ro = false;
+                                break;
+                            }
+                        } else if (ui->kind == InstKind::Phi) {
+                            if (ui->value_id != 0u && dseen.insert(ui->value_id).second) {
+                                dwl.push_back(ui->value_id);
+                            }
+                        } else if (ui->kind == InstKind::Load) {
+                            if (!ui->operands.empty() && ui->operands[0] == cur_v) {
+                                has_direct_load = true;
+                                direct_loads.push_back(ui);
+                            } else {
+                                ok_direct_ro = false;
+                                break;
+                            }
+                        } else if (ui->kind == InstKind::Cmp) {
+                            // Pointer null/equality check is read-only.
+                            continue;
+                        } else {
+                            // Store, AtomicRmw, CmpXchg, Call, PtrToInt, etc. -> conservatively reject.
+                            ok_direct_ro = false;
+                            break;
+                        }
+                    }
+                }
+                if (!ok_direct_ro || !has_direct_load) continue;
+                for (const AirInst *li : direct_loads) {
+                    auto pit = inst_pos.find(li);
+                    if (pit == inst_pos.end()) {
+                        ok_direct_ro = false;
+                        break;
+                    }
+                    const uint32_t bL = pit->second.first;
+                    const uint32_t iL = pit->second.second;
+                    for (const auto &ws : dev_writes) {
+                        if (ws.bb == bL) {
+                            if (ws.idx < iL || ((cfg_reach_mask[ws.bb] >> bL) & 1ULL)) {
+                                ok_direct_ro = false;
+                                break;
+                            }
+                        } else if ((cfg_reach_mask[ws.bb] >> bL) & 1ULL) {
+                            ok_direct_ro = false;
+                            break;
+                        }
+                    }
+                    if (!ok_direct_ro) break;
+                }
+                if (ok_direct_ro) {
+                    cfg_ro_direct_dev_mask_ |= (1u << av.ptr.metal_index);
+                }
+            }
+        }
+        for (const auto &bb : fn.blocks) {
+            for (const auto &inst : bb.insts) {
+                if (inst.kind != InstKind::Load || inst.value_id == 0u || inst.operands.empty()) continue;
+                if (inst.type_id >= cur_mod_->types.size()) continue;
+                const AirType &lt = cur_mod_->types[inst.type_id];
+                if (lt.kind != TypeKind::Pointer) continue;
+                // v322: Promote read-only opaque Texture/Sampler handles loaded at constant offset
+                // from Tier-2 Argument Buffers directly into static per-stage bindless slots
+                // (`base0`/`base1`), eliminating `s2en.uniform.base2`, `alias.tex` pairs, and
+                // unlocking preamble TP descriptor prefetch + hardware FS initial texture prefetch!
+                if (!lt.is_opaque_ptr && lt.elem_type < cur_mod_->types.size() &&
+                    cur_mod_->types[lt.elem_type].kind == TypeKind::Opaque) {
+                    if (!disable_argbuf_tex_promote()) {
+                        const std::string &oname = cur_mod_->types[lt.elem_type].name;
+                        const bool is_tex_type =
+                            (oname.find("texture") != std::string::npos || oname.find("depth") != std::string::npos) &&
+                            oname.find("visible_function_table") == std::string::npos &&
+                            oname.find("intersection_function_table") == std::string::npos;
+                        const bool is_smp_type = (!is_tex_type && oname.find("sampler") != std::string::npos);
+                        if (is_tex_type || is_smp_type) {
+                            auto is_ro_tex_intrinsic = [](const std::string &cn, bool for_tex, size_t arg_idx) -> bool {
+                                if (for_tex) {
+                                    if (arg_idx != 0u) return false;
+                                    return starts_with(cn, "air.sample_texture_") ||
+                                           starts_with(cn, "air.sample_depth_") ||
+                                           starts_with(cn, "air.sample_compare_") ||
+                                           starts_with(cn, "air.read_texture_") ||
+                                           starts_with(cn, "air.read_depth_") ||
+                                           starts_with(cn, "air.gather_") ||
+                                           starts_with(cn, "air.get_width_") ||
+                                           starts_with(cn, "air.get_height_") ||
+                                           starts_with(cn, "air.get_depth_") ||
+                                           starts_with(cn, "air.get_array_size_") ||
+                                           starts_with(cn, "air.get_num_mip_levels_") ||
+                                           starts_with(cn, "air.get_num_samples_") ||
+                                           starts_with(cn, "air.calculate_clamped_lod_") ||
+                                           starts_with(cn, "air.calculate_unclamped_lod_");
+                                }
+                                if (arg_idx != 1u) return false;
+                                return starts_with(cn, "air.sample_texture_") ||
+                                       starts_with(cn, "air.sample_depth_") ||
+                                       starts_with(cn, "air.sample_compare_") ||
+                                       starts_with(cn, "air.gather_") ||
+                                       starts_with(cn, "air.calculate_clamped_lod_") ||
+                                       starts_with(cn, "air.calculate_unclamped_lod_");
+                            };
+                            std::string rej_reason;
+                            auto check_handle_uses = [&](auto &self, const AirFunction &cfn,
+                                                         const std::unordered_map<uint32_t, std::vector<const AirInst *>> *use_map,
+                                                         uint32_t root_vid, bool for_tex, int depth,
+                                                         bool &saw_leaf) -> bool {
+                                if (depth > 4) {
+                                    if (vlog) rej_reason = "depth>4";
+                                    return false;
+                                }
+                                std::unordered_map<uint32_t, std::vector<const AirInst *>> local_uses;
+                                if (!use_map) {
+                                    for (const auto &cbb : cfn.blocks) {
+                                        for (const auto &ci : cbb.insts) {
+                                            for (uint32_t op : ci.operands) {
+                                                if (op != 0u) local_uses[op].push_back(&ci);
+                                            }
+                                            for (const auto &inc : ci.phi) {
+                                                if (inc.val_id != 0u) local_uses[inc.val_id].push_back(&ci);
+                                            }
+                                        }
+                                    }
+                                    use_map = &local_uses;
+                                }
+                                std::vector<uint32_t> wl = {root_vid};
+                                std::unordered_set<uint32_t> vis = {root_vid};
+                                for (size_t wi = 0u; wi < wl.size(); ++wi) {
+                                    const uint32_t v = wl[wi];
+                                    auto uit = use_map->find(v);
+                                    if (uit == use_map->end()) continue;
+                                    for (const AirInst *u : uit->second) {
+                                        if (!u) continue;
+                                        if (u->kind == InstKind::Cast &&
+                                            (u->opcode == 11u || u->opcode == 12u || u->opcode == 0xFFFFu) &&
+                                            u->type_id < cur_mod_->types.size() &&
+                                            cur_mod_->types[u->type_id].kind == TypeKind::Pointer) {
+                                            if (u->value_id != 0u && vis.insert(u->value_id).second) {
+                                                wl.push_back(u->value_id);
+                                            }
+                                            continue;
+                                        }
+                                        if (u->kind == InstKind::Call) {
+                                            const AirFunction *callee = cur_mod_->lookup_function(u->callee_val_id);
+                                            if (!callee) {
+                                                if (vlog) rej_reason = "call_null_callee";
+                                                return false;
+                                            }
+                                            if (callee->is_declaration) {
+                                                bool matched_any = false;
+                                                for (size_t ai = 0u; ai < u->operands.size(); ++ai) {
+                                                    if (u->operands[ai] == v) {
+                                                        if (!is_ro_tex_intrinsic(callee->name, for_tex, ai)) {
+                                                            if (vlog) rej_reason = "decl:" + callee->name + "@a" + std::to_string(ai);
+                                                            return false;
+                                                        }
+                                                        matched_any = true;
+                                                        saw_leaf = true;
+                                                    }
+                                                }
+                                                if (!matched_any) {
+                                                    if (vlog) rej_reason = "decl_unmatched:" + callee->name;
+                                                    return false;
+                                                }
+                                                continue;
+                                            }
+                                            // Internal helper function: recursively verify every parameter slot receiving `v`.
+                                            if (callee->blocks.empty()) {
+                                                if (vlog) rej_reason = "empty_callee:" + callee->name;
+                                                return false;
+                                            }
+                                            for (size_t ai = 0u; ai < u->operands.size(); ++ai) {
+                                                if (u->operands[ai] != v) continue;
+                                                if (ai >= callee->arg_value_ids.size()) {
+                                                    if (vlog) rej_reason = "arg_oob:" + callee->name;
+                                                    return false;
+                                                }
+                                                if (!self(self, *callee, nullptr, callee->arg_value_ids[ai],
+                                                          for_tex, depth + 1, saw_leaf)) {
+                                                    return false;
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        // Cmp (null check), Store, Select, Phi, PtrToInt, etc. -> keep on dynamic base2/3.
+                                        if (vlog) {
+                                            rej_reason = "inst_kind=" + std::to_string(static_cast<unsigned>(u->kind)) +
+                                                         "_op=" + std::to_string(u->opcode);
+                                        }
+                                        return false;
+                                    }
+                                }
+                                return true;
+                            };
+                            bool saw_leaf = false;
+                            if (check_handle_uses(check_handle_uses, fn, &uses, inst.value_id,
+                                                  is_tex_type, 0, saw_leaf) && saw_leaf) {
+                                PromotedArgbufDynInfo pal{};
+                                pal.ssbo_mode = is_tex_type ? 4u : 5u;
+                                promotable_argbuf_tp_loads_[inst.value_id] = pal;
+                            } else if (vlog) {
+                                std::fprintf(stderr, "[NM-AIR-TEX-REJ] fn=%s v=%u type=%s saw_leaf=%d reason=%s\n",
+                                             entry_.func_name.c_str(), inst.value_id, oname.c_str(),
+                                             saw_leaf ? 1 : 0,
+                                             rej_reason.empty() ? "no_leaf" : rej_reason.c_str());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Promote read-only constant-space (addrspace 2 = Vulkan UNIFORM_BUFFER /
+                // UNIFORM_BUFFER_DYNAMIC) pointers AND strictly read-only device-space (addrspace 1)
+                // argbuf pointers to bindless UBO / SSBO / 1D R8_UINT descriptors.
+                const bool is_as2 = (lt.addr_space == 2u);
+                const bool is_ro_as1 =
+                    (lt.addr_space == 1u && !module_has_device_writes_ &&
+                     (!disable_as1_ubo_promote() || !disable_as1_ssbo_promote()));
+                const bool is_devwr_ro_as1 =
+                    (lt.addr_space == 1u && can_check_devwr_ro);
+                if (!is_as2 && !is_ro_as1 && !is_devwr_ro_as1) {
+                    if (vlog && (lt.addr_space == 1u || lt.addr_space == 2u)) {
+                        std::fprintf(stderr, "[NM-AIR-UBO-REJ] fn=%s v=%u reason=as%u_devwr%d\n",
+                                     entry_.func_name.c_str(), inst.value_id, lt.addr_space,
+                                     module_has_device_writes_ ? 1 : 0);
+                    }
+                    continue;
+                }
+
+                // Step 1: Check whether all immediate non-Cast uses of `inst.value_id` are byte GEPs
+                // adding the exact same `spvDynamicOffsets[k]` load (Pattern B).
+                bool have_dyn = false;
+                bool all_roots_dyn = true;
+                bool saw_any_root_use = false;
+                uint8_t dyn_buf = 0xFFu;
+                uint16_t dyn_off = 0u;
+                std::vector<std::pair<uint32_t, uint32_t>> cand_folded_geps;
+                {
+                    std::vector<uint32_t> rwork = {inst.value_id};
+                    std::unordered_set<uint32_t> rvis = {inst.value_id};
+                    for (size_t ri = 0; ri < rwork.size(); ++ri) {
+                        auto uit = uses.find(rwork[ri]);
+                        if (uit == uses.end()) continue;
+                        for (const AirInst *u : uit->second) {
+                            if (u->kind == InstKind::Cast &&
+                                (u->opcode == 11u || u->opcode == 12u || u->opcode == 0xFFFFu) &&
+                                u->type_id < cur_mod_->types.size() &&
+                                cur_mod_->types[u->type_id].kind == TypeKind::Pointer) {
+                                if (u->value_id != 0u && rvis.insert(u->value_id).second) {
+                                    rwork.push_back(u->value_id);
+                                }
+                                continue;
+                            }
+                            saw_any_root_use = true;
+                            uint8_t db = 0xFFu;
+                            uint16_t doff = 0u;
+                            uint32_t rem = 0u;
+                            bool matched_this = false;
+                            if (u->kind == InstKind::Gep &&
+                                (u->operands.size() == 2u || u->operands.size() == 3u) &&
+                                u->operands[0] == rwork[ri] && u->value_id != 0u) {
+                                uint32_t ct_id = u->aux_type_id;
+                                if (ct_id == 0u) {
+                                    if (const AirValueRef *op0 = cur_mod_->lookup_value(&fn, u->operands[0]);
+                                        op0 && op0->type_id < cur_mod_->types.size() &&
+                                        cur_mod_->types[op0->type_id].kind == TypeKind::Pointer) {
+                                        ct_id = cur_mod_->types[op0->type_id].elem_type;
+                                    }
+                                }
+                                uint32_t dyn_idx_vid = 0u;
+                                if (u->operands.size() == 2u && ct_id != 0u &&
+                                    cur_mod_->type_size_bytes(ct_id) == 1u) {
+                                    dyn_idx_vid = u->operands[1];
+                                } else if (u->operands.size() == 3u && ct_id < cur_mod_->types.size() &&
+                                           cur_mod_->types[ct_id].kind == TypeKind::Array &&
+                                           cur_mod_->type_size_bytes(cur_mod_->types[ct_id].elem_type) == 1u) {
+                                    const AirConstant *c1 = cur_mod_->lookup_constant(&fn, u->operands[1]);
+                                    if (c1 && (c1->kind == ValueKind::ConstNull ||
+                                               (c1->kind == ValueKind::ConstInt && c1->int_val == 0))) {
+                                        dyn_idx_vid = u->operands[2];
+                                    }
+                                }
+                                if (dyn_idx_vid != 0u &&
+                                    match_dyn_gep_index(dyn_idx_vid, db, doff, rem)) {
+                                    if (!have_dyn) {
+                                        have_dyn = true;
+                                        dyn_buf = db;
+                                        dyn_off = doff;
+                                        matched_this = true;
+                                    } else if (dyn_buf == db && dyn_off == doff) {
+                                        matched_this = true;
+                                    }
+                                }
+                            }
+                            if (matched_this) {
+                                cand_folded_geps.push_back({u->value_id, rem});
+                            } else {
+                                all_roots_dyn = false;
+                            }
+                        }
+                    }
+                }
+                // If some root GEPs added spvDynamicOffsets and others did not (or disagreed),
+                // refuse promotion so we never partially fold or clip a dynamic ring buffer!
+                if (have_dyn && !all_roots_dyn) {
+                    if (vlog) {
+                        std::fprintf(stderr, "[NM-AIR-UBO-REJ] fn=%s v=%u as=%u reason=mixed_dyn(b%u+%u)\n",
+                                     entry_.func_name.c_str(), inst.value_id, lt.addr_space,
+                                     static_cast<unsigned>(dyn_buf), static_cast<unsigned>(dyn_off));
+                    }
+                    continue;
+                }
+                const bool fold_dyn = have_dyn && all_roots_dyn && saw_any_root_use;
+
+                // Step 2: Walk ALL transitive uses to guarantee strictly read-only Gep/Cast/Load usage
+                // and compute exact max_const_end when all load offsets are compile-time constants
+                // (used by runtime to minimally stage 4B/8B-aligned Metal constant sub-allocations).
+                bool ok = true;
+                bool has_load = false;
+                bool all_loads_const = true;
+                bool all_loads_u8_scalar = true;
+                bool all_loads_ge32 = true;
+                uint64_t max_const_end = 0ULL;
+                std::vector<const AirInst *> reached_loads;
+                const char *rej_reason = "no_load";
+                uint32_t rej_kind = 0u, rej_opc = 0u, rej_opsz = 0u;
+                std::unordered_map<uint32_t, uint32_t> cand_folded_map;
+                if (fold_dyn) {
+                    for (const auto &[gvid, rvid] : cand_folded_geps) {
+                        cand_folded_map[gvid] = rvid;
+                    }
+                }
+                std::unordered_map<uint32_t, std::pair<bool, uint64_t>> off_map;
+                off_map[inst.value_id] = {true, 0ULL};
+                std::vector<uint32_t> worklist;
+                std::unordered_set<uint32_t> visited;
+                worklist.push_back(inst.value_id);
+                visited.insert(inst.value_id);
+                for (size_t wi = 0; wi < worklist.size() && ok; ++wi) {
+                    const uint32_t vid = worklist[wi];
+                    const auto cur_off = off_map[vid];
+                    auto uit = uses.find(vid);
+                    if (uit == uses.end()) continue;
+                    for (const AirInst *u : uit->second) {
+                        if (u->kind == InstKind::Gep) {
+                            if (u->operands.empty() || u->operands[0] != vid) {
+                                ok = false;
+                                break;
+                            }
+                            if (u->value_id != 0u && visited.insert(u->value_id).second) {
+                                std::pair<bool, uint64_t> next_off = {false, 0ULL};
+                                auto fit = cand_folded_map.find(u->value_id);
+                                if (fit != cand_folded_map.end()) {
+                                    if (fit->second == 0u) {
+                                        next_off = {true, 0ULL};
+                                    } else if (const AirConstant *rc = cur_mod_->lookup_constant(&fn, fit->second);
+                                               rc && rc->kind == ValueKind::ConstInt && rc->int_val >= 0) {
+                                        next_off = {true, static_cast<uint64_t>(rc->int_val)};
+                                    }
+                                } else if (cur_off.first && u->operands.size() >= 2u) {
+                                    uint32_t ct_id = u->aux_type_id;
+                                    if (ct_id == 0u) {
+                                        if (const AirValueRef *op0 = cur_mod_->lookup_value(&fn, u->operands[0]);
+                                            op0 && op0->type_id < cur_mod_->types.size() &&
+                                            cur_mod_->types[op0->type_id].kind == TypeKind::Pointer) {
+                                            ct_id = cur_mod_->types[op0->type_id].elem_type;
+                                        }
+                                    }
+                                    bool step_const = (ct_id != 0u);
+                                    uint64_t step_bo = 0ULL;
+                                    for (size_t gi = 1u; gi < u->operands.size() && step_const; ++gi) {
+                                        const AirConstant *ic = cur_mod_->lookup_constant(&fn, u->operands[gi]);
+                                        uint64_t iv = 0ULL;
+                                        if (ic && ic->kind == ValueKind::ConstNull) {
+                                            iv = 0ULL;
+                                        } else if (ic && ic->kind == ValueKind::ConstInt && ic->int_val >= 0) {
+                                            iv = static_cast<uint64_t>(ic->int_val);
+                                        } else {
+                                            step_const = false;
+                                            break;
+                                        }
+                                        if (gi == 1u) {
+                                            step_bo += iv * static_cast<uint64_t>(cur_mod_->type_size_bytes(ct_id));
+                                        } else if (ct_id < cur_mod_->types.size()) {
+                                            const AirType &ct = cur_mod_->types[ct_id];
+                                            if (ct.kind == TypeKind::Struct) {
+                                                step_bo += cur_mod_->struct_field_offset(ct_id, static_cast<uint32_t>(iv));
+                                                if (iv < ct.fields.size()) ct_id = ct.fields[static_cast<size_t>(iv)];
+                                                else step_const = false;
+                                            } else if (ct.kind == TypeKind::Array) {
+                                                const uint32_t esz = cur_mod_->type_size_bytes(ct.elem_type);
+                                                const uint32_t eal = cur_mod_->type_align_bytes(ct.elem_type);
+                                                const uint64_t str = (eal > 1u) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
+                                                step_bo += iv * str;
+                                                ct_id = ct.elem_type;
+                                            } else if (ct.kind == TypeKind::Vector) {
+                                                step_bo += iv * static_cast<uint64_t>(cur_mod_->type_size_bytes(ct.elem_type));
+                                                ct_id = ct.elem_type;
+                                            } else {
+                                                step_const = false;
+                                            }
+                                        } else {
+                                            step_const = false;
+                                        }
+                                    }
+                                    if (step_const) {
+                                        next_off = {true, cur_off.second + step_bo};
+                                    }
+                                }
+                                off_map[u->value_id] = next_off;
+                                worklist.push_back(u->value_id);
+                            }
+                        } else if (u->kind == InstKind::Cast) {
+                            if ((u->opcode != 11u && u->opcode != 12u && u->opcode != 0xFFFFu) ||
+                                u->type_id >= cur_mod_->types.size() ||
+                                cur_mod_->types[u->type_id].kind != TypeKind::Pointer) {
+                                ok = false;
+                                rej_reason = "bad_cast";
+                                rej_kind = static_cast<uint32_t>(u->kind);
+                                rej_opc = u->opcode;
+                                rej_opsz = static_cast<uint32_t>(u->operands.size());
+                                break;
+                            }
+                            if (u->value_id != 0u && visited.insert(u->value_id).second) {
+                                off_map[u->value_id] = cur_off;
+                                worklist.push_back(u->value_id);
+                            }
+                        } else if (u->kind == InstKind::Load) {
+                            if (u->operands.empty() || u->operands[0] != vid || type_uses_bfloat(u->type_id)) {
+                                ok = false;
+                                rej_reason = "bad_load";
+                                break;
+                            }
+                            if (u->type_id < cur_mod_->types.size()) {
+                                uint32_t lnc = 1, lbs = 32;
+                                bool lfp = false;
+                                const bool is_ptr_ld = (cur_mod_->types[u->type_id].kind == TypeKind::Pointer);
+                                const bool got_vi = !is_ptr_ld && get_vec_info(u->type_id, lnc, lbs, lfp);
+                                if (no_sub32 && got_vi && lbs < 32u) {
+                                    ok = false;
+                                    rej_reason = "sub32";
+                                    break;
+                                }
+                                if (!got_vi || lfp || lnc != 1u || lbs != 8u) {
+                                    all_loads_u8_scalar = false;
+                                }
+                                if (is_ptr_ld || !got_vi || lbs < 32u) {
+                                    all_loads_ge32 = false;
+                                }
+                            } else {
+                                all_loads_u8_scalar = false;
+                                all_loads_ge32 = false;
+                            }
+                            if (cur_off.first) {
+                                uint64_t lsz = cur_mod_->type_size_bytes(u->type_id);
+                                if (lsz == 0ULL) lsz = 16ULL;
+                                if (cur_off.second + lsz > max_const_end) {
+                                    max_const_end = cur_off.second + lsz;
+                                }
+                            } else {
+                                all_loads_const = false;
+                            }
+                            if (is_devwr_ro_as1) reached_loads.push_back(u);
+                            has_load = true;
+                        } else {
+                            ok = false;
+                            rej_reason = "bad_use";
+                            rej_kind = static_cast<uint32_t>(u->kind);
+                            rej_opc = u->opcode;
+                            rej_opsz = static_cast<uint32_t>(u->operands.size());
+                            break;
+                        }
+                    }
+                }
+                if (ok && has_load) {
+                    uint8_t promote_ssbo_mode = 0u;
+                    if (is_devwr_ro_as1) {
+                        // Verify NO device write in `fn` can reach any reached load (same block
+                        // earlier or via any CFG/loop path) and no write targets the same argbuf field.
+                        uint64_t cbo = 0ULL;
+                        bool cconst = false;
+                        uint32_t croot = 0u;
+                        trace_const_ptr_chain(fn, inst.operands[0], 0u, cbo, cconst, croot);
+                        bool safe_ro = true;
+                        const char *dw_why = "write_reaches_load";
+                        for (const AirInst *ld : reached_loads) {
+                            auto pit = inst_pos.find(ld);
+                            if (pit == inst_pos.end()) { safe_ro = false; break; }
+                            const uint32_t bL = pit->second.first;
+                            const uint32_t iL = pit->second.second;
+                            for (const auto &ws : dev_writes) {
+                                if (cconst && ws.has_ab_src && ws.ab_root == croot && ws.ab_bo == cbo) {
+                                    safe_ro = false;
+                                    dw_why = "same_ab_slot";
+                                    break;
+                                }
+                                if (ws.bb == bL) {
+                                    if (ws.idx <= iL || ((cfg_reach_mask[ws.bb] >> bL) & 1ULL)) {
+                                        safe_ro = false;
+                                        break;
+                                    }
+                                } else if ((cfg_reach_mask[ws.bb] >> bL) & 1ULL) {
+                                    safe_ro = false;
+                                    break;
+                                }
+                            }
+                            if (!safe_ro) break;
+                        }
+                        if (!safe_ro) {
+                            if (vlog) {
+                                std::fprintf(stderr, "[NM-AIR-UBO-REJ] fn=%s v=%u as=1 reason=devwr_%s\n",
+                                             entry_.func_name.c_str(), inst.value_id, dw_why);
+                            }
+                            continue;
+                        }
+                        const bool fs_dyn_ubo_ok =
+                            (!disable_as1_ubo_promote() && !disable_fs_dyn_as1_ubo() &&
+                             entry_.stage == AirStage::Fragment && !all_loads_const &&
+                             all_loads_ge32 && !fold_dyn);
+                        const bool ubo_ok = (!disable_as1_ubo_promote() && all_loads_const &&
+                                             max_const_end > 0ULL && max_const_end <= 65536ULL) ||
+                                            fs_dyn_ubo_ok;
+                        if (!ubo_ok) {
+                            promote_ssbo_mode = fs_tp_saturated
+                                                    ? 3u
+                                                    : ((all_loads_u8_scalar && !disable_as1_u8_texbuf()) ? 2u : 1u);
+                        }
+                    } else if (is_ro_as1) {
+                        const bool fs_dyn_ubo_ok =
+                            (!disable_as1_ubo_promote() && !disable_fs_dyn_as1_ubo() &&
+                             entry_.stage == AirStage::Fragment && !all_loads_const &&
+                             all_loads_ge32 && !fold_dyn);
+                        const bool ubo_ok = (!disable_as1_ubo_promote() && all_loads_const &&
+                                             max_const_end > 0ULL && max_const_end <= 65536ULL) ||
+                                            fs_dyn_ubo_ok;
+                        if (!ubo_ok) {
+                            if (!disable_as1_ssbo_promote()) {
+                                // Strictly read-only dynamic-index device storage buffer:
+                                // mode 3 = TP-saturated Fragment shader (>= 16 static tex ops, e.g.
+                                //          DeferredIlluminationPS): hardware-bounds-checked FMT6_16_UINT
+                                //          SSBO routed via LSU (`ldib.b.untyped.1d.*`) instead of TP
+                                //          (`isam.v`) AND instead of raw unguarded 64-bit `ldg.a`!
+                                // mode 2 = pure-i8 1D FMT6_8_UINT buffer texture (single-insn isam.1d),
+                                // mode 1 = general 1D FMT6_16_UINT SSBO (isam.v through 32 KiB/SP TP L1).
+                                promote_ssbo_mode = fs_tp_saturated
+                                                        ? 3u
+                                                        : ((all_loads_u8_scalar && !disable_as1_u8_texbuf()) ? 2u : 1u);
+                            } else {
+                                if (vlog) {
+                                    std::fprintf(stderr, "[NM-AIR-UBO-REJ] fn=%s v=%u as=1 dyn=%d reason=as1_nonconst(tex=%u,allc=%d,max=%llu)\n",
+                                                 entry_.func_name.c_str(), inst.value_id, fold_dyn ? 1 : 0,
+                                                 fn_tex_ops, all_loads_const ? 1 : 0,
+                                                 static_cast<unsigned long long>(max_const_end));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    PromotedArgbufDynInfo dinfo{};
+                    dinfo.ssbo_mode = promote_ssbo_mode;
+                    // For bindless SSBOs (ssbo_mode != 0) when Direct ST6 UBOs are active, avoid folding
+                    // spvDynamicOffsets into the bindless descriptor VA so per-batch dynamic-offset
+                    // updates stay purely in Direct ST6 UBO c[] without flushing SP_GFX_BINDLESS_BASE[0]!
+                    const bool keep_fold_dyn =
+                        fold_dyn && (promote_ssbo_mode == 0u || !can_use_direct_st6_ubo() || allow_ssbo_dyn_fold());
+                    if (keep_fold_dyn) {
+                        dinfo.dyn_buf_idx = dyn_buf;
+                        dinfo.dyn_byte_off = dyn_off;
+                        for (const auto &[gvid, rvid] : cand_folded_geps) {
+                            folded_argbuf_dyn_geps_[gvid] = rvid;
+                        }
+                    }
+                    if (promote_ssbo_mode == 0u && all_loads_const && max_const_end > 0ULL && max_const_end <= 65536ULL) {
+                        dinfo.max_bytes = static_cast<uint32_t>((max_const_end + 15ULL) & ~15ULL);
+                    }
+                    promotable_argbuf_tp_loads_[inst.value_id] = dinfo;
+                } else if (vlog) {
+                    std::fprintf(stderr, "[NM-AIR-UBO-REJ] fn=%s v=%u as=%u dyn=%d reason=%s(k=%u,op=%u,n=%u) has_ld=%d\n",
+                                 entry_.func_name.c_str(), inst.value_id, lt.addr_space, fold_dyn ? 1 : 0,
+                                 rej_reason, rej_kind, rej_opc, rej_opsz, has_load ? 1 : 0);
+                }
+            }
+        }
+        // When compact <16 bindless slot packing is enabled, reserve exact free <16 slots for
+        // promoted ArgBuf samplers FIRST and promoted ArgBuf textures SECOND (deduplicated by
+        // (argbuf_root, field_off)), so u8/ssbo loads visited earlier in IR order cannot evict
+        // samplers/textures out of Adreno 7xx CAT5_BINDLESS_IMM (<16, zero mova1!).
+        if (is_entry && compact_slots_enabled_ && !promotable_argbuf_tp_loads_.empty()) {
+            std::unordered_set<uint64_t> uniq_smp;
+            std::unordered_set<uint64_t> uniq_tex;
+            for (const auto &bb : fn.blocks) {
+                for (const auto &inst : bb.insts) {
+                    if (inst.kind != InstKind::Load || inst.operands.empty()) continue;
+                    auto pit = promotable_argbuf_tp_loads_.find(inst.value_id);
+                    if (pit == promotable_argbuf_tp_loads_.end()) continue;
+                    const uint8_t m = pit->second.ssbo_mode;
+                    if (m != 4u && m != 5u) continue;
+                    uint64_t bo = 0ULL;
+                    bool is_c = false;
+                    uint32_t rvid = 0u;
+                    trace_const_ptr_chain(fn, inst.operands[0], 0u, bo, is_c, rvid);
+                    const uint64_t k = is_c
+                        ? ((static_cast<uint64_t>(rvid) << 32) | (bo & 0xFFFFFFFFULL))
+                        : (0x8000000000000000ULL | inst.value_id);
+                    if (m == 5u) uniq_smp.insert(k);
+                    else uniq_tex.insert(k);
+                }
+            }
+            compact_sampler_reserve_mask_lo16_ = 0u;
+            compact_tex_reserve_mask_lo16_ = 0u;
+            uint32_t need_smp = static_cast<uint32_t>(uniq_smp.size());
+            uint32_t need_tex = static_cast<uint32_t>(uniq_tex.size());
+            for (uint32_t s = 0u; s < 16u && (need_smp > 0u || need_tex > 0u); ++s) {
+                if (is_compact_slot_used(s)) continue;
+                if (need_smp > 0u) {
+                    compact_sampler_reserve_mask_lo16_ |= (1u << s);
+                    --need_smp;
+                } else if (need_tex > 0u) {
+                    compact_tex_reserve_mask_lo16_ |= (1u << s);
+                    --need_tex;
+                }
+            }
+        }
+    }
 
     bool ptr_base_matches_result_ptr_type(const PointerRef &base, uint32_t res_ptr_tid) const {
         if (!cur_mod_ || res_ptr_tid >= cur_mod_->types.size()) return true;
@@ -1243,15 +2801,106 @@ private:
         return _nir_build_bindless_resource_ir3(&b_, 32, as_u32(desc_slot), idx);
     }
 
+    static bool legacy_v34_mode() {
+        static const bool sLegacy = []() {
+            const char *e = std::getenv("NM_AIR_LEGACY_V34");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return sLegacy;
+    }
+
+    static bool is_nonneg_gep_index(nir_def *d, int depth = 0) {
+        if (!d || d->num_components != 1 || depth > 5) return false;
+        uint64_t cv = 0;
+        if (eval_const_u64(d, cv)) {
+            return sext_bits(cv, d->bit_size) >= 0;
+        }
+        nir_instr *ins = nir_def_instr(d);
+        if (!ins) return false;
+        if (ins->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(ins);
+            if (alu->op == nir_op_u2u64 || alu->op == nir_op_u2u32 ||
+                alu->op == nir_op_b2i32 || alu->op == nir_op_b2i64) {
+                return true;
+            }
+            if (alu->op == nir_op_ushr && nir_src_is_const(alu->src[1].src)) {
+                const uint32_t sh = nir_src_as_uint(alu->src[1].src);
+                return sh >= 1u && sh < d->bit_size;
+            }
+            if (alu->op == nir_op_iand) {
+                const uint64_t sign_bit = (d->bit_size >= 64u) ? (uint64_t(1) << 63u)
+                                                               : (uint64_t(1) << (d->bit_size - 1u));
+                for (int s = 0; s < 2; ++s) {
+                    if (nir_src_is_const(alu->src[s].src) &&
+                        (nir_src_as_uint(alu->src[s].src) & sign_bit) == 0u) {
+                        return true;
+                    }
+                }
+            }
+            if (alu->op == nir_op_ior) {
+                return is_nonneg_gep_index(alu->src[0].src.ssa, depth + 1) &&
+                       is_nonneg_gep_index(alu->src[1].src.ssa, depth + 1);
+            }
+            if (alu->op == nir_op_bcsel) {
+                return is_nonneg_gep_index(alu->src[1].src.ssa, depth + 1) &&
+                       is_nonneg_gep_index(alu->src[2].src.ssa, depth + 1);
+            }
+            if (alu->op == nir_op_umin) {
+                return is_nonneg_gep_index(alu->src[0].src.ssa, depth + 1) ||
+                       is_nonneg_gep_index(alu->src[1].src.ssa, depth + 1);
+            }
+            if (d->bit_size == 64u) {
+                // 64-bit unsigned index arithmetic over u2u64 (cannot wrap signed 64-bit)
+                if (alu->op == nir_op_iadd) {
+                    return is_nonneg_gep_index(alu->src[0].src.ssa, depth + 1) &&
+                           is_nonneg_gep_index(alu->src[1].src.ssa, depth + 1);
+                }
+                if (alu->op == nir_op_ishl && nir_src_is_const(alu->src[1].src)) {
+                    const uint32_t sh = nir_src_as_uint(alu->src[1].src);
+                    return sh <= 20u && is_nonneg_gep_index(alu->src[0].src.ssa, depth + 1);
+                }
+                if (alu->op == nir_op_imul) {
+                    for (int s = 0; s < 2; ++s) {
+                        if (nir_src_is_const(alu->src[s].src)) {
+                            const uint64_t k = nir_src_as_uint(alu->src[s].src);
+                            if (k <= 65536u && is_nonneg_gep_index(alu->src[1 - s].src.ssa, depth + 1)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (ins->type == nir_instr_type_intrinsic) {
+            const nir_intrinsic_op op = nir_instr_as_intrinsic(ins)->intrinsic;
+            switch (op) {
+                case nir_intrinsic_load_local_invocation_id:
+                case nir_intrinsic_load_local_invocation_index:
+                case nir_intrinsic_load_workgroup_id:
+                case nir_intrinsic_load_global_invocation_id:
+                case nir_intrinsic_load_global_invocation_index:
+                case nir_intrinsic_load_subgroup_invocation:
+                case nir_intrinsic_load_subgroup_id:
+                case nir_intrinsic_load_vertex_id:
+                case nir_intrinsic_load_instance_id:
+                    return true;
+                default:
+                    break;
+            }
+        }
+        return false;
+    }
+
     nir_def *effective_global_va(const PointerRef &p) {
         nir_def *base = p.global_va ? p.global_va : nir_imm_int64(&b_, 0);
         if (base->bit_size != 64) base = nir_u2u64(&b_, base);
         if (p.byte_offset) {
             uint64_t bo_c = 0;
             if (!eval_const_u64(p.byte_offset, bo_c) || bo_c != 0) {
+                const bool use_u2u64 = !legacy_v34_mode() && p.byte_offset_unsigned;
                 nir_def *off64 = (p.byte_offset->bit_size == 64)
                                      ? p.byte_offset
-                                     : nir_i2i64(&b_, p.byte_offset);
+                                     : (use_u2u64 ? nir_u2u64(&b_, p.byte_offset)
+                                                  : nir_i2i64(&b_, p.byte_offset));
                 base = nir_iadd(&b_, base, off64);
             }
         }
@@ -1292,9 +2941,11 @@ private:
             if (p.byte_offset) {
                 uint64_t bo_c = 0;
                 if (!eval_const_u64(p.byte_offset, bo_c) || bo_c != 0) {
+                    const bool use_u2u64 = !legacy_v34_mode() && p.byte_offset_unsigned;
                     nir_def *off64 = (p.byte_offset->bit_size == 64)
                                          ? p.byte_offset
-                                         : nir_i2i64(&b_, p.byte_offset);
+                                         : (use_u2u64 ? nir_u2u64(&b_, p.byte_offset)
+                                                      : nir_i2i64(&b_, p.byte_offset));
                     va = nir_iadd(&b_, va, off64);
                 }
             }
@@ -1334,6 +2985,12 @@ private:
         } else {
             dim = 2u;
         }
+    }
+
+    static void parse_tex_type_from_opaque_name(const std::string &name, uint32_t &dim,
+                                                bool &is_array, bool &is_depth) {
+        parse_tex_dim_from_intrinsic(name, dim, is_array);
+        is_depth = (name.find("depth") != std::string::npos);
     }
 
     nir_def *as_u32(nir_def *v) {
@@ -1379,13 +3036,17 @@ private:
         return r;
     }
 
-    void record_binding(uint32_t kind, const AirArgMeta &arg, uint32_t desc_slot) {
-        const uint64_t key = (static_cast<uint64_t>(kind) << 32) | desc_slot;
+    void record_binding(uint32_t kind, const AirArgMeta &arg, uint32_t desc_slot,
+                        uint32_t desc_set_override = UINT32_MAX) {
+        const uint32_t ds = (desc_set_override == UINT32_MAX) ? stage_desc_set() : desc_set_override;
+        const uint64_t key =
+            (static_cast<uint64_t>(kind) << 32) |
+            (static_cast<uint64_t>(ds & 0xFFu) << 24) | desc_slot;
         if (!recorded_bindings_.insert(key).second) return;
         NmAirBinding b{};
         b.kind = kind;
         b.metal_index = arg.location_index;
-        b.desc_set = stage_desc_set();
+        b.desc_set = ds;
         b.desc_slot = desc_slot;
         b.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
         b.address_space = arg.address_space;
@@ -1402,7 +3063,8 @@ private:
                                std::unordered_set<uint32_t> &explicit_frag_vars,
                                uint32_t &next_frag_var,
                                uint32_t &next_vert_attr,
-                               AirVal &av) {
+                               AirVal &av,
+                               bool allow_compact_slot = false) {
         auto alloc_frag_input_base = [&](uint32_t &out_base) -> bool {
             while (explicit_frag_vars.count(next_frag_var)) ++next_frag_var;
             if (next_frag_var >= 32u) {
@@ -1544,6 +3206,23 @@ private:
         }
 
         switch (arg.kind) {
+            case AirArgKind::Imageblock: {
+                if (entry_.stage != AirStage::Compute || !opts_.bindless || imageblock_stride_ ||
+                    !arg.type_size || arg.type_size>32768 || arg.address_space>4 ||
+                    arg.type_name.find("layout_explicit") == std::string::npos) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock layout or stage");
+                }
+                imageblock_stride_ = arg.type_size;
+                uses_buffer_va_table_ = true;
+                meta_.uses_bindless = true;
+                // air.imageblock_data addresses this implicit block. It
+                // is not a texture argument or a host buffer binding.
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::ThreadgroupBuffer;
+                av.ptr.address_space = 4;
+                av.ptr.byte_offset = nir_imm_int(&b_,0);
+                break;
+            }
             case AirArgKind::Buffer: {
                 av.is_ptr = true;
                 av.ptr.metal_index = arg.location_index;
@@ -1611,6 +3290,7 @@ private:
                                 b_.shader->info.num_ssbos,
                                 static_cast<uint8_t>(sub_arg.location_index + 1));
                         }
+                        mark_compact_slot_used(sub_arg.location_index);
                         record_binding(NM_AIR_BIND_BUFFER_DEVICE, sub_arg, sub_arg.location_index);
                     }
                 } else if (arg.address_space == 3) {
@@ -1628,20 +3308,34 @@ private:
                     }
                     meta_.uses_shared_mem = true;
                     record_binding(NM_AIR_BIND_BUFFER_THREADGROUP, arg, arg.location_index);
-                } else if (arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) &&
-                           arg.buffer_size > 0u && arg.buffer_size <= 65536u) {
+                } else if (((arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) &&
+                             arg.buffer_size > 0u && arg.buffer_size <= 65536u) ||
+                            (arg.arg_name == "spvDynamicOffsets" && !(arg.access & NM_AIR_ACCESS_WRITE) &&
+                             arg.buffer_size <= 65536u && can_use_direct_st6_ubo()))) {
                     av.ptr.kind = PtrKind::ConstantBuffer;
-                    if (!opts_.bindless) {
-                        b_.shader->info.num_ubos = std::max(b_.shader->info.num_ubos,
-                                                            static_cast<uint8_t>(arg.location_index + 1));
+                    av.ptr.argbuf_name = arg.arg_name;
+                    const uint32_t direct_ubo_idx = alloc_direct_st6_ubo_idx();
+                    if (direct_ubo_idx < NM_AIR_MAX_DIRECT_UBOS) {
+                        av.ptr.is_direct_st6_ubo = true;
+                        av.ptr.desc_slot = direct_ubo_idx;
+                        record_binding(NM_AIR_BIND_BUFFER_CONSTANT, arg, direct_ubo_idx,
+                                       NM_AIR_DIRECT_UBO_DESC_SET);
+                    } else {
+                        if (!opts_.bindless) {
+                            b_.shader->info.num_ubos = std::max(b_.shader->info.num_ubos,
+                                                                static_cast<uint8_t>(arg.location_index + 1));
+                        }
+                        mark_compact_slot_used(arg.location_index);
+                        record_binding(NM_AIR_BIND_BUFFER_CONSTANT, arg, arg.location_index);
                     }
-                    record_binding(NM_AIR_BIND_BUFFER_CONSTANT, arg, arg.location_index);
                 } else {
                     av.ptr.kind = PtrKind::DeviceBuffer;
+                    av.ptr.argbuf_name = arg.arg_name;
                     if (!opts_.bindless) {
                         b_.shader->info.num_ssbos = std::max(b_.shader->info.num_ssbos,
                                                              static_cast<uint8_t>(arg.location_index + 1));
                     }
+                    mark_compact_slot_used(arg.location_index);
                     record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
                 }
                 break;
@@ -1650,7 +3344,13 @@ private:
                 av.is_ptr = true;
                 av.ptr.kind = PtrKind::Texture;
                 av.ptr.metal_index = arg.location_index;
-                av.ptr.desc_slot = 32u + arg.location_index;
+                uint32_t tex_slot = 32u + arg.location_index;
+                if (allow_compact_slot && compact_slots_enabled_ && arg.location_index < 128u) {
+                    const uint32_t cs = alloc_compact_cat5_slot(1);
+                    if (cs != UINT32_MAX) tex_slot = cs;
+                }
+                mark_compact_slot_used(tex_slot);
+                av.ptr.desc_slot = tex_slot;
                 av.ptr.tex_dim = arg.tex_dim;
                 av.ptr.tex_array = arg.tex_array;
                 av.ptr.tex_depth = arg.tex_depth;
@@ -1662,7 +3362,16 @@ private:
                 av.is_ptr = true;
                 av.ptr.kind = PtrKind::Sampler;
                 av.ptr.metal_index = arg.location_index;
-                av.ptr.desc_slot = 160u + arg.location_index;
+                uint32_t smp_slot = 160u + arg.location_index;
+                if (allow_compact_slot && compact_slots_enabled_ && arg.location_index < 16u) {
+                    const uint32_t cs = alloc_compact_cat5_slot(2);
+                    if (cs != UINT32_MAX) smp_slot = cs;
+                }
+                mark_compact_slot_used(smp_slot);
+                if (arg.location_index < 16u) {
+                    compact_direct_samp_slot_[arg.location_index] = smp_slot;
+                }
+                av.ptr.desc_slot = smp_slot;
                 record_binding(NM_AIR_BIND_SAMPLER, arg, av.ptr.desc_slot);
                 break;
             }
@@ -1680,11 +3389,21 @@ private:
                 av.ptr.argbuf_fields = std::make_shared<std::vector<AirArgBufField>>(arg.argbuf_fields);
                 av.ptr.argbuf_name = arg.arg_name;
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);
-                if (!opts_.bindless) {
-                    b_.shader->info.num_ubos = std::max(b_.shader->info.num_ubos,
-                                                        static_cast<uint8_t>(arg.location_index + 1));
+                const uint32_t direct_ubo_idx =
+                    (opts_.tier2_argbuf && arg.buffer_size <= 524272u) ? alloc_direct_st6_ubo_idx() : UINT32_MAX;
+                if (direct_ubo_idx < NM_AIR_MAX_DIRECT_UBOS) {
+                    av.ptr.is_direct_st6_ubo = true;
+                    av.ptr.desc_slot = direct_ubo_idx;
+                    record_binding(NM_AIR_BIND_ARGUMENT_BUFFER, arg, direct_ubo_idx,
+                                   NM_AIR_DIRECT_UBO_DESC_SET);
+                } else {
+                    if (!opts_.bindless) {
+                        b_.shader->info.num_ubos = std::max(b_.shader->info.num_ubos,
+                                                            static_cast<uint8_t>(arg.location_index + 1));
+                    }
+                    mark_compact_slot_used(arg.location_index);
+                    record_binding(NM_AIR_BIND_ARGUMENT_BUFFER, arg, arg.location_index);
                 }
-                record_binding(NM_AIR_BIND_ARGUMENT_BUFFER, arg, arg.location_index);
                 break;
             }
             case AirArgKind::VisibleFunctionTable: {
@@ -1694,6 +3413,7 @@ private:
                 av.ptr.vft_location = arg.location_index;
                 av.ptr.desc_slot = arg.location_index;
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                mark_compact_slot_used(arg.location_index);
                 record_binding(NM_AIR_BIND_VISIBLE_FN_TABLE, arg, arg.location_index);
                 break;
             }
@@ -2041,6 +3761,154 @@ private:
         return true;
     }
 
+    // Pre-scan an unbounded addrspace(2) read-only buffer argument (e.g. MoltenVK/DXVK
+    // buffer(19) spvDynamicOffsets with buffer_size == 0): if every derived pointer in `fn`
+    // is a constant non-negative byte-offset GEP/BitCast/AddrSpaceCast feeding only Loads
+    // within 64 KiB (never stored, escaped, or dynamically indexed), infer its tight 16B-aligned
+    // byte size so it lowers to UBO `ldc.u` (shared regs, zero GPRs -> unlocks EARLYPREAMBLE
+    // and ldg.k base rematerialization!) instead of `isam.v` SSBO loads.
+    bool infer_const_addrspace2_buffer_size(const AirFunction &fn,
+                                            uint32_t arg_vid,
+                                            uint32_t &out_size) const {
+        static const bool sDisableUboPromote = []() {
+            const char *e = std::getenv("NM_AIR_DISABLE_UBO_PROMOTE");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        if (sDisableUboPromote || arg_vid == 0u) return false;
+
+        std::unordered_map<uint32_t, uint64_t> ptr_off;
+        ptr_off.emplace(arg_vid, 0ULL);
+
+        auto try_const_gep_off = [&](const AirInst &inst, uint64_t base_off, uint64_t &res_off) -> bool {
+            uint64_t off = base_off;
+            uint32_t cur_tid = inst.aux_type_id;
+            for (size_t i = 1; i < inst.operands.size(); ++i) {
+                const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[i]);
+                int64_t idx_val = 0;
+                if (ic && ic->kind == ValueKind::ConstNull) {
+                    idx_val = 0;
+                } else if (ic && ic->kind == ValueKind::ConstInt) {
+                    const uint32_t ibw = (ic->type_id < cur_mod_->types.size() &&
+                                          cur_mod_->types[ic->type_id].kind == TypeKind::Integer)
+                                             ? cur_mod_->types[ic->type_id].bit_width
+                                             : 64u;
+                    idx_val = sext_bits(ic->int_val, ibw);
+                } else {
+                    return false;
+                }
+                if (idx_val < 0) return false;
+                if (i == 1) {
+                    const uint32_t stride = cur_mod_->type_size_bytes(cur_tid);
+                    if (stride == 0u && idx_val != 0) return false;
+                    const uint64_t delta = static_cast<uint64_t>(idx_val) * static_cast<uint64_t>(stride);
+                    if (delta > 65536ULL || off > 65536ULL - delta) return false;
+                    off += delta;
+                } else {
+                    if (cur_tid >= cur_mod_->types.size()) return false;
+                    const AirType &ct = cur_mod_->types[cur_tid];
+                    if (ct.kind == TypeKind::Array) {
+                        const uint32_t esz = cur_mod_->type_size_bytes(ct.elem_type);
+                        const uint32_t eal = cur_mod_->type_align_bytes(ct.elem_type);
+                        const uint32_t stride = (eal > 1u) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
+                        const uint64_t delta = static_cast<uint64_t>(idx_val) * static_cast<uint64_t>(stride);
+                        if (delta > 65536ULL || off > 65536ULL - delta) return false;
+                        off += delta;
+                        cur_tid = ct.elem_type;
+                    } else if (ct.kind == TypeKind::Vector) {
+                        const uint32_t stride = cur_mod_->type_size_bytes(ct.elem_type);
+                        const uint64_t delta = static_cast<uint64_t>(idx_val) * static_cast<uint64_t>(stride);
+                        if (delta > 65536ULL || off > 65536ULL - delta) return false;
+                        off += delta;
+                        cur_tid = ct.elem_type;
+                    } else if (ct.kind == TypeKind::Struct) {
+                        const uint32_t fi = static_cast<uint32_t>(idx_val);
+                        if (fi >= ct.fields.size()) return false;
+                        const uint32_t foff = cur_mod_->struct_field_offset(cur_tid, fi);
+                        if (foff > 65536ULL || off > 65536ULL - foff) return false;
+                        off += foff;
+                        cur_tid = ct.fields[fi];
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            res_off = off;
+            return true;
+        };
+
+        bool changed = true;
+        for (int iter = 0; iter < 8 && changed; ++iter) {
+            changed = false;
+            for (const auto &bb : fn.blocks) {
+                for (const auto &inst : bb.insts) {
+                    if (inst.value_id == 0u || inst.operands.empty()) continue;
+                    auto it = ptr_off.find(inst.operands[0]);
+                    if (it == ptr_off.end()) continue;
+                    if (inst.kind == InstKind::Cast && (inst.opcode == 11u || inst.opcode == 12u) &&
+                        inst.type_id < cur_mod_->types.size() &&
+                        cur_mod_->types[inst.type_id].kind == TypeKind::Pointer) {
+                        if (ptr_off.emplace(inst.value_id, it->second).second) changed = true;
+                    } else if (inst.kind == InstKind::Gep) {
+                        uint64_t goff = 0;
+                        if (!try_const_gep_off(inst, it->second, goff)) return false;
+                        if (ptr_off.emplace(inst.value_id, goff).second) changed = true;
+                    }
+                }
+            }
+        }
+
+        uint64_t max_end = 0;
+        bool saw_load = false;
+        for (const auto &bb : fn.blocks) {
+            for (const auto &inst : bb.insts) {
+                bool touches = false;
+                if (inst.br_is_cond && ptr_off.count(inst.br_cond_val)) touches = true;
+                if (inst.callee_val_id != 0u && ptr_off.count(inst.callee_val_id)) touches = true;
+                for (uint32_t op : inst.operands) {
+                    if (ptr_off.count(op)) {
+                        touches = true;
+                        break;
+                    }
+                }
+                if (!touches) {
+                    for (const auto &p : inst.phi) {
+                        if (ptr_off.count(p.val_id)) {
+                            touches = true;
+                            break;
+                        }
+                    }
+                }
+                if (!touches) continue;
+
+                if (inst.kind == InstKind::Load && inst.operands.size() >= 1u &&
+                    ptr_off.count(inst.operands[0])) {
+                    const uint32_t sz = cur_mod_->type_size_bytes(inst.type_id);
+                    const uint64_t base_off = ptr_off[inst.operands[0]];
+                    if (sz == 0u || sz > 65536u || base_off > 65536ULL - sz) return false;
+                    max_end = std::max(max_end, base_off + sz);
+                    saw_load = true;
+                } else if (inst.kind == InstKind::Gep && inst.operands.size() >= 1u &&
+                           ptr_off.count(inst.operands[0]) && ptr_off.count(inst.value_id)) {
+                    // Verify no index operand is itself a tracked pointer.
+                    for (size_t i = 1; i < inst.operands.size(); ++i) {
+                        if (ptr_off.count(inst.operands[i])) return false;
+                    }
+                } else if (inst.kind == InstKind::Cast && inst.operands.size() == 1u &&
+                           ptr_off.count(inst.operands[0]) && ptr_off.count(inst.value_id)) {
+                    // Tracked BitCast / AddrSpaceCast.
+                } else {
+                    return false;
+                }
+            }
+        }
+
+        if (!saw_load || max_end == 0ULL || max_end > 65536ULL) return false;
+        const uint64_t aligned = (max_end + 15ULL) & ~15ULL;
+        if (aligned > 65536ULL) return false;
+        out_size = static_cast<uint32_t>(aligned);
+        return true;
+    }
+
     bool bind_entry_args(const AirFunction &fn, std::unordered_map<uint32_t, AirVal> &vals) {
         uint32_t next_frag_var = 0;
         uint32_t next_vert_attr = 0;
@@ -2063,6 +3931,16 @@ private:
             }
         }
 
+        reset_compact_slot_allocator(can_compact_bindless_slots());
+
+        struct ResolvedEntryArg {
+            AirArgMeta arg;
+            uint32_t vid = 0u;
+            uint32_t tid = 0u;
+            uint8_t pass = 0u; // 0 = non-tex/smp + arrays, 1 = scalar Sampler, 2 = scalar Texture
+        };
+        std::vector<ResolvedEntryArg> resolved_args;
+        resolved_args.reserve(entry_.inputs.size());
         for (const auto &raw_arg : entry_.inputs) {
             if (raw_arg.arg_index >= fn.arg_value_ids.size()) continue;
             AirArgMeta arg = raw_arg;
@@ -2090,11 +3968,52 @@ private:
 
             const uint32_t vid = fn.arg_value_ids[arg.arg_index];
             const uint32_t tid = fn.arg_type_ids[arg.arg_index];
-            AirVal av;
-            if (!bind_single_entry_arg(arg, tid, explicit_frag_vars, next_frag_var, next_vert_attr, av)) {
-                return false;
+            if (!arg.unused && arg.kind == AirArgKind::Buffer &&
+                arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) &&
+                arg.buffer_size == 0u) {
+                uint32_t inferred_sz = 0u;
+                if (infer_const_addrspace2_buffer_size(fn, vid, inferred_sz)) {
+                    arg.buffer_size = inferred_sz;
+                }
             }
-            vals[vid] = std::move(av);
+            uint8_t pass = 0u;
+            if (compact_slots_enabled_ && !arg.unused &&
+                (arg.kind == AirArgKind::Sampler || arg.kind == AirArgKind::Texture)) {
+                uint32_t ac = 0u, et = 0u;
+                bool wr = false;
+                bool is_arr = (arg.array_length > 1u) || unwrap_resource_array_type(tid, ac, et, wr);
+                if (!is_arr && tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer &&
+                    !cur_mod_->types[tid].is_opaque_ptr) {
+                    const uint32_t ptid = cur_mod_->types[tid].elem_type;
+                    uint32_t pac = 0u, pet = 0u;
+                    bool pwr = false;
+                    if (ptid != tid && ptid < cur_mod_->types.size() &&
+                        (unwrap_resource_array_type(ptid, pac, pet, pwr) ||
+                         cur_mod_->types[ptid].kind == TypeKind::Pointer)) {
+                        is_arr = true;
+                    }
+                }
+                if (!is_arr) {
+                    pass = (arg.kind == AirArgKind::Sampler) ? 1u : 2u;
+                }
+            }
+            resolved_args.push_back(ResolvedEntryArg{std::move(arg), vid, tid, pass});
+        }
+        // Pass 0: buffers/argbufs/VFTs/stage I/O/resource arrays (preserves exact varying/attr indices
+        // and reserves all fixed bindless buffer/array slots before compacting scalar samplers/textures).
+        // Pass 1: scalar samplers (highest priority for <16 CAT5_BINDLESS_IMM).
+        // Pass 2: scalar textures (second priority for <16 CAT5_BINDLESS_IMM).
+        for (uint8_t cur_pass = 0u; cur_pass <= 2u; ++cur_pass) {
+            for (const auto &ra : resolved_args) {
+                if (ra.pass != cur_pass) continue;
+                AirVal av;
+                const bool allow_compact = (cur_pass > 0u);
+                if (!bind_single_entry_arg(ra.arg, ra.tid, explicit_frag_vars, next_frag_var, next_vert_attr,
+                                           av, allow_compact)) {
+                    return false;
+                }
+                vals[ra.vid] = std::move(av);
+            }
         }
         return true;
     }
@@ -2316,7 +4235,6 @@ private:
             uint32_t stage_idx = 0;
             if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
                 slot = rkit->second;
-                stage_idx = slot - 176u;
             } else {
                 stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
                 if (stage_idx >= 16u) {
@@ -2325,6 +4243,11 @@ private:
                     return PointerRef{};
                 }
                 slot = 176u + stage_idx;
+                if (compact_slots_enabled_) {
+                    const uint32_t cs = alloc_compact_cat5_slot(2);
+                    if (cs != UINT32_MAX) slot = cs;
+                }
+                mark_compact_slot_used(slot);
                 inline_sampler_slot_by_raw_[raw_key] = slot;
 
                 NmAirInlineSamplerInfo si{};
@@ -2547,6 +4470,10 @@ private:
                      AirVal &out) {
         PointerRef pr = base;
         nir_def *off = pr.byte_offset ? pr.byte_offset : nir_imm_int(&b_, 0);
+        uint64_t init_bo = 0;
+        if (!pr.byte_offset || (eval_const_u64(pr.byte_offset, init_bo) && init_bo == 0)) {
+            pr.byte_offset_unsigned = true;
+        }
         uint32_t cur_tid = src_elem_tid;
 
         for (size_t i = 0; i < idx_val_ids.size(); ++i) {
@@ -2559,8 +4486,10 @@ private:
                     if (ic && (ic->kind == ValueKind::ConstNull || (ic->kind == ValueKind::ConstInt && ic->int_val == 0))) {
                         // offset += 0
                     } else if (ic && ic->kind == ValueKind::ConstInt) {
+                        if (ic->int_val < 0) pr.byte_offset_unsigned = false;
                         off = nir_iadd_imm(&b_, off, static_cast<int>(ic->int_val * stride));
                     } else {
+                        if (!is_nonneg_gep_index(iv.ssa)) pr.byte_offset_unsigned = false;
                         off = nir_iadd(&b_, off, nir_imul_imm(&b_, idx32, static_cast<int>(stride)));
                     }
                 }
@@ -2571,10 +4500,12 @@ private:
                     const uint32_t esz = cur_mod_->type_size_bytes(ct.elem_type);
                     const uint32_t eal = cur_mod_->type_align_bytes(ct.elem_type);
                     const uint32_t stride = (eal > 1) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
+                    if (!is_nonneg_gep_index(iv.ssa)) pr.byte_offset_unsigned = false;
                     off = nir_iadd(&b_, off, nir_imul_imm(&b_, idx32, static_cast<int>(stride)));
                     cur_tid = ct.elem_type;
                 } else if (ct.kind == TypeKind::Vector) {
                     const uint32_t stride = cur_mod_->type_size_bytes(ct.elem_type);
+                    if (!is_nonneg_gep_index(iv.ssa)) pr.byte_offset_unsigned = false;
                     off = nir_iadd(&b_, off, nir_imul_imm(&b_, idx32, static_cast<int>(stride)));
                     cur_tid = ct.elem_type;
                 } else if (ct.kind == TypeKind::Struct) {
@@ -2795,7 +4726,7 @@ private:
         return (nc == 1) ? lanes[0] : nir_vec(&b_, lanes, nc);
     }
 
-    bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out) {
+    bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out, uint32_t load_val_id = 0u) {
         if (type_uses_bfloat(res_tid)) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
         }
@@ -3072,9 +5003,79 @@ private:
                 va64 = nir_pack_64_2x32(&b_, pair);
             } else if (ptr.kind == PtrKind::ArgumentBuffer || ptr.kind == PtrKind::ConstantBuffer) {
                 nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
-                nir_def *buf = opts_.bindless
+                // Tier-2 ArgBuf Constant Pointer -> Bindless UBO (ldc.k / ldc.4) promotion:
+                // When this 64-bit constant-space (as=2) pointer is strictly read-only, bind a
+                // dedicated A6XX_UBO_0/1 descriptor in slots 200..231 at commit time (folding
+                // spvDynamicOffsets into base_va + dyn_off when present!) so constant offsets
+                // lower to hardware ldc.k in the preamble and dynamic offsets use Adreno 750's
+                // dedicated Constant Cache (ldc.4) with zero TP contention or SP Memory Read!
+                if (load_val_id != 0u && !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
+                    can_promote_argbuf_tp_in_stage()) {
+                    uint32_t tp_slot = UINT32_MAX;
+                    bool has_folded_dyn = false;
+                    uint8_t promoted_ssbo_mode = 0u;
+                    if (has_pre_an_) {
+                        if (auto pit = promoted_load_slot_.find(load_val_id); pit != promoted_load_slot_.end()) {
+                            tp_slot = pit->second;
+                            auto dit = promoted_load_has_dyn_.find(load_val_id);
+                            has_folded_dyn = (dit != promoted_load_has_dyn_.end() && dit->second);
+                            auto sit = promoted_load_ssbo_mode_.find(load_val_id);
+                            promoted_ssbo_mode = (sit != promoted_load_ssbo_mode_.end()) ? sit->second : 0u;
+                        }
+                    } else if (auto ait = promotable_argbuf_tp_loads_.find(load_val_id);
+                               ait != promotable_argbuf_tp_loads_.end()) {
+                        uint64_t bo = 0;
+                        if (eval_const_u64(off, bo) && bo <= 0xFFFFu) {
+                            promoted_ssbo_mode = ait->second.ssbo_mode;
+                            tp_slot = get_or_alloc_argbuf_tp_slot(
+                                ptr.metal_index, static_cast<uint32_t>(bo),
+                                cur_mod_->types[res_tid].addr_space,
+                                ait->second.dyn_buf_idx, ait->second.dyn_byte_off,
+                                ait->second.max_bytes, promoted_ssbo_mode);
+                            has_folded_dyn = (ait->second.dyn_buf_idx < 31u);
+                        }
+                    }
+                    const bool is_valid_tp = (tp_slot != UINT32_MAX);
+                    const bool is_direct_ubo = (is_valid_tp && (tp_slot & 0x80000000u) != 0u);
+                    if (is_direct_ubo || (is_valid_tp && tp_slot < 232u)) {
+                        out.is_ptr = true;
+                        out.ptr = PointerRef{};
+                        if (!is_direct_ubo && (promoted_ssbo_mode == 4u || promoted_ssbo_mode == 5u)) {
+                            out.ptr.kind = (promoted_ssbo_mode == 4u) ? PtrKind::Texture : PtrKind::Sampler;
+                            out.ptr.metal_index = ptr.metal_index;
+                            out.ptr.desc_slot = tp_slot;
+                            out.ptr.access = NM_AIR_ACCESS_READ;
+                            out.ptr.is_promoted_tp_argbuf = true;
+                            out.ptr.pointee_tid = cur_mod_->types[res_tid].elem_type;
+                            if (promoted_ssbo_mode == 4u &&
+                                out.ptr.pointee_tid < cur_mod_->types.size() &&
+                                cur_mod_->types[out.ptr.pointee_tid].kind == TypeKind::Opaque) {
+                                parse_tex_type_from_opaque_name(
+                                    cur_mod_->types[out.ptr.pointee_tid].name,
+                                    out.ptr.tex_dim, out.ptr.tex_array, out.ptr.tex_depth);
+                            }
+                            return true;
+                        }
+                        const bool is_promoted_ssbo = (!is_direct_ubo && promoted_ssbo_mode != 0u);
+                        out.ptr.kind = is_promoted_ssbo ? PtrKind::DeviceBuffer : PtrKind::ConstantBuffer;
+                        out.ptr.metal_index = ptr.metal_index;
+                        out.ptr.desc_slot = is_direct_ubo ? (tp_slot & 0xFFu) : tp_slot;
+                        out.ptr.is_direct_st6_ubo = is_direct_ubo;
+                        out.ptr.address_space = is_promoted_ssbo ? 1u : 2u;
+                        out.ptr.access = NM_AIR_ACCESS_READ;
+                        out.ptr.is_constant_space = !is_promoted_ssbo;
+                        out.ptr.is_promoted_tp_argbuf = true;
+                        out.ptr.is_promoted_tp_u8_buf = (!is_direct_ubo && promoted_ssbo_mode == 2u);
+                        out.ptr.is_promoted_lsu_ssbo = (!is_direct_ubo && promoted_ssbo_mode == 3u);
+                        out.ptr.has_folded_dyn_off = has_folded_dyn;
+                        out.ptr.pointee_tid = cur_mod_->types[res_tid].elem_type;
+                        out.ptr.byte_offset = nir_imm_int(&b_, 0);
+                        return true;
+                    }
+                }
+                nir_def *buf = (opts_.bindless && !ptr.is_direct_st6_ubo)
                                    ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
-                                   : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+                                   : nir_imm_int(&b_, static_cast<int>(ptr.is_direct_st6_ubo ? ptr.desc_slot : ptr.metal_index));
                 struct _nir_load_ubo_indices idx{};
                 idx.align_mul = std::max(4u, align);
                 idx.align_offset = 0;
@@ -3088,6 +5089,15 @@ private:
                                    ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                    : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
                 struct _nir_load_ssbo_indices idx{};
+                const bool is_cfg_ro_direct =
+                    !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
+                    ((cfg_ro_direct_dev_mask_ & (1u << ptr.metal_index)) != 0u);
+                if (ptr.is_promoted_lsu_ssbo) {
+                    idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_COHERENT);
+                } else if (ptr.is_promoted_tp_argbuf || ptr.address_space == 2u ||
+                           !module_has_device_writes_ || is_cfg_ro_direct) {
+                    idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+                }
                 idx.align_mul = std::max(4u, align);
                 idx.align_offset = 0;
                 nir_def *pair = _nir_build_load_ssbo(&b_, 2, 32, buf, off, idx);
@@ -3169,15 +5179,40 @@ private:
             return true;
         }
         if (ptr.kind == PtrKind::ConstantBuffer || ptr.kind == PtrKind::ArgumentBuffer) {
-            nir_def *buf = opts_.bindless
+            nir_def *buf = (opts_.bindless && !ptr.is_direct_st6_ubo)
                                ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
-                               : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
-            struct _nir_load_ubo_indices idx{};
-            idx.align_mul = eff_align;
-            idx.align_offset = 0;
-            idx.range_base = 0;
-            idx.range = ptr.buffer_size ? ptr.buffer_size : 65536u;
-            nir_def *v = _nir_build_load_ubo(&b_, nc, load_bs, buf, off, idx);
+                               : nir_imm_int(&b_, static_cast<int>(ptr.is_direct_st6_ubo ? ptr.desc_slot : ptr.metal_index));
+            const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
+            uint64_t const_off_u64 = 0u;
+            const bool off_is_const = eval_const_u64(off, const_off_u64);
+            auto emit_ubo_chunk = [&](uint32_t chunk_nc, nir_def *chunk_off) -> nir_def * {
+                struct _nir_load_ubo_indices idx{};
+                idx.align_mul = eff_align;
+                idx.align_offset = 0;
+                idx.range_base = 0;
+                if (ptr.is_promoted_tp_argbuf) {
+                    idx.range = off_is_const ? (chunk_nc * elem_bytes) : ~0u;
+                } else {
+                    idx.range = ptr.buffer_size ? ptr.buffer_size : 65536u;
+                }
+                return _nir_build_load_ubo(&b_, chunk_nc, load_bs, buf, chunk_off, idx);
+            };
+            nir_def *v = nullptr;
+            if (nc <= 4u) {
+                v = emit_ubo_chunk(nc, off);
+            } else {
+                nir_def *lanes[16];
+                for (uint32_t ci = 0; ci < nc; ) {
+                    const uint32_t chunk = std::min(4u, nc - ci);
+                    nir_def *coff = (ci == 0) ? off : nir_iadd_imm(&b_, off, static_cast<int>(ci * elem_bytes));
+                    nir_def *cv = emit_ubo_chunk(chunk, coff);
+                    for (uint32_t k = 0; k < chunk; ++k) {
+                        lanes[ci + k] = (chunk == 1) ? cv : nir_channel(&b_, cv, k);
+                    }
+                    ci += chunk;
+                }
+                v = nir_vec(&b_, lanes, nc);
+            }
             if (is_half_mem && !opts_.allow_fp16) v = nir_f2f32(&b_, v);
             else if (bs == 1) v = nir_i2b(&b_, v);
             out.ssa = v;
@@ -3222,17 +5257,134 @@ private:
             nir_def *buf = opts_.bindless
                                ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+            if (ptr.is_promoted_tp_u8_buf && opts_.bindless && load_bs == 8u && nc == 1u) {
+                // Pure-i8 promoted Tier-2 ArgBuf buffer packed as 1D FMT6_8_UINT A6XX_TEX_BUFFER:
+                // emit single-instruction nir_texop_txf (GLSL_SAMPLER_DIM_BUF) -> hardware
+                // `isam.base1.1d (u32)(x)` through 32 KiB/SP TP L1 cache (zero shift/mask/cov)!
+                nir_tex_instr *tex = nir_tex_instr_create(b_.shader, 2u);
+                tex->op = nir_texop_txf;
+                tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+                tex->is_array = false;
+                tex->is_shadow = false;
+                tex->coord_components = 1;
+                tex->dest_type = nir_type_uint32;
+                tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, buf);
+                tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, as_u32(off));
+                nir_def_init(&tex->instr, &tex->def, 4, 32);
+                nir_builder_instr_insert(&b_, &tex->instr);
+                nir_def *u32_v = nir_channel(&b_, &tex->def, 0);
+                nir_def *v = nir_u2u8(&b_, u32_v);
+                promoted_u8_txf_u32_[v] = u32_v;
+                if (bs == 1) v = nir_i2b(&b_, v);
+                out.ssa = v;
+                return true;
+            }
             struct _nir_load_ssbo_indices idx{};
-            if (ptr.address_space == 2u) {
-                // MSL `constant` memory cannot change during the draw/dispatch, so the load may be
-                // reordered (ir3 can then hoist uniform loads into the preamble and use isam.v).
+            const bool is_cfg_ro_direct =
+                !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
+                ((cfg_ro_direct_dev_mask_ & (1u << ptr.metal_index)) != 0u);
+            const bool can_reorder_tp =
+                !ptr.is_promoted_lsu_ssbo &&
+                ((ptr.address_space == 2u) || ptr.is_promoted_tp_argbuf ||
+                 !module_has_device_writes_ || is_cfg_ro_direct);
+            if (ptr.is_promoted_lsu_ssbo) {
+                // TP-saturated Fragment shader promoted SSBO: omit ACCESS_CAN_REORDER and tag
+                // ACCESS_COHERENT so Mesa ir3 routes through LSU `ldib.b.untyped.1d.*` (hardware
+                // bounds-checked via t# SSBO descriptor, executing in parallel with saturated TP).
+                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_COHERENT);
+            } else if (can_reorder_tp) {
+                // Read-only buffer memory cannot change during the draw/dispatch, so the load may be
+                // reordered (ir3 lowers to isam.v through the 32 KiB/SP TP L1 cache and hoists uniform loads).
                 idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
             } else if (!(ptr.access & NM_AIR_ACCESS_WRITE)) {
                 idx.access = ACCESS_NON_WRITEABLE;
             }
             idx.align_mul = eff_align;
             idx.align_offset = 0;
-            nir_def *v = _nir_build_load_ssbo(&b_, nc, load_bs, buf, off, idx);
+            nir_def *v = nullptr;
+            if (ptr.is_promoted_tp_argbuf && (load_bs == 8u || load_bs == 64u || eff_align < (load_bs / 8u))) {
+                auto load_tp_u8 = [&](nir_def *boff) -> nir_def * {
+                    nir_def *a2 = nir_iand_imm(&b_, boff, ~1u);
+                    struct _nir_load_ssbo_indices bidx{};
+                    bidx.access = idx.access;
+                    bidx.align_mul = 2u;
+                    bidx.align_offset = 0u;
+                    nir_def *w16 = _nir_build_load_ssbo(&b_, 1, 16, buf, a2, bidx);
+                    nir_def *sh = nir_ishl_imm(&b_, nir_iand_imm(&b_, boff, 1u), 3u);
+                    return nir_u2u8(&b_, nir_ushr(&b_, nir_u2u32(&b_, w16), sh));
+                };
+                auto load_tp_u16 = [&](nir_def *boff, uint32_t al) -> nir_def * {
+                    if (al >= 2u) {
+                        struct _nir_load_ssbo_indices hidx{};
+                        hidx.access = idx.access;
+                        hidx.align_mul = al;
+                        hidx.align_offset = 0u;
+                        return _nir_build_load_ssbo(&b_, 1, 16, buf, boff, hidx);
+                    }
+                    nir_def *b0 = nir_u2u16(&b_, load_tp_u8(boff));
+                    nir_def *b1 = nir_u2u16(&b_, load_tp_u8(nir_iadd_imm(&b_, boff, 1)));
+                    return nir_ior(&b_, b0, nir_ishl_imm(&b_, b1, 8));
+                };
+                auto load_tp_u32 = [&](nir_def *boff, uint32_t al) -> nir_def * {
+                    if (al >= 4u) {
+                        struct _nir_load_ssbo_indices widx{};
+                        widx.access = idx.access;
+                        widx.align_mul = al;
+                        widx.align_offset = 0u;
+                        return _nir_build_load_ssbo(&b_, 1, 32, buf, boff, widx);
+                    }
+                    nir_def *h0 = nir_u2u32(&b_, load_tp_u16(boff, al));
+                    nir_def *h1 = nir_u2u32(&b_, load_tp_u16(nir_iadd_imm(&b_, boff, 2), al));
+                    return nir_ior(&b_, h0, nir_ishl_imm(&b_, h1, 16));
+                };
+                if (load_bs == 8u && nc == 2u && eff_align >= 2u) {
+                    nir_def *w16 = load_tp_u16(off, eff_align);
+                    nir_def *lanes[2] = {
+                        nir_u2u8(&b_, w16),
+                        nir_u2u8(&b_, nir_ushr_imm(&b_, nir_u2u32(&b_, w16), 8)),
+                    };
+                    v = nir_vec(&b_, lanes, 2);
+                } else if (load_bs == 8u && nc == 4u && eff_align >= 4u) {
+                    nir_def *w32 = load_tp_u32(off, eff_align);
+                    nir_def *lanes[4] = {
+                        nir_u2u8(&b_, w32),
+                        nir_u2u8(&b_, nir_ushr_imm(&b_, w32, 8)),
+                        nir_u2u8(&b_, nir_ushr_imm(&b_, w32, 16)),
+                        nir_u2u8(&b_, nir_ushr_imm(&b_, w32, 24)),
+                    };
+                    v = nir_vec(&b_, lanes, 4);
+                } else if (load_bs == 8u) {
+                    nir_def *lanes[16]{};
+                    for (uint32_t ci = 0; ci < nc; ++ci) {
+                        lanes[ci] = load_tp_u8(ci == 0u ? off : nir_iadd_imm(&b_, off, static_cast<int>(ci)));
+                    }
+                    v = (nc == 1u) ? lanes[0] : nir_vec(&b_, lanes, nc);
+                } else if (load_bs == 16u) {
+                    nir_def *lanes[16]{};
+                    for (uint32_t ci = 0; ci < nc; ++ci) {
+                        lanes[ci] = load_tp_u16(ci == 0u ? off : nir_iadd_imm(&b_, off, static_cast<int>(ci * 2u)), eff_align);
+                    }
+                    v = (nc == 1u) ? lanes[0] : nir_vec(&b_, lanes, nc);
+                } else if (load_bs == 32u) {
+                    nir_def *lanes[16]{};
+                    for (uint32_t ci = 0; ci < nc; ++ci) {
+                        lanes[ci] = load_tp_u32(ci == 0u ? off : nir_iadd_imm(&b_, off, static_cast<int>(ci * 4u)), eff_align);
+                    }
+                    v = (nc == 1u) ? lanes[0] : nir_vec(&b_, lanes, nc);
+                } else if (load_bs == 64u) {
+                    nir_def *lanes[16]{};
+                    for (uint32_t ci = 0; ci < nc; ++ci) {
+                        nir_def *bo = (ci == 0u) ? off : nir_iadd_imm(&b_, off, static_cast<int>(ci * 8u));
+                        nir_def *lo = load_tp_u32(bo, eff_align);
+                        nir_def *hi = load_tp_u32(nir_iadd_imm(&b_, bo, 4), eff_align);
+                        lanes[ci] = nir_pack_64_2x32_split(&b_, lo, hi);
+                    }
+                    v = (nc == 1u) ? lanes[0] : nir_vec(&b_, lanes, nc);
+                }
+            }
+            if (!v) {
+                v = _nir_build_load_ssbo(&b_, nc, load_bs, buf, off, idx);
+            }
             if (is_half_mem && !opts_.allow_fp16) v = nir_f2f32(&b_, v);
             else if (bs == 1) v = nir_i2b(&b_, v);
             out.ssa = v;
@@ -4251,7 +6403,7 @@ private:
         const PointerRef &tex_ptr = args[0].ptr;
         uint32_t eff_tex_dim = tex_ptr.tex_dim;
         bool is_array = tex_ptr.tex_array;
-        if (tex_ptr.kind == PtrKind::GlobalAddr) {
+        if (tex_ptr.kind == PtrKind::GlobalAddr || tex_ptr.is_promoted_tp_argbuf) {
             parse_tex_dim_from_intrinsic(name, eff_tex_dim, is_array);
         }
         const enum glsl_sampler_dim dim = tex_dim_to_glsl(eff_tex_dim);
@@ -4877,11 +7029,17 @@ private:
     uint32_t cur_fn_live_bbs_ = 0;
     uint32_t cur_fn_total_bbs_ = 0;
 
+#include "air_imageblock.inc"
+
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
                               const std::vector<AirVal> &args,
                               AirVal &out) {
         out.type_id = inst.type_id;
+
+        if (starts_with(name,"air.imageblock_") || starts_with(name,"air.get_imageblock_") ||
+            starts_with(name,"air.write_imageblock_") || starts_with(name,"air.read_imageblock_"))
+            return lower_imageblock_call(name,inst,args,out);
 
         // No-op LLVM metadata/lifetime/hint intrinsics
         if (starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||
@@ -4916,7 +7074,7 @@ private:
             out.is_ptr = true;
             out.ptr.kind = PtrKind::Sampler;
             out.ptr.metal_index = 0;
-            out.ptr.desc_slot = 160u;
+            out.ptr.desc_slot = compact_direct_samp_slot_[0];
             return true;
         }
 
@@ -5081,15 +7239,101 @@ private:
             return true;
         }
 
-        // Workgroup / SIMD barriers
+        // Workgroup / SIMD barriers:
+        // Apple AIR (verified on macOS 27.3):
+        //   air.wg.barrier(i32 %mem_flags, i32 %mem_order, i32 %scope)  [or legacy 2-arg (mem_flags, scope)]
+        //   air.simdgroup.barrier(i32 %mem_flags, i32 %mem_order, i32 %scope)
+        //   mem_flags: 0=none, 1=device, 2=threadgroup, 4=texture, 8=imageblock, 16=object_data
+        //   mem_order: 0=relaxed, 2=acquire, 3=release, 4=acq_rel, 5=seq_cst
+        //   scope:     0=thread, 1=threadgroup, 2=device, 3=system, 4=simdgroup
+        auto decode_air_barrier_args = [&](mesa_scope default_scope,
+                                           nir_variable_mode &out_modes,
+                                           nir_memory_semantics &out_sem,
+                                           mesa_scope &out_scope) {
+            // mem_flags (arg 0)
+            uint64_t mf = 0;
+            if (!args.empty() && args[0].ssa && eval_const_u64(args[0].ssa, mf)) {
+                unsigned m = 0u;
+                if (mf & 1u)  m |= nir_var_mem_ssbo | nir_var_mem_global; // mem_device
+                if (mf & 2u)  m |= nir_var_mem_shared;                    // mem_threadgroup
+                if (mf & 4u)  m |= nir_var_image;                         // mem_texture
+                if (mf & 8u)  m |= nir_var_mem_shared;                    // mem_threadgroup_imageblock
+                if (mf & 16u) m |= nir_var_mem_shared | nir_var_mem_ssbo; // mem_object_data
+                out_modes = static_cast<nir_variable_mode>(m);
+            } else {
+                out_modes = static_cast<nir_variable_mode>(
+                    nir_var_mem_shared | nir_var_mem_ssbo | nir_var_mem_global | nir_var_image);
+            }
+
+            // mem_order & scope (3-arg: (flags, order, scope); legacy 2-arg: (flags, scope))
+            uint64_t order_val = 5u; // default seq_cst
+            uint64_t scope_val = 0xFFFFu;
+            bool has_scope = false;
+            if (args.size() >= 3) {
+                if (args[1].ssa) {
+                    uint64_t ov = 5u;
+                    if (eval_const_u64(args[1].ssa, ov)) order_val = ov;
+                }
+                if (args[2].ssa) {
+                    has_scope = eval_const_u64(args[2].ssa, scope_val);
+                }
+            } else if (args.size() == 2) {
+                if (args[1].ssa) {
+                    has_scope = eval_const_u64(args[1].ssa, scope_val);
+                }
+            }
+
+            switch (order_val) {
+                case 0u: out_sem = static_cast<nir_memory_semantics>(0); break;
+                case 2u: out_sem = NIR_MEMORY_ACQUIRE; break;
+                case 3u: out_sem = NIR_MEMORY_RELEASE; break;
+                case 4u:
+                case 5u:
+                default: out_sem = NIR_MEMORY_ACQ_REL; break;
+            }
+
+            if (has_scope) {
+                switch (scope_val) {
+                    case 0u: out_scope = SCOPE_INVOCATION; break;
+                    case 4u: out_scope = SCOPE_SUBGROUP; break;
+                    case 1u: out_scope = SCOPE_WORKGROUP; break;
+                    case 2u:
+                    case 3u: out_scope = SCOPE_DEVICE; break;
+                    default: out_scope = default_scope; break;
+                }
+            } else {
+                out_scope = (out_modes & (nir_var_mem_ssbo | nir_var_mem_global | nir_var_image))
+                                ? SCOPE_DEVICE
+                                : default_scope;
+            }
+        };
+
         if (name == "air.wg.barrier" || name == "air.simdgroup.barrier") {
             struct _nir_barrier_indices idx{};
             const bool is_simd = (name == "air.simdgroup.barrier");
             if (is_simd) meta_.uses_subgroups = true;
+            if (legacy_v34_mode()) {
+                idx.execution_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
+                idx.memory_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
+                idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+                idx.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_shared | nir_var_mem_ssbo | nir_var_image);
+                _nir_build_barrier(&b_, idx);
+                return true;
+            }
+            nir_variable_mode modes = static_cast<nir_variable_mode>(0);
+            nir_memory_semantics sem = static_cast<nir_memory_semantics>(0);
+            mesa_scope mscope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
+            decode_air_barrier_args(is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, modes, sem, mscope);
             idx.execution_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
-            idx.memory_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
-            idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
-            idx.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_shared | nir_var_mem_ssbo | nir_var_image);
+            if (modes != 0 && sem != 0 && mscope > SCOPE_INVOCATION) {
+                idx.memory_scope = mscope;
+                idx.memory_semantics = sem;
+                idx.memory_modes = modes;
+            } else {
+                idx.memory_scope = SCOPE_NONE;
+                idx.memory_semantics = static_cast<nir_memory_semantics>(0);
+                idx.memory_modes = static_cast<nir_variable_mode>(0);
+            }
             _nir_build_barrier(&b_, idx);
             return true;
         }
@@ -5296,11 +7540,27 @@ private:
 
         // Memory fence & device-coherent load/store
         if (name == "air.atomic.fence") {
+            if (legacy_v34_mode()) {
+                struct _nir_barrier_indices idx{};
+                idx.execution_scope = SCOPE_NONE;
+                idx.memory_scope = SCOPE_DEVICE;
+                idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+                idx.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_ssbo | nir_var_mem_shared | nir_var_image);
+                _nir_build_barrier(&b_, idx);
+                return true;
+            }
+            nir_variable_mode modes = static_cast<nir_variable_mode>(0);
+            nir_memory_semantics sem = static_cast<nir_memory_semantics>(0);
+            mesa_scope mscope = SCOPE_DEVICE;
+            decode_air_barrier_args(SCOPE_DEVICE, modes, sem, mscope);
+            if (modes == 0 || sem == 0 || mscope <= SCOPE_INVOCATION) {
+                return true; // mem_none / memory_order_relaxed / thread scope -> no-op
+            }
             struct _nir_barrier_indices idx{};
             idx.execution_scope = SCOPE_NONE;
-            idx.memory_scope = SCOPE_DEVICE;
-            idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
-            idx.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_ssbo | nir_var_mem_shared | nir_var_image);
+            idx.memory_scope = mscope;
+            idx.memory_semantics = sem;
+            idx.memory_modes = modes;
             _nir_build_barrier(&b_, idx);
             return true;
         }
@@ -5664,6 +7924,52 @@ private:
         if ((starts_with(op, "air.pow.") || starts_with(op, "llvm.pow.")) && a0() && a1()) {
             nir_def *x = a0(), *y = a1();
             const uint32_t bs = x->bit_size;
+            // Exact direct multiplication for small constant integer exponents (2,3,4,5,6,8):
+            // preserves exact IEEE sign for negative bases without fabs/flt/bcsel guards or EFU.
+            if ((bs == 16 || bs == 32) && y->bit_size == bs &&
+                nir_def_instr(y)->type == nir_instr_type_load_const) {
+                nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(y));
+                const double yv = nir_const_value_as_float(lc->value[0], bs);
+                bool all_same = true;
+                for (unsigned c = 1; c < y->num_components; ++c) {
+                    if (nir_const_value_as_float(lc->value[c], bs) != yv) {
+                        all_same = false;
+                        break;
+                    }
+                }
+                if (all_same) {
+                    if (yv == 2.0) {
+                        out.ssa = nir_fmul(&b_, x, x);
+                        return true;
+                    }
+                    if (yv == 3.0) {
+                        out.ssa = nir_fmul(&b_, nir_fmul(&b_, x, x), x);
+                        return true;
+                    }
+                    if (yv == 4.0) {
+                        nir_def *x2 = nir_fmul(&b_, x, x);
+                        out.ssa = nir_fmul(&b_, x2, x2);
+                        return true;
+                    }
+                    if (yv == 5.0) {
+                        nir_def *x2 = nir_fmul(&b_, x, x);
+                        nir_def *x4 = nir_fmul(&b_, x2, x2);
+                        out.ssa = nir_fmul(&b_, x4, x);
+                        return true;
+                    }
+                    if (yv == 6.0) {
+                        nir_def *x2 = nir_fmul(&b_, x, x);
+                        out.ssa = nir_fmul(&b_, nir_fmul(&b_, x2, x2), x2);
+                        return true;
+                    }
+                    if (yv == 8.0) {
+                        nir_def *x2 = nir_fmul(&b_, x, x);
+                        nir_def *x4 = nir_fmul(&b_, x2, x2);
+                        out.ssa = nir_fmul(&b_, x4, x4);
+                        return true;
+                    }
+                }
+            }
             nir_def *mag = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, nir_fabs(&b_, x))));
             nir_def *is_neg = nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs));
             nir_def *is_int = nir_feq(&b_, y, nir_ftrunc(&b_, y));
@@ -6218,23 +8524,31 @@ private:
 
     bool emit_stage_outputs_list(const std::vector<AirOutputMeta> &outputs_list, const AirVal &ret_val) {
         if (entry_.stage == AirStage::Compute) return true;
-        uint32_t next_vout = 0;
         uint32_t next_vvar = 0;
         uint32_t next_fout = 0;
         std::unordered_set<uint32_t> explicit_vvars;
+        bool has_vpos_out = false;
         if (entry_.stage == AirStage::Vertex) {
             for (const auto &om : outputs_list) {
-                if (om.kind != AirOutputKind::VertexOutput) continue;
                 if (om.fc_pred_global_val_id != UINT32_MAX) {
                     uint32_t pv = 1;
                     if (eval_static_global_u32(om.fc_pred_global_val_id, pv) && pv == 0u) continue;
                 }
+                if (om.kind == AirOutputKind::Position) {
+                    has_vpos_out = true;
+                    continue;
+                }
+                if (om.kind != AirOutputKind::VertexOutput) continue;
                 uint32_t locn = 0;
                 if (parse_user_locn_tag(om.stage_io_tag, locn)) {
                     explicit_vvars.insert(locn);
                 }
             }
         }
+        // Reserve driver_location base=0 for VARYING_SLOT_POS (enum 0) so Mesa's
+        // ir3 `lower_binning` stripping non-position outputs never leaves a zeroed
+        // `so->outputs[0] = {slot=0 (VARYING_SLOT_POS), regid=0xFC}` hole!
+        uint32_t next_vout = has_vpos_out ? 1u : 0u;
         std::vector<nir_def *> clip_dists;
         std::vector<nir_def *> psize_vals;
         uint32_t psize_tid = 0;
@@ -6315,35 +8629,38 @@ private:
                         idx.src_type = is_signed_int ? nir_type_int32 : nir_type_uint32;
                     }
                 }
-                idx.base = static_cast<int>(next_vout++);
                 if (om.kind == AirOutputKind::Position) {
+                    idx.base = 0;
                     idx.io_semantics.location = VARYING_SLOT_POS;
-                } else if (om.kind == AirOutputKind::PointSize) {
-                    idx.io_semantics.location = VARYING_SLOT_PSIZ;
-                } else if (om.kind == AirOutputKind::Layer) {
-                    idx.io_semantics.location = VARYING_SLOT_LAYER;
-                } else if (om.kind == AirOutputKind::ViewportIndex) {
-                    idx.io_semantics.location = VARYING_SLOT_VIEWPORT;
                 } else {
-                    uint32_t vloc = 0;
-                    uint32_t parsed_locn = 0;
-                    if (parse_user_locn_tag(om.stage_io_tag, parsed_locn)) {
-                        if (parsed_locn >= 32u) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                                        "vertex output varying location out of range: " + om.stage_io_tag);
-                        }
-                        vloc = parsed_locn;
+                    idx.base = static_cast<int>(next_vout++);
+                    if (om.kind == AirOutputKind::PointSize) {
+                        idx.io_semantics.location = VARYING_SLOT_PSIZ;
+                    } else if (om.kind == AirOutputKind::Layer) {
+                        idx.io_semantics.location = VARYING_SLOT_LAYER;
+                    } else if (om.kind == AirOutputKind::ViewportIndex) {
+                        idx.io_semantics.location = VARYING_SLOT_VIEWPORT;
                     } else {
-                        while (explicit_vvars.count(next_vvar)) ++next_vvar;
-                        if (next_vvar >= 32u) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                                        "vertex shader exceeds 32 varying output slots");
+                        uint32_t vloc = 0;
+                        uint32_t parsed_locn = 0;
+                        if (parse_user_locn_tag(om.stage_io_tag, parsed_locn)) {
+                            if (parsed_locn >= 32u) {
+                                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                            "vertex output varying location out of range: " + om.stage_io_tag);
+                            }
+                            vloc = parsed_locn;
+                        } else {
+                            while (explicit_vvars.count(next_vvar)) ++next_vvar;
+                            if (next_vvar >= 32u) {
+                                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                            "vertex shader exceeds 32 varying output slots");
+                            }
+                            vloc = next_vvar++;
                         }
-                        vloc = next_vvar++;
-                    }
-                    idx.io_semantics.location = VARYING_SLOT_VAR0 + vloc;
-                    if (starts_with(om.stage_io_tag, "user(") || starts_with(om.stage_io_tag, "generated(")) {
-                        meta_.output_name_by_slot[idx.io_semantics.location] = om.stage_io_tag;
+                        idx.io_semantics.location = VARYING_SLOT_VAR0 + vloc;
+                        if (starts_with(om.stage_io_tag, "user(") || starts_with(om.stage_io_tag, "generated(")) {
+                            meta_.output_name_by_slot[idx.io_semantics.location] = om.stage_io_tag;
+                        }
                     }
                 }
                 idx.io_semantics.num_slots = 1;
@@ -6452,7 +8769,15 @@ private:
                 }
             }
         }
-        b_.fp_math_ctrl = (inst.flags != 0 || cur_mod_->fast_math_enabled) ? nir_fp_fast_math : nir_fp_exact;
+        // Metal Shading Language allows FP contraction (fmul+fadd -> fma/mad) by default even
+        // when fast_math is disabled (#pragma STDC FP_CONTRACT ON), matching SPIR-V/Vulkan unless
+        // NoContraction is explicitly requested. Keep nir_fp_no_reassoc | nir_fp_no_transform when
+        // fast_math is off, without setting nir_fp_no_contract so ir3 emits mad.f32/mad.f16.
+        static constexpr nir_fp_math_control kNoFastMathAllowContract =
+            static_cast<nir_fp_math_control>(nir_fp_no_reassoc | nir_fp_no_transform);
+        b_.fp_math_ctrl = (inst.flags != 0 || cur_mod_->fast_math_enabled)
+            ? nir_fp_fast_math
+            : kNoFastMathAllowContract;
         AirVal res;
         res.type_id = inst.type_id;
 
@@ -6988,6 +9313,34 @@ private:
             case InstKind::Gep: {
                 AirVal base = get_val(fn, vals, inst.operands[0]);
                 if (!base.is_ptr) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "GEP on non-pointer");
+                if (base.ptr.is_promoted_tp_argbuf && base.ptr.has_folded_dyn_off) {
+                    if (auto fit = folded_argbuf_dyn_geps_.find(inst.value_id);
+                        fit != folded_argbuf_dyn_geps_.end()) {
+                        const uint32_t rem_vid = fit->second;
+                        if (rem_vid == 0u) {
+                            res = base;
+                            res.type_id = inst.type_id;
+                            res.ptr.has_folded_dyn_off = false;
+                            if (inst.type_id < cur_mod_->types.size() &&
+                                cur_mod_->types[inst.type_id].kind == TypeKind::Pointer) {
+                                res.ptr.pointee_tid = cur_mod_->types[inst.type_id].elem_type;
+                            }
+                            vals[inst.value_id] = std::move(res);
+                            return true;
+                        }
+                        PointerRef pr = base.ptr;
+                        pr.has_folded_dyn_off = false;
+                        std::vector<uint32_t> rem_idxs;
+                        if (inst.operands.size() == 3u) {
+                            rem_idxs = {inst.operands[1], rem_vid};
+                        } else {
+                            rem_idxs = {rem_vid};
+                        }
+                        if (!compute_gep(fn, vals, pr, inst.aux_type_id, rem_idxs, inst.type_id, res)) return false;
+                        vals[inst.value_id] = std::move(res);
+                        return true;
+                    }
+                }
                 std::vector<uint32_t> idxs(inst.operands.begin() + 1, inst.operands.end());
                 if (!compute_gep(fn, vals, base.ptr, inst.aux_type_id, idxs, inst.type_id, res)) return false;
                 vals[inst.value_id] = std::move(res);
@@ -6996,7 +9349,7 @@ private:
             case InstKind::Load: {
                 AirVal pv = get_val(fn, vals, inst.operands[0]);
                 if (!pv.is_ptr) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Load from non-pointer");
-                if (!lower_load(pv.ptr, inst.type_id, inst.alignment, res)) return false;
+                if (!lower_load(pv.ptr, inst.type_id, inst.alignment, res, inst.value_id)) return false;
                 vals[inst.value_id] = std::move(res);
                 return true;
             }
@@ -7007,11 +9360,22 @@ private:
                 return lower_store(pv.ptr, vv, inst.alignment);
             }
             case InstKind::Fence: {
+                if (!legacy_v34_mode()) {
+                    // LLVM ordering <= 2 (NotAtomic/Unordered/Monotonic) or singlethread scope (0) -> no-op
+                    if (inst.opcode <= 2u || inst.flags == 0u) return true;
+                }
                 struct _nir_barrier_indices idx{};
                 idx.execution_scope = SCOPE_NONE;
                 idx.memory_scope = SCOPE_DEVICE;
-                idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
-                idx.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_ssbo | nir_var_mem_shared);
+                if (!legacy_v34_mode() && inst.opcode == 3u) {
+                    idx.memory_semantics = NIR_MEMORY_ACQUIRE;
+                } else if (!legacy_v34_mode() && inst.opcode == 4u) {
+                    idx.memory_semantics = NIR_MEMORY_RELEASE;
+                } else {
+                    idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+                }
+                idx.memory_modes = static_cast<nir_variable_mode>(
+                    nir_var_mem_ssbo | nir_var_mem_global | nir_var_mem_shared);
                 _nir_build_barrier(&b_, idx);
                 return true;
             }
@@ -7071,9 +9435,7 @@ private:
                         inst.value_id == 0 && inst.operands.empty() && fn_ret_is_void) {
                         return true;
                     }
-                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                "unsupported inline assembly call (asm=\"" + callee_c->inline_asm +
-                                    "\", constraints=\"" + callee_c->inline_asm_constraints + "\")");
+                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported inline asm call");
                 }
 
                 std::vector<AirVal> cargs;
@@ -7995,7 +10357,8 @@ private:
             (p.local_is_scalar_or_vec ? 16ULL : 0ULL) |
             (p.is_null_tex ? 32ULL : 0ULL) |
             (p.is_null_or_dead_const ? 64ULL : 0ULL) |
-            (p.is_constant_space ? 128ULL : 0ULL);
+            (p.is_constant_space ? 128ULL : 0ULL) |
+            (p.is_direct_st6_ubo ? 256ULL : 0ULL);
         append_u64_sig(out, (flags << 40) | (static_cast<uint64_t>(p.access) << 20) | p.address_space);
         append_u64_sig(out, (static_cast<uint64_t>(p.fc_index) << 32) | p.shared_base);
         append_u64_sig(out, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p.local_var)));
@@ -9120,6 +11483,85 @@ private:
                                 }
                                 continue;
                             }
+                            if (depth == 0u && src_bases.size() == 1u &&
+                                (base_p.kind == PtrKind::ArgumentBuffer || base_p.kind == PtrKind::ConstantBuffer) &&
+                                !base_p.is_promoted_tp_argbuf &&
+                                base_p.metal_index < 31u && can_promote_argbuf_tp_in_stage()) {
+                                auto ait = promotable_argbuf_tp_loads_.find(inst.value_id);
+                                if (ait != promotable_argbuf_tp_loads_.end()) {
+                                    uint64_t ab_bo = load_bo;
+                                    bool ab_const = is_const_off;
+                                    uint32_t ab_root = root_vid;
+                                    if (!ab_const && base_p.pointee_tid != 0u) {
+                                        trace_const_ptr_chain(fn, inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
+                                    }
+                                    if (ab_const && ab_bo <= 0xFFFFu &&
+                                        an.ptr_templates.count(ab_root) != 0u &&
+                                        !an.ptr_templates[ab_root].is_promoted_tp_argbuf &&
+                                        (an.ptr_templates[ab_root].kind == PtrKind::ArgumentBuffer ||
+                                         an.ptr_templates[ab_root].kind == PtrKind::ConstantBuffer)) {
+                                        const uint8_t ssbo_mode = ait->second.ssbo_mode;
+                                        const bool is_ssbo = (ssbo_mode != 0u);
+                                        const uint32_t tp_slot = get_or_alloc_argbuf_tp_slot(
+                                            base_p.metal_index, static_cast<uint32_t>(ab_bo),
+                                            cur_mod_->types[inst.type_id].addr_space,
+                                            ait->second.dyn_buf_idx, ait->second.dyn_byte_off,
+                                            ait->second.max_bytes, ssbo_mode);
+                                        const bool is_valid_tp = (tp_slot != UINT32_MAX);
+                                        const bool is_direct_ubo = (is_valid_tp && (tp_slot & 0x80000000u) != 0u);
+                                        if (is_direct_ubo || (is_valid_tp && tp_slot < 232u)) {
+                                            const bool has_dyn = (ait->second.dyn_buf_idx < 31u);
+                                            promoted_load_slot_[inst.value_id] = tp_slot;
+                                            promoted_load_has_dyn_[inst.value_id] = has_dyn;
+                                            promoted_load_ssbo_mode_[inst.value_id] = ssbo_mode;
+                                            PointerRef dp{};
+                                            if (!is_direct_ubo && (ssbo_mode == 4u || ssbo_mode == 5u)) {
+                                                dp.kind = (ssbo_mode == 4u) ? PtrKind::Texture : PtrKind::Sampler;
+                                                dp.metal_index = base_p.metal_index;
+                                                dp.desc_slot = tp_slot;
+                                                dp.access = NM_AIR_ACCESS_READ;
+                                                dp.is_promoted_tp_argbuf = true;
+                                                dp.pointee_tid = cur_mod_->types[inst.type_id].elem_type;
+                                                if (ssbo_mode == 4u &&
+                                                    dp.pointee_tid < cur_mod_->types.size() &&
+                                                    cur_mod_->types[dp.pointee_tid].kind == TypeKind::Opaque) {
+                                                    parse_tex_type_from_opaque_name(
+                                                        cur_mod_->types[dp.pointee_tid].name,
+                                                        dp.tex_dim, dp.tex_array, dp.tex_depth);
+                                                }
+                                            } else {
+                                                dp.kind = (!is_direct_ubo && is_ssbo) ? PtrKind::DeviceBuffer : PtrKind::ConstantBuffer;
+                                                dp.metal_index = base_p.metal_index;
+                                                dp.desc_slot = is_direct_ubo ? (tp_slot & 0xFFu) : tp_slot;
+                                                dp.is_direct_st6_ubo = is_direct_ubo;
+                                                dp.address_space = (!is_direct_ubo && is_ssbo) ? 1u : 2u;
+                                                dp.access = NM_AIR_ACCESS_READ;
+                                                dp.is_constant_space = is_direct_ubo || !is_ssbo;
+                                                dp.is_promoted_tp_argbuf = true;
+                                                dp.is_promoted_tp_u8_buf = (!is_direct_ubo && ssbo_mode == 2u);
+                                                dp.is_promoted_lsu_ssbo = (!is_direct_ubo && ssbo_mode == 3u);
+                                                dp.has_folded_dyn_off = has_dyn;
+                                            }
+                                            if (is_better_ptr_tmpl(dp, have_cand ? &cand : nullptr)) {
+                                                cand = dp;
+                                                have_cand = true;
+                                            }
+                                            collect_ptr_active_bases(dp, cand_bases);
+                                            continue;
+                                        }
+                                    } else if (log_argbuf_ubo_verbose()) {
+                                        std::fprintf(stderr, "[NM-AIR-UBO-PRE-MISS] fn=%s v=%u ab_const=%d ab_bo=%llu ab_root=%u has_tmpl=%d kind=%u\n",
+                                                     entry_.func_name.c_str(), inst.value_id, ab_const ? 1 : 0,
+                                                     static_cast<unsigned long long>(ab_bo), ab_root,
+                                                     an.ptr_templates.count(ab_root) ? 1 : 0,
+                                                     an.ptr_templates.count(ab_root) ? static_cast<unsigned>(an.ptr_templates[ab_root].kind) : 99u);
+                                    }
+                                }
+                            } else if (log_argbuf_ubo_verbose() && promotable_argbuf_tp_loads_.count(inst.value_id)) {
+                                std::fprintf(stderr, "[NM-AIR-UBO-PRE-SKIP] fn=%s v=%u depth=%u nbase=%zu bkind=%u mi=%u\n",
+                                             entry_.func_name.c_str(), inst.value_id, depth, src_bases.size(),
+                                             static_cast<unsigned>(base_p.kind), base_p.metal_index);
+                            }
                             if (base_p.kind == PtrKind::ArgumentBuffer ||
                                 base_p.kind == PtrKind::GlobalAddr ||
                                 base_p.kind == PtrKind::DeviceBuffer ||
@@ -9245,6 +11687,51 @@ private:
         cur_fn_is_dag_ = true;
         cur_fn_total_bbs_ = static_cast<uint32_t>(fn.blocks.size());
         cur_fn_live_bbs_ = cur_fn_total_bbs_;
+        struct ArgbufTpGuard {
+            bool &has_pre_ref;
+            uint32_t &cfg_ro_ref;
+            std::unordered_map<uint32_t, PromotedArgbufDynInfo> &prom_ref;
+            std::unordered_map<uint32_t, uint32_t> &slot_ref;
+            std::unordered_map<uint32_t, bool> &dyn_ref;
+            std::unordered_map<uint32_t, uint8_t> &ssbo_ref;
+            std::unordered_map<uint32_t, uint32_t> &gep_ref;
+            bool saved_has_pre;
+            uint32_t saved_cfg_ro;
+            std::unordered_map<uint32_t, PromotedArgbufDynInfo> saved_prom;
+            std::unordered_map<uint32_t, uint32_t> saved_slot;
+            std::unordered_map<uint32_t, bool> saved_dyn;
+            std::unordered_map<uint32_t, uint8_t> saved_ssbo;
+            std::unordered_map<uint32_t, uint32_t> saved_gep;
+            ArgbufTpGuard(bool &hp,
+                          uint32_t &cr,
+                          std::unordered_map<uint32_t, PromotedArgbufDynInfo> &pr,
+                          std::unordered_map<uint32_t, uint32_t> &sl,
+                          std::unordered_map<uint32_t, bool> &dr,
+                          std::unordered_map<uint32_t, uint8_t> &sr,
+                          std::unordered_map<uint32_t, uint32_t> &gr)
+                : has_pre_ref(hp), cfg_ro_ref(cr), prom_ref(pr), slot_ref(sl), dyn_ref(dr), ssbo_ref(sr), gep_ref(gr),
+                  saved_has_pre(hp), saved_cfg_ro(cr), saved_prom(std::move(pr)), saved_slot(std::move(sl)),
+                  saved_dyn(std::move(dr)), saved_ssbo(std::move(sr)), saved_gep(std::move(gr)) {
+                hp = false;
+                cr = 0u;
+                pr.clear();
+                sl.clear();
+                dr.clear();
+                sr.clear();
+                gr.clear();
+            }
+            ~ArgbufTpGuard() {
+                has_pre_ref = saved_has_pre;
+                cfg_ro_ref = saved_cfg_ro;
+                prom_ref = std::move(saved_prom);
+                slot_ref = std::move(saved_slot);
+                dyn_ref = std::move(saved_dyn);
+                ssbo_ref = std::move(saved_ssbo);
+                gep_ref = std::move(saved_gep);
+            }
+        } argbuf_tp_guard(has_pre_an_, cfg_ro_direct_dev_mask_, promotable_argbuf_tp_loads_, promoted_load_slot_,
+                          promoted_load_has_dyn_, promoted_load_ssbo_mode_, folded_argbuf_dyn_geps_);
+        analyze_promotable_argbuf_tp_loads(fn, vals, is_entry);
         if (fn.blocks.empty()) return true;
 
         // Fast path: single basic block (straight-line shader — zero temp vars, zero loops!)
@@ -9280,6 +11767,7 @@ private:
         // LocalAlloca pointer slots & nullability across the entire CFG (fixed-point) so pointer PHIs,
         // cross-BB pointer/struct spills, LocalAlloca dynamic loads, and internal helper calls work
         // across loop back-edges AND never silently drop alternate storage bases or null states!
+        has_pre_an_ = true;
         PrePtrAnalysis pre_an;
         PreAllocaState pre_alloca;
         for (const auto &[vid, av] : vals) {
@@ -10497,18 +12985,15 @@ private:
             bb_is_dynamic[0] = (dynamic_cf_depth_ > 0) ? 1u : 0u;
         }
 
-        // Unified block emitter:
-        //  - dag_mode == true: acyclic top-level DAG with constant propagation across blocks
-        //  - loop_hdr != UINT32_MAX: structured natural loop L(loop_hdr) with members *loop_members
-        //    (backedge -> loop_hdr emits continue; exit outside *loop_members emits break!)
-        //  - irr_loop_mode == true: localized irreducible PC-dispatch nir_loop (exit breaks loop)
-        auto emit_block = [&](uint32_t bi,
-                              bool dag_mode,
-                              uint32_t loop_hdr,
-                              const std::unordered_set<uint32_t> *loop_members,
-                              bool irr_loop_mode) -> bool {
-            // Start block local value map from root args + hoisted allocas + ONLY live spills/PHIs for `bi`.
-            std::unordered_map<uint32_t, AirVal> bb_vals = vals;
+        // Unified block prefix emitter (loads PHIs/spills, lowers all non-terminator instructions,
+        // spills cross-BB defs, and returns the block's terminator instruction if present).
+        auto emit_block_prefix = [&](uint32_t bi,
+                                     bool dag_mode,
+                                     bool irr_loop_mode,
+                                     std::unordered_map<uint32_t, AirVal> &bb_vals,
+                                     const AirInst *&out_term) -> bool {
+            bb_vals = vals;
+            out_term = nullptr;
             if (dag_mode) {
                 // At top-level DAG (outside all loops), all predecessors of `bi` have already been emitted,
                 // so any constant PHI defined in `bi` is permanently invariant across all dominated loops!
@@ -10563,150 +13048,15 @@ private:
                 AirVal av;
                 if (load_from_slot(vid, cross_bb_spills[vid], av)) bb_vals[vid] = std::move(av);
             }
-
-            auto emit_exit = [&]() {
-                nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(nbb)), 1);
-                if (loop_hdr != UINT32_MAX || irr_loop_mode) {
-                    nir_jump(&b_, nir_jump_break);
-                }
-            };
-            auto emit_edge_transition = [&](uint32_t target, bool track_const) -> bool {
-                if (!emit_edge_copies(bi, target, bb_vals, track_const)) return false;
-                nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(target)), 1);
-                // Note: backedges (target == loop_hdr) intentionally fall through without nir_jump_continue
-                // (Mesa NIR requires an explicit continue_construct for nir_jump_continue!); every subsequent
-                // supernode in L(loop_hdr) checks pc == sn.entry != loop_hdr, and the loop tail loops back!
-                if ((loop_hdr != UINT32_MAX || irr_loop_mode) && loop_members && !loop_members->count(target)) {
-                    nir_jump(&b_, nir_jump_break);
-                }
-                return true;
-            };
-
-            bool terminated = false;
             for (const auto &inst : fn.blocks[bi].insts) {
                 if (inst.kind == InstKind::Phi) continue;
                 if (bi == 0 && hoisted_allocas.count(inst.value_id)) continue;
-
-                if (inst.kind == InstKind::Ret) {
-                    if (!inst.operands.empty()) {
-                        AirVal rv = get_val(fn, bb_vals, inst.operands[0]);
-                        if (has_ret_slot) {
-                            if (!store_to_slot(kRetSlotVid, ret_slot, rv)) return false;
-                        } else {
-                            out_ret = std::move(rv);
-                        }
-                    }
-                    emit_exit();
-                    terminated = true;
+                if (inst.kind == InstKind::Ret || inst.kind == InstKind::Unreachable ||
+                    inst.kind == InstKind::Br || inst.kind == InstKind::Switch) {
+                    out_term = &inst;
                     break;
                 }
-                if (inst.kind == InstKind::Unreachable) {
-                    emit_exit();
-                    terminated = true;
-                    break;
-                }
-                if (inst.kind == InstKind::Br) {
-                    if (!inst.br_is_cond) {
-                        if (inst.br_true_bb < nbb) {
-                            live_bb[inst.br_true_bb] = 1;
-                            if (bb_is_dynamic[bi]) bb_is_dynamic[inst.br_true_bb] = 1;
-                        }
-                        if (!emit_edge_transition(inst.br_true_bb, dag_mode)) return false;
-                    } else {
-                        AirVal cond = get_val(fn, bb_vals, inst.br_cond_val);
-                        nir_def *c1 = cond.ssa ? cond.ssa : nir_imm_false(&b_);
-                        bool const_cond = false;
-                        bool have_const_cond = eval_const_bool(c1, const_cond);
-                        if (!have_const_cond && sccp_converged) {
-                            const SccpVal scv = get_sccp_val(inst.br_cond_val);
-                            if (scv.kind == SccpKind::Const) {
-                                const_cond = (scv.val & 1u) != 0;
-                                have_const_cond = true;
-                            }
-                        }
-                        if (have_const_cond) {
-                            const uint32_t target = const_cond ? inst.br_true_bb : inst.br_false_bb;
-                            if (target < nbb) {
-                                live_bb[target] = 1;
-                                if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
-                            }
-                            if (!emit_edge_transition(target, dag_mode)) return false;
-                        } else {
-                            if (inst.br_true_bb < nbb) {
-                                live_bb[inst.br_true_bb] = 1;
-                                bb_is_dynamic[inst.br_true_bb] = 1;
-                            }
-                            if (inst.br_false_bb < nbb) {
-                                live_bb[inst.br_false_bb] = 1;
-                                bb_is_dynamic[inst.br_false_bb] = 1;
-                            }
-                            nir_if *bif = nir_push_if(&b_, c1);
-                            bool ok = emit_edge_transition(inst.br_true_bb, dag_mode);
-                            nir_push_else(&b_, bif);
-                            if (ok) ok = emit_edge_transition(inst.br_false_bb, dag_mode);
-                            nir_pop_if(&b_, bif);
-                            if (!ok) return false;
-                        }
-                    }
-                    terminated = true;
-                    break;
-                }
-                if (inst.kind == InstKind::Switch) {
-                    AirVal sv = get_val(fn, bb_vals, inst.operands[0]);
-                    nir_def *sval = sv.ssa ? sv.ssa : nir_imm_int(&b_, 0);
-                    uint64_t const_sv = 0;
-                    bool have_const_sv = eval_const_u64(sval, const_sv);
-                    if (!have_const_sv && sccp_converged && !inst.operands.empty()) {
-                        const SccpVal ssv = get_sccp_val(inst.operands[0]);
-                        if (ssv.kind == SccpKind::Const) {
-                            const_sv = ssv.val;
-                            have_const_sv = true;
-                        }
-                    }
-                    if (have_const_sv) {
-                        uint32_t target = inst.br_false_bb;
-                        const uint64_t sm = mask_for_bits(sval->bit_size);
-                        for (const auto &sc : inst.sw_cases) {
-                            if ((sc.val & sm) == (const_sv & sm)) {
-                                target = sc.bb_idx;
-                                break;
-                            }
-                        }
-                        if (target < nbb) {
-                            live_bb[target] = 1;
-                            if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
-                        }
-                        if (!emit_edge_transition(target, dag_mode)) return false;
-                    } else {
-                        std::vector<nir_if *> sw_ifs;
-                        bool ok = true;
-                        for (const auto &sc : inst.sw_cases) {
-                            if (sc.bb_idx < nbb) {
-                                live_bb[sc.bb_idx] = 1;
-                                bb_is_dynamic[sc.bb_idx] = 1;
-                            }
-                            nir_if *sif = nir_push_if(&b_, nir_ieq_imm(&b_, sval, static_cast<int64_t>(sc.val)));
-                            sw_ifs.push_back(sif);
-                            if (ok) ok = emit_edge_transition(sc.bb_idx, dag_mode);
-                            nir_push_else(&b_, sif);
-                        }
-                        if (inst.br_false_bb < nbb) {
-                            live_bb[inst.br_false_bb] = 1;
-                            bb_is_dynamic[inst.br_false_bb] = 1;
-                        }
-                        if (ok) ok = emit_edge_transition(inst.br_false_bb, dag_mode);
-                        for (auto it = sw_ifs.rbegin(); it != sw_ifs.rend(); ++it) {
-                            nir_pop_if(&b_, *it);
-                        }
-                        if (!ok) return false;
-                    }
-                    terminated = true;
-                    break;
-                }
-
                 if (!lower_non_term_inst(fn, inst, bb_vals)) return false;
-
-                // Spill cross-BB definitions immediately after computing them.
                 if (inst.value_id != 0) {
                     if (auto sit = cross_bb_spills.find(inst.value_id); sit != cross_bb_spills.end()) {
                         const AirVal &dv = bb_vals[inst.value_id];
@@ -10725,27 +13075,1026 @@ private:
                     }
                 }
             }
-            if (!terminated) {
-                emit_exit();
-            }
             return true;
         };
 
-        if (is_dag) {
-            for (uint32_t bi : topo) {
-                if (!live_bb[bi]) continue;
-                const bool dyn = bb_is_dynamic[bi] != 0;
-                if (dyn) ++dynamic_cf_depth_;
-                bool ok = true;
-                if (bi == 0) {
-                    ok = emit_block(0, true, UINT32_MAX, nullptr, false);
-                } else {
-                    nir_if *nif = nir_push_if(&b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(bi)));
-                    ok = emit_block(bi, true, UINT32_MAX, nullptr, false);
-                    nir_pop_if(&b_, nif);
+        auto emit_block_term_pcvar = [&](uint32_t bi,
+                                         const AirInst *term,
+                                         std::unordered_map<uint32_t, AirVal> &bb_vals,
+                                         bool dag_mode,
+                                         uint32_t loop_hdr,
+                                         const std::unordered_set<uint32_t> *loop_members,
+                                         bool irr_loop_mode) -> bool {
+            auto emit_exit = [&]() {
+                nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(nbb)), 1);
+                if (loop_hdr != UINT32_MAX || irr_loop_mode) {
+                    nir_jump(&b_, nir_jump_break);
                 }
-                if (dyn) --dynamic_cf_depth_;
-                if (!ok) return false;
+            };
+            auto emit_edge_transition = [&](uint32_t target, bool track_const) -> bool {
+                if (!emit_edge_copies(bi, target, bb_vals, track_const)) return false;
+                nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(target)), 1);
+                if ((loop_hdr != UINT32_MAX || irr_loop_mode) && loop_members && !loop_members->count(target)) {
+                    nir_jump(&b_, nir_jump_break);
+                } else if (loop_hdr != UINT32_MAX && target == loop_hdr) {
+                    nir_jump(&b_, nir_jump_continue);
+                }
+                return true;
+            };
+            if (!term) {
+                emit_exit();
+                return true;
+            }
+            if (term->kind == InstKind::Ret) {
+                if (!term->operands.empty()) {
+                    AirVal rv = get_val(fn, bb_vals, term->operands[0]);
+                    if (has_ret_slot) {
+                        if (!store_to_slot(kRetSlotVid, ret_slot, rv)) return false;
+                    } else {
+                        out_ret = std::move(rv);
+                    }
+                }
+                emit_exit();
+                return true;
+            }
+            if (term->kind == InstKind::Unreachable) {
+                emit_exit();
+                return true;
+            }
+            if (term->kind == InstKind::Br) {
+                if (!term->br_is_cond) {
+                    if (term->br_true_bb < nbb) {
+                        live_bb[term->br_true_bb] = 1;
+                        if (bb_is_dynamic[bi]) bb_is_dynamic[term->br_true_bb] = 1;
+                    }
+                    return emit_edge_transition(term->br_true_bb, dag_mode);
+                }
+                AirVal cond = get_val(fn, bb_vals, term->br_cond_val);
+                nir_def *c1 = cond.ssa ? cond.ssa : nir_imm_false(&b_);
+                bool const_cond = false;
+                bool have_const_cond = eval_const_bool(c1, const_cond);
+                if (!have_const_cond && sccp_converged) {
+                    const SccpVal scv = get_sccp_val(term->br_cond_val);
+                    if (scv.kind == SccpKind::Const) {
+                        const_cond = (scv.val & 1u) != 0;
+                        have_const_cond = true;
+                    }
+                }
+                if (have_const_cond) {
+                    const uint32_t target = const_cond ? term->br_true_bb : term->br_false_bb;
+                    if (target < nbb) {
+                        live_bb[target] = 1;
+                        if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
+                    }
+                    return emit_edge_transition(target, dag_mode);
+                }
+                if (term->br_true_bb < nbb) {
+                    live_bb[term->br_true_bb] = 1;
+                    bb_is_dynamic[term->br_true_bb] = 1;
+                }
+                if (term->br_false_bb < nbb) {
+                    live_bb[term->br_false_bb] = 1;
+                    bb_is_dynamic[term->br_false_bb] = 1;
+                }
+                nir_if *bif = nir_push_if(&b_, c1);
+                bool ok = emit_edge_transition(term->br_true_bb, dag_mode);
+                nir_push_else(&b_, bif);
+                if (ok) ok = emit_edge_transition(term->br_false_bb, dag_mode);
+                nir_pop_if(&b_, bif);
+                return ok;
+            }
+            if (term->kind == InstKind::Switch) {
+                AirVal sv = get_val(fn, bb_vals, term->operands[0]);
+                nir_def *sval = sv.ssa ? sv.ssa : nir_imm_int(&b_, 0);
+                uint64_t const_sv = 0;
+                bool have_const_sv = eval_const_u64(sval, const_sv);
+                if (!have_const_sv && sccp_converged && !term->operands.empty()) {
+                    const SccpVal ssv = get_sccp_val(term->operands[0]);
+                    if (ssv.kind == SccpKind::Const) {
+                        const_sv = ssv.val;
+                        have_const_sv = true;
+                    }
+                }
+                if (have_const_sv) {
+                    uint32_t target = term->br_false_bb;
+                    const uint64_t sm = mask_for_bits(sval->bit_size);
+                    for (const auto &sc : term->sw_cases) {
+                        if ((sc.val & sm) == (const_sv & sm)) {
+                            target = sc.bb_idx;
+                            break;
+                        }
+                    }
+                    if (target < nbb) {
+                        live_bb[target] = 1;
+                        if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
+                    }
+                    return emit_edge_transition(target, dag_mode);
+                }
+                std::vector<nir_if *> sw_ifs;
+                bool ok = true;
+                for (const auto &sc : term->sw_cases) {
+                    if (sc.bb_idx < nbb) {
+                        live_bb[sc.bb_idx] = 1;
+                        bb_is_dynamic[sc.bb_idx] = 1;
+                    }
+                    nir_if *sif = nir_push_if(&b_, nir_ieq_imm(&b_, sval, static_cast<int64_t>(sc.val)));
+                    sw_ifs.push_back(sif);
+                    if (ok) ok = emit_edge_transition(sc.bb_idx, dag_mode);
+                    nir_push_else(&b_, sif);
+                }
+                if (term->br_false_bb < nbb) {
+                    live_bb[term->br_false_bb] = 1;
+                    bb_is_dynamic[term->br_false_bb] = 1;
+                }
+                if (ok) ok = emit_edge_transition(term->br_false_bb, dag_mode);
+                for (auto it = sw_ifs.rbegin(); it != sw_ifs.rend(); ++it) {
+                    nir_pop_if(&b_, *it);
+                }
+                return ok;
+            }
+            emit_exit();
+            return true;
+        };
+
+        // Unified block emitter (pc_var mode):
+        auto emit_block = [&](uint32_t bi,
+                              bool dag_mode,
+                              uint32_t loop_hdr,
+                              const std::unordered_set<uint32_t> *loop_members,
+                              bool irr_loop_mode) -> bool {
+            std::unordered_map<uint32_t, AirVal> bb_vals;
+            const AirInst *term = nullptr;
+            if (!emit_block_prefix(bi, dag_mode, irr_loop_mode, bb_vals, term)) return false;
+            return emit_block_term_pcvar(bi, term, bb_vals, dag_mode, loop_hdr, loop_members, irr_loop_mode);
+        };
+
+        // Post-dominator-driven structured DAG emitter:
+        // Replaces flat `if (pc_var == K)` state-machine dispatch with true nested
+        // `nir_push_if / nir_push_else` control flow and direct single-successor fallthrough,
+        // eliminating hundreds of `cmps.s.eq` + `sel.b32` state checks and collapsing live ranges
+        // so complex CS/FS shaders achieve full register efficiency & wave occupancy.
+        struct DagSuperNode {
+            uint32_t entry = 0;
+            bool is_loop = false;
+        };
+        static const bool s_disable_structured_cfg = []() {
+            const char *e = std::getenv("NM_AIR_DISABLE_STRUCTURED_CFG");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        auto emit_structured_dag =
+            [&](const std::vector<DagSuperNode> &snodes,
+                const std::unordered_map<uint32_t, uint32_t> &bb_to_sn,
+                const std::vector<std::vector<uint32_t>> &sn_succs,
+                const std::vector<uint32_t> &sn_topo,
+                const std::unordered_set<uint32_t> *region_set,
+                uint32_t loop_hdr,
+                uint32_t region_entry,
+                const std::function<bool(uint32_t)> &emit_child_loop,
+                const std::function<const std::unordered_set<uint32_t> &(uint32_t)> *get_loop_members) -> bool {
+            const uint32_t nsn = static_cast<uint32_t>(snodes.size());
+            const uint32_t EXIT = nsn;
+            const bool top_level_dag = (loop_hdr == UINT32_MAX);
+            auto entry_it = bb_to_sn.find(region_entry);
+            if (nsn == 0u || entry_it == bb_to_sn.end()) return true;
+
+            std::vector<std::vector<uint32_t>> sn_preds(nsn);
+            for (uint32_t u = 0u; u < nsn; ++u) {
+                for (uint32_t v : sn_succs[u]) {
+                    sn_preds[v].push_back(u);
+                }
+            }
+
+            std::vector<uint8_t> sn_has_ext_exit(nsn, 0);
+            std::vector<uint8_t> sn_has_bypass(nsn, 0);
+            auto inspect_bb = [&](uint32_t u, uint32_t bi, const std::unordered_set<uint32_t> *child_set) {
+                bool saw_term = false;
+                for (const auto &inst : fn.blocks[bi].insts) {
+                    if (inst.kind == InstKind::Ret || inst.kind == InstKind::Unreachable) {
+                        saw_term = true;
+                        sn_has_ext_exit[u] = 1;
+                        if (top_level_dag || child_set != nullptr) sn_has_bypass[u] = 1;
+                        break;
+                    }
+                    if (inst.kind == InstKind::Br || inst.kind == InstKind::Switch) {
+                        saw_term = true;
+                        break;
+                    }
+                }
+                if (!saw_term) {
+                    sn_has_ext_exit[u] = 1;
+                    if (top_level_dag || child_set != nullptr) sn_has_bypass[u] = 1;
+                }
+                for (uint32_t t : cfg_succs[bi]) {
+                    if (child_set && child_set->count(t)) continue;
+                    if (loop_hdr != UINT32_MAX && t == loop_hdr) {
+                        sn_has_ext_exit[u] = 1;
+                        if (child_set != nullptr) sn_has_bypass[u] = 1;
+                    } else if (region_set && !region_set->count(t)) {
+                        sn_has_ext_exit[u] = 1;
+                        if (child_set != nullptr) sn_has_bypass[u] = 1;
+                    } else if (!bb_to_sn.count(t)) {
+                        sn_has_ext_exit[u] = 1;
+                        if (top_level_dag || child_set != nullptr) sn_has_bypass[u] = 1;
+                    }
+                }
+            };
+            for (uint32_t u = 0u; u < nsn; ++u) {
+                if (snodes[u].is_loop && get_loop_members) {
+                    const auto &cset = (*get_loop_members)(snodes[u].entry);
+                    for (uint32_t bi : cset) inspect_bb(u, bi, &cset);
+                } else {
+                    inspect_bb(u, snodes[u].entry, nullptr);
+                }
+            }
+
+            // Immediate post-dominator tree over DAG supernodes + virtual EXIT node.
+            std::vector<uint32_t> ipdom(nsn + 1u, EXIT);
+            std::vector<uint32_t> pdom_depth(nsn + 1u, 0u);
+            auto pdom_lca = [&](uint32_t a, uint32_t b) -> uint32_t {
+                while (a != b) {
+                    if (pdom_depth[a] > pdom_depth[b]) a = ipdom[a];
+                    else if (pdom_depth[b] > pdom_depth[a]) b = ipdom[b];
+                    else { a = ipdom[a]; b = ipdom[b]; }
+                }
+                return a;
+            };
+            for (size_t ri = sn_topo.size(); ri > 0u; --ri) {
+                const uint32_t u = sn_topo[ri - 1u];
+                uint32_t d = UINT32_MAX;
+                for (uint32_t v : sn_succs[u]) {
+                    d = (d == UINT32_MAX) ? v : pdom_lca(d, v);
+                }
+                if (sn_has_bypass[u] || d == UINT32_MAX) {
+                    d = (d == UINT32_MAX) ? EXIT : pdom_lca(d, EXIT);
+                }
+                ipdom[u] = d;
+                pdom_depth[u] = pdom_depth[d] + 1u;
+            }
+
+            auto collect_sub = [&](uint32_t start, uint32_t stop) -> std::unordered_set<uint32_t> {
+                std::unordered_set<uint32_t> sub;
+                if (start == stop || start >= nsn) return sub;
+                std::vector<uint32_t> q;
+                q.push_back(start);
+                sub.insert(start);
+                for (size_t qi = 0; qi < q.size(); ++qi) {
+                    const uint32_t cur = q[qi];
+                    for (uint32_t v : sn_succs[cur]) {
+                        if (v == stop || v >= nsn) continue;
+                        if (sub.insert(v).second) q.push_back(v);
+                    }
+                }
+                return sub;
+            };
+
+            static const bool s_disable_struct_tail = []() {
+                const char *e = std::getenv("NM_AIR_DISABLE_STRUCT_TAIL");
+                return e && e[0] != '\0' && e[0] != '0';
+            }();
+
+            auto is_dup_leaf = [&](uint32_t x, uint32_t stop) -> bool {
+                if (x >= nsn || snodes[x].is_loop) return false;
+                if (sn_has_bypass[x]) return false;
+                if (!sn_succs[x].empty()) {
+                    if (s_disable_struct_tail || stop == EXIT ||
+                        sn_succs[x].size() != 1u || sn_succs[x][0] != stop) {
+                        return false;
+                    }
+                }
+                const auto &insts = fn.blocks[snodes[x].entry].insts;
+                if (s_disable_struct_tail) {
+                    return insts.size() <= 8u;
+                }
+                if (insts.size() > 24u) return false;
+                size_t non_phi = 0u;
+                for (const auto &ins : insts) {
+                    if (ins.kind != InstKind::Phi) ++non_phi;
+                }
+                return non_phi <= 12u;
+            };
+
+            auto is_clean_single_entry = [&](uint32_t start, uint32_t stop, uint32_t parent_u,
+                                             const std::unordered_set<uint32_t> &sub) -> bool {
+                if (sub.empty()) return true;
+                if (!is_dup_leaf(start, stop)) {
+                    if (sn_preds[start].size() != 1u || sn_preds[start][0] != parent_u) return false;
+                }
+                for (uint32_t x : sub) {
+                    if (stop != EXIT && sn_has_bypass[x]) return false;
+                    if (x == start || is_dup_leaf(x, stop)) continue;
+                    for (uint32_t p : sn_preds[x]) {
+                        if (!sub.count(p)) return false;
+                    }
+                }
+                return true;
+            };
+
+            auto is_clean_bounded_region = [&](uint32_t start, uint32_t m_stop) -> bool {
+                if (m_stop == EXIT || m_stop >= nsn || start == m_stop) return false;
+                if (sn_has_bypass[start] || (s_disable_struct_tail && sn_has_ext_exit[start])) return false;
+                const auto reg = collect_sub(start, m_stop);
+                for (uint32_t x : reg) {
+                    if (sn_has_bypass[x] || (s_disable_struct_tail && sn_has_ext_exit[x])) return false;
+                    if (x == start) continue;
+                    for (uint32_t p : sn_preds[x]) {
+                        if (!reg.count(p)) return false;
+                    }
+                }
+                return true;
+            };
+
+            auto map_bb_to_sn = [&](uint32_t t_bb) -> uint32_t {
+                if (loop_hdr != UINT32_MAX && t_bb == loop_hdr) return EXIT;
+                if (region_set && !region_set->count(t_bb)) return EXIT;
+                auto it = bb_to_sn.find(t_bb);
+                return (it != bb_to_sn.end()) ? it->second : EXIT;
+            };
+
+            std::function<bool(uint32_t, uint32_t, bool)> emit_range;
+
+            auto emit_pcvar_fallback_tail = [&](uint32_t u_start, uint32_t stop_sn) -> bool {
+                const auto sub = collect_sub(u_start, stop_sn);
+                std::vector<uint32_t> sub_topo;
+                sub_topo.reserve(sub.size());
+                for (uint32_t sni : sn_topo) {
+                    if (sni == u_start || !sub.count(sni)) continue;
+                    sub_topo.push_back(sni);
+                }
+                std::unordered_set<uint32_t> emitted;
+                emitted.reserve(sub_topo.size());
+                for (size_t idx = 0; idx < sub_topo.size(); ++idx) {
+                    const uint32_t sni = sub_topo[idx];
+                    if (emitted.count(sni)) continue;
+                    const DagSuperNode &sn = snodes[sni];
+                    if (!live_bb[sn.entry]) continue;
+
+                    // Single-entry structured resumption: if all remaining un-emitted nodes in
+                    // sub_topo after `sni` can ONLY be entered through `sni` (no bypass edge
+                    // from any already-emitted or external node), resume full structured
+                    // `emit_range` inside a single `if (pc == sn.entry)` guard!
+                    if (idx + 1u < sub_topo.size()) {
+                        std::unordered_set<uint32_t> rem_set;
+                        rem_set.reserve(sub_topo.size() - idx - 1u);
+                        for (size_t j = idx + 1u; j < sub_topo.size(); ++j) {
+                            if (!emitted.count(sub_topo[j])) rem_set.insert(sub_topo[j]);
+                        }
+                        bool can_resume = !rem_set.empty();
+                        for (uint32_t rx : rem_set) {
+                            for (uint32_t p : sn_preds[rx]) {
+                                if (p != sni && !rem_set.count(p)) {
+                                    can_resume = false;
+                                    break;
+                                }
+                            }
+                            if (!can_resume) break;
+                        }
+                        if (can_resume) {
+                            const bool dyn = top_level_dag && (bb_is_dynamic[sn.entry] != 0);
+                            if (dyn) ++dynamic_cf_depth_;
+                            nir_if *nif = nir_push_if(
+                                &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
+                            bool ok = emit_range(sni, stop_sn, false);
+                            nir_pop_if(&b_, nif);
+                            if (dyn) --dynamic_cf_depth_;
+                            return ok;
+                        }
+
+                        // Sub-hammock structured resumption: when a shared merge/tail node `h_stop`
+                        // (e.g. loop latch or early-out target reachable from `u_start`) blocked
+                        // full-suffix resumption, still emit the closed single-entry hammock
+                        // `[sni .. h_stop)` with full structured `emit_range` and store `pc_var = h_stop`
+                        // strictly on edges transitioning to `h_stop`!
+                        if (!s_disable_struct_tail) {
+                            auto try_hammock_stop = [&](uint32_t h_stop,
+                                                        std::unordered_set<uint32_t> &out_h) -> bool {
+                                if (h_stop == EXIT || h_stop >= nsn || h_stop == sni) return false;
+                                if (h_stop != stop_sn && !sub.count(h_stop)) return false;
+                                auto h = collect_sub(sni, h_stop);
+                                if (h.size() < 2u) return false;
+                                for (uint32_t x : h) {
+                                    if (emitted.count(x) || !sub.count(x)) return false;
+                                    if (sn_has_bypass[x]) return false;
+                                    if (x != sni) {
+                                        for (uint32_t p : sn_preds[x]) {
+                                            if (!h.count(p)) return false;
+                                        }
+                                    }
+                                    for (uint32_t v : sn_succs[x]) {
+                                        if (v != h_stop && !h.count(v)) return false;
+                                    }
+                                }
+                                out_h = std::move(h);
+                                return true;
+                            };
+
+                            std::vector<uint32_t> cand_stops;
+                            // 1) Earliest reachable node in sub_topo with an external predecessor.
+                            const auto reach_all = collect_sub(sni, stop_sn);
+                            for (size_t j = idx + 1u; j < sub_topo.size(); ++j) {
+                                const uint32_t cj = sub_topo[j];
+                                if (emitted.count(cj) || !reach_all.count(cj)) continue;
+                                bool has_ext_pred = false;
+                                for (uint32_t p : sn_preds[cj]) {
+                                    if (!reach_all.count(p)) {
+                                        has_ext_pred = true;
+                                        break;
+                                    }
+                                }
+                                if (has_ext_pred) {
+                                    cand_stops.push_back(cj);
+                                    break;
+                                }
+                            }
+                            // 2) Walk ipdom chain from sni inside sub.
+                            for (uint32_t cur = ipdom[sni];
+                                 cur != EXIT && cur != stop_sn && cur < nsn;
+                                 cur = ipdom[cur]) {
+                                if (sub.count(cur)) cand_stops.push_back(cur);
+                            }
+
+                            uint32_t chosen_stop = UINT32_MAX;
+                            std::unordered_set<uint32_t> chosen_h;
+                            for (uint32_t cs : cand_stops) {
+                                std::unordered_set<uint32_t> h;
+                                if (try_hammock_stop(cs, h) && h.size() > chosen_h.size()) {
+                                    chosen_stop = cs;
+                                    chosen_h = std::move(h);
+                                }
+                            }
+                            if (chosen_stop != UINT32_MAX) {
+                                const bool dyn = top_level_dag && (bb_is_dynamic[sn.entry] != 0);
+                                if (dyn) ++dynamic_cf_depth_;
+                                nir_if *nif = nir_push_if(
+                                    &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
+                                bool ok = emit_range(sni, chosen_stop, /*store_pc_on_stop=*/true);
+                                nir_pop_if(&b_, nif);
+                                if (dyn) --dynamic_cf_depth_;
+                                if (!ok) return false;
+                                for (uint32_t x : chosen_h) emitted.insert(x);
+                                continue;
+                            }
+                        }
+                    }
+
+                    const bool dyn = top_level_dag && (bb_is_dynamic[sn.entry] != 0);
+                    if (dyn) ++dynamic_cf_depth_;
+                    nir_if *nif = nir_push_if(
+                        &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
+                    bool ok = true;
+                    if (!sn.is_loop) {
+                        ok = emit_block(sn.entry, top_level_dag, loop_hdr, region_set, false);
+                    } else {
+                        ok = emit_child_loop(sn.entry);
+                    }
+                    nir_pop_if(&b_, nif);
+                    if (dyn) --dynamic_cf_depth_;
+                    if (!ok) return false;
+                    emitted.insert(sni);
+                }
+                return true;
+            };
+
+            emit_range =
+                [&](uint32_t u, uint32_t stop, bool store_pc_on_stop) -> bool {
+                auto mark_stop_pc = [&]() {
+                    if (store_pc_on_stop && stop != EXIT && stop < nsn) {
+                        nir_store_var(&b_, pc_var,
+                                      nir_imm_int(&b_, static_cast<int>(snodes[stop].entry)), 1);
+                    }
+                };
+                while (u != stop && u != EXIT) {
+                    const DagSuperNode &sn = snodes[u];
+                    live_bb[sn.entry] = 1;
+                    if (sn.is_loop) {
+                        if (!emit_child_loop(sn.entry)) return false;
+                        if (!sn_has_ext_exit[u] && sn_succs[u].size() == 1u) {
+                            const uint32_t ex = sn_succs[u][0];
+                            if (ex == stop) {
+                                mark_stop_pc();
+                                return true;
+                            }
+                            if ((sn_preds[ex].size() == 1u && sn_preds[ex][0] == u) ||
+                                is_dup_leaf(ex, stop)) {
+                                u = ex;
+                                continue;
+                            }
+                        }
+                        if (sn_succs[u].empty()) return true;
+                        const uint32_t lm = ipdom[u];
+                        if (lm != EXIT && lm != stop && pdom_depth[lm] >= pdom_depth[stop] &&
+                            is_clean_bounded_region(u, lm)) {
+                            if (!emit_pcvar_fallback_tail(u, lm)) return false;
+                            u = lm;
+                            continue;
+                        }
+                        return emit_pcvar_fallback_tail(u, stop);
+                    }
+
+                    const uint32_t bi = sn.entry;
+                    std::unordered_map<uint32_t, AirVal> bb_vals;
+                    const AirInst *term = nullptr;
+                    if (!emit_block_prefix(bi, top_level_dag, false, bb_vals, term)) return false;
+
+                    auto emit_exit_local = [&]() {
+                        nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(nbb)), 1);
+                        if (loop_hdr != UINT32_MAX) {
+                            nir_jump(&b_, nir_jump_break);
+                        }
+                    };
+
+                    if (!term || term->kind == InstKind::Ret || term->kind == InstKind::Unreachable) {
+                        if (term && term->kind == InstKind::Ret && !term->operands.empty()) {
+                            AirVal rv = get_val(fn, bb_vals, term->operands[0]);
+                            if (has_ret_slot) {
+                                if (!store_to_slot(kRetSlotVid, ret_slot, rv)) return false;
+                            } else {
+                                out_ret = std::move(rv);
+                            }
+                        }
+                        emit_exit_local();
+                        return true;
+                    }
+
+                    // Resolve unconditional or compile-time constant-folded single target.
+                    uint32_t single_target = UINT32_MAX;
+                    nir_def *dyn_br_cond = nullptr;
+                    nir_def *dyn_sw_val = nullptr;
+                    if (term->kind == InstKind::Br) {
+                        if (!term->br_is_cond) {
+                            single_target = term->br_true_bb;
+                        } else {
+                            AirVal cond = get_val(fn, bb_vals, term->br_cond_val);
+                            nir_def *c1 = cond.ssa ? cond.ssa : nir_imm_false(&b_);
+                            bool const_cond = false;
+                            bool have_const = eval_const_bool(c1, const_cond);
+                            if (!have_const && sccp_converged) {
+                                const SccpVal scv = get_sccp_val(term->br_cond_val);
+                                if (scv.kind == SccpKind::Const) {
+                                    const_cond = (scv.val & 1u) != 0;
+                                    have_const = true;
+                                }
+                            }
+                            if (have_const) {
+                                single_target = const_cond ? term->br_true_bb : term->br_false_bb;
+                            } else {
+                                dyn_br_cond = c1;
+                            }
+                        }
+                    } else if (term->kind == InstKind::Switch) {
+                        AirVal sv = get_val(fn, bb_vals, term->operands[0]);
+                        nir_def *sval = sv.ssa ? sv.ssa : nir_imm_int(&b_, 0);
+                        uint64_t const_sv = 0;
+                        bool have_const_sv = eval_const_u64(sval, const_sv);
+                        if (!have_const_sv && sccp_converged && !term->operands.empty()) {
+                            const SccpVal ssv = get_sccp_val(term->operands[0]);
+                            if (ssv.kind == SccpKind::Const) {
+                                const_sv = ssv.val;
+                                have_const_sv = true;
+                            }
+                        }
+                        if (have_const_sv) {
+                            single_target = term->br_false_bb;
+                            const uint64_t sm = mask_for_bits(sval->bit_size);
+                            for (const auto &sc : term->sw_cases) {
+                                if ((sc.val & sm) == (const_sv & sm)) {
+                                    single_target = sc.bb_idx;
+                                    break;
+                                }
+                            }
+                        } else {
+                            dyn_sw_val = sval;
+                        }
+                    }
+
+                    if (single_target != UINT32_MAX) {
+                        if (single_target < nbb) {
+                            live_bb[single_target] = 1;
+                            if (bb_is_dynamic[bi]) bb_is_dynamic[single_target] = 1;
+                        }
+                        if (!emit_edge_copies(bi, single_target, bb_vals, top_level_dag)) return false;
+                        if (loop_hdr != UINT32_MAX && region_set && !region_set->count(single_target)) {
+                            nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(single_target)), 1);
+                            nir_jump(&b_, nir_jump_break);
+                            return true;
+                        }
+                        if (loop_hdr != UINT32_MAX && single_target == loop_hdr) {
+                            nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(loop_hdr)), 1);
+                            nir_jump(&b_, nir_jump_continue);
+                            return true;
+                        }
+                        const uint32_t st = map_bb_to_sn(single_target);
+                        if (st == stop) {
+                            mark_stop_pc();
+                            return true;
+                        }
+                        if (st == EXIT) return true;
+                        if ((sn_preds[st].size() == 1u && sn_preds[st][0] == u) ||
+                            is_dup_leaf(st, stop)) {
+                            u = st;
+                            continue;
+                        }
+                        nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(single_target)), 1);
+                        const uint32_t sm = ipdom[u];
+                        if (sm != EXIT && sm != stop && pdom_depth[sm] >= pdom_depth[stop] &&
+                            is_clean_bounded_region(u, sm)) {
+                            if (!emit_pcvar_fallback_tail(u, sm)) return false;
+                            u = sm;
+                            continue;
+                        }
+                        return emit_pcvar_fallback_tail(u, stop);
+                    }
+
+                    if (dyn_br_cond != nullptr) {
+                        const uint32_t t_bb = term->br_true_bb;
+                        const uint32_t f_bb = term->br_false_bb;
+                        const uint32_t st = map_bb_to_sn(t_bb);
+                        const uint32_t sf = map_bb_to_sn(f_bb);
+
+                        // Structured loop early-continue / early-break guard: emit the jumping arm
+                        // directly as `if (jump_cond) { edge_copies; continue/break; }` and continue
+                        // linearly along the staying arm without nesting or falling back to pc_var.
+                        const bool t_is_jump = (loop_hdr != UINT32_MAX && region_set != nullptr) &&
+                                               (t_bb == loop_hdr || !region_set->count(t_bb));
+                        const bool f_is_jump = (loop_hdr != UINT32_MAX && region_set != nullptr) &&
+                                               (f_bb == loop_hdr || !region_set->count(f_bb));
+                        if (t_is_jump || f_is_jump) {
+                            if (t_bb < nbb) { live_bb[t_bb] = 1; bb_is_dynamic[t_bb] = 1; }
+                            if (f_bb < nbb) { live_bb[f_bb] = 1; bb_is_dynamic[f_bb] = 1; }
+                            if (t_is_jump && f_is_jump) {
+                                ++dynamic_cf_depth_;
+                                nir_if *jif = nir_push_if(&b_, dyn_br_cond);
+                                bool ok = emit_edge_copies(bi, t_bb, bb_vals, top_level_dag);
+                                if (ok) {
+                                    nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(t_bb)), 1);
+                                    nir_jump(&b_, (t_bb == loop_hdr) ? nir_jump_continue : nir_jump_break);
+                                }
+                                nir_push_else(&b_, jif);
+                                if (ok) ok = emit_edge_copies(bi, f_bb, bb_vals, top_level_dag);
+                                if (ok) {
+                                    nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(f_bb)), 1);
+                                    nir_jump(&b_, (f_bb == loop_hdr) ? nir_jump_continue : nir_jump_break);
+                                }
+                                nir_pop_if(&b_, jif);
+                                --dynamic_cf_depth_;
+                                return ok;
+                            }
+                            const uint32_t j_bb = t_is_jump ? t_bb : f_bb;
+                            const uint32_t stay_bb = t_is_jump ? f_bb : t_bb;
+                            const uint32_t stay_sn = t_is_jump ? sf : st;
+                            nir_def *j_cond = t_is_jump ? dyn_br_cond : nir_inot(&b_, dyn_br_cond);
+                            ++dynamic_cf_depth_;
+                            nir_if *jif = nir_push_if(&b_, j_cond);
+                            bool ok = emit_edge_copies(bi, j_bb, bb_vals, top_level_dag);
+                            if (ok) {
+                                nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(j_bb)), 1);
+                                nir_jump(&b_, (j_bb == loop_hdr) ? nir_jump_continue : nir_jump_break);
+                            }
+                            nir_pop_if(&b_, jif);
+                            --dynamic_cf_depth_;
+                            if (!ok) return false;
+                            if (!emit_edge_copies(bi, stay_bb, bb_vals, top_level_dag)) return false;
+                            if (stay_sn == stop) {
+                                mark_stop_pc();
+                                return true;
+                            }
+                            if (stay_sn == EXIT) return true;
+                            if ((sn_preds[stay_sn].size() == 1u && sn_preds[stay_sn][0] == u) ||
+                                is_dup_leaf(stay_sn, stop)) {
+                                u = stay_sn;
+                                continue;
+                            }
+                            nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(stay_bb)), 1);
+                            const uint32_t sm = ipdom[u];
+                            if (sm != EXIT && sm != stop && pdom_depth[sm] >= pdom_depth[stop] &&
+                                is_clean_bounded_region(u, sm)) {
+                                if (!emit_pcvar_fallback_tail(u, sm)) return false;
+                                u = sm;
+                                continue;
+                            }
+                            return emit_pcvar_fallback_tail(u, stop);
+                        }
+
+                        uint32_t m = ipdom[u];
+                        if (!s_disable_struct_tail && m == EXIT && stop != EXIT && !top_level_dag) {
+                            m = stop;
+                        }
+                        const bool depth_ok = (pdom_depth[m] >= pdom_depth[stop]);
+                        bool can_struct = depth_ok;
+                        std::unordered_set<uint32_t> St, Sf;
+                        if (can_struct) {
+                            St = collect_sub(st, m);
+                            Sf = collect_sub(sf, m);
+                            for (uint32_t x : St) {
+                                if (!is_dup_leaf(x, m) && Sf.count(x)) { can_struct = false; break; }
+                            }
+                        }
+                        if (can_struct) {
+                            can_struct = is_clean_single_entry(st, m, u, St) &&
+                                         is_clean_single_entry(sf, m, u, Sf);
+                        }
+                        if (can_struct) {
+                            if (t_bb < nbb) { live_bb[t_bb] = 1; bb_is_dynamic[t_bb] = 1; }
+                            if (f_bb < nbb) { live_bb[f_bb] = 1; bb_is_dynamic[f_bb] = 1; }
+                            const bool arm_store_stop = store_pc_on_stop && (m == stop);
+                            auto emit_branch_arm = [&](uint32_t arm_bb, uint32_t arm_sn) -> bool {
+                                if (!emit_edge_copies(bi, arm_bb, bb_vals, top_level_dag)) return false;
+                                if (loop_hdr != UINT32_MAX && region_set && !region_set->count(arm_bb)) {
+                                    nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(arm_bb)), 1);
+                                    nir_jump(&b_, nir_jump_break);
+                                    return true;
+                                }
+                                if (loop_hdr != UINT32_MAX && arm_bb == loop_hdr) {
+                                    nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(loop_hdr)), 1);
+                                    nir_jump(&b_, nir_jump_continue);
+                                    return true;
+                                }
+                                if (arm_sn == m) {
+                                    if (arm_store_stop) mark_stop_pc();
+                                    return true;
+                                }
+                                if (arm_sn != EXIT) {
+                                    return emit_range(arm_sn, m, arm_store_stop);
+                                }
+                                return true;
+                            };
+                            ++dynamic_cf_depth_;
+                            nir_if *bif = nir_push_if(&b_, dyn_br_cond);
+                            bool ok = emit_branch_arm(t_bb, st);
+                            nir_push_else(&b_, bif);
+                            if (ok) ok = emit_branch_arm(f_bb, sf);
+                            nir_pop_if(&b_, bif);
+                            --dynamic_cf_depth_;
+                            if (!ok) return false;
+                            u = m;
+                            continue;
+                        }
+
+                        // v321: Structured triangle-with-early-exit (e.g. SNL_FS14 contact-shadow raymarch
+                        // `if (hit) { if (++hits >= max) break; } next_step;`). When an inner early break/ret
+                        // forces ipdom[u] == EXIT, one arm (body_sn) still merges cleanly into the sibling arm
+                        // (merge_sn) for all non-exiting paths. Emit `if (c) { body } else { edge_copies }` and
+                        // continue linearly at merge_sn with zero pc_var dispatch and real hardware `br` break!
+                        if (!s_disable_struct_tail && loop_hdr != UINT32_MAX &&
+                            st != EXIT && sf != EXIT && st != sf) {
+                            auto try_tri_merge = [&](uint32_t body_sn, uint32_t merge_sn,
+                                                     std::unordered_set<uint32_t> &Bsub) -> bool {
+                                Bsub = collect_sub(body_sn, merge_sn);
+                                if (Bsub.empty()) return false;
+                                if (!is_clean_single_entry(body_sn, merge_sn, u, Bsub)) return false;
+                                // Require non-loop body nodes so every EXIT inside Bsub emits a real
+                                // nir_jump_break / nir_jump_continue out of the enclosing loop (never
+                                // falling through past the if into merge_sn).
+                                for (uint32_t x : Bsub) {
+                                    if (snodes[x].is_loop) return false;
+                                    for (uint32_t sc : sn_succs[x]) {
+                                        if (sc != merge_sn && sc != EXIT && !Bsub.count(sc)) return false;
+                                    }
+                                }
+                                // To continue linearly into merge_sn (when merge_sn != stop), merge_sn must
+                                // have no external predecessors outside {u} U Bsub (or be a dup leaf).
+                                if (merge_sn != stop && !is_dup_leaf(merge_sn, stop)) {
+                                    for (uint32_t pr : sn_preds[merge_sn]) {
+                                        if (pr != u && !Bsub.count(pr)) return false;
+                                    }
+                                }
+                                return true;
+                            };
+                            std::unordered_set<uint32_t> tri_sub;
+                            const bool tri_true_body = try_tri_merge(st, sf, tri_sub);
+                            const bool tri_false_body = !tri_true_body && try_tri_merge(sf, st, tri_sub);
+                            if (tri_true_body || tri_false_body) {
+                                if (t_bb < nbb) { live_bb[t_bb] = 1; bb_is_dynamic[t_bb] = 1; }
+                                if (f_bb < nbb) { live_bb[f_bb] = 1; bb_is_dynamic[f_bb] = 1; }
+                                const uint32_t merge_sn = tri_true_body ? sf : st;
+                                const bool merge_is_stop = (merge_sn == stop);
+                                const bool arm_store_stop = store_pc_on_stop && merge_is_stop;
+                                ++dynamic_cf_depth_;
+                                nir_if *tif = nir_push_if(&b_, dyn_br_cond);
+                                bool ok = emit_edge_copies(bi, t_bb, bb_vals, top_level_dag);
+                                if (ok) {
+                                    if (tri_true_body) {
+                                        ok = emit_range(st, sf, arm_store_stop);
+                                    } else if (arm_store_stop) {
+                                        mark_stop_pc();
+                                    }
+                                }
+                                nir_push_else(&b_, tif);
+                                if (ok) ok = emit_edge_copies(bi, f_bb, bb_vals, top_level_dag);
+                                if (ok) {
+                                    if (tri_false_body) {
+                                        ok = emit_range(sf, st, arm_store_stop);
+                                    } else if (arm_store_stop) {
+                                        mark_stop_pc();
+                                    }
+                                }
+                                nir_pop_if(&b_, tif);
+                                --dynamic_cf_depth_;
+                                if (!ok) return false;
+                                if (merge_is_stop) return true;
+                                u = merge_sn;
+                                continue;
+                            }
+                        }
+                    }
+
+                    // v307: Structured InstKind::Switch lowering via post-dominator ipdom[u].
+                    // Replaces pc_var state-machine dispatch (24+ insns/switch in WLE m6 light loops)
+                    // with mutually-exclusive nested if/else-if/else directly in NIR so ir3 shares
+                    // registers across switch arms and eliminates redundant state-variable compares.
+                    static const bool s_no_struct_switch = []() {
+                        const char *e = std::getenv("NM_AIR_NO_STRUCT_SWITCH");
+                        return e && e[0] != '\0' && e[0] != '0';
+                    }();
+                    if (dyn_sw_val != nullptr && !s_no_struct_switch) {
+                        uint32_t m = ipdom[u];
+                        if (!s_disable_struct_tail && m == EXIT && stop != EXIT && !top_level_dag) {
+                            m = stop;
+                        }
+                        const bool depth_ok = (pdom_depth[m] >= pdom_depth[stop]);
+                        const uint32_t def_bb = term->br_false_bb;
+                        struct SwitchArm {
+                            uint32_t bb = UINT32_MAX;
+                            uint32_t sn = UINT32_MAX;
+                            std::vector<uint64_t> vals;
+                        };
+                        std::vector<SwitchArm> arms;
+                        for (const auto &sc : term->sw_cases) {
+                            if (sc.bb_idx == def_bb) continue;
+                            bool found = false;
+                            for (auto &a : arms) {
+                                if (a.bb == sc.bb_idx) {
+                                    a.vals.push_back(sc.val);
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found) {
+                                SwitchArm na;
+                                na.bb = sc.bb_idx;
+                                na.sn = map_bb_to_sn(sc.bb_idx);
+                                na.vals.push_back(sc.val);
+                                arms.push_back(std::move(na));
+                            }
+                        }
+                        const uint32_t def_sn = map_bb_to_sn(def_bb);
+                        bool can_struct = depth_ok && (arms.size() <= 16u);
+                        std::vector<std::unordered_set<uint32_t>> arm_subs;
+                        std::unordered_set<uint32_t> def_sub;
+                        if (can_struct) {
+                            arm_subs.reserve(arms.size());
+                            std::unordered_set<uint32_t> seen_nodes;
+                            for (const auto &a : arms) {
+                                auto sub = collect_sub(a.sn, m);
+                                if (!is_clean_single_entry(a.sn, m, u, sub)) {
+                                    can_struct = false;
+                                    break;
+                                }
+                                for (uint32_t x : sub) {
+                                    if (!is_dup_leaf(x, m) && !seen_nodes.insert(x).second) {
+                                        can_struct = false;
+                                        break;
+                                    }
+                                }
+                                if (!can_struct) break;
+                                arm_subs.push_back(std::move(sub));
+                            }
+                            if (can_struct) {
+                                def_sub = collect_sub(def_sn, m);
+                                if (!is_clean_single_entry(def_sn, m, u, def_sub)) {
+                                    can_struct = false;
+                                } else {
+                                    for (uint32_t x : def_sub) {
+                                        if (!is_dup_leaf(x, m) && !seen_nodes.insert(x).second) {
+                                            can_struct = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (can_struct) {
+                            const bool arm_store_stop = store_pc_on_stop && (m == stop);
+                            auto emit_sw_arm = [&](uint32_t arm_bb, uint32_t arm_sn) -> bool {
+                                if (arm_bb < nbb) {
+                                    live_bb[arm_bb] = 1;
+                                    bb_is_dynamic[arm_bb] = 1;
+                                }
+                                if (!emit_edge_copies(bi, arm_bb, bb_vals, top_level_dag)) return false;
+                                if (loop_hdr != UINT32_MAX && region_set && !region_set->count(arm_bb)) {
+                                    nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(arm_bb)), 1);
+                                    nir_jump(&b_, nir_jump_break);
+                                    return true;
+                                }
+                                if (loop_hdr != UINT32_MAX && arm_bb == loop_hdr) {
+                                    nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(loop_hdr)), 1);
+                                    nir_jump(&b_, nir_jump_continue);
+                                    return true;
+                                }
+                                if (arm_sn == m) {
+                                    if (arm_store_stop) mark_stop_pc();
+                                    return true;
+                                }
+                                if (arm_sn != EXIT) {
+                                    return emit_range(arm_sn, m, arm_store_stop);
+                                }
+                                return true;
+                            };
+                            if (arms.empty()) {
+                                if (!emit_sw_arm(def_bb, def_sn)) return false;
+                                u = m;
+                                continue;
+                            }
+                            ++dynamic_cf_depth_;
+                            std::vector<nir_if *> sw_ifs;
+                            sw_ifs.reserve(arms.size());
+                            bool ok = true;
+                            for (const auto &a : arms) {
+                                nir_def *cond = nir_ieq_imm(&b_, dyn_sw_val, static_cast<int64_t>(a.vals[0]));
+                                for (size_t vi = 1u; vi < a.vals.size(); ++vi) {
+                                    cond = nir_ior(&b_, cond,
+                                                   nir_ieq_imm(&b_, dyn_sw_val, static_cast<int64_t>(a.vals[vi])));
+                                }
+                                nir_if *sif = nir_push_if(&b_, cond);
+                                sw_ifs.push_back(sif);
+                                if (ok) ok = emit_sw_arm(a.bb, a.sn);
+                                nir_push_else(&b_, sif);
+                            }
+                            if (ok) ok = emit_sw_arm(def_bb, def_sn);
+                            for (auto it = sw_ifs.rbegin(); it != sw_ifs.rend(); ++it) {
+                                nir_pop_if(&b_, *it);
+                            }
+                            --dynamic_cf_depth_;
+                            if (!ok) return false;
+                            u = m;
+                            continue;
+                        }
+                    }
+
+                    // Local fallback to pc_var dispatch ONLY for unstructured multi-entry diamonds / switches.
+                    // Bound the fallback to `ipdom[u]` whenever the sub-region is single-entry so structured
+                    // emission immediately resumes at the merge point `bm` for the rest of the shader.
+                    if (!emit_block_term_pcvar(bi, term, bb_vals, top_level_dag, loop_hdr, region_set, false)) {
+                        return false;
+                    }
+                    const uint32_t bm = ipdom[u];
+                    if (bm != EXIT && bm != stop && pdom_depth[bm] >= pdom_depth[stop] &&
+                        is_clean_bounded_region(u, bm)) {
+                        if (!emit_pcvar_fallback_tail(u, bm)) return false;
+                        u = bm;
+                        continue;
+                    }
+                    return emit_pcvar_fallback_tail(u, stop);
+                }
+                return true;
+            };
+
+            return emit_range(entry_it->second, EXIT, false);
+        };
+
+        if (is_dag) {
+            if (!s_disable_structured_cfg) {
+                std::vector<DagSuperNode> snodes;
+                std::unordered_map<uint32_t, uint32_t> bb_to_sn;
+                snodes.reserve(topo.size());
+                for (uint32_t bi : topo) {
+                    const uint32_t sni = static_cast<uint32_t>(snodes.size());
+                    snodes.push_back(DagSuperNode{bi, false});
+                    bb_to_sn[bi] = sni;
+                }
+                std::vector<std::vector<uint32_t>> sn_succs(snodes.size());
+                std::vector<uint32_t> sn_topo(snodes.size());
+                for (uint32_t i = 0u; i < static_cast<uint32_t>(snodes.size()); ++i) {
+                    sn_topo[i] = i;
+                    const uint32_t u = snodes[i].entry;
+                    for (uint32_t v : cfg_succs[u]) {
+                        auto it = bb_to_sn.find(v);
+                        if (it != bb_to_sn.end() &&
+                            std::find(sn_succs[i].begin(), sn_succs[i].end(), it->second) == sn_succs[i].end()) {
+                            sn_succs[i].push_back(it->second);
+                        }
+                    }
+                }
+                auto no_child = [&](uint32_t) -> bool { return false; };
+                if (!emit_structured_dag(snodes, bb_to_sn, sn_succs, sn_topo,
+                                         nullptr, UINT32_MAX, 0u, no_child, nullptr)) {
+                    return false;
+                }
+            } else {
+                for (uint32_t bi : topo) {
+                    if (!live_bb[bi]) continue;
+                    const bool dyn = bb_is_dynamic[bi] != 0;
+                    if (dyn) ++dynamic_cf_depth_;
+                    bool ok = true;
+                    if (bi == 0) {
+                        ok = emit_block(0, true, UINT32_MAX, nullptr, false);
+                    } else {
+                        nir_if *nif = nir_push_if(&b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(bi)));
+                        ok = emit_block(bi, true, UINT32_MAX, nullptr, false);
+                        nir_pop_if(&b_, nif);
+                    }
+                    if (dyn) --dynamic_cf_depth_;
+                    if (!ok) return false;
+                }
             }
         } else {
             // Cyclic CFG: compute dominators + natural loops over reachable blocks so reducible
@@ -11048,13 +14397,35 @@ private:
                     }
 
                     if (!irreducible) {
-                        // Emit reducible region in topological order — every child loop reconverges at
-                        // its nir_pop_loop before any subsequent supernode (including barriers/sam)!
-                        // Because backedges to loop_hdr are excluded from sn_succs, sn_topo is a strict
-                        // DAG starting at region_entry BOTH at top level and inside every reducible loop:
-                        // fold compile-time function-constant branches/switches and skip unreachable
-                        // supernodes/loops inside loops too (prevents 4000+ dead FC blocks inside
-                        // VTMTSComputeFunction's tile loops from exploding IR3 size and PVT_MEM spills).
+                        if (!s_disable_structured_cfg) {
+                            std::vector<DagSuperNode> dnodes;
+                            dnodes.reserve(snodes.size());
+                            for (const auto &sn : snodes) {
+                                dnodes.push_back(DagSuperNode{sn.entry, sn.is_loop});
+                            }
+                            auto emit_child = [&](uint32_t ch) -> bool {
+                                nir_loop *cloop = nir_push_loop(&b_);
+                                nir_loop_add_continue_construct(cloop);
+                                const bool ok = emit_region(nat_loops[ch], ch, ch);
+                                if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
+                                    nir_if *ex_if = nir_push_if(
+                                        &b_, nir_ine_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
+                                    nir_jump(&b_, nir_jump_break);
+                                    nir_pop_if(&b_, ex_if);
+                                }
+                                nir_pop_loop(&b_, cloop);
+                                return ok;
+                            };
+                            std::function<const std::unordered_set<uint32_t> &(uint32_t)> get_lm =
+                                [&](uint32_t ch) -> const std::unordered_set<uint32_t> & {
+                                return nat_loops[ch];
+                            };
+                            return emit_structured_dag(
+                                dnodes, bb_to_sn, sn_succs, sn_topo,
+                                (loop_hdr != UINT32_MAX) ? &region_set : nullptr,
+                                loop_hdr, region_entry, emit_child, &get_lm);
+                        }
+                        // Fallback flat pc_var emission (`NM_AIR_DISABLE_STRUCTURED_CFG=1`).
                         const bool top_level_dag = (loop_hdr == UINT32_MAX);
                         live_bb[region_entry] = 1;
                         for (size_t idx = 0; idx < sn_topo.size(); ++idx) {
@@ -11083,6 +14454,7 @@ private:
                                         &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
                                 }
                                 nir_loop *cloop = nir_push_loop(&b_);
+                                nir_loop_add_continue_construct(cloop);
                                 const bool ok = emit_region(nat_loops[ch], ch, ch);
                                 if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
                                     nir_if *ex_if = nir_push_if(
@@ -11249,6 +14621,7 @@ private:
                                 &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(eh)));
                         }
                         nir_loop *cloop = nir_push_loop(&b_);
+                        nir_loop_add_continue_construct(cloop);
                         const bool ok = emit_region(scc_set, eh, eh);
                         if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
                             nir_if *ex_if = nir_push_if(
