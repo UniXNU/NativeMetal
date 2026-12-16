@@ -3023,7 +3023,15 @@ static inline NMV2ChipIdentity nm_v2_chip_identity(uint32_t chip_id) {
     if (chip_id == NM_ADRENO750_CHIP_ID) {
         return {@"Qualcomm Adreno 750 (NativeMetal V2)", @"Qualcomm Adreno 750", @"Adreno750"};
     }
-    return {@"Qualcomm Adreno 740 (NativeMetal V2)", @"Qualcomm Adreno 740", @"Adreno740"};
+    if (chip_id == NM_ADRENO830_CHIP_ID || chip_id == NM_ADRENO830_CHIP_ID_KGSL) {
+        return {@"Qualcomm Adreno 830 (NativeMetal V2)", @"Qualcomm Adreno 830", @"Adreno830"};
+    }
+    if (chip_id == NM_ADRENO740_CHIP_ID) {
+        return {@"Qualcomm Adreno 740 (NativeMetal V2)", @"Qualcomm Adreno 740", @"Adreno740"};
+    }
+    // Unknown chip: never masquerade as A740. Surface the raw id so a wrong dispatch is visible.
+    NSString *tag = [NSString stringWithFormat:@"Adreno (chip_id 0x%08x)", chip_id];
+    return {tag, tag, tag};
 }
 
 static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
