@@ -94,6 +94,8 @@ int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
 int32_t nm_v2_device_memory_stats(NmV2Device *dev, NmV2MemoryStats *out_stats);
 int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_snap);
 int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
+int32_t nm_v2_resource_wait_idle(NmV2Device *, uint64_t, uint32_t, uint16_t, uint16_t, uint64_t);
+uint32_t nm_v2_batch_import_roots(NmV2Device *, const NmV2CommandBatch *, uint64_t *, uint32_t);
 int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
 int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
 int32_t nm_v2_device_purge_pools(NmV2Device *dev);
@@ -118,6 +120,9 @@ int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_by
                                 uint32_t *out_gpu_access_mask,
                                 NmV2ResourceInfo *out_res);
 int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count);
+int32_t nm_v2_resource_set_ubwc_explicit(NmV2Device *dev, uint64_t token_id,
+                                         uint64_t pixel_va, uint64_t flag_va,
+                                         uint32_t flag_pitch, uint32_t flag_layer_size);
 int32_t nm_v2_resource_create_view(NmV2Device *dev,
                                    uint64_t parent_id, uint32_t parent_gen,
                                    uint16_t parent_kind, uint16_t parent_flags,
@@ -157,6 +162,18 @@ int32_t nm_v2_resource_destroy(NmV2Device *dev, uint64_t token_id, uint32_t toke
 int32_t nm_v2_resource_destroy_ex(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
                                   uint16_t token_kind, uint16_t token_flags,
                                   uint32_t *out_status);
+int32_t nm_v2_link_scanout_address(NmV2Device *dev, uint64_t address,
+                                   uint64_t comp_id, uint32_t comp_gen,
+                                   uint16_t comp_kind, uint16_t comp_flags,
+                                   uint32_t pixel_offset, uint32_t pixel_pitch,
+                                   uint32_t flag_pitch, uint32_t total_bytes);
+int32_t nm_v2_resource_pair_ubwc_companion(NmV2Device *dev,
+                                           uint64_t ios_id, uint32_t ios_gen,
+                                           uint16_t ios_kind, uint16_t ios_flags,
+                                           uint64_t comp_id, uint32_t comp_gen,
+                                           uint16_t comp_kind, uint16_t comp_flags,
+                                           uint32_t pixel_offset, uint32_t pixel_pitch,
+                                           uint32_t flag_pitch, uint32_t total_bytes);
 int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
                                         uint32_t token_generation, uint16_t token_kind,
                                         uint16_t token_flags);
@@ -172,10 +189,30 @@ int32_t nm_v2_resource_prepare_cpu_read(NmV2Device *dev, uint64_t token_id,
 int32_t nm_v2_resource_is_gpu_dirty(NmV2Device *dev, uint64_t token_id,
                                     uint32_t token_generation, uint16_t token_kind,
                                     uint16_t token_flags);
+int32_t nm_v2_resource_is_self_gpu_dirty(NmV2Device *dev, uint64_t token_id,
+                                         uint32_t token_generation, uint16_t token_kind,
+                                         uint16_t token_flags);
+int32_t nm_v2_batch_prepend_copy_buffer(NmV2CommandBatch *batch,
+                                        uint64_t src_id, uint32_t src_gen,
+                                        uint16_t src_kind, uint16_t src_flags,
+                                        uint64_t src_offset,
+                                        uint64_t dst_id, uint32_t dst_gen,
+                                        uint16_t dst_kind, uint16_t dst_flags,
+                                        uint64_t dst_offset,
+                                        uint64_t size_bytes);
 int32_t nm_v2_batch_has_write_to(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t token_id);
+int32_t nm_v2_batch_has_write_to_any_exact(NmV2Device *dev, NmV2CommandBatch *batch,
+                                           const uint64_t *token_ids, uint32_t count);
+int32_t nm_v2_token_never_gpu_written(NmV2Device *dev, uint64_t token_id);
+int32_t nm_v2_tokens_never_gpu_written_exact(NmV2Device *dev, const uint64_t *token_ids,
+                                             uint32_t count);
+int32_t nm_v2_batch_snapshot_write_root_bloom(NmV2Device *dev, NmV2CommandBatch *batch,
+                                              uint64_t *out_bloom8);
 
 int32_t nm_v2_batch_create(NmV2Device *dev, NmV2CommandBatch **out_batch);
 void nm_v2_batch_destroy(NmV2CommandBatch *batch);
+uint32_t nm_v2_batch_op_count(const NmV2CommandBatch *batch);
+int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src);
 
 int32_t nm_v2_batch_blit_fill_buffer(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
                                      uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset,
@@ -589,8 +626,12 @@ typedef struct NmV2RenderPipelineLinkageExt {
 int32_t nm_v2_compute_linear_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format,
                                         uint32_t mip_levels, uint32_t array_layers,
                                         NmV2LinearMipLayout *out_layout);
+int32_t nm_v2_compute_tiled63_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format,
+                                         uint32_t mip_levels, uint32_t array_layers,
+                                         NmV2LinearMipLayout *out_layout);
 int32_t nm_v2_batch_use_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
                                  uint16_t res_kind, uint16_t res_flags, uint32_t is_write);
+int32_t nm_v2_batch_set_compute_concurrent(NmV2CommandBatch *batch, uint32_t concurrent);
 int32_t nm_v2_batch_dispatch_compute_indirect(NmV2CommandBatch *batch,
                                               uint64_t ind_id, uint32_t ind_gen,
                                               uint16_t ind_kind, uint16_t ind_flags,
@@ -778,6 +819,30 @@ int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
 #define NM_V2_DRAW_BUNDLE_VS_CONSTS_INDIRECT  (1u << 16)
 #define NM_V2_DRAW_BUNDLE_FS_CONSTS_INDIRECT  (1u << 17)
 
+typedef struct NmV2ShaderUboBinding {
+    uint32_t stage;      /* 0 = VS, 4 = FS */
+    uint32_t ubo_idx;    /* 0..15 */
+    uint64_t buf_id;     /* 0 = null or deferred commit-time patch */
+    uint32_t buf_gen;
+    uint16_t buf_kind;
+    uint16_t buf_flags;
+    uint64_t offset;
+    uint64_t size_bytes;
+    uint32_t patch_id;   /* 0 = immediate, >0 = commit-time patch slot ID */
+    uint32_t _pad;
+} NmV2ShaderUboBinding;
+
+typedef struct NmV2ShaderUboPatch {
+    uint32_t patch_id;
+    uint32_t buf_gen;
+    uint64_t buf_id;
+    uint16_t buf_kind;
+    uint16_t buf_flags;
+    uint32_t _pad;
+    uint64_t offset;
+    uint64_t size_bytes;
+} NmV2ShaderUboPatch;
+
 typedef struct NmV2BindlessBundleSlot {
     uint32_t slot;
     uint32_t ref_count;
@@ -892,12 +957,42 @@ typedef struct NmV2DrawBundle {
     uint64_t fs_consts_bo_offset;
     uint32_t fs_consts_num_vec4s;
     uint32_t _pad_fs_consts_ind;
+    /* Optional position-only VSC binning VS override */
+    uint64_t binning_sds_va;
+    uint32_t binning_sds_dwords;
+    uint32_t binning_vs_dp_offset;
+    uint32_t binning_vs_dp_dwords;
+    uint32_t binning_vfd_attr_count;
+    const uint16_t *binning_vfd_dst_regid;
+    uint64_t binning_vs_id;
+    uint32_t binning_vs_gen;
+    uint16_t binning_vs_kind;
+    uint16_t binning_vs_flags;
+    uint64_t binning_sds_bo_id;
+    uint32_t binning_sds_bo_gen;
+    uint16_t binning_sds_bo_kind;
+    uint16_t binning_sds_bo_flags;
+    /* Direct non-bindless ST6_UBO bindings (VS/FS 0..13) */
+    const NmV2ShaderUboBinding *extra_ubos;
+    uint32_t extra_ubo_count;
+    uint32_t _pad_extra_ubos;
 } NmV2DrawBundle;
+
+int32_t nm_v2_batch_patch_shader_ubos(NmV2CommandBatch *batch,
+                                      const NmV2ShaderUboPatch *patches,
+                                      uint32_t patch_count);
 
 int32_t nm_v2_resource_try_retire_for_reuse(NmV2Device *dev,
                                             uint64_t token_id, uint32_t token_gen,
                                             uint16_t token_kind, uint16_t token_flags,
                                             uint32_t *out_reusable);
+int32_t nm_v2_resource_redescribe_for_reuse(NmV2Device *dev,
+                                            uint64_t token_id, uint32_t token_gen,
+                                            uint16_t token_kind, uint16_t token_flags,
+                                            uint64_t min_size_bytes, uint16_t layout,
+                                            uint16_t pixel_format, uint32_t width,
+                                            uint32_t height, uint32_t stride_bytes,
+                                            uint32_t sample_count);
 int32_t nm_v2_resources_try_retire_for_reuse_batch(NmV2Device *dev,
                                                    const uint64_t *token_ids,
                                                    const uint32_t *token_gens,
@@ -1001,6 +1096,12 @@ int32_t nm_v2_batch_draw_indexed_multi(
     NmV2CommandBatch *batch,
     const NmV2DrawIndexedItem *items,
     uint32_t count);
+int32_t nm_v2_batch_draw_indexed_multi_ubo(
+    NmV2CommandBatch *batch,
+    const NmV2DrawIndexedItem *items,
+    uint32_t count,
+    const NmV2ShaderUboBinding *vertex_buffer,
+    const uint64_t *offsets);
 
 int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle);
 int32_t nm_v2_batch_dispatch_compute_indirect_ex(NmV2CommandBatch *batch,
