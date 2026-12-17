@@ -3705,13 +3705,24 @@ impl CommandPlan {
                         if rp.render_mode == RenderMode::Gmem {
                             let has_feedback =
                                 has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK);
-                            let check_refs: Vec<GmemAttachmentCheck<'_>> =
-                                gmem_checks.iter().map(PassGmemAttachment::check).collect();
+                            // The common single-target case does not need a heap allocation.
+                            let single;
+                            let multiple;
+                            let check_refs: &[GmemAttachmentCheck<'_>] = match gmem_checks.as_slice() {
+                                [color] => {
+                                    single = [color.check()];
+                                    &single
+                                }
+                                _ => {
+                                    multiple = gmem_checks.iter().map(PassGmemAttachment::check).collect::<Vec<_>>();
+                                    &multiple
+                                }
+                            };
                             let res_refs: Vec<&NmResourceDescriptor> =
                                 resolve_descs.iter().collect();
                             let decision = decide_render_mode_for_pass_mrt_checked_for_chip(
                                 self.chip_id,
-                                &check_refs,
+                                check_refs,
                                 &res_refs,
                                 rp.render_width,
                                 rp.render_height,
@@ -3765,7 +3776,7 @@ impl CommandPlan {
                                     let stream_color = tiles > 1
                                         && !has_feedback && !has_uav_write && !has_midpass_barrier
                                         && rp.depth_stencil_attachment.is_none()
-                                        && a830_stream_color_enabled(self.chip_id);
+                                        && a830_stream_color_enabled(self.chip_id, tiles, check_refs);
                                     let single_draw_sysmem = !has_fb_fetch_barrier
                                         && array_len <= 1
                                         && !sysmem_illegal_ds
@@ -3782,6 +3793,12 @@ impl CommandPlan {
                                             && !sysmem_illegal_ds)
                                         || single_draw_sysmem
                                     {
+                                        if stream_color && single_draw_sysmem
+                                            && rp.color_attachments.iter().any(|a|
+                                                a.texture.id != 0 && a.load_action == LoadAction::DontCare)
+                                        {
+                                            telemetry.stream_color_pass_count += 1;
+                                        }
                                         sysmem_reason = if tiles > 1 && has_uav_write {
                                             "gmem downgraded: several bins with storage writes"
                                         } else if fb_fetch_gmem_unsupported {
@@ -6753,6 +6770,7 @@ impl PreparedInProcessBatch {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BatchTelemetryStats {
     pub gmem_pass_count: u64,
+    pub stream_color_pass_count: u64,
     pub gmem_fused_pass_count: u64,
     pub sysmem_pass_count: u64,
     pub ubwc_pass_count: u64,
@@ -6842,11 +6860,41 @@ fn dispatch_grid_preserves_xyz_and_partial_groups() {
                [0xc0000000b, 0x300070000000d, 0x400000008, 0x100000002]);
 }
 
-fn a830_stream_color_enabled(chip_id: u32) -> bool {
+// A conservative experiment for full-resolution offscreen passes. Keep the
+// original opt-in ("1") and never override the outer hazards or MSAA checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamMode { Off, AllEligible, Auto }
+
+fn stream_target(mode: StreamMode, tiles: u32, kind: u16, format: u16) -> bool {
+    mode == StreamMode::AllEligible || (mode == StreamMode::Auto
+        && tiles >= 3
+        && kind == native_metal_schema::ResourceKind::Texture2D as u16
+        && format == native_metal_schema::PixelFormat::Rgba8Unorm as u16)
+}
+
+fn a830_stream_color_enabled(chip_id: u32, tiles: u32, checks: &[GmemAttachmentCheck<'_>]) -> bool {
     use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL};
-    static STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    matches!(chip_id, ADRENO830_CHIP_ID | ADRENO830_CHIP_ID_KGSL)
-        && *STREAM.get_or_init(|| std::env::var("NM_A830_STREAM_COLOR").as_deref() == Ok("1"))
+    if !matches!(chip_id, ADRENO830_CHIP_ID | ADRENO830_CHIP_ID_KGSL) { return false; }
+    static MODE: std::sync::OnceLock<StreamMode> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("NM_A830_STREAM_COLOR").as_deref() {
+        Ok("1") => StreamMode::AllEligible,
+        Ok("auto") => StreamMode::Auto,
+        _ => StreamMode::Off,
+    });
+    if mode != StreamMode::Auto { return mode == StreamMode::AllEligible; }
+    matches!(checks, [a] if a.is_color && stream_target(mode, tiles, a.desc.token.kind, a.desc.pixel_format))
+}
+
+#[test]
+fn a830_auto_preserves_small_and_external_targets() {
+    use native_metal_schema::{PixelFormat, ResourceKind};
+    let fmt = PixelFormat::Rgba8Unorm as u16;
+    let tex = ResourceKind::Texture2D as u16;
+    assert!(stream_target(StreamMode::Auto, 3, tex, fmt));
+    assert!(!stream_target(StreamMode::Off, 3, tex, fmt));
+    assert!(!stream_target(StreamMode::Auto, 2, tex, fmt));
+    assert!(!stream_target(StreamMode::Auto, 4, ResourceKind::ExternalIoSurface as u16, fmt));
+    assert!(!stream_target(StreamMode::Auto, 4, tex, PixelFormat::Bgra8Unorm as u16));
 }
 
 fn single_draw_prefers_sysmem(
@@ -6910,7 +6958,7 @@ fn stream_color_preserves_load_store_guards() {
     assert!(single_draw_prefers_sysmem(false, &rp, &ds, 1, 1));
     rp.color_attachments[0].store_action = StoreAction::DontCare;
     assert!(!single_draw_prefers_sysmem(true, &rp, &ds, 1, 1));
-    assert!(!a830_stream_color_enabled(native_metal_schema::ADRENO840_CHIP_ID));
+    assert!(!a830_stream_color_enabled(native_metal_schema::ADRENO840_CHIP_ID, 4, &[]));
 }
 
 fn is_draw_op(op: &PlannedOp) -> bool {

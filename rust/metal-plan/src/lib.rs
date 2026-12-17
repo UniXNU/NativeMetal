@@ -1614,6 +1614,68 @@ mod tests {
     }
 
     #[test]
+    fn a830_offscreen_route() {
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let flags_gmem = batch_flags::RELEASE_NO_SAMPLING
+            | batch_flags::ALLOW_GMEM_BINNING
+            | batch_flags::ALLOW_UBWC;
+
+        let mk_desc = |id: u64,
+                       va: u64,
+                       size: u64,
+                       layout: ImageLayout,
+                       fmt: PixelFormat,
+                       stride: u32,
+                       caps: u32| NmResourceDescriptor {
+            token: NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va,
+                address_space_generation: 1,
+                size_bytes: size,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 0,
+                gpu_access_mask: 3,
+                capability_flags: caps,
+            },
+            layout: layout as u16,
+            pixel_format: fmt as u16,
+            width: 3048,
+            height: 2032,
+            stride_bytes: stride,
+        };
+        let rt = reg.register_resource(mk_desc(
+            731, ADRENO740_VA_START + 0x4800_0000, 12288 * 2048, ImageLayout::Linear,
+            PixelFormat::Rgba8Unorm, 12288, visibility_flags::GMEM_APPROVED_BY_BACKEND,
+        ), None, None).unwrap();
+        let enabled = matches!(std::env::var("NM_A830_STREAM_COLOR").as_deref(), Ok("1" | "auto"));
+        for chip in [native_metal_schema::ADRENO830_CHIP_ID, native_metal_schema::ADRENO830_CHIP_ID_KGSL] {
+            let mut p = CommandPlan::new(830, BackendKind::XnuAdreno, 0, flags_gmem);
+            p.set_chip_id(chip);
+            let mut pass = RenderPassDescriptor::sysmem_single_color(rt, 3048, 2032, LoadAction::DontCare, [0; 4]);
+            pass.render_mode = RenderMode::Gmem;
+            assert_eq!(pass.color_attachments[0].store_action, StoreAction::Store);
+            p.begin_render_pass_with_desc(pass, true).unwrap();
+            p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            p.end_render_pass().unwrap();
+            let t = p.freeze_to_batch(&reg, &mut cache, 1).unwrap().telemetry;
+            assert_eq!((t.gmem_pass_count, t.sysmem_pass_count, t.stream_color_pass_count),
+                       if enabled { (0, 1, 1) } else { (1, 0, 0) });
+        }
+    }
+
+    #[test]
     fn single_draw_load_store_pass_renders_in_sysmem() {
         use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
 

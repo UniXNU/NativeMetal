@@ -990,7 +990,7 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
 
 NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
                                             uint32_t src_stages, uint32_t dst_stages,
-                                            uint32_t resource_hints) {
+                                            uint32_t resource_hints, bool a830_ordered) {
 #if NM_PM4_GEN8
     if (is_a840() && a840_fast_sync_enabled()) {
         return emit_a840_fast_sync_barrier(flush_writes, invalidate_reads, clean_ccu);
@@ -1195,7 +1195,24 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     }
 
     const bool need_inv = want_ccu_inv || want_uche_inv;
-    if (fast_sync) {
+    // Only fold the intermediate wait. Keep all legacy clean and invalidate
+    // events, including depth and resolve. Never use A7xx domain pruning on A830.
+#if NM_PM4_GEN8
+    const bool ordered = a830_ordered && (chip_id() == NM_ADRENO830_CHIP_ID ||
+        chip_id() == NM_ADRENO830_CHIP_ID_KGSL) && flush_writes && invalidate_reads &&
+        clean_ccu && did_clean && need_inv && a840_fast_sync_enabled();
+    if (ordered) {
+        static const bool trace = [] {
+            const char *v = std::getenv("NM_A830_TRACE");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        if (trace) std::fprintf(stderr, "[A830-R5] ordered=%s\n", in_pass() ? "render" : "copy");
+    }
+#else
+    (void)a830_ordered;
+    constexpr bool ordered = false;
+#endif
+    if (fast_sync || ordered) {
         // Mesa Turnip tu6_emit_flushes (tu_cmd_buffer.cc:374-416):
         // On Adreno 7xx, CP_EVENT_WRITE7 cache events execute in strict pipeline FIFO order,
         // so cleans + invalidates coalesce behind a SINGLE CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE!

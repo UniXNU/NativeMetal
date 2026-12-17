@@ -294,7 +294,8 @@ public:
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
     NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
-                                      uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints);
+                                      uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints,
+                                      bool a830_ordered = false);
     // Mesa Turnip UCHE-coherent compute->compute barrier: WFI + CP_CCHE_INVALIDATE only
     // (preserves NM_DIRTY_UCHE_WRITE so any later CCU/indirect/blit/end-of-CB boundary flushes to DRAM).
     NmEmitStatus emit_a740_uche_coherent_barrier();
@@ -438,8 +439,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                                                uint32_t resolve_mask,
                                                bool raster_order_feedback = false,
                                                const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
-                                               bool clear_render_area = false);
-NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer);
+                                               bool clear_render_area = false,
+                                               bool reuse_inactive_mrt = false);
+NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer, bool a830_ordered = false);
 NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
                                       const NmRenderPassAttachmentDesc &src_msaa,
                                       const NmRenderPassAttachmentDesc &dst_1x,

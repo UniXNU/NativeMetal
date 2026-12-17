@@ -716,7 +716,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                                                uint32_t resolve_mask,
                                                bool raster_order_feedback,
                                                const NmRenderPassAttachmentDesc *sep_stencil,
-                                               bool clear_render_area) {
+                                               bool clear_render_area,
+                                               bool reuse_inactive_mrt) {
     // Phase 3 Layer 1/5/7: Sysmem direct rendering (Multi-MRT 1..8, MSAA 2x/4x + post-pass A2D resolve).
     if (pl.render_mode != NM_RENDER_MODE_SYSMEM || pl.color_count > 8u) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
@@ -1585,9 +1586,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         {cl_arr_sys.reg, static_cast<uint32_t>(cl_arr_sys.value)},
     };
 
-    // Program active RB_MRT[0..7] Sysmem buffers and explicitly zero inactive/sparse MRTs (#225.2).
+    // An immediately preceding eligible pass in this IB already zeroed MRT1..7.
+    // Always reprogram MRT0 (including VA, pitch and flags) and all dynamic state.
     enum a6xx_format mrt0_hw_fmt = FMT6_NONE;
-    for (uint32_t i = 0; i < 8u; ++i) {
+    const uint32_t mrt_slots = reuse_inactive_mrt && pl.color_count == 1u ? 1u : 8u;
+    for (uint32_t i = 0; i < mrt_slots; ++i) {
         const bool active = (i < pl.color_count && pl.colors[i].pixel_format != NM_FMT_NONE);
         if (active) {
             const auto &att = pl.colors[i];
@@ -1657,11 +1660,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     return emit_metal_default_dynamic_state(writer, pl.render_width, pl.render_height);
 }
 
-NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {
+NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer, bool a830_ordered) {
     // Full CCU color/depth + A7XX blit cache clean + A750 CACHE_CLEAN + WFI + UCHE/CCU invalidate
     // so Sysmem RT writes are 100% visible to subsequent TPL1/compute/A2D/CPU reads.
     // NEVER emit RM6_BIN_END_OF_DRAWS on Sysmem (HW-binning GMEM only)!
-    NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
+    NmEmitStatus st = writer.emit_a740_barrier_ex(true, true, true, 0u, 0u, 0u, a830_ordered);
     if (st != NM_EMIT_OK) return st;
 
     const uint32_t skip_ib2_off = 0u;

@@ -680,10 +680,34 @@ pub const fn xnu_batch_flags_for_chip(chip_id: u32) -> u32 {
     }
 }
 
+fn a830_color_batch_flags(chip_id: u32, enabled: bool) -> u32 {
+    use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL};
+    if enabled && matches!(chip_id, ADRENO830_CHIP_ID | ADRENO830_CHIP_ID_KGSL) {
+        XNU_BATCH_FLAGS
+    } else {
+        xnu_batch_flags_for_chip(chip_id)
+    }
+}
+
+fn runtime_xnu_batch_flags(chip_id: u32) -> u32 {
+    a830_color_batch_flags(chip_id, backend_xnu_adreno::a830_ubwc_color_enabled())
+}
+
+#[test]
+fn a830_color_batch_flags_are_opt_in_and_chip_scoped() {
+    use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, ADRENO840_CHIP_ID};
+    for chip in [ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, ADRENO840_CHIP_ID, 0x4403_0000] {
+        assert_eq!(a830_color_batch_flags(chip, false), xnu_batch_flags_for_chip(chip));
+    }
+    assert_eq!(a830_color_batch_flags(ADRENO830_CHIP_ID, true), XNU_BATCH_FLAGS);
+    assert_eq!(a830_color_batch_flags(ADRENO830_CHIP_ID_KGSL, true), XNU_BATCH_FLAGS);
+    assert_eq!(a830_color_batch_flags(0x4403_0000, true), xnu_batch_flags_for_chip(0x4403_0000));
+}
+
 impl DeviceInner {
     /// A plan for a new command buffer: a pooled one when available, else a fresh one.
     fn checkout_plan(&mut self, batch_id: u64) -> CommandPlan {
-        let flags = xnu_batch_flags_for_chip(self.backend.device_info().chip_id);
+        let flags = runtime_xnu_batch_flags(self.backend.device_info().chip_id);
         let mut plan = match self.plan_pool.pop() {
             Some(mut p) => {
                 p.reset_for_reuse(batch_id, BackendKind::XnuAdreno, 0, flags);
@@ -710,7 +734,7 @@ impl DeviceInner {
     /// Returns a frozen (or abandoned) plan to the pool.
     fn checkin_plan(&mut self, mut plan: CommandPlan) {
         if self.plan_pool.len() < MAX_POOLED_PLANS {
-            let flags = xnu_batch_flags_for_chip(self.backend.device_info().chip_id);
+            let flags = runtime_xnu_batch_flags(self.backend.device_info().chip_id);
             plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, flags);
             self.plan_pool.push(plan);
         }
@@ -7975,6 +7999,18 @@ pub extern "C" fn nm_v2_batch_commit_with_seeds(
     })
 }
 
+// Host intervals only. Disabled for timed runs; never wait or poll on behalf of tracing.
+fn r3_start() -> Option<std::time::Instant> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| std::env::var("NM_A830_TRACE").as_deref() == Ok("1"));
+    enabled.then(std::time::Instant::now)
+}
+
+#[inline]
+fn r3_us(start: Option<std::time::Instant>) -> u64 {
+    start.map_or(0, |s| s.elapsed().as_micros() as u64)
+}
+
 fn batch_commit_impl(
     dev: *mut NmV2Device,
     batch: *mut NmV2CommandBatch,
@@ -7994,12 +8030,13 @@ fn batch_commit_impl(
         if b.owner_device_id != d.device_id {
             return NM_V2_ERR_INVALID_ARG;
         }
+        let trace = r3_start();
         let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
         let mut replacement = CommandPlan::new(
             next_id,
             BackendKind::XnuAdreno,
             0,
-            xnu_batch_flags_for_chip(d.chip_id),
+            runtime_xnu_batch_flags(d.chip_id),
         );
         replacement.set_ib_limits(
             DESKTOP_MAX_DWORDS_PER_IB,
@@ -8256,6 +8293,7 @@ fn batch_commit_impl(
         // Phase 2 (UNLOCKED): Serialize wire batch AND emit A740/A750 PM4 IB segments via C++
         // `pm4-a740` completely outside `d.inner.lock()` so concurrent worker threads
         // (`resource_alloc`, `wait_fence`, `prepare_cpu_read`) are never stalled!
+        let planned = r3_us(trace);
         let (mut frozen, recycled_vecs) = match prepared.serialize_inprocess_into(wire_buf) {
             Ok(pair) => pair,
             Err(e) => {
@@ -8266,6 +8304,7 @@ fn batch_commit_impl(
             }
         };
 
+        let serialized = r3_us(trace);
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         struct BorrowedPm4Guard(NmPm4SegmentedResult, Pm4Route);
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -8449,10 +8488,12 @@ fn batch_commit_impl(
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         let seg_res = &borrowed_pm4.0;
 
+        let emitted = r3_us(trace);
         // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
         let Ok(mut g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
+        let locked = r3_us(trace);
         d.drain_pending_cpu_writes(&mut g);
 
         // Mirror view cache transitions onto their owning root BO token and evaluate verified
@@ -8728,6 +8769,7 @@ fn batch_commit_impl(
             }
         }
 
+        let ready = r3_us(trace);
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         let fence = {
             let submit_res = if seg_res.segment_count == 0 {
@@ -8954,6 +8996,7 @@ fn batch_commit_impl(
             }
         };
 
+        let submitted = r3_us(trace);
         if scoped_imports.capacity() <= 1024 {
             scoped_imports.clear();
             g.scoped_imports_scratch = scoped_imports;
@@ -9016,6 +9059,14 @@ fn batch_commit_impl(
         g.checkin_prepared_vecs(recycled_vecs);
         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
+        if trace.is_some() {
+            drop(g);
+            let t = frozen.telemetry;
+            eprintln!("[A830-CB] fence={} plan_us={} wire_us={} emit_us={} lock_us={} prepare_us={} submit_us={} finish_us={} gmem={} sysmem={} stream={} fused={}",
+                fence.value, planned, serialized - planned, emitted - serialized, locked - emitted,
+                ready - locked, submitted - ready, r3_us(trace) - submitted,
+                t.gmem_pass_count, t.sysmem_pass_count, t.stream_color_pass_count, t.gmem_fused_pass_count);
+        }
         NM_V2_OK
     })
 }
@@ -9083,6 +9134,7 @@ pub extern "C" fn nm_v2_wait_fence(
                 return NM_V2_OK;
             }
             if let Some((connect, selector)) = d.wait_fence_handle {
+                let trace = r3_start();
                 let mut hw_already_retired = false;
                 let mut hw_retired_u64 = fence_value;
                 if fence_value <= u32::MAX as u64 {
@@ -9142,9 +9194,11 @@ pub extern "C" fn nm_v2_wait_fence(
                         }
                     }
                 }
+                let waited = r3_us(trace);
                 let Ok(mut g) = d.inner.lock() else {
                     return NM_V2_ERR_FAULT;
                 };
+                let acquired = r3_us(trace);
                 if g.last_completed_fence >= fence_value && g.backend.poll_status().is_ok() {
                     d.retired_fence.store(g.last_completed_fence, Ordering::Release);
                     return NM_V2_OK;
@@ -9172,6 +9226,11 @@ pub extern "C" fn nm_v2_wait_fence(
                 d.retired_fence.store(g.last_completed_fence, Ordering::Release);
                 g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
                 g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
+                if trace.is_some() {
+                    drop(g);
+                    eprintln!("[A830-WAIT] fence={} status_hit={} wait_us={} lock_us={} retire_us={}",
+                        fence_value, u8::from(hw_already_retired), waited, acquired - waited, r3_us(trace) - acquired);
+                }
                 return NM_V2_OK;
             }
             // Mailbox fallback: poll in short <=2ms slices bounded by remaining deadline,

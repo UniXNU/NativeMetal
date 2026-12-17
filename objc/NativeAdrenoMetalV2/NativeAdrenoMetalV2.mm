@@ -32197,9 +32197,26 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                              nm_v2_a840_ubwc_depth_enabled(st->_devInfo.chip_id);
     const BOOL ubwcTexOk = !nm_v2_chip_ubwc_color_targets_only(st->_devInfo.chip_id) ||
                            nm_v2_a840_ubwc_tex_enabled(st->_devInfo.chip_id);
+    // A830 uses board-programmed UBWC mode 5. Reuse the existing Mesa-style
+    // flag/pixel layout only for owned, single-sample large offscreen RGBA8.
+    // Keeping this separate from the chip-wide enable avoids enabling depth,
+    // heaps, imports and other formats during the experiment.
+    static const bool a830UbwcEnabled = [] {
+        const char *value = getenv("NM_A830_UBWC_COLOR");
+        return value && strcmp(value, "1") == 0 && !nm_v2_is_window_server_proc();
+    }();
+    const uint32_t tiledChip = st->_devInfo.chip_id;
+    const bool largeA830Color =
+        (tiledChip == NM_ADRENO830_CHIP_ID || tiledChip == NM_ADRENO830_CHIP_ID_KGSL) &&
+        desc.textureType == MTLTextureType2D && layers == 1 && mips == 1 && sampleCount == 1 &&
+        desc.storageMode == MTLStorageModePrivate && desc.pixelFormat == MTLPixelFormatRGBA8Unorm &&
+        desc.usage == (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead) &&
+        desc.allowGPUOptimizedContents &&
+        desc.width >= 1024 && desc.height >= 1024 && (uint64_t)desc.width * desc.height >= 4u * 1024u * 1024u;
+    const bool a830UbwcColor = a830UbwcEnabled && largeA830Color;
     const BOOL ubwcEligible =
         !sDisableUbwc &&
-        nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) &&
+        (nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) || a830UbwcColor) &&
         is2dOrMsaa &&
         mips == 1 && layers == 1 &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
@@ -32304,12 +32321,28 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 tex->_ownedPoolEpoch = poolEpoch;
                 tex->_ownedPoolAllocBytes = ubwc.total_bo_bytes;
             }
+            if (a830UbwcColor) {
+                const char *trace = getenv("NM_A830_TRACE");
+                if (trace && strcmp(trace, "1") == 0) {
+                    fprintf(stderr, "[A830-R8] ubwc_color %ux%u pitch=%u flags=%u pixel_offset=%llu\n",
+                            (unsigned)desc.width, (unsigned)desc.height, ubwc.pixel_pitch,
+                            ubwc.flag_pitch, (unsigned long long)ubwc.pixel_offset);
+                }
+            }
             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
             return tex;
         }
     }
 
-    if (isDepthStencil) {
+    // Opt-in locality experiment for large sampled offscreen targets. Only owned
+    // textures reach this path. Keep heaps, views, scanout and UBWC policy unchanged.
+    static const bool tiledColorEnabled = [] {
+        const char *value = getenv("NM_A830_TILED_COLOR");
+        return value && strcmp(value, "1") == 0;
+    }();
+    const bool tiledColor = tiledColorEnabled && largeA830Color;
+
+    if (isDepthStencil || tiledColor) {
         // D1-P0.3: Tiled 6_3 depth/stencil mip pyramids are not yet implemented; reject mips > 1 honestly.
         if (mips > 1 || is3D) {
             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mips_unsupported", desc, fmt, 0);
@@ -32358,7 +32391,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                                                        (uint32_t)desc.width, (uint32_t)desc.height,
                                                        tiled.pixel_pitch, 0, &info);
                 if (arc != NM_V2_OK) {
-                    nm_v2_log_nil_tex("newTextureWithDescriptor:", "depth_alloc_err", desc, fmt, arc, st->_dev);
+                    nm_v2_log_nil_tex("newTextureWithDescriptor:", tiledColor ? "color_alloc_err" : "depth_alloc_err", desc, fmt, arc, st->_dev);
                     return nil;
                 }
             }
@@ -32404,6 +32437,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         tex->_bufferOffset = 0;
         tex->_nmPixelFormat = fmt;
         tex->_layout = NM_LAYOUT_TILED_6_3;
+        if (tiledColor) {
+            const char *trace = getenv("NM_A830_TRACE");
+            if (trace && strcmp(trace, "1") == 0) {
+                fprintf(stderr, "[A830-TEX] tiled63 width=%u height=%u pitch=%u\n",
+                        (uint32_t)desc.width, (uint32_t)desc.height, tiled.pixel_pitch);
+            }
+        }
         tex->_hwSampleCount = (uint32_t)sampleCount;
         if (poolEligible && poolEpoch != 0ULL) {
             tex->_ownedPoolEpoch = poolEpoch;

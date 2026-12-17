@@ -379,6 +379,30 @@ fn arm64_release_store_barrier() {
     }
 }
 
+/// Process-local experiment shared by allocator and FFI batch planning.
+pub fn a830_ubwc_color_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NM_A830_UBWC_COLOR").as_deref() == Ok("1")
+            && !matches!(std::env::var("NATIVE_METAL_DISABLE_UBWC").as_deref(), Ok(value) if value.starts_with('1'))
+    })
+}
+
+fn a830_ubwc_owned_request(chip: u32, mode: u32, req: &ResourceAllocRequest, enabled: bool) -> bool {
+    use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, PixelFormat, ResourceKind};
+    enabled
+        && matches!(chip, ADRENO830_CHIP_ID | ADRENO830_CHIP_ID_KGSL)
+        && mode == 5
+        && req.kind == ResourceKind::Texture2D as u16
+        && req.pixel_format == PixelFormat::Rgba8Unorm as u16
+        && req.external_handle.is_none()
+        && req.width >= 1024
+        && req.height >= 1024
+        && u64::from(req.width) * u64::from(req.height) >= 4 * 1024 * 1024
+        && metal_plan::compute_ubwc4_layout(req.width, req.height, req.pixel_format, 1, 1, 1)
+            .is_some_and(|layout| req.stride_bytes == layout.pixel_pitch && req.size_bytes == layout.total_bo_bytes)
+}
+
 pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     transport: T,
     params: NativeAdrenoAbiParams,
@@ -2824,17 +2848,19 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             } else {
                 // Phase 3 Layer 3/5: Strictly validate owned UBWC 4.0 (1x/2x/4x MSAA) and TILE6_3 surfaces
                 // BEFORE allocating kernel BO (#228.2).
-                // The A840 takes owned UBWC surfaces with the same layout math: Mesa's fdl6 UBWC layout is
-                // one for a6xx..a8xx (flag plane first, 4 KiB planes); the flag plane is filled with 0xFF
-                // below as on A7XX. Its UBWC 6.0 mode is set in the kernel's mode registers. The A830 stays
-                // without UBWC (linear + TILED_6_3).
-                if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
-                    && native_metal_schema::is_gen8_adreno_chip(self.device_info().chip_id)
-                    && self.device_info().chip_id != native_metal_schema::ADRENO840_CHIP_ID
-                {
-                    return Err(XnuAdrenoError::InvalidArgument(
-                        "UBWC is off on the A830 (linear and TILED_6_3 only)",
-                    ));
+                // For gen8, A840 keeps its existing policy. The A830
+                // experiment requires the device-reported UBWC mode and exactly
+                // the owned single-sample RGBA8 geometry used by the client.
+                if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                    let info = self.device_info();
+                    if native_metal_schema::is_gen8_adreno_chip(info.chip_id)
+                        && info.chip_id != native_metal_schema::ADRENO840_CHIP_ID
+                        && !a830_ubwc_owned_request(info.chip_id, info.ubwc_version, req, a830_ubwc_color_enabled())
+                    {
+                        return Err(XnuAdrenoError::InvalidArgument(
+                            "UBWC requires the A830 mode-5 owned RGBA8 opt-in",
+                        ));
+                    }
                 }
                 let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                     let Some(u) = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
@@ -4477,6 +4503,32 @@ mod tests {
         assert_eq!(backend.pooled_ib_count(), 0);
         assert_eq!(backend.transport().live_bo_count(), 0);
         assert_eq!(backend.free_iova_bytes(), iova_start);
+    }
+
+    #[test]
+    fn a830_mode5_owned_rgba8_gate() {
+        let chip = native_metal_schema::ADRENO830_CHIP_ID;
+        let mut req = ResourceAllocRequest {
+            kind: ResourceKind::Texture2D as u16,
+            size_bytes: 25_067_520,
+            align_bytes: 4096,
+            pixel_format: PixelFormat::Rgba8Unorm as u16,
+            layout: ImageLayout::Ubwc4 as u16,
+            width: 3048,
+            height: 2032,
+            stride_bytes: 12288,
+            visibility: NmVisibilityContract { coherency_mode: CoherencyMode::OwnedCoherent as u32, cpu_access_mask: 3, gpu_access_mask: 3, capability_flags: 0 },
+            external_handle: None,
+        };
+        assert!(a830_ubwc_owned_request(chip, 5, &req, true));
+        assert!(!a830_ubwc_owned_request(chip, 5, &req, false));
+        assert!(!a830_ubwc_owned_request(chip, 4, &req, true));
+        assert!(!a830_ubwc_owned_request(0x4403_0000, 5, &req, true));
+        req.size_bytes += 4096;
+        assert!(!a830_ubwc_owned_request(chip, 5, &req, true));
+        req.size_bytes -= 4096;
+        req.pixel_format = PixelFormat::Bgra8Unorm as u16;
+        assert!(!a830_ubwc_owned_request(chip, 5, &req, true));
     }
 
     #[test]

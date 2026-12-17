@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/fail_site.hpp"
+#include "native_metal/fence_contract.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
@@ -2106,8 +2107,29 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         return (v && v[0]) ? atoi(v) : -1;
     }();
 
+    const auto r5_flag = [](const char *key) {
+        const char *v = std::getenv(key);
+        return v && std::strcmp(v, "1") == 0;
+    };
+    static const bool reuse_mrt = r5_flag("NM_A830_REUSE_MRT");
+    static const bool ordered_sync = r5_flag("NM_A830_ORDERED_SYNC");
+    static const bool trace_r5 = r5_flag("NM_A830_TRACE");
+    const bool r5 = nm::kPm4Gen8 && (reuse_mrt || ordered_sync) &&
+        (limits.chip_id == NM_ADRENO830_CHIP_ID || limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL);
+    // Local to this batch. Zero is never an open segment.
+    uint32_t previous_mrt_segment = 0;
+    bool r5_pass = false;
+    const auto tiled_copy = [](const NmCommandRecord &op) {
+        const uint64_t fmt = NM_FMT_RGBA8_UNORM | (uint64_t(NM_FMT_RGBA8_UNORM) << 16) |
+            (uint64_t(NM_LAYOUT_TILED_6_3) << 32) | (uint64_t(NM_LAYOUT_TILED_6_3) << 48);
+        return op.opcode == NM_CMD_BLIT_COPY_TEXTURE && op.inline_args[4] == fmt &&
+            op.inline_args[0] != op.inline_args[1];
+    };
     for (uint32_t ci = 0; ci < hdr.command_count; ++ci) {
         const auto &cmd = commands[ci];
+        const uint32_t prior_mrt = previous_mrt_segment;
+        if (cmd.opcode != NM_CMD_BARRIER) previous_mrt_segment = 0;
+        if (cmd.opcode == NM_CMD_BEGIN_PASS) r5_pass = false;
         g_pm4_last_ci = ci;
         g_pm4_last_op = cmd.opcode;
         g_pm4_last_tag = "cmd";
@@ -4572,9 +4594,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 #else
                     const bool sys_clear_render_area = false;
 #endif
+                    const auto &target = rp.colors[0];
+                    r5_pass = r5 && rp.color_count == 1u && rp.sample_count == 1u &&
+                        !rp.has_depth_stencil && !sep_stencil_ptr && !sys_fb_raster_order &&
+                        !resolve_mask && cur_pass_oq.slots.empty() &&
+                        target.pixel_format == NM_FMT_RGBA8_UNORM && target.layout == NM_LAYOUT_TILED_6_3 &&
+                        target.load_action == NM_LOAD_ACTION_DONT_CARE && target.store_action == NM_STORE_ACTION_STORE &&
+                        target.width == rp.render_width && target.height == rp.render_height;
+                    const bool reuse = r5_pass && reuse_mrt && prior_mrt && prior_mrt == writer.segment_count();
+                    if (reuse && trace_r5) std::fprintf(stderr, "[A830-R5] reuse_mrt=7\n");
                     st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask,
                                                            sys_fb_raster_order, sep_stencil_ptr,
-                                                           sys_clear_render_area);
+                                                           sys_clear_render_area, reuse);
                     if (st != NM_EMIT_OK) return st;
                     if (!cur_pass_oq.slots.empty()) {
                         st = emit_oq_init(writer, limits.oq_scratch_va,
@@ -4792,7 +4823,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                     }
                 }
-                st = emit_sysmem_render_pass_end(writer);
+                st = emit_sysmem_render_pass_end(writer, r5_pass && ordered_sync);
+                if (r5_pass && reuse_mrt) previous_mrt_segment = writer.segment_count();
+                r5_pass = false;
                 if (st != NM_EMIT_OK) return st;
                 if (!cur_pass_oq.slots.empty()) {
                     st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
@@ -6919,7 +6952,26 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     next_work_is_direct_compute(ci)) {
                     st = writer.emit_a740_uche_coherent_barrier();
                 } else {
-                    st = writer.emit_a740_barrier_ex(flush, inv, flush || inv, src_stages, dst_stages, res_hints);
+                    // The planner records RAW on the next source and may also
+                    // record a separate WAR on the destination. Keep both records.
+                    const auto copy_barrier = [](const NmCommandRecord &op) {
+                        return op.opcode == NM_CMD_BARRIER && op.pass_id == 0 &&
+                            op.inline_args[0] == NM_STAGE_BLIT && op.inline_args[1] == NM_STAGE_BLIT &&
+                            op.inline_args[2] == 1u;
+                    };
+                    const auto ping_pong = [&](uint32_t next) {
+                        if (next >= hdr.command_count) return false;
+                        const auto &a = commands[ci - 1];
+                        const auto &b = commands[next];
+                        return tiled_copy(a) && tiled_copy(b) && a.inline_args[0] == b.inline_args[1] &&
+                            a.inline_args[1] == b.inline_args[0] && a.inline_args[2] == b.inline_args[2] &&
+                            a.inline_args[3] == b.inline_args[3] &&
+                            uint32_t(a.inline_args[3]) == uint32_t(a.inline_args[3] >> 32);
+                    };
+                    const bool pair = r5 && ordered_sync && !writer.in_pass() && flush && inv &&
+                        ci > 0 && copy_barrier(cmd) && ci + 1u < hdr.command_count &&
+                        (ping_pong(ci + 1u) || (copy_barrier(commands[ci + 1u]) && ping_pong(ci + 2u)));
+                    st = writer.emit_a740_barrier_ex(flush, inv, flush || inv, src_stages, dst_stages, res_hints, pair);
                 }
                 if (st != NM_EMIT_OK) return st;
                 break;
