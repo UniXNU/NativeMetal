@@ -9955,6 +9955,30 @@ static constexpr uint32_t kNMV2MaxTextureSlots = 128;
 static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
 static constexpr uint32_t kNMV2MaxViewports = 16;
 
+struct NMV2BindlessRefStorage {
+    uint64_t stackIds[64];
+    uint32_t stackGens[64];
+    uint16_t stackKinds[64];
+    uint16_t stackFlags[64];
+    uint8_t stackWrites[64];
+    uint32_t stackCount = 0u;
+    std::vector<uint64_t> heapIds;
+    std::vector<uint32_t> heapGens;
+    std::vector<uint16_t> heapKinds;
+    std::vector<uint16_t> heapFlags;
+    std::vector<uint8_t> heapWrites;
+    inline void reset() noexcept {
+        stackCount = 0u;
+        if (__builtin_expect(!heapIds.empty(), 0)) {
+            heapIds.clear();
+            heapGens.clear();
+            heapKinds.clear();
+            heapFlags.clear();
+            heapWrites.clear();
+        }
+    }
+};
+
 // Reusable CB-owned render-encoder binding table (~5.2 KiB), shrinking per-pass
 // `NMV2RenderCommandEncoder` allocations to ~256 bytes and avoiding per-pass full-table bzero
 // (O(popcount) dirty-slot reset on endEncoding, inspired by ios-on-switch-lmao RenderEncoder slimming).
@@ -10028,6 +10052,8 @@ struct NMV2RenderSlotTable {
     uint64_t _cbDescLocalEnd;
     uint32_t _cbDescLocalRefills;
     std::vector<NmV2ResourceInfo> _sharedArenaDirtyBos;
+    std::vector<NMV2CmdPhysAccess> _scratchPassAccesses;
+    NMV2BindlessRefStorage _cbBlRefs[2];
     NSCondition *_waitCond;
     dispatch_queue_t _resolvedCallbackQueue;
     const void *_resolvedCallbackQueuePtr;
@@ -10274,6 +10300,7 @@ struct NMV2SingleSampleResolveCopy {
     __unsafe_unretained NMV2RenderPipelineState *_lastVsBindlessPso;
     __unsafe_unretained NMV2RenderPipelineState *_lastFsBindlessPso;
     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
+    std::unique_ptr<NMV2BindlessRefStorage[]> _parallelBlRefs;
     uint32_t _vsBufMask;
     uint32_t _vsDirtyBufMask;
     uint32_t _vsStrideMask;
@@ -23442,7 +23469,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     // Direct render target attachments ALWAYS record `isWrite = YES` (even with `storeAction=DontCare`)
     // because SYSMEM clear/draws still physically write the attachment BO!
     {
-        std::vector<NMV2CmdPhysAccess> passAccesses;
+        auto &passAccesses = _scratchPassAccesses;
+        passAccesses.clear();
         for (int i = 0; i < 8; ++i) {
             if (colorTextures[i]) {
                 const BOOL writesColor = (!colorTextures[i]->_iosurfaceShadowRoot) ||
@@ -28563,20 +28591,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports]{};
     NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings]{};
     uint64_t vbSizes[kNMV2MaxVertexBindings]{};
-    struct NMV2BindlessRefStorage {
-        uint64_t stackIds[64];
-        uint32_t stackGens[64];
-        uint16_t stackKinds[64];
-        uint16_t stackFlags[64];
-        uint8_t stackWrites[64];
-        uint32_t stackCount = 0u;
-        std::vector<uint64_t> heapIds;
-        std::vector<uint32_t> heapGens;
-        std::vector<uint16_t> heapKinds;
-        std::vector<uint16_t> heapFlags;
-        std::vector<uint8_t> heapWrites;
-    };
-    NMV2BindlessRefStorage blRefs[2];
+    NMV2BindlessRefStorage *blRefs = nullptr;
+    if (__builtin_expect(!_ownsSlots, 1)) {
+        blRefs = _cmdBuf->_cbBlRefs;
+    } else {
+        if (!_parallelBlRefs) {
+            _parallelBlRefs = std::make_unique<NMV2BindlessRefStorage[]>(2);
+        }
+        blRefs = _parallelBlRefs.get();
+    }
     uint32_t blCount = 0u;
 
     const BOOL pipelineJustChanged = _pipelineStateDirty;
@@ -28758,6 +28781,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                         uint32_t fbFetchMask) -> BOOL {
             if (blCount >= 2u) return NO;
             NMV2BindlessRefStorage &rs = blRefs[blCount];
+            rs.reset();
             // SP_*_BINDLESS_BASE has no bounds register: a shader read of a slot past the slice lands in
             // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
             // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
