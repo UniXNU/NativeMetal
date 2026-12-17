@@ -5054,14 +5054,44 @@ private:
         }
 
         // Workgroup / SIMD barriers
+        // Wave 15A: Respect Apple AIR `mem_flags` operand (`args[0]`):
+        //   0 = mem_none (execution barrier only)
+        //   1 = mem_device (nir_var_mem_ssbo | nir_var_mem_global)
+        //   2 = mem_threadgroup (nir_var_mem_shared)
+        //   4 = mem_texture (nir_var_image)
+        //   8 = mem_threadgroup_imageblock (nir_var_mem_shared)
+        // Avoiding spurious nir_var_mem_ssbo|image on pure mem_threadgroup barriers eliminates
+        // global `fence.g.l.r.w` stalls in Adreno ir3 AND unblocks `promote_readonly_ssbo_can_reorder()`
+        // (`isam.v` L1 texture cache + preamble hoisting) in shared-memory compute shaders.
         if (name == "air.wg.barrier" || name == "air.simdgroup.barrier") {
+            static const bool s_disable_exact_bar = []() {
+                const char *e = std::getenv("NM_AIR_DISABLE_EXACT_WG_BARRIER");
+                return e && e[0] == '1';
+            }();
             struct _nir_barrier_indices idx{};
             const bool is_simd = (name == "air.simdgroup.barrier");
             if (is_simd) meta_.uses_subgroups = true;
             idx.execution_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
-            idx.memory_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
-            idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
-            idx.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_shared | nir_var_mem_ssbo | nir_var_image);
+            uint64_t kflags = 0;
+            if (!s_disable_exact_bar && !args.empty() && args[0].ssa && eval_const_u64(args[0].ssa, kflags)) {
+                unsigned modes = 0u;
+                if (kflags & 1u) modes |= (nir_var_mem_ssbo | nir_var_mem_global);
+                if (kflags & 2u) modes |= nir_var_mem_shared;
+                if (kflags & 4u) modes |= nir_var_image;
+                if (kflags & 8u) modes |= nir_var_mem_shared;
+                idx.memory_modes = static_cast<nir_variable_mode>(modes);
+                if (modes != 0u) {
+                    idx.memory_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
+                    idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+                } else {
+                    idx.memory_scope = SCOPE_NONE;
+                    idx.memory_semantics = static_cast<nir_memory_semantics>(0);
+                }
+            } else {
+                idx.memory_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
+                idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+                idx.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_shared | nir_var_mem_ssbo | nir_var_image);
+            }
             _nir_build_barrier(&b_, idx);
             return true;
         }
@@ -6154,9 +6184,8 @@ private:
                     return true;
                 }
             }
-            nir_def *inv = nir_load_subgroup_invocation(&b_);
-            nir_def *sg_lane = nir_ixor(&b_, inv, nir_iand_imm(&b_, as_u32(a1()), 3));
-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
+            nir_def *mask = nir_iand_imm(&b_, as_u32(a1()), 3);
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_xor(&b_, c, mask); });
             return true;
         }
         if ((starts_with(op, "air.quad_shuffle_down.") || starts_with(op, "air.quad_shuffle_up.")) && a0() && a1()) {

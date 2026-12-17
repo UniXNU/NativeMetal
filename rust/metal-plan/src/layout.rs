@@ -13,7 +13,11 @@ use native_metal_schema::{
 /// `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
 pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
 pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VPC attr buf - 48 KiB color CCU
-pub const ADRENO840_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // conservative 3 MiB window inside 12 MiB GMEM
+// Adreno 840 (0x44050a31, 18 MiB GMEM, 6 CCUs): matches kA840GmemDepthCcuOffset = 0x0fcc000 in
+// `cpp/pm4-a740/src/ib_writer.cpp:727` & `gmem_a740.cpp:1510` (15.80 MiB, exact multiple of 0x6000).
+pub const ADRENO840_GMEM_USABLE_BYTES: u32 = 0x00FC_C000;
+pub const ADRENO840_TILE_MAX_W: u32 = 4032;
+pub const ADRENO840_TILE_MAX_H: u32 = 4032;
 
 #[inline]
 pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
@@ -1071,9 +1075,19 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
     }
 
-    let max_w = (ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
+    let hw_tile_max_w = if is_adreno840_chip(chip_id) {
+        ADRENO840_TILE_MAX_W
+    } else {
+        ADRENO740_TILE_MAX_W
+    };
+    let hw_tile_max_h = if is_adreno840_chip(chip_id) {
+        ADRENO840_TILE_MAX_H
+    } else {
+        ADRENO740_TILE_MAX_H
+    };
+    let max_w = (hw_tile_max_w.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
         * tile_align_w;
-    let max_h = (ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
+    let max_h = (hw_tile_max_h.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
         * tile_align_h;
     let mut best_w = 0u32;
     let mut best_h = 0u32;

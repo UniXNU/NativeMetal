@@ -281,6 +281,7 @@ public:
     void mark_dirty(uint32_t domains) { dirty_domains_ |= domains; }
     [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
     [[nodiscard]] bool is_pure_uche_dirty() const { return dirty_domains_ == NM_DIRTY_UCHE_WRITE; }
+    [[nodiscard]] bool is_clean_or_pure_uche_dirty() const { return (dirty_domains_ & ~NM_DIRTY_UCHE_WRITE) == 0u; }
     [[nodiscard]] bool barrier_wfi_done() const { return barrier_wfi_done_; }
 
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
@@ -308,7 +309,7 @@ public:
 
     // Emit mandatory Adreno 740/750 static non-context + context init
     // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
-    NmEmitStatus ensure_a740_3d_static_init();
+    NmEmitStatus ensure_a740_3d_static_init(bool skip_a840_prologue_inv = false);
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -375,6 +376,7 @@ private:
     SegmentedBatch batch_;
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
+    bool draw_states_active_ = true;
     bool in_barrier_emit_ = false;
     bool barrier_uche_flushed_ = false;
     bool barrier_ccu_flushed_ = false;

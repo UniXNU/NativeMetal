@@ -125,11 +125,29 @@ struct XnuBo {
     cpu_ptr: Option<*mut u8>,
     cpu_token: Option<u32>,
     is_imported: bool,
+    freeing: bool,
     descriptor: NmResourceDescriptor,
 }
 
 // SAFETY: `XnuAdrenoBackend` owns all mapped BO views exclusively (`&mut self`).
 unsafe impl Send for XnuBo {}
+
+/// Detached kernel BO-free ticket taken under `DeviceInner` lock so `unmap_cpu_view` /
+/// `BO_CPU_UNMAP` / `BO_FREE` syscalls can execute unlocked while keeping the BO entry and its
+/// IOVA range reserved until `complete_unlocked_free_bo` runs.
+#[derive(Debug)]
+pub struct UnlockedBoFreeTicket {
+    pub token: NmResourceToken,
+    pub handle: u64,
+    pub cpu_token: Option<u32>,
+    pub cpu_ptr: Option<*mut u8>,
+    pub iova: u64,
+    pub size_bytes: u64,
+    pub lrz_va_size: Option<(u64, u64)>,
+}
+
+// SAFETY: `cpu_ptr` is owned exclusively by the single thread executing `free_bo_tunnel_raw`.
+unsafe impl Send for UnlockedBoFreeTicket {}
 
 #[derive(Debug)]
 struct PendingIbBo {
@@ -745,9 +763,37 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 cpu_tag,
             }));
         }
-        let res = self
+        const K_IORETURN_BUSY: i32 = 0xe000_02d5u32 as i32;
+        let mut res = self
             .transport
             .call_tunnel(method::SUBMIT_MANIFEST_FLEX, &wire[..len], as_bytes_mut(rep));
+        if matches!(
+            res,
+            Err(XnuAdrenoError::IoKitError {
+                method: method::SUBMIT_MANIFEST_FLEX,
+                status: K_IORETURN_BUSY,
+            })
+        ) {
+            // Upstream NativeAdrenoSubmit.h:79-80: a full ring answers kIOReturnBusy; wait briefly
+            // for an earlier job to retire and retry instead of dropping the command buffer.
+            for _ in 0..400u32 {
+                std::thread::sleep(std::time::Duration::from_micros(500));
+                res = self.transport.call_tunnel(
+                    method::SUBMIT_MANIFEST_FLEX,
+                    &wire[..len],
+                    as_bytes_mut(rep),
+                );
+                if !matches!(
+                    res,
+                    Err(XnuAdrenoError::IoKitError {
+                        method: method::SUBMIT_MANIFEST_FLEX,
+                        status: K_IORETURN_BUSY,
+                    })
+                ) {
+                    break;
+                }
+            }
+        }
         if matches!(
             res,
             Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST_FLEX))
@@ -1858,6 +1904,56 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(())
     }
 
+    /// Marks a live BO as in-flight for unlocked kernel `BO_FREE`, keeping its `self.bos` entry
+    /// and IOVA range reserved until `complete_unlocked_free_bo` finishes.
+    pub fn begin_unlocked_free_bo(
+        &mut self,
+        token: NmResourceToken,
+        record_lrz: bool,
+    ) -> Option<UnlockedBoFreeTicket> {
+        if self.quarantined_raw_bos.contains_key(&token.id) {
+            return None;
+        }
+        let bo = self.bos.get_mut(&token.id)?;
+        if bo.token != token || bo.freeing {
+            return None;
+        }
+        bo.freeing = true;
+        let cpu_token = bo.cpu_token.take();
+        let cpu_ptr = bo.cpu_ptr.take();
+        let lrz_va_size = if record_lrz && bo.descriptor.gpu_addr.va != 0 && bo.descriptor.gpu_addr.size_bytes > 0 {
+            Some((bo.descriptor.gpu_addr.va, bo.descriptor.gpu_addr.size_bytes))
+        } else {
+            None
+        };
+        Some(UnlockedBoFreeTicket {
+            token,
+            handle: bo.handle,
+            cpu_token,
+            cpu_ptr,
+            iova: bo.iova,
+            size_bytes: bo.size_bytes,
+            lrz_va_size,
+        })
+    }
+
+    /// Finalizes an unlocked `BO_FREE`: reclaims `self.bos` + IOVA on success, or clears `freeing`
+    /// so a failed kernel free can be retried cleanly.
+    pub fn complete_unlocked_free_bo(&mut self, ticket: &UnlockedBoFreeTicket, freed: bool) {
+        if freed {
+            if let Some(bo) = self.bos.get(&ticket.token.id) {
+                if bo.token == ticket.token {
+                    self.bos.remove(&ticket.token.id);
+                    self.iova_alloc.free(ticket.iova, ticket.size_bytes);
+                }
+            }
+        } else if let Some(bo) = self.bos.get_mut(&ticket.token.id) {
+            if bo.token == ticket.token {
+                bo.freeing = false;
+            }
+        }
+    }
+
     /// Validates that a wait fence belongs to this backend's active timeline (`C2-P0.2`).
     fn validate_wait_fence(&self, f: NmFenceToken) -> Result<(), XnuAdrenoError> {
         if f.backend_kind != BackendKind::XnuAdreno as u32
@@ -2500,11 +2596,38 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         .copy_from_slice(as_bytes(&leg));
                 }
             }
-            let res = self.transport.call_tunnel(
+            const K_IORETURN_BUSY: i32 = 0xe000_02d5u32 as i32;
+            let mut res = self.transport.call_tunnel(
                 method::SUBMIT_MANIFEST,
                 as_bytes(&mreq),
                 as_bytes_mut(&mut rep),
             );
+            if matches!(
+                res,
+                Err(XnuAdrenoError::IoKitError {
+                    method: method::SUBMIT_MANIFEST,
+                    status: K_IORETURN_BUSY,
+                })
+            ) {
+                // Upstream NativeAdrenoSubmit.h:79-80: retry briefly when the GPU ring is full.
+                for _ in 0..400u32 {
+                    std::thread::sleep(std::time::Duration::from_micros(500));
+                    res = self.transport.call_tunnel(
+                        method::SUBMIT_MANIFEST,
+                        as_bytes(&mreq),
+                        as_bytes_mut(&mut rep),
+                    );
+                    if !matches!(
+                        res,
+                        Err(XnuAdrenoError::IoKitError {
+                            method: method::SUBMIT_MANIFEST,
+                            status: K_IORETURN_BUSY,
+                        })
+                    ) {
+                        break;
+                    }
+                }
+            }
             if matches!(
                 res,
                 Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST))
@@ -3162,6 +3285,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 cpu_ptr,
                 cpu_token,
                 is_imported,
+                freeing: false,
                 descriptor,
             },
         );

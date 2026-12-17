@@ -615,6 +615,28 @@ typedef struct NmBufferTextureCopyPayload {
     uint32_t flags;
 } NmBufferTextureCopyPayload;
 
+/* Optional sub-rect / mip / slice / view payload for NM_CMD_BLIT_COPY_TEXTURE (16):
+ * enables single-pass direct hardware A2D Texture -> Texture copies across all
+ * Linear / TILED_6_3 / UBWC_4 combinations without transient staging BO roundtrips. */
+typedef struct NmTextureCopyRegionPayload {
+    uint64_t src_va;
+    uint64_t dst_va;
+    uint64_t src_size_bytes;
+    uint64_t dst_size_bytes;
+    uint32_t src_width;
+    uint32_t src_height;
+    uint32_t dst_width;
+    uint32_t dst_height;
+    uint32_t src_x;
+    uint32_t src_y;
+    uint32_t dst_x;
+    uint32_t dst_y;
+    uint32_t copy_width;
+    uint32_t copy_height;
+    uint32_t flags;     /* bit 0: raw bit-preserving copy (no sRGB EOTF/OETF) */
+    uint32_t reserved;
+} NmTextureCopyRegionPayload;
+
 NM_STATIC_ASSERT(sizeof(NmRenderPassAttachmentDesc) == 64, "NmRenderPassAttachmentDesc must be 64 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPassBeginPayload) == 608, "NmRenderPassBeginPayload must be 608 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPipelinePayload) == 192, "NmRenderPipelinePayload must be 192 bytes");
@@ -641,6 +663,7 @@ NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, clip_mask) == 40, "ext2.c
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, ext2_flags) == 52, "ext2.ext2_flags");
 NM_STATIC_ASSERT(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload must be 48 bytes");
 NM_STATIC_ASSERT(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload must be 64 bytes");
+NM_STATIC_ASSERT(sizeof(NmTextureCopyRegionPayload) == 80, "NmTextureCopyRegionPayload must be 80 bytes");
 
 NM_STATIC_ASSERT(sizeof(NmCommandBatchHeader) == 112, "NmCommandBatchHeader must be 112 bytes");
 NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, magic) == 0, "hdr.magic");

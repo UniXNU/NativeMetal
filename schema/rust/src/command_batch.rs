@@ -719,6 +719,32 @@ pub struct NmBufferTextureCopyPayload {
     pub flags: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmTextureCopyRegionPayload {
+    pub src_va: u64,
+    pub dst_va: u64,
+    pub src_size_bytes: u64,
+    pub dst_size_bytes: u64,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub dst_width: u32,
+    pub dst_height: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub copy_width: u32,
+    pub copy_height: u32,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+const _: () = {
+    assert!(size_of::<NmTextureCopyRegionPayload>() == 80);
+    assert!(align_of::<NmTextureCopyRegionPayload>() == 8);
+};
+
 const _: () = {
     assert!(size_of::<NmCommandBatchHeader>() == 112);
     assert!(align_of::<NmCommandBatchHeader>() == 8);

@@ -139,6 +139,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
     batch_.segments.push_back(seg);
     segment_open_ = true;
     hw_3d_init_emitted_ = false;
+    draw_states_active_ = true;
     reset_barrier_state();
     current_segment_ib2_dwords_ = 0;
     seg_bo_index_.reset();
@@ -159,7 +160,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
         if (st != NM_EMIT_OK) {
             return st;
         }
-        st = ensure_a740_3d_static_init();
+        st = ensure_a740_3d_static_init(!is_continuation);
         if (st != NM_EMIT_OK) {
             return st;
         }
@@ -218,11 +219,13 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier) {
     }
     if (emit_post_barrier && limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
         batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
-        // Flush all dirty CCU color/depth, A7XX blit/resolve, and A750 UCHE cache lines to DRAM
+        // Flush all dirty CCU color/depth, A7XX blit/resolve, and A750/A840 UCHE cache lines to DRAM
         // before this segment/command-buffer finishes, because the next segment/CB opens with
-        // ensure_a740_3d_static_init() -> CCU_INVALIDATE_COLOR + CACHE_INVALIDATE7 (which would
-        // otherwise discard uncleaned dirty 256-byte cache lines from A2D blits / compute!).
-        NmEmitStatus st = emit_a740_barrier(true, true, true);
+        // kernel prologue / ensure_a740_3d_static_init() invalidations (which would otherwise discard
+        // uncleaned dirty 256-byte cache lines from A2D blits / compute!).
+        // Wave 11A: Clean-only (`invalidate_reads = false`) — nothing executes after segment end,
+        // so emitting trailing CCU_INVALIDATE + CACHE_INVALIDATE7 here is strictly dead work.
+        NmEmitStatus st = emit_a740_barrier(true, false, true);
         if (st != NM_EMIT_OK) return st;
     }
     segment_open_ = false;
@@ -466,17 +469,28 @@ NmEmitStatus IbWriter::emit_draw_state_group(uint32_t group_id, uint64_t va, uin
         static_cast<uint32_t>(va & 0xFFFFFFFFu),
         static_cast<uint32_t>((va >> 32u) & 0xFFFFFFFFu),
     };
-    return emit_pkt7(CP_SET_DRAW_STATE, payload, 3u);
+    const NmEmitStatus st = emit_pkt7(CP_SET_DRAW_STATE, payload, 3u);
+    if (st == NM_EMIT_OK) {
+        draw_states_active_ = true;
+    }
+    return st;
 }
 
 NmEmitStatus IbWriter::emit_disable_all_draw_states() {
+    if (!draw_states_active_) {
+        return NM_EMIT_OK;
+    }
     const uint32_t dis_ds[3] = {
         static_cast<uint32_t>(CP_SET_DRAW_STATE__0(
             0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
         0u,
         0u,
     };
-    return emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3u);
+    const NmEmitStatus st = emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3u);
+    if (st == NM_EMIT_OK) {
+        draw_states_active_ = false;
+    }
+    return st;
 }
 
 bool IbWriter::has_bo_ref(const NmResourceToken &token) const {
@@ -844,7 +858,6 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
             case CP_SKIP_IB2_ENABLE_GLOBAL:
             case CP_SKIP_IB2_ENABLE_LOCAL:
             case CP_SET_VISIBILITY_OVERRIDE:
-            case CP_SET_DRAW_STATE:
             case CP_CONTEXT_REG_BUNCH:
             case CP_WAIT_FOR_IDLE:
             case CP_WAIT_MEM_WRITES:
@@ -860,6 +873,11 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
             case CP_COND_WRITE5:
             case CP_MEM_TO_SCRATCH_MEM:
             case CP_BV_BR_COUNT_OPS:
+                break;
+            case CP_SET_DRAW_STATE:
+                if (count > 0u && payload && (payload[0] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
+                    draw_states_active_ = true;
+                }
                 break;
             case CP_EXEC_CS:
             case CP_EXEC_CS_INDIRECT:
@@ -1016,7 +1034,8 @@ NmEmitStatus IbWriter::emit_bin_size_regs(uint32_t bin_w, uint32_t bin_h,
         const auto sp_bin = SP_BIN_SIZE(A8XX, .binw = bin_w, .binh = bin_h);
         const auto depth_dim = RB_DEPTH_GMEM_DIMENSION(A8XX, .width = bin_w, .height = bin_h);
         const auto sten_dim = RB_STENCIL_GMEM_DIMENSION(A8XX, .width = bin_w, .height = bin_h);
-        std::pair<uint32_t, uint32_t> crb[13];
+        const auto res_dim = RB_RESOLVE_GMEM_DIMENSION(A8XX, .width = bin_w, .height = bin_h);
+        std::pair<uint32_t, uint32_t> crb[14];
         crb[0] = {tpl_bin.reg, static_cast<uint32_t>(tpl_bin.value)};
         crb[1] = {tpla_bin.reg, static_cast<uint32_t>(tpla_bin.value)};
         crb[2] = {sp_bin.reg, static_cast<uint32_t>(sp_bin.value)};
@@ -1026,7 +1045,8 @@ NmEmitStatus IbWriter::emit_bin_size_regs(uint32_t bin_w, uint32_t bin_h,
         }
         crb[11] = {depth_dim.reg, static_cast<uint32_t>(depth_dim.value)};
         crb[12] = {sten_dim.reg, static_cast<uint32_t>(sten_dim.value)};
-        st = emit_context_reg_bunch_raw(crb, 13);
+        crb[13] = {res_dim.reg, static_cast<uint32_t>(res_dim.value)};
+        st = emit_context_reg_bunch_raw(crb, 14);
         if (st != NM_EMIT_OK) return st;
 
         const auto res_cntl3 = RB_RESOLVE_CNTL_3(A8XX, .binw = bin_w, .binh = bin_h);
@@ -1293,13 +1313,21 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         const char *e = getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    const uint32_t kSpStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
     const bool sp_buffer_stages =
-        src_stages == NM_STAGE_COMPUTE &&
+        src_stages != 0u &&
+        ((src_stages & ~kSpStages) == 0u) &&
         dst_stages != 0u &&
-        ((dst_stages & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) == 0u);
+        ((dst_stages & ~kSpStages) == 0u);
     const bool dirty_ccu_or_blit =
         (dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) != 0u;
     const bool dirty_non_buf = dirty_ccu_or_blit || ((dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u);
+    // HazardTracker-proven Compute -> SP non-UBWC texture/image hazards (bit 0 set, bit 1 UBWC clear,
+    // bit 3 explicit/unknown clear) guarantee the resource was written strictly via UCHE (stib/stg),
+    // never CCU, so unrelated dirty CCU render targets do not need to force a full L2 CACHE_CLEAN +
+    // CACHE_INVALIDATE7 wipe! Explicit barriers (bit 3) keep the conservative !dirty_ccu_or_blit gate.
+    const bool proven_cs_non_ubwc_tex =
+        !sDisableCsTexUche && ((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u);
     const bool cs_to_cs_buf =
         fast_sync &&
         sp_buffer_stages &&
@@ -1307,6 +1335,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         ((((resource_hints & 1u) == 0u) &&
           (((resource_hints & 4u) != 0u) ||
            (((resource_hints & 8u) != 0u) && !dirty_non_buf))) ||
+         proven_cs_non_ubwc_tex ||
          (!sDisableCsTexUche && !dirty_ccu_or_blit && ((resource_hints & (1u | 8u)) != 0u)));
     if (cs_to_cs_buf) {
         g_fs_cs_buf_only.fetch_add(1u, std::memory_order_relaxed);
@@ -1326,6 +1355,65 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
             barrier_wfi_done_ = true;
         }
         if (!barrier_cche_invalidated_) {
+            NmEmitStatus st = emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            barrier_cche_invalidated_ = true;
+        }
+        return NM_EMIT_OK;
+    }
+
+    // Fast Path A2 (Mesa tu_cmd_buffer.cc:5919-5955 `UCHE_WRITE -> CP_READ`):
+    // Compute shader wrote an indirect dispatch/draw buffer (`NM_STAGE_COMPUTE -> NM_STAGE_ALL_COMMANDS`,
+    // HazardTracker-proven non-UBWC resource: `(resource_hints & (2|8)) == 0`, including `MTLHeap`
+    // suballocated indirect buffers which tag bit 0!). CP PFP/ME reads from DRAM, so only
+    // `CACHE_CLEAN + WAIT_MEM_WRITES + WFI + CCHE_INVALIDATE` is needed — ZERO CCU clean/invalidate
+    // and ZERO `CACHE_INVALIDATE7` (keeping the entire L2 UCHE cache warm for the immediately
+    // following indirect compute shader, e.g. `CP_EXEC_CS_INDIRECT`!).
+    const bool cs_to_cp_indirect_buf =
+        fast_sync &&
+        src_stages != 0u &&
+        ((src_stages & ~kSpStages) == 0u) &&
+        dst_stages == NM_STAGE_ALL_COMMANDS &&
+        ((resource_hints & (2u | 8u)) == 0u);
+    if (cs_to_cp_indirect_buf) {
+        g_fs_ccu_saved.fetch_add(1u, std::memory_order_relaxed);
+        const bool need_clean = flush_writes && !barrier_uche_flushed_;
+        const bool need_wfi = need_clean || !barrier_wfi_done_;
+        const bool need_cche = invalidate_reads && !barrier_cche_invalidated_;
+        if (!need_clean && !need_wfi && !need_cche) {
+            return NM_EMIT_OK;
+        }
+        struct ScopedBarrierEmit {
+            bool &flag;
+            explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+            ~ScopedBarrierEmit() { flag = false; }
+        } scoped_guard(in_barrier_emit_);
+        if (need_clean) {
+            const auto ev0 = CP_EVENT_WRITE7_0(
+                .event = (is_a750() || is_a840()) ? CACHE_CLEAN : CACHE_FLUSH7,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t w0 = static_cast<uint32_t>(ev0.value);
+            NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+            if (st != NM_EMIT_OK) return st;
+            barrier_uche_flushed_ = true;
+            dirty_domains_ &= ~NM_DIRTY_UCHE_WRITE;
+        }
+        if (need_wfi) {
+            NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            if (is_a840()) {
+                // Mesa tu_cmd_buffer.cc:6408-6413: A8XX requires explicit CP_WAIT_FOR_ME before
+                // CP PFP fetches the indirect dispatch/draw buffer after WFI.
+                st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+                if (st != NM_EMIT_OK) return st;
+            }
+            barrier_wfi_done_ = true;
+        }
+        if (need_cche) {
             NmEmitStatus st = emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0);
             if (st != NM_EMIT_OK) return st;
             barrier_cche_invalidated_ = true;
@@ -1402,14 +1490,14 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
           (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u)));
     const bool want_ccu_clean = want_ccu_clean_color || want_ccu_clean_depth || want_ccu_clean_blit;
     // Mesa tu_cmd_buffer.cc:10298 ubwc_coherency_quirk: CACHE_CLEAN ONLY when a shader stage
-    // (or generic src_stages==0) wrote UCHE/storage images — NEVER on pure COLOR/DEPTH -> FRAGMENT!
+    // (or generic src_stages==0) actually wrote UCHE/storage images — NEVER on pure COLOR/DEPTH -> FRAGMENT
+    // or when UCHE is already clean since the last shader/blit write!
     const bool want_uche_clean =
         flush_writes && !barrier_uche_flushed_ &&
         (!fast_sync ||
          (fast_ccu
               ? (src_has_shader &&
-                 (((dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) != 0u) ||
-                  ((resource_hints & 1u) != 0u)))
+                 ((dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) != 0u))
               : (((dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) != 0u) ||
                  ((resource_hints & 1u) != 0u))));
     const bool did_clean = want_ccu_clean || want_uche_clean;
@@ -1432,8 +1520,16 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
                 (did_clean || !barrier_ccu_invalidated_))
              : (eff_clean_ccu && has_dirty_ccu_depth && (did_clean || !barrier_ccu_invalidated_)));
     const bool want_ccu_inv = want_ccu_inv_color || want_ccu_inv_depth;
+    // Mesa tu_cmd_buffer.cc:5920 & 10298 (`ubwc_coherency_quirk`):
+    // UCHE `CACHE_CLEAN` alone suffices when flushing pure-compute non-UBWC writes out to CCU/CP
+    // OR on explicit clean-only (`invalidate_reads == false`, e.g. end-of-IB / PRESENT_SCANOUT);
+    // pair `CACHE_CLEAN` with `CACHE_INVALIDATE7` only when a reader follows (`invalidate_reads`)
+    // and UBWC/unknown images or generic barriers (`src_stages == 0` or `resource_hints & (2|8)`) may be involved.
+    const bool ubwc_quirk_needs_inv =
+        invalidate_reads && use_cache_clean && want_uche_clean &&
+        (src_stages == 0u || ((resource_hints & (2u | 8u)) != 0u));
     const bool want_uche_inv =
-        ((invalidate_reads && (!fast_ccu || dst_has_non_ccu)) || (use_cache_clean && want_uche_clean)) &&
+        ((invalidate_reads && (!fast_ccu || dst_has_non_ccu)) || ubwc_quirk_needs_inv) &&
         (did_clean || !barrier_uche_invalidated_);
     if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
         return NM_EMIT_OK;
@@ -1682,7 +1778,7 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
     return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
 }
 
-NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+NmEmitStatus IbWriter::ensure_a740_3d_static_init(bool skip_a840_prologue_inv) {
     if (hw_3d_init_emitted_ || !limits_.emit_ib1_preamble) {
         return NM_EMIT_OK;
     }
@@ -1700,22 +1796,46 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         return emit_pkt7(CP_EVENT_WRITE7, &word, 1);
     };
 
-    // 1. Invalidate CCU/LRZ/UCHE + reset SP stage/bindless caches + WFI
-    //    (Mesa fd6_emit.cc:1116-1140, tu_cmd_buffer.cc:2468-2489, golden sub9.txt:9-31).
-    NmEmitStatus st = emit_ev7(CCU_INVALIDATE_COLOR);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_ev7(CCU_INVALIDATE_DEPTH);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_ev7(LRZ_CACHE_INVALIDATE);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_ev7(CACHE_INVALIDATE7);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-    dirty_domains_ = 0u;
+    // Wave 14B: On Adreno 840 fresh IB1 entry (`!is_continuation`), kernel `NativeAdrenoRing::emitPrologue()`
+    // has ALREADY executed `CACHE_FLUSH7 + CACHE_INVALIDATE7 + CP_WAIT_FOR_IDLE` and the prior
+    // `emitFramedFence()` has ALREADY executed `CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR`.
+    // Skip the redundant second CCU/UCHE invalidate + WFI per submit (~45 submits/frame) while
+    // keeping `LRZ_CACHE_INVALIDATE` + `SP_UPDATE_CNTL` and seeding barrier state clean.
+    static const bool sDisableA840PrologueDedup = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_A840_PROLOGUE_DEDUP");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    NmEmitStatus st = NM_EMIT_OK;
+    if (is_a840() && skip_a840_prologue_inv && !sDisableA840PrologueDedup) {
+        st = emit_ev7(LRZ_CACHE_INVALIDATE);
+        if (st != NM_EMIT_OK) return st;
+        dirty_domains_ = 0u;
+        barrier_wfi_done_ = true;
+        barrier_uche_flushed_ = true;
+        barrier_ccu_flushed_ = true;
+        barrier_uche_invalidated_ = true;
+        barrier_ccu_invalidated_ = true;
+        barrier_cche_invalidated_ = true;
+    } else {
+        // 1. Invalidate CCU/LRZ/UCHE + reset SP stage/bindless caches + WFI
+        //    (Mesa fd6_emit.cc:1116-1140, tu_cmd_buffer.cc:2468-2489, golden sub9.txt:9-31).
+        st = emit_ev7(CCU_INVALIDATE_COLOR);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_ev7(CCU_INVALIDATE_DEPTH);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_ev7(LRZ_CACHE_INVALIDATE);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_ev7(CACHE_INVALIDATE7);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+        dirty_domains_ = 0u;
+    }
 
     if (is_a840()) {
-        // Mesa tu_cmd_buffer.cc:2475 (CHIP == A8XX): SP_UPDATE_CNTL has only per-stage state bits.
+        // Mesa tu_cmd_buffer.cc:2475 (CHIP == A8XX): SP_UPDATE_CNTL has only per-stage state bits,
+        // and A840 UMD emits zero non-context registers afterward, so one WFI before SP_UPDATE_CNTL
+        // suffices without a second pipeline drain on every IB1.
         st = emit_reg32_raw(SP_UPDATE_CNTL(
             A8XX,
             .vs_state = true,
@@ -1743,9 +1863,9 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
             .gfx_bindless = 0xFFu,
         ));
         if (st != NM_EMIT_OK) return st;
+        st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
     }
-    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
 
     // 2. Adreno 740 (0x43050a01) / Adreno 750 (0x43051401) static non-context & magic registers
     //    via PKT4 IMMEDIATELY after WFI (Mesa freedreno_devices.py FD740 / FD750 raw_magic_regs).

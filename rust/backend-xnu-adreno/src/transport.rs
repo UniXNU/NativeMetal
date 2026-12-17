@@ -190,6 +190,75 @@ pub mod iokit {
         Ok(())
     }
 
+    /// Executes `IOConnectUnmapMemory64` + `BO_CPU_UNMAP` + `BO_FREE` directly on a `Tunnel`-mode
+    /// IOKit connection without holding `DeviceInner`'s mutex so GPU submits and worker threads
+    /// never stall behind kernel page-unwire/SMMU-unmap syscalls during fence retirement.
+    pub fn free_bo_tunnel_raw(
+        connect: IoConnect,
+        selector: u32,
+        handle: u64,
+        cpu_token: Option<u32>,
+        cpu_ptr: Option<*mut u8>,
+    ) -> Result<(), XnuAdrenoError> {
+        if let Some(tok) = cpu_token {
+            if let Some(ptr) = cpu_ptr {
+                if !ptr.is_null() {
+                    let _ = unsafe {
+                        IOConnectUnmapMemory64(
+                            connect,
+                            tok,
+                            mach_task_self(),
+                            ptr as MachVmAddress,
+                        )
+                    };
+                }
+            }
+            let unmap_req = crate::abi::NativeAdrenoAbiBoCpuUnmap {
+                handle,
+                token: tok,
+                reserved: 0,
+            };
+            let req_bytes = as_bytes(&unmap_req);
+            let mut buf = [0u8; 8 + core::mem::size_of::<crate::abi::NativeAdrenoAbiBoCpuUnmap>()];
+            buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+            buf[4..8].copy_from_slice(&method::BO_CPU_UNMAP.to_le_bytes());
+            buf[8..8 + req_bytes.len()].copy_from_slice(req_bytes);
+            let _ = unsafe {
+                IOConnectCallStructMethod(
+                    connect,
+                    selector,
+                    buf.as_ptr(),
+                    buf.len(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                )
+            };
+        }
+        let free_req = crate::abi::NativeAdrenoAbiBoFree { handle };
+        let req_bytes = as_bytes(&free_req);
+        let mut buf = [0u8; 8 + core::mem::size_of::<crate::abi::NativeAdrenoAbiBoFree>()];
+        buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&method::BO_FREE.to_le_bytes());
+        buf[8..8 + req_bytes.len()].copy_from_slice(req_bytes);
+        let kr: IoReturn = unsafe {
+            IOConnectCallStructMethod(
+                connect,
+                selector,
+                buf.as_ptr(),
+                buf.len(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        if kr != KERN_SUCCESS {
+            return Err(XnuAdrenoError::IoKitError {
+                method: method::BO_FREE,
+                status: kr,
+            });
+        }
+        Ok(())
+    }
+
     impl IoKitAdrenoTransport {
         /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`),
         /// probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,

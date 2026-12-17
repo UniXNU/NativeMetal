@@ -201,7 +201,13 @@ enum a3xx_msaa_samples map_gmem_samples(uint32_t sample_count, bool &msaa_disabl
     }
 }
 
-uint32_t pack_marker(enum a6xx_marker mode, bool uses_gmem) {
+uint32_t pack_marker(bool is_a840, enum a6xx_marker mode, bool uses_gmem) {
+    // Mesa tu_cmd_buffer.cc:382-389: on A8XX, CP_SET_MARKER_0_USES_GMEM moved from bit 4 (0x10)
+    // to bit 7 (0x80) because MODE widened to bits 6:0 (0x7f).
+    if (is_a840) {
+        return A8XX_CP_SET_MARKER_0_MODE(mode) |
+               (uses_gmem ? A8XX_CP_SET_MARKER_0_USES_GMEM : 0u);
+    }
     return A6XX_CP_SET_MARKER_0_MODE(mode) |
            (uses_gmem ? A6XX_CP_SET_MARKER_0_USES_GMEM : 0u);
 }
@@ -1498,10 +1504,14 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     }
     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
-    const uint32_t usable_gmem_bytes =
-        (chip_id == NM_ADRENO750_CHIP_ID || NM_IS_ADRENO840_CHIP_ID(chip_id))
-            ? NM_A750_GMEM_USABLE_BYTES
-            : NM_A740_GMEM_USABLE_BYTES;
+    const bool is_a840_chip = NM_IS_ADRENO840_CHIP_ID(chip_id);
+    // Adreno 840 (0x44050a31, 18 MiB GMEM, 6 CCUs): kA840GmemDepthCcuOffset = 0x0fcc000 (15.80 MiB,
+    // exact multiple of 0x6000 = 674 blocks; Mesa freedreno_devices.py:1631 & ib_writer.cpp:727).
+    const uint32_t usable_gmem_bytes = is_a840_chip
+        ? 0x0fcc000u
+        : ((chip_id == NM_ADRENO750_CHIP_ID)
+               ? NM_A750_GMEM_USABLE_BYTES
+               : NM_A740_GMEM_USABLE_BYTES);
     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
@@ -1538,11 +1548,13 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     // fitting within max_pixels and clamped to A740 tile_max_w (2016) x tile_max_h (2032).
     // Floor max_h down to a multiple of tile_align_h (32 -> max 2016, never 2032 % 32 == 16;
     // Mesa freedreno_devices.py:1079-1082 & tu_util.cc:296-304).
+    const uint32_t hw_tile_max_w = is_a840_chip ? 4032u : NM_A740_TILE_MAX_W;
+    const uint32_t hw_tile_max_h = is_a840_chip ? 4032u : NM_A740_TILE_MAX_H;
     const uint32_t max_w =
-        (std::min(NM_A740_TILE_MAX_W, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
+        (std::min(hw_tile_max_w, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
         tile_align_w;
     const uint32_t max_h =
-        (std::min(NM_A740_TILE_MAX_H, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
+        (std::min(hw_tile_max_h, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
         tile_align_h;
 
     uint32_t best_w = 0u;
@@ -2172,28 +2184,8 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = false));
     if (st != NM_EMIT_OK) return st;
 
-    const auto gras_bin = GRAS_SC_BIN_CNTL(
-        A7XX,
-        .binw = plan.bin_w,
-        .binh = plan.bin_h,
-        .render_mode = BINNING_PASS,
-        .buffers_location = BUFFERS_IN_GMEM,
-        .lrz_feedback_zmode_mask = LRZ_FEEDBACK_NONE,
-    );
-    const auto rb_cntl = RB_CNTL(
-        A7XX,
-        .binw = plan.bin_w,
-        .binh = plan.bin_h,
-        .render_mode = BINNING_PASS,
-        .buffers_location = BUFFERS_IN_GMEM,
-        .lrz_feedback_zmode_mask = LRZ_FEEDBACK_NONE,
-    );
-    const auto res_cntl3 = RB_RESOLVE_CNTL_3(A7XX, .binw = plan.bin_w, .binh = plan.bin_h);
-    st = writer.emit_reg32(gras_bin);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(rb_cntl);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(res_cntl3);
+    st = writer.emit_bin_size_regs(plan.bin_w, plan.bin_h, BINNING_PASS,
+                                   BUFFERS_IN_GMEM, LRZ_FEEDBACK_NONE);
     if (st != NM_EMIT_OK) return st;
 
     const uint32_t wx2 = std::min<uint32_t>(rp.render_width, 16384u) - 1u;
@@ -2209,7 +2201,7 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     st = writer.emit_pkt4(a2d_tl.reg, a2d_sc, 2);
     if (st != NM_EMIT_OK) return st;
 
-    const uint32_t m_vis = pack_marker(RM6_BIN_VISIBILITY, false);
+    const uint32_t m_vis = pack_marker(writer.is_a840(), RM6_BIN_VISIBILITY, false);
     st = writer.emit_pkt7(CP_SET_MARKER, &m_vis, 1);
     if (st != NM_EMIT_OK) return st;
 
@@ -2224,8 +2216,12 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     st = writer.emit_reg32(A6XX_VFD_RENDER_MODE(.render_mode = BINNING_PASS));
     if (st != NM_EMIT_OK) return st;
 
-    // 3. Emit VSC pipe table & stream strides/lengths (Mesa tu_cmd_buffer.cc:2621-2642).
-    st = writer.emit_reg32(VSC_BIN_SIZE(A7XX, .binw = plan.bin_w, .binh = plan.bin_h));
+    // 3. Emit VSC pipe table & stream strides/lengths (Mesa tu_cmd_buffer.cc:2710-2731).
+    if (writer.is_a840()) {
+        st = writer.emit_reg32_raw(VSC_BIN_SIZE(A8XX, .binw = plan.bin_w, .binh = plan.bin_h));
+    } else {
+        st = writer.emit_reg32(VSC_BIN_SIZE(A7XX, .binw = plan.bin_w, .binh = plan.bin_h));
+    }
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(A6XX_VSC_EXPANDED_BIN_CNTL(.nx = plan.tile_count_x, .ny = plan.tile_count_y));
     if (st != NM_EMIT_OK) return st;
@@ -2313,7 +2309,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     const auto &clr = rects.clr;
 
     // 1. RM6_BIN_RENDER_START | USES_GMEM (tu6_emit_tile_select:1601).
-    const uint32_t m_start = pack_marker(RM6_BIN_RENDER_START, true);
+    const uint32_t m_start = pack_marker(writer.is_a840(), RM6_BIN_RENDER_START, true);
     NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_start, 1);
     if (st != NM_EMIT_OK) return st;
 
@@ -2597,8 +2593,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         st = writer.emit_pkt7(CP_SET_MODE, &mode0_vsc, 1);
         if (st != NM_EMIT_OK) return st;
 
-        // Adreno 750 (a7xx_gen3, has_abs_bin_mask=true) uses 5-dword CP_SET_BIN_DATA5_OFFSET with ABS_MASK.
-        if (writer.is_a750()) {
+        // Adreno 750 & 840 (a7xx_gen3 / a8xx_gen2, has_abs_bin_mask=true) use 5-dword CP_SET_BIN_DATA5_OFFSET with ABS_MASK.
+        if (writer.is_a750() || writer.is_a840()) {
             const uint32_t bin_pkt[5] = {
                 vsc->pipe_sizes[pipe] |
                     CP_SET_BIN_DATA5_0_VSC_N(slot) |
@@ -2653,7 +2649,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
     if (hw_vsc_active) {
         // Close HW VSC draw phase & disable IB2 skipping before unconditional tile store/resolve
         // (Mesa tu6_render_tile:3746-3764).
-        const uint32_t m_eod = pack_marker(RM6_BIN_END_OF_DRAWS, true);
+        const uint32_t m_eod = pack_marker(writer.is_a840(), RM6_BIN_END_OF_DRAWS, true);
         st = writer.emit_pkt7(CP_SET_MARKER, &m_eod, 1);
         if (st != NM_EMIT_OK) return st;
         const uint32_t skip_off = 0u;
@@ -2680,7 +2676,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
         if (st != NM_EMIT_OK) return st;
     }
 
-    const uint32_t m_resolve = pack_marker(RM6_BIN_RESOLVE, true);
+    const uint32_t m_resolve = pack_marker(writer.is_a840(), RM6_BIN_RESOLVE, true);
     st = writer.emit_pkt7(CP_SET_MARKER, &m_resolve, 1);
     if (st != NM_EMIT_OK) return st;
 
@@ -2815,7 +2811,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
 
-    const uint32_t m_end = pack_marker(RM6_BIN_RENDER_END, false);
+    const uint32_t m_end = pack_marker(writer.is_a840(), RM6_BIN_RENDER_END, false);
     return writer.emit_pkt7(CP_SET_MARKER, &m_end, 1);
 }
 

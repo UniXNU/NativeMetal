@@ -811,7 +811,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
              ds.pixel_format != NM_FMT_DEPTH16_UNORM &&
              ds.pixel_format != NM_FMT_STENCIL8 &&
              ds.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         if (ds_embedded_stencil && ds.layout == NM_LAYOUT_UBWC_4) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
@@ -3368,10 +3368,15 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    bool is_reuse,
                                    uint32_t saved_clear_depth_bits) {
     lrz_out = NmSysmemLrzState{};
-    if (writer.is_a840()) {
-        // Adreno 840 (gen8_2_1, num_slices=3) uses a distinct 3-slice LRZ layout (192x128 blocks,
-        // per-slice pitch via GRAS_LRZ_BUFFER_SLICE_PITCH @ 0x8110); skip A7XX 1-slice HW LRZ.
-        return NM_EMIT_OK;
+    const bool is_a840 = writer.is_a840();
+    if (is_a840) {
+        static const bool sDisableA840Lrz = []() {
+            const char *e = getenv("NATIVE_METAL_DISABLE_A840_LRZ");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        if (sDisableA840Lrz) {
+            return NM_EMIT_OK;
+        }
     }
     if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
         return NM_EMIT_OK;
@@ -3398,23 +3403,53 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
     if (w == 0u || h == 0u) {
         return NM_EMIT_OK;
     }
-    // Exact Mesa fdl6_lrz_layout_init<A7XX> & fdl6_lrz_get_fc_size<A7XX> (1x, 1 layer).
-    const uint32_t blk_w = (w + 7u) / 8u;
-    const uint32_t blk_h = (h + 7u) / 8u;
-    const uint32_t nbx = (blk_w + 15u) / 16u;
-    const uint32_t nby = (blk_h + 3u) / 4u;
-    const uint32_t lrz_fc_bytes = (nbx * nby + 7u) / 8u;
-    if (lrz_fc_bytes == 0u || lrz_fc_bytes > 1024u) {
-        return NM_EMIT_OK;
+    uint32_t lrz_pitch = 0u;
+    uint32_t lrz_height = 0u;
+    uint64_t lrz_slice_pitch = 0ULL;
+    uint64_t lrz_layer_size = 0ULL;
+    uint64_t lrz_dbl_size = 0ULL;
+    uint64_t lrz_total_size = 0ULL;
+    if (is_a840) {
+        // Exact Mesa fdl6_lrz_layout_init<A8XX> for Adreno 840 (gen8_2_1, num_slices=3, 1x MSAA, 1 layer):
+        //   lrz_block = {192, 128}, per_slice_block = {8, 16} tiles, FC RAM = 2048 B,
+        //   sizeof(fd_lrzfc_layout<A8XX>) = 0x7f40 (rounded to 0x8000 = 32 KiB).
+        constexpr uint32_t kNumSlices = 3u;
+        const uint32_t surf_w_blks = (w + 191u) / 192u;
+        const uint32_t surf_h_blks = (h + 127u) / 128u;
+        lrz_pitch = (surf_w_blks * 8u + 31u) & ~31u;
+        lrz_height = kNumSlices * surf_h_blks * 16u;
+        if (((lrz_height - 1u) >> 14u) != 0u) {
+            return NM_EMIT_OK;
+        }
+        lrz_slice_pitch = static_cast<uint64_t>(surf_h_blks) * 16ULL * lrz_pitch * 2ULL;
+        lrz_layer_size = lrz_slice_pitch * kNumSlices;
+        const uint32_t fc_slice_bits = static_cast<uint32_t>((lrz_slice_pitch * 2ULL) / 256ULL);
+        const uint32_t fc_slice_bytes = ((fc_slice_bits + 255u) & ~255u) / 8u;
+        const uint32_t fc_layer_bytes = (fc_slice_bytes * kNumSlices + 63u) & ~63u;
+        if (fc_layer_bytes == 0u || fc_layer_bytes > 2048u) {
+            return NM_EMIT_OK;
+        }
+        lrz_dbl_size = lrz_layer_size * 2ULL;
+        lrz_total_size = lrz_dbl_size + 0x8000ULL; // sizeof(fd_lrzfc_layout<A8XX>) <= 0x7f40
+    } else {
+        // Exact Mesa fdl6_lrz_layout_init<A7XX> & fdl6_lrz_get_fc_size<A7XX> (1x, 1 layer).
+        const uint32_t blk_w = (w + 7u) / 8u;
+        const uint32_t blk_h = (h + 7u) / 8u;
+        const uint32_t nbx = (blk_w + 15u) / 16u;
+        const uint32_t nby = (blk_h + 3u) / 4u;
+        const uint32_t lrz_fc_bytes = (nbx * nby + 7u) / 8u;
+        if (lrz_fc_bytes == 0u || lrz_fc_bytes > 1024u) {
+            return NM_EMIT_OK;
+        }
+        lrz_pitch = (blk_w + 31u) & ~31u;
+        lrz_height = (blk_h + 31u) & ~31u;
+        if (((lrz_height - 1u) >> 14u) != 0u) {
+            return NM_EMIT_OK;
+        }
+        lrz_layer_size = static_cast<uint64_t>(lrz_pitch) * lrz_height * 2ULL;
+        lrz_dbl_size = lrz_layer_size * 2ULL;
+        lrz_total_size = lrz_dbl_size + 0x1800ULL; // sizeof(fd_lrzfc_layout<A7XX>)
     }
-    const uint32_t lrz_pitch = (blk_w + 31u) & ~31u;
-    const uint32_t lrz_height = (blk_h + 31u) & ~31u;
-    if (((lrz_height - 1u) >> 14u) != 0u) {
-        return NM_EMIT_OK;
-    }
-    const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_pitch) * lrz_height * 2ULL;
-    const uint64_t lrz_dbl_size = lrz_layer_size * 2ULL;
-    const uint64_t lrz_total_size = lrz_dbl_size + 0x1800ULL; // sizeof(fd_lrzfc_layout<A7XX>)
     if (lrz_total_size > static_cast<uint64_t>(lrz_scratch_bytes)) {
         return NM_EMIT_OK;
     }
@@ -3443,6 +3478,11 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
     };
     NmEmitStatus st = writer.emit_context_reg_bunch(lrz_buf_crb, sizeof(lrz_buf_crb) / sizeof(lrz_buf_crb[0]));
     if (st != NM_EMIT_OK) return st;
+    if (is_a840) {
+        // Native A8XX register 0x8110 (bypass A7XX->A8XX remapper where 0x8110 was GRAS_MODE_CNTL).
+        st = writer.emit_reg32_raw(GRAS_LRZ_BUFFER_SLICE_PITCH(A8XX, .dword = static_cast<uint32_t>(lrz_slice_pitch)));
+        if (st != NM_EMIT_OK) return st;
+    }
 
     st = writer.emit_reg32(A6XX_GRAS_LRZ_VIEW_INFO(
         .base_layer = 0u, .layer_count = 1u, .base_mip_level = 0u));

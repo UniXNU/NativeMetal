@@ -192,6 +192,15 @@ int32_t nm_v2_batch_blit_copy_texture(NmV2CommandBatch *batch, uint64_t src_id, 
                                       uint16_t src_kind, uint16_t src_flags, uint64_t dst_id,
                                       uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags,
                                       uint32_t width, uint32_t height);
+int32_t nm_v2_batch_blit_copy_texture_region(
+    NmV2CommandBatch *batch,
+    uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags,
+    uint64_t src_byte_offset, uint32_t src_width, uint32_t src_height, uint32_t src_stride,
+    uint32_t src_x, uint32_t src_y,
+    uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags,
+    uint64_t dst_byte_offset, uint32_t dst_width, uint32_t dst_height, uint32_t dst_stride,
+    uint32_t dst_x, uint32_t dst_y,
+    uint32_t copy_width, uint32_t copy_height);
 int32_t nm_v2_batch_bind_compute_pipeline(NmV2CommandBatch *batch, uint64_t shader_id,
                                           uint32_t shader_gen, uint16_t shader_kind,
                                           uint16_t shader_flags, uint64_t shader_offset,
