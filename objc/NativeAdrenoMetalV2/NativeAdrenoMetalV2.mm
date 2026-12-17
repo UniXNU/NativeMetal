@@ -470,7 +470,7 @@ static BOOL nm_v2_use_realtime_executors(void) {
 // Adreno 750 shares a single FIFO CP ring across WindowServer and background Metal compute apps
 // (e.g. llama.cpp flash-attention dispatches or heavy game shader/scene batches that can exceed 5s).
 // A premature fence-wait timeout marks direct IOSurface ranges permanently faulted for the lifetime
-// of WindowServer, so allow 30s before treating an unretired fence as a genuine GPU hang.
+// of WindowServer, so allow 60s before treating an unretired fence as a genuine GPU hang.
 static constexpr uint64_t kNMV2FenceWaitTimeoutNs = 60000000000ULL;
 
 static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
@@ -14246,7 +14246,10 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
 }
 - (uint64_t)gpuHandle {
-    NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
+    // MTLTextureSPI: gpuHandle is the Tier-2 bindless resource handle (identical to gpuResourceID._impl),
+    // matching Apple Metal and NMV2SamplerState. Returning _res.gpu_va feeds a 48-bit GPU VA into
+    // SP_GFX_BINDLESS_BASE[2] indexing and wedges A740 TPL1 on out-of-bounds descriptor fetch.
+    return [self gpuResourceID]._impl;
 }
 - (MTLResourceID)gpuResourceID {
     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
@@ -26530,19 +26533,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     va = 0ULL;
                 }
             }
-            if (va == 0ULL) {
-                memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
-                continue;
-            }
             if (p.isSsbo == 3u) {
                 // v322: Promoted Tier-2 ArgBuf Texture: copy immutable 64B A6XX_TEX_CONST from _tier2TexHeap.
+                // Never leave all-zero FMT6_NONE in dstDesc on nil (0) or OOB slot handles.
                 const uint32_t texSlot = (uint32_t)va;
                 if (va < 65536ULL && texSlot > 0u && tpSt && tpSt->_tier2TexHeap.cpu_ptr) {
                     memcpy(dstDesc,
                            (const uint8_t *)tpSt->_tier2TexHeap.cpu_ptr + (uint64_t)texSlot * 64ULL,
                            NM_A740_BINDLESS_DESC_BYTES);
                 } else {
-                    memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
+                    (void)nm_a740_pack_null_texture_descriptor(dstDesc);
                 }
                 continue;
             }
@@ -26554,8 +26554,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                            (const uint8_t *)tpSt->_tier2SmpHeap.cpu_ptr + (uint64_t)smpSlot * 64ULL,
                            NM_A740_BINDLESS_DESC_BYTES);
                 } else {
-                    memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
+                    const NmA740SamplerDescParams nullSmpParams{};
+                    (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, dstDesc);
                 }
+                continue;
+            }
+            if (va == 0ULL) {
+                memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
                 continue;
             }
             const NMV2LiveBufLookup &live = lookupLiveBuffer(va);

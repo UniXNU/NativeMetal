@@ -7488,6 +7488,127 @@ bool test_v119_metallib_list_functions_long_names() {
     return ok;
 }
 
+
+static bool test_v39_tier2_bindless_slot_bounds_clamp(ir3_compiler *ir3) {
+    // Verify that dynamic Tier-2 texture (desc_set=2, 65536 slots) and sampler (desc_set=3,
+    // 4096 slots) handles loaded from an argument buffer are bounds-checked in full 64-bit
+    // (hi == 0 && lo < limit) and folded to reserved safe null slot 0 when out of bounds.
+    ModBuilder mb;
+    const uint32_t ti1 = mb.t_int(1);
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tf2 = mb.t_vec(tf32, 2);
+    const uint32_t tf4 = mb.t_vec(tf32, 4);
+    const uint32_t t_tex_op = mb.t_opaque("metal.texture2d");
+    const uint32_t t_smp_op = mb.t_opaque("metal.sampler");
+    const uint32_t tp_tex = mb.t_ptr(t_tex_op, 1);
+    const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
+    const uint32_t ts_ab = mb.t_struct({tp_tex, tp_tex, tp_smp, tp_smp, ti32}, "Tier2ClampAb");
+    const uint32_t tp_ab = mb.t_ptr(ts_ab, 2);
+    const uint32_t tp_tex_in_ab = mb.t_ptr(tp_tex, 2);
+    const uint32_t tp_smp_in_ab = mb.t_ptr(tp_smp, 2);
+    const uint32_t tp_i32_in_ab = mb.t_ptr(ti32, 2);
+
+    const uint32_t main_t = mb.t_fn(tf4, {tp_ab, tf2});
+    const uint32_t sample_fn_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2, ti1, ti32, ti32, ti1, tf32, tf32, ti32});
+    const uint32_t fidx = mb.add_func("v39_tier2_bindless_clamp_fs", main_t, false);
+    const uint32_t f_sample = mb.add_func("air.sample_texture_2d.v4f32", sample_fn_t, true);
+
+    const uint32_t c0_i1 = mb.add_const_int(ti1, 0);
+    const uint32_t c0_i32 = mb.add_const_int(ti32, 0);
+    const uint32_t c1_i32 = mb.add_const_int(ti32, 1);
+    const uint32_t c2_i32 = mb.add_const_int(ti32, 2);
+    const uint32_t c3_i32 = mb.add_const_int(ti32, 3);
+    const uint32_t c4_i32 = mb.add_const_int(ti32, 4);
+    const uint32_t c0_f32 = mb.add_const_float(tf32, 0.0f);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+    auto load_field = [&](uint32_t f_idx_c, uint32_t ptr_ty, uint32_t val_ty) -> uint32_t {
+        AirInst g{}; g.kind = InstKind::Gep; g.type_id = ptr_ty;
+        g.aux_type_id = ts_ab; g.operands = {args[0], c0_i32, f_idx_c};
+        const uint32_t p = mb.emit(fidx, 0, g);
+        AirInst l{}; l.kind = InstKind::Load; l.type_id = val_ty; l.operands = {p};
+        return mb.emit(fidx, 0, l);
+    };
+    const uint32_t v_tex0 = load_field(c0_i32, tp_tex_in_ab, tp_tex);
+    const uint32_t v_tex1 = load_field(c1_i32, tp_tex_in_ab, tp_tex);
+    const uint32_t v_smp0 = load_field(c2_i32, tp_smp_in_ab, tp_smp);
+    const uint32_t v_smp1 = load_field(c3_i32, tp_smp_in_ab, tp_smp);
+    const uint32_t v_pick = load_field(c4_i32, tp_i32_in_ab, ti32);
+
+    // Dynamic select prevents v322 static argbuf tex/smp promotion, keeping both on base2/base3.
+    AirInst cmp_p{}; cmp_p.kind = InstKind::Cmp; cmp_p.opcode = 32; cmp_p.type_id = ti1;
+    cmp_p.operands = {v_pick, c0_i32};
+    const uint32_t v_is0 = mb.emit(fidx, 0, cmp_p);
+    AirInst sel_t{}; sel_t.kind = InstKind::Select; sel_t.type_id = tp_tex;
+    sel_t.operands = {v_is0, v_tex0, v_tex1};
+    const uint32_t v_tex = mb.emit(fidx, 0, sel_t);
+    AirInst sel_s{}; sel_s.kind = InstKind::Select; sel_s.type_id = tp_smp;
+    sel_s.operands = {v_is0, v_smp0, v_smp1};
+    const uint32_t v_smp = mb.emit(fidx, 0, sel_s);
+
+    AirInst csam{}; csam.kind = InstKind::Call; csam.type_id = tf4;
+    csam.callee_val_id = mb.mod.functions[f_sample].value_id;
+    csam.operands = {v_tex, v_smp, args[1], c0_i1, c0_i32, c0_i32, c0_i1, c0_f32, c0_f32, c0_i32};
+    const uint32_t v_sam = mb.emit(fidx, 0, csam);
+
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {v_sam};
+    mb.emit(fidx, 0, ret, false);
+
+    AirArgMeta ab{};
+    ab.arg_index = 0;
+    ab.location_index = 2;
+    ab.kind = AirArgKind::ArgumentBuffer;
+    ab.address_space = 2;
+    ab.buffer_size = 40;
+    ab.access = NM_AIR_ACCESS_READ;
+    ab.arg_name = "mat";
+    AirArgBufField f0{}; f0.byte_offset = 0;  f0.byte_size = 8; f0.location_index = 0; f0.kind = AirArgKind::Texture;
+    AirArgBufField f1{}; f1.byte_offset = 8;  f1.byte_size = 8; f1.location_index = 1; f1.kind = AirArgKind::Texture;
+    AirArgBufField f2{}; f2.byte_offset = 16; f2.byte_size = 8; f2.location_index = 2; f2.kind = AirArgKind::Sampler;
+    AirArgBufField f3{}; f3.byte_offset = 24; f3.byte_size = 8; f3.location_index = 3; f3.kind = AirArgKind::Sampler;
+    AirArgBufField f4{}; f4.byte_offset = 32; f4.byte_size = 4; f4.location_index = 4; f4.kind = AirArgKind::Unknown;
+    ab.argbuf_fields = {f0, f1, f2, f3, f4};
+
+    AirArgMeta fin{};
+    fin.arg_index = 1;
+    fin.kind = AirArgKind::FragmentInput;
+    fin.interp = AirInterpMode::Smooth;
+    fin.stage_io_tag = "user(uv)";
+
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Fragment;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "v39_tier2_bindless_clamp_fs";
+    ep.inputs = {ab, fin};
+    AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0; o0.type_name = "float4";
+    ep.outputs = {o0};
+
+    LoweringOptions opts{};
+    opts.tier2_argbuf = true;
+    opts.fs_desc_set_1 = true;
+    opts.capture_nir = true;
+    opts.capture_disasm = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    const bool has_tex_clamp = (res.nir_text.find("0x00010000") != std::string::npos ||
+                                res.nir_text.find("65536") != std::string::npos);
+    const bool has_smp_clamp = (res.nir_text.find("0x00001000") != std::string::npos ||
+                                res.nir_text.find("4096") != std::string::npos);
+    const bool has_base2_sam = (res.disasm_text.find("sam.s2en") != std::string::npos &&
+                                res.disasm_text.find("base2") != std::string::npos);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || !has_tex_clamp || !has_smp_clamp || !has_base2_sam) {
+        std::fprintf(stderr,
+                     "[FAIL] v39 tier2 bindless slot bounds clamp failed: st=%d err=%s tex_clamp=%d smp_clamp=%d base2_sam=%d\nNIR:\n%s\nIR3:\n%s\n",
+                     res.status, res.error_detail.c_str(), (int)has_tex_clamp, (int)has_smp_clamp, (int)has_base2_sam,
+                     res.nir_text.c_str(), res.disasm_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] v39 tier2 bindless slot bounds clamp (desc_set=2 < 65536, desc_set=3 < 4096 -> safe null slot 0)\n");
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
@@ -7836,6 +7957,7 @@ int main() {
     if (!test_v26_multi_exit_phi_unroll4_and_scalar_sink_sfu(ir3)) ++failures;
     if (!test_v35_amplification_and_vfx_weather_fixes(ir3)) ++failures;
     if (!test_v119_metallib_list_functions_long_names()) ++failures;
+    if (!test_v39_tier2_bindless_slot_bounds_clamp(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

@@ -3081,16 +3081,38 @@ private:
         return nullptr;
     }
 
+    static constexpr uint32_t kTier2MaxTexSlots = 65536u;
+    static constexpr uint32_t kTier2MaxSmpSlots = 4096u;
+
+    nir_def *make_clamped_tier2_slot(const PointerRef &p, uint32_t limit) {
+        nir_def *raw = effective_global_va(p);
+        if (!raw) {
+            return nir_imm_int(&b_, 0);
+        }
+        // Adreno 740 TPL1 wedges GX AHB if a dynamic Tier-2 bindless index walks past
+        // SP_{GFX,CS}_BINDLESS_BASE[2] (65,536 x 64B) or [3] (4,096 x 64B). Validate the
+        // full 64-bit handle in 32-bit halves so uninitialized values or 48-bit VAs fold
+        // cleanly to reserved safe null descriptor slot 0.
+        if (raw->bit_size == 64) {
+            nir_def *lo = nir_unpack_64_2x32_split_x(&b_, raw);
+            nir_def *hi = nir_unpack_64_2x32_split_y(&b_, raw);
+            nir_def *in_range = nir_iand(&b_, nir_ieq_imm(&b_, hi, 0), nir_ult_imm(&b_, lo, limit));
+            return nir_bcsel(&b_, in_range, lo, nir_imm_int(&b_, 0));
+        }
+        nir_def *slot32 = as_u32(raw);
+        return nir_bcsel(&b_, nir_ult_imm(&b_, slot32, limit), slot32, nir_imm_int(&b_, 0));
+    }
+
     nir_def *make_tex_bindless_handle(const PointerRef &p) {
         if (p.kind == PtrKind::GlobalAddr) {
-            return make_bindless_handle_dynamic(2u, nir_u2u32(&b_, effective_global_va(p)));
+            return make_bindless_handle_dynamic(2u, make_clamped_tier2_slot(p, kTier2MaxTexSlots));
         }
         return make_bindless_handle(stage_desc_set(), p.desc_slot);
     }
 
     nir_def *make_sampler_bindless_handle(const PointerRef &p) {
         if (p.kind == PtrKind::GlobalAddr) {
-            return make_bindless_handle_dynamic(3u, nir_u2u32(&b_, effective_global_va(p)));
+            return make_bindless_handle_dynamic(3u, make_clamped_tier2_slot(p, kTier2MaxSmpSlots));
         }
         return make_bindless_handle(stage_desc_set(), p.desc_slot);
     }
