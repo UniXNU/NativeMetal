@@ -25774,7 +25774,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
         };
         auto ensureCpuReadable = [&](NMV2Buffer *b) {
-            if (!b || b->_isArgumentBuffer) return;
+            if (!b) return;
+            ensureResCpuReadable(b->_res);
+        };
+        auto ensureTransientCpuReadable = [&](NMV2TransientBO *b) {
+            if (!b) return;
             ensureResCpuReadable(b->_res);
         };
         // Deduplicate kernel BO lease pinning (`nm_v2_batch_use_resource`) per (batch, token_id) so
@@ -25937,7 +25941,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             NmV2CommandBatch *patchBatch = p.batch ? p.batch : _batch;
             uint32_t *dstDesc = reinterpret_cast<uint32_t *>(
                 (uint8_t *)p.descPool->_res.cpu_ptr + p.dstDescByteOff);
-            ensureCpuReadable(p.buf);
+            if (p.buf) ensureCpuReadable(p.buf);
+            else ensureTransientCpuReadable(p.tbuf);
             const uint8_t *srcBase = p.buf
                 ? (const uint8_t *)p.buf->_res.cpu_ptr
                 : (p.tbuf ? (const uint8_t *)p.tbuf->_res.cpu_ptr : nullptr);
@@ -25949,7 +25954,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 memcpy(&va, srcBase + p.bufOff + p.fieldOff, sizeof(va));
             }
             if (va != 0ULL && p.hasDyn) {
-                ensureCpuReadable(p.dynBuf);
+                if (p.dynBuf) ensureCpuReadable(p.dynBuf);
+                else ensureTransientCpuReadable(p.dynTBuf);
                 const uint8_t *dBase = p.dynBuf
                     ? (const uint8_t *)p.dynBuf->_res.cpu_ptr
                     : (p.dynTBuf ? (const uint8_t *)p.dynTBuf->_res.cpu_ptr : nullptr);
@@ -26075,7 +26081,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     flushDirectPatches();
                 }
                 curPatchBatch = patchBatch;
-                ensureCpuReadable(p.buf);
+                if (p.buf) ensureCpuReadable(p.buf);
+                else ensureTransientCpuReadable(p.tbuf);
                 const uint8_t *srcBase = p.buf
                     ? (const uint8_t *)p.buf->_res.cpu_ptr
                     : (p.tbuf ? (const uint8_t *)p.tbuf->_res.cpu_ptr : nullptr);
@@ -26087,7 +26094,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     memcpy(&va, srcBase + p.bufOff + p.fieldOff, sizeof(va));
                 }
                 if (va != 0ULL && p.hasDyn) {
-                    ensureCpuReadable(p.dynBuf);
+                    if (p.dynBuf) ensureCpuReadable(p.dynBuf);
+                    else ensureTransientCpuReadable(p.dynTBuf);
                     const uint8_t *dBase = p.dynBuf
                         ? (const uint8_t *)p.dynBuf->_res.cpu_ptr
                         : (p.dynTBuf ? (const uint8_t *)p.dynTBuf->_res.cpu_ptr : nullptr);
