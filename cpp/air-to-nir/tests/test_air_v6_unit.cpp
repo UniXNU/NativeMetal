@@ -5785,10 +5785,10 @@ bool test_v24_mtlb_v22_without_mdsz() {
 }
 
 static bool test_pr71_v34_undef_phi_cycles(ir3_compiler *ir3) {
-    // 1. Verify current v115 AIR cache revision string prefix (A740 & A750).
+    // 1. Verify current v116 AIR cache revision string prefix (A740 & A750).
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strncmp(rev, "air-to-nir-v115-", 16) != 0) {
-        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v115-* revision, got '%s'\n", rev ? rev : "<null>");
+    if (!rev || std::strncmp(rev, "air-to-nir-v116-", 16) != 0) {
+        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v116-* revision, got '%s'\n", rev ? rev : "<null>");
         return false;
     }
 
@@ -6861,6 +6861,339 @@ static bool test_v26_multi_exit_phi_unroll4_and_scalar_sink_sfu(struct ir3_compi
     return true;
 }
 
+static void count_preamble_ldg_in_disasm(const std::string &disasm,
+                                         uint32_t &out_pre_ldg,
+                                         uint32_t &out_pre_ldgk,
+                                         uint32_t &out_main_ldg) {
+    out_pre_ldg = 0u;
+    out_pre_ldgk = 0u;
+    out_main_ldg = 0u;
+    bool in_preamble = false;
+    size_t pos = 0;
+    while (pos < disasm.size()) {
+        size_t nl = disasm.find('\n', pos);
+        if (nl == std::string::npos) nl = disasm.size();
+        const std::string ln = disasm.substr(pos, nl - pos);
+        if (ln.find("shps") != std::string::npos) in_preamble = true;
+        if (ln.find("ldg.k") != std::string::npos) {
+            if (in_preamble) ++out_pre_ldgk;
+        } else if (ln.find("ldg.") != std::string::npos || ln.find(" ldg ") != std::string::npos) {
+            if (in_preamble) ++out_pre_ldg;
+            else ++out_main_ldg;
+        }
+        if (ln.find("shpe") != std::string::npos) in_preamble = false;
+        pos = nl + 1;
+    }
+}
+
+static bool test_v36_tier2_load_global_no_preamble_hoist(ir3_compiler *ir3) {
+    // Compiler revision MUST be >= v116 (strictly newer than upstream v115 and local v35/v36) so
+    // stale on-disk .nmir3 caches (with hoisted preamble ldg) are automatically invalidated.
+    const char *rev = nm_air_compiler_revision();
+    if (!rev || std::strncmp(rev, "air-to-nir-v116-", 16) != 0) {
+        std::fprintf(stderr, "[FAIL] v116 expected air-to-nir-v116-* revision, got '%s'\n",
+                     rev ? rev : "<null>");
+        return false;
+    }
+
+    // Part 1: Entry-block read-only load_global through BOTH `constant` (as=2) and `device` (as=1)
+    // pointers loaded from a Tier-2 argument buffer. Neither `ldg` nor `ldg.k` may be hoisted into
+    // `shps..shpe` preamble (raw 64-bit global pointers have no hardware bounds check and may be
+    // NULL on inactive/killed draws).
+    {
+        ModBuilder mb;
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t tp_c = mb.t_ptr(tv4f, 2);
+        const uint32_t tp_d = mb.t_ptr(tv4f, 1);
+        const uint32_t ts_ab = mb.t_struct({tp_c, tp_d}, "Tier2RoGlobals");
+        const uint32_t tp_ab = mb.t_ptr(ts_ab, 2);
+        const uint32_t tp_c_in_ab = mb.t_ptr(tp_c, 2);
+        const uint32_t tp_d_in_ab = mb.t_ptr(tp_d, 2);
+        const uint32_t main_t = mb.t_fn(tv4f, {tp_ab, tv4f});
+        const uint32_t fidx = mb.add_func("v36_tier2_entry_ldg_no_preamble_fs", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+        AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = tp_c_in_ab; g0.aux_type_id = ts_ab; g0.operands = {args[0], c0, c0};
+        const uint32_t p0_slot = mb.emit(fidx, 0, g0);
+        AirInst l0{}; l0.kind = InstKind::Load; l0.type_id = tp_c; l0.operands = {p0_slot}; l0.alignment = 8;
+        const uint32_t ptr_c = mb.emit(fidx, 0, l0);
+
+        AirInst g1{}; g1.kind = InstKind::Gep; g1.type_id = tp_d_in_ab; g1.aux_type_id = ts_ab; g1.operands = {args[0], c0, c1};
+        const uint32_t p1_slot = mb.emit(fidx, 0, g1);
+        AirInst l1{}; l1.kind = InstKind::Load; l1.type_id = tp_d; l1.operands = {p1_slot}; l1.alignment = 8;
+        const uint32_t ptr_d = mb.emit(fidx, 0, l1);
+
+        AirInst gc{}; gc.kind = InstKind::Gep; gc.type_id = tp_c; gc.aux_type_id = tv4f; gc.operands = {ptr_c, c0};
+        const uint32_t vc_ptr = mb.emit(fidx, 0, gc);
+        AirInst ldc{}; ldc.kind = InstKind::Load; ldc.type_id = tv4f; ldc.operands = {vc_ptr}; ldc.alignment = 16;
+        const uint32_t vc = mb.emit(fidx, 0, ldc);
+
+        AirInst gd{}; gd.kind = InstKind::Gep; gd.type_id = tp_d; gd.aux_type_id = tv4f; gd.operands = {ptr_d, c0};
+        const uint32_t vd_ptr = mb.emit(fidx, 0, gd);
+        AirInst ldd{}; ldd.kind = InstKind::Load; ldd.type_id = tv4f; ldd.operands = {vd_ptr}; ldd.alignment = 16;
+        const uint32_t vd = mb.emit(fidx, 0, ldd);
+
+        // Uniform arithmetic on loaded globals (high-value preamble candidate if reorderable!)
+        AirInst m0{}; m0.kind = InstKind::BinOp; m0.type_id = tv4f; m0.opcode = 2; m0.operands = {vc, vd};
+        const uint32_t prod = mb.emit(fidx, 0, m0);
+        AirInst a0{}; a0.kind = InstKind::BinOp; a0.type_id = tv4f; a0.opcode = 0; a0.operands = {prod, vc};
+        const uint32_t uval = mb.emit(fidx, 0, a0);
+        AirInst out{}; out.kind = InstKind::BinOp; out.type_id = tv4f; out.opcode = 0; out.operands = {uval, args[1]};
+        const uint32_t final_v = mb.emit(fidx, 0, out);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {final_v};
+        mb.emit(fidx, 0, ret, false);
+
+        AirArgMeta ab{};
+        ab.arg_index = 0;
+        ab.kind = AirArgKind::ArgumentBuffer;
+        ab.location_index = 0;
+        ab.has_location_index = true;
+        ab.address_space = 2;
+        ab.access = NM_AIR_ACCESS_READ;
+        ab.arg_name = "globals";
+        AirArgBufField f0{}; f0.byte_offset = 0; f0.byte_size = 8; f0.location_index = 0; f0.kind = AirArgKind::Buffer;
+        f0.address_space = 2; f0.access = NM_AIR_ACCESS_READ; f0.field_name = "const_lights";
+        AirArgBufField f1{}; f1.byte_offset = 8; f1.byte_size = 8; f1.location_index = 1; f1.kind = AirArgKind::Buffer;
+        f1.address_space = 1; f1.access = NM_AIR_ACCESS_READ; f1.field_name = "dev_lights";
+        ab.argbuf_fields = {f0, f1};
+
+        AirArgMeta fin{};
+        fin.arg_index = 1;
+        fin.kind = AirArgKind::FragmentInput;
+        fin.interp = AirInterpMode::Smooth;
+        fin.stage_io_tag = "user(c)";
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v36_tier2_entry_ldg_no_preamble_fs";
+        ep.inputs = {ab, fin};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0; o0.type_name = "float4";
+        ep.outputs = {o0};
+
+        LoweringOptions opts{};
+        opts.tier2_argbuf = true;
+        opts.fs_desc_set_1 = true;
+        opts.capture_nir = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        uint32_t pre_ldg = 0u, pre_ldgk = 0u, main_ldg = 0u;
+        count_preamble_ldg_in_disasm(res.disasm_text, pre_ldg, pre_ldgk, main_ldg);
+        bool bad_nir_access = false;
+        size_t p = 0;
+        while ((p = res.nir_text.find("@load_global", p)) != std::string::npos) {
+            size_t eol = res.nir_text.find('\n', p);
+            const std::string ln = res.nir_text.substr(p, eol == std::string::npos ? std::string::npos : eol - p);
+            if (ln.find("reorderable") != std::string::npos || ln.find("speculatable") != std::string::npos) {
+                bad_nir_access = true;
+                break;
+            }
+            p += 12;
+        }
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || bad_nir_access ||
+            pre_ldg != 0u || pre_ldgk != 0u || main_ldg < 2u) {
+            std::fprintf(stderr,
+                         "[FAIL] v36 entry-block load_global hoisted! st=%d bad_nir=%d pre_ldg=%u pre_ldgk=%u main_ldg=%u\nNIR:\n%s\nIR3:\n%s\n",
+                         res.status, (int)bad_nir_access, pre_ldg, pre_ldgk, main_ldg,
+                         res.nir_text.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // Part 2: Guarded `if (ptr != nullptr)` load_global from a Tier-2 argument buffer must NEVER
+    // hoist `ldg` into `shps..shpe`.
+    {
+        ModBuilder mb;
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t tp_c = mb.t_ptr(tv4f, 2);
+        const uint32_t ts_ab = mb.t_struct({tp_c}, "Tier2GuardedAb");
+        const uint32_t tp_ab = mb.t_ptr(ts_ab, 2);
+        const uint32_t tp_c_in_ab = mb.t_ptr(tp_c, 2);
+        const uint32_t main_t = mb.t_fn(tv4f, {tp_ab, tv4f});
+        const uint32_t fidx = mb.add_func("v36_tier2_guarded_ldg_no_preamble_fs", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t cnull = mb.add_const_null(tp_c);
+
+        mb.begin_func_body(fidx, 4);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+        // BB0: ptr = ab->field0; cond = (ptr != null); br cond ? BB1 : BB2
+        AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = tp_c_in_ab; g0.aux_type_id = ts_ab; g0.operands = {args[0], c0, c0};
+        const uint32_t p0_slot = mb.emit(fidx, 0, g0);
+        AirInst l0{}; l0.kind = InstKind::Load; l0.type_id = tp_c; l0.operands = {p0_slot}; l0.alignment = 8;
+        const uint32_t ptr_c = mb.emit(fidx, 0, l0);
+        AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.type_id = ti1; cmp.opcode = 33u; /* ICMP_NE */ cmp.operands = {ptr_c, cnull};
+        const uint32_t cond = mb.emit(fidx, 0, cmp);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true; br0.br_cond_val = cond; br0.br_true_bb = 1u; br0.br_false_bb = 2u;
+        mb.emit(fidx, 0, br0, false);
+
+        // BB1 (non-null): v = ptr_c[0]; br BB3
+        AirInst gc{}; gc.kind = InstKind::Gep; gc.type_id = tp_c; gc.aux_type_id = tv4f; gc.operands = {ptr_c, c0};
+        const uint32_t vc_ptr = mb.emit(fidx, 1, gc);
+        AirInst ldc{}; ldc.kind = InstKind::Load; ldc.type_id = tv4f; ldc.operands = {vc_ptr}; ldc.alignment = 16;
+        const uint32_t vc = mb.emit(fidx, 1, ldc);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_is_cond = false; br1.br_true_bb = 3u;
+        mb.emit(fidx, 1, br1, false);
+
+        // BB2 (null): br BB3
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_is_cond = false; br2.br_true_bb = 3u;
+        mb.emit(fidx, 2, br2, false);
+
+        // BB3: phi [vc, BB1], [args[1], BB2]; ret
+        AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = tv4f; phi.phi = {{vc, 1u}, {args[1], 2u}};
+        const uint32_t res_v = mb.emit(fidx, 3, phi);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {res_v};
+        mb.emit(fidx, 3, ret, false);
+
+        AirArgMeta ab{};
+        ab.arg_index = 0;
+        ab.kind = AirArgKind::ArgumentBuffer;
+        ab.location_index = 0;
+        ab.has_location_index = true;
+        ab.address_space = 2;
+        ab.access = NM_AIR_ACCESS_READ;
+        ab.arg_name = "globals";
+        AirArgBufField f0{}; f0.byte_offset = 0; f0.byte_size = 8; f0.location_index = 0; f0.kind = AirArgKind::Buffer;
+        f0.address_space = 2; f0.access = NM_AIR_ACCESS_READ; f0.field_name = "lights";
+        ab.argbuf_fields = {f0};
+
+        AirArgMeta fin{};
+        fin.arg_index = 1;
+        fin.kind = AirArgKind::FragmentInput;
+        fin.interp = AirInterpMode::Smooth;
+        fin.stage_io_tag = "user(c)";
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v36_tier2_guarded_ldg_no_preamble_fs";
+        ep.inputs = {ab, fin};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0; o0.type_name = "float4";
+        ep.outputs = {o0};
+
+        LoweringOptions opts{};
+        opts.tier2_argbuf = true;
+        opts.fs_desc_set_1 = true;
+        opts.capture_nir = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        uint32_t pre_ldg = 0u, pre_ldgk = 0u, main_ldg = 0u;
+        count_preamble_ldg_in_disasm(res.disasm_text, pre_ldg, pre_ldgk, main_ldg);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            pre_ldg != 0u || pre_ldgk != 0u || main_ldg < 1u) {
+            std::fprintf(stderr,
+                         "[FAIL] v36 guarded load_global hoisted! st=%d pre_ldg=%u pre_ldgk=%u main_ldg=%u\nIR3:\n%s\n",
+                         res.status, pre_ldg, pre_ldgk, main_ldg, res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // Part 3: Real VFX.framework particle lighting shaders (when present on macOS host):
+    // prove 0 `ldg` / `ldg.k` inside `shps..shpe` preamble on particle_quad_frag, particle_surface_frag, pbr_fragment.
+    const char *vfx_env = std::getenv("NM_TEST_VFX_METALLIB");
+    const char *vfx_path = (vfx_env && vfx_env[0] != '\0')
+        ? vfx_env
+        : "/System/Library/PrivateFrameworks/VFX.framework/Versions/A/Resources/default.metallib";
+    std::ifstream ifs(vfx_path, std::ios::binary | std::ios::ate);
+    if (ifs.is_open() && ifs.good()) {
+        const auto sz = ifs.tellg();
+        if (sz > 0) {
+            std::vector<uint8_t> blob(static_cast<size_t>(sz));
+            ifs.seekg(0);
+            if (ifs.read(reinterpret_cast<char *>(blob.data()), sz)) {
+                MtlbArchive arc;
+                std::string perr;
+                if (!parse_mtlb(blob.data(), blob.size(), false, arc, perr)) {
+                    std::fprintf(stderr, "[FAIL] v36 VFX parse_mtlb failed: %s\n", perr.c_str());
+                    return false;
+                }
+                NmAirCompiler *comp = nullptr;
+                if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
+                    std::fprintf(stderr, "[FAIL] v36 nm_air_compiler_create(A740) failed\n");
+                    return false;
+                }
+                auto verify_vfx_no_preamble_ldg = [&](const char *fn_name, bool enable_lighting_bools) -> bool {
+                    const MtlbFunctionEntry *fent = nullptr;
+                    for (const auto &fe : arc.functions) {
+                        if (fe.name == fn_name && fe.has_bitcode) { fent = &fe; break; }
+                    }
+                    if (!fent) return true;
+                    AirModule mod;
+                    std::string err;
+                    if (!parse_air_bitcode(fent->bitcode_ptr, fent->bitcode_size, mod, err) ||
+                        !parse_air_metadata(mod, err) || mod.entries.empty()) {
+                        return false;
+                    }
+                    std::vector<NmAirFuncConstValue> fcs;
+                    std::unordered_map<uint32_t, bool> seen;
+                    for (const auto &fc : mod.func_constants) {
+                        if (!seen.emplace(fc.index, true).second) continue;
+                        NmAirFuncConstValue v{};
+                        v.index = fc.index;
+                        v.type = encode_air_fc_type_str(fc.type_name);
+                        v.size = 16u;
+                        if (enable_lighting_bools && fc.type_name == "bool" &&
+                            (fc.user_name.find("light") != std::string::npos ||
+                             fc.user_name.find("Light") != std::string::npos ||
+                             fc.user_name.find("particle") != std::string::npos ||
+                             fc.user_name.find("shadow") != std::string::npos ||
+                             fc.user_name.find("use_") != std::string::npos ||
+                             fc.user_name.find("has_") != std::string::npos)) {
+                            v.data[0] = 1u;
+                        }
+                        fcs.push_back(v);
+                    }
+                    NmAirCompileRequest req{};
+                    req.metallib_bytes = blob.data();
+                    req.metallib_size = blob.size();
+                    req.function_name = fn_name;
+                    req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_SINGLE_SAMPLE |
+                                NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_FS_DESC_SET_1 | NM_AIR_FLAG_CAPTURE_DISASM;
+                    req.func_constants = fcs.empty() ? nullptr : fcs.data();
+                    req.func_constant_count = static_cast<uint32_t>(fcs.size());
+                    NmAirCompiledShader sh{};
+                    const NmAirStatus st = nm_air_compile(comp, &req, &sh);
+                    bool ok = (st == NM_AIR_OK && sh.ir3_byte_count > 0u && sh.disasm_utf8 != nullptr);
+                    uint32_t pre_ldg = 0u, pre_ldgk = 0u, main_ldg = 0u;
+                    if (ok) {
+                        count_preamble_ldg_in_disasm(std::string(sh.disasm_utf8), pre_ldg, pre_ldgk, main_ldg);
+                        if (pre_ldg != 0u || pre_ldgk != 0u || main_ldg == 0u) {
+                            ok = false;
+                        }
+                    }
+                    if (!ok) {
+                        std::fprintf(stderr,
+                                     "[FAIL] v36 real VFX %s (light=%d): st=%d pre_ldg=%u pre_ldgk=%u main_ldg=%u err=%s\n",
+                                     fn_name, (int)enable_lighting_bools, (int)st, pre_ldg, pre_ldgk, main_ldg,
+                                     sh.error_detail_utf8 ? sh.error_detail_utf8 : "<none>");
+                    }
+                    nm_air_shader_free(&sh);
+                    return ok;
+                };
+                const bool real_ok =
+                    verify_vfx_no_preamble_ldg("particle_quad_frag", true) &&
+                    verify_vfx_no_preamble_ldg("particle_surface_frag", false) &&
+                    verify_vfx_no_preamble_ldg("pbr_fragment", false);
+                nm_air_compiler_destroy(comp);
+                if (!real_ok) return false;
+                std::printf("[PASS] v36 tier2 load_global no-preamble-hoist (synthetic entry+guarded + real VFX particle_quad_frag/particle_surface_frag/pbr_fragment: 0 preamble ldg/ldg.k)\n");
+                return true;
+            }
+        }
+    }
+    std::printf("[PASS] v36 tier2 load_global no-preamble-hoist (synthetic entry+guarded green; VFX metallib not present)\n");
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
@@ -7207,6 +7540,7 @@ int main() {
     if (!test_v26_ubo_div_spec_and_wgs_div_spec(ir3)) ++failures;
     if (!test_v26_strict_24bit_imul_guard(ir3)) ++failures;
     if (!test_v26_multi_exit_phi_unroll4_and_scalar_sink_sfu(ir3)) ++failures;
+    if (!test_v36_tier2_load_global_no_preamble_hoist(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

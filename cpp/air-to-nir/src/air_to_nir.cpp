@@ -5174,7 +5174,9 @@ private:
                 nir_def *addr = effective_global_va(ptr);
                 struct _nir_load_global_indices gidx{};
                 if (ptr.is_constant_space) {
-                    gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+                    // Mark read-only without ACCESS_CAN_REORDER so Mesa's nir_opt_preamble never
+                    // hoists raw 64-bit `ldg` off potentially-NULL Tier-2 pointers into shps..shpe.
+                    gidx.access = ACCESS_NON_WRITEABLE;
                 }
                 gidx.align_mul = std::max(8u, align);
                 gidx.align_offset = 0;
@@ -5400,11 +5402,9 @@ private:
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
-            const enum gl_access_qualifier gacc = ptr.is_constant_space
-                ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
-                : (!(ptr.access & NM_AIR_ACCESS_WRITE)
-                       ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
-                       : static_cast<enum gl_access_qualifier>(0));
+            const enum gl_access_qualifier gacc = (ptr.is_constant_space || !(ptr.access & NM_AIR_ACCESS_WRITE))
+                ? ACCESS_NON_WRITEABLE
+                : static_cast<enum gl_access_qualifier>(0);
             nir_def *v = nullptr;
             if (nc <= 4u) {
                 struct _nir_load_global_indices gidx{};
