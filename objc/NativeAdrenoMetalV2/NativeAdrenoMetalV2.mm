@@ -36,6 +36,8 @@
 #include <stdlib.h>
 #include <string>
 #include <string.h>
+#include <TargetConditionals.h>
+#include <pwd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -361,7 +363,7 @@ static BOOL nm_v2_use_realtime_executors(void) {
         if (env[0] == '0') return NO;
     }
     const char *prog = getprogname();
-    return (prog && strcmp(prog, "WindowServer") == 0) ? YES : NO;
+    return (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0)) ? YES : NO;
 }
 
 // Adreno 750 shares a single FIFO CP ring across WindowServer and background Metal compute apps
@@ -627,6 +629,41 @@ static const char *nm_v2_air_cache_dir(void) {
             }
         }
 
+#if !TARGET_OS_OSX
+        // On iOS/iPadOS 27, persist backboardd's compiled IR3 shaders under
+        // /var/mobile/Library/Caches/com.apple.backboardd/air-v3 (0755) so sandboxed clients
+        // can read them cross-process across reboots (mobile/tmp is wiped on boot).
+        {
+            const char *progName = getprogname();
+            if (progName && strcmp(progName, "backboardd") == 0) {
+                const struct passwd *pw = getpwuid(geteuid());
+                const char *home = (pw && pw->pw_dir && pw->pw_dir[0] == '/') ? pw->pw_dir : "/var/mobile";
+                NSString *iosDir = [NSString stringWithFormat:@"%s/Library/Caches/com.apple.backboardd/air-v3", home];
+                BOOL isD = NO;
+                BOOL okIos = NO;
+                if ([fm fileExistsAtPath:iosDir isDirectory:&isD]) {
+                    okIos = isD && (access(iosDir.fileSystemRepresentation, W_OK | X_OK) == 0);
+                } else {
+                    NSError *mkErr = nil;
+                    okIos = [fm createDirectoryAtPath:iosDir
+                          withIntermediateDirectories:YES
+                                           attributes:@{NSFilePosixPermissions: @0755}
+                                                error:&mkErr] &&
+                            (access(iosDir.fileSystemRepresentation, W_OK | X_OK) == 0);
+                }
+                if (okIos) {
+                    const char *utf8 = iosDir.fileSystemRepresentation;
+                    const size_t len = utf8 ? strlen(utf8) : 0u;
+                    if (len > 0 && len < sizeof(sCacheDir)) {
+                        memcpy(sCacheDir, utf8, len + 1u);
+                        sCacheEnabled = YES;
+                        return;
+                    }
+                }
+            }
+        }
+#endif
+
         // Prefer reboot-persistent per-user cache directories first (_CS_DARWIN_USER_CACHE_DIR,
         // sandbox-whitelisted com.apple.metalfe / com.apple.metal subtrees, then ~/Library/Caches)
         // so compiled .nmir3 shader caches survive reboots even inside strict sandboxes like
@@ -645,12 +682,15 @@ static const char *nm_v2_air_cache_dir(void) {
     return sCacheEnabled ? sCacheDir : nullptr;
 }
 
-// Read-only kernel-mounted cross-process system AIR shader cache (/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3)
-// populated by _windowserver and readable inside every graphics sandbox (including WebKit.GPU & Safari).
+// Read-only kernel-mounted cross-process system AIR shader cache (/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3
+// on macOS, or /var/mobile/Library/Caches/com.apple.backboardd/air-v3 on iOS/iPadOS 27).
 static const char *nm_v2_system_air_cache_dir(void) {
-    static std::atomic<int> sState{0}; // 0=unchecked, 1=available, -1=disabled
+    static std::atomic<int> sState{0}; // 0=unchecked, 1=macOS path, 2=iOS backboardd path, -1=disabled
     const int cur = sState.load(std::memory_order_acquire);
     if (cur == 1) return "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
+#if !TARGET_OS_OSX
+    if (cur == 2) return "/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
+#endif
     if (cur == -1) return nullptr;
     const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
     if (disableEnv && disableEnv[0] == '1') {
@@ -662,6 +702,13 @@ static const char *nm_v2_system_air_cache_dir(void) {
         sState.store(1, std::memory_order_release);
         return kSysCachePath;
     }
+#if !TARGET_OS_OSX
+    static constexpr const char *kIosSysCachePath = "/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
+    if (access(kIosSysCachePath, R_OK | X_OK) == 0) {
+        sState.store(2, std::memory_order_release);
+        return kIosSysCachePath;
+    }
+#endif
     return nullptr;
 }
 #endif
@@ -1511,8 +1558,13 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
 // macOS +[IOGPUMetalDevice registerAcceleratorService:] requires MetalPluginClassName to
 // subclass IOGPUMetalDevice, while the returned device itself is a dynamically subclassed
 // _MTLDevice so -[IOGPUMetalDevice dealloc] never tears down uninitialized _deviceRef (#179.4).
+#if TARGET_OS_OSX
 @interface IOGPUMetalDevice : NSObject
 @end
+#else
+@interface _MTLDevice : NSObject
+@end
+#endif
 
 static NSString *const kNMV2ErrorDomain = @"org.blu-sharky.NativeAdrenoMetalV2";
 static char kNMV2DeviceStateKey = 0;
@@ -2099,7 +2151,8 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
     static dispatch_once_t sOnce;
     dispatch_once(&sOnce, ^{
         const char *prog = getprogname();
-        sIsWs = (prog != nullptr && strcmp(prog, "WindowServer") == 0);
+        sIsWs = (prog != nullptr &&
+                 (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
     });
     return sIsWs;
 }
@@ -11589,8 +11642,12 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
                                                               error:(NSError **)error;
 @end
 
-// Principal discovery shell (`MetalPluginClassName` in Info.plist).
+// Principal discovery shell (`MetalPluginClassName` / `NSPrincipalClass` in Info.plist).
+#if TARGET_OS_OSX
 @interface NativeAdrenoMetalDevice : IOGPUMetalDevice
+#else
+@interface NativeAdrenoMetalDevice : _MTLDevice
+#endif
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
 
@@ -36139,7 +36196,7 @@ static inline Class nm_v2_device_superclass(void) {
     dispatch_once(&sCapOnce, ^{
         const uint64_t phys = NSProcessInfo.processInfo.physicalMemory;
         const char *prog = getprogname();
-        const BOOL isWs = (prog && strcmp(prog, "WindowServer") == 0);
+        const BOOL isWs = (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
         uint64_t defCap = 0ULL;
         if (isWs) {
             defCap = phys / 32ULL; // ~240-440 MiB (keeps CA/WindowServer working set lean)
@@ -36277,6 +36334,14 @@ static inline Class nm_v2_device_superclass(void) {
             }();
             return sEnableMetal3;
         }
+#if !TARGET_OS_OSX
+        // iOS/iPadOS 27: CoreImage (CIMetalDeviceIsSupported) requires Apple2 and QuartzCore/Poster
+        // extensions require Apple1..3.
+        case MTLGPUFamilyApple1:
+        case MTLGPUFamilyApple2:
+        case MTLGPUFamilyApple3:
+            return YES;
+#else
         case MTLGPUFamilyApple3: {
             // In WindowServer, QuartzCore's `CA::OGL::new_metal_context` checks `supportsFamily:Apple3`
             // (MetalContext+3821 bit 2) to decide whether to install the legacy discrete-GPU
@@ -36293,6 +36358,7 @@ static inline Class nm_v2_device_superclass(void) {
             }();
             return sWsApple3;
         }
+#endif
         default:
             // Honest capability reporting: do NOT claim unsupported Apple imageblock tile families.
             return NO;
@@ -39761,7 +39827,11 @@ static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options,
         : (NSUInteger)MTLLanguageVersion3_1;
     const unsigned major = (unsigned)(version >> 16);
     const unsigned minor = (unsigned)(version & 0xffffu);
+#if TARGET_OS_OSX
     [args addObject:[NSString stringWithFormat:(major >= 3u ? @"-std=metal%u.%u" : @"-std=macos-metal%u.%u"), major, minor]];
+#else
+    [args addObject:[NSString stringWithFormat:(major >= 3u ? @"-std=metal%u.%u" : @"-std=ios-metal%u.%u"), major, minor]];
+#endif
 
     const SEL modeSel = sel_registerName("mathMode");
     const SEL fnSel = sel_registerName("mathFloatingPointFunctions");

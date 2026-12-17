@@ -1,6 +1,6 @@
 # NativeMetal
 
-Standalone native **Metal → Adreno 740** GPU driver for Xiaomi Pad 6S Pro (`sheng`, Qualcomm SM8550, Adreno 740 `chip_id = 0x43050a01`, `3048×2032 @ 120 Hz`) running macOS on UniXNU — with **zero** `metal2vulkan`, Vulkan/Turnip runtime, or `libLLVM` dependency.
+Standalone native **Metal -> Adreno 740/750** GPU driver for UniXNU (macOS and iOS/iPadOS on Qualcomm SM8550/SM8650 Adreno GPUs), with **zero** `metal2vulkan`, Vulkan/Turnip runtime, or `libLLVM` dependency.
 
 ## Architecture
 

@@ -1,4 +1,4 @@
-# `cpp/compiler-shim` — Thin Mesa Shader Compiler C ABI Shim
+# `cpp/compiler-shim`: Thin Mesa Shader Compiler C ABI Shim
 
 Wraps Mesa `AIR -> SPIR-V -> NIR -> IR3` behind a thin opaque C ABI (`nm_compiler_*`) returning raw IR3 bytecode + reflection metadata to Rust (`metal-plan`).
 

@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <atomic>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -142,7 +145,12 @@ bool a740_prefer_sysmem_1x_active(bool has_runtime_lrz) {
         return 1;
     }();
     if (sEnvState >= 0) return sEnvState != 0;
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    (void)has_runtime_lrz;
+    return true;
+#else
     return has_runtime_lrz;
+#endif
 }
 
 uint32_t vsc_max_draws_limit(uint32_t chip_id) {

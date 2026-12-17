@@ -481,6 +481,7 @@ public:
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
         batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
         if (count > 0u) append_claimed_words(payload, count);
+        last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
         return NM_EMIT_OK;
     }
     NmEmitStatus emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
@@ -536,6 +537,7 @@ public:
                (dirty_domains_ & ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) == 0u;
     }
     [[nodiscard]] bool barrier_wfi_done() const { return barrier_wfi_done_; }
+    [[nodiscard]] bool last_pkt_was_wfi() const { return last_pkt_was_wfi_; }
     // Clean-before-Invalidate UCHE helper for direct (non-barrier) CACHE_INVALIDATE7 sites:
     // On Adreno 750, CACHE_INVALIDATE7 discards dirty L2 UCHE lines unless CACHE_CLEAN precedes it.
     NmEmitStatus emit_a740_safe_uche_invalidate();
@@ -652,6 +654,7 @@ private:
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
         }
         seg.word_count += count;
+        last_pkt_was_wfi_ = false;
         return NM_EMIT_OK;
     }
     inline void append_claimed_words(const uint32_t *words, uint32_t count) {
@@ -672,6 +675,7 @@ private:
         barrier_depth_ccu_invalidated_ = false;
         barrier_cche_invalidated_ = false;
         barrier_wfi_done_ = false;
+        last_pkt_was_wfi_ = false;
         barrier_bv_wait_for_br_done_ = false;
     }
     NmEmitStatus maybe_emit_bv_wait_for_br(uint32_t dst_stages);
@@ -699,6 +703,7 @@ private:
     bool barrier_depth_ccu_invalidated_ = false;
     bool barrier_cche_invalidated_ = false;
     bool barrier_wfi_done_ = false;
+    bool last_pkt_was_wfi_ = false;
     bool barrier_bv_wait_for_br_done_ = false;
     bool ccu_color_multi_mrt_or_layered_ = false;
     bool seg_had_cp_reg_to_mem_ = false;

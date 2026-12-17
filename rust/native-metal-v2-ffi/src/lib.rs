@@ -12,7 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 use backend_xnu_adreno::IbSubmitSegment;
 use backend_xnu_adreno::{Ib2Patch, ScopedImportAccess, XnuAdrenoBackend};
 use metal_plan::{
@@ -42,7 +42,7 @@ const MAX_CACHE_LINKED_HASHES: u32 = 4096;
 const DESKTOP_MAX_DWORDS_PER_IB: u32 = 1_000_000; // ~3.8 MiB per IB segment (fits 20-bit CP_INDIRECT_BUFFER)
 const DESKTOP_MAX_BO_REFS_PER_IB: u32 = 65_536;
 const DESKTOP_MAX_RELOCS_PER_IB: u32 = 1_048_576;
-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 const DESKTOP_MAX_SEGMENTS: u32 = 128;
 
 /// Desktop macOS resident memory quota for `ResourceRegistry` (tracks driver-owned wired GPU BOs
@@ -61,7 +61,7 @@ fn desktop_resident_quota_bytes() -> u64 {
             }
         }
     }
-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     {
         unsafe extern "C" {
             fn sysctlbyname(
@@ -95,9 +95,9 @@ const DESKTOP_MAX_INFLIGHT_BATCHES: usize = 256;
 const DESKTOP_MAX_RECLAIMABLE_POOL_BYTES: u64 = 256 * 1024 * 1024;
 const DESKTOP_MAX_BINDLESS_DESCRIPTORS: u32 = 131_072;
 
-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 type ActiveTransport = backend_xnu_adreno::transport::iokit::IoKitAdrenoTransport;
-#[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
 type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
 
 // Direct C ABI symbols provided by `libpm4_a740.a` and `libcompiler_shim.a` when linked into
@@ -107,10 +107,10 @@ const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
 #[allow(dead_code)]
 const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
 
-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 const NM_PM4_LRZ_MAX_SLOTS: usize = 12;
 
-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct NmPm4LrzSlot {
@@ -128,7 +128,7 @@ struct NmPm4LrzSlot {
     reserved: u32,
 }
 
-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct NmPm4LrzTracker {
@@ -138,7 +138,7 @@ struct NmPm4LrzTracker {
     slots: [NmPm4LrzSlot; NM_PM4_LRZ_MAX_SLOTS],
 }
 
-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 #[repr(C)]
 struct NmPm4EmitConfig {
     max_dwords_per_ib: u32,
@@ -188,7 +188,7 @@ struct NmPm4Ib2Patch {
     ib2_word_count: u32,
 }
 
-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 #[repr(C)]
 struct NmPm4SegmentedResult {
     words: *mut u32,
@@ -214,7 +214,7 @@ struct NmPm4SegmentedResult {
     _pad6: u32,
 }
 
-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 unsafe extern "C" {
     fn nm_pm4_a740_emit_batch_inprocess_borrowed(
         batch_bytes: *const u8,
@@ -1140,14 +1140,14 @@ pub struct NmV2Device {
     gpu_dirty_mirror: Arc<RwLock<metal_plan::FxHashSet<u64>>>,
     /// Serializes kernel ring submit ioctls across queues WITHOUT holding `inner` across the
     /// blocking IOKit submit trap (lock order: `submit_ioctl_lock -> inner -> pools`).
-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     submit_ioctl_lock: Mutex<()>,
     /// Immutable kernel wait-fence handle `(connect, selector)` for unlocked `WAIT_FENCE` syscalls.
-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     wait_fence_handle: Option<(u32, u32)>,
-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     queue_id: u32,
-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     status_page_ptr: Option<usize>,
     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for lock-free-to-`inner`
     /// `nm_v2_resource_mark_cpu_written[_range]` queuing, drained at commit / CPU-read / destroy.
@@ -1159,7 +1159,7 @@ pub struct NmV2Device {
     /// Leaf lock for batch/buffer pools (`nm_v2_batch_create` & pool check-ins never touch `inner`).
     pools: std::sync::Arc<Mutex<BatchPools>>,
     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     lrz_tracker: Mutex<NmPm4LrzTracker>,
     inner: Mutex<DeviceInner>,
 }
@@ -1291,11 +1291,11 @@ impl NmV2Device {
 
     #[inline]
     fn has_unlocked_free_tunnel(&self) -> bool {
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             self.wait_fence_handle.is_some()
         }
-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         {
             false
         }
@@ -1306,13 +1306,13 @@ impl NmV2Device {
         &self,
         preps: Vec<(backend_xnu_adreno::PreparedBoFree, bool)>,
     ) -> bool {
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         if !preps.is_empty() {
             if let Some((connect, selector)) = self.wait_fence_handle {
                 return finish_unlocked_bo_frees(self, connect, selector, preps);
             }
         }
-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let _ = preps;
         false
     }
@@ -1510,11 +1510,11 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     };
     let device_id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
     let chip_id = backend.device_info().chip_id;
-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     let wait_fence_handle = backend.transport().wait_fence_handle();
-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     let queue_id = backend.queue_id() as u32;
-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     let status_page_ptr = backend.status_page_raw_ptr();
     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
     let gpu_dirty_filter = Arc::new(AtomicBloom128K::new());
@@ -1542,19 +1542,19 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         imported_token_filter: Arc::clone(&imported_token_filter),
         view_root_mirror: Arc::clone(&view_root_mirror),
         gpu_dirty_mirror: Arc::clone(&gpu_dirty_mirror),
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         submit_ioctl_lock: Mutex::new(()),
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         wait_fence_handle,
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         queue_id,
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         status_page_ptr,
         pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
         has_pending_destroys: std::sync::atomic::AtomicBool::new(false),
         pending_destroys: Mutex::new(Vec::with_capacity(64)),
         pools: std::sync::Arc::clone(&pools),
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
         inner: Mutex::new(DeviceInner {
             backend,
@@ -1625,14 +1625,14 @@ pub extern "C" fn nm_v2_device_create(
         unsafe {
             *out_dev = core::ptr::null_mut();
         }
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let transport = match backend_xnu_adreno::transport::iokit::IoKitAdrenoTransport::open(
             accelerator_port,
         ) {
             Ok(t) => t,
             Err(_) => return NM_V2_ERR_BACKEND,
         };
-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let transport = {
             let _ = accelerator_port;
             #[cfg(feature = "host-mock")]
@@ -1892,7 +1892,7 @@ pub extern "C" fn nm_v2_resource_wait_idle(
         if dev.is_null() { return NM_V2_ERR_INVALID_ARG; }
         let d = unsafe { &*dev };
         let target = {
-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
             let Ok(_fifo) = d.submit_ioctl_lock.lock() else { return NM_V2_ERR_FAULT; };
             let Ok(mut g) = d.inner.lock() else { return NM_V2_ERR_FAULT; };
             g.poll_status_page_retire();
@@ -2000,7 +2000,7 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
         d.drain_pending_destroys(&mut g, false, None);
         g.poll_status_page_retire();
         g.backend.purge_ib_pool();
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let _ = g.backend.sweep_idle_pools(std::time::Duration::ZERO);
         }
@@ -2096,14 +2096,14 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
                     None => clamped,
                 });
             };
-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
             {
                 let _ = g.backend.sweep_idle_pools(ttl);
                 if let Some(ms) = g.backend.next_idle_sweep_retry_ms(ttl) {
                     fold_ms(ms);
                 }
             }
-            #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+            #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
             let _ = ttl;
             g.backend.retry_quarantined_raw_bos();
             g.retry_pending_bo_frees();
@@ -2192,7 +2192,7 @@ pub extern "C" fn nm_v2_device_fence_state(
         let d = unsafe { &*dev };
         // On macOS Tunnel mode, serve fence state completely lock-free from atomics + RO status
         // page (zero `d.inner.lock()` contention with submit / alloc / completion threads!).
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         if d.wait_fence_handle.is_some() {
             let sub = d.submitted_fence.load(Ordering::Acquire);
             let mut comp = d.retired_fence.load(Ordering::Acquire);
@@ -2367,7 +2367,7 @@ fn resource_alloc_impl(
     const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
     let d = unsafe { &*dev };
     let (mut g, desc) = {
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let unlocked_tunnel = {
             static DISABLE_UNLOCKED_ALLOC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let disabled = *DISABLE_UNLOCKED_ALLOC.get_or_init(|| {
@@ -2382,10 +2382,10 @@ fn resource_alloc_impl(
                 None
             }
         };
-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let unlocked_tunnel: Option<(u32, u32)> = None;
 
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let unlocked_res = if let Some((connect, selector)) = unlocked_tunnel {
             let prep_res = {
                 let Ok(mut g0) = d.inner.lock() else {
@@ -2428,7 +2428,7 @@ fn resource_alloc_impl(
         } else {
             None
         };
-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let unlocked_res: Option<Result<(std::sync::MutexGuard<'_, DeviceInner>, NmResourceDescriptor), (std::sync::MutexGuard<'_, DeviceInner>, backend_xnu_adreno::XnuAdrenoError)>> = None;
 
         let (mut g, alloc_res) = if let Some(ures) = unlocked_res {
@@ -3589,7 +3589,7 @@ pub extern "C" fn nm_v2_resource_set_ubwc_explicit(
     })
 }
 
-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 fn finish_unlocked_bo_frees(
     d: &NmV2Device,
     connect: u32,
@@ -3676,9 +3676,9 @@ fn resource_destroy_impl(
     let key = ex_root_key(tok);
     let is_view = g.is_view_token(token_id);
 
-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     let tunnel_handle = d.wait_fence_handle;
-    #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+    #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
     let tunnel_handle: Option<(u32, u32)> = None;
 
     let mut bg_unlocked_frees: Vec<(backend_xnu_adreno::PreparedBoFree, bool)> = Vec::new();
@@ -3849,7 +3849,7 @@ fn resource_destroy_impl(
     // Release `DeviceInner` BEFORE running any blocking kernel `BO_CPU_UNMAP`/`BO_FREE` ioctls!
     drop(g);
 
-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     if let Some((connect, selector)) = tunnel_handle {
         if !bg_unlocked_frees.is_empty() {
             let _ = finish_unlocked_bo_frees(d, connect, selector, bg_unlocked_frees);
@@ -3885,7 +3885,7 @@ fn resource_destroy_impl(
             }
         }
     }
-    #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+    #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
     let _ = (bg_unlocked_frees, target_prep);
 
     immediate_ret.unwrap_or((NM_V2_ERR_PLAN, NM_V2_DESTROY_FAILED))
@@ -4295,7 +4295,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         let mrt_pl = ext.map(|e| e.to_payload());
         drop(g);
 
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
                 nm_pm4_a740_compile_pso_draw_state(
@@ -4314,7 +4314,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
                 NM_V2_ERR_EMIT
             }
         }
-        #[cfg(not(all(target_os = "macos", not(test), not(feature = "host-mock"))))]
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
         {
             let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
             // Non-macOS / `cargo test` deterministic mock (real C++ compiler is verified by
@@ -4384,7 +4384,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
         let mrt_pl = ext.map(|e| e.to_payload());
         drop(g);
 
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
                 nm_pm4_a740_compile_pso_draw_state_binning(
@@ -4403,7 +4403,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
                 NM_V2_ERR_EMIT
             }
         }
-        #[cfg(not(all(target_os = "macos", not(test), not(feature = "host-mock"))))]
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
         {
             let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
             if max_dwords < 4 {
@@ -9951,7 +9951,7 @@ fn batch_commit_impl(
         let mut plan_to_checkin: Option<CommandPlan> = None;
         // Probe profiler env/trigger files strictly OUTSIDE `d.inner.lock()` so VFS `stat()`
         // syscalls and `Instant::now()` never stall the Phase 1 critical section when profiling is off.
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let (prof_mode, prof_sub_range, pre_pid_trig, pre_global_trig) = {
             static PROF_MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
             let prof_mode = *PROF_MODE.get_or_init(|| {
@@ -9991,7 +9991,7 @@ fn batch_commit_impl(
             }
             (prof_mode, sub_range, pre_pid, pre_global)
         };
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let prof_t_plan = if prof_mode > 0u32
             || prof_sub_range.is_some()
             || pre_pid_trig.is_some()
@@ -10001,11 +10001,11 @@ fn batch_commit_impl(
         } else {
             None
         };
-        #[cfg(not(all(target_os = "macos", not(test), not(feature = "host-mock"))))]
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
         let prof_t_plan: Option<std::time::Instant> = None;
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let pin_in_phase1 = d.wait_fence_handle.is_some();
-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let pin_in_phase1 = false;
         // v411: Checkout and reset `PrepareScratch` + `PreparedVecs` strictly OUTSIDE `d.inner.lock()`
         // on the macOS tunnel path so Phase 1 only holds `d.inner` for the single-pass resolve+pin.
@@ -10241,7 +10241,7 @@ fn batch_commit_impl(
             } else {
                 core::mem::take(&mut g.pending_lrz_invalidations)
             };
-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
             {
                 static LRZ_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let lrz_disabled = *LRZ_DISABLED.get_or_init(|| {
@@ -10457,7 +10457,7 @@ fn batch_commit_impl(
             let mut prof_tok: Option<NmResourceToken> = None;
             let mut prof_from_trigger = false;
             let mut prof_trigger_path: Option<String> = None;
-            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
             {
                 let prof_on = prof_mode > 0u32;
                 let sub_idx = g.telemetry.submit_count;
@@ -10556,7 +10556,7 @@ fn batch_commit_impl(
                 }
             }
             let fb_adapt_cfg: ([u64; 16], u32, [u64; 16], u32, u64) = {
-                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
                 {
                     if g.linear_fb_adapt.seen_candidate {
                         // Reap completed async probe timestamps without blocking.
@@ -10640,7 +10640,7 @@ fn batch_commit_impl(
                         ([0u64; 16], 0u32, [0u64; 16], 0u32, 0u64)
                     }
                 }
-                #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+                #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
                 {
                     ([0u64; 16], 0u32, [0u64; 16], 0u32, 0u64)
                 }
@@ -10834,7 +10834,7 @@ fn batch_commit_impl(
             d.checkin_plan(p);
         }
         let wire_buf = d.checkout_wire_buf();
-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let _ = (
             lrz_scratch_va,
             lrz_scratch_bytes,
@@ -10892,9 +10892,9 @@ fn batch_commit_impl(
         let prof_ser_us = prof_t0.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let prof_t1 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
 
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         struct BorrowedPm4Guard(NmPm4SegmentedResult);
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         impl Drop for BorrowedPm4Guard {
             fn drop(&mut self) {
                 unsafe {
@@ -10902,7 +10902,7 @@ fn batch_commit_impl(
                 }
             }
         }
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let borrowed_pm4 = {
             static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
@@ -11046,7 +11046,7 @@ fn batch_commit_impl(
             }
             BorrowedPm4Guard(seg_res)
         };
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let fb_adapt_captured = {
             let mut probes = [NmPm4LinearFbProbeEntry::default(); 16];
             let mut saw_cand = 0u32;
@@ -11055,7 +11055,7 @@ fn batch_commit_impl(
             } as usize;
             (saw_cand != 0, probes[..n].to_vec())
         };
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let prof_captured = if prof_ts_va != 0 && frozen.command_count > 0 {
             let mut entries = vec![NmPm4PassProfileEntry::default(); 512];
             let mut total_slots = 0u32;
@@ -11075,7 +11075,7 @@ fn batch_commit_impl(
         } else {
             None
         };
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let seg_res = &borrowed_pm4.0;
 
         // Return `wire_buf` right after emission; `recycled_vecs` & `scratch` are returned by
@@ -11095,7 +11095,7 @@ fn batch_commit_impl(
         let prof_t2 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
         // Lock ordering: acquire `submit_ioctl_lock` BEFORE `d.inner` so we can release `d.inner`
         // across the blocking kernel submit ioctl while preserving strict FIFO ring order.
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let _submit_ioctl_guard = if d.wait_fence_handle.is_some() {
             match d.submit_ioctl_lock.lock() {
                 Ok(guard) => Some(guard),
@@ -11430,9 +11430,9 @@ fn batch_commit_impl(
         // lease liveness IN PLACE on `frozen.leases` reusing `lease_ancestors_scratch` (zero heap
         // allocs!). On macOS unlocked-ioctl submits with >=1 segment, fuse `active_leases += 1`
         // pinning into the exact same pass (eliminating the separate `pin_prepared_leases` pass!).
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let pre_pin_leases = pin_in_phase1 || (d.wait_fence_handle.is_some() && seg_res.segment_count > 0);
-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let pre_pin_leases = pin_in_phase1;
         let prepared_submit = {
             let mut inflight_err_leases: Option<metal_plan::ResourceLeaseSet> = None;
@@ -11542,7 +11542,7 @@ fn batch_commit_impl(
             }
         }
 
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         if seg_res.segment_count == 0
             && !disable_empty_batch_elide
             && g.last_submitted_fence > 0
@@ -11580,7 +11580,7 @@ fn batch_commit_impl(
             return NM_V2_OK;
         }
 
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let fence = {
             let submit_res = if seg_res.segment_count == 0 {
                 // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
@@ -11695,7 +11695,7 @@ fn batch_commit_impl(
                                 if let Ok(mut f) = std::fs::File::create(path) {
                                     let _ = f.write_all(data);
                                     let _ = f.sync_all();
-                                    #[cfg(target_os = "macos")]
+                                    #[cfg(any(target_os = "macos", target_os = "ios"))]
                                     {
                                         use std::os::unix::io::AsRawFd;
                                         unsafe {
@@ -11730,7 +11730,7 @@ fn batch_commit_impl(
                                 }
                             }
                             sync_write(&txt_path, info.as_bytes());
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", target_os = "ios"))]
                             if let Ok(df) = std::fs::File::open(dir) {
                                 use std::os::unix::io::AsRawFd;
                                 unsafe {
@@ -11852,10 +11852,10 @@ fn batch_commit_impl(
             };
             submit_res
         };
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let (fence, leases_already_pinned) = fence;
 
-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let (fence, leases_already_pinned) = {
             let nop = [0x7010_0001u32, 0u32];
             match g
@@ -11903,9 +11903,9 @@ fn batch_commit_impl(
                 }
             }
             if leases_already_pinned {
-                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
                 lifecycle.commit_pinned_fast(prepared_submit, fence);
-                #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+                #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
                 lifecycle.commit_pinned(registry, prepared_submit, fence);
             } else {
                 lifecycle.commit_prepared(registry, prepared_submit, fence);
@@ -11958,7 +11958,7 @@ fn batch_commit_impl(
         let prof_submit_us = prof_t3.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let _ = (prof_ser_us, prof_emit_us, prof_clean_us, prof_submit_us, prof_clean_cnt, prof_clean_bytes, prof_lease_cnt, prof_cmd_cnt);
         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path, &fb_adapt_cfg);
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             if fb_adapt_captured.0 {
                 g.linear_fb_adapt.seen_candidate = true;
@@ -11970,7 +11970,7 @@ fn batch_commit_impl(
                 g.linear_fb_adapt.pending = Some((fence.value, fb_adapt_captured.1));
             }
         }
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
             if let Some(ptok) = prof_ts_tok {
                 drop(g);
@@ -12278,7 +12278,7 @@ pub extern "C" fn nm_v2_wait_fence(
         // 2) Lock-free RO status-page peek to skip kernel `WAIT_FENCE` when HW already retired it,
         //    or immediately sleep in `wait_fence_tunnel_raw` without blocking `submit`/`alloc` threads.
         // 3) Single post-wait `d.inner.lock()` that batch-retires all completed fences up to latest HW retired.
-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             if d.retired_fence.load(Ordering::Acquire) >= fence_value {
                 return NM_V2_OK;
@@ -12448,7 +12448,7 @@ pub extern "C" fn nm_v2_wait_fence(
             }
         }
 
-        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         {
             if d.retired_fence.load(Ordering::Acquire) >= fence_value {
                 return NM_V2_OK;
