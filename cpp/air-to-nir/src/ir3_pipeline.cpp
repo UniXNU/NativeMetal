@@ -142,11 +142,18 @@ bool block_is_inside_any_loop(const nir_block *blk) {
 }
 
 void mark_readonly_global_loads(nir_shader *nir) {
-    static const bool s_enable = []() {
+    // Raw 64-bit load_global (`ldg`) has no hardware bounds check: hoisting it into `shps..shpe`
+    // via `nir_opt_preamble` (gated by ACCESS_CAN_REORDER) or `ir3_nir_lower_const_global_loads`
+    // (`ldg.k`, gated by ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE) runs unconditionally before
+    // per-lane `kill`/discard and null-pointer guards on Tier-2 argument-buffer pointers, causing
+    // SMMU translation faults (e.g. VFX particle lighting `globals + 16`).
+    // Keep read-only global loads marked ACCESS_NON_WRITEABLE by default without ACCESS_CAN_REORDER
+    // or ACCESS_CAN_SPECULATE; allow opt-in ACCESS_CAN_REORDER only when explicitly requested via
+    // NM_AIR_PREAMBLE_GLOBAL_OPT=1 (still never ACCESS_CAN_SPECULATE).
+    static const bool s_allow_preamble_hoist = []() {
         const char *e = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
-        return !e || !e[0] || e[0] != '0';
+        return e && e[0] == '1' && e[1] == '\0';
     }();
-    if (!s_enable) return;
     static const bool s_per_slot = []() {
         const char *e = std::getenv("NM_AIR_RO_GLOBAL_PER_SLOT");
         return e && e[0] == '1';
@@ -216,14 +223,13 @@ void mark_readonly_global_loads(nir_shader *nir) {
 
     const bool can_per_slot = s_per_slot && !has_device_barrier && !has_unknown_write;
     nir_foreach_function_impl (impl, nir) {
-        nir_block *entry_block = nir_start_block(impl);
         nir_foreach_block (block, impl) {
-            const bool is_entry = (block == entry_block);
             nir_foreach_instr (instr, block) {
                 if (instr->type != nir_instr_type_intrinsic) continue;
                 nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
                 if (intr->intrinsic == nir_intrinsic_load_global) {
                     unsigned acc = static_cast<unsigned>(nir_intrinsic_access(intr));
+                    acc &= ~static_cast<unsigned>(ACCESS_CAN_SPECULATE);
                     bool mark_ro = !has_global_write;
                     if (!mark_ro && can_per_slot) {
                         uint32_t va_slot = 0u;
@@ -234,12 +240,14 @@ void mark_readonly_global_loads(nir_shader *nir) {
                         }
                     }
                     if (mark_ro) {
-                        acc |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
-                    }
-                    if (is_entry &&
-                        (acc & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
-                            (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
-                        acc |= ACCESS_CAN_SPECULATE;
+                        acc |= ACCESS_NON_WRITEABLE;
+                        if (s_allow_preamble_hoist) {
+                            acc |= ACCESS_CAN_REORDER;
+                        } else {
+                            acc &= ~static_cast<unsigned>(ACCESS_CAN_REORDER);
+                        }
+                    } else if (!s_allow_preamble_hoist) {
+                        acc &= ~static_cast<unsigned>(ACCESS_CAN_REORDER);
                     }
                     nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc));
                 }
@@ -1191,7 +1199,11 @@ void hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max
 // BEFORE cloning pre_global_ir3_nir so BOTH lower_global_to_ir3_base_offset AND the
 // zero-spill fallback retain full CONST_SPEC=2 preamble hoisting into c[].
 void mark_speculatable_global_const_loads(nir_shader *nir) {
-    if (legacy_v34_mode()) return;
+    static const bool s_allow_preamble_hoist = []() {
+        const char *e = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    if (legacy_v34_mode() || !s_allow_preamble_hoist) return;
 
     auto is_u32_ext = [](nir_def *d) -> bool {
         if (!d || d->bit_size != 64u || d->num_components != 1u) return false;

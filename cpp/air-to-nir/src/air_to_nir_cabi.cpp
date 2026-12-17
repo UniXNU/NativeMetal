@@ -691,6 +691,8 @@ const char *nm_air_compiler_revision(void) {
         if (early_preamble_disabled()) tag += "-noep";
         if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
         if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
+        const char *gopt = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
+        if (gopt && gopt[0] == '1' && gopt[1] == '\0') tag += "-ldgpre";
         const size_t pos = base.find("-a750r3");
         return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
     }();
