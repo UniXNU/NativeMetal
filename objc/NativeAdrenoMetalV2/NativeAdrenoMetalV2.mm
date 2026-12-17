@@ -34165,6 +34165,16 @@ static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options, NSString **o
             [args addObject:nm_v2_msl_quote_arg([NSString stringWithFormat:@"-D%@=%@", name, val])];
         }
     }
+    const SEL extraArgsSel = sel_registerName("additionalCompilerArguments");
+    if (options && [options respondsToSelector:extraArgsSel]) {
+        NSString *extraArgs = ((NSString *(*)(id, SEL))objc_msgSend)(options, extraArgsSel);
+        if ([extraArgs isKindOfClass:[NSString class]] && extraArgs.length > 0) {
+            NSString *trimmed = [extraArgs stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (trimmed.length > 0) {
+                [args addObject:trimmed];
+            }
+        }
+    }
     if (outCacheKeyArgs) {
         *outCacheKeyArgs = [args componentsJoinedByString:@" "];
     }
@@ -34307,6 +34317,15 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     if (srcUtf8 && srcUtf8.length > 0) {
         NSString *cacheKeyArgs = nil;
         NSString *compileArgs = nm_v2_msl_compile_args(options, &cacheKeyArgs);
+        if ([source containsString:@"CIKernelMetalLib"] || [source containsString:@"CoreImage/"]) {
+            NSString *ciFlags = @"-I/System/Library/Frameworks/CoreImage.framework/Versions/A/Headers -F/System/Library/Frameworks";
+            if (![compileArgs containsString:@"CoreImage.framework/Versions/A/Headers"]) {
+                compileArgs = [compileArgs stringByAppendingFormat:@" %@", ciFlags];
+                if (cacheKeyArgs) {
+                    cacheKeyArgs = [cacheKeyArgs stringByAppendingFormat:@" %@", ciFlags];
+                }
+            }
+        }
         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
         BOOL metalNaming = NO;
         NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
