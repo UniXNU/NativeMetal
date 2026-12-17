@@ -1384,8 +1384,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         );
         // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
         // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
-        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
+        if (!writer.last_pkt_was_wfi()) {
+            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
         st = writer.emit_reg32(ccu_cntl);
         if (st != NM_EMIT_OK) return st;
         writer.mark_ccu_cntl_emitted();

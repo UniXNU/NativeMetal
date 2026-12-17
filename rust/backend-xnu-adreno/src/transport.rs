@@ -84,7 +84,7 @@ pub trait XnuAdrenoTransport: Send {
 // ============================================================================
 // Real macOS / XNU IOKit Transport (`AGXAccelerator` open type 0x4147)
 // ============================================================================
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod iokit {
     use core::ptr::{read_volatile, write_volatile};
     use core::sync::atomic::{fence, Ordering};

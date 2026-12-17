@@ -220,15 +220,15 @@ struct QuarantinedRawBo {
 unsafe impl Send for QuarantinedRawBo {}
 
 const MAX_POOLED_IB_BOS: usize = 24;
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(any(test, not(any(target_os = "macos", target_os = "ios"))))]
 const MAX_POOLED_IB_BYTES: u64 = 8 * 1024 * 1024;
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
 const MAX_POOLED_IB_BYTES_WS: u64 = 4 * 1024 * 1024;
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
 const MAX_POOLED_IB_BYTES_CLIENT: u64 = 8 * 1024 * 1024;
 const MAX_SINGLE_POOLED_IB_BYTES: u64 = 4 * 1024 * 1024;
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
 fn is_window_server_process() -> bool {
     static IS_WS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *IS_WS.get_or_init(|| unsafe {
@@ -239,7 +239,8 @@ fn is_window_server_process() -> bool {
         if p.is_null() {
             return false;
         }
-        core::ffi::CStr::from_ptr(p).to_bytes() == b"WindowServer"
+        let name = core::ffi::CStr::from_ptr(p).to_bytes();
+        name == b"WindowServer" || name == b"backboardd"
     })
 }
 
@@ -626,7 +627,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             };
         let manifest_submit_supported = (params.flags & params_flags::SUBMIT_MANIFEST) != 0;
         let pm4_ring_enabled = std::env::var("NM_V2_DISABLE_PM4_RING").as_deref() != Ok("1");
-        #[cfg(all(target_os = "macos", not(test)))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
         let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) = {
             let ws = is_window_server_process();
             if ws {
@@ -635,7 +636,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 (false, PM4_RING_INITIAL_BYTES_CLIENT, MAX_POOLED_IB_BYTES_CLIENT)
             }
         };
-        #[cfg(any(not(target_os = "macos"), test))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
         let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) =
             (false, PM4_RING_BYTES, MAX_POOLED_IB_BYTES);
 
@@ -3963,7 +3964,7 @@ unsafe impl Send for PreparedOwnedBoAllocOutcome {}
 /// Step 2 of unlocked owned-BO allocation (macOS Tunnel mode): executes `BO_ALLOC`, `BO_CPU_MAP`,
 /// `IOConnectMapMemory64`, UBWC 4.0 flag-plane init (0xFF), and `BO_MAP` directly on `(connect, selector)`
 /// WITHOUT holding `DeviceInner`, preventing 1-14 ms streaming-thread lock stalls on GPU submit threads.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn execute_prepared_owned_alloc_tunnel_raw(
     connect: u32,
     selector: u32,
@@ -4142,7 +4143,7 @@ unsafe impl Send for PreparedBoFreeOutcome {}
 
 /// Step 2 of unlocked kernel BO free (macOS Tunnel mode): executes `IOConnectUnmapMemory64`,
 /// `BO_CPU_UNMAP`, and `BO_FREE` directly on `(connect, selector)` WITHOUT holding `DeviceInner`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn execute_prepared_free_bo_tunnel_raw(
     connect: u32,
     selector: u32,
@@ -4213,7 +4214,7 @@ pub struct RawSubmitOutcome {
 
 /// Step 2 of unlocked kernel submit (macOS Tunnel mode): executes `SUBMIT_MANIFEST_FLEX` /
 /// `SUBMIT_MANIFEST` / `SUBMIT` directly on `(connect, selector)` WITHOUT holding `DeviceInner`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn execute_prepared_submit_tunnel_raw(
     connect: u32,
     selector: u32,
