@@ -8,8 +8,51 @@
 #import <IOSurface/IOSurface.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <CommonCrypto/CommonDigest.h>
-#include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#if __has_include(<IOKit/IOKitLib.h>)
+#include <IOKit/IOKitLib.h>
+#else
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef mach_port_t io_object_t;
+typedef io_object_t io_service_t;
+typedef io_object_t io_connect_t;
+typedef io_object_t io_registry_entry_t;
+typedef kern_return_t IOReturn;
+#ifndef IO_OBJECT_NULL
+#define IO_OBJECT_NULL ((io_object_t)0)
+#endif
+#ifndef kIOReturnSuccess
+#define kIOReturnSuccess KERN_SUCCESS
+#endif
+#ifndef kIOReturnError
+#define kIOReturnError ((IOReturn)0xe00002bc)
+#endif
+#ifndef kIOReturnNoMemory
+#define kIOReturnNoMemory ((IOReturn)0xe00002bd)
+#endif
+#ifndef kIOReturnBadArgument
+#define kIOReturnBadArgument ((IOReturn)0xe00002c2)
+#endif
+#ifndef kIOReturnNotReady
+#define kIOReturnNotReady ((IOReturn)0xe00002d8)
+#endif
+#ifndef kIOReturnNotFound
+#define kIOReturnNotFound ((IOReturn)0xe00002f0)
+#endif
+kern_return_t IOObjectRetain(io_object_t object);
+kern_return_t IOObjectRelease(io_object_t object);
+kern_return_t IOServiceOpen(io_service_t service, task_port_t owningTask, uint32_t type, io_connect_t *connect);
+kern_return_t IOServiceClose(io_connect_t connect);
+kern_return_t IOConnectCallScalarMethod(mach_port_t connection, uint32_t selector,
+                                        const uint64_t *input, uint32_t inputCnt,
+                                        uint64_t *output, uint32_t *outputCnt);
+kern_return_t IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry, uint64_t *entryID);
+#ifdef __cplusplus
+}
+#endif
+#endif
 #include <mach/mach_vm.h>
 #include <mach/thread_policy.h>
 #include <malloc/malloc.h>
@@ -20758,11 +20801,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     _shaderSlab = nil;
 }
 - (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0, 0, 0); }
-#if defined(__MAC_27_0)
-- (MTLForwardProgressUsage)forwardProgressUsage { return (MTLForwardProgressUsage)0; }
-#else
 - (NSUInteger)forwardProgressUsage { return 0; }
-#endif
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
     (MTLIntersectionFunctionTableDescriptor *)descriptor {
     (void)descriptor;
