@@ -1,4 +1,4 @@
-# `cpp/pm4-a740` — Adreno 740 PM4 Emitter
+# `cpp/pm4-a740`: Adreno 740 PM4 Emitter
 
 Directly `#include`s pinned upstream Mesa generated headers (`85fda3b36405bcaea8bffc64aa4f2651dc90770d`) stored in `third_party/mesa-registers/` (verified bit-exact by `tools/verify_mesa_pin.py`).
 

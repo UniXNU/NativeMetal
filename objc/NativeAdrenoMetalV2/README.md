@@ -1,4 +1,4 @@
-# `objc/NativeAdrenoMetalV2` — Thin macOS arm64e Metal Frontend
+# `objc/NativeAdrenoMetalV2`: Thin macOS arm64e Metal Frontend
 
 Thin Objective-C++ `IOGPUMetalDevice` subclass bundle for macOS 27 (`arm64e`) with:
 - Arena-buffered per-encoder `CommandPlan` batching (zero per-draw Rust FFI).
