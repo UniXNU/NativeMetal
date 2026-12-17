@@ -614,7 +614,8 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v121-tpcap" + std::to_string(fstpcap) +
+        // v122: invalidate caches produced before atomic loads/stores were made coherent/volatile.
+        std::string tag = "air-to-nir-v122-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (force_fine_deriv) tag += "-finederiv";
