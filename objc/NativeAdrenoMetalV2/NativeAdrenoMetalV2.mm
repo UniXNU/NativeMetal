@@ -8785,7 +8785,15 @@ nmv2_ios_root_unlocked:
             !_tier2TexHeap.cpu_ptr) {
             return NO;
         }
-        memset(_tier2TexHeap.cpu_ptr, 0, (size_t)texBytes);
+        // Fill all slots (especially permanently reserved slot 0) with a valid Mesa Turnip
+        // null texture descriptor (FMT6_8_8_8_8_UNORM + A6XX_TEX_BUFFER + SWIZ_ZERO x4,
+        // WIDTH=0/HEIGHT=0/BASE=0) so unbound/nil/retired slots never feed FMT6_NONE into TPL1.
+        uint32_t nullTex[16]{};
+        (void)nm_a740_pack_null_texture_descriptor(nullTex);
+        uint8_t *texBase = (uint8_t *)_tier2TexHeap.cpu_ptr;
+        for (uint32_t s = 0u; s < kTier2MaxTexSlots; ++s) {
+            memcpy(texBase + (uint64_t)s * 64ULL, nullTex, 64u);
+        }
         _tier2TexNextSlot = 1u;
         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
@@ -8797,7 +8805,15 @@ nmv2_ios_root_unlocked:
             !_tier2SmpHeap.cpu_ptr) {
             return NO;
         }
-        memset(_tier2SmpHeap.cpu_ptr, 0, (size_t)smpBytes);
+        // Fill all sampler slots (especially reserved slot 0) with a valid default A740 sampler
+        // descriptor (NEAREST, CLAMP_TO_EDGE, FASTBORDERCOLOREN 0_0_0_0).
+        uint32_t nullSmp[16]{};
+        const NmA740SamplerDescParams nullSmpParams{};
+        (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
+        uint8_t *smpBase = (uint8_t *)_tier2SmpHeap.cpu_ptr;
+        for (uint32_t s = 0u; s < kTier2MaxSmpSlots; ++s) {
+            memcpy(smpBase + (uint64_t)s * 64ULL, nullSmp, 64u);
+        }
         _tier2SmpNextSlot = 1u;
         nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
                                         _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
@@ -8810,21 +8826,42 @@ nmv2_ios_root_unlocked:
     if (_tier2TexRetireQueue.empty() && _tier2SmpRetireQueue.empty()) return;
     uint64_t submitted = 0ULL, completed = 0ULL;
     if (nm_v2_device_fence_state(_dev, &submitted, &completed) != NM_V2_OK) return;
+    BOOL texZeroed = NO;
+    uint32_t nullTex[16]{};
+    if (!_tier2TexRetireQueue.empty()) {
+        (void)nm_a740_pack_null_texture_descriptor(nullTex);
+    }
     while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2TexRetireQueue.front().second;
         _tier2TexRetireQueue.pop_front();
         if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr && s > 0u && s < 65536u) {
-            memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, 0, 64u);
+            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
+            texZeroed = YES;
             _tier2TexFreeSlots.push_back(s);
         }
+    }
+    if (texZeroed) {
+        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+    }
+    BOOL smpZeroed = NO;
+    uint32_t nullSmp[16]{};
+    if (!_tier2SmpRetireQueue.empty()) {
+        const NmA740SamplerDescParams nullSmpParams{};
+        (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
     }
     while (!_tier2SmpRetireQueue.empty() && _tier2SmpRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2SmpRetireQueue.front().second;
         _tier2SmpRetireQueue.pop_front();
         if (_tier2SmpHeap.token_id != 0 && _tier2SmpHeap.cpu_ptr && s > 0u && s < 4096u) {
-            memset((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, 0, 64u);
+            memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
+            smpZeroed = YES;
             _tier2SmpFreeSlots.push_back(s);
         }
+    }
+    if (smpZeroed) {
+        nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                        _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
     }
 }
 - (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords {
@@ -8859,7 +8896,11 @@ nmv2_ios_root_unlocked:
             if (hasFence && submitted > completed) {
                 _tier2TexRetireQueue.push_back({submitted, slot});
             } else {
-                memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
+                uint32_t nullTex[16]{};
+                (void)nm_a740_pack_null_texture_descriptor(nullTex);
+                memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
+                nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                                _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
                 _tier2TexFreeSlots.push_back(slot);
             }
         }
@@ -8897,7 +8938,12 @@ nmv2_ios_root_unlocked:
             if (hasFence && submitted > completed) {
                 _tier2SmpRetireQueue.push_back({submitted, slot});
             } else {
-                memset((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
+                uint32_t nullSmp[16]{};
+                const NmA740SamplerDescParams nullSmpParams{};
+                (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
+                memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullSmp, 64u);
+                nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                                _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
                 _tier2SmpFreeSlots.push_back(slot);
             }
         }

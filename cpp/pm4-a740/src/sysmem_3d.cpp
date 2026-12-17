@@ -1401,9 +1401,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         (writer.sysmem_mrt_dirty_mask() == 1u) &&
         writer.sysmem_fast_chain();
     if (use_fast_chain) {
+        const enum a6xx_single_prim_mode fc_rof_mode =
+            writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
         const auto gras_sc_fc = GRAS_SC_CNTL(
             A7XX,
-            .single_prim_mode = raster_order_feedback ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
+            .single_prim_mode = raster_order_feedback ? fc_rof_mode : NO_FLUSH,
             .raster_mode = TYPE_TILED,
             .raster_direction = LR_TB,
             .sequenced_thread_distribution = DIST_SCREEN_COORD,
@@ -1522,9 +1524,13 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     );
     const auto gras_render_init = GRAS_SU_RENDER_CNTL(A7XX, .fs_disable = false);
     const auto sp_render_init = SP_RENDER_CNTL(A7XX, .fs_disable = false);
+    // Mesa Turnip tu_pipeline.cc (a7xx has_coherent_ubwc_flag_caches): Adreno 740 uses
+    // FLUSH_PER_OVERLAP (0x3) for feedback loops rather than FLUSH_PER_OVERLAP_AND_OVERWRITE (0x1).
+    const auto fb_prim_mode =
+        writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
     const auto gras_sc = GRAS_SC_CNTL(
         A7XX,
-        .single_prim_mode = raster_order_feedback ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
+        .single_prim_mode = raster_order_feedback ? fb_prim_mode : NO_FLUSH,
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
         .sequenced_thread_distribution = DIST_SCREEN_COORD,
