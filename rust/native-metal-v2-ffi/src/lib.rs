@@ -670,7 +670,7 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
 
 /// Batch flags for a chip. A7XX keeps the upstream flags unchanged, and so does the A840: its owned
 /// render targets may be UBWC (the fdl6 UBWC layout is the same for a6xx..a8xx; UBWC 6.0, highest bank
-/// bit 16 are mode-register values our kernel programs). The A830 plans without UBWC as before.
+/// bit 16 are mode-register values our kernel programs). A830 enables UBWC only through its device policy.
 #[must_use]
 pub const fn xnu_batch_flags_for_chip(chip_id: u32) -> u32 {
     if native_metal_schema::is_gen8_adreno_chip(chip_id) && chip_id != native_metal_schema::ADRENO840_CHIP_ID {
@@ -689,12 +689,8 @@ fn a830_color_batch_flags(chip_id: u32, enabled: bool) -> u32 {
     }
 }
 
-fn runtime_xnu_batch_flags(chip_id: u32) -> u32 {
-    a830_color_batch_flags(chip_id, backend_xnu_adreno::a830_ubwc_color_enabled())
-}
-
 #[test]
-fn a830_color_batch_flags_are_opt_in_and_chip_scoped() {
+fn a830_color_batch_flags_are_policy_and_chip_scoped() {
     use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, ADRENO840_CHIP_ID};
     for chip in [ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, ADRENO840_CHIP_ID, 0x4403_0000] {
         assert_eq!(a830_color_batch_flags(chip, false), xnu_batch_flags_for_chip(chip));
@@ -707,7 +703,9 @@ fn a830_color_batch_flags_are_opt_in_and_chip_scoped() {
 impl DeviceInner {
     /// A plan for a new command buffer: a pooled one when available, else a fresh one.
     fn checkout_plan(&mut self, batch_id: u64) -> CommandPlan {
-        let flags = runtime_xnu_batch_flags(self.backend.device_info().chip_id);
+        let info = self.backend.device_info();
+        let color = backend_xnu_adreno::a830_color_policy(info.chip_id, info.ubwc_version);
+        let flags = a830_color_batch_flags(info.chip_id, color.ubwc);
         let mut plan = match self.plan_pool.pop() {
             Some(mut p) => {
                 p.reset_for_reuse(batch_id, BackendKind::XnuAdreno, 0, flags);
@@ -727,14 +725,17 @@ impl DeviceInner {
         } else {
             plan.reserve_explicit_leases(512, 64);
         }
-        plan.set_chip_id(self.backend.device_info().chip_id);
+        plan.set_chip_id(info.chip_id);
+        plan.set_a830_stream_mode(color.stream);
         plan
     }
 
     /// Returns a frozen (or abandoned) plan to the pool.
     fn checkin_plan(&mut self, mut plan: CommandPlan) {
         if self.plan_pool.len() < MAX_POOLED_PLANS {
-            let flags = runtime_xnu_batch_flags(self.backend.device_info().chip_id);
+            let info = self.backend.device_info();
+            let color = backend_xnu_adreno::a830_color_policy(info.chip_id, info.ubwc_version);
+            let flags = a830_color_batch_flags(info.chip_id, color.ubwc);
             plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, flags);
             self.plan_pool.push(plan);
         }
@@ -1000,6 +1001,7 @@ impl DeviceInner {
 }
 
 pub struct NmV2Device {
+    color: backend_xnu_adreno::A830ColorPolicy,
     device_id: u64,
     chip_id: u32,
     next_batch_id: AtomicU64,
@@ -1131,7 +1133,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         max_bindless_descriptors: DESKTOP_MAX_BINDLESS_DESCRIPTORS,
     };
     let device_id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
-    let chip_id = backend.device_info().chip_id;
+    let info = backend.device_info();
+    let chip_id = info.chip_id;
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     let wait_fence_handle = backend.transport().wait_fence_handle();
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -1140,6 +1143,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     let status_page_ptr = backend.status_page_raw_ptr();
     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
     let dev = Box::new(NmV2Device {
+        color: backend_xnu_adreno::a830_color_policy(chip_id, info.ubwc_version),
         device_id,
         chip_id,
         next_batch_id: AtomicU64::new(1),
@@ -1284,6 +1288,13 @@ pub extern "C" fn nm_v2_device_copy_last_error(
         Ok(n) => n,
         Err(_) => 0,
     }
+}
+
+/// Layout eligibility bits for the ObjC frontend. Keep NmV2DeviceInfo ABI unchanged.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_a830_color_layouts(dev: *const NmV2Device) -> u32 {
+    let Some(d) = (unsafe { dev.as_ref() }) else { return 0 };
+    u32::from(d.color.ubwc) | (u32::from(d.color.tiled) << 1)
 }
 
 #[unsafe(no_mangle)]
@@ -8036,7 +8047,7 @@ fn batch_commit_impl(
             next_id,
             BackendKind::XnuAdreno,
             0,
-            runtime_xnu_batch_flags(d.chip_id),
+            a830_color_batch_flags(d.chip_id, d.color.ubwc),
         );
         replacement.set_ib_limits(
             DESKTOP_MAX_DWORDS_PER_IB,
@@ -8044,6 +8055,7 @@ fn batch_commit_impl(
             DESKTOP_MAX_RELOCS_PER_IB,
         );
         replacement.set_chip_id(d.chip_id);
+        replacement.set_a830_stream_mode(d.color.stream);
         let mut taken_plan = {
             let Ok(mut p) = b.plan.lock() else {
                 return NM_V2_ERR_FAULT;
@@ -9594,6 +9606,33 @@ mod tests {
     }
 
     #[test]
+    fn a830_frontend_layouts_match_batch_policy() {
+        use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL};
+        assert_eq!(nm_v2_device_a830_color_layouts(std::ptr::null()), 0);
+        for chip in [ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL] {
+            let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+            let mut info = backend_xnu_adreno::chip::a830_device_info_stub();
+            info.chip_id = chip;
+            mock.device_info_override = Some(info);
+            let backend = XnuAdrenoBackend::new(mock, 1);
+            if !cfg!(feature = "a830-direct") && !native_metal_schema::is_supported_adreno_chip(chip) {
+                assert!(matches!(backend, Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedChip(id)) if id == chip));
+                continue;
+            }
+            let dev = device_create_with_backend(backend.unwrap());
+            let layouts = nm_v2_device_a830_color_layouts(dev);
+            let enabled = |key| std::env::var_os(key).map_or(cfg!(feature = "a830-direct"), |v| v == "1");
+            let ubwc = enabled("NM_A830_UBWC_COLOR")
+                && !std::env::var("NATIVE_METAL_DISABLE_UBWC").is_ok_and(|s| s.starts_with('1'));
+            assert_eq!(layouts, u32::from(ubwc) | (u32::from(enabled("NM_A830_TILED_COLOR")) << 1));
+            let d = unsafe { &*dev };
+            let flags = a830_color_batch_flags(d.chip_id, d.color.ubwc);
+            assert_eq!(flags & native_metal_schema::batch_flags::ALLOW_UBWC != 0, ubwc);
+            nm_v2_device_destroy(dev);
+        }
+    }
+
+    #[test]
     fn nm0b_iceland_a840_mock_device_info_flags_and_cache_key() {
         let backend = XnuAdrenoBackend::new(backend_xnu_adreno::transport::MockXnuTransport::iceland_a840(), 1)
             .expect("A840 mock opens");
@@ -9601,6 +9640,7 @@ mod tests {
         let mut info = NmV2DeviceInfo::default();
         assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
         assert_eq!(info.chip_id, 0x4405_0A31);
+        assert_eq!(nm_v2_device_a830_color_layouts(dev), 0);
         assert_eq!(info.gmem_bytes, 18 << 20);
         assert_eq!(info.owned_coherent, 1);
         assert_eq!((info.va_start, info.va_size), (0x1_0000_0000, 0x1_0000_0000));

@@ -90,6 +90,8 @@ typedef struct NmV2TelemetrySnapshot {
 int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
 void nm_v2_device_destroy(NmV2Device *dev);
 uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
+enum { NM_V2_A830_UBWC_COLOR = 1u, NM_V2_A830_TILED_COLOR = 2u };
+uint32_t nm_v2_device_a830_color_layouts(const NmV2Device *dev);
 int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
 /* iceland NMF3 (NM_A840_BORDER): the gen8 TPL1 border-colour table (NM_V2_ERR_UNSUPPORTED when
  * there is none: not gen8 or NM_A840_BORDER=0). Entries are 128 bytes: slots 0..5 builtin. */

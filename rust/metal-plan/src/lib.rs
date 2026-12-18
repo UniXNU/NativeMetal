@@ -1659,19 +1659,22 @@ mod tests {
             731, ADRENO740_VA_START + 0x4800_0000, 12288 * 2048, ImageLayout::Linear,
             PixelFormat::Rgba8Unorm, 12288, visibility_flags::GMEM_APPROVED_BY_BACKEND,
         ), None, None).unwrap();
-        let enabled = matches!(std::env::var("NM_A830_STREAM_COLOR").as_deref(), Ok("1" | "auto"));
-        for chip in [native_metal_schema::ADRENO830_CHIP_ID, native_metal_schema::ADRENO830_CHIP_ID_KGSL] {
-            let mut p = CommandPlan::new(830, BackendKind::XnuAdreno, 0, flags_gmem);
-            p.set_chip_id(chip);
-            let mut pass = RenderPassDescriptor::sysmem_single_color(rt, 3048, 2032, LoadAction::DontCare, [0; 4]);
-            pass.render_mode = RenderMode::Gmem;
-            assert_eq!(pass.color_attachments[0].store_action, StoreAction::Store);
-            p.begin_render_pass_with_desc(pass, true).unwrap();
-            p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
-            p.end_render_pass().unwrap();
-            let t = p.freeze_to_batch(&reg, &mut cache, 1).unwrap().telemetry;
-            assert_eq!((t.gmem_pass_count, t.sysmem_pass_count, t.stream_color_pass_count),
-                       if enabled { (0, 1, 1) } else { (1, 0, 0) });
+        use crate::A830StreamMode::{AllEligible, Auto, Off};
+        for (mode, enabled) in [(Off, false), (Auto, true), (AllEligible, true)] {
+            for chip in [native_metal_schema::ADRENO830_CHIP_ID, native_metal_schema::ADRENO830_CHIP_ID_KGSL] {
+                let mut p = CommandPlan::new(830, BackendKind::XnuAdreno, 0, flags_gmem);
+                p.set_chip_id(chip);
+                p.set_a830_stream_mode(mode);
+                let mut pass = RenderPassDescriptor::sysmem_single_color(rt, 3048, 2032, LoadAction::DontCare, [0; 4]);
+                pass.render_mode = RenderMode::Gmem;
+                assert_eq!(pass.color_attachments[0].store_action, StoreAction::Store);
+                p.begin_render_pass_with_desc(pass, true).unwrap();
+                p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                p.end_render_pass().unwrap();
+                let t = p.freeze_to_batch(&reg, &mut cache, 1).unwrap().telemetry;
+                assert_eq!((t.gmem_pass_count, t.sysmem_pass_count, t.stream_color_pass_count),
+                           if enabled { (0, 1, 1) } else { (1, 0, 0) });
+            }
         }
     }
 

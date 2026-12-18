@@ -379,13 +379,75 @@ fn arm64_release_store_barrier() {
     }
 }
 
-/// Process-local experiment shared by allocator and FFI batch planning.
-pub fn a830_ubwc_color_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("NM_A830_UBWC_COLOR").as_deref() == Ok("1")
-            && !matches!(std::env::var("NATIVE_METAL_DISABLE_UBWC").as_deref(), Ok(value) if value.starts_with('1'))
+/// A single process snapshot drives texture allocation and command planning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct A830ColorPolicy {
+    pub ubwc: bool,
+    pub tiled: bool,
+    pub stream: metal_plan::A830StreamMode,
+}
+
+impl A830ColorPolicy {
+    const OFF: Self = Self { ubwc: false, tiled: false, stream: metal_plan::A830StreamMode::Off };
+
+    fn resolve(direct: bool, compositor: bool, disable: bool, ubwc: Option<&str>,
+               tiled: Option<&str>, stream: Option<&str>) -> Self {
+        use metal_plan::A830StreamMode::{AllEligible, Auto, Off};
+        if compositor {
+            return Self::OFF;
+        }
+        let enabled = |v: Option<&str>| v.map_or(direct, |s| s == "1");
+        Self {
+            ubwc: !disable && enabled(ubwc),
+            tiled: enabled(tiled),
+            stream: match stream {
+                Some("1") => AllEligible,
+                Some("auto") => Auto,
+                None if direct => Auto,
+                _ => Off,
+            },
+        }
+    }
+}
+
+pub fn a830_color_policy(chip: u32, mode: u32) -> A830ColorPolicy {
+    use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL};
+    if !matches!(chip, ADRENO830_CHIP_ID | ADRENO830_CHIP_ID_KGSL) || mode != 5 {
+        return A830ColorPolicy::OFF;
+    }
+    static POLICY: std::sync::OnceLock<A830ColorPolicy> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(|| {
+        #[cfg(all(target_os = "macos", not(test)))]
+        let compositor = is_window_server_process();
+        #[cfg(not(all(target_os = "macos", not(test))))]
+        let compositor = false;
+        let read = |key: &str| std::env::var_os(key).map(|s| s.into_string().unwrap_or_default());
+        A830ColorPolicy::resolve(
+            cfg!(feature = "a830-direct"), compositor,
+            read("NATIVE_METAL_DISABLE_UBWC").is_some_and(|s| s.starts_with('1')),
+            read("NM_A830_UBWC_COLOR").as_deref(),
+            read("NM_A830_TILED_COLOR").as_deref(),
+            read("NM_A830_STREAM_COLOR").as_deref(),
+        )
     })
+}
+
+#[test]
+fn a830_color_policy_defaults_and_overrides() {
+    use metal_plan::A830StreamMode::{AllEligible, Auto, Off};
+    use A830ColorPolicy as P;
+    let on = P { ubwc: true, tiled: true, stream: Auto };
+    assert_eq!(P::resolve(true, false, false, None, None, None), on);
+    assert_eq!(P::resolve(false, false, false, None, None, None), P::OFF);
+    assert_eq!(P::resolve(false, false, false, Some("1"), Some("1"), Some("auto")), on);
+    assert_eq!(P::resolve(true, true, false, Some("1"), Some("1"), Some("1")), P::OFF);
+    assert_eq!(P::resolve(true, false, true, Some("1"), None, None), P { ubwc: false, ..on });
+    assert_eq!(P::resolve(true, false, false, Some("0"), Some("0"), Some("0")), P::OFF);
+    assert_eq!(P::resolve(true, false, false, Some(""), Some("invalid"), Some("")), P::OFF);
+    assert_eq!(P::resolve(true, false, false, None, None, Some("1")), P { stream: AllEligible, ..on });
+    assert_eq!(P::resolve(true, false, false, None, None, Some("0")), P { stream: Off, ..on });
+    assert_eq!(a830_color_policy(native_metal_schema::ADRENO830_CHIP_ID, 4), P::OFF);
+    assert_eq!(a830_color_policy(native_metal_schema::ADRENO840_CHIP_ID, 5), P::OFF);
 }
 
 fn a830_ubwc_owned_request(chip: u32, mode: u32, req: &ResourceAllocRequest, enabled: bool) -> bool {
@@ -2855,7 +2917,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     let info = self.device_info();
                     if native_metal_schema::is_gen8_adreno_chip(info.chip_id)
                         && info.chip_id != native_metal_schema::ADRENO840_CHIP_ID
-                        && !a830_ubwc_owned_request(info.chip_id, info.ubwc_version, req, a830_ubwc_color_enabled())
+                        && !a830_ubwc_owned_request(info.chip_id, info.ubwc_version, req, a830_color_policy(info.chip_id, info.ubwc_version).ubwc)
                     {
                         return Err(XnuAdrenoError::InvalidArgument(
                             "UBWC requires the A830 mode-5 owned RGBA8 opt-in",

@@ -2406,6 +2406,7 @@ struct NMV2CmdPhysAccess {
     __weak id _deviceWrapper;
     NmV2Device *_dev;
     NmV2DeviceInfo _devInfo;
+    uint32_t _a830ColorLayouts;
     uint64_t _registryID;
     // iceland NMF3 (NM_A840_BORDER): gen8 border-colour table (device-lifetime BO owned by the
     // Rust device; guarded by _tier2HeapLock). Slots are handed out monotonically and never
@@ -3050,6 +3051,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
     nm_v2_device_get_info(_dev, &_devInfo);
+    _a830ColorLayouts = nm_v2_is_window_server_proc() ? 0 : nm_v2_device_a830_color_layouts(_dev);
     g_nmv2DescChipId.store(_devInfo.chip_id, std::memory_order_relaxed);
     if (!port || IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
         _registryID = _devInfo.chip_id ? (uint64_t)_devInfo.chip_id : (uint64_t)NM_ADRENO740_CHIP_ID;
@@ -32199,12 +32201,6 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                            nm_v2_a840_ubwc_tex_enabled(st->_devInfo.chip_id);
     // A830 uses board-programmed UBWC mode 5. Reuse the existing Mesa-style
     // flag/pixel layout only for owned, single-sample large offscreen RGBA8.
-    // Keeping this separate from the chip-wide enable avoids enabling depth,
-    // heaps, imports and other formats during the experiment.
-    static const bool a830UbwcEnabled = [] {
-        const char *value = getenv("NM_A830_UBWC_COLOR");
-        return value && strcmp(value, "1") == 0 && !nm_v2_is_window_server_proc();
-    }();
     const uint32_t tiledChip = st->_devInfo.chip_id;
     const bool largeA830Color =
         (tiledChip == NM_ADRENO830_CHIP_ID || tiledChip == NM_ADRENO830_CHIP_ID_KGSL) &&
@@ -32213,7 +32209,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         desc.usage == (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead) &&
         desc.allowGPUOptimizedContents &&
         desc.width >= 1024 && desc.height >= 1024 && (uint64_t)desc.width * desc.height >= 4u * 1024u * 1024u;
-    const bool a830UbwcColor = a830UbwcEnabled && largeA830Color;
+    const bool a830UbwcColor = largeA830Color && (st->_a830ColorLayouts & NM_V2_A830_UBWC_COLOR);
     const BOOL ubwcEligible =
         !sDisableUbwc &&
         (nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) || a830UbwcColor) &&
@@ -32334,13 +32330,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         }
     }
 
-    // Opt-in locality experiment for large sampled offscreen targets. Only owned
-    // textures reach this path. Keep heaps, views, scanout and UBWC policy unchanged.
-    static const bool tiledColorEnabled = [] {
-        const char *value = getenv("NM_A830_TILED_COLOR");
-        return value && strcmp(value, "1") == 0;
-    }();
-    const bool tiledColor = tiledColorEnabled && largeA830Color;
+    const bool tiledColor = largeA830Color && (st->_a830ColorLayouts & NM_V2_A830_TILED_COLOR);
 
     if (isDepthStencil || tiledColor) {
         // D1-P0.3: Tiled 6_3 depth/stencil mip pyramids are not yet implemented; reject mips > 1 honestly.

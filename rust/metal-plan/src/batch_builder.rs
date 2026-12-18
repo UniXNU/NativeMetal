@@ -579,6 +579,7 @@ pub struct CommandPlan {
     max_ib_bo_refs: u32,
     max_ib_relocs: u32,
     chip_id: u32,
+    a830_stream: A830StreamMode,
     committed: bool,
 }
 
@@ -603,6 +604,7 @@ impl CommandPlan {
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
             chip_id: native_metal_schema::ADRENO740_CHIP_ID,
+            a830_stream: A830StreamMode::Off,
             committed: false,
         }
     }
@@ -621,6 +623,7 @@ impl CommandPlan {
         self.backend_kind = backend_kind;
         self.feature_bits = feature_bits;
         self.batch_flags = batch_flags;
+        self.a830_stream = A830StreamMode::Off;
         self.active_pass_id = 0;
         self.next_pass_id = 1;
         self.active_pass_desc = None;
@@ -632,6 +635,10 @@ impl CommandPlan {
         self.pass_separate_stencil.clear();
         self.oq_scratch = None;
         self.committed = false;
+    }
+
+    pub fn set_a830_stream_mode(&mut self, mode: A830StreamMode) {
+        self.a830_stream = mode;
     }
 
     /// Configure target GPU chip ID (e.g. `ADRENO750_CHIP_ID = 0x43051401`) so GMEM tile
@@ -3776,7 +3783,7 @@ impl CommandPlan {
                                     let stream_color = tiles > 1
                                         && !has_feedback && !has_uav_write && !has_midpass_barrier
                                         && rp.depth_stencil_attachment.is_none()
-                                        && a830_stream_color_enabled(self.chip_id, tiles, check_refs);
+                                        && a830_stream_color_enabled(self.chip_id, self.a830_stream, tiles, check_refs);
                                     let single_draw_sysmem = !has_fb_fetch_barrier
                                         && array_len <= 1
                                         && !sysmem_illegal_ds
@@ -6860,28 +6867,20 @@ fn dispatch_grid_preserves_xyz_and_partial_groups() {
                [0xc0000000b, 0x300070000000d, 0x400000008, 0x100000002]);
 }
 
-// A conservative experiment for full-resolution offscreen passes. Keep the
-// original opt-in ("1") and never override the outer hazards or MSAA checks.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StreamMode { Off, AllEligible, Auto }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum A830StreamMode { Off, AllEligible, Auto }
 
-fn stream_target(mode: StreamMode, tiles: u32, kind: u16, format: u16) -> bool {
-    mode == StreamMode::AllEligible || (mode == StreamMode::Auto
+fn stream_target(mode: A830StreamMode, tiles: u32, kind: u16, format: u16) -> bool {
+    mode == A830StreamMode::AllEligible || (mode == A830StreamMode::Auto
         && tiles >= 3
         && kind == native_metal_schema::ResourceKind::Texture2D as u16
         && format == native_metal_schema::PixelFormat::Rgba8Unorm as u16)
 }
 
-fn a830_stream_color_enabled(chip_id: u32, tiles: u32, checks: &[GmemAttachmentCheck<'_>]) -> bool {
+fn a830_stream_color_enabled(chip_id: u32, mode: A830StreamMode, tiles: u32, checks: &[GmemAttachmentCheck<'_>]) -> bool {
     use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL};
     if !matches!(chip_id, ADRENO830_CHIP_ID | ADRENO830_CHIP_ID_KGSL) { return false; }
-    static MODE: std::sync::OnceLock<StreamMode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("NM_A830_STREAM_COLOR").as_deref() {
-        Ok("1") => StreamMode::AllEligible,
-        Ok("auto") => StreamMode::Auto,
-        _ => StreamMode::Off,
-    });
-    if mode != StreamMode::Auto { return mode == StreamMode::AllEligible; }
+    if mode != A830StreamMode::Auto { return mode == A830StreamMode::AllEligible; }
     matches!(checks, [a] if a.is_color && stream_target(mode, tiles, a.desc.token.kind, a.desc.pixel_format))
 }
 
@@ -6890,11 +6889,11 @@ fn a830_auto_preserves_small_and_external_targets() {
     use native_metal_schema::{PixelFormat, ResourceKind};
     let fmt = PixelFormat::Rgba8Unorm as u16;
     let tex = ResourceKind::Texture2D as u16;
-    assert!(stream_target(StreamMode::Auto, 3, tex, fmt));
-    assert!(!stream_target(StreamMode::Off, 3, tex, fmt));
-    assert!(!stream_target(StreamMode::Auto, 2, tex, fmt));
-    assert!(!stream_target(StreamMode::Auto, 4, ResourceKind::ExternalIoSurface as u16, fmt));
-    assert!(!stream_target(StreamMode::Auto, 4, tex, PixelFormat::Bgra8Unorm as u16));
+    assert!(stream_target(A830StreamMode::Auto, 3, tex, fmt));
+    assert!(!stream_target(A830StreamMode::Off, 3, tex, fmt));
+    assert!(!stream_target(A830StreamMode::Auto, 2, tex, fmt));
+    assert!(!stream_target(A830StreamMode::Auto, 4, ResourceKind::ExternalIoSurface as u16, fmt));
+    assert!(!stream_target(A830StreamMode::Auto, 4, tex, PixelFormat::Bgra8Unorm as u16));
 }
 
 fn single_draw_prefers_sysmem(
@@ -6958,7 +6957,7 @@ fn stream_color_preserves_load_store_guards() {
     assert!(single_draw_prefers_sysmem(false, &rp, &ds, 1, 1));
     rp.color_attachments[0].store_action = StoreAction::DontCare;
     assert!(!single_draw_prefers_sysmem(true, &rp, &ds, 1, 1));
-    assert!(!a830_stream_color_enabled(native_metal_schema::ADRENO840_CHIP_ID, 4, &[]));
+    assert!(!a830_stream_color_enabled(native_metal_schema::ADRENO840_CHIP_ID, A830StreamMode::AllEligible, 4, &[]));
 }
 
 fn is_draw_op(op: &PlannedOp) -> bool {
