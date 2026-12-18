@@ -14647,6 +14647,12 @@ static inline BOOL nm_v2_heap_depth_wants_ubwc(uint16_t fmt, uint32_t chip_id) {
            nm_v2_is_depth_ubwc_format(fmt) && nm_v2_a840_ubwc_depth_enabled(chip_id);
 }
 
+// A830 color layout opt-in bits for this device (0 for WindowServer; Rust policy decides).
+static inline uint32_t nm_v2_a830_color_layouts_for(id device) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    return st ? st->_a830ColorLayouts : 0u;
+}
+
 // Shared heap color texture layout decision used identically by both
 // heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
 // so explicit placement offsets and allocated sizes always match bit-for-bit.
@@ -14656,7 +14662,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
                                                         NSUInteger mips,
                                                         BOOL is3D,
                                                         NSUInteger slices,
-                                                        uint32_t chip_id) {
+                                                        uint32_t chip_id,
+                                                        uint32_t a830Layouts) {
     static const BOOL sDisableHeapTiled = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
@@ -14700,11 +14707,17 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     if (usage != MTLTextureUsageUnknown && !isRt && !isStorage && !wantSampledUbwc) {
         return NM_LAYOUT_LINEAR;
     }
+    // A830 (gen1) color heap layouts follow the same device policy as owned textures:
+    // WindowServer has all bits off (linear); other processes may opt in via a830-direct.
+    const BOOL isA830 = chip_id == NM_ADRENO830_CHIP_ID || chip_id == NM_ADRENO830_CHIP_ID_KGSL;
+    const BOOL a830Ubwc = isA830 && (a830Layouts & NM_V2_A830_UBWC_COLOR) != 0;
+    const BOOL a830Tiled = isA830 && (a830Layouts & NM_V2_A830_TILED_COLOR) != 0;
+    const BOOL ubwcChipOk = nm_v2_chip_uses_ubwc4(chip_id) || a830Ubwc;
     // v134/v134b/v135: Enable Adreno 750 UBWC 4.0 lossless bandwidth compression for MTLHeap
     // render targets (usage=0x5/0x7) AND compute-only storage textures (usage=0x3, guarded by
     // NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=1).
     const BOOL wantUbwc =
-        !sDisableHeapUbwc &&
+        ubwcChipOk && !sDisableHeapUbwc &&
         ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
          (!isRt && isStorage && !sDisableHeapCsOnlyUbwc) ||
          wantSampledUbwc);
@@ -14714,6 +14727,9 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
                                          fmt, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
             return NM_LAYOUT_UBWC_4;
         }
+    }
+    if (isA830 && !a830Tiled) {
+        return NM_LAYOUT_LINEAR;
     }
     NmA740Tiled63Layout tiled{};
     if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height,
@@ -14750,7 +14766,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const uint16_t heapColorLayout = isDepthStencil
         ? NM_LAYOUT_LINEAR
         : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices,
-                                           nm_v2_device_chip_id(_device));
+                                           nm_v2_device_chip_id(_device),
+                                           nm_v2_a830_color_layouts_for(_device));
 
     if (is3D && mips > 1) {
         if (isDepthStencil || sampleCount > 1 ||
@@ -33529,7 +33546,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         return MTLSizeAndAlign{ 0, 4096u };
     }
     const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(
-        desc, fmt, sampleCount, mips, is3D, slices, nm_v2_device_chip_id(self));
+        desc, fmt, sampleCount, mips, is3D, slices, nm_v2_device_chip_id(self),
+        nm_v2_a830_color_layouts_for(self));
     if (heapColorLayout == NM_LAYOUT_UBWC_4) {
         NmA740Ubwc4Layout ubwc{};
         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
