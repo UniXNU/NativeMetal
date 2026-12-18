@@ -7361,6 +7361,133 @@ static bool test_v35_amplification_and_vfx_weather_fixes(ir3_compiler *ir3) {
     return true;
 }
 
+
+bool test_v119_metallib_list_functions_long_names() {
+    auto push_u16 = [](std::vector<uint8_t> &v, uint16_t x) {
+        v.push_back(static_cast<uint8_t>(x & 0xFFu));
+        v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+    };
+    auto push_u32 = [](std::vector<uint8_t> &v, uint32_t x) {
+        for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+    };
+    std::vector<uint8_t> mod;
+    push_u32(mod, 0x0b17c0deu);
+    push_u32(mod, 0u);
+    push_u32(mod, 20u);
+    push_u32(mod, 12u);
+    push_u32(mod, 0u);
+    push_u32(mod, 0xdec04342u);
+    for (uint32_t i = 4; i < 12; ++i) mod.push_back(static_cast<uint8_t>(0x30u + i));
+    uint8_t sha[32];
+    sha256_bytes(mod.data(), mod.size(), sha);
+
+    const std::string ci_hdr_361 =
+        "ci_affine_clampRect_clamp_to_alpha_linear_to_srgb_swizzle_rgb1_colormatrix_"
+        "ipt_from_hue_chroma_hdr_luma_hue_chroma_scale_by_ratio_ipt_to_hue_chroma_"
+        "colormatrix_premul_headroomToneMap_unpremul_colormatrix_hdr_volume_clip_"
+        "hdr_luma_hue_chroma_ratio_ipt_to_hue_chroma_colormatrix_ipt_to_hue_chroma_"
+        "colormatrix_premul_headroomToneMap_unpremul_colormatrix_hdr_volume_clip";
+    const std::string long_1024 = std::string("ci_long_") + std::string(1016, 'x');
+    const std::string short_fn = "ci_short";
+    if (ci_hdr_361.size() <= 255u || long_1024.size() != 1024u) {
+        std::fprintf(stderr, "[FAIL] v119 test name length invariant failed\n");
+        return false;
+    }
+
+    const std::vector<std::pair<std::string, uint8_t>> specs = {
+        {ci_hdr_361, static_cast<uint8_t>(NM_AIR_STAGE_COMPUTE)},
+        {long_1024, static_cast<uint8_t>(NM_AIR_STAGE_FRAGMENT)},
+        {short_fn, static_cast<uint8_t>(NM_AIR_STAGE_VERTEX)},
+    };
+    std::vector<uint8_t> fn_sec;
+    push_u32(fn_sec, static_cast<uint32_t>(specs.size()));
+    const size_t list_start = fn_sec.size();
+    for (const auto &[nm_raw, stg] : specs) {
+        std::vector<uint8_t> body;
+        auto add_tag = [&](const char tag[4], const void *p, uint16_t len) {
+            body.insert(body.end(), tag, tag + 4);
+            push_u16(body, len);
+            const auto *bp = static_cast<const uint8_t *>(p);
+            body.insert(body.end(), bp, bp + len);
+        };
+        std::string nm = nm_raw;
+        nm.push_back('\0');
+        add_tag("NAME", nm.data(), static_cast<uint16_t>(nm.size()));
+        add_tag("TYPE", &stg, 1);
+        add_tag("HASH", sha, 32);
+        uint8_t offt[24] = {};
+        add_tag("OFFT", offt, 24);
+        uint8_t mdb[8] = {};
+        const uint64_t msz = mod.size();
+        for (int i = 0; i < 8; ++i) mdb[i] = static_cast<uint8_t>((msz >> (i * 8)) & 0xFFu);
+        add_tag("MDSZ", mdb, 8);
+        body.insert(body.end(), {'E', 'N', 'D', 'T'});
+        push_u32(fn_sec, static_cast<uint32_t>(4u + body.size()));
+        fn_sec.insert(fn_sec.end(), body.begin(), body.end());
+    }
+    const size_t fn_list_len = fn_sec.size() - list_start;
+
+    std::vector<uint8_t> mtlb(88u, 0u);
+    const uint64_t fn_off = 88u;
+    const uint64_t bc_off = fn_off + fn_sec.size();
+    const uint64_t total_sz = bc_off + mod.size();
+    std::memcpy(mtlb.data(), "MTLB", 4);
+    mtlb[6] = 2; mtlb[8] = 6;
+    auto put_u64 = [&](size_t at, uint64_t x) {
+        for (int i = 0; i < 8; ++i) mtlb[at + i] = static_cast<uint8_t>((x >> (i * 8)) & 0xFFu);
+    };
+    put_u64(16, total_sz);
+    put_u64(24, fn_off);
+    put_u64(32, fn_list_len);
+    put_u64(72, bc_off);
+    put_u64(80, mod.size());
+    mtlb.insert(mtlb.end(), fn_sec.begin(), fn_sec.end());
+    mtlb.insert(mtlb.end(), mod.begin(), mod.end());
+
+    NmAirFunctionDesc *funcs = nullptr;
+    uint32_t count = 0;
+    const NmAirStatus st = nm_air_metallib_list_functions(mtlb.data(), mtlb.size(), 1, &funcs, &count);
+    if (st != NM_AIR_OK || !funcs || count != 3u) {
+        std::fprintf(stderr, "[FAIL] v119 nm_air_metallib_list_functions failed st=%d count=%u\n", (int)st, count);
+        nm_air_metallib_free_functions(funcs);
+        return false;
+    }
+    bool ok = true;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!funcs[i].name || specs[i].first != funcs[i].name ||
+            funcs[i].stage != specs[i].second ||
+            funcs[i].bitcode_size != 12u ||
+            std::memcmp(funcs[i].sha256, sha, 32) != 0) {
+            std::fprintf(stderr, "[FAIL] v119 desc[%u] mismatch: got_len=%zu want_len=%zu stage=%u\n",
+                         i, funcs[i].name ? std::strlen(funcs[i].name) : 0u, specs[i].first.size(), funcs[i].stage);
+            ok = false;
+        }
+    }
+
+    // Verify cache key computation works with the full >255-byte names and distinguishes them.
+    NmAirCompileRequest req0{}, req1{};
+    req0.metallib_bytes = mtlb.data();
+    req0.metallib_size = mtlb.size();
+    req0.function_name = funcs[0].name;
+    req1.metallib_bytes = mtlb.data();
+    req1.metallib_size = mtlb.size();
+    req1.function_name = funcs[1].name;
+    NmAirCacheKey k0{}, k1{};
+    if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &req0, &k0) != NM_AIR_OK ||
+        nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &req1, &k1) != NM_AIR_OK ||
+        std::memcmp(k0.bytes, k1.bytes, sizeof(k0.bytes)) == 0) {
+        std::fprintf(stderr, "[FAIL] v119 cache key failed for long function names\n");
+        ok = false;
+    }
+
+    nm_air_metallib_free_functions(funcs);
+    if (ok) {
+        std::printf("[PASS] v119 nm_air_metallib_list_functions preserves >255-byte names (%zuB, 1024B) without truncation\n",
+                    ci_hdr_361.size());
+    }
+    return ok;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
@@ -7708,6 +7835,7 @@ int main() {
     if (!test_v26_strict_24bit_imul_guard(ir3)) ++failures;
     if (!test_v26_multi_exit_phi_unroll4_and_scalar_sink_sfu(ir3)) ++failures;
     if (!test_v35_amplification_and_vfx_weather_fixes(ir3)) ++failures;
+    if (!test_v119_metallib_list_functions_long_names()) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

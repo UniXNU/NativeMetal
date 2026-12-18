@@ -694,13 +694,35 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
 
     if (arc.functions.empty()) return NM_AIR_OK;
 
-    auto *arr = static_cast<NmAirFunctionDesc *>(
-        std::calloc(arc.functions.size(), sizeof(NmAirFunctionDesc)));
-    if (!arr) return NM_AIR_ERR_OUT_OF_MEMORY;
+    if (arc.functions.size() > SIZE_MAX / sizeof(NmAirFunctionDesc)) {
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    const size_t arr_bytes = arc.functions.size() * sizeof(NmAirFunctionDesc);
+    size_t str_bytes = 0;
+    for (const auto &f : arc.functions) {
+        if (f.name.size() >= SIZE_MAX - str_bytes) {
+            return NM_AIR_ERR_OUT_OF_MEMORY;
+        }
+        str_bytes += f.name.size() + 1u;
+    }
+    if (str_bytes > SIZE_MAX - arr_bytes) {
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
 
+    // Store descriptors and their full NUL-terminated UTF-8 names in one allocation so
+    // arbitrary-length names (e.g. >255-byte CoreImage fused HDR DAG kernels) are never
+    // truncated and nm_air_metallib_free_functions() still releases everything in one free().
+    auto *raw = static_cast<uint8_t *>(std::calloc(1u, arr_bytes + str_bytes));
+    if (!raw) return NM_AIR_ERR_OUT_OF_MEMORY;
+
+    auto *arr = reinterpret_cast<NmAirFunctionDesc *>(raw);
+    char *str_dst = reinterpret_cast<char *>(raw + arr_bytes);
     for (size_t i = 0; i < arc.functions.size(); ++i) {
         const auto &f = arc.functions[i];
-        std::snprintf(arr[i].name, sizeof(arr[i].name), "%s", f.name.c_str());
+        std::memcpy(str_dst, f.name.data(), f.name.size());
+        str_dst[f.name.size()] = '\0';
+        arr[i].name = str_dst;
+        str_dst += f.name.size() + 1u;
         arr[i].stage = f.type;
         arr[i].air_major = f.air_major;
         arr[i].air_minor = f.air_minor;

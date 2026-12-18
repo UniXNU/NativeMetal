@@ -12847,8 +12847,8 @@ static NSData *nm_v2_wrap_air_bitcode_as_mtlb(const uint8_t *bcBytes,
     uint8_t mtype = 0u;
     if (!nm_v2_mtlb_fn_type(fnType, &mtype)) return nil;
     const char *nameUtf8 = (fnName.length > 0u) ? fnName.UTF8String : "__main";
-    const size_t nameLen = strnlen(nameUtf8, 4096u);
-    if (nameLen == 0u || nameLen >= 4096u) return nil;
+    const size_t nameLen = strnlen(nameUtf8, 65535u);
+    if (nameLen == 0u || nameLen >= 65535u) return nil;
 
     auto pushLe16 = [](std::vector<uint8_t> &v, uint16_t x) {
         v.push_back((uint8_t)(x & 0xFFu));
@@ -41138,6 +41138,7 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
     lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:count];
     lib->_externFunctionNames = [[NSMutableArray alloc] init];
     for (uint32_t i = 0; i < count; ++i) {
+        if (!funcs[i].name || !funcs[i].name[0]) continue;
         NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
         if (!fnName || fnName.length == 0) continue;
         NMV2Function *fn = [[NMV2Function alloc] init];

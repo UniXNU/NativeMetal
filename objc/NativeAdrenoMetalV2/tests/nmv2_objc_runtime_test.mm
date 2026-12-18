@@ -26,6 +26,7 @@
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
 #include <os/lock.h>
+#include <dlfcn.h>
 #include <pthread.h>
 
 #include "NativeMetalV2FFI.h"
@@ -1563,6 +1564,153 @@ static void test_imagefilter_request5_links_ci_kernel_main(id<MTLDevice> dev) {
     id<MTLFunction> kernel = [linked newFunctionWithName:@"ciKernelMain"];
     assert(kernel != nil && kernel.functionType == MTLFunctionTypeKernel);
     printf("PASS: image-filter request 5 links ciKernelMain from this driver's functions\n");
+}
+
+// Photos.app full-screen HDR GainMap Live Photo rendering fuses >255-byte CoreImage DAG kernel names
+// (e.g. 361-char ci_affine_..._headroomToneMap_..._hdr_volume_clip). Verify MTLCompiler request 14
+// stitching, NMV2Library function listing/lookup, and AIR->NIR->IR3 compute pipeline compilation
+// all preserve >255-byte names without truncation, AND exercise real CoreImage CIToneMapHeadroom DAG
+// compilation directly against NativeAdrenoMetalDevice.
+static void test_stitched_long_function_name_and_coreimage_hdr_dag(id<MTLDevice> dev) {
+    NSString *src =
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+        @"[[stitchable]] void nm_ci_long_write(uint2 gid, texture2d<float, access::write> outTex, float v) {\n"
+        @"    outTex.write(float4(v, v, v, 1.0f), gid);\n"
+        @"}\n";
+    NSError *err = nil;
+    id<MTLLibrary> srcLib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!srcLib) {
+        printf("SKIP: long-name stitch test (no MSL compiler: %s)\n", err.localizedDescription.UTF8String ?: "-");
+        return;
+    }
+    id<MTLFunction> callee = [srcLib newFunctionWithName:@"nm_ci_long_write"];
+    assert(callee != nil);
+
+    NSString *longName =
+        @"ci_affine_clampRect_clamp_to_alpha_linear_to_srgb_swizzle_rgb1_colormatrix_"
+        @"ipt_from_hue_chroma_hdr_luma_hue_chroma_scale_by_ratio_ipt_to_hue_chroma_"
+        @"colormatrix_premul_headroomToneMap_unpremul_colormatrix_hdr_volume_clip_"
+        @"hdr_luma_hue_chroma_ratio_ipt_to_hue_chroma_colormatrix_ipt_to_hue_chroma_"
+        @"colormatrix_premul_headroomToneMap_unpremul_colormatrix_hdr_volume_clip";
+    assert(longName.length == 365u);
+
+    NSString *dag = [NSString stringWithFormat:
+        @"DAGS {\n%@ {\n"
+        @"KERNEL;\n"
+        @"NODE(node_0) : FUNCTION(nm_ci_long_write), BUILTIN(THREAD_POSITION_IN_GRID), TEXTURE(0), *BUFFER_ADDR(BUFFER(CONSTANT, 0), 0);\n"
+        @"}\n}\n", longName];
+    SEL dagSel = sel_registerName("newLibraryWithDAG:functions:error:");
+    assert([dev respondsToSelector:dagSel]);
+    NSError *dagErr = nil;
+    id<MTLLibrary> stitchedLib = (id<MTLLibrary>)CFBridgingRelease(
+        ((CFTypeRef (*)(id, SEL, NSString *, NSArray *, NSError **))objc_msgSend)(
+            dev, dagSel, dag, @[callee], &dagErr));
+    if (!stitchedLib) {
+        fprintf(stderr, "long-name newLibraryWithDAG failed: %s\n", dagErr.localizedDescription.UTF8String ?: "-");
+    }
+    assert(stitchedLib != nil && dagErr == nil);
+    assert([stitchedLib.functionNames containsObject:longName]);
+
+    id<MTLFunction> stitchedFn = [stitchedLib newFunctionWithName:longName];
+    assert(stitchedFn != nil);
+    assert([stitchedFn.name isEqualToString:longName]);
+    assert(stitchedFn.functionType == MTLFunctionTypeKernel);
+
+    NSError *psoErr = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:stitchedFn error:&psoErr];
+    if (!pso) {
+        fprintf(stderr, "long-name stitched PSO compile failed: %s\n", psoErr.localizedDescription.UTF8String ?: "-");
+    }
+    assert(pso != nil && psoErr == nil);
+
+    // Part 2: Drive real Apple CoreImage (if loadable on macOS host) directly against NativeAdrenoMetalDevice
+    // with a chained CIToneMapHeadroom + CIColorControls HDR->SDR graph whose stitched DAG name exceeds 300 bytes.
+    if (void *ciHandle = dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_LAZY)) {
+        Class ciCtxCls = NSClassFromString(@"CIContext");
+        Class ciImgCls = NSClassFromString(@"CIImage");
+        auto *symWorkingFmt = (NSString *__unsafe_unretained *)dlsym(ciHandle, "kCIContextWorkingFormat");
+        auto *symCacheInt = (NSString *__unsafe_unretained *)dlsym(ciHandle, "kCIContextCacheIntermediates");
+        auto *symFmtRGBAh = (const int *)dlsym(ciHandle, "kCIFormatRGBAh");
+        auto *symFmtRGBAf = (const int *)dlsym(ciHandle, "kCIFormatRGBAf");
+        auto *symFmtRGBA8 = (const int *)dlsym(ciHandle, "kCIFormatRGBA8");
+        if (ciCtxCls && ciImgCls && symWorkingFmt && symCacheInt && symFmtRGBAh && symFmtRGBAf && symFmtRGBA8) {
+            id ctx = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                ciCtxCls, sel_registerName("contextWithMTLDevice:options:"),
+                dev, @{ *symWorkingFmt: @(*symFmtRGBAh), *symCacheInt: @NO });
+            assert(ctx != nil);
+
+            void *cgHandle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+            using CgCsByNameFn = void *(*)(CFStringRef);
+            using CgCsRelFn = void (*)(void *);
+            auto csByName = cgHandle ? (CgCsByNameFn)dlsym(cgHandle, "CGColorSpaceCreateWithName") : nullptr;
+            auto csRel = cgHandle ? (CgCsRelFn)dlsym(cgHandle, "CGColorSpaceRelease") : nullptr;
+            auto *symExtP3 = cgHandle ? (CFStringRef *)dlsym(cgHandle, "kCGColorSpaceExtendedLinearDisplayP3") : nullptr;
+            auto *symSrgb = cgHandle ? (CFStringRef *)dlsym(cgHandle, "kCGColorSpaceSRGB") : nullptr;
+            if (csByName && csRel && symExtP3 && symSrgb) {
+                void *extP3 = csByName(*symExtP3);
+                void *srgb = csByName(*symSrgb);
+                std::vector<float> pix(64u * 64u * 4u, 2.0f);
+                NSData *pixData = [NSData dataWithBytes:pix.data() length:pix.size() * sizeof(float)];
+                id img = ((id (*)(id, SEL, id, NSInteger, CGSize, int, void *))objc_msgSend)(
+                    ciImgCls,
+                    sel_registerName("imageWithBitmapData:bytesPerRow:size:format:colorSpace:"),
+                    pixData, (NSInteger)(64 * 16), CGSizeMake(64, 64), *symFmtRGBAf, extP3);
+                for (int i = 0; i < 6 && img; ++i) {
+                    img = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                        img, sel_registerName("imageByApplyingFilter:withInputParameters:"),
+                        @"CIToneMapHeadroom", @{ @"inputSourceHeadroom": @(8.0 - i), @"inputTargetHeadroom": @(7.0 - i) });
+                    img = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                        img, sel_registerName("imageByApplyingFilter:withInputParameters:"),
+                        @"CIColorControls", @{ @"inputSaturation": @1.05, @"inputBrightness": @0.01, @"inputContrast": @1.02 });
+                }
+                if (img) {
+                    // Track every >255-byte function lookup on NMV2Library and every compute PSO compile on dev!
+                    __block int longLookups = 0;
+                    __block int longHits = 0;
+                    __block id<MTLFunction> capturedLongFn = nil;
+                    Class nvLibCls = objc_getClass("NMV2Library");
+                    Method mNewFn = class_getInstanceMethod(nvLibCls, @selector(newFunctionWithName:));
+                    IMP origImp = method_getImplementation(mNewFn);
+                    IMP probeImp = imp_implementationWithBlock(^id(id libSelf, NSString *fnName) {
+                        id r = ((id (*)(id, SEL, id))origImp)(libSelf, @selector(newFunctionWithName:), fnName);
+                        if (fnName.length > 255u) {
+                            longLookups += 1;
+                            if (r != nil) {
+                                longHits += 1;
+                                capturedLongFn = r;
+                            }
+                        }
+                        return r;
+                    });
+                    method_setImplementation(mNewFn, probeImp);
+
+                    std::vector<uint8_t> outBuf(64u * 64u * 4u, 0u);
+                    ((void (*)(id, SEL, id, void *, NSInteger, CGRect, int, void *))objc_msgSend)(
+                        ctx, sel_registerName("render:toBitmap:rowBytes:bounds:format:colorSpace:"),
+                        img, outBuf.data(), (NSInteger)(64 * 4), CGRectMake(0, 0, 64, 64), *symFmtRGBA8, srgb);
+
+                    method_setImplementation(mNewFn, origImp);
+                    imp_removeBlock(probeImp);
+                    assert(longLookups > 0 && longHits == longLookups && capturedLongFn != nil);
+                    NSError *ciPsoErr = nil;
+                    id<MTLComputePipelineState> ciPso =
+                        [dev newComputePipelineStateWithFunction:capturedLongFn error:&ciPsoErr];
+                    if (!ciPso) {
+                        fprintf(stderr, "real CoreImage HDR DAG PSO compile failed: %s\n",
+                                ciPsoErr.localizedDescription.UTF8String ?: "-");
+                    }
+                    assert(ciPso != nil && ciPsoErr == nil);
+                    printf("PASS: real CoreImage >255-byte HDR tone-map DAG (%lu chars) stitched & compiled to A740 IR3 (lookups=%d hits=%d)\n",
+                           (unsigned long)capturedLongFn.name.length, longLookups, longHits);
+                }
+                if (extP3) csRel(extP3);
+                if (srgb) csRel(srgb);
+            }
+        }
+    }
+
+    printf("PASS: stitched >255-byte CoreImage HDR DAG name (%lu chars) preserved end-to-end through MTLCompiler + air-to-nir IR3\n",
+           (unsigned long)longName.length);
 }
 #endif
 
@@ -5602,6 +5750,7 @@ int main() {
         NMV2_RUN_TEST(test_imagefilter_library_spi_fails_cleanly, dev);
 #if !defined(NM_V2_NO_AIR_COMPILER)
         NMV2_RUN_TEST(test_imagefilter_request5_links_ci_kernel_main, dev);
+        NMV2_RUN_TEST(test_stitched_long_function_name_and_coreimage_hdr_dag, dev);
 #endif
         NMV2_RUN_TEST(test_direct_lease_scan_with_unrelated_host_imports, dev);
         NMV2_RUN_TEST(test_submit_and_pipeline_cache_not_blocked_by_shader_compile, dev);
