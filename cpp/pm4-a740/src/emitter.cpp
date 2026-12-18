@@ -2471,6 +2471,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         );
                         rs = dst_writer.emit_reg32(gras_sc);
                         if (rs != NM_EMIT_OK) return rs;
+                        dst_writer.set_sysmem_fast_gras_sc(static_cast<uint32_t>(gras_sc.value));
                         pstate.single_prim_flush_active = want_flush;
                     }
                 }
@@ -3384,11 +3385,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL);
                 if (!record_only) {
                     if (fb_fetch_only) {
-                        rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                        rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                         if (rs != NM_EMIT_OK) return rs;
                         return dst_writer.emit_a740_fb_fetch_barrier();
                     }
-                    rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                    rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                     if (rs != NM_EMIT_OK) return rs;
                     if (!sDisableScopedFenceSync && c.inline_args[0] != 0ULL && c.inline_args[1] != 0ULL) {
                         const uint32_t b_src = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
@@ -4398,6 +4399,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
 
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
+                        writer.reset_sysmem_mrt_dirty_mask();
+                        writer.invalidate_sysmem_fast_chain();
                         const uint32_t end_ci = gmem_end_ci;
 
                         // Record preamble and inner draw body once into bounded scratch IbWriters.
@@ -10438,8 +10441,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             }
 
             case NM_CMD_BARRIER: {
-                BarrierOriginScope origin(writer, NmBarrierOrigin::Planner);
                 if (prof_is_armed()) t_prof.cur_barriers++;
+                if (writer.in_pass()) {
+                    st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
+                    if (st != NM_EMIT_OK) return st;
+                    break;
+                }
+                BarrierOriginScope origin(writer, NmBarrierOrigin::Planner);
                 const bool flush = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
                 const uint32_t src_stages = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);

@@ -1700,6 +1700,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      bool skip_ccu_setup,
                                      const NmRenderPassAttachmentDesc *sep_stencil,
                                      bool concurrent_bin) {
+    writer.reset_sysmem_mrt_dirty_mask();
+    writer.invalidate_sysmem_fast_chain();
     NmEmitStatus st = NM_EMIT_OK;
     if (!skip_ccu_setup) {
         // 1. Clean & invalidate CCU (+ blit/resolve cache if dirty) on BR before switching

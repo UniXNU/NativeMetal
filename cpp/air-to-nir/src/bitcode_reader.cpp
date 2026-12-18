@@ -2000,9 +2000,15 @@ static uint32_t compute_type_align_memo(const std::vector<AirType> &types, uint3
             res = compute_type_align_memo(types, t.elem_type, size_cache, align_cache, depth + 1u);
             break;
         case TypeKind::Vector: {
+            // simdgroup_matrix_8x8 storage (<64 x f16/bf16/f32>) holds 2 elements per lane.
+            const bool is_sgm = (t.count == 64u && t.elem_type < types.size() &&
+                                 (types[t.elem_type].kind == TypeKind::Half ||
+                                  types[t.elem_type].kind == TypeKind::BFloat16 ||
+                                  types[t.elem_type].kind == TypeKind::Float));
+            const uint32_t eff_cnt = is_sgm ? 2u : static_cast<uint32_t>(t.count);
             // Metal/AIR datalayout: v16:16, v24:32, v32:32, v48:64, v64:64, v96:128, v128:128
             const uint32_t raw = compute_type_size_memo(types, t.elem_type, size_cache, align_cache, depth + 1u) *
-                                 static_cast<uint32_t>(t.count);
+                                 eff_cnt;
             if (raw <= 2) res = 2u;
             else if (raw <= 4) res = 4u;
             else if (raw <= 8) res = 8u;
@@ -2068,8 +2074,13 @@ static uint32_t compute_type_size_memo(const std::vector<AirType> &types, uint32
             break;
         }
         case TypeKind::Vector: {
+            const bool is_sgm = (t.count == 64u && t.elem_type < types.size() &&
+                                 (types[t.elem_type].kind == TypeKind::Half ||
+                                  types[t.elem_type].kind == TypeKind::BFloat16 ||
+                                  types[t.elem_type].kind == TypeKind::Float));
+            const uint32_t eff_cnt = is_sgm ? 2u : static_cast<uint32_t>(t.count);
             const uint32_t raw = compute_type_size_memo(types, t.elem_type, size_cache, align_cache, depth + 1u) *
-                                 static_cast<uint32_t>(t.count);
+                                 eff_cnt;
             res = align_up(raw, compute_type_align_memo(types, id, size_cache, align_cache, depth + 1u));
             break;
         }

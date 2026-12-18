@@ -54,6 +54,13 @@ struct LoweringOptions {
     bool capture_disasm = false;
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
+    uint32_t global_addr_buffer_mask = 0u;
+    struct UboScalarSpec {
+        uint32_t slot = 0u;
+        uint32_t byte_offset = 0u;
+        uint32_t value = 0u;
+    };
+    std::vector<UboScalarSpec> ubo_specs;
     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
@@ -116,6 +123,7 @@ struct LoweredReflectionMeta {
     bool uses_discard = false;
     bool uses_subgroups = false;
     bool uses_shared_mem = false;
+    bool uses_simdgroup_matrix = false;
 };
 
 struct LoweringResult {
