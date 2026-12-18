@@ -242,6 +242,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ViewportIndex;
         } else if (key == "air.primitive_id") {
             arg.kind = AirArgKind::PrimitiveId;
+        } else if (key == "air.amplification_id") {
+            arg.kind = AirArgKind::AmplificationId;
+        } else if (key == "air.amplification_count") {
+            arg.kind = AirArgKind::AmplificationCount;
         } else if (key == "air.render_target") {
             arg.kind = AirArgKind::RenderTargetInput;
             uint32_t gvid = UINT32_MAX;
@@ -335,6 +339,13 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
                 ++i;
             }
         }
+    }
+    // The Metal compiler normally emits air.amplification_id/count for [[amplification_id]] and
+    // [[amplification_count]]. Fall back to the conventional argument names for AIR producers that
+    // only record air.arg_name, so VFX's amp_id shader does not fail to link.
+    if (arg.kind == AirArgKind::Unknown) {
+        if (arg.arg_name == "amp_id") arg.kind = AirArgKind::AmplificationId;
+        else if (arg.arg_name == "amp_count") arg.kind = AirArgKind::AmplificationCount;
     }
     if (saw_air_sample) {
         if (arg.kind == AirArgKind::FragmentInput || arg.kind == AirArgKind::Position ||

@@ -1783,6 +1783,16 @@ private:
                 }
                 break;
             }
+            case AirArgKind::AmplificationId: {
+                // Vertex amplification is not enabled by this driver; Metal requires amp_id=0 and
+                // amp_count=1 for ordinary draws, which keeps VFX's amplification-aware shaders linkable.
+                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
+                break;
+            }
+            case AirArgKind::AmplificationCount: {
+                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
+                break;
+            }
             case AirArgKind::RenderTargetInput: {
                 uint32_t nc = 4, bs = 32;
                 bool fp = true;
