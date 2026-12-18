@@ -1412,7 +1412,12 @@ static const char *nm_v2_fetch_dev_err(NmV2Device *dev, char *buf, size_t bufLen
 
 // Mesa tu_shader.cc:2867-2898 / freedreno_devices.py:1078-1087 exact Adreno 740 (0x43050a01)
 // PVT_MEM sizing: 6 SP cores (num_ccu=6), 4096 fibers/SP (128 * 2 * 16).
+static inline BOOL nm_v2_chip_is_a830_gen1(void) {
+    const uint32_t c = nm_v2_desc_chip();
+    return c == NM_ADRENO830_CHIP_ID || c == NM_ADRENO830_CHIP_ID_KGSL;
+}
 static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
+                                                    BOOL perWave,
                                                     uint32_t *outPerItem,
                                                     uint32_t *outPerSp,
                                                     uint64_t *outTotalBo) {
@@ -1431,7 +1436,13 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     if (perItem < aligned || (perItem & 0x1FFu) != 0u || (perItem >> 9u) > 0xFFu) {
         return NO;
     }
-    const uint64_t perSp64 = (((uint64_t)perItem * 4096ULL) + 4095ULL) & ~4095ULL;
+    uint64_t perSp64 = (((uint64_t)perItem * 4096ULL) + 4095ULL) & ~4095ULL;
+    // QCTDD10982019 (A830 a8xx_gen1): the per-wave layout needs twice the per-SP private memory
+    // window. air-to-nir advertises it (NM_AIR_REFL_QCTDD10982019_PVTMEM2X, bit 24) but the linked
+    // common A8XX emitter never applied it; the separate pm4-a830 builder does (pm4_a830.cpp:358-364).
+    if (perWave && nm_v2_chip_is_a830_gen1()) {
+        perSp64 *= 2ULL;
+    }
     if (perSp64 == 0ULL || perSp64 > UINT32_MAX ||
         (perSp64 >> 12u) > 0x3FFFFULL || (perSp64 >> 11u) > 0x7FFFFULL) {
         return NO;
@@ -35973,7 +35984,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
     if (fn->_pvtmemSizeBytes > 0u) {
         uint64_t pvtTotalBo = 0ULL;
-        if (!nm_v2_compute_a740_pvtmem_layout(fn->_pvtmemSizeBytes, &pvtPerItem, &pvtPerSp, &pvtTotalBo)) {
+        if (!nm_v2_compute_a740_pvtmem_layout(fn->_pvtmemSizeBytes, fn->_pvtmemPerWave, &pvtPerItem, &pvtPerSp, &pvtTotalBo)) {
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
             return nil;
         }
@@ -36848,7 +36859,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (vsFn->_pvtmemSizeBytes > 0u) {
         uint32_t perItem = 0u, perSp = 0u;
         uint64_t totalBo = 0ULL;
-        if (!nm_v2_compute_a740_pvtmem_layout(vsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
+        if (!nm_v2_compute_a740_pvtmem_layout(vsFn->_pvtmemSizeBytes, vsFn->_pvtmemPerWave, &perItem, &perSp, &totalBo) ||
             !(vsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:vsFn->_pvtmemPerWave])) {
             nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
             nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
@@ -36863,7 +36874,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (fsFn->_pvtmemSizeBytes > 0u) {
         uint32_t perItem = 0u, perSp = 0u;
         uint64_t totalBo = 0ULL;
-        if (!nm_v2_compute_a740_pvtmem_layout(fsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
+        if (!nm_v2_compute_a740_pvtmem_layout(fsFn->_pvtmemSizeBytes, fsFn->_pvtmemPerWave, &perItem, &perSp, &totalBo) ||
             !(fsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:fsFn->_pvtmemPerWave])) {
             nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
             nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
