@@ -15,7 +15,10 @@
 #ifdef NM_AIR_HAS_MESA
 extern "C" {
 #include "util/half_float.h"
-void ir3_sched_set_tight_sy_cap(int cap);
+/* Weak fallbacks for optional out-of-tree Mesa ir3 tuning hooks so NativeMetal
+ * compiles and links cleanly against stock pinned Mesa as well as patched trees. */
+__attribute__((weak)) void ir3_sched_set_tight_sy_cap(int cap) { (void)cap; }
+__attribute__((weak)) void ir3_nir_cap_icache_loop_unroll(nir_shader *nir) { (void)nir; }
 }
 #endif
 
