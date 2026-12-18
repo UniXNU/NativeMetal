@@ -3617,6 +3617,247 @@ static void test_argument_encoder_tier2_encoding(id<MTLDevice> dev) {
     printf("PASS: Tier-2 MTLArgumentEncoder layout and handle/constant encoding green\n");
 }
 
+// Regression test for VFX.framework / Metal 3 Tier-2 argument-buffer encoding via
+// -[MTLDevice newArgumentEncoderWithBufferBinding:], -newIndirectArgumentBufferLayoutWithStructType:,
+// -newIndirectArgumentEncoderWithLayout:, -newArgumentEncoderWithLayout:,
+// -newArgumentEncoderWithArguments:structType:, and -[NMV2StructType isIndirectArgumentBuffer].
+static void test_argument_encoder_from_buffer_binding_and_layout(id<MTLDevice> dev) {
+    // 1. Plain constant reflection struct (GainMapParams) must NOT report isIndirectArgumentBuffer == YES.
+    static ReflectionTable plainTbl;
+    fill_reflection_table(plainTbl);
+    id<MTLFunction> plainFs = make_synthetic_ir3_function(dev, @"plain_iab_fs", MTLFunctionTypeFragment);
+    assert(nm_v2_host_test_install_inspected_reflection(plainFs, &plainTbl.refl));
+    MTLRenderPipelineDescriptor *plainDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    plainDesc.vertexFunction = make_synthetic_ir3_function(dev, @"plain_iab_vs", MTLFunctionTypeVertex);
+    plainDesc.fragmentFunction = plainFs;
+    plainDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    MTLRenderPipelineReflection *plainRefl = nil;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> plainPso =
+        [dev newRenderPipelineStateWithDescriptor:plainDesc
+                                          options:(MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo)
+                                       reflection:&plainRefl
+                                            error:&err];
+    assert(plainPso != nil && plainRefl != nil);
+    id<MTLBufferBinding> plainParam = (id<MTLBufferBinding>)plainRefl.fragmentBindings[0];
+    assert(plainParam.bufferStructType != nil);
+    assert(!((BOOL(*)(id, SEL))objc_msgSend)(plainParam.bufferStructType, sel_registerName("isIndirectArgumentBuffer")));
+
+    // 2. VFX-style material argument buffer:
+    //   struct NestedTex { texture2d<float> storage [[id(0)]]; };
+    //   struct NestedChild { uint tag [[id(0)]]; texture2d<float> extra [[id(1)]]; };
+    //   struct MaterialArgs {
+    //       float opacity [[id(0)]];                        // off 0,  4 B
+    //       sampler texSampler [[id(1)]];                   // off 8,  8 B
+    //       NestedTex texture [[id(2)]];                    // off 16, 8 B (nested struct -> id 2)
+    //       texture2d<float> prebaked[2] [[id(3)]];         // off 24, 16 B (ids 3, 4)
+    //       constant NestedChild *child [[id(5)]];          // off 40, 8 B (nested argument buffer!)
+    //       packed_float3 tint [[id(6)]];                   // off 48, 12 B (trailing packed vec3, total 60 B)
+    //   };
+    const uint32_t kNone = UINT32_MAX;
+    NmAirReflTypeNode types[10]{};
+    for (auto &n : types) n.element_type_idx = kNone;
+    NmAirReflStructMember members[9]{};
+    auto setM = [&](uint32_t i, const char *name, uint32_t off, MTLDataType dt, uint32_t tIdx, uint32_t argIdx) {
+        snprintf(members[i].name, sizeof(members[i].name), "%s", name);
+        members[i].offset = off;
+        members[i].data_type = (uint32_t)dt;
+        members[i].type_idx = tIdx;
+        members[i].argument_index = argIdx;
+    };
+    // type 0: texture2d<float>
+    types[0].data_type = MTLDataTypeTexture;
+    types[0].texture_type = MTLTextureType2D;
+    types[0].texture_data_type = MTLDataTypeFloat;
+    types[0].access = MTLBindingAccessReadOnly;
+    // type 1: NestedTex { texture2d storage [[id(0)]] }
+    setM(0, "storage", 0, MTLDataTypeTexture, 0, 0);
+    types[1].data_type = MTLDataTypeStruct;
+    types[1].member_start = 0;
+    types[1].member_count = 1;
+    types[1].data_size = 8;
+    // type 2: texture2d[2]
+    types[2].data_type = MTLDataTypeArray;
+    types[2].element_type_idx = 0;
+    types[2].array_length = 2;
+    types[2].array_stride = 8;
+    types[2].arg_index_stride = 1;
+    types[2].data_size = 16;
+    // type 3: NestedChild { uint tag [[id(0)]]; texture2d extra [[id(1)]]; }
+    setM(1, "tag", 0, MTLDataTypeUInt, kNone, 0);
+    setM(2, "extra", 8, MTLDataTypeTexture, 0, 1);
+    types[3].data_type = MTLDataTypeStruct;
+    types[3].member_start = 1;
+    types[3].member_count = 2;
+    types[3].data_size = 16;
+    // type 4: pointer to NestedChild (elementIsArgumentBuffer = 1)
+    types[4].data_type = MTLDataTypePointer;
+    types[4].element_type_idx = 3;
+    types[4].alignment = 8;
+    types[4].data_size = 16;
+    types[4].access = MTLBindingAccessReadOnly;
+    types[4].is_argument_buffer = 1;
+    // type 5: MaterialArgs (60 B with trailing packed_float3)
+    setM(3, "opacity", 0, MTLDataTypeFloat, kNone, 0);
+    setM(4, "texSampler", 8, MTLDataTypeSampler, kNone, 1);
+    setM(5, "texture", 16, MTLDataTypeStruct, 1, 2);
+    setM(6, "prebaked", 24, MTLDataTypeArray, 2, 3);
+    setM(7, "child", 40, MTLDataTypePointer, 4, 5);
+    setM(8, "tint", 48, MTLDataTypeFloat3, kNone, 6);
+    types[5].data_type = MTLDataTypeStruct;
+    types[5].member_start = 3;
+    types[5].member_count = 6;
+    types[5].data_size = 60;
+    // type 6: root pointer to MaterialArgs (elementIsArgumentBuffer = 1)
+    types[6].data_type = MTLDataTypePointer;
+    types[6].element_type_idx = 5;
+    types[6].alignment = 8;
+    types[6].data_size = 60;
+    types[6].access = MTLBindingAccessReadOnly;
+    types[6].is_argument_buffer = 1;
+
+    NmAirReflArgument arg{};
+    snprintf(arg.name, sizeof(arg.name), "material");
+    arg.type = MTLBindingTypeBuffer;
+    arg.access = MTLBindingAccessReadOnly;
+    arg.index = 2;
+    arg.active = 1;
+    arg.array_length = 1;
+    arg.buffer_alignment = 8;
+    arg.buffer_data_size = 60;
+    arg.buffer_data_type = MTLDataTypeStruct;
+    arg.buffer_type_idx = 5;
+    arg.pointer_type_idx = 6;
+
+    NmAirInspectedReflection vfxRefl{};
+    vfxRefl.stage = NM_AIR_STAGE_FRAGMENT;
+    vfxRefl.arguments = &arg;
+    vfxRefl.argument_count = 1;
+    vfxRefl.types = types;
+    vfxRefl.type_count = 7;
+    vfxRefl.members = members;
+    vfxRefl.member_count = 9;
+
+    id<MTLFunction> vfxFs = make_synthetic_ir3_function(dev, @"vfx_mat_fs", MTLFunctionTypeFragment);
+    assert(nm_v2_host_test_install_inspected_reflection(vfxFs, &vfxRefl));
+    MTLRenderPipelineDescriptor *vfxDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    vfxDesc.vertexFunction = make_synthetic_ir3_function(dev, @"vfx_mat_vs", MTLFunctionTypeVertex);
+    vfxDesc.fragmentFunction = vfxFs;
+    vfxDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    MTLRenderPipelineReflection *vfxPipeRefl = nil;
+    id<MTLRenderPipelineState> vfxPso =
+        [dev newRenderPipelineStateWithDescriptor:vfxDesc
+                                          options:(MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo)
+                                       reflection:&vfxPipeRefl
+                                            error:&err];
+    assert(vfxPso != nil && vfxPipeRefl != nil && vfxPipeRefl.fragmentBindings.count == 1);
+    id<MTLBufferBinding> matBinding = (id<MTLBufferBinding>)vfxPipeRefl.fragmentBindings[0];
+    assert(matBinding.bufferStructType != nil);
+    assert(((BOOL(*)(id, SEL))objc_msgSend)(matBinding.bufferStructType, sel_registerName("isIndirectArgumentBuffer")));
+
+    // 3. Test -[MTLDevice newArgumentEncoderWithBufferBinding:]
+    id<MTLArgumentEncoder> enc = [dev newArgumentEncoderWithBufferBinding:matBinding];
+    assert(enc != nil);
+    assert(enc.encodedLength == 64); // 60 rounded up to alignment 8 -> 64
+    assert(enc.alignment == 8);
+
+    id<MTLBuffer> matBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> childBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:8 height:8 mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex0 = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> tex1 = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> tex2 = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> texChild = [dev newTextureWithDescriptor:td];
+    id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:[[MTLSamplerDescriptor alloc] init]];
+    assert(matBuf && childBuf && tex0 && tex1 && tex2 && texChild && smp);
+
+    [enc setArgumentBuffer:matBuf offset:16];
+    float *opPtr = (float *)[enc constantDataAtIndex:0];
+    assert(opPtr != nullptr);
+    *opPtr = 0.75f;
+    [enc setSamplerState:smp atIndex:1];
+    [enc setTexture:tex0 atIndex:2];
+    id<MTLTexture> pair[2] = { tex1, tex2 };
+    [enc setTextures:pair withRange:NSMakeRange(3, 2)];
+    [enc setBuffer:childBuf offset:8 atIndex:5];
+    float *tintPtr = (float *)[enc constantDataAtIndex:6];
+    assert(tintPtr != nullptr); // packed_float3 at offset 48 must succeed!
+    tintPtr[0] = 0.25f; tintPtr[1] = 0.5f; tintPtr[2] = 1.0f;
+
+    // Nested argument encoder via newArgumentEncoderForBufferAtIndex:
+    id<MTLArgumentEncoder> childEnc = [enc newArgumentEncoderForBufferAtIndex:5];
+    assert(childEnc != nil && childEnc.encodedLength == 16 && childEnc.alignment == 8);
+    [childEnc setArgumentBuffer:childBuf offset:8];
+    uint32_t *tagPtr = (uint32_t *)[childEnc constantDataAtIndex:0];
+    assert(tagPtr != nullptr);
+    *tagPtr = 0xCAFEBABEu;
+    [childEnc setTexture:texChild atIndex:1];
+
+    // 4. Test SPI layout & encoder entry points + readback helpers
+    id layout = ((id(*)(id, SEL, id))objc_msgSend)(
+        dev, sel_registerName("newIndirectArgumentBufferLayoutWithStructType:"), matBinding.bufferStructType);
+    assert(layout != nil);
+    ((void(*)(id, SEL, id, id))objc_msgSend)(
+        layout, sel_registerName("setStructType:withDevice:"), matBinding.bufferStructType, dev);
+    assert(((BOOL(*)(id, SEL))objc_msgSend)(layout, sel_registerName("bufferLayoutMatchesFrontEndLayout")));
+    assert(((NSUInteger(*)(id, SEL, NSUInteger))objc_msgSend)(layout, sel_registerName("constantOffsetAtIndex:"), 0) == 0);
+    assert(((NSUInteger(*)(id, SEL, NSUInteger))objc_msgSend)(layout, sel_registerName("constantOffsetAtIndex:"), 6) == 48);
+    assert(((NSUInteger(*)(id, SEL, NSUInteger))objc_msgSend)(layout, sel_registerName("constantOffsetAtIndex:"), 1) == NSNotFound);
+    assert(((uint64_t(*)(id, SEL, NSUInteger, id, NSUInteger))objc_msgSend)(
+               layout, sel_registerName("uniqueIdentifierForSamplerAtIndex:inIndirectArgumentBuffer:atOffset:"),
+               1, matBuf, 16) == smp.gpuResourceID._impl);
+    assert(((uint64_t(*)(id, SEL, NSUInteger, id, NSUInteger))objc_msgSend)(
+               layout, sel_registerName("uniqueIdentifierForTextureAtIndex:inIndirectArgumentBuffer:atOffset:"),
+               2, matBuf, 16) == tex0.gpuResourceID._impl);
+    assert(((uint64_t(*)(id, SEL, NSUInteger, id, NSUInteger))objc_msgSend)(
+               layout, sel_registerName("uniqueIdentifierForTextureAtIndex:inIndirectArgumentBuffer:atOffset:"),
+               3, matBuf, 16) == tex1.gpuResourceID._impl);
+    assert(((uint64_t(*)(id, SEL, NSUInteger, id, NSUInteger))objc_msgSend)(
+               layout, sel_registerName("uniqueIdentifierForTextureAtIndex:inIndirectArgumentBuffer:atOffset:"),
+               4, matBuf, 16) == tex2.gpuResourceID._impl);
+    assert((uint64_t)(uintptr_t)((void *(*)(id, SEL, NSUInteger, id, NSUInteger))objc_msgSend)(
+               layout, sel_registerName("virtualAddressForBufferAtIndex:inIndirectArgumentBuffer:atOffset:"),
+               5, matBuf, 16) == childBuf.gpuAddress + 8ULL);
+    id childLayout = ((id(*)(id, SEL, NSUInteger))objc_msgSend)(
+        layout, sel_registerName("bufferLayoutForResourceAtIndex:"), 5);
+    assert(childLayout != nil);
+    assert(((uint64_t(*)(id, SEL, NSUInteger, id, NSUInteger))objc_msgSend)(
+               childLayout, sel_registerName("uniqueIdentifierForTextureAtIndex:inIndirectArgumentBuffer:atOffset:"),
+               1, childBuf, 8) == texChild.gpuResourceID._impl);
+
+    id<MTLArgumentEncoder> encFromIndirect = ((id<MTLArgumentEncoder>(*)(id, SEL, id))objc_msgSend)(
+        dev, sel_registerName("newIndirectArgumentEncoderWithLayout:"), layout);
+    id<MTLArgumentEncoder> encFromLayout = ((id<MTLArgumentEncoder>(*)(id, SEL, id))objc_msgSend)(
+        dev, sel_registerName("newArgumentEncoderWithLayout:"), layout);
+    assert(encFromIndirect != nil && encFromLayout != nil);
+    assert(encFromIndirect.encodedLength == encFromLayout.encodedLength);
+
+    // 5. Test _MTLDevice -newArgumentEncoderWithArguments:structType: (uses Apple MTLStructTypeInternal!)
+    MTLArgumentDescriptor *ad0 = [MTLArgumentDescriptor argumentDescriptor];
+    ad0.dataType = MTLDataTypePointer; ad0.index = 0;
+    MTLArgumentDescriptor *ad1 = [MTLArgumentDescriptor argumentDescriptor];
+    ad1.dataType = MTLDataTypeTexture; ad1.index = 1; ad1.arrayLength = 2;
+    MTLArgumentDescriptor *ad2 = [MTLArgumentDescriptor argumentDescriptor];
+    ad2.dataType = MTLDataTypeFloat3; ad2.index = 10;
+    MTLStructType *outStruct = nil;
+    id<MTLArgumentEncoder> encWithSt = ((id<MTLArgumentEncoder>(*)(id, SEL, id, MTLStructType **))objc_msgSend)(
+        dev, sel_registerName("newArgumentEncoderWithArguments:structType:"), @[ad0, ad1, ad2], &outStruct);
+    assert(encWithSt != nil && outStruct != nil);
+    assert(encWithSt.encodedLength == 48 && encWithSt.alignment == 16);
+    id<MTLBuffer> stBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    [encWithSt setArgumentBuffer:stBuf offset:0];
+    [encWithSt setTexture:tex0 atIndex:1];
+    [encWithSt setTexture:tex1 atIndex:2];
+    uint64_t r1 = 0, r2 = 0;
+    memcpy(&r1, (const uint8_t *)stBuf.contents + 8, 8);
+    memcpy(&r2, (const uint8_t *)stBuf.contents + 16, 8);
+    assert(r1 == tex0.gpuResourceID._impl && r2 == tex1.gpuResourceID._impl);
+
+    printf("PASS: Tier-2 argument encoder from buffer binding, layout SPIs, and structType green\n");
+}
+
 
 static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
     @autoreleasepool {
@@ -5379,6 +5620,7 @@ int main() {
 #endif
         NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
         NMV2_RUN_TEST(test_argument_encoder_tier2_encoding, dev);
+        NMV2_RUN_TEST(test_argument_encoder_from_buffer_binding_and_layout, dev);
         NMV2_RUN_TEST(test_r11_gl_drawable_vendor_and_spi_surface, dev);
         NMV2_RUN_TEST(test_r11b_mtlb_wrap_reflection_and_glir_path, dev);
         NMV2_RUN_TEST(test_r11c_gl_plugin_data_thresholds_and_yflip_viewport_scissor, dev);
