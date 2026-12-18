@@ -3,6 +3,7 @@
 // Phase 2 Compute + Blit + IOSurface + macOS 27.3 Private SPIs backed by Rust `native-metal-v2-ffi`
 // and C++ `pm4-a740` + `compiler-shim`. Strictly ZERO Vulkan / Turnip / legacy translation linkage.
 
+#include <TargetConditionals.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #if __has_include(<IOSurface/IOSurface.h>)
@@ -94,7 +95,7 @@ static inline kern_return_t nm_v2_IORegistryEntryGetRegistryEntryID(io_registry_
 #define IOConnectCallScalarMethod nm_v2_IOConnectCallScalarMethod
 #define IORegistryEntryGetRegistryEntryID nm_v2_IORegistryEntryGetRegistryEntryID
 #endif
-#if __has_include(<mach/mach_vm.h>)
+#if TARGET_OS_OSX && __has_include(<mach/mach_vm.h>)
 #include <mach/mach_vm.h>
 #else
 #include <mach/vm_region.h>
