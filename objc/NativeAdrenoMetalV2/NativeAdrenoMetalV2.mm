@@ -55,54 +55,61 @@ static inline void *nm_v2_iokit_sym(const char *name) {
     void *sym = handle ? dlsym(handle, name) : nullptr;
     return sym ? sym : dlsym(RTLD_DEFAULT, name);
 }
-static inline kern_return_t IOObjectRetain(io_object_t object) {
+static inline kern_return_t nm_v2_IOObjectRetain(io_object_t object) {
     using Fn = kern_return_t (*)(io_object_t);
     static Fn fn = reinterpret_cast<Fn>(nm_v2_iokit_sym("IOObjectRetain"));
     return fn ? fn(object) : kIOReturnError;
 }
-static inline kern_return_t IOObjectRelease(io_object_t object) {
+static inline kern_return_t nm_v2_IOObjectRelease(io_object_t object) {
     using Fn = kern_return_t (*)(io_object_t);
     static Fn fn = reinterpret_cast<Fn>(nm_v2_iokit_sym("IOObjectRelease"));
     return fn ? fn(object) : kIOReturnError;
 }
-static inline kern_return_t IOServiceOpen(io_service_t service, task_port_t owningTask, uint32_t type, io_connect_t *connect) {
+static inline kern_return_t nm_v2_IOServiceOpen(io_service_t service, task_port_t owningTask, uint32_t type, io_connect_t *connect) {
     using Fn = kern_return_t (*)(io_service_t, task_port_t, uint32_t, io_connect_t *);
     static Fn fn = reinterpret_cast<Fn>(nm_v2_iokit_sym("IOServiceOpen"));
     return fn ? fn(service, owningTask, type, connect) : kIOReturnError;
 }
-static inline kern_return_t IOServiceClose(io_connect_t connect) {
+static inline kern_return_t nm_v2_IOServiceClose(io_connect_t connect) {
     using Fn = kern_return_t (*)(io_connect_t);
     static Fn fn = reinterpret_cast<Fn>(nm_v2_iokit_sym("IOServiceClose"));
     return fn ? fn(connect) : kIOReturnError;
 }
-static inline kern_return_t IOConnectCallScalarMethod(mach_port_t connection, uint32_t selector,
-                                                      const uint64_t *input, uint32_t inputCnt,
-                                                      uint64_t *output, uint32_t *outputCnt) {
+static inline kern_return_t nm_v2_IOConnectCallScalarMethod(mach_port_t connection, uint32_t selector,
+                                                            const uint64_t *input, uint32_t inputCnt,
+                                                            uint64_t *output, uint32_t *outputCnt) {
     using Fn = kern_return_t (*)(mach_port_t, uint32_t, const uint64_t *, uint32_t, uint64_t *, uint32_t *);
     static Fn fn = reinterpret_cast<Fn>(nm_v2_iokit_sym("IOConnectCallScalarMethod"));
     return fn ? fn(connection, selector, input, inputCnt, output, outputCnt) : kIOReturnError;
 }
-static inline kern_return_t IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry, uint64_t *entryID) {
+static inline kern_return_t nm_v2_IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry, uint64_t *entryID) {
     using Fn = kern_return_t (*)(io_registry_entry_t, uint64_t *);
     static Fn fn = reinterpret_cast<Fn>(nm_v2_iokit_sym("IORegistryEntryGetRegistryEntryID"));
     return fn ? fn(entry, entryID) : kIOReturnError;
 }
+#define IOObjectRetain nm_v2_IOObjectRetain
+#define IOObjectRelease nm_v2_IOObjectRelease
+#define IOServiceOpen nm_v2_IOServiceOpen
+#define IOServiceClose nm_v2_IOServiceClose
+#define IOConnectCallScalarMethod nm_v2_IOConnectCallScalarMethod
+#define IORegistryEntryGetRegistryEntryID nm_v2_IORegistryEntryGetRegistryEntryID
 #endif
 #if __has_include(<mach/mach_vm.h>)
 #include <mach/mach_vm.h>
 #else
 #include <mach/vm_region.h>
-static inline kern_return_t mach_vm_region_recurse(vm_map_read_t target_task,
-                                                   mach_vm_address_t *address,
-                                                   mach_vm_size_t *size,
-                                                   natural_t *nesting_depth,
-                                                   vm_region_recurse_info_t info,
-                                                   mach_msg_type_number_t *infoCnt) {
+static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_task,
+                                                         mach_vm_address_t *address,
+                                                         mach_vm_size_t *size,
+                                                         natural_t *nesting_depth,
+                                                         vm_region_recurse_info_t info,
+                                                         mach_msg_type_number_t *infoCnt) {
     using Fn = kern_return_t (*)(vm_map_read_t, mach_vm_address_t *, mach_vm_size_t *,
                                  natural_t *, vm_region_recurse_info_t, mach_msg_type_number_t *);
     static Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "mach_vm_region_recurse"));
     return fn ? fn(target_task, address, size, nesting_depth, info, infoCnt) : KERN_FAILURE;
 }
+#define mach_vm_region_recurse nm_v2_mach_vm_region_recurse
 #endif
 #include <mach/thread_policy.h>
 #include <malloc/malloc.h>
@@ -27339,7 +27346,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
 - (void)useResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
     if (_cmdBuf) [_cmdBuf useResidencySets:residencySets count:count];
 }
-- (void)synchronizeResource:(id<MTLResource>)resource {
+- (void)_nmSynchronizeResource:(id<MTLResource>)resource {
     // Pass D1/D2 P1 + #510 P1 #5 / P2 #17: Emit barrier even when _hasGpuCommands == NO to sync prior CBs,
     // and seal any pending shadow write for `resource` (checking BOTH plane 0 and plane 1!) so CPU access sees published data.
     if (_cmdBuf && _cmdBuf->_batch) {
@@ -27396,19 +27403,23 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
         }
     }
 }
+- (void)synchronizeResource:(id<MTLResource>)resource {
+    [self _nmSynchronizeResource:resource];
+}
 - (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
     (void)slice; (void)level;
-    [self synchronizeResource:texture];
+    [self _nmSynchronizeResource:texture];
 }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture { (void)texture; }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
     (void)texture; (void)slice; (void)level;
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {
-    [self synchronizeResource:texture];
+    [self _nmSynchronizeResource:texture];
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
-    [self synchronizeTexture:texture slice:slice level:level];
+    (void)slice; (void)level;
+    [self _nmSynchronizeResource:texture];
 }
 - (void)optimizeContentsForTexture:(id<MTLTexture>)texture readAccessPattern:(NSInteger)pattern readAccessor:(NSInteger)accessor {
     (void)texture; (void)pattern; (void)accessor;
@@ -35748,7 +35759,11 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
-    [self _push:^(NMV2RenderCommandEncoder *e) { [e textureBarrier]; }];
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e memoryBarrierWithScope:(MTLBarrierScope)(1UL << 2)
+                      afterStages:MTLRenderStageFragment
+                     beforeStages:MTLRenderStageFragment];
+    }];
 }
 - (void)endEncoding {
     _ended = YES;
