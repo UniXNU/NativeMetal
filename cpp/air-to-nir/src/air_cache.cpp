@@ -424,6 +424,11 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection
     put_u32(b, r.vs_clip_dist0_regid);
     put_u32(b, r.vs_clip_dist1_regid);
     put_u32(b, r.vs_clip_mask);
+    put_u32(b, r.idiv_ubo_count);
+    for (uint32_t i = 0; i < NM_AIR_MAX_UBO_DIV_SPECS; ++i) {
+        put_u32(b, r.idiv_ubo_slots[i]);
+        put_u32(b, r.idiv_ubo_offsets[i]);
+    }
 }
 
 bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
@@ -477,6 +482,11 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
          rd.get_u32(r.vs_driver_param_offset_vec4) && rd.get_u32(r.vs_driver_param_dwords) &&
          rd.get_u32(r.vs_clip_dist0_regid) && rd.get_u32(r.vs_clip_dist1_regid) &&
          rd.get_u32(r.vs_clip_mask);
+    ok = ok && rd.get_u32(r.idiv_ubo_count);
+    if (!ok || r.idiv_ubo_count > NM_AIR_MAX_UBO_DIV_SPECS) return false;
+    for (uint32_t i = 0; i < NM_AIR_MAX_UBO_DIV_SPECS && ok; ++i) {
+        ok = rd.get_u32(r.idiv_ubo_slots[i]) && rd.get_u32(r.idiv_ubo_offsets[i]);
+    }
     return ok;
 }
 
@@ -564,6 +574,34 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
+    put_u32(buf, req->global_addr_buffer_mask);
+    if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
+        return NM_AIR_ERR_INVALID_ARGUMENT;
+    }
+    put_u32(buf, req->ubo_spec_count);
+    if (req->ubo_spec_count > 0u) {
+        struct CanonUbo { uint32_t s, o, v; };
+        std::vector<CanonUbo> cu;
+        cu.reserve(req->ubo_spec_count);
+        for (uint32_t i = 0; i < req->ubo_spec_count; ++i) {
+            cu.push_back({req->ubo_spec_slots[i], req->ubo_spec_offsets[i], req->ubo_spec_values[i]});
+        }
+        std::sort(cu.begin(), cu.end(), [](const CanonUbo &a, const CanonUbo &b) {
+            if (a.s != b.s) return a.s < b.s;
+            if (a.o != b.o) return a.o < b.o;
+            return a.v < b.v;
+        });
+        for (size_t i = 1; i < cu.size(); ++i) {
+            if (cu[i].s == cu[i - 1].s && cu[i].o == cu[i - 1].o) {
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            }
+        }
+        for (const auto &x : cu) {
+            put_u32(buf, x.s);
+            put_u32(buf, x.o);
+            put_u32(buf, x.v);
+        }
+    }
     put_u8(buf, is_standalone_stitch ? 1u : 0u);
     put_lstr(buf, target_fn);
     put_bytes(buf, payload_hash, 32);
@@ -747,6 +785,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
 
     const NmAirReflection &r = shader->reflection;
     if (r.binary_bytes != shader->ir3_byte_count ||
+        r.idiv_ubo_count > NM_AIR_MAX_UBO_DIV_SPECS ||
         r.binding_count > 4096u || r.input_count > 1024u || r.output_count > 1024u ||
         r.func_constant_count > 4096u || r.ubo_range_count > 4096u ||
         r.inline_sampler_count > 256u || r.imm_word_count > 65536u ||
@@ -878,12 +917,10 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     put_bytes(file_buf, key->bytes, 32);
     if (file_buf.size() != 96) return NM_AIR_CACHE_ERR_INVALID;
 
-    std::vector<uint8_t> auth_buf;
-    auth_buf.reserve(96 + payload.size());
-    put_bytes(auth_buf, file_buf.data(), 96);
-    put_bytes(auth_buf, payload.data(), payload.size());
     uint8_t file_sha[32]{};
-    nm::air::sha256_bytes(auth_buf.data(), auth_buf.size(), file_sha);
+    if (!nm::air::sha256_bytes_two_part(file_buf.data(), 96, payload.data(), payload.size(), file_sha)) {
+        return NM_AIR_CACHE_ERR_IO;
+    }
 
     put_bytes(file_buf, file_sha, 32);
     // Header must be exactly 128 bytes
@@ -980,12 +1017,10 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
         return NM_AIR_CACHE_ERR_CORRUPT;
     }
 
-    std::vector<uint8_t> auth_buf;
-    auth_buf.reserve(96 + payload_bytes);
-    put_bytes(auth_buf, raw_data, 96);
-    put_bytes(auth_buf, raw_data + 128, payload_bytes);
     uint8_t calc_sha[32]{};
-    nm::air::sha256_bytes(auth_buf.data(), auth_buf.size(), calc_sha);
+    if (!nm::air::sha256_bytes_two_part(raw_data, 96, raw_data + 128, payload_bytes, calc_sha)) {
+        return NM_AIR_CACHE_ERR_IO;
+    }
     if (std::memcmp(calc_sha, file_sha, 32) != 0) return NM_AIR_CACHE_ERR_CORRUPT;
 
     const std::string expected_rev = nm_air_compiler_revision();

@@ -59,7 +59,10 @@ bool compare_shaders_exact(const NmAirCompiledShader &a, const NmAirCompiledShad
         ra.vs_driver_param_dwords != rb.vs_driver_param_dwords ||
         ra.vs_clip_dist0_regid != rb.vs_clip_dist0_regid ||
         ra.vs_clip_dist1_regid != rb.vs_clip_dist1_regid ||
-        ra.vs_clip_mask != rb.vs_clip_mask) {
+        ra.vs_clip_mask != rb.vs_clip_mask ||
+        ra.idiv_ubo_count != rb.idiv_ubo_count ||
+        std::memcmp(ra.idiv_ubo_slots, rb.idiv_ubo_slots, sizeof(ra.idiv_ubo_slots)) != 0 ||
+        std::memcmp(ra.idiv_ubo_offsets, rb.idiv_ubo_offsets, sizeof(ra.idiv_ubo_offsets)) != 0) {
         std::fprintf(stderr, "[FAIL] %s: reflection scalar mismatch!\n", tag);
         return false;
     }

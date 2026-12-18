@@ -5,6 +5,10 @@
 #include <cstring>
 #include <tuple>
 
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#endif
+
 namespace nm::air {
 
 namespace {
@@ -47,7 +51,27 @@ uint32_t tag4(char a, char b, char c, char d) {
 
 } // namespace
 
-void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
+bool sha256_bytes_two_part(const uint8_t *p1, size_t l1,
+                           const uint8_t *p2, size_t l2,
+                           uint8_t out[32]) {
+    if ((!p1 && l1 > 0) || (!p2 && l2 > 0) || !out) {
+        return false;
+    }
+#ifdef __APPLE__
+    CC_SHA256_CTX ctx{};
+    auto feed = [&](const uint8_t *data, size_t len) -> bool {
+        while (len > 0) {
+            const CC_LONG chunk = len > UINT32_MAX ? UINT32_MAX : static_cast<CC_LONG>(len);
+            if (!CC_SHA256_Update(&ctx, data, chunk)) return false;
+            data += chunk;
+            len -= chunk;
+        }
+        return true;
+    };
+    if (CC_SHA256_Init(&ctx) && feed(p1, l1) && feed(p2, l2) && CC_SHA256_Final(out, &ctx)) {
+        return true;
+    }
+#endif
     static constexpr uint32_t k[64] = {
         0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
         0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -89,18 +113,43 @@ void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
         h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
     };
 
-    size_t offset = 0;
-    while (len - offset >= 64) {
-        compress(data + offset);
-        offset += 64;
-    }
-    uint8_t tail[128];
-    std::memset(tail, 0, sizeof(tail));
-    const size_t rem = len - offset;
-    if (rem > 0) std::memcpy(tail, data + offset, rem);
-    tail[rem] = 0x80u;
-    const size_t total_tail = (rem < 56) ? 64 : 128;
-    const uint64_t bit_len = static_cast<uint64_t>(len) * 8u;
+    uint8_t buf[64]{};
+    size_t buf_len = 0;
+    uint64_t total_len = 0;
+    auto update = [&](const uint8_t *data, size_t len) {
+        total_len += static_cast<uint64_t>(len);
+        size_t offset = 0;
+        if (buf_len > 0) {
+            const size_t take = std::min(len, size_t(64) - buf_len);
+            if (take > 0) {
+                std::memcpy(buf + buf_len, data, take);
+                buf_len += take;
+                offset += take;
+            }
+            if (buf_len == 64) {
+                compress(buf);
+                buf_len = 0;
+            }
+        }
+        while (len - offset >= 64) {
+            compress(data + offset);
+            offset += 64;
+        }
+        const size_t rem = len - offset;
+        if (rem > 0) {
+            std::memcpy(buf, data + offset, rem);
+            buf_len = rem;
+        }
+    };
+
+    if (l1 > 0) update(p1, l1);
+    if (l2 > 0) update(p2, l2);
+
+    uint8_t tail[128]{};
+    if (buf_len > 0) std::memcpy(tail, buf, buf_len);
+    tail[buf_len] = 0x80u;
+    const size_t total_tail = (buf_len < 56) ? 64 : 128;
+    const uint64_t bit_len = total_len * 8u;
     for (int i = 0; i < 8; ++i) {
         tail[total_tail - 8 + i] = static_cast<uint8_t>((bit_len >> (56 - i * 8)) & 0xFFu);
     }
@@ -113,6 +162,11 @@ void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
         out[i * 4 + 2] = static_cast<uint8_t>((h[i] >> 8) & 0xFFu);
         out[i * 4 + 3] = static_cast<uint8_t>(h[i] & 0xFFu);
     }
+    return true;
+}
+
+void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
+    (void)sha256_bytes_two_part(data, len, nullptr, 0, out);
 }
 
 const MtlbFunctionEntry *MtlbArchive::find_function(const std::string &name) const {
