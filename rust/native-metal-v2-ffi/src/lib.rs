@@ -12258,6 +12258,43 @@ pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
     })
 }
 
+const DEFAULT_WAIT_SPIN_US: u64 = 45;
+const MAX_WAIT_SPIN_US: u64 = 500;
+
+#[allow(dead_code)]
+fn parse_wait_spin_budget_ns(env_val: Option<&str>) -> u64 {
+    let us = env_val
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_WAIT_SPIN_US)
+        .min(MAX_WAIT_SPIN_US);
+    us.saturating_mul(1000)
+}
+
+#[allow(dead_code)]
+fn remaining_timeout_after_spin(timeout_ns: u64, elapsed_ns: u64) -> u64 {
+    if timeout_ns == 0 {
+        0
+    } else {
+        timeout_ns.saturating_sub(elapsed_ns).max(1)
+    }
+}
+
+#[allow(dead_code)]
+fn status_page_can_spin(flags: u32, submitted: u32, fence_u32: u32) -> bool {
+    (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
+        && (flags & backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE) != 0
+        && (submitted.wrapping_sub(fence_u32) as i32) >= 0
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+fn wait_spin_budget_ns() -> u64 {
+    static SPIN_NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SPIN_NS.get_or_init(|| {
+        let val = std::env::var("NM_V2_WAIT_SPIN_US").ok();
+        parse_wait_spin_budget_ns(val.as_deref())
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_wait_fence(
     dev: *mut NmV2Device,
@@ -12275,8 +12312,9 @@ pub extern "C" fn nm_v2_wait_fence(
 
         // On macOS Tunnel mode, avoid acquiring `d.inner.lock()` BEFORE kernel wait:
         // 1) 0-lock fast return if `retired_fence >= fence_value` (already retired by an earlier CB).
-        // 2) Lock-free RO status-page peek to skip kernel `WAIT_FENCE` when HW already retired it,
-        //    or immediately sleep in `wait_fence_tunnel_raw` without blocking `submit`/`alloc` threads.
+        // 2) Lock-free RO status-page peek + short bounded spin (`NM_V2_WAIT_SPIN_US`) to skip
+        //    kernel `WAIT_FENCE` when HW retires quickly, or sleep in `wait_fence_tunnel_raw`
+        //    without blocking `submit`/`alloc` threads.
         // 3) Single post-wait `d.inner.lock()` that batch-retires all completed fences up to latest HW retired.
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
@@ -12286,12 +12324,14 @@ pub extern "C" fn nm_v2_wait_fence(
             if let Some((connect, selector)) = d.wait_fence_handle {
                 let mut hw_already_retired = false;
                 let mut hw_retired_u64 = fence_value;
+                let mut kernel_timeout_ns = timeout_ns;
                 if fence_value <= u32::MAX as u64 {
                     if let Some(sp_ptr) = d.status_page_ptr {
+                        let f32v = fence_value as u32;
+                        let mut can_spin = false;
                         if let Some((flags, submitted, global_retired, max_ring_retired)) =
                             XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
                         {
-                            let f32v = fence_value as u32;
                             if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
                                 && (submitted.wrapping_sub(f32v) as i32) >= 0
                             {
@@ -12303,6 +12343,43 @@ pub extern "C" fn nm_v2_wait_fence(
                                     && (max_ring_retired.wrapping_sub(f32v) as i32) < 0
                                 {
                                     return NM_V2_ERR_TIMEOUT;
+                                } else if timeout_ns > 0 && status_page_can_spin(flags, submitted, f32v) {
+                                    can_spin = true;
+                                }
+                            }
+                        }
+                        if !hw_already_retired && can_spin {
+                            let spin_ns = wait_spin_budget_ns().min(timeout_ns);
+                            if spin_ns > 0 {
+                                let spin_limit = std::time::Duration::from_nanos(spin_ns);
+                                let t0 = std::time::Instant::now();
+                                let mut iters: u32 = 0;
+                                loop {
+                                    if let Some((flags, submitted, global_retired, _)) =
+                                        XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
+                                    {
+                                        if !status_page_can_spin(flags, submitted, f32v) {
+                                            break;
+                                        }
+                                        if (global_retired.wrapping_sub(f32v) as i32) >= 0 {
+                                            hw_already_retired = true;
+                                            hw_retired_u64 = u64::from(global_retired).max(fence_value);
+                                            break;
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                    iters = iters.wrapping_add(1);
+                                    if (iters & 7) == 0 && t0.elapsed() >= spin_limit {
+                                        break;
+                                    }
+                                    core::hint::spin_loop();
+                                }
+                                if !hw_already_retired && timeout_ns > 0 {
+                                    let elapsed_ns =
+                                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                                    kernel_timeout_ns =
+                                        remaining_timeout_after_spin(timeout_ns, elapsed_ns);
                                 }
                             }
                         }
@@ -12313,7 +12390,7 @@ pub extern "C" fn nm_v2_wait_fence(
                         connect,
                         selector,
                         fence_value,
-                        timeout_ns,
+                        kernel_timeout_ns,
                     ) {
                         Ok(()) => {
                             if let Some(sp_ptr) = d.status_page_ptr {
@@ -20050,6 +20127,32 @@ mod tests {
         assert_eq!(snap.submit_count, 2);
 
         nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn wait_spin_budget_timeout_and_status_page_guards() {
+        use backend_xnu_adreno::abi::status_page::{FLAG_IRQ_RETIRE, FLAG_POISONED};
+
+        assert_eq!(parse_wait_spin_budget_ns(None), 45_000);
+        assert_eq!(parse_wait_spin_budget_ns(Some("0")), 0);
+        assert_eq!(parse_wait_spin_budget_ns(Some(" 120 ")), 120_000);
+        assert_eq!(parse_wait_spin_budget_ns(Some("9999")), 500_000);
+        assert_eq!(parse_wait_spin_budget_ns(Some("not-a-number")), 45_000);
+
+        assert_eq!(remaining_timeout_after_spin(100_000, 45_000), 55_000);
+        assert_eq!(remaining_timeout_after_spin(30_000, 50_000), 1);
+        assert_eq!(remaining_timeout_after_spin(1, 1), 1);
+        assert_eq!(remaining_timeout_after_spin(0, 50_000), 0);
+
+        // Guard (a): require FLAG_IRQ_RETIRE set and FLAG_POISONED clear.
+        assert!(!status_page_can_spin(0, 10, 10));
+        assert!(!status_page_can_spin(FLAG_IRQ_RETIRE | FLAG_POISONED, 10, 10));
+        assert!(status_page_can_spin(FLAG_IRQ_RETIRE, 10, 10));
+
+        // Guard (b): require (submitted.wrapping_sub(fence) as i32) >= 0 (wraparound-safe).
+        assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, 9, 10));
+        assert!(status_page_can_spin(FLAG_IRQ_RETIRE, 2, u32::MAX));
+        assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, u32::MAX, 2));
     }
 }
 

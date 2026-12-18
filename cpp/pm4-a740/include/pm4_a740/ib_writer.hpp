@@ -362,6 +362,52 @@ public:
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         break_sds_coalesce();
+        // Guard (f): invalidate SYSMEM fast-chain state on any non-RM6_DIRECT_RENDER marker,
+        // compute dispatch, blit, IB2 call, mode switch, or resolve event.
+        switch (opcode) {
+            case CP_SET_MARKER:
+                if (count == 0u || !payload ||
+                    (payload[0] & A6XX_CP_SET_MARKER_0_MODE__MASK) != A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER)) {
+                    invalidate_sysmem_fast_chain();
+                }
+                break;
+            case CP_EXEC_CS:
+            case CP_EXEC_CS_INDIRECT:
+            case CP_BLIT:
+            case CP_MEMCPY:
+            case CP_MEM_TO_MEM:
+                invalidate_sysmem_fast_chain();
+                break;
+            case CP_INDIRECT_BUFFER:
+                invalidate_sysmem_fast_chain();
+                sysmem_mrt_dirty_mask_ = 0xFFu;
+                break;
+            case CP_SET_MODE:
+                if (count > 0u && payload && payload[0] != 0u) {
+                    invalidate_sysmem_fast_chain();
+                }
+                break;
+            case CP_SKIP_IB2_ENABLE_GLOBAL:
+                if (count > 0u && payload && payload[0] != 0u) {
+                    invalidate_sysmem_fast_chain();
+                }
+                break;
+            case CP_SET_VISIBILITY_OVERRIDE:
+                if (count > 0u && payload && payload[0] == 0u) {
+                    invalidate_sysmem_fast_chain();
+                }
+                break;
+            case CP_EVENT_WRITE7:
+                if (count > 0u && payload) {
+                    const uint32_t ev = payload[0] & 0x3Fu;
+                    if (ev == CCU_RESOLVE || ev == CCU_END_RESOLVE_GROUP) {
+                        invalidate_sysmem_fast_chain();
+                    }
+                }
+                break;
+            default:
+                break;
+        }
         if (__builtin_expect(!in_barrier_emit_, 1)) {
             switch (opcode) {
                 case CP_NOP:
@@ -495,6 +541,8 @@ public:
         }
         break_sds_coalesce();
         reset_barrier_state();
+        sysmem_mrt_dirty_mask_ = 0xFFu;
+        invalidate_sysmem_fast_chain();
         if (!exact_dirty_domains_disabled() && active_pass_id_ != 0u) {
             if (pass_has_color_) dirty_domains_ |= NM_DIRTY_CCU_COLOR;
             if (pass_has_ds_) dirty_domains_ |= NM_DIRTY_CCU_DEPTH;
@@ -596,6 +644,17 @@ public:
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
     [[nodiscard]] bool ccu_cntl_emitted() const { return ccu_cntl_emitted_; }
     void mark_ccu_cntl_emitted() { ccu_cntl_emitted_ = true; }
+    [[nodiscard]] uint8_t sysmem_mrt_dirty_mask() const { return sysmem_mrt_dirty_mask_; }
+    void set_sysmem_mrt_dirty_mask(uint8_t mask) { sysmem_mrt_dirty_mask_ = mask; }
+    void reset_sysmem_mrt_dirty_mask() { sysmem_mrt_dirty_mask_ = 0xFFu; }
+    [[nodiscard]] bool sysmem_fast_chain() const { return sysmem_fast_chain_; }
+    void set_sysmem_fast_chain(bool v, uint32_t gras_sc_val = 0u) {
+        sysmem_fast_chain_ = v;
+        if (v) sysmem_fast_gras_sc_ = gras_sc_val;
+    }
+    void set_sysmem_fast_gras_sc(uint32_t gras_sc_val) { sysmem_fast_gras_sc_ = gras_sc_val; }
+    [[nodiscard]] uint32_t sysmem_fast_gras_sc() const { return sysmem_fast_gras_sc_; }
+    void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
     [[nodiscard]] bool concurrent_bin_active() const { return concurrent_bin_active_; }
@@ -690,6 +749,9 @@ private:
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
     bool ccu_cntl_emitted_ = false;
+    uint8_t sysmem_mrt_dirty_mask_ = 0xFFu;
+    bool sysmem_fast_chain_ = false;
+    uint32_t sysmem_fast_gras_sc_ = 0u;
     bool concurrent_bin_active_ = false;
     int8_t last_vpc_attr_gmem_ = -1; // -1 = unknown, 0 = sysmem, 1 = gmem (caches A750 VPC_ATTR_BUF_GMEM_* + CP_THREAD_CONTROL)
     bool in_barrier_emit_ = false;

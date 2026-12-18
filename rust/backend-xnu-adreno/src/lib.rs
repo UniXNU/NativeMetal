@@ -263,8 +263,8 @@ impl IovaAllocator {
 
     fn alloc(&mut self, size: u64, align: u64) -> Result<u64, XnuAdrenoError> {
         let page = u64::from(ADRENO740_PAGE_BYTES);
-        let mut a = align.max(page);
-        if size == 0 || !a.is_power_of_two() {
+        let min_align = align.max(page);
+        if size == 0 || !min_align.is_power_of_two() {
             return Err(XnuAdrenoError::InvalidArgument("invalid IOVA alloc size/align"));
         }
         let aligned_size = size
@@ -276,52 +276,74 @@ impl IovaAllocator {
         // and >= 64 KiB BOs to 64 KiB for L3 CONTIGUOUS (bit 52) TLB coalescing.
         // Allocate < 2 MiB BOs top-down when the VA aperture is large (>= 1 GiB) so
         // empty L3 tables from small BOs never collide with 2 MiB L2 block slots.
+        // If fragmented VA space cannot satisfy the preferred alignment, gracefully retry
+        // with smaller alignments down to `min_align` (>= 4 KiB page alignment) before OOM.
         const ALIGN_2M: u64 = 2 << 20;
         const ALIGN_64K: u64 = 64 << 10;
-        let top_down = if aligned_size >= ALIGN_2M {
-            a = a.max(ALIGN_2M);
-            false
+        let (pref_align, top_down) = if aligned_size >= ALIGN_2M {
+            (min_align.max(ALIGN_2M), false)
         } else {
-            if aligned_size >= ALIGN_64K {
-                a = a.max(ALIGN_64K);
-            }
-            self.free_ranges
+            let pref = if aligned_size >= ALIGN_64K {
+                min_align.max(ALIGN_64K)
+            } else {
+                min_align
+            };
+            let td = self
+                .free_ranges
                 .values()
                 .next_back()
                 .copied()
                 .unwrap_or(0)
                 >= (1u64 << 30)
-                || self.free_ranges.keys().next_back().copied().unwrap_or(0) >= (1u64 << 32)
+                || self.free_ranges.keys().next_back().copied().unwrap_or(0) >= (1u64 << 32);
+            (pref, td)
         };
 
-        let mut chosen: Option<(u64, u64, u64)> = None;
-        if top_down {
-            for (&start, &len) in self.free_ranges.iter().rev() {
-                let end = start.saturating_add(len);
-                if end < aligned_size {
-                    continue;
-                }
-                let raw_start = end - aligned_size;
-                let aligned_start = raw_start & !(a - 1);
-                if aligned_start >= start {
-                    chosen = Some((start, len, aligned_start));
-                    break;
-                }
+        let mut align_candidates = [0u64; 3];
+        let mut n_candidates = 0usize;
+        for cand in [pref_align, ALIGN_64K.max(min_align), min_align] {
+            if cand <= pref_align
+                && cand >= min_align
+                && !align_candidates[..n_candidates].contains(&cand)
+            {
+                align_candidates[n_candidates] = cand;
+                n_candidates += 1;
             }
         }
-        if chosen.is_none() {
-            for (&start, &len) in &self.free_ranges {
-                let end = start.saturating_add(len);
-                let Some(aligned_start) = start.checked_add(a - 1).map(|v| v & !(a - 1)) else {
-                    continue;
-                };
-                let Some(alloc_end) = aligned_start.checked_add(aligned_size) else {
-                    continue;
-                };
-                if alloc_end <= end {
-                    chosen = Some((start, len, aligned_start));
-                    break;
+
+        let mut chosen: Option<(u64, u64, u64)> = None;
+        for &a in &align_candidates[..n_candidates] {
+            if top_down {
+                for (&start, &len) in self.free_ranges.iter().rev() {
+                    let end = start.saturating_add(len);
+                    if end < aligned_size {
+                        continue;
+                    }
+                    let raw_start = end - aligned_size;
+                    let aligned_start = raw_start & !(a - 1);
+                    if aligned_start >= start {
+                        chosen = Some((start, len, aligned_start));
+                        break;
+                    }
                 }
+            }
+            if chosen.is_none() {
+                for (&start, &len) in &self.free_ranges {
+                    let end = start.saturating_add(len);
+                    let Some(aligned_start) = start.checked_add(a - 1).map(|v| v & !(a - 1)) else {
+                        continue;
+                    };
+                    let Some(alloc_end) = aligned_start.checked_add(aligned_size) else {
+                        continue;
+                    };
+                    if alloc_end <= end {
+                        chosen = Some((start, len, aligned_start));
+                        break;
+                    }
+                }
+            }
+            if chosen.is_some() {
+                break;
             }
         }
         let (orig_start, orig_len, aligned_start) =
@@ -6806,6 +6828,44 @@ mod tests {
         assert_eq!(bk_ws.transport().last_mapped_writeback, Some(0));
         assert_eq!(bk_ws.transport().last_mapped_shareability, Some(map_perm::SHARE_OUTER));
         assert_eq!(bk_ws.transport().last_mapped_reserved, Some(map_flag::REQUIRE_UNCACHED));
+    }
+
+    #[test]
+    fn iova_allocator_falls_back_from_preferred_alignment_when_fragmented() {
+        const PAGE: u64 = 4096;
+        const ALIGN_64K: u64 = 64 << 10;
+        const ALIGN_2M: u64 = 2 << 20;
+
+        // 1) Fragment a 3 MiB aperture [0x0, 0x30_0000) by pinning 64 KiB at 0x0 so the single
+        //    remaining hole is [0x1_0000, 0x30_0000) (3 MiB - 64 KiB): no 2 MiB-aligned 2 MiB slot
+        //    fits, so 2 MiB alloc falls back to a 64 KiB-aligned slot at 0x1_0000.
+        let mut alloc = IovaAllocator::new(0x0, 3 << 20).unwrap();
+        let pin0 = alloc.alloc(ALIGN_64K, PAGE).unwrap();
+        assert_eq!(pin0, 0x0);
+        let va_2m_64k = alloc.alloc(ALIGN_2M, PAGE).unwrap();
+        assert_eq!(va_2m_64k, ALIGN_64K);
+        assert_eq!(va_2m_64k % ALIGN_64K, 0);
+
+        // 2) Fragment a 2 MiB + 4 KiB aperture by pinning 4 KiB at 0x0 so only [0x1000, 0x20_1000)
+        //    remains (exact 2 MiB hole, only 4 KiB aligned). 2 MiB alloc must fall back to 4 KiB
+        //    instead of returning VaSpaceExhausted!
+        let mut alloc2 = IovaAllocator::new(0x0, ALIGN_2M + PAGE).unwrap();
+        let p = alloc2.alloc(PAGE, PAGE).unwrap();
+        assert_eq!(p, 0x0);
+        let va_2m_4k = alloc2.alloc(ALIGN_2M, PAGE).unwrap();
+        assert_eq!(va_2m_4k, PAGE);
+        assert_eq!(va_2m_4k % PAGE, 0);
+
+        // 3) Same for 64 KiB preferred alignment falling back to 4 KiB, while strictly respecting
+        //    explicit caller alignment (align = 64 KiB must NOT downgrade to 4 KiB).
+        let mut alloc3 = IovaAllocator::new(0x0, ALIGN_64K + PAGE).unwrap();
+        assert_eq!(alloc3.alloc(PAGE, PAGE).unwrap(), 0x0);
+        assert!(matches!(
+            alloc3.alloc(ALIGN_64K, ALIGN_64K),
+            Err(XnuAdrenoError::VaSpaceExhausted)
+        ));
+        let va_64k_4k = alloc3.alloc(ALIGN_64K, PAGE).unwrap();
+        assert_eq!(va_64k_4k, PAGE);
     }
 }
 
