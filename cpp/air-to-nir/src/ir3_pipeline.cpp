@@ -11085,7 +11085,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // Accept W64 ONLY when pvtmem_size does not increase AND either W128 was critically
     // low-occupancy (<=2 waves) or W64 strictly beats 2x the W128 wave count (more threads/SP).
     if (eligible_cs_single_low_occ && occ_tight_nir &&
-        v->info.double_threadsize && v->info.max_waves <= s_low_occ_max_waves) {
+        v->info.double_threadsize &&
+        static_cast<uint32_t>(std::max<int>(0, v->info.max_waves)) <= s_low_occ_max_waves) {
         struct ir3_shader_options single_opts = final_sh_opts;
         single_opts.api_wavesize = IR3_SINGLE_ONLY;
         single_opts.real_wavesize = IR3_SINGLE_ONLY;
@@ -11095,10 +11096,13 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         if (s2) {
             struct ir3_shader_variant *v2 =
                 ir3_shader_get_variant(s2, &key, false, opts.capture_disasm, nullptr, nullptr);
+            const uint32_t cur_waves = static_cast<uint32_t>(std::max<int>(0, v->info.max_waves));
+            const uint32_t alt_waves =
+                v2 ? static_cast<uint32_t>(std::max<int>(0, v2->info.max_waves)) : 0u;
             const bool better_occ =
                 v2 && v2->bin && v2->info.size > 0 && v2->info.sizedwords > 0 &&
                 v2->pvtmem_size <= v->pvtmem_size &&
-                (v->info.max_waves <= 2u || v2->info.max_waves > v->info.max_waves * 2u);
+                (cur_waves <= 2u || alt_waves > cur_waves * 2u);
             if (better_occ) {
                 if (s_log_w128 || s_log_licm) {
                     std::fprintf(stderr,
