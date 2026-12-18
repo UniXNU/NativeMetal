@@ -595,12 +595,17 @@ const char *nm_air_compiler_revision(void) {
         const bool no_w8occ = (no_w8occ_env && no_w8occ_env[0] != '\0' && no_w8occ_env[0] != '0');
         const char *no_txfinc_env = std::getenv("NM_AIR_NO_TXF_FLOOR_INC_OPT");
         const bool no_txfinc = (no_txfinc_env && no_txfinc_env[0] != '\0' && no_txfinc_env[0] != '0');
+        const char *no_f16div_env = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
+        const bool no_f16div = (no_f16div_env && no_f16div_env[0] != '\0' && no_f16div_env[0] != '0');
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v115-tpcap" + std::to_string(fstpcap) +
+        // v116: widen runtime FP16 frcp/fdiv and producer arithmetic chains to FP32 on gen < 8 (FTZ)
+        // and clamp dynamic Tier-2 bindless handles to reserved null slot 0.
+        std::string tag = "air-to-nir-v116-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (no_w8occ) tag += "-now8occ";
         if (no_txfinc) tag += "-notxfinc";
+        if (no_f16div) tag += "-nof16div";
         if (icache_unroll_cap != 0) tag += "-iuc" + std::to_string(icache_unroll_cap);
         if (icache_min_total != 900) tag += "-ium" + std::to_string(icache_min_total);
         if (no_iorubo) tag += "-noiorubo";
