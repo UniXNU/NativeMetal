@@ -18134,7 +18134,7 @@ int main(int argc, char **argv) {
                 const uint64_t d_va = 0x00000001A6000000ULL + static_cast<uint64_t>(di) * 0x10000ULL;
                 std::vector<NmResourceDescriptor> ress = {
                     make_res(100 + di, NM_RES_TEXTURE_2D, d_va, d_t63.total_bo_bytes, as_gen,
-                             NM_FMT_DEPTH32_FLOAT, lw, lh, d_t63.pitch_bytes, NM_LAYOUT_TILED_6_3),
+                             NM_FMT_DEPTH32_FLOAT, lw, lh, d_t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
                 };
                 NmRenderPassBeginPayload rp{};
                 rp.render_mode = mode;
@@ -18146,7 +18146,7 @@ int main(int argc, char **argv) {
                 rp.depth_stencil.size_bytes = d_t63.total_bo_bytes;
                 rp.depth_stencil.width = lw;
                 rp.depth_stencil.height = lh;
-                rp.depth_stencil.stride_bytes = d_t63.pitch_bytes;
+                rp.depth_stencil.stride_bytes = d_t63.pixel_pitch;
                 rp.depth_stencil.array_pitch_bytes = d_t63.layer_size;
                 rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
                 rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
