@@ -68,22 +68,22 @@ bool legacy_v34_revision() {
 }
 
 constexpr const char *kRevisionV34AliasRtPre =
-    "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v34t2c-a750r3-up67-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionV34NoAliasRtPre =
-    "air-to-nir-v34-a750r3-up67-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v34t2c-a750r3-up67-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionV34AliasRtNoPre =
-    "air-to-nir-v34-a750r3-up67-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v34t2c-a750r3-up67-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionV34NoAliasRtNoPre =
-    "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v38-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v39-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v38-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v39-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v38-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v39-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v38-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v39-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -595,12 +595,17 @@ const char *nm_air_compiler_revision(void) {
         const bool no_w8occ = (no_w8occ_env && no_w8occ_env[0] != '\0' && no_w8occ_env[0] != '0');
         const char *no_txfinc_env = std::getenv("NM_AIR_NO_TXF_FLOOR_INC_OPT");
         const bool no_txfinc = (no_txfinc_env && no_txfinc_env[0] != '\0' && no_txfinc_env[0] != '0');
+        const char *no_f16div_env = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
+        const bool no_f16div = (no_f16div_env && no_f16div_env[0] != '\0' && no_f16div_env[0] != '0');
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v115-tpcap" + std::to_string(fstpcap) +
+        // v116: widen runtime FP16 frcp/fdiv and producer arithmetic chains to FP32 on gen < 8 (FTZ)
+        // and clamp dynamic Tier-2 bindless handles to reserved null slot 0.
+        std::string tag = "air-to-nir-v116-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (no_w8occ) tag += "-now8occ";
         if (no_txfinc) tag += "-notxfinc";
+        if (no_f16div) tag += "-nof16div";
         if (icache_unroll_cap != 0) tag += "-iuc" + std::to_string(icache_unroll_cap);
         if (icache_min_total != 900) tag += "-ium" + std::to_string(icache_min_total);
         if (no_iorubo) tag += "-noiorubo";
@@ -694,13 +699,35 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
 
     if (arc.functions.empty()) return NM_AIR_OK;
 
-    auto *arr = static_cast<NmAirFunctionDesc *>(
-        std::calloc(arc.functions.size(), sizeof(NmAirFunctionDesc)));
-    if (!arr) return NM_AIR_ERR_OUT_OF_MEMORY;
+    if (arc.functions.size() > SIZE_MAX / sizeof(NmAirFunctionDesc)) {
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    const size_t arr_bytes = arc.functions.size() * sizeof(NmAirFunctionDesc);
+    size_t str_bytes = 0;
+    for (const auto &f : arc.functions) {
+        if (f.name.size() >= SIZE_MAX - str_bytes) {
+            return NM_AIR_ERR_OUT_OF_MEMORY;
+        }
+        str_bytes += f.name.size() + 1u;
+    }
+    if (str_bytes > SIZE_MAX - arr_bytes) {
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
 
+    // Store descriptors and their full NUL-terminated UTF-8 names in one allocation so
+    // arbitrary-length names (e.g. >255-byte CoreImage fused HDR DAG kernels) are never
+    // truncated and nm_air_metallib_free_functions() still releases everything in one free().
+    auto *raw = static_cast<uint8_t *>(std::calloc(1u, arr_bytes + str_bytes));
+    if (!raw) return NM_AIR_ERR_OUT_OF_MEMORY;
+
+    auto *arr = reinterpret_cast<NmAirFunctionDesc *>(raw);
+    char *str_dst = reinterpret_cast<char *>(raw + arr_bytes);
     for (size_t i = 0; i < arc.functions.size(); ++i) {
         const auto &f = arc.functions[i];
-        std::snprintf(arr[i].name, sizeof(arr[i].name), "%s", f.name.c_str());
+        std::memcpy(str_dst, f.name.data(), f.name.size());
+        str_dst[f.name.size()] = '\0';
+        arr[i].name = str_dst;
+        str_dst += f.name.size() + 1u;
         arr[i].stage = f.type;
         arr[i].air_major = f.air_major;
         arr[i].air_minor = f.air_minor;

@@ -1415,6 +1415,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         NmVertexAttributeDesc last_vi_attrs[16]{};
         bool last_bl_valid[8]{};
         uint64_t last_bl_va[8]{};
+        uint32_t last_bl_seg = 0u;
         uint8_t gfx_bindless_dirty_mask = 0u;
         bool last_ubo_valid[2][16]{};
         uint64_t last_ubo_va[2][16]{};
@@ -2461,9 +2462,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     const bool want_flush =
                         pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
                     if (want_flush != pstate.single_prim_flush_active) {
+                        const auto fb_prim_mode =
+                            dst_writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
                         const auto gras_sc = GRAS_SC_CNTL(
                             A7XX,
-                            .single_prim_mode = want_flush ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
+                            .single_prim_mode = want_flush ? fb_prim_mode : NO_FLUSH,
                             .raster_mode = TYPE_TILED,
                             .raster_direction = LR_TB,
                             .sequenced_thread_distribution = DIST_SCREEN_COORD,
@@ -2948,6 +2951,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t slot = static_cast<uint32_t>(c.inline_args[0]);
                 const uint64_t bl_va = c.inline_args[1];
                 if (pstate.binning_only && slot == 1u) return NM_EMIT_OK;
+                if (!record_only && pstate.last_bl_seg != dst_writer.segment_count()) {
+                    for (uint32_t s = 0; s < 8u; ++s) {
+                        pstate.last_bl_valid[s] = false;
+                    }
+                    pstate.gfx_bindless_dirty_mask = 0u;
+                    pstate.last_bl_seg = dst_writer.segment_count();
+                }
                 if (slot < 8u && pstate.last_bl_valid[slot] && pstate.last_bl_va[slot] == bl_va) {
                     if (prof_is_armed()) pstate.dstat.bl_skipped++;
                     if (!record_only) {
@@ -2960,6 +2970,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(8, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
+                    if (pstate.last_bl_seg != dst_writer.segment_count()) {
+                        for (uint32_t s = 0; s < 8u; ++s) {
+                            pstate.last_bl_valid[s] = false;
+                        }
+                        pstate.gfx_bindless_dirty_mask = 0u;
+                        pstate.last_bl_seg = dst_writer.segment_count();
+                    }
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
@@ -2977,6 +2994,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             if (slot == 1u) ctx.bl1_group_active = true;
                             pstate.last_bl_valid[slot] = true;
                             pstate.last_bl_va[slot] = bl_va;
+                            writer.set_graphics_bindless(slot, bl_va, find_token_for_va(idx, bl_va));
                         }
                         return rs;
                     }
@@ -2992,6 +3010,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (rs == NM_EMIT_OK && slot < 8u) {
                         pstate.last_bl_valid[slot] = true;
                         pstate.last_bl_va[slot] = bl_va;
+                        writer.set_graphics_bindless(slot, bl_va, find_token_for_va(idx, bl_va));
                     }
                     return rs;
                 }
@@ -3001,6 +3020,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pstate.last_bl_valid[slot] = true;
                     pstate.last_bl_va[slot] = bl_va;
                     pstate.gfx_bindless_dirty_mask |= static_cast<uint8_t>(1u << slot);
+                    if (!pstate.binning_only) {
+                        writer.set_graphics_bindless(slot, bl_va, find_token_for_va(idx, bl_va));
+                    }
                 }
                 return rs;
             }

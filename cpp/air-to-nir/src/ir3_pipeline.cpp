@@ -9657,6 +9657,269 @@ bool promote_f2f32_loop_phis(nir_shader *nir) {
     return any_progress;
 }
 
+// Adreno A6xx/A7xx (< A8xx) hardware FP16 ALU strictly flushes subnormals to zero
+// (shaderDenormFlushToZeroFloat16 = true, shaderDenormPreserveFloat16 = false),
+// whereas Apple Silicon GPUs preserve FP16 subnormals even when air.compile.denorms_disable
+// is set. When a Metal `half` expression computes a small divisor via products/differences
+// (e.g. WeatherUI RainDropsNotMoving smoothstep((R+0.08h)*0.0001h, (R+0.04h)*0.0001h, d)),
+// FP16 FTZ flushes both edges to +0.0h, turning denom = -4e-6h into +0.0h and rcp(-4e-6h) = -inf
+// into rcp(+0.0h) = +inf, which saturates smoothstep to 1.0 across the entire grid cell.
+// Widen runtime 16-bit frcp/fdiv (and their bounded pure-FP arithmetic producer chains and
+// immediate fmul/ffma/fsat consumers) to FP32 on gen < 8 while leaving constant-divisor
+// folds (already turned into fmul by nir_opt_algebraic) in native FP16.
+bool widen_fp16_div_for_ftz(nir_shader *nir) {
+    if (!nir) return false;
+    const char *no_env = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
+    if (no_env && no_env[0] != '\0' && no_env[0] != '0') return false;
+
+    auto swiz_def = [](nir_builder *b, nir_def *v, const nir_alu_src &src, unsigned ncomp) -> nir_def * {
+        bool identity = (v->num_components == ncomp);
+        for (unsigned i = 0u; identity && i < ncomp; ++i) {
+            if (src.swizzle[i] != i) identity = false;
+        }
+        if (identity) return v;
+        unsigned sw[NIR_MAX_VEC_COMPONENTS]{};
+        for (unsigned i = 0u; i < ncomp; ++i) sw[i] = src.swizzle[i];
+        return nir_swizzle(b, v, sw, ncomp);
+    };
+
+    bool any_progress = false;
+    nir_foreach_function_impl (impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        std::unordered_map<nir_def *, nir_def *> rcp_f32_map;
+        std::unordered_map<nir_def *, nir_def *> narrowed_f32_map;
+        bool impl_progress = false;
+
+        nir_foreach_block (blk, impl) {
+            std::unordered_map<nir_def *, nir_def *> blk_cache;
+
+            std::function<nir_def *(nir_def *, int, int &)> widen_def =
+                [&](nir_def *def, int depth, int &budget) -> nir_def * {
+                if (def->bit_size == 32u) return def;
+                if (def->bit_size != 16u || def->num_components > 4u) return nir_f2f32(&b, def);
+                if (auto it = rcp_f32_map.find(def); it != rcp_f32_map.end()) return it->second;
+                if (auto it = narrowed_f32_map.find(def); it != narrowed_f32_map.end()) return it->second;
+                if (auto it = blk_cache.find(def); it != blk_cache.end()) return it->second;
+
+                nir_instr *def_ins = nir_def_instr(def);
+                if (def_ins && def_ins->type == nir_instr_type_load_const) {
+                    const nir_load_const_instr *lc = nir_instr_as_load_const(def_ins);
+                    nir_const_value vals[4]{};
+                    for (unsigned i = 0u; i < def->num_components; ++i) {
+                        vals[i].f32 = _mesa_half_to_float(lc->value[i].u16);
+                    }
+                    const uint32_t saved = b.fp_math_ctrl;
+                    b.fp_math_ctrl = nir_fp_fast_math;
+                    nir_def *r = nir_build_imm(&b, def->num_components, 32u, vals);
+                    b.fp_math_ctrl = saved;
+                    blk_cache[def] = r;
+                    return r;
+                }
+
+                if (depth > 0 && budget > 0 && def_ins && def_ins->type == nir_instr_type_alu) {
+                    const nir_alu_instr *a = nir_instr_as_alu(def_ins);
+                    const unsigned nc = a->def.num_components;
+                    if (a->op == nir_op_f2f16 || a->op == nir_op_f2f16_rtne || a->op == nir_op_f2f16_rtz) {
+                        if (a->src[0].src.ssa->bit_size == 32u) {
+                            const uint32_t saved = b.fp_math_ctrl;
+                            b.fp_math_ctrl = nir_fp_fast_math;
+                            nir_def *r = swiz_def(&b, a->src[0].src.ssa, a->src[0], nc);
+                            b.fp_math_ctrl = saved;
+                            blk_cache[def] = r;
+                            return r;
+                        }
+                    }
+
+                    auto wsrc = [&](unsigned idx) -> nir_def * {
+                        const unsigned sc = nir_ssa_alu_instr_src_components(a, idx);
+                        nir_def *wd = widen_def(a->src[idx].src.ssa, depth - 1, budget);
+                        return swiz_def(&b, wd, a->src[idx], sc);
+                    };
+
+                    const bool is_bcsel_bool =
+                        (a->op == nir_op_bcsel && a->src[0].src.ssa->bit_size == 1u);
+                    bool supported = is_bcsel_bool;
+                    switch (a->op) {
+                        case nir_op_mov:
+                        case nir_op_fneg:
+                        case nir_op_fabs:
+                        case nir_op_fsat:
+                        case nir_op_fsqrt:
+                        case nir_op_frcp:
+                        case nir_op_fadd:
+                        case nir_op_fsub:
+                        case nir_op_fmul:
+                        case nir_op_fdiv:
+                        case nir_op_fmin:
+                        case nir_op_fmax:
+                        case nir_op_ffma:
+                        case nir_op_fdot2:
+                        case nir_op_fdot3:
+                        case nir_op_fdot4:
+                        case nir_op_vec2:
+                        case nir_op_vec3:
+                        case nir_op_vec4:
+                            supported = true;
+                            break;
+                        default:
+                            break;
+                    }
+
+                    if (supported) {
+                        --budget;
+                        const uint32_t saved = b.fp_math_ctrl;
+                        nir_def *r = nullptr;
+                        if (is_bcsel_bool) {
+                            const unsigned sc0 = nir_ssa_alu_instr_src_components(a, 0u);
+                            nir_def *c = swiz_def(&b, a->src[0].src.ssa, a->src[0], sc0);
+                            nir_def *t = wsrc(1u);
+                            nir_def *f = wsrc(2u);
+                            b.fp_math_ctrl = nir_fp_fast_math;
+                            r = nir_bcsel(&b, c, t, f);
+                        } else if (a->op == nir_op_vec2 || a->op == nir_op_vec3 || a->op == nir_op_vec4) {
+                            nir_def *elems[4]{};
+                            for (unsigned i = 0u; i < nc; ++i) elems[i] = wsrc(i);
+                            b.fp_math_ctrl = nir_fp_fast_math;
+                            r = nir_vec(&b, elems, nc);
+                        } else if (a->op == nir_op_mov) {
+                            b.fp_math_ctrl = nir_fp_fast_math;
+                            r = wsrc(0u);
+                        } else {
+                            nir_def *s0 = wsrc(0u);
+                            nir_def *s1 = (nir_op_infos[a->op].num_inputs >= 2u) ? wsrc(1u) : nullptr;
+                            nir_def *s2 = (nir_op_infos[a->op].num_inputs >= 3u) ? wsrc(2u) : nullptr;
+                            b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(a->op, a->fp_math_ctrl);
+                            switch (a->op) {
+                                case nir_op_fneg:  r = nir_fneg(&b, s0); break;
+                                case nir_op_fabs:  r = nir_fabs(&b, s0); break;
+                                case nir_op_fsat:  r = nir_fsat(&b, s0); break;
+                                case nir_op_fsqrt: r = nir_fsqrt(&b, s0); break;
+                                case nir_op_frcp:  r = nir_frcp(&b, s0); break;
+                                case nir_op_fadd:  r = nir_fadd(&b, s0, s1); break;
+                                case nir_op_fsub:  r = nir_fsub(&b, s0, s1); break;
+                                case nir_op_fmul:  r = nir_fmul(&b, s0, s1); break;
+                                case nir_op_fdiv:  r = nir_fdiv(&b, s0, s1); break;
+                                case nir_op_fmin:  r = nir_fmin(&b, s0, s1); break;
+                                case nir_op_fmax:  r = nir_fmax(&b, s0, s1); break;
+                                case nir_op_ffma:  r = nir_ffma(&b, s0, s1, s2); break;
+                                case nir_op_fdot2:
+                                case nir_op_fdot3:
+                                case nir_op_fdot4: r = nir_fdot(&b, s0, s1); break;
+                                default: break;
+                            }
+                        }
+                        b.fp_math_ctrl = saved;
+                        if (r) {
+                            blk_cache[def] = r;
+                            return r;
+                        }
+                    }
+                }
+
+                const uint32_t saved = b.fp_math_ctrl;
+                b.fp_math_ctrl = nir_fp_fast_math;
+                nir_def *r = nir_f2f32(&b, def);
+                b.fp_math_ctrl = saved;
+                blk_cache[def] = r;
+                return r;
+            };
+
+            nir_foreach_instr_safe (instr, blk) {
+                if (instr->type != nir_instr_type_alu) continue;
+                nir_alu_instr *alu = nir_instr_as_alu(instr);
+                if (alu->def.bit_size != 16u || alu->def.num_components > 4u) continue;
+                const unsigned nc = alu->def.num_components;
+                b.cursor = nir_before_instr(instr);
+                int budget = 32;
+
+                auto widen_src = [&](unsigned idx) -> nir_def * {
+                    const unsigned sc = nir_ssa_alu_instr_src_components(alu, idx);
+                    nir_def *wd = widen_def(alu->src[idx].src.ssa, 5, budget);
+                    return swiz_def(&b, wd, alu->src[idx], sc);
+                };
+
+                if (alu->op == nir_op_frcp) {
+                    nir_def *d32 = widen_src(0u);
+                    b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_frcp, alu->fp_math_ctrl);
+                    nir_def *inv32 = nir_frcp(&b, d32);
+                    b.fp_math_ctrl = nir_fp_fast_math;
+                    nir_def *inv16 = nir_f2f16(&b, inv32);
+                    nir_def_replace(&alu->def, inv16);
+                    rcp_f32_map[inv16] = inv32;
+                    blk_cache[inv16] = inv32;
+                    impl_progress = true;
+                } else if (alu->op == nir_op_fdiv) {
+                    nir_def *s0 = widen_src(0u);
+                    nir_def *s1 = widen_src(1u);
+                    b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_fdiv, alu->fp_math_ctrl);
+                    nir_def *r32 = nir_fdiv(&b, s0, s1);
+                    b.fp_math_ctrl = nir_fp_fast_math;
+                    nir_def *r16 = nir_f2f16(&b, r32);
+                    nir_def_replace(&alu->def, r16);
+                    narrowed_f32_map[r16] = r32;
+                    blk_cache[r16] = r32;
+                    impl_progress = true;
+                } else if (alu->op == nir_op_fmul &&
+                           (rcp_f32_map.count(alu->src[0].src.ssa) ||
+                            rcp_f32_map.count(alu->src[1].src.ssa))) {
+                    nir_def *s0 = widen_src(0u);
+                    nir_def *s1 = widen_src(1u);
+                    b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_fmul, alu->fp_math_ctrl);
+                    nir_def *r32 = nir_fmul(&b, s0, s1);
+                    b.fp_math_ctrl = nir_fp_fast_math;
+                    nir_def *r16 = nir_f2f16(&b, r32);
+                    nir_def_replace(&alu->def, r16);
+                    narrowed_f32_map[r16] = r32;
+                    blk_cache[r16] = r32;
+                    impl_progress = true;
+                } else if (alu->op == nir_op_ffma &&
+                           (rcp_f32_map.count(alu->src[0].src.ssa) ||
+                            rcp_f32_map.count(alu->src[1].src.ssa))) {
+                    nir_def *s0 = widen_src(0u);
+                    nir_def *s1 = widen_src(1u);
+                    nir_def *s2 = widen_src(2u);
+                    b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_ffma, alu->fp_math_ctrl);
+                    nir_def *r32 = nir_ffma(&b, s0, s1, s2);
+                    b.fp_math_ctrl = nir_fp_fast_math;
+                    nir_def *r16 = nir_f2f16(&b, r32);
+                    nir_def_replace(&alu->def, r16);
+                    narrowed_f32_map[r16] = r32;
+                    blk_cache[r16] = r32;
+                    impl_progress = true;
+                } else if (alu->op == nir_op_fsat &&
+                           (narrowed_f32_map.count(alu->src[0].src.ssa) ||
+                            rcp_f32_map.count(alu->src[0].src.ssa))) {
+                    auto it = narrowed_f32_map.find(alu->src[0].src.ssa);
+                    nir_def *src32 = (it != narrowed_f32_map.end())
+                                         ? it->second
+                                         : rcp_f32_map.at(alu->src[0].src.ssa);
+                    nir_def *s0 = swiz_def(&b, src32, alu->src[0], nc);
+                    b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_fsat, alu->fp_math_ctrl);
+                    nir_def *r32 = nir_fsat(&b, s0);
+                    b.fp_math_ctrl = nir_fp_fast_math;
+                    nir_def *r16 = nir_f2f16(&b, r32);
+                    nir_def_replace(&alu->def, r16);
+                    narrowed_f32_map[r16] = r32;
+                    blk_cache[r16] = r32;
+                    impl_progress = true;
+                }
+            }
+        }
+
+        if (impl_progress) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+            any_progress = true;
+        }
+    }
+
+    if (any_progress) {
+        nir->info.bit_sizes_float |= 32u;
+        nir_opt_copy_prop(nir);
+        nir_opt_dce(nir);
+    }
+    return any_progress;
+}
+
 } // namespace
 #endif
 
@@ -9750,7 +10013,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         pre_lsr_unroll_nir = nullptr;
     }
 
-    auto run_post_unroll_frontend_tail = [](nir_shader *s) {
+    auto run_post_unroll_frontend_tail = [compiler](nir_shader *s) {
         promote_readonly_ssbo_can_reorder(s);
         mark_readonly_global_loads(s);
         peel_global_const_offset(s);
@@ -9767,6 +10030,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         opt_sink_loop_sfu_into_if(s);
         lower_ssbo_sub16_and_unaligned(s);
         mark_nonuniform_bindless_accesses(s);
+        if (!legacy_v34_mode() && compiler->gen < 8u) {
+            widen_fp16_div_for_ftz(s);
+        }
     };
     run_post_unroll_frontend_tail(nir);
 #ifndef NDEBUG

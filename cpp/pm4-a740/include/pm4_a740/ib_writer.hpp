@@ -302,6 +302,7 @@ public:
     // Update cached persistent compute pipeline & bindless state (re-emitted automatically across IB splits).
     void set_compute_state(const PersistentComputeState &state);
     void set_compute_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token);
+    void set_graphics_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token);
     [[nodiscard]] const PersistentComputeState &compute_state() const { return compute_state_; }
     [[nodiscard]] uint32_t segment_count() const { return static_cast<uint32_t>(batch_.segments.size()); }
     // IB1 words emitted so far across all segments. A record-only scratch writer (one segment,
@@ -778,6 +779,8 @@ private:
     bool pass_has_ds_ = true;
     bool pass_has_uav_writes_ = true;
     PersistentComputeState compute_state_{};
+    uint64_t gfx_bindless_va_[8] = {};
+    NmResourceToken gfx_bindless_tokens_[8] = {};
     TokenIndex seg_bo_index_{}; // over batch_.bo_refs of the open segment
     uint32_t last_sds_hdr_word_ = UINT32_MAX;
     uint32_t last_sds_end_word_ = 0u;
