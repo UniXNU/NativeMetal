@@ -14651,7 +14651,21 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     }();
     static const BOOL sDisableHeapCsOnlyUbwc = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+        if (e && e[0] != '\0') {
+            return (e[0] != '0') ? YES : NO;
+        }
+        // A840 / FAST_SYNC: compute-only (!isRt && isStorage, usage=0x3) MTLHeap UBWC_4 textures
+        // suffer flag-plane sync corruption (8px stray shadow dots in CoreImage 256x256 icon blurs).
+        // Scope TILE6_3 fallback to icon/thumbnail generators only so WindowServer and all other
+        // apps keep full UBWC_4 compression and 120 Hz desktop/Stage Manager smoothness.
+        const char *prog = getprogname();
+        if (prog && (strstr(prog, "iconservices") != nullptr ||
+                     strstr(prog, "QuickLook") != nullptr ||
+                     strstr(prog, "quicklook") != nullptr ||
+                     strstr(prog, "Thumbnail") != nullptr)) {
+            return YES;
+        }
+        return NO;
     }();
     static const BOOL sDisableA840Ubwc = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_A840_UBWC");
