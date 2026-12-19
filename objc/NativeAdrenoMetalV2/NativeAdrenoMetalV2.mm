@@ -1988,6 +1988,9 @@ static std::atomic<bool> gNmWsInExternalUpdate{false};
 static std::atomic<uint64_t> gNmWsExternalUpdateStartNs{0};
 static void nm_v2_ws_register_queue(id queue);
 static void nm_v2_ws_drain_pending_submits(void);
+static inline uint64_t nm_v2_physical_memory_bytes(void);
+static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void);
+static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void);
 
 static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
     uint64_t prev = gNmCaToggleLastCheckNs.load(std::memory_order_relaxed);
@@ -2105,6 +2108,10 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
         }));
         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
     }
+    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: WS owned tex pool cap=%llu MiB single=%llu MiB (mem=%.2f GiB)",
+           (unsigned long long)(nm_v2_owned_tex_pool_max_bytes() >> 20),
+           (unsigned long long)(nm_v2_owned_tex_pool_max_single_bytes() >> 20),
+           (double)nm_v2_physical_memory_bytes() / (1024.0 * 1024.0 * 1024.0));
 }
 
 static inline uint64_t nm_v2_physical_memory_bytes(void) {
@@ -2117,7 +2124,9 @@ static inline uint64_t nm_v2_physical_memory_bytes(void) {
 }
 static inline BOOL nm_v2_is_large_uma_macos(void) {
 #if TARGET_OS_OSX
-    return nm_v2_physical_memory_bytes() >= (16ULL * 1024ULL * 1024ULL * 1024ULL);
+    // 16 GB LPDDR5X tablets expose ~13.5 GiB usable hw.memsize after firmware/carveout reservations;
+    // threshold at 12 GiB so 16 GB devices cleanly hit the large-UMA WindowServer texture pool tier.
+    return nm_v2_physical_memory_bytes() >= (12ULL * 1024ULL * 1024ULL * 1024ULL);
 #else
     return NO;
 #endif
