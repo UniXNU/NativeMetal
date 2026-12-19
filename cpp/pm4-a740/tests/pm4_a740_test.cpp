@@ -225,7 +225,9 @@ void test_unsupported_chip_rejected() {
     present.inline_args[3] = 4096;
     present.inline_args[4] = NM_FMT_BGRA8_UNORM;
     const auto blob = build_batch(gen, {present}, {surface}, {{0, 0, 0, base, 1, 0}}, {}, {});
-    for (const uint32_t chip : {NM_ADRENO830_CHIP_ID, UINT32_C(0x12345678), UINT32_C(0)}) {
+    // Bring-up builds (NM_PM4_ENABLE_A8XX) emit Adreno 830; everywhere else it is refused.
+    for (const uint32_t chip : {NM_PM4_ENABLE_A8XX ? UINT32_C(0x12345678) : NM_ADRENO830_CHIP_ID,
+                                UINT32_C(0x12345678), UINT32_C(0)}) {
         nm::pm4::IbLimits limits{};
         limits.chip_id = chip;
         nm::pm4::SegmentedBatch output;
@@ -240,7 +242,8 @@ void test_unsupported_chip_rejected() {
         assert(nm::pm4::emit_command_batch(blob.data(), blob.size(), gen, limits, output) == NM_EMIT_OK);
         assert(!output.words.empty());
     }
-    std::printf("PASS: A830/unknown chip_id rejected with NM_EMIT_ERR_UNSUPPORTED_FEATURE; A740/A750 emit\n");
+    std::printf("PASS: %s chip_id rejected with NM_EMIT_ERR_UNSUPPORTED_FEATURE; A740/A750 emit\n",
+                NM_PM4_ENABLE_A8XX ? "unknown" : "A830/unknown");
 }
 
 void test_compute_and_blit_full_rd(const char *rd_out_path) {
