@@ -6979,7 +6979,9 @@ static bool test_v36_tier2_load_global_no_preamble_hoist(ir3_compiler *ir3) {
 
         LoweringOptions opts{};
         opts.tier2_argbuf = true;
-        opts.fs_desc_set_1 = true;
+        // Keep fs_desc_set_1=false so 1-level static argbuf fields stay on the raw 64-bit
+        // load_global path instead of being promoted to UBO descriptors by PR #78.
+        opts.fs_desc_set_1 = false;
         opts.capture_nir = true;
         opts.capture_disasm = true;
         LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
@@ -7082,7 +7084,9 @@ static bool test_v36_tier2_load_global_no_preamble_hoist(ir3_compiler *ir3) {
 
         LoweringOptions opts{};
         opts.tier2_argbuf = true;
-        opts.fs_desc_set_1 = true;
+        // Keep fs_desc_set_1=false so 1-level static argbuf fields stay on the raw 64-bit
+        // load_global path instead of being promoted to UBO descriptors by PR #78.
+        opts.fs_desc_set_1 = false;
         opts.capture_nir = true;
         opts.capture_disasm = true;
         LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
