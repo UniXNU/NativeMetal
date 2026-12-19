@@ -1186,6 +1186,11 @@ void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *dat
 static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
                                             uint64_t expected_as_generation, const IbLimits &limits,
                                             int verify_checksum, SegmentedBatch &out) {
+    // Every chip branch below picks A740 or A750 behaviour; anything else (Adreno 830 / A8XX
+    // included) would silently get A7XX register offsets, so refuse it until it has its own path.
+    if (limits.chip_id != NM_ADRENO740_CHIP_ID && limits.chip_id != NM_ADRENO750_CHIP_ID) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
     NmEmitStatus st = nm_command_batch_validate_opts(batch_bytes, batch_len, expected_as_generation,
                                                      verify_checksum);
     if (st != NM_EMIT_OK) {

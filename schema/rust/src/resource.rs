@@ -3,7 +3,21 @@ use core::mem::{align_of, offset_of, size_of};
 
 pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
 pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
+/// Adreno 830 (SM8750): Mesa `FD830`, `CHIP.A8XX`; the id KGSL and the UniXNU/erhai kernels report.
+pub const ADRENO830_CHIP_ID: u32 = 0x4405_0001;
 
+/// Hardware generation (Mesa `fd_dev_info::chip`) of a chip this tree knows, or `None`.
+#[inline]
+pub const fn adreno_chip_generation(chip_id: u32) -> Option<u32> {
+    match chip_id {
+        ADRENO740_CHIP_ID | ADRENO750_CHIP_ID => Some(7),
+        ADRENO830_CHIP_ID => Some(8),
+        _ => None,
+    }
+}
+
+/// Chips the PM4 emitter drives end to end. Adreno 830 is known (`adreno_chip_generation`) but
+/// stays out until the A8XX register layout is emitted.
 #[inline]
 pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
     chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID
@@ -299,3 +313,22 @@ const _: () = {
     assert!(offset_of!(NmResourceDescriptor, height) == 72);
     assert!(offset_of!(NmResourceDescriptor, stride_bytes) == 76);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chip_generations_and_pm4_support() {
+        assert_eq!(adreno_chip_generation(ADRENO740_CHIP_ID), Some(7));
+        assert_eq!(adreno_chip_generation(ADRENO750_CHIP_ID), Some(7));
+        assert_eq!(adreno_chip_generation(ADRENO830_CHIP_ID), Some(8));
+        assert_eq!(adreno_chip_generation(0), None);
+        assert_eq!(adreno_chip_generation(0xffff_4405_0000u64 as u32), None);
+
+        assert!(is_supported_adreno_chip(ADRENO740_CHIP_ID));
+        assert!(is_supported_adreno_chip(ADRENO750_CHIP_ID));
+        assert!(!is_supported_adreno_chip(ADRENO830_CHIP_ID));
+        assert!(!is_supported_adreno_chip(0));
+    }
+}
