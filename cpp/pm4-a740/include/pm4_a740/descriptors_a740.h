@@ -196,6 +196,11 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
                                                 float min_lod_clamp,
                                                 uint32_t out_dwords[16]);
 
+/* Pack a 64B A740 safe null texture descriptor (FMT6_8_8_8_8_UNORM + TILE6_LINEAR +
+ * A6XX_TEX_BUFFER + SWIZ_ZERO x4 + WIDTH=0/HEIGHT=0/BASE=0, matching Mesa Turnip
+ * null_descriptor) so unbound/nil Tier-2 slots never expose FMT6_NONE (0) to TPL1. */
+NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]);
+
 /* Pack a 16B A740 sampler descriptor into a 64B bindless slot (words 4..15 zeroed). */
 NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
                                              uint32_t out_dwords[16]);
