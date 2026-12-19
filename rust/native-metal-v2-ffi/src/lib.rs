@@ -12258,7 +12258,7 @@ pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
     })
 }
 
-const DEFAULT_WAIT_SPIN_US: u64 = 45;
+const DEFAULT_WAIT_SPIN_US: u64 = 15;
 const MAX_WAIT_SPIN_US: u64 = 500;
 
 #[allow(dead_code)]

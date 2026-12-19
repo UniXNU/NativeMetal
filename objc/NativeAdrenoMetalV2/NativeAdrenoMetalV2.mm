@@ -2602,43 +2602,28 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
                ok ? "set" : "not found", index);
     }
 
-    // 2. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime / beginExternalUpdate hook
-    if (nm_v2_bootarg_set("ca-free-wakeup=1")) {
-        char args[2048] = {};
-        size_t sz = sizeof(args) - 1;
-        unsigned hz = 120u;
-        if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) == 0) {
-            if (const char *at = nm_v2_bootarg_token(args, "vsync=")) {
-                const int val = atoi(at + 6);
-                if (val >= 30 && val <= 240) hz = (unsigned)val;
-            }
-        }
-        const double refresh = 1.0 / (double)hz;
+    // 2. Always install CAWindowServerDisplay beginExternalUpdate:/finishExternalUpdate:
+    // hooks for WindowServer async RT commit offload (PR #75); only gate the
+    // nextWakeupTime early-wakeup override behind ca-free-wakeup=1.
+    {
         Class display = objc_getClass("CAWindowServerDisplay");
-        static SEL wakeSel = sel_registerName("nextWakeupTime");
         static SEL beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
-        Method wake = display ? class_getInstanceMethod(display, wakeSel) : nullptr;
         Method begin = display ? class_getInstanceMethod(display, beginSel) : nullptr;
-        if (!wake || !begin || method_getTypeEncoding(wake)[0] != 'd' || method_getNumberOfArguments(begin) != 4) {
-            os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup skipped: CAWindowServerDisplay lacks %{public}s",
-                   !wake ? "nextWakeupTime" : "beginExternalUpdate:usingSoftwareRenderer:");
-            return;
+        if (begin && method_getNumberOfArguments(begin) == 4) {
+            static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
+            method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
+                const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
+                gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
+                                         std::memory_order_relaxed);
+                gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
+                gNmWsInExternalUpdate.store(true, std::memory_order_release);
+                if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+                    gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
+                }
+                return beginOriginal(selfObj, beginSel, update, software);
+            }));
         }
-        gNmCaFreeWakeupDisabled.store(access("/tmp/nm_disable_free_wakeup", F_OK) == 0, std::memory_order_relaxed);
-        static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
-        static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
-        method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
-            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
-            gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
-                                     std::memory_order_relaxed);
-            gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
-            gNmWsInExternalUpdate.store(true, std::memory_order_release);
-            if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
-                gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
-            }
-            return beginOriginal(selfObj, beginSel, update, software);
-        }));
         static SEL finishSel = sel_registerName("finishExternalUpdate:withFlags:debugInfo:");
         Method finishM = display ? class_getInstanceMethod(display, finishSel) : nullptr;
         if (finishM && method_getNumberOfArguments(finishM) == 5) {
@@ -2658,27 +2643,48 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             gNmWsFinishHooked.store(true, std::memory_order_release);
             os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: hooked CAWindowServerDisplay finishExternalUpdate:withFlags:debugInfo:");
         }
-        method_setImplementation(wake, imp_implementationWithBlock(^double(id selfObj) {
-            const double grid = wakeGrid(selfObj, wakeSel);
-            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed);
-            nm_v2_ca_refresh_live_toggles(nowNs);
-            if (gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed)) return grid;
-            // The early-wakeup phase is calibrated only for the boot
-            // timing. Follow CA's hardware grid on a live mode change.
-            const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);
-            if (panelHz && panelHz != hz) return grid;
-            const uint64_t beganNs = gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
-            if (grid <= 0.0 || !beganNs) return grid;
-            const double now = (double)nowNs * 1e-9;
-            const double start = (double)beganNs * 1e-9;
-            if (now - start > 1.0) return grid;
-            const double due = start + refresh - 0.0005;
-            const double ahead = start + 1.25 * refresh + 0.001;
-            if (now < due) return due < grid ? due : grid;
-            return now > ahead ? now : ahead;
-        }));
-        os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
+        if (nm_v2_bootarg_set("ca-free-wakeup=1")) {
+            char args[2048] = {};
+            size_t sz = sizeof(args) - 1;
+            unsigned hz = 120u;
+            if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) == 0) {
+                if (const char *at = nm_v2_bootarg_token(args, "vsync=")) {
+                    const int val = atoi(at + 6);
+                    if (val >= 30 && val <= 240) hz = (unsigned)val;
+                }
+            }
+            const double refresh = 1.0 / (double)hz;
+            static SEL wakeSel = sel_registerName("nextWakeupTime");
+            Method wake = display ? class_getInstanceMethod(display, wakeSel) : nullptr;
+            if (!wake || !begin || method_getTypeEncoding(wake)[0] != 'd' || method_getNumberOfArguments(begin) != 4) {
+                os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup skipped: CAWindowServerDisplay lacks %{public}s",
+                       !wake ? "nextWakeupTime" : "beginExternalUpdate:usingSoftwareRenderer:");
+                return;
+            }
+            gNmCaFreeWakeupDisabled.store(access("/tmp/nm_disable_free_wakeup", F_OK) == 0, std::memory_order_relaxed);
+            static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
+            method_setImplementation(wake, imp_implementationWithBlock(^double(id selfObj) {
+                const double grid = wakeGrid(selfObj, wakeSel);
+                const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed);
+                nm_v2_ca_refresh_live_toggles(nowNs);
+                if (gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed)) return grid;
+                // The early-wakeup phase is calibrated only for the boot
+                // timing. Follow CA's hardware grid on a live mode change.
+                const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);
+                if (panelHz && panelHz != hz) return grid;
+                const uint64_t beganNs = gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
+                if (grid <= 0.0 || !beganNs) return grid;
+                const double now = (double)nowNs * 1e-9;
+                const double start = (double)beganNs * 1e-9;
+                if (now - start > 1.0) return grid;
+                const double due = start + refresh - 0.0005;
+                const double ahead = start + 1.25 * refresh + 0.001;
+                if (now < due) return due < grid ? due : grid;
+                return now > ahead ? now : ahead;
+            }));
+            os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
+        }
     }
 }
 static inline uint64_t nm_v2_physical_memory_bytes(void) {
@@ -2805,14 +2811,25 @@ static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 10
 static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
     if (nm_v2_is_window_server_proc()) {
         if (nm_v2_is_xlarge_uma_macos()) return 160ULL * 1024ULL * 1024ULL;
-        if (nm_v2_is_large_uma_macos()) return 96ULL * 1024ULL * 1024ULL;
+        if (nm_v2_is_large_uma_macos()) return 128ULL * 1024ULL * 1024ULL;
+#if TARGET_OS_OSX
+        // On 8/12 GiB macOS tablets (3048x2032 panels: 24.4 MiB BGRA8 / 47.6 MiB FP16),
+        // 64 MiB forces BO_ALLOC/BO_FREE churn on rapid window resize.
+        return 96ULL * 1024ULL * 1024ULL;
+#endif
     }
     return 64ULL * 1024ULL * 1024ULL;
 }
 static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
+#if TARGET_OS_OSX
+    const uint64_t single = nm_v2_is_window_server_proc()
+        ? (48ULL * 1024ULL * 1024ULL)
+        : kNMV2OwnedTexPoolMaxSingleBytes;
+#else
     const uint64_t single = (nm_v2_is_window_server_proc() && nm_v2_is_xlarge_uma_macos())
         ? (48ULL * 1024ULL * 1024ULL)
         : kNMV2OwnedTexPoolMaxSingleBytes;
+#endif
     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
     return (single < maxPool) ? single : maxPool;
 }
