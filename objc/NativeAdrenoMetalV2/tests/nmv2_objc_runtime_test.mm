@@ -5746,7 +5746,7 @@ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevic
     //    (preventing UBWC flag-plane corruption across makeAliasable MPS blur intermediates),
     //    while RT heap textures keep UBWC_4 and NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=0 opts back in.
     MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
-    hd.size = 4u * 1024u * 1024u;
+    hd.size = 16u * 1024u * 1024u;
     hd.storageMode = MTLStorageModePrivate;
     hd.type = MTLHeapTypeAutomatic;
     id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
