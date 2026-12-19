@@ -2278,8 +2278,11 @@ static inline int nm_v2_dpu_ubwc_scanout_mode(void) {
     if (dis && dis[0] != '\0' && dis[0] != '0') return 0;
     int val = 0;
     size_t len = sizeof(val);
-    if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
-        return 0;
+    if (sysctlbyname("hw.unixnu_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+        len = sizeof(val);
+        if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+            return 0;
+        }
     }
     return (val >= 0 && val <= 2) ? val : 0;
 }
@@ -26728,11 +26731,13 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
         const uint32_t bpr = (uint32_t)baseTex->_bytesPerRow;
         NmA740Ubwc4Layout ubwcLayout{};
         if (nm_a740_compute_ubwc4_layout(w, h, baseFmt, 1u, 1u, 1u, &ubwcLayout) != NM_EMIT_OK ||
-            ubwcLayout.pixel_pitch != bpr || ubwcLayout.total_bo_bytes > (32ULL<<20)) {
+            ubwcLayout.total_bo_bytes > (32ULL<<20) ||
+            (bpr & 63u) != 0u || bpr < w * 4u || bpr > ubwcLayout.pixel_pitch) {
             baseTex->_wsUbwcCandidate = NO;
             tex->_wsUbwcCandidate = NO;
             return;
         }
+        const uint32_t ubwcPitch = ubwcLayout.pixel_pitch;
         if (baseTex->_layout != NM_LAYOUT_UBWC_4) {
             if (cbKey != 0ULL && baseTex->_wsUbwcLastCbKey == cbKey) {
                 return;
@@ -26784,7 +26789,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                 if (compSurf &&
                     IOSurfaceGetWidth(compSurf) == w &&
                     IOSurfaceGetHeight(compSurf) == h &&
-                    IOSurfaceGetBytesPerRow(compSurf) == bpr &&
+                    IOSurfaceGetBytesPerRow(compSurf) == ubwcPitch &&
                     (uint64_t)IOSurfaceGetAllocSize(compSurf) >= ubwcLayout.total_bo_bytes &&
                     IOSurfaceLock(compSurf, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
                     void *compBase = IOSurfaceGetBaseAddress(compSurf);
@@ -26802,7 +26807,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                                                           pixelFormat:baseFmt
                                                                 width:w
                                                                height:h
-                                                          strideBytes:bpr
+                                                          strideBytes:ubwcPitch
                                                       wantGpuReadOnly:NO
                                                             wantUbwc4:YES
                                                                 outRc:&rootRc
@@ -26819,7 +26824,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                     (__bridge NSString *)kIOSurfaceWidth: @(w),
                     (__bridge NSString *)kIOSurfaceHeight: @(h),
                     (__bridge NSString *)kIOSurfaceBytesPerElement: @(4u),
-                    (__bridge NSString *)kIOSurfaceBytesPerRow: @(bpr),
+                    (__bridge NSString *)kIOSurfaceBytesPerRow: @(ubwcPitch),
                     (__bridge NSString *)kIOSurfaceAllocSize: @(ubwcLayout.total_bo_bytes),
                     (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),
                     (__bridge NSString *)kIOSurfaceCacheMode: @(kIOMapWriteCombineCache),
@@ -26850,7 +26855,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                                                           pixelFormat:baseFmt
                                                                 width:w
                                                                height:h
-                                                          strideBytes:bpr
+                                                          strideBytes:ubwcPitch
                                                       wantGpuReadOnly:NO
                                                             wantUbwc4:YES
                                                                 outRc:&rootRc
@@ -26889,7 +26894,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                     st->_dev, compRoot->_res.token_id, compRoot->_res.token_generation,
                     compRoot->_res.token_kind, compRoot->_res.token_flags,
                     NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_UBWC_4,
-                    0ULL, compRoot->_res.size_bytes, baseFmt, w, h, bpr, &newBaseInfo) != NM_V2_OK) {
+                    0ULL, compRoot->_res.size_bytes, baseFmt, w, h, ubwcPitch, &newBaseInfo) != NM_V2_OK) {
                 [st _releaseIoSurfaceRoot:compRoot];
                 baseTex->_wsUbwcCandidate = NO;
                 tex->_wsUbwcCandidate = NO;
@@ -26904,6 +26909,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
             baseTex->_layout = NM_LAYOUT_UBWC_4;
             baseTex->_hwSampleCount = 1u;
             baseTex->_physRange = compPhysRange;
+            baseTex->_bytesPerRow = ubwcPitch;
             baseTex->_bytesPerImage = (NSUInteger)ubwcLayout.total_bo_bytes;
             baseTex->_cachedA740DescState.store(0u, std::memory_order_release);
             const uint32_t oldBaseSlot = __atomic_exchange_n(&baseTex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
@@ -26928,12 +26934,13 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                     st->_dev, baseTex->_iosurfaceRoot->_res.token_id, baseTex->_iosurfaceRoot->_res.token_generation,
                     baseTex->_iosurfaceRoot->_res.token_kind, baseTex->_iosurfaceRoot->_res.token_flags,
                     NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_UBWC_4,
-                    0ULL, baseTex->_iosurfaceRoot->_res.size_bytes, viewFmt, w, h, bpr, &newChildInfo) == NM_V2_OK) {
+                    0ULL, baseTex->_iosurfaceRoot->_res.size_bytes, viewFmt, w, h, ubwcPitch, &newChildInfo) == NM_V2_OK) {
                 tex->_retiredWsLinearRes = tex->_res;
                 tex->_res = newChildInfo;
                 tex->_layout = NM_LAYOUT_UBWC_4;
                 tex->_hwSampleCount = 1u;
                 tex->_physRange = baseTex->_physRange;
+                tex->_bytesPerRow = ubwcPitch;
                 tex->_bytesPerImage = baseTex->_bytesPerImage;
                 tex->_cachedA740DescState.store(0u, std::memory_order_release);
                 const uint32_t oldChildSlot = __atomic_exchange_n(&tex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
@@ -39356,8 +39363,11 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         if (geomUbwcScanoutEligible &&
             nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
                                          fmt, 1u, 1u, 1u, &ubwcScanoutLayout) == NM_EMIT_OK &&
-            ubwcScanoutLayout.pixel_pitch == (uint32_t)bpr &&
+            bpr >= desc.width * 4u &&
+            bpr <= ubwcScanoutLayout.pixel_pitch &&
             ubwcScanoutLayout.total_bo_bytes <= (32ULL<<20)) {
+            const uint32_t ubwcPitch = ubwcScanoutLayout.pixel_pitch;
+            const BOOL pitchMatchesInPlace = (ubwcPitch == (uint32_t)bpr);
             const int ubwcMode = nm_v2_dpu_ubwc_scanout_mode();
             const BOOL isWs = nm_v2_is_window_server_proc();
             const BOOL ubwcFourCCOk = (surfFourCC == 0x26424741u /* '&BGA' */ ||
@@ -39369,7 +39379,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 ubwcFourCCOk &&
                 (ubwcMode >= 2 || (ubwcMode == 1 && !isWs));
             const BOOL fitsInPlace =
-                (totalPinBytes >= ubwcScanoutLayout.total_bo_bytes &&
+                (pitchMatchesInPlace &&
+                 totalPinBytes >= ubwcScanoutLayout.total_bo_bytes &&
                  (uint64_t)allocSize >= ubwcScanoutLayout.total_bo_bytes);
             dbgProdElig = producerEligible;
             dbgFitsInPlace = fitsInPlace;
@@ -39392,7 +39403,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 if (compSurf &&
                     IOSurfaceGetWidth(compSurf) == desc.width &&
                     IOSurfaceGetHeight(compSurf) == desc.height &&
-                    IOSurfaceGetBytesPerRow(compSurf) == bpr &&
+                    IOSurfaceGetBytesPerRow(compSurf) == ubwcPitch &&
                     (uint64_t)IOSurfaceGetAllocSize(compSurf) >= ubwcScanoutLayout.total_bo_bytes &&
                     IOSurfaceLock(compSurf, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
                     void *compBase = IOSurfaceGetBaseAddress(compSurf);
@@ -39410,7 +39421,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                       pixelFormat:fmt
                                                             width:(uint32_t)desc.width
                                                            height:(uint32_t)desc.height
-                                                      strideBytes:(uint32_t)bpr
+                                                      strideBytes:ubwcPitch
                                                   wantGpuReadOnly:wantRo
                                                         wantUbwc4:YES
                                                             outRc:&rootRc
@@ -39454,11 +39465,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             //   so cached swapchain NMV2Textures hot-promote cleanly on Frame 2 while capture
             //   targets remain 100% linear and CPU-readable.
             BOOL wsDpuConfirmed = nativeSize && (!isWs || (fitsInPlace && surfFourCC == 0x26424741u));
-            if (!nativeSize && !root && !wantUbwc4 && producerEligible && !isWs && ubwcMode==2) {
-                // A scaled drawable can be smaller than its presentation
-                // rectangle. Wait for an actual present and a positive
-                // kernel slot lookup before allocating a companion. Never
-                // repurpose the original allocation in place mid-stream.
+            if (!nativeSize && !root && !wantUbwc4 && producerEligible && ubwcMode==2) {
+                // Non-OPD2404 display panels (e.g. 3048x2032) and scaled drawables defer
+                // until a positive DPUQ kernel slot lookup confirms the surface is live
+                // on DPU directSlots[]. Never repurpose the original allocation in place.
                 wsUbwcDeferCandidate = YES;
             }
             if (nativeSize && !root && !wantUbwc4 && producerEligible && isWs && !wsDpuConfirmed) {
@@ -39482,7 +39492,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     (__bridge NSString *)kIOSurfaceWidth: @(desc.width),
                     (__bridge NSString *)kIOSurfaceHeight: @(desc.height),
                     (__bridge NSString *)kIOSurfaceBytesPerElement: @(4u),
-                    (__bridge NSString *)kIOSurfaceBytesPerRow: @(bpr),
+                    (__bridge NSString *)kIOSurfaceBytesPerRow: @(ubwcPitch),
                     (__bridge NSString *)kIOSurfaceAllocSize: @(ubwcScanoutLayout.total_bo_bytes),
                     (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),
                     (__bridge NSString *)kIOSurfaceCacheMode: @(kIOMapWriteCombineCache),
@@ -39515,7 +39525,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                    pixelFormat:fmt
                                                          width:(uint32_t)desc.width
                                                         height:(uint32_t)desc.height
-                                                   strideBytes:(uint32_t)bpr
+                                                   strideBytes:ubwcPitch
                                                wantGpuReadOnly:NO
                                                      wantUbwc4:YES
                                                          outRc:&rootRc
@@ -39675,13 +39685,14 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 }
             }
             NmV2ResourceInfo activeInfo{};
+            const uint32_t effStrideBytes = wantUbwc4 ? ubwcScanoutLayout.pixel_pitch : (uint32_t)bpr;
             const int32_t viewRc = wantUbwc4
                 ? nm_v2_resource_create_view_with_layout(st->_dev, root->_res.token_id, root->_res.token_generation,
                                                          root->_res.token_kind, root->_res.token_flags,
                                                          NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_UBWC_4,
                                                          0ULL, viewBytes, fmt,
                                                          (uint32_t)desc.width, (uint32_t)desc.height,
-                                                         (uint32_t)bpr, &activeInfo)
+                                                         effStrideBytes, &activeInfo)
                 : nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
                                              root->_res.token_kind, root->_res.token_flags,
                                              NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
@@ -39723,7 +39734,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             CFRetain(iosurface);
             tex->_iosurface = iosurface;
             tex->_iosurfacePlane = plane;
-            tex->_bytesPerRow = bpr;
+            tex->_bytesPerRow = wantUbwc4 ? (NSUInteger)ubwcScanoutLayout.pixel_pitch : bpr;
             tex->_plane1BytesPerRow = plane1Bpr;
             tex->_bytesPerImage = wantUbwc4 ? (NSUInteger)ubwcScanoutLayout.total_bo_bytes : (NSUInteger)planeBytes;
             tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
@@ -39733,7 +39744,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 tex->_layout = NM_LAYOUT_UBWC_4;
             } else if (wsUbwcDeferCandidate) {
                 tex->_wsUbwcCandidate = YES;
-                tex->_nonNativeScanout = !nativeSize;
+                tex->_nonNativeScanout = (!nativeSize && !nm_v2_is_window_server_proc());
             }
             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
             return tex;
