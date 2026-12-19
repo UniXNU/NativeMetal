@@ -423,7 +423,9 @@ pub fn a830_color_policy(chip: u32, mode: u32) -> A830ColorPolicy {
         let compositor = false;
         let read = |key: &str| std::env::var_os(key).map(|s| s.into_string().unwrap_or_default());
         A830ColorPolicy::resolve(
-            cfg!(feature = "a830-direct"), compositor,
+            // Keep client color layouts linear until accelerated compositing
+            // is verified on A830. The existing per-layout opt-ins still work.
+            false, compositor,
             read("NATIVE_METAL_DISABLE_UBWC").is_some_and(|s| s.starts_with('1')),
             read("NM_A830_UBWC_COLOR").as_deref(),
             read("NM_A830_TILED_COLOR").as_deref(),
@@ -449,6 +451,14 @@ fn a830_color_policy_defaults_and_overrides() {
     assert_eq!(a830_color_policy(native_metal_schema::ADRENO830_CHIP_ID, 4), P::OFF);
     assert_eq!(a830_color_policy(native_metal_schema::ADRENO840_CHIP_ID, 5), P::OFF);
 }
+
+
+#[test]
+fn a830_app_default_keeps_color_layouts_linear() {
+    let policy = a830_color_policy(native_metal_schema::ADRENO830_CHIP_ID, 5);
+    assert_eq!(policy, A830ColorPolicy::OFF);
+}
+
 
 fn a830_ubwc_owned_request(chip: u32, mode: u32, req: &ResourceAllocRequest, enabled: bool) -> bool {
     use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, PixelFormat, ResourceKind};

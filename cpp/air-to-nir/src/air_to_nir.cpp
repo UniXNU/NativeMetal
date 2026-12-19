@@ -1260,8 +1260,7 @@ private:
 
     bool can_materialize_buffer_va(const PointerRef &p) const {
         if (p.kind == PtrKind::GlobalAddr) return true;
-        if (entry_.stage == AirStage::Compute &&
-            (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+        if ((p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
              p.kind == PtrKind::ArgumentBuffer) &&
             p.metal_index < 31u) {
             return true;
@@ -1273,8 +1272,7 @@ private:
         if (p.kind == PtrKind::GlobalAddr) {
             return effective_global_va(p);
         }
-        if (entry_.stage == AirStage::Compute &&
-            (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+        if ((p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
              p.kind == PtrKind::ArgumentBuffer) &&
             p.metal_index < 31u) {
             if (!opts_.bindless) return nullptr;
@@ -6505,7 +6503,8 @@ private:
                                 if (nir_def *va = materialize_buffer_va(p)) {
                                     return nir_ieq_imm(&b_, va, 0);
                                 }
-                                return nullptr;
+                                // Without a VA table the bound buffer pointer is treated as non-null.
+                                return nir_imm_false(&b_);
                             }
                             case PtrKind::LocalAlloca:
                             case PtrKind::ConstGlobalData:
@@ -6629,7 +6628,16 @@ private:
                         }
                     }
                 }
-                if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Cmp missing SSA operand");
+                if (!lv.ssa || !rv.ssa) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                "Cmp missing SSA operand op=" + std::to_string(inst.opcode) +
+                                    " lptr=" + std::to_string(lv.is_ptr ? 1 : 0) +
+                                    " rptr=" + std::to_string(rv.is_ptr ? 1 : 0) +
+                                    " lagg=" + std::to_string(lv.is_agg ? 1 : 0) +
+                                    " ragg=" + std::to_string(rv.is_agg ? 1 : 0) +
+                                    " lvid=" + std::to_string(inst.operands.size() > 0 ? inst.operands[0] : 0) +
+                                    " rvid=" + std::to_string(inst.operands.size() > 1 ? inst.operands[1] : 0));
+                }
                 nir_def *a = lv.ssa, *c = rv.ssa;
                 const uint32_t nc = a->num_components;
                 switch (inst.opcode) {

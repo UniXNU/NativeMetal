@@ -940,7 +940,8 @@ void test_clear_area(bool rules_on, bool area_on) {
             if (regs[i].first == reg_win_br) win = regs[i].second;
         }
         const uint32_t tw = k.pass.tw ? k.pass.tw : k.pass.w, th = k.pass.th ? k.pass.th : k.pass.h;
-        const bool clipped = area_on && k.chip == kA840;
+        // gen8: the render-area clear of 0030 applies to the A830 as well now that its FBF passes take sysmem.
+        const bool clipped = area_on && (k.chip == kA840 || k.chip == kA830);
         const uint32_t want_x1 = (clipped ? std::min(k.pass.w, tw) : tw) - 1u;
         const uint32_t want_y1 = (clipped ? std::min(k.pass.h, th) : th) - 1u;
         const uint32_t want_br = want_x1 | (want_y1 << 16);
@@ -1166,7 +1167,8 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
         {"A840 sysmem fetch scissored", kA840, NM_RENDER_MODE_SYSMEM, true, true, true, {0u, 2u, 4u}},
         {"A840 sysmem plain pass", kA840, NM_RENDER_MODE_SYSMEM, false, false, true, {0u, 0u, 0u}},
         {"A840 GMEM fetch pass", kA840, NM_RENDER_MODE_GMEM, true, true, false, {0u, 0u, 0u}},
-        {"A830 sysmem fetch pass", kA830, NM_RENDER_MODE_SYSMEM, true, false, true, {0u, 0u, 0u}},
+        {"A830 sysmem fetch pass", kA830, NM_RENDER_MODE_SYSMEM, true, false, true, {0u, 2u, 4u}},
+        {"A830 GMEM fetch pass (demoted)", kA830, NM_RENDER_MODE_GMEM, true, false, true, {0u, 2u, 4u}},
     };
     for (const auto &k : cases) {
         nm_pm4_a8xx_reset_pass_emit_stats();
@@ -1200,9 +1202,9 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
         NmPm4A840FbFetchDrainStats fs{};
         nm_pm4_a8xx_get_a840_fb_fetch_drain(&fs);
         const unsigned want = k.drained[want_mode];
-        const bool a840_sys = k.chip == kA840 && k.want_sysmem;
-        const uint64_t want_fetch = (a840_sys && k.fetch) ? 2u : 0u;
-        const uint64_t want_passes = (a840_sys && k.fetch) ? 1u : 0u;
+        const bool gen8_sys = (k.chip == kA840 || k.chip == kA830) && k.want_sysmem;
+        const uint64_t want_fetch = (gen8_sys && k.fetch) ? 2u : 0u;
+        const uint64_t want_passes = (gen8_sys && k.fetch) ? 1u : 0u;
         CHECK(fs.mode == want_mode && fs.spm_overlap == (spm ? 1u : 0u), "%s: mode=%u spm=%u, want mode=%u spm=%u",
               k.name, fs.mode, fs.spm_overlap, want_mode, spm ? 1u : 0u);
         CHECK(drained == want && drains == want && orphan == 0u && (!k.want_sysmem || draws == 4u) &&
@@ -1374,7 +1376,8 @@ int main(int argc, char **argv) {
                 : fbd_mode == 2u ? "every draw of an A840 sysmem pass with a reading pipeline is drained"
                                  : "each A840 sysmem draw of a reading pipeline is drained, no other",
                 fbd_spm ? "; sysmem feedback passes use FLUSH_PER_OVERLAP"
-                        : "; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept");
+                        : "; GMEM and plain passes never; A830 sysmem FBF passes now drain like the A840; "
+                          "FLUSH_PER_OVERLAP_AND_OVERWRITE kept");
     std::printf("PASS: A840 sysmem-first %s: %s\n", argv[1],
                 sf_mode == 1u ? "unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), "
                                 "scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM"
@@ -1385,12 +1388,12 @@ int main(int argc, char **argv) {
     std::printf("PASS: A840 sysmem clear extent %s: %s\n", argv[1],
                 ((on || comp_off) && !clear_off)
                     ? "A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); "
-                      "the A830 and the A740 clear the whole target"
+                      "the A740 clears the whole target; the A830 clips like the A840"
                     : "every sysmem pass clears the whole target (the upstream stream)");
     std::printf("PASS: A840 pass-mode rules %s: %s; FastSync: %s; LRZ: %s\n", argv[1],
                 on ? "unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw "
                      "passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first "
-                     "unless it is off; scissored, A830 and A740 passes keep GMEM"
+                     "unless it is off; scissored and A740 passes keep GMEM; A830 FBF passes go to sysmem"
                    : comp_off ? "no pass is taken by the compositor rule; unscissored small few-draw passes (UBWC "
                                 "too) go to sysmem; scissored passes keep GMEM"
                               : "no pass is taken by an A840 rule",

@@ -148,6 +148,21 @@ uint32_t a840_sysmem_first_mode() {
     return mode;
 }
 
+// A830 gen1 framebuffer-fetch passes: the live tablet logs correlate black blocks with fb_gmem (FBF passes
+// replayed per GMEM tile) across NotificationCenter / Weather / Siri, while WindowServer (0 fb_gmem, 100% sysmem)
+// is clean. The A840 series keeps FBF passes in GMEM only because its per-domain FastSync + 0038 sysmem drain
+// make that safe; the A830 has neither. Route A830 FBF passes through SYSMEM, where the gen8 framebuffer-feedback
+// drain (0038, now gen8-generic below) restores CCU/UCHE coherency before each reading draw. Off with
+// NATIVE_METAL_A830_FB_SYSMEM=0 for A/B: that disables the demote and the render-area clear; WFI dedup keeps
+// its own NATIVE_METAL_DISABLE_WFI_DEDUP switch and the FBD drain keeps NATIVE_METAL_FB_FETCH_DRAIN.
+static bool a830_fb_sysmem_enabled() {
+    static const bool on = []() {
+        const char *e = std::getenv("NATIVE_METAL_A830_FB_SYSMEM");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
 // Passes the sysmem-first rule took (not those the compositor or small-pass rule took first), and scissored passes
 // it would take with NATIVE_METAL_A840_SYSMEM_FIRST=2 but left in GMEM (counted in every mode except 0, so the line
 // says how much GMEM work the scissored passes still are).
@@ -2743,9 +2758,42 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     }
                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                 }
+#if NM_PM4_GEN8
+                            } else if (a830_fb_sysmem_enabled() &&
+                                       limits.chip_id != NM_ADRENO840_CHIP_ID) {
+                                // A830 gen1 framebuffer-fetch pass (see a830_fb_sysmem_enabled above): replaying
+                                // every draw and WFI across every GMEM tile is where the black blocks track. The
+                                // sysmem path has the gen8 framebuffer-feedback drain, which cleans CCU colour and
+                                // blit and invalidates UCHE before each reading draw. The outer branch already
+                                // required can_fallback_to_sysmem(rp), so this is a legal sysmem pass.
+                                rp.render_mode = NM_RENDER_MODE_SYSMEM;
+#endif
                             }
                         }
                     }
+
+#if NM_PM4_GEN8
+                    // A830 gen1: FBF passes excluded from the early rule by raster-order feedback or MSAA still
+                    // replay every draw and WFI per GMEM tile. Demote them too where the sysmem fallback is legal:
+                    // raster-order feedback is carried by sys_fb_raster_order (SINGLE_PRIM_MODE) and the 0038 drain
+                    // covers the reading draws; MSAA sysmem clears use the existing empty-body GMEM Clear+Store prepass.
+                    if (rp.render_mode == NM_RENDER_MODE_GMEM &&
+                        a830_fb_sysmem_enabled() &&
+                        limits.chip_id != NM_ADRENO840_CHIP_ID &&
+                        (raster_order_feedback || (rp.sample_count ? rp.sample_count : 1u) != 1u) &&
+                        can_fallback_to_sysmem(rp)) {
+                        bool a830_fbf = scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u;
+                        for (uint32_t j = ci + 1u; j < gmem_end_ci && !a830_fbf; ++j) {
+                            if (commands[j].opcode == NM_CMD_BARRIER &&
+                                commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
+                                a830_fbf = true;
+                            }
+                        }
+                        if (a830_fbf) {
+                            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                        }
+                    }
+#endif
 
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                         const uint32_t end_ci = gmem_end_ci;
@@ -4426,12 +4474,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
                             const uint32_t sys_fb_mask = scan_pass_fb_fetch_mask(ci, sys_end);
-                            if (rp.reserved > 1u && (sys_fb_mask != 0u || sys_has_fb_fetch_barrier)) {
+                            // A barrier-only FBF pass (a fragment->fragment render-target barrier with no
+                            // reflected [[color(n)]]) has mask 0 but still reads its attachment. The GMEM path
+                            // uses eff_mask = mask ? mask : 1u (see pack_fb_fetch_descriptors at the GMEM record);
+                            // do the same here so a demoted A830 pass gets descriptors and raster-order feedback.
+                            const uint32_t sys_eff_mask =
+                                sys_fb_mask ? sys_fb_mask : (sys_has_fb_fetch_barrier ? 1u : 0u);
+                            if (rp.reserved > 1u && (sys_eff_mask != 0u || sys_has_fb_fetch_barrier)) {
                                 g_pm4_last_tag = "sys_fb_layered";
                                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                             }
-                            if (sys_fb_mask != 0u) {
-                                if (!pack_fb_fetch_descriptors(rp, nullptr, sys_fb_mask,
+                            if (sys_eff_mask != 0u) {
+                                if (!pack_fb_fetch_descriptors(rp, nullptr, sys_eff_mask,
                                                                sys_fb_desc_words, sys_fb_tex_count)) {
                                     g_pm4_last_tag = "sys_fb_pack";
                                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
@@ -4481,9 +4535,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
 #if NM_PM4_GEN8
-                            // iceland FBF (0038): room for the framebuffer-fetch drain before every draw of an A840
-                            // pass that may get one (mode 1 drains only after a reading bind; counted for all).
-                            if (limits.chip_id == NM_ADRENO840_CHIP_ID && fbd_mode != 0u && sys_fb_raster_order) {
+                            // iceland FBF (0038): room for the framebuffer-fetch drain before every draw of a gen8
+                            // sysmem pass that may get one (mode 1 drains only after a reading bind; counted for all).
+                            // A830: the FBF-to-sysmem route makes these passes real on gen1 too; the A/B switch
+                            // keeps the pre-fix A830 stream when off.
+                            const bool fbd_gen8_on = limits.chip_id == NM_ADRENO840_CHIP_ID ||
+                                                     a830_fb_sysmem_enabled();
+                            if (fbd_gen8_on && fbd_mode != 0u && sys_fb_raster_order) {
                                 for (uint32_t j = ci + 1u; j < sys_end; ++j) {
                                     const uint16_t dop = commands[j].opcode;
                                     if (dop == NM_CMD_DRAW_PRIMITIVES ||
@@ -4585,12 +4643,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                     }
 #if NM_PM4_GEN8
-                    // Adreno 840 (iceland 0030): a Clear load action clears the render area only, as in GMEM. The
-                    // small-pass and compositor rules move passes with a render area smaller than the target
-                    // (Metal renderTargetWidth/Height) to sysmem; the upstream sysmem clear covered the whole
-                    // attachment there and overwrote the pixels outside the render area.
+                    // gen8 (iceland 0030): a Clear load action clears the render area only, as in GMEM. On the
+                    // A840 the small-pass/compositor rules move passes with a render area smaller than the target
+                    // to sysmem; on the A830 the new FBF-to-sysmem rule does the same. The upstream sysmem clear
+                    // covered the whole attachment and overwrote pixels outside the render area.
                     const bool sys_clear_render_area =
-                        limits.chip_id == NM_ADRENO840_CHIP_ID && a840_sysmem_clear_area_enabled();
+                        limits.chip_id == NM_ADRENO840_CHIP_ID
+                            ? a840_sysmem_clear_area_enabled()
+                            : a830_fb_sysmem_enabled();
 #else
                     const bool sys_clear_render_area = false;
 #endif
@@ -4756,8 +4816,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          has_sep_stencil);
                     cur_pass_state.color_count = rp.color_count;
 #if NM_PM4_GEN8
-                    // iceland FBF (0038): this pass's draws may wait behind the framebuffer-fetch drain (A840 only).
-                    if (limits.chip_id == NM_ADRENO840_CHIP_ID) {
+                    // iceland FBF (0038): this pass's draws may wait behind the framebuffer-fetch drain (gen8).
+                    // A830 FBF passes are routed to sysmem above, so they need the drain as well as the A840;
+                    // off with NATIVE_METAL_A830_FB_SYSMEM=0 restores the pre-fix A830 stream.
+                    if (limits.chip_id == NM_ADRENO840_CHIP_ID || a830_fb_sysmem_enabled()) {
                         cur_pass_state.fbd_sysmem = true;
                         cur_pass_state.fbd_pass_any = sys_fb_raster_order;
                         if (sys_fb_raster_order) batch_a840_fbd_passes += 1ULL;

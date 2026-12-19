@@ -24,6 +24,16 @@ bool fast_sync_disabled() {
     return sDisabled;
 }
 
+// W12 G11 WFI dedup (UniXNU/NativeMetal c546e5d6, BSD-2-Clause-Patent): NATIVE_METAL_DISABLE_WFI_DEDUP=1
+// keeps every CP_WAIT_FOR_IDLE, byte-identical to the stream before the optimization.
+bool wfi_dedup_disabled() {
+    static const bool sDisabled = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_WFI_DEDUP");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDisabled;
+}
+
 bool log_fast_sync_enabled() {
     static const bool sLog = []() {
         const char *e = std::getenv("NATIVE_METAL_LOG_FAST_SYNC");
@@ -192,7 +202,16 @@ NmEmitStatus IbWriter::claim_ib1_words(uint32_t count) {
         return NM_EMIT_ERR_OUT_OF_CAPACITY;
     }
     seg.word_count += count;
+    last_pkt_was_wfi_ = false;  // W12 G11: any claimed run; emit_pkt7 sets it again for a bare WFI
     return NM_EMIT_OK;
+}
+
+bool IbWriter::last_pkt_was_wfi() const {
+    // A830 only: the A740 / A840 streams stay byte-identical to the pre-optimization emitter (no local
+    // .rd gate for them), and the A840 already has its own FastSync WFI coalescing.
+    const uint32_t chip = chip_id();
+    const bool a830 = chip == NM_ADRENO830_CHIP_ID || chip == NM_ADRENO830_CHIP_ID_KGSL;
+    return a830 && last_pkt_was_wfi_ && !wfi_dedup_disabled();
 }
 
 void IbWriter::append_claimed_words(const uint32_t *words, uint32_t count) {
@@ -760,6 +779,7 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
     if (st != NM_EMIT_OK) return st;
     batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
     if (count > 0u) append_claimed_words(payload, count);
+    last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);  // W12 G11
     return NM_EMIT_OK;
 }
 
@@ -809,6 +829,7 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
         *dst++ = reg_vals[i].second;
     }
     seg.word_count += total_dwords;
+    last_pkt_was_wfi_ = false;  // W12 G11: this path writes words without claim_ib1_words
     return NM_EMIT_OK;
 }
 

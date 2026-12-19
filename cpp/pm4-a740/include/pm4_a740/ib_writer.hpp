@@ -283,6 +283,10 @@ public:
         else (void)domains;
     }
     [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
+    // W12 G11 (UniXNU/NativeMetal c546e5d6, BSD-2-Clause-Patent): true when the last dword run written into
+    // the current segment is a bare CP_WAIT_FOR_IDLE (pkt7, 0 payload). Every other emit clears it. Lets a
+    // sysmem pass begin skip a second WFI straight after one. Off: NATIVE_METAL_DISABLE_WFI_DEDUP=1.
+    [[nodiscard]] bool last_pkt_was_wfi() const;
     [[nodiscard]] bool is_pure_uche_dirty() const {
         return !nm::kPm4Gen8 && dirty_domains_ == NM_DIRTY_UCHE_WRITE;
     }
@@ -393,6 +397,7 @@ private:
         barrier_ccu_invalidated_ = false;
         barrier_cche_invalidated_ = false;
         barrier_wfi_done_ = false;
+        last_pkt_was_wfi_ = false;  // W12 G11
     }
     uint32_t current_segment_dwords() const;
     uint32_t current_segment_ib2_dwords() const;
@@ -410,6 +415,7 @@ private:
     bool barrier_ccu_invalidated_ = false;
     bool barrier_cche_invalidated_ = false;
     bool barrier_wfi_done_ = false;
+    bool last_pkt_was_wfi_ = false;  // W12 G11, see last_pkt_was_wfi()
     uint32_t dirty_domains_ = NM_DIRTY_ALL;
     uint32_t current_segment_ib2_dwords_ = 0;
     uint32_t active_pass_id_ = 0;

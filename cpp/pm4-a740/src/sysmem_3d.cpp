@@ -1305,8 +1305,13 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     );
     // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
     // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
-    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
+    // W12 G11 (UniXNU/NativeMetal c546e5d6): skip the WFI when the previous packet already was one
+    // (two back-to-back WFIs wait for the same idle); NATIVE_METAL_DISABLE_WFI_DEDUP=1 keeps it.
+    NmEmitStatus st = NM_EMIT_OK;
+    if (!writer.last_pkt_was_wfi()) {
+        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
     if constexpr (!nm::kPm4Gen8) {  // gen8: RB_CCU_CNTL is not programmed (tu6_init_static_regs<A8XX>)
         st = writer.emit_reg32(ccu_cntl);
         if (st != NM_EMIT_OK) return st;
