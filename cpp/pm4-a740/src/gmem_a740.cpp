@@ -5,6 +5,7 @@
 // and golden A740 captures (`05_ycbcr_video__pid661__sub1.txt:481`).
 
 #include "pm4_a740/gmem_a740.h"
+#include "pm4_a740/descriptors_chip.hpp"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/ubwc_a740.h"
 
@@ -1131,7 +1132,7 @@ enum a6xx_sp_a2d_output_ifmt_type map_gmem_a2d_output_ifmt_type(uint16_t fmt) {
 }
 
 // Match Mesa 85fda3b36405 tu_clear_blit.cc:5983-6081 (`store_cp_blit`):
-// Resolves MSAA GMEM (TILE6_2 @ NM_ADRENO740_GMEM_BASE + gmem_offset) into a 1x Sysmem target
+// Resolves MSAA GMEM (TILE6_2 @ gmem_tile2_va(gmem_offset)) into a 1x Sysmem target
 // (Linear, TILE6_3, or UBWC 4.0) via A2D CP_BLIT with SAMPLES_AVERAGE = true.
 // Used for formats that BLIT_EVENT_STORE cannot hardware-average (e.g. EDR RGBA16_FLOAT, RG8_UNORM),
 // keeping MSAA CLEAR in GMEM (BLIT_EVENT_CLEAR) so A2D never writes dst.samples > 1 (#228.1).
@@ -1190,7 +1191,7 @@ static NmEmitStatus emit_gmem_store_cp_blit_resolve_for(nm::pm4::IbWriter &write
 
     bool dummy_dis = false;
     const auto gmem_hw_samples = map_gmem_samples(gmem_sample_count, dummy_dis);
-    const uint64_t gmem_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_offset);
+    const uint64_t gmem_va = nm::pm4::gmem_tile2_va<CHIP>(gmem_offset);
 
     // 1. r2d_coords (full render area; clipped per-tile by GRAS_A2D_SCISSOR + TPL1_A2D_WINDOW_OFFSET).
     const auto d_tl = GRAS_A2D_DEST_TL(CHIP, .x = 0, .y = 0);
@@ -1262,7 +1263,7 @@ static NmEmitStatus emit_gmem_store_cp_blit_resolve_for(nm::pm4::IbWriter &write
     st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
     if (st != NM_EMIT_OK) return st;
 
-    // 4. MSAA GMEM source (TILE6_2 @ NM_ADRENO740_GMEM_BASE + gmem_offset, pitch = bin_w * gmem_cpp).
+    // 4. MSAA GMEM source (TILE6_2 @ gmem_tile2_va(gmem_offset), pitch = bin_w * gmem_cpp).
     const bool is_pure_int = is_gmem_pure_int_format(dst_1x.pixel_format);
     const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
         CHIP,

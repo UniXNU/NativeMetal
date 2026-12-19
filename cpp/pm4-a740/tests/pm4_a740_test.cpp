@@ -7,11 +7,13 @@
 //   5. Negative validation: stale generation, misaligned VA, bad magic, segment limit exceeded
 //   6. Exports Mesa .rd files for live `cffdump --no-color` packet-by-packet verification.
 
+#include <bit>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <vector>
@@ -19,6 +21,7 @@
 #include "native_metal/command_batch.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/descriptors_a740.h"
+#include "pm4_a740/descriptors_chip.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
 
@@ -1398,6 +1401,259 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         assert((res.segments[0].flags & NM_IB_SEG_CONTAINS_COMPUTE) != 0);
         nm_pm4_a740_result_free(&res);
     }
+}
+
+// Adreno 830 (A8XX) descriptors through the *_for_chip C ABI. Expected words are what Mesa 85fda3b
+// fdl6_view_init<A8XX> / fdl6_buffer_view_init<A8XX> produce for the same surfaces (FD830 dev info),
+// except where NativeMetal's A7XX words already differ from Mesa's A7XX words by design; those
+// fields are noted and differ the same way on both chips.
+namespace {
+
+[[maybe_unused]] void expect_words(const uint32_t *got, std::initializer_list<uint32_t> want) {
+    size_t i = 0;
+    for (const uint32_t w : want) {
+        if (got[i] != w) {
+            std::fprintf(stderr, "descriptor word %zu: got %08x want %08x\n", i, got[i], w);
+            assert(false);
+        }
+        ++i;
+    }
+    for (; i < 16; ++i) assert(got[i] == 0u);
+}
+
+// The `src_mask` field of v placed at `dst_mask` (fields of equal width).
+[[maybe_unused]] constexpr uint32_t move_field(uint32_t v, uint32_t src_mask, uint32_t dst_mask) {
+    return (((v & src_mask) >> std::countr_zero(src_mask)) << std::countr_zero(dst_mask)) & dst_mask;
+}
+
+NmA740TextureDescParams a830_tex(uint64_t va, uint32_t w, uint32_t h, uint32_t dl, uint32_t stride,
+                                 uint32_t array_pitch, uint32_t mips, uint32_t samples, uint16_t fmt,
+                                 uint16_t layout, uint32_t type) {
+    NmA740TextureDescParams p{};
+    p.gpu_va = va;
+    p.width = w;
+    p.height = h;
+    p.depth_or_layers = dl;
+    p.stride_bytes = stride;
+    p.array_pitch_bytes = array_pitch;
+    p.mip_levels = mips;
+    p.sample_count = samples;
+    p.pixel_format = fmt;
+    p.layout = layout;
+    p.tex_type = type;
+    return p;
+}
+
+} // namespace
+
+void test_a830_descriptor_layouts() {
+    const NmA740TextureDescParams lin = a830_tex(0x0000000104f5f000ULL, 1024, 640, 1, 4096, 4096u * 640u, 1, 1,
+                                                 NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, NM_A740_TEX_2D);
+    NmA740SamplerDescParams samp{};
+    samp.min_filter = NM_A740_FILTER_LINEAR;
+    samp.mag_filter = NM_A740_FILTER_LINEAR;
+    samp.mip_filter = NM_A740_MIP_LINEAR;
+    samp.max_anisotropy = 8;
+    samp.addr_s = NM_A740_ADDR_CLAMP_TO_EDGE;
+    samp.addr_t = NM_A740_ADDR_REPEAT;
+    samp.addr_r = NM_A740_ADDR_CLAMP_TO_BORDER;
+    samp.compare_enable = 1;
+    samp.compare_func = NM_COMPARE_LESS;
+    samp.border_color = NM_A740_BORDER_OPAQUE_WHITE;
+    samp.chroma_linear = 1;
+    samp.lod_min_clamp = 0.5f;
+    samp.lod_max_clamp = 12.0f;
+    samp.lod_bias = -1.25f;
+
+    // 1. Adreno 740/750 dispatch is the A7XX C ABI, word for word.
+    for (const uint32_t chip : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+        uint32_t a[16], b[16];
+        assert(nm_a740_pack_texture_descriptor_ex(&lin, nullptr, 0.75f, a) == NM_EMIT_OK);
+        assert(nm_a740_pack_texture_descriptor_for_chip(chip, &lin, nullptr, 0.75f, b) == NM_EMIT_OK);
+        assert(std::memcmp(a, b, sizeof(a)) == 0);
+        assert(nm_a740_pack_buffer_descriptor(0x0000000102000010ULL, 4096, a) == NM_EMIT_OK);
+        assert(nm_a740_pack_buffer_descriptor_for_chip(chip, 0x0000000102000010ULL, 4096, b) == NM_EMIT_OK);
+        assert(std::memcmp(a, b, sizeof(a)) == 0);
+        assert(nm_a740_pack_buffer_u8_descriptor(0x0000000102000003ULL, 100, a) == NM_EMIT_OK);
+        assert(nm_a740_pack_buffer_u8_descriptor_for_chip(chip, 0x0000000102000003ULL, 100, b) == NM_EMIT_OK);
+        assert(std::memcmp(a, b, sizeof(a)) == 0);
+        assert(nm_a740_pack_sampler_descriptor(&samp, a) == NM_EMIT_OK);
+        assert(nm_a740_pack_sampler_descriptor_for_chip(chip, &samp, b) == NM_EMIT_OK);
+        assert(std::memcmp(a, b, sizeof(a)) == 0);
+    }
+
+    // 2. Other chips are refused instead of getting the A7XX layout (A830 too, outside
+    //    NM_PM4_ENABLE_A8XX builds).
+    for (const uint32_t chip : {NM_PM4_ENABLE_A8XX ? UINT32_C(0x12345678) : NM_ADRENO830_CHIP_ID,
+                                UINT32_C(0x12345678), UINT32_C(0)}) {
+        uint32_t d[16];
+        assert(nm_a740_pack_texture_descriptor_for_chip(chip, &lin, nullptr, 0.0f, d) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        assert(nm_a740_pack_buffer_descriptor_for_chip(chip, 0x0000000102000010ULL, 4096, d) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        assert(nm_a740_pack_buffer_u8_descriptor_for_chip(chip, 0x0000000102000003ULL, 100, d) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        assert(nm_a740_pack_sampler_descriptor_for_chip(chip, &samp, d) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    char site[96];
+    while (nm_pm4_a740_take_last_failure(site, sizeof(site), nullptr, nullptr) == 1) {
+    }
+
+    // GMEM surfaces read as TILE6_2: A7XX through the GMEM aperture, A8XX at the bare offset.
+    static_assert(nm::pm4::gmem_tile2_va<A7XX>(0x2000u) == NM_ADRENO740_GMEM_BASE + 0x2000u);
+    static_assert(nm::pm4::gmem_tile2_va<A8XX>(0x2000u) == 0x2000u);
+
+#if NM_PM4_ENABLE_A8XX
+    const uint32_t a830 = NM_ADRENO830_CHIP_ID;
+    uint32_t d[16];
+
+    // 3. UBWC 4 BGRA8 and Depth32F (golden A @ 0x105336000: flag plane, then pixels at +4 KiB):
+    //    Mesa's words exactly. FLAG_ARRAY_PITCH is in 4 KiB units on A8XX (A7XX: >> 2 then 16 B).
+    NmA740TextureDescParams ubwc = a830_tex(0x0000000105336000ULL, 128, 128, 1, 512, 0, 1, 1,
+                                            NM_FMT_BGRA8_UNORM, NM_LAYOUT_UBWC_4, NM_A740_TEX_2D);
+    assert(nm_a740_pack_texture_descriptor_for_chip(a830, &ubwc, nullptr, 0.0f, d) == NM_EMIT_OK);
+    expect_words(d, {0x05337000u, 0x00120001u, 0x00400080u, 0x00358c30u, 0x05336007u, 0x00020001u,
+                     0x02001000u, 0x00000010u, 0x53000001u});
+    ubwc.pixel_format = NM_FMT_DEPTH32_FLOAT; // TILE_ALL
+    assert(nm_a740_pack_texture_descriptor_for_chip(a830, &ubwc, nullptr, 0.0f, d) == NM_EMIT_OK);
+    expect_words(d, {0x05337000u, 0x00120001u, 0x00400080u, 0x00158c4au, 0x05336017u, 0x00020001u,
+                     0x02001000u, 0x00000010u, 0x53000001u});
+
+    // 4. Linear surfaces. MIN_LINE_OFFSET (word 6 [27:24]) stays 0 = 64 B, like the A7XX PITCHALIGN:
+    //    Mesa only over-aligns layouts it allocates itself (fd6_layout.c, !explicit_layout).
+    assert(nm_a740_pack_texture_descriptor_for_chip(a830, &lin, nullptr, 0.0f, d) == NM_EMIT_OK);
+    expect_words(d, {0x04f5f000u, 0x00120001u, 0x01400400u, 0x00358d30u, 0u, 0u, 0x00008000u, 0x00000280u});
+    const NmA740TextureDescParams srgb = a830_tex(0x0000000100100000ULL, 64, 64, 1, 256, 16384, 1, 1,
+                                                  NM_FMT_RGBA8_UNORM_SRGB, NM_LAYOUT_LINEAR, NM_A740_TEX_2D);
+    assert(nm_a740_pack_texture_descriptor_for_chip(a830, &srgb, nullptr, 1.5f, d) == NM_EMIT_OK);
+    expect_words(d, {0x00100000u, 0x00120001u, 0x00200040u, 0x00358c30u, 0x00000020u, 0u, 0x00000800u,
+                     0x00000004u, 0u, 0x0c000000u}); // SRGB, MIN_LOD_CLAMP 1.5
+    const NmA740TextureDescParams cube = a830_tex(0x0000000100600000ULL, 64, 64, 6, 256, 16384, 1, 1,
+                                                  NM_FMT_RGBA8_UNORM, NM_LAYOUT_LINEAR, NM_A740_TEX_CUBE);
+    assert(nm_a740_pack_texture_descriptor_for_chip(a830, &cube, nullptr, 0.0f, d) == NM_EMIT_OK);
+    expect_words(d, {0x00600000u, 0x00140001u, 0x00200040u, 0x00358c30u, 0u, 0u, 0x00000800u, 0x00000004u});
+    const NmA740TextureDescParams ms4 = a830_tex(0x0000000101000000ULL, 64, 64, 1, 1024, 65536, 1, 4,
+                                                 NM_FMT_RGBA8_UNORM, NM_LAYOUT_LINEAR, NM_A740_TEX_2D_MS);
+    assert(nm_a740_pack_texture_descriptor_for_chip(a830, &ms4, nullptr, 0.0f, d) == NM_EMIT_OK);
+    expect_words(d, {0x01000000u, 0x00120001u, 0x80200040u, 0x00358c30u, 0u, 0u, 0x00002000u, 0x00000010u});
+
+    // 5. TILE6_3 3D: MIN_ARRAY_SLIZE_OFFSET in word 7. TILE_ALL (word 4 bit 4) is set where Mesa
+    //    leaves it clear, as in the A7XX words: NativeMetal's TILE6_3 layout keeps every level tiled.
+    const NmA740TextureDescParams t3d = a830_tex(0x0000000100a00000ULL, 64, 64, 8, 256, 16384, 1, 1,
+                                                 NM_FMT_RGBA8_UNORM, NM_LAYOUT_TILED_6_3, NM_A740_TEX_3D);
+    assert(nm_a740_pack_texture_descriptor_for_chip(a830, &t3d, nullptr, 0.0f, d) == NM_EMIT_OK);
+    expect_words(d, {0x00a00000u, 0x00860001u, 0x00200040u, 0x00358c30u, 0x00000013u, 0u, 0x02000800u,
+                     0x04000004u});
+
+    // 6. NV12 (420v), chroma midpoints: plane 1 in BASE_U, UV_PITCH, no layer stride / LOD clamp.
+    //    Identity swizzle and BASE_V = 0, as in the A7XX words (Mesa composes a ZXYW swizzle for
+    //    G8_B8R8_420 and points the unused BASE_V at plane 0).
+    NmA740TextureDescParams nv12 = a830_tex(0x0000000108000000ULL, 1920, 1080, 1, 1920, 0, 1, 1,
+                                            NM_FMT_YCBCR_420V, NM_LAYOUT_LINEAR, NM_A740_TEX_2D);
+    nv12.plane1_gpu_va = 0x0000000108100000ULL;
+    nv12.plane1_stride_bytes = 1920;
+    nv12.chroma_midpoint_x = 1;
+    nv12.chroma_midpoint_y = 1;
+    assert(nm_a740_pack_texture_descriptor_for_chip(a830, &nv12, nullptr, 0.0f, d) == NM_EMIT_OK);
+    expect_words(d, {0x08000000u, 0x00120001u, 0x021c0780u, 0x00358c8eu, 0x08100000u, 0x00000001u,
+                     0x00003c00u, 0x05000000u, 0u, 0x003c0000u});
+
+    // 7. Buffer views take a byte address and no SSBO emulation words. Texel buffer: Mesa's words.
+    //    SSBOs keep the identity W swizzle of the A7XX SSBO words (Mesa composes R16/R8 W = ONE;
+    //    unused by isam/ldib/stib).
+    const NmA740TextureDescParams texbuf = a830_tex(0x0000000100700040ULL, 1000, 1, 1, 4000, 0, 1, 1,
+                                                    NM_FMT_RGBA8_UNORM, NM_LAYOUT_LINEAR, NM_A740_TEX_BUFFER);
+    assert(nm_a740_pack_texture_descriptor_for_chip(a830, &texbuf, nullptr, 0.0f, d) == NM_EMIT_OK);
+    expect_words(d, {0x00700040u, 0x00180001u, 0x000003e8u, 0x00358c30u});
+    assert(nm_a740_pack_buffer_descriptor_for_chip(a830, 0x0000000102000010ULL, 4096, d) == NM_EMIT_OK);
+    expect_words(d, {0x02000010u, 0x00180001u, 0x00000800u, 0x00358c18u});
+    assert(nm_a740_pack_buffer_u8_descriptor_for_chip(a830, 0x0000000102000003ULL, 100, d) == NM_EMIT_OK);
+    expect_words(d, {0x02000003u, 0x00180001u, 0x00000064u, 0x00358c05u});
+    // Element count clamps to max_texel_buffer_range_elements = (1 << 29) - 1.
+    assert(nm_a740_pack_buffer_descriptor_for_chip(a830, 0x0000000102000000ULL, UINT32_MAX, d) == NM_EMIT_OK);
+    assert(d[2] == 0x1fffffffu);
+
+    // 8. A8XX-only limits: TEX_LINE_OFFSET holds the row pitch in bits in 24 bits.
+    NmA740TextureDescParams wide = a830_tex(0x0000000100000000ULL, 16, 16, 1, 0x200000u, 0x200000u * 16u, 1, 1,
+                                            NM_FMT_RGBA8_UNORM, NM_LAYOUT_LINEAR, NM_A740_TEX_2D);
+    assert(nm_a740_pack_texture_descriptor_for_chip(NM_ADRENO740_CHIP_ID, &wide, nullptr, 0.0f, d) == NM_EMIT_OK);
+    assert(nm_a740_pack_texture_descriptor_for_chip(a830, &wide, nullptr, 0.0f, d) == NM_EMIT_ERR_INVALID_ARGUMENT);
+    wide.stride_bytes = 0x1FFFC0u;
+    assert(nm_a740_pack_texture_descriptor_for_chip(a830, &wide, nullptr, 0.0f, d) == NM_EMIT_OK);
+    assert(d[6] == 0x00fffe00u);
+
+    // 9. Samplers: every A7XX field moved to its A8XX word (Mesa tu_sampler.cc), with A6XX
+    //    TEX_SAMP_1_MIPFILTER_LINEAR_FAR becoming TEX_SAMP_0_MIPMAPING_DIS (tu_clear_blit.cc).
+    NmA740SamplerDescParams plain{};
+    plain.mip_filter = NM_A740_MIP_NONE;
+    plain.max_anisotropy = 1;
+    plain.addr_s = NM_A740_ADDR_MIRROR_REPEAT;
+    plain.addr_t = NM_A740_ADDR_MIRROR_CLAMP;
+    plain.addr_r = NM_A740_ADDR_REPEAT;
+    plain.unnormalized_coords = 1;
+    plain.border_color = NM_A740_BORDER_OPAQUE_BLACK;
+    plain.lod_bias = 0.5f;
+    for (const NmA740SamplerDescParams *sp : {&samp, &plain}) {
+        uint32_t a7[16];
+        assert(nm_a740_pack_sampler_descriptor(sp, a7) == NM_EMIT_OK);
+        assert(nm_a740_pack_sampler_descriptor_for_chip(a830, sp, d) == NM_EMIT_OK);
+        assert((a7[0] & ~(A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR | A6XX_TEX_SAMP_0_XY_MAG__MASK |
+                          A6XX_TEX_SAMP_0_XY_MIN__MASK | A6XX_TEX_SAMP_0_WRAP_S__MASK |
+                          A6XX_TEX_SAMP_0_WRAP_T__MASK | A6XX_TEX_SAMP_0_WRAP_R__MASK |
+                          A6XX_TEX_SAMP_0_ANISO__MASK | A6XX_TEX_SAMP_0_LOD_BIAS__MASK)) == 0u);
+        assert((a7[1] & ~(A6XX_TEX_SAMP_1_COMPARE_FUNC__MASK | A6XX_TEX_SAMP_1_UNNORM_COORDS |
+                          A6XX_TEX_SAMP_1_MIPFILTER_LINEAR_FAR | A6XX_TEX_SAMP_1_MAX_LOD__MASK |
+                          A6XX_TEX_SAMP_1_MIN_LOD__MASK)) == 0u);
+        assert((a7[2] & ~(A6XX_TEX_SAMP_2_FASTBORDERCOLOR__MASK | A6XX_TEX_SAMP_2_FASTBORDERCOLOREN |
+                          A6XX_TEX_SAMP_2_CHROMA_LINEAR)) == 0u);
+        const uint32_t w0 =
+            move_field(a7[0], A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR, A8XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR) |
+            move_field(a7[1], A6XX_TEX_SAMP_1_MIPFILTER_LINEAR_FAR, A8XX_TEX_SAMP_0_MIPMAPING_DIS) |
+            move_field(a7[0], A6XX_TEX_SAMP_0_XY_MAG__MASK, A8XX_TEX_SAMP_0_XY_MAG__MASK) |
+            move_field(a7[0], A6XX_TEX_SAMP_0_XY_MIN__MASK, A8XX_TEX_SAMP_0_XY_MIN__MASK) |
+            move_field(a7[0], A6XX_TEX_SAMP_0_WRAP_S__MASK, A8XX_TEX_SAMP_0_WRAP_S__MASK) |
+            move_field(a7[0], A6XX_TEX_SAMP_0_WRAP_T__MASK, A8XX_TEX_SAMP_0_WRAP_T__MASK) |
+            move_field(a7[0], A6XX_TEX_SAMP_0_WRAP_R__MASK, A8XX_TEX_SAMP_0_WRAP_R__MASK) |
+            move_field(a7[0], A6XX_TEX_SAMP_0_LOD_BIAS__MASK, A8XX_TEX_SAMP_0_LOD_BIAS__MASK) |
+            move_field(a7[0], A6XX_TEX_SAMP_0_ANISO__MASK, A8XX_TEX_SAMP_0_ANISO__MASK);
+        const uint32_t w1 =
+            move_field(a7[1], A6XX_TEX_SAMP_1_MAX_LOD__MASK, A8XX_TEX_SAMP_1_MAX_LOD__MASK) |
+            move_field(a7[1], A6XX_TEX_SAMP_1_MIN_LOD__MASK, A8XX_TEX_SAMP_1_MIN_LOD__MASK) |
+            move_field(a7[1], A6XX_TEX_SAMP_1_COMPARE_FUNC__MASK, A8XX_TEX_SAMP_1_COMPARE_FUNC__MASK) |
+            move_field(a7[2], A6XX_TEX_SAMP_2_CHROMA_LINEAR, A8XX_TEX_SAMP_1_CHROMA_LINEAR) |
+            move_field(a7[1], A6XX_TEX_SAMP_1_UNNORM_COORDS, A8XX_TEX_SAMP_1_UNNORM_COORDS);
+        const uint32_t w2 =
+            move_field(a7[2], A6XX_TEX_SAMP_2_FASTBORDERCOLOR__MASK, A8XX_TEX_SAMP_2_FASTBORDERCOLOR__MASK) |
+            move_field(a7[2], A6XX_TEX_SAMP_2_FASTBORDERCOLOREN, A8XX_TEX_SAMP_2_FASTBORDERCOLOREN);
+        expect_words(d, {w0, w1, w2});
+    }
+    // Both samplers between them set every moved field.
+    {
+        uint32_t s1[16], s2[16];
+        assert(nm_a740_pack_sampler_descriptor_for_chip(a830, &samp, s1) == NM_EMIT_OK);
+        assert(nm_a740_pack_sampler_descriptor_for_chip(a830, &plain, s2) == NM_EMIT_OK);
+        assert((s1[0] & A8XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR) && (s2[0] & A8XX_TEX_SAMP_0_MIPMAPING_DIS));
+        assert((s1[0] & A8XX_TEX_SAMP_0_ANISO__MASK) && (s1[0] & A8XX_TEX_SAMP_0_LOD_BIAS__MASK));
+        assert((s1[1] & A8XX_TEX_SAMP_1_COMPARE_FUNC__MASK) && (s1[1] & A8XX_TEX_SAMP_1_CHROMA_LINEAR));
+        assert((s1[1] & A8XX_TEX_SAMP_1_MIN_LOD__MASK) && (s2[1] & A8XX_TEX_SAMP_1_UNNORM_COORDS));
+        assert((s1[2] & A8XX_TEX_SAMP_2_FASTBORDERCOLOR__MASK) != (s2[2] & A8XX_TEX_SAMP_2_FASTBORDERCOLOR__MASK));
+    }
+
+    // 10. In-place patches used for GMEM framebuffer-fetch views (Turnip tu_desc_set_*): A8XX fields.
+    assert(nm_a740_pack_texture_descriptor_for_chip(a830, &lin, nullptr, 0.0f, d) == NM_EMIT_OK);
+    nm::pm4::desc_set_tile_mode<A8XX>(d, TILE6_2);
+    nm::pm4::desc_set_swap<A8XX>(d, WZYX);
+    nm::pm4::desc_set_format<A8XX>(d, FMT6_5_5_5_1_UNORM);
+    nm::pm4::desc_set_array_pitch<A8XX>(d, 0u);
+    nm::pm4::desc_set_addr<A8XX>(d, nm::pm4::gmem_tile2_va<A8XX>(0x00123000u));
+    expect_words(d, {0x00123000u, A8XX_TEX_MEMOBJ_1_TYPE(A6XX_TEX_2D) | A8XX_TEX_MEMOBJ_1_DEPTH(1u),
+                     0x01400400u,
+                     A8XX_TEX_MEMOBJ_3_FMT(FMT6_5_5_5_1_UNORM) | A8XX_TEX_MEMOBJ_3_SWAP(WZYX) | 0x00358c00u,
+                     A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_2), 0u, 0x00008000u});
+    std::printf("PASS: A830 descriptors match Mesa fdl6_view_init<A8XX> / buffer views / samplers\n");
+#else
+    std::printf("PASS: descriptor *_for_chip: A740/A750 = A7XX words, A830/unknown refused\n");
+#endif
 }
 
 void test_layer15_a740_bindless_descriptors() {
@@ -16096,6 +16352,7 @@ int main(int argc, char **argv) {
     test_179_shared_size_and_cs_config_bounds();
     test_phase3_layer1_sysmem_3d_and_negatives(rd_3d);
     test_layer15_a740_bindless_descriptors();
+    test_a830_descriptor_layouts();
     test_phase3_layer2_gmem_binning_and_resolve(rd_gmem);
     test_214_audit_regressions();
     test_phase3_layer3_ubwc4_layout_gmem_and_transitions(rd_ubwc);

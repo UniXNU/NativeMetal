@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "pm4_a740/descriptors_a740.h"
+#include "pm4_a740/descriptors_chip.hpp"
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
@@ -497,8 +498,9 @@ std::atomic<uint64_t> g_vsc_diag_over_budget{0};
 
 // OPT-NM1 (Mesa Turnip tu_cmd_buffer.cc:2919-2965): Build 1..8 non-bindless SB6_FS_TEX
 // descriptors for [[color(0..7)]] framebuffer fetch, either patched for on-chip GMEM
-// (TILE6_2 @ NM_ADRENO740_GMEM_BASE + gmem_offset, WZYX, pitch = bin_w * cpp, ubwc = 0)
+// (TILE6_2 @ gmem_tile2_va(gmem_offset), WZYX, pitch = bin_w * cpp, ubwc = 0)
 // or direct SYSMEM backing.
+template <chip CHIP>
 bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                                const NmA740GmemTilePlan *gmem_plan,
                                uint32_t fb_fetch_mask,
@@ -548,6 +550,8 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                 g_pm4_last_tag = "fb_gmem_pitch";
                 return false;
             }
+            // Packed as a linear surface at the A7XX GMEM aperture, then patched below (A8XX
+            // descriptors get the bare GMEM offset there, see gmem_tile2_va).
             tp.gpu_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
             tp.width = rp.render_width;
             tp.height = rp.render_height;
@@ -586,7 +590,7 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
             }
         }
         uint32_t *dst = out_words.data() + i * NM_A740_BINDLESS_DESC_DWORDS;
-        const NmEmitStatus pst = nm_a740_pack_texture_descriptor(&tp, dst);
+        const NmEmitStatus pst = pack_texture_descriptor<CHIP>(&tp, nullptr, 0.0f, dst);
         if (pst != NM_EMIT_OK) {
             g_pm4_last_tag = (i == 0u) ? "fb_pack_c0" : "fb_pack_c1";
             return false;
@@ -594,13 +598,17 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
         if (gmem_plan) {
             // Patch word 0 for GMEM (TILE6_2 + WZYX; UBWC already 0 via NM_LAYOUT_LINEAR) and
             // clear DW3 array_pitch for 1-layer GMEM (matching Mesa tu_cmd_buffer.cc:2953).
-            dst[0] = (dst[0] & ~(A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK | A6XX_TEX_MEMOBJ_0_SWAP__MASK)) |
-                     A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_2) |
-                     A6XX_TEX_MEMOBJ_0_SWAP(WZYX);
+            desc_set_tile_mode<CHIP>(dst, TILE6_2);
+            desc_set_swap<CHIP>(dst, WZYX);
             if (att.pixel_format == NM_FMT_A1BGR5_UNORM) {
-                dst[0] = (dst[0] & ~A6XX_TEX_MEMOBJ_0_FMT__MASK) | A6XX_TEX_MEMOBJ_0_FMT(FMT6_5_5_5_1_UNORM);
+                desc_set_format<CHIP>(dst, FMT6_5_5_5_1_UNORM);
             }
-            dst[3] = 0u;
+            if constexpr (CHIP >= A8XX) {
+                desc_set_array_pitch<CHIP>(dst, 0u);
+                desc_set_addr<CHIP>(dst, gmem_tile2_va<CHIP>(gmem_plan->color_gmem_offset[i]));
+            } else {
+                dst[3] = 0u;
+            }
         }
     }
     out_num_tex = num_tex;
@@ -5792,8 +5800,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                         bool fb_fetch_gmem_unsupported = false;
                         if (is_fb_fetch_pass && !fb_fetch_pre_vsc_demote) {
                             const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
-                            if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask,
-                                                           gmem_fb_desc_words, gmem_fb_tex_count)) {
+                            if (!pack_fb_fetch_descriptors<CHIP>(rp, &plan, eff_mask,
+                                                                 gmem_fb_desc_words, gmem_fb_tex_count)) {
                                 fb_fetch_gmem_unsupported = true;
                             } else {
                                 add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());
@@ -6374,8 +6382,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                             // pack GMEM FB-fetch descriptors now so GMEM executes cleanly.
                             if (fb_fetch_pre_vsc_demote && gmem_fb_tex_count == 0u) {
                                 const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
-                                if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask,
-                                                               gmem_fb_desc_words, gmem_fb_tex_count)) {
+                                if (!pack_fb_fetch_descriptors<CHIP>(rp, &plan, eff_mask,
+                                                                     gmem_fb_desc_words, gmem_fb_tex_count)) {
                                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                                 }
                                 add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());
@@ -7298,8 +7306,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                             }
                             if (sys_fb_mask != 0u) {
-                                if (!pack_fb_fetch_descriptors(rp, nullptr, sys_fb_mask,
-                                                               sys_fb_desc_words, sys_fb_tex_count)) {
+                                if (!pack_fb_fetch_descriptors<CHIP>(rp, nullptr, sys_fb_mask,
+                                                                     sys_fb_desc_words, sys_fb_tex_count)) {
                                     g_pm4_last_tag = "sys_fb_pack";
                                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                                 }

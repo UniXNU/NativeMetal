@@ -200,6 +200,24 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
 NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
                                              uint32_t out_dwords[16]);
 
+/* Chip-aware variants: chip_id NM_ADRENO740_CHIP_ID / NM_ADRENO750_CHIP_ID give the A7XX layout
+ * above, NM_ADRENO830_CHIP_ID the A8XX layout (Mesa a8xx_descriptors.xml: words rearranged, buffer
+ * views take a byte address, no SSBO emulation words). A830 is packed only by NM_PM4_ENABLE_A8XX
+ * builds; other chips return NM_EMIT_ERR_UNSUPPORTED_FEATURE. UBO descriptors are the same on every
+ * chip (nm_a740_pack_ubo_descriptor). */
+NmEmitStatus nm_a740_pack_buffer_descriptor_for_chip(uint32_t chip_id, uint64_t gpu_va,
+                                                     uint64_t size_bytes, uint32_t out_dwords[16]);
+NmEmitStatus nm_a740_pack_buffer_u8_descriptor_for_chip(uint32_t chip_id, uint64_t gpu_va,
+                                                        uint64_t size_bytes, uint32_t out_dwords[16]);
+NmEmitStatus nm_a740_pack_texture_descriptor_for_chip(uint32_t chip_id,
+                                                      const NmA740TextureDescParams *params,
+                                                      const uint8_t swizzle_rgba[4],
+                                                      float min_lod_clamp,
+                                                      uint32_t out_dwords[16]);
+NmEmitStatus nm_a740_pack_sampler_descriptor_for_chip(uint32_t chip_id,
+                                                      const NmA740SamplerDescParams *params,
+                                                      uint32_t out_dwords[16]);
+
 #ifdef __cplusplus
 }
 #endif
