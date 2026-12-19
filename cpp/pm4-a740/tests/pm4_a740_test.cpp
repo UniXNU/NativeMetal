@@ -208,6 +208,41 @@ void test_standalone_scanout() {
     }
 }
 
+// Adreno 830 (A8XX register layout) and unknown chips must be refused, never emitted with A7XX
+// register offsets; Adreno 740/750 keep emitting the same batch.
+void test_unsupported_chip_rejected() {
+    constexpr uint64_t gen = 1, base = 0x100100000ull;
+    auto surface = make_res(1, NM_RES_EXTERNAL_IOSURFACE, base, 3026944, gen,
+                            NM_FMT_BGRA8_UNORM, 1024, 724, 4096, NM_LAYOUT_LINEAR);
+    surface.visibility.capability_flags = NM_VIS_SCANOUT_COMPATIBLE;
+    NmCommandRecord present{};
+    present.opcode = NM_CMD_PRESENT_SCANOUT;
+    present.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+    present.resource_count = 1;
+    present.inline_args[0] = base;
+    present.inline_args[1] = 1024;
+    present.inline_args[2] = 724;
+    present.inline_args[3] = 4096;
+    present.inline_args[4] = NM_FMT_BGRA8_UNORM;
+    const auto blob = build_batch(gen, {present}, {surface}, {{0, 0, 0, base, 1, 0}}, {}, {});
+    for (const uint32_t chip : {NM_ADRENO830_CHIP_ID, UINT32_C(0x12345678), UINT32_C(0)}) {
+        nm::pm4::IbLimits limits{};
+        limits.chip_id = chip;
+        nm::pm4::SegmentedBatch output;
+        assert(nm::pm4::emit_command_batch(blob.data(), blob.size(), gen, limits, output) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        assert(output.words.empty() && output.segments.empty());
+    }
+    for (const uint32_t chip : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+        nm::pm4::IbLimits limits{};
+        limits.chip_id = chip;
+        nm::pm4::SegmentedBatch output;
+        assert(nm::pm4::emit_command_batch(blob.data(), blob.size(), gen, limits, output) == NM_EMIT_OK);
+        assert(!output.words.empty());
+    }
+    std::printf("PASS: A830/unknown chip_id rejected with NM_EMIT_ERR_UNSUPPORTED_FEATURE; A740/A750 emit\n");
+}
+
 void test_compute_and_blit_full_rd(const char *rd_out_path) {
     const uint64_t as_gen = 1;
     std::vector<NmResourceDescriptor> ress = {
@@ -16023,6 +16058,7 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
 int main(int argc, char **argv) {
     test_standalone_scanout();
     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
+    test_unsupported_chip_rejected();
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
     const char *rd_3d = (argc >= 4) ? argv[3] : nullptr;
