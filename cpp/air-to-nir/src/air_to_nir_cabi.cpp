@@ -596,7 +596,9 @@ const char *nm_air_compiler_revision(void) {
         const char *no_txfinc_env = std::getenv("NM_AIR_NO_TXF_FLOOR_INC_OPT");
         const bool no_txfinc = (no_txfinc_env && no_txfinc_env[0] != '\0' && no_txfinc_env[0] != '0');
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v115-tpcap" + std::to_string(fstpcap) +
+        // v117: invalidate caches produced before atomic loads/stores were made coherent/volatile.
+        // This remains newer than upstream v115 and the local v35/v36/v116 revisions.
+        std::string tag = "air-to-nir-v117-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (no_w8occ) tag += "-now8occ";
@@ -656,6 +658,8 @@ const char *nm_air_compiler_revision(void) {
         if (early_preamble_disabled()) tag += "-noep";
         if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
         if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
+        const char *gopt = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
+        if (gopt && gopt[0] == '1' && gopt[1] == '\0') tag += "-ldgpre";
         const size_t pos = base.find("-a750r3");
         return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
     }();
