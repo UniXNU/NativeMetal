@@ -1443,7 +1443,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         const auto cflag_pitch0 = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(
             0, .dword = ubwc0 ? color_ubwc[0].flag_pitch_reg_val : 0u);
         const auto lrz_mrt0_fc = GRAS_LRZ_MRT_BUFFER_INFO_0(A7XX, .color_format = hw_fmt0);
+        // The MRT mask can stay constant across single-layer and layered passes.
+        const uint32_t arr_sz_fc = (pl.reserved > 1u) ? std::min<uint32_t>(pl.reserved - 1u, 2047u) : 0u;
+        const auto cl_arr_fc = GRAS_CL_ARRAY_SIZE(A7XX, .gras_cl_array_size = arr_sz_fc);
         const std::pair<uint32_t, uint32_t> fc_bunch[] = {
+            {cl_arr_fc.reg, static_cast<uint32_t>(cl_arr_fc.value)},
             {win_tl_fc.reg, static_cast<uint32_t>(win_tl_fc.value)},
             {win_br_fc.reg, static_cast<uint32_t>(win_br_fc.value)},
             {info0.reg, static_cast<uint32_t>(info0.value)},

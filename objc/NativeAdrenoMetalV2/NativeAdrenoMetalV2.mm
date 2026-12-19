@@ -22399,7 +22399,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     // (and outside `_queueCond` to maintain strict lock hierarchy!).
     [cb _registerCommittedShadowWritesIfNeeded];
     BOOL runInline = NO;
-    NMV2DeviceState *commitSt = nm_v2_state(_device);
+    NMV2DeviceState *commitSt = cb->_deviceState ?: nm_v2_state(_device);
     // #510 P2 #16: Only disable inline submit when this CB actually overlaps a live shadow root
     // (never let an unrelated shadow root on the same device penalize 64B-aligned WindowServer drawables!).
     const BOOL hasDirectShadowOverlap = [cb _hasAnyDirectShadowOverlapForDeviceState:commitSt];
@@ -22565,7 +22565,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     }
 
     if (runInline) {
-        NMV2DeviceState *st = nm_v2_state(_device);
+        NMV2DeviceState *st = commitSt;
         NMV2ThreadPtrScope submitScope(&tNMV2ActiveSubmitQueue, (__bridge const void *)self);
         for (;;) {
             NMV2CommandBuffer *item = nil;
@@ -24770,7 +24770,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     BOOL hasAnyPresent = NO;
     BOOL hasShadowedPresent = NO;
     BOOL hasDirectCaptureWrite = NO;
-    NMV2DeviceState *st = nm_v2_state(_device);
+    NMV2DeviceState *st = _deviceState ?: nm_v2_state(_device);
     uint64_t submittedFence = 0;
     uint64_t lastAsyncSegFence = 0;
     int32_t commitRc = NM_V2_OK;
