@@ -4764,8 +4764,8 @@ static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compile
 
 bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3) {
     // Fragment shader taking half4 input and calling air.dfdx.v4f16, air.fast_dfdy.v4f16,
-    // and air.fwidth.v4f16. Verifies FP16 inputs are widened to FP32 around ddx_fine/ddy_fine
-    // so ir3's TYPE_F32 DSX/DSY never misinterprets half registers, and ir3 compiles cleanly.
+    // and air.fwidth.v4f16. Verifies FP16 inputs are widened to FP32 around ddx/ddy (single-pass
+    // dsx/dsy) so ir3's TYPE_F32 DSX/DSY never misinterprets half registers, and compiles cleanly.
     ModBuilder mb;
     const uint32_t tf16 = mb.t_half();
     const uint32_t tv4h = mb.t_vec(tf16, 4);
@@ -4832,9 +4832,9 @@ bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3) {
         return false;
     }
     if (res.nir_text.find("32 ") == std::string::npos ||
-        res.nir_text.find("ddx_fine") == std::string::npos ||
-        res.nir_text.find("ddy_fine") == std::string::npos) {
-        std::fprintf(stderr, "[FAIL] v22 fp16 derivatives missing 32-bit ddx_fine/ddy_fine in NIR:\n%s\n",
+        res.nir_text.find("ddx") == std::string::npos ||
+        res.nir_text.find("ddy") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] v22 fp16 derivatives missing 32-bit ddx/ddy in NIR:\n%s\n",
                      res.nir_text.c_str());
         return false;
     }
@@ -4845,7 +4845,7 @@ bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3) {
                      res.nir_text.c_str());
         return false;
     }
-    std::printf("[PASS] v22 fp16+fast fragment derivatives widen half->float around ddx_fine/ddy_fine and compile to ir3\n");
+    std::printf("[PASS] v22 fp16+fast fragment derivatives widen half->float around ddx/ddy and compile to ir3\n");
     return true;
 }
 

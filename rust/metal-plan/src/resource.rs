@@ -317,17 +317,17 @@ impl BindlessDescriptorPool {
 /// Stores live `(token, access_mask)` pairs in a dense `Vec` paired with a `(id, gen) -> idx`
 /// `FxHashMap` so `iter()` is always O(live_len) contiguous L1-cached memory instead of scanning
 /// sparse/pooled hashbrown control buckets across every commit/retire loop.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ResourceLeaseSet {
     entries: Vec<(NmResourceToken, u32)>,
     index: FxHashMap<(u64, u32), u32>,
     tx_active: bool,
     tx_entry_start: usize,
     tx_undo: Vec<(u32, u32)>,
-    /// Direct-mapped 16-slot `(key, mask)` fast cache avoiding `FxHashMap` probes on repeated
-    /// vertex/constant/texture buffer bindings across draws (handles up to 16 active buffers in O(1)).
+    /// Direct-mapped 64-slot `(key, mask)` fast cache avoiding `FxHashMap` probes on repeated
+    /// vertex/constant/texture buffer bindings across draws (handles up to 64 active buffers in O(1)).
     /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
-    recent: [((u64, u32), u32); 16],
+    recent: [((u64, u32), u32); 64],
     /// True once any lease with `ACCESS_WRITE` was inserted since the last `clear()`.
     has_any_write: bool,
     /// 512-bit Bloom summary of written `token.id`s in this lease set (cleared on `clear()`).
@@ -342,6 +342,24 @@ pub struct ResourceLeaseSet {
     global_import_filter: Option<Arc<AtomicBloom128K>>,
 }
 
+impl Default for ResourceLeaseSet {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: FxHashMap::default(),
+            tx_active: false,
+            tx_entry_start: 0,
+            tx_undo: Vec::new(),
+            recent: [((0, 0), 0); 64],
+            has_any_write: false,
+            write_bloom: [0u64; 8],
+            global_write_filter: None,
+            may_contain_imported: false,
+            global_import_filter: None,
+        }
+    }
+}
+
 impl ResourceLeaseSet {
     pub fn with_capacity(lease_cap: usize, undo_cap: usize) -> Self {
         Self {
@@ -350,7 +368,7 @@ impl ResourceLeaseSet {
             tx_active: false,
             tx_entry_start: 0,
             tx_undo: Vec::with_capacity(undo_cap),
-            recent: [((0, 0), 0); 16],
+            recent: [((0, 0), 0); 64],
             has_any_write: false,
             write_bloom: [0u64; 8],
             global_write_filter: None,
@@ -426,7 +444,7 @@ impl ResourceLeaseSet {
 
     #[inline(always)]
     fn recent_slot(key: (u64, u32)) -> usize {
-        ((key.0 ^ (key.0 >> 4)) as usize) & 15
+        ((key.0 ^ (key.0 >> 6)) as usize) & 63
     }
 
     #[inline(always)]
@@ -561,7 +579,7 @@ impl ResourceLeaseSet {
         if other_may_imp {
             self.may_contain_imported = true;
         }
-        self.recent = [((0, 0), 0); 16];
+        self.recent = [((0, 0), 0); 64];
         other.clear();
     }
 
@@ -623,7 +641,7 @@ impl ResourceLeaseSet {
         self.tx_active = false;
         self.tx_entry_start = 0;
         self.tx_undo.clear();
-        self.recent = [((0, 0), 0); 16];
+        self.recent = [((0, 0), 0); 64];
         self.has_any_write = false;
         self.write_bloom = [0u64; 8];
         self.may_contain_imported = false;
@@ -643,7 +661,7 @@ impl ResourceLeaseSet {
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
-        self.recent = [((0, 0), 0); 16];
+        self.recent = [((0, 0), 0); 64];
         while self.entries.len() > self.tx_entry_start {
             if let Some((tok, _)) = self.entries.pop() {
                 self.index.remove(&(tok.id, tok.generation));
@@ -698,6 +716,7 @@ pub struct ResourceRegistry {
     retired_total: u64,
     owned_resident_bytes: u64,
     pending_ubwc_flag_inits: crate::FxHashSet<u64>,
+    heap_subresources: FxHashMap<u64, Vec<u64>>,
 }
 
 impl ResourceRegistry {
@@ -715,7 +734,24 @@ impl ResourceRegistry {
             retired_total: 0,
             owned_resident_bytes: 0,
             pending_ubwc_flag_inits: crate::FxHashSet::default(),
+            heap_subresources: FxHashMap::default(),
         }
+    }
+
+    #[inline]
+    fn untrack_removed_resource(&mut self, removed: &ManagedResource) {
+        let id = removed.descriptor.token.id;
+        if let Some(hr) = removed.effective_heap_range {
+            if let Some(list) = self.heap_subresources.get_mut(&hr.heap_token.id) {
+                if let Some(pos) = list.iter().position(|&x| x == id) {
+                    list.swap_remove(pos);
+                }
+                if list.is_empty() {
+                    self.heap_subresources.remove(&hr.heap_token.id);
+                }
+            }
+        }
+        self.heap_subresources.remove(&id);
     }
 
     #[inline]
@@ -903,6 +939,12 @@ impl ResourceRegistry {
                 needs_ubwc_flag_init: false,
             },
         );
+        if let Some(hr) = effective_heap_range {
+            self.heap_subresources
+                .entry(hr.heap_token.id)
+                .or_default()
+                .push(token.id);
+        }
         Ok(token)
     }
 
@@ -1202,14 +1244,19 @@ impl ResourceRegistry {
         offset: u64,
         size: u64,
     ) -> bool {
+        let Some(sub_ids) = self.heap_subresources.get(&heap_token.id) else {
+            return false;
+        };
         let query = HeapSubRange {
             heap_token,
             offset,
             size,
         };
-        self.resources.values().any(|r| {
-            r.effective_heap_range
-                .is_some_and(|hr| hr.heap_token == heap_token && hr.overlaps(&query))
+        sub_ids.iter().any(|id| {
+            self.resources.get(id).is_some_and(|r| {
+                r.effective_heap_range
+                    .is_some_and(|hr| hr.heap_token == heap_token && hr.overlaps(&query))
+            })
         })
     }
 
@@ -1747,6 +1794,7 @@ impl ResourceRegistry {
             if should_remove {
                 self.pending_ubwc_flag_inits.remove(&token.id);
                 if let Some(removed) = self.resources.remove(&token.id) {
+                    self.untrack_removed_resource(&removed);
                     self.domain_epoch = self.domain_epoch.wrapping_add(1);
                     if Self::charges_owned_quota(
                         &removed.descriptor,
@@ -1795,6 +1843,7 @@ impl ResourceRegistry {
             entry.state = ResourceLifecycleState::Destroyed;
             self.pending_ubwc_flag_inits.remove(&token.id);
             if let Some(removed) = self.resources.remove(&token.id) {
+                self.untrack_removed_resource(&removed);
                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                     self.owned_resident_bytes = self
@@ -1844,6 +1893,7 @@ impl ResourceRegistry {
             if should_remove {
                 self.pending_ubwc_flag_inits.remove(&token.id);
                 if let Some(removed) = self.resources.remove(&token.id) {
+                    self.untrack_removed_resource(&removed);
                     self.domain_epoch = self.domain_epoch.wrapping_add(1);
                     if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                         self.owned_resident_bytes = self
@@ -1891,6 +1941,7 @@ impl ResourceRegistry {
         for id in to_remove {
             self.pending_ubwc_flag_inits.remove(&id);
             if let Some(removed) = self.resources.remove(&id) {
+                self.untrack_removed_resource(&removed);
                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                     self.owned_resident_bytes = self

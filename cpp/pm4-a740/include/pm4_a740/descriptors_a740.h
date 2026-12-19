@@ -22,8 +22,8 @@ extern "C" {
 
 #define NM_A740_BINDLESS_DESC_DWORDS         UINT32_C(16)
 #define NM_A740_BINDLESS_DESC_BYTES          UINT32_C(64)
-#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(232)
-#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages >= 232 * 64B (14,848B) */
+#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(248)
+#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages >= 248 * 64B (15,872B) */
 /* Stage 2 Wave B (#204/#206): Argument buffer fields map to desc_slot = 256 + B*32 + field_id. */
 #define NM_A740_SLOT_ARGBUF_BASE             UINT32_C(256)
 #define NM_A740_SLOT_ARGBUF_STRIDE           UINT32_C(32)
@@ -43,6 +43,8 @@ extern "C" {
 #define NM_A740_SLOT_FB_FETCH_MAX        UINT32_C(8)
 #define NM_A740_SLOT_ARGBUF_TP_BASE      UINT32_C(200)
 #define NM_A740_SLOT_ARGBUF_TP_MAX       UINT32_C(32)
+#define NM_A740_SLOT_MIP_WRITE_BASE      UINT32_C(232) /* Per-mip image-store descriptors (lod 0..15) */
+#define NM_A740_SLOT_MIP_WRITE_MAX       UINT32_C(16)
 
 enum NmA740TexType {
     NM_A740_TEX_1D       = 0,
