@@ -2468,9 +2468,8 @@ static NmEmitStatus emit_gmem_binning_pass_begin_for(IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(.dword = draw_pitch - NM_A740_VSC_PAD_BYTES));
     if (st != NM_EMIT_OK) return st;
-    // REG_A7XX_VSC_UNKNOWN_0D08 (0x0d08): Mesa tu_cmd_buffer.cc:2835 clears to 0 on A7XX.
-    const uint32_t vsc_0d08_zero = 0u;
-    st = writer.emit_pkt4(0x0d08u, &vsc_0d08_zero, 1u);
+    // VSC_UNKNOWN_0D08 (A7XX-, same offset on A8XX): Mesa tu_cmd_buffer.cc:2608 clears it.
+    st = writer.emit_reg32(VSC_UNKNOWN_0D08(CHIP, 0u));
     if (st != NM_EMIT_OK) return st;
 
     // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS

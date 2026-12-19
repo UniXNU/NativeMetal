@@ -659,6 +659,14 @@ public:
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
     // Adreno 830: A8XX register layout (template <chip CHIP> = A8XX); A740/A750 are A7XX.
     [[nodiscard]] bool is_a8xx() const { return limits_.chip_id == NM_ADRENO830_CHIP_ID; }
+    // CP_ALWAYS_ON_COUNTER (19.2 MHz) for CP_REG_TO_MEM timestamps: 0x980 on A6XX/A7XX, 0x8e7 on
+    // A8XX (Turnip reads it as __CP_ALWAYS_ON_COUNTER<CHIP>).
+    [[nodiscard]] uint32_t cp_always_on_counter_reg() const {
+#if NM_PM4_ENABLE_A8XX
+        if (is_a8xx()) return __CP_ALWAYS_ON_COUNTER<A8XX>({}).reg;
+#endif
+        return __CP_ALWAYS_ON_COUNTER<A7XX>({}).reg;
+    }
     [[nodiscard]] bool concurrent_bin_active() const { return concurrent_bin_active_; }
     // Adreno 750 Concurrent Binning BV->BR on-chip synchronization barrier (Mesa tu_cmd_buffer.cc:518-558):
     // stalls BV until BR has completed all preceding work/cache cleans before BV reads BR-produced buffers.
