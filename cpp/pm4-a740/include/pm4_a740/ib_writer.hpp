@@ -707,6 +707,11 @@ private:
     // non-template methods pick the instantiation with NM_CHIP_DISPATCH.
     template <chip CHIP> NmEmitStatus open_segment_for(bool is_continuation);
     template <chip CHIP> NmEmitStatus ensure_a740_3d_static_init_for();
+    // Per-generation static register tables written by ensure_a740_3d_static_init_for() after
+    // SP_UPDATE_CNTL + WFI (A740/A750: raw magic + non-context regs; A8XX: Turnip
+    // tu6_init_static_regs<A8XX>, non-context regs are KMD-owned on gen8).
+    NmEmitStatus emit_a7xx_static_regs();
+    NmEmitStatus emit_a8xx_static_regs();
     template <chip CHIP> NmEmitStatus emit_a750_vpc_attr_buf_for(bool gmem, bool already_both_threads);
     template <chip CHIP> NmEmitStatus emit_compute_pipeline_state_for(const PersistentComputeState &state);
     template <chip CHIP>
@@ -1099,10 +1104,11 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
                                                    bool emit_wfm = true,
                                                    bool emit_prim_restart = true);
 
-// Serialize a SegmentedBatch to a standard Mesa .rd file (chip_id = 0x43050a01)
+// Serialize a SegmentedBatch to a standard Mesa .rd file (RD_CHIP_ID = chip_id, A740 by default)
 // so every unit test can cross-check emitted PM4 with cffdump.
 NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
                                              uint64_t base_ib_va,
-                                             std::vector<uint8_t> &rd_out);
+                                             std::vector<uint8_t> &rd_out,
+                                             uint32_t chip_id = NM_ADRENO740_CHIP_ID);
 
 } // namespace nm::pm4

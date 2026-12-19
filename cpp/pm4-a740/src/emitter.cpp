@@ -7836,7 +7836,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 cs.bindless_samp = true;
                 cs.bindless_uav = true;
                 cs.bindless_ubo = true;
-                cs.thread128 = (cs.full_regs <= 12u);
+                // Gen8 has no double threadsize (ir3 never compiles THREAD128 for A8XX).
+                cs.thread128 = CHIP < A8XX && (cs.full_regs <= 12u);
                 cs.compiled_thread128 = cs.thread128;
 
                 if (cmd.payload_bytes > 0) {
@@ -10740,15 +10741,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
 NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
                                              uint64_t base_ib_va,
-                                             std::vector<uint8_t> &rd_out) {
+                                             std::vector<uint8_t> &rd_out,
+                                             uint32_t chip_id) {
     if (base_ib_va == 0 || (base_ib_va & 0xFFFu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     rd_out.clear();
 
-    // RD_CHIP_ID = 14 (uint64_t 0x43050a01)
-    const uint64_t chip_id = NM_ADRENO740_CHIP_ID;
-    append_rd_section(rd_out, 14, &chip_id, sizeof(chip_id));
+    // RD_CHIP_ID = 14 (uint64_t, e.g. 0x43050a01 for A740)
+    const uint64_t rd_chip_id = chip_id;
+    append_rd_section(rd_out, 14, &rd_chip_id, sizeof(rd_chip_id));
 
     // RD_CMD = 2 (ASCII tag)
     const char tag[] = "NativeMetal-pm4-a740";
@@ -11168,6 +11170,11 @@ void nm_pm4_a740_result_free(NmPm4SegmentedResult *result) {
 
 NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
                                   const char *out_path) {
+    return nm_pm4_a740_write_rd_for_chip(result, base_ib_va, out_path, NM_ADRENO740_CHIP_ID);
+}
+
+NmEmitStatus nm_pm4_a740_write_rd_for_chip(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
+                                           const char *out_path, uint32_t chip_id) {
     if (!result || !out_path) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -11185,7 +11192,7 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
         batch.ib2_patches.assign(result->ib2_patches, result->ib2_patches + result->ib2_patch_count);
     }
     std::vector<uint8_t> rd;
-    NmEmitStatus st = nm::pm4::serialize_segmented_batch_to_rd(batch, base_ib_va, rd);
+    NmEmitStatus st = nm::pm4::serialize_segmented_batch_to_rd(batch, base_ib_va, rd, chip_id);
     if (st != NM_EMIT_OK) return st;
 
     std::FILE *fp = std::fopen(out_path, "wb");

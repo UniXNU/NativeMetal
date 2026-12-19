@@ -46,6 +46,15 @@ bool log_fast_sync_enabled() {
     return sLog;
 }
 
+// Value for the CS threadsize fields (SP_CS_CNTL_0 / SP_CS_WGE_CNTL / SP_CS_WIE_CNTL_1). A8XX has
+// no double threadsize (a8xx_base supports_double_threadsize = false; dual-wave dispatch replaces
+// it), so Turnip always programs THREAD128 there and the wave size comes from SP_PS_WAVE_CNTL =
+// THREAD64 (tu_shader.cc tu6_emit_xs / tu6_emit_cs_config).
+template <chip CHIP>
+constexpr enum a6xx_threadsize cs_threadsize_field(bool thread128) {
+    return (CHIP >= A8XX || thread128) ? THREAD128 : THREAD64;
+}
+
 bool a750_concurrent_bin_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_A750_CONCURRENT_BIN");
@@ -2324,12 +2333,6 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init_for() {
     if (hw_3d_init_emitted_ || !limits_.emit_ib1_preamble) {
         return NM_EMIT_OK;
     }
-    if constexpr (CHIP >= A8XX) {
-        // Everything below is the A740/A750 table (a7xx raw magic regs, A7XX-only UCHE/RB/SP
-        // unknowns). A8XX needs Mesa's tu6_init_static_regs<A8XX> + a8xx_base_raw_magic_regs;
-        // until that table exists, 3D on Adreno 830 fails closed instead of writing A7XX values.
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-    }
     if (!segment_open_ || batch_.segments.empty()) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -2351,7 +2354,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init_for() {
     //    CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR, so skip those 4 redundant packets + first
     //    WFI while keeping LRZ_CACHE_INVALIDATE + SP_UPDATE_CNTL + single WFI!
     const bool fast_prologue =
-        !is_a750() && !present_only_ && !fast_sync_disabled() && !fast_static_init_disabled() &&
+        CHIP == A7XX && !is_a750() && !present_only_ && !fast_sync_disabled() && !fast_static_init_disabled() &&
         (batch_.segments.size() == 1u);
     NmEmitStatus st = NM_EMIT_OK;
     if (!fast_prologue) {
@@ -2407,6 +2410,125 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init_for() {
         barrier_cche_invalidated_ = true;
         barrier_wfi_done_ = true;
     }
+
+    // 2.-4. Per-generation static register tables.
+    if constexpr (CHIP >= A8XX) {
+        st = emit_a8xx_static_regs();
+    } else {
+        st = emit_a7xx_static_regs();
+    }
+    if (st != NM_EMIT_OK) return st;
+    const bool a750 = is_a750();
+
+    // 4. Disable stale CP draw state groups + reset IB2 skip + visibility override
+    //    (Mesa tu_cmd_buffer.cc:2152-2157, 3317-3326, golden sub9.txt:253-256).
+    const uint32_t dis_ds[3] = {
+        static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
+        0u,
+        0u,
+    };
+    st = emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t skip_ib2_off = 0u;
+    st = emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_ib2_off, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t vis_override_on = 1u;
+    st = emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override_on, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    // On Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true), initialize Sysmem CCU + VPC
+    // attribute buffer registers on CP_SET_THREAD_BOTH before switching to BR-only
+    // (Mesa 85fda3b36405 tu_cmd_buffer.cc:2501-2502).
+    if (a750) {
+        const auto ccu_sys = RB_CCU_CACHE_CNTL(
+            CHIP,
+            .depth_offset_hi = 0,
+            .color_offset_hi = 0,
+            .depth_cache_size = CCU_CACHE_SIZE_FULL,
+            .depth_offset = 0,
+            .color_cache_size = CCU_CACHE_SIZE_FULL,
+            .color_offset = 0x180000u,
+        );
+        st = emit_reg32(ccu_sys);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_a750_vpc_attr_buf(false, true);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // After shared BOTH-thread static init completes:
+    // - On Adreno 750 with a double-buffered VSC BO (>= 82 MiB) and NM_A750_CONCURRENT_BIN != 0,
+    //   arm Hardware Concurrent Binning (BV + BR) with BR_OFFSET = 2, initialize shared on-chip
+    //   barrier slot 4 to 0 while paused, then enter BR WITHOUT CONCURRENT_BIN_DISABLE!
+    // - Otherwise switch to BR-only with CONCURRENT_BIN_DISABLE (Mesa tu_cmd_buffer.cc:2536).
+    const bool enable_cb =
+        a750 && a750_concurrent_bin_enabled() &&
+        limits_.vsc_bo_va != 0ULL &&
+        limits_.vsc_bo_bytes >= NM_A750_VSC_CB_MIN_BO_BYTES;
+    if (enable_cb) {
+        const uint32_t set_off[2] = {
+            CP_BV_BR_COUNT_OPS_0_OP(PIPE_SET_BR_OFFSET),
+            2u,
+        };
+        st = emit_pkt7(CP_BV_BR_COUNT_OPS, set_off, 2);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t br_pause =
+            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+        st = emit_pkt7(CP_THREAD_CONTROL, &br_pause, 1);
+        if (st != NM_EMIT_OK) return st;
+        constexpr uint32_t kOnchipBarrier = 4u;
+        const uint32_t init_bar[4] = {
+            static_cast<uint32_t>(CP_EVENT_WRITE7_0(
+                .event = DUMMY_EVENT,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_ONCHIP).value) |
+                CP_EVENT_WRITE7_0_WRITE_ENABLED,
+            kOnchipBarrier,
+            0u,
+            0u,
+        };
+        st = emit_pkt7(CP_EVENT_WRITE7, init_bar, 4);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t wait_bar[6] = {
+            CP_WAIT_REG_MEM_0_FUNCTION(WRITE_EQ) | CP_WAIT_REG_MEM_0_POLL(POLL_ON_CHIP),
+            kOnchipBarrier,
+            0u,
+            CP_WAIT_REG_MEM_3_REF(0u),
+            CP_WAIT_REG_MEM_4_MASK(~0u),
+            CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(0u),
+        };
+        st = emit_pkt7(CP_WAIT_REG_MEM, wait_bar, 6);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t br_cb = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR);
+        st = emit_pkt7(CP_THREAD_CONTROL, &br_cb, 1);
+        if (st != NM_EMIT_OK) return st;
+        concurrent_bin_active_ = true;
+        barrier_bv_wait_for_br_done_ = true;
+    } else {
+        const uint32_t br_only =
+            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+        st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
+        if (st != NM_EMIT_OK) return st;
+        concurrent_bin_active_ = false;
+    }
+
+    hw_3d_init_emitted_ = true;
+    ccu_cntl_emitted_ = true;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+    return NM_CHIP_DISPATCH(*this, ensure_a740_3d_static_init_for);
+}
+
+NmEmitStatus IbWriter::emit_a7xx_static_regs() {
+    constexpr chip CHIP = A7XX;
+    NmEmitStatus st = NM_EMIT_OK;
 
     // 2. Adreno 740 (0x43050a01) / Adreno 750 (0x43051401) static non-context & magic registers
     //    via PKT4 IMMEDIATELY after WFI (Mesa freedreno_devices.py FD740 / FD750 raw_magic_regs).
@@ -2580,111 +2702,192 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init_for() {
         st = emit_reg32(A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u));
         if (st != NM_EMIT_OK) return st;
     }
-
-    // 4. Disable stale CP draw state groups + reset IB2 skip + visibility override
-    //    (Mesa tu_cmd_buffer.cc:2152-2157, 3317-3326, golden sub9.txt:253-256).
-    const uint32_t dis_ds[3] = {
-        static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
-        0u,
-        0u,
-    };
-    st = emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3);
-    if (st != NM_EMIT_OK) return st;
-
-    const uint32_t skip_ib2_off = 0u;
-    st = emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_ib2_off, 1);
-    if (st != NM_EMIT_OK) return st;
-
-    const uint32_t vis_override_on = 1u;
-    st = emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override_on, 1);
-    if (st != NM_EMIT_OK) return st;
-
-    // On Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true), initialize Sysmem CCU + VPC
-    // attribute buffer registers on CP_SET_THREAD_BOTH before switching to BR-only
-    // (Mesa 85fda3b36405 tu_cmd_buffer.cc:2501-2502).
-    if (a750) {
-        const auto ccu_sys = RB_CCU_CACHE_CNTL(
-            CHIP,
-            .depth_offset_hi = 0,
-            .color_offset_hi = 0,
-            .depth_cache_size = CCU_CACHE_SIZE_FULL,
-            .depth_offset = 0,
-            .color_cache_size = CCU_CACHE_SIZE_FULL,
-            .color_offset = 0x180000u,
-        );
-        st = emit_reg32(ccu_sys);
-        if (st != NM_EMIT_OK) return st;
-        st = emit_a750_vpc_attr_buf(false, true);
-        if (st != NM_EMIT_OK) return st;
-    }
-
-    // After shared BOTH-thread static init completes:
-    // - On Adreno 750 with a double-buffered VSC BO (>= 82 MiB) and NM_A750_CONCURRENT_BIN != 0,
-    //   arm Hardware Concurrent Binning (BV + BR) with BR_OFFSET = 2, initialize shared on-chip
-    //   barrier slot 4 to 0 while paused, then enter BR WITHOUT CONCURRENT_BIN_DISABLE!
-    // - Otherwise switch to BR-only with CONCURRENT_BIN_DISABLE (Mesa tu_cmd_buffer.cc:2536).
-    const bool enable_cb =
-        a750 && a750_concurrent_bin_enabled() &&
-        limits_.vsc_bo_va != 0ULL &&
-        limits_.vsc_bo_bytes >= NM_A750_VSC_CB_MIN_BO_BYTES;
-    if (enable_cb) {
-        const uint32_t set_off[2] = {
-            CP_BV_BR_COUNT_OPS_0_OP(PIPE_SET_BR_OFFSET),
-            2u,
-        };
-        st = emit_pkt7(CP_BV_BR_COUNT_OPS, set_off, 2);
-        if (st != NM_EMIT_OK) return st;
-        const uint32_t br_pause =
-            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
-            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
-        st = emit_pkt7(CP_THREAD_CONTROL, &br_pause, 1);
-        if (st != NM_EMIT_OK) return st;
-        constexpr uint32_t kOnchipBarrier = 4u;
-        const uint32_t init_bar[4] = {
-            static_cast<uint32_t>(CP_EVENT_WRITE7_0(
-                .event = DUMMY_EVENT,
-                .write_src = EV_WRITE_USER_32B,
-                .write_dst = EV_DST_ONCHIP).value) |
-                CP_EVENT_WRITE7_0_WRITE_ENABLED,
-            kOnchipBarrier,
-            0u,
-            0u,
-        };
-        st = emit_pkt7(CP_EVENT_WRITE7, init_bar, 4);
-        if (st != NM_EMIT_OK) return st;
-        const uint32_t wait_bar[6] = {
-            CP_WAIT_REG_MEM_0_FUNCTION(WRITE_EQ) | CP_WAIT_REG_MEM_0_POLL(POLL_ON_CHIP),
-            kOnchipBarrier,
-            0u,
-            CP_WAIT_REG_MEM_3_REF(0u),
-            CP_WAIT_REG_MEM_4_MASK(~0u),
-            CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(0u),
-        };
-        st = emit_pkt7(CP_WAIT_REG_MEM, wait_bar, 6);
-        if (st != NM_EMIT_OK) return st;
-        const uint32_t br_cb = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR);
-        st = emit_pkt7(CP_THREAD_CONTROL, &br_cb, 1);
-        if (st != NM_EMIT_OK) return st;
-        concurrent_bin_active_ = true;
-        barrier_bv_wait_for_br_done_ = true;
-    } else {
-        const uint32_t br_only =
-            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
-            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
-        st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
-        if (st != NM_EMIT_OK) return st;
-        concurrent_bin_active_ = false;
-    }
-
-    hw_3d_init_emitted_ = true;
-    ccu_cntl_emitted_ = true;
     return NM_EMIT_OK;
 }
 
-NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
-    return NM_CHIP_DISPATCH(*this, ensure_a740_3d_static_init_for);
+NmEmitStatus IbWriter::emit_a8xx_static_regs() {
+    constexpr chip CHIP = A8XX;
+    NmEmitStatus st = NM_EMIT_OK;
+
+    // Adreno 830 (FD830: a7xx_base + a7xx_gen3 + a8xx_base + a8xx_gen1) static registers after
+    // SP_UPDATE_CNTL + WFI, following Mesa 85fda3b Turnip tu_init_hw<A8XX>
+    // (tu_cmd_buffer.cc: tu6_init_static_regs, tu_init_hw_rp, emit_rb_ccu_cntl, emit_vpc_attr_buf).
+    // On gen8 the KMD owns the non-context registers (chicken bits, *_DBG_ECO_CNTL, UCHE ways,
+    // RB_CCU_CNTL, RB_DBG_ECO_CNTL/RB_RBP_CNTL, ...) and blocks them from userspace, so unlike the
+    // A740/A750 table nothing below writes one; the onepluspad Sm8750Gpu kext programs the KGSL
+    // gen8 non-context table instead (adreno830/A830HwInit.h).
+
+    // 1. freedreno_devices.py a8xx_base_raw_magic_regs, in table order.
+    const struct fd_reg_pair magic[] = {
+        GRAS_BIN_FOVEAT_XY_FDM_OFFSET(CHIP, 0, .dword = 0u),
+        GRAS_BIN_FOVEAT_XY_FDM_OFFSET(CHIP, 1, .dword = 0u),
+        GRAS_BIN_FOVEAT_XY_FDM_OFFSET(CHIP, 2, .dword = 0u),
+        GRAS_BIN_FOVEAT_XY_FDM_OFFSET(CHIP, 3, .dword = 0u),
+        GRAS_BIN_FOVEAT_XY_FDM_OFFSET(CHIP, 4, .dword = 0u),
+        GRAS_BIN_FOVEAT_XY_FDM_OFFSET(CHIP, 5, .dword = 0u),
+        A6XX_RB_UNKNOWN_8818(.dword = 0u),
+        A6XX_RB_UNKNOWN_8819(.dword = 0u),
+        A6XX_RB_UNKNOWN_881A(.dword = 0u),
+        A6XX_RB_UNKNOWN_881B(.dword = 0u),
+        A6XX_RB_UNKNOWN_881C(.dword = 0u),
+        A6XX_RB_UNKNOWN_881D(.dword = 0u),
+        A6XX_RB_UNKNOWN_881E(.dword = 0u),
+        RB_LRZ_CNTL2(CHIP, .dword = 0u),
+        RB_RESOLVE_CNTL_5(CHIP, .dword = 0x00000001u),
+        SP_UNKNOWN_AB01(CHIP, .dword = 0u),
+        SP_HLSQ_MODE_CNTL(CHIP, .dword = 0u),
+        SP_UNKNOWN_AB23(CHIP, .dword = 0u),
+        A6XX_TPL1_PS_ROTATION_CNTL(.dword = 0x00000004u),
+        A6XX_TPL1_PS_SWIZZLE_CNTL(.dword = 0u),
+        PC_UNKNOWN_980B(CHIP, .dword = 0x00800280u),
+        PC_MODE_CNTL(CHIP, .dword = 0x00003f00u),
+    };
+    for (const auto &r : magic) {
+        st = emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // 2. tu6_init_static_regs<A8XX> (has_attachment_shading_rate + has_early_preamble from
+    //    a7xx_base) and tu_init_hw_rp<A8XX>, in Turnip order. TPL1_PS_ROTATION_CNTL is
+    //    deliberately rewritten to 0 after the magic table, as Turnip does.
+    const struct fd_reg_pair statics[] = {
+        GRAS_LRZ_QUALITY_LOOKUP_TABLE_REG(CHIP, 0, .dword = 0x09510840u),
+        GRAS_LRZ_QUALITY_LOOKUP_TABLE_REG(CHIP, 1, .dword = 0x00000a62u),
+        A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
+        SP_GFX_USIZE(CHIP, .dword = 0u),
+        A6XX_TPL1_PS_ROTATION_CNTL(.dword = 0u),
+        A6XX_SP_UNKNOWN_A9A8(.dword = 0u),
+        A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL),
+        A6XX_VFD_MODE_CNTL(.vertex = true, .instance = true),
+        A6XX_RB_MODE_CNTL(.dword = 0x00000010u),
+        GRAS_MODE_CNTL(CHIP, .dword = 0x2u),
+        A6XX_RB_UNKNOWN_8818(.dword = 0u),
+        VPC_REPLACE_MODE_CNTL(CHIP, .dword = 0u),
+        VPC_ROTATION_CNTL(CHIP, .dword = 0u),
+        VPC_SO_OVERRIDE(CHIP, .disable = true),
+        A6XX_TPL1_PS_SWIZZLE_CNTL(.dword = 0u),
+        GRAS_SC_SCREEN_SCISSOR_CNTL(CHIP, .dword = 0u),
+        TPL1_MODE_CNTL(
+            CHIP,
+            .isammode = ISAMMODE_GL,
+            .texcoordroundmode = COORD_TRUNCATE,
+            .nearestmipsnap = CLAMP_ROUND_TRUNCATE,
+            .destdatatypeoverride = true,
+            .clamp_disable = true,
+        ),
+        SP_REG_PROG_ID_3(CHIP, .dword = 0xfcu),
+        A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS),
+        A6XX_RB_ALPHA_TEST_CNTL(.dword = 0u),
+        SP_ALPHA_TEST_CNTL(CHIP, .dword = 0u),
+        // TU_TESS<A8XX>: gen8 sizes the HS param / TF buffers for two draws. NativeMetal never
+        // programs PC_TESS_BASE, so these are only the Turnip defaults.
+        PC_HS_BUFFER_SIZE(CHIP, .dword = 0x40000u),
+        PC_TF_BUFFER_SIZE(CHIP, .dword = 0x4040u),
+        A6XX_SP_PS_CNTL_0(.dword = 0u),
+        SP_VS_CONST_CONFIG(CHIP, .constlen = 8u, .enabled = true),
+        VPC_UNKNOWN_CNTL(CHIP, .dword = 0u),
+        RB_A2D_DEST_BUFFER_ARRAY_PITCH(CHIP, .dword = 0u),
+    };
+    for (const auto &r : statics) {
+        st = emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // 3. Context registers the A740/A750 table also clears because NativeMetal does not re-emit
+    //    every draw-state group per draw (state left by another context must not leak in). Same
+    //    set minus what A8XX removed (SP_UNKNOWN_AB22, VPC_RAST_STREAM_CNTL_V2) and what step 2
+    //    already wrote.
+    const struct fd_reg_pair ctx_resets[] = {
+        SP_UNKNOWN_B310(CHIP, .dword = 0u),
+        GRAS_QUALITY_BUFFER_INFO(CHIP, .dword = 0u),
+        GRAS_QUALITY_BUFFER_DIMENSION(CHIP, .dword = 0u),
+        GRAS_QUALITY_BUFFER_PITCH(CHIP, .dword = 0u),
+        GRAS_VRS_CONFIG(CHIP, .dword = 0u),
+        A6XX_RB_VRS_CONFIG(.dword = 0u),
+        SP_VRS_CONFIG(CHIP, .dword = 0u),
+        GRAS_SU_CONSERVATIVE_RAS_CNTL(CHIP, .dword = 0u),
+        GRAS_SU_VS_SIV_CNTL(CHIP, .dword = 0u),
+        GRAS_CL_VS_CLIP_CULL_DISTANCE(CHIP, .dword = 0u),
+        GRAS_SU_RENDER_CNTL(CHIP, .dword = 0u),
+        SP_RENDER_CNTL(CHIP, .dword = 0u),
+        VPC_SO_CNTL(CHIP, .dword = 0u),
+        VPC_SO_MAPPING_WPTR(CHIP, .dword = 0u),
+        VPC_RAST_STREAM_CNTL(CHIP, .dword = 0u),
+        VPC_PC_CNTL(CHIP, .dword = 0u),
+        VPC_STEREO_RENDERING_VIEWMASK(CHIP, .dword = 0u),
+        PC_CNTL(CHIP, .dword = 0u),
+        PC_DS_PARAM(CHIP, .dword = 0u),
+        PC_PS_CNTL(CHIP, .dword = 0u),
+        PC_DGEN_SO_CNTL(CHIP, .dword = 0u),
+        PC_DGEN_SU_CONSERVATIVE_RAS_CNTL(CHIP, .dword = 0u),
+        SP_HS_CONST_CONFIG(CHIP, .dword = 0u),
+        SP_DS_CONST_CONFIG(CHIP, .dword = 0u),
+        SP_GS_CONST_CONFIG(CHIP, .dword = 0u),
+        SP_VS_VGS_CNTL(CHIP, .dword = 0u),
+        SP_PS_VGS_CNTL(CHIP, .dword = 0u),
+        SP_PS_OUTPUT_CONST_CNTL(CHIP, .dword = 0u),
+        SP_PS_OUTPUT_CONST_MASK(CHIP, .dword = 0u),
+        A6XX_RB_PS_OUTPUT_CNTL(.dword = 0u),
+        A6XX_RB_DEPTH_BOUND_MIN(.dword = 0u),
+        A6XX_RB_DEPTH_BOUND_MAX(.dword = 0u),
+        GRAS_SU_POLY_OFFSET_SCALE(CHIP, .dword = 0u),
+        GRAS_SU_POLY_OFFSET_OFFSET(CHIP, .dword = 0u),
+        GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(CHIP, .dword = 0u),
+    };
+    for (const auto &r : ctx_resets) {
+        st = emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+    const auto qbuf_base = __GRAS_QUALITY_BUFFER_BASE<CHIP>({.qword = 0u});
+    const uint32_t qbuf_zero[2] = {0u, 0u};
+    st = emit_pkt4(qbuf_base.reg, qbuf_zero, 2);
+    if (st != NM_EMIT_OK) return st;
+    for (uint32_t i = 0; i < 32u; ++i) {
+        st = emit_reg32(A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u));
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // 4. Sysmem GMEM carve-outs: emit_rb_ccu_cntl<A8XX>(sysmem) + emit_vpc_attr_buf<A8XX>(sysmem)
+    //    with the offsets fd6_calc_gmem_cache_offsets() derives for FD830 (num_ccu 6, a8xx_gen1
+    //    sysmem sizes, 12 MiB GMEM = onepluspad A830_GMEM_BYTES): every carve-out is stacked down
+    //    from the top of GMEM, one slot per CCU.
+    constexpr uint32_t kNumCcu = 6u;
+    constexpr uint32_t kGmemBytes = 12u * 1024u * 1024u;
+    constexpr uint32_t kBvPosBufSize = 32u * 1024u;
+    constexpr uint32_t kAttrBufSize = 128u * 1024u;
+    constexpr uint32_t kPosBufSize = 64u * 1024u;
+    constexpr uint32_t kColorCcuSize = 128u * 1024u;
+    constexpr uint32_t kDepthCcuSize = 256u * 1024u;
+    constexpr uint32_t kBvPosBufOffset = kGmemBytes - kNumCcu * kBvPosBufSize;
+    constexpr uint32_t kAttrBufOffset = kBvPosBufOffset - kNumCcu * kAttrBufSize;
+    constexpr uint32_t kPosBufOffset = kAttrBufOffset - kNumCcu * kPosBufSize;
+    constexpr uint32_t kColorCcuOffset = kPosBufOffset - kNumCcu * kColorCcuSize;
+    constexpr uint32_t kDepthCcuOffset = kColorCcuOffset - kNumCcu * kDepthCcuSize;
+    static_assert(kColorCcuOffset == 0x009f0000u && kDepthCcuOffset == 0x00870000u,
+                  "FD830 sysmem CCU carve-outs");
+    const struct fd_reg_pair gmem_carveouts[] = {
+        RB_CCU_CACHE_CNTL(
+            CHIP,
+            .depth_cache_size = CCU_CACHE_SIZE_FULL,
+            .depth_offset = kDepthCcuOffset,
+            .color_cache_size = CCU_CACHE_SIZE_FULL,
+            .color_offset = kColorCcuOffset,
+        ),
+        VPC_ATTR_BUF_GMEM_SIZE(CHIP, .vpc_attr_buf_gmem_size = kAttrBufSize),
+        VPC_ATTR_BUF_GMEM_BASE(CHIP, .vpc_attr_buf_gmem_base = kAttrBufOffset),
+        PC_ATTR_BUF_GMEM_SIZE(CHIP, .pc_attr_buf_gmem_size = kAttrBufSize),
+        VPC_POS_BUF_GMEM_SIZE(CHIP, .vpc_pos_buf_gmem_size = kPosBufSize),
+        VPC_POS_BUF_GMEM_BASE(CHIP, .vpc_pos_buf_gmem_base = kPosBufOffset),
+        PC_POS_BUF_GMEM_SIZE(CHIP, .pc_pos_buf_gmem_size = kPosBufSize),
+        VPC_BV_POS_BUF_GMEM_BASE(CHIP, .vpc_bv_pos_buf_gmem_base = kBvPosBufOffset),
+        VPC_BV_POS_BUF_GMEM_SIZE(CHIP, .vpc_bv_pos_buf_gmem_size = kBvPosBufSize),
+        PC_BV_POS_BUF_GMEM_SIZE(CHIP, .pc_bv_pos_buf_gmem_size = kBvPosBufSize),
+    };
+    for (const auto &r : gmem_carveouts) {
+        st = emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
 }
 
 template <chip CHIP>
@@ -2752,7 +2955,11 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state_for(const PersistentComputeSt
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
     }
-    const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
+    if constexpr (CHIP >= A8XX) {
+        // ir3 never compiles a gen8 shader for THREAD128.
+        if (state.thread128) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const enum a6xx_threadsize ts = cs_threadsize_field<CHIP>(state.thread128);
     enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
     if (state.constlen_vec4s > 256) {
         ram_mode = CONSTLEN_512;
@@ -2900,6 +3107,9 @@ NmEmitStatus IbWriter::sync_compute_threadsize_for(bool thread128, uint32_t wg_t
     if (!compute_state_.valid) {
         return NM_EMIT_OK;
     }
+    if constexpr (CHIP >= A8XX) {
+        thread128 = false; // no double threadsize on gen8 (see cs_threadsize_field)
+    }
     const uint32_t cur_h = compute_state_.wg_tile_height > 0 ? compute_state_.wg_tile_height : 4u;
     const uint32_t want_h = wg_tile_height > 0 ? wg_tile_height : cur_h;
     const bool want_z_first =
@@ -2911,7 +3121,7 @@ NmEmitStatus IbWriter::sync_compute_threadsize_for(bool thread128, uint32_t wg_t
     compute_state_.thread128 = thread128;
     compute_state_.wg_tile_height = want_h;
     compute_state_.wg_rast_z_first = want_z_first;
-    const enum a6xx_threadsize ts = compute_state_.thread128 ? THREAD128 : THREAD64;
+    const enum a6xx_threadsize ts = cs_threadsize_field<CHIP>(compute_state_.thread128);
     const auto cs_cntl_0 = A6XX_SP_CS_CNTL_0(
         .threadmode = MULTI,
         .halfregfootprint = compute_state_.half_regs,

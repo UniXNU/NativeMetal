@@ -201,7 +201,14 @@ enum a3xx_msaa_samples map_gmem_samples(uint32_t sample_count, bool &msaa_disabl
     }
 }
 
+// CP_SET_MARKER dword 0. A8XX widens MODE to 7 bits and moves USES_GMEM from bit 4 to bit 7
+// (Turnip tu_set_render_mode), so a GMEM marker must not reuse the A6XX/A7XX layout there.
+template <chip CHIP>
 uint32_t pack_marker(enum a6xx_marker mode, bool uses_gmem) {
+    if constexpr (CHIP >= A8XX) {
+        return A8XX_CP_SET_MARKER_0_MODE(mode) |
+               (uses_gmem ? A8XX_CP_SET_MARKER_0_USES_GMEM : 0u);
+    }
     return A6XX_CP_SET_MARKER_0_MODE(mode) |
            (uses_gmem ? A6XX_CP_SET_MARKER_0_USES_GMEM : 0u);
 }
@@ -2431,7 +2438,7 @@ static NmEmitStatus emit_gmem_binning_pass_begin_for(IbWriter &writer,
     st = writer.emit_pkt4(a2d_tl.reg, a2d_sc, 2);
     if (st != NM_EMIT_OK) return st;
 
-    const uint32_t m_vis = pack_marker(RM6_BIN_VISIBILITY, false);
+    const uint32_t m_vis = pack_marker<CHIP>(RM6_BIN_VISIBILITY, false);
     st = writer.emit_pkt7(CP_SET_MARKER, &m_vis, 1);
     if (st != NM_EMIT_OK) return st;
 
@@ -2615,7 +2622,7 @@ static NmEmitStatus emit_gmem_binning_pass_end_for(IbWriter &writer, uint64_t vs
                 CP_EVENT_WRITE7_0_INC_BV_COUNT;
             st = writer.emit_pkt7(CP_EVENT_WRITE7, &inc_bv, 1);
             if (st != NM_EMIT_OK) return st;
-            const uint32_t m_vis_end = pack_marker(RM7_BIN_VISIBILITY_END, false);
+            const uint32_t m_vis_end = pack_marker<CHIP>(RM7_BIN_VISIBILITY_END, false);
             st = writer.emit_pkt7(CP_SET_MARKER, &m_vis_end, 1);
             if (st != NM_EMIT_OK) return st;
 
@@ -2692,7 +2699,7 @@ static NmEmitStatus emit_gmem_tile_begin_for(IbWriter &writer,
     const auto &clr = rects.clr;
 
     // 1. RM6_BIN_RENDER_START | USES_GMEM (tu6_emit_tile_select:1601).
-    const uint32_t m_start = pack_marker(RM6_BIN_RENDER_START, true);
+    const uint32_t m_start = pack_marker<CHIP>(RM6_BIN_RENDER_START, true);
     NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_start, 1);
     if (st != NM_EMIT_OK) return st;
 
@@ -3288,7 +3295,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     return NM_CHIP_DISPATCH(writer, emit_gmem_tile_begin_for, writer, rp, plan, tx, ty, dynamic_reset_mask, fb_fetch_desc_off, fb_fetch_tex_count, emit_fb_fetch_load, clip, vsc, disable_sample_counter, sep_stencil, skip_fb_tile_begin_sync, emit_a2d_scissor, partial_cond_skip);
 }
 
-NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+template <chip CHIP>
+static NmEmitStatus emit_gmem_tile_end_mrt_for(IbWriter &writer,
                                     const NmRenderPassBeginPayload &rp,
                                     const NmA740GmemTilePlan &plan,
                                     const NmRenderPassAttachmentDesc *resolve_colors,
@@ -3319,7 +3327,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
         }
         partial_cond_skip->cond_dwords_idx = UINT32_MAX;
         if (hw_vsc_active) {
-            const uint32_t m_eod = pack_marker(RM6_BIN_END_OF_DRAWS, true);
+            const uint32_t m_eod = pack_marker<CHIP>(RM6_BIN_END_OF_DRAWS, true);
             st = writer.emit_pkt7(CP_SET_MARKER, &m_eod, 1);
             if (st != NM_EMIT_OK) return st;
             const uint32_t vis_on = 1u;
@@ -3329,7 +3337,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
     } else {
         if (hw_vsc_active) {
             // Close HW VSC draw phase before unconditional tile store/resolve.
-            const uint32_t m_eod = pack_marker(RM6_BIN_END_OF_DRAWS, true);
+            const uint32_t m_eod = pack_marker<CHIP>(RM6_BIN_END_OF_DRAWS, true);
             st = writer.emit_pkt7(CP_SET_MARKER, &m_eod, 1);
             if (st != NM_EMIT_OK) return st;
             const uint32_t vis_on = 1u;
@@ -3347,7 +3355,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
         if (st != NM_EMIT_OK) return st;
     }
 
-    const uint32_t m_resolve = pack_marker(RM6_BIN_RESOLVE, true);
+    const uint32_t m_resolve = pack_marker<CHIP>(RM6_BIN_RESOLVE, true);
     st = writer.emit_pkt7(CP_SET_MARKER, &m_resolve, 1);
     if (st != NM_EMIT_OK) return st;
 
@@ -3466,7 +3474,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
             if (st != NM_EMIT_OK) return st;
             writer.patch_word(cs_dw_idx, writer.word_count() - cs_start_wc);
         }
-        const uint32_t m_end = pack_marker(RM6_BIN_RENDER_END, false);
+        const uint32_t m_end = pack_marker<CHIP>(RM6_BIN_RENDER_END, false);
         return writer.emit_pkt7(CP_SET_MARKER, &m_end, 1);
     }
 
@@ -3619,8 +3627,24 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
         if (st != NM_EMIT_OK) return st;
     }
 
-    const uint32_t m_end = pack_marker(RM6_BIN_RENDER_END, false);
+    const uint32_t m_end = pack_marker<CHIP>(RM6_BIN_RENDER_END, false);
     return writer.emit_pkt7(CP_SET_MARKER, &m_end, 1);
+}
+
+NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+                                    const NmRenderPassBeginPayload &rp,
+                                    const NmA740GmemTilePlan &plan,
+                                    const NmRenderPassAttachmentDesc *resolve_colors,
+                                    uint32_t resolve_mask,
+                                    const NmA740GmemClipRect *clip,
+                                    bool hw_vsc_active,
+                                    bool disable_sample_counter,
+                                    const NmRenderPassAttachmentDesc *sep_stencil,
+                                    bool has_fb_fetch,
+                                    NmGmemTileCondSkip *partial_cond_skip) {
+    return NM_CHIP_DISPATCH(writer, emit_gmem_tile_end_mrt_for, writer, rp, plan, resolve_colors,
+                            resolve_mask, clip, hw_vsc_active, disable_sample_counter, sep_stencil,
+                            has_fb_fetch, partial_cond_skip);
 }
 
 NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
@@ -3744,7 +3768,7 @@ static NmEmitStatus emit_gmem_pass_epilogue_for(IbWriter &writer) {
     const uint32_t vis_on = 1u;
     st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_on, 1);
     if (st != NM_EMIT_OK) return st;
-    const uint32_t m_direct = pack_marker(RM6_DIRECT_RENDER, false);
+    const uint32_t m_direct = pack_marker<CHIP>(RM6_DIRECT_RENDER, false);
     return writer.emit_pkt7(CP_SET_MARKER, &m_direct, 1);
 }
 

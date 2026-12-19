@@ -154,6 +154,10 @@ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap,
 /* Export a SegmentedResult to a Mesa .rd file on disk for offline cffdump verification. */
 NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
                                   const char *out_path);
+/* Same, tagging the .rd with `chip_id` (RD_CHIP_ID) so cffdump decodes that chip's registers;
+ * nm_pm4_a740_write_rd() is this with NM_ADRENO740_CHIP_ID. */
+NmEmitStatus nm_pm4_a740_write_rd_for_chip(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
+                                           const char *out_path, uint32_t chip_id);
 
 /* Pre-compile the immutable subset of a render pipeline's A740 register state into raw PM4
  * dwords for upload into a persistent state segment bound via `CP_SET_DRAW_STATE` (group_id=0).

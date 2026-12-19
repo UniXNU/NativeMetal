@@ -246,7 +246,7 @@ void test_unsupported_chip_rejected() {
                 NM_PM4_ENABLE_A8XX ? "unknown" : "A830/unknown");
 }
 
-void test_compute_and_blit_full_rd(const char *rd_out_path) {
+void test_compute_and_blit_full_rd(const char *rd_out_path, uint32_t chip_id = NM_ADRENO740_CHIP_ID) {
     const uint64_t as_gen = 1;
     std::vector<NmResourceDescriptor> ress = {
         make_res(1, NM_RES_SHADER_BINARY, 0x0000000100100000ULL, 4096, as_gen),
@@ -422,7 +422,13 @@ void test_compute_and_blit_full_rd(const char *rd_out_path) {
     auto batch = build_batch(as_gen, cmds, ress, rels, {sig}, payload);
     NmPm4SegmentedResult res{};
     NmPm4EmitConfig cfg{4096, 256, 1024, 128};
-    assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+    cfg.chip_id = chip_id;
+    const NmEmitStatus emit_st = nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res);
+    if (emit_st != NM_EMIT_OK) {
+        std::fprintf(stderr, "compute+blit emit for chip 0x%08x failed: status %d\n", chip_id,
+                     static_cast<int>(emit_st));
+    }
+    assert(emit_st == NM_EMIT_OK);
     assert(res.segment_count == 1);
     assert(res.word_count > 60);
     assert(res.bo_ref_count == 8);
@@ -430,7 +436,8 @@ void test_compute_and_blit_full_rd(const char *rd_out_path) {
     assert(res.fence_count == 1);
 
     if (rd_out_path) {
-        assert(nm_pm4_a740_write_rd(&res, 0x0000000105000000ULL, rd_out_path) == NM_EMIT_OK);
+        assert(nm_pm4_a740_write_rd_for_chip(&res, 0x0000000105000000ULL, rd_out_path, chip_id) ==
+               NM_EMIT_OK);
     }
     nm_pm4_a740_result_free(&res);
 }
@@ -16073,6 +16080,15 @@ int main(int argc, char **argv) {
     const char *rd_fusion = (argc >= 10) ? argv[9] : nullptr;
     const char *rd_p01 = (argc >= 11) ? argv[10] : nullptr;
     test_compute_and_blit_full_rd(full_rd);
+#if NM_PM4_ENABLE_A8XX
+    {
+        // Bring-up builds: same compute + blit batch emitted for Adreno 830, written next to the
+        // A740 capture as <full_rd>.a830 for `cffdump` A8XX decoding.
+        const std::string a830_rd = full_rd ? std::string(full_rd) + ".a830" : std::string();
+        test_compute_and_blit_full_rd(full_rd ? a830_rd.c_str() : nullptr, NM_ADRENO830_CHIP_ID);
+        std::printf("PASS: A830 compute + blit batch emits%s\n", full_rd ? " (rd written)" : "");
+    }
+#endif
     test_auto_segmentation_and_state_restore(split_rd);
     test_unsplittable_pass_strict_error();
     test_negative_alignment_and_segment_limit();
