@@ -8782,9 +8782,18 @@ static void nm_v2_register_spi_protocols(void);
     pid_t _responsiblePid;
     BOOL _isPvrtcEmulated;
     MTLPixelFormat _pvrtcRequestedFormat;
+    // Parent-owned cache of internal single-level/single-slice 2D RT sub-views (ZERO retain cycle:
+    // cached views have _parentTexture=nil; cleared under _purgeLock before purge or parent dealloc).
+    uint16_t _rtSubViewLevels[8];
+    uint16_t _rtSubViewSlices[8];
+    NMV2Texture *_rtSubViews[8];
+    uint8_t _rtSubViewCount;
+    BOOL _isCachedRtSubView;
+    uint64_t _cachedRtRootTokenId;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
+- (NMV2Texture *)_cachedRt2dSubViewForLevel:(NSUInteger)level slice:(NSUInteger)slice;
 @end
 
 static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
@@ -12614,6 +12623,8 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     }
     NmV2ResourceInfo toDestroy{};
     uint32_t oldSlot = 0u;
+    NMV2Texture *staleSubViews[8] = {};
+    uint8_t staleSubViewCount = 0u;
     NMV2_LOCK_RAW(_purgeLock) {
         const uint64_t curGen = _purgeGen.load(std::memory_order_acquire);
         if (curGen != snapGen || _backingPurged || ![self _isPurgeableEligibleLocked] ||
@@ -12622,6 +12633,12 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
             if (outGen) *outGen = curGen;
             return NO;
         }
+        staleSubViewCount = _rtSubViewCount;
+        for (uint8_t k = 0; k < staleSubViewCount; ++k) {
+            staleSubViews[k] = _rtSubViews[k];
+            _rtSubViews[k] = nil;
+        }
+        _rtSubViewCount = 0u;
         _purgedAllocBytes = _res.size_bytes;
         toDestroy = _res;
         _res = NmV2ResourceInfo{};
@@ -12635,6 +12652,10 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         const uint64_t nextGen = _purgeGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
         if (outGen) *outGen = nextGen;
         shouldUntrack = YES;
+    }
+    // Destroy cached child sub-views strictly BEFORE destroying parent BO token.
+    for (uint8_t k = 0; k < staleSubViewCount; ++k) {
+        staleSubViews[k] = nil;
     }
     if (oldSlot != 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
@@ -12659,6 +12680,8 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         MTLPurgeableState prev = MTLPurgeableStateNonVolatile;
         BOOL untrack = NO;
         uint64_t newGen = 0ULL;
+        NMV2Texture *staleSubViews[8] = {};
+        uint8_t staleSubViewCount = 0u;
         NMV2_LOCK_RAW(_purgeLock) {
             prev = nm_v2_effective_purge_state(_purgeableState, _backingPurged);
             if (![self _isPurgeableEligibleLocked]) {
@@ -12666,6 +12689,12 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
                 _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
                 return prev;
             }
+            staleSubViewCount = _rtSubViewCount;
+            for (uint8_t k = 0; k < staleSubViewCount; ++k) {
+                staleSubViews[k] = _rtSubViews[k];
+                _rtSubViews[k] = nil;
+            }
+            _rtSubViewCount = 0u;
             if (_res.token_id != 0) {
                 _purgedAllocBytes = _res.size_bytes;
                 toDestroy = _res;
@@ -12680,6 +12709,9 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
             _purgeableState = MTLPurgeableStateEmpty;
             newGen = _purgeGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
             untrack = YES;
+        }
+        for (uint8_t k = 0; k < staleSubViewCount; ++k) {
+            staleSubViews[k] = nil;
         }
         if (st) {
             if (untrack) [st _untrackVolatileResource:self expectedGen:newGen];
@@ -14002,6 +14034,85 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     }
     return view;
 }
+- (NMV2Texture *)_cachedRt2dSubViewForLevel:(NSUInteger)level slice:(NSUInteger)slice {
+    if (_parentTexture || _parentBuffer || _isBufferShadow ||
+        _iosurfaceShadowRoot || _plane1ShadowRoot || _plane1Res.token_id != 0 ||
+        _isPvrtcEmulated || !_desc || level > UINT16_MAX || slice > UINT16_MAX) {
+        return nil;
+    }
+    uint64_t snapTokId = 0ULL;
+    uint32_t snapTokGen = 0u;
+    uint64_t rootTokId = 0ULL;
+    NMV2_LOCK_RAW(_purgeLock) {
+        if (_backingPurged || _res.token_id == 0) {
+            return nil;
+        }
+        for (uint8_t k = 0; k < _rtSubViewCount; ++k) {
+            if (_rtSubViewLevels[k] == (uint16_t)level && _rtSubViewSlices[k] == (uint16_t)slice) {
+                return _rtSubViews[k];
+            }
+        }
+        if (_rtSubViewCount >= 8u) {
+            return nil;
+        }
+        snapTokId = _res.token_id;
+        snapTokGen = _res.token_generation;
+        if (_heap && _heap->_res.token_id != 0ULL) rootTokId = _heap->_res.token_id;
+        else if (_iosurfaceRoot && _iosurfaceRoot->_res.token_id != 0ULL) rootTokId = _iosurfaceRoot->_res.token_id;
+        else if (_rootRes.token_id != 0ULL) rootTokId = _rootRes.token_id;
+        else rootTokId = _res.token_id;
+    }
+    id<MTLTexture> createdObj = [self newTextureViewWithPixelFormat:_desc.pixelFormat
+                                                        textureType:MTLTextureType2D
+                                                             levels:NSMakeRange(level, 1)
+                                                             slices:NSMakeRange(slice, 1)];
+    if (![createdObj isKindOfClass:[NMV2Texture class]]) {
+        return nil;
+    }
+    NMV2Texture *created = (NMV2Texture *)createdObj;
+    NMV2Texture *result = created;
+    NMV2Texture *detachedParent = nil;
+    BOOL retrackVolatile = NO;
+    NMV2_LOCK_RAW(_purgeLock) {
+        if (!_backingPurged && _res.token_id == snapTokId && _res.token_generation == snapTokGen) {
+            NMV2Texture *existing = nil;
+            for (uint8_t k = 0; k < _rtSubViewCount; ++k) {
+                if (_rtSubViewLevels[k] == (uint16_t)level && _rtSubViewSlices[k] == (uint16_t)slice) {
+                    existing = _rtSubViews[k];
+                    break;
+                }
+            }
+            if (existing) {
+                result = existing;
+            } else if (_rtSubViewCount < 8u) {
+                detachedParent = created->_parentTexture;
+                created->_parentTexture = nil;
+                if (created->_pinnedParentTexture) {
+                    created->_pinnedParentTexture = NO;
+                    if (_childViewPinCount > 0u) --_childViewPinCount;
+                    if (_childViewPinCount == 0u &&
+                        _purgeableState == MTLPurgeableStateVolatile &&
+                        [self _isPurgeableEligibleLocked]) {
+                        _volatileSinceNs = nm_v2_uptime_ns();
+                        _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
+                        retrackVolatile = YES;
+                    }
+                }
+                created->_isCachedRtSubView = YES;
+                created->_cachedRtRootTokenId = rootTokId;
+                const uint8_t idx = _rtSubViewCount++;
+                _rtSubViewLevels[idx] = (uint16_t)level;
+                _rtSubViewSlices[idx] = (uint16_t)slice;
+                _rtSubViews[idx] = created;
+            }
+        }
+    }
+    detachedParent = nil;
+    if (retrackVolatile) {
+        if (NMV2DeviceState *st = nm_v2_state(_device)) [st _trackVolatileResource:self];
+    }
+    return result;
+}
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
                                     textureType:(MTLTextureType)textureType
                                          levels:(NSRange)levelRange
@@ -14129,6 +14240,12 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     return YES;
 }
 - (void)dealloc {
+    // Release any parent-owned cached RT sub-views FIRST so Rust child view tokens are
+    // destroyed strictly BEFORE the parent BO is destroyed or recycled into the owned pool.
+    for (uint8_t k = 0; k < _rtSubViewCount; ++k) {
+        _rtSubViews[k] = nil;
+    }
+    _rtSubViewCount = 0u;
     if (_tier2TexSlot != 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) [st _freeTier2TexSlot:_tier2TexSlot];
@@ -14136,7 +14253,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     }
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     if (dev) {
-        if (!_parentTexture && _plane1Res.token_id != 0 && _plane1Res.token_id != _res.token_id) {
+        if (!_parentTexture && !_isCachedRtSubView && _plane1Res.token_id != 0 && _plane1Res.token_id != _res.token_id) {
             nm_v2_resource_destroy(dev, _plane1Res.token_id, _plane1Res.token_generation,
                                    _plane1Res.token_kind, _plane1Res.token_flags);
         }
@@ -15298,6 +15415,7 @@ static inline BOOL nm_v2_resource_is_gpu_ro(id<MTLResource> resource) {
 static inline uint64_t nm_v2_texture_root_token(NMV2Texture *tex) {
     NMV2Texture *cur = tex;
     for (uint32_t depth = 0; cur && depth < 16u; ++depth) {
+        if (cur->_cachedRtRootTokenId != 0ULL) return cur->_cachedRtRootTokenId;
         if (cur->_parentBuffer) return nm_v2_buffer_root_token(cur->_parentBuffer);
         if (cur->_heap && cur->_heap->_res.token_id != 0ULL) return cur->_heap->_res.token_id;
         if (cur->_iosurfaceRoot && cur->_iosurfaceRoot->_res.token_id != 0ULL) return cur->_iosurfaceRoot->_res.token_id;
@@ -22825,7 +22943,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     uint32_t passApiSampleCount = 0;
     uint32_t resolveMask = 0u;
     NmV2RenderAttachmentDesc resolveColors[8]{};
-    id passTextures[20] = {};
+    id passTextures[32] = {};
     NSUInteger passTextureCount = 0u;
     const uint32_t renderArrayLen = (uint32_t)desc.renderTargetArrayLength;
     const uint32_t resolveCopyLayers = renderArrayLen ? renderArrayLen : 1u;
@@ -22957,10 +23075,14 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
             memcpy(subTex->_swizzle, tex->_swizzle, sizeof(subTex->_swizzle));
             tex = subTex;
         } else if (att.level > 0 || att.slice > 0) {
-            id<MTLTexture> subTex = [tex newTextureViewWithPixelFormat:tex.pixelFormat
-                                                           textureType:MTLTextureType2D
-                                                                levels:NSMakeRange(att.level, 1)
-                                                                slices:NSMakeRange(att.slice, 1)];
+            NMV2Texture *origTex = tex;
+            NMV2Texture *cachedSub = [origTex _cachedRt2dSubViewForLevel:att.level slice:att.slice];
+            id<MTLTexture> subTex = cachedSub
+                ? (id<MTLTexture>)cachedSub
+                : [origTex newTextureViewWithPixelFormat:origTex.pixelFormat
+                                             textureType:MTLTextureType2D
+                                                  levels:NSMakeRange(att.level, 1)
+                                                  slices:NSMakeRange(att.slice, 1)];
             if (![subTex isKindOfClass:[NMV2Texture class]]) {
                 if (nm_v2_diag_sky_enabled()) {
                     nm_v2_diag_logf("SKY-DIAG rp.subTex NIL type=%lu fmt=%u %lux%lu lvl=%lu slc=%lu lay=%u",
@@ -22976,6 +23098,9 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                 return nil;
             }
             tex = (NMV2Texture *)subTex;
+            if (tex->_isCachedRtSubView && passTextureCount < 32u) {
+                passTextures[passTextureCount++] = origTex;
+            }
         }
         if (tex->_res.token_id == 0) {
             NMV2_LOCK(self) {
@@ -23124,7 +23249,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
             }
             if (rtex) {
                 candidateResolveTextures[i] = rtex;
-                if (passTextureCount < 20u) passTextures[passTextureCount++] = rtex;
+                if (passTextureCount < 32u) passTextures[passTextureCount++] = rtex;
                 if (singleSampleLowered) {
                     const BOOL exactDimsMatch =
                         (rtex->_desc.width == tex->_desc.width && rtex->_desc.height == tex->_desc.height);
@@ -23183,7 +23308,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         rp.color_count = (uint32_t)(i + 1u);
         activeColorCount += 1u;
         colorTextures[i] = tex;
-        if (passTextureCount < 20u) passTextures[passTextureCount++] = tex;
+        if (passTextureCount < 32u) passTextures[passTextureCount++] = tex;
     }
 
     MTLRenderPassDepthAttachmentDescriptor *depthAtt = useFastSlots
@@ -23201,10 +23326,14 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         depthRawLevel = depthAtt.level;
         depthRawSlice = depthAtt.slice;
         if (depthAtt.level > 0 || depthAtt.slice > 0) {
-            id<MTLTexture> subD = [dtex newTextureViewWithPixelFormat:dtex.pixelFormat
-                                                          textureType:MTLTextureType2D
-                                                               levels:NSMakeRange(depthAtt.level, 1)
-                                                               slices:NSMakeRange(depthAtt.slice, 1)];
+            NMV2Texture *origDtex = dtex;
+            NMV2Texture *cachedSubD = [origDtex _cachedRt2dSubViewForLevel:depthAtt.level slice:depthAtt.slice];
+            id<MTLTexture> subD = cachedSubD
+                ? (id<MTLTexture>)cachedSubD
+                : [origDtex newTextureViewWithPixelFormat:origDtex.pixelFormat
+                                              textureType:MTLTextureType2D
+                                                   levels:NSMakeRange(depthAtt.level, 1)
+                                                   slices:NSMakeRange(depthAtt.slice, 1)];
             if (![subD isKindOfClass:[NMV2Texture class]]) {
                 NMV2_LOCK(self) {
                     _error = nm_make_error(
@@ -23214,6 +23343,9 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                 return nil;
             }
             dtex = (NMV2Texture *)subD;
+            if (dtex->_isCachedRtSubView && passTextureCount < 32u) {
+                passTextures[passTextureCount++] = origDtex;
+            }
         }
         if (dtex->_res.token_id == 0) {
             NMV2_LOCK(self) {
@@ -23307,7 +23439,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                 return nil;
             }
             depthResolveTex = drtex;
-            if (passTextureCount < 20u) passTextures[passTextureCount++] = depthResolveTex;
+            if (passTextureCount < 32u) passTextures[passTextureCount++] = depthResolveTex;
             const BOOL dWantsResolve =
                 (depthAtt.storeAction == MTLStoreActionMultisampleResolve ||
                  depthAtt.storeAction == MTLStoreActionStoreAndMultisampleResolve);
@@ -23376,7 +23508,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         rp.depth_stencil.store_action = dStore;
         rp.depth_stencil.clear_value[0] = nm_v2_f32_bits(depthAtt.clearDepth);
         depth0Tex = dtex;
-        if (passTextureCount < 20u) passTextures[passTextureCount++] = dtex;
+        if (passTextureCount < 32u) passTextures[passTextureCount++] = dtex;
     }
 
     // Stage B Run #8: Support BOTH standalone MTLPixelFormatStencil8 (253) (RenderBox / WidgetKit /
@@ -23498,7 +23630,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                     return nil;
                 }
                 stencilResolveTex = srtex;
-                if (passTextureCount < 20u) passTextures[passTextureCount++] = stencilResolveTex;
+                if (passTextureCount < 32u) passTextures[passTextureCount++] = stencilResolveTex;
                 const BOOL sWantsResolve =
                     (stencilAtt.storeAction == MTLStoreActionMultisampleResolve ||
                      stencilAtt.storeAction == MTLStoreActionStoreAndMultisampleResolve);
@@ -23633,7 +23765,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                 sepStencilAtt.clear_value[0] = (uint32_t)(stencilAtt.clearStencil & 0xFFu);
                 stencil0Tex = stex;
                 stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
-                if (passTextureCount < 20u) passTextures[passTextureCount++] = stex;
+                if (passTextureCount < 32u) passTextures[passTextureCount++] = stex;
             }
         } else {
             // Stencil-only pass (depthAttachment == nil): accepts STENCIL8 (253) or DEPTH32_FLOAT_STENCIL8 (260).
@@ -23677,7 +23809,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
             rp.depth_stencil.clear_value[0] = nm_v2_f32_bits(1.0);
             stencil0Tex = stex;
             stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
-            if (passTextureCount < 20u) passTextures[passTextureCount++] = stex;
+            if (passTextureCount < 32u) passTextures[passTextureCount++] = stex;
         }
         rp.stencil_clear_value = (uint32_t)(stencilAtt.clearStencil & 0xFFu);
         rp.stencil_flags = NM_V2_STENCIL_FLAG_HAS_ACTIONS |

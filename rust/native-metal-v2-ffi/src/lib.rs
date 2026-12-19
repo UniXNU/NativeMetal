@@ -469,6 +469,10 @@ struct DeviceInner {
     use_unlocked_bo_free: bool,
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     pending_unlocked_bo_frees: Vec<backend_xnu_adreno::UnlockedBoFreeTicket>,
+    /// Root BO IDs currently undergoing unlocked Phase 3 `dc cvac` maintenance (cannot be freed
+    /// until `cleaning_bo_ids` is cleared and `pending_clean_bo_frees` drained).
+    cleaning_bo_ids: Vec<u64>,
+    pending_clean_bo_frees: Vec<NmResourceToken>,
     /// R15-3 / R16-4: Reusable Phase 3 submit scratch buffers (eliminates per-commit Vec/HashMap allocs).
     clean_roots_scratch: Vec<(NmResourceToken, Option<(u32, u64)>)>,
     scoped_imports_scratch: Vec<ScopedImportAccess>,
@@ -613,9 +617,51 @@ impl DeviceInner {
         }
     }
 
+    fn is_bo_cleaning(&self, id: u64) -> bool {
+        !self.cleaning_bo_ids.is_empty() && self.cleaning_bo_ids.contains(&id)
+    }
+
+    fn drain_pending_clean_bo_frees(&mut self) {
+        if self.pending_clean_bo_frees.is_empty() || !self.cleaning_bo_ids.is_empty() {
+            return;
+        }
+        let pending = core::mem::take(&mut self.pending_clean_bo_frees);
+        for tok in pending {
+            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+            if self.use_unlocked_bo_free {
+                if let Some(ticket) = self
+                    .backend
+                    .begin_unlocked_free_bo(tok, self.lrz_scratch_bo.is_some())
+                {
+                    self.pending_unlocked_bo_frees.push(ticket);
+                    let key = ex_root_key(tok);
+                    if self.pending_ex_roots.remove(&key) {
+                        self.retired_freed_ex_roots.insert(key);
+                    }
+                    continue;
+                }
+            }
+            self.note_lrz_bo_freed(tok);
+            if self.backend.free_bo(tok).is_ok() {
+                self.tiled_sample_counts.remove(&tok.id);
+                self.root_cpu_write_gen.remove(&tok.id);
+                self.root_cleaned_cpu_gen.remove(&tok.id);
+                self.root_dirty_byte_range.remove(&tok.id);
+                self.cache.remove(tok);
+                let key = ex_root_key(tok);
+                if self.pending_ex_roots.remove(&key) {
+                    self.retired_freed_ex_roots.insert(key);
+                }
+            } else {
+                self.queue_failed_bo_free(tok);
+            }
+        }
+    }
+
     fn finish_retired_tokens(&mut self, retired_tokens: Vec<NmResourceToken>) {
         self.retry_pending_bo_frees();
         self.drain_pending_lrz_bo_frees();
+        self.drain_pending_clean_bo_frees();
         for tok in retired_tokens {
             if self.is_view_token(tok.id) {
                 self.view_to_root.remove(&tok.id);
@@ -626,6 +672,12 @@ impl DeviceInner {
                     self.retired_freed_ex_roots.insert(key);
                 }
             } else {
+                if self.is_bo_cleaning(tok.id) {
+                    if !self.pending_clean_bo_frees.contains(&tok) {
+                        self.pending_clean_bo_frees.push(tok);
+                    }
+                    continue;
+                }
                 #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
                 if self.use_unlocked_bo_free {
                     if let Some(ticket) = self
@@ -737,6 +789,12 @@ impl DeviceInner {
                 break;
             }
             if let Some((_, tok)) = self.pending_fence_bo_frees.pop_front() {
+                if self.is_bo_cleaning(tok.id) {
+                    if !self.pending_clean_bo_frees.contains(&tok) {
+                        self.pending_clean_bo_frees.push(tok);
+                    }
+                    continue;
+                }
                 #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
                 if self.use_unlocked_bo_free {
                     if let Some(ticket) = self
@@ -793,6 +851,9 @@ pub struct NmV2Device {
     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     lrz_tracker: Mutex<NmPm4LrzTracker>,
+    /// Phase 3 submission serializer (strictly ordered BEFORE `inner` so Phase 3 can release
+    /// `inner` during `dc cvac` cache cleaning without breaking FIFO submit/coherency ordering).
+    submit_lock: Mutex<()>,
     inner: Mutex<DeviceInner>,
 }
 
@@ -1012,6 +1073,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         plan_pool: Mutex::new(Vec::with_capacity(MAX_POOLED_PLANS)),
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
+        submit_lock: Mutex::new(()),
         inner: Mutex::new(DeviceInner {
             backend,
             registry,
@@ -1049,6 +1111,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             use_unlocked_bo_free: wait_fence_handle.is_some(),
             #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
             pending_unlocked_bo_frees: Vec::new(),
+            cleaning_bo_ids: Vec::new(),
+            pending_clean_bo_frees: Vec::new(),
             clean_roots_scratch: Vec::with_capacity(32),
             scoped_imports_scratch: Vec::with_capacity(64),
             scoped_idx_scratch: metal_plan::FxHashMap::default(),
@@ -2621,6 +2685,16 @@ fn resource_destroy_locked(
                 g.cache.remove(tok);
                 (NM_V2_OK, NM_V2_DESTROY_FREED)
             } else {
+                if g.is_bo_cleaning(token_id) {
+                    if !g.pending_clean_bo_frees.contains(&tok) {
+                        g.pending_clean_bo_frees.push(tok);
+                    }
+                    if track_ex_status {
+                        g.pending_ex_roots.insert(key);
+                        return (NM_V2_OK, NM_V2_DESTROY_PENDING);
+                    }
+                    return (NM_V2_OK, NM_V2_DESTROY_FREED);
+                }
                 if !track_ex_status {
                     g.poll_status_page_retire();
                     let retire_fence = g.last_submitted_fence;
@@ -7932,6 +8006,34 @@ fn batch_commit_impl(
             core::mem::replace(&mut *p, replacement)
         };
 
+        // Check optional profiler trigger files outside `d.inner.lock()` (avoids VFS `stat()` under mutex).
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        let (prof_mode_pre, prof_trig_hit_pre, prof_trig_path_pre) = {
+            static PROF_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+            let prof_mode = *PROF_MODE.get_or_init(|| {
+                match std::env::var("NATIVE_METAL_PROFILE_PASSES").as_deref() {
+                    Ok("2") => 2u8,
+                    Ok(v) if !v.is_empty() && v != "0" => 1u8,
+                    _ => 0u8,
+                }
+            });
+            static PID_TRIGGER_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let pid_trig = PID_TRIGGER_PATH
+                .get_or_init(|| format!("/tmp/nm_prof_trigger_{}", std::process::id()));
+            let mut hit = false;
+            let mut path: Option<String> = None;
+            if prof_mode == 0 {
+                if (next_id % 10) == 0 && std::path::Path::new(pid_trig).exists() {
+                    hit = true;
+                    path = Some(pid_trig.clone());
+                } else if (next_id % 60) == 0 && std::path::Path::new("/tmp/nm_prof_trigger").exists() {
+                    hit = true;
+                    path = Some("/tmp/nm_prof_trigger".to_string());
+                }
+            }
+            (prof_mode, hit, path)
+        };
+
         // Phase 1 (locked): drain queued CPU writes, resolve registry/hazards/cache ownership
         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
@@ -8139,36 +8241,14 @@ fn batch_commit_impl(
             let mut prof_trigger_path: Option<String> = None;
             #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
             {
-                static PROF_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-                let prof_mode = *PROF_MODE.get_or_init(|| {
-                    match std::env::var("NATIVE_METAL_PROFILE_PASSES").as_deref() {
-                        Ok("2") => 2u8,
-                        Ok(v) if !v.is_empty() && v != "0" => 1u8,
-                        _ => 0u8,
-                    }
-                });
-                let prof_on = prof_mode != 0;
-                static PID_TRIGGER_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-                let pid_trig = PID_TRIGGER_PATH
-                    .get_or_init(|| format!("/tmp/nm_prof_trigger_{}", std::process::id()));
+                let prof_mode = prof_mode_pre;
                 let sub_idx = g.telemetry.submit_count;
                 let has_work = (prepared.telemetry.gmem_pass_count
                     + prepared.telemetry.sysmem_pass_count)
                     >= 2;
-                let pid_trig_hit = !prof_on
-                    && has_work
-                    && (sub_idx % 10) == 0
-                    && std::path::Path::new(pid_trig).exists();
-                let global_trig_hit = !prof_on
-                    && !pid_trig_hit
-                    && has_work
-                    && (sub_idx % 60) == 0
-                    && std::path::Path::new("/tmp/nm_prof_trigger").exists();
-                let trigger_hit = pid_trig_hit || global_trig_hit;
-                if pid_trig_hit {
-                    prof_trigger_path = Some(pid_trig.clone());
-                } else if global_trig_hit {
-                    prof_trigger_path = Some("/tmp/nm_prof_trigger".to_string());
+                let trigger_hit = has_work && prof_trig_hit_pre;
+                if trigger_hit {
+                    prof_trigger_path = prof_trig_path_pre;
                 }
                 static PROF_START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
                 let prof_start = *PROF_START.get_or_init(|| {
@@ -8436,10 +8516,101 @@ fn batch_commit_impl(
         };
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         let seg_res = &borrowed_pm4.0;
+        // Phase 2B (UNLOCKED): Validate C++ emitter pointers and slice IB1/IB2 segments outside
+        // `d.inner.lock()` so heap Vec allocations and slice checks never stall concurrent threads!
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        let validated_pm4 = if seg_res.segment_count == 0 {
+            None
+        } else {
+            if seg_res.segments.is_null()
+                || (seg_res.word_count > 0 && seg_res.words.is_null())
+                || (seg_res.ib2_word_count > 0 && seg_res.ib2_words.is_null())
+                || (seg_res.ib2_patch_count > 0 && seg_res.ib2_patches.is_null())
+            {
+                let sc = seg_res.segment_count;
+                let wc = seg_res.word_count;
+                let i2w = seg_res.ib2_word_count;
+                let i2p = seg_res.ib2_patch_count;
+                if let Ok(mut g) = d.inner.lock() {
+                    g.last_error = format!(
+                        "pm4 emitter returned null ptrs segs={} words={} ib2_words={} ib2_patches={}",
+                        sc, wc, i2w, i2p
+                    );
+                }
+                return NM_V2_ERR_EMIT;
+            }
+            let all_words = if seg_res.word_count == 0 {
+                &[]
+            } else {
+                unsafe { core::slice::from_raw_parts(seg_res.words, seg_res.word_count as usize) }
+            };
+            let segs = unsafe {
+                core::slice::from_raw_parts(seg_res.segments, seg_res.segment_count as usize)
+            };
+            let ib2_words = if seg_res.ib2_word_count == 0 {
+                &[]
+            } else {
+                unsafe {
+                    core::slice::from_raw_parts(seg_res.ib2_words, seg_res.ib2_word_count as usize)
+                }
+            };
+            let ib2_patches = if seg_res.ib2_patch_count == 0 {
+                &[]
+            } else {
+                unsafe {
+                    core::slice::from_raw_parts(
+                        seg_res.ib2_patches,
+                        seg_res.ib2_patch_count as usize,
+                    )
+                }
+            };
+            let Ok((slices, per_seg_patches)) =
+                validate_and_slice_segments_with_ib2(all_words, segs, ib2_words, ib2_patches)
+            else {
+                let sc = seg_res.segment_count;
+                let wc = seg_res.word_count;
+                let i2w = seg_res.ib2_word_count;
+                let i2p = seg_res.ib2_patch_count;
+                if let Ok(mut g) = d.inner.lock() {
+                    g.last_error = format!(
+                        "pm4 emitter invalid segment/ib2 slice segs={} words={} ib2_words={} ib2_patches={}",
+                        sc, wc, i2w, i2p
+                    );
+                }
+                return NM_V2_ERR_EMIT;
+            };
+            let has_compute = segs.iter().any(|s| (s.flags & 0x8u32) != 0);
+            let has_render = segs.iter().any(|s| (s.flags & 0x20u32) != 0);
+            Some((all_words, segs, ib2_words, slices, per_seg_patches, has_compute, has_render))
+        };
 
-        // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
-        let Ok(mut g) = d.inner.lock() else {
+        // Phase 3: Serialize GPU submitters via `d.submit_lock` (ordered BEFORE `d.inner`) so
+        // `dc cvac` cache cleaning can execute outside `d.inner.lock()` while keeping strict FIFO
+        // cache coherency & submission ordering across threads.
+        let Ok(_submit_guard) = d.submit_lock.lock() else {
             return NM_V2_ERR_FAULT;
+        };
+        struct CleanPinGuard<'a> {
+            inner: &'a std::sync::Mutex<DeviceInner>,
+            active: bool,
+        }
+        impl Drop for CleanPinGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.cleaning_bo_ids.clear();
+                        g.drain_pending_clean_bo_frees();
+                    }
+                }
+            }
+        }
+        let mut clean_pin_guard = CleanPinGuard {
+            inner: &d.inner,
+            active: false,
+        };
+        let mut g = match d.inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => return NM_V2_ERR_FAULT,
         };
         d.drain_pending_cpu_writes(&mut g);
 
@@ -8580,6 +8751,80 @@ fn batch_commit_impl(
             );
         }
         let mut clean_err: Option<(NmResourceToken, _)> = None;
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        {
+            let mut clean_spans: Vec<(usize, usize)> = Vec::new();
+            let mut resolved_cleans: Vec<(NmResourceToken, Option<(u32, u64)>, u64)> =
+                Vec::with_capacity(clean_roots.len());
+            let mut total_clean_calls = 0u64;
+            let mut total_clean_bytes = 0u64;
+            for &(root_tok, managed_info) in &clean_roots {
+                let (span_res, cleaned_bytes) = if let Some((_, sz_bytes)) = managed_info {
+                    match g.root_dirty_byte_range.get(&root_tok.id).copied() {
+                        Some(Some((s, e))) if e > s => (
+                            g.backend.resolve_gpu_visible_clean_span(root_tok, s, e - s),
+                            e - s,
+                        ),
+                        _ => (
+                            g.backend.resolve_gpu_visible_clean_span(root_tok, 0, u64::MAX),
+                            sz_bytes,
+                        ),
+                    }
+                } else {
+                    (
+                        g.backend.resolve_gpu_visible_clean_span(root_tok, 0, u64::MAX),
+                        0,
+                    )
+                };
+                match span_res {
+                    Ok(Some((ptr, len))) => {
+                        if len > 0 {
+                            clean_spans.push((ptr, len));
+                            g.cleaning_bo_ids.push(root_tok.id);
+                            total_clean_calls = total_clean_calls.saturating_add(1);
+                            total_clean_bytes = total_clean_bytes.saturating_add(len as u64);
+                        }
+                        resolved_cleans.push((root_tok, managed_info, cleaned_bytes));
+                    }
+                    Ok(None) => {
+                        resolved_cleans.push((root_tok, managed_info, cleaned_bytes));
+                    }
+                    Err(e) => {
+                        g.cleaning_bo_ids.clear();
+                        clean_err = Some((root_tok, e));
+                        break;
+                    }
+                }
+            }
+            if clean_err.is_none() {
+                if !clean_spans.is_empty() {
+                    clean_pin_guard.active = true;
+                    drop(g);
+                    for &(ptr, len) in &clean_spans {
+                        backend_xnu_adreno::clean_dcache_range_unlocked(ptr as *const u8, len);
+                    }
+                    g = match d.inner.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return NM_V2_ERR_FAULT,
+                    };
+                    g.cleaning_bo_ids.clear();
+                    clean_pin_guard.active = false;
+                    g.drain_pending_clean_bo_frees();
+                    d.drain_pending_cpu_writes(&mut g);
+                    g.backend.note_unlocked_cpu_clean(total_clean_calls, total_clean_bytes);
+                }
+                for (root_tok, managed_info, cleaned_bytes) in resolved_cleans {
+                    g.root_dirty_byte_range.remove(&root_tok.id);
+                    if let Some((cur_gen, _)) = managed_info {
+                        g.root_cleaned_cpu_gen.insert(root_tok.id, cur_gen);
+                        g.telemetry.cache_clean_calls = g.telemetry.cache_clean_calls.saturating_add(1);
+                        g.telemetry.cache_clean_bytes =
+                            g.telemetry.cache_clean_bytes.saturating_add(cleaned_bytes);
+                    }
+                }
+            }
+        }
+        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
         for &(root_tok, managed_info) in &clean_roots {
             let (clean_res, cleaned_bytes) = if let Some((_, sz_bytes)) = managed_info {
                 match g.root_dirty_byte_range.get(&root_tok.id).copied() {
@@ -8755,69 +9000,7 @@ fn batch_commit_impl(
 
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         let fence = {
-            let submit_res = if seg_res.segment_count == 0 {
-                // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
-                let nop = [0x7010_0001u32, 0u32];
-                g.backend
-                    .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
-            } else {
-                // P1-2 + NM02 G2-2: Validate C++ emitter pointers (IB1 + IB2 + patches) before
-                // constructing Rust slices so malformed/corrupt FFI output can never UB or panic.
-                if seg_res.segments.is_null()
-                    || (seg_res.word_count > 0 && seg_res.words.is_null())
-                    || (seg_res.ib2_word_count > 0 && seg_res.ib2_words.is_null())
-                    || (seg_res.ib2_patch_count > 0 && seg_res.ib2_patches.is_null())
-                {
-                    let sc = seg_res.segment_count;
-                    let wc = seg_res.word_count;
-                    let i2w = seg_res.ib2_word_count;
-                    let i2p = seg_res.ib2_patch_count;
-                    g.last_error = format!(
-                        "pm4 emitter returned null ptrs segs={} words={} ib2_words={} ib2_patches={}",
-                        sc, wc, i2w, i2p
-                    );
-                    return NM_V2_ERR_EMIT;
-                }
-                let all_words = if seg_res.word_count == 0 {
-                    &[]
-                } else {
-                    unsafe { core::slice::from_raw_parts(seg_res.words, seg_res.word_count as usize) }
-                };
-                let segs = unsafe {
-                    core::slice::from_raw_parts(seg_res.segments, seg_res.segment_count as usize)
-                };
-                let ib2_words = if seg_res.ib2_word_count == 0 {
-                    &[]
-                } else {
-                    unsafe {
-                        core::slice::from_raw_parts(seg_res.ib2_words, seg_res.ib2_word_count as usize)
-                    }
-                };
-                let ib2_patches = if seg_res.ib2_patch_count == 0 {
-                    &[]
-                } else {
-                    unsafe {
-                        core::slice::from_raw_parts(
-                            seg_res.ib2_patches,
-                            seg_res.ib2_patch_count as usize,
-                        )
-                    }
-                };
-                let Ok((slices, per_seg_patches)) =
-                    validate_and_slice_segments_with_ib2(all_words, segs, ib2_words, ib2_patches)
-                else {
-                    let sc = seg_res.segment_count;
-                    let wc = seg_res.word_count;
-                    let i2w = seg_res.ib2_word_count;
-                    let i2p = seg_res.ib2_patch_count;
-                    g.last_error = format!(
-                        "pm4 emitter invalid segment/ib2 slice segs={} words={} ib2_words={} ib2_patches={}",
-                        sc, wc, i2w, i2p
-                    );
-                    return NM_V2_ERR_EMIT;
-                };
-                let has_compute = segs.iter().any(|s| (s.flags & 0x8u32) != 0);
-                let has_render = segs.iter().any(|s| (s.flags & 0x20u32) != 0);
+            let submit_res = if let Some((all_words, segs, ib2_words, slices, per_seg_patches, has_compute, has_render)) = validated_pm4 {
                 let has_shaders = has_compute || has_render;
                 let dump_min = diag.dump_min;
                 let dump_max = diag.dump_max;
@@ -8944,6 +9127,11 @@ fn batch_commit_impl(
                     }
                     r
                 }
+            } else {
+                // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
+                let nop = [0x7010_0001u32, 0u32];
+                g.backend
+                    .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
             };
             drop(borrowed_pm4);
             match submit_res {
@@ -9038,11 +9226,16 @@ fn batch_commit_impl(
         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
         let prof_submit_id = g.telemetry.submit_count;
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        let unlocked_bo_frees = NmV2Device::take_unlocked_bo_frees(&mut g);
+        drop(g);
+        drop(_submit_guard);
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        d.flush_unlocked_bo_frees(unlocked_bo_frees);
         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path);
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
             if let Some(ptok) = prof_ts_tok {
-                drop(g);
                 let _ = nm_v2_wait_fence(dev, fence.value, 5_000_000_000);
                 if let Ok(mut g2) = d.inner.lock() {
                     let _ = g2.backend.make_cpu_visible(ptok);

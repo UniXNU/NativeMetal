@@ -3,6 +3,7 @@
 #include "native_metal/fence_contract.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -569,34 +570,34 @@ namespace {
 
 // Translate Adreno 6xx/7xx context & A2D register offsets to Adreno 8xx (gen8_2_1 / Adreno 840)
 // offsets, generated directly from Mesa a6xx.xml.h. Only called when IbWriter::is_a840() is true.
-static uint32_t remap_a840_reg(uint32_t reg) {
+static constexpr uint16_t remap_a840_reg_slow(uint32_t reg) {
     // Array register ranges moved on A8XX:
     if (reg >= 0x8010u && reg < 0x8010u + 16u * 6u) {
-        return 0x82d0u + (reg - 0x8010u); // GRAS_CL_VIEWPORT[0..15]
+        return static_cast<uint16_t>(0x82d0u + (reg - 0x8010u)); // GRAS_CL_VIEWPORT[0..15]
     }
     if (reg >= 0x8070u && reg < 0x8070u + 16u * 2u) {
-        return 0x80c0u + (reg - 0x8070u); // GRAS_CL_VIEWPORT_ZCLAMP[0..15]
+        return static_cast<uint16_t>(0x80c0u + (reg - 0x8070u)); // GRAS_CL_VIEWPORT_ZCLAMP[0..15]
     }
     if (reg >= 0x80b0u && reg < 0x80b0u + 16u * 2u) {
-        return 0x8240u + (reg - 0x80b0u); // GRAS_SC_SCREEN_SCISSOR[0..15]
+        return static_cast<uint16_t>(0x8240u + (reg - 0x80b0u)); // GRAS_SC_SCREEN_SCISSOR[0..15]
     }
     if (reg >= 0x80d0u && reg < 0x80d0u + 16u * 2u) {
-        return 0x8270u + (reg - 0x80d0u); // GRAS_SC_VIEWPORT_SCISSOR[0..15]
+        return static_cast<uint16_t>(0x8270u + (reg - 0x80d0u)); // GRAS_SC_VIEWPORT_SCISSOR[0..15]
     }
     if (reg >= 0x8120u && reg < 0x8122u) {
-        return 0x8130u + (reg - 0x8120u); // GRAS_LRZ_QUALITY_LOOKUP_TABLE[0..1]
+        return static_cast<uint16_t>(0x8130u + (reg - 0x8120u)); // GRAS_LRZ_QUALITY_LOOKUP_TABLE[0..1]
     }
     if (reg >= 0x9200u && reg < 0x9208u) {
-        return 0x9240u + (reg - 0x9200u); // VPC_VARYING_INTERP_MODE[0..7]
+        return static_cast<uint16_t>(0x9240u + (reg - 0x9200u)); // VPC_VARYING_INTERP_MODE[0..7]
     }
     if (reg >= 0x9208u && reg < 0x9210u) {
-        return 0x9248u + (reg - 0x9208u); // VPC_VARYING_REPLACE_MODE[0..7]
+        return static_cast<uint16_t>(0x9248u + (reg - 0x9208u)); // VPC_VARYING_REPLACE_MODE[0..7]
     }
     if (reg >= 0x9212u && reg < 0x9216u) {
-        return 0x9252u + (reg - 0x9212u); // VPC_VARYING_LM_TRANSFER_CNTL[0..3]
+        return static_cast<uint16_t>(0x9252u + (reg - 0x9212u)); // VPC_VARYING_LM_TRANSFER_CNTL[0..3]
     }
     if (reg >= 0x921au && reg < 0x921au + 4u * 7u) {
-        return 0x9184u + (reg - 0x921au); // VPC_SO[0..3]
+        return static_cast<uint16_t>(0x9184u + (reg - 0x921au)); // VPC_SO[0..3]
     }
 
     switch (reg) {
@@ -716,8 +717,30 @@ static uint32_t remap_a840_reg(uint32_t reg) {
     case 0x9b09u: return 0x9b16u; // PC_ATTR_BUF_GMEM_SIZE
     case 0xab20u: return 0xab09u; // SP_GFX_USIZE
     case 0xab21u: return 0xab07u; // SP_WINDOW_OFFSET
-    default: return reg;
+    default: return static_cast<uint16_t>(reg);
     }
+}
+
+static constexpr uint32_t kA840LutBase = 0x8000u;
+static constexpr uint32_t kA840LutSize = 0x1c00u; // 0x8000..0x9BFF (14 KiB)
+
+static constexpr std::array<uint16_t, kA840LutSize> make_a840_reg_lut() {
+    std::array<uint16_t, kA840LutSize> lut{};
+    for (uint32_t i = 0; i < kA840LutSize; ++i) {
+        lut[i] = remap_a840_reg_slow(kA840LutBase + i);
+    }
+    return lut;
+}
+
+static const std::array<uint16_t, kA840LutSize> kA840RegLut = make_a840_reg_lut();
+
+static inline uint32_t remap_a840_reg(uint32_t reg) {
+    if (reg >= kA840LutBase && reg < kA840LutBase + kA840LutSize) {
+        return kA840RegLut[reg - kA840LutBase];
+    }
+    if (__builtin_expect(reg == 0xab20u, 0)) return 0xab09u;
+    if (__builtin_expect(reg == 0xab21u, 0)) return 0xab07u;
+    return reg;
 }
 
 // Adreno 840 (0x44050a31, 18 MiB GMEM, 6 CCUs, a8xx_gen2 + a8xx_vpc_cache_lg) GMEM cache layout
@@ -805,6 +828,11 @@ NmEmitStatus IbWriter::emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t 
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     if (!is_a840()) {
+        return emit_pkt4_raw(reg, values, count);
+    }
+    const uint32_t reg_end = reg + count;
+    if (reg_end <= kA840LutBase ||
+        (reg >= kA840LutBase + kA840LutSize && (reg_end <= 0xab20u || reg > 0xab21u))) {
         return emit_pkt4_raw(reg, values, count);
     }
     // Remap each register in the run and coalesce contiguous A8XX runs into PKT4 packets.
@@ -951,6 +979,13 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
     }
     if (!is_a840()) {
         return emit_context_reg_bunch_raw(reg_vals, count);
+    }
+    if (count <= 64u) {
+        std::pair<uint32_t, uint32_t> stack_remapped[64];
+        for (size_t i = 0; i < count; ++i) {
+            stack_remapped[i] = {remap_a840_reg(reg_vals[i].first), reg_vals[i].second};
+        }
+        return emit_context_reg_bunch_raw(stack_remapped, count);
     }
     std::vector<std::pair<uint32_t, uint32_t>> remapped(count);
     for (size_t i = 0; i < count; ++i) {

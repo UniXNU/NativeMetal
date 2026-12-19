@@ -1005,7 +1005,8 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         }
     }
 
-    let mut cpps = Vec::with_capacity(attachments.len());
+    let mut cpps = [0u32; 20];
+    let mut cpp_count = 0usize;
     let mut min_cpp = u32::MAX;
     let mut cpp_total = 0u32;
     for check in attachments {
@@ -1033,18 +1034,30 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
                 reason: "zero_bpp_attachment",
             };
         }
+        if cpp_count >= cpps.len() {
+            return RenderModeDecision::Sysmem {
+                reason: "too_many_gmem_attachments",
+            };
+        }
         min_cpp = min_cpp.min(cpp);
         cpp_total = cpp_total.saturating_add(cpp);
-        cpps.push(cpp);
+        cpps[cpp_count] = cpp;
+        cpp_count += 1;
         if !check.skip_stencil_plane
             && !check.stencil_plane_only
             && att.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
         {
             // Allocate separate 1B/px * samples stencil plane in GMEM (#214.3, Mesa tu_pass.cc).
+            if cpp_count >= cpps.len() {
+                return RenderModeDecision::Sysmem {
+                    reason: "too_many_gmem_attachments",
+                };
+            }
             let stencil_cpp = samples;
             min_cpp = min_cpp.min(stencil_cpp);
             cpp_total = cpp_total.saturating_add(stencil_cpp);
-            cpps.push(stencil_cpp);
+            cpps[cpp_count] = stencil_cpp;
+            cpp_count += 1;
         }
     }
 
@@ -1061,7 +1074,7 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
     let mut rem_cpp = cpp_total;
     let mut max_pixels = u32::MAX;
 
-    for cpp in cpps {
+    for &cpp in &cpps[..cpp_count] {
         let align = (cpp >> block_align_shift).max(1);
         let raw_blocks = (gmem_blocks * cpp) / rem_cpp;
         let nblocks = (raw_blocks & !(align - 1)).max(align);

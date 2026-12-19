@@ -315,6 +315,11 @@ impl IovaAllocator {
 
 /// Explicit ARM64 cache-line maintenance (64B CTR_EL0.DminLine safe stride).
 #[inline]
+pub fn clean_dcache_range_unlocked(ptr: *const u8, len: usize) {
+    arm64_clean_dcache_range(ptr, len);
+}
+
+#[inline]
 fn arm64_clean_dcache_range(ptr: *const u8, len: usize) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -604,6 +609,46 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn status_page_active(&self) -> bool {
         self.status_page.is_some() && self.status_epoch_valid
+    }
+
+    /// Resolve a CPU cache-clean span `(cpu_ptr_usize, clean_len)` for `token` without running
+    /// `dc cvac` yet, so callers can execute `clean_dcache_range_unlocked` outside `DeviceInner`'s
+    /// mutex while keeping BOs pinned against concurrent `free_bo`.
+    pub fn resolve_gpu_visible_clean_span(
+        &self,
+        token: NmResourceToken,
+        byte_offset: u64,
+        byte_len: u64,
+    ) -> Result<Option<(usize, usize)>, XnuAdrenoError> {
+        let bo = self
+            .bos
+            .get(&token.id)
+            .filter(|b| b.token == token)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        if bo.as_generation != self.address_space_generation {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "BO belongs to lost address-space generation",
+            ));
+        }
+        if (bo.descriptor.visibility.capability_flags
+            & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
+            != 0
+        {
+            if let Some(ptr) = bo.cpu_ptr {
+                if byte_offset < bo.size_bytes && byte_len > 0 {
+                    let avail = bo.size_bytes - byte_offset;
+                    let clean_len = byte_len.min(avail);
+                    let clean_ptr = unsafe { ptr.add(byte_offset as usize) };
+                    return Ok(Some((clean_ptr as usize, clean_len as usize)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn note_unlocked_cpu_clean(&mut self, clean_calls: u64, clean_bytes: u64) {
+        self.cpu_clean_count = self.cpu_clean_count.saturating_add(clean_calls);
+        self.cpu_clean_bytes = self.cpu_clean_bytes.saturating_add(clean_bytes);
     }
 
     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
