@@ -16701,6 +16701,16 @@ static inline uint32_t nm_v2_lease_only_use_res_flag(void) {
     return sFlag;
 }
 
+// Compute-only (!isRt && isStorage) MTLHeap textures skip CPU UBWC flag-plane clear on
+// overlapping makeAliasable reuse and lack the RT GPU flag-init path; MPSImageGaussianBlur
+// (Apple Music lyrics background) aliases 7 RGBA16Float intermediates in one CB, causing
+// TPL1/stib to misread stale pixel bytes as UBWC flag headers. Default compute-only heap
+// textures to NM_LAYOUT_TILED_6_3 unless NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=0 opts in.
+static inline BOOL nm_v2_heap_cs_only_ubwc_allowed(void) {
+    const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
+    return (e && e[0] == '0' && e[1] == '\0') ? YES : NO;
+}
+
 static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *desc,
                                                         uint16_t fmt,
                                                         NSUInteger sampleCount,
@@ -16722,10 +16732,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_STORAGE_UBWC");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
-    static const BOOL sDisableHeapCsOnlyUbwc = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
+    const BOOL allowHeapCsOnlyUbwc = nm_v2_heap_cs_only_ubwc_allowed();
     if (sDisableHeapTiled || is3D || sampleCount != 1) {
         return NM_LAYOUT_LINEAR;
     }
@@ -16762,7 +16769,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const BOOL wantUbwc =
             !sDisableHeapUbwc && !isSmallHeapRt &&
             ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
-             (!isRt && isStorage && !sDisableHeapCsOnlyUbwc && !isSmallCsOnly));
+             (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnly));
         if (wantUbwc) {
             NmA740Ubwc4Layout ubwc{};
             if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
@@ -16791,7 +16798,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         nm_v2_is_bc_format(fmt) == 0u &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
         ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
-         (!isRt && isStorage && !sDisableHeapCsOnlyUbwc && !isSmallCsOnlyMip))) {
+         (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnlyMip))) {
         NmA740Ubwc4MipLayout ubwcMip{};
         if (nm_a740_compute_ubwc4_mip_layout((uint32_t)desc.width, (uint32_t)desc.height,
                                              fmt, 1u, (uint32_t)mips, (uint32_t)slices,

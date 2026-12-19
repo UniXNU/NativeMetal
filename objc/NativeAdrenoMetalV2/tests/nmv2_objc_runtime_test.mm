@@ -5718,6 +5718,67 @@ static void test_a740_scheduled_present_and_ios_feature_sets(id<MTLDevice> dev) 
     printf("PASS: A740 priority=1 default + scheduledPresent default OFF (A750 ON / A740 =1 opt-in) + FIFO + macOS supportsFeatureSet\n");
 }
 
+static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevice> dev) {
+    // 1. NMV2Texture::gpuHandle MUST equal gpuResourceID._impl (Tier-2 bindless slot), never raw GPU VA.
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:32
+                                                                                 height:32
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    assert(tex != nil);
+    const uint64_t rid = tex.gpuResourceID._impl;
+    const uint64_t handle = ((uint64_t (*)(id, SEL))objc_msgSend)(tex, sel_registerName("gpuHandle"));
+    const uint64_t addr = ((uint64_t (*)(id, SEL))objc_msgSend)(tex, sel_registerName("gpuAddress"));
+    assert(rid != 0ULL && rid < 65536ULL);
+    assert(handle == rid);
+    assert(addr != 0ULL && addr != handle);
+
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:sd];
+    assert(smp != nil);
+    const uint64_t srid = smp.gpuResourceID._impl;
+    const uint64_t shandle = ((uint64_t (*)(id, SEL))objc_msgSend)(smp, sel_registerName("gpuHandle"));
+    assert(srid != 0ULL && srid < 4096ULL && shandle == srid);
+
+    // 2. Compute-only (!RenderTarget && ShaderWrite) MTLHeap texture defaults to TILED_6_3
+    //    (preventing UBWC flag-plane corruption across makeAliasable MPS blur intermediates),
+    //    while RT heap textures keep UBWC_4 and NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=0 opts back in.
+    MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+    hd.size = 4u * 1024u * 1024u;
+    hd.storageMode = MTLStorageModePrivate;
+    hd.type = MTLHeapTypeAutomatic;
+    id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+    assert(heap != nil);
+
+    MTLTextureDescriptor *csDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                      width:512
+                                                                                     height:512
+                                                                                  mipmapped:NO];
+    csDesc.storageMode = MTLStorageModePrivate;
+    csDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+
+    unsetenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
+    id<MTLTexture> csTexDefault = [heap newTextureWithDescriptor:csDesc];
+    assert(csTexDefault != nil);
+    assert(nm_v2_host_test_texture_layout(csTexDefault) == NM_LAYOUT_TILED_6_3);
+
+    MTLTextureDescriptor *rtDesc = [csDesc copy];
+    rtDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> rtTex = [heap newTextureWithDescriptor:rtDesc];
+    assert(rtTex != nil);
+    assert(nm_v2_host_test_texture_layout(rtTex) == NM_LAYOUT_UBWC_4);
+
+    setenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC", "0", 1);
+    id<MTLTexture> csTexOptIn = [heap newTextureWithDescriptor:csDesc];
+    assert(csTexOptIn != nil);
+    assert(nm_v2_host_test_texture_layout(csTexOptIn) == NM_LAYOUT_UBWC_4);
+    unsetenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
+
+    printf("PASS: NMV2Texture::gpuHandle == gpuResourceID._impl + compute-only MTLHeap defaults to TILED_6_3\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -5781,6 +5842,7 @@ int main() {
         NMV2_RUN_TEST(test_iosurface_active_ro_then_rw_shadow_fallback, dev);
         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
+        NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
