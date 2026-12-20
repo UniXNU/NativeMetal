@@ -54,6 +54,63 @@ static bool last_reg_value(const std::vector<uint32_t> &words, uint32_t reg, uin
     return found;
 }
 
+#if NM_PM4_ENABLE_A8XX
+// Every value written to `reg` by PKT4 or CP_CONTEXT_REG_BUNCH, in stream order.
+static std::vector<uint32_t> reg_writes(const uint32_t *words, uint32_t word_count, uint32_t reg) {
+    std::vector<uint32_t> out;
+    for (uint32_t i = 0; i < word_count;) {
+        const uint32_t hdr = words[i];
+        const uint32_t type = hdr >> 28u;
+        if (type == 4u) {
+            const uint32_t base = (hdr >> 8u) & 0x3FFFFu;
+            const uint32_t cnt = hdr & 0x7Fu;
+            for (uint32_t k = 0; k < cnt; ++k) {
+                if (base + k == reg) out.push_back(words[i + 1u + k]);
+            }
+            i += 1u + cnt;
+        } else if (type == 7u) {
+            const uint32_t op = (hdr >> 16u) & 0x7Fu;
+            const uint32_t cnt = hdr & 0x7FFFu;
+            if (op == CP_CONTEXT_REG_BUNCH) {
+                for (uint32_t k = 0; k + 1u < cnt; k += 2u) {
+                    if (words[i + 1u + k] == reg) out.push_back(words[i + 2u + k]);
+                }
+            }
+            i += 1u + cnt;
+        } else {
+            break;
+        }
+    }
+    return out;
+}
+
+// A8XX keeps extra copies of the bin size (Turnip tu6_emit_bin_size<A8XX>): every GRAS_SC_BIN_CNTL
+// write must come with TPL1/A2D/SP bin sizes and the per-attachment GMEM dimensions for the same bin.
+static void check_a830_bin_size_regs(const uint32_t *words, uint32_t word_count, bool expect_gmem_bin) {
+    const std::vector<uint32_t> bin = reg_writes(words, word_count, GRAS_SC_BIN_CNTL(A8XX).reg);
+    assert(!bin.empty());
+    std::vector<uint32_t> size_fields;
+    std::vector<uint32_t> dims;
+    bool saw_gmem_bin = false;
+    for (const uint32_t v : bin) {
+        const uint32_t binw = (v & 0x3FFu) << 5u;
+        const uint32_t binh = ((v >> 16u) & 0x7FFu) << 4u;
+        size_fields.push_back(v & 0x07FF03FFu);
+        dims.push_back(binw | (binh << 16u));
+        saw_gmem_bin |= binw != 0u;
+    }
+    assert(saw_gmem_bin == expect_gmem_bin);
+    assert(reg_writes(words, word_count, TPL1_BIN_SIZE(A8XX).reg) == size_fields);
+    assert(reg_writes(words, word_count, TPL1_A2D_BIN_SIZE(A8XX).reg) == size_fields);
+    assert(reg_writes(words, word_count, SP_BIN_SIZE(A8XX).reg) == size_fields);
+    for (int i = 0; i < 8; i++) {
+        assert(reg_writes(words, word_count, RB_MRT_GMEM_DIMENSION_REG(A8XX, i).reg) == dims);
+    }
+    assert(reg_writes(words, word_count, RB_DEPTH_GMEM_DIMENSION(A8XX).reg) == dims);
+    assert(reg_writes(words, word_count, RB_STENCIL_GMEM_DIMENSION(A8XX).reg) == dims);
+}
+#endif
+
 namespace {
 
 void assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(const uint32_t *words, uint32_t word_count,
@@ -1237,6 +1294,22 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     // #214.1: Verify ZERO non-context regs inside CP_CONTEXT_REG_BUNCH and WFI+PKT4 RB_CCU_CNTL.
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
     nm_pm4_a740_result_free(&res);
+#if NM_PM4_ENABLE_A8XX
+    {
+        // Bring-up builds: the same SYSMEM 3D batch for Adreno 830 (<rd_3d>.a830).
+        NmPm4SegmentedResult r8{};
+        NmPm4EmitConfig cfg8{4096, 256, 1024, 128, NM_ADRENO830_CHIP_ID};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg8, &r8) == NM_EMIT_OK);
+        check_a830_bin_size_regs(r8.words, r8.word_count, false);
+        if (rd_3d_path) {
+            const std::string rd8 = std::string(rd_3d_path) + ".a830";
+            assert(nm_pm4_a740_write_rd_for_chip(&r8, 0x0000000109000000ULL, rd8.c_str(),
+                                                 NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
+        }
+        nm_pm4_a740_result_free(&r8);
+        std::printf("PASS: A830 SYSMEM 3D batch emits with A8XX bin size registers\n");
+    }
+#endif
 
     // Negative 1: Unmatched GMEM BEGIN_PASS (no END_PASS) rejected strictly (Contract 3)
     {
@@ -2079,6 +2152,22 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
     // #214.1: Verify ZERO non-context regs inside CP_CONTEXT_REG_BUNCH and WFI+PKT4 RB_CCU_CNTL.
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
     nm_pm4_a740_result_free(&res);
+#if NM_PM4_ENABLE_A8XX
+    {
+        // Bring-up builds: the same two GMEM passes for Adreno 830 (<rd_gmem>.a830).
+        NmPm4SegmentedResult r8{};
+        NmPm4EmitConfig cfg8{16384, 256, 1024, 128, NM_ADRENO830_CHIP_ID};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg8, &r8) == NM_EMIT_OK);
+        check_a830_bin_size_regs(r8.words, r8.word_count, true);
+        if (rd_gmem_path) {
+            const std::string rd8 = std::string(rd_gmem_path) + ".a830";
+            assert(nm_pm4_a740_write_rd_for_chip(&r8, 0x000000010C000000ULL, rd8.c_str(),
+                                                 NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
+        }
+        nm_pm4_a740_result_free(&r8);
+        std::printf("PASS: A830 GMEM passes emit with A8XX bin size registers\n");
+    }
+#endif
 }
 
 // #214.1 Raw PM4 Packet Walker:

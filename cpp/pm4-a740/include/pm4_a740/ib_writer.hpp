@@ -667,6 +667,38 @@ public:
 #endif
         return __CP_ALWAYS_ON_COUNTER<A7XX>({}).reg;
     }
+    // A8XX bin size beyond GRAS_SC_BIN_CNTL/RB_CNTL: TPL1, A2D and SP keep their own copy and every
+    // RB attachment has a GMEM dimension (Turnip tu6_emit_bin_size, CHIP >= A8XX; all eight MRTs and
+    // depth/stencil get the bin extent, 0 for SYSMEM). Callers emit it between RB_CNTL and
+    // RB_RESOLVE_CNTL_3 like Turnip. Nothing on A7XX.
+    template <chip CHIP>
+    NmEmitStatus emit_bin_size_extras(uint32_t bin_w, uint32_t bin_h) {
+        if constexpr (CHIP >= A8XX) {
+            NmEmitStatus st = emit_reg32(TPL1_BIN_SIZE(CHIP, .binw = bin_w, .binh = bin_h));
+            if (st != NM_EMIT_OK) return st;
+            st = emit_reg32(TPL1_A2D_BIN_SIZE(CHIP, .binw = bin_w, .binh = bin_h));
+            if (st != NM_EMIT_OK) return st;
+            st = emit_reg32(SP_BIN_SIZE(CHIP, .binw = bin_w, .binh = bin_h));
+            if (st != NM_EMIT_OK) return st;
+            uint32_t mrt_dims[8];
+            for (int i = 0; i < 8; i++) {
+                mrt_dims[i] = static_cast<uint32_t>(
+                    RB_MRT_GMEM_DIMENSION_REG(CHIP, i, .width = bin_w, .height = bin_h).value);
+            }
+            st = emit_pkt4(RB_MRT_GMEM_DIMENSION_REG(CHIP, 0).reg, mrt_dims, 8);
+            if (st != NM_EMIT_OK) return st;
+            const auto depth_dim = RB_DEPTH_GMEM_DIMENSION(CHIP, .width = bin_w, .height = bin_h);
+            const auto stencil_dim = RB_STENCIL_GMEM_DIMENSION(CHIP, .width = bin_w, .height = bin_h);
+            static_assert(RB_STENCIL_GMEM_DIMENSION(CHIP).reg == RB_DEPTH_GMEM_DIMENSION(CHIP).reg + 1u);
+            const uint32_t zs_dims[2] = {static_cast<uint32_t>(depth_dim.value),
+                                         static_cast<uint32_t>(stencil_dim.value)};
+            return emit_pkt4(depth_dim.reg, zs_dims, 2);
+        } else {
+            (void)bin_w;
+            (void)bin_h;
+            return NM_EMIT_OK;
+        }
+    }
     [[nodiscard]] bool concurrent_bin_active() const { return concurrent_bin_active_; }
     // Adreno 750 Concurrent Binning BV->BR on-chip synchronization barrier (Mesa tu_cmd_buffer.cc:518-558):
     // stalls BV until BR has completed all preceding work/cache cleans before BV reads BR-produced buffers.

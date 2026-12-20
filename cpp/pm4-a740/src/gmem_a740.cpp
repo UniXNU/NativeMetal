@@ -2423,6 +2423,8 @@ static NmEmitStatus emit_gmem_binning_pass_begin_for(IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(rb_cntl);
     if (st != NM_EMIT_OK) return st;
+    st = writer.emit_bin_size_extras<CHIP>(plan.bin_w, plan.bin_h);
+    if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(res_cntl3);
     if (st != NM_EMIT_OK) return st;
 
@@ -2749,6 +2751,8 @@ static NmEmitStatus emit_gmem_tile_begin_for(IbWriter &writer,
     st = writer.emit_reg32(gras_bin);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(rb_cntl);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_bin_size_extras<CHIP>(plan.bin_w, plan.bin_h);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(res_cntl3);
     if (st != NM_EMIT_OK) return st;
@@ -3749,6 +3753,8 @@ static NmEmitStatus emit_gmem_pass_epilogue_for(IbWriter &writer) {
     st = writer.emit_reg32(gras_bin_sys);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(rb_cntl_sys);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_bin_size_extras<CHIP>(0, 0);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(res_cntl3_sys);
     if (st != NM_EMIT_OK) return st;

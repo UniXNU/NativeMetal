@@ -1613,6 +1613,8 @@ static NmEmitStatus emit_sysmem_render_pass_begin_mrt_for(IbWriter &writer, cons
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(rb_cntl_sys);
     if (st != NM_EMIT_OK) return st;
+    st = writer.emit_bin_size_extras<CHIP>(0, 0);
+    if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(res_cntl3_sys);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(vfd_rm_sys);
