@@ -110,6 +110,82 @@ pub mod map_flag {
     pub const REQUIRE_UNCACHED: u32 = 1;
 }
 
+/// The direct form of the v2 ABI served by the onepluspad-2pro-macos `Sm8750Gpu` kext (Adreno 830,
+/// `adreno830/NativeAdrenoABI.h` + `AGXDeviceUserClient::externalMethod`): the same open type
+/// `0x4147`, but each method is its own IOKit selector `1..=16` taking exactly its wire record, with
+/// no `'NTNL'` tunnel header and no `0xC0DE` mailbox. Methods `17..=21` do not exist there (its
+/// selector 17 is the compositor's `DisplayHold`), and its `Query` flags are another namespace.
+pub mod direct {
+    use core::mem::size_of;
+
+    use super::{
+        method, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
+        NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
+        NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
+        NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiMetadata, NativeAdrenoAbiParams,
+        NativeAdrenoAbiQueue, NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus,
+        NativeAdrenoAbiSubmit, NativeAdrenoAbiSubmitReply, NativeAdrenoAbiTimestamp,
+        NativeAdrenoAbiWaitFence,
+    };
+
+    /// Highest method the direct table serves.
+    pub const MAX_METHOD: u32 = method::BO_IMPORT;
+
+    /// Stand-in "tunnel selector" for the raw IOKit helpers (`call_tunnel_raw`,
+    /// `wait_fence_tunnel_raw`, `wait_fence_handle`): call the ABI method itself as the selector.
+    /// Real selectors are below 256.
+    pub const SELECTOR: u32 = u32::MAX;
+
+    /// `NativeAdrenoAbiParams::flags` as the direct kernel defines them.
+    pub mod kernel_params_flags {
+        /// `NativeAdrenoParamsHostImport`: `BoImport` pins the caller's pages.
+        pub const HOST_IMPORT: u32 = 1;
+        /// `NativeAdrenoParamsGpuPrivate`: `BoAlloc` takes `contiguous = 4` (no CPU access).
+        /// The same bit is `params_flags::MEMORY_PRESSURE` in the tunnel ABI.
+        pub const GPU_PRIVATE: u32 = 4;
+    }
+
+    /// Exact `(input, output)` struct sizes of a direct method, or `None` when the kernel has no
+    /// such selector. `IOUserClient::externalMethod` refuses any other size with
+    /// `kIOReturnBadArgument` before the method runs.
+    pub const fn wire_sizes(abi_method: u32) -> Option<(usize, usize)> {
+        Some(match abi_method {
+            method::QUERY => (0, size_of::<NativeAdrenoAbiParams>()),
+            method::BO_ALLOC => (size_of::<NativeAdrenoAbiBoAlloc>(), size_of::<NativeAdrenoAbiBoAllocReply>()),
+            method::BO_MAP => (size_of::<NativeAdrenoAbiBoMap>(), size_of::<NativeAdrenoAbiBoMapReply>()),
+            method::BO_FREE => (size_of::<NativeAdrenoAbiBoFree>(), 0),
+            method::SUBMIT => (size_of::<NativeAdrenoAbiSubmit>(), size_of::<NativeAdrenoAbiSubmitReply>()),
+            method::WAIT_FENCE => (size_of::<NativeAdrenoAbiWaitFence>(), 0),
+            method::GET_TIMESTAMP => (0, size_of::<NativeAdrenoAbiTimestamp>()),
+            method::GET_STATUS => (0, size_of::<NativeAdrenoAbiStatus>()),
+            method::SET_METADATA => (size_of::<NativeAdrenoAbiMetadata>(), 0),
+            method::GET_METADATA => (size_of::<NativeAdrenoAbiMetadata>(), size_of::<NativeAdrenoAbiMetadata>()),
+            method::CREATE_QUEUE => (size_of::<NativeAdrenoAbiQueue>(), size_of::<NativeAdrenoAbiQueueReply>()),
+            method::CLOSE_QUEUE => (size_of::<NativeAdrenoAbiQueue>(), 0),
+            method::BO_CPU_MAP => (size_of::<NativeAdrenoAbiBoCpuMap>(), size_of::<NativeAdrenoAbiBoCpuMapReply>()),
+            method::BO_CPU_UNMAP => (size_of::<NativeAdrenoAbiBoCpuUnmap>(), 0),
+            method::GET_DEVICE_INFO => (0, size_of::<NativeAdrenoAbiDeviceInfo>()),
+            method::BO_IMPORT => (size_of::<NativeAdrenoAbiBoImport>(), size_of::<NativeAdrenoAbiBoAllocReply>()),
+            _ => return None,
+        })
+    }
+
+    /// Maps the direct kernel's `Query` flags onto `params_flags`. Only host import has a
+    /// counterpart; GPU-private allocation is not used here, and none of the tunnel-only features
+    /// (owned coherence, memory pressure, manifest submits, the `'STAT'` page, coherent or uncached
+    /// import probes) exist on this kernel.
+    pub const fn translate_params_flags(kernel_flags: u32) -> u32 {
+        if (kernel_flags & kernel_params_flags::HOST_IMPORT) != 0 {
+            super::params_flags::HOST_IMPORT
+        } else {
+            0
+        }
+    }
+
+    /// Byte offset of `NativeAdrenoAbiParams::flags` in a `Query` reply.
+    pub const PARAMS_FLAGS_OFFSET: usize = core::mem::offset_of!(NativeAdrenoAbiParams, flags);
+}
+
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NativeAdrenoAbiParams {

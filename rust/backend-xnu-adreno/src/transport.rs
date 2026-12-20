@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::mem::size_of;
 
 use native_metal_schema::{
-    ADRENO740_CHIP_ID, ADRENO740_GMEM_BASE, ADRENO740_GMEM_BYTES, ADRENO740_HIGHEST_BANK_BIT,
+    ADRENO740_CHIP_ID, ADRENO830_CHIP_ID, ADRENO740_GMEM_BASE, ADRENO740_GMEM_BYTES, ADRENO740_HIGHEST_BANK_BIT,
     ADRENO740_MACROTILE_MODE, ADRENO740_UBWC_SWIZZLE, ADRENO740_UBWC_VERSION,
     ADRENO740_UCHE_TRAP_BASE, ADRENO740_VA_SIZE, ADRENO740_VA_START, GOP_SCANOUT_HEIGHT,
     GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_TOTAL_BYTES, GOP_SCANOUT_WIDTH,
@@ -47,6 +47,64 @@ where
         }
     }
     None
+}
+
+/// `kIOReturnBadArgument`: what `IOUserClient::externalMethod` answers for a record of the wrong size.
+pub const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+
+/// Checks a call against the direct kernel's selector table (`abi::direct`) before it is sent, and
+/// answers the way that kernel would: `UnsupportedMethod` when it has no such selector (17..=21, the
+/// handoff methods), `kIOReturnBadArgument` when a record's size differs (for instance the 3872-byte
+/// scoped-import `Submit`, which the backend then retries as the plain 3104-byte one).
+pub fn direct_wire_check(abi_method: u32, input_len: usize, output_len: usize) -> Result<(), XnuAdrenoError> {
+    match crate::abi::direct::wire_sizes(abi_method) {
+        None => Err(XnuAdrenoError::UnsupportedMethod(abi_method)),
+        Some((i, o)) if i != input_len || o != output_len => Err(XnuAdrenoError::IoKitError {
+            method: abi_method,
+            status: K_IORETURN_BAD_ARGUMENT,
+        }),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Rewrites a successful direct reply into the tunnel ABI's terms: the `Query` flags
+/// (`abi::direct::translate_params_flags`). Every other record is identical.
+pub fn direct_translate_reply(abi_method: u32, output: &mut [u8]) {
+    const OFF: usize = crate::abi::direct::PARAMS_FLAGS_OFFSET;
+    if abi_method == method::QUERY && output.len() == size_of::<NativeAdrenoAbiParams>() {
+        let mut flags = [0u8; 4];
+        flags.copy_from_slice(&output[OFF..OFF + 4]);
+        let translated = crate::abi::direct::translate_params_flags(u32::from_le_bytes(flags));
+        output[OFF..OFF + 4].copy_from_slice(&translated.to_le_bytes());
+    }
+}
+
+/// Which channels `IoKitAdrenoTransport::open` may use (`NATIVE_METAL_XNU_TRANSPORT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelPolicy {
+    /// Tunnel selector probe, then the mailbox, then the direct table (default). The kernels
+    /// that serve a tunnel answer first, so their behaviour does not change; the direct kernel
+    /// refuses every probe (`kIOReturnBadArgument` for the two selectors whose record is 8
+    /// bytes, `BoFree` and `CloseQueue`, as the probe names no live object) and has no mailbox.
+    Auto,
+    /// Tunnel or mailbox only.
+    Tunnel,
+    /// Direct table only (skips the 256-selector probe).
+    Direct,
+}
+
+impl ChannelPolicy {
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("NATIVE_METAL_XNU_TRANSPORT").ok().as_deref())
+    }
+
+    pub fn parse(v: Option<&str>) -> Self {
+        match v.map(str::trim) {
+            Some(t) if t.eq_ignore_ascii_case("direct") => Self::Direct,
+            Some(t) if t.eq_ignore_ascii_case("tunnel") => Self::Tunnel,
+            _ => Self::Auto,
+        }
+    }
 }
 
 pub trait XnuAdrenoTransport: Send {
@@ -144,6 +202,36 @@ pub mod iokit {
     enum TransportChannel {
         Tunnel { selector: u32 },
         Mailbox { base: *mut u32, seq: u32, poisoned: bool },
+        /// Selector = ABI method, exact records (`abi::direct`; the Adreno 830 `Sm8750Gpu` kext).
+        Direct,
+    }
+
+    /// One direct-table call (`abi::direct`): checks the record sizes, calls the method as the
+    /// selector with no tunnel header and translates the reply.
+    pub fn call_direct_raw(
+        connect: IoConnect,
+        abi_method: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, XnuAdrenoError> {
+        direct_wire_check(abi_method, input.len(), output.len())?;
+        let mut out_len = output.len();
+        let (in_ptr, out_ptr, out_len_ptr) = (
+            if input.is_empty() { core::ptr::null() } else { input.as_ptr() },
+            if out_len == 0 { core::ptr::null_mut() } else { output.as_mut_ptr() },
+            if out_len == 0 { core::ptr::null_mut() } else { &mut out_len as *mut usize },
+        );
+        let kr: IoReturn = unsafe {
+            IOConnectCallStructMethod(connect, abi_method, in_ptr, input.len(), out_ptr, out_len_ptr)
+        };
+        if kr != KERN_SUCCESS {
+            return Err(XnuAdrenoError::IoKitError {
+                method: abi_method,
+                status: kr,
+            });
+        }
+        direct_translate_reply(abi_method, &mut output[..out_len]);
+        Ok(out_len)
     }
 
     pub struct IoKitAdrenoTransport {
@@ -164,6 +252,9 @@ pub mod iokit {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<usize, XnuAdrenoError> {
+        if selector == crate::abi::direct::SELECTOR {
+            return call_direct_raw(connect, abi_method, input, output);
+        }
         let total_len = 8 + input.len();
         let mut stack_buf = [0u8; 4096];
         let mut heap_buf: Vec<u8>;
@@ -266,6 +357,9 @@ pub mod iokit {
             timeout_ns,
         };
         let req_bytes = as_bytes(&req);
+        if selector == crate::abi::direct::SELECTOR {
+            return call_direct_raw(connect, method::WAIT_FENCE, req_bytes, &mut []).map(|_| ());
+        }
         let mut buf = [0u8; 8 + core::mem::size_of::<NativeAdrenoAbiWaitFence>()];
         buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
         buf[4..8].copy_from_slice(&method::WAIT_FENCE.to_le_bytes());
@@ -292,8 +386,29 @@ pub mod iokit {
     impl IoKitAdrenoTransport {
         /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`),
         /// probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,
-        /// and falls back to the `0xC0DE` shared mailbox page if no selector is admitted (#179.3).
+        /// and falls back to the `0xC0DE` shared mailbox page if no selector is admitted (#179.3),
+        /// then to the direct table (`abi::direct`) -- see `ChannelPolicy`.
         pub fn open(accelerator_service: IoService) -> Result<Self, XnuAdrenoError> {
+            Self::open_with_policy(accelerator_service, ChannelPolicy::from_env())
+        }
+
+        /// Direct `Query` on selector 1 with exact records: true when the kernel serves the direct
+        /// table at ABI version 2.
+        fn probe_direct(connect: IoConnect) -> Result<(), IoReturn> {
+            let mut params = NativeAdrenoAbiParams::default();
+            match call_direct_raw(connect, method::QUERY, &[], crate::abi::as_bytes_mut(&mut params)) {
+                Ok(n) if n == size_of::<NativeAdrenoAbiParams>()
+                    && params.abi_version == NATIVE_ADRENO_ABI_VERSION => Ok(()),
+                Ok(_) => Err(-1),
+                Err(XnuAdrenoError::IoKitError { status, .. }) => Err(status),
+                Err(_) => Err(-1),
+            }
+        }
+
+        pub fn open_with_policy(
+            accelerator_service: IoService,
+            policy: ChannelPolicy,
+        ) -> Result<Self, XnuAdrenoError> {
             if accelerator_service == 0 {
                 return Err(XnuAdrenoError::InvalidArgument("null accelerator io_service_t"));
             }
@@ -308,6 +423,24 @@ pub mod iokit {
             };
             if kr != KERN_SUCCESS || connect == 0 {
                 return Err(XnuAdrenoError::IoKitError { method: 0, status: kr });
+            }
+
+            if policy == ChannelPolicy::Direct {
+                return match Self::probe_direct(connect) {
+                    Ok(()) => Ok(Self {
+                        connect,
+                        channel: TransportChannel::Direct,
+                    }),
+                    Err(status) => {
+                        unsafe {
+                            let _ = IOServiceClose(connect);
+                        }
+                        Err(XnuAdrenoError::IoKitError {
+                            method: method::QUERY,
+                            status,
+                        })
+                    }
+                };
             }
 
             let mut probe_hdr = [0u8; 8];
@@ -372,6 +505,13 @@ pub mod iokit {
                 }
             }
 
+            if policy == ChannelPolicy::Auto && Self::probe_direct(connect).is_ok() {
+                return Ok(Self {
+                    connect,
+                    channel: TransportChannel::Direct,
+                });
+            }
+
             unsafe {
                 let _ = IOServiceClose(connect);
             }
@@ -387,15 +527,22 @@ pub mod iokit {
 
         /// Returns `(connect, selector)` if running over direct sandbox-admitted tunnel
         /// (allowing lock-free `WAIT_FENCE`), or `None` if using the single-page `0xC0DE` mailbox.
+        /// On the direct table the selector is `abi::direct::SELECTOR`, which the raw helpers
+        /// (`call_tunnel_raw`, `wait_fence_tunnel_raw`) route to `call_direct_raw`.
         pub const fn wait_fence_handle(&self) -> Option<(IoConnect, u32)> {
             match self.channel {
                 TransportChannel::Tunnel { selector } => Some((self.connect, selector)),
+                TransportChannel::Direct => Some((self.connect, crate::abi::direct::SELECTOR)),
                 TransportChannel::Mailbox { .. } => None,
             }
         }
 
         pub const fn is_mailbox(&self) -> bool {
             matches!(self.channel, TransportChannel::Mailbox { .. })
+        }
+
+        pub const fn is_direct(&self) -> bool {
+            matches!(self.channel, TransportChannel::Direct)
         }
 
         fn call_mailbox(
@@ -507,6 +654,7 @@ pub mod iokit {
                 TransportChannel::Mailbox { base, seq, poisoned } => {
                     Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
                 }
+                TransportChannel::Direct => call_direct_raw(self.connect, abi_method, input, output),
                 TransportChannel::Tunnel { selector } => {
                     let total_len = 8 + input.len();
                     let mut stack_buf = [0u8; 4096];
@@ -668,7 +816,13 @@ struct MockKernelBo {
 unsafe impl Send for MockKernelBo {}
 
 pub struct MockXnuTransport {
+    /// `Query` flags. With `direct_abi` they are the direct kernel's (`abi::direct::kernel_params_flags`).
     pub params_flags: u32,
+    /// Emulate the direct kernel (`abi::direct`, the Adreno 830 `Sm8750Gpu` kext): exact records for
+    /// methods 1..=16 only, its `Query` flags, no `'STAT'` page.
+    pub direct_abi: bool,
+    /// Chip the emulated kernel reports (`GET_DEVICE_INFO`): Adreno 740 facts, or Adreno 830's.
+    pub chip_id: u32,
     pub va_size_override: Option<u64>,
     pub fail_method: Option<u32>,
     pub fail_map_cpu_view: bool,
@@ -730,6 +884,8 @@ impl Default for MockXnuTransport {
         });
         Self {
             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
+            direct_abi: false,
+            chip_id: ADRENO740_CHIP_ID,
             va_size_override: None,
             fail_method: None,
             fail_map_cpu_view: false,
@@ -768,7 +924,28 @@ impl Default for MockXnuTransport {
     }
 }
 
+/// Adreno 830 facts the `Sm8750Gpu` kext reports (`Adreno830Start.cpp` `GetDeviceInfo`; its hostsim
+/// `infoA830`): 12 MiB GMEM at the KGSL 64 MiB alignment, the 4 GiB aperture's first client window,
+/// highest bank bit 16, swizzle levels 2+3, 8-channel macrotiles, UBWC 5.
+pub const MOCK_A830_GMEM_BYTES: u32 = 12 << 20;
+pub const MOCK_A830_GMEM_BASE: u64 = 0x0400_0000;
+pub const MOCK_A830_VA_START: u64 = 0x2000_0000;
+pub const MOCK_A830_VA_SIZE: u64 = 0xE000_0000;
+pub const MOCK_A830_UBWC_VERSION: u32 = 5;
+
 impl MockXnuTransport {
+    /// The Adreno 830 kernel as onepluspad-2pro-macos ships it: direct table, host import and
+    /// GPU-private allocation advertised, no owned coherence.
+    pub fn a830_direct() -> Self {
+        Self {
+            direct_abi: true,
+            chip_id: ADRENO830_CHIP_ID,
+            params_flags: crate::abi::direct::kernel_params_flags::HOST_IMPORT
+                | crate::abi::direct::kernel_params_flags::GPU_PRIVATE,
+            ..Self::default()
+        }
+    }
+
     pub fn live_bo_count(&self) -> usize {
         self.bos.len()
     }
@@ -802,8 +979,9 @@ impl MockXnuTransport {
     }
 }
 
-impl XnuAdrenoTransport for MockXnuTransport {
-    fn call_tunnel(
+impl MockXnuTransport {
+    /// The emulated kernel's side of a call (records in, records out).
+    fn mock_kernel_call(
         &mut self,
         abi_method: u32,
         input: &[u8],
@@ -825,6 +1003,25 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     max_bo_bytes: 512 * 1024 * 1024,
                 };
                 let b = as_bytes(&p);
+                output[..b.len()].copy_from_slice(b);
+                Ok(b.len())
+            }
+            method::GET_DEVICE_INFO if self.chip_id == ADRENO830_CHIP_ID => {
+                let info = NativeAdrenoAbiDeviceInfo {
+                    chip_id: ADRENO830_CHIP_ID,
+                    gmem_bytes: MOCK_A830_GMEM_BYTES,
+                    gmem_base: MOCK_A830_GMEM_BASE,
+                    uche_trap_base: ADRENO740_UCHE_TRAP_BASE,
+                    va_start: MOCK_A830_VA_START,
+                    va_size: self.va_size_override.unwrap_or(MOCK_A830_VA_SIZE),
+                    highest_bank_bit: ADRENO740_HIGHEST_BANK_BIT,
+                    ubwc_swizzle: ADRENO740_UBWC_SWIZZLE,
+                    macrotile_mode: ADRENO740_MACROTILE_MODE,
+                    ubwc_version: MOCK_A830_UBWC_VERSION,
+                    flags: device_flags::CLIENT_IOVA,
+                    reserved: 0,
+                };
+                let b = as_bytes(&info);
                 output[..b.len()].copy_from_slice(b);
                 Ok(b.len())
             }
@@ -1413,6 +1610,25 @@ impl XnuAdrenoTransport for MockXnuTransport {
             _ => Err(XnuAdrenoError::UnsupportedMethod(abi_method)),
         }
     }
+}
+
+impl XnuAdrenoTransport for MockXnuTransport {
+    fn call_tunnel(
+        &mut self,
+        abi_method: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, XnuAdrenoError> {
+        if !self.direct_abi {
+            return self.mock_kernel_call(abi_method, input, output);
+        }
+        // The direct kernel behind `IoKitAdrenoTransport`'s `Direct` channel: the same checks and
+        // reply translation `call_direct_raw` applies around the IOKit call.
+        direct_wire_check(abi_method, input.len(), output.len())?;
+        let n = self.mock_kernel_call(abi_method, input, output)?;
+        direct_translate_reply(abi_method, &mut output[..n]);
+        Ok(n)
+    }
 
     fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
         if self.fail_map_cpu_view {
@@ -1431,7 +1647,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
     }
 
     fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {
-        if (self.params_flags & params_flags::STATUS_PAGE) != 0 {
+        if !self.direct_abi && (self.params_flags & params_flags::STATUS_PAGE) != 0 {
             Some(&*self.status_page_box as *const NativeAdrenoSharedStatus)
         } else {
             None

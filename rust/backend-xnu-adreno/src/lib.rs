@@ -5408,6 +5408,151 @@ mod tests {
     }
 
     #[test]
+    fn direct_abi_wire_table_policy_and_query_flag_translation() {
+        use crate::abi::direct;
+        use crate::transport::{
+            direct_translate_reply, direct_wire_check, ChannelPolicy, K_IORETURN_BAD_ARGUMENT,
+        };
+        // The onepluspad Sm8750Gpu dispatch table (AGXDeviceUserClient::externalMethod), in order.
+        let table: [(usize, usize); 16] = [
+            (0, 24), (16, 8), (32, 8), (8, 0), (3104, 8), (16, 0), (0, 8), (0, 16),
+            (80, 0), (80, 80), (8, 8), (8, 0), (8, 16), (16, 0), (0, 64), (16, 8),
+        ];
+        for (i, &(inp, out)) in table.iter().enumerate() {
+            let m = i as u32 + 1;
+            assert_eq!(direct::wire_sizes(m), Some((inp, out)), "method {m}");
+            assert!(direct_wire_check(m, inp, out).is_ok());
+            assert_eq!(
+                direct_wire_check(m, inp + 8, out),
+                Err(XnuAdrenoError::IoKitError { method: m, status: K_IORETURN_BAD_ARGUMENT })
+            );
+        }
+        assert_eq!(direct::MAX_METHOD, 16);
+        // The scoped-import Submit (3872 B) is refused like the kernel would, so the backend retries plain.
+        assert_eq!(
+            direct_wire_check(method::SUBMIT, core::mem::size_of::<NativeAdrenoAbiSubmitScoped>(), 8),
+            Err(XnuAdrenoError::IoKitError { method: method::SUBMIT, status: K_IORETURN_BAD_ARGUMENT })
+        );
+        for m in [0, method::SET_PRIORITY, method::NOTE, method::SUBMIT_MANIFEST, method::GET_SURFACE_GEN,
+                  method::SUBMIT_MANIFEST_FLEX, NATIVE_ADRENO_HANDOFF_BASE + NGP_METHOD_MODE] {
+            assert_eq!(direct_wire_check(m, 0, 0), Err(XnuAdrenoError::UnsupportedMethod(m)));
+        }
+        // Query flags: the direct kernel's GPU-private bit is the tunnel ABI's MEMORY_PRESSURE bit.
+        assert_eq!(direct::kernel_params_flags::GPU_PRIVATE, params_flags::MEMORY_PRESSURE);
+        assert_eq!(direct::translate_params_flags(1 | 4), params_flags::HOST_IMPORT);
+        assert_eq!(direct::translate_params_flags(4), 0);
+        assert_eq!(direct::translate_params_flags(0xFFFF_FFFE), 0);
+        let mut p = NativeAdrenoAbiParams { abi_version: 2, input_bits: 36, output_bits: 40, flags: 5, max_bo_bytes: 1 << 28 };
+        direct_translate_reply(method::QUERY, as_bytes_mut(&mut p));
+        assert_eq!(p, NativeAdrenoAbiParams { abi_version: 2, input_bits: 36, output_bits: 40, flags: 1, max_bo_bytes: 1 << 28 });
+        let mut st = NativeAdrenoAbiStatus { faults: 5, suspends: 5 };
+        direct_translate_reply(method::GET_STATUS, as_bytes_mut(&mut st));
+        assert_eq!(st, NativeAdrenoAbiStatus { faults: 5, suspends: 5 });
+
+        assert_eq!(ChannelPolicy::parse(None), ChannelPolicy::Auto);
+        assert_eq!(ChannelPolicy::parse(Some("")), ChannelPolicy::Auto);
+        assert_eq!(ChannelPolicy::parse(Some(" Direct ")), ChannelPolicy::Direct);
+        assert_eq!(ChannelPolicy::parse(Some("tunnel")), ChannelPolicy::Tunnel);
+        assert_eq!(ChannelPolicy::parse(Some("mailbox")), ChannelPolicy::Auto);
+    }
+
+    #[test]
+    fn direct_abi_backend_flow_fits_the_exact_records() {
+        use crate::abi::direct::kernel_params_flags;
+        // The direct kernel with Adreno 740 facts, so the existing backend runs end to end: every
+        // call it makes must fit the exact-size table (the mock refuses others like the kernel).
+        let mut tr = MockXnuTransport::default();
+        tr.direct_abi = true;
+        tr.params_flags = kernel_params_flags::HOST_IMPORT | kernel_params_flags::GPU_PRIVATE;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        assert_eq!(backend.params().flags, params_flags::HOST_IMPORT);
+        assert!(!backend.owned_is_coherent());
+        assert!(!backend.status_page_active());
+        assert!(!backend.manifest_submit_active());
+        assert!(!backend.has_memory_pressure().unwrap(), "GPU_PRIVATE must not read as MEMORY_PRESSURE");
+
+        // Owned BO: non-coherent, so the CPU cleans (dc cvac + dsb sy) before GPU use.
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 8192,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 8192,
+            height: 1,
+            stride_bytes: 8192,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let owned = backend.allocate_or_import(&req).unwrap();
+        backend.write_bo(owned.token, 0, b"A830").unwrap();
+        backend.make_gpu_visible(owned.token).unwrap();
+        assert!(backend.cpu_clean_count >= 1);
+        assert_eq!(&backend.read_bo(owned.token, 0, 4).unwrap(), b"A830");
+
+        // Host import, then a scoped submit naming it: the 3872-byte scoped record is refused
+        // locally, the backend falls back to the plain 3104-byte Submit and stops trying.
+        #[repr(align(4096))]
+        struct AlignedPage([u8; 4096]);
+        let mut page = Box::new(AlignedPage([0u8; 4096]));
+        let imp = backend
+            .allocate_or_import(&ResourceAllocRequest {
+                external_handle: Some(page.0.as_mut_ptr() as u64),
+                kind: ResourceKind::ExternalIoSurface as u16,
+                size_bytes: 4096,
+                width: 4096,
+                stride_bytes: 4096,
+                ..req
+            })
+            .unwrap();
+        let nop_ib = [0x7010_0001u32, 0u32];
+        let f1 = backend.submit_ibs_scoped(&[&nop_ib], &[(imp.token, true)], None, 1_000_000).unwrap();
+        assert!(!backend.scoped_submit_supported);
+        let f2 = backend.submit_ibs(&[&nop_ib], Some(f1), 1_000_000).unwrap();
+        assert!(backend.wait(f2, 1_000_000).unwrap());
+        let _ = backend.retire(f2).unwrap();
+        assert_eq!(backend.transport().submitted_ib_count, 2);
+        assert_eq!(backend.transport().manifest_submit_calls, 0);
+        let _ = backend.query_timestamp().unwrap();
+        backend.poll_status().unwrap();
+
+        // Methods the direct kernel does not serve fail cleanly instead of reaching its selector 17.
+        assert_eq!(backend.set_priority(1, 2), Err(XnuAdrenoError::UnsupportedMethod(method::SET_PRIORITY)));
+        assert_eq!(backend.transport().last_priority, None);
+        assert!(matches!(backend.query_gop_mode(), Err(XnuAdrenoError::UnsupportedMethod(_))));
+
+        backend.free_bo(owned.token).unwrap();
+        backend.free_bo(imp.token).unwrap();
+        drop(page);
+        backend.purge_ib_pool(); // pooled IB BOs / PM4 ring
+        assert_eq!(backend.transport().live_bo_count(), 0);
+    }
+
+    #[test]
+    fn a830_direct_kernel_reports_its_facts_and_waits_for_the_a8xx_backend() {
+        use crate::transport::{MOCK_A830_GMEM_BASE, MOCK_A830_GMEM_BYTES, MOCK_A830_VA_START};
+        let mut tr = MockXnuTransport::a830_direct();
+        let mut info = NativeAdrenoAbiDeviceInfo::default();
+        tr.call_tunnel(method::GET_DEVICE_INFO, &[], as_bytes_mut(&mut info)).unwrap();
+        assert_eq!(info.chip_id, native_metal_schema::ADRENO830_CHIP_ID);
+        assert_eq!((info.gmem_bytes, info.gmem_base), (MOCK_A830_GMEM_BYTES, MOCK_A830_GMEM_BASE));
+        assert_eq!(info.va_start, MOCK_A830_VA_START);
+        assert_eq!(info.ubwc_version, 5);
+        assert_eq!(info.flags, crate::abi::device_flags::CLIENT_IOVA);
+        assert!(tr.map_status_page().is_none());
+        // Adreno 830 is known but not yet driven end to end by this backend.
+        assert_eq!(
+            XnuAdrenoBackend::new(MockXnuTransport::a830_direct(), 1).err(),
+            Some(XnuAdrenoError::UnsupportedChip(native_metal_schema::ADRENO830_CHIP_ID))
+        );
+    }
+
+    #[test]
     fn iova_reclamation_and_coalescing_survive_1000x_loops_in_tiny_va_window() {
         // Tiny 64 KiB VA window: bump allocator would fail at iteration 16,
         // coalescing free-list must survive 1000x BO alloc/free + 1000x IB submit/retire (#179.3).
