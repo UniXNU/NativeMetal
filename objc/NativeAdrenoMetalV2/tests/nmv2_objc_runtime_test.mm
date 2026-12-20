@@ -2692,7 +2692,7 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     [dShared replaceRegion:MTLRegionMake2D(20, 0, 16, 16) mipmapLevel:0 withBytes:depthPixels.data() bytesPerRow:16 * 4];
     [dShared replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:depthPixels.data() bytesPerRow:4];
 
-    // 8. r4-fix1 MUST-FIX #5: UBWC 4.0 Private texture (>64 KiB so standalone UBWC4) purge/restore preserves NM_LAYOUT_UBWC_4 (2) & 0xFF flags.
+    // 8. r4-fix1 MUST-FIX #5: UBWC 4.0 Private texture (>64 KiB so standalone UBWC4) purge/restore preserves NM_LAYOUT_UBWC_4 (2) & 0x1F flags.
     {
         MTLTextureDescriptor *uDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                          width:256 height:256 mipmapped:NO];

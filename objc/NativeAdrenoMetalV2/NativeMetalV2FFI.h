@@ -791,7 +791,7 @@ int32_t nm_v2_batch_bind_render_pipeline_full_ext2_sds(NmV2CommandBatch *batch,
                                                        uint64_t sds_bo_id, uint32_t sds_bo_gen,
                                                        uint16_t sds_bo_kind, uint16_t sds_bo_flags);
 
-/* nm04a: Re-init UBWC 4.0 flag plane (0xFF uncompressed) on pooled UBWC texture reuse. */
+/* nm04a: Re-init UBWC 4.0 flag plane (0x1F uncompressed) on pooled UBWC texture reuse. */
 int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
                                         uint64_t token_id, uint32_t token_gen,
                                         uint16_t token_kind, uint16_t token_flags,
