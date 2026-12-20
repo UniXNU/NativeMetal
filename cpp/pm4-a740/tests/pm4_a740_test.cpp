@@ -17682,6 +17682,34 @@ int main(int argc, char **argv) {
             assert(tpl_blt == static_cast<uint32_t>(TPL1_A2D_BLT_CNTL(
                 A7XX, .raw_copy = false, .type = A6XX_TEX_IMG_BUFFER, .start_offset_texels = 3u).value));
             assert(src_pitch == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = 260u).value));
+            uint32_t src_base7 = 0u;
+            assert(last_reg_br(out_t.words, __TPL1_A2D_SRC_TEXTURE_BASE<A7XX>({}).reg, &src_base7));
+            assert(src_base7 == static_cast<uint32_t>(cpt.buf_va & ~0x3FULL));
+#if NM_PM4_ENABLE_A8XX
+            // A830: gen8 has no START_OFFSET_TEXELS; the buffer source takes the unaligned byte address
+            // instead (Turnip r2d_src_buffer_unaligned<A8XX>), where A740 aligns it down to 64 B.
+            nm::pm4::IbLimits lim8 = lim;
+            lim8.chip_id = NM_ADRENO830_CHIP_ID;
+            const uint32_t reg_tpl_blt8 = TPL1_A2D_BLT_CNTL(A8XX, .type = A6XX_TEX_2D).reg;
+            const uint32_t reg_src_base8 = __TPL1_A2D_SRC_TEXTURE_BASE<A8XX>({}).reg;
+            const std::pair<const std::vector<uint8_t> *, uint64_t> a830_cases[] = {
+                {&b, cp.buf_va},
+                {&bt, cpt.buf_va},
+            };
+            for (const auto &[batch, va] : a830_cases) {
+                nm::pm4::SegmentedBatch out8;
+                assert(nm::pm4::emit_command_batch(batch->data(), batch->size(), 1, lim8, out8) == NM_EMIT_OK);
+                assert(count_pkt7_br(out8.words, static_cast<uint8_t>(CP_BLIT)) == 1u);
+                uint32_t blt8 = 0u, lo8 = 0u, hi8 = 0u;
+                assert(last_reg_br(out8.words, reg_tpl_blt8, &blt8));
+                assert(blt8 == static_cast<uint32_t>(TPL1_A2D_BLT_CNTL(
+                    A8XX, .raw_copy = false, .type = A6XX_TEX_IMG_BUFFER).value));
+                assert(last_reg_br(out8.words, reg_src_base8, &lo8));
+                assert(last_reg_br(out8.words, reg_src_base8 + 1u, &hi8));
+                assert(((static_cast<uint64_t>(hi8) << 32u) | lo8) == va);
+            }
+            std::printf("PASS: A830 unaligned B2T A2D uses the byte address (no START_OFFSET_TEXELS)\n");
+#endif
         }
 
         // 2. SYSMEM A2D Clear clipping: 2048x2048 D16 + RGBA8 pass with render_width=1672, render_height=1810

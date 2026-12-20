@@ -9771,7 +9771,11 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 const enum a6xx_tile_mode dst_tile = b2t ? tex_tile : TILE6_LINEAR;
                 const enum a3xx_color_swap src_swap = b2t ? plan_swap : tex_eff_swap;
                 const enum a3xx_color_swap dst_swap = b2t ? tex_eff_swap : plan_swap;
-                const uint64_t src_pixel_va = b2t ? b2t_plan.src_va_aligned : tex_pixel_va;
+                // A8XX buffer sources take a byte address and START_OFFSET_TEXELS is gone (Turnip
+                // r2d_src_buffer_unaligned<A8XX> leaves va unaligned), so the buffer VA goes in as is.
+                // For every plan that is not unaligned_src this equals src_va_aligned anyway.
+                const uint64_t b2t_src_va = (CHIP >= A8XX) ? cp.buf_va : b2t_plan.src_va_aligned;
+                const uint64_t src_pixel_va = b2t ? b2t_src_va : tex_pixel_va;
                 const uint64_t dst_pixel_va = b2t ? tex_pixel_va : cp.buf_va;
                 const uint32_t eff_copy_w = b2t_plan.eff_copy_w;
                 const uint32_t src_w = b2t ? eff_copy_w : cp.tex_width;
