@@ -38397,21 +38397,21 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         if (cb) [cb _endActiveParallelEncoder];
         return;
     }
-    @try {
-        NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
-        if (!realEnc) return;
-        NSUInteger idx = 0;
-        for (NMV2DeferredRenderCommandEncoder *sub in subs) {
-            if (idx > 0) {
-                [realEnc _resetSubEncoderState];
-            }
-            [sub _replayInto:realEnc];
-            ++idx;
+    struct ParallelEncGuard {
+        NMV2CommandBuffer *cb;
+        ~ParallelEncGuard() { [cb _endActiveParallelEncoder]; }
+    } guard{cb};
+    NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
+    if (!realEnc) return;
+    NSUInteger idx = 0;
+    for (NMV2DeferredRenderCommandEncoder *sub in subs) {
+        if (idx > 0) {
+            [realEnc _resetSubEncoderState];
         }
-        [realEnc endEncoding];
-    } @finally {
-        [cb _endActiveParallelEncoder];
+        [sub _replayInto:realEnc];
+        ++idx;
     }
+    [realEnc endEncoding];
 }
 - (void)dealloc {
     if (!_ended) {
