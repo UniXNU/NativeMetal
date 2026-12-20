@@ -243,14 +243,25 @@ struct NmA740SamplerDescParams {
     lod_bias: f32,
 }
 
+// Texture, sampler and buffer descriptors differ between A7XX and A8XX, so they are packed for the
+// chip the runner reports; UBO descriptors are the same on every chip.
 unsafe extern "C" {
-    fn nm_a740_pack_buffer_descriptor(gpu_va: u64, size_bytes: u64, out_dwords: *mut u32) -> i32;
-    fn nm_a740_pack_ubo_descriptor(gpu_va: u64, size_bytes: u64, out_dwords: *mut u32) -> i32;
-    fn nm_a740_pack_texture_descriptor(
-        params: *const NmA740TextureDescParams,
+    fn nm_a740_pack_buffer_descriptor_for_chip(
+        chip_id: u32,
+        gpu_va: u64,
+        size_bytes: u64,
         out_dwords: *mut u32,
     ) -> i32;
-    fn nm_a740_pack_sampler_descriptor(
+    fn nm_a740_pack_ubo_descriptor(gpu_va: u64, size_bytes: u64, out_dwords: *mut u32) -> i32;
+    fn nm_a740_pack_texture_descriptor_for_chip(
+        chip_id: u32,
+        params: *const NmA740TextureDescParams,
+        swizzle_rgba: *const u8,
+        min_lod_clamp: f32,
+        out_dwords: *mut u32,
+    ) -> i32;
+    fn nm_a740_pack_sampler_descriptor_for_chip(
+        chip_id: u32,
         params: *const NmA740SamplerDescParams,
         out_dwords: *mut u32,
     ) -> i32;
@@ -489,7 +500,9 @@ fn pack_f2_bindless_table(
     ubo_va: u64,
     tex_va: u64,
     rt_va: u64,
+    chip_id: u32,
 ) -> Result<Vec<u8>, String> {
+    let chip = crate::smoke_3d::emit_chip(chip_id);
     let mut table = vec![0u8; F2_BINDLESS_BO_BYTES as usize];
     let write_slot = |tbl: &mut [u8], slot: usize, dwords: &[u32; 16]| {
         let base = slot * 64;
@@ -501,13 +514,17 @@ fn pack_f2_bindless_table(
     if kind == Frame2CaseKind::LongCsInstrlenGt127IndirectTail {
         // Compute SSBO descriptors: slot 0 = in_buf (ubo_va, 256B), slot 1 = out_buf (rt_va, 256B).
         let mut in_dw = [0u32; 16];
-        let rc0 = unsafe { nm_a740_pack_buffer_descriptor(ubo_va, (F2_CS_ELEMS * 4) as u64, in_dw.as_mut_ptr()) };
+        let rc0 = unsafe {
+            nm_a740_pack_buffer_descriptor_for_chip(chip, ubo_va, (F2_CS_ELEMS * 4) as u64, in_dw.as_mut_ptr())
+        };
         if rc0 != 0 {
             return Err(format!("nm_a740_pack_buffer_descriptor(in_buf) failed: {rc0}"));
         }
         write_slot(&mut table, 0, &in_dw);
         let mut out_dw = [0u32; 16];
-        let rc1 = unsafe { nm_a740_pack_buffer_descriptor(rt_va, (F2_CS_ELEMS * 4) as u64, out_dw.as_mut_ptr()) };
+        let rc1 = unsafe {
+            nm_a740_pack_buffer_descriptor_for_chip(chip, rt_va, (F2_CS_ELEMS * 4) as u64, out_dw.as_mut_ptr())
+        };
         if rc1 != 0 {
             return Err(format!("nm_a740_pack_buffer_descriptor(out_buf) failed: {rc1}"));
         }
@@ -520,7 +537,7 @@ fn pack_f2_bindless_table(
         // 32-bit atomic.b.{and,or} tail RMW with 4B-rounded even 16-bit element count!
         let mut src_dw = [0u32; 16];
         let rc0 = unsafe {
-            nm_a740_pack_buffer_descriptor(ubo_va, F2_SSBO8_BYTES as u64, src_dw.as_mut_ptr())
+            nm_a740_pack_buffer_descriptor_for_chip(chip, ubo_va, F2_SSBO8_BYTES as u64, src_dw.as_mut_ptr())
         };
         if rc0 != 0 {
             return Err(format!("nm_a740_pack_buffer_descriptor(src63) failed: {rc0}"));
@@ -528,7 +545,7 @@ fn pack_f2_bindless_table(
         write_slot(&mut table, 0, &src_dw);
         let mut dst_dw = [0u32; 16];
         let rc1 = unsafe {
-            nm_a740_pack_buffer_descriptor(rt_va, F2_SSBO8_BYTES as u64, dst_dw.as_mut_ptr())
+            nm_a740_pack_buffer_descriptor_for_chip(chip, rt_va, F2_SSBO8_BYTES as u64, dst_dw.as_mut_ptr())
         };
         if rc1 != 0 {
             return Err(format!("nm_a740_pack_buffer_descriptor(dst63) failed: {rc1}"));
@@ -564,7 +581,9 @@ fn pack_f2_bindless_table(
         chroma_midpoint_y: 0,
     };
     let mut tex_dw = [0u32; 16];
-    let rc = unsafe { nm_a740_pack_texture_descriptor(&tex_params, tex_dw.as_mut_ptr()) };
+    let rc = unsafe {
+        nm_a740_pack_texture_descriptor_for_chip(chip, &tex_params, std::ptr::null(), 0.0, tex_dw.as_mut_ptr())
+    };
     if rc != 0 {
         return Err(format!("nm_a740_pack_texture_descriptor failed: {rc}"));
     }
@@ -589,7 +608,7 @@ fn pack_f2_bindless_table(
         lod_bias: 0.0,
     };
     let mut samp_dw = [0u32; 16];
-    let rc = unsafe { nm_a740_pack_sampler_descriptor(&samp_params, samp_dw.as_mut_ptr()) };
+    let rc = unsafe { nm_a740_pack_sampler_descriptor_for_chip(chip, &samp_params, samp_dw.as_mut_ptr()) };
     if rc != 0 {
         return Err(format!("nm_a740_pack_sampler_descriptor failed: {rc}"));
     }
@@ -675,12 +694,16 @@ fn reg_tex2d(
 }
 
 /// Build any of the 10 Frame #2 / Audit v6 command batches with exact `air-to-nir` reflection & linkage.
+/// `chip_id` is the chip the runner reported (0 = Adreno 740); it only changes what the chip's
+/// compiler would have reflected (gen8 has no double threadsize).
 pub fn build_frame2_batch(
     batch_id: u64,
     as_gen: u64,
     bos: Frame2Bos,
     kind: Frame2CaseKind,
+    chip_id: u32,
 ) -> Result<Vec<u8>, String> {
+    let gen8 = native_metal_schema::adreno_chip_generation(crate::smoke_3d::emit_chip(chip_id)) == Some(8);
     let mut reg = ResourceRegistry::new(as_gen, MemoryLimits::default());
     let mut cache = CacheOwnershipTracker::default();
 
@@ -731,7 +754,9 @@ pub fn build_frame2_batch(
         let refl = ComputePipelineReflectionPayload {
             instrlen: 192,
             shared_size_bytes: 0,
-            threadsize_mode: 1, // THREAD128 (double_ts=1, full=6)
+            // THREAD128 (double_ts=1, full=6) on A7XX. Gen8 has no double threadsize, and the
+            // shader's 6 full registers fit a single-threadsize wave, so it runs as THREAD64.
+            threadsize_mode: if gen8 { 0 } else { 1 },
             flags: 0x1F,        // EARLY_PREAMBLE | BINDLESS_{TEX,SAMP,UAV,UBO}
             local_id_regid: 0x0,
             linear_local_id_regid: 0xFC,
@@ -1772,7 +1797,7 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
             }
         };
 
-        let table_bytes = match pack_f2_bindless_table(kind, bos.ubo_va, bos.tex_va, bos.rt_va) {
+        let table_bytes = match pack_f2_bindless_table(kind, bos.ubo_va, bos.tex_va, bos.rt_va, rep.chip_id) {
             Ok(t) => t,
             Err(d) => {
                 rep.cases.push(Smoke3dCaseOutcome {
@@ -1818,7 +1843,7 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
             continue;
         }
 
-        let batch = match build_frame2_batch((idx as u64) + 101, as_gen, bos, kind) {
+        let batch = match build_frame2_batch((idx as u64) + 101, as_gen, bos, kind, rep.chip_id) {
             Ok(b) => b,
             Err(d) => {
                 rep.cases.push(Smoke3dCaseOutcome {
@@ -2154,6 +2179,7 @@ mod tests {
             bos.ubo_va,
             bos.tex_va,
             bos.rt_va,
+            ADRENO740_CHIP_ID,
         )
         .unwrap();
         assert_eq!(table.len(), F2_BINDLESS_BO_BYTES as usize);
@@ -2166,6 +2192,7 @@ mod tests {
             bos.ubo_va,
             bos.tex_va,
             bos.rt_va,
+            ADRENO740_CHIP_ID,
         )
         .unwrap();
         assert!(cs_table[0..64].iter().any(|&b| b != 0));
@@ -2175,6 +2202,7 @@ mod tests {
             bos.ubo_va,
             bos.tex_va,
             bos.rt_va,
+            ADRENO740_CHIP_ID,
         )
         .unwrap();
         assert!(cs8_table[0..64].iter().any(|&b| b != 0));
@@ -2203,7 +2231,7 @@ mod tests {
         ];
 
         for (i, (name, kind)) in cases.into_iter().enumerate() {
-            let bytes = build_frame2_batch((i as u64) + 1, 1, bos, kind).unwrap();
+            let bytes = build_frame2_batch((i as u64) + 1, 1, bos, kind, ADRENO740_CHIP_ID).unwrap();
             let rd = td.join(format!("{name}.rd"));
             let em = emit_batch_to_ibs(&bytes, 1, Some(&rd), ADRENO740_CHIP_ID).unwrap();
             assert_eq!(em.segments.len(), 1, "{name}: expected 1 IB1 segment");
@@ -2435,5 +2463,68 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// An `NM_PM4_ENABLE_A8XX=1` harness emits every frame2 case for the Adreno 830, and packs its
+    /// bindless tables in the A8XX descriptor layout (texture/sampler/buffer words differ from A7XX).
+    #[cfg(nm_pm4_a8xx)]
+    #[test]
+    fn offline_frame2_batches_emit_for_adreno830() {
+        use native_metal_schema::ADRENO830_CHIP_ID;
+        let mk = |id: u64, kind: ResourceKind| NmResourceToken { id, generation: 1, kind: kind as u16, flags: 0 };
+        let bos = Frame2Bos {
+            shader_tok: mk(1, ResourceKind::Buffer),
+            shader_va: 0x1_0010_0000,
+            vtx_tok: mk(2, ResourceKind::Buffer),
+            vtx_va: 0x1_0011_0000,
+            idx_tok: mk(3, ResourceKind::Buffer),
+            idx_va: 0x1_0012_0000,
+            ubo_tok: mk(4, ResourceKind::Buffer),
+            ubo_va: 0x1_0013_0000,
+            tex_tok: mk(5, ResourceKind::Texture2D),
+            tex_va: 0x1_0014_0000,
+            bindless_tok: mk(6, ResourceKind::Buffer),
+            bindless_va: 0x1_0015_0000,
+            rt_tok: mk(7, ResourceKind::Texture2D),
+            rt_va: 0x1_0100_0000,
+            pvtmem_tok: Some(mk(8, ResourceKind::Buffer)),
+            pvtmem_va: 0x1_0400_0000,
+            stencil_tok: Some(mk(9, ResourceKind::Texture2D)),
+            stencil_va: 0x1_0600_0000,
+        };
+        for kind in [
+            Frame2CaseKind::BindlessUboTexPrefetch,
+            Frame2CaseKind::LongCsInstrlenGt127IndirectTail,
+            Frame2CaseKind::CsSsbo8BitV9,
+        ] {
+            let a830 = pack_f2_bindless_table(kind, bos.ubo_va, bos.tex_va, bos.rt_va, ADRENO830_CHIP_ID).unwrap();
+            let a740 = pack_f2_bindless_table(kind, bos.ubo_va, bos.tex_va, bos.rt_va, ADRENO740_CHIP_ID).unwrap();
+            assert_ne!(a830, a740, "{kind:?}: A830 bindless table must use the A8XX descriptor layout");
+        }
+        let cases = [
+            Frame2CaseKind::VfdDmaIndexedVarying,
+            Frame2CaseKind::BindlessUboTexPrefetch,
+            Frame2CaseKind::EoqCount0LateZKill,
+            Frame2CaseKind::Display3kSysmemPrefetch,
+            Frame2CaseKind::Display3kGmemPrefetch,
+            Frame2CaseKind::QuartzCorePntcBaryV6,
+            Frame2CaseKind::FsFull16Thread64,
+            Frame2CaseKind::PvtMemSpill,
+            Frame2CaseKind::LongCsInstrlenGt127IndirectTail,
+            Frame2CaseKind::Display3kGmemBottomRow,
+            Frame2CaseKind::Half4VsIoColorV8,
+            Frame2CaseKind::TriStripPrimRestartU16,
+            Frame2CaseKind::GmemMultitileStencilReset,
+            Frame2CaseKind::CsSsbo8BitV9,
+        ];
+        let mut failures = Vec::new();
+        for (i, kind) in cases.into_iter().enumerate() {
+            let bytes = build_frame2_batch((i as u64) + 1, 1, bos, kind, ADRENO830_CHIP_ID).unwrap();
+            match emit_batch_to_ibs(&bytes, 1, None, ADRENO830_CHIP_ID) {
+                Ok(em) => assert!(!em.segments.is_empty(), "{kind:?}: no IB"),
+                Err(e) => failures.push(format!("{kind:?}: {e}")),
+            }
+        }
+        assert!(failures.is_empty(), "A830 emission failed:\n{}", failures.join("\n"));
     }
 }
