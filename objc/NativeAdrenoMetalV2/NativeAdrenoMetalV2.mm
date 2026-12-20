@@ -14838,7 +14838,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
                         nm_v2_resource_set_sample_count(dev, info.token_id, sampleCount);
                     }
                     if (_layout == NM_LAYOUT_UBWC_4) {
-                        // Preserve UBWC 4.0 0xFF flag-plane initialization (NEVER memset(0) over UBWC flags!).
+                        // Preserve UBWC 4.0 0x1F flag-plane initialization (NEVER memset(0) over UBWC flags!).
                         rc = nm_v2_resource_reset_ubwc_flags(dev, info.token_id, info.token_generation,
                                                              info.token_kind, info.token_flags,
                                                              w, h, fmt, sampleCount, bpr);
@@ -39704,7 +39704,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                      requireCpuPtr:!ubwcNoCpuMap
                            outInfo:&info
                           outEpoch:&poolEpoch]) {
-            // Zero backing pixels before resetting UBWC 4.0 flag plane to 0xFF so recycled
+            // Zero backing pixels before resetting UBWC 4.0 flag plane to 0x1F so recycled
             // textures start clean transparent black with zero ghosting trails.
             if (info.cpu_ptr) {
                 const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
@@ -39712,7 +39712,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                     : ubwc.total_bo_bytes;
                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
             }
-            // #910 invariant: Re-init UBWC 4.0 flag plane to 0xFF before reusing a pooled UBWC BO!
+            // #910 invariant: Re-init UBWC 4.0 flag plane to 0x1F before reusing a pooled UBWC BO!
             if (nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation,
                                                 info.token_kind, info.token_flags,
                                                 (uint32_t)desc.width, (uint32_t)desc.height, fmt,
