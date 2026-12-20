@@ -2358,6 +2358,51 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
     }
 #endif
     {
+        // A830 GMEM tile planner (12 MiB GMEM -> 0x9CC000 usable, tile_max 16416x16384) & LRZ active slots.
+        assert(nm_pm4_lrz_active_slots(NM_ADRENO740_CHIP_ID) == 12u);
+        assert(nm_pm4_lrz_active_slots(NM_ADRENO750_CHIP_ID) == 8u);
+        assert(nm_pm4_lrz_active_slots(NM_ADRENO830_CHIP_ID) == 8u);
+
+        auto make_bgra8_rp = [](uint32_t w, uint32_t h) {
+            NmRenderPassBeginPayload p{};
+            p.render_mode = NM_RENDER_MODE_GMEM;
+            p.color_count = 1u;
+            p.render_width = w;
+            p.render_height = h;
+            p.sample_count = 1u;
+            p.colors[0].va = 0x0000000180000000ULL;
+            p.colors[0].width = w;
+            p.colors[0].height = h;
+            p.colors[0].stride_bytes = ((w * 4u) + 255u) & ~255u;
+            p.colors[0].size_bytes =
+                static_cast<uint64_t>(p.colors[0].stride_bytes) * ((h + 3u) & ~3u);
+            p.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            p.colors[0].layout = NM_LAYOUT_LINEAR;
+            p.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+            p.colors[0].store_action = NM_STORE_ACTION_STORE;
+            return p;
+        };
+        const NmRenderPassBeginPayload rp_hd = make_bgra8_rp(1920u, 1080u);
+        NmA740GmemTilePlan plan7{}, plan8{};
+        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO740_CHIP_ID, &rp_hd, nullptr, 0u, &plan7) == NM_EMIT_OK);
+        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO830_CHIP_ID, &rp_hd, nullptr, 0u, &plan8) == NM_EMIT_OK);
+        assert(plan7.total_tiles > 1u);
+        assert(plan8.total_tiles == 1u && plan8.bin_w == 1920u && plan8.bin_h == 1088u);
+        assert(plan8.gmem_bytes_used <= NM_A830_GMEM_USABLE_BYTES);
+
+        const NmRenderPassBeginPayload rp_wide = make_bgra8_rp(2400u, 32u);
+        NmA740GmemTilePlan plan_wide{};
+        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO830_CHIP_ID, &rp_wide, nullptr, 0u, &plan_wide) == NM_EMIT_OK);
+        assert(plan_wide.total_tiles == 1u && plan_wide.bin_w == 2400u && plan_wide.bin_h == 32u);
+
+        const NmRenderPassBeginPayload rp_pad = make_bgra8_rp(3392u, 2400u);
+        NmA740GmemTilePlan plan_pad7{}, plan_pad8{};
+        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO740_CHIP_ID, &rp_pad, nullptr, 0u, &plan_pad7) == NM_EMIT_OK);
+        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO830_CHIP_ID, &rp_pad, nullptr, 0u, &plan_pad8) == NM_EMIT_OK);
+        assert(plan_pad8.total_tiles < plan_pad7.total_tiles);
+        assert(plan_pad8.gmem_bytes_used <= NM_A830_GMEM_USABLE_BYTES);
+    }
+    {
         // LRZ buffer layout per chip (Mesa fdl6_lrz_layout_init<CHIP>; 1920x1080 D32F, 1x, 1 layer).
         // A740 keeps the A7XX layout: pitch align(240, 32) = 256, height align(135, 32) = 160, so
         // 0x14000-byte layers with the fast-clear area after the two buffers.

@@ -10289,14 +10289,10 @@ fn batch_commit_impl(
                             }
                             g.lrz_last_used = None;
                         }
-                        // A750: 12 MiB / 8 active slots = 1.5 MiB per LRZ slot (fits 4K 3840x2160
-                        // and 4096x4096 shadow maps). A740: 6 MiB / 12 active slots = 512 KiB/slot.
-                        let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                        let lrz_scratch_bytes_cfg: u64 = if is_a750 {
-                            12 * 1024 * 1024
-                        } else {
-                            6 * 1024 * 1024
-                        };
+                        // A750 & A830: 12 MiB / 8 active slots = 1.5 MiB per LRZ slot (fits 4K
+                        // 3840x2160, Pad 2 Pro 3392x2400, and 4096x4096 3-slice A830 shadows).
+                        // A740: 6 MiB / 12 active slots = 512 KiB/slot.
+                        let (lrz_scratch_bytes_cfg, _) = lrz_scratch_config_for_chip(d.chip_id);
                         let req = ResourceAllocRequest {
                             kind: ResourceKind::Buffer as u16,
                             size_bytes: lrz_scratch_bytes_cfg,
@@ -10927,8 +10923,7 @@ fn batch_commit_impl(
                 if lrz_reset_tracker {
                     **tr = NmPm4LrzTracker::default();
                 }
-                let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                let active_slots: usize = if is_a750 { 8 } else { 12 };
+                let (_, active_slots) = lrz_scratch_config_for_chip(d.chip_id);
                 if lrz_scratch_va != 0 && lrz_scratch_bytes >= (active_slots as u32) * 0x2000 {
                     let slot_bytes = (lrz_scratch_bytes / (active_slots as u32)) & !0xFFF;
                     if tr.slot_bytes != slot_bytes || tr.slots[0].lrz_buf_va != lrz_scratch_va {
@@ -20168,8 +20163,43 @@ mod tests {
         assert!(status_page_can_spin(FLAG_IRQ_RETIRE, 2, u32::MAX));
         assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, u32::MAX, 2));
     }
+
+    #[test]
+    fn lrz_scratch_config_scales_for_a750_and_a830() {
+        assert_eq!(
+            lrz_scratch_config_for_chip(ADRENO740_CHIP_ID),
+            (6 * 1024 * 1024, 12)
+        );
+        assert_eq!(
+            lrz_scratch_config_for_chip(native_metal_schema::ADRENO750_CHIP_ID),
+            (12 * 1024 * 1024, 8)
+        );
+        assert_eq!(
+            lrz_scratch_config_for_chip(native_metal_schema::ADRENO830_CHIP_ID),
+            (12 * 1024 * 1024, 8)
+        );
+        // Verify per-slot capacity fits A830 3-slice LRZ for 4096x4096 (1,212,224 B < 1.5 MiB).
+        let (total, slots) = lrz_scratch_config_for_chip(native_metal_schema::ADRENO830_CHIP_ID);
+        assert!(total / (slots as u64) >= 1_212_224);
+    }
 }
 
+
+/// Per-chip LRZ scratch BO byte capacity and active cross-pass slot count.
+/// A750 and A830 use 12 MiB / 8 slots = 1.5 MiB/slot (fits 4K / 4096^2 shadows, including
+/// A830's 3-slice gen8 LRZ layout at 3392x2400 ~716 KiB and 4096^2 ~1.16 MiB);
+/// A740 uses 6 MiB / 12 slots = 512 KiB/slot. Mirrors `nm_pm4_lrz_active_slots`.
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn lrz_scratch_config_for_chip(chip_id: u32) -> (u64, usize) {
+    if chip_id == native_metal_schema::ADRENO750_CHIP_ID
+        || chip_id == native_metal_schema::ADRENO830_CHIP_ID
+    {
+        (12 * 1024 * 1024, 8)
+    } else {
+        (6 * 1024 * 1024, 12)
+    }
+}
 
 /// NATIVE_METAL_PROFILE_CTRS=1: capture A7xx SP/TP/UCHE perf counters alongside pass profiling.
 #[allow(dead_code)]

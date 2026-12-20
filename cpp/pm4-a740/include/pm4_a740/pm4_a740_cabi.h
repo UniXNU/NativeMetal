@@ -27,10 +27,11 @@ extern "C" {
 #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
 
 /* Active LRZ slot count inside NmPm4LrzTracker::slots[NM_PM4_LRZ_MAX_SLOTS]:
- * A750 uses 8 slots x 1.5 MiB = 12 MiB (fits 4K / 4096^2 shadows);
+ * A750 and A830 use 8 slots x 1.5 MiB = 12 MiB (fits 4K / 4096^2 shadows, including A830's
+ * 3-slice gen8 LRZ layout at 3392x2400 ~716 KiB and 4096^2 ~1.16 MiB);
  * A740 uses 12 slots x 512 KiB = 6 MiB. */
 static inline uint32_t nm_pm4_lrz_active_slots(uint32_t chip_id) {
-    return (chip_id == NM_ADRENO750_CHIP_ID) ? 8u : 12u;
+    return (chip_id == NM_ADRENO750_CHIP_ID || chip_id == NM_ADRENO830_CHIP_ID) ? 8u : 12u;
 }
 
 typedef struct NmPm4LrzSlot {

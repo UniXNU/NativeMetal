@@ -1549,8 +1549,17 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     }
     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
+    static_assert(nm::pm4::kA830GmemBytes == NM_A830_GMEM_TOTAL_BYTES &&
+                      nm::pm4::kA830GmemTileBytes == NM_A830_GMEM_USABLE_BYTES,
+                  "gmem_a740.h A830 GMEM constants must match chip_gmem.hpp carve-outs");
     const uint32_t usable_gmem_bytes =
-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
+        (chip_id == NM_ADRENO830_CHIP_ID)   ? NM_A830_GMEM_USABLE_BYTES
+        : (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES
+                                            : NM_A740_GMEM_USABLE_BYTES;
+    const uint32_t tile_max_w =
+        (chip_id == NM_ADRENO830_CHIP_ID) ? NM_A830_TILE_MAX_W : NM_A740_TILE_MAX_W;
+    const uint32_t tile_max_h =
+        (chip_id == NM_ADRENO830_CHIP_ID) ? NM_A830_TILE_MAX_H : NM_A740_TILE_MAX_H;
     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
@@ -1584,14 +1593,15 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     }
 
     // Choose largest square-ish (bin_w, bin_h) aligned to (tile_align_w, tile_align_h)
-    // fitting within max_pixels and clamped to A740 tile_max_w (2016) x tile_max_h (2032).
-    // Floor max_h down to a multiple of tile_align_h (32 -> max 2016, never 2032 % 32 == 16;
+    // fitting within max_pixels and clamped to per-chip tile_max_w x tile_max_h
+    // (A740/A750: 2016 x 2032, A830: 16416 x 16384).
+    // Floor max_h down to a multiple of tile_align_h (A740/A750: 2032 -> 2016, never 2032 % 32 == 16;
     // Mesa freedreno_devices.py:1079-1082 & tu_util.cc:296-304).
     const uint32_t max_w =
-        (std::min(NM_A740_TILE_MAX_W, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
+        (std::min(tile_max_w, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
         tile_align_w;
     const uint32_t max_h =
-        (std::min(NM_A740_TILE_MAX_H, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
+        (std::min(tile_max_h, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
         tile_align_h;
 
     static const bool sLinearWideTiles = []() {

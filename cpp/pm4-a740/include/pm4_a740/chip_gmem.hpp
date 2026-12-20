@@ -71,7 +71,7 @@ static_assert(kA830GmemCache.vpc_bv_pos_buf_offset == 0x00bd0000u &&
               kA830GmemCache.depth_ccu_offset == 0x009cc000u,
               "FD830 gmem carve-outs");
 // GMEM left for tiles below the GMEM-mode carve-outs (the value fd6_calc_gmem_cache_offsets
-// returns). The tile planner still uses the smaller A740 budget, which stays clear of them.
+// returns, mirrored as NM_A830_GMEM_USABLE_BYTES in gmem_a740.h for the tile planner).
 inline constexpr uint32_t kA830GmemTileBytes = kA830GmemCache.depth_ccu_offset;
 
 template <chip CHIP>

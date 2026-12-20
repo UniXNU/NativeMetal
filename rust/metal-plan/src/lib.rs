@@ -6310,4 +6310,74 @@ mod tests {
         // After VERTEX synced sub[7], subsequent FRAGMENT read has no remaining RAW.
         assert!(ht.record_access(&reg, subs[7], stage_mask::FRAGMENT, ACCESS_READ).is_none());
     }
+
+    #[test]
+    fn a830_gmem_tile_planner_uses_12mib_window_and_16k_tile_limits() {
+        use crate::layout::{
+            decide_render_mode_for_pass_mrt_for_chip, gmem_usable_bytes_for_chip,
+            tile_max_for_chip, RenderModeDecision, ADRENO740_GMEM_USABLE_BYTES,
+            ADRENO750_GMEM_USABLE_BYTES, ADRENO830_GMEM_USABLE_BYTES, ADRENO830_TILE_MAX_H,
+            ADRENO830_TILE_MAX_W,
+        };
+        use native_metal_schema::{ADRENO750_CHIP_ID, ADRENO830_CHIP_ID};
+
+        assert_eq!(gmem_usable_bytes_for_chip(ADRENO740_CHIP_ID), ADRENO740_GMEM_USABLE_BYTES);
+        assert_eq!(gmem_usable_bytes_for_chip(ADRENO750_CHIP_ID), ADRENO750_GMEM_USABLE_BYTES);
+        assert_eq!(gmem_usable_bytes_for_chip(ADRENO830_CHIP_ID), ADRENO830_GMEM_USABLE_BYTES);
+        assert_eq!(tile_max_for_chip(ADRENO740_CHIP_ID), (2016, 2032));
+        assert_eq!(tile_max_for_chip(ADRENO830_CHIP_ID), (ADRENO830_TILE_MAX_W, ADRENO830_TILE_MAX_H));
+
+        let mk_rt = |w: u32, h: u32| {
+            let stride = ((w * 4) + 255) & !255;
+            let mut d = make_buffer_desc(
+                9701,
+                ADRENO740_VA_START + 0x7500_0000,
+                u64::from(stride) * u64::from((h + 3) & !3),
+                1,
+                CoherencyMode::OwnedCoherent,
+            );
+            d.token.kind = ResourceKind::Texture2D as u16;
+            d.visibility.capability_flags |=
+                native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND;
+            d.layout = ImageLayout::Linear as u16;
+            d.pixel_format = PixelFormat::Bgra8Unorm as u16;
+            d.width = w;
+            d.height = h;
+            d.stride_bytes = stride;
+            d
+        };
+
+        // 1920x1080 BGRA8 (4 B/px): fits in 1 single tile on A830 (1920x1088 * 4 = 8.35 MiB < 9.8 MiB)
+        // whereas A740 (2.95 MiB usable) must split into multiple tiles.
+        let hd = mk_rt(1920, 1080);
+        let d_a740 = decide_render_mode_for_pass_mrt_for_chip(
+            ADRENO740_CHIP_ID, &[(&hd, true)], &[], 1920, 1080, 1, true, false,
+        );
+        let d_a830 = decide_render_mode_for_pass_mrt_for_chip(
+            ADRENO830_CHIP_ID, &[(&hd, true)], &[], 1920, 1080, 1, true, false,
+        );
+        match (d_a740, d_a830) {
+            (
+                RenderModeDecision::Gmem { bin_width: w7, bin_height: h7, .. },
+                RenderModeDecision::Gmem { bin_width: w8, bin_height: h8, gmem_bytes_per_bin: b8 },
+            ) => {
+                assert!(w7 < 1920 || h7 < 1080, "A740 must tile 1080p");
+                assert_eq!((w8, h8), (1920, 1088));
+                assert!(b8 <= ADRENO830_GMEM_USABLE_BYTES);
+            }
+            other => panic!("unexpected render mode decision: {other:?}"),
+        }
+
+        // Wide single-row target 2400x32 (> A740 tile_max_w 2016): fits in 1 tile of width 2400 on A830.
+        let wide = mk_rt(2400, 32);
+        match decide_render_mode_for_pass_mrt_for_chip(
+            ADRENO830_CHIP_ID, &[(&wide, true)], &[], 2400, 32, 1, true, false,
+        ) {
+            RenderModeDecision::Gmem { bin_width, bin_height, gmem_bytes_per_bin } => {
+                assert_eq!((bin_width, bin_height), (2400, 32));
+                assert!(gmem_bytes_per_bin <= ADRENO830_GMEM_USABLE_BYTES);
+            }
+            other => panic!("A830 should fit 2400x32 in one wide tile: {other:?}"),
+        }
+    }
 }

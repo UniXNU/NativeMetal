@@ -33,6 +33,17 @@ extern "C" {
 #define NM_A750_GMEM_USABLE_BYTES       UINT32_C(0x002AC000)
 #define NM_A750_SYSMEM_VPC_ATTR_SIZE    UINT32_C(0x00020000)
 #define NM_A750_SYSMEM_VPC_ATTR_OFFSET  UINT32_C(0x001E0000)
+/* Adreno 830 (0x44050001, FD830, a8xx_gen1, 12 MiB GMEM, num_ccu=6):
+ *   - GMEM carve-outs stacked down from 0x00C00000 (chip_gmem.hpp / fd6_calc_gmem_cache_offsets):
+ *       BV pos 0xBD0000, attr 0xB88000, pos 0xB64000, color CCU 0xB4C000, depth CCU 0x9CC000.
+ *   - Usable GMEM tile window: 0x009CC000 (~9.8 MiB).
+ *   - tile_align_w = 96, tile_align_h = 32, tile_max_w = 16416, tile_max_h = 16384
+ *     (Mesa 85fda3b36405 freedreno_devices.py FD830).
+ */
+#define NM_A830_GMEM_TOTAL_BYTES        UINT32_C(0x00C00000) /* 12 MiB */
+#define NM_A830_GMEM_USABLE_BYTES       UINT32_C(0x009CC000)
+#define NM_A830_TILE_MAX_W              UINT32_C(16416)
+#define NM_A830_TILE_MAX_H              UINT32_C(16384)
 #define NM_A740_TILE_ALIGN_W            UINT32_C(96)
 #define NM_A740_TILE_ALIGN_H            UINT32_C(32)
 #define NM_A740_TILE_MAX_W              UINT32_C(2016)
@@ -119,7 +130,8 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt(const NmRenderPassBeginPayload *rp,
                                          uint32_t resolve_mask,
                                          NmA740GmemTilePlan *out_plan);
 
-/* Chip-aware variant honoring A750's 0x2AC000 usable GMEM budget (after VPC attr buf + CCU). */
+/* Chip-aware variant honoring A750's 0x2AC000 and A830's 0x9CC000 usable GMEM budgets (and A830's
+ * 16416x16384 tile max). */
 NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
                                                   const NmRenderPassBeginPayload *rp,
                                                   const NmRenderPassAttachmentDesc *resolve_colors,
