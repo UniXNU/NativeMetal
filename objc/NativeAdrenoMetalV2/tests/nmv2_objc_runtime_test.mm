@@ -6002,8 +6002,7 @@ static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
         assert(gotCs3 == expCs3.value);
     }
 
-    printf("PASS: Tier-2 SP_{GFX,CS}_BINDLESS_BASE[2]/[3] eagerly bound before gpuResourceID, slot 0 reserved+zeroed, and failed gpuResourceID returns 0\n");
->>>>>>> 392db25 (fix(v2): guard Tier-2 bindless heaps, gpuResourceID fallback, and preamble ldg)
+    printf("PASS: Tier-2 SP_{GFX,CS}_BINDLESS_BASE[2]/[3] eagerly bound before gpuResourceID, slot 0 initialized to null descriptor, and failed gpuResourceID returns 0\n");
 }
 
 int main() {
