@@ -8,7 +8,8 @@ use std::time::Duration;
 use harness_host::{
     audit_tier2_rd_manifest, normalize_tier3_metal_trace, run_rpc_bisect_gmem,
     run_rpc_bisect_sysmem, run_rpc_smoke_3d, run_rpc_smoke_frame2,
-    verify_fault_isolation_and_recovery, verify_tier1_golden_pixels, NmrpClient,
+    verify_fault_isolation_and_recovery, verify_real_gpu_hang_recovery,
+    verify_tier1_golden_pixels, NmrpClient,
 };
 
 fn usage() {
@@ -20,6 +21,7 @@ fn usage() {
          \x20 --tier3 <trace.jsonl>           Stream-normalize Tier-3 metal_trace.jsonl\n\
          \x20 --rpc-hello <host:port>         Query tablet pm4-runner HELLO + counters\n\
          \x20 --rpc-recovery <host:port>      Run Contract 5 fault isolation & reset recovery check\n\
+         \x20 --rpc-hang <host:port>          Hang the GPU for real: kernel recovery, devcoredump, reset\n\
          \x20 --rpc-smoke-3d <host:port>      Run live Adreno 740 3D Sysmem + GMEM + 3K-dw multi-draw proof\n\
          \x20 --rpc-smoke-frame2 <host:port>  Run live Adreno 740 Frame #2 (VFD/DMA/Bindless/Prefetch/LateZ/3K) proof\n\
          \x20 --rpc-bisect-gmem <host:port>   Run 3 isolated 256x256 GMEM probes (clear/draw/store)\n\
@@ -89,6 +91,24 @@ fn main() {
                 r.poisoned_enforced,
                 r.clean_recovery_verified,
                 harness_host::report::json_escape(&r.detail)
+            );
+            if !r.class.is_pass() {
+                std::process::exit(1);
+            }
+        }
+        "--rpc-hang" => {
+            let r = verify_real_gpu_hang_recovery(&args[2], Duration::from_secs(60), 30_000);
+            let dump = r.coredump_json.trim();
+            println!(
+                "{{\"result_class\":\"{}\",\"hang_error_code\":{},\"hang_elapsed_ms\":{},\"devcoredump_captured\":{},\"kernel_gpu_state\":{},\"post_reset_gpu_write_ok\":{},\"detail\":\"{}\",\"coredump\":{}}}",
+                r.class.as_str(),
+                r.hang_error_code,
+                r.hang_elapsed_ms,
+                r.devcoredump_captured,
+                r.kernel_gpu_state,
+                r.post_reset_gpu_write_ok,
+                harness_host::report::json_escape(&r.detail),
+                if dump.starts_with('{') { dump } else { "null" }
             );
             if !r.class.is_pass() {
                 std::process::exit(1);
