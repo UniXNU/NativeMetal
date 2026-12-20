@@ -2473,7 +2473,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     };
 
 #if NM_PM4_GEN8
-                    if (limits.chip_id == NM_ADRENO840_CHIP_ID) {
+                    {
                         bool ubwc_target = rp.has_depth_stencil && rp.depth_stencil.layout == NM_LAYOUT_UBWC_4;
                         for (uint32_t k = 0; k < rp.color_count && !ubwc_target; ++k) {
                             ubwc_target = rp.colors[k].pixel_format != NM_FMT_NONE &&
@@ -2724,10 +2724,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 } else if (a840_small_pass) {
                                     batch_a840_small_sysmem += 1ULL;
                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
-                                } else if (limits.chip_id == NM_ADRENO840_CHIP_ID && a840_sysmem_first_mode() != 0u &&
+                                } else if (a840_sysmem_first_mode() != 0u &&
                                            !has_transient_color && !has_memoryless_ds && any_persistent_color) {
-                                    // iceland NMPERF (0041): sysmem-first, see a840_sysmem_first_mode. A scissored
-                                    // pass is taken only in mode 2; in mode 1 it keeps GMEM and is counted.
+                                    // Gen8 sysmem-first (A840 and A830, neither has HW VSC): keep FBF passes
+                                    // in GMEM, send unscissored persistent passes to SYSMEM (mode 1) or scissored
+                                    // passes too (mode 2). Off with NATIVE_METAL_A840_SYSMEM_FIRST=0.
                                     if (!has_scissor_cmd || a840_sysmem_first_mode() == 2u) {
                                         batch_a840_sysmem_first += 1ULL;
                                         rp.render_mode = NM_RENDER_MODE_SYSMEM;

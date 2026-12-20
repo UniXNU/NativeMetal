@@ -423,11 +423,14 @@ pub fn a830_color_policy(chip: u32, mode: u32) -> A830ColorPolicy {
         let compositor = false;
         let read = |key: &str| std::env::var_os(key).map(|s| s.into_string().unwrap_or_default());
         A830ColorPolicy::resolve(
-            // Non-compositor A830 processes built with a830-direct opt into UBWC/tiled/stream
-            // color layouts by default; WindowServer stays linear via `compositor == true`.
-            // Individual overrides (NM_A830_UBWC_COLOR=0, NM_A830_TILED_COLOR=0,
-            // NM_A830_STREAM_COLOR=0, NATIVE_METAL_DISABLE_UBWC=1) remain authoritative.
-            cfg!(feature = "a830-direct"), compositor,
+            // A830 processes built with a830-direct opt into UBWC/tiled/stream for Private
+            // offscreen RTs (including WindowServer's internal glass/backdrop buffers; scanout
+            // IOSurfaces are external_handle.is_some() and always stay linear).
+            // NM_A830_WS_LINEAR=1 forces WindowServer back to linear; per-layout env overrides
+            // (NM_A830_UBWC_COLOR=0, NM_A830_TILED_COLOR=0, NM_A830_STREAM_COLOR=0,
+            // NATIVE_METAL_DISABLE_UBWC=1) remain authoritative.
+            cfg!(feature = "a830-direct"),
+            compositor && read("NM_A830_WS_LINEAR").is_some_and(|s| s == "1"),
             read("NATIVE_METAL_DISABLE_UBWC").is_some_and(|s| s.starts_with('1')),
             read("NM_A830_UBWC_COLOR").as_deref(),
             read("NM_A830_TILED_COLOR").as_deref(),

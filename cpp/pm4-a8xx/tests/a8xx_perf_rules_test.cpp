@@ -1280,7 +1280,7 @@ void test_sysmem_first(uint32_t sf_mode) {
          false},
         {"A840 sysmem asked 3392x2400", kA840, 0, {Y, 3392, 2400, 9, L}, false, {false, false, false},
          {false, false, false}, true},
-        {"A830 linear 3392x2400 9 draws", kA830, 0, {G, 3392, 2400, 9, L}, false, {false, false, false},
+        {"A830 linear 3392x2400 9 draws", kA830, 0, {G, 3392, 2400, 9, L}, false, {false, true, true},
          {false, false, false}, false},
     };
     for (const auto &k : cases) {
