@@ -12141,6 +12141,11 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint32_t _drawsAtCommit;
     uint32_t _dispatchesAtCommit;
     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
+    std::atomic<uint32_t> _activeEncoderTotalAtomic;
+    uint32_t _activeRenderEncCount;
+    uint32_t _activeParallelEncCount;
+    BOOL _activeEncoderOwnerValid;
+    pthread_t _activeEncoderOwnerThread;
     NMV2TransientBO *_gpuUboStageBo; // v410: 64B-bumped GPU-only staging BO for unaligned coherent UBOs
     uint64_t _gpuUboStageOff;
     uint32_t _gpuUboStageCacheCount; // v410: per-render-pass dedup of pre-pass CP_MEMCPY UBO slices
@@ -27316,7 +27321,71 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 }
+- (void)_beginActiveRenderEncoder {
+    if (!_waitCond) {
+        _activeEncoderTotalAtomic.fetch_add(1u, std::memory_order_acq_rel);
+        return;
+    }
+    [_waitCond lock];
+    _activeRenderEncCount += 1u;
+    if (_activeParallelEncCount == 0u) {
+        _activeEncoderOwnerThread = pthread_self();
+        _activeEncoderOwnerValid = YES;
+    }
+    _activeEncoderTotalAtomic.store(_activeRenderEncCount + _activeParallelEncCount, std::memory_order_release);
+    [_waitCond unlock];
+}
+- (void)_endActiveRenderEncoder {
+    if (!_waitCond) {
+        _activeEncoderTotalAtomic.fetch_sub(1u, std::memory_order_acq_rel);
+        return;
+    }
+    [_waitCond lock];
+    if (_activeRenderEncCount > 0u) _activeRenderEncCount -= 1u;
+    if (_activeRenderEncCount == 0u) _activeEncoderOwnerValid = NO;
+    const uint32_t total = _activeRenderEncCount + _activeParallelEncCount;
+    _activeEncoderTotalAtomic.store(total, std::memory_order_release);
+    if (total == 0u) [_waitCond broadcast];
+    [_waitCond unlock];
+}
+- (void)_beginActiveParallelEncoder {
+    if (!_waitCond) {
+        _activeEncoderTotalAtomic.fetch_add(1u, std::memory_order_acq_rel);
+        return;
+    }
+    [_waitCond lock];
+    _activeParallelEncCount += 1u;
+    _activeEncoderTotalAtomic.store(_activeRenderEncCount + _activeParallelEncCount, std::memory_order_release);
+    [_waitCond unlock];
+}
+- (void)_endActiveParallelEncoder {
+    if (!_waitCond) {
+        _activeEncoderTotalAtomic.fetch_sub(1u, std::memory_order_acq_rel);
+        return;
+    }
+    [_waitCond lock];
+    if (_activeParallelEncCount > 0u) _activeParallelEncCount -= 1u;
+    const uint32_t total = _activeRenderEncCount + _activeParallelEncCount;
+    _activeEncoderTotalAtomic.store(total, std::memory_order_release);
+    if (total == 0u) [_waitCond broadcast];
+    [_waitCond unlock];
+}
+- (void)_waitForActiveEncodersBeforeCommit {
+    if (__builtin_expect(_activeEncoderTotalAtomic.load(std::memory_order_acquire) == 0u, 1)) return;
+    if (!_waitCond) return;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.25];
+    [_waitCond lock];
+    while (_activeRenderEncCount > 0u || _activeParallelEncCount > 0u) {
+        if (_activeParallelEncCount == 0u && _activeEncoderOwnerValid &&
+            pthread_equal(_activeEncoderOwnerThread, pthread_self())) {
+            break;
+        }
+        if (![_waitCond waitUntilDate:deadline]) break;
+    }
+    [_waitCond unlock];
+}
 - (void)commit {
+    [self _waitForActiveEncodersBeforeCommit];
     if (_queue) {
         static dispatch_once_t inlineCommitOnce;
         static BOOL inlineCommitEnabled = YES;
@@ -27470,6 +27539,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [self commit];
 }
 - (BOOL)commitAndWaitUntilSubmitted {
+    [self _waitForActiveEncodersBeforeCommit];
     static const BOOL sWsSyncCaw = []() -> BOOL {
         const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
         const char *e2 = getenv("NM_V2_WS_INLINE_COMMIT");
@@ -27805,6 +27875,7 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
     penc->_descriptor = [desc copy];
     penc->_subEncoders = [[NSMutableArray alloc] init];
     penc->_ended = NO;
+    [self _beginActiveParallelEncoder];
     return (id<MTLParallelRenderCommandEncoder>)penc;
 }
 - (id<MTLParallelRenderCommandEncoder>)sampledParallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
@@ -29247,6 +29318,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
     }
     _hasGpuCommands = YES;
     _inRenderPass = YES;
+    [self _beginActiveRenderEncoder];
     _gpuUboStageCacheCount = 0u;
 
     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
@@ -37501,6 +37573,7 @@ regularIndexed:
     }
     if (_cmdBuf) {
         _cmdBuf->_inRenderPass = NO;
+        [_cmdBuf _endActiveRenderEncoder];
     }
     const uint32_t pendingCopyCount = _singleSampleResolveCount;
     _singleSampleResolveCount = 0u;
@@ -38320,18 +38393,25 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         desc = _descriptor;
         cb = _cmdBuf;
     }
-    if (!cb || !desc) return;
-    NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
-    if (!realEnc) return;
-    NSUInteger idx = 0;
-    for (NMV2DeferredRenderCommandEncoder *sub in subs) {
-        if (idx > 0) {
-            [realEnc _resetSubEncoderState];
-        }
-        [sub _replayInto:realEnc];
-        ++idx;
+    if (!cb || !desc) {
+        if (cb) [cb _endActiveParallelEncoder];
+        return;
     }
-    [realEnc endEncoding];
+    @try {
+        NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
+        if (!realEnc) return;
+        NSUInteger idx = 0;
+        for (NMV2DeferredRenderCommandEncoder *sub in subs) {
+            if (idx > 0) {
+                [realEnc _resetSubEncoderState];
+            }
+            [sub _replayInto:realEnc];
+            ++idx;
+        }
+        [realEnc endEncoding];
+    } @finally {
+        [cb _endActiveParallelEncoder];
+    }
 }
 - (void)dealloc {
     if (!_ended) {
