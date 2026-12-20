@@ -1253,10 +1253,15 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
         const uint32_t w0 = static_cast<uint32_t>(ev0.value);
         return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
     };
+    const bool clean_blit = (dirty_domains_ & NM_DIRTY_BLIT_CACHE) != 0u;
     NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
     if (st != NM_EMIT_OK) return st;
     if (ds_cleared) {
         st = emit_ev(CCU_CLEAN_DEPTH);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (clean_blit) {
+        st = emit_ev(CCU_RESOLVE_CLEAN);
         if (st != NM_EMIT_OK) return st;
     }
     static const bool sSplitAllBarriersClr = []() {
@@ -1276,6 +1281,10 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
     }
     if (color_cleared) {
         st = emit_ev(CCU_INVALIDATE_COLOR);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (!split_clr_sync) {
+        st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
     }
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);

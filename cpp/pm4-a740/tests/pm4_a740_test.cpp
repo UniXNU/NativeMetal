@@ -14720,12 +14720,19 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
             const uint32_t blit_op = 0u;
             assert(w.emit_pkt7(CP_BLIT, &blit_op, 1u) == NM_EMIT_OK);
+            const size_t clr_start_w = w.word_count();
             assert(w.emit_a740_sysmem_clear_sync(true, false) == NM_EMIT_OK);
             const size_t start_w = w.word_count();
             assert(w.emit_a740_barrier_ex(true, true, true,
                                           NM_STAGE_COLOR_OUTPUT, NM_STAGE_FRAGMENT, 1u) == NM_EMIT_OK);
             nm::pm4::SegmentedBatch b{};
             assert(w.finish(b) == NM_EMIT_OK);
+            auto clr_words = slice_words(b.words, clr_start_w);
+            clr_words.resize(start_w - clr_start_w);
+            assert(count_events(clr_words, static_cast<uint32_t>(CCU_RESOLVE_CLEAN)) == 1u);
+            assert(count_pkt7(clr_words, CP_WAIT_MEM_WRITES) == 1u);
+            assert(count_events(clr_words, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
+            assert(count_events(clr_words, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
             auto tail = slice_words(b.words, start_w);
             assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
             assert(count_events(tail, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
