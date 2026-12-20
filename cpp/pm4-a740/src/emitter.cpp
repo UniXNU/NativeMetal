@@ -2727,9 +2727,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 } else if (a840_sysmem_first_mode() != 0u &&
                                            !has_transient_color && !has_memoryless_ds && any_persistent_color) {
                                     // Gen8 sysmem-first (A840 and A830, neither has HW VSC): keep FBF passes
-                                    // in GMEM, send unscissored persistent passes to SYSMEM (mode 1) or scissored
-                                    // passes too (mode 2). Off with NATIVE_METAL_A840_SYSMEM_FIRST=0.
-                                    if (!has_scissor_cmd || a840_sysmem_first_mode() == 2u) {
+                                    // in GMEM, send non-FBF persistent passes to SYSMEM. On A830, WindowServer
+                                    // dirty-rect drags emit ~6400 scissored passes per 12s; take scissored
+                                    // passes on A830 too unless NATIVE_METAL_A840_SYSMEM_FIRST=1 is explicitly set.
+                                    const bool a830_chip = limits.chip_id == NM_ADRENO830_CHIP_ID ||
+                                                           limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL;
+                                    static const bool sExplicitMode1 = []() {
+                                        const char *e = std::getenv("NATIVE_METAL_A840_SYSMEM_FIRST");
+                                        return e && e[0] == '1' && e[1] == '\0';
+                                    }();
+                                    const bool take_scissored =
+                                        a840_sysmem_first_mode() == 2u || (a830_chip && !sExplicitMode1);
+                                    if (!has_scissor_cmd || take_scissored) {
                                         batch_a840_sysmem_first += 1ULL;
                                         rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                     } else {

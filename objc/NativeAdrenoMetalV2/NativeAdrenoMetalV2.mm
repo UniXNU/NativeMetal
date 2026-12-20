@@ -32950,11 +32950,14 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                              nm_v2_a840_ubwc_depth_enabled(st->_devInfo.chip_id);
     const BOOL ubwcTexOk = !nm_v2_chip_ubwc_color_targets_only(st->_devInfo.chip_id) ||
                            nm_v2_a840_ubwc_tex_enabled(st->_devInfo.chip_id);
-    // A830 uses board-programmed UBWC mode 5. Reuse the Mesa-style fdl6 UBWC/tiled
-    // color layout for owned, single-sample Private offscreen render targets on
-    // common macOS color formats (gated by Rust's a830_color_policy; WindowServer
-    // stays linear). Exclude ShaderWrite storage textures until UAV UBWC is verified.
+    // A830 uses board-programmed UBWC mode 5 (same Mesa fdl6 flag/pixel layout as
+    // A7XX/A840, and inherits a7xx_gen3 supports_uav_ubwc). When Rust's a830_color_policy
+    // enables UBWC, let A830 Private/Memoryless owned textures use the same ubwcEligible
+    // path as A840 (including ShaderWrite blur targets and BGR10A2/RGBA16F/etc.), while
+    // external scanout IOSurfaces never enter this owned allocation path and stay linear.
     const uint32_t tiledChip = st->_devInfo.chip_id;
+    const bool isA830Chip = (tiledChip == NM_ADRENO830_CHIP_ID || tiledChip == NM_ADRENO830_CHIP_ID_KGSL);
+    const bool a830UbwcEnabled = isA830Chip && (st->_a830ColorLayouts & NM_V2_A830_UBWC_COLOR) != 0;
     const bool a830ColorFmtOk =
         desc.pixelFormat == MTLPixelFormatRGBA8Unorm ||
         desc.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB ||
@@ -32962,24 +32965,17 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         desc.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
         desc.pixelFormat == MTLPixelFormatRGBA16Float;
     const bool largeA830Color =
-        (tiledChip == NM_ADRENO830_CHIP_ID || tiledChip == NM_ADRENO830_CHIP_ID_KGSL) &&
+        isA830Chip &&
         desc.textureType == MTLTextureType2D && layers == 1 && mips == 1 && sampleCount == 1 &&
         desc.storageMode == MTLStorageModePrivate && a830ColorFmtOk &&
         (desc.usage & MTLTextureUsageRenderTarget) != 0 &&
         (desc.usage & MTLTextureUsageShaderWrite) == 0 &&
         desc.allowGPUOptimizedContents &&
         desc.width >= 64 && desc.height >= 64;
-    const bool a830UbwcColor = largeA830Color && (st->_a830ColorLayouts & NM_V2_A830_UBWC_COLOR);
-    const bool a830UbwcDepth =
-        (tiledChip == NM_ADRENO830_CHIP_ID || tiledChip == NM_ADRENO830_CHIP_ID_KGSL) &&
-        (st->_a830ColorLayouts & NM_V2_A830_UBWC_COLOR) &&
-        isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) &&
-        desc.textureType == MTLTextureType2D && layers == 1 && mips == 1 && sampleCount == 1 &&
-        (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
-        desc.width >= 64 && desc.height >= 64;
+    const bool a830UbwcColor = a830UbwcEnabled && !isDepthStencil;
     const BOOL ubwcEligible =
         !sDisableUbwc &&
-        (nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) || a830UbwcColor || a830UbwcDepth) &&
+        (nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) || a830UbwcEnabled) &&
         is2dOrMsaa &&
         mips == 1 && layers == 1 &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&

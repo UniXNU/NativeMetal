@@ -474,32 +474,18 @@ fn a830_app_default_follows_a830_direct_feature() {
 }
 
 
-fn a830_ubwc_owned_format(pixel_format: u16) -> bool {
-    use native_metal_schema::PixelFormat;
-    matches!(
-        pixel_format,
-        x if x == PixelFormat::Rgba8Unorm as u16
-            || x == PixelFormat::Rgba8UnormSrgb as u16
-            || x == PixelFormat::Bgra8Unorm as u16
-            || x == PixelFormat::Bgra8UnormSrgb as u16
-            || x == PixelFormat::Rgba16Float as u16
-            || x == PixelFormat::Depth32Float as u16
-            || x == PixelFormat::Depth16Unorm as u16
-    )
-}
-
 fn a830_ubwc_owned_request(chip: u32, mode: u32, req: &ResourceAllocRequest, enabled: bool) -> bool {
     use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, ResourceKind};
     enabled
         && matches!(chip, ADRENO830_CHIP_ID | ADRENO830_CHIP_ID_KGSL)
         && mode == 5
         && req.kind == ResourceKind::Texture2D as u16
-        && a830_ubwc_owned_format(req.pixel_format)
         && req.external_handle.is_none()
-        && req.width >= 64
-        && req.height >= 64
-        && metal_plan::compute_ubwc4_layout(req.width, req.height, req.pixel_format, 1, 1, 1)
-            .is_some_and(|layout| req.stride_bytes == layout.pixel_pitch && req.size_bytes == layout.total_bo_bytes)
+        && req.width >= metal_plan::ADRENO740_UBWC_MIN_WIDTH
+        && [1u32, 2u32, 4u32].into_iter().any(|samples| {
+            metal_plan::compute_ubwc4_layout(req.width, req.height, req.pixel_format, samples, 1, 1)
+                .is_some_and(|layout| req.stride_bytes == layout.pixel_pitch && req.size_bytes >= layout.total_bo_bytes)
+        })
 }
 
 pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
@@ -4623,9 +4609,9 @@ mod tests {
         assert!(!a830_ubwc_owned_request(chip, 5, &req, false));
         assert!(!a830_ubwc_owned_request(chip, 4, &req, true));
         assert!(!a830_ubwc_owned_request(0x4403_0000, 5, &req, true));
-        req.size_bytes += 4096;
-        assert!(!a830_ubwc_owned_request(chip, 5, &req, true));
         req.size_bytes -= 4096;
+        assert!(!a830_ubwc_owned_request(chip, 5, &req, true));
+        req.size_bytes += 4096;
         req.pixel_format = PixelFormat::Bgra8Unorm as u16;
         assert!(a830_ubwc_owned_request(chip, 5, &req, true));
         req.pixel_format = PixelFormat::Rgba8UnormSrgb as u16;
@@ -4642,16 +4628,13 @@ mod tests {
             ..req
         };
         assert!(a830_ubwc_owned_request(chip, 5, &f16_req, true));
-        let small = metal_plan::compute_ubwc4_layout(32, 32, PixelFormat::Rgba8Unorm as u16, 1, 1, 1).unwrap();
-        let small_req = ResourceAllocRequest {
-            width: 32,
-            height: 32,
+        let tiny_req = ResourceAllocRequest {
+            width: 8,
+            height: 8,
             pixel_format: PixelFormat::Rgba8Unorm as u16,
-            stride_bytes: small.pixel_pitch,
-            size_bytes: small.total_bo_bytes,
             ..req
         };
-        assert!(!a830_ubwc_owned_request(chip, 5, &small_req, true));
+        assert!(!a830_ubwc_owned_request(chip, 5, &tiny_req, true));
         let d32 = metal_plan::compute_ubwc4_layout(1024, 1024, PixelFormat::Depth32Float as u16, 1, 1, 1).unwrap();
         let d32_req = ResourceAllocRequest {
             width: 1024,
@@ -4662,7 +4645,7 @@ mod tests {
             ..req
         };
         assert!(a830_ubwc_owned_request(chip, 5, &d32_req, true));
-        req.pixel_format = PixelFormat::R32Float as u16;
+        req.pixel_format = PixelFormat::R8Unorm as u16;
         assert!(!a830_ubwc_owned_request(chip, 5, &req, true));
     }
 
