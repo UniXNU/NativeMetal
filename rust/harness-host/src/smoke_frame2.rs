@@ -99,6 +99,24 @@ const F2_V8_FS_HALF4_IO_IR3: &[u8] =
 const F2_V9_CS_SSBO8_IR3: &[u8] =
     include_bytes!("../assets/frame2_v9/f2_v9_cs_ssbo8.ir3.bin");
 
+// Adreno 8xx variants of the frame2 shaders that were scheduled for gen7: the same instructions
+// and registers plus the delay slots gen8 needs (`tools/ir3_gen8_delays.py fix`; Mesa ir3 uses
+// alu_to_alu 3 / non_alu 6 on gen8 against 2 / 5 on gen7). Each keeps its A7xx size, so the
+// shader BO offsets hold for both; instrlen is derived from the binary in use because the
+// added nops can push `end` into another 16-instruction unit (full16 9 -> 10, pvtmem 8 -> 9).
+const F2_FS_TEX_UBO_PREFETCH_IR3_A830: &[u8; 256] =
+    include_bytes!("../assets/a830/f2_fs_tex_ubo_prefetch.ir3.bin");
+const F2_FS_DISCARD_LATEZ_IR3_A830: &[u8; 128] =
+    include_bytes!("../assets/a830/f2_fs_discard_latez.ir3.bin");
+const F2_V6_FS_PNTC_IR3_A830: &[u8] = include_bytes!("../assets/a830/f2_v6_fs_pntc.ir3.bin");
+const F2_FS_FULL16_THREAD64_IR3_A830: &[u8] =
+    include_bytes!("../assets/a830/f2_fs_full16_thread64.ir3.bin");
+const F2_FS_PVTMEM_SPILL_IR3_A830: &[u8] =
+    include_bytes!("../assets/a830/f2_fs_pvtmem_spill.ir3.bin");
+const F2_CS_LONG_GT127_IR3_A830: &[u8] =
+    include_bytes!("../assets/a830/f2_cs_long_instrlen_gt127.ir3.bin");
+const F2_V9_CS_SSBO8_IR3_A830: &[u8] = include_bytes!("../assets/a830/f2_v9_cs_ssbo8.ir3.bin");
+
 const F2_VTX_BO_BYTES: u64 = 4096;
 const F2_IDX_BO_BYTES: u64 = 4096;
 const F2_IDX_ACTIVE_BYTES: u64 = 12; // 6 * u16 -> MAX_INDICES = 6
@@ -307,37 +325,46 @@ pub struct Frame2Bos {
     pub stencil_va: u64,
 }
 
-fn pack_f2_shader_bo_image() -> Vec<u8> {
+fn pack_f2_shader_bo_image(chip_id: u32) -> Vec<u8> {
+    let gen8 = crate::smoke_3d::gen8_shaders(chip_id);
+    let pick = |a7xx: &'static [u8], a8xx: &'static [u8]| if gen8 { a8xx } else { a7xx };
+    let tex_ubo_prefetch = pick(&F2_FS_TEX_UBO_PREFETCH_IR3, F2_FS_TEX_UBO_PREFETCH_IR3_A830);
+    let discard_latez = pick(&F2_FS_DISCARD_LATEZ_IR3, F2_FS_DISCARD_LATEZ_IR3_A830);
+    let fs_pntc = pick(F2_V6_FS_PNTC_IR3, F2_V6_FS_PNTC_IR3_A830);
+    let full16 = pick(F2_FS_FULL16_THREAD64_IR3, F2_FS_FULL16_THREAD64_IR3_A830);
+    let pvtmem = pick(F2_FS_PVTMEM_SPILL_IR3, F2_FS_PVTMEM_SPILL_IR3_A830);
+    let cs_long = pick(F2_CS_LONG_GT127_IR3, F2_CS_LONG_GT127_IR3_A830);
+    let ssbo8 = pick(F2_V9_CS_SSBO8_IR3, F2_V9_CS_SSBO8_IR3_A830);
     let mut img = vec![0u8; F2_SHADER_BO_BYTES as usize];
     img[OFF_F2_VS_VFD_VAR as usize..OFF_F2_VS_VFD_VAR as usize + 128]
         .copy_from_slice(&F2_VS_VFD_VAR_IR3);
     img[OFF_F2_FS_VAR_BARY as usize..OFF_F2_FS_VAR_BARY as usize + 128]
         .copy_from_slice(&F2_FS_VAR_BARY_IR3);
     img[OFF_F2_FS_TEX_UBO_PREFETCH as usize..OFF_F2_FS_TEX_UBO_PREFETCH as usize + 256]
-        .copy_from_slice(&F2_FS_TEX_UBO_PREFETCH_IR3);
+        .copy_from_slice(tex_ubo_prefetch);
     img[OFF_F2_FS_DISCARD_LATEZ as usize..OFF_F2_FS_DISCARD_LATEZ as usize + 128]
-        .copy_from_slice(&F2_FS_DISCARD_LATEZ_IR3);
+        .copy_from_slice(discard_latez);
     img[OFF_F2_V6_VS_PNTC as usize..OFF_F2_V6_VS_PNTC as usize + F2_V6_VS_PNTC_IR3.len()]
         .copy_from_slice(F2_V6_VS_PNTC_IR3);
-    img[OFF_F2_V6_FS_PNTC as usize..OFF_F2_V6_FS_PNTC as usize + F2_V6_FS_PNTC_IR3.len()]
-        .copy_from_slice(F2_V6_FS_PNTC_IR3);
+    img[OFF_F2_V6_FS_PNTC as usize..OFF_F2_V6_FS_PNTC as usize + fs_pntc.len()]
+        .copy_from_slice(fs_pntc);
     img[OFF_F2_FS_FULL16_THREAD64 as usize
-        ..OFF_F2_FS_FULL16_THREAD64 as usize + F2_FS_FULL16_THREAD64_IR3.len()]
-        .copy_from_slice(F2_FS_FULL16_THREAD64_IR3);
+        ..OFF_F2_FS_FULL16_THREAD64 as usize + full16.len()]
+        .copy_from_slice(full16);
     img[OFF_F2_FS_PVTMEM_SPILL as usize
-        ..OFF_F2_FS_PVTMEM_SPILL as usize + F2_FS_PVTMEM_SPILL_IR3.len()]
-        .copy_from_slice(F2_FS_PVTMEM_SPILL_IR3);
+        ..OFF_F2_FS_PVTMEM_SPILL as usize + pvtmem.len()]
+        .copy_from_slice(pvtmem);
     img[OFF_F2_CS_LONG_GT127 as usize
-        ..OFF_F2_CS_LONG_GT127 as usize + F2_CS_LONG_GT127_IR3.len()]
-        .copy_from_slice(F2_CS_LONG_GT127_IR3);
+        ..OFF_F2_CS_LONG_GT127 as usize + cs_long.len()]
+        .copy_from_slice(cs_long);
     img[OFF_F2_V8_VS_HALF4_IO as usize
         ..OFF_F2_V8_VS_HALF4_IO as usize + F2_V8_VS_HALF4_IO_IR3.len()]
         .copy_from_slice(F2_V8_VS_HALF4_IO_IR3);
     img[OFF_F2_V8_FS_HALF4_IO as usize
         ..OFF_F2_V8_FS_HALF4_IO as usize + F2_V8_FS_HALF4_IO_IR3.len()]
         .copy_from_slice(F2_V8_FS_HALF4_IO_IR3);
-    img[OFF_F2_V9_CS_SSBO8 as usize..OFF_F2_V9_CS_SSBO8 as usize + F2_V9_CS_SSBO8_IR3.len()]
-        .copy_from_slice(F2_V9_CS_SSBO8_IR3);
+    img[OFF_F2_V9_CS_SSBO8 as usize..OFF_F2_V9_CS_SSBO8 as usize + ssbo8.len()]
+        .copy_from_slice(ssbo8);
     img
 }
 
@@ -752,7 +779,8 @@ pub fn build_frame2_batch(
 
         let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, 0);
         let refl = ComputePipelineReflectionPayload {
-            instrlen: 192,
+            // 192 for the A7xx build (reflection); the gen8 build needs what its delay slots add.
+            instrlen: crate::smoke_3d::ir3_instrlen(if gen8 { F2_CS_LONG_GT127_IR3_A830 } else { F2_CS_LONG_GT127_IR3 }),
             shared_size_bytes: 0,
             // THREAD128 (double_ts=1, full=6) on A7XX. Gen8 has no double threadsize, and the
             // shader's 6 full registers fit a single-threadsize wave, so it runs as THREAD64.
@@ -866,7 +894,8 @@ pub fn build_frame2_batch(
 
         let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, 0);
         let refl = ComputePipelineReflectionPayload {
-            instrlen: 5,
+            // 5 for the A7xx build (reflection).
+            instrlen: crate::smoke_3d::ir3_instrlen(if gen8 { F2_V9_CS_SSBO8_IR3_A830 } else { F2_V9_CS_SSBO8_IR3 }),
             shared_size_bytes: 0,
             threadsize_mode: 0, // THREAD64 (air-to-nir-v9 double_threadsize=0, full=7)
             flags: 0x1F,        // EARLY_PREAMBLE | BINDLESS_{TEX,SAMP,UAV,UBO}
@@ -1164,7 +1193,12 @@ pub fn build_frame2_batch(
             }
             Frame2CaseKind::FsFull16Thread64 => {
                 fs_constlen = 12;
-                fs_instrlen = 9;
+                // 9 for the A7xx build (reflection); the gen8 build's delay slots need a 10th unit.
+                fs_instrlen = crate::smoke_3d::ir3_instrlen(if gen8 {
+                    F2_FS_FULL16_THREAD64_IR3_A830
+                } else {
+                    F2_FS_FULL16_THREAD64_IR3
+                });
                 vpc_stride = 4;
                 pos_loc = 0;
                 vs_out_count = 1;
@@ -1189,7 +1223,12 @@ pub fn build_frame2_batch(
             }
             Frame2CaseKind::PvtMemSpill => {
                 fs_constlen = 12;
-                fs_instrlen = 8;
+                // 8 for the A7xx build (reflection); the gen8 build's delay slots need a 9th unit.
+                fs_instrlen = crate::smoke_3d::ir3_instrlen(if gen8 {
+                    F2_FS_PVTMEM_SPILL_IR3_A830
+                } else {
+                    F2_FS_PVTMEM_SPILL_IR3
+                });
                 vpc_stride = 4;
                 pos_loc = 0;
                 vs_out_count = 1;
@@ -1815,7 +1854,7 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
         };
 
         let upload = (|| {
-            client.bo_write(bos.shader_tok.id, 0, &pack_f2_shader_bo_image())?;
+            client.bo_write(bos.shader_tok.id, 0, &pack_f2_shader_bo_image(rep.chip_id))?;
             client.bo_write(bos.vtx_tok.id, 0, &pack_f2_vertex_bo_image())?;
             client.bo_write(bos.idx_tok.id, 0, &pack_f2_index_bo_image(kind))?;
             client.bo_write(bos.ubo_tok.id, 0, &pack_f2_ubo_bo_image(kind))?;
@@ -2463,6 +2502,59 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// The gen8 shader variants keep each A7xx shader's size (so BO offsets and instrlen hold) and
+    /// are what an Adreno 8xx runner gets; A7xx runners keep the original builds.
+    #[test]
+    fn shader_bo_uses_gen8_variants_only_on_adreno8xx() {
+        use native_metal_schema::ADRENO830_CHIP_ID;
+        let pairs: [(u64, &[u8], &[u8]); 7] = [
+            (OFF_F2_FS_TEX_UBO_PREFETCH, &F2_FS_TEX_UBO_PREFETCH_IR3, F2_FS_TEX_UBO_PREFETCH_IR3_A830),
+            (OFF_F2_FS_DISCARD_LATEZ, &F2_FS_DISCARD_LATEZ_IR3, F2_FS_DISCARD_LATEZ_IR3_A830),
+            (OFF_F2_V6_FS_PNTC, F2_V6_FS_PNTC_IR3, F2_V6_FS_PNTC_IR3_A830),
+            (OFF_F2_FS_FULL16_THREAD64, F2_FS_FULL16_THREAD64_IR3, F2_FS_FULL16_THREAD64_IR3_A830),
+            (OFF_F2_FS_PVTMEM_SPILL, F2_FS_PVTMEM_SPILL_IR3, F2_FS_PVTMEM_SPILL_IR3_A830),
+            (OFF_F2_CS_LONG_GT127, F2_CS_LONG_GT127_IR3, F2_CS_LONG_GT127_IR3_A830),
+            (OFF_F2_V9_CS_SSBO8, F2_V9_CS_SSBO8_IR3, F2_V9_CS_SSBO8_IR3_A830),
+        ];
+        let a740 = pack_f2_shader_bo_image(ADRENO740_CHIP_ID);
+        let a830 = pack_f2_shader_bo_image(ADRENO830_CHIP_ID);
+        assert_eq!(pack_f2_shader_bo_image(0), a740);
+        for (off, a7xx, a8xx) in pairs {
+            assert_eq!(a7xx.len(), a8xx.len(), "shader at {off:#x} changed size");
+            assert_ne!(a7xx, a8xx, "shader at {off:#x} has no gen8 variant");
+            assert_eq!(&a740[off as usize..][..a7xx.len()], a7xx);
+            assert_eq!(&a830[off as usize..][..a8xx.len()], a8xx);
+        }
+        let vs = OFF_F2_VS_VFD_VAR as usize;
+        assert_eq!(a830[vs..vs + 128], a740[vs..vs + 128]);
+    }
+
+    /// The instrlen derived from each binary reproduces the A7xx reflection, the gen8 builds that
+    /// run with a fixed instrlen still fit it, and every build fits before the next shader's offset.
+    #[test]
+    fn shader_instrlen_covers_every_build() {
+        use crate::smoke_3d::ir3_instrlen;
+        assert_eq!(ir3_instrlen(F2_CS_LONG_GT127_IR3), 192);
+        assert_eq!(ir3_instrlen(F2_V9_CS_SSBO8_IR3), 5);
+        assert_eq!(ir3_instrlen(F2_FS_FULL16_THREAD64_IR3), 9);
+        assert_eq!(ir3_instrlen(F2_FS_PVTMEM_SPILL_IR3), 8);
+        for (fixed_instrlen, a8xx) in [
+            (1, &F2_FS_TEX_UBO_PREFETCH_IR3_A830[..]),
+            (1, &F2_FS_DISCARD_LATEZ_IR3_A830[..]),
+            (1, F2_V6_FS_PNTC_IR3_A830),
+        ] {
+            assert!(ir3_instrlen(a8xx) <= fixed_instrlen);
+        }
+        for (off, next, code) in [
+            (OFF_F2_FS_FULL16_THREAD64, OFF_F2_FS_PVTMEM_SPILL, F2_FS_FULL16_THREAD64_IR3_A830),
+            (OFF_F2_FS_PVTMEM_SPILL, OFF_F2_CS_LONG_GT127, F2_FS_PVTMEM_SPILL_IR3_A830),
+            (OFF_F2_CS_LONG_GT127, OFF_F2_V8_VS_HALF4_IO, F2_CS_LONG_GT127_IR3_A830),
+            (OFF_F2_V9_CS_SSBO8, F2_SHADER_BO_BYTES, F2_V9_CS_SSBO8_IR3_A830),
+        ] {
+            assert!(off + 128 * u64::from(ir3_instrlen(code)) <= next, "shader at {off:#x}");
+        }
     }
 
     /// An `NM_PM4_ENABLE_A8XX=1` harness emits every frame2 case for the Adreno 830, and packs its

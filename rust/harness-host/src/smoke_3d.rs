@@ -5,6 +5,8 @@
 //! All 5 shaders below were compiled from Metal source (`xcrun metal`) through
 //! `NativeMetal/cpp/air-to-nir` + Mesa `85fda3b36405` `ir3` and disassembled with
 //! `ir3-disasm -c 43050a01`. No hand-assembled machine code, no `m2v`, no Turnip runtime.
+//! A runner on an Adreno 8xx gets the gen8 variants under `assets/a830/` instead (see
+//! [`gen8_shaders`]).
 
 use std::ffi::CString;
 use std::time::Duration;
@@ -315,9 +317,30 @@ pub fn emit_batch_to_ibs(
     })
 }
 
-fn pack_shader_bo_image() -> Vec<u8> {
+/// [`SMOKE_VS_TRI_IR3`] for Adreno 8xx. ir3 schedules gen8 with one more ALU delay slot than
+/// gen7 (Mesa `ir3_compiler.c`: alu_to_alu 3 vs 2, non_alu 6 vs 5), so the A740 build reads its
+/// `cmps` results one cycle early on an A830 and draws a degenerate triangle. Produced by
+/// `tools/ir3_gen8_delays.py fix`: the same instructions and registers, plus the missing nops.
+const SMOKE_VS_TRI_IR3_A830: &[u8; 128] = include_bytes!("../assets/a830/smoke_vs_tri.ir3.bin");
+
+/// True when `reported_chip_id` runs gen8 shader code, which needs the `assets/a830/` variants of
+/// the shaders that were scheduled for gen7.
+pub fn gen8_shaders(reported_chip_id: u32) -> bool {
+    native_metal_schema::adreno_chip_generation(emit_chip(reported_chip_id)) == Some(8)
+}
+
+/// The instrlen (16-instruction / 128-byte units) an ir3 binary needs: everything up to its last
+/// non-zero instruction word, since ir3 pads the program with all-zero nops. A gen8 variant can
+/// need more than its A7xx original when the added delay slots push `end` past a unit boundary.
+pub fn ir3_instrlen(code: &[u8]) -> u32 {
+    let used = code.chunks(8).rposition(|w| w.iter().any(|&b| b != 0)).map_or(0, |i| i + 1);
+    used.div_ceil(16) as u32
+}
+
+fn pack_shader_bo_image(chip_id: u32) -> Vec<u8> {
+    let vs_tri = if gen8_shaders(chip_id) { SMOKE_VS_TRI_IR3_A830 } else { &SMOKE_VS_TRI_IR3 };
     let mut img = vec![0u8; SHADER_BO_BYTES as usize];
-    img[OFF_VS_TRI as usize..OFF_VS_TRI as usize + 128].copy_from_slice(&SMOKE_VS_TRI_IR3);
+    img[OFF_VS_TRI as usize..OFF_VS_TRI as usize + 128].copy_from_slice(vs_tri);
     img[OFF_VS_BOX_TRI as usize..OFF_VS_BOX_TRI as usize + 128]
         .copy_from_slice(&SMOKE_VS_BOX_TRI_IR3);
     img[OFF_FS_RED as usize..OFF_FS_RED as usize + 128].copy_from_slice(&SMOKE_FS_RED_IR3);
@@ -891,7 +914,7 @@ pub fn run_rpc_smoke_3d(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
             return rep;
         }
     };
-    if let Err(e) = client.bo_write(shader_tok.id, 0, &pack_shader_bo_image()) {
+    if let Err(e) = client.bo_write(shader_tok.id, 0, &pack_shader_bo_image(chip_id)) {
         let (cls, detail) = classify_rpc_err(&e);
         rep.cases.push(Smoke3dCaseOutcome {
             name: "upload_shaders".into(),
@@ -1438,7 +1461,7 @@ pub fn run_rpc_bisect_gmem(addr: &str, timeout: Duration) -> Smoke3dSuiteReport 
                 continue;
             }
         };
-        if let Err(e) = client.bo_write(shader_tok.id, 0, &pack_shader_bo_image()) {
+        if let Err(e) = client.bo_write(shader_tok.id, 0, &pack_shader_bo_image(rep.chip_id)) {
             let (cls, detail) = classify_rpc_err(&e);
             rep.cases.push(Smoke3dCaseOutcome {
                 name: name.into(),
@@ -1754,7 +1777,7 @@ pub fn run_rpc_bisect_sysmem(addr: &str, timeout: Duration) -> Smoke3dSuiteRepor
                 continue;
             }
         };
-        let _ = client.bo_write(shader_tok.id, 0, &pack_shader_bo_image());
+        let _ = client.bo_write(shader_tok.id, 0, &pack_shader_bo_image(rep.chip_id));
         let mut total_us = 0u32;
         let mut last_words = 0usize;
         let mut last_segs = 0usize;
@@ -1959,6 +1982,22 @@ mod tests {
         assert!(other.detail.contains("0x12345678"), "{}", other.detail);
         assert_eq!(emit_chip(0), ADRENO740_CHIP_ID);
         assert_eq!(emit_chip(ADRENO830_CHIP_ID), ADRENO830_CHIP_ID);
+    }
+
+    /// An Adreno 8xx runner gets the gen8-scheduled fullscreen-triangle VS; A7xx keeps the original.
+    #[test]
+    fn shader_bo_uses_gen8_variants_only_on_adreno8xx() {
+        let vs = |chip| pack_shader_bo_image(chip)[OFF_VS_TRI as usize..][..128].to_vec();
+        assert_eq!(vs(0), SMOKE_VS_TRI_IR3);
+        assert_eq!(vs(ADRENO740_CHIP_ID), SMOKE_VS_TRI_IR3);
+        assert_eq!(vs(ADRENO750_CHIP_ID), SMOKE_VS_TRI_IR3);
+        assert_eq!(vs(ADRENO830_CHIP_ID), SMOKE_VS_TRI_IR3_A830.to_vec());
+        assert_ne!(SMOKE_VS_TRI_IR3_A830, &SMOKE_VS_TRI_IR3);
+        // SP_VS_INSTR_SIZE stays 1 for both builds.
+        assert_eq!(ir3_instrlen(&SMOKE_VS_TRI_IR3), 1);
+        assert_eq!(ir3_instrlen(SMOKE_VS_TRI_IR3_A830), 1);
+        let other = |chip| pack_shader_bo_image(chip)[OFF_VS_BOX_TRI as usize..][..128].to_vec();
+        assert_eq!(other(ADRENO830_CHIP_ID), other(ADRENO740_CHIP_ID));
     }
 
     /// An `NM_PM4_ENABLE_A8XX=1` harness emits every smoke batch the erhai lab will run for the
