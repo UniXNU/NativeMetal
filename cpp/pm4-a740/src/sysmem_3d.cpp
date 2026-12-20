@@ -4,6 +4,7 @@
 // `sheng-gpu-golden-capture/04_turnip_pm4_ir3/cffdump_decoded/07_api_boundary__pid2909__sub1.txt`.
 // Uses Mesa 85fda3b36405 generated A7XX/A6XX pack builders exclusively — zero hand-rolled bitfields.
 
+#include "pm4_a740/chip_gmem.hpp"
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/gmem_a740.h"
 #include "pm4_a740/ib_writer.hpp"
@@ -1473,7 +1474,8 @@ static NmEmitStatus emit_sysmem_render_pass_begin_mrt_for(IbWriter &writer, cons
     //    (ensure_a740_3d_static_init), while RB_CCU_CACHE_CNTL is pipelined and needs no WFI
     //    (Mesa tu_cmd_buffer.cc:714-716). Only emit WFI + RB_CCU_CNTL if not yet written in this segment.
     NmEmitStatus st = NM_EMIT_OK;
-    if (!writer.ccu_cntl_emitted()) {
+    // A8XX: RB_CCU_CNTL is KMD-owned (Turnip only writes it on A7XX).
+    if (CHIP == A7XX && !writer.ccu_cntl_emitted()) {
         const auto ccu_cntl = RB_CCU_CNTL(
             CHIP,
             .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
@@ -1491,16 +1493,9 @@ static NmEmitStatus emit_sysmem_render_pass_begin_mrt_for(IbWriter &writer, cons
     }
 
     // Canonical A740 Sysmem CCU layout (0x180000 FULL, matching Mesa tu_cmd_buffer.cc:660-678,
-    // gmem_a740.cpp:1840, and 360/360 golden Sysmem captures — NEVER GMEM carveout 0x2f4000!).
-    const auto ccu_cache = RB_CCU_CACHE_CNTL(
-        CHIP,
-        .depth_offset_hi = 0,
-        .color_offset_hi = 0,
-        .depth_cache_size = CCU_CACHE_SIZE_FULL,
-        .depth_offset = 0,
-        .color_cache_size = CCU_CACHE_SIZE_FULL,
-        .color_offset = 0x180000u,
-    );
+    // gmem_a740.cpp:1840, and 360/360 golden Sysmem captures — NEVER GMEM carveout 0x2f4000!);
+    // A8XX uses the Adreno 830 sysmem carve-outs (chip_gmem.hpp).
+    const auto ccu_cache = nm::pm4::rb_ccu_cache_cntl<CHIP>(false, 0x180000u, CCU_CACHE_SIZE_FULL);
     // All targets in SYSMEM (golden sub1:3077 RB_BUFFER_CNTL = 0x3ff).
     const auto buf_cntl = RB_BUFFER_CNTL(
         CHIP,

@@ -21,6 +21,7 @@
 #include "native_metal/command_batch.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/descriptors_a740.h"
+#include "pm4_a740/chip_gmem.hpp"
 #include "pm4_a740/descriptors_chip.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
@@ -108,6 +109,38 @@ static void check_a830_bin_size_regs(const uint32_t *words, uint32_t word_count,
     }
     assert(reg_writes(words, word_count, RB_DEPTH_GMEM_DIMENSION(A8XX).reg) == dims);
     assert(reg_writes(words, word_count, RB_STENCIL_GMEM_DIMENSION(A8XX).reg) == dims);
+}
+
+// A830 GMEM carve-outs (chip_gmem.hpp): RB_CCU_CACHE_CNTL and the VPC attribute/position buffers
+// only ever take the Adreno 830 SYSMEM or GMEM placement (never an A7XX offset), GMEM passes switch
+// to the GMEM one, and the KMD-owned RB_CCU_CNTL (0x8e07) is never written.
+static void check_a830_gmem_carveouts(const uint32_t *words, uint32_t word_count, bool expect_gmem) {
+    const nm::pm4::GmemCacheConfig &sys = nm::pm4::kA830SysmemCache;
+    const nm::pm4::GmemCacheConfig &gm = nm::pm4::kA830GmemCache;
+    const uint32_t ccu_sys =
+        static_cast<uint32_t>(nm::pm4::rb_ccu_cache_cntl<A8XX>(false, 0u, CCU_CACHE_SIZE_FULL).value);
+    const uint32_t ccu_gmem =
+        static_cast<uint32_t>(nm::pm4::rb_ccu_cache_cntl<A8XX>(true, 0u, CCU_CACHE_SIZE_FULL).value);
+    assert(ccu_sys == ((0x00870000u >> 12u << 16u) | (0x009f0000u >> 12u)));
+    assert(ccu_gmem == ((0x009cc000u >> 12u << 16u) | (0x00b4c000u >> 12u) |
+                        (static_cast<uint32_t>(CCU_CACHE_SIZE_EIGHTH) << 14u)));
+    const auto check = [&](uint32_t reg, uint32_t sys_v, uint32_t gmem_v) {
+        const std::vector<uint32_t> w = reg_writes(words, word_count, reg);
+        assert(!w.empty());
+        bool saw_gmem = false;
+        for (const uint32_t v : w) {
+            assert(v == sys_v || v == gmem_v);
+            saw_gmem |= v == gmem_v && v != sys_v;
+        }
+        assert(saw_gmem == expect_gmem);
+        assert(w.back() == sys_v); // every pass leaves the SYSMEM placement behind
+    };
+    check(RB_CCU_CACHE_CNTL(A8XX).reg, ccu_sys, ccu_gmem);
+    check(VPC_ATTR_BUF_GMEM_BASE(A8XX).reg, sys.vpc_attr_buf_offset, gm.vpc_attr_buf_offset);
+    check(VPC_ATTR_BUF_GMEM_SIZE(A8XX).reg, sys.vpc_attr_buf_size, gm.vpc_attr_buf_size);
+    check(VPC_POS_BUF_GMEM_BASE(A8XX).reg, sys.vpc_pos_buf_offset, gm.vpc_pos_buf_offset);
+    check(PC_POS_BUF_GMEM_SIZE(A8XX).reg, sys.vpc_pos_buf_size, gm.vpc_pos_buf_size);
+    assert(reg_writes(words, word_count, 0x8e07u).empty());
 }
 #endif
 
@@ -1301,13 +1334,14 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         NmPm4EmitConfig cfg8{4096, 256, 1024, 128, NM_ADRENO830_CHIP_ID};
         assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg8, &r8) == NM_EMIT_OK);
         check_a830_bin_size_regs(r8.words, r8.word_count, false);
+        check_a830_gmem_carveouts(r8.words, r8.word_count, false);
         if (rd_3d_path) {
             const std::string rd8 = std::string(rd_3d_path) + ".a830";
             assert(nm_pm4_a740_write_rd_for_chip(&r8, 0x0000000109000000ULL, rd8.c_str(),
                                                  NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
         }
         nm_pm4_a740_result_free(&r8);
-        std::printf("PASS: A830 SYSMEM 3D batch emits with A8XX bin size registers\n");
+        std::printf("PASS: A830 SYSMEM 3D batch emits with A8XX bin size registers and carve-outs\n");
     }
 #endif
 
@@ -2159,13 +2193,14 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         NmPm4EmitConfig cfg8{16384, 256, 1024, 128, NM_ADRENO830_CHIP_ID};
         assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg8, &r8) == NM_EMIT_OK);
         check_a830_bin_size_regs(r8.words, r8.word_count, true);
+        check_a830_gmem_carveouts(r8.words, r8.word_count, true);
         if (rd_gmem_path) {
             const std::string rd8 = std::string(rd_gmem_path) + ".a830";
             assert(nm_pm4_a740_write_rd_for_chip(&r8, 0x000000010C000000ULL, rd8.c_str(),
                                                  NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
         }
         nm_pm4_a740_result_free(&r8);
-        std::printf("PASS: A830 GMEM passes emit with A8XX bin size registers\n");
+        std::printf("PASS: A830 GMEM passes emit with A8XX bin size registers and GMEM carve-outs\n");
     }
 #endif
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "pm4_a740/ib_writer.hpp"
+#include "pm4_a740/chip_gmem.hpp"
 #include "native_metal/fence_contract.h"
 
 #include <algorithm>
@@ -2848,74 +2849,56 @@ NmEmitStatus IbWriter::emit_a8xx_static_regs() {
     }
 
     // 4. Sysmem GMEM carve-outs: emit_rb_ccu_cntl<A8XX>(sysmem) + emit_vpc_attr_buf<A8XX>(sysmem)
-    //    with the offsets fd6_calc_gmem_cache_offsets() derives for FD830 (num_ccu 6, a8xx_gen1
-    //    sysmem sizes, 12 MiB GMEM = onepluspad A830_GMEM_BYTES): every carve-out is stacked down
-    //    from the top of GMEM, one slot per CCU.
-    constexpr uint32_t kNumCcu = 6u;
-    constexpr uint32_t kGmemBytes = 12u * 1024u * 1024u;
-    constexpr uint32_t kBvPosBufSize = 32u * 1024u;
-    constexpr uint32_t kAttrBufSize = 128u * 1024u;
-    constexpr uint32_t kPosBufSize = 64u * 1024u;
-    constexpr uint32_t kColorCcuSize = 128u * 1024u;
-    constexpr uint32_t kDepthCcuSize = 256u * 1024u;
-    constexpr uint32_t kBvPosBufOffset = kGmemBytes - kNumCcu * kBvPosBufSize;
-    constexpr uint32_t kAttrBufOffset = kBvPosBufOffset - kNumCcu * kAttrBufSize;
-    constexpr uint32_t kPosBufOffset = kAttrBufOffset - kNumCcu * kPosBufSize;
-    constexpr uint32_t kColorCcuOffset = kPosBufOffset - kNumCcu * kColorCcuSize;
-    constexpr uint32_t kDepthCcuOffset = kColorCcuOffset - kNumCcu * kDepthCcuSize;
-    static_assert(kColorCcuOffset == 0x009f0000u && kDepthCcuOffset == 0x00870000u,
-                  "FD830 sysmem CCU carve-outs");
-    const struct fd_reg_pair gmem_carveouts[] = {
-        RB_CCU_CACHE_CNTL(
-            CHIP,
-            .depth_cache_size = CCU_CACHE_SIZE_FULL,
-            .depth_offset = kDepthCcuOffset,
-            .color_cache_size = CCU_CACHE_SIZE_FULL,
-            .color_offset = kColorCcuOffset,
-        ),
-        VPC_ATTR_BUF_GMEM_SIZE(CHIP, .vpc_attr_buf_gmem_size = kAttrBufSize),
-        VPC_ATTR_BUF_GMEM_BASE(CHIP, .vpc_attr_buf_gmem_base = kAttrBufOffset),
-        PC_ATTR_BUF_GMEM_SIZE(CHIP, .pc_attr_buf_gmem_size = kAttrBufSize),
-        VPC_POS_BUF_GMEM_SIZE(CHIP, .vpc_pos_buf_gmem_size = kPosBufSize),
-        VPC_POS_BUF_GMEM_BASE(CHIP, .vpc_pos_buf_gmem_base = kPosBufOffset),
-        PC_POS_BUF_GMEM_SIZE(CHIP, .pc_pos_buf_gmem_size = kPosBufSize),
-        VPC_BV_POS_BUF_GMEM_BASE(CHIP, .vpc_bv_pos_buf_gmem_base = kBvPosBufOffset),
-        VPC_BV_POS_BUF_GMEM_SIZE(CHIP, .vpc_bv_pos_buf_gmem_size = kBvPosBufSize),
-        PC_BV_POS_BUF_GMEM_SIZE(CHIP, .pc_bv_pos_buf_gmem_size = kBvPosBufSize),
-    };
-    for (const auto &r : gmem_carveouts) {
+    //    (Adreno 830 offsets, chip_gmem.hpp).
+    st = emit_reg32(nm::pm4::rb_ccu_cache_cntl<CHIP>(false, 0u, CCU_CACHE_SIZE_FULL));
+    if (st != NM_EMIT_OK) return st;
+    const auto vpc_bufs = nm::pm4::vpc_gmem_buf_regs<CHIP>(nm::pm4::kA830SysmemCache);
+    for (const auto &r : vpc_bufs) {
         st = emit_reg32(r);
         if (st != NM_EMIT_OK) return st;
     }
+    last_vpc_attr_gmem_ = 0;
     return NM_EMIT_OK;
 }
 
 template <chip CHIP>
 NmEmitStatus IbWriter::emit_a750_vpc_attr_buf_for(bool gmem, bool already_both_threads) {
-    if (!is_a750()) {
+    // A750 (has_gmem_vpc_attr_buf) and A8XX move the VPC buffers between their SYSMEM and GMEM
+    // carve-outs (Turnip emit_vpc_attr_buf<CHIP>); A740 has none.
+    if (CHIP == A7XX && !is_a750()) {
         return NM_EMIT_OK;
     }
     const int8_t want_mode = gmem ? 1 : 0;
     if (!already_both_threads && limits_.emit_ib1_preamble && last_vpc_attr_gmem_ == want_mode) {
         return NM_EMIT_OK;
     }
-    const uint32_t sz = gmem ? NM_A750_GMEM_VPC_ATTR_SIZE : NM_A750_SYSMEM_VPC_ATTR_SIZE;
-    const uint32_t base = gmem ? NM_A750_GMEM_VPC_ATTR_OFFSET : NM_A750_SYSMEM_VPC_ATTR_OFFSET;
     NmEmitStatus st = NM_EMIT_OK;
     if (!already_both_threads) {
         const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
         st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
         if (st != NM_EMIT_OK) return st;
     }
-    const auto r_vpc_sz = VPC_ATTR_BUF_GMEM_SIZE(CHIP, .vpc_attr_buf_gmem_size = sz);
-    const auto r_vpc_base = VPC_ATTR_BUF_GMEM_BASE(CHIP, .vpc_attr_buf_gmem_base = base);
-    const auto r_pc_sz = PC_ATTR_BUF_GMEM_SIZE(CHIP, .pc_attr_buf_gmem_size = sz);
-    const std::pair<uint32_t, uint32_t> bunch[3] = {
-        {r_vpc_sz.reg, static_cast<uint32_t>(r_vpc_sz.value)},
-        {r_vpc_base.reg, static_cast<uint32_t>(r_vpc_base.value)},
-        {r_pc_sz.reg, static_cast<uint32_t>(r_pc_sz.value)},
-    };
-    st = emit_context_reg_bunch(bunch, 3);
+    if constexpr (CHIP >= A8XX) {
+        // Attribute, position and BV position buffers, in Turnip's CRB order.
+        const auto regs = nm::pm4::vpc_gmem_buf_regs<CHIP>(nm::pm4::gmem_cache_config<CHIP>(gmem));
+        std::pair<uint32_t, uint32_t> bunch[nm::pm4::kVpcGmemBufRegCount];
+        for (size_t i = 0; i < nm::pm4::kVpcGmemBufRegCount; i++) {
+            bunch[i] = {regs[i].reg, static_cast<uint32_t>(regs[i].value)};
+        }
+        st = emit_context_reg_bunch(bunch, nm::pm4::kVpcGmemBufRegCount);
+    } else {
+        const uint32_t sz = gmem ? NM_A750_GMEM_VPC_ATTR_SIZE : NM_A750_SYSMEM_VPC_ATTR_SIZE;
+        const uint32_t base = gmem ? NM_A750_GMEM_VPC_ATTR_OFFSET : NM_A750_SYSMEM_VPC_ATTR_OFFSET;
+        const auto r_vpc_sz = VPC_ATTR_BUF_GMEM_SIZE(CHIP, .vpc_attr_buf_gmem_size = sz);
+        const auto r_vpc_base = VPC_ATTR_BUF_GMEM_BASE(CHIP, .vpc_attr_buf_gmem_base = base);
+        const auto r_pc_sz = PC_ATTR_BUF_GMEM_SIZE(CHIP, .pc_attr_buf_gmem_size = sz);
+        const std::pair<uint32_t, uint32_t> bunch[3] = {
+            {r_vpc_sz.reg, static_cast<uint32_t>(r_vpc_sz.value)},
+            {r_vpc_base.reg, static_cast<uint32_t>(r_vpc_base.value)},
+            {r_pc_sz.reg, static_cast<uint32_t>(r_pc_sz.value)},
+        };
+        st = emit_context_reg_bunch(bunch, 3);
+    }
     if (st != NM_EMIT_OK) return st;
     if (!already_both_threads) {
         const uint32_t br_thr = concurrent_bin_active_

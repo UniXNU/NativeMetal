@@ -5,6 +5,7 @@
 // and golden A740 captures (`05_ycbcr_video__pid661__sub1.txt:481`).
 
 #include "pm4_a740/gmem_a740.h"
+#include "pm4_a740/chip_gmem.hpp"
 #include "pm4_a740/descriptors_chip.hpp"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/ubwc_a740.h"
@@ -1752,7 +1753,8 @@ static NmEmitStatus emit_gmem_pass_preamble_for(IbWriter &writer,
     const auto hw_samples = map_gmem_samples(rp.sample_count ? rp.sample_count : 1u, msaa_disable);
 
     if (!skip_ccu_setup) {
-        if (!writer.ccu_cntl_emitted()) {
+        // A8XX: RB_CCU_CNTL is KMD-owned (Turnip only writes it on A7XX).
+        if (CHIP == A7XX && !writer.ccu_cntl_emitted()) {
             const auto ccu_cntl = RB_CCU_CNTL(
                 CHIP,
                 .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
@@ -1767,19 +1769,13 @@ static NmEmitStatus emit_gmem_pass_preamble_for(IbWriter &writer,
             writer.mark_ccu_cntl_emitted();
         }
 
-        // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
+        // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout;
+        // A8XX uses the Adreno 830 GMEM-mode carve-outs (chip_gmem.hpp).
         // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits RB_CCU_CACHE_CNTL on BR only.
         const uint32_t gmem_ccu_offset =
             writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
-        const auto ccu_cache = RB_CCU_CACHE_CNTL(
-            CHIP,
-            .depth_offset_hi = 0,
-            .color_offset_hi = gmem_ccu_offset >> 21u,
-            .depth_cache_size = CCU_CACHE_SIZE_FULL,
-            .depth_offset = 0,
-            .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
-            .color_offset = gmem_ccu_offset & 0x1FFFFFu,
-        );
+        const auto ccu_cache =
+            nm::pm4::rb_ccu_cache_cntl<CHIP>(true, gmem_ccu_offset, CCU_CACHE_SIZE_EIGHTH);
         st = writer.emit_reg32(ccu_cache);
         if (st != NM_EMIT_OK) return st;
     }
@@ -3696,15 +3692,7 @@ static NmEmitStatus emit_gmem_pass_epilogue_for(IbWriter &writer) {
 
     // 3. Restore canonical SYSMEM bin/window/CCU state so any subsequent Sysmem pass or A2D blit
     //    never inherits stale GMEM tile offsets or BINW/BINH.
-    const auto ccu_sys = RB_CCU_CACHE_CNTL(
-        CHIP,
-        .depth_offset_hi = 0,
-        .color_offset_hi = 0,
-        .depth_cache_size = CCU_CACHE_SIZE_FULL,
-        .depth_offset = 0,
-        .color_cache_size = CCU_CACHE_SIZE_FULL,
-        .color_offset = 0x180000u,
-    );
+    const auto ccu_sys = nm::pm4::rb_ccu_cache_cntl<CHIP>(false, 0x180000u, CCU_CACHE_SIZE_FULL);
     const auto buf_sys = RB_BUFFER_CNTL(
         CHIP,
         .z_sysmem = true,
