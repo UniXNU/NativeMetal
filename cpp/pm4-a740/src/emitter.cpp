@@ -284,9 +284,9 @@ NmEmitStatus emit_fb_probe_ts(IbWriter &writer, uint32_t &slot_out) {
     }
     const uint32_t slot = t_fb_adapt.next_slot++;
     const uint64_t dst_va = t_fb_adapt.probe_ts_va + static_cast<uint64_t>(slot) * 8ULL;
-    NmEmitStatus st = writer.ensure_budget(6u, 0u, 0u, 0u);
+    NmEmitStatus st = writer.ensure_budget(5u + writer.counter_barrier_dwords(), 0u, 0u, 0u);
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    st = writer.emit_counter_barrier();
     if (st != NM_EMIT_OK) return st;
     const auto r2m0 = CP_REG_TO_MEM_0(
         .reg = writer.cp_always_on_counter_reg(),
@@ -449,9 +449,10 @@ NmEmitStatus emit_prof_ts(IbWriter &writer, uint32_t &slot_out) {
     }
     const uint32_t slot = t_prof.next_slot++;
     const uint64_t dst_va = t_prof.ts_bo_va + static_cast<uint64_t>(slot) * 8ULL;
-    NmEmitStatus st = writer.ensure_budget(prof_ctrs_enabled() ? 32u : 6u, 0u, 0u, 0u);
+    NmEmitStatus st = writer.ensure_budget((prof_ctrs_enabled() ? 31u : 5u) + writer.counter_barrier_dwords(),
+                                           0u, 0u, 0u);
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    st = writer.emit_counter_barrier();
     if (st != NM_EMIT_OK) return st;
     const auto r2m0 = CP_REG_TO_MEM_0(
         .reg = writer.cp_always_on_counter_reg(),

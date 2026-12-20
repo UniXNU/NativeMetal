@@ -2309,6 +2309,58 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         std::printf("PASS: LRZ buffer layout per chip (A740 A7XX layout)\n");
 #endif
     }
+    {
+        // Counter barrier before the CP reads the ZPASS_DONE accumulators (Turnip
+        // emit_counter_barrier<CHIP>): WFI on A740; WFI + CP_BARRIER(1) on A830.
+        const nm::pm4::NmOqSlotDesc oq_slots[1] = {{0ULL, NM_VISIBILITY_RESULT_COUNTING, true}};
+        const auto run_oq = [&](uint32_t chip_id) {
+            nm::pm4::IbLimits ol{};
+            ol.chip_id = chip_id;
+            ol.emit_ib1_preamble = false;
+            nm::pm4::IbWriter ow(ol);
+            assert(ow.ensure_budget(256u, 0u, 0u, 0u) == NM_EMIT_OK);
+            assert(nm::pm4::emit_oq_epilogue(ow, 0x0000000105000000ULL, 0x0000000106000000ULL, false,
+                                             oq_slots, 1u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch osb{};
+            assert(ow.finish(osb) == NM_EMIT_OK);
+            std::vector<std::pair<uint32_t, uint32_t>> ops; // pkt7 opcode, first payload word
+            for (size_t i = 0; i < osb.words.size();) {
+                const uint32_t hdr = osb.words[i];
+                if ((hdr >> 28u) == 4u) {
+                    i += 1u + (hdr & 0x7Fu);
+                    continue;
+                }
+                assert((hdr >> 28u) == 7u);
+                const uint32_t cnt = hdr & 0x7FFFu;
+                ops.emplace_back((hdr >> 16u) & 0x7Fu, cnt != 0u ? osb.words[i + 1u] : 0u);
+                i += 1u + cnt;
+            }
+            return ops;
+        };
+        // (count, index of the first occurrence) of a pkt7 opcode. The epilogue's first WFI is the
+        // counter barrier; it ends with another WFI after its cache event.
+        const auto find_op = [](const std::vector<std::pair<uint32_t, uint32_t>> &ops, uint32_t op) {
+            size_t n = 0u, at = ops.size();
+            for (size_t i = 0; i < ops.size(); ++i) {
+                if (ops[i].first == op && n++ == 0u) at = i;
+            }
+            return std::make_pair(n, at);
+        };
+        const auto o7 = run_oq(NM_ADRENO740_CHIP_ID);
+        const auto [wfi7_n, wfi7_at] = find_op(o7, CP_WAIT_FOR_IDLE);
+        assert(wfi7_n >= 1u && wfi7_at + 1u < o7.size() && o7[wfi7_at + 1u].first == CP_MEM_TO_MEM);
+        assert(find_op(o7, CP_BARRIER).first == 0u);
+#if NM_PM4_ENABLE_A8XX
+        const auto o8 = run_oq(NM_ADRENO830_CHIP_ID);
+        const auto [wfi8_n, wfi8_at] = find_op(o8, CP_WAIT_FOR_IDLE);
+        const auto [bar8_n, bar8_at] = find_op(o8, CP_BARRIER);
+        assert(wfi8_n == wfi7_n && bar8_n == 1u && bar8_at == wfi8_at + 1u && o8[bar8_at].second == 1u);
+        assert(bar8_at + 1u < o8.size() && o8[bar8_at + 1u].first == CP_MEM_TO_MEM);
+        std::printf("PASS: OQ epilogue counter barrier (A830 WFI + CP_BARRIER(1))\n");
+#else
+        std::printf("PASS: OQ epilogue counter barrier (A740 WFI)\n");
+#endif
+    }
 }
 
 // #214.1 Raw PM4 Packet Walker:

@@ -667,6 +667,25 @@ public:
 #endif
         return __CP_ALWAYS_ON_COUNTER<A7XX>({}).reg;
     }
+    // Turnip emit_counter_barrier<CHIP>: the WFI before the CP reads a GPU counter (CP_REG_TO_MEM of
+    // CP_ALWAYS_ON_COUNTER) or ZPASS_DONE sample counts; A8XX also needs CP_BARRIER(1) after it.
+    // counter_barrier_dwords() is its size, for ensure_budget.
+    [[nodiscard]] uint32_t counter_barrier_dwords() const {
+#if NM_PM4_ENABLE_A8XX
+        if (is_a8xx()) return 3u;
+#endif
+        return 1u;
+    }
+    NmEmitStatus emit_counter_barrier() {
+        NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+#if NM_PM4_ENABLE_A8XX
+        if (st == NM_EMIT_OK && is_a8xx()) {
+            const uint32_t one = 1u;
+            st = emit_pkt7(CP_BARRIER, &one, 1);
+        }
+#endif
+        return st;
+    }
     // A8XX bin size beyond GRAS_SC_BIN_CNTL/RB_CNTL: TPL1, A2D and SP keep their own copy and every
     // RB attachment has a GMEM dimension (Turnip tu6_emit_bin_size, CHIP >= A8XX; all eight MRTs and
     // depth/stencil get the bin extent, 0 for SYSMEM). Callers emit it between RB_CNTL and

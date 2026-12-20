@@ -5540,7 +5540,8 @@ NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t
     }
     NmEmitStatus st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    // The ZPASS_DONE accumulators are read below (Turnip emit_end_occlusion_query: emit_counter_barrier).
+    st = writer.emit_counter_barrier();
     if (st != NM_EMIT_OK) return st;
 
     // Pre-zero Reset Boolean slots together so a single CP_WAIT_MEM_WRITES covers all of them
