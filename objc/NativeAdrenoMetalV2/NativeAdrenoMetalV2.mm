@@ -1604,20 +1604,6 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     _didModifyFastLock = OS_UNFAIR_LOCK_INIT;
     _liveShadowRootCount.store(0u, std::memory_order_relaxed);
     _hasFaultedDirectRanges.store(false, std::memory_order_relaxed);
-    // A830 blur perf: opt A830 client processes into UBWC color before the Rust
-    // device policy is created, so the ObjC layout bit and the Rust batch flag
-    // (ALLOW_UBWC) stay consistent. Rust gates this to A830 non-compositor only;
-    // WindowServer is excluded by the compositor check there. overwrite=0 keeps
-    // an explicit NM_A830_UBWC_COLOR from the environment authoritative.
-    // nm-gpubench verified blur_chain 10.1ms -> 5.7ms (1.7x), correctness PASS.
-    // NATIVE_METAL_A830_DISABLE_UBWC_COLOR=1 restores the legacy linear path.
-    if (getenv("NM_A830_UBWC_COLOR") == nullptr) {
-        const char *prog = getprogname();
-        if (!(prog && strcmp(prog, "WindowServer") == 0)) {
-            const char *d = getenv("NATIVE_METAL_A830_DISABLE_UBWC_COLOR");
-            if (!(d && d[0] == '1')) setenv("NM_A830_UBWC_COLOR", "1", 0);
-        }
-    }
     if (nm_v2_device_create((uint32_t)port, &_dev) != NM_V2_OK || !_dev) {
         if (_acceleratorPort) IOObjectRelease(_acceleratorPort);
         _acceleratorPort = 0;
@@ -32964,16 +32950,25 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                              nm_v2_a840_ubwc_depth_enabled(st->_devInfo.chip_id);
     const BOOL ubwcTexOk = !nm_v2_chip_ubwc_color_targets_only(st->_devInfo.chip_id) ||
                            nm_v2_a840_ubwc_tex_enabled(st->_devInfo.chip_id);
-    // A830 uses board-programmed UBWC mode 5. Reuse the existing Mesa-style
-    // flag/pixel layout only for owned, single-sample large offscreen RGBA8.
+    // A830 uses board-programmed UBWC mode 5. Reuse the Mesa-style fdl6 UBWC/tiled
+    // color layout for owned, single-sample Private offscreen render targets on
+    // common macOS color formats (gated by Rust's a830_color_policy; WindowServer
+    // stays linear). Exclude ShaderWrite storage textures until UAV UBWC is verified.
     const uint32_t tiledChip = st->_devInfo.chip_id;
+    const bool a830ColorFmtOk =
+        desc.pixelFormat == MTLPixelFormatRGBA8Unorm ||
+        desc.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB ||
+        desc.pixelFormat == MTLPixelFormatBGRA8Unorm ||
+        desc.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
+        desc.pixelFormat == MTLPixelFormatRGBA16Float;
     const bool largeA830Color =
         (tiledChip == NM_ADRENO830_CHIP_ID || tiledChip == NM_ADRENO830_CHIP_ID_KGSL) &&
         desc.textureType == MTLTextureType2D && layers == 1 && mips == 1 && sampleCount == 1 &&
-        desc.storageMode == MTLStorageModePrivate && desc.pixelFormat == MTLPixelFormatRGBA8Unorm &&
-        desc.usage == (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead) &&
+        desc.storageMode == MTLStorageModePrivate && a830ColorFmtOk &&
+        (desc.usage & MTLTextureUsageRenderTarget) != 0 &&
+        (desc.usage & MTLTextureUsageShaderWrite) == 0 &&
         desc.allowGPUOptimizedContents &&
-        desc.width >= 1024 && desc.height >= 1024 && (uint64_t)desc.width * desc.height >= 4u * 1024u * 1024u;
+        desc.width >= 64 && desc.height >= 64;
     const bool a830UbwcColor = largeA830Color && (st->_a830ColorLayouts & NM_V2_A830_UBWC_COLOR);
     const BOOL ubwcEligible =
         !sDisableUbwc &&

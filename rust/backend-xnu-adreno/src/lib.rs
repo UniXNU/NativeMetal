@@ -423,9 +423,11 @@ pub fn a830_color_policy(chip: u32, mode: u32) -> A830ColorPolicy {
         let compositor = false;
         let read = |key: &str| std::env::var_os(key).map(|s| s.into_string().unwrap_or_default());
         A830ColorPolicy::resolve(
-            // Keep client color layouts linear until accelerated compositing
-            // is verified on A830. The existing per-layout opt-ins still work.
-            false, compositor,
+            // Non-compositor A830 processes built with a830-direct opt into UBWC/tiled/stream
+            // color layouts by default; WindowServer stays linear via `compositor == true`.
+            // Individual overrides (NM_A830_UBWC_COLOR=0, NM_A830_TILED_COLOR=0,
+            // NM_A830_STREAM_COLOR=0, NATIVE_METAL_DISABLE_UBWC=1) remain authoritative.
+            cfg!(feature = "a830-direct"), compositor,
             read("NATIVE_METAL_DISABLE_UBWC").is_some_and(|s| s.starts_with('1')),
             read("NM_A830_UBWC_COLOR").as_deref(),
             read("NM_A830_TILED_COLOR").as_deref(),
@@ -454,23 +456,43 @@ fn a830_color_policy_defaults_and_overrides() {
 
 
 #[test]
-fn a830_app_default_keeps_color_layouts_linear() {
+fn a830_app_default_follows_a830_direct_feature() {
     let policy = a830_color_policy(native_metal_schema::ADRENO830_CHIP_ID, 5);
-    assert_eq!(policy, A830ColorPolicy::OFF);
+    let expected = if cfg!(feature = "a830-direct") {
+        A830ColorPolicy {
+            ubwc: true,
+            tiled: true,
+            stream: metal_plan::A830StreamMode::Auto,
+        }
+    } else {
+        A830ColorPolicy::OFF
+    };
+    assert_eq!(policy, expected);
 }
 
 
+fn a830_ubwc_owned_format(pixel_format: u16) -> bool {
+    use native_metal_schema::PixelFormat;
+    matches!(
+        pixel_format,
+        x if x == PixelFormat::Rgba8Unorm as u16
+            || x == PixelFormat::Rgba8UnormSrgb as u16
+            || x == PixelFormat::Bgra8Unorm as u16
+            || x == PixelFormat::Bgra8UnormSrgb as u16
+            || x == PixelFormat::Rgba16Float as u16
+    )
+}
+
 fn a830_ubwc_owned_request(chip: u32, mode: u32, req: &ResourceAllocRequest, enabled: bool) -> bool {
-    use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, PixelFormat, ResourceKind};
+    use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, ResourceKind};
     enabled
         && matches!(chip, ADRENO830_CHIP_ID | ADRENO830_CHIP_ID_KGSL)
         && mode == 5
         && req.kind == ResourceKind::Texture2D as u16
-        && req.pixel_format == PixelFormat::Rgba8Unorm as u16
+        && a830_ubwc_owned_format(req.pixel_format)
         && req.external_handle.is_none()
-        && req.width >= 1024
-        && req.height >= 1024
-        && u64::from(req.width) * u64::from(req.height) >= 4 * 1024 * 1024
+        && req.width >= 64
+        && req.height >= 64
         && metal_plan::compute_ubwc4_layout(req.width, req.height, req.pixel_format, 1, 1, 1)
             .is_some_and(|layout| req.stride_bytes == layout.pixel_pitch && req.size_bytes == layout.total_bo_bytes)
 }
@@ -4600,6 +4622,32 @@ mod tests {
         assert!(!a830_ubwc_owned_request(chip, 5, &req, true));
         req.size_bytes -= 4096;
         req.pixel_format = PixelFormat::Bgra8Unorm as u16;
+        assert!(a830_ubwc_owned_request(chip, 5, &req, true));
+        req.pixel_format = PixelFormat::Rgba8UnormSrgb as u16;
+        assert!(a830_ubwc_owned_request(chip, 5, &req, true));
+        req.pixel_format = PixelFormat::Bgra8UnormSrgb as u16;
+        assert!(a830_ubwc_owned_request(chip, 5, &req, true));
+        let f16 = metal_plan::compute_ubwc4_layout(1024, 1024, PixelFormat::Rgba16Float as u16, 1, 1, 1).unwrap();
+        let f16_req = ResourceAllocRequest {
+            width: 1024,
+            height: 1024,
+            pixel_format: PixelFormat::Rgba16Float as u16,
+            stride_bytes: f16.pixel_pitch,
+            size_bytes: f16.total_bo_bytes,
+            ..req
+        };
+        assert!(a830_ubwc_owned_request(chip, 5, &f16_req, true));
+        let small = metal_plan::compute_ubwc4_layout(32, 32, PixelFormat::Rgba8Unorm as u16, 1, 1, 1).unwrap();
+        let small_req = ResourceAllocRequest {
+            width: 32,
+            height: 32,
+            pixel_format: PixelFormat::Rgba8Unorm as u16,
+            stride_bytes: small.pixel_pitch,
+            size_bytes: small.total_bo_bytes,
+            ..req
+        };
+        assert!(!a830_ubwc_owned_request(chip, 5, &small_req, true));
+        req.pixel_format = PixelFormat::R32Float as u16;
         assert!(!a830_ubwc_owned_request(chip, 5, &req, true));
     }
 

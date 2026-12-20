@@ -1168,7 +1168,7 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
         {"A840 sysmem plain pass", kA840, NM_RENDER_MODE_SYSMEM, false, false, true, {0u, 0u, 0u}},
         {"A840 GMEM fetch pass", kA840, NM_RENDER_MODE_GMEM, true, true, false, {0u, 0u, 0u}},
         {"A830 sysmem fetch pass", kA830, NM_RENDER_MODE_SYSMEM, true, false, true, {0u, 2u, 4u}},
-        {"A830 GMEM fetch pass (demoted)", kA830, NM_RENDER_MODE_GMEM, true, false, true, {0u, 2u, 4u}},
+        {"A830 GMEM fetch pass", kA830, NM_RENDER_MODE_GMEM, true, false, false, {0u, 0u, 0u}},
     };
     for (const auto &k : cases) {
         nm_pm4_a8xx_reset_pass_emit_stats();
