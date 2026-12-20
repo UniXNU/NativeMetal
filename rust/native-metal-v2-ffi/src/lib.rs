@@ -10517,6 +10517,9 @@ fn batch_commit_impl(
             let Ok(mut p) = b.plan.lock() else {
                 return NM_V2_ERR_FAULT;
             };
+            if p.active_pass_id() != 0 {
+                return NM_V2_ERR_PLAN;
+            }
             core::mem::replace(&mut *p, replacement)
         };
 
@@ -18564,7 +18567,8 @@ mod tests {
         nm_v2_batch_destroy(reused);
         nm_v2_batch_destroy(fresh);
 
-        // 3. A failed freeze still returns the plan; purging drops the pool.
+        // 3. Committing with an open pass rejects without dropping the active pass; closing and
+        //    committing (or failing freeze) returns the plan to the pool; purging drops the pool.
         let mut open_pass: *mut NmV2CommandBatch = core::ptr::null_mut();
         assert_eq!(nm_v2_batch_create(dev, &mut open_pass), NM_V2_OK);
         let mut rp = NmV2RenderPassDesc::default();
@@ -18578,6 +18582,8 @@ mod tests {
         rp.colors[0].token_flags = rt.token_flags;
         assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(open_pass, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
         assert_eq!(nm_v2_batch_commit(dev, open_pass, &mut fence), NM_V2_ERR_PLAN);
+        assert_eq!(nm_v2_batch_end_render_pass(open_pass), NM_V2_OK);
+        assert_eq!(nm_v2_batch_commit(dev, open_pass, &mut fence), NM_V2_OK);
         nm_v2_batch_destroy(open_pass);
         assert_eq!(pool_len(dev), 1);
         assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
