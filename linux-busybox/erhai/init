@@ -1,0 +1,153 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# PID 1 of the NativeMetal RAM lab for the OnePlus Pad 2 Pro (erhai / SM8750 / Adreno 830).
+# Started with `fastboot boot`; nothing on the tablet's storage is mounted or written.
+#
+# Serves /bin/pm4-runner (schema/rpc_protocol.schema, NMRP v1) on USB NCM, keeps a root shell
+# on the USB ACM serial port, pets the Gunyah watchdog like onepluspad's RAM installer does,
+# and returns to fastboot after $IDLE_SECONDS without RPC or keepalive activity.
+export PATH=/bin LC_ALL=C
+umask 022
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /run /tmp /sys/kernel/config /sys/kernel/debug
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || :
+mount -t configfs configfs /sys/kernel/config
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || :
+exec </dev/console >/dev/console 2>&1
+. /etc/nmlab-board
+
+log() {
+    echo "[nmlab] $*"
+    echo "<6>[nmlab] $*" >/dev/kmsg 2>/dev/null || :
+    echo "$*" >>/run/nmlab.log
+}
+hostname erhai-nmlab
+ifconfig lo 127.0.0.1 up
+log "NativeMetal erhai lab, kernel $(uname -r)"
+
+# The hypervisor resets the tablet unless its watchdog is petted (cpuidle.off=1 on the command
+# line keeps an idle guest from freezing the petting, as in onepluspad's RAM installer).
+for wd in /sys/class/watchdog/watchdog*; do
+    [ -f "$wd/identity" ] || continue
+    if [ "$(cat "$wd/identity")" = 'Gunyah Watchdog' ]; then
+        watchdog -T 30 -t 5 "/dev/${wd##*/}"
+        log "petting ${wd##*/} (Gunyah Watchdog)"
+    fi
+done
+
+# Return to fastboot after IDLE_SECONDS with no established RPC or telnet session and no
+# keepalive (`touch /run/nmlab.keepalive` from a shell to stay longer; `echo off >
+# /run/nmlab.idle` disables the timer).
+touch /run/nmlab.keepalive /run/nmlab.stamp
+(
+    ports=$(printf ':%04X|:%04X' "$RPC_PORT" "$RESCUE_PORT")
+    idle=0
+    while sleep 10; do
+        if [ "$(cat /run/nmlab.idle 2>/dev/null)" = off ] ||
+            [ /run/nmlab.keepalive -nt /run/nmlab.stamp ] ||
+            cat /proc/net/tcp /proc/net/tcp6 2>/dev/null |
+                awk -v p="($ports)\$" '$2 ~ p && $4 == "01" { found = 1 } END { exit !found }'; then
+            idle=0
+            touch /run/nmlab.stamp
+            continue
+        fi
+        idle=$((idle + 10))
+        [ "$idle" -lt "$IDLE_SECONDS" ] && continue
+        log "idle for ${IDLE_SECONDS}s: returning to fastboot"
+        sync; reboot-bootloader; reboot -f
+    done
+) &
+
+# USB: CDC-NCM (RPC) + CDC-ACM (root shell). The ids match onepluspad's RAM installer so a host
+# that already passes that device through (VMware filters) picks the lab up too.
+udc=
+i=0
+while [ -z "$udc" ] && [ "$i" -lt 60 ]; do
+    udc=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+    [ -n "$udc" ] || sleep 1
+    i=$((i + 1))
+done
+for role in /sys/class/usb_role/*/role; do
+    [ -w "$role" ] && echo device >"$role" 2>/dev/null
+done
+g=/sys/kernel/config/usb_gadget/nmlab
+mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409"
+echo "$USB_VENDOR" >"$g/idVendor"
+echo "$USB_PRODUCT" >"$g/idProduct"
+echo 0xEF >"$g/bDeviceClass"
+echo 0x02 >"$g/bDeviceSubClass"
+echo 0x01 >"$g/bDeviceProtocol"
+serial=$(tr ' ' '\n' </proc/cmdline | sed -n 's/^\(oplusboot.serialno\|androidboot.serialno\)=//p' | head -n 1)
+echo "${serial:-erhai-nmlab}" >"$g/strings/0x409/serialnumber"
+echo 'NativeMetal' >"$g/strings/0x409/manufacturer"
+echo 'NativeMetal erhai A830 lab' >"$g/strings/0x409/product"
+echo 'NCM + ACM' >"$g/configs/c.1/strings/0x409/configuration"
+echo 250 >"$g/configs/c.1/MaxPower"
+mkdir "$g/functions/ncm.usb0"
+echo "$DEV_MAC" >"$g/functions/ncm.usb0/dev_addr"
+echo "$HOST_MAC" >"$g/functions/ncm.usb0/host_addr"
+ln -s "$g/functions/ncm.usb0" "$g/configs/c.1/ncm.usb0"
+mkdir "$g/functions/acm.GS0"
+ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
+if [ -n "$udc" ] && echo "$udc" >"$g/UDC"; then
+    log "USB gadget bound to $udc"
+else
+    log "WARN: no USB device controller"
+fi
+i=0
+until [ -d /sys/class/net/usb0 ]; do
+    i=$((i + 1)); [ "$i" -lt 50 ] || break
+    sleep 0.1
+done
+ifconfig usb0 "${TABLET_IP%/*}" netmask 255.255.255.0 up 2>/dev/null && log "usb0 ${TABLET_IP}"
+
+if [ -c /dev/ttyGS0 ]; then
+    (while :; do setsid cttyhack sh </dev/ttyGS0 >/dev/ttyGS0 2>&1 || sleep 1; done) &
+fi
+telnetd -l /bin/sh -b "${TABLET_IP%/*}" -p "$RESCUE_PORT" 2>/dev/null || :
+
+# GPU bring-up record: drm/msm loads gen80000_{sqe,aqe,gmu} and the zap shader from this
+# initramfs on the first open of the render node.
+fw=ok
+sha256sum -c /etc/firmware.sha256 >/run/firmware-check.log 2>&1 || fw=failed
+i=0
+until [ -c /dev/dri/renderD128 ]; do
+    i=$((i + 1)); [ "$i" -lt 30 ] || break
+    sleep 1
+done
+render=false
+[ -c /dev/dri/renderD128 ] && render=true
+/bin/pm4-runner --probe-only /dev/dri/renderD128 >/run/drm-probe.json 2>&1 || :
+dmesg | grep -iE 'msm|adreno|gmu|zap|gpu|a8xx|gen8' >/run/gpu-boot.log 2>&1 || :
+gmu=unknown
+grep -qiE 'gmu.*(fail|timeout)|zap.*fail|firmware load for qcom.*failed' /run/gpu-boot.log && gmu=failed
+[ "$gmu" = unknown ] && [ "$render" = true ] && gmu=healthy
+cat >/run/boot-selftest.json <<EOF
+{
+  "device": "erhai",
+  "render_node": $render,
+  "firmware_status": "$fw",
+  "gmu_status": "$gmu"
+}
+EOF
+log "render_node=$render firmware=$fw gmu=$gmu (see /run/gpu-boot.log, /run/drm-probe.json)"
+
+(
+    while :; do
+        log "pm4-runner --serve 0.0.0.0:$RPC_PORT"
+        /bin/pm4-runner --serve "0.0.0.0:$RPC_PORT" >>/run/pm4-runner.log 2>&1
+        log "pm4-runner exited rc=$?; respawning"
+        sleep 1
+    done
+) &
+log "RPC ${TABLET_IP%/*}:$RPC_PORT | shell: USB ACM serial or telnet ${TABLET_IP%/*}:$RESCUE_PORT"
+
+while :; do
+    setsid cttyhack sh </dev/tty0 >/dev/tty0 2>&1 || sleep 2
+done

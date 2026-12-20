@@ -7,7 +7,7 @@ set -euo pipefail
 HOST_IP="${1:-10.42.74.1/24}"
 TABLET_IP="${2:-10.42.74.2}"
 MTU="${3:-1500}"
-EXPECTED_HOST_MAC="02:73:68:65:6e:68"
+EXPECTED_HOST_MAC="${NM_LAB_HOST_MAC:-02:73:68:65:6e:68}"
 
 echo "Searching for sheng USB Gadget interface (host MAC $EXPECTED_HOST_MAC or usb*)..."
 IFACE=""

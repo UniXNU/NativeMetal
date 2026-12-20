@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "target_device": "oneplus-erhai",
+  "soc": "SM8750",
+  "chip_id": "0x44050001",
+  "source": {
+    "project": "onepluspad-2pro-macos",
+    "tag": "v0.13.1",
+    "commit": "9cf8c02e3e55944c7bd1beb09182308bb33dbba2",
+    "installer_image": {
+      "path": "installer.img (tools/installer-build output)",
+      "bytes": 100663296,
+      "sha256_as_built": "bdcb7a2e12f98e90652295a3e8e38a77a54ddaf193fede82afdcb79269c75dc8"
+    },
+    "kernel_image_sha256": "6044fefcbe30b82764577ddc4b3eeb3de7cee39f10e33309bea1028f361a1c82",
+    "dtb_sha256": "a6e9c82929b42d892caec72b63750edfc4c0dafd433126422ae8c83dafe8ed19",
+    "initramfs_files": {
+      "bin/busybox": "c162688974b9c56ecc9cfaaba2310f545a0bccca75752f5d84b79b6420f1d70b",
+      "bin/reboot-bootloader": "f10856be66fe3b1332b4bbebaaa0faa5e5890cc107fb08450ba1516c65b42a80"
+    }
+  },
+  "firmware": {
+    "qcom/gen80000_sqe.fw": {
+      "source": "firmware/vendor/erhai/Adreno830/gen80000_sqe.fw",
+      "bytes": 111892,
+      "sha256": "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5"
+    },
+    "qcom/gen80000_aqe.fw": {
+      "source": "firmware/vendor/erhai/Adreno830/gen80000_aqe.fw",
+      "bytes": 25340,
+      "sha256": "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20"
+    },
+    "qcom/gen80000_gmu.bin": {
+      "source": "firmware/vendor/erhai/Adreno830/gen80000_gmu.bin",
+      "bytes": 88896,
+      "sha256": "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5"
+    },
+    "qcom/sm8750/erhai/gen80000_zap.mbn": {
+      "source": "firmware/vendor/erhai/Adreno830/gen80000_zap.mbn",
+      "bytes": 12088,
+      "sha256": "06ae284fff4c953bdd0da2e628a28d531cfa6503e6a982fcbc3b7f75cc6b3746"
+    }
+  },
+  "boot": {
+    "cmdline": "rdinit=/init console=tty0 panic=10 softlockup_panic=1 cpuidle.off=1 erhai.nmlab=1"
+  },
+  "lab": {
+    "usb_vendor": "0x1d6b",
+    "usb_product": "0x0104",
+    "tablet_ip": "10.42.74.2/24",
+    "host_ip": "10.42.74.1/24",
+    "dev_mac": "02:4e:4d:4c:41:02",
+    "host_mac": "02:4e:4d:4c:41:01",
+    "rpc_port": 7400,
+    "rescue_port": 2323,
+    "idle_seconds": 1800
+  }
+}
