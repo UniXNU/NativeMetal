@@ -9612,6 +9612,59 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
                                                   sds_words, 512u, &sds_cnt) == NM_EMIT_OK);
         assert(sds_cnt >= 100u && sds_cnt <= 320u);
 
+        // Chip-selected compile: Adreno 740 and 750 get exactly the legacy (A740) words for both the
+        // full and the binning subset, an unknown chip is refused, and Adreno 830 gets the A8XX state
+        // in A8XX builds (refused otherwise).
+        {
+            uint32_t bin_legacy[512]{};
+            uint32_t bin_legacy_n = 0u;
+            const NmEmitStatus bin_legacy_st = nm_pm4_a740_compile_pso_draw_state_binning(
+                &pso, nullptr, nullptr, nullptr, bin_legacy, 512u, &bin_legacy_n);
+            for (const uint32_t chip : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+                uint32_t w2[512]{};
+                uint32_t n2 = 0u;
+                assert(nm_pm4_a740_compile_pso_draw_state_for_chip(chip, &pso, nullptr, nullptr, nullptr, w2,
+                                                                   512u, &n2) == NM_EMIT_OK);
+                assert(n2 == sds_cnt && std::memcmp(w2, sds_words, sds_cnt * sizeof(uint32_t)) == 0);
+                uint32_t b2[512]{};
+                uint32_t bn2 = 0u;
+                assert(nm_pm4_a740_compile_pso_draw_state_binning_for_chip(chip, &pso, nullptr, nullptr, nullptr,
+                                                                           b2, 512u, &bn2) == bin_legacy_st);
+                assert(bn2 == bin_legacy_n && std::memcmp(b2, bin_legacy, bn2 * sizeof(uint32_t)) == 0);
+            }
+            uint32_t wx[512]{};
+            uint32_t nx = 1u;
+            assert(nm_pm4_a740_compile_pso_draw_state_for_chip(0x12345678u, &pso, nullptr, nullptr, nullptr, wx,
+                                                               512u, &nx) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            assert(nx == 0u);
+            uint32_t w8[512]{};
+            uint32_t n8 = 0u;
+            const NmEmitStatus st8 = nm_pm4_a740_compile_pso_draw_state_for_chip(
+                NM_ADRENO830_CHIP_ID, &pso, nullptr, nullptr, nullptr, w8, 512u, &n8);
+#if NM_PM4_ENABLE_A8XX
+            assert(st8 == NM_EMIT_OK && n8 > 0u);
+            const std::vector<uint32_t> rb_mrt0 = reg_writes(w8, n8, REG_A6XX_RB_MRT_CONTROL(0));
+            const std::vector<uint32_t> sp_mrt0 = reg_writes(w8, n8, SP_MRT_BLEND_CNTL_REG(A8XX, 0).reg);
+            assert(rb_mrt0.size() == 1u && sp_mrt0.size() == 1u && sp_mrt0[0] == (rb_mrt0[0] & 0x783u));
+            assert(((sp_mrt0[0] >> 7u) & 0xFu) == 0xFu); // gen8 write mask
+            assert(reg_writes(w8, n8, RB_LB_PARAM_LIMIT(A8XX).reg) == std::vector<uint32_t>{7u});
+            assert(reg_writes(w8, n8, RB_PS_CNTL(A8XX).reg).size() == 1u);
+            for (const uint32_t dyn : {static_cast<uint32_t>(REG_A6XX_VFD_CNTL_0), PC_DGEN_RAST_CNTL(A8XX).reg,
+                                       GRAS_RAST_CNTL(A8XX).reg, PC_VS_INPUT_CNTL(A8XX).reg}) {
+                assert(reg_writes(w8, n8, dyn).empty()); // dynamic, emitted inline on every bind
+            }
+            uint32_t b8[512]{};
+            uint32_t bn8 = 0u;
+            assert(nm_pm4_a740_compile_pso_draw_state_binning_for_chip(NM_ADRENO830_CHIP_ID, &pso, nullptr,
+                                                                       nullptr, nullptr, b8, 512u,
+                                                                       &bn8) == bin_legacy_st);
+            std::printf("PASS: PSO draw state compiles per chip (A740/A750 legacy words, A830 A8XX state)\n");
+#else
+            assert(st8 == NM_EMIT_ERR_UNSUPPORTED_FEATURE && n8 == 0u);
+            std::printf("PASS: PSO draw state compiles per chip (A740/A750 legacy words, A830 refused)\n");
+#endif
+        }
+
         // Verify ZERO forbidden/dynamic registers appear in the compiled SDS segment!
         auto sds_writes = extract_reg_writes(sds_words, sds_cnt);
         const uint32_t forbidden_regs[] = {

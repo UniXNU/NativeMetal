@@ -182,6 +182,28 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
     uint32_t out_capacity_words,
     uint32_t *out_word_count);
 
+/* Same two, compiled for `chip_id`'s register layout: Adreno 740/750 (A7XX state, what the two
+ * functions above always produce) or, in NM_PM4_ENABLE_A8XX builds, Adreno 830 (A8XX state).
+ * Returns NM_EMIT_ERR_UNSUPPORTED_FEATURE for any other chip. */
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
+
 /* Diagnostic counters for pre-VSC GMEM framebuffer-fetch guard telemetry (`nm04a` -> `nm04b`). */
 typedef struct NmPm4FbGuardStats {
     uint64_t gmem_kept;

@@ -239,7 +239,8 @@ unsafe extern "C" {
         opcode_out: *mut u32,
     ) -> i32;
     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
-    fn nm_pm4_a740_compile_pso_draw_state(
+    fn nm_pm4_a740_compile_pso_draw_state_for_chip(
+        chip_id: u32,
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
@@ -248,7 +249,8 @@ unsafe extern "C" {
         out_capacity_words: u32,
         out_word_count: *mut u32,
     ) -> i32;
-    fn nm_pm4_a740_compile_pso_draw_state_binning(
+    fn nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+        chip_id: u32,
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
@@ -4244,7 +4246,7 @@ pub extern "C" fn nm_v2_resources_try_retire_for_reuse_batch(
     })
 }
 
-/// Pre-compile immutable A740 PSO state (`CP_SET_DRAW_STATE` group 0) at PSO creation time
+/// Pre-compile immutable PSO state (`CP_SET_DRAW_STATE` group 0) for the device's chip at PSO creation time
 /// using the exact same Rust `build_render_pipeline_args` schema conversion as inline draws.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -4293,12 +4295,18 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         let fs_va = fs_desc.gpu_addr.va;
         let pso_pl = pso.to_payload(vs_va, fs_va);
         let mrt_pl = ext.map(|e| e.to_payload());
+        // Register layout to compile for (a backend reporting no chip id gets the A740 layout).
+        let pso_chip_id = match g.backend.device_info().chip_id {
+            0 => ADRENO740_CHIP_ID,
+            c => c,
+        };
         drop(g);
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state(
+                nm_pm4_a740_compile_pso_draw_state_for_chip(
+                    pso_chip_id,
                     &pso_pl,
                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
@@ -4316,7 +4324,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         }
         #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
         {
-            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
+            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt, pso_chip_id);
             // Non-macOS / `cargo test` deterministic mock (real C++ compiler is verified by
             // `pm4_a740_test` + macOS ObjC++ host test linking `libpm4_a740.a`).
             if max_dwords < 4 {
@@ -4334,7 +4342,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
     })
 }
 
-/// Pre-compile immutable VS-only A740/A750 PSO state for HW-VSC BINNING_PASS (`CP_SET_DRAW_STATE` group 0).
+/// Pre-compile immutable VS-only PSO state for the device's chip for HW-VSC BINNING_PASS (`CP_SET_DRAW_STATE` group 0).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
@@ -4382,12 +4390,18 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
         let fs_va = fs_desc.gpu_addr.va;
         let pso_pl = pso.to_payload(vs_va, fs_va);
         let mrt_pl = ext.map(|e| e.to_payload());
+        // Register layout to compile for (a backend reporting no chip id gets the A740 layout).
+        let pso_chip_id = match g.backend.device_info().chip_id {
+            0 => ADRENO740_CHIP_ID,
+            c => c,
+        };
         drop(g);
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state_binning(
+                nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+                    pso_chip_id,
                     &pso_pl,
                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
@@ -4405,7 +4419,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
         }
         #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
         {
-            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
+            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt, pso_chip_id);
             if max_dwords < 4 {
                 return NM_V2_ERR_INVALID_ARG;
             }

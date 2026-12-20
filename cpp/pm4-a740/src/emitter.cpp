@@ -11222,7 +11222,13 @@ NmEmitStatus nm_pm4_a740_write_rd_for_chip(const NmPm4SegmentedResult *result, u
     return (n == rd.size()) ? NM_EMIT_OK : NM_EMIT_ERR_OUT_OF_CAPACITY;
 }
 
-NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+// Shared body of the nm_pm4_a740_compile_pso_draw_state* entry points: records the immutable PSO
+// subset (or its VS-only BINNING_PASS subset) for `chip_id`'s register layout. Adreno 740/750 get the
+// A7XX state; Adreno 830 gets the A8XX state in NM_PM4_ENABLE_A8XX builds. Any other chip is refused
+// instead of being compiled with the A740 layout.
+static NmEmitStatus compile_pso_draw_state_words(
+    uint32_t chip_id,
+    bool binning,
     const NmRenderPipelinePayload *pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext,
     const NmRenderPipelineLinkageExtPayload *link_ext,
@@ -11234,6 +11240,11 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     *out_word_count = 0u;
+    const bool chip_ok = chip_id == NM_ADRENO740_CHIP_ID || chip_id == NM_ADRENO750_CHIP_ID ||
+                         (NM_PM4_ENABLE_A8XX && chip_id == NM_ADRENO830_CHIP_ID);
+    if (!chip_ok) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
 #if defined(__EXCEPTIONS) && __EXCEPTIONS
     try {
 #endif
@@ -11241,10 +11252,12 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
         lim.max_segments = 1;
         lim.emit_ib1_preamble = false;
         lim.max_dwords_per_ib = 1024u;
+        lim.chip_id = chip_id;
         nm::pm4::IbWriter w(lim);
         NmEmitStatus st = w.ensure_budget(512u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
         if (st != NM_EMIT_OK) return st;
-        st = nm::pm4::emit_render_pipeline_state_immutable(w, *pl, mrt_ext, link_ext, ext2);
+        st = binning ? nm::pm4::emit_render_pipeline_state_binning_immutable(w, *pl, mrt_ext, link_ext, ext2)
+                     : nm::pm4::emit_render_pipeline_state_immutable(w, *pl, mrt_ext, link_ext, ext2);
         if (st != NM_EMIT_OK) return st;
         nm::pm4::SegmentedBatch batch{};
         st = w.finish(batch);
@@ -11269,6 +11282,18 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
 #endif
 }
 
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count) {
+    return compile_pso_draw_state_words(NM_ADRENO740_CHIP_ID, false, pl, mrt_ext, link_ext, ext2, out_words,
+                                        out_capacity_words, out_word_count);
+}
+
 NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
     const NmRenderPipelinePayload *pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext,
@@ -11277,43 +11302,34 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
     uint32_t *out_words,
     uint32_t out_capacity_words,
     uint32_t *out_word_count) {
-    if (!pl || !out_words || !out_word_count) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
-    }
-    *out_word_count = 0u;
-#if defined(__EXCEPTIONS) && __EXCEPTIONS
-    try {
-#endif
-        nm::pm4::IbLimits lim{};
-        lim.max_segments = 1;
-        lim.emit_ib1_preamble = false;
-        lim.max_dwords_per_ib = 1024u;
-        nm::pm4::IbWriter w(lim);
-        NmEmitStatus st = w.ensure_budget(512u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
-        if (st != NM_EMIT_OK) return st;
-        st = nm::pm4::emit_render_pipeline_state_binning_immutable(w, *pl, mrt_ext, link_ext, ext2);
-        if (st != NM_EMIT_OK) return st;
-        nm::pm4::SegmentedBatch batch{};
-        st = w.finish(batch);
-        if (st != NM_EMIT_OK) return st;
-        const uint32_t cnt = static_cast<uint32_t>(batch.words.size());
-        if (cnt == 0u || cnt > 0xFFFFu) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
-        }
-        if (cnt > out_capacity_words) {
-            *out_word_count = cnt;
-            return NM_EMIT_ERR_OUT_OF_CAPACITY;
-        }
-        std::memcpy(out_words, batch.words.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
-        *out_word_count = cnt;
-        return NM_EMIT_OK;
-#if defined(__EXCEPTIONS) && __EXCEPTIONS
-    } catch (const std::bad_alloc &) {
-        return NM_EMIT_ERR_OUT_OF_CAPACITY;
-    } catch (...) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
-    }
-#endif
+    return compile_pso_draw_state_words(NM_ADRENO740_CHIP_ID, true, pl, mrt_ext, link_ext, ext2, out_words,
+                                        out_capacity_words, out_word_count);
+}
+
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count) {
+    return compile_pso_draw_state_words(chip_id, false, pl, mrt_ext, link_ext, ext2, out_words,
+                                        out_capacity_words, out_word_count);
+}
+
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count) {
+    return compile_pso_draw_state_words(chip_id, true, pl, mrt_ext, link_ext, ext2, out_words,
+                                        out_capacity_words, out_word_count);
 }
 
 void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats) {
