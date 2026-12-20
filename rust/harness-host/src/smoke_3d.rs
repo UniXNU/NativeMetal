@@ -116,8 +116,13 @@ struct NmPm4EmitConfig {
     lrz_scratch_bytes: u32,
     reserved_lrz: u32,
     lrz_tracker: *mut std::ffi::c_void,
+    vsc_bo_va: u64,
+    vsc_bo_bytes: u32,
+    reserved_vsc: u32,
 }
-const _: [(); 48] = [(); std::mem::size_of::<NmPm4EmitConfig>()];
+// Must match the C `NmPm4EmitConfig` byte for byte: the emitter reads the VSC fields, so a
+// shorter Rust struct hands it stack garbage as a HW-VSC buffer.
+const _: [(); 64] = [(); std::mem::size_of::<NmPm4EmitConfig>()];
 
 #[repr(C)]
 struct NmPm4Ib2Patch {
@@ -161,11 +166,38 @@ unsafe extern "C" {
         out_result: *mut NmPm4SegmentedResult,
     ) -> i32;
     fn nm_pm4_a740_result_free(result: *mut NmPm4SegmentedResult);
-    fn nm_pm4_a740_write_rd(
+    fn nm_pm4_a740_write_rd_for_chip(
         result: *const NmPm4SegmentedResult,
         base_ib_va: u64,
         out_path: *const std::ffi::c_char,
+        chip_id: u32,
     ) -> i32;
+    fn nm_pm4_a740_supports_chip(chip_id: u32) -> u32;
+}
+
+/// The chip a runner reports, as the emitter takes it (a runner that reports none gets A740).
+pub fn emit_chip(reported_chip_id: u32) -> u32 {
+    if reported_chip_id == 0 { ADRENO740_CHIP_ID } else { reported_chip_id }
+}
+
+/// `None` when the pm4 emitter linked into this harness drives `chip_id` (Adreno 740/750, and
+/// Adreno 830 when built with `NM_PM4_ENABLE_A8XX=1`); otherwise the `hello_chip_id` outcome.
+pub fn hello_chip_unsupported(chip_id: u32) -> Option<Smoke3dCaseOutcome> {
+    if unsafe { nm_pm4_a740_supports_chip(chip_id) } != 0 {
+        return None;
+    }
+    Some(Smoke3dCaseOutcome {
+        name: "hello_chip_id".into(),
+        class: TestResultClass::Unsupported,
+        ib_segments: 0,
+        ib_words: 0,
+        elapsed_us: 0,
+        fb_sha256: String::new(),
+        detail: format!(
+            "chip_id 0x{chip_id:08x} is not driven by this nm-harness build \
+             (Adreno 830 needs NM_PM4_ENABLE_A8XX=1 when building it)"
+        ),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -174,22 +206,28 @@ pub struct EmittedSmokeIbs {
     pub total_words: usize,
 }
 
+/// Emits `batch_bytes` with `chip_id`'s register layout (see [`emit_chip`]).
 pub fn emit_batch_to_ibs(
     batch_bytes: &[u8],
     as_gen: u64,
     rd_out_path: Option<&std::path::Path>,
+    chip_id: u32,
 ) -> Result<EmittedSmokeIbs, String> {
+    let chip_id = emit_chip(chip_id);
     let cfg = NmPm4EmitConfig {
         max_dwords_per_ib: 65536,
         max_bo_refs_per_ib: 256,
         max_relocs_per_ib: 1024,
         max_segments: 16,
-        chip_id: ADRENO740_CHIP_ID,
+        chip_id,
         flags: 0,
         lrz_scratch_va: 0,
         lrz_scratch_bytes: 0,
         reserved_lrz: 0,
         lrz_tracker: std::ptr::null_mut(),
+        vsc_bo_va: 0,
+        vsc_bo_bytes: 0,
+        reserved_vsc: 0,
     };
     let mut res = NmPm4SegmentedResult {
         words: std::ptr::null_mut(),
@@ -231,7 +269,9 @@ pub fn emit_batch_to_ibs(
     if let Some(p) = rd_out_path {
         let cpath = CString::new(p.to_string_lossy().as_bytes())
             .map_err(|e| format!("invalid rd path: {e}"))?;
-        let wrc = unsafe { nm_pm4_a740_write_rd(&res, 0x1_0000_0000u64, cpath.as_ptr()) };
+        let wrc = unsafe {
+            nm_pm4_a740_write_rd_for_chip(&res, 0x1_0000_0000u64, cpath.as_ptr(), chip_id)
+        };
         if wrc != 0 {
             unsafe { nm_pm4_a740_result_free(&mut res) };
             return Err(format!("nm_pm4_a740_write_rd failed with status {wrc}"));
@@ -798,18 +838,11 @@ pub fn run_rpc_smoke_3d(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
     rep.chip_id = hi.chip_id;
     rep.gmem_bytes = hi.gmem_bytes;
     rep.gmem_base = hi.gmem_base;
-    if hi.chip_id != ADRENO740_CHIP_ID {
-        rep.cases.push(Smoke3dCaseOutcome {
-            name: "hello_chip_id".into(),
-            class: TestResultClass::Unsupported,
-            ib_segments: 0,
-            ib_words: 0,
-            elapsed_us: 0,
-            fb_sha256: String::new(),
-            detail: format!("unexpected chip_id 0x{:08x}, expected 0x{:08x}", hi.chip_id, ADRENO740_CHIP_ID),
-        });
+    if let Some(outcome) = hello_chip_unsupported(hi.chip_id) {
+        rep.cases.push(outcome);
         return rep;
     }
+    let chip_id = hi.chip_id;
 
     let (_, as_gen) = match client.session_open() {
         Ok(v) => v,
@@ -940,7 +973,7 @@ pub fn run_rpc_smoke_3d(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
                 detail: format!("poison RT failed: {detail}"),
             });
         }
-        let emitted = match emit_batch_to_ibs(batch_bytes, as_gen, None) {
+        let emitted = match emit_batch_to_ibs(batch_bytes, as_gen, None, chip_id) {
             Ok(e) => e,
             Err(err) => {
                 return Err(Smoke3dCaseOutcome {
@@ -1453,7 +1486,7 @@ pub fn run_rpc_bisect_gmem(addr: &str, timeout: Duration) -> Smoke3dSuiteReport 
                 continue;
             }
         };
-        let em = match emit_batch_to_ibs(&batch, as_gen, None) {
+        let em = match emit_batch_to_ibs(&batch, as_gen, None, rep.chip_id) {
             Ok(e) => e,
             Err(detail) => {
                 rep.cases.push(Smoke3dCaseOutcome {
@@ -1735,7 +1768,7 @@ pub fn run_rpc_bisect_sysmem(addr: &str, timeout: Duration) -> Smoke3dSuiteRepor
                     break;
                 }
             };
-            let em = match emit_batch_to_ibs(&batch, as_gen, None) {
+            let em = match emit_batch_to_ibs(&batch, as_gen, None, rep.chip_id) {
                 Ok(e) => e,
                 Err(d) => {
                     failed = Some((TestResultClass::Fault, d));
@@ -1792,7 +1825,7 @@ pub fn run_rpc_bisect_sysmem(addr: &str, timeout: Duration) -> Smoke3dSuiteRepor
 #[cfg(test)]
 mod tests {
     use super::*;
-    use native_metal_schema::ResourceKind;
+    use native_metal_schema::{ResourceKind, ADRENO750_CHIP_ID, ADRENO830_CHIP_ID};
     use std::path::Path;
     use std::process::Command;
 
@@ -1852,7 +1885,7 @@ mod tests {
 
         for (name, bytes, min_words, req_tok) in cases {
             let rd = td.join(format!("{name}.rd"));
-            let em = emit_batch_to_ibs(&bytes, 1, Some(&rd)).unwrap();
+            let em = emit_batch_to_ibs(&bytes, 1, Some(&rd), ADRENO740_CHIP_ID).unwrap();
             assert_eq!(em.segments.len(), 1, "{name}: expected single IB1 segment");
             assert!(
                 em.total_words >= min_words,
@@ -1902,6 +1935,60 @@ mod tests {
                         "case3_gmem_1024 MUST force multi-tile GMEM binning (>=2 tiles), got {tile_count}"
                     );
                 }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// A runner's HELLO is accepted for exactly the chips the linked pm4 emitter drives.
+    #[test]
+    fn hello_accepts_exactly_the_chips_the_linked_emitter_drives() {
+        assert!(hello_chip_unsupported(ADRENO740_CHIP_ID).is_none());
+        assert!(hello_chip_unsupported(ADRENO750_CHIP_ID).is_none());
+        assert_eq!(hello_chip_unsupported(ADRENO830_CHIP_ID).is_none(), cfg!(nm_pm4_a8xx));
+        let other = hello_chip_unsupported(0x1234_5678).expect("unknown chip is refused");
+        assert_eq!(other.class, TestResultClass::Unsupported);
+        assert!(other.detail.contains("0x12345678"), "{}", other.detail);
+        assert_eq!(emit_chip(0), ADRENO740_CHIP_ID);
+        assert_eq!(emit_chip(ADRENO830_CHIP_ID), ADRENO830_CHIP_ID);
+    }
+
+    /// An `NM_PM4_ENABLE_A8XX=1` harness emits every smoke batch the erhai lab will run for the
+    /// Adreno 830, with its own register layout rather than the A740 stream.
+    #[cfg(nm_pm4_a8xx)]
+    #[test]
+    fn offline_smoke_3d_batches_emit_for_adreno830() {
+        let shader_tok = NmResourceToken { id: 1, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 };
+        let rt_tok = NmResourceToken { id: 2, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 };
+        let (shader_va, rt_va) = (0x1_0010_0000u64, 0x1_0020_0000u64);
+        let cases = [
+            ("case1_sysmem_256",
+             build_box_tri_batch(1, 1, shader_tok, shader_va, rt_tok, rt_va, 256, 256, RenderMode::Sysmem).unwrap()),
+            ("case2_gmem_256",
+             build_box_tri_batch(2, 1, shader_tok, shader_va, rt_tok, rt_va, 256, 256, RenderMode::Gmem).unwrap()),
+            ("case3_gmem_1024",
+             build_box_tri_batch(3, 1, shader_tok, shader_va, rt_tok, rt_va, 1024, 1024, RenderMode::Gmem).unwrap()),
+            ("case4_multidraw_3k", build_multidraw_3k_batch(4, 1, shader_tok, shader_va, rt_tok, rt_va).unwrap()),
+            ("probe1_clear_store",
+             build_gmem_probe_batch(5, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::Clear, false,
+                                    StoreAction::Store).unwrap()),
+            ("probe_s1_box_tri", build_sysmem_probe_batch(8, 1, shader_tok, shader_va, rt_tok, rt_va, false, 1).unwrap()),
+        ];
+        let td = std::env::temp_dir().join(format!("nm_smoke3d_a830_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&td);
+        let cffdump = std::env::var_os("NM_CFFDUMP").map(std::path::PathBuf::from).filter(|p| p.is_file());
+        for (name, bytes) in cases {
+            let rd = td.join(format!("{name}.rd"));
+            let a830 = emit_batch_to_ibs(&bytes, 1, Some(&rd), ADRENO830_CHIP_ID)
+                .unwrap_or_else(|e| panic!("{name}: A830 emission failed: {e}"));
+            let a740 = emit_batch_to_ibs(&bytes, 1, None, ADRENO740_CHIP_ID).unwrap();
+            assert!(!a830.segments.is_empty() && a830.total_words >= 100, "{name}: {} words", a830.total_words);
+            assert_ne!(a830.segments, a740.segments, "{name}: A830 stream must not be the A740 one");
+            if let Some(cffdump) = cffdump.as_deref() {
+                let out = Command::new(cffdump).args(["--no-color", rd.to_str().unwrap()]).output().unwrap();
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success(), "{name}: cffdump failed");
+                assert!(text.contains("CP_SET_MODE"), "{name}: cffdump did not decode the A830 stream");
             }
         }
         let _ = std::fs::remove_dir_all(&td);

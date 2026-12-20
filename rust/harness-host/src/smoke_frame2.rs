@@ -61,13 +61,13 @@ use native_metal_schema::{
     NmFsPrefetchCmd, NmFsPrefetchPayload, NmGpuAddress, NmRenderPipelineExt2Payload,
     NmRenderPipelineLinkageExtPayload, NmResourceDescriptor, NmResourceToken, NmVisibilityContract,
     PixelFormat, PrimitiveType, RenderMode, StoreAction, TestResultClass, VertexFormat,
-    ADRENO740_CHIP_ID,
 };
 
 use crate::rpc_client::NmrpClient;
 use crate::sha256::sha256_hex;
 use crate::smoke_3d::{
-    classify_rpc_err, emit_batch_to_ibs, Smoke3dCaseOutcome, Smoke3dSuiteReport,
+    classify_rpc_err, emit_batch_to_ibs, hello_chip_unsupported, Smoke3dCaseOutcome,
+    Smoke3dSuiteReport,
 };
 
 const F2_SHADER_BO_BYTES: u64 = 32768;
@@ -1581,19 +1581,8 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
             rep.chip_id = hi.chip_id;
             rep.gmem_bytes = hi.gmem_bytes;
             rep.gmem_base = hi.gmem_base;
-            if hi.chip_id != ADRENO740_CHIP_ID {
-                rep.cases.push(Smoke3dCaseOutcome {
-                    name: "hello_chip_id".into(),
-                    class: TestResultClass::Unsupported,
-                    ib_segments: 0,
-                    ib_words: 0,
-                    elapsed_us: 0,
-                    fb_sha256: String::new(),
-                    detail: format!(
-                        "unexpected chip_id 0x{:08x}, expected 0x{:08x}",
-                        hi.chip_id, ADRENO740_CHIP_ID
-                    ),
-                });
+            if let Some(outcome) = hello_chip_unsupported(hi.chip_id) {
+                rep.cases.push(outcome);
                 return rep;
             }
         }
@@ -1846,7 +1835,7 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
             }
         };
 
-        let em = match emit_batch_to_ibs(&batch, as_gen, None) {
+        let em = match emit_batch_to_ibs(&batch, as_gen, None, rep.chip_id) {
             Ok(e) => e,
             Err(d) => {
                 rep.cases.push(Smoke3dCaseOutcome {
@@ -2127,7 +2116,7 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
 #[cfg(test)]
 mod tests {
     use super::*;
-    use native_metal_schema::ResourceKind;
+    use native_metal_schema::{ResourceKind, ADRENO740_CHIP_ID};
     use std::path::Path;
     use std::process::Command;
 
@@ -2216,7 +2205,7 @@ mod tests {
         for (i, (name, kind)) in cases.into_iter().enumerate() {
             let bytes = build_frame2_batch((i as u64) + 1, 1, bos, kind).unwrap();
             let rd = td.join(format!("{name}.rd"));
-            let em = emit_batch_to_ibs(&bytes, 1, Some(&rd)).unwrap();
+            let em = emit_batch_to_ibs(&bytes, 1, Some(&rd), ADRENO740_CHIP_ID).unwrap();
             assert_eq!(em.segments.len(), 1, "{name}: expected 1 IB1 segment");
             if cffdump.is_file() {
                 let out = Command::new(cffdump)

@@ -18,6 +18,14 @@ fn main() {
     println!("cargo:rerun-if-changed={}", pm4_dir.join("src").display());
     println!("cargo:rerun-if-changed={}", pm4_dir.join("include").display());
     println!("cargo:rerun-if-changed={}", schema_inc.display());
+    // NM_PM4_ENABLE_A8XX=1 builds the Adreno 830 (A8XX) emitter path into nm-harness, the same
+    // compile-time switch as every other pm4 consumer.
+    println!("cargo:rerun-if-env-changed=NM_PM4_ENABLE_A8XX");
+    let a8xx = env::var("NM_PM4_ENABLE_A8XX").map(|v| v == "1").unwrap_or(false);
+    println!("cargo:rustc-check-cfg=cfg(nm_pm4_a8xx)");
+    if a8xx {
+        println!("cargo:rustc-cfg=nm_pm4_a8xx");
+    }
 
     let sources = [
         "ib_writer.cpp",
@@ -47,6 +55,7 @@ fn main() {
             .arg(format!("-I{}", schema_inc.display()))
             .arg(format!("-I{}", pm4_inc.display()))
             .arg(format!("-I{}", mesa_inc.display()))
+            .arg(format!("-DNM_PM4_ENABLE_A8XX={}", u32::from(a8xx)))
             .arg(&src_path)
             .arg("-o")
             .arg(&obj_path)
