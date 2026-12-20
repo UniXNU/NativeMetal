@@ -1860,7 +1860,7 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
             }
         };
 
-        let em = match emit_batch_to_ibs(&batch, as_gen, None, rep.chip_id) {
+        let em = match emit_batch_to_ibs(&batch, as_gen, crate::smoke_3d::live_rd_path(name).as_deref(), rep.chip_id) {
             Ok(e) => e,
             Err(d) => {
                 rep.cases.push(Smoke3dCaseOutcome {

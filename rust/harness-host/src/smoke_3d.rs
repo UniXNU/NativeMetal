@@ -207,6 +207,14 @@ pub struct EmittedSmokeIbs {
 }
 
 /// Emits `batch_bytes` with `chip_id`'s register layout (see [`emit_chip`]).
+/// Where a live RPC case writes its emitted IBs: `$NM_HARNESS_RD_DIR/<case>.rd` when that variable
+/// names a directory, so a device result can be decoded with cffdump afterwards.
+pub fn live_rd_path(case: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("NM_HARNESS_RD_DIR")?;
+    let dir = std::path::PathBuf::from(dir);
+    dir.is_dir().then(|| dir.join(format!("{case}.rd")))
+}
+
 pub fn emit_batch_to_ibs(
     batch_bytes: &[u8],
     as_gen: u64,
@@ -973,7 +981,7 @@ pub fn run_rpc_smoke_3d(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
                 detail: format!("poison RT failed: {detail}"),
             });
         }
-        let emitted = match emit_batch_to_ibs(batch_bytes, as_gen, None, chip_id) {
+        let emitted = match emit_batch_to_ibs(batch_bytes, as_gen, live_rd_path(name).as_deref(), chip_id) {
             Ok(e) => e,
             Err(err) => {
                 return Err(Smoke3dCaseOutcome {
@@ -1486,7 +1494,7 @@ pub fn run_rpc_bisect_gmem(addr: &str, timeout: Duration) -> Smoke3dSuiteReport 
                 continue;
             }
         };
-        let em = match emit_batch_to_ibs(&batch, as_gen, None, rep.chip_id) {
+        let em = match emit_batch_to_ibs(&batch, as_gen, live_rd_path(name).as_deref(), rep.chip_id) {
             Ok(e) => e,
             Err(detail) => {
                 rep.cases.push(Smoke3dCaseOutcome {
@@ -1768,7 +1776,7 @@ pub fn run_rpc_bisect_sysmem(addr: &str, timeout: Duration) -> Smoke3dSuiteRepor
                     break;
                 }
             };
-            let em = match emit_batch_to_ibs(&batch, as_gen, None, rep.chip_id) {
+            let em = match emit_batch_to_ibs(&batch, as_gen, live_rd_path(name).as_deref(), rep.chip_id) {
                 Ok(e) => e,
                 Err(d) => {
                     failed = Some((TestResultClass::Fault, d));
