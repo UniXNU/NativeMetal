@@ -2630,6 +2630,9 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
         .earlypreamble = (pl.fs_flags & 1u) != 0,
         .mergedregs = true,
     );
+    // A8XX duplicates SP_PS_CNTL_0.PIXLODENABLE/LODPIXMASK into RB_PS_CNTL (Turnip tu6_emit_xs, FS).
+    const auto rb_ps_cntl = NM_A8XX_ONLY(CHIP, RB_PS_CNTL, .pixlodenable = need_pixlod,
+                                         .lodpixmask = need_full_quad);
     const auto ps_cntl1 = SP_PS_CNTL_1(
         CHIP,
         .sysval_regs_count = eff_sysval_regs,
@@ -2797,6 +2800,9 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
         .constslotid4coord = 0x1FFu,
     );
     const auto sp_lb_limit = SP_LB_PARAM_LIMIT(CHIP, .primallocthreshold = 7u);
+    // A8XX adds the RB copy of the threshold (Turnip tu6_emit_fs_inputs: prim_alloc_threshold, 0x7
+    // for FD830 through a7xx_base).
+    const auto rb_lb_limit = NM_A8XX_ONLY(CHIP, RB_LB_PARAM_LIMIT, .primallocthreshold = 7u);
 
     const auto prog0 = SP_REG_PROG_ID_0(
         CHIP,
@@ -2875,11 +2881,16 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
         .clip_mask = clip_mask,
     );
     const auto pc_rast = PC_DGEN_RAST_CNTL(CHIP, .mode = poly_mode);
+    // A8XX adds a GRAS copy of the polygon mode (Turnip tu6_emit_rast<A8XX>).
+    const auto gras_rast = NM_A8XX_ONLY(CHIP, GRAS_RAST_CNTL, .mode = poly_mode);
     const auto pc_stereo = PC_STEREO_RENDERING_CNTL(CHIP, .disablemultipos = true, .views = 1);
     const auto pc_ps = PC_PS_CNTL(CHIP, .primitiveiden = (primid_loc != 255u));
 
     // ---- VFD system-value register IDs + reset VFD_CNTL_0 for bufferless draws (#199.1) ----
     const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = 0, .decode_cnt = 0);
+    // A8XX: PC_VS_INPUT_CNTL follows VFD_CNTL_0 everywhere it is written (see emit_vertex_input_state).
+    const auto pc_vs_in0 = NM_A8XX_ONLY(CHIP, PC_VS_INPUT_CNTL, .instr_cnt = 0u,
+                                        .sideband_cnt = a8xx_vs_sideband_cnt(pl));
     const auto vfd1 = A6XX_VFD_CNTL_1(
         .regid4vtx = pl.vfd_vertex_regid,
         .regid4inst = pl.vfd_instance_regid,
@@ -3017,7 +3028,8 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
         st = writer.emit_context_reg_bunch(xs_vs_crb, sizeof(xs_vs_crb) / sizeof(xs_vs_crb[0]));
         if (st != NM_EMIT_OK) return st;
 
-        // 3. CRB #3: Exact Mesa Turnip tu6_emit_xs (FS) (tu_shader.cc:1899-1916).
+        // 3. CRB #3: Exact Mesa Turnip tu6_emit_xs (FS) (tu_shader.cc:1899-1916), plus RB_PS_CNTL
+        //    on A8XX (last entry, left out of the count on A7XX).
         const std::pair<uint32_t, uint32_t> xs_ps_crb[] = {
             {ps_cntl0.reg, static_cast<uint32_t>(ps_cntl0.value)},
             {ps_isz.reg, static_cast<uint32_t>(ps_isz.value)},
@@ -3030,8 +3042,10 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
             {ps_pvt_size.reg, static_cast<uint32_t>(ps_pvt_size.value)},
             {ps_pvt_off.reg, static_cast<uint32_t>(ps_pvt_off.value)},
             {ps_vgs.reg, static_cast<uint32_t>(ps_vgs.value)},
+            {rb_ps_cntl.reg, static_cast<uint32_t>(rb_ps_cntl.value)},
         };
-        st = writer.emit_context_reg_bunch(xs_ps_crb, sizeof(xs_ps_crb) / sizeof(xs_ps_crb[0]));
+        constexpr size_t xs_ps_crb_n = sizeof(xs_ps_crb) / sizeof(xs_ps_crb[0]) - (CHIP >= A8XX ? 0u : 1u);
+        st = writer.emit_context_reg_bunch(xs_ps_crb, xs_ps_crb_n);
         if (st != NM_EMIT_OK) return st;
 
         // 4. CRB #4: Strictly CRB-proven VS/VPC linkage, sRGB twins, and SP_PS_MRT_REG[0..7]
@@ -3111,6 +3125,7 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
             sp_ps_out_cntl,
             rb_ps_out_cntl,
             sp_lb_limit,
+            rb_lb_limit,
             vpc_ps,
             vpc_rast_stream,
             vpc_rast_stream2,
@@ -3130,9 +3145,7 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
             rb_blend,
         };
         for (const auto &r : pipe_pkt4_imm) {
-            if constexpr (CHIP >= A8XX) {
-                if (r.reg == 0u) continue;  // NM_A7XX_ONLY register
-            }
+            if (r.reg == 0u) continue;  // NM_A7XX_ONLY / NM_A8XX_ONLY register absent on this chip
             st = writer.emit_reg32(r);
             if (st != NM_EMIT_OK) return st;
         }
@@ -3146,6 +3159,7 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
             vpc_rast,
             vpc_ps_rast,
             pc_rast,
+            gras_rast,
             gras_su,
             gras_cl,
             rb_z_plane,
@@ -3155,6 +3169,7 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
             sp_render_pso,
         };
         for (const auto &r : pipe_pkt4_dyn) {
+            if (r.reg == 0u) continue;  // NM_A8XX_ONLY register absent on this chip
             st = writer.emit_reg32(r);
             if (st != NM_EMIT_OK) return st;
         }
@@ -3162,6 +3177,10 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
             // Reset VFD_CNTL_0 inline for bufferless draws (VFD_CNTL_1..6 live in immutable PSO SDS).
             st = writer.emit_reg32(vfd0);
             if (st != NM_EMIT_OK) return st;
+            if constexpr (CHIP >= A8XX) {
+                st = writer.emit_reg32(pc_vs_in0);
+                if (st != NM_EMIT_OK) return st;
+            }
         }
     }
 
@@ -3192,6 +3211,9 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
     };
     if (emit_dynamic) {
         st = writer.emit_pkt4(vfd0.reg, vfd_cntls, 7);
+        if constexpr (CHIP >= A8XX) {
+            if (st == NM_EMIT_OK) st = writer.emit_reg32(pc_vs_in0);
+        }
     } else {
         st = writer.emit_pkt4(vfd1.reg, vfd_cntls + 1, 6);
     }
@@ -3215,9 +3237,23 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
     st = writer.emit_pkt4(sp_out0_reg, sp_out_vals, 8);
     if (st != NM_EMIT_OK) return st;
 
+    // A8XX moves the blend enables and the colour write mask into SP too: SP_MRT_BLEND_CNTL[i]
+    // (Turnip tu6_emit_blend<A8XX>), written for all 8 slots like RB_MRT_CONTROL.
+    uint32_t sp_mrt_blend_vals[8]{};
+    uint32_t sp_mrt_blend0_reg = 0u;
     for (uint32_t i = 0; i < 8u; ++i) {
         const bool bl = mrt_active[i] && !logic_op_en && (mrts[i].blend_enable != 0u);
         const bool rop_en = mrt_active[i] && mrt_logic_ok[i];
+        if constexpr (CHIP >= A8XX) {
+            const auto sp_mrt_blend = SP_MRT_BLEND_CNTL_REG(
+                CHIP, i,
+                .color_blend_en = bl,
+                .alpha_blend_en = bl,
+                .component_write_mask = mrt_active[i] ? (mrts[i].color_write_mask & 0xFu) : 0u,
+            );
+            if (i == 0u) sp_mrt_blend0_reg = sp_mrt_blend.reg;
+            sp_mrt_blend_vals[i] = static_cast<uint32_t>(sp_mrt_blend.value);
+        }
         const auto rb_cntl = A6XX_RB_MRT_CONTROL(
             i,
             .color_blend_en = bl,
@@ -3245,6 +3281,13 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
             st = writer.emit_reg32(rb_cntl);
         }
         if (st != NM_EMIT_OK) return st;
+    }
+    if constexpr (CHIP >= A8XX) {
+        st = writer.emit_pkt4(sp_mrt_blend0_reg, sp_mrt_blend_vals, 8);
+        if (st != NM_EMIT_OK) return st;
+    } else {
+        (void)sp_mrt_blend0_reg;
+        (void)sp_mrt_blend_vals;
     }
 
     // Contiguous PKT4: VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(0..3) (0x9212..0x9215).
@@ -3493,9 +3536,12 @@ static NmEmitStatus emit_render_pipeline_state_binning_impl_for(
         .clip_mask = clip_mask,
     );
     const auto pc_rast = PC_DGEN_RAST_CNTL(CHIP, .mode = poly_mode);
+    const auto gras_rast = NM_A8XX_ONLY(CHIP, GRAS_RAST_CNTL, .mode = poly_mode);
     const auto pc_stereo = PC_STEREO_RENDERING_CNTL(CHIP, .disablemultipos = true, .views = 1);
 
     const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = 0, .decode_cnt = 0);
+    const auto pc_vs_in0 = NM_A8XX_ONLY(CHIP, PC_VS_INPUT_CNTL, .instr_cnt = 0u,
+                                        .sideband_cnt = a8xx_vs_sideband_cnt(pl));
     const auto vfd1 = A6XX_VFD_CNTL_1(
         .regid4vtx = pl.vfd_vertex_regid,
         .regid4inst = pl.vfd_instance_regid,
@@ -3561,6 +3607,7 @@ static NmEmitStatus emit_render_pipeline_state_binning_impl_for(
             vpc_rast,
             vpc_ps_rast,
             pc_rast,
+            gras_rast,
             vpc_rast_stream,
             vpc_rast_stream2,
             vpc_stereo,
@@ -3574,9 +3621,7 @@ static NmEmitStatus emit_render_pipeline_state_binning_impl_for(
             gras_z_plane,
         };
         for (const auto &r : bin_pkt4) {
-            if constexpr (CHIP >= A8XX) {
-                if (r.reg == 0u) continue;  // NM_A7XX_ONLY register
-            }
+            if (r.reg == 0u) continue;  // NM_A7XX_ONLY / NM_A8XX_ONLY register absent on this chip
             st = writer.emit_reg32(r);
             if (st != NM_EMIT_OK) return st;
         }
@@ -3584,6 +3629,10 @@ static NmEmitStatus emit_render_pipeline_state_binning_impl_for(
             // Reset VFD_CNTL_0 inline for bufferless draws (VFD_CNTL_1..6 live in binning SDS).
             st = writer.emit_reg32(vfd0);
             if (st != NM_EMIT_OK) return st;
+            if constexpr (CHIP >= A8XX) {
+                st = writer.emit_reg32(pc_vs_in0);
+                if (st != NM_EMIT_OK) return st;
+            }
         }
     }
 
@@ -3682,7 +3731,11 @@ static NmEmitStatus emit_render_pipeline_state_binning_impl_for(
         static_cast<uint32_t>(vfd6.value),
     };
     if (emit_dynamic) {
-        return writer.emit_pkt4(vfd0.reg, vfd_cntls, 7);
+        st = writer.emit_pkt4(vfd0.reg, vfd_cntls, 7);
+        if constexpr (CHIP >= A8XX) {
+            if (st == NM_EMIT_OK) st = writer.emit_reg32(pc_vs_in0);
+        }
+        return st;
     }
     return writer.emit_pkt4(vfd1.reg, vfd_cntls + 1, 6);
 }
@@ -3983,7 +4036,16 @@ NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportSciss
     return emit_viewports_scissors_state(writer, &pl, 1u);
 }
 
-NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl) {
+uint32_t a8xx_vs_sideband_cnt(const NmRenderPipelinePayload &pl) {
+    // Turnip tu6_emit_vfd_dest<A8XX>: the VS system values VFD writes besides the fetched
+    // attributes (vertex id, instance id; NativeMetal never uses the view id).
+    return ((pl.vfd_vertex_regid & 0xFFu) != 0xFCu ? 1u : 0u) +
+           ((pl.vfd_instance_regid & 0xFFu) != 0xFCu ? 1u : 0u);
+}
+
+template <chip CHIP>
+static NmEmitStatus emit_vertex_input_state_for(IbWriter &writer, const NmVertexInputPayload &pl,
+                                                uint32_t vs_sideband_cnt) {
     if (pl.binding_count > 16 || pl.attr_count > 16) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -4051,6 +4113,16 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
     const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = pl.attr_count, .decode_cnt = pl.attr_count);
     NmEmitStatus st = writer.emit_reg32(vfd0);
     if (st != NM_EMIT_OK) return st;
+    if constexpr (CHIP >= A8XX) {
+        // A8XX PC needs the VFD decode count and the VS sideband (system value) count, Turnip
+        // tu6_emit_vfd_dest<A8XX>. The sideband count belongs to the bound pipeline, which writes the
+        // same register with instr_cnt 0 when it resets VFD_CNTL_0.
+        st = writer.emit_reg32(PC_VS_INPUT_CNTL(CHIP, .instr_cnt = pl.attr_count,
+                                                .sideband_cnt = vs_sideband_cnt));
+        if (st != NM_EMIT_OK) return st;
+    } else {
+        (void)vs_sideband_cnt;
+    }
 
     // All VFD_VERTEX_BUFFER(i) regs are contiguous at REG_A6XX_VFD_VERTEX_BUFFER_BASE(0) + 4*i
     // (BASE_LO, BASE_HI, SIZE, STRIDE). Coalesce into one PKT4 (max 64 dwords < 127 PKT4 limit).
@@ -4086,6 +4158,11 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         if (st != NM_EMIT_OK) return st;
     }
     return NM_EMIT_OK;
+}
+
+NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl,
+                                     uint32_t vs_sideband_cnt) {
+    return NM_CHIP_DISPATCH(writer, emit_vertex_input_state_for, writer, pl, vs_sideband_cnt);
 }
 
 NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInputPayload &pl) {
@@ -4127,6 +4204,7 @@ static NmEmitStatus emit_depth_stencil_state_for(IbWriter &writer, const NmDepth
         .zfunc = map_compare_func(pl.depth_compare_func),
         .z_clamp_enable = true,
         .z_read_enable = ztest,
+        .o_depth_01_clamp_en = CHIP >= A8XX,
     );
     const auto gras_dc = GRAS_SU_DEPTH_CNTL(CHIP, .z_test_enable = ztest);
     // Decode front/back stencil compare func & fail/zpass/zfail ops (#199.4):

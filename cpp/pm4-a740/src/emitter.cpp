@@ -1475,6 +1475,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
         bool pass_raster_order_feedback = false;
         bool single_prim_flush_active = false;
         bool cur_pipe_reads_fb = false;
+        uint32_t vs_sideband_cnt = 0u;  // A8XX PC_VS_INPUT_CNTL.SIDEBAND_CNT of the bound pipeline
         struct ProfDrawStat {
             uint32_t draws = 0u;
             uint32_t pipe_emitted = 0u;
@@ -2489,6 +2490,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     }
                 }
                 pstate.pipe_bound = true;
+                pstate.vs_sideband_cnt = a8xx_vs_sideband_cnt(rp_pl);
                 pstate.cull_mode = rp_pl.cull_mode;
                 pstate.front_cw = (rp_pl.front_facing_cw != 0u);
                 pstate.vs_dp_offset = bin_ext_ptr
@@ -2660,7 +2662,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     rs = ctx.begin_scratch_group(512u, 256u);
                     if (rs == NM_EMIT_OK) {
                         rs = attrs_same ? emit_vertex_input_buffers_only(ctx.scratch_gw, vi)
-                                        : emit_vertex_input_state(ctx.scratch_gw, vi);
+                                        : emit_vertex_input_state(ctx.scratch_gw, vi,
+                                                                  pstate.vs_sideband_cnt);
                     }
                     const uint32_t gid = attrs_same
                         ? PassInnerState::PerDrawSdsCtx::kGidViBufs
@@ -2676,7 +2679,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     }
                 } else {
                     rs = attrs_same ? emit_vertex_input_buffers_only(dst_writer, vi)
-                                    : emit_vertex_input_state(dst_writer, vi);
+                                    : emit_vertex_input_state(dst_writer, vi, pstate.vs_sideband_cnt);
                 }
                 if (rs == NM_EMIT_OK) {
                     if (prof_is_armed()) {

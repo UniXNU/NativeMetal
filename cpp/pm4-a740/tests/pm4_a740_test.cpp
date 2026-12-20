@@ -142,6 +142,47 @@ static void check_a830_gmem_carveouts(const uint32_t *words, uint32_t word_count
     check(PC_POS_BUF_GMEM_SIZE(A8XX).reg, sys.vpc_pos_buf_size, gm.vpc_pos_buf_size);
     assert(reg_writes(words, word_count, 0x8e07u).empty());
 }
+
+// Gen8-only draw state (Turnip A8XX branches): SP_MRT_BLEND_CNTL mirrors every RB_MRT_CONTROL's blend
+// enables and write mask, GRAS_RAST_CNTL every PC_DGEN_RAST_CNTL, RB_LB_PARAM_LIMIT every
+// SP_LB_PARAM_LIMIT, PC_VS_INPUT_CNTL every VFD_CNTL_0 decode count; RB_PS_CNTL is written, and
+// non-zero RB_DEPTH_CNTL writes carry O_DEPTH_01_CLAMP_EN.
+static void check_a830_draw_state_regs(const uint32_t *words, uint32_t word_count) {
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const std::vector<uint32_t> rb = reg_writes(words, word_count, REG_A6XX_RB_MRT_CONTROL(i));
+        const std::vector<uint32_t> sp = reg_writes(words, word_count, SP_MRT_BLEND_CNTL_REG(A8XX, i).reg);
+        assert(!rb.empty() && sp.size() == rb.size());
+        for (size_t k = 0; k < rb.size(); ++k) {
+            // COLOR_BLEND_EN (0), ALPHA_BLEND_EN (1), write mask (7..10) sit at the same bits.
+            assert((sp[k] & ~0x783u) == 0u);
+            assert(sp[k] == (rb[k] & 0x783u));
+        }
+    }
+    const std::vector<uint32_t> pc_rast = reg_writes(words, word_count, PC_DGEN_RAST_CNTL(A8XX).reg);
+    assert(!pc_rast.empty());
+    assert(reg_writes(words, word_count, GRAS_RAST_CNTL(A8XX).reg) == pc_rast);
+    const std::vector<uint32_t> rb_lb = reg_writes(words, word_count, RB_LB_PARAM_LIMIT(A8XX).reg);
+    assert(!rb_lb.empty());
+    assert(rb_lb == reg_writes(words, word_count, SP_LB_PARAM_LIMIT(A8XX).reg));
+    for (const uint32_t v : rb_lb) assert(v == 7u);
+    const std::vector<uint32_t> vfd0 = reg_writes(words, word_count, REG_A6XX_VFD_CNTL_0);
+    const std::vector<uint32_t> vs_in = reg_writes(words, word_count, PC_VS_INPUT_CNTL(A8XX).reg);
+    assert(!vfd0.empty() && vs_in.size() == vfd0.size());
+    for (size_t k = 0; k < vfd0.size(); ++k) {
+        assert((vs_in[k] & 0x3Fu) == ((vfd0[k] >> 8u) & 0x3Fu)); // INSTR_CNT == DECODE_CNT
+        assert((vs_in[k] >> 6u) <= 2u);                            // vertex id + instance id
+    }
+    const std::vector<uint32_t> rb_ps = reg_writes(words, word_count, RB_PS_CNTL(A8XX).reg);
+    assert(!rb_ps.empty());
+    for (const uint32_t v : rb_ps) assert((v & ~0x3u) == 0u);
+    bool saw_depth = false;
+    for (const uint32_t v : reg_writes(words, word_count, REG_A6XX_RB_DEPTH_CNTL)) {
+        if (v == 0u) continue;
+        assert((v & A6XX_RB_DEPTH_CNTL_O_DEPTH_01_CLAMP_EN) != 0u);
+        saw_depth = true;
+    }
+    assert(saw_depth);
+}
 #endif
 
 namespace {
@@ -1335,13 +1376,14 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg8, &r8) == NM_EMIT_OK);
         check_a830_bin_size_regs(r8.words, r8.word_count, false);
         check_a830_gmem_carveouts(r8.words, r8.word_count, false);
+        check_a830_draw_state_regs(r8.words, r8.word_count);
         if (rd_3d_path) {
             const std::string rd8 = std::string(rd_3d_path) + ".a830";
             assert(nm_pm4_a740_write_rd_for_chip(&r8, 0x0000000109000000ULL, rd8.c_str(),
                                                  NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
         }
         nm_pm4_a740_result_free(&r8);
-        std::printf("PASS: A830 SYSMEM 3D batch emits with A8XX bin size registers and carve-outs\n");
+        std::printf("PASS: A830 SYSMEM 3D batch emits with A8XX bin size registers, carve-outs and gen8 draw state\n");
     }
 #endif
 
@@ -2194,13 +2236,14 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg8, &r8) == NM_EMIT_OK);
         check_a830_bin_size_regs(r8.words, r8.word_count, true);
         check_a830_gmem_carveouts(r8.words, r8.word_count, true);
+        check_a830_draw_state_regs(r8.words, r8.word_count);
         if (rd_gmem_path) {
             const std::string rd8 = std::string(rd_gmem_path) + ".a830";
             assert(nm_pm4_a740_write_rd_for_chip(&r8, 0x000000010C000000ULL, rd8.c_str(),
                                                  NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
         }
         nm_pm4_a740_result_free(&r8);
-        std::printf("PASS: A830 GMEM passes emit with A8XX bin size registers and GMEM carve-outs\n");
+        std::printf("PASS: A830 GMEM passes emit with A8XX bin size registers, GMEM carve-outs and gen8 draw state\n");
     }
 #endif
 }
@@ -5969,7 +6012,7 @@ void test_stage_b_run5_frame2_fixes() {
         vi.attrs[1].offset = 16u;
         vi.attrs[1].vertex_format = NM_VTX_FMT_FLOAT2;
         vi.attrs[1].dst_regid = 4u;
-        assert(nm::pm4::emit_vertex_input_state(w, vi) == NM_EMIT_OK);
+        assert(nm::pm4::emit_vertex_input_state(w, vi, 0u) == NM_EMIT_OK);
 
         NmDepthStencilPayload ds{};
         ds.depth_test_enable = 1u;
@@ -8456,7 +8499,7 @@ void test_vfd_dest_cntl_shader_compmask() {
         nm::pm4::IbWriter w(nm::pm4::IbLimits{});
         assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
         assert(w.begin_pass(1, true) == NM_EMIT_OK);
-        const NmEmitStatus st = nm::pm4::emit_vertex_input_state(w, vi);
+        const NmEmitStatus st = nm::pm4::emit_vertex_input_state(w, vi, 0u);
         assert(st == expected_st);
         if (expected_st != NM_EMIT_OK) {
             return;

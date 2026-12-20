@@ -1016,7 +1016,12 @@ NmEmitStatus emit_render_pipeline_state_binning_dynamic(
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                            uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
-NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
+// A8XX PC_VS_INPUT_CNTL.SIDEBAND_CNT of a pipeline: how many VS system values (vertex id, instance
+// id) VFD writes besides the fetched attributes. Pass it to emit_vertex_input_state for the bound
+// pipeline; A740/A750 ignore it.
+uint32_t a8xx_vs_sideband_cnt(const NmRenderPipelinePayload &pl);
+NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl,
+                                     uint32_t vs_sideband_cnt);
 NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInputPayload &pl);
 NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
 NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,

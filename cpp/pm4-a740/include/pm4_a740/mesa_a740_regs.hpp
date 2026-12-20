@@ -78,3 +78,7 @@ struct fd_reg_pair {
 // Register Mesa defines only up to A7XX (gone on A8XX): the A7XX packer result for CHIP_ == A7XX,
 // an empty pair (reg 0) otherwise, so the A8XX instantiation never packs it. Callers skip reg 0.
 #define NM_A7XX_ONLY(CHIP_, NAME, ...) ((CHIP_) == A7XX ? NAME(A7XX, __VA_ARGS__) : fd_reg_pair{})
+
+// Register Mesa defines only from A8XX on (new on gen8): the A8XX packer result for CHIP_ >= A8XX,
+// an empty pair (reg 0) otherwise, so A740/A750 emit nothing for it. Callers skip reg 0.
+#define NM_A8XX_ONLY(CHIP_, NAME, ...) ((CHIP_) >= A8XX ? NAME(A8XX, __VA_ARGS__) : fd_reg_pair{})
