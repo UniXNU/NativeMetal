@@ -2395,6 +2395,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     // 2. Adreno 740 (0x43050a01) / Adreno 750 (0x43051401) static non-context & magic registers
     //    via PKT4 IMMEDIATELY after WFI (Mesa freedreno_devices.py FD740 / FD750 raw_magic_regs).
     const bool a750 = is_a750();
+    const bool a732 = (chip_id() == NM_ADRENO732_CHIP_ID);
     static const uint32_t sA750UcheWays = []() -> uint32_t {
         const char *e = getenv("NM_A750_UCHE_CACHE_WAYS");
         if (!e || !e[0]) return 0x00800000u; // Stock OPD2404 KGSL gen7_9_1 (1u << 23)
@@ -2406,11 +2407,11 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
             .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
             .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
         ),
-        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? sA750UcheWays : 0x00040004u),
+        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? sA750UcheWays : (a732 ? 0x00000000u : 0x00040004u)),
         A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = 0x11100000u),
         // Preserve 0x000c0700 (TP_UBWC_FLAG_HINT | bit 19) on Adreno 750 so TPL1
         // and BLIT_OP_SCALE match RB_CMP_DBG_ECO_CNTL bit 19 when decoding UBWC 4.0 flag buffers.
-        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : 0x00000724u),
+        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : (a732 ? 0x00040724u : 0x00000724u)),
         A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = a750 ? 0x10000400u : 0x10001400u),
         SP_CHICKEN_BITS_1(A7XX, .dword = a750 ? 0x00400000u : 0x00400400u),
         SP_CHICKEN_BITS_2(A7XX, .dword = a750 ? 0x00431800u : 0x00430800u),
@@ -2428,7 +2429,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         A6XX_SP_NC_MODE_CNTL_2(.dword = 0u),
         A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
         GRAS_DBG_ECO_CNTL(A7XX, .dword = 0x00004800u),
-        A6XX_RB_DBG_ECO_CNTL(.dword = a750 ? 0x00000001u : 0u),
+        A6XX_RB_DBG_ECO_CNTL(.dword = (a732 || a750) ? 0x00000001u : 0u),
         A6XX_RB_RBP_CNTL(.dword = 0u),
         RB_CCU_DBG_ECO_CNTL(A7XX, .dword = a750 ? 0x02082000u : 0x02080000u),
         RB_UNKNOWN_8E09(A7XX, .dword = 0x7u),
@@ -2665,6 +2666,10 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     hw_3d_init_emitted_ = true;
     ccu_cntl_emitted_ = true;
     return NM_EMIT_OK;
+}
+
+uint32_t IbWriter::sysmem_color_ccu_offset() const {
+    return chip_id() == NM_ADRENO732_CHIP_ID ? NM_A732_SYSMEM_COLOR_CCU_OFFSET : 0x180000u;
 }
 
 NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads) {

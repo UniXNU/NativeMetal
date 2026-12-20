@@ -265,7 +265,7 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    if (chip_id != NM_AIR_CHIP_ADRENO_732 && chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -291,7 +291,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
         // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
-    } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
+    } else if ((chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_732) &&
                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
         // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
         // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
@@ -312,7 +312,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // immediates while leaving VS driver params unchanged (ir3_nir_lower_driver_params_to_ubo.c:88).
     if (!preamble_consts_disabled() &&
         (chip_id == NM_AIR_CHIP_ADRENO_750 ||
-         (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {
+         ((chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_732) && a740_preamble_consts_enabled()))) {
         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
     }
     struct ir3_compiler_options opts{};

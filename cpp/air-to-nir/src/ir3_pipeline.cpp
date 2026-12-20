@@ -5950,6 +5950,59 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
         }
     };
 
+    auto ir3_nir_cap_icache_loop_unroll = [](nir_shader *sh) {
+        static const int sCap = []() {
+            const char *e = std::getenv("NM_AIR_ICACHE_UNROLL_CAP");
+            return (e && e[0] != '\0') ? std::max(0, std::atoi(e)) : 0;
+        }();
+        if (sCap <= 0) return;
+        static const int sMinTotal = []() {
+            const char *e = std::getenv("NM_AIR_ICACHE_UNROLL_MIN_TOTAL");
+            return (e && e[0] != '\0') ? std::max(0, std::atoi(e)) : 900;
+        }();
+        nir_foreach_function_impl (impl, sh) {
+            unsigned total_insns = 0u;
+            nir_foreach_block (blk, impl) {
+                total_insns += exec_list_length(&blk->instr_list);
+            }
+            if (static_cast<int>(total_insns) < sMinTotal) continue;
+            auto count_cf = [](auto &self, struct exec_list *cf_list) -> unsigned {
+                unsigned n = 0u;
+                foreach_list_typed (nir_cf_node, node, node, cf_list) {
+                    if (node->type == nir_cf_node_block) {
+                        n += exec_list_length(&nir_cf_node_as_block(node)->instr_list);
+                    } else if (node->type == nir_cf_node_if) {
+                        nir_if *nif = nir_cf_node_as_if(node);
+                        n += self(self, &nif->then_list) + self(self, &nif->else_list);
+                    } else if (node->type == nir_cf_node_loop) {
+                        nir_loop *nl = nir_cf_node_as_loop(node);
+                        n += self(self, &nl->body);
+                    }
+                }
+                return n;
+            };
+            auto cap_loops = [&](auto &self, struct exec_list *cf_list) -> void {
+                foreach_list_typed (nir_cf_node, node, node, cf_list) {
+                    if (node->type == nir_cf_node_if) {
+                        nir_if *nif = nir_cf_node_as_if(node);
+                        self(self, &nif->then_list);
+                        self(self, &nif->else_list);
+                    } else if (node->type == nir_cf_node_loop) {
+                        nir_loop *nl = nir_cf_node_as_loop(node);
+                        self(self, &nl->body);
+                        if (!(nl->control & nir_loop_control_dont_unroll)) {
+                            unsigned body_insns = count_cf(count_cf, &nl->body);
+                            if (static_cast<int>(body_insns) > sCap) {
+                                nl->control = nir_loop_control_dont_unroll;
+                            }
+                        }
+                    }
+                }
+            };
+            cap_loops(cap_loops, &impl->body);
+        }
+    };
+
     static const bool sDisableTogglePhiLoop = []() {
         const char *e = std::getenv("NM_AIR_NO_TOGGLE_PHI_LOOP");
         return e && e[0] != '\0' && e[0] != '0';
@@ -12653,6 +12706,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    if ((entry.stage == AirStage::Vertex || entry.stage == AirStage::Fragment) &&
+        v->constlen > 252u && !key.safe_constlen) {
+        key.safe_constlen = 1;
+        struct ir3_shader_variant *v_safe_cl =
+            ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
+        if (v_safe_cl && v_safe_cl->bin && v_safe_cl->info.size > 0 && v_safe_cl->info.sizedwords > 0) {
+            v = v_safe_cl;
+        }
+    }
     res.ir3_bytes.resize(v->info.size);
     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
 

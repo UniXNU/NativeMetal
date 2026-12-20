@@ -4385,7 +4385,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 // memoryless/transient color attachment run faster in SYSMEM + 3 MiB CCU
                                 // than replaying across 5..30+ GMEM tiles (closes R5 barrier-hoist gap).
                                 const bool a740_high_tile_color_early =
-                                    limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                                    (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO732_CHIP_ID) &&
                                     !has_scissor_cmd && (plan.total_tiles > 4u) &&
                                     (early_draw_count >= 1u) &&
                                     any_persistent_color && !has_transient_color &&
@@ -6050,7 +6050,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         const uint32_t post_color_tile_limit =
                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : 4u;
                         const bool a740_high_tile_color_demote =
-                            limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                            (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO732_CHIP_ID) &&
                             !post_a740_gmem_clear_ubwc &&
                             !a740_vsc_promote_ok &&
                             !preferGmem1x &&
