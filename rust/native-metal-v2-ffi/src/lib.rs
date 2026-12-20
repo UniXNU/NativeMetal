@@ -239,6 +239,7 @@ unsafe extern "C" {
         opcode_out: *mut u32,
     ) -> i32;
     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
+    fn nm_pm4_a740_supports_chip(chip_id: u32) -> u32;
     fn nm_pm4_a740_compile_pso_draw_state_for_chip(
         chip_id: u32,
         pl: *const native_metal_schema::NmRenderPipelinePayload,
@@ -1649,8 +1650,24 @@ pub extern "C" fn nm_v2_device_create(
             }
         };
 
-        let backend = match XnuAdrenoBackend::new(transport, 1) {
+        // On device the linked C++ emitter decides which chips open (Adreno 830 only in
+        // NM_PM4_ENABLE_A8XX builds), so a chip it cannot drive fails here, not at its first
+        // command buffer.
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        let opened = XnuAdrenoBackend::new_for_emitter(transport, 1, |chip_id| {
+            (unsafe { nm_pm4_a740_supports_chip(chip_id) }) != 0
+        });
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+        let opened = XnuAdrenoBackend::new(transport, 1);
+        let backend = match opened {
             Ok(b) => b,
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedChip(chip_id)) => {
+                eprintln!(
+                    "[NM-V2-RUST] device_create: chip 0x{chip_id:08x} is not driven by this build \
+                     (Adreno 830 needs the pm4 emitter built with NM_PM4_ENABLE_A8XX=1)"
+                );
+                return NM_V2_ERR_UNSUPPORTED;
+            }
             Err(_) => return NM_V2_ERR_BACKEND,
         };
         unsafe {

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
 use native_metal_schema::{
-    is_supported_adreno_chip, visibility_flags, BackendKind, CoherencyMode, NmFenceToken,
+    adreno_chip_generation, is_supported_adreno_chip, visibility_flags, BackendKind, CoherencyMode, NmFenceToken,
     NmGpuAddress, NmResourceDescriptor, NmResourceToken, NmVisibilityContract,
     ADRENO740_PAGE_BYTES,
 };
@@ -595,7 +595,22 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         None
     }
 
-    pub fn new(mut transport: T, address_space_generation: u64) -> Result<Self, XnuAdrenoError> {
+    /// Opens the device for the chips every build drives: Adreno 740 and 750
+    /// (`is_supported_adreno_chip`).
+    pub fn new(transport: T, address_space_generation: u64) -> Result<Self, XnuAdrenoError> {
+        Self::new_for_emitter(transport, address_space_generation, is_supported_adreno_chip)
+    }
+
+    /// Opens the device when the PM4 emitter linked into this process can drive the chip the
+    /// kernel reports. On device `emits_for` is the C++ `nm_pm4_a740_supports_chip`, which adds
+    /// Adreno 830 only in `NM_PM4_ENABLE_A8XX` bring-up builds, so the device is refused here
+    /// rather than at its first command buffer. Chips with no known generation are refused
+    /// whatever `emits_for` says.
+    pub fn new_for_emitter(
+        mut transport: T,
+        address_space_generation: u64,
+        emits_for: impl Fn(u32) -> bool,
+    ) -> Result<Self, XnuAdrenoError> {
         // C2-P0.1: Reject single-page 0xC0DE mailbox at open time — NativeAdrenoAbiSubmit is
         // 3104 B > 0x700 (1792 B) mailbox limit, so every mailbox submit would fail.
         if !transport.supports_submit() {
@@ -611,7 +626,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
         let mut dev_info = NativeAdrenoAbiDeviceInfo::default();
         transport.call_tunnel(method::GET_DEVICE_INFO, &[], as_bytes_mut(&mut dev_info))?;
-        if !is_supported_adreno_chip(dev_info.chip_id) {
+        if adreno_chip_generation(dev_info.chip_id).is_none() || !emits_for(dev_info.chip_id) {
             return Err(XnuAdrenoError::UnsupportedChip(dev_info.chip_id));
         }
 
@@ -5535,7 +5550,9 @@ mod tests {
 
     #[test]
     fn a830_direct_kernel_reports_its_facts_and_waits_for_the_a8xx_backend() {
-        use crate::transport::{MOCK_A830_GMEM_BASE, MOCK_A830_GMEM_BYTES, MOCK_A830_VA_START};
+        use crate::transport::{
+            MOCK_A830_GMEM_BASE, MOCK_A830_GMEM_BYTES, MOCK_A830_VA_SIZE, MOCK_A830_VA_START,
+        };
         let mut tr = MockXnuTransport::a830_direct();
         let mut info = NativeAdrenoAbiDeviceInfo::default();
         tr.call_tunnel(method::GET_DEVICE_INFO, &[], as_bytes_mut(&mut info)).unwrap();
@@ -5545,10 +5562,55 @@ mod tests {
         assert_eq!(info.ubwc_version, 5);
         assert_eq!(info.flags, crate::abi::device_flags::CLIENT_IOVA);
         assert!(tr.map_status_page().is_none());
-        // Adreno 830 is known but not yet driven end to end by this backend.
+        // The default open covers only the chips every emitter build drives.
         assert_eq!(
             XnuAdrenoBackend::new(MockXnuTransport::a830_direct(), 1).err(),
             Some(XnuAdrenoError::UnsupportedChip(native_metal_schema::ADRENO830_CHIP_ID))
+        );
+        // Linked against an emitter that drives Adreno 830 (`nm_pm4_a740_supports_chip` in an
+        // NM_PM4_ENABLE_A8XX build) the device opens and runs in the kernel's VA window.
+        let a8xx_emitter =
+            |c: u32| is_supported_adreno_chip(c) || c == native_metal_schema::ADRENO830_CHIP_ID;
+        let mut backend =
+            XnuAdrenoBackend::new_for_emitter(MockXnuTransport::a830_direct(), 1, a8xx_emitter)
+                .expect("A8XX emitter opens Adreno 830");
+        assert_eq!(backend.device_info().chip_id, native_metal_schema::ADRENO830_CHIP_ID);
+        assert!(!backend.owned_is_coherent());
+        let bo = backend
+            .allocate_or_import(&ResourceAllocRequest {
+                kind: ResourceKind::Buffer as u16,
+                size_bytes: 8192,
+                align_bytes: 4096,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: PixelFormat::None as u16,
+                width: 8192,
+                height: 1,
+                stride_bytes: 8192,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: 3,
+                    capability_flags: 0,
+                },
+                external_handle: None,
+            })
+            .unwrap();
+        let va = bo.gpu_addr.va;
+        assert!(va >= MOCK_A830_VA_START && va + 8192 <= MOCK_A830_VA_START + MOCK_A830_VA_SIZE);
+        let nop_ib = [0x7010_0001u32, 0u32];
+        let f = backend.submit_ibs(&[&nop_ib], None, 1_000_000).unwrap();
+        assert!(backend.wait(f, 1_000_000).unwrap());
+        let _ = backend.retire(f).unwrap();
+        backend.free_bo(bo.token).unwrap();
+        backend.purge_ib_pool();
+        assert_eq!(backend.transport().live_bo_count(), 0);
+
+        // A chip with no known generation stays refused whatever the emitter callback says.
+        let mut unknown = MockXnuTransport::default();
+        unknown.chip_id = 0x1234_5678;
+        assert_eq!(
+            XnuAdrenoBackend::new_for_emitter(unknown, 1, |_| true).err(),
+            Some(XnuAdrenoError::UnsupportedChip(0x1234_5678))
         );
     }
 

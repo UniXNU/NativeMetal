@@ -160,6 +160,12 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
 NmEmitStatus nm_pm4_a740_write_rd_for_chip(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
                                            const char *out_path, uint32_t chip_id);
 
+/* 1 when this build emits command streams for `chip_id`: Adreno 740 and 750 always, Adreno 830
+ * only in NM_PM4_ENABLE_A8XX bring-up builds; 0 for anything else. Every emit entry point refuses
+ * (NM_EMIT_ERR_UNSUPPORTED_FEATURE) the chips this returns 0 for, so a device can be refused at
+ * open instead of at its first command buffer. */
+uint32_t nm_pm4_a740_supports_chip(uint32_t chip_id);
+
 /* Pre-compile the immutable subset of a render pipeline's A740 register state into raw PM4
  * dwords for upload into a persistent state segment bound via `CP_SET_DRAW_STATE` (group_id=0).
  * Returns NM_EMIT_ERR_OUT_OF_CAPACITY if out_capacity_words is smaller than required. */

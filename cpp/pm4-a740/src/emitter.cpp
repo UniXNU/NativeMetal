@@ -10742,7 +10742,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
 }
 
 // Picks the register layout for the chip. Adreno 830 (A8XX) is only emitted by bring-up builds
-// (NM_PM4_ENABLE_A8XX); everything else is refused rather than emitted with A7XX offsets.
+// (NM_PM4_ENABLE_A8XX); everything else is refused rather than emitted with A7XX offsets
+// (nm_pm4_a740_supports_chip).
 static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
                                             uint64_t expected_as_generation, const IbLimits &limits,
                                             int verify_checksum, SegmentedBatch &out) {
@@ -11193,6 +11194,13 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
     return nm_pm4_a740_write_rd_for_chip(result, base_ib_va, out_path, NM_ADRENO740_CHIP_ID);
 }
 
+uint32_t nm_pm4_a740_supports_chip(uint32_t chip_id) {
+    return (chip_id == NM_ADRENO740_CHIP_ID || chip_id == NM_ADRENO750_CHIP_ID ||
+            (NM_PM4_ENABLE_A8XX && chip_id == NM_ADRENO830_CHIP_ID))
+               ? 1u
+               : 0u;
+}
+
 NmEmitStatus nm_pm4_a740_write_rd_for_chip(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
                                            const char *out_path, uint32_t chip_id) {
     if (!result || !out_path) {
@@ -11240,9 +11248,7 @@ static NmEmitStatus compile_pso_draw_state_words(
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     *out_word_count = 0u;
-    const bool chip_ok = chip_id == NM_ADRENO740_CHIP_ID || chip_id == NM_ADRENO750_CHIP_ID ||
-                         (NM_PM4_ENABLE_A8XX && chip_id == NM_ADRENO830_CHIP_ID);
-    if (!chip_ok) {
+    if (nm_pm4_a740_supports_chip(chip_id) == 0u) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
 #if defined(__EXCEPTIONS) && __EXCEPTIONS

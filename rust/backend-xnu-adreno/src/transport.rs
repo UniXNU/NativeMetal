@@ -1027,7 +1027,8 @@ impl MockXnuTransport {
             }
             method::GET_DEVICE_INFO => {
                 let info = NativeAdrenoAbiDeviceInfo {
-                    chip_id: ADRENO740_CHIP_ID,
+                    // A740 facts; `chip_id` (default A740) lets tests present another id.
+                    chip_id: self.chip_id,
                     gmem_bytes: ADRENO740_GMEM_BYTES,
                     gmem_base: ADRENO740_GMEM_BASE,
                     uche_trap_base: ADRENO740_UCHE_TRAP_BASE,
