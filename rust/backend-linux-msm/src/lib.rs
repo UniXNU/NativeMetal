@@ -17,8 +17,8 @@ use std::sync::atomic::{fence, Ordering};
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
 use native_metal_schema::{
     visibility_flags, BackendKind, CoherencyMode, ImageLayout, NmFenceToken, NmGpuAddress,
-    NmResourceDescriptor, NmResourceToken, NmVisibilityContract, PixelFormat, ResourceKind,
-    ADRENO740_CHIP_ID, ADRENO740_PAGE_BYTES,
+    adreno_chip_generation, NmResourceDescriptor, NmResourceToken, NmVisibilityContract,
+    PixelFormat, ResourceKind, ADRENO740_CHIP_ID, ADRENO740_PAGE_BYTES,
 };
 
 use crate::ioctl::*;
@@ -27,6 +27,9 @@ pub const DEFAULT_DRM_RENDER_NODE: &str = "/dev/dri/renderD128";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinuxMsmConfig {
+    /// Exact chip to require, or 0 (the default) for any Adreno the schema knows
+    /// (`adreno_chip_generation`: 740, 750, 830). The backend only allocates BOs and submits IBs
+    /// the host already emitted for the chip HELLO reports, so it is chip-agnostic.
     pub expected_chip_id: u32,
     pub backend_kind: BackendKind,
 }
@@ -34,10 +37,16 @@ pub struct LinuxMsmConfig {
 impl Default for LinuxMsmConfig {
     fn default() -> Self {
         Self {
-            expected_chip_id: ADRENO740_CHIP_ID,
+            expected_chip_id: 0,
             backend_kind: BackendKind::LinuxMsm,
         }
     }
+}
+
+/// Whether `open` accepts a GPU reporting `chip_id` under `cfg`.
+pub fn chip_accepted(cfg: &LinuxMsmConfig, chip_id: u32) -> bool {
+    adreno_chip_generation(chip_id).is_some()
+        && (cfg.expected_chip_id == 0 || chip_id == cfg.expected_chip_id)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +136,7 @@ impl LinuxMsmBackend {
         let fd = file.as_raw_fd();
 
         let chip_id = Self::get_param_fd(fd, MSM_PARAM_CHIP_ID)? as u32;
-        if cfg.expected_chip_id != 0 && chip_id != cfg.expected_chip_id {
+        if !chip_accepted(&cfg, chip_id) {
             return Err(LinuxMsmError::WrongChipId {
                 expected: cfg.expected_chip_id,
                 got: chip_id,
@@ -913,8 +922,12 @@ pub fn probe_drm_msm_json(dev_path: &str) -> Result<String, String> {
         let uche_trap = get_opt(MSM_PARAM_UCHE_TRAP_BASE);
 
         let chip_ok = chip_id
-            .map(|v| v == u64::from(ADRENO740_CHIP_ID))
+            .map(|v| v as u32 == ADRENO740_CHIP_ID)
             .unwrap_or(false);
+        let generation = chip_id
+            .and_then(|v| adreno_chip_generation(v as u32))
+            .map(|g| g.to_string())
+            .unwrap_or_else(|| "null".into());
         let fmt_u64 = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
         let fmt_hex32 = |v: Option<u64>| {
             v.map(|x| format!("\"0x{:08x}\"", x))
@@ -927,7 +940,7 @@ pub fn probe_drm_msm_json(dev_path: &str) -> Result<String, String> {
 
         Ok(format!(
             "{{\"device\":\"{}\",\"drm_driver\":\"{}\",\"drm_version\":\"{}.{}.{}\",\
-\"chip_id\":{},\"chip_id_hex\":{},\"chip_id_matches_a740\":{},\
+\"chip_id\":{},\"chip_id_hex\":{},\"chip_id_matches_a740\":{},\"adreno_generation\":{},\
 \"gpu_id\":{},\"gmem_size\":{},\"gmem_base_hex\":{},\"max_freq_hz\":{},\
 \"timestamp\":{},\"priorities\":{},\"faults\":{},\"suspends\":{},\
 \"va_start_hex\":{},\"va_size_hex\":{},\"highest_bank_bit\":{},\
@@ -940,6 +953,7 @@ pub fn probe_drm_msm_json(dev_path: &str) -> Result<String, String> {
             fmt_u64(chip_id),
             fmt_hex32(chip_id),
             chip_ok,
+            generation,
             fmt_u64(gpu_id),
             fmt_u64(gmem_size),
             fmt_hex64(gmem_base),
@@ -987,6 +1001,21 @@ mod tests {
         assert_eq!(DRM_IOCTL_MSM_SUBMITQUEUE_NEW, 0xC00C_644A);
         // _IOW('d', 0x4B, 4) = 0x4004644B
         assert_eq!(DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE, 0x4004_644B);
+    }
+
+    #[test]
+    fn default_config_opens_every_known_adreno() {
+        let any = LinuxMsmConfig::default();
+        assert_eq!(any.expected_chip_id, 0);
+        for chip in [ADRENO740_CHIP_ID, native_metal_schema::ADRENO750_CHIP_ID,
+                     native_metal_schema::ADRENO830_CHIP_ID] {
+            assert!(chip_accepted(&any, chip), "0x{chip:08x}");
+        }
+        assert!(!chip_accepted(&any, 0));
+        assert!(!chip_accepted(&any, 0x1234_5678));
+        let a740_only = LinuxMsmConfig { expected_chip_id: ADRENO740_CHIP_ID, ..any };
+        assert!(chip_accepted(&a740_only, ADRENO740_CHIP_ID));
+        assert!(!chip_accepted(&a740_only, native_metal_schema::ADRENO830_CHIP_ID));
     }
 
     #[test]
