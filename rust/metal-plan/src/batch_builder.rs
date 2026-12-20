@@ -609,6 +609,50 @@ impl CommandPlan {
         }
     }
 
+    /// Zero-allocation empty placeholder plan left inside `NmV2CommandBatch` after commit takes
+    /// ownership of the recorded plan, eliminating a throwaway `Vec::with_capacity(64)` alloc+free
+    /// on every command-buffer commit/destroy cycle.
+    pub fn new_empty_shell(
+        batch_id: u64,
+        backend_kind: BackendKind,
+        feature_bits: u64,
+        batch_flags: u32,
+    ) -> Self {
+        Self {
+            batch_id,
+            backend_kind,
+            feature_bits,
+            batch_flags,
+            active_pass_id: 0,
+            next_pass_id: 1,
+            active_pass_desc: None,
+            ops: Vec::new(),
+            arenas: PlanArenas::default(),
+            explicit_leases: ResourceLeaseSet::default(),
+            pass_use_resources: BTreeMap::new(),
+            pass_visibility: Vec::new(),
+            pass_separate_stencil: Vec::new(),
+            oq_scratch: None,
+            max_ib_dwords: 16384,
+            max_ib_bo_refs: 256,
+            max_ib_relocs: 1024,
+            chip_id: native_metal_schema::ADRENO740_CHIP_ID,
+            a830_stream: A830StreamMode::Off,
+            committed: false,
+        }
+    }
+
+    /// True when the plan carries no work at all: no ops, no explicit leases, and no open
+    /// pass. `PresentDrawable`/`SignalEvent` record ops, so a present-only or signal-only
+    /// command buffer is never empty (iceland 0105 / upstream b4b92e9).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+            && self.explicit_leases.is_empty()
+            && self.active_pass_id == 0
+            && self.active_pass_desc.is_none()
+    }
+
     /// Readies a used (frozen or abandoned) plan for the next command buffer, keeping the
     /// capacity of its op list and side arenas so a pooled plan records without allocating.
     /// Chip ID and IB limits are kept; everything recorded is dropped.
@@ -6334,8 +6378,15 @@ impl CommandPlan {
                             0,
                             0,
                         ]
-                    } else {
+                    } else if fb_fetch_only {
                         [u64::from(fb_fetch_only), 0, 0, 0, 0]
+                    } else {
+                        // Untracked explicit memoryBarrierWithScope/Resources (no
+                        // HazardTracker proof for the specific resource): tag bit 5
+                        // (32u) so the PM4 layer cleans dirty CCU conservatively
+                        // instead of leaving NM_DIRTY_CCU_* uncleaned (iceland 0107 /
+                        // upstream 0c9f0bf). Hazard-tracked barriers keep bit 5 clear.
+                        [0, 0, 32u64, 0, 0]
                     };
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::Barrier as u16,

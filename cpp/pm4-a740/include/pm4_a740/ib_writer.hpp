@@ -388,7 +388,9 @@ private:
 #if NM_PM4_GEN8
     // emit_a740_barrier on the Adreno 840 with FastSync (built in since iceland 0046): same decisions, the cleans
     // limited to dirty domains, cleans and invalidates behind one CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE.
-    NmEmitStatus emit_a840_fast_sync_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
+    NmEmitStatus emit_a840_fast_sync_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu,
+                                             uint32_t src_stages = 0u, uint32_t dst_stages = 0u,
+                                             uint32_t resource_hints = 0u);
 #endif
     void reset_barrier_state() {
         barrier_uche_flushed_ = false;

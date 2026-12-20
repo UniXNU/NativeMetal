@@ -4888,6 +4888,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (st != NM_EMIT_OK) return st;
                 }
                 if (active_sysmem_resolve_mask != 0u) {
+#if NM_PM4_GEN8
+                    // Pre-resolve stage barrier (iceland 0080): coalesces when pass-end
+                    // barrier ran; covers proven pass-end skip when it did not.
+                    if (a840_fast_sync_enabled()) {
+                        st = writer.emit_a740_barrier_ex(true, true, true,
+                                                         NM_STAGE_COLOR_OUTPUT, NM_STAGE_BLIT, 1u);
+                        if (st != NM_EMIT_OK) return st;
+                    }
+#endif
                     for (uint32_t i = 0; i < 8u; ++i) {
                         if ((active_sysmem_resolve_mask & (1u << i)) == 0u) continue;
                         st = emit_sysmem_msaa_resolve(writer, active_sysmem_src[i], active_sysmem_dst[i],

@@ -85,6 +85,9 @@ typedef struct NmV2TelemetrySnapshot {
     uint64_t gmem_fused_pass_count;
     uint32_t active_resources;
     uint32_t inflight_batches;
+    /* Empty-batch elision (append-only): empty CB commits that reused
+       last_submitted_fence without a SUBMIT ioctl. */
+    uint64_t elided_empty;
 } NmV2TelemetrySnapshot;
 
 int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);

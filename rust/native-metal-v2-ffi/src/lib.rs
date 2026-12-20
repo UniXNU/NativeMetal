@@ -505,6 +505,7 @@ pub struct NmV2MemoryStats {
     pub retired_count: u64,
     pub active_resources: u32,
     pub inflight_batches: u32,
+    pub elided_empty: u64,
 }
 
 /// `NmV2ImportSeed::reserved` flag marking a verified `StorageModeManaged`-only NoCopy root BO
@@ -546,6 +547,7 @@ pub struct NmV2TelemetrySnapshot {
     pub gmem_fused_pass_count: u64,
     pub active_resources: u32,
     pub inflight_batches: u32,
+    pub elided_empty: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -588,6 +590,9 @@ struct DeviceInner {
     next_view_seq: u64,
     last_submitted_fence: u64,
     last_completed_fence: u64,
+    /// Empty-batch elision takes (iceland 0105 / upstream b4b92e9): empty commits
+    /// that reused `last_submitted_fence` instead of issuing a SUBMIT ioctl.
+    elided_empty: u64,
     start_time: std::time::Instant,
     telemetry: DeviceTelemetry,
     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
@@ -1164,6 +1169,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             next_view_seq: 1,
             last_submitted_fence: 0,
             last_completed_fence: 0,
+            elided_empty: 0,
             start_time: std::time::Instant::now(),
             telemetry: DeviceTelemetry::default(),
             view_to_root: metal_plan::FxHashMap::default(),
@@ -1354,6 +1360,7 @@ pub extern "C" fn nm_v2_device_memory_stats(
                 retired_count: acc.retired_count,
                 active_resources: acc.active_resource_count as u32,
                 inflight_batches: g.lifecycle.inflight_count() as u32,
+                elided_empty: g.elided_empty,
             };
         }
         NM_V2_OK
@@ -1397,6 +1404,7 @@ pub extern "C" fn nm_v2_device_get_telemetry(
                 gmem_fused_pass_count: t.gmem_fused_pass_count,
                 active_resources: acc.active_resource_count as u32,
                 inflight_batches: g.lifecycle.inflight_count() as u32,
+                elided_empty: g.elided_empty,
             };
         }
         NM_V2_OK
@@ -8021,6 +8029,30 @@ fn r3_us(start: Option<std::time::Instant>) -> u64 {
     start.map_or(0, |s| s.elapsed().as_micros() as u64)
 }
 
+fn empty_batch_elide_disabled_from(value: Option<&str>) -> bool {
+    matches!(value, Some(v) if !v.is_empty() && v != "0")
+}
+
+fn empty_batch_elide_disabled() -> bool {
+    #[cfg(test)]
+    return empty_batch_elide_disabled_from(
+        std::env::var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE")
+            .ok()
+            .as_deref(),
+    );
+    #[cfg(not(test))]
+    {
+        static EMPTY_BATCH_ELIDE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *EMPTY_BATCH_ELIDE_DISABLED.get_or_init(|| {
+            empty_batch_elide_disabled_from(
+                std::env::var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE")
+                    .ok()
+                    .as_deref(),
+            )
+        })
+    }
+}
+
 fn batch_commit_impl(
     dev: *mut NmV2Device,
     batch: *mut NmV2CommandBatch,
@@ -8042,7 +8074,7 @@ fn batch_commit_impl(
         }
         let trace = r3_start();
         let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
-        let mut replacement = CommandPlan::new(
+        let mut replacement = CommandPlan::new_empty_shell(
             next_id,
             BackendKind::XnuAdreno,
             0,
@@ -8072,6 +8104,24 @@ fn batch_commit_impl(
             };
             d.drain_pending_cpu_writes(&mut g);
             g.last_error.clear();
+            // Empty-batch submit elision (iceland 0105 / upstream b4b92e9):
+            // a batch with zero ops, zero leases, no open pass, and no import seeds has no
+            // GPU work. When a real fence was already issued and the device is healthy, reuse
+            // `last_submitted_fence` without a SUBMIT ioctl while preserving FIFO completion order.
+            if !empty_batch_elide_disabled()
+                && taken_plan.is_empty()
+                && import_seeds.is_empty()
+                && g.last_submitted_fence > 0
+                && g.backend.poll_status().is_ok()
+            {
+                let reused_fence = g.last_submitted_fence;
+                g.elided_empty = g.elided_empty.saturating_add(1);
+                g.checkin_plan(taken_plan);
+                unsafe {
+                    *out_fence_value = reused_fence;
+                }
+                return NM_V2_OK;
+            }
             let as_gen = g.backend.address_space_generation();
             let prepared_vecs = g.checkout_prepared_vecs();
             let prepared_res = {
@@ -12926,10 +12976,12 @@ mod tests {
 
         // Verify P0 pre-submit inflight validation: filling all 256 inflight slots rejects the
         // 257th commit BEFORE issuing any untracked kernel fence (out_fence stays 0!).
+        // Each fill batch carries a barrier op so it is non-empty (empty batches are elided).
         let mut last_ok_fence = 0u64;
         for _ in 0..DESKTOP_MAX_INFLIGHT_BATCHES {
             let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
             assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
+            assert_eq!(nm_v2_batch_barrier(b, 1, 1), NM_V2_OK);
             let mut f = 0u64;
             assert_eq!(nm_v2_batch_commit(dev, b, &mut f), NM_V2_OK);
             assert!(f > last_ok_fence);
@@ -12939,6 +12991,7 @@ mod tests {
         {
             let mut overflow_b: *mut NmV2CommandBatch = core::ptr::null_mut();
             assert_eq!(nm_v2_batch_create(dev, &mut overflow_b), NM_V2_OK);
+            assert_eq!(nm_v2_batch_barrier(overflow_b, 1, 1), NM_V2_OK);
             let mut overflow_f = 0u64;
             assert_eq!(nm_v2_batch_commit(dev, overflow_b, &mut overflow_f), NM_V2_ERR_PLAN);
             assert_eq!(overflow_f, 0, "must fail BEFORE kernel submit_ibs issues a live fence");

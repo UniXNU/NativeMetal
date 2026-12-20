@@ -400,10 +400,34 @@ NmEmitStatus nm_a740_validate_ubwc4_surface(uint64_t bo_va,
     }
     NmA740Ubwc4Layout tmp{};
     NmA740Ubwc4Layout *dst = out_layout ? out_layout : &tmp;
-    NmEmitStatus st = nm_a740_compute_ubwc4_layout(
-        width, height, pixel_format, sample_count, mip_levels, layers, dst);
-    if (st != NM_EMIT_OK) {
-        return st;
+    // 8-slot direct-mapped TLS cache of the pure layout computation, keyed on its full
+    // input tuple (iceland 0086). Hit and miss produce identical layouts.
+    struct UbwcCacheEntry {
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint16_t pixel_format = 0u;
+        uint32_t sample_count = 0u;
+        uint32_t mip_levels = 0u;
+        uint32_t layers = 0u;
+        NmA740Ubwc4Layout layout{};
+        bool valid = false;
+    };
+    static thread_local UbwcCacheEntry s_cache[8]{};
+    const uint32_t h = ((width * 2654435761u) ^ (height * 2246822519u) ^
+                        (static_cast<uint32_t>(pixel_format) * 3266489917u) ^
+                        (sample_count * 668265263u) ^ (mip_levels << 4u) ^ layers) & 7u;
+    auto &ce = s_cache[h];
+    if (ce.valid && ce.width == width && ce.height == height &&
+        ce.pixel_format == pixel_format && ce.sample_count == sample_count &&
+        ce.mip_levels == mip_levels && ce.layers == layers) {
+        *dst = ce.layout;
+    } else {
+        NmEmitStatus st = nm_a740_compute_ubwc4_layout(
+            width, height, pixel_format, sample_count, mip_levels, layers, dst);
+        if (st != NM_EMIT_OK) {
+            return st;
+        }
+        ce = {width, height, pixel_format, sample_count, mip_levels, layers, *dst, true};
     }
     if (stride_bytes != dst->pixel_pitch) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;

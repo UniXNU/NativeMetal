@@ -1831,21 +1831,25 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         if (st != NM_EMIT_OK) return st;
     }
 
-    // Emit strictly CRB-proven MSAA/dither/MRT-buffer regs via CP_CONTEXT_REG_BUNCH.
-    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
-        {gras_ras_msaa.reg, static_cast<uint32_t>(gras_ras_msaa.value)},
-        {gras_dst_msaa.reg, static_cast<uint32_t>(gras_dst_msaa.value)},
-        {rb_ras_msaa.reg, static_cast<uint32_t>(rb_ras_msaa.value)},
-        {rb_dst_msaa.reg, static_cast<uint32_t>(rb_dst_msaa.value)},
-        {tpl_ras_msaa.reg, static_cast<uint32_t>(tpl_ras_msaa.value)},
-        {tpl_dst_msaa.reg, static_cast<uint32_t>(tpl_dst_msaa.value)},
-        {gras_spos.reg, static_cast<uint32_t>(gras_spos.value)},
-        {rb_spos.reg, static_cast<uint32_t>(rb_spos.value)},
-        {tpl_spos.reg, static_cast<uint32_t>(tpl_spos.value)},
-        {rb_dither.reg, static_cast<uint32_t>(rb_dither.value)},
-        {sp_dither.reg, static_cast<uint32_t>(sp_dither.value)},
-        {array_sz.reg, static_cast<uint32_t>(array_sz.value)},
+    // Emit strictly CRB-proven MSAA/dither/MRT-buffer regs via CP_CONTEXT_REG_BUNCH (stack
+    // buffer, zero heap alloc; max 12 + 8*10 + 1 = 93 entries < 100).
+    std::pair<uint32_t, uint32_t> bunch[100];
+    size_t bunch_n = 0;
+    auto push_bunch = [&](uint32_t reg, uint32_t val) {
+        if (bunch_n < 100u) bunch[bunch_n++] = {reg, val};
     };
+    push_bunch(gras_ras_msaa.reg, static_cast<uint32_t>(gras_ras_msaa.value));
+    push_bunch(gras_dst_msaa.reg, static_cast<uint32_t>(gras_dst_msaa.value));
+    push_bunch(rb_ras_msaa.reg, static_cast<uint32_t>(rb_ras_msaa.value));
+    push_bunch(rb_dst_msaa.reg, static_cast<uint32_t>(rb_dst_msaa.value));
+    push_bunch(tpl_ras_msaa.reg, static_cast<uint32_t>(tpl_ras_msaa.value));
+    push_bunch(tpl_dst_msaa.reg, static_cast<uint32_t>(tpl_dst_msaa.value));
+    push_bunch(gras_spos.reg, static_cast<uint32_t>(gras_spos.value));
+    push_bunch(rb_spos.reg, static_cast<uint32_t>(rb_spos.value));
+    push_bunch(tpl_spos.reg, static_cast<uint32_t>(tpl_spos.value));
+    push_bunch(rb_dither.reg, static_cast<uint32_t>(rb_dither.value));
+    push_bunch(sp_dither.reg, static_cast<uint32_t>(sp_dither.value));
+    push_bunch(array_sz.reg, static_cast<uint32_t>(array_sz.value));
 
     const uint32_t samples = rp.sample_count ? rp.sample_count : 1u;
     enum a6xx_format mrt0_hw_fmt = FMT6_NONE;
@@ -1892,16 +1896,16 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
             const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(
                 i, .dword = is_ubwc ? ubwc.flag_pitch_reg_val : 0u);
 
-            bunch.push_back({info.reg, static_cast<uint32_t>(info.value)});
-            bunch.push_back({pitch.reg, static_cast<uint32_t>(pitch.value)});
-            bunch.push_back({apitch.reg, static_cast<uint32_t>(apitch.value)});
-            bunch.push_back({base.reg, static_cast<uint32_t>(base.value & 0xFFFFFFFFu)});
-            bunch.push_back({base.reg + 1, static_cast<uint32_t>((base.value >> 32u) & 0xFFFFFFFFu)});
-            bunch.push_back({gmem.reg, static_cast<uint32_t>(gmem.value)});
-            bunch.push_back({sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)});
-            bunch.push_back({cflag_addr.reg, static_cast<uint32_t>(cflag_addr.value & 0xFFFFFFFFu)});
-            bunch.push_back({cflag_addr.reg + 1, static_cast<uint32_t>((cflag_addr.value >> 32u) & 0xFFFFFFFFu)});
-            bunch.push_back({cflag_pitch.reg, static_cast<uint32_t>(cflag_pitch.value)});
+            push_bunch(info.reg, static_cast<uint32_t>(info.value));
+            push_bunch(pitch.reg, static_cast<uint32_t>(pitch.value));
+            push_bunch(apitch.reg, static_cast<uint32_t>(apitch.value));
+            push_bunch(base.reg, static_cast<uint32_t>(base.value & 0xFFFFFFFFu));
+            push_bunch(base.reg + 1, static_cast<uint32_t>((base.value >> 32u) & 0xFFFFFFFFu));
+            push_bunch(gmem.reg, static_cast<uint32_t>(gmem.value));
+            push_bunch(sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value));
+            push_bunch(cflag_addr.reg, static_cast<uint32_t>(cflag_addr.value & 0xFFFFFFFFu));
+            push_bunch(cflag_addr.reg + 1, static_cast<uint32_t>((cflag_addr.value >> 32u) & 0xFFFFFFFFu));
+            push_bunch(cflag_pitch.reg, static_cast<uint32_t>(cflag_pitch.value));
         } else {
             // Explicitly clear unused/sparse MRTs & color UBWC flag regs (tu6_emit_mrt:892-918, #225.2).
             const auto info = RB_MRT_BUF_INFO(NM_PM4_CHIP, i, .dword = 0u);
@@ -1909,18 +1913,18 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
             const auto sp_mrt = A6XX_SP_PS_MRT_REG(i, .dword = 0u);
             const auto cflag_addr = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, {.qword = 0u});
             const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(i, .dword = 0u);
-            bunch.push_back({info.reg, static_cast<uint32_t>(info.value)});
-            bunch.push_back({gmem.reg, static_cast<uint32_t>(gmem.value)});
-            bunch.push_back({sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)});
-            bunch.push_back({cflag_addr.reg, 0u});
-            bunch.push_back({cflag_addr.reg + 1, 0u});
-            bunch.push_back({cflag_pitch.reg, 0u});
+            push_bunch(info.reg, static_cast<uint32_t>(info.value));
+            push_bunch(gmem.reg, static_cast<uint32_t>(gmem.value));
+            push_bunch(sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value));
+            push_bunch(cflag_addr.reg, 0u);
+            push_bunch(cflag_addr.reg + 1, 0u);
+            push_bunch(cflag_pitch.reg, 0u);
         }
     }
     const auto lrz_mrt0 = GRAS_LRZ_MRT_BUFFER_INFO_0(NM_PM4_CHIP, .color_format = mrt0_hw_fmt);
-    bunch.push_back({lrz_mrt0.reg, static_cast<uint32_t>(lrz_mrt0.value)});
+    push_bunch(lrz_mrt0.reg, static_cast<uint32_t>(lrz_mrt0.value));
 
-    st = writer.emit_context_reg_bunch(bunch);
+    st = writer.emit_context_reg_bunch(bunch, bunch_n);
     if (st != NM_EMIT_OK) return st;
 
     // Program Depth/Stencil buffer via PKT4 (golden Turnip 280/280 PKT4, 0 CRB).

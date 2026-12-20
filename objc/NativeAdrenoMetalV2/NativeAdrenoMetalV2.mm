@@ -239,10 +239,30 @@ public:
         if (!block) return;
         dispatch_block_t copied = [block copy];
         // Sample the caller's policy only for RT executors until offered a time-constraint one.
+        // Cache per calling thread once an RT policy is observed (or after 4 probes for normal
+        // threads) so WindowServer does not issue up to 3 thread_policy_get Mach RPCs on every
+        // submit/completion enqueue. NM_A830_RT_POLICY_CACHE=0 / NM_A840_RT_POLICY_CACHE=0 opts out.
         ThreadRtPolicy callerPolicy{};
         if (adoptRtPolicy_ &&
             offeredKind_.load(std::memory_order_acquire) < ThreadRtPolicy::kTimeConstraint) {
-            callerPolicy = currentThreadRtPolicy();
+            static const bool sUsePolicyCache = []() {
+                const char *e30 = getenv("NM_A830_RT_POLICY_CACHE");
+                if (e30 && e30[0] == '0') return false;
+                const char *e40 = getenv("NM_A840_RT_POLICY_CACHE");
+                if (e40 && e40[0] == '0') return false;
+                return true;
+            }();
+            if (sUsePolicyCache) {
+                thread_local uint8_t sPolicyProbes = 0;
+                thread_local ThreadRtPolicy sCachedPolicy{};
+                if (sCachedPolicy.kind == ThreadRtPolicy::kNone && sPolicyProbes < 4) {
+                    sCachedPolicy = currentThreadRtPolicy();
+                    ++sPolicyProbes;
+                }
+                callerPolicy = sCachedPolicy;
+            } else {
+                callerPolicy = currentThreadRtPolicy();
+            }
         }
         NMV2_LOCK_RAW(lock_) {
             if (stopping_) return;
@@ -24601,7 +24621,13 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
                 }
             }
         }
-        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u);
+        static const bool sDisableSyncResNoInv = []() {
+            const char *e = getenv("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        // GPU -> CPU synchronization only needs dirty GPU writes cleaned to DRAM (flush=1, inv=0);
+        // avoid wiping 2 MiB L2 UCHE unless NATIVE_METAL_DISABLE_SYNC_RES_NO_INV=1 is set.
+        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, sDisableSyncResNoInv ? 1u : 0u);
         if (rc != NM_V2_OK) {
             NMV2_LOCK(_cmdBuf) {
                 if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"synchronizeResource barrier failed");
@@ -30091,7 +30117,18 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         preparedVertexBuffers = YES;
     }
 
-    if (_pipeline->_fsFbFetchMask != 0u) {
+    static const bool sGen8FbSkipFirst = []() {
+        const char *e30 = getenv("NM_A830_FB_SKIP_FIRST");
+        if (e30 && e30[0] == '0') return false;
+        const char *e40 = getenv("NM_A840_FB_SKIP_FIRST");
+        if (e40 && e40[0] == '0') return false;
+        return true;
+    }();
+    // On Gen8, the first draw of a pass needs no framebuffer-fetch drain because nothing
+    // in this pass has written the attachments yet (load/clear is synced by pass-begin).
+    if (_pipeline->_fsFbFetchMask != 0u &&
+        (!(sGen8FbSkipFirst && nm_chip_is_gen8(nm_v2_device_chip_id(_cmdBuf ? _cmdBuf->_device : nil)) != 0) ||
+         _hasDrawnInPass)) {
         bnd.flags |= NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER;
     }
 
@@ -32317,6 +32354,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
         @"gmem_fused_pass_count": @(snap.gmem_fused_pass_count),
         @"active_resources": @(snap.active_resources),
         @"inflight_batches": @(snap.inflight_batches),
+        @"elided_empty": @(snap.elided_empty),
         @"direct_import_count": @(st->_diagDirectIoSurfaceImports.load(std::memory_order_relaxed)),
         @"shadow_import_attempt_count": @(st->_diagShadowImportAttempts.load(std::memory_order_relaxed)),
         @"shadow_import_fail_count": @(st->_diagShadowImportFails.load(std::memory_order_relaxed)),

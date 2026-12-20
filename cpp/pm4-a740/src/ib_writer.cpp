@@ -865,7 +865,65 @@ NmEmitStatus IbWriter::emit_raw_words(const uint32_t *words, uint32_t count) {
 //   - Turnip's order: a CCU is cleaned before it is invalidated ("invalidating CCU while it still has data in
 //     it doesn't work"), also when nothing is known to be dirty in it;
 //   - the compute-to-compute path of the pull request (CP_CCHE_INVALIDATE) is not taken over.
-NmEmitStatus IbWriter::emit_a840_fast_sync_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
+NmEmitStatus IbWriter::emit_a840_fast_sync_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu,
+                                                   uint32_t src_stages, uint32_t dst_stages,
+                                                   uint32_t resource_hints) {
+    // Fast Path A (iceland 0107 / upstream 0c9f0bf, gen8): hazard-tracked SP->SP barriers
+    // take WFI + CP_CCHE_INVALIDATE only, even while an unrelated RT has NM_DIRTY_CCU_* set;
+    // the RT's own later barrier still cleans it (dirty domains are preserved here). Bit 5
+    // (32u) of resource_hints marks untracked explicit barriers, which never take this path
+    // with dirty CCU. UBWC (bit 1) stays off the fast path on gen8.
+    static const bool sDisableHazardSpFastSync = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    static const bool sDisableCsTexUche = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    const bool is_explicit_untracked = (resource_hints & 32u) != 0u;
+    const bool dirty_ccu_or_blit =
+        (dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) != 0u;
+    const bool dirty_non_buf = dirty_ccu_or_blit || ((dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u);
+    const bool ccu_ok_for_sp =
+        !dirty_ccu_or_blit ||
+        (!sDisableHazardSpFastSync && !is_explicit_untracked);
+    const bool sp_buffer_stages =
+        src_stages == NM_STAGE_COMPUTE &&
+        dst_stages != 0u &&
+        ((dst_stages & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) == 0u);
+    const bool cs_to_cs_buf =
+        !sDisableHazardSpFastSync &&
+        sp_buffer_stages &&
+        ((resource_hints & 2u) == 0u) &&
+        ((((resource_hints & 1u) == 0u) &&
+          (((resource_hints & 4u) != 0u) ||
+           (((resource_hints & 8u) != 0u) && ccu_ok_for_sp && !dirty_non_buf))) ||
+         (!sDisableCsTexUche && ccu_ok_for_sp && ((resource_hints & (1u | 8u)) != 0u)));
+    if (cs_to_cs_buf) {
+        if (barrier_wfi_done_ && barrier_cche_invalidated_) {
+            g_pm4_a840_fast_sync_barriers.fetch_add(1ULL, std::memory_order_relaxed);
+            return NM_EMIT_OK;
+        }
+        struct ScopedBarrierEmit {
+            bool &flag;
+            explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+            ~ScopedBarrierEmit() { flag = false; }
+        } scoped_guard(in_barrier_emit_);
+        if (!barrier_wfi_done_) {
+            NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            barrier_wfi_done_ = true;
+        }
+        if (!barrier_cche_invalidated_) {
+            NmEmitStatus st = emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            barrier_cche_invalidated_ = true;
+        }
+        g_pm4_a840_fast_sync_barriers.fetch_add(1ULL, std::memory_order_relaxed);
+        return NM_EMIT_OK;
+    }
+
     const bool want_ccu_clean = clean_ccu && !barrier_ccu_flushed_;
     const bool want_uche_clean = flush_writes && !barrier_uche_flushed_;
     const bool did_clean = want_ccu_clean || want_uche_clean;
@@ -1014,7 +1072,8 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
                                             uint32_t resource_hints, bool a830_ordered) {
 #if NM_PM4_GEN8
     if (a840_fast_sync_enabled()) {
-        return emit_a840_fast_sync_barrier(flush_writes, invalidate_reads, clean_ccu);
+        return emit_a840_fast_sync_barrier(flush_writes, invalidate_reads, clean_ccu,
+                                           src_stages, dst_stages, resource_hints);
     }
 #endif
     // Gen8 other than the A840 FastSync path above (the A830, or NATIVE_METAL_DISABLE_FAST_SYNC=1): the
@@ -1078,6 +1137,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         const char *e = getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    static const bool sDisableHazardSpFastSync = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
     const bool sp_buffer_stages =
         src_stages == NM_STAGE_COMPUTE &&
         dst_stages != 0u &&
@@ -1085,14 +1148,19 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     const bool dirty_ccu_or_blit =
         (dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) != 0u;
     const bool dirty_non_buf = dirty_ccu_or_blit || ((dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u);
+    const bool is_explicit_untracked = (resource_hints & 32u) != 0u;
+    const bool ccu_ok_for_sp =
+        !dirty_ccu_or_blit ||
+        (!sDisableHazardSpFastSync && !is_explicit_untracked &&
+         (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u);
     const bool cs_to_cs_buf =
         fast_sync &&
         sp_buffer_stages &&
         ((resource_hints & 2u) == 0u) &&
         ((((resource_hints & 1u) == 0u) &&
           (((resource_hints & 4u) != 0u) ||
-           (((resource_hints & 8u) != 0u) && !dirty_non_buf))) ||
-         (!sDisableCsTexUche && !dirty_ccu_or_blit && ((resource_hints & (1u | 8u)) != 0u)));
+           (((resource_hints & 8u) != 0u) && ccu_ok_for_sp && !dirty_non_buf))) ||
+         (!sDisableCsTexUche && ccu_ok_for_sp && ((resource_hints & (1u | 8u)) != 0u)));
     if (cs_to_cs_buf) {
         g_fs_cs_buf_only.fetch_add(1u, std::memory_order_relaxed);
         g_fs_wfi_saved.fetch_add(1u, std::memory_order_relaxed);
@@ -1119,8 +1187,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     }
 
     // Refine clean_ccu using actual dirty cache domains (Mesa tu_cache_state model):
-    // Compute-only workloads never touch CCU color/depth/blit caches.
+    // Compute-only workloads never touch CCU color/depth/blit caches. Untracked explicit
+    // barriers (bit 5) that fell out of Fast Path A with dirty CCU clean it here instead.
     const bool stages_exclude_ccu =
+        !is_explicit_untracked &&
         (src_stages != 0u && dst_stages != 0u) &&
         ((src_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) == 0u) &&
         ((dst_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) == 0u);
