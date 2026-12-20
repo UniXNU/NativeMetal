@@ -6871,10 +6871,19 @@ fn dispatch_grid_preserves_xyz_and_partial_groups() {
 pub enum A830StreamMode { Off, AllEligible, Auto }
 
 fn stream_target(mode: A830StreamMode, tiles: u32, kind: u16, format: u16) -> bool {
+    use native_metal_schema::PixelFormat;
+    let color_fmt = matches!(
+        format,
+        x if x == PixelFormat::Rgba8Unorm as u16
+            || x == PixelFormat::Rgba8UnormSrgb as u16
+            || x == PixelFormat::Bgra8Unorm as u16
+            || x == PixelFormat::Bgra8UnormSrgb as u16
+            || x == PixelFormat::Rgba16Float as u16
+    );
     mode == A830StreamMode::AllEligible || (mode == A830StreamMode::Auto
         && tiles >= 3
         && kind == native_metal_schema::ResourceKind::Texture2D as u16
-        && format == native_metal_schema::PixelFormat::Rgba8Unorm as u16)
+        && color_fmt)
 }
 
 fn a830_stream_color_enabled(chip_id: u32, mode: A830StreamMode, tiles: u32, checks: &[GmemAttachmentCheck<'_>]) -> bool {
@@ -6893,7 +6902,9 @@ fn a830_auto_preserves_small_and_external_targets() {
     assert!(!stream_target(A830StreamMode::Off, 3, tex, fmt));
     assert!(!stream_target(A830StreamMode::Auto, 2, tex, fmt));
     assert!(!stream_target(A830StreamMode::Auto, 4, ResourceKind::ExternalIoSurface as u16, fmt));
-    assert!(!stream_target(A830StreamMode::Auto, 4, tex, PixelFormat::Bgra8Unorm as u16));
+    assert!(stream_target(A830StreamMode::Auto, 4, tex, PixelFormat::Bgra8Unorm as u16));
+    assert!(stream_target(A830StreamMode::Auto, 4, tex, PixelFormat::Rgba16Float as u16));
+    assert!(!stream_target(A830StreamMode::Auto, 4, tex, PixelFormat::R32Float as u16));
 }
 
 fn single_draw_prefers_sysmem(

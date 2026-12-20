@@ -480,6 +480,8 @@ fn a830_ubwc_owned_format(pixel_format: u16) -> bool {
             || x == PixelFormat::Bgra8Unorm as u16
             || x == PixelFormat::Bgra8UnormSrgb as u16
             || x == PixelFormat::Rgba16Float as u16
+            || x == PixelFormat::Depth32Float as u16
+            || x == PixelFormat::Depth16Unorm as u16
     )
 }
 
@@ -4647,6 +4649,16 @@ mod tests {
             ..req
         };
         assert!(!a830_ubwc_owned_request(chip, 5, &small_req, true));
+        let d32 = metal_plan::compute_ubwc4_layout(1024, 1024, PixelFormat::Depth32Float as u16, 1, 1, 1).unwrap();
+        let d32_req = ResourceAllocRequest {
+            width: 1024,
+            height: 1024,
+            pixel_format: PixelFormat::Depth32Float as u16,
+            stride_bytes: d32.pixel_pitch,
+            size_bytes: d32.total_bo_bytes,
+            ..req
+        };
+        assert!(a830_ubwc_owned_request(chip, 5, &d32_req, true));
         req.pixel_format = PixelFormat::R32Float as u16;
         assert!(!a830_ubwc_owned_request(chip, 5, &req, true));
     }

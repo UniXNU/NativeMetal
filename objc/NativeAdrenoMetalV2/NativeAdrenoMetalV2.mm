@@ -32970,9 +32970,16 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         desc.allowGPUOptimizedContents &&
         desc.width >= 64 && desc.height >= 64;
     const bool a830UbwcColor = largeA830Color && (st->_a830ColorLayouts & NM_V2_A830_UBWC_COLOR);
+    const bool a830UbwcDepth =
+        (tiledChip == NM_ADRENO830_CHIP_ID || tiledChip == NM_ADRENO830_CHIP_ID_KGSL) &&
+        (st->_a830ColorLayouts & NM_V2_A830_UBWC_COLOR) &&
+        isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) &&
+        desc.textureType == MTLTextureType2D && layers == 1 && mips == 1 && sampleCount == 1 &&
+        (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+        desc.width >= 64 && desc.height >= 64;
     const BOOL ubwcEligible =
         !sDisableUbwc &&
-        (nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) || a830UbwcColor) &&
+        (nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) || a830UbwcColor || a830UbwcDepth) &&
         is2dOrMsaa &&
         mips == 1 && layers == 1 &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&

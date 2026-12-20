@@ -2701,24 +2701,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 // (a partial repaint) stays in GMEM, where the scissor-union clip limits its
                                 // tile loads, stores and clears to the scissors' union.
                                 const bool a840_small_pass =
-                                    limits.chip_id == NM_ADRENO840_CHIP_ID &&
                                     !has_scissor_cmd &&
                                     (early_draw_count < 5u) &&
                                     !has_transient_color && !has_memoryless_ds &&
                                     (static_cast<uint64_t>(rp.render_width) * rp.render_height <=
                                      a840_small_pass_pixels());
-                                // Adreno 840 compositor rule: a 1x colour-only pass without framebuffer fetch
-                                // whose targets are all persistent UBWC surfaces renders in sysmem. This is the
-                                // Adreno 750 rule a few lines down (upstream pull request 64; UniXNU-caihong
-                                // keeps it for its A750, drivers/PadNativeMetal emitter.cpp, MIT), held to UBWC
-                                // targets: compressed sysmem targets are what that rule relies on, and a pass
-                                // into a linear target (an imported IOSurface) or with a depth attachment keeps
-                                // its mode. In sysmem such a pass has no tile load and no resolve. As the A750
-                                // rule does, it takes only a pass that sets no viewport or scissor: a scissored
-                                // pass stays in GMEM under the scissor-union clip (upstream main: every sysmem
-                                // rule here requires !has_scissor_cmd).
+                                // Gen8 compositor rule (A840 and A830): a 1x colour-only pass without framebuffer
+                                // fetch whose targets are all persistent UBWC surfaces renders in sysmem. WindowServer
+                                // on A830 keeps linear targets and is therefore unaffected.
                                 bool a840_compositor_pass =
-                                    limits.chip_id == NM_ADRENO840_CHIP_ID && a840_compositor_sysmem_enabled() &&
+                                    a840_compositor_sysmem_enabled() &&
                                     !has_scissor_cmd &&
                                     !has_transient_color && !rp.has_depth_stencil && any_persistent_color;
                                 for (uint32_t k = 0; k < rp.color_count && a840_compositor_pass; ++k) {
@@ -7463,12 +7455,8 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
         }
         if constexpr (nm::kPm4Gen8) {
             nm::pm4::g_rd_chip_id.store(limits.chip_id, std::memory_order_relaxed);
-            // Of the gen8 chips only the Adreno 840 carries LRZ: emit_sysmem_lrz_begin has that chip's layout.
-            if (limits.chip_id != NM_ADRENO840_CHIP_ID) {
-                limits.lrz_scratch_va = 0u;
-                limits.lrz_scratch_bytes = 0u;
-                limits.lrz_tracker = nullptr;
-            }
+            // Both A830 (a8xx_gen1) and A840 (a8xx_gen2) are 3-slice gen8 chips sharing the
+            // A8XX LRZ layout in emit_sysmem_lrz_begin (NATIVE_METAL_DISABLE_LRZ=1 disables).
         }
 
         nm::pm4::SegmentedBatch &batch = g_tls_emit_batch;

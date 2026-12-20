@@ -1013,7 +1013,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
                                             uint32_t src_stages, uint32_t dst_stages,
                                             uint32_t resource_hints, bool a830_ordered) {
 #if NM_PM4_GEN8
-    if (is_a840() && a840_fast_sync_enabled()) {
+    if (a840_fast_sync_enabled()) {
         return emit_a840_fast_sync_barrier(flush_writes, invalidate_reads, clean_ccu);
     }
 #endif

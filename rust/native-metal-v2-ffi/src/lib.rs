@@ -296,20 +296,19 @@ pub enum Pm4Route {
     Refuse,
 }
 
-/// Chips whose live emit config carries the LRZ scratch and tracker: the A7XX route and, of the gen8 chips, the
-/// Adreno 840 (the A8XX emitter has that chip's LRZ layout).
+/// Chips whose live emit config carries the LRZ scratch and tracker: A7XX and gen8 (A830/A840,
+/// both 3-slice A8XX chips).
 #[must_use]
 pub fn pm4_lrz_for_chip(chip_id: u32) -> bool {
-    pm4_route_for_chip(chip_id) == Pm4Route::A7xx || chip_id == native_metal_schema::ADRENO840_CHIP_ID
+    matches!(pm4_route_for_chip(chip_id), Pm4Route::A7xx | Pm4Route::A8xx)
 }
 
 /// Size of the LRZ scratch BO; a quarter of it is one tracker slot (the two LRZ images of one depth target and
-/// their fast-clear block). 2 MiB upstream. The Adreno 840 gets 4 MiB: a depth target of 3392 x 2400 (the
-/// OnePlus Pad 4 panel) needs 616 256 bytes in that chip's layout, more than a 512 KiB slot.
+/// their fast-clear block). 2 MiB on A7XX; 4 MiB on gen8 (A830/A840 3-slice layout needs >512 KiB at large panels).
 #[must_use]
 #[cfg_attr(any(not(target_os = "macos"), feature = "host-mock"), allow(dead_code))]
 fn lrz_scratch_bytes_for_chip(chip_id: u32) -> u64 {
-    if chip_id == native_metal_schema::ADRENO840_CHIP_ID {
+    if native_metal_schema::is_gen8_adreno_chip(chip_id) {
         4 * 1024 * 1024
     } else {
         2 * 1024 * 1024
@@ -9729,13 +9728,13 @@ mod tests {
             // scratch whose slots hold a depth target the size of its panel.
             assert_eq!(
                 pm4_lrz_for_chip(chip),
-                route == Pm4Route::A7xx || chip == native_metal_schema::ADRENO840_CHIP_ID,
+                matches!(route, Pm4Route::A7xx | Pm4Route::A8xx),
                 "{mock:?}"
             );
             let slot_bytes = lrz_scratch_bytes_for_chip(chip) / 4; // four tracker slots
             assert_eq!(
                 slot_bytes,
-                if chip == native_metal_schema::ADRENO840_CHIP_ID { 1024 * 1024 } else { 512 * 1024 },
+                if native_metal_schema::is_gen8_adreno_chip(chip) { 1024 * 1024 } else { 512 * 1024 },
                 "{mock:?}"
             );
             let ubwc = xnu_batch_flags_for_chip(chip) & native_metal_schema::batch_flags::ALLOW_UBWC;

@@ -532,7 +532,7 @@ void test_pass_mode_rules(bool on, bool comp_off, uint32_t sf_mode, const char *
         {"A840 512x512 5 draws load", kA840, true, {NM_RENDER_MODE_GMEM, 512, 512, 5, NM_LOAD_ACTION_LOAD}, false},
         {"A840 528x512 1 draw load", kA840, true, {NM_RENDER_MODE_GMEM, 528, 512, 1, NM_LOAD_ACTION_LOAD}, false},
         {"A840 1024x768 1 draw clear", kA840, true, {NM_RENDER_MODE_GMEM, 1024, 768, 1, NM_LOAD_ACTION_CLEAR}, false},
-        {"A830 256x256 1 draw load", kA830, true, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}, false},
+        {"A830 256x256 1 draw load", kA830, true, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}, true},
         {"A740 256x256 1 draw load", kA740, false, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}, false},
         {"A840 UBWC 3392x2400 9 draws", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 9, NM_LOAD_ACTION_LOAD, true},
          false, true, false},
@@ -669,7 +669,7 @@ void test_fast_sync(bool on) {
             }
         }
         const uint64_t counted = nm_pm4_a8xx_get_a840_fast_sync_barriers();
-        const bool fast = on && k.chip == kA840;
+        const bool fast = on && (k.chip == kA840 || k.chip == kA830);
         CHECK(fast ? (one_wait >= 1u && two_wait == 0u && counted >= 1u)
                    : (one_wait == 0u && two_wait >= 1u && counted == 0u),
               "%s: one-wait barriers=%u two-wait barriers=%u counted=%llu, want %s", k.name, one_wait, two_wait,
@@ -777,7 +777,7 @@ void test_lrz(bool lrz_on) {
         {"A840 colour only 1024x768", kA840, true, {NM_RENDER_MODE_SYSMEM, 1024, 768, 3, NM_LOAD_ACTION_CLEAR},
          kA840Scratch, false},
         {"A830 depth 1024x768", kA830, true, {NM_RENDER_MODE_SYSMEM, 1024, 768, 3, NM_LOAD_ACTION_CLEAR, false, true},
-         kA840Scratch, false},
+         kA840Scratch, true, 0x00024002u, 12288u, 36864u},
         {"A740 depth 1024x768", kA740, false, {NM_RENDER_MODE_SYSMEM, 1024, 768, 3, NM_LOAD_ACTION_CLEAR, false, true},
          kUpstreamScratch, true},
     };
@@ -798,7 +798,7 @@ void test_lrz(bool lrz_on) {
             CHECK(words == plain && counted == 0u, "%s: stream %s the one without LRZ config, a840_lrz=%llu; want it "
                   "equal and 0", k.name, words == plain ? "equals" : "differs from",
                   static_cast<unsigned long long>(counted));
-        } else if (k.chip == kA840) {
+        } else if (k.chip == kA840 || k.chip == kA830) {
             CHECK(s.has_image(kLrzVa, k.pitch_reg, k.slice_pitch, k.layer_bytes),
                   "%s: LRZ image registers: pitch=0x%08x slice_pitch=%u cb_cntl=%u base=0x%08x fc=0x%08x", k.name,
                   s.last(kRegLrzPitch), s.last(kRegLrzSlicePitch), s.last(kRegLrzCbCntl), s.last(kRegLrzBase),
