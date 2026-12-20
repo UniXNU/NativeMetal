@@ -8029,6 +8029,9 @@ fn batch_commit_impl(
             let Ok(mut p) = b.plan.lock() else {
                 return NM_V2_ERR_FAULT;
             };
+            if p.active_pass_id() != 0 {
+                return NM_V2_ERR_PLAN;
+            }
             core::mem::replace(&mut *p, replacement)
         };
 

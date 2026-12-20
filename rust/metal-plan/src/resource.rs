@@ -289,15 +289,25 @@ impl BindlessDescriptorPool {
 
 /// Rule 3: Explicit residency lease set (`useResource`, `useHeap`, indirect bindings)
 /// owned by an in-flight command batch until GPU completion retires it.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ResourceLeaseSet {
     leases: FxHashMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
     tx_active: bool,
     tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
-    /// R5: 4-slot MRU `(key, mask)` skip avoiding redundant FxHashMap lookups on repeated compute/draw buffers.
+    /// Direct-mapped 64-slot `(key, mask)` fast cache avoiding FxHashMap lookups on repeated compute/draw buffers.
     /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
-    recent: [((u64, u32), u32); 4],
-    recent_next: usize,
+    recent: [((u64, u32), u32); 64],
+}
+
+impl Default for ResourceLeaseSet {
+    fn default() -> Self {
+        Self {
+            leases: FxHashMap::default(),
+            tx_active: false,
+            tx_undo: Vec::new(),
+            recent: [((0, 0), 0); 64],
+        }
+    }
 }
 
 impl ResourceLeaseSet {
@@ -306,25 +316,21 @@ impl ResourceLeaseSet {
             leases: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
             tx_active: false,
             tx_undo: Vec::with_capacity(undo_cap),
-            recent: [((0, 0), 0); 4],
-            recent_next: 0,
+            recent: [((0, 0), 0); 64],
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn recent_slot(key: (u64, u32)) -> usize {
+        ((key.0 ^ (key.0 >> 6)) as usize) & 63
+    }
+
+    #[inline(always)]
     fn record_recent(&mut self, key: (u64, u32), mask: u32) {
         if key.0 == 0 {
             return;
         }
-        for slot in &mut self.recent {
-            if slot.0 == key {
-                slot.1 |= mask;
-                return;
-            }
-        }
-        let idx = self.recent_next;
-        self.recent[idx] = (key, mask);
-        self.recent_next = (idx + 1) & 3;
+        self.recent[Self::recent_slot(key)] = (key, mask);
     }
 
     #[inline]
@@ -347,10 +353,9 @@ impl ResourceLeaseSet {
         debug_assert!(!self.tx_active);
         let key = (token.id, token.generation);
         if key.0 != 0 {
-            for &(rk, rmask) in &self.recent {
-                if rk == key && (rmask & access_mask) == access_mask {
-                    return;
-                }
+            let (rk, rmask) = self.recent[Self::recent_slot(key)];
+            if rk == key && (rmask & access_mask) == access_mask {
+                return;
             }
         }
         let final_mask = match self.leases.entry(key) {
@@ -370,10 +375,9 @@ impl ResourceLeaseSet {
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
         let key = (token.id, token.generation);
         if key.0 != 0 {
-            for &(rk, rmask) in &self.recent {
-                if rk == key && (rmask & access_mask) == access_mask {
-                    return;
-                }
+            let (rk, rmask) = self.recent[Self::recent_slot(key)];
+            if rk == key && (rmask & access_mask) == access_mask {
+                return;
             }
         }
         use std::collections::hash_map::Entry;
@@ -405,8 +409,7 @@ impl ResourceLeaseSet {
         self.leases.clear();
         self.tx_active = false;
         self.tx_undo.clear();
-        self.recent = [((0, 0), 0); 4];
-        self.recent_next = 0;
+        self.recent = [((0, 0), 0); 64];
     }
 
     pub fn begin_tx(&mut self) {
@@ -421,8 +424,7 @@ impl ResourceLeaseSet {
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
-        self.recent = [((0, 0), 0); 4];
-        self.recent_next = 0;
+        self.recent = [((0, 0), 0); 64];
         for (key, prev) in self.tx_undo.drain(..).rev() {
             match prev {
                 Some(v) => {

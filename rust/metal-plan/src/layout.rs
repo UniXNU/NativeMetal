@@ -44,7 +44,8 @@ pub const ADRENO740_UBWC_BASE_ALIGN: u64 = 4096;
 pub const ADRENO740_UBWC_FLAG_PITCH_ALIGN: u32 = 64;
 pub const ADRENO740_UBWC_FLAG_HEIGHT_ALIGN: u32 = 16;
 pub const ADRENO740_UBWC_FLAG_PLANE_ALIGN: u64 = 4096;
-pub const ADRENO740_UBWC_UNCOMPRESSED_BYTE: u8 = 0xFF;
+pub const ADRENO740_UBWC_UNCOMPRESSED_BYTE: u8 = 0x1F;
+pub const ADRENO740_UBWC_UNCOMPRESSED_U32: u32 = 0x1F1F_1F1F;
 
 /// Bit-exact Rust mirror of `NmA740Ubwc4Layout` (`cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

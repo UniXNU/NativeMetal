@@ -4585,8 +4585,9 @@ mod tests {
             .unwrap();
         let first_flag = unsafe { *ptr };
         let last_flag = unsafe { *ptr.add(4095) };
-        assert_eq!(first_flag, 0xFF, "UBWC4 flag plane must reset to 0xFF uncompressed sentinel");
-        assert_eq!(last_flag, 0xFF);
+        let expected = metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE;
+        assert_eq!(first_flag, expected, "UBWC4 flag plane must reset to 0x1F uncompressed sentinel");
+        assert_eq!(last_flag, expected);
         backend.free_bo(bo.token).unwrap();
     }
 
@@ -4627,7 +4628,8 @@ mod tests {
             .reset_ubwc_flag_plane(bo.token, 256, 256, PixelFormat::Bgra8Unorm as u16, 1, 256 * 4)
             .unwrap();
         let bytes = unsafe { core::slice::from_raw_parts(ptr, total) };
-        assert!(bytes[..flag_len].iter().all(|&b| b == 0xFF), "flag plane must be 0xFF");
+        let expected = metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE;
+        assert!(bytes[..flag_len].iter().all(|&b| b == expected), "flag plane must be 0x1F");
         assert!(
             bytes[flag_len..].iter().all(|&b| b == 0),
             "compressed pixel area must be zeroed like a fresh owned BO"

@@ -691,6 +691,11 @@ impl CommandPlan {
     }
 
     #[inline]
+    pub fn active_pass_id(&self) -> u32 {
+        self.active_pass_id
+    }
+
+    #[inline]
     pub fn reserve_explicit_leases(&mut self, lease_cap: usize, undo_cap: usize) {
         self.explicit_leases.reserve(lease_cap, undo_cap);
     }
