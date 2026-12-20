@@ -7794,11 +7794,11 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
 }
 
 static bool test_v36_tier2_load_global_no_preamble_hoist(ir3_compiler *ir3) {
-    // Compiler revision MUST be >= v117 so
+    // Compiler revision MUST be >= v122 so
     // stale on-disk .nmir3 caches (with hoisted preamble ldg) are automatically invalidated.
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strncmp(rev, "air-to-nir-v117-", 16) != 0) {
-        std::fprintf(stderr, "[FAIL] v117 expected air-to-nir-v117-* revision, got '%s'\n",
+    if (!rev || std::strncmp(rev, "air-to-nir-v122-", 16) != 0) {
+        std::fprintf(stderr, "[FAIL] v122 expected air-to-nir-v122-* revision, got '%s'\n",
                      rev ? rev : "<null>");
         return false;
     }

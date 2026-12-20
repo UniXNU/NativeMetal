@@ -5525,9 +5525,12 @@ private:
                 if (nir_def *addr = materialize_buffer_va(ptr)) {
                     const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
                     nir_def *v = nullptr;
+                    const enum gl_access_qualifier gacc = atomic_access
+                        ? static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE)
+                        : static_cast<enum gl_access_qualifier>(0);
                     if (nc <= 4u) {
                         struct _nir_load_global_indices gidx{};
-                        gidx.access = static_cast<enum gl_access_qualifier>(0);
+                        gidx.access = gacc;
                         gidx.align_mul = eff_align;
                         gidx.align_offset = 0;
                         v = _nir_build_load_global(&b_, nc, load_bs, addr, gidx);
@@ -5537,7 +5540,7 @@ private:
                             const uint32_t chunk = std::min(4u, nc - ci);
                             nir_def *caddr = (ci == 0) ? addr : nir_iadd_imm(&b_, addr, static_cast<int64_t>(ci * elem_bytes));
                             struct _nir_load_global_indices gidx{};
-                            gidx.access = static_cast<enum gl_access_qualifier>(0);
+                            gidx.access = gacc;
                             gidx.align_mul = eff_align;
                             gidx.align_offset = 0;
                             nir_def *cv = _nir_build_load_global(&b_, chunk, load_bs, caddr, gidx);
@@ -6122,6 +6125,9 @@ private:
                     if (nc <= 4u) {
                         struct _nir_store_global_indices gidx{};
                         gidx.write_mask = wrmask;
+                        if (atomic_access) {
+                            gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+                        }
                         gidx.align_mul = eff_align;
                         gidx.align_offset = 0;
                         _nir_build_store_global(&b_, sv, addr, gidx);
@@ -6134,6 +6140,9 @@ private:
                             nir_def *cv = (chunk == 1) ? clanes[0] : nir_vec(&b_, clanes, chunk);
                             struct _nir_store_global_indices gidx{};
                             gidx.write_mask = (1u << chunk) - 1u;
+                            if (atomic_access) {
+                                gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+                            }
                             gidx.align_mul = eff_align;
                             gidx.align_offset = 0;
                             _nir_build_store_global(&b_, cv, caddr, gidx);
