@@ -208,15 +208,16 @@ pub struct EmittedSmokeIbs {
     pub total_words: usize,
 }
 
-/// Emits `batch_bytes` with `chip_id`'s register layout (see [`emit_chip`]).
 /// Where a live RPC case writes its emitted IBs: `$NM_HARNESS_RD_DIR/<case>.rd` when that variable
-/// names a directory, so a device result can be decoded with cffdump afterwards.
+/// names a directory, so a device result can be decoded with cffdump afterwards. Cases that read
+/// back a BGRA8 render target also write it there as `<case>.bgra` (raw rows, no header).
 pub fn live_rd_path(case: &str) -> Option<std::path::PathBuf> {
     let dir = std::env::var_os("NM_HARNESS_RD_DIR")?;
     let dir = std::path::PathBuf::from(dir);
     dir.is_dir().then(|| dir.join(format!("{case}.rd")))
 }
 
+/// Emits `batch_bytes` with `chip_id`'s register layout (see [`emit_chip`]).
 pub fn emit_batch_to_ibs(
     batch_bytes: &[u8],
     as_gen: u64,

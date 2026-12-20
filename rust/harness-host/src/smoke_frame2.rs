@@ -2009,6 +2009,9 @@ pub fn run_rpc_smoke_frame2(addr: &str, timeout: Duration) -> Smoke3dSuiteReport
                     match client.bo_read(bos.rt_tok.id, 0, rt_bytes as usize) {
                         Ok(fb) => {
                             sha = sha256_hex(&fb);
+                            if let Some(p) = crate::smoke_3d::live_rd_path(name) {
+                                let _ = std::fs::write(p.with_extension("bgra"), &fb);
+                            }
                             let px = |x: usize, y: usize| -> [u8; 4] {
                                 let o = (y * 256 + x) * 4;
                                 [fb[o], fb[o + 1], fb[o + 2], fb[o + 3]]
