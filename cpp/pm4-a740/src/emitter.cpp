@@ -1477,6 +1477,21 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
         bool single_prim_flush_active = false;
         bool cur_pipe_reads_fb = false;
         uint32_t vs_sideband_cnt = 0u;  // A8XX PC_VS_INPUT_CNTL.SIDEBAND_CNT of the bound pipeline
+        // A8XX: a CP_LOAD_STATE6 into a shader constant file only reaches the draw that follows
+        // it. On Adreno 830 the next draws read garbage, even back-to-back draws with no register
+        // write in between, and loading another range does not carry the old values forward.
+        // Mesa never depends on it there (ir3 loads constants in the shader preamble). The live
+        // VS/FS constant loads of the pass are kept here and replayed before every later draw.
+        struct A8ConstLoad {
+            uint32_t stage;
+            uint32_t dst_off;
+            uint32_t num_vec4s;
+            uint32_t payload_off;    // direct: offset into the batch payload area
+            uint32_t payload_bytes;  // direct: byte count; 0 = indirect from src_va
+            uint64_t src_va;
+            bool stale;              // a draw consumed it since it was last emitted
+        };
+        std::vector<A8ConstLoad> a8_consts;
         struct ProfDrawStat {
             uint32_t draws = 0u;
             uint32_t pipe_emitted = 0u;
@@ -2008,6 +2023,9 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
         f.end = limit;
         f.last_work = begin;
         bool pipe_fb = false;
+        struct A8Est { uint32_t stage, dst_off, vec4s, dw; };
+        std::vector<A8Est> a8_live;
+        uint64_t a8_live_dw = 0u;
         for (uint32_t j = begin + 1; j < limit; ++j) {
             const auto &c = commands[j];
             if (c.opcode == NM_CMD_END_PASS || c.opcode == NM_CMD_BEGIN_PASS) {
@@ -2016,6 +2034,27 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 continue;
             }
             if (!fused) f.sys_words += estimate_inner_cmd_dwords(j);
+            if (CHIP >= A8XX && !fused) {
+                // Upper bound of the A8XX constant replay before each draw (PassInnerState::a8_consts).
+                if (c.opcode == NM_CMD_SET_GRAPHICS_CONSTANTS) {
+                    const uint32_t st = static_cast<uint32_t>(c.inline_args[0]);
+                    const bool ind = c.payload_bytes == 0u && c.inline_args[2] != 0ULL && c.inline_args[3] != 0ULL;
+                    const uint32_t n = ind ? static_cast<uint32_t>(c.inline_args[3]) : (c.payload_bytes + 15u) / 16u;
+                    if ((st == 0u || st == 4u) && n > 0u) {
+                        const uint32_t off = static_cast<uint32_t>(c.inline_args[1]);
+                        std::erase_if(a8_live, [&](const A8Est &e) {
+                            return e.stage == st && e.dst_off >= off && e.dst_off + e.vec4s <= off + n;
+                        });
+                        a8_live.push_back({st, off, n, ind ? 4u : 4u + n * 4u});
+                        a8_live_dw = 0u;
+                        for (const A8Est &e : a8_live) a8_live_dw += e.dw;
+                    }
+                } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES || c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+                           c.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+                           c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+                    f.sys_words += a8_live_dw;
+                }
+            }
             switch (c.opcode) {
                 case NM_CMD_BIND_RENDER_PIPELINE: {
                     f.has_pipe_bind = true;
@@ -2097,6 +2136,44 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
             if (!dirty_any) return NM_EMIT_OK;
             if (prof_is_armed()) pstate.dstat.lrz_emitted++;
             return emit_sysmem_lrz_update_for_draw(w, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
+        };
+        // A8XX constant lifetime (PassInnerState::a8_consts). Once any live load is stale every
+        // load is replayed in its original order, so an older range never overwrites a newer one.
+        auto a8_const_replay_dwords = [&]() -> uint32_t {
+            uint32_t dw = 0u;
+            bool any_stale = false;
+            for (const auto &e : pstate.a8_consts) {
+                any_stale |= e.stale;
+                dw += 4u + (e.payload_bytes != 0u ? e.num_vec4s * 4u : 0u);
+            }
+            return any_stale ? dw : 0u;
+        };
+        auto a8_replay_consts_for_draw = [&](IbWriter &w) -> NmEmitStatus {
+            if (CHIP < A8XX || pstate.a8_consts.empty()) return NM_EMIT_OK;
+            bool any_stale = false;
+            for (const auto &e : pstate.a8_consts) any_stale |= e.stale;
+            if (any_stale) {
+                for (const auto &e : pstate.a8_consts) {
+                    const NmEmitStatus cs = (e.payload_bytes != 0u)
+                        ? emit_graphics_constants(w, e.stage, e.dst_off,
+                                                  batch_bytes + hdr.payload_offset + e.payload_off,
+                                                  e.payload_bytes)
+                        : emit_graphics_constants_indirect(w, e.stage, e.dst_off, e.src_va, e.num_vec4s);
+                    if (cs != NM_EMIT_OK) return cs;
+                }
+            }
+            // The draw emitted next consumes every live load.
+            for (auto &e : pstate.a8_consts) e.stale = true;
+            return NM_EMIT_OK;
+        };
+        auto a8_note_const_load = [&](uint32_t stage, uint32_t dst_off, uint32_t num_vec4s,
+                                      uint32_t payload_off, uint32_t payload_bytes, uint64_t src_va) {
+            if (CHIP < A8XX || (stage != 0u && stage != 4u) || num_vec4s == 0u) return;
+            const uint32_t end = dst_off + num_vec4s;
+            std::erase_if(pstate.a8_consts, [&](const auto &e) {
+                return e.stage == stage && e.dst_off >= dst_off && e.dst_off + e.num_vec4s <= end;
+            });
+            pstate.a8_consts.push_back({stage, dst_off, num_vec4s, payload_off, payload_bytes, src_va, false});
         };
         auto flush_sds_ubos_for_draw = [&](IbWriter &w) -> NmEmitStatus {
             if (!record_only || pstate.per_draw_sds == nullptr || pstate.binning_only) {
@@ -2208,6 +2285,9 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmRenderPipelinePayload)) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
+                // A8XX: the bind's SP_UPDATE_CNTL invalidates shader state; replay the live
+                // constant loads before the next draw rather than rely on them surviving it.
+                for (auto &e : pstate.a8_consts) e.stale = true;
                 const uint64_t sds_va = c.inline_args[2];
                 const uint64_t sds_dw_raw = c.inline_args[3];
                 const uint64_t bin_sds_dw_raw = c.inline_args[4];
@@ -2919,7 +2999,9 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                         pstate.gfx_bindless_dirty_mask = 0u;
                     }
                     if (prof_is_armed()) pstate.dstat.const_ind++;
-                    return emit_graphics_constants_indirect(dst_writer, stage, dst_off, src_va, num_vec4s);
+                    rs = emit_graphics_constants_indirect(dst_writer, stage, dst_off, src_va, num_vec4s);
+                    if (rs == NM_EMIT_OK) a8_note_const_load(stage, dst_off, num_vec4s, 0u, 0u, src_va);
+                    return rs;
                 }
                 const uint32_t vec4s = (c.payload_bytes + 15u) / 16u;
                 if (!record_only) {
@@ -2956,9 +3038,13 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     pstate.gfx_bindless_dirty_mask = 0u;
                 }
                 if (prof_is_armed()) pstate.dstat.const_dir++;
-                return emit_graphics_constants(dst_writer, stage, dst_off,
-                                               batch_bytes + hdr.payload_offset + c.payload_offset,
-                                               c.payload_bytes);
+                rs = emit_graphics_constants(dst_writer, stage, dst_off,
+                                             batch_bytes + hdr.payload_offset + c.payload_offset,
+                                             c.payload_bytes);
+                if (rs == NM_EMIT_OK) {
+                    a8_note_const_load(stage, dst_off, vec4s, c.payload_offset, c.payload_bytes, 0ULL);
+                }
+                return rs;
             }
             case NM_CMD_SET_GRAPHICS_BINDLESS: {
                 if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -3116,7 +3202,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[2] >> 32);
                 if (!record_only) {
                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
-                    rs = dst_writer.ensure_budget(38u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(38u + oq_dw + a8_const_replay_dwords(), n_new_bo, n_rel,
+                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -3128,6 +3215,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     pstate.gfx_bindless_dirty_mask = 0u;
                 }
                 rs = flush_sds_ubos_for_draw(dst_writer);
+                if (rs != NM_EMIT_OK) return rs;
+                rs = a8_replay_consts_for_draw(dst_writer);
                 if (rs != NM_EMIT_OK) return rs;
                 if (pstate.last_ds_valid && pstate.last_ds.depth_write_enable != 0u) {
                     pstate.depth_written_in_pass = true;
@@ -3143,8 +3232,9 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 pstate.last_pr_en = false;
                 const bool emit_vfd_idx = !pstate.last_vfd_idx_valid || pstate.last_vfd_idx_off != vstart;
                 const bool emit_vfd_inst = !pstate.last_vfd_inst_valid || pstate.last_vfd_inst_off != binst;
+                // A8XX: the driver params are a VS constant load too (see PassInnerState::a8_consts).
                 const bool emit_vs_dp = (pstate.vs_dp_dwords > 0u) &&
-                    (!pstate.last_vs_dp_valid || pstate.last_vs_dp_off != pstate.vs_dp_offset ||
+                    (CHIP >= A8XX || !pstate.last_vs_dp_valid || pstate.last_vs_dp_off != pstate.vs_dp_offset ||
                      pstate.last_vs_dp_vtx != vstart || pstate.last_vs_dp_inst != binst);
                 pstate.last_vfd_idx_valid = true;
                 pstate.last_vfd_idx_off = vstart;
@@ -3191,7 +3281,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 }
                 if (!record_only) {
                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
-                    rs = dst_writer.ensure_budget(46u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(46u + oq_dw + a8_const_replay_dwords(), n_new_bo, n_rel,
+                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -3203,6 +3294,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     pstate.gfx_bindless_dirty_mask = 0u;
                 }
                 rs = flush_sds_ubos_for_draw(dst_writer);
+                if (rs != NM_EMIT_OK) return rs;
+                rs = a8_replay_consts_for_draw(dst_writer);
                 if (rs != NM_EMIT_OK) return rs;
                 if (pstate.last_ds_valid && pstate.last_ds.depth_write_enable != 0u) {
                     pstate.depth_written_in_pass = true;
@@ -3228,8 +3321,9 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 const uint32_t voff_u = static_cast<uint32_t>(voff);
                 const bool emit_vfd_idx = !pstate.last_vfd_idx_valid || pstate.last_vfd_idx_off != voff_u;
                 const bool emit_vfd_inst = !pstate.last_vfd_inst_valid || pstate.last_vfd_inst_off != binst;
+                // A8XX: the driver params are a VS constant load too (see PassInnerState::a8_consts).
                 const bool emit_vs_dp = (pstate.vs_dp_dwords > 0u) &&
-                    (!pstate.last_vs_dp_valid || pstate.last_vs_dp_off != pstate.vs_dp_offset ||
+                    (CHIP >= A8XX || !pstate.last_vs_dp_valid || pstate.last_vs_dp_off != pstate.vs_dp_offset ||
                      pstate.last_vs_dp_vtx != voff_u || pstate.last_vs_dp_inst != binst);
                 pstate.last_vfd_idx_valid = true;
                 pstate.last_vfd_idx_off = voff_u;
@@ -3263,7 +3357,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
                 if (!record_only) {
                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
-                    rs = dst_writer.ensure_budget(32u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(32u + oq_dw + a8_const_replay_dwords(), n_new_bo, n_rel,
+                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -3275,6 +3370,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     pstate.gfx_bindless_dirty_mask = 0u;
                 }
                 rs = flush_sds_ubos_for_draw(dst_writer);
+                if (rs != NM_EMIT_OK) return rs;
+                rs = a8_replay_consts_for_draw(dst_writer);
                 if (rs != NM_EMIT_OK) return rs;
                 if (pstate.last_ds_valid && pstate.last_ds.depth_write_enable != 0u) {
                     pstate.depth_written_in_pass = true;
@@ -3321,7 +3418,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 }
                 if (!record_only) {
                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
-                    rs = dst_writer.ensure_budget(38u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(38u + oq_dw + a8_const_replay_dwords(), n_new_bo, n_rel,
+                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
@@ -3333,6 +3431,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     pstate.gfx_bindless_dirty_mask = 0u;
                 }
                 rs = flush_sds_ubos_for_draw(dst_writer);
+                if (rs != NM_EMIT_OK) return rs;
+                rs = a8_replay_consts_for_draw(dst_writer);
                 if (rs != NM_EMIT_OK) return rs;
                 if (pstate.last_ds_valid && pstate.last_ds.depth_write_enable != 0u) {
                     pstate.depth_written_in_pass = true;

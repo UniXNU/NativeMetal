@@ -85,6 +85,34 @@ static std::vector<uint32_t> reg_writes(const uint32_t *words, uint32_t word_cou
     return out;
 }
 
+// (draws emitted before it, DST_OFF) of every CP_LOAD_STATE6 constant load into `block`.
+static std::vector<std::pair<uint32_t, uint32_t>> const_loads(const uint32_t *words, uint32_t word_count,
+                                                              uint32_t block) {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    uint32_t draws = 0u;
+    for (uint32_t i = 0; i < word_count;) {
+        const uint32_t hdr = words[i];
+        const uint32_t type = hdr >> 28u;
+        if (type == 4u) {
+            i += 1u + (hdr & 0x7Fu);
+        } else if (type == 7u) {
+            const uint32_t op = (hdr >> 16u) & 0x7Fu;
+            const uint32_t cnt = hdr & 0x7FFFu;
+            if (op == CP_DRAW_INDX_OFFSET) ++draws;
+            if ((op == CP_LOAD_STATE6_GEOM || op == CP_LOAD_STATE6_FRAG) && cnt >= 3u) {
+                const uint32_t s0 = words[i + 1u];
+                if (((s0 >> 14u) & 3u) == ST6_CONSTANTS && ((s0 >> 18u) & 0xFu) == block) {
+                    out.emplace_back(draws, s0 & 0x3FFFu);
+                }
+            }
+            i += 1u + cnt;
+        } else {
+            break;
+        }
+    }
+    return out;
+}
+
 #if NM_PM4_ENABLE_A8XX
 // A8XX keeps extra copies of the bin size (Turnip tu6_emit_bin_size<A8XX>): every GRAS_SC_BIN_CNTL
 // write must come with TPL1/A2D/SP bin sizes and the per-attachment GMEM dimensions for the same bin.
@@ -1368,6 +1396,9 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     }
     // #214.1: Verify ZERO non-context regs inside CP_CONTEXT_REG_BUNCH and WFI+PKT4 RB_CCU_CNTL.
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+    // A7XX keeps CP-loaded constants across draws: one VS and one FS load serve both draws.
+    assert(const_loads(res.words, res.word_count, SB6_FS_SHADER).size() == 1u);
+    assert(const_loads(res.words, res.word_count, SB6_VS_SHADER).size() == 1u);
     nm_pm4_a740_result_free(&res);
 #if NM_PM4_ENABLE_A8XX
     {
@@ -1378,6 +1409,14 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         check_a830_bin_size_regs(r8.words, r8.word_count, false);
         check_a830_gmem_carveouts(r8.words, r8.word_count, false);
         check_a830_draw_state_regs(r8.words, r8.word_count);
+        // A830 keeps a CP-loaded constant for one draw only: both loads are replayed, in order,
+        // right before the second draw.
+        for (const uint32_t blk : {static_cast<uint32_t>(SB6_VS_SHADER), static_cast<uint32_t>(SB6_FS_SHADER)}) {
+            const auto loads = const_loads(r8.words, r8.word_count, blk);
+            assert(loads.size() == 2u);
+            assert(loads[1].first == loads[0].first + 1u);
+            assert(loads[0].second == 0u && loads[1].second == 0u);
+        }
         if (rd_3d_path) {
             const std::string rd8 = std::string(rd_3d_path) + ".a830";
             assert(nm_pm4_a740_write_rd_for_chip(&r8, 0x0000000109000000ULL, rd8.c_str(),
