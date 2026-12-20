@@ -675,12 +675,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) =
             (false, PM4_RING_BYTES, MAX_POOLED_IB_BYTES);
 
+        let ws_force_single_slot =
+            std::env::var("NM_A830_WS_SINGLE_SLOT").as_deref() == Ok("1");
+
         Ok(Self {
             transport,
             params,
             dev_info,
             queue_id: q_rep.queue,
-            single_slot: direct,
+            // Kernel NativeAdrenoSubmit::slotLocked gives range 0 (WindowServer) 1 reserved +
+            // 12 shared in-flight job slots, whereas non-server ranges have 1 reserved slot.
+            // Serializing WindowServer to single_slot caused 6-9ms synchronous GPU waits inside
+            // nm_v2_batch_commit, capping 120Hz drags to 61-84fps.
+            single_slot: direct && (!is_ws_process || ws_force_single_slot),
             slot_fence: None,
             address_space_generation,
             next_token_id: 1,
