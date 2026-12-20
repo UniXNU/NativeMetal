@@ -5034,28 +5034,59 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
     if (_hasPendingOwnedBos.load(std::memory_order_acquire)) {
         [self _reapPendingOwnedBos];
     }
+    static const BOOL sDisableTexPoolBestFit = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_TEX_POOL_BESTFIT");
+        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+    }();
     BOOL found = NO;
     NMV2_LOCK_RAW(_ownedBoPoolLock) {
         if (_ownedBoPoolClosing) return NO;
         auto &pool = (kind == NM_RES_TEXTURE_2D) ? _idleOwnedTexBos : _idleOwnedBos;
         uint64_t &poolBytes = (kind == NM_RES_TEXTURE_2D) ? _idleOwnedTexBoBytes : _idleOwnedBoBytes;
-        for (auto it = pool.rbegin(); it != pool.rend(); ++it) {
-            const NMV2PooledOwnedBo &e = *it;
-            if (e.epoch != _ownedBoPoolEpoch || e.kind != kind || e.allocBytes != allocBytes ||
-                e.layout != layout) {
+        const BOOL allowBestFit = (kind == NM_RES_TEXTURE_2D && layout == NM_LAYOUT_UBWC_4 && !sDisableTexPoolBestFit);
+        size_t bestIdx = pool.size();
+        uint64_t bestBytes = UINT64_MAX;
+        const uint64_t maxFitBytes = allowBestFit
+            ? ((allocBytes <= 256ULL * 1024ULL)
+                   ? ((allocBytes <= maxSingle / 2ULL) ? (allocBytes * 2ULL) : maxSingle)
+                   : ((allocBytes + (allocBytes >> 1) < maxSingle && allocBytes + (allocBytes >> 1) >= allocBytes)
+                          ? (allocBytes + (allocBytes >> 1))
+                          : maxSingle))
+            : allocBytes;
+        for (size_t i = pool.size(); i-- > 0;) {
+            const NMV2PooledOwnedBo &e = pool[i];
+            if (e.epoch != _ownedBoPoolEpoch || e.kind != kind || e.layout != layout) {
                 continue;
             }
-            if (kind == NM_RES_TEXTURE_2D &&
-                (!e.res.cpu_ptr || e.pixelFormat != pixelFormat || e.width != width ||
-                 e.height != height || e.strideBytes != strideBytes || e.sampleCount != sampleCount)) {
-                continue;
+            if (kind == NM_RES_TEXTURE_2D) {
+                if (!e.res.cpu_ptr) continue;
+                const BOOL exactMatch =
+                    (e.allocBytes == allocBytes && e.pixelFormat == pixelFormat &&
+                     e.width == width && e.height == height &&
+                     e.strideBytes == strideBytes && e.sampleCount == sampleCount);
+                if (exactMatch) {
+                    bestIdx = i;
+                    bestBytes = e.allocBytes;
+                    break;
+                }
+                if (allowBestFit && e.allocBytes >= allocBytes &&
+                    e.allocBytes <= maxFitBytes && e.allocBytes < bestBytes) {
+                    bestIdx = i;
+                    bestBytes = e.allocBytes;
+                }
+            } else if (e.allocBytes == allocBytes) {
+                bestIdx = i;
+                bestBytes = e.allocBytes;
+                break;
             }
+        }
+        if (bestIdx < pool.size()) {
+            const NMV2PooledOwnedBo &e = pool[bestIdx];
             *outInfo = e.res;
             if (outEpoch) *outEpoch = e.epoch;
             poolBytes = (poolBytes >= e.allocBytes) ? (poolBytes - e.allocBytes) : 0ULL;
-            pool.erase(std::next(it).base());
+            pool.erase(pool.begin() + (std::ptrdiff_t)bestIdx);
             found = YES;
-            break;
         }
     }
     if (found) {
@@ -32536,7 +32567,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             tex->_hwSampleCount = (uint32_t)sampleCount;
             if (poolEligible && poolEpoch != 0ULL) {
                 tex->_ownedPoolEpoch = poolEpoch;
-                tex->_ownedPoolAllocBytes = ubwc.total_bo_bytes;
+                tex->_ownedPoolAllocBytes = (info.size_bytes >= ubwc.total_bo_bytes) ? info.size_bytes : ubwc.total_bo_bytes;
             }
             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
             return tex;

@@ -2066,8 +2066,8 @@ fn resource_create_view_impl(
     };
     g.last_error.clear();
     let parent_tok = token_from_raw(parent_id, parent_gen, parent_kind, parent_flags);
-    let parent_desc = match g.registry.get_live(parent_tok) {
-        Ok(r) => r.descriptor,
+    let (parent_desc, parent_logical_size) = match g.registry.get_live(parent_tok) {
+        Ok(r) => (r.descriptor, r.logical_size_bytes.unwrap_or(r.descriptor.gpu_addr.size_bytes)),
         Err(e) => {
             g.last_error = format!("view parent not live: {:?} (parent_id={})", e, parent_id);
             return NM_V2_ERR_PLAN;
@@ -2095,7 +2095,7 @@ fn resource_create_view_impl(
             .get(&parent_desc.token.id)
             .copied()
             .unwrap_or(1u32);
-        let full_surface_ok = byte_offset == 0 && view_size_bytes == parent_desc.gpu_addr.size_bytes;
+        let full_surface_ok = byte_offset == 0 && view_size_bytes == parent_logical_size;
         let tiled63_slice_ok = parent_desc.layout == ImageLayout::Tiled6_3 as u16
             && view_size_bytes > 0
             && (byte_offset & 4095) == 0
@@ -3088,6 +3088,32 @@ pub extern "C" fn nm_v2_resource_reset_ubwc_flags(
         ) {
             g.last_error = format!("reset_ubwc_flag_plane(tok={}) failed: {:?}", root_tok.id, e);
             return NM_V2_ERR_BACKEND;
+        }
+        let eff_samples = if sample_count == 0 { 1 } else { sample_count };
+        if let Some(u) = metal_plan::compute_ubwc4_layout(
+            width,
+            height,
+            pixel_format,
+            eff_samples,
+            1,
+            1,
+        ) {
+            if let Err(e) = g.registry.rebind_ubwc4_metadata(
+                root_tok,
+                width,
+                height,
+                pixel_format,
+                stride_bytes,
+                u.total_bo_bytes,
+            ) {
+                g.last_error = format!("rebind_ubwc4_metadata(tok={}) failed: {:?}", root_tok.id, e);
+                return NM_V2_ERR_PLAN;
+            }
+            if eff_samples > 1 {
+                g.tiled_sample_counts.insert(root_tok.id, eff_samples);
+            } else {
+                g.tiled_sample_counts.remove(&root_tok.id);
+            }
         }
         g.cache.mark_cpu_written(tok);
         if root_tok != tok {
@@ -14793,6 +14819,88 @@ mod tests {
         for r in [idx_bo, ubo_bo, vb_bo, pool_bo, sds_bo, fs, vs, rt] {
             assert_eq!(nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags), NM_V2_OK);
         }
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ubwc4_bestfit_rebind_metadata_allows_format_view() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let lay_a = metal_plan::compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        let lay_b = metal_plan::compute_ubwc4_layout(192, 192, PixelFormat::Rgba8Unorm as u16, 1, 1, 1).unwrap();
+        assert!(lay_b.total_bo_bytes < lay_a.total_bo_bytes);
+
+        let mut rt = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                lay_a.total_bo_bytes,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                256,
+                256,
+                lay_a.pixel_pitch,
+                0,
+                &mut rt,
+            ),
+            NM_V2_OK
+        );
+        let acct_before = unsafe { &*dev }.inner.lock().unwrap().registry.accounting().resident_bytes;
+
+        assert_eq!(
+            nm_v2_resource_reset_ubwc_flags(
+                dev,
+                rt.token_id,
+                rt.token_generation,
+                rt.token_kind,
+                rt.token_flags,
+                192,
+                192,
+                PixelFormat::Rgba8Unorm as u16,
+                1,
+                lay_b.pixel_pitch,
+            ),
+            NM_V2_OK
+        );
+
+        let acct_after = unsafe { &*dev }.inner.lock().unwrap().registry.accounting().resident_bytes;
+        assert_eq!(acct_after, acct_before, "rebind must preserve physical BO resident_bytes quota");
+
+        let mut view = NmV2ResourceInfo::default();
+        assert_eq!(
+            resource_create_view_impl(
+                dev,
+                rt.token_id,
+                rt.token_generation,
+                rt.token_kind,
+                rt.token_flags,
+                ResourceKind::Texture2D as u16,
+                ImageLayout::Ubwc4 as u16,
+                0,
+                lay_b.total_bo_bytes,
+                PixelFormat::Rgba8UnormSrgb as u16,
+                192,
+                192,
+                lay_b.pixel_pitch,
+                &mut view,
+            ),
+            NM_V2_OK,
+            "UBWC_4 view creation on best-fit reused BO must succeed after metadata rebind"
+        );
+        assert_eq!(view.size_bytes, lay_b.total_bo_bytes);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            let vdesc = g.registry.get_live(token_from_raw(view.token_id, view.token_generation, view.token_kind, view.token_flags)).unwrap().descriptor;
+            assert_eq!(vdesc.width, 192);
+            assert_eq!(vdesc.height, 192);
+            assert_eq!(vdesc.stride_bytes, lay_b.pixel_pitch);
+        }
+
+        assert_eq!(nm_v2_resource_destroy(dev, view.token_id, view.token_generation, view.token_kind, view.token_flags), NM_V2_OK);
+        assert_eq!(nm_v2_resource_destroy(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags), NM_V2_OK);
         nm_v2_device_destroy(dev);
     }
 

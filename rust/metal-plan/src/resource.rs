@@ -187,6 +187,9 @@ pub struct ManagedResource {
     /// Precomputed alias domain for O(1) hazard and aliasing queries.
     pub alias_domain: AliasDomain,
     pub aliasable: bool,
+    /// Optional logical backing size for best-fit pooled UBWC_4 textures (physical BO capacity stays
+    /// in `descriptor.gpu_addr.size_bytes` for quota and cache-maintenance invariants).
+    pub logical_size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -659,9 +662,40 @@ impl ResourceRegistry {
                 effective_heap_range,
                 alias_domain,
                 aliasable: false,
+                logical_size_bytes: None,
             },
         );
         Ok(token)
+    }
+
+    /// Rebinds logical image metadata when an idle owned UBWC_4 BO is reused via best-fit pooling.
+    /// Keeps `descriptor.gpu_addr.size_bytes` unchanged so `owned_resident_bytes` and cache
+    /// maintenance continue to track the full physical BO allocation.
+    pub fn rebind_ubwc4_metadata(
+        &mut self,
+        token: NmResourceToken,
+        width: u32,
+        height: u32,
+        pixel_format: u16,
+        stride_bytes: u32,
+        logical_size_bytes: u64,
+    ) -> Result<(), ResourceError> {
+        let entry = self
+            .resources
+            .get_mut(&token.id)
+            .ok_or(ResourceError::InvalidToken)?;
+        if entry.descriptor.token != token || entry.state != ResourceLifecycleState::Live {
+            return Err(ResourceError::ResourceNotLive(token));
+        }
+        if entry.parent_token.is_some() || logical_size_bytes == 0 || logical_size_bytes > entry.descriptor.gpu_addr.size_bytes {
+            return Err(ResourceError::RangeOutOfBounds);
+        }
+        entry.descriptor.width = width;
+        entry.descriptor.height = height;
+        entry.descriptor.pixel_format = pixel_format;
+        entry.descriptor.stride_bytes = stride_bytes;
+        entry.logical_size_bytes = Some(logical_size_bytes);
+        Ok(())
     }
 
     /// Marks a heap-backed sub-resource as aliasable (`-[MTLResource makeAliasable]`).
