@@ -38397,19 +38397,19 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         if (cb) [cb _endActiveParallelEncoder];
         return;
     }
-    @try {
+    {
         NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
-        if (!realEnc) return;
-        NSUInteger idx = 0;
-        for (NMV2DeferredRenderCommandEncoder *sub in subs) {
-            if (idx > 0) {
-                [realEnc _resetSubEncoderState];
+        if (realEnc) {
+            NSUInteger idx = 0;
+            for (NMV2DeferredRenderCommandEncoder *sub in subs) {
+                if (idx > 0) {
+                    [realEnc _resetSubEncoderState];
+                }
+                [sub _replayInto:realEnc];
+                ++idx;
             }
-            [sub _replayInto:realEnc];
-            ++idx;
+            [realEnc endEncoding];
         }
-        [realEnc endEncoding];
-    } @finally {
         [cb _endActiveParallelEncoder];
     }
 }
