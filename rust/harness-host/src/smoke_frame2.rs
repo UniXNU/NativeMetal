@@ -1280,6 +1280,9 @@ pub fn build_frame2_batch(
                 unreachable!()
             }
         };
+    // The flags above are the A7xx reflection. Gen8 has no double threadsize, so its build of
+    // these FS reflects THREAD64 (DOUBLE_THREADSIZE clear) and the A8XX emitter refuses THREAD128.
+    let fs_flags = if gen8 { fs_flags & !(1u32 << 1) } else { fs_flags };
 
     let pso = RenderPipelineState {
         vs_shader: bos.shader_tok,

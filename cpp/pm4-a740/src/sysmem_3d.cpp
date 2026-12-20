@@ -2563,9 +2563,17 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
     // A-P0.1 / B2-P0.1 (Mesa tu_shader.cc:2423): for AIR-compiled pipelines (link_ext != nullptr),
     // strictly honor IR3's reflected DOUBLE_THREADSIZE bit (pl.fs_flags bit 1) so full=16 / subgroup
     // THREAD64 shaders are NEVER overridden to THREAD128; cap legacy fallback at <= 12 full regs.
-    const enum a6xx_threadsize ps_ts = link_ext
-        ? (((pl.fs_flags & (1u << 1)) != 0u) ? THREAD128 : THREAD64)
-        : (((pl.fs_flags & (1u << 1)) != 0u || pl.fs_full_regs <= 12u) ? THREAD128 : THREAD64);
+    // Gen8 has no double threadsize (a8xx_base supports_double_threadsize = false; SP_PS_WAVE_CNTL
+    // lost its THREADSIZE bit), so ir3 never reflects DOUBLE_THREADSIZE for an A8XX shader and Turnip
+    // always programs THREAD64 there: a pipeline asking for it was compiled for another chip, which
+    // is refused the same way as a THREAD128 compute reflection.
+    const bool fs_double_threadsize = (pl.fs_flags & (1u << 1)) != 0u;
+    if constexpr (CHIP >= A8XX) {
+        if (fs_double_threadsize) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const enum a6xx_threadsize ps_ts = (CHIP >= A8XX) ? THREAD64
+        : link_ext ? (fs_double_threadsize ? THREAD128 : THREAD64)
+        : ((fs_double_threadsize || pl.fs_full_regs <= 12u) ? THREAD128 : THREAD64);
 
     const auto sp_mode = A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL);
     // Match Mesa Turnip tu_pipeline.cc:1370 (0x0000009f): NEVER set gfx_bindless=0xff inside

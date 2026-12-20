@@ -43059,7 +43059,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_sharedSizeBytes = fn->_sharedSizeBytes;
     // D1-P0.2: Trust reflected NM_AIR_REFL_DOUBLE_THREADSIZE exclusively when compiled via air-to-nir
     // (on A740 a7xx_gen2, full_regs > 12 MUST stay THREAD64 — never override to THREAD128!).
-    pso->_threadsizeMode = isAirCompiled
+    // Adreno 830 (gen8) has no double threadsize and the pm4 emitter refuses a THREAD128 compute
+    // pipeline there, so neither the reflection nor the full_regs <= 12 fallback applies.
+    pso->_threadsizeMode = (nm_v2_state_chip_id(st) == NM_ADRENO830_CHIP_ID) ? 0u
+        : isAirCompiled
         ? ((fn->_shaderFlags & (1u << 1)) ? 1u : 0u)
         : ((fn->_shaderFlags & (1u << 1)) ? 1u : (fn->_fullRegs <= 12u ? 1u : 0u));
     pso->_usesSimdgroupMatrix = ((fn->_shaderFlags & (1u << 6)) != 0u);

@@ -363,6 +363,7 @@ fn make_smoke_pso(
     vs_off: u64,
     vs_out_reg0: u32,
     fs_off: u64,
+    chip_id: u32,
 ) -> RenderPipelineState {
     RenderPipelineState {
         vs_shader: shader_tok,
@@ -380,7 +381,9 @@ fn make_smoke_pso(
         fs_full_regs: 1,
         fs_half_regs: 0,
         fs_branchstack: 0,
-        fs_flags: 1u32 << 1, // THREAD128 matching ir3 DOUBLE_THREADSIZE
+        // ir3 reflects DOUBLE_THREADSIZE (THREAD128) for these FS on A7xx; gen8 has no double
+        // threadsize, so its build reflects THREAD64 (the A8XX emitter refuses THREAD128).
+        fs_flags: if gen8_shaders(chip_id) { 0 } else { 1u32 << 1 },
         vpc_stride: 4,
         pos_loc: 0,
         psize_loc: 0xFF,
@@ -479,6 +482,7 @@ fn register_smoke_resources(
 }
 
 /// Build Case 1 / Case 2 / Case 3: Clear to Blue (B=255,G=0,R=0,A=255) + draw red `smoke_vs_box_tri`.
+/// `chip_id` (0 = Adreno 740) only picks the FS threadsize that chip's compiler reflects.
 pub fn build_box_tri_batch(
     batch_id: u64,
     as_gen: u64,
@@ -489,6 +493,7 @@ pub fn build_box_tri_batch(
     width: u32,
     height: u32,
     render_mode: RenderMode,
+    chip_id: u32,
 ) -> Result<Vec<u8>, String> {
     let allow_gmem = render_mode == RenderMode::Gmem;
     let reg = register_smoke_resources(
@@ -527,7 +532,7 @@ pub fn build_box_tri_batch(
     };
     plan.begin_render_pass_with_desc(rp, false)
         .map_err(|e| format!("begin_render_pass_with_desc: {e:?}"))?;
-    let pso = make_smoke_pso(shader_tok, OFF_VS_BOX_TRI, 0x0000_0f02, OFF_FS_RED);
+    let pso = make_smoke_pso(shader_tok, OFF_VS_BOX_TRI, 0x0000_0f02, OFF_FS_RED, chip_id);
     plan.bind_render_pipeline(pso)
         .map_err(|e| format!("bind_render_pipeline: {e:?}"))?;
     plan.set_viewport_and_scissor(
@@ -563,6 +568,7 @@ pub fn build_box_tri_batch(
 }
 
 /// Build a configurable 256x256 GMEM bisection probe batch (clear/draw/store independently toggled).
+/// `chip_id` (0 = Adreno 740) only picks the FS threadsize that chip's compiler reflects.
 pub fn build_gmem_probe_batch(
     batch_id: u64,
     as_gen: u64,
@@ -573,6 +579,7 @@ pub fn build_gmem_probe_batch(
     load_action: LoadAction,
     do_draw: bool,
     store_action: StoreAction,
+    chip_id: u32,
 ) -> Result<Vec<u8>, String> {
     let width = 256u32;
     let height = 256u32;
@@ -611,7 +618,7 @@ pub fn build_gmem_probe_batch(
     plan.begin_render_pass_with_desc(rp, false)
         .map_err(|e| format!("begin_render_pass_with_desc: {e:?}"))?;
     if do_draw {
-        let pso = make_smoke_pso(shader_tok, OFF_VS_BOX_TRI, 0x0000_0f02, OFF_FS_RED);
+        let pso = make_smoke_pso(shader_tok, OFF_VS_BOX_TRI, 0x0000_0f02, OFF_FS_RED, chip_id);
         plan.bind_render_pipeline(pso)
             .map_err(|e| format!("bind_render_pipeline: {e:?}"))?;
         plan.set_viewport_and_scissor(
@@ -649,6 +656,7 @@ pub fn build_gmem_probe_batch(
 /// `3222`-dword multi-draw / multi-PSO rebind IB1 pattern (clears to Dark Blue, executes 12
 /// back-to-back PSO + viewport/scissor + VS-constant rebinds ending in Red left / Green right /
 /// Yellow center).
+/// `chip_id` (0 = Adreno 740) only picks the FS threadsize that chip's compiler reflects.
 pub fn build_multidraw_3k_batch(
     batch_id: u64,
     as_gen: u64,
@@ -656,6 +664,7 @@ pub fn build_multidraw_3k_batch(
     shader_va: u64,
     rt_tok: NmResourceToken,
     rt_va: u64,
+    chip_id: u32,
 ) -> Result<Vec<u8>, String> {
     const W: u32 = 256;
     const H: u32 = 256;
@@ -682,9 +691,9 @@ pub fn build_multidraw_3k_batch(
     plan.begin_render_pass_with_desc(rp, false)
         .map_err(|e| format!("begin_render_pass_with_desc: {e:?}"))?;
 
-    let pso_red = make_smoke_pso(shader_tok, OFF_VS_TRI, 0x0000_0f03, OFF_FS_RED);
-    let pso_green = make_smoke_pso(shader_tok, OFF_VS_TRI, 0x0000_0f03, OFF_FS_GREEN);
-    let pso_yellow = make_smoke_pso(shader_tok, OFF_VS_TRI, 0x0000_0f03, OFF_FS_YELLOW);
+    let pso_red = make_smoke_pso(shader_tok, OFF_VS_TRI, 0x0000_0f03, OFF_FS_RED, chip_id);
+    let pso_green = make_smoke_pso(shader_tok, OFF_VS_TRI, 0x0000_0f03, OFF_FS_GREEN, chip_id);
+    let pso_yellow = make_smoke_pso(shader_tok, OFF_VS_TRI, 0x0000_0f03, OFF_FS_YELLOW, chip_id);
     let imm_tri = words_to_le_bytes(&SMOKE_VS_TRI_IMM);
 
     // 4 rounds * 3 draws = 12 full PSO + viewport/scissor + VS-const + draw_primitives cycles
@@ -1066,6 +1075,7 @@ pub fn run_rpc_smoke_3d(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
             256,
             256,
             RenderMode::Sysmem,
+            chip_id,
         );
         match batch {
             Err(e) => {
@@ -1136,6 +1146,7 @@ pub fn run_rpc_smoke_3d(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
             shader_addr.va,
             rt256_tok,
             rt256_addr.va,
+            chip_id,
         );
         match batch {
             Err(e) => {
@@ -1213,6 +1224,7 @@ pub fn run_rpc_smoke_3d(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
             256,
             256,
             RenderMode::Gmem,
+            chip_id,
         );
         match batch {
             Err(e) => {
@@ -1286,6 +1298,7 @@ pub fn run_rpc_smoke_3d(addr: &str, timeout: Duration) -> Smoke3dSuiteReport {
             1024,
             1024,
             RenderMode::Gmem,
+            chip_id,
         );
         match batch {
             Err(e) => {
@@ -1502,6 +1515,7 @@ pub fn run_rpc_bisect_gmem(addr: &str, timeout: Duration) -> Smoke3dSuiteReport 
             load_act,
             do_draw,
             store_act,
+            rep.chip_id,
         ) {
             Ok(b) => b,
             Err(detail) => {
@@ -1630,6 +1644,7 @@ pub fn run_rpc_bisect_gmem(addr: &str, timeout: Duration) -> Smoke3dSuiteReport 
 }
 
 /// Build a configurable Sysmem 3D bisection probe (`use_vs_tri`, `num_draws`).
+/// `chip_id` (0 = Adreno 740) only picks the FS threadsize that chip's compiler reflects.
 pub fn build_sysmem_probe_batch(
     batch_id: u64,
     as_gen: u64,
@@ -1639,6 +1654,7 @@ pub fn build_sysmem_probe_batch(
     rt_va: u64,
     use_vs_tri: bool,
     num_draws: u32,
+    chip_id: u32,
 ) -> Result<Vec<u8>, String> {
     let width = 256u32;
     let height = 256u32;
@@ -1669,7 +1685,7 @@ pub fn build_sysmem_probe_batch(
     };
     let fs_offs = [OFF_FS_RED, OFF_FS_GREEN, OFF_FS_YELLOW];
     for d in 0..num_draws {
-        let pso = make_smoke_pso(shader_tok, vs_off, vs_out, fs_offs[(d as usize) % 3]);
+        let pso = make_smoke_pso(shader_tok, vs_off, vs_out, fs_offs[(d as usize) % 3], chip_id);
         plan.bind_render_pipeline(pso)
             .map_err(|e| format!("bind_render_pipeline: {e:?}"))?;
         plan.set_viewport_and_scissor(
@@ -1793,6 +1809,7 @@ pub fn run_rpc_bisect_sysmem(addr: &str, timeout: Duration) -> Smoke3dSuiteRepor
                 rt_addr.va,
                 use_vs_tri,
                 num_draws,
+                rep.chip_id,
             ) {
                 Ok(b) => b,
                 Err(d) => {
@@ -1878,16 +1895,16 @@ mod tests {
         let shader_va = 0x1_0010_0000u64;
         let rt_va = 0x1_0020_0000u64;
 
-        let b1 = build_box_tri_batch(1, 1, shader_tok, shader_va, rt_tok, rt_va, 256, 256, RenderMode::Sysmem).unwrap();
-        let b2 = build_box_tri_batch(2, 1, shader_tok, shader_va, rt_tok, rt_va, 256, 256, RenderMode::Gmem).unwrap();
-        let b3 = build_box_tri_batch(3, 1, shader_tok, shader_va, rt_tok, rt_va, 1024, 1024, RenderMode::Gmem).unwrap();
-        let b4 = build_multidraw_3k_batch(4, 1, shader_tok, shader_va, rt_tok, rt_va).unwrap();
-        let bp1 = build_gmem_probe_batch(5, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::Clear, false, StoreAction::Store).unwrap();
-        let bp2 = build_gmem_probe_batch(6, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::DontCare, true, StoreAction::Store).unwrap();
-        let bp3 = build_gmem_probe_batch(7, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::Clear, true, StoreAction::DontCare).unwrap();
-        let bs1 = build_sysmem_probe_batch(8, 1, shader_tok, shader_va, rt_tok, rt_va, false, 1).unwrap();
-        let bs2 = build_sysmem_probe_batch(9, 1, shader_tok, shader_va, rt_tok, rt_va, true, 1).unwrap();
-        let bs3 = build_sysmem_probe_batch(10, 1, shader_tok, shader_va, rt_tok, rt_va, false, 12).unwrap();
+        let b1 = build_box_tri_batch(1, 1, shader_tok, shader_va, rt_tok, rt_va, 256, 256, RenderMode::Sysmem, 0).unwrap();
+        let b2 = build_box_tri_batch(2, 1, shader_tok, shader_va, rt_tok, rt_va, 256, 256, RenderMode::Gmem, 0).unwrap();
+        let b3 = build_box_tri_batch(3, 1, shader_tok, shader_va, rt_tok, rt_va, 1024, 1024, RenderMode::Gmem, 0).unwrap();
+        let b4 = build_multidraw_3k_batch(4, 1, shader_tok, shader_va, rt_tok, rt_va, 0).unwrap();
+        let bp1 = build_gmem_probe_batch(5, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::Clear, false, StoreAction::Store, 0).unwrap();
+        let bp2 = build_gmem_probe_batch(6, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::DontCare, true, StoreAction::Store, 0).unwrap();
+        let bp3 = build_gmem_probe_batch(7, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::Clear, true, StoreAction::DontCare, 0).unwrap();
+        let bs1 = build_sysmem_probe_batch(8, 1, shader_tok, shader_va, rt_tok, rt_va, false, 1, 0).unwrap();
+        let bs2 = build_sysmem_probe_batch(9, 1, shader_tok, shader_va, rt_tok, rt_va, true, 1, 0).unwrap();
+        let bs3 = build_sysmem_probe_batch(10, 1, shader_tok, shader_va, rt_tok, rt_va, false, 12, 0).unwrap();
 
         let td = std::env::temp_dir().join(format!("nm_smoke3d_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&td);
@@ -2009,27 +2026,36 @@ mod tests {
         let shader_tok = NmResourceToken { id: 1, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 };
         let rt_tok = NmResourceToken { id: 2, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 };
         let (shader_va, rt_va) = (0x1_0010_0000u64, 0x1_0020_0000u64);
-        let cases = [
-            ("case1_sysmem_256",
-             build_box_tri_batch(1, 1, shader_tok, shader_va, rt_tok, rt_va, 256, 256, RenderMode::Sysmem).unwrap()),
-            ("case2_gmem_256",
-             build_box_tri_batch(2, 1, shader_tok, shader_va, rt_tok, rt_va, 256, 256, RenderMode::Gmem).unwrap()),
-            ("case3_gmem_1024",
-             build_box_tri_batch(3, 1, shader_tok, shader_va, rt_tok, rt_va, 1024, 1024, RenderMode::Gmem).unwrap()),
-            ("case4_multidraw_3k", build_multidraw_3k_batch(4, 1, shader_tok, shader_va, rt_tok, rt_va).unwrap()),
-            ("probe1_clear_store",
+        // Each chip gets the batch its own compiler reflection implies (`make_smoke_pso`); the bool
+        // says whether the case binds a pipeline (`probe1_clear_store` only clears).
+        let cases = |chip: u32| [
+            ("case1_sysmem_256", true,
+             build_box_tri_batch(1, 1, shader_tok, shader_va, rt_tok, rt_va, 256, 256, RenderMode::Sysmem, chip).unwrap()),
+            ("case2_gmem_256", true,
+             build_box_tri_batch(2, 1, shader_tok, shader_va, rt_tok, rt_va, 256, 256, RenderMode::Gmem, chip).unwrap()),
+            ("case3_gmem_1024", true,
+             build_box_tri_batch(3, 1, shader_tok, shader_va, rt_tok, rt_va, 1024, 1024, RenderMode::Gmem, chip).unwrap()),
+            ("case4_multidraw_3k", true,
+             build_multidraw_3k_batch(4, 1, shader_tok, shader_va, rt_tok, rt_va, chip).unwrap()),
+            ("probe1_clear_store", false,
              build_gmem_probe_batch(5, 1, shader_tok, shader_va, rt_tok, rt_va, LoadAction::Clear, false,
-                                    StoreAction::Store).unwrap()),
-            ("probe_s1_box_tri", build_sysmem_probe_batch(8, 1, shader_tok, shader_va, rt_tok, rt_va, false, 1).unwrap()),
+                                    StoreAction::Store, chip).unwrap()),
+            ("probe_s1_box_tri", true,
+             build_sysmem_probe_batch(8, 1, shader_tok, shader_va, rt_tok, rt_va, false, 1, chip).unwrap()),
         ];
         let td = std::env::temp_dir().join(format!("nm_smoke3d_a830_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&td);
         let cffdump = std::env::var_os("NM_CFFDUMP").map(std::path::PathBuf::from).filter(|p| p.is_file());
-        for (name, bytes) in cases {
+        for ((name, binds_pso, bytes), (_, _, a740_bytes)) in cases(ADRENO830_CHIP_ID).into_iter().zip(cases(0)) {
             let rd = td.join(format!("{name}.rd"));
             let a830 = emit_batch_to_ibs(&bytes, 1, Some(&rd), ADRENO830_CHIP_ID)
                 .unwrap_or_else(|e| panic!("{name}: A830 emission failed: {e}"));
-            let a740 = emit_batch_to_ibs(&bytes, 1, None, ADRENO740_CHIP_ID).unwrap();
+            let a740 = emit_batch_to_ibs(&a740_bytes, 1, None, ADRENO740_CHIP_ID).unwrap();
+            // The A7xx batch carries a THREAD128 FS, which gen8 cannot run: refused, never emitted.
+            if binds_pso {
+                assert!(emit_batch_to_ibs(&a740_bytes, 1, None, ADRENO830_CHIP_ID).is_err(),
+                        "{name}: A830 must refuse a THREAD128 FS");
+            }
             assert!(!a830.segments.is_empty() && a830.total_words >= 100, "{name}: {} words", a830.total_words);
             assert_ne!(a830.segments, a740.segments, "{name}: A830 stream must not be the A740 one");
             if let Some(cffdump) = cffdump.as_deref() {

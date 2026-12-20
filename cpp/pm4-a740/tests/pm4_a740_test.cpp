@@ -6459,9 +6459,19 @@ void test_stage_b_run5_frame2_fixes() {
 void test_audit_v6_pass_a_regressions() {
     // 1. A-P0.1: AIR-compiled FS (link_ext != nullptr) with full=16 & DOUBLE_THREADSIZE=0 MUST emit
     //    THREAD64 in BOTH SP_PS_CNTL_0 and SP_PS_WAVE_CNTL; with bit 1 set MUST emit THREAD128!
+    //    Adreno 830 (bring-up builds) has no double threadsize: bit 1 is refused, THREAD64 is the
+    //    only size, and A8XX SP_PS_WAVE_CNTL has no THREADSIZE bit at all.
+#if NM_PM4_ENABLE_A8XX
+    const uint32_t ts_chips[] = {NM_ADRENO740_CHIP_ID, NM_ADRENO830_CHIP_ID};
+#else
+    const uint32_t ts_chips[] = {NM_ADRENO740_CHIP_ID};
+#endif
+    for (const uint32_t ts_chip : ts_chips)
     for (int want_128 = 0; want_128 <= 1; ++want_128) {
+        const bool a8xx = ts_chip == NM_ADRENO830_CHIP_ID;
         nm::pm4::IbLimits lim{};
         lim.emit_ib1_preamble = false;
+        lim.chip_id = ts_chip;
         nm::pm4::IbWriter w(lim);
         assert(w.ensure_budget(400, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
         assert(w.begin_pass(1, false) == NM_EMIT_OK);
@@ -6506,7 +6516,12 @@ void test_audit_v6_pass_a_regressions() {
         lx.primid_loc = 255u;
         lx.viewid_loc = 255u;
 
-        assert(nm::pm4::emit_render_pipeline_state(w, pl, nullptr, &lx, nullptr) == NM_EMIT_OK);
+        const NmEmitStatus pso_st = nm::pm4::emit_render_pipeline_state(w, pl, nullptr, &lx, nullptr);
+        if (a8xx && want_128) {
+            assert(pso_st == NM_EMIT_ERR_INVALID_ARGUMENT);
+            continue;
+        }
+        assert(pso_st == NM_EMIT_OK);
         assert(w.end_pass(1) == NM_EMIT_OK);
         nm::pm4::SegmentedBatch sb{};
         assert(w.finish(sb) == NM_EMIT_OK);

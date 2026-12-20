@@ -10059,7 +10059,13 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return 0ULL;
     }();
     struct ir3_shader_options sh_opts{};
-    if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
+    // Gen8 (A8XX) has no double threadsize: dual-wave dispatch replaces THREAD128, and the PM4
+    // emitter rejects a THREAD128 reflection there. ir3 itself never checks
+    // supports_double_threadsize, so restrict the wavesize up front the way Turnip does
+    // (tu_shader.cc: !expose_double_threadsize -> IR3_SINGLE_ONLY). Every W128 retry below
+    // requires IR3_SINGLE_OR_DOUBLE or a double-threadsize variant, so they stay off too.
+    if (!compiler->info->props.supports_double_threadsize ||
+        (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
         (s_small_tpg_single && tpg_total >= 1ULL && tpg_total <= 64ULL)) {
         // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size
         // folds to immediate 64 and 64-bit ballots never truncate lanes, and for <=64-thread
