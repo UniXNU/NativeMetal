@@ -495,6 +495,10 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     queue_id: u64,
     // Non-server ranges have one job slot, shared by all Metal queues on this backend.
     single_slot: bool,
+    // A830 kernel (NativeAdrenoVm::attributes at coherence level 2 / sm8750-gpu-cohtest=1)
+    // maps owned WB BOs and imported BOs hardware WB+IS IO-coherent without setting the
+    // A7XX OWNED_COHERENT bit in QUERY params.flags.
+    a830_coherent: bool,
     slot_fence: Option<NmFenceToken>,
     address_space_generation: u64,
     next_token_id: u64,
@@ -677,6 +681,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
         let ws_force_single_slot =
             std::env::var("NM_A830_WS_SINGLE_SLOT").as_deref() == Ok("1");
+        let a830_coherent =
+            direct && std::env::var("NM_A830_DISABLE_COHERENT").as_deref() != Ok("1");
 
         Ok(Self {
             transport,
@@ -688,6 +694,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             // Serializing WindowServer to single_slot caused 6-9ms synchronous GPU waits inside
             // nm_v2_batch_commit, capping 120Hz drags to 61-84fps.
             single_slot: direct && (!is_ws_process || ws_force_single_slot),
+            a830_coherent,
             slot_fence: None,
             address_space_generation,
             next_token_id: 1,
@@ -975,7 +982,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn owned_is_coherent(&self) -> bool {
-        (self.params.flags & params_flags::OWNED_COHERENT) != 0
+        (self.params.flags & params_flags::OWNED_COHERENT) != 0 || self.a830_coherent
     }
 
     fn is_compositor_exe_name(name: &str) -> bool {
@@ -3106,7 +3113,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         // with automatic `K_IORETURN_BAD_ARGUMENT` fallback to `writeback=0, shareability=2`).
         let allow_coherent_iosurface = req.kind
             == native_metal_schema::ResourceKind::ExternalIoSurface as u16
-            && self.import_rw_coherent_supported();
+            && (self.import_rw_coherent_supported() || self.a830_coherent);
         let want_rw_coherent_import = is_imported
             && !want_gpu_ro
             && self.owned_is_coherent()
