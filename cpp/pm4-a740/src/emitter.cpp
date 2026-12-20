@@ -229,6 +229,7 @@ std::atomic<uint32_t> g_fb_adapt_active_any{0u};
 
 struct PassProfileState {
     bool armed = false;
+    bool ctrs_override = false;
     uint64_t ts_bo_va = 0ULL;
     uint32_t max_slots = 0u;
     uint32_t next_slot = 0u;
@@ -312,7 +313,7 @@ bool prof_ctrs_enabled() {
         const char *e = getenv("NATIVE_METAL_PROFILE_CTRS");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    return on;
+    return on || t_prof.ctrs_override;
 }
 constexpr uint32_t kProfCtrSpReg = 0x03a6u + 2u;   // RBBM_PERFCTR_SP_1 (A7XX)
 constexpr uint32_t kProfCtrTpReg = 0x038eu + 2u;   // RBBM_PERFCTR_TP_1
@@ -1333,7 +1334,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         for (const auto &rel : rspan) {
             if ((rel.access_flags & 2u) != 0u &&
                 rel.resource_index < hdr.resource_count &&
-                resources[rel.resource_index].layout == NM_LAYOUT_UBWC_4) {
+                (resources[rel.resource_index].layout == NM_LAYOUT_UBWC_4 ||
+                 (limits.chip_id == NM_ADRENO750_CHIP_ID &&
+                  resources[rel.resource_index].token.kind != NM_RES_BUFFER &&
+                  resources[rel.resource_index].token.kind != NM_RES_SHADER_BINARY))) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto cs_cmd_reads_or_writes_tex = [&](uint32_t idx) -> bool {
+        const auto rspan = relocs_by_cmd[idx];
+        for (const auto &rel : rspan) {
+            if (rel.resource_index < hdr.resource_count &&
+                resources[rel.resource_index].token.kind != NM_RES_BUFFER &&
+                resources[rel.resource_index].token.kind != NM_RES_SHADER_BINARY) {
                 return true;
             }
         }
@@ -1357,6 +1372,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     const uint32_t rh = static_cast<uint32_t>(nc.inline_args[2] & 0xFFFFFFFFu);
                     if ((rh & 64u) != 0u) return false;
                     if (!a740_ubwc_uche_ok && (rh & 2u) != 0u) return false;
+                    if (limits.chip_id == NM_ADRENO750_CHIP_ID && (rh & 1u) != 0u) return false;
                     continue;
                 }
                 case NM_CMD_SIGNAL_FENCE:
@@ -1366,7 +1382,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                     return false;
                 case NM_CMD_DISPATCH_COMPUTE:
-                    return a740_ubwc_uche_ok || !cs_cmd_touches_ubwc(j);
+                    return a740_ubwc_uche_ok ||
+                           (!cs_cmd_touches_ubwc(j) &&
+                            (limits.chip_id != NM_ADRENO750_CHIP_ID || !cs_cmd_reads_or_writes_tex(j)));
                 default:
                     return false;
             }
@@ -10484,6 +10502,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     !writer.in_pass() &&
                     dst_is_sp_only_or_generic &&
                     (res_hints & 64u) == 0u &&
+                    (!writer.is_a750() || (res_hints & 1u) == 0u) &&
                     (a740_ubwc_uche_ok || (res_hints & 2u) == 0u) &&
                     (a740_ubwc_uche_ok ? writer.is_pure_uche_or_image_dirty() : writer.is_pure_uche_dirty()) &&
                     next_work_is_direct_compute(ci)) {
@@ -11345,12 +11364,15 @@ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd
 }
 
 void nm_pm4_a740_profile_arm(uint64_t ts_bo_va, uint32_t max_slots) {
+    const bool want_ctrs = (max_slots & 0x80000000u) != 0u;
+    max_slots &= 0x7FFFFFFFu;
     const bool now_armed = (ts_bo_va != 0ULL && max_slots >= 4u);
     if (!now_armed && nm::pm4::g_prof_armed_any.load(std::memory_order_relaxed) == 0u) {
         return;
     }
     const bool was_armed = nm::pm4::t_prof.armed;
     nm::pm4::t_prof.armed = now_armed;
+    nm::pm4::t_prof.ctrs_override = now_armed && want_ctrs;
     if (!was_armed && now_armed) {
         nm::pm4::g_prof_armed_any.fetch_add(1u, std::memory_order_relaxed);
     } else if (was_armed && !now_armed) {
@@ -11373,6 +11395,7 @@ uint32_t nm_pm4_a740_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t m
         nm::pm4::t_prof.armed = false;
         nm::pm4::g_prof_armed_any.fetch_sub(1u, std::memory_order_relaxed);
     }
+    nm::pm4::t_prof.ctrs_override = false;
     if (out_total_slots) *out_total_slots = nm::pm4::t_prof.next_slot;
     if (out_batch_start_slot) *out_batch_start_slot = nm::pm4::t_prof.batch_start_slot;
     if (out_batch_end_slot) *out_batch_end_slot = nm::pm4::t_prof.batch_end_slot;

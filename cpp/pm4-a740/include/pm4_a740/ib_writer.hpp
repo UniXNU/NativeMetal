@@ -18,6 +18,14 @@
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NM_PM4_ALWAYS_INLINE __attribute__((always_inline)) inline
+#define NM_PM4_NOINLINE __attribute__((noinline))
+#else
+#define NM_PM4_ALWAYS_INLINE inline
+#define NM_PM4_NOINLINE
+#endif
+
 namespace nm::pm4 {
 
 // Diagnostic attribution of zero-stage barriers / L2 UCHE invalidates to their emit site
@@ -229,9 +237,9 @@ public:
     // Pre-emission budget check. At a legal split point (not in a pass), closes the
     // current IB segment, opens a new one, emits pre-barrier and restores persistent state.
     // Inside a pass that exceeds limits, returns NM_EMIT_ERR_UNSPLITTABLE_PASS (never degrades).
-    inline NmEmitStatus ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo_refs,
-                                      uint32_t new_relocs, uint32_t segment_kind_flag,
-                                      uint32_t extra_ib2_dwords = 0u) {
+    NM_PM4_ALWAYS_INLINE NmEmitStatus ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo_refs,
+                                                    uint32_t new_relocs, uint32_t segment_kind_flag,
+                                                    uint32_t extra_ib2_dwords = 0u) {
         if (__builtin_expect(segment_open_ && !batch_.segments.empty(), 1)) {
             auto &seg = batch_.segments.back();
             const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
@@ -280,11 +288,13 @@ public:
     // Emit A740 CP_SET_DRAW_STATE(.disable_all_groups = true) to cleanly clear active SDS groups.
     NmEmitStatus emit_disable_all_draw_states();
     // Break consecutive CP_SET_DRAW_STATE PKT7 coalescing before recording a splice offset (e.g. FB-fetch).
-    void break_sds_coalesce() {
-        last_sds_hdr_word_ = UINT32_MAX;
-        last_sds_end_word_ = 0u;
-        last_sds_payload_dwords_ = 0u;
-        last_sds_gid_mask_ = 0u;
+    NM_PM4_ALWAYS_INLINE void break_sds_coalesce() {
+        if (__builtin_expect(last_sds_hdr_word_ != UINT32_MAX, 0)) {
+            last_sds_hdr_word_ = UINT32_MAX;
+            last_sds_end_word_ = 0u;
+            last_sds_payload_dwords_ = 0u;
+            last_sds_gid_mask_ = 0u;
+        }
     }
     // Register an IB2-in-IB2 CP_SET_DRAW_STATE patch (high bit set on ib1_word_offset).
     NmEmitStatus add_ib2_in_ib2_sds_patch(uint32_t dst_ib2_word_offset,
@@ -322,7 +332,7 @@ public:
         }();
         return sDisabled;
     }
-    inline NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
+    NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
         // pm4_pkt4_hdr takes uint16_t reg offset; reject reg > 0xFFFFu instead of silently truncating.
         if (__builtin_expect(reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -330,22 +340,30 @@ public:
         break_sds_coalesce();
         const NmEmitStatus st = claim_ib1_words(1u + count);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+        const size_t need = batch_.words.size() + 1u + static_cast<size_t>(count);
+        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
+            grow_words_slow(need);
+        }
         batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count)));
-        append_claimed_words(values, count);
+        batch_.words.insert(batch_.words.end(), values, values + count);
         return NM_EMIT_OK;
     }
-    inline NmEmitStatus emit_reg32(struct fd_reg_pair reg) {
+    NM_PM4_ALWAYS_INLINE NmEmitStatus emit_reg32(struct fd_reg_pair reg) {
         if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         break_sds_coalesce();
         const NmEmitStatus st = claim_ib1_words(2u);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+        const size_t need = batch_.words.size() + 2u;
+        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
+            grow_words_slow(need);
+        }
         batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u));
         batch_.words.push_back(static_cast<uint32_t>(reg.value & 0xFFFFFFFFu));
         return NM_EMIT_OK;
     }
-    inline NmEmitStatus emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
+    NM_PM4_ALWAYS_INLINE NmEmitStatus emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
         if (__builtin_expect(reg_lo.reg == 0 || reg_lo.reg > 0xFFFFu, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
@@ -353,12 +371,16 @@ public:
         const uint64_t combined = value | reg_lo.value;
         const NmEmitStatus st = claim_ib1_words(3u);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+        const size_t need = batch_.words.size() + 3u;
+        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
+            grow_words_slow(need);
+        }
         batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u));
         batch_.words.push_back(static_cast<uint32_t>(combined & 0xFFFFFFFFu));
         batch_.words.push_back(static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu));
         return NM_EMIT_OK;
     }
-    inline NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
+    NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
         if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
@@ -526,14 +548,18 @@ public:
         }
         const NmEmitStatus st = claim_ib1_words(1u + count);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+        const size_t need = batch_.words.size() + 1u + static_cast<size_t>(count);
+        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
+            grow_words_slow(need);
+        }
         batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
-        if (count > 0u) append_claimed_words(payload, count);
+        if (count > 0u) batch_.words.insert(batch_.words.end(), payload, payload + count);
         last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
         return NM_EMIT_OK;
     }
     NmEmitStatus emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
     NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
-    inline NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count) {
+    NM_PM4_ALWAYS_INLINE NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count) {
         if (__builtin_expect(count == 0u, 0)) {
             return NM_EMIT_OK;
         }
@@ -703,7 +729,22 @@ private:
                                     uint32_t extra_ib2_dwords);
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier, bool is_final_segment = false);
-    inline NmEmitStatus claim_ib1_words(uint32_t count) {
+    NM_PM4_NOINLINE void grow_words_slow(size_t needed) {
+        size_t cap = batch_.words.capacity();
+        size_t next = cap ? (cap * 2u) : 4096u;
+        while (next < needed) next *= 2u;
+        batch_.words.reserve(next);
+    }
+    NM_PM4_ALWAYS_INLINE uint32_t *alloc_words(uint32_t count) {
+        const size_t base = batch_.words.size();
+        const size_t need = base + static_cast<size_t>(count);
+        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
+            grow_words_slow(need);
+        }
+        batch_.words.resize(need);
+        return batch_.words.data() + base;
+    }
+    NM_PM4_ALWAYS_INLINE NmEmitStatus claim_ib1_words(uint32_t count) {
         if (__builtin_expect(!segment_open_ || batch_.segments.empty(), 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
@@ -717,12 +758,12 @@ private:
         last_pkt_was_wfi_ = false;
         return NM_EMIT_OK;
     }
-    inline void append_claimed_words(const uint32_t *words, uint32_t count) {
-        if (count <= 8u) {
-            for (uint32_t i = 0; i < count; ++i) batch_.words.push_back(words[i]);
-        } else {
-            batch_.words.insert(batch_.words.end(), words, words + count);
+    NM_PM4_ALWAYS_INLINE void append_claimed_words(const uint32_t *words, uint32_t count) {
+        const size_t need = batch_.words.size() + static_cast<size_t>(count);
+        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
+            grow_words_slow(need);
         }
+        batch_.words.insert(batch_.words.end(), words, words + count);
     }
     NmEmitStatus emit_sds_entry(uint32_t group_id, const uint32_t entry[3]);
     void reset_barrier_state() {

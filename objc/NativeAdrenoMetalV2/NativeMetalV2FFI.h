@@ -859,6 +859,8 @@ typedef struct NmV2BindlessBundleSlot {
     const uint8_t *ref_is_write;
 } NmV2BindlessBundleSlot;
 
+typedef struct NmV2CachedRenderPipeline NmV2CachedRenderPipeline;
+
 typedef struct NmV2DrawBundle {
     uint32_t flags;
     uint32_t fill_mode;
@@ -976,7 +978,14 @@ typedef struct NmV2DrawBundle {
     const NmV2ShaderUboBinding *extra_ubos;
     uint32_t extra_ubo_count;
     uint32_t _pad_extra_ubos;
+    /* v448: Optional pre-built immutable Rust PSO handle */
+    const NmV2CachedRenderPipeline *cached_pso;
+    uint32_t cached_cull_mode;
+    uint32_t cached_front_facing_cw;
 } NmV2DrawBundle;
+
+NmV2CachedRenderPipeline *nm_v2_cached_render_pipeline_create(const NmV2DrawBundle *template_bnd);
+void nm_v2_cached_render_pipeline_destroy(NmV2CachedRenderPipeline *pso);
 
 int32_t nm_v2_batch_patch_shader_ubos(NmV2CommandBatch *batch,
                                       const NmV2ShaderUboPatch *patches,

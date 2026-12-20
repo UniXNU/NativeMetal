@@ -36,7 +36,13 @@ pub const ADRENO740_UBWC_BASE_ALIGN: u64 = 4096;
 pub const ADRENO740_UBWC_FLAG_PITCH_ALIGN: u32 = 64;
 pub const ADRENO740_UBWC_FLAG_HEIGHT_ALIGN: u32 = 16;
 pub const ADRENO740_UBWC_FLAG_PLANE_ALIGN: u64 = 4096;
-pub const ADRENO740_UBWC_UNCOMPRESSED_BYTE: u8 = 0xFF;
+/// UBWC 4.0 uncompressed block sentinel byte (`0x1F`, bits[4:0]=0x1F, bits[7:5]=0).
+/// Verified on real Adreno 750 silicon across all 17 UBWC 4.0 color/depth formats:
+/// hardware itself emits `0x1F` for incompressible blocks, whereas `0xFF` (bits[7:5]=0b111)
+/// corrupts 13/17 formats (`RGBA16F`, `RG11B10F`, `RG16F`, `R32F`, `RG32F`, `RGBA32F`,
+/// `Depth32F`, `RG8`, `R16*`, `RGBA16*`, `RGBA32*`) by triggering undefined compressed modes.
+pub const ADRENO740_UBWC_UNCOMPRESSED_BYTE: u8 = 0x1F;
+pub const ADRENO740_UBWC_UNCOMPRESSED_U32: u32 = 0x1F1F_1F1F;
 
 /// Bit-exact Rust mirror of `NmA740Ubwc4Layout` (`cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

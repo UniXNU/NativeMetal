@@ -77,13 +77,13 @@ constexpr const char *kRevisionV34NoAliasRtNoPre =
     "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v39-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v39-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v39-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v39-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v39-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v39-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v39-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v39-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -597,15 +597,45 @@ const char *nm_air_compiler_revision(void) {
         const bool no_txfinc = (no_txfinc_env && no_txfinc_env[0] != '\0' && no_txfinc_env[0] != '0');
         const char *no_f16div_env = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
         const bool no_f16div = (no_f16div_env && no_f16div_env[0] != '\0' && no_f16div_env[0] != '0');
+        const char *no_fp16sub_env = std::getenv("NM_AIR_NO_FP16_SUBNORMAL_PROMOTE");
+        const bool no_fp16sub = (no_fp16sub_env && no_fp16sub_env[0] != '\0' && no_fp16sub_env[0] != '0');
+        const char *force_fine_deriv_env = std::getenv("NM_AIR_FORCE_FINE_DERIV");
+        const bool force_fine_deriv = (force_fine_deriv_env && force_fine_deriv_env[0] != '\0' && force_fine_deriv_env[0] != '0');
+        const char *no_par_imgblk_env = std::getenv("NM_AIR_NO_PAR_IMGBLK");
+        const bool no_par_imgblk = (no_par_imgblk_env && no_par_imgblk_env[0] != '\0' && no_par_imgblk_env[0] != '0');
+        const char *no_shfl_deriv_env = std::getenv("NM_AIR_NO_SHFL_DERIV");
+        const bool no_shfl_deriv = (no_shfl_deriv_env && no_shfl_deriv_env[0] != '\0' && no_shfl_deriv_env[0] != '0');
+        auto env_off = [](const char *k) -> bool {
+            const char *e = std::getenv(k);
+            return e && e[0] == '0';
+        };
+        auto env_on = [](const char *k) -> bool {
+            const char *e = std::getenv(k);
+            return e && e[0] != '\0' && e[0] != '0';
+        };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        // v116: widen runtime FP16 frcp/fdiv and producer arithmetic chains to FP32 on gen < 8 (FTZ)
-        // and clamp dynamic Tier-2 bindless handles to reserved null slot 0.
-        std::string tag = "air-to-nir-v116-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v121-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
+        if (force_fine_deriv) tag += "-finederiv";
+        if (no_par_imgblk) tag += "-noparimgblk";
+        if (no_shfl_deriv) tag += "-noshflderiv";
+        if (env_off("NM_AIR_8BIT_GLOBAL_STORE")) tag += "-no8bgs";
+        if (env_on("NM_AIR_PACK_UCHAR4_STORE")) tag += "-packu4";
+        if (env_off("NM_AIR_OPT_LSR")) tag += "-nolsr";
+        if (env_off("NM_AIR_OPT_UNROLL4_RO_NOIF")) tag += "-nounr4";
+        if (env_off("NM_AIR_ADDR_IMUL24")) tag += "-noimul24";
+        if (env_off("NM_AIR_SINK_LOOP_SFU")) tag += "-nosinksfu";
+        if (env_off("NM_AIR_UBO_DIV_SPEC")) tag += "-noubodiv";
+        if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
+        if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
+        if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
+        if (env_on("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
+        if (env_on("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";
         if (no_w8occ) tag += "-now8occ";
         if (no_txfinc) tag += "-notxfinc";
         if (no_f16div) tag += "-nof16div";
+        if (no_fp16sub) tag += "-nofp16sub";
         if (icache_unroll_cap != 0) tag += "-iuc" + std::to_string(icache_unroll_cap);
         if (icache_min_total != 900) tag += "-ium" + std::to_string(icache_min_total);
         if (no_iorubo) tag += "-noiorubo";
