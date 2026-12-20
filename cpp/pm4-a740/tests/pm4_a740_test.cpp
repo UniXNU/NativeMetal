@@ -14740,16 +14740,20 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
         }
 
-        // 1q-a732. A732 SYSMEM clear sync invalidates UCHE (and cleans only when dirty),
-        //          avoiding CACHE_FLUSH7/CP_WAIT_FOR_ME and eliding the redundant next invalidate.
+        // 1q-a732. A732 SYSMEM clear sync matches emit_a740_barrier(true, true, true) on all
+        //          cache domains (including dirty CCU_DEPTH, CCU_INVALIDATE_DEPTH, CACHE_FLUSH7
+        //          only when CP_MEM_WRITE is dirty, and CP_WAIT_FOR_ME) while keeping FastClearSync
+        //          dirty-gating intact and eliding the redundant next invalidate.
         {
             auto lim732 = lim;
             lim732.chip_id = NM_ADRENO732_CHIP_ID;
             nm::pm4::IbWriter w(lim732);
             assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
             const uint32_t blit_op = 0u;
             assert(w.emit_pkt7(CP_BLIT, &blit_op, 1u) == NM_EMIT_OK);
-            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE |
+                         nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH);
             const size_t clr_start = w.word_count();
             assert(w.emit_a740_sysmem_clear_sync(true, false) == NM_EMIT_OK);
             const size_t next_start = w.word_count();
@@ -14759,13 +14763,43 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             assert(w.finish(b) == NM_EMIT_OK);
             auto clr = slice_words(b.words, clr_start);
             clr.resize(next_start - clr_start);
+            assert(count_events(clr, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 1u);
             assert(count_events(clr, static_cast<uint32_t>(CCU_RESOLVE_CLEAN)) == 1u);
             assert(count_events(clr, static_cast<uint32_t>(CACHE_CLEAN)) == 1u);
             assert(count_events(clr, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
+            assert(count_events(clr, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH)) == 1u);
+            assert(count_events(clr, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 1u);
             assert(count_events(clr, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
             assert(count_pkt7(clr, CP_WAIT_MEM_WRITES) == 1u);
             assert(count_pkt7(clr, CP_WAIT_FOR_IDLE) == 2u);
-            assert(count_pkt7(clr, CP_WAIT_FOR_ME) == 0u);
+            assert(count_pkt7(clr, CP_WAIT_FOR_ME) == 1u);
+            auto next_b = slice_words(b.words, next_start);
+            assert(count_events(next_b, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
+            assert(count_events(next_b, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 0u);
+        }
+        // 1q-a732-cp. A732 SYSMEM clear sync emits CACHE_FLUSH7 when CP_MEM_WRITE is dirty
+        //             alongside UCHE, and clears CP_MEM_WRITE afterward.
+        {
+            auto lim732 = lim;
+            lim732.chip_id = NM_ADRENO732_CHIP_ID;
+            nm::pm4::IbWriter w(lim732);
+            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE |
+                         nm::pm4::IbWriter::NM_DIRTY_CP_MEM_WRITE);
+            const size_t clr_start = w.word_count();
+            assert(w.emit_a740_sysmem_clear_sync(false, false) == NM_EMIT_OK);
+            const size_t next_start = w.word_count();
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            auto clr = slice_words(b.words, clr_start);
+            clr.resize(next_start - clr_start);
+            assert(count_events(clr, static_cast<uint32_t>(CACHE_FLUSH7)) == 1u);
+            assert(count_events(clr, static_cast<uint32_t>(CACHE_CLEAN)) == 0u);
+            assert(count_events(clr, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
+            assert(count_events(clr, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 1u);
+            assert(count_events(clr, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH)) == 1u);
+            assert(count_pkt7(clr, CP_WAIT_FOR_ME) == 1u);
             auto next_b = slice_words(b.words, next_start);
             assert(count_events(next_b, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
         }

@@ -1255,10 +1255,14 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
     };
     const bool clean_blit = (dirty_domains_ & NM_DIRTY_BLIT_CACHE) != 0u;
     const bool a732_inv_uche = (chip_id() == NM_ADRENO732_CHIP_ID);
+    const bool clean_depth = ds_cleared || (a732_inv_uche && (dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u);
+    const bool cp_mem_dirty = (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u;
     const bool clean_uche = a732_inv_uche && has_dirty_uche();
+    const bool inv_depth = ds_cleared || a732_inv_uche;
+    const bool inv_color = color_cleared || a732_inv_uche;
     NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
     if (st != NM_EMIT_OK) return st;
-    if (ds_cleared) {
+    if (clean_depth) {
         st = emit_ev(CCU_CLEAN_DEPTH);
         if (st != NM_EMIT_OK) return st;
     }
@@ -1267,7 +1271,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
         if (st != NM_EMIT_OK) return st;
     }
     if (clean_uche) {
-        st = emit_ev(CACHE_CLEAN);
+        st = emit_ev(cp_mem_dirty ? CACHE_FLUSH7 : CACHE_CLEAN);
         if (st != NM_EMIT_OK) return st;
     }
     static const bool sSplitAllBarriersClr = []() {
@@ -1281,18 +1285,19 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
     }
-    if (ds_cleared) {
+    if (inv_depth) {
         st = emit_ev(CCU_INVALIDATE_DEPTH);
         if (st != NM_EMIT_OK) return st;
     }
-    if (color_cleared) {
+    if (inv_color) {
         st = emit_ev(CCU_INVALIDATE_COLOR);
         if (st != NM_EMIT_OK) return st;
     }
     if (a732_inv_uche) {
-        // Adreno 732 (Edge/Skia Graphite UBWC 4.0): without CACHE_INVALIDATE7 after SYSMEM A2D
-        // clear, stale 16x4/8x4 UCHE L2 lines survive and corrupt subsequent reads.
-        // Emit CACHE_CLEAN (above) only when UCHE is dirty; never emit CACHE_FLUSH7/WAIT_FOR_ME.
+        // Adreno 732 (Edge/Skia Graphite UBWC 4.0): achieve hardware cache-domain parity with
+        // emit_a740_barrier(true, true, true) while keeping FastClearSync dirty-gating intact
+        // (skipping CACHE_CLEAN when UCHE is clean, skipping CCU_RESOLVE_CLEAN when blit is
+        // clean, and using CACHE_CLEAN unless NM_DIRTY_CP_MEM_WRITE is dirty).
         st = emit_ev(CACHE_INVALIDATE7);
         if (st != NM_EMIT_OK) return st;
     }
@@ -1302,26 +1307,42 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
     }
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
+    if (a732_inv_uche) {
+        st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
     dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE);
     ccu_color_multi_mrt_or_layered_ = false;
+    barrier_color_ccu_flushed_ = true;
     if (clean_uche) {
         dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
         barrier_uche_flushed_ = true;
     }
-    if (ds_cleared) {
+    if (a732_inv_uche) {
+        dirty_domains_ &= ~NM_DIRTY_CP_MEM_WRITE;
+    }
+    if (clean_depth) {
         dirty_domains_ &= ~NM_DIRTY_CCU_DEPTH;
+    }
+    if ((dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) == 0u) {
+        barrier_ccu_flushed_ = true;
+    }
+    if (inv_depth) {
         barrier_depth_ccu_invalidated_ = true;
     }
-    if (color_cleared) {
+    if (inv_color) {
         barrier_color_ccu_invalidated_ = true;
     }
     if (barrier_color_ccu_invalidated_ && barrier_depth_ccu_invalidated_) {
         barrier_ccu_invalidated_ = true;
     }
-    // On A732, CACHE_INVALIDATE7 just invalidated UCHE (saving a redundant invalidate on the next
-    // barrier). Elsewhere keep barrier_uche_invalidated_ = false so a subsequent TPL1 read still
+    // On A732, CACHE_INVALIDATE7 just invalidated UCHE and CCHE (matching emit_a740_barrier).
+    // Elsewhere keep barrier_uche_invalidated_ = false so a subsequent TPL1 read still
     // invalidates stale UCHE lines on the next read barrier.
     barrier_uche_invalidated_ = a732_inv_uche;
+    if (a732_inv_uche) {
+        barrier_cche_invalidated_ = true;
+    }
     barrier_wfi_done_ = true;
     return NM_EMIT_OK;
 }
