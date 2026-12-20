@@ -2160,7 +2160,7 @@ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
     return (single < maxPool) ? single : maxPool;
 }
-static constexpr size_t kNMV2OwnedTexPoolMaxCount = 64u;
+static constexpr size_t kNMV2OwnedTexPoolMaxCount = 128u;
 static constexpr uint64_t kNMV2OwnedTexPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
 static constexpr uint64_t kNMV2VolatileIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
 
@@ -32504,15 +32504,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                        sampleCount:(uint32_t)sampleCount
                            outInfo:&info
                           outEpoch:&poolEpoch]) {
-            // Zero backing pixels before resetting UBWC 4.0 flag plane to 0xFF so recycled
-            // textures start clean transparent black with zero ghosting trails.
-            if (info.cpu_ptr) {
-                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
-                    ? info.size_bytes
-                    : ubwc.total_bo_bytes;
-                memset(info.cpu_ptr, 0, (size_t)zeroBytes);
-            }
-            // #910 invariant: Re-init UBWC 4.0 flag plane to 0xFF before reusing a pooled UBWC BO!
+            // #910 invariant: reset_ubwc_flag_plane re-inits UBWC 4.0 flags to 0xFF and zeroes the
+            // pixel plane itself (avoiding a redundant full-BO memset before calling it).
             if (nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation,
                                                 info.token_kind, info.token_flags,
                                                 (uint32_t)desc.width, (uint32_t)desc.height, fmt,
