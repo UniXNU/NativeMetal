@@ -55,7 +55,6 @@ static bool last_reg_value(const std::vector<uint32_t> &words, uint32_t reg, uin
     return found;
 }
 
-#if NM_PM4_ENABLE_A8XX
 // Every value written to `reg` by PKT4 or CP_CONTEXT_REG_BUNCH, in stream order.
 static std::vector<uint32_t> reg_writes(const uint32_t *words, uint32_t word_count, uint32_t reg) {
     std::vector<uint32_t> out;
@@ -85,6 +84,7 @@ static std::vector<uint32_t> reg_writes(const uint32_t *words, uint32_t word_cou
     return out;
 }
 
+#if NM_PM4_ENABLE_A8XX
 // A8XX keeps extra copies of the bin size (Turnip tu6_emit_bin_size<A8XX>): every GRAS_SC_BIN_CNTL
 // write must come with TPL1/A2D/SP bin sizes and the per-attachment GMEM dimensions for the same bin.
 static void check_a830_bin_size_regs(const uint32_t *words, uint32_t word_count, bool expect_gmem_bin) {
@@ -2246,6 +2246,69 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         std::printf("PASS: A830 GMEM passes emit with A8XX bin size registers, GMEM carve-outs and gen8 draw state\n");
     }
 #endif
+    {
+        // LRZ buffer layout per chip (Mesa fdl6_lrz_layout_init<CHIP>; 1920x1080 D32F, 1x, 1 layer).
+        // A740 keeps the A7XX layout: pitch align(240, 32) = 256, height align(135, 32) = 160, so
+        // 0x14000-byte layers with the fast-clear area after the two buffers.
+        NmRenderPassBeginPayload lrp{};
+        lrp.has_depth_stencil = 1u;
+        lrp.render_width = 1920u;
+        lrp.render_height = 1080u;
+        lrp.sample_count = 1u;
+        lrp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+        lrp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        const uint64_t lrz_va = 0x00000001B0000000ULL;
+        const auto run_lrz = [&](uint32_t chip_id, uint32_t bytes, bool &active) {
+            nm::pm4::IbLimits ll{};
+            ll.chip_id = chip_id;
+            nm::pm4::IbWriter lw(ll);
+            assert(lw.ensure_budget(4096u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            nm::pm4::NmSysmemLrzState ls{};
+            assert(nm::pm4::emit_sysmem_lrz_begin(lw, lrz_va, bytes, lrp, ls) == NM_EMIT_OK);
+            active = ls.active;
+            nm::pm4::SegmentedBatch lsb{};
+            assert(lw.finish(lsb) == NM_EMIT_OK);
+            return lsb.words;
+        };
+        const auto one = [](const std::vector<uint32_t> &w, uint32_t reg) {
+            const std::vector<uint32_t> v = reg_writes(w.data(), static_cast<uint32_t>(w.size()), reg);
+            assert(v.size() == 1u);
+            return v[0];
+        };
+        const uint32_t fc_reg = pack_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE({.qword = 0u}).reg;
+        bool act = false;
+        const std::vector<uint32_t> w7 = run_lrz(NM_ADRENO740_CHIP_ID, 0x28000u + 0x1800u, act);
+        assert(act);
+        assert(one(w7, GRAS_LRZ_BUFFER_PITCH(A7XX, .pitch = 512u, .array_pitch = 0x14000u).reg) ==
+               static_cast<uint32_t>(GRAS_LRZ_BUFFER_PITCH(A7XX, .pitch = 512u, .array_pitch = 0x14000u).value));
+        assert(one(w7, GRAS_LRZ_CB_CNTL(A7XX, .double_buffer_pitch = 0x14000u).reg) ==
+               static_cast<uint32_t>(GRAS_LRZ_CB_CNTL(A7XX, .double_buffer_pitch = 0x14000u).value));
+        assert(one(w7, fc_reg) == static_cast<uint32_t>(lrz_va + 0x28000u));
+        (void)run_lrz(NM_ADRENO740_CHIP_ID, 0x28000u + 0x1800u - 1u, act);
+        assert(!act);
+#if NM_PM4_ENABLE_A8XX
+        // A830 (FD830 num_slices 3): 192x128-pixel LRZ blocks of 8x16 tiles per slice, so pitch
+        // align(10 * 8, 64) = 128 and a slice pitch of 9 * 16 * 128 * 2 = 0x9000 bytes; three slices
+        // make a 0x1B000-byte layer. Turnip tu6_emit_lrz_buffer<A8XX> adds GRAS_LRZ_BUFFER_SLICE_PITCH,
+        // and the 0x7F40-byte fd_lrzfc_layout<A8XX> must fit after both buffers.
+        const std::vector<uint32_t> w8 = run_lrz(NM_ADRENO830_CHIP_ID, 0x36000u + 0x7F40u, act);
+        assert(act);
+        assert(one(w8, GRAS_LRZ_BUFFER_PITCH(A8XX, .pitch = 256u, .array_pitch = 0x1B000u).reg) ==
+               static_cast<uint32_t>(GRAS_LRZ_BUFFER_PITCH(A8XX, .pitch = 256u, .array_pitch = 0x1B000u).value));
+        assert(one(w8, GRAS_LRZ_BUFFER_SLICE_PITCH(A8XX, .gras_lrz_buffer_slice_pitch = 0x9000u).reg) ==
+               static_cast<uint32_t>(
+                   GRAS_LRZ_BUFFER_SLICE_PITCH(A8XX, .gras_lrz_buffer_slice_pitch = 0x9000u).value));
+        assert(one(w8, GRAS_LRZ_CB_CNTL(A8XX, .double_buffer_pitch = 0x1B000u).reg) ==
+               static_cast<uint32_t>(GRAS_LRZ_CB_CNTL(A8XX, .double_buffer_pitch = 0x1B000u).value));
+        assert(one(w8, __GRAS_LRZ_BUFFER_BASE<A8XX>({}).reg) == static_cast<uint32_t>(lrz_va));
+        assert(one(w8, fc_reg) == static_cast<uint32_t>(lrz_va + 0x36000u));
+        (void)run_lrz(NM_ADRENO830_CHIP_ID, 0x36000u + 0x7F40u - 1u, act);
+        assert(!act);
+        std::printf("PASS: LRZ buffer layout per chip (A830 gen8 per-slice layout + GRAS_LRZ_BUFFER_SLICE_PITCH)\n");
+#else
+        std::printf("PASS: LRZ buffer layout per chip (A740 A7XX layout)\n");
+#endif
+    }
 }
 
 // #214.1 Raw PM4 Packet Walker:

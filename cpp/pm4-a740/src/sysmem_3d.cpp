@@ -4433,6 +4433,49 @@ NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer) {
     return NM_CHIP_DISPATCH(writer, emit_sysmem_lrz_clear_event_only_for, writer);
 }
 
+// Mesa fdl6_lrz_layout_init<CHIP> + fdl6_lrz_get_fc_size<CHIP> for a single-sampled, single-layer
+// depth buffer. False when LRZ cannot be used (fast-clear buffer over the HW limit, or a clear
+// height the blitter cannot do in one go). A8XX is Adreno 830's layout: num_slices 3 gives
+// 192x128-pixel LRZ blocks of 8x16 tiles per slice, a 64-aligned pitch, one slice-pitch block per
+// slice in every layer, and the larger gen8 fast-clear / metadata area.
+struct LrzLayout1x {
+    uint32_t pitch;           // LRZ texels (uint16) per row
+    uint32_t height;          // rows, as the fallback blitter clear sees them
+    uint32_t slice_pitch;     // bytes between slices (A8XX only)
+    uint64_t layer_size;      // bytes; one LRZ buffer, double-buffered after it
+    uint32_t fc_bytes;        // used part of the fast-clear buffer
+    uint32_t fc_layout_bytes; // sizeof(fd_lrzfc_layout<CHIP>)
+};
+
+template <chip CHIP>
+static bool lrz_layout_1x(uint32_t w, uint32_t h, LrzLayout1x &l) {
+    const uint32_t nbx = ((w + 7u) / 8u + 15u) / 16u;
+    const uint32_t nby = ((h + 7u) / 8u + 3u) / 4u;
+    l.fc_bytes = (nbx * nby + 7u) / 8u;
+    uint32_t fc_max = 0u;
+    if constexpr (CHIP >= A8XX) {
+        constexpr uint32_t kSlices = 3u;   // FD830 num_slices
+        constexpr uint32_t kBlockW = 192u; // lrz_block_sizes[num_slices - 1][MSAA_ONE]
+        constexpr uint32_t kBlockH = 128u;
+        const uint32_t sw = (w + kBlockW - 1u) / kBlockW;
+        const uint32_t sh = (h + kBlockH - 1u) / kBlockH;
+        l.pitch = (sw * 8u + 63u) & ~63u;
+        l.height = kSlices * sh * 16u;
+        l.slice_pitch = sh * 16u * l.pitch * 2u;
+        l.layer_size = static_cast<uint64_t>(l.slice_pitch) * kSlices;
+        l.fc_layout_bytes = 0x7F40u; // fc1 + fc2 + metadata + wrdisbuf[2] + compmaskidx[2]
+        fc_max = 2048u;              // fd_lrzfc_layout<A8XX>::FC_SIZE
+    } else {
+        l.pitch = ((w + 7u) / 8u + 31u) & ~31u;
+        l.height = ((h + 7u) / 8u + 31u) & ~31u;
+        l.slice_pitch = 0u;
+        l.layer_size = static_cast<uint64_t>(l.pitch) * l.height * 2ULL;
+        l.fc_layout_bytes = 0x1800u;
+        fc_max = 1024u;
+    }
+    return l.fc_bytes != 0u && l.fc_bytes <= fc_max && ((l.height - 1u) >> 14u) == 0u;
+}
+
 template <chip CHIP>
 static NmEmitStatus emit_sysmem_lrz_begin_for(IbWriter &writer, uint64_t lrz_scratch_va,
                                    uint32_t lrz_scratch_bytes,
@@ -4467,23 +4510,12 @@ static NmEmitStatus emit_sysmem_lrz_begin_for(IbWriter &writer, uint64_t lrz_scr
     if (w == 0u || h == 0u) {
         return NM_EMIT_OK;
     }
-    // Exact Mesa fdl6_lrz_layout_init<A7XX> & fdl6_lrz_get_fc_size<A7XX> (1x, 1 layer).
-    const uint32_t blk_w = (w + 7u) / 8u;
-    const uint32_t blk_h = (h + 7u) / 8u;
-    const uint32_t nbx = (blk_w + 15u) / 16u;
-    const uint32_t nby = (blk_h + 3u) / 4u;
-    const uint32_t lrz_fc_bytes = (nbx * nby + 7u) / 8u;
-    if (lrz_fc_bytes == 0u || lrz_fc_bytes > 1024u) {
+    LrzLayout1x lrz{};
+    if (!lrz_layout_1x<CHIP>(w, h, lrz)) {
         return NM_EMIT_OK;
     }
-    const uint32_t lrz_pitch = (blk_w + 31u) & ~31u;
-    const uint32_t lrz_height = (blk_h + 31u) & ~31u;
-    if (((lrz_height - 1u) >> 14u) != 0u) {
-        return NM_EMIT_OK;
-    }
-    const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_pitch) * lrz_height * 2ULL;
-    const uint64_t lrz_dbl_size = lrz_layer_size * 2ULL;
-    const uint64_t lrz_total_size = lrz_dbl_size + 0x1800ULL; // sizeof(fd_lrzfc_layout<A7XX>)
+    const uint64_t lrz_dbl_size = lrz.layer_size * 2ULL;
+    const uint64_t lrz_total_size = lrz_dbl_size + lrz.fc_layout_bytes;
     if (lrz_total_size > static_cast<uint64_t>(lrz_scratch_bytes)) {
         return NM_EMIT_OK;
     }
@@ -4493,13 +4525,16 @@ static NmEmitStatus emit_sysmem_lrz_begin_for(IbWriter &writer, uint64_t lrz_scr
     const auto lrz_base = __GRAS_LRZ_BUFFER_BASE<CHIP>({.qword = lrz_va});
     const auto lrz_pitch_reg = GRAS_LRZ_BUFFER_PITCH(
         CHIP,
-        .pitch = lrz_pitch * 2u,
-        .array_pitch = static_cast<uint32_t>(lrz_layer_size),
+        .pitch = lrz.pitch * 2u,
+        .array_pitch = static_cast<uint32_t>(lrz.layer_size),
     );
     const auto lrz_fc_base = pack_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE({.qword = lrz_fc_va});
     const auto lrz_dinfo = GRAS_LRZ_DEPTH_BUFFER_INFO(CHIP, .depth_format = dfmt);
     const auto lrz_cb = GRAS_LRZ_CB_CNTL(
-        CHIP, .double_buffer_pitch = static_cast<uint32_t>(lrz_layer_size));
+        CHIP, .double_buffer_pitch = static_cast<uint32_t>(lrz.layer_size));
+    // A8XX: per-slice LRZ (Turnip tu6_emit_lrz_buffer<A8XX>).
+    const auto lrz_slice = NM_A8XX_ONLY(CHIP, GRAS_LRZ_BUFFER_SLICE_PITCH,
+                                        .gras_lrz_buffer_slice_pitch = lrz.slice_pitch);
 
     const std::pair<uint32_t, uint32_t> lrz_buf_crb[] = {
         {lrz_base.reg, static_cast<uint32_t>(lrz_base.value & 0xFFFFFFFFu)},
@@ -4509,8 +4544,11 @@ static NmEmitStatus emit_sysmem_lrz_begin_for(IbWriter &writer, uint64_t lrz_scr
         {lrz_fc_base.reg + 1u, static_cast<uint32_t>((lrz_fc_base.value >> 32u) & 0xFFFFFFFFu)},
         {lrz_dinfo.reg, static_cast<uint32_t>(lrz_dinfo.value)},
         {lrz_cb.reg, static_cast<uint32_t>(lrz_cb.value)},
+        {lrz_slice.reg, static_cast<uint32_t>(lrz_slice.value)}, // last: left out on A7XX
     };
-    NmEmitStatus st = writer.emit_context_reg_bunch(lrz_buf_crb, sizeof(lrz_buf_crb) / sizeof(lrz_buf_crb[0]));
+    constexpr size_t lrz_buf_crb_n =
+        sizeof(lrz_buf_crb) / sizeof(lrz_buf_crb[0]) - (CHIP >= A8XX ? 0u : 1u);
+    NmEmitStatus st = writer.emit_context_reg_bunch(lrz_buf_crb, lrz_buf_crb_n);
     if (st != NM_EMIT_OK) return st;
 
     st = writer.emit_reg32(A6XX_GRAS_LRZ_VIEW_INFO(
