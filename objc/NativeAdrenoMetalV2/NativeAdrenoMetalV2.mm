@@ -1120,9 +1120,31 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
     return sDisabled;
 }
 
+// Per-chip identity & gen3+ coherency helpers (mirrors pm4 IbWriter::has_ubwc_coherency_quirk:
+// Mesa FD830 inherits a7xx_gen3 properties alongside A750).
+static inline BOOL nm_v2_chip_has_ubwc_coherency_quirk(uint32_t chipId) {
+    return (chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO830_CHIP_ID) ? YES : NO;
+}
+static inline NSString *nm_v2_chip_device_name(uint32_t chipId) {
+    if (chipId == NM_ADRENO830_CHIP_ID) return @"Qualcomm Adreno 830 (NativeMetal V2)";
+    if (chipId == NM_ADRENO750_CHIP_ID) return @"Qualcomm Adreno 750 (NativeMetal V2)";
+    return @"Qualcomm Adreno 740 (NativeMetal V2)";
+}
+static inline NSString *nm_v2_chip_product_name(uint32_t chipId) {
+    if (chipId == NM_ADRENO830_CHIP_ID) return @"Qualcomm Adreno 830";
+    if (chipId == NM_ADRENO750_CHIP_ID) return @"Qualcomm Adreno 750";
+    return @"Qualcomm Adreno 740";
+}
+static inline NSString *nm_v2_chip_family_name(uint32_t chipId) {
+    if (chipId == NM_ADRENO830_CHIP_ID) return @"Adreno830";
+    if (chipId == NM_ADRENO750_CHIP_ID) return @"Adreno750";
+    return @"Adreno740";
+}
+
 // R7 Fix 1: Chip-aware single-sample MSAA lowering (2x/4x backing/PSOs/passes -> 1x).
 // Explicit NATIVE_METAL_SINGLE_SAMPLE ("0" -> NO, non-empty non-"0" -> YES) always wins.
-// Otherwise default YES on Adreno 740 (0x43050a01 / unknown) and NO on Adreno 750 (0x43051401),
+// Otherwise default YES on Adreno 740 / Adreno 830 (conservative bring-up; opt-in native MSAA
+// via NATIVE_METAL_SINGLE_SAMPLE=0 once device-verified) and NO on Adreno 750 (0x43051401),
 // where native 2x/4x MSAA, heap MSAA layouts, and MSAA texture copies preserve exact sample counts.
 static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
@@ -16569,7 +16591,7 @@ static inline BOOL nm_v2_small_cs_tile63_enabled(uint32_t chipId) {
         if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") != 0) ? 1 : 0;
         return -1;
     }();
-    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
+    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : nm_v2_chip_has_ubwc_coherency_quirk(chipId);
 }
 
 static inline uint32_t nm_v2_compute_use_res_flag(void) {
@@ -28244,9 +28266,10 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
         nm_v2_note_sync_diag(g_nm_diag_sync_res);
         // GPU -> CPU synchronization only needs dirty GPU writes cleaned to DRAM (flush=1, inv=0)
         // on Adreno 740; avoid wiping 2 MiB L2 UCHE unless NATIVE_METAL_DISABLE_SYNC_RES_NO_INV=1.
-        // Keep Adreno 750 on validated flush=1, inv=1.
-        const BOOL isA750Sync = (nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)) == NM_ADRENO750_CHIP_ID);
-        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, (isA750Sync || sDisableSyncResNoInv) ? 1u : 0u);
+        // Keep Adreno 750 and Adreno 830 (a7xx_gen3 ubwc_coherency_quirk) on flush=1, inv=1.
+        const BOOL needFullSync =
+            nm_v2_chip_has_ubwc_coherency_quirk(nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)));
+        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, (needFullSync || sDisableSyncResNoInv) ? 1u : 0u);
         if (rc != NM_V2_OK) {
             NMV2_LOCK(_cmdBuf) {
                 if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"synchronizeResource barrier failed");
@@ -32697,8 +32720,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
     NMV2DeviceState *constDevSt = needCsBindless
         ? (_cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device)) : nil;
-    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
-    const BOOL needConstsUpload = nm_v2_disable_bindless_skip() || pipelineJustChanged || (isA750 && needCsBindless);
+    const BOOL isGen3Plus = constDevSt && nm_v2_chip_has_ubwc_coherency_quirk(constDevSt->_devInfo.chip_id);
+    const BOOL needConstsUpload = nm_v2_disable_bindless_skip() || pipelineJustChanged || (isGen3Plus && needCsBindless);
 
     uint32_t dpWords[16] = {};
     uint32_t dpVec4 = 0u;
@@ -35267,8 +35290,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }();
     const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
     NMV2DeviceState *constDevSt = (sReemitConstsOnBindless && emittedBindless) ? nm_v2_cb_device_state(_cmdBuf) : nil;
-    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
-    if (pipelineJustChanged || (sReemitConstsOnBindless && isA750 && emittedBindless)) {
+    const BOOL isGen3Plus = constDevSt && nm_v2_chip_has_ubwc_coherency_quirk(constDevSt->_devInfo.chip_id);
+    if (pipelineJustChanged || (sReemitConstsOnBindless && isGen3Plus && emittedBindless)) {
         if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
             bnd.flags |= NM_V2_DRAW_BUNDLE_VS_UBO;
             bnd.vs_ubo_idx = (uint32_t)_pipeline->_vsConstsUboIdx;
@@ -37141,10 +37164,7 @@ static inline Class nm_v2_device_superclass(void) {
 }
 
 - (NSString *)name {
-    NMV2DeviceState *st = nm_v2_state(self);
-    return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
-        ? @"Qualcomm Adreno 750 (NativeMetal V2)"
-        : @"Qualcomm Adreno 740 (NativeMetal V2)";
+    return nm_v2_chip_device_name(nm_v2_state_chip_id(nm_v2_state(self)));
 }
 - (uint64_t)registryID {
     NMV2DeviceState *st = nm_v2_state(self);
@@ -37189,10 +37209,7 @@ static inline Class nm_v2_device_superclass(void) {
 // MTLCompilerService XPC compiles live MSL -> AIR bitcode cleanly without m2v (#197).
 - (uint64_t)featureProfile { return 10002; }
 - (NSString *)productName {
-    NMV2DeviceState *st = nm_v2_state(self);
-    return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
-        ? @"Qualcomm Adreno 750"
-        : @"Qualcomm Adreno 740";
+    return nm_v2_chip_product_name(nm_v2_state_chip_id(nm_v2_state(self)));
 }
 - (NSString *)vendorName { return @"Qualcomm (NVIDIA-compat)"; }
 - (id)newGLDrawable {
@@ -37216,8 +37233,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
 - (void)setQosLevel:(NSUInteger)level { (void)level; }
 - (NSString *)familyName {
-    NMV2DeviceState *st = nm_v2_state(self);
-    return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
+    return nm_v2_chip_family_name(nm_v2_state_chip_id(nm_v2_state(self)));
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
     if (featureSet >= 10000 && featureSet <= 10005) {
