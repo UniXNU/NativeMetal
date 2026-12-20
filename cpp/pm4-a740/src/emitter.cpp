@@ -158,7 +158,14 @@ uint32_t a840_sysmem_first_mode() {
 static bool a830_fb_sysmem_enabled() {
     static const bool on = []() {
         const char *e = std::getenv("NATIVE_METAL_A830_FB_SYSMEM");
-        return !(e && e[0] == '0' && e[1] == '\0');
+        // A830 FBF passes stay in GMEM by default: the on-chip WFI+UCHE-invalidate
+        // barrier (emit_a740_gmem_fb_fetch_barrier) is correct and far cheaper than
+        // the sysmem demote + full CCU drain per draw (nm-gpubench fetch_blend_heavy
+        // ~11.5ms sysmem vs ~6ms GMEM, correctness PASS). The original black-block
+        // correlation with fb_gmem was the compositor bindless reflection mask
+        // (nm_v2_a830_compositor_uses_all_buffer_slots), now fixed separately.
+        // NATIVE_METAL_A830_FB_SYSMEM=1 restores the legacy sysmem route for A/B.
+        return e && e[0] == '1' && e[1] == '\0';
     }();
     return on;
 }

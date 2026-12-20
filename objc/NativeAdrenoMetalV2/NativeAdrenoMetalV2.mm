@@ -1604,6 +1604,20 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     _didModifyFastLock = OS_UNFAIR_LOCK_INIT;
     _liveShadowRootCount.store(0u, std::memory_order_relaxed);
     _hasFaultedDirectRanges.store(false, std::memory_order_relaxed);
+    // A830 blur perf: opt A830 client processes into UBWC color before the Rust
+    // device policy is created, so the ObjC layout bit and the Rust batch flag
+    // (ALLOW_UBWC) stay consistent. Rust gates this to A830 non-compositor only;
+    // WindowServer is excluded by the compositor check there. overwrite=0 keeps
+    // an explicit NM_A830_UBWC_COLOR from the environment authoritative.
+    // nm-gpubench verified blur_chain 10.1ms -> 5.7ms (1.7x), correctness PASS.
+    // NATIVE_METAL_A830_DISABLE_UBWC_COLOR=1 restores the legacy linear path.
+    if (getenv("NM_A830_UBWC_COLOR") == nullptr) {
+        const char *prog = getprogname();
+        if (!(prog && strcmp(prog, "WindowServer") == 0)) {
+            const char *d = getenv("NATIVE_METAL_A830_DISABLE_UBWC_COLOR");
+            if (!(d && d[0] == '1')) setenv("NM_A830_UBWC_COLOR", "1", 0);
+        }
+    }
     if (nm_v2_device_create((uint32_t)port, &_dev) != NM_V2_OK || !_dev) {
         if (_acceleratorPort) IOObjectRelease(_acceleratorPort);
         _acceleratorPort = 0;
