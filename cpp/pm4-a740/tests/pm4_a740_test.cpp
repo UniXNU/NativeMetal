@@ -7,6 +7,7 @@
 //   5. Negative validation: stale generation, misaligned VA, bad magic, segment limit exceeded
 //   6. Exports Mesa .rd files for live `cffdump --no-color` packet-by-packet verification.
 
+#include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cstdint>
@@ -1594,6 +1595,116 @@ NmA740TextureDescParams a830_tex(uint64_t va, uint32_t w, uint32_t h, uint32_t d
 }
 
 } // namespace
+
+// Barrier policy per chip. A830 (Mesa FD830 inherits a7xx_gen3 ubwc_coherency_quirk) takes the
+// A750 cache rules -- a UCHE flush is CACHE_CLEAN followed by CACHE_INVALIDATE7, never CACHE_FLUSH7
+// (Turnip: CACHE_FLUSH does not reliably clean + invalidate there) -- and, by default, none of the
+// fast-sync barrier elision tuned on A740/A750 hardware.
+void test_barrier_policy_per_chip() {
+    auto events_from = [](const std::vector<uint32_t> &words, size_t start) {
+        std::vector<uint32_t> evs; // CP_EVENT_WRITE7 event ids; other pkt7 as 0x100 | opcode
+        for (size_t i = start; i < words.size();) {
+            const uint32_t hdr = words[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                i += 1u + (hdr & 0x7Fu);
+                continue;
+            }
+            assert(type == 7u);
+            const uint32_t op = (hdr >> 16u) & 0x7Fu;
+            const uint32_t cnt = hdr & 0x3FFFu;
+            evs.push_back((op == CP_EVENT_WRITE7 && cnt >= 1u) ? (words[i + 1u] & 0xFFu) : (0x100u | op));
+            i += 1u + cnt;
+        }
+        return evs;
+    };
+    auto index_of = [](const std::vector<uint32_t> &evs, uint32_t v) -> int {
+        for (size_t i = 0; i < evs.size(); ++i) {
+            if (evs[i] == v) return static_cast<int>(i);
+        }
+        return -1;
+    };
+    auto count_of = [](const std::vector<uint32_t> &evs, uint32_t v) {
+        return static_cast<uint32_t>(std::count(evs.begin(), evs.end(), v));
+    };
+    const bool env_no_fast_sync = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    const bool env_a8xx_fast_sync = []() {
+        const char *e = std::getenv("NATIVE_METAL_A8XX_FAST_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    // Compute wrote UCHE, then each barrier flavour; returns the events emitted by the barrier.
+    enum class Flavour { Full, ComputeToUbwcFragment, SafeUcheInvalidate };
+    auto run = [&](uint32_t chip, Flavour f, uint32_t *dirty_after) {
+        nm::pm4::IbLimits lim{};
+        lim.chip_id = chip;
+        lim.emit_ib1_preamble = false;
+        nm::pm4::IbWriter w(lim);
+        assert(w.ensure_budget(256u, 0u, 0u, 0u) == NM_EMIT_OK);
+        const uint32_t cs_pl[4] = {0u, 1u, 1u, 1u};
+        assert(w.emit_pkt7(CP_EXEC_CS, cs_pl, 4u) == NM_EMIT_OK);
+        assert(w.has_dirty_uche());
+        const size_t start = w.word_count();
+        switch (f) {
+        case Flavour::Full: assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK); break;
+        case Flavour::ComputeToUbwcFragment:
+            assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COMPUTE, NM_STAGE_FRAGMENT, 2u) ==
+                   NM_EMIT_OK);
+            break;
+        case Flavour::SafeUcheInvalidate: assert(w.emit_a740_safe_uche_invalidate() == NM_EMIT_OK); break;
+        }
+        if (dirty_after) *dirty_after = w.dirty_domains();
+        nm::pm4::SegmentedBatch b{};
+        assert(w.finish(b) == NM_EMIT_OK);
+        return events_from(b.words, start);
+    };
+    const uint32_t kUche = nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE | nm::pm4::IbWriter::NM_DIRTY_IMAGE_WRITE;
+
+    {
+        nm::pm4::IbLimits l740{};
+        nm::pm4::IbLimits l750{};
+        l750.chip_id = NM_ADRENO750_CHIP_ID;
+        assert(nm::pm4::IbWriter(l740).fast_sync_enabled() == !env_no_fast_sync);
+        assert(nm::pm4::IbWriter(l750).fast_sync_enabled() == !env_no_fast_sync);
+        assert(!nm::pm4::IbWriter(l740).has_ubwc_coherency_quirk() && !nm::pm4::IbWriter(l740).has_abs_bin_mask());
+        assert(nm::pm4::IbWriter(l750).has_ubwc_coherency_quirk() && nm::pm4::IbWriter(l750).has_abs_bin_mask());
+        // A750 safe UCHE invalidate cleans dirty UCHE first; A740 only invalidates.
+        const auto e740 = run(NM_ADRENO740_CHIP_ID, Flavour::SafeUcheInvalidate, nullptr);
+        assert(count_of(e740, CACHE_CLEAN) == 0u && count_of(e740, CACHE_INVALIDATE7) == 1u);
+        const auto e750 = run(NM_ADRENO750_CHIP_ID, Flavour::SafeUcheInvalidate, nullptr);
+        assert(index_of(e750, CACHE_CLEAN) >= 0 && index_of(e750, CACHE_INVALIDATE7) > index_of(e750, CACHE_CLEAN));
+    }
+#if NM_PM4_ENABLE_A8XX
+    {
+        nm::pm4::IbLimits l830{};
+        l830.chip_id = NM_ADRENO830_CHIP_ID;
+        const nm::pm4::IbWriter w830(l830);
+        assert(w830.has_ubwc_coherency_quirk() && w830.has_abs_bin_mask());
+        assert(w830.fast_sync_enabled() == (env_a8xx_fast_sync && !env_no_fast_sync));
+        for (const Flavour f : {Flavour::Full, Flavour::ComputeToUbwcFragment, Flavour::SafeUcheInvalidate}) {
+            uint32_t dirty = ~0u;
+            const auto e = run(NM_ADRENO830_CHIP_ID, f, &dirty);
+            const int clean = index_of(e, CACHE_CLEAN);
+            const int inv = index_of(e, CACHE_INVALIDATE7);
+            assert(count_of(e, CACHE_FLUSH7) == 0u);
+            assert(clean >= 0 && inv > clean);
+            const int wmw = index_of(e, 0x100u | CP_WAIT_MEM_WRITES);
+            assert(wmw > clean && wmw < inv); // clean lands in memory before the invalidate
+            // (The full-barrier fallback keeps its dirty bits; the safe invalidate retires UCHE ones.)
+            if (f == Flavour::SafeUcheInvalidate) assert((dirty & kUche) == 0u);
+        }
+        std::printf("PASS: barrier policy per chip (A830 A750 cache rules: CACHE_CLEAN + CACHE_INVALIDATE7, "
+                    "no CACHE_FLUSH7, fast sync %s)\n",
+                    w830.fast_sync_enabled() ? "opted in" : "off");
+    }
+#else
+    (void)env_a8xx_fast_sync;
+    (void)kUche;
+    std::printf("PASS: barrier policy per chip (A740/A750)\n");
+#endif
+}
 
 void test_a830_descriptor_layouts() {
     const NmA740TextureDescParams lin = a830_tex(0x0000000104f5f000ULL, 1024, 640, 1, 4096, 4096u * 640u, 1, 1,
@@ -15108,7 +15219,7 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             }
             assert(draw_pkt > 0);
             assert(last_clean_c >= 0 && last_clean_c < draw_pkt);
-            if (pass_load == 0 || !nm::pm4::IbWriter::fast_sync_enabled()) {
+            if (pass_load == 0 || !nm::pm4::IbWriter(nm::pm4::IbLimits{}).fast_sync_enabled()) {
                 assert(last_inv_c > last_clean_c && last_inv_c < draw_pkt);
             } else {
                 assert(last_inv_c < 0 && "FastSync slim FB-fetch barrier keeps Color CCU hot");
@@ -15275,7 +15386,7 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             }
             assert(draw1 > 0 && draw2 > draw1);
             assert(clean_between > draw1 && clean_between < draw2);
-            if (!nm::pm4::IbWriter::fast_sync_enabled()) {
+            if (!nm::pm4::IbWriter(nm::pm4::IbLimits{}).fast_sync_enabled()) {
                 assert(inv_c_between > clean_between && inv_c_between < draw2);
             } else {
                 assert(inv_c_between < 0 && "FastSync slim FB-fetch barrier keeps Color CCU hot");
@@ -16273,6 +16384,35 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
             assert(pos_bin5 != SIZE_MAX && pos_vis_off != SIZE_MAX);
             assert(pos_bin5 < pos_vis_off);
         }
+#if NM_PM4_ENABLE_A8XX
+        // 1e. Adreno 830 inherits a7xx_gen3 has_abs_bin_mask: 5-dword CP_SET_BIN_DATA5_OFFSET with
+        //     ABS_MASK in dword 0 and the absolute slot mask in dword 1 (Turnip tu6_emit_tile_select).
+        {
+            IbLimits lim8 = lim;
+            lim8.chip_id = NM_ADRENO830_CHIP_ID;
+            IbWriter w(lim8);
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(emit_gmem_tile_begin(w, rp, plan, 0u, 0u, 0u, 0u, 0u, false, nullptr, &vsc) == NM_EMIT_OK);
+            SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+            uint32_t bin5 = 0u;
+            for (size_t i = 0; i < sb.words.size();) {
+                const uint32_t h = sb.words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u && ((h >> 16u) & 0x7Fu) == CP_SET_BIN_DATA5_OFFSET) {
+                    assert(cnt == 5u && "A830 must emit 5-dword CP_SET_BIN_DATA5_OFFSET");
+                    assert((sb.words[i + 1u] & CP_SET_BIN_DATA5_0_ABS_MASK(ABS_MASK)) ==
+                           CP_SET_BIN_DATA5_0_ABS_MASK(ABS_MASK));
+                    assert(sb.words[i + 2u] != 0u); // absolute slot mask
+                    bin5 += 1u;
+                }
+                i += 1u + cnt;
+            }
+            assert(bin5 == 1u);
+            std::printf("PASS: A830 GMEM tile select uses 5-dword CP_SET_BIN_DATA5_OFFSET (has_abs_bin_mask)\n");
+        }
+#endif
 
         // 1d2. nm_pm4_a740_compile_pso_draw_state_binning emits VS-only immutable SDS with SP_REG_PROG_ID_0..3
         //      and ZERO FS state.
@@ -16688,6 +16828,7 @@ int main(int argc, char **argv) {
     test_phase3_layer1_sysmem_3d_and_negatives(rd_3d);
     test_layer15_a740_bindless_descriptors();
     test_a830_descriptor_layouts();
+    test_barrier_policy_per_chip();
     test_phase3_layer2_gmem_binning_and_resolve(rd_gmem);
     test_214_audit_regressions();
     test_phase3_layer3_ubwc4_layout_gmem_and_transitions(rd_ubwc);
@@ -18786,7 +18927,7 @@ int main(int argc, char **argv) {
     // emit_a740_fb_fetch_barrier (no CCU_INVALIDATE_COLOR, 1 WFI, dirty-gated coalescing).
     {
         const uint64_t as_gen = 99;
-        const bool fast_sync = nm::pm4::IbWriter::fast_sync_enabled();
+        const bool fast_sync = nm::pm4::IbWriter(nm::pm4::IbLimits{}).fast_sync_enabled();
         for (const uint32_t chip_id : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
             std::vector<NmResourceDescriptor> ress = {
                 make_res(9100, NM_RES_TEXTURE_2D, 0x0000000190000000ULL, 256ULL * 4ULL * 256ULL, as_gen,

@@ -592,8 +592,10 @@ public:
 
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
-    // True unless NATIVE_METAL_DISABLE_FAST_SYNC is set (legacy full-barrier fallback).
-    static bool fast_sync_enabled();
+    // Heuristic barrier elision ("fast sync"). Off when NATIVE_METAL_DISABLE_FAST_SYNC is set (legacy
+    // full-barrier fallback) and, by default, on A8XX: the heuristics were validated on A740/A750
+    // hardware only, so A8XX emits full barriers unless NATIVE_METAL_A8XX_FAST_SYNC=1.
+    [[nodiscard]] bool fast_sync_enabled() const;
     void set_barrier_origin(NmBarrierOrigin o) { barrier_origin_ = o; }
     [[nodiscard]] NmBarrierOrigin barrier_origin() const { return barrier_origin_; }
     NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
@@ -659,6 +661,15 @@ public:
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
     // Adreno 830: A8XX register layout (template <chip CHIP> = A8XX); A740/A750 are A7XX.
     [[nodiscard]] bool is_a8xx() const { return limits_.chip_id == NM_ADRENO830_CHIP_ID; }
+    // Mesa a7xx_gen3 properties, which Adreno 830 inherits (FD830 = a7xx_base + a7xx_gen3 + a8xx_*):
+    // - ubwc_coherency_quirk: CACHE_FLUSH does not reliably clean + invalidate UCHE (Turnip
+    //   tu_cmd_buffer.cc ubwc_coherency_quirk), so UCHE is CACHE_CLEANed and then CACHE_INVALIDATE7d,
+    //   UBWC data is never assumed coherent through UCHE, and the barrier code takes the A750 rules.
+    // - has_abs_bin_mask: 5-dword CP_SET_BIN_DATA5_OFFSET with ABS_MASK + absolute slot mask.
+    // Barrier sites where the A750 rules elide *more* than A740 keep is_a750(), so A8XX gets the
+    // stricter side of every choice.
+    [[nodiscard]] bool has_ubwc_coherency_quirk() const { return is_a750() || is_a8xx(); }
+    [[nodiscard]] bool has_abs_bin_mask() const { return is_a750() || is_a8xx(); }
     // CP_ALWAYS_ON_COUNTER (19.2 MHz) for CP_REG_TO_MEM timestamps: 0x980 on A6XX/A7XX, 0x8e7 on
     // A8XX (Turnip reads it as __CP_ALWAYS_ON_COUNTER<CHIP>).
     [[nodiscard]] uint32_t cp_always_on_counter_reg() const {
@@ -742,7 +753,7 @@ private:
     static constexpr uint32_t kPostBarrierReserveDwordsA750 = 32;
     uint32_t post_barrier_reserve_dwords() const {
         if (!limits_.emit_ib1_preamble) return 0u;
-        return is_a750() ? kPostBarrierReserveDwordsA750 : kPostBarrierReserveDwordsA740;
+        return has_ubwc_coherency_quirk() ? kPostBarrierReserveDwordsA750 : kPostBarrierReserveDwordsA740;
     }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;

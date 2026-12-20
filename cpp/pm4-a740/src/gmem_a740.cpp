@@ -2810,9 +2810,9 @@ static NmEmitStatus emit_gmem_tile_begin_for(IbWriter &writer,
         const uint32_t prim_pitch = vsc->prim_strm_pitch
             ? vsc->prim_strm_pitch
             : (a750 ? NM_A750_VSC_PRIM_STRM_PITCH : NM_A740_VSC_PRIM_STRM_PITCH);
-        // Adreno 750 (a7xx_gen3, has_abs_bin_mask=true) uses 5-dword CP_SET_BIN_DATA5_OFFSET with ABS_MASK.
+        // Adreno 750 and 830 (a7xx_gen3, has_abs_bin_mask=true) use 5-dword CP_SET_BIN_DATA5_OFFSET with ABS_MASK.
         // Adreno 740 (a7xx_gen2, has_abs_bin_mask=false) uses 4-dword CP_SET_BIN_DATA5_OFFSET (Mesa tu_cmd_buffer.cc:1664).
-        if (a750) {
+        if (writer.has_abs_bin_mask()) {
             const uint32_t bin_pkt[5] = {
                 vsc->pipe_sizes[pipe] |
                     CP_SET_BIN_DATA5_0_VSC_N(slot) |

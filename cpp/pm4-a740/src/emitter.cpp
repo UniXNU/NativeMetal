@@ -10554,8 +10554,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 }
                 // MTLEvent signal only publishes prior writes; the waiter invalidates its own caches
                 // (same-submit: full barrier after CP_WAIT_REG_MEM; cross-submit: ring prologue).
-                if (!sDisableScopedEventSignal && IbWriter::fast_sync_enabled() &&
-                    !writer.is_a750() && event_va != 0ULL) {
+                if (!sDisableScopedEventSignal && writer.fast_sync_enabled() &&
+                    !writer.has_ubwc_coherency_quirk() && event_va != 0ULL) {
                     st = writer.emit_a740_barrier_ex(true, false, true, 0u, 0u, 0u);
                 } else {
                     st = writer.emit_a740_barrier(true, true, true);
